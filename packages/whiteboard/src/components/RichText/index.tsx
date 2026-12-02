@@ -1,4 +1,4 @@
-import { nodeMessages } from "../../nodes-i18n";
+import { nodeMessages, useNodeI18n } from "../../nodes-i18n";
 import { whiteboardRuntime } from "../../i18n-runtime";
 import React, { useState, useRef, useEffect, useMemo } from "react";
 import { Descendant } from "slate";
@@ -159,6 +159,7 @@ const Richtext = (props: RichTextProps) => {
   const latestContentRef = useRef(content);
   const pendingContentIdPromiseRef = useRef<Promise<number | undefined> | null>(null);
   const [focus, setFocus] = useState(false);
+  const { t: tNode } = useNodeI18n();
   const board = useBoard();
   useEditingElementCleanup(elementId);
   const text = useTextExtension();
@@ -432,7 +433,7 @@ const Richtext = (props: RichTextProps) => {
     if (!editorEl) return;
     const unregister = registerWheelScrollArea(editorEl);
     const stopWheelPropagation = (event: WheelEvent) => {
-      if (!event.ctrlKey) event.stopPropagation();
+      if (!event.ctrlKey && !event.metaKey) event.stopPropagation();
     };
     editorEl.addEventListener("wheel", stopWheelPropagation, { passive: true });
     return () => {
@@ -537,6 +538,11 @@ const Richtext = (props: RichTextProps) => {
                 initValue={collaborativeDocument ? undefined : initValue}
                 onChange={handleOnContentChange}
                 readonly={readonly}
+                placeHolder={
+                  !readonly && (focus || autoFocus)
+                    ? tNode("nodes.richtext.placeholder")
+                    : undefined
+                }
                 editingContext={editingContext}
                 onFocus={handleFocus}
                 onBlur={handleBlur}

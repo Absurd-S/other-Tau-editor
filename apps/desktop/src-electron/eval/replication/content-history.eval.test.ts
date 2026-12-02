@@ -193,7 +193,9 @@ it.runIf(process.env.TAU_REPLICA_MOBILE_PEER === "1").each([false, true])(
         HISTORY_SQL
     );
     const result = spawnSync(
-      resolve("../../output/native-database-sync/rust-target/debug/tau-replica-mobile-peer.exe"),
+      resolve(
+        `../../output/native-database-sync/rust-target/debug/tau-replica-mobile-peer${process.platform === "win32" ? ".exe" : ""}`
+      ),
       ["--upgrade-keys", filename, schema],
       { encoding: "utf8", windowsHide: true }
     );

@@ -1,3 +1,9 @@
+#[path = "../../../apps/mobile/src-tauri/src/database/capture.rs"]
+pub(crate) mod capture;
+mod database {
+    pub(crate) use super::capture;
+}
+
 #[path = "../../../apps/mobile/src-tauri/src/database/operation_preparation.rs"]
 mod operation_preparation;
 #[path = "../../../apps/mobile/src-tauri/src/database/pomodoro_columns.rs"]

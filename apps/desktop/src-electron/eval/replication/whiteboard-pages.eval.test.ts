@@ -138,7 +138,9 @@ it.runIf(process.env.TAU_REPLICA_MOBILE_PEER === "1")("Rust 开库页槽位与�
   const schemaFile = join(path, "schema.sql");
   writeFileSync(schemaFile, schema);
   const result = spawnSync(
-    resolve("../../output/native-database-sync/rust-target/debug/tau-replica-mobile-peer.exe"),
+    resolve(
+      `../../output/native-database-sync/rust-target/debug/tau-replica-mobile-peer${process.platform === "win32" ? ".exe" : ""}`
+    ),
     ["--upgrade-keys", file, schemaFile],
     { encoding: "utf8", windowsHide: true }
   );

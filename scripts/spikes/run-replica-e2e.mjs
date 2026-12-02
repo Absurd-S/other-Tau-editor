@@ -183,7 +183,7 @@ async function actor(name, role, relay, directoryOverride) {
     nativeBinding,
     nativeExecutable: join(
       root,
-      "output/native-database-sync/rust-target/debug/tau-replica-mobile-peer.exe"
+      `output/native-database-sync/rust-target/debug/tau-replica-mobile-peer${process.platform === "win32" ? ".exe" : ""}`
     ),
     configuration: { ...configuration, actor: randomUUID() },
     checkpoint,

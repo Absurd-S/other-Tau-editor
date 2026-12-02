@@ -549,7 +549,7 @@ async function native(directory: string, extraSchema = "") {
     schema.replaceAll("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ") + metadata + extraSchema
   );
   const executable = resolve(
-    "../../output/native-database-sync/rust-target/debug/tau-replica-mobile-peer.exe"
+    `../../output/native-database-sync/rust-target/debug/tau-replica-mobile-peer${process.platform === "win32" ? ".exe" : ""}`
   );
   const child = spawn(executable, [join(directory, "main.db"), schemaFile, infoFile], {
     windowsHide: true,

@@ -13,7 +13,9 @@ export async function openRustReplicaPeer(directory: string, sql: string) {
     info = join(directory, `peer-${randomUUID()}.json`);
   writeFileSync(schema, sql);
   const child = spawn(
-    resolve("../../output/native-database-sync/rust-target/debug/tau-replica-mobile-peer.exe"),
+    resolve(
+      `../../output/native-database-sync/rust-target/debug/tau-replica-mobile-peer${process.platform === "win32" ? ".exe" : ""}`
+    ),
     [join(directory, "main.db"), schema, info],
     { windowsHide: true, stdio: "ignore" }
   );
