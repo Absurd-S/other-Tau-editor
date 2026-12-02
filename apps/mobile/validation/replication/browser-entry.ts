@@ -726,8 +726,10 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     await Promise.all([canceledOpening, startupDrain]);
     let providerOpens = 0,
       providerCloses = 0,
+      connectionFailures = 0,
       networkFailures = 0;
     let offline = false;
+    let failConnection = false;
     let releaseProvider: (() => void) | undefined, reachedProvider: (() => void) | undefined;
     const providerReached = new Promise<void>(resolve => {
       reachedProvider = resolve;
@@ -742,6 +744,11 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         schemaRevision: 1,
         pollMilliseconds: 100,
         provider: async signal => {
+          if (failConnection) {
+            failConnection = false;
+            connectionFailures++;
+            throw new Error("host provider connection offline");
+          }
           providerOpens++;
           if (providerOpens === 1) {
             reachedProvider?.();
@@ -834,7 +841,25 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       );
       await automaticPeer.flush();
       offline = round % 2 === 1;
-      if (offline) {
+      if (round === 0) {
+        failConnection = true;
+        let failed = false;
+        try {
+          await host.resume();
+        } catch (error) {
+          failed =
+            error instanceof Error && error.message.includes("host provider connection offline");
+        }
+        assert(
+          failed && host.status.phase === "error",
+          "provider connection failure was swallowed"
+        );
+        await native({
+          action: "write",
+          sql: "INSERT INTO capture_preparation_receipts VALUES(2,'offline-provider-open')",
+        });
+        await waitForHost();
+      } else if (offline) {
         let failed = false;
         try {
           await host.resume();
@@ -864,6 +889,13 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         actor: fixture.configuration.actor,
       },
       fixture.policies
+    );
+    assert(
+      finalDurable.driver.db
+        .prepare("SELECT note FROM capture_preparation_receipts WHERE id=2")
+        .pluck()
+        .get() === "offline-provider-open",
+      "local input during failed provider connection was lost"
     );
     stores.push(finalDurable);
     for (const frame of [...finalDurable.frames()].reverse()) {
@@ -927,6 +959,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         cycles: 6,
         providerOpens,
         providerCloses,
+        connectionFailures,
         networkFailures,
         automaticRetry: true,
         pauseResumeAndFullReplayEqual: true,

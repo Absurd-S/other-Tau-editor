@@ -24,6 +24,7 @@
     "./physical": "./src/physical.ts",
     "./projections": "./src/projections.ts",
     "./publication-queue": "./src/publication-queue.ts",
+    "./provider-session": "./src/provider-session.ts",
     "./rows": "./src/rows.ts",
     "./slot-keys": "./src/slot-keys.ts",
     "./store": "./src/store.ts",

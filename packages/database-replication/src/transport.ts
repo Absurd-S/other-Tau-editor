@@ -120,7 +120,7 @@ export class AutomaticReplicaSync {
     );
   }
   async start(): Promise<void> {
-    if (this.#running) return;
+    if (this.#running) return this.flush();
     this.#running = true;
     this.#stopLocal = this.endpoint.onCommitted(change => {
       if (change.origin === "local") this.schedule();

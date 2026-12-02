@@ -1,5 +1,6 @@
+// @vitest-environment node
 import Database from "better-sqlite3";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 import * as Y from "yjs";
@@ -17,10 +18,17 @@ import {
   LoopbackReplicaProvider,
 } from "../../main/modules/database-replication/local-relay";
 import type { DatabaseReplicaNotice } from "../../../shared/database-reads";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 const databases: Database.Database[] = [],
   hosts: DesktopReplicaHost[] = [],
   relays: Awaited<ReturnType<typeof startLocalReplicaRelay>>[] = [];
+// 实际正文组合的冷模块转换属于集成夹具准备，业务阶段仍由宿主自动装配。
+beforeAll(async () => {
+  await import("../../main/modules/database-replication/main-storage");
+});
 afterEach(async () => {
   for (const host of hosts.splice(0)) await host.close("data.db");
   for (const relay of relays.splice(0)) await relay.close();
@@ -141,6 +149,199 @@ it("提供方读取尚未返回时本机连接已可写，网络期间不持有�
     release();
     await start;
   }
+});
+
+it("离线连接失败仍可在原库编辑并持久重开，重新连接后只发布真实增量并接续推送", async () => {
+  const directory = resolve("../../output/replica-business/offline-host", randomUUID());
+  mkdirSync(directory, { recursive: true });
+  const file = join(directory, "main.db"),
+    source = new Database(file);
+  source.exec(MAIN_SQL);
+  source.exec("INSERT INTO home_panel_layout VALUES('original-a',0,0,1),('original-b',0,1,1)");
+  databases.push(source);
+  const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
+  relays.push(relay);
+  let online = false,
+    attempts = 0,
+    pushes = 0,
+    cursorReads = 0;
+  const connect = async () => {
+    attempts++;
+    if (!online) throw new Error("provider connection offline");
+    const actual = new LoopbackReplicaProvider(relay.url, relay.token);
+    const watch = actual.watch.bind(actual),
+      changes = actual.changes.bind(actual);
+    actual.watch = (prefix, changed) =>
+      watch(prefix, () => {
+        pushes++;
+        changed();
+      });
+    actual.changes = (...args) => {
+      cursorReads++;
+      return changes(...args);
+    };
+    return actual;
+  };
+  const registration = {
+    configuration: { source: "offline-host", epoch: "epoch", actor: "source" },
+    schemaRevision: 1,
+    join: false,
+    provider: connect,
+    policies,
+  };
+  const first = new DesktopReplicaHost(() => undefined);
+  hosts.push(first);
+  first.register("data.db", registration);
+  const initial = await first.open("data.db", source, {
+    databaseName: "data.db",
+    connectionId: "first",
+  });
+  expect(attempts).toBe(0);
+  await expect(first.start("data.db")).rejects.toThrow("provider connection offline");
+  expect(first.status("data.db").phase).toBe("error");
+  expect(source.open).toBe(true);
+  expect(source.inTransaction).toBe(false);
+  initial
+    .prepare("INSERT INTO home_panel_layout VALUES('offline-a',0,2,1),('offline-b',0,3,1)")
+    .run();
+  const originalEvents = source.prepare("SELECT id,payload FROM replica_events ORDER BY id").all();
+  expect(originalEvents).toHaveLength(1);
+  const protectedKeys = new Set(
+    source
+      .prepare(
+        "SELECT global_key FROM replica_identity WHERE table_name='home_panel_layout' AND local_key IN (?,?)"
+      )
+      .pluck()
+      .all(
+        JSON.stringify([{ kind: "text", value: "original-a" }]),
+        JSON.stringify([{ kind: "text", value: "original-b" }])
+      ) as string[]
+  );
+  expect(protectedKeys.size).toBe(2);
+  await source.backup(join(directory, "before-close.db"));
+  await first.close("data.db");
+  expect(source.open).toBe(false);
+  const reopened = new Database(file),
+    restored = new DesktopReplicaHost(() => undefined);
+  databases.push(reopened);
+  hosts.push(restored);
+  restored.register("data.db", registration);
+  const attemptsBeforeOpen = attempts;
+  const local = await restored.open("data.db", reopened, {
+    databaseName: "data.db",
+    connectionId: "reopened",
+  });
+  expect(attempts).toBe(attemptsBeforeOpen);
+  expect(reopened.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+    originalEvents
+  );
+  await expect(restored.start("data.db")).rejects.toThrow("provider connection offline");
+  local.prepare("INSERT INTO home_panel_layout VALUES('after-reopen',0,4,1)").run();
+  online = true;
+  await restored.start("data.db");
+  const target = database(),
+    right = new DesktopReplicaHost(() => undefined);
+  hosts.push(right);
+  right.register("data.db", {
+    ...registration,
+    configuration: { ...registration.configuration, actor: "target" },
+    join: true,
+  });
+  const received = await right.open("data.db", target, {
+    databaseName: "data.db",
+    connectionId: "target",
+  });
+  await right.start("data.db");
+  await vi.waitFor(() => {
+    expect(
+      received.prepare("SELECT panel_id FROM home_panel_layout ORDER BY panel_id").pluck().all()
+    ).toEqual(["after-reopen", "offline-a", "offline-b", "original-a", "original-b"]);
+    expect(pushes).toBeGreaterThan(0);
+    expect(cursorReads).toBeGreaterThan(0);
+  });
+  const events = reopened.prepare("SELECT id,payload FROM replica_events ORDER BY id").all() as {
+    id: string;
+    payload: Buffer;
+  }[];
+  expect(events).toHaveLength(2);
+  expect(events[0]).toEqual(originalEvents[0]);
+  for (const event of events)
+    for (const mutation of JSON.parse(event.payload.toString()).mutations)
+      expect(protectedKeys.has(mutation.row.key)).toBe(false);
+  await reopened.backup(join(directory, "final-source.db"));
+  await target.backup(join(directory, "final-target.db"));
+  writeFileSync(
+    join(directory, "summary.json"),
+    JSON.stringify(
+      {
+        directory,
+        events: events.length,
+        rows: 5,
+        pushes,
+        cursorReads,
+        constructionOnly: true,
+        fullObjectiveComplete: false,
+      },
+      null,
+      2
+    )
+  );
+});
+
+it("首次加入期间关闭会取消连接并排空迟到提供方，不安装基线或留下后台会话", async () => {
+  const db = database(),
+    host = new DesktopReplicaHost(() => undefined);
+  hosts.push(host);
+  let reached!: () => void, release!: () => void;
+  const connecting = new Promise<void>(resolve => {
+      reached = resolve;
+    }),
+    held = new Promise<void>(resolve => {
+      release = resolve;
+    });
+  let closed = 0,
+    aborted = false;
+  host.register("data.db", {
+    configuration: { source: "canceled-join", epoch: "epoch", actor: "target" },
+    schemaRevision: 1,
+    join: true,
+    policies,
+    provider: async signal => {
+      reached();
+      await held;
+      aborted = signal.aborted;
+      return {
+        get: async () => {
+          throw new Error("closed join must not read");
+        },
+        list: async () => {
+          throw new Error("closed join must not list");
+        },
+        putImmutable: async () => {
+          throw new Error("closed join must not publish");
+        },
+        close: async () => {
+          closed++;
+        },
+      };
+    },
+  });
+  const opening = host.open("data.db", db, { databaseName: "data.db", connectionId: "joining" });
+  const rejected = expect(opening).rejects.toMatchObject({ name: "AbortError" });
+  await connecting;
+  let finished = false;
+  const closing = host.close("data.db").then(() => {
+    finished = true;
+  });
+  await Promise.resolve();
+  expect(finished).toBe(false);
+  expect(db.prepare("SELECT * FROM replica_state").all()).toEqual([]);
+  release();
+  await Promise.all([rejected, closing, host.close("data.db")]);
+  expect(aborted).toBe(true);
+  expect(closed).toBe(1);
+  expect(db.prepare("SELECT * FROM replica_state").all()).toEqual([]);
+  expect(host.status("data.db").phase).toBe("stopped");
 });
 
 it("正文存储声明自动装配发布和接收投影，普通登记无需手选底层能力", async () => {

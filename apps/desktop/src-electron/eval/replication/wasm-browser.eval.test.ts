@@ -179,6 +179,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       expect(result.worker.heartbeatTicks).toBeGreaterThan(0);
       expect(result.worker.checkpointPages).toBeGreaterThan(1);
       expect(result.lifecycle.pauseResumeAndFullReplayEqual).toBe(true);
+      expect(result.lifecycle.connectionFailures).toBe(1);
       for (const peer of result.peerImages)
         writeFileSync(join(directory, `${peer.actor}.db`), Buffer.from(peer.image, "base64"));
       const report = {

@@ -7,6 +7,7 @@ import { createMobileReplicaWorker } from "./replica-worker/endpoint";
 import type { WorkerReplicaOptions } from "./replica-worker/protocol";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { MobileReplicaResources } from "./replica-resources";
+import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
 
 type MobileReplicaProvider = ReplicaObjectProvider & { close?(): Promise<void> };
 export interface MobileReplicaRegistration {
@@ -19,7 +20,7 @@ export interface MobileReplicaRegistration {
 interface Session {
   readonly worker: Awaited<ReturnType<typeof createMobileReplicaWorker>>;
   readonly sync: AutomaticReplicaSync;
-  readonly provider: MobileReplicaProvider;
+  readonly provider: ReplicaProviderSession;
   readonly unsubscribe: () => void;
   closing?: Promise<void>;
 }
@@ -100,7 +101,7 @@ export class MobileReplicaHost {
           throw new Error("REPLICA_CLOSED: 移动同步会话已暂停");
         this.check();
       };
-      let worker: Session["worker"] | undefined, provider: MobileReplicaProvider | undefined;
+      let worker: Session["worker"] | undefined, provider: ReplicaProviderSession | undefined;
       this.publish({ phase: "syncing" });
       try {
         check();
@@ -112,8 +113,7 @@ export class MobileReplicaHost {
           controller.signal
         );
         check();
-        provider = await this.registration.provider(controller.signal);
-        check();
+        provider = new ReplicaProviderSession(signal => this.registration.provider(signal));
         const resources = worker.endpoint.profile.tables.some(
           table => table.name === "resource_blobs"
         )

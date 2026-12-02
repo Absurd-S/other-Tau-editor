@@ -30,12 +30,15 @@ import {
 import { readReplicaCheckpoint } from "@tau/database-replication/checkpoint-transfer";
 import { connectReplicaQueryNotifications } from "./live";
 import { ReplicaResourceFiles } from "./resource-files";
+import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
 
 export interface DesktopReplicaRegistration {
   readonly configuration: ReplicaConfiguration;
   readonly schemaRevision: number;
   readonly join: boolean;
-  readonly provider: () => Promise<ReplicaObjectProvider & { close?(): Promise<void> }>;
+  readonly provider: (
+    signal: AbortSignal
+  ) => Promise<ReplicaObjectProvider & { close?(): Promise<void> }>;
   readonly policies?: (
     catalog: readonly TableDefinition[]
   ) => Readonly<Record<string, TablePolicy>>;
@@ -48,11 +51,16 @@ export interface DesktopReplicaRegistration {
 interface Session {
   store: ReplicaStore;
   sync: AutomaticReplicaSync;
-  provider: ReplicaObjectProvider & { close?(): Promise<void> };
+  provider: ReplicaProviderSession;
   release: () => void;
   validationTables?: readonly string[];
   resources?: ReplicaResourceFiles;
-  closing?: boolean;
+  closing?: Promise<void>;
+}
+interface Opening {
+  readonly provider: ReplicaProviderSession;
+  readonly finished: Promise<void>;
+  closed: boolean;
 }
 const key = (name: string) => name.replace(/\.db$/, "");
 
@@ -60,11 +68,17 @@ const key = (name: string) => name.replace(/\.db$/, "");
 export class DesktopReplicaHost {
   private readonly registrations = new Map<string, DesktopReplicaRegistration>();
   private readonly sessions = new Map<string, Session>();
+  private readonly openings = new Map<string, Opening>();
   constructor(private readonly notify: (notice: DatabaseReplicaNotice) => void) {}
 
   register(name: string, registration: DesktopReplicaRegistration): void {
-    if (this.sessions.has(key(name))) throw new Error("资料库复制仍在运行，先关闭原实例");
-    this.registrations.set(key(name), registration);
+    if (this.sessions.has(key(name)) || this.openings.has(key(name)))
+      throw new Error("资料库复制仍在运行，先关闭原实例");
+    this.registrations.set(key(name), {
+      ...registration,
+      configuration: structuredClone(registration.configuration),
+      validationTables: registration.validationTables && [...registration.validationTables],
+    });
   }
   configured(name: string): boolean {
     return this.registrations.has(key(name));
@@ -91,27 +105,44 @@ export class DesktopReplicaHost {
   ): Promise<Database.Database> {
     const registration = this.registrations.get(key(name));
     if (!registration) return database;
-    if (this.sessions.has(key(name))) throw new Error("资料库复制已经登记到另一连接");
-    const policies =
-      registration.policies?.(readReplicationCatalog(database)) ??
-      requireMainReplicationPolicies(readReplicationCatalog(database));
-    const storeOptions = {
-      ...registration.storeOptions,
-      ...(mainReplicaStorageTypes(policies).length
-        ? (await import("./main-storage")).desktopMainReplicaStoreOptions(policies)
-        : {}),
+    if (this.sessions.has(key(name)) || this.openings.has(key(name)))
+      throw new Error("资料库复制已经登记到另一连接");
+    const provider = new ReplicaProviderSession(signal => registration.provider(signal));
+    let finish!: () => void;
+    const opening: Opening = {
+      provider,
+      closed: false,
+      finished: new Promise<void>(resolve => {
+        finish = resolve;
+      }),
     };
-    registration.validateConnection?.(database);
-    const driver = new ReplicaDriver({}, database);
-    let provider: Session["provider"] | undefined;
+    const check = () => {
+      if (opening.closed) throw new DOMException("资料库复制打开已取消", "AbortError");
+    };
+    this.openings.set(key(name), opening);
     let store: ReplicaStore | undefined;
     try {
+      const policies =
+        registration.policies?.(readReplicationCatalog(database)) ??
+        requireMainReplicationPolicies(readReplicationCatalog(database));
+      const storeOptions = {
+        ...registration.storeOptions,
+        ...(mainReplicaStorageTypes(policies).length
+          ? (await import("./main-storage")).desktopMainReplicaStoreOptions(policies)
+          : {}),
+      };
+      check();
+      registration.validateConnection?.(database);
+      const driver = new ReplicaDriver({}, database);
       const profile = await compileReplicationProfile(
         readReplicationCatalog(database),
         { ...policies, ...replicaMetadataPolicies },
         async bytes => bytesHash(bytes)
       );
-      provider = await registration.provider();
+      check();
+      const hasResources = profile.tables.some(table => table.name === "resource_blobs");
+      if (hasResources && !registration.resourceDirectory)
+        throw new Error("资料库资源宿主目录尚未配置");
       const checkpoint =
         registration.join && !database.prepare("SELECT 1 FROM replica_state LIMIT 1").get()
           ? await readReplicaCheckpoint(
@@ -120,6 +151,7 @@ export class DesktopReplicaHost {
               profile
             )
           : undefined;
+      check();
       store = await ReplicaStore.open(
         driver,
         registration.configuration,
@@ -129,9 +161,7 @@ export class DesktopReplicaHost {
         { ...desktopReplicaCodecs, ...registration.codecs },
         storeOptions
       );
-      const hasResources = store.profile.tables.some(table => table.name === "resource_blobs");
-      if (hasResources && !registration.resourceDirectory)
-        throw new Error("资料库资源宿主目录尚未配置");
+      check();
       const resources =
         hasResources && registration.resourceDirectory
           ? new ReplicaResourceFiles(store, registration.resourceDirectory, provider)
@@ -154,14 +184,21 @@ export class DesktopReplicaHost {
       this.sessions.set(key(name), session);
       return managedReplicaDatabase(store);
     } catch (error) {
-      await provider?.close?.();
-      if (store) store.close();
+      try {
+        await provider.close();
+      } finally {
+        if (store) store.close();
+      }
       throw error;
+    } finally {
+      this.openings.delete(key(name));
+      finish();
     }
   }
 
   async start(name: string): Promise<void> {
     const session = this.sessions.get(key(name));
+    if (session?.closing) throw new DOMException("资料库复制正在关闭", "AbortError");
     if (session) await session.sync.start();
   }
 
@@ -193,16 +230,25 @@ export class DesktopReplicaHost {
   }
 
   async close(name: string): Promise<void> {
+    const opening = this.openings.get(key(name));
+    if (opening) {
+      opening.closed = true;
+      const results = await Promise.allSettled([opening.provider.close(), opening.finished]);
+      const failed = results.find(result => result.status === "rejected");
+      if (failed?.status === "rejected") throw failed.reason;
+    }
     const session = this.sessions.get(key(name));
     if (!session) return;
-    session.closing = true;
-    try {
-      await session.sync.stop();
-      await session.provider.close?.();
-    } finally {
-      session.release();
-      session.store.close();
-      this.sessions.delete(key(name));
-    }
+    return (session.closing ??= (async () => {
+      const results = await Promise.allSettled([session.sync.stop(), session.provider.close()]);
+      try {
+        session.release();
+        session.store.close();
+      } finally {
+        this.sessions.delete(key(name));
+      }
+      const failed = results.find(result => result.status === "rejected");
+      if (failed?.status === "rejected") throw failed.reason;
+    })());
   }
 }

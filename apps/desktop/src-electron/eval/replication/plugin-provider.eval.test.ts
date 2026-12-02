@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -18,6 +19,7 @@ import { PluginReplicaProvider } from "../../main/modules/database-replication/p
 import { readReplicaCheckpoint } from "@tau/database-replication/checkpoint-transfer";
 import { peer, visible, namespace } from "./fixture";
 import type { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
 
 vi.mock("electron", () => ({ app: { getVersion: () => "0.68.1" } }));
 import { PluginSyncSessions } from "../../main/services/plugin-sync";
@@ -407,4 +409,38 @@ it("官方 S3 插件经真实宿主会话和 HTTP 完成双端增量、离线恢
     expect(store.driver.db.pragma("foreign_key_check")).toEqual([]);
     expect(store.driver.db.pragma("integrity_check", { simple: true })).toBe("ok");
   }
+});
+
+it("订阅建立失败且旧提供方未释放时不重复创建，关闭重试释放原插件会话", async () => {
+  const storage = new ObjectStorage(),
+    { provider, sessions } = await plugin(storage);
+  const close = provider.close.bind(provider);
+  let failClose = true,
+    connects = 0;
+  const actual = Object.assign(provider, {
+    watch: () => {
+      throw new Error("subscription refused");
+    },
+    close: async () => {
+      if (failClose) {
+        failClose = false;
+        throw new Error("release interrupted");
+      }
+      await close();
+    },
+  });
+  const session = new ReplicaProviderSession(async () => {
+    connects++;
+    return actual;
+  });
+  session.watch(root, () => undefined);
+  try {
+    await expect(session.list(root)).rejects.toThrow("订阅失败且清理未完成");
+    expect(sessions.busy).toBe(true);
+    await expect(session.list(root)).rejects.toThrow("订阅失败且清理未完成");
+    expect(connects).toBe(1);
+  } finally {
+    await session.close();
+  }
+  expect(sessions.busy).toBe(false);
 });
