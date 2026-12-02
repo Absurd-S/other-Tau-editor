@@ -378,19 +378,27 @@ impl<'a> RecoveryRowStore<'a> {
     }
 
     pub fn verify(&self, id: &str) -> Result<(), String> {
-        let (source,component,reason,table,length,count):(String,String,String,String,i64,i64)=self.conn.query_row("SELECT source_id,component_id,reason_code,table_name,byte_length,part_count FROM recovery_records WHERE id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).map_err(|e|e.to_string())?;
+        let (source,component,reason,table,length,count):(String,String,String,String,i64,i64)=self.conn.query_row("SELECT source_id,component_id,reason_code,table_name,byte_length,part_count FROM recovery_records WHERE id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).map_err(|e|format!("RECOVERY_STORAGE: {e}"))?;
         if length <= 0 || count <= 0 {
             return Err("恢复材料索引无效".into());
         }
-        let mut statement=self.conn.prepare("SELECT part_index,data FROM recovery_record_parts WHERE record_id=?1 ORDER BY part_index").map_err(|e|e.to_string())?;
-        let mut cursor = statement.query([id]).map_err(|e| e.to_string())?;
+        let mut statement=self.conn.prepare("SELECT part_index,CASE WHEN typeof(data)='blob' AND length(data)<=16384 THEN data END FROM recovery_record_parts WHERE record_id=?1 ORDER BY part_index").map_err(|e|format!("RECOVERY_STORAGE: {e}"))?;
+        let mut cursor = statement
+            .query([id])
+            .map_err(|e| format!("RECOVERY_STORAGE: {e}"))?;
         let (mut index, mut size) = (0, 0);
         let mut hash = Sha256::new();
         let mut prefix = Vec::new();
         let mut header_length = None;
-        while let Some(row) = cursor.next().map_err(|e| e.to_string())? {
-            let actual: i64 = row.get(0).map_err(|e| e.to_string())?;
-            let bytes: Vec<u8> = row.get(1).map_err(|e| e.to_string())?;
+        while let Some(row) = cursor
+            .next()
+            .map_err(|e| format!("RECOVERY_STORAGE: {e}"))?
+        {
+            let actual: i64 = row.get(0).map_err(|e| format!("RECOVERY_STORAGE: {e}"))?;
+            let bytes: Vec<u8> = row
+                .get::<_, Option<Vec<u8>>>(1)
+                .map_err(|e| format!("RECOVERY_STORAGE: {e}"))?
+                .ok_or("恢复材料分片过大或类型无效")?;
             if actual != index
                 || bytes.is_empty()
                 || bytes.len() > PART_BYTES
@@ -437,5 +445,97 @@ impl<'a> RecoveryRowStore<'a> {
             return Err("恢复材料头与索引不符".into());
         }
         Ok(())
+    }
+
+    /// 仅供有界索引筛选；采用字段前仍须核验完整包摘要。
+    pub fn peek_text(&self, id: &str, name: &str, limit: usize) -> Result<Option<String>, String> {
+        let (source,component,reason,table,length):(String,String,String,String,i64)=self.conn.query_row(
+            "SELECT source_id,component_id,reason_code,table_name,byte_length FROM recovery_records WHERE id=?1",
+            [id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))
+        ).map_err(|e|format!("RECOVERY_STORAGE: {e}"))?;
+        if source != self.source || !self.allowed.contains(&table.as_str()) || length < 12 {
+            return Err("恢复材料索引归属无效".into());
+        }
+        let part = |index: usize| -> Result<Vec<u8>, String> {
+            let bytes:Option<Vec<u8>>=self.conn.query_row(
+                "SELECT CASE WHEN typeof(data)='blob' AND length(data)<=?3 THEN data END FROM recovery_record_parts WHERE record_id=?1 AND part_index=?2",
+                params![id,index,PART_BYTES],|row|row.get(0)
+            ).map_err(|e|format!("RECOVERY_STORAGE: {e}"))?;
+            bytes
+                .filter(|value| !value.is_empty())
+                .ok_or("恢复材料分片缺失或过大".into())
+        };
+        let mut prefix = part(0)?;
+        if prefix.len() < 12 || &prefix[..8] != b"TAUREC01" {
+            return Err("恢复材料头无效".into());
+        }
+        let end = 12
+            + u32::from_be_bytes(prefix[8..12].try_into().map_err(|_| "恢复材料头无效")?) as usize;
+        if end > HEADER_BYTES + 12 {
+            return Err("恢复材料头超过预算".into());
+        }
+        while prefix.len() < end {
+            if prefix.len() % PART_BYTES != 0 {
+                return Err("恢复材料头未齐".into());
+            }
+            prefix.extend_from_slice(&part(prefix.len() / PART_BYTES)?);
+        }
+        let header: serde_json::Value =
+            serde_json::from_slice(&prefix[12..end]).map_err(|e| e.to_string())?;
+        if header_body_length(&header)?.checked_add(end as u64) != Some(length as u64)
+            || header["source"] != source
+            || header["component"] != component
+            || header["reason"] != reason
+            || header["table"] != table
+        {
+            return Err("恢复材料头与索引不符".into());
+        }
+        let mut offset = end;
+        for column in header["columns"].as_array().ok_or("恢复材料列缺失")? {
+            let bytes = usize::try_from(column["bytes"].as_u64().ok_or("恢复材料列长度无效")?)
+                .map_err(|e| e.to_string())?;
+            if column["name"] == name {
+                if column["storage"] != "text" || bytes > limit {
+                    return Err("恢复材料文本字段无效或过大".into());
+                }
+                let mut value = Vec::with_capacity(bytes);
+                while value.len() < bytes {
+                    let position = offset + value.len();
+                    let data = part(position / PART_BYTES)?;
+                    let from = position % PART_BYTES;
+                    if from >= data.len() {
+                        return Err("恢复材料字段未齐".into());
+                    }
+                    let size = (bytes - value.len()).min(data.len() - from);
+                    value.extend_from_slice(&data[from..from + size]);
+                }
+                return match header["encoding"].as_str() {
+                    Some("UTF-8") => String::from_utf8(value)
+                        .map(Some)
+                        .map_err(|e| e.to_string()),
+                    Some(encoding @ ("UTF-16le" | "UTF-16be")) => {
+                        if value.len() % 2 != 0 {
+                            return Err("恢复材料文本编码无效".into());
+                        }
+                        let units = value
+                            .chunks_exact(2)
+                            .map(|v| {
+                                if encoding == "UTF-16le" {
+                                    u16::from_le_bytes([v[0], v[1]])
+                                } else {
+                                    u16::from_be_bytes([v[0], v[1]])
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        String::from_utf16(&units)
+                            .map(Some)
+                            .map_err(|e| e.to_string())
+                    }
+                    _ => Err("恢复材料文本编码不受支持".into()),
+                };
+            }
+            offset = offset.checked_add(bytes).ok_or("恢复材料偏移过大")?;
+        }
+        Ok(None)
     }
 }

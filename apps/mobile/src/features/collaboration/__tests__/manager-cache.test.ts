@@ -38,6 +38,7 @@ const io = vi.hoisted(() => ({
 vi.mock("../../../services/tauri", () => ({
   collabInputDraft: io.draft,
   collabAdoptCache: io.adopt,
+  collabCacheRecoveryRead: async () => false,
   collabReadCache: io.read,
   collabDiscardCache: io.discard,
   collabWriteCache: io.write,
@@ -693,7 +694,7 @@ it("读不出的旧协议缓存备份后按服务器内容重建，不阻断打�
     inputDrafts: [],
   });
   const session = await manager.createSession(info);
-  expect(io.discard).toHaveBeenCalledWith("doc", expect.any(String));
+  expect(io.discard).toHaveBeenCalledWith("doc", expect.any(String), "old-cache");
   expect(JSON.stringify(new NodeTree(session.doc).read())).toContain("原文");
   expect(session.info).toMatchObject({ frozen: false, remoteVersionAvailable: false });
   expect(io.write.mock.calls[0][0].expectedRevision).toBeUndefined();
@@ -717,7 +718,7 @@ it("远端换代时备份旧缓存并按新基线重建，保持静默不提示"
   const { useCollaborationStore } = await import("../core/store");
   useCollaborationStore.setState({ notices: [] });
   const session = await manager.createSession(info);
-  expect(io.discard).toHaveBeenCalledWith("doc", "协作端基线已变化");
+  expect(io.discard).toHaveBeenCalledWith("doc", "协作端基线已变化", "cache-revision");
   expect(session.info).toMatchObject({ frozen: false, remoteVersionAvailable: false });
   expect(session.doc.getMap("meta").get("baselineId")).toBe("new-base");
   expect(session.info.source?.contentId).toBe(7);
@@ -851,6 +852,63 @@ it("草稿保存失败后可显式冲刷重试，不跳过原草稿", async () =
   doc.destroy();
 });
 
+it("换代保全失败时保留原文档和监听，重试前的新输入继续耐久保存", async () => {
+  const { doc, info, state, content, contracts } = await fixture();
+  io.read.mockResolvedValue({
+    metadata: info,
+    state,
+    updates: [],
+    revision: "cache",
+    inputDrafts: [],
+  });
+  const session = await manager.createSession(info),
+    original = session.doc,
+    tree = new NodeTree(original);
+  const remote = await createNodeDocument(
+    { documentId: "doc", baselineId: "next", epoch: 1 },
+    content,
+    contracts
+  );
+  try {
+    tree.insertText("p", 2, "保全前输入", {});
+    await collaborationManager.flushCache("doc");
+    io.protocol.mockResolvedValue({ version: 2, baselineId: "next", epoch: 1 });
+    io.remote.mockResolvedValue({ state: bytesToBase64(Y.encodeStateAsUpdate(remote)) });
+    io.discard.mockRejectedValueOnce(new Error("恢复包提交失败"));
+    await expect(manager.openSession(info)).rejects.toThrow("恢复包提交失败");
+    expect(manager.sessions.get("doc")).toBe(session);
+    expect(session.doc).toBe(original);
+    expect(original.isDestroyed).toBe(false);
+    expect(session.info.frozen).toBe(false);
+    tree.insertText("p", 0, "保全后输入", {});
+    await collaborationManager.flushCache("doc");
+    const restored = new Y.Doc({ gc: false });
+    try {
+      Y.applyUpdate(restored, base64ToBytes(state));
+      for (const [payload] of io.write.mock.calls)
+        if (payload.state) Y.applyUpdate(restored, base64ToBytes(payload.state));
+      expect(JSON.stringify(readNodeDocument(restored))).toContain("保全后输入原文保全前输入");
+    } finally {
+      restored.destroy();
+    }
+    io.read
+      .mockResolvedValueOnce({
+        metadata: info,
+        state,
+        updates: [],
+        revision: "cache",
+        inputDrafts: [],
+      })
+      .mockResolvedValue(null);
+    await manager.openSession(info);
+    expect(manager.sessions.get("doc")?.doc.getMap("meta").get("baselineId")).toBe("next");
+  } finally {
+    tree.dispose();
+    remote.destroy();
+    doc.destroy();
+  }
+});
+
 it.each(["refresh", "reconnect"])(
   "活跃会话经 %s 检出换代，备份本机输入后按新基线重建，不再冻结",
   async trigger => {
@@ -883,7 +941,7 @@ it.each(["refresh", "reconnect"])(
     io.read.mockResolvedValue(null);
     if (trigger === "refresh") await manager.openSession(info);
     else await collaborationManager.reconnect("doc");
-    expect(io.discard).toHaveBeenCalledWith("doc", "协作端基线已变化");
+    expect(io.discard).toHaveBeenCalledWith("doc", "协作端基线已变化", "cache");
     const next = manager.sessions.get("doc")!;
     expect(next).not.toBe(session);
     expect(next.info).toMatchObject({ frozen: false, remoteVersionAvailable: false });

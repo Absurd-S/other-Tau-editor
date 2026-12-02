@@ -321,6 +321,31 @@ pub fn record(
     Ok(())
 }
 
+pub(crate) fn record_cache_recovery(
+    connection: &Connection,
+    metadata: &Value,
+    state: &[u8],
+    adoption: &str,
+) -> Result<(), String> {
+    let write = ContentHistoryWrite {
+        operation_id: format!("cache-recovery:{adoption}"),
+        checkpoint: Some(STANDARD.encode(state)),
+        kind: Some("restore".into()),
+        target: None,
+        target_version: None,
+        target_operation_id: None,
+        merge_into: None,
+        strict_group: true,
+        merged_state: None,
+        resource_proofs: None,
+    };
+    record(connection, metadata, state, false, Some(&write))?;
+    if let Some(id) = archive_id(metadata) {
+        connection.execute("UPDATE local_content_history SET metadata=json_set(metadata,'$.source','cache-recovery') WHERE document_id=?1 AND operation_id=?2",params![id,write.operation_id]).map_err(|e|e.to_string())?;
+    }
+    Ok(())
+}
+
 /// 把本次编辑并入最新记录；最新记录不是客户端预期的那条时返回 false，按新记录写入。
 fn merge(
     connection: &Connection,

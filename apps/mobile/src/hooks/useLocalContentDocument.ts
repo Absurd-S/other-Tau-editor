@@ -196,19 +196,22 @@ export default function useLocalContentDocument(options: {
         check();
         return detail;
       };
-      const { doc, metadata, cached, base, source } = await loadLocalContent({
+      const historicalOrigin = {};
+      const { doc, metadata, cached, base, source, recover } = await loadLocalContent({
         source: current.metadata,
         context,
         cacheId,
         check,
         load,
         project: projectLocalContent,
+        paths,
+        recoveryOrigin: historicalOrigin,
+        cacheMode: canWrite() ? undefined : "read-only",
       });
       for (const [reference, path] of Object.entries(metadata.resourcePaths ?? {}))
         paths.set(reference, path);
       let tail = Promise.resolve();
       const pendingUpdates: Uint8Array[] = [];
-      const historicalOrigin = {};
 
       // 本次打开内最新一条编辑记录；重新打开正文时清空，即自动封口
       let historyHead:
@@ -452,6 +455,9 @@ export default function useLocalContentDocument(options: {
           read: detail => tauri.readContentState(detail, context),
           flush,
           paths,
+          recover: async (head, base) => {
+            if (canWrite()) await recover(head, base);
+          },
           initialMetadata: metadata,
           hasDrafts: () => inputDrafts.size > 0,
           observed: async (_detail, revision, pending) => {

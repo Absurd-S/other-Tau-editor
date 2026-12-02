@@ -117,6 +117,7 @@ vi.mock("../tauri", () => ({
     }
     return true;
   },
+  collabCacheRecoveryRead: async () => false,
   collabReadCache: async (id: string) => {
     await io.beforeRead?.();
     return structuredClone(io.caches.get(id) ?? null);

@@ -334,8 +334,8 @@ export class CollaborationManager {
     return createSession(this, info);
   }
 
-  discardCache(info: SharedDocumentInfo, reason: string): Promise<null> {
-    return discardCache(this, info, reason);
+  discardCache(info: SharedDocumentInfo, reason: string, expectedRevision?: string): Promise<null> {
+    return discardCache(this, info, reason, expectedRevision);
   }
 
   loadState(documentId: string) {

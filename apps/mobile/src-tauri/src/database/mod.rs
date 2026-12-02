@@ -746,6 +746,36 @@ pub fn prepare_pomodoro_columns_page(
     )
 }
 
+pub(crate) fn cache_adoption_scope(
+    conn: &rusqlite::Connection,
+    metadata: &serde_json::Value,
+) -> Result<(), String> {
+    let source = &metadata["source"];
+    let generation = source["generation"]
+        .as_str()
+        .ok_or("DATABASE_REPLACED: 恢复缺少资料库代次")?;
+    if metadata["id"]
+        != format!(
+            "local:{}:{}:{}",
+            source["librarySourceId"].as_str().unwrap_or(""),
+            source["contentDocumentId"].as_str().unwrap_or(""),
+            generation
+        )
+    {
+        return Err("CONTENT_SOURCE_CONFLICT: 恢复缓存寻址不属于当前资料".into());
+    }
+    if content_preparation::scope(conn, generation)?
+        != source["librarySourceId"].as_str().unwrap_or("")
+    {
+        return Err("CONTENT_SOURCE_CONFLICT: 恢复资料库来源已变化".into());
+    }
+    let matches:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM contents c JOIN content_documents d ON d.content_id=c.id WHERE c.id=?1 AND c.create_time=?2 AND d.document_id=?3) AND NOT EXISTS(SELECT 1 FROM collaboration_bindings WHERE content_id=?1)",rusqlite::params![source["contentId"].as_i64(),source["contentCreatedAt"].as_i64(),source["contentDocumentId"].as_str()],|row|row.get(0)).map_err(|e|e.to_string())?;
+    if !matches {
+        return Err("CONTENT_SOURCE_CONFLICT: 恢复正文已删除或来源已变化".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn content_preparation_scope(
     app: &AppHandle,
     database: &str,

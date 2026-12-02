@@ -19,6 +19,8 @@ import { mobileLocaleSource } from "../../services/i18n";
 import { useRoomI18n, documentIssueText } from "../../features/collaboration/room.i18n";
 import { collaborationManager } from "../../features/collaboration/core/manager";
 import { toast } from "../../components/toast";
+import { localContentNative } from "../../services/__tests__/content-state-native";
+const native = localContentNative();
 
 const io = vi.hoisted(() => ({
   read: vi.fn(),
@@ -31,6 +33,10 @@ const io = vi.hoisted(() => ({
   contractId: "",
 }));
 vi.mock("../../services/tauri", () => ({
+  readContentState: (detail: ContentDetailResponse) => native.read(detail),
+  getContentDetail: (id: number) => native.load(id),
+  updateContent: (...args: Parameters<typeof native.save>) => native.save(...args),
+  collabCacheRecoveryRead: async () => false,
   collabReadCache: io.read,
   collabWriteCache: io.write,
   collabDiscardCache: io.discard,
@@ -129,6 +135,7 @@ function connect(document: EditorDocument) {
   return editor;
 }
 beforeEach(() => {
+  native.reset();
   vi.clearAllMocks();
   io.runtime = null;
   io.read.mockResolvedValue(null);

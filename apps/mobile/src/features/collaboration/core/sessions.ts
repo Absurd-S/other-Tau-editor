@@ -8,6 +8,7 @@ import {
 } from "@tau/collaboration";
 import { base64ToBytes, bytesToBase64 } from "@tau/collaboration/src/encoding";
 import * as tauri from "../../../services/tauri";
+import { recoverNativeCache } from "../../../services/cache-recovery";
 import * as rest from "./rest";
 import { registerContentResourceSource } from "./resources";
 import { matchingInputDrafts, nodeRetentions } from "./retention";
@@ -17,6 +18,56 @@ import type { CollaborationManager } from "./manager";
 import { canRetryRead, describeError } from "./utils";
 
 const DOCUMENT_STATE_MAX_ATTEMPTS = 3;
+const cacheRecoveryOrigin = {};
+const rebuilding = new WeakMap<RuntimeSession, Promise<void>>();
+async function recoverSharedCache(
+  manager: CollaborationManager,
+  session: RuntimeSession,
+  trustedState?: Uint8Array
+) {
+  const current = session.info;
+  const check = () => {
+    const active = manager.sessions.get(current.id);
+    if (
+      manager.stopped ||
+      (active && active !== session) ||
+      session.info !== current ||
+      current.frozen ||
+      current.leaving ||
+      current.status !== "active"
+    )
+      throw new Error("COLLAB_SESSION_CHANGED: 共享正文恢复期间已变化");
+  };
+  const identity = readDocumentIdentity(session.doc);
+  const metadata: tauri.CachedContentSession = {
+    ...current,
+    baselineId: identity.baselineId,
+    epoch: identity.epoch,
+  };
+  const paths = new Map<string, string>();
+  await recoverNativeCache({
+    doc: session.doc,
+    metadata,
+    paths,
+    check,
+    trustedState,
+    origin: cacheRecoveryOrigin,
+    prepare: async (reference, _field, paths) => {
+      const value = paths.get(reference) ?? reference;
+      const mapped = await tauri.collabResource<Record<string, string>>(
+        manager.resourceContext(session),
+        "prepare",
+        [value]
+      );
+      check();
+      return mapped[value] ?? value;
+    },
+  });
+  check();
+  current.title = metadata.title;
+  current.pending = metadata.pending;
+}
+
 // 持久化在每次输入后触发，持续失败时每个会话只留首条
 const persistFailureLogged = new WeakSet<RuntimeSession>();
 
@@ -82,8 +133,13 @@ export async function refreshProtocol(
     protocol.version === meta.get("version") &&
     protocol.epoch === Number(meta.get("epoch") ?? 0) &&
     protocol.baselineId === meta.get("baselineId")
-  )
+  ) {
+    session.writeTail = session.writeTail
+      .catch(() => undefined)
+      .then(() => recoverSharedCache(manager, session));
+    await session.writeTail;
     return;
+  }
   if (protocol.version !== NODE_DOCUMENT_VERSION) {
     // 协作端是更新版本应用写入的格式：权威数据，不能用旧客户端改写
     session.info.frozen = true;
@@ -97,22 +153,56 @@ export async function refreshProtocol(
 }
 
 /** 远端已换代的活跃会话：备份本机缓存后按服务器内容原位换成新会话，编辑页随会话切换重新绑定。 */
-export async function rebuildSession(
+export function rebuildSession(
+  manager: CollaborationManager,
+  session: RuntimeSession,
+  reason: string
+) {
+  let work = rebuilding.get(session);
+  if (!work) {
+    work = replaceSession(manager, session, reason).finally(() => rebuilding.delete(session));
+    rebuilding.set(session, work);
+  }
+  return work;
+}
+async function replaceSession(
   manager: CollaborationManager,
   session: RuntimeSession,
   reason: string
 ) {
   const { id } = session.info;
+  await manager.flushCache(id);
+  if (manager.sessions.get(id) !== session) return;
+  const frozen = Boolean(session.info.frozen);
+  session.info.frozen = true;
+  manager.pauseProvider(session);
+  manager.changed();
+  try {
+    await session.writeTail;
+    if (manager.sessions.get(id) !== session)
+      throw new Error("COLLAB_SESSION_CHANGED: 共享会话已变化");
+    const cached = await tauri.collabReadCache(id, { preserveCorrupt: true });
+    if (manager.sessions.get(id) !== session)
+      throw new Error("COLLAB_SESSION_CHANGED: 共享会话已变化");
+    if (cached) await manager.discardCache(session.info, reason, cached.revision);
+  } catch (failure) {
+    if (manager.sessions.get(id) === session) {
+      if (session.saveError) session.saveError.frozen = frozen;
+      else {
+        session.info.frozen = frozen;
+        if (!frozen && !manager.stopped) manager.attach(session);
+      }
+      manager.changed();
+    }
+    throw failure;
+  }
+  if (manager.sessions.get(id) !== session) return;
   session.provider?.destroy();
   session.provider = null;
   session.detachDocListener?.();
   session.releaseResourceSource?.();
   session.awareness.setLocalState(null);
-  await session.writeTail.catch(() => undefined);
-  if (manager.sessions.get(id) !== session) return;
   manager.sessions.delete(id);
-  const cached = await tauri.collabReadCache(id);
-  if (cached) await manager.discardCache(session.info, reason);
   const { connection: _connection, pending: _pending, leaving: _leaving, ...info } = session.info;
   const next = manager
     .createSession(info as SharedDocumentInfo)
@@ -142,6 +232,7 @@ export async function createSession(
   const close = recovery?.close ?? cached?.metadata.close;
   if (close) throw new Error("共享正在收尾，已保留原正文并自动重试");
   let doc = new Y.Doc({ guid: info.id, gc: false });
+  let trustedState: Uint8Array | undefined;
   try {
     if (cached) {
       try {
@@ -155,7 +246,11 @@ export async function createSession(
       } catch (failure) {
         doc.destroy();
         doc = new Y.Doc({ guid: info.id, gc: false });
-        cached = await manager.discardCache(info, describeError(failure, "本机缓存不可读"));
+        cached = await manager.discardCache(
+          info,
+          describeError(failure, "本机缓存不可读"),
+          cached.revision
+        );
       }
     }
     try {
@@ -177,9 +272,10 @@ export async function createSession(
           // 远端已换代：旧缓存不能合入新基线，备份后按服务器内容重建
           doc.destroy();
           doc = new Y.Doc({ guid: info.id, gc: false });
-          cached = await manager.discardCache(info, "协作端基线已变化");
+          cached = await manager.discardCache(info, "协作端基线已变化", cached.revision);
         }
-        Y.applyUpdate(doc, base64ToBytes(state));
+        trustedState = base64ToBytes(state);
+        Y.applyUpdate(doc, trustedState);
       } finally {
         remote.destroy();
       }
@@ -232,6 +328,7 @@ export async function createSession(
       },
       true
     );
+    await recoverSharedCache(manager, session, trustedState);
     session.nodeViews = await tauri.collabNodeViews(info.id);
     session.assetsPending = await tauri.collabResource<boolean>(
       manager.resourceContext(session),
@@ -241,8 +338,13 @@ export async function createSession(
       session.awareness.destroy();
       throw new Error("COLLAB_NOT_FOUND: 协作会话已失效，请重新打开");
     }
-    const onDocUpdate = (update: Uint8Array) => {
+    const onDocUpdate = (update: Uint8Array, origin: unknown) => {
       session.resourcesDirty = true;
+      if (origin === cacheRecoveryOrigin) {
+        session.info.title = doc.getText("title").toString();
+        manager.changed();
+        return;
+      }
       void manager.persist(session, update).catch(error => {
         if (persistFailureLogged.has(session)) return;
         persistFailureLogged.add(session);
@@ -276,9 +378,11 @@ export async function createSession(
 export async function discardCache(
   _manager: CollaborationManager,
   info: SharedDocumentInfo,
-  reason: string
+  reason: string,
+  expectedRevision?: string
 ): Promise<null> {
-  await tauri.collabDiscardCache(info.id, reason);
+  if (expectedRevision === undefined) await tauri.collabDiscardCache(info.id, reason);
+  else await tauri.collabDiscardCache(info.id, reason, expectedRevision);
   return null;
 }
 

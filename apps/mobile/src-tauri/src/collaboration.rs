@@ -20,7 +20,9 @@ use tauri::AppHandle;
 
 use crate::setting::resolve_app_dir;
 
+mod cache_adoption;
 mod cache_recovery;
+pub use cache_adoption::*;
 mod cache_schema;
 pub(crate) mod local_preparation;
 pub use local_preparation::*;
@@ -621,6 +623,14 @@ fn discard_cache(
     document_id: &str,
     reason: &str,
 ) -> Result<(), String> {
+    discard_cache_with_revision(conn, document_id, reason, None)
+}
+fn discard_cache_with_revision(
+    conn: &mut rusqlite::Connection,
+    document_id: &str,
+    reason: &str,
+    expected: Option<&str>,
+) -> Result<(), String> {
     use rusqlite::OptionalExtension;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -636,6 +646,11 @@ fn discard_cache(
     let Some(metadata) = metadata else {
         return Ok(());
     };
+    if let Some(expected) = expected {
+        if cache_revision(&tx, document_id)? != expected {
+            return Err("COLLAB_CACHE_CONFLICT: 释放缓存前仍有新输入".into());
+        }
+    }
     cache_recovery::archive(&tx, document_id, reason)?;
     if let Ok(value) = serde_json::from_str::<Value>(&metadata) {
         if read_recovery(&tx, document_id)?.is_none() {
@@ -670,14 +685,16 @@ pub fn collab_cache_discard(
     app: AppHandle,
     document_id: String,
     reason: String,
+    expected_revision: Option<String>,
 ) -> Result<(), String> {
     session_id(&document_id)?;
     let _lock = CACHE_WRITE_LOCK.lock().map_err(|_| "缓存保存锁不可用")?;
     let mut conn = session_store(&app)?;
-    discard_cache(
+    discard_cache_with_revision(
         &mut conn,
         &document_id,
         &reason.chars().take(200).collect::<String>(),
+        expected_revision.as_deref(),
     )
 }
 
@@ -867,6 +884,21 @@ pub(crate) fn write_cache_snapshot(
     conn: &mut rusqlite::Connection,
     payload: SessionCacheWrite,
 ) -> Result<String, String> {
+    write_cache_snapshot_inner(conn, payload, None, false)
+}
+fn write_cache_snapshot_with_adoption(
+    conn: &mut rusqlite::Connection,
+    payload: SessionCacheWrite,
+    adoption: Option<&cache_adoption::CacheAdoption>,
+) -> Result<String, String> {
+    write_cache_snapshot_inner(conn, payload, adoption, true)
+}
+fn write_cache_snapshot_inner(
+    conn: &mut rusqlite::Connection,
+    payload: SessionCacheWrite,
+    adoption: Option<&cache_adoption::CacheAdoption>,
+    recovery: bool,
+) -> Result<String, String> {
     let bytes = cache_bytes(&payload)?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -878,6 +910,9 @@ pub(crate) fn write_cache_snapshot(
         return Err("COLLAB_CACHE_CONFLICT: 本机增量仍在变化".into());
     }
     let metadata = cache_metadata(&tx, &payload)?;
+    if recovery {
+        cache_adoption::assert_binding(&tx, &payload.metadata)?;
+    }
     tx.execute("INSERT INTO sessions(id,metadata,state,state_hash) VALUES (?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata,state=excluded.state,state_hash=excluded.state_hash", rusqlite::params![payload.document_id,metadata,bytes,format!("{:x}",Sha256::digest(&bytes))]).map_err(|e| e.to_string())?;
     tx.execute(
         "DELETE FROM updates WHERE document_id=?1",
@@ -886,6 +921,9 @@ pub(crate) fn write_cache_snapshot(
     .map_err(|e| e.to_string())?;
     confirm_input_drafts(&tx, &payload)?;
     crate::content_history::record(&tx, &payload.metadata, &bytes, true, None)?;
+    if let Some(adoption) = adoption {
+        cache_adoption::commit(&tx, &payload.metadata, &bytes, adoption)?;
+    }
     let revision = cache_revision(&tx, &payload.document_id)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(revision)
@@ -1012,7 +1050,7 @@ fn confirm_input_drafts(
         for value in [&draft.view_id, &draft.node_id, &draft.field] {
             session_id(value)?;
         }
-        if draft.sequence < 1 || draft.value.len() > 1024 * 1024 {
+        if draft.sequence < 1 || draft.value.len() > 8 * 1024 * 1024 {
             return Err("输入草稿确认无效".into());
         }
         conn.execute("UPDATE input_drafts SET applied=1 WHERE document_id=?1 AND baseline_id=?2 AND epoch=?3 AND view_id=?4 AND node_id=?5 AND field=?6 AND sequence=?7 AND value=?8 AND revision=?9",rusqlite::params![payload.document_id,payload.metadata["baselineId"].as_str(),payload.metadata["epoch"].as_i64(),draft.view_id,draft.node_id,draft.field,draft.sequence,draft.value,draft.revision]).map_err(|e|e.to_string())?;
@@ -1259,6 +1297,7 @@ mod cache_tests {
             value: value.into(),
             revision: format!("r{sequence}"),
             sequence,
+            base_value: None,
         };
         let confirmation = |sequence, value: &str| DraftConfirmation {
             view_id: "view".into(),
@@ -1641,6 +1680,7 @@ pub struct InputDraft {
     value: String,
     revision: String,
     sequence: i64,
+    base_value: Option<String>,
 }
 #[tauri::command]
 pub fn collab_input_draft(app: AppHandle, payload: InputDraft) -> Result<(), String> {
@@ -1662,7 +1702,14 @@ fn save_input_draft(conn: &rusqlite::Connection, payload: InputDraft) -> Result<
     ] {
         session_id(value)?;
     }
-    if payload.value.len() > 1024 * 1024 || payload.sequence < 1 || payload.revision.len() > 256 {
+    if payload.value.len() > 8 * 1024 * 1024
+        || payload.sequence < 1
+        || payload.revision.len() > 256
+        || payload
+            .base_value
+            .as_ref()
+            .is_some_and(|value| value.len() > 8 * 1024 * 1024)
+    {
         return Err("输入草稿超过容量".into());
     }
     let metadata: String = conn
@@ -1694,9 +1741,54 @@ fn save_input_draft(conn: &rusqlite::Connection, payload: InputDraft) -> Result<
             if value != payload.value || revision != payload.revision {
                 return Err("输入草稿批次冲突".into());
             }
+            save_input_base(conn, &payload)?;
             return Ok(());
         }
     }
     conn.execute("INSERT INTO input_drafts VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11) ON CONFLICT(view_id,node_id,field) DO UPDATE SET value=excluded.value,revision=excluded.revision,sequence=excluded.sequence,applied=0,updated_at=excluded.updated_at",rusqlite::params![workspace,payload.document_id,payload.baseline_id,payload.epoch,payload.view_id,payload.node_id,payload.field,payload.value,payload.revision,payload.sequence,chrono::Utc::now().timestamp_millis()]).map_err(|e|e.to_string())?;
+    save_input_base(conn, &payload)?;
+    Ok(())
+}
+
+fn save_input_base(conn: &rusqlite::Connection, payload: &InputDraft) -> Result<(), String> {
+    use rusqlite::OptionalExtension;
+    let Some(base) = &payload.base_value else {
+        return Ok(());
+    };
+    let applied: i64 = conn
+        .query_row(
+            "SELECT applied FROM input_drafts WHERE view_id=?1 AND node_id=?2 AND field=?3",
+            rusqlite::params![payload.view_id, payload.node_id, payload.field],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if applied != 0 {
+        return Ok(());
+    }
+    let key = format!(
+        "input-base:{:x}",
+        Sha256::digest(
+            serde_json::to_string(&json!([payload.view_id, payload.node_id, payload.field]))
+                .map_err(|e| e.to_string())?
+                .as_bytes()
+        )
+    );
+    let previous: Option<String> = conn
+        .query_row("SELECT value FROM settings WHERE key=?1", [&key], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(previous) = previous {
+        let previous: Value = serde_json::from_str(&previous)
+            .map_err(|_| "COLLAB_CACHE_CORRUPT: 源码输入基准损坏")?;
+        if !previous["value"].is_string() || previous["sequence"].as_i64().is_none() {
+            return Err("COLLAB_CACHE_CORRUPT: 源码输入基准无效".into());
+        }
+        if previous["sequence"] == payload.sequence && previous["value"] != *base {
+            return Err("源码草稿基线冲突".into());
+        }
+    }
+    conn.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",rusqlite::params![key,json!({"sequence":payload.sequence,"value":base}).to_string()]).map_err(|e|e.to_string())?;
     Ok(())
 }

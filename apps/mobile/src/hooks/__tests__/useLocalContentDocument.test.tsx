@@ -32,6 +32,7 @@ vi.mock("../../services/tauri", () => ({
   readContentState: (detail: ContentDetailResponse) => native.read(detail),
   getContentDetail: (id: number) => native.load(id),
   updateContent: (...args: Parameters<typeof native.save>) => native.save(...args),
+  collabCacheRecoveryRead: async () => false,
   collabReadCache: io.read,
   collabDiscardCache: io.discard,
   collabWriteCache: io.write,
@@ -230,7 +231,11 @@ it.each([
       root.render(<Harness />);
     });
     await vi.waitFor(() => expect(io.tree).not.toBeNull());
-    expect(io.discard).toHaveBeenCalledWith("local:library:body", "主库快照已变化，旧日志另行保全");
+    expect(io.discard).toHaveBeenCalledWith(
+      "local:library:body",
+      "主库快照已变化，旧日志另行保全",
+      "cache"
+    );
     expect(JSON.stringify(io.tree!.read())).toContain("桌面同步过来的新内容");
     expect(io.write.mock.calls[0][0].metadata.source.projectionRevision).toBe("new-revision");
     expect(io.write.mock.calls[0][0].expectedRevision).toBeUndefined();

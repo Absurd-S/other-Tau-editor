@@ -1371,15 +1371,28 @@ export function collabReadCache(documentId: string, options?: { preserveCorrupt?
     ...(options?.preserveCorrupt ? { preserveCorrupt: true } : {}),
   });
 }
-/** 缓存与主库或服务器对不上时备份到 collaboration/discarded/ 后删除，随后按权威数据重建。 */
-export function collabDiscardCache(documentId: string, reason: string) {
-  return trackedInvoke<void>("collab_cache_discard", { documentId, reason });
+/** 活动缓存释放前保存完整原行；提供修订时拒绝越过后到输入。 */
+export function collabDiscardCache(documentId: string, reason: string, expectedRevision?: string) {
+  return trackedInvoke<void>("collab_cache_discard", {
+    documentId,
+    reason,
+    ...(expectedRevision === undefined ? {} : { expectedRevision }),
+  });
 }
 export function collabRecovery(
   documentId: string,
   action: "read" | "confirm-close" | "clear-close" | "release" = "read"
 ) {
   return trackedInvoke<CachedContentSession | null>("collab_recovery", { documentId, action });
+}
+export function collabCacheRecoveryRead<T>(payload: Record<string, unknown>) {
+  return trackedInvoke<T>("collab_cache_recovery_read", { payload });
+}
+export function collabAdoptCache(
+  write: Parameters<typeof collabWriteCache>[0],
+  adoption?: import("@tau/collaboration").CacheRecoveryAdoptionWrite & { recoveredInput: boolean }
+) {
+  return trackedInvoke<string>("collab_cache_adopt", { payload: { write, adoption } });
 }
 export function collabWriteCache(
   payload: {
@@ -1703,6 +1716,7 @@ export function collabInputDraft(payload: {
   value: string;
   revision: string;
   sequence: number;
+  baseValue?: string;
 }) {
   return trackedInvoke<void>("collab_input_draft", { payload });
 }

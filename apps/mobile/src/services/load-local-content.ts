@@ -16,6 +16,7 @@ import {
   type ContentDocumentStateResponse,
 } from "./content-document-state";
 import * as tauri from "./tauri";
+import { recoverNativeCache } from "./cache-recovery";
 import { serializeContentWrite } from "./contentWriteCoordinator";
 import { matchingInputDrafts, nodeRetentions } from "../features/collaboration/core/retention";
 import { mapNodeResources } from "@tau/db-schema/content-resources";
@@ -49,6 +50,8 @@ export async function loadLocalContent(options: {
   context: ContentWriteContext;
   cacheId: string;
   cacheMode?: "read-only";
+  paths?: Map<string, string>;
+  recoveryOrigin?: unknown;
   check(): void;
   load(): Promise<ContentDetailResponse>;
   project(doc: Y.Doc, paths: ReadonlyMap<string, string>): ContentNode[];
@@ -164,7 +167,8 @@ export async function loadLocalContent(options: {
           if (base?.initial || options.cacheMode === "read-only") throw error;
           await tauri.collabDiscardCache(
             options.cacheId,
-            error instanceof Error ? error.message : "本机缓存不可读"
+            error instanceof Error ? error.message : "本机缓存不可读",
+            cached.revision
           );
           cached = null;
         }
@@ -226,6 +230,7 @@ export async function loadLocalContent(options: {
             },
           };
       if (!metadata.source) throw new Error("本机缓存来源缺失");
+      metadata.source.databaseName = options.context.database;
       metadata.source.generation = options.context.generation;
       if (
         !base &&
@@ -249,7 +254,43 @@ export async function loadLocalContent(options: {
           true
         );
       options.check();
-      return { doc, metadata, cached, base, source };
+      const document = doc,
+        paths = options.paths ?? new Map<string, string>(),
+        recoveryOrigin = options.recoveryOrigin ?? {};
+      for (const [reference, path] of Object.entries(metadata.resourcePaths ?? {}))
+        paths.set(reference, path);
+      const recover = async (
+        head: ContentDetailResponse,
+        checkpoint?: ContentDocumentStateResponse | null
+      ) => {
+        options.check();
+        if (
+          head.documentId !== source.documentId ||
+          head.librarySourceId !== source.librarySourceId ||
+          head.createTime !== source.createTime ||
+          head.contentId !== source.contentId
+        )
+          throw new Error("CONTENT_SOURCE_CONFLICT: 恢复正文来源已变化");
+        const revision = await recoverNativeCache({
+          doc: document,
+          metadata,
+          paths,
+          check: options.check,
+          origin: recoveryOrigin,
+          trustedState: checkpoint ? base64ToBytes(checkpoint.state) : undefined,
+          prepare: (reference, field, currentPaths) =>
+            tauri.prepareLibraryResource(
+              options.context,
+              head.librarySourceId ?? undefined,
+              currentPaths.get(reference) ?? reference,
+              field
+            ),
+        });
+        options.check();
+        return revision;
+      };
+      if (options.cacheMode !== "read-only") await recover(source, base);
+      return { doc, metadata, cached, base, source, paths, recoveryOrigin, recover };
     } catch (error) {
       doc?.destroy();
       throw error;

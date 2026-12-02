@@ -57,6 +57,28 @@ const codeOf = (doc: Y.Doc) => {
 };
 
 describe("原始缓存材料的自动重新接纳", () => {
+  it("先行事实已保全在另一批次时重试可补齐依赖，不丢弃迟到旧增量", async () => {
+    const f = await setup();
+    f.session.info.source = {
+      databaseName: "a.db",
+      contentId: 7,
+      contentCreatedAt: 1,
+      librarySourceId: "library",
+      contentDocumentId: "document",
+    };
+    f.store.metadata(f.session.info);
+    f.store.append(f.session.info.id, f.update());
+    f.store.discard(f.session.info.id, "first predecessor");
+    f.store.create(f.session.info, f.session.doc);
+    f.store.append(f.session.info.id, f.update());
+    f.store.discard(f.session.info.id, "late descendant");
+    f.store.create(f.session.info, f.session.doc);
+    await recoverArchivedCache(f.store, f.queue, f.session, () => undefined);
+    expect(codeOf(f.session.doc)).toBe("原文新增新增");
+    expect(f.session.doc.store.pendingStructs).toBeNull();
+    expect(f.session.doc.store.pendingDs).toBeNull();
+  });
+
   it("旧大编号与重复乱序增量按原始字节重放，未知大列也必须完整验摘要", async () => {
     const f = await setup();
     f.session.info.source = {

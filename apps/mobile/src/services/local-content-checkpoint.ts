@@ -36,6 +36,7 @@ interface CheckpointAccess {
   initialMetadata?: ContentInitialMetadata;
   paths?: ReadonlyMap<string, string>;
   hasDrafts?: () => boolean;
+  recover?(head: ContentDetailResponse, base?: ContentDocumentStateResponse): Promise<void>;
 }
 
 export type ContentCheckpointBinding = Pick<LocalContentCheckpoint, "dirty" | "save" | "receive">;
@@ -255,6 +256,15 @@ export class LocalContentCheckpoint {
       for (;;) {
         this.check();
         if (!this.receipt) {
+          if (this.access.recover) {
+            await this.access.flush();
+            this.check();
+            await this.access.recover(
+              structuredClone(this.head),
+              this.base && structuredClone(this.base)
+            );
+            this.check();
+          }
           if (!this.dirty && !options?.force) return structuredClone(this.head);
           const candidate = await this.candidate();
           this.check();

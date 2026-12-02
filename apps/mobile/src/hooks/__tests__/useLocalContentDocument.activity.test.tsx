@@ -42,6 +42,7 @@ vi.mock("../../services/tauri", () => ({
   readContentState: (detail: ContentDetailResponse) => native.read(detail),
   getContentDetail: (id: number) => native.load(id),
   updateContent: (...args: Parameters<typeof native.save>) => native.save(...args),
+  collabCacheRecoveryRead: async () => false,
   collabReadCache: io.read,
   collabWriteCache: io.write,
   collabDiscardCache: io.discard,

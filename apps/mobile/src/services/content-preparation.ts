@@ -96,7 +96,7 @@ export async function prepareLocalContent(
     });
     let checkpoint: LocalContentCheckpoint | undefined;
     try {
-      const cacheReceipt =
+      let cacheReceipt =
         loaded.cached && Object.freeze({ cacheId, cacheRevision: loaded.cached.revision });
       checkpoint = new LocalContentCheckpoint(loaded.doc, loaded.source, loaded.base, context, {
         assertActive: checkClosed,
@@ -109,7 +109,11 @@ export async function prepareLocalContent(
           checkClosed();
         },
         initialMetadata: loaded.metadata,
-        paths: new Map(Object.entries(loaded.metadata.resourcePaths ?? {})),
+        paths: loaded.paths,
+        recover: async (head, base) => {
+          const revision = await loaded.recover(head, base);
+          if (revision) cacheReceipt = Object.freeze({ cacheId, cacheRevision: revision });
+        },
         hasDrafts: () => Boolean(loaded.cached?.inputDrafts.length),
       });
       const saved = await checkpoint.save(

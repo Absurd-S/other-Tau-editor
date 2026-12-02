@@ -375,6 +375,7 @@ export async function* prepareCacheRecoveries(options: {
               decode(() => Y.applyUpdate(original, update));
               records.push(entry.material.id);
             }
+            Y.applyUpdate(original, Y.encodeStateAsUpdate(known));
             if (original.store.pendingStructs || original.store.pendingDs)
               invalid("原缓存增量缺少先行材料");
             await validate(original, identity, undefined, info.mode === "local");
