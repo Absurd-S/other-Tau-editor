@@ -1,0 +1,179 @@
+# 同步主线执行计划与待接管台账
+
+本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。当前基线为 `7034527ee`，下列 91 项均未完成全范围销项，部分已有局部实现和验证，不能据此视为从零未做。
+
+## 完成情况总览
+
+| 主线                 | 已完成或已验证                                                                                           | 剩余完成条件                                                               | 状态                           |
+| -------------------- | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------ |
+| 通用同步底座         | 共用引擎、相邻声明、字节提供方、捕获／队列／合并、故障与增量对账已有证据                                 | 完整现有资料的声明与生产者全部接入                                         | 内核阶段完成，全范围接线未完成 |
+| 桌面正式宿主         | 普通开库登记恢复、统一连接、离线恢复与窗口提供方归属已接                                                 | 普通首次启用／配对及完整多库产品流程                                       | 部分完成                       |
+| 移动正式宿主         | WASM／Rust持久捕获、旧队列分阶段接管和本机耐久登记已有实现／验证                                         | 普通开库完整装配、启用／配对、启停／切库／重开                             | 部分完成；当前批次后的首项     |
+| 旧资料与队列         | 旧主库隔离升级保全、已知缓存原位升级、完整原包、两端草稿接纳／去重、活动视图保护和关闭正文来源发现已验证 | 工作区原件当前收尾；旧profile、未确认复制日志、JSONL／磁盘材料和全部旧来源 | 部分完成                       |
+| 业务资料与历史／资源 | 正文／白板／表格、若干业务与附件已有局部多端原位接收及历史回放证据                                       | 下列各组的全部生产者、引用、历史和资源生命周期                             | 部分完成；按组销项             |
+| 正式全库验收与交付   | 已有局部真实资料、规模及故障压力；分批相关检查通过                                                       | 完整真实全库、普通入口多端混合压力、全部资源原字节、平台矩阵与最终文档退役 | 未完成                         |
+
+## 当前执行顺序
+
+1. 收尾工作区级旧缓存恢复：当前桌面关键回归 18 项及原生相关 27 项通过；移动互读、独立对账、相关检查和保存提交尚未完成。
+2. 紧接正式移动普通开库宿主和产品闭环，消费现有共用引擎、耐久登记、提供方和捕获装配。桌面继续补普通启用／配对及多库流程。
+3. 进入下表各资料组，按依赖串行推进。每组使用“调查真实消费者 → 实现／旧材料迁移 → 定向业务与故障验收 → 独立对账 → 更新条目并提交”的同一循环。
+4. 完成全部资料后执行正式入口下的真实全库多端混合／规模／故障验收，以及最终平台、构建、文档和任务退役。各资料组的定向验收在组内完成。
+
+## 处理批次
+
+批次表示执行先后及依赖，不是日历交付承诺；2a／2b／2c属于共用能力和完整旧资料接管阶段。
+
+| 批次 | 范围                               | 待闭环项 | 处理时间与依赖                                                                                                       |
+| ---- | ---------------------------------- | -------: | -------------------------------------------------------------------------------------------------------------------- |
+| 1    | 正式宿主与稳定身份                 |        2 | 当前工作区恢复批次收尾后立即开始；普通移动开库、登记、配对、启停、切库与重开是下一主线。                             |
+| 2a   | 资源、外部资料与来源生命周期       |       16 | 宿主批次后先补共用资源与来源处理器，再随正文和业务接入逐项对账；缺原件的项目保留明确缺口。                           |
+| 2b   | 正文、历史、关系与完整拥有者       |       22 | 紧接共用资源处理器；补实际生产者、持有／释放和旧历史接管。涉及“全部拥有者”的条目随后续业务接入回填，最终总对账销项。 |
+| 2c   | 持久会话、助理、操作历史与本机边界 |        8 | 与完整旧资料接管同阶段推进，处理JSONL／磁盘材料、旧profile与未确认队列；先分清用户事实、凭据和本机执行权。           |
+| 3    | 白板、表格、项目与动态拥有者       |       12 | 共用正文／资源能力可复用后，沿实际编辑、删除／恢复和动态引用入口逐组接入。                                           |
+| 4    | 待办、日历、周期与计时             |       15 | 前述基础接管后，统一规范权威、旧出生证据、周期／发生状态和实际生产者，再做多端混合业务验收。                         |
+| 5    | 学习、闪卡、测验与漫步             |       11 | 复用已完成的资源／正文／日程处理器，补各实际写入口、旧排期基线及题面／答案中的引用和原件。                           |
+| 6    | 插件持久资料                       |        5 | 复用稳定实体、正文、资源和执行权边界，闭环隐式引用、撤销材料、幂等请求及目标生命期。                                 |
+
+## 销项与进度更新
+
+- 先逐项核对现有实现和证据，将宽泛原因拆成仍缺少的具体子项；有完整证据的项目在对应实现批次销项。
+- 每项必须核验：当前事实／拥有者／引用、全部实际生产者、旧资料及未确认队列、历史与资源生命周期、两端普通宿主、直接相关故障和独立对账。按适用范围明确证据；不适用需说明理由。
+- 每批结束更新完成工作、实际关闭条目、剩余缺口、提交与证据路径。只有局部证据时，更新子项进度并保留原 pending。
+- 资料／环境缺失的项目记录具体阻塞，继续其他可执行项目；缺少原件、未执行的平台和场景保持未完成。
+- 当前进行中仅工作区恢复收尾；下一项是正式宿主，随后按资料组推进。
+
+## 逐项台账
+
+“待复核／闭环”表示当前声明仍阻止完整准入，具体已实现部分将在该项调查时核对并补证。代码链接指向本次核对的声明位置。
+
+### 1 · 正式宿主与稳定身份
+
+| 项目                                                                                         | 完成情况     |
+| -------------------------------------------------------------------------------------------- | ------------ |
+| [library_identity](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L56)  | 待复核／闭环 |
+| [entity_identities](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L67) | 待复核／闭环 |
+
+### 2a · 资源、外部资料与来源生命周期
+
+| 项目                                                                                       | 完成情况     |
+| ------------------------------------------------------------------------------------------ | ------------ |
+| [pdfs](/packages/db-schema/schema/main/10_core.replication.ts#L172)                        | 待复核／闭环 |
+| [pdf_annotations](/packages/db-schema/schema/main/10_core.replication.ts#L173)             | 待复核／闭环 |
+| [pdf_bookmarks](/packages/db-schema/schema/main/10_core.replication.ts#L174)               | 待复核／闭环 |
+| [video_note_item](/packages/db-schema/schema/main/10_core.replication.ts#L219)             | 待复核／闭环 |
+| [video_notes](/packages/db-schema/schema/main/10_core.replication.ts#L220)                 | 待复核／闭环 |
+| [audio_note_sources](/packages/db-schema/schema/main/10_core.replication.ts#L223)          | 待复核／闭环 |
+| [audio_note_entries](/packages/db-schema/schema/main/10_core.replication.ts#L232)          | 待复核／闭环 |
+| [web_link](/packages/db-schema/schema/main/40_resource.replication.ts#L77)                 | 待复核／闭环 |
+| [web_clip](/packages/db-schema/schema/main/40_resource.replication.ts#L81)                 | 待复核／闭环 |
+| [web_note](/packages/db-schema/schema/main/40_resource.replication.ts#L85)                 | 待复核／闭环 |
+| [web_view_preference](/packages/db-schema/schema/main/40_resource.replication.ts#L89)      | 待复核／闭环 |
+| [entity_lineage](/packages/db-schema/schema/main/40_resource.replication.ts#L93)           | 待复核／闭环 |
+| [publish_selections](/packages/db-schema/schema/main/40_resource.replication.ts#L111)      | 待复核／闭环 |
+| [publish_history](/packages/db-schema/schema/main/40_resource.replication.ts#L113)         | 待复核／闭环 |
+| [resource_sync_blacklist](/packages/db-schema/schema/main/40_resource.replication.ts#L115) | 待复核／闭环 |
+| [transcriptions](/packages/db-schema/schema/main/40_resource.replication.ts#L118)          | 待复核／闭环 |
+
+### 2b · 正文、历史、关系与完整拥有者
+
+| 项目                                                                                                          | 完成情况     |
+| ------------------------------------------------------------------------------------------------------------- | ------------ |
+| [contents](/packages/db-schema/schema/main/10_core.replication.ts#L119)                                       | 待复核／闭环 |
+| [content_documents](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L58)                  | 待复核／闭环 |
+| [content_document_states](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L63)            | 待复核／闭环 |
+| [content_entity_relations](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L72)           | 待复核／闭环 |
+| [content_contract_definitions](/packages/db-schema/schema/main/11_contract_definitions.replication.ts#L6)     | 待复核／闭环 |
+| [content_document_blocks](/packages/db-schema/schema/main/13_content_blocks.replication.ts#L6)                | 待复核／闭环 |
+| [document_history_entries](/packages/db-schema/schema/main/13_content_blocks.replication.ts#L11)              | 待复核／闭环 |
+| [document_history_payloads](/packages/db-schema/schema/main/13_content_blocks.replication.ts#L13)             | 待复核／闭环 |
+| [content_history_retirements](/packages/db-schema/schema/main/14_content_history_versions.replication.ts#L40) | 待复核／闭环 |
+| [content_history_resources](/packages/db-schema/schema/main/14_content_history_versions.replication.ts#L48)   | 待复核／闭环 |
+| [content_history_versions](/packages/db-schema/schema/main/14_content_history_versions.replication.ts#L53)    | 待复核／闭环 |
+| [content_import_origins](/packages/db-schema/schema/main/15_content_import_origins.replication.ts#L10)        | 待复核／闭环 |
+| [cards](/packages/db-schema/schema/main/10_core.replication.ts#L164)                                          | 待复核／闭环 |
+| [articles](/packages/db-schema/schema/main/10_core.replication.ts#L168)                                       | 待复核／闭环 |
+| [daily_notes](/packages/db-schema/schema/main/10_core.replication.ts#L177)                                    | 待复核／闭环 |
+| [diary_entries](/packages/db-schema/schema/main/10_core.replication.ts#L181)                                  | 待复核／闭环 |
+| [diary_segments](/packages/db-schema/schema/main/10_core.replication.ts#L185)                                 | 待复核／闭环 |
+| [content_links](/packages/db-schema/schema/main/20_content.replication.ts#L19)                                | 待复核／闭环 |
+| [compose_boards](/packages/db-schema/schema/main/10_core.replication.ts#L156)                                 | 待复核／闭环 |
+| [knowledge_ai_insights](/packages/db-schema/schema/main/10_core.replication.ts#L157)                          | 待复核／闭环 |
+| [content_ai_insights](/packages/db-schema/schema/main/10_core.replication.ts#L148)                            | 待复核／闭环 |
+| [collaboration_bindings](/packages/db-schema/schema/main/10_core.replication.ts#L171)                         | 待复核／闭环 |
+
+### 2c · 持久会话、助理、操作历史与本机边界
+
+| 项目                                                                                              | 完成情况     |
+| ------------------------------------------------------------------------------------------------- | ------------ |
+| [chat_session](/packages/db-schema/schema/main/20_content.replication.ts#L18)                     | 待复核／闭环 |
+| [task_assistant_content_pin](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L6) | 待复核／闭环 |
+| [task_assistant_operation](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L11)  | 待复核／闭环 |
+| [operation](/packages/db-schema/schema/main/10_core.replication.ts#L191)                          | 待复核／闭环 |
+| [operation_daily_counts](/packages/db-schema/schema/main/10_core.replication.ts#L215)             | 待复核／闭环 |
+| [statistic](/packages/db-schema/schema/main/10_core.replication.ts#L218)                          | 待复核／闭环 |
+| [operation_recovery](/packages/db-schema/schema/main/59_operation_recovery.replication.ts#L4)     | 待复核／闭环 |
+| [workspace_preferences](/packages/db-schema/schema/main/10_core.replication.ts#L189)              | 待复核／闭环 |
+
+### 3 · 白板、表格、项目与动态拥有者
+
+| 项目                                                                                                      | 完成情况     |
+| --------------------------------------------------------------------------------------------------------- | ------------ |
+| [white_board_contents](/packages/db-schema/schema/main/10_core.replication.ts#L116)                       | 待复核／闭环 |
+| [white_boards](/packages/db-schema/schema/main/10_core.replication.ts#L161)                               | 待复核／闭环 |
+| [whiteboard_documents](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L28)        | 待复核／闭环 |
+| [whiteboard_document_pages](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L32)   | 待复核／闭环 |
+| [whiteboard_entity_relations](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L36) | 待复核／闭环 |
+| [data_tables](/packages/db-schema/schema/main/20_content.replication.ts#L22)                              | 待复核／闭环 |
+| [data_table_views](/packages/db-schema/schema/main/20_content.replication.ts#L24)                         | 待复核／闭环 |
+| [data_table_queries](/packages/db-schema/schema/main/20_content.replication.ts#L26)                       | 待复核／闭环 |
+| [project](/packages/db-schema/schema/main/30_project.replication.ts#L4)                                   | 待复核／闭环 |
+| [project_item](/packages/db-schema/schema/main/30_project.replication.ts#L5)                              | 待复核／闭环 |
+| [database_item](/packages/db-schema/schema/main/31_module_split.replication.ts#L35)                       | 待复核／闭环 |
+| [vibe_learning_project](/packages/db-schema/schema/main/31_module_split.replication.ts#L39)               | 待复核／闭环 |
+
+### 4 · 待办、日历、周期与计时
+
+| 项目                                                                                                   | 完成情况     |
+| ------------------------------------------------------------------------------------------------------ | ------------ |
+| [todo_item](/packages/db-schema/schema/main/50_learning.replication.ts#L240)                           | 待复核／闭环 |
+| [doc_task_settings](/packages/db-schema/schema/main/50_learning.replication.ts#L288)                   | 待复核／闭环 |
+| [doc_task_group_names](/packages/db-schema/schema/main/50_learning.replication.ts#L310)                | 待复核／闭环 |
+| [todo_recurrence](/packages/db-schema/schema/main/50_learning.replication.ts#L324)                     | 待复核／闭环 |
+| [todo_recurrence_completion](/packages/db-schema/schema/main/50_learning.replication.ts#L351)          | 待复核／闭环 |
+| [todo_calendar_mapping](/packages/db-schema/schema/main/50_learning.replication.ts#L367)               | 待复核／闭环 |
+| [calendar_event](/packages/db-schema/schema/main/50_learning.replication.ts#L422)                      | 待复核／闭环 |
+| [pomodoro_sessions](/packages/db-schema/schema/main/50_learning.replication.ts#L465)                   | 待复核／闭环 |
+| [pomodoro_calendar_mapping](/packages/db-schema/schema/main/50_learning.replication.ts#L507)           | 待复核／闭环 |
+| [doc_task_calendar_link](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L16)         | 待复核／闭环 |
+| [todo_schedule_occurrence](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L46)       | 待复核／闭环 |
+| [todo_recurrence_history](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L66)        | 待复核／闭环 |
+| [todo_occurrence_override](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L80)       | 待复核／闭环 |
+| [document_task_identities](/packages/db-schema/schema/main/53_document_task_changes.replication.ts#L6) | 待复核／闭环 |
+| [calendar_event_records](/packages/db-schema/schema/main/58_calendar_event_records.replication.ts#L33) | 待复核／闭环 |
+
+### 5 · 学习、闪卡、测验与漫步
+
+| 项目                                                                                       | 完成情况     |
+| ------------------------------------------------------------------------------------------ | ------------ |
+| [walk_visits](/packages/db-schema/schema/main/50_learning.replication.ts#L138)             | 待复核／闭环 |
+| [walk_daily_decks](/packages/db-schema/schema/main/50_learning.replication.ts#L142)        | 待复核／闭环 |
+| [flashcard_decks](/packages/db-schema/schema/main/50_learning.replication.ts#L146)         | 待复核／闭环 |
+| [flashcards](/packages/db-schema/schema/main/50_learning.replication.ts#L165)              | 待复核／闭环 |
+| [flashcard_reviews](/packages/db-schema/schema/main/50_learning.replication.ts#L183)       | 待复核／闭环 |
+| [flashcard_references](/packages/db-schema/schema/main/50_learning.replication.ts#L193)    | 待复核／闭环 |
+| [vibe_learning_resources](/packages/db-schema/schema/main/50_learning.replication.ts#L197) | 待复核／闭环 |
+| [vl_note](/packages/db-schema/schema/main/50_learning.replication.ts#L201)                 | 待复核／闭环 |
+| [vl_quiz_set](/packages/db-schema/schema/main/50_learning.replication.ts#L205)             | 待复核／闭环 |
+| [vl_quiz_item](/packages/db-schema/schema/main/50_learning.replication.ts#L209)            | 待复核／闭环 |
+| [vl_quiz_record](/packages/db-schema/schema/main/50_learning.replication.ts#L213)          | 待复核／闭环 |
+
+### 6 · 插件持久资料
+
+| 项目                                                                                   | 完成情况     |
+| -------------------------------------------------------------------------------------- | ------------ |
+| [plugin_records](/packages/db-schema/schema/main/60_plugin.replication.ts#L8)          | 待复核／闭环 |
+| [plugin_entities](/packages/db-schema/schema/main/60_plugin.replication.ts#L22)        | 待复核／闭环 |
+| [plugin_links](/packages/db-schema/schema/main/60_plugin.replication.ts#L23)           | 待复核／闭环 |
+| [plugin_operations](/packages/db-schema/schema/main/60_plugin.replication.ts#L24)      | 待复核／闭环 |
+| [plugin_create_receipts](/packages/db-schema/schema/main/60_plugin.replication.ts#L25) | 待复核／闭环 |
