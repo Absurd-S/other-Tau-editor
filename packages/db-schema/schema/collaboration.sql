@@ -63,3 +63,8 @@ CREATE TABLE IF NOT EXISTS cache_recovery_adoption_materials (
   record_id TEXT NOT NULL REFERENCES recovery_records(id) ON DELETE RESTRICT,
   PRIMARY KEY(adoption_id,record_id)
 );
+CREATE TABLE IF NOT EXISTS cache_recovery_drafts (
+  id TEXT PRIMARY KEY NOT NULL,
+  document_id TEXT NOT NULL,
+  batch_id TEXT NOT NULL REFERENCES cache_recovery_batches(id) ON DELETE RESTRICT
+);

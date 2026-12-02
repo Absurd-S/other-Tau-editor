@@ -1,74 +1,34 @@
-import { createHash } from "node:crypto";
-import * as Y from "yjs";
-import {
-  NodeTree,
-  replaceText,
-  readDocumentIdentity,
-  validateNodeDocument,
-  type CollaborationSession,
-} from "@tau/collaboration";
 import type { CollaborationLocalStore } from "../collaboration/local-store";
 import { sourceDraftKey, type ContentLocalState } from "../collaboration/content-local-state";
+import type { RuntimeSession } from "../collaboration/types";
+import type { NodeSessionUpdates } from "../collaboration/node-session-updates";
+import { recoverArchivedCache } from "./recover-cache";
+import { promoteCacheDrafts } from "./promote-cache-drafts";
 
-const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-
-/** 仅重放与日志同基线的未确认正文，日志与草稿一起保留到恢复检查点写入成功。 */
+/** 无活动视图时先保全旧稿，再沿正式写入协调器接纳；源行在确认前不退出。 */
 export async function recoverContentDrafts(
   store: CollaborationLocalStore,
-  state: ContentLocalState,
-  info: CollaborationSession,
-  doc: Y.Doc,
+  session: RuntimeSession,
+  updates: NodeSessionUpdates,
   isCurrent: () => boolean
 ) {
-  if (!info.source) return;
-  const identity = readDocumentIdentity(doc);
-  const drafts = state
-    .documentDrafts(info.source.databaseName)
-    .filter(
-      draft =>
-        draft.documentId === info.id &&
-        draft.baselineId === identity.baselineId &&
-        draft.epoch === identity.epoch
-    );
-
-  for (const draft of drafts) {
-    if (hash(draft.state) !== draft.digest) continue;
-    const candidate = new Y.Doc({ gc: false });
-    try {
-      if (!isCurrent()) return;
-      const before = Y.encodeStateAsUpdate(doc);
-      Y.applyUpdate(candidate, before);
-      Y.applyUpdate(candidate, draft.state);
-      const next = readDocumentIdentity(candidate);
-      if (
-        next.documentId !== identity.documentId ||
-        next.baselineId !== identity.baselineId ||
-        next.epoch !== identity.epoch ||
-        candidate.store.pendingStructs ||
-        candidate.store.pendingDs
-      )
-        continue;
-      await validateNodeDocument(candidate, identity, doc, { allowLocalResources: true });
-      if (!isCurrent() || hash(before) !== hash(Y.encodeStateAsUpdate(doc))) return;
-      const delta = Y.encodeStateAsUpdate(candidate, Y.encodeStateVector(doc));
-      store.db.transaction(() => {
-        store.append(info.id, delta);
-        state.confirmDocumentDrafts(
-          info.id,
-          identity.baselineId,
-          identity.epoch,
-          bytes => hash(bytes) === draft.digest
-        );
-      })();
-      Y.applyUpdate(doc, delta, "renderer-persisted");
-    } catch (error) {
-      if ((error as { code?: string }).code?.startsWith("SQLITE_")) throw error;
-      console.warn("[local-content] 未确认副本暂未合入，原副本保留");
-    } finally {
-      candidate.destroy();
-    }
-  }
-  await recoverSourceInputs(store, state, info, doc, isCurrent);
+  const info = session.info;
+  if (
+    !isCurrent() ||
+    info.frozen ||
+    info.leaving ||
+    info.status !== "active" ||
+    (info.role !== "owner" && info.role !== "editor") ||
+    info.mode !== "local" ||
+    !info.source?.librarySourceId ||
+    !info.source.contentDocumentId
+  )
+    return;
+  const check = () => {
+    if (!isCurrent()) throw new Error("正文草稿恢复期间视图或来源已变化，原稿保留");
+  };
+  promoteCacheDrafts(store, info, check);
+  await recoverArchivedCache(store, updates, session, check);
 }
 
 export function saveSourceInput(
@@ -98,67 +58,4 @@ export function saveSourceInput(
       store.set(key, { sequence: draft.sequence, value: draft.baseValue });
     }
   })();
-}
-
-async function recoverSourceInputs(
-  store: CollaborationLocalStore,
-  state: ContentLocalState,
-  info: CollaborationSession,
-  doc: Y.Doc,
-  isCurrent: () => boolean
-) {
-  if (!info.source || !isCurrent()) return;
-  const identity = readDocumentIdentity(doc);
-  const drafts = state
-    .inputDrafts(info.source.databaseName)
-    .filter(
-      draft =>
-        draft.documentId === info.id &&
-        draft.baselineId === identity.baselineId &&
-        draft.epoch === identity.epoch
-    );
-  if (!drafts.length) return;
-  const candidate = new Y.Doc({ gc: false });
-  const tree = new NodeTree(candidate);
-  try {
-    const before = Y.encodeStateAsUpdate(doc);
-    Y.applyUpdate(candidate, before);
-    const vector = Y.encodeStateVector(doc);
-    const read = (node: string, field: string) =>
-      tree.nodes.has(node) &&
-      !tree.isDeleted(node) &&
-      tree.contract(node)?.textFields.includes(field)
-        ? tree.textField(node, field)
-        : undefined;
-    let hasRecoveredInput = false;
-    candidate.transact(() => {
-      for (const draft of drafts) {
-        const key = sourceDraftKey(draft.viewId, draft.nodeId, draft.field);
-        const field = read(draft.nodeId, draft.field);
-        if (!field) continue;
-        const current = field.toString();
-        const base = store.get<{ sequence: number; value: string } | null>(key, null);
-        if (current !== draft.value && base?.sequence === draft.sequence && base.value === current)
-          replaceText(field, draft.value);
-        if (field.toString() === draft.value) hasRecoveredInput = true;
-      }
-    });
-    if (!hasRecoveredInput || !isCurrent()) return;
-    await validateNodeDocument(candidate, identity, doc, { allowLocalResources: true });
-    if (!isCurrent() || hash(before) !== hash(Y.encodeStateAsUpdate(doc))) return;
-    const delta = Y.encodeStateAsUpdate(candidate, vector);
-    store.db.transaction(() => {
-      store.append(info.id, delta);
-      state.confirmInputDrafts(info.id, identity.baselineId, identity.epoch, (node, field) =>
-        read(node, field)?.toString()
-      );
-    })();
-    Y.applyUpdate(doc, delta, "renderer-persisted");
-  } catch (error) {
-    if ((error as { code?: string }).code?.startsWith("SQLITE_")) throw error;
-    console.warn("[local-content] 源码草稿暂未合入，原草稿保留");
-  } finally {
-    tree.dispose();
-    candidate.destroy();
-  }
 }

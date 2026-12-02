@@ -31,6 +31,30 @@ function database(encoding = "UTF-8") {
 const archive = (db: Database.Database) =>
   new RecoveryRowStore(db, "library-origin", new Set(["old_values"]));
 
+it("活动原行指纹流式区分坏文本原字节和未知列尾部，不创建恢复副本", () => {
+  const db = database();
+  db.exec("ALTER TABLE old_values ADD COLUMN future BLOB");
+  const bytes = Buffer.alloc(RECOVERY_PART_BYTES + 3, 173);
+  db.prepare(
+    "INSERT INTO old_values(id,text_value,future)VALUES(1,CAST(x'61FF0062' AS TEXT),?)"
+  ).run(bytes);
+  const store = archive(db),
+    ref = { table: "old_values", key: [1n] };
+  const fingerprint = db.transaction(() => store.fingerprint(ref)).immediate;
+  const changes = db.prepare("SELECT total_changes()").pluck().get();
+  const first = fingerprint();
+  expect(fingerprint()).toBe(first);
+  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
+  expect(db.prepare("SELECT id FROM recovery_records").all()).toEqual([]);
+  db.exec("UPDATE old_values SET text_value=CAST(x'61FE0062' AS TEXT)");
+  const second = fingerprint();
+  expect(second).not.toBe(first);
+  bytes[bytes.length - 1] ^= 1;
+  db.prepare("UPDATE old_values SET future=? WHERE id=1").run(bytes);
+  expect(fingerprint()).not.toBe(second);
+  expect(() => store.fingerprint(ref)).toThrow("一致性读取事务");
+});
+
 it("缺少主状态但残留旧复制材料时拒绝旁路保全，原队列与用户行保留", () => {
   const db = database();
   db.exec(

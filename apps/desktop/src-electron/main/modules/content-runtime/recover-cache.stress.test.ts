@@ -2,7 +2,7 @@
 import Database from "better-sqlite3";
 import * as Y from "yjs";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import type { CollaborationSession } from "@tau/collaboration";
@@ -12,8 +12,129 @@ import { NodeSessionUpdates } from "../collaboration/node-session-updates";
 import type { RuntimeSession } from "../collaboration/types";
 import { SqliteNodeSessionJournal } from "./sqlite-node-session-journal";
 import { recoverArchivedCache } from "./recover-cache";
+import { recoverContentDrafts } from "./recovery";
+import { promoteCacheDrafts } from "./promote-cache-drafts";
 
 afterEach(() => vi.restoreAllMocks());
+
+it.runIf(Boolean(process.env.TAU_CACHE_DRAFT_PROMOTION_ROOT))(
+  "真实活动缓存的旧草稿交接在提交失败丢确认和实际退出后保持原件",
+  async () => {
+    const root = process.env.TAU_CACHE_DRAFT_PROMOTION_ROOT;
+    if (!root) throw new Error("missing promotion root");
+    const mode = process.env.TAU_CACHE_DRAFT_PROMOTION_MODE ?? "run";
+    let total = 0;
+    for (const folder of readdirSync(root, { withFileTypes: true }).filter(value =>
+      value.isDirectory()
+    )) {
+      if (
+        process.env.TAU_CACHE_DRAFT_PROMOTION_CASE &&
+        process.env.TAU_CACHE_DRAFT_PROMOTION_CASE !== folder.name
+      )
+        continue;
+      const directory = join(root, folder.name),
+        store = new CollaborationLocalStore(directory);
+      if (process.env.TAU_CACHE_DRAFT_PROMOTION_JOURNAL)
+        store.db.pragma(
+          `journal_mode=${process.env.TAU_CACHE_DRAFT_PROMOTION_JOURNAL === "DELETE" ? "DELETE" : "WAL"}`
+        );
+      let sessions = 0;
+      try {
+        const entries = store.list();
+        expect(entries.length).toBeGreaterThan(0);
+        for (const saved of entries) {
+          const loaded = store.load(saved.id),
+            info = { ...saved, frozen: false, leaving: false, status: "active" as const },
+            session = { info, doc: loaded.doc } as RuntimeSession;
+          const journal = new SqliteNodeSessionJournal(store),
+            updates = new NodeSessionUpdates(journal, new ContentLocalState(store.db));
+          const recover = () => recoverContentDrafts(store, session, updates, () => true);
+          try {
+            if (mode === "crash-before") {
+              store.db.function("kill_promotion", () => {
+                writeFileSync(
+                  join(directory, "writer-killed.json"),
+                  JSON.stringify({ phase: mode, pid: process.pid })
+                );
+                process.kill(process.pid, "SIGKILL");
+                return 0;
+              });
+              store.db.exec(
+                "CREATE TEMP TRIGGER kill_promotion AFTER INSERT ON cache_recovery_drafts BEGIN SELECT kill_promotion();END;"
+              );
+            } else if (mode === "crash-after") {
+              promoteCacheDrafts(store, info, () => undefined);
+              writeFileSync(
+                join(directory, "writer-killed.json"),
+                JSON.stringify({ phase: mode, pid: process.pid })
+              );
+              process.kill(process.pid, "SIGKILL");
+            } else if (mode === "run") {
+              store.db.pragma("foreign_keys=ON");
+              store.db.exec(
+                "CREATE TABLE IF NOT EXISTS cache_recovery_fault_parent(id TEXT PRIMARY KEY);CREATE TABLE IF NOT EXISTS cache_recovery_fault_child(id TEXT REFERENCES cache_recovery_fault_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_promotion AFTER INSERT ON cache_recovery_drafts BEGIN INSERT INTO cache_recovery_fault_child VALUES('missing');END;"
+              );
+              await store.db.backup(join(directory, `before-${sessions}.db`));
+              const before = Y.encodeStateAsUpdate(loaded.doc);
+              await expect(recover()).rejects.toThrow("FOREIGN KEY");
+              expect(Y.encodeStateAsUpdate(loaded.doc)).toEqual(before);
+              await store.db.backup(join(directory, `failed-${sessions}.db`));
+              store.db.exec("DROP TRIGGER fail_promotion");
+              const receipt = journal.commitReceipt.bind(journal),
+                commit = journal.commitUpdate.bind(journal);
+              let lost = true;
+              const lose = () => {
+                if (lost) {
+                  lost = false;
+                  throw new Error("lost promotion acknowledgement");
+                }
+              };
+              vi.spyOn(journal, "commitReceipt").mockImplementation(write => {
+                receipt(write);
+                lose();
+              });
+              vi.spyOn(journal, "commitUpdate").mockImplementation((...args) => {
+                commit(...args);
+                lose();
+              });
+              await expect(recover()).rejects.toThrow("lost promotion acknowledgement");
+            }
+            await recover();
+            const original = store.db
+              .prepare("SELECT id,part_count FROM recovery_records ORDER BY id")
+              .all();
+            expect(original.length).toBeGreaterThan(0);
+            await recover();
+            expect(
+              store.db.prepare("SELECT id,part_count FROM recovery_records ORDER BY id").all()
+            ).toEqual(original);
+            const restored = store.load(info.id);
+            try {
+              expect(Y.encodeStateAsUpdate(restored.doc)).toEqual(
+                Y.encodeStateAsUpdate(loaded.doc)
+              );
+            } finally {
+              restored.doc.destroy();
+            }
+            sessions++;
+            total++;
+          } finally {
+            loaded.doc.destroy();
+          }
+        }
+        await store.db.backup(join(directory, "reopened.db"));
+        writeFileSync(
+          join(directory, `promotion-${mode}-report.json`),
+          JSON.stringify({ sessions, mode })
+        );
+      } finally {
+        store.db.close();
+      }
+    }
+    expect(total).toBeGreaterThan(0);
+  },
+  120_000
+);
 
 it.runIf(Boolean(process.env.TAU_CACHE_ADOPTION_ROOT))(
   "真实缓存原件经过事务失败丢确认与进程退出仍可自动接回原文档",

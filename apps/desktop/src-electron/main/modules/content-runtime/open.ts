@@ -233,33 +233,27 @@ export async function openContent(
         source.contentDocumentId &&
         source.projectionRevision === head.revision
       ) {
-        await recoverContentDrafts(
-          runtime.store,
-          runtime.contentState,
-          session.info,
-          session.doc,
-          () => {
-            try {
-              check();
-            } catch {
-              return false;
-            }
-            if (
-              runtime.sessions.get(id) !== recovered ||
-              recovered.info.source !== source ||
-              recovered.info.frozen ||
-              hasViews() ||
-              repository.shared()
-            )
-              return false;
-            const latest = repository.head();
-            return Boolean(
-              matches(source, latest) &&
-              latest?.revision === head.revision &&
-              source.projectionRevision === head.revision
-            );
+        await recoverContentDrafts(runtime.store, session, runtime.contentUpdates(), () => {
+          try {
+            check();
+          } catch {
+            return false;
           }
-        );
+          if (
+            runtime.sessions.get(id) !== recovered ||
+            recovered.info.source !== source ||
+            recovered.info.frozen ||
+            hasViews() ||
+            repository.shared()
+          )
+            return false;
+          const latest = repository.head();
+          return Boolean(
+            matches(source, latest) &&
+            latest?.revision === head.revision &&
+            source.projectionRevision === head.revision
+          );
+        });
       }
       check();
       if (repository.shared()) return runtime.openSharedContent(event, target, check);

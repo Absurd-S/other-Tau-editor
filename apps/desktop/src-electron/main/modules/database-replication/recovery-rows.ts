@@ -175,30 +175,7 @@ export class RecoveryRowStore {
               .get())
         )
           throw new Error("已有复制会话需经过显式迁移，不能绕过会话保全");
-        const table = this.table(ref.table),
-          cells = this.cells(ref, table);
-        const encoding = this.db.pragma("encoding", { simple: true }) as RecoveryHeader["encoding"];
-        const header: RecoveryHeader = {
-          format: "tau/sqlite-row",
-          version: 1,
-          source: this.source,
-          component,
-          reason,
-          table: ref.table,
-          sql: table.sql,
-          encoding,
-          columns: cells.map(cell => ({
-            name: cell.column.name,
-            declaration: cell.column.type,
-            primaryKey: Number(cell.column.pk),
-            hidden: Number(cell.column.hidden),
-            storage: cell.storage,
-            bytes: cell.bytes,
-          })),
-        };
-        const prefix = encodeRecoveryHeader(header),
-          length = prefix.length + cells.reduce((sum, cell) => sum + cell.bytes, 0);
-        if (!Number.isSafeInteger(length)) throw new Error("恢复材料超出可表示长度，原件保留");
+        const { table, cells, prefix, length } = this.sourceRecord(ref, reason, component);
         const hash = createHash("sha256");
         this.streamSource(ref, table, cells, prefix, bytes => hash.update(bytes));
         const id = hash.digest("hex"),
@@ -242,6 +219,45 @@ export class RecoveryRowStore {
         return { id, bytes: length, parts, created: true };
       })
       .immediate();
+  }
+
+  /** 流式识别仍在活动表中的原行，不写入或释放任何材料。 */
+  fingerprint(ref: RecoveryRowReference): string {
+    if (!this.db.inTransaction) throw new Error("原行指纹需要一致性读取事务");
+    const { table, cells, prefix } = this.sourceRecord(ref, "fingerprint", "fingerprint");
+    const hash = createHash("sha256");
+    this.streamSource(ref, table, cells, prefix, bytes => hash.update(bytes));
+    return hash.digest("hex");
+  }
+
+  private sourceRecord(ref: RecoveryRowReference, reason: string, component: string) {
+    if (this.db.pragma("schema_version", { simple: true }) !== this.#schema)
+      throw new Error("保全期间结构发生变化，请重新检查");
+    const table = this.table(ref.table),
+      cells = this.cells(ref, table);
+    const encoding = this.db.pragma("encoding", { simple: true }) as RecoveryHeader["encoding"];
+    const header: RecoveryHeader = {
+      format: "tau/sqlite-row",
+      version: 1,
+      source: this.source,
+      component,
+      reason,
+      table: ref.table,
+      sql: table.sql,
+      encoding,
+      columns: cells.map(cell => ({
+        name: cell.column.name,
+        declaration: cell.column.type,
+        primaryKey: Number(cell.column.pk),
+        hidden: Number(cell.column.hidden),
+        storage: cell.storage,
+        bytes: cell.bytes,
+      })),
+    };
+    const prefix = encodeRecoveryHeader(header),
+      length = prefix.length + cells.reduce((sum, cell) => sum + cell.bytes, 0);
+    if (!Number.isSafeInteger(length)) throw new Error("恢复材料超出可表示长度，原件保留");
+    return { table, cells, prefix, length };
   }
   private record(id: string): RecoveryRecord {
     const record = this.db.prepare("SELECT * FROM recovery_records WHERE id=?").get(id) as

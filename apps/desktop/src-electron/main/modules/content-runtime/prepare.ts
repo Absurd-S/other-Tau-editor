@@ -1,6 +1,7 @@
 import type { ContentDatabase, ContentSessionRuntime } from ".";
 import { scheduleIdleClose } from "./removal";
 import { recoverArchivedCache } from "./recover-cache";
+import { recoverContentDrafts } from "./recovery";
 import { prepareContentHistory } from "./prepare-history";
 import databaseModule from "../database";
 
@@ -91,7 +92,15 @@ export async function prepareContent(
       return { status: "pending", contentId };
     assertCurrent();
     if (repository.shared()) return { status: "shared", contentId };
-    if (borrowed)
+    if (borrowed) {
+      const recovered = session;
+      await recoverContentDrafts(runtime.store, recovered, runtime.contentUpdates(), () => {
+        assertCurrent();
+        return (
+          ![...runtime.views.values()].some(view => view.documentId === recovered.info.id) &&
+          recovered.info.source?.projectionRevision === repository.head()?.revision
+        );
+      });
       await recoverArchivedCache(
         runtime.store,
         runtime.contentUpdates(),
@@ -99,6 +108,7 @@ export async function prepareContent(
         assertCurrent,
         repository.checkpoint()?.state
       );
+    }
     await runtime.project(session, assertCurrent);
     assertCurrent();
     if (repository.shared()) return { status: "shared", contentId };
