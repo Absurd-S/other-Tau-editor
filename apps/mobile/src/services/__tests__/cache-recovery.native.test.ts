@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -198,6 +198,76 @@ async function fixture(
   return { port, doc, metadata, base, peer, write, read, recover, directory };
 }
 const run = it.runIf(Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN));
+run(
+  "同份未确认源码经两个真实原生缓存独立恢复后合并不重复",
+  async () => {
+    const f = await fixture();
+    const directory = mkdtempSync(join(tmpdir(), "tau-native-cache-fork-"));
+    cleanup.push(() => rmSync(directory, { recursive: true, force: true }));
+    await f.port.request({ action: "backup", path: join(directory, "collaboration.db") });
+    await f.port.request({
+      action: "mainSQL",
+      sql: `VACUUM INTO ${sqlText(join(directory, "main.db"))}`,
+    });
+    const port = nativeCachePort(directory);
+    cleanup.push(() => port.close());
+    await port.request({ action: "sql", sql: "PRAGMA journal_mode=DELETE" });
+    const doc = new Y.Doc({ gc: false });
+    cleanup.push(() => doc.destroy());
+    Y.applyUpdate(doc, f.base);
+    const output =
+      process.env.TAU_CACHE_PARALLEL_OUTPUT &&
+      join(process.env.TAU_CACHE_PARALLEL_OUTPUT, "mobile");
+    if (output) {
+      mkdirSync(output, { recursive: true });
+      await f.port.request({ action: "backup", path: join(output, "source.db") });
+      writeFileSync(
+        join(output, "expected.json"),
+        JSON.stringify({
+          cacheId: f.metadata.id,
+          node: "source",
+          field: "code",
+          value: "未确认源码",
+        })
+      );
+    }
+    for (const [target, writer, prefix] of [
+      [f.doc, f.port, "甲"],
+      [doc, port, "乙"],
+    ] as const) {
+      const before = Y.encodeStateVector(target);
+      target.getText("title").insert(0, prefix);
+      await writer.request({
+        action: "append",
+        payload: f.write(Y.encodeStateAsUpdate(target, before)),
+      });
+    }
+    await f.recover();
+    io.port = port;
+    await recoverNativeCache({
+      doc,
+      metadata: structuredClone(f.metadata),
+      paths: new Map(),
+      origin: "native-recovery",
+      check: () => undefined,
+    });
+    expect(code(f.doc)).toBe("未确认源码");
+    expect(code(doc)).toBe("未确认源码");
+    if (output) {
+      await f.port.request({ action: "backup", path: join(output, "left.db") });
+      await port.request({ action: "backup", path: join(output, "right.db") });
+    }
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(f.doc));
+    Y.applyUpdate(f.doc, Y.encodeStateAsUpdate(doc));
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(f.doc));
+    expect(code(doc)).toBe("未确认源码");
+    expect(code(f.doc)).toBe("未确认源码");
+    expect(doc.getText("title").toString()).toContain("甲");
+    expect(doc.getText("title").toString()).toContain("乙");
+    expect(Y.encodeStateAsUpdate(doc)).toEqual(Y.encodeStateAsUpdate(f.doc));
+  },
+  30_000
+);
 run(
   "真实原生端口恢复原文档及源码，重复接纳不改变原包或再生成恢复历史",
   async () => {

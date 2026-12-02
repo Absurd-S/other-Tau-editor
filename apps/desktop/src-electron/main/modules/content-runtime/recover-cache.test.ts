@@ -1,12 +1,17 @@
 // @vitest-environment node
 import * as Y from "yjs";
 import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NodeTree } from "@tau/collaboration";
 import { setupNodeUpdates } from "../collaboration/__tests__/node-session-updates.helpers";
 import { sourceDraftKey } from "../collaboration/content-local-state";
 import { SqliteCacheRecovery } from "../collaboration/cache-recovery-store";
 import { NodeSessionUpdates } from "../collaboration/node-session-updates";
+import { CollaborationLocalStore } from "../collaboration/local-store";
+import { ContentLocalState } from "../collaboration/content-local-state";
 import { SqliteNodeSessionJournal } from "./sqlite-node-session-journal";
 import { recoverArchivedCache } from "./recover-cache";
 
@@ -55,8 +60,128 @@ const codeOf = (doc: Y.Doc) => {
     tree.dispose();
   }
 };
+async function forkCache(f: Awaited<ReturnType<typeof archivedInputs>>) {
+  const directory = mkdtempSync(join(tmpdir(), "tau-cache-recovery-fork-"));
+  cleanup.push(() => rmSync(directory, { recursive: true, force: true }));
+  await f.store.db.backup(join(directory, "collaboration.db"));
+  const store = new CollaborationLocalStore(directory);
+  cleanup.push(() => store.db.close());
+  const doc = new Y.Doc({ gc: false });
+  cleanup.push(() => doc.destroy());
+  Y.applyUpdate(doc, Y.encodeStateAsUpdate(f.session.doc));
+  const session = { ...f.session, info: structuredClone(f.session.info), doc };
+  const queue = new NodeSessionUpdates(
+    new SqliteNodeSessionJournal(store),
+    new ContentLocalState(store.db)
+  );
+  return { store, session, queue };
+}
+const acknowledgedInputs = (store: CollaborationLocalStore) =>
+  store.db
+    .prepare(
+      "SELECT r.id FROM cache_recovery_adoption_materials m JOIN recovery_records r ON r.id=m.record_id WHERE r.table_name='input_drafts'"
+    )
+    .all();
 
 describe("原始缓存材料的自动重新接纳", () => {
+  it("同份旧源码在两个独立缓存恢复后合并只保留一次输入", async () => {
+    const f = await archivedInputs(),
+      other = await forkCache(f),
+      doc = other.session.doc;
+    const output =
+      process.env.TAU_CACHE_PARALLEL_OUTPUT &&
+      join(process.env.TAU_CACHE_PARALLEL_OUTPUT, "desktop");
+    if (output) {
+      mkdirSync(output, { recursive: true });
+      await f.store.db.backup(join(output, "source.db"));
+      writeFileSync(
+        join(output, "expected.json"),
+        JSON.stringify({
+          cacheId: f.session.info.id,
+          node: "source",
+          field: "code",
+          value: "恢复的源码",
+        })
+      );
+    }
+    other.store.db.pragma("journal_mode=DELETE");
+    for (const [peer, prefix] of [
+      [f, "甲"],
+      [other, "乙"],
+    ] as const) {
+      const before = Y.encodeStateVector(peer.session.doc);
+      peer.session.doc.getText("title").insert(0, prefix);
+      peer.store.append(peer.session.info.id, Y.encodeStateAsUpdate(peer.session.doc, before));
+    }
+    await recoverArchivedCache(f.store, f.queue, f.session, () => undefined);
+    await recoverArchivedCache(other.store, other.queue, other.session, () => undefined);
+    expect(codeOf(f.session.doc)).toBe("恢复的源码");
+    expect(codeOf(doc)).toBe("恢复的源码");
+    if (output) {
+      await f.store.db.backup(join(output, "left.db"));
+      await other.store.db.backup(join(output, "right.db"));
+    }
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(f.session.doc));
+    Y.applyUpdate(f.session.doc, Y.encodeStateAsUpdate(doc));
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(f.session.doc));
+    expect(codeOf(doc)).toBe("恢复的源码");
+    expect(codeOf(f.session.doc)).toBe("恢复的源码");
+    expect(doc.getText("title").toString()).toContain("甲");
+    expect(doc.getText("title").toString()).toContain("乙");
+    expect(Y.encodeStateAsUpdate(doc)).toEqual(Y.encodeStateAsUpdate(f.session.doc));
+  });
+
+  it("另一端已恢复后又改回原文字时旧副本不再次生成输入", async () => {
+    const f = await archivedInputs(),
+      other = await forkCache(f);
+    await recoverArchivedCache(f.store, f.queue, f.session, () => undefined);
+    const tree = new NodeTree(f.session.doc);
+    try {
+      const text = tree.textField("source", "code");
+      text.delete(0, text.length);
+      text.insert(0, "原文新增");
+    } finally {
+      tree.dispose();
+    }
+    Y.applyUpdate(other.session.doc, Y.encodeStateAsUpdate(f.session.doc));
+    await recoverArchivedCache(other.store, other.queue, other.session, () => undefined);
+    expect(codeOf(other.session.doc)).toBe("原文新增");
+    expect(acknowledgedInputs(other.store)).toEqual([]);
+  });
+
+  it("恢复身份与无关编辑碰撞时保留原稿，不换随机身份绕过保护", async () => {
+    const f = await archivedInputs(),
+      other = await forkCache(f);
+    const originalActors = Y.decodeStateVector(Y.encodeStateVector(f.peer.doc));
+    await recoverArchivedCache(f.store, f.queue, f.session, () => undefined);
+    const actor = [...Y.decodeStateVector(Y.encodeStateVector(f.session.doc)).keys()].find(
+      id => !originalActors.has(id)
+    );
+    if (actor === undefined) throw new Error("恢复夹具缺少可用于碰撞的编辑身份");
+    other.session.doc.clientID = actor;
+    other.session.doc.getText("title").insert(0, "无关编辑");
+    await recoverArchivedCache(other.store, other.queue, other.session, () => undefined);
+    expect(codeOf(other.session.doc)).toBe("原文新增");
+    expect(other.session.doc.getText("title").toString()).toBe("无关编辑标题");
+    expect(acknowledgedInputs(other.store)).toEqual([]);
+  });
+
+  it("当前文字虽相同但已换成新的因果结构时保留当前输入与旧稿", async () => {
+    const f = await archivedInputs();
+    Y.applyUpdate(f.session.doc, Y.encodeStateAsUpdate(f.peer.doc));
+    const tree = new NodeTree(f.session.doc);
+    try {
+      const text = tree.textField("source", "code");
+      text.delete(0, text.length);
+      text.insert(0, "原文新增");
+    } finally {
+      tree.dispose();
+    }
+    await recoverArchivedCache(f.store, f.queue, f.session, () => undefined);
+    expect(codeOf(f.session.doc)).toBe("原文新增");
+    expect(acknowledgedInputs(f.store)).toEqual([]);
+  });
+
   it("先行事实已保全在另一批次时重试可补齐依赖，不丢弃迟到旧增量", async () => {
     const f = await setup();
     f.session.info.source = {

@@ -10,7 +10,7 @@ import type { CollaborationSession } from "./protocol";
 import { NODE_DOCUMENT_MAX_BYTES, validateNodeDocument } from "./node-document";
 import { readDocumentIdentity } from "./document-version";
 import { NodeTree } from "./node-tree";
-import { replaceText } from "./shared-values";
+import { recoverCacheInput } from "./cache-recovery-input";
 
 export interface CacheRecoveryMaterial {
   id: string;
@@ -347,7 +347,8 @@ export async function* prepareCacheRecoveries(options: {
             continue;
           if (cacheRecoverySourceKey(metadata) !== sourceKey) continue;
           const candidate = new Y.Doc({ gc: false }),
-            original = new Y.Doc({ gc: false });
+            original = new Y.Doc({ gc: false }),
+            archived = new Y.Doc({ gc: false });
           const records: string[] = [],
             paths = new Map(knownPaths);
           let pending = false,
@@ -375,6 +376,7 @@ export async function* prepareCacheRecoveries(options: {
               decode(() => Y.applyUpdate(original, update));
               records.push(entry.material.id);
             }
+            Y.applyUpdate(archived, Y.encodeStateAsUpdate(original));
             Y.applyUpdate(original, Y.encodeStateAsUpdate(known));
             if (original.store.pendingStructs || original.store.pendingDs)
               invalid("原缓存增量缺少先行材料");
@@ -418,6 +420,7 @@ export async function* prepareCacheRecoveries(options: {
                 }
                 await validate(draft, identity, undefined, info.mode === "local");
                 Y.applyUpdate(candidate, state);
+                Y.applyUpdate(archived, state);
                 records.push(entry.material.id);
               } finally {
                 draft.destroy();
@@ -474,7 +477,27 @@ export async function* prepareCacheRecoveries(options: {
                   pending = true;
                   continue;
                 }
-                replaceText(target, value);
+                if (
+                  !recoverCacheInput({
+                    candidate,
+                    archived,
+                    sourceKey,
+                    input: [
+                      identity.documentId,
+                      identity.baselineId,
+                      String(identity.epoch),
+                      text(entry.row, "view_id"),
+                      integer(entry.row, "sequence").toString(),
+                    ],
+                    node,
+                    field,
+                    base: saved.value,
+                    value,
+                  })
+                ) {
+                  pending = true;
+                  continue;
+                }
                 records.push(entry.material.id, base.id);
                 recoveredInput = true;
               }
@@ -510,6 +533,7 @@ export async function* prepareCacheRecoveries(options: {
           } finally {
             candidate.destroy();
             original.destroy();
+            archived.destroy();
           }
         } catch (error) {
           if (!(error instanceof CacheRecoveryMaterialError)) throw error;
