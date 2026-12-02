@@ -8,7 +8,7 @@ pub(super) const PART_BYTES: usize = 16 * 1024;
 const HEADER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Serialize)]
-pub(super) struct RecoveryPacket {
+pub(crate) struct RecoveryPacket {
     pub id: String,
     pub bytes: usize,
     pub parts: usize,
@@ -108,7 +108,7 @@ fn header_body_length(header: &serde_json::Value) -> Result<u64, String> {
     })
 }
 
-pub(super) struct RecoveryRowStore<'a> {
+pub(crate) struct RecoveryRowStore<'a> {
     conn: &'a Connection,
     source: &'a str,
     allowed: &'a [&'a str],
@@ -191,13 +191,21 @@ impl<'a> RecoveryRowStore<'a> {
         {
             return Err("该表不在本次保全范围内".into());
         }
-        let active: bool = self
+        let configured: bool = self
             .conn
-            .query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {
+            .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state')", [], |row| {
                 row.get(0)
             })
             .map_err(|e| e.to_string())?;
-        if active {
+        let active: bool = configured
+            && self
+                .conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|e| e.to_string())?;
+        let incomplete: bool = !configured && self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name GLOB 'replica_*')",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+        if active || incomplete {
             return Err("已有复制会话需显式迁移，不能绕过会话保全".into());
         }
         if !valid_identifier(&json!(reason)) || !valid_identifier(&json!(component)) {

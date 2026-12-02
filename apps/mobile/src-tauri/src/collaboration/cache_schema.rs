@@ -19,6 +19,7 @@ struct Column {
 #[serde(rename_all = "camelCase")]
 struct Migration {
     version: i64,
+    digest_before_version: i64,
     columns: Vec<Column>,
     replace_indexes: Vec<String>,
 }
@@ -57,7 +58,7 @@ pub(super) fn prepare(conn: &mut Connection) -> Result<(), String> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
     let previous = version(&tx)?;
-    if previous < migration().version {
+    if previous < migration().digest_before_version {
         for index in &migration().replace_indexes {
             tx.execute_batch(&format!("DROP INDEX IF EXISTS {}", quote(index)))
                 .map_err(|error| error.to_string())?;

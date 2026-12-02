@@ -20,6 +20,7 @@ use tauri::AppHandle;
 
 use crate::setting::resolve_app_dir;
 
+mod cache_recovery;
 mod cache_schema;
 pub(crate) mod local_preparation;
 pub use local_preparation::*;
@@ -514,11 +515,9 @@ pub fn collab_cache_read(
 ) -> Result<Value, String> {
     session_id(&document_id)?;
     let _lock = CACHE_WRITE_LOCK.lock().map_err(|_| "缓存保存锁不可用")?;
-    let directory = resolve_app_dir(&app)?.join("collaboration");
     let mut connection = session_store(&app)?;
     read_cache_with_policy(
         &mut connection,
-        &directory,
         &document_id,
         preserve_corrupt.unwrap_or(false),
     )
@@ -526,27 +525,25 @@ pub fn collab_cache_read(
 
 fn read_cache_with_policy(
     connection: &mut rusqlite::Connection,
-    directory: &std::path::Path,
     document_id: &str,
     preserve_corrupt: bool,
 ) -> Result<Value, String> {
     if preserve_corrupt {
         read_cache(connection, document_id)
     } else {
-        read_cache_or_discard(connection, directory, document_id)
+        read_cache_or_discard(connection, document_id)
     }
 }
 
-/// 读不出的缓存（摘要不符、元数据损坏）备份到 discarded/ 后删除并返回空，调用方按主库或服务器重建。
+/// 完整恢复包提交后释放读不出的活动缓存，原材料保留待恢复。
 fn read_cache_or_discard(
     connection: &mut rusqlite::Connection,
-    directory: &std::path::Path,
     document_id: &str,
 ) -> Result<Value, String> {
     match read_cache(connection, document_id) {
         Ok(value) => Ok(value),
         Err(reason) => {
-            discard_cache(connection, directory, document_id, &reason)?;
+            discard_cache(connection, document_id, &reason)?;
             Ok(Value::Null)
         }
     }
@@ -618,85 +615,33 @@ pub(crate) fn read_cache(
     )
 }
 
-/// 把一篇缓存的原始快照、增量与未确认草稿写入 discarded/ 后删除；没有这篇缓存时不做任何事。
+/// 完整材料和资源恢复持有与活动行释放在同一事务提交。
 fn discard_cache(
     conn: &mut rusqlite::Connection,
-    directory: &std::path::Path,
     document_id: &str,
     reason: &str,
 ) -> Result<(), String> {
-    use base64::Engine;
     use rusqlite::OptionalExtension;
-    let encode = |bytes: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(bytes);
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let row: Option<(String, Vec<u8>)> = tx
+    let metadata: Option<String> = tx
         .query_row(
-            "SELECT metadata,state FROM sessions WHERE id=?1",
+            "SELECT metadata FROM sessions WHERE id=?1",
             [document_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    let Some((metadata, state)) = row else {
+    let Some(metadata) = metadata else {
         return Ok(());
     };
+    cache_recovery::archive(&tx, document_id, reason)?;
     if let Ok(value) = serde_json::from_str::<Value>(&metadata) {
         if read_recovery(&tx, document_id)?.is_none() {
             remember_recovery(&tx, &value)?;
         }
     }
-    let updates = tx
-        .prepare("SELECT state FROM updates WHERE document_id=?1 ORDER BY id")
-        .and_then(|mut statement| {
-            statement
-                .query_map([document_id], |row| row.get::<_, Vec<u8>>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .map_err(|e| e.to_string())?;
-    let drafts = tx
-        .prepare("SELECT node_id,field,value FROM input_drafts WHERE document_id=?1 AND applied=0")
-        .and_then(|mut statement| {
-            statement
-                .query_map([document_id], |row| {
-                    Ok(json!({"nodeId":row.get::<_, String>(0)?,"field":row.get::<_, String>(1)?,"value":row.get::<_, String>(2)?}))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .map_err(|e| e.to_string())?;
-    let discarded = directory.join("discarded");
-    let resources = tx
-        .prepare("SELECT id,name,mime,path,uploaded FROM resources WHERE document_id=?1")
-        .and_then(|mut query| {
-            query
-                .query_map([document_id], |row| {
-                    Ok(json!({
-                        "id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
-                        "mime": row.get::<_, String>(2)?, "path": row.get::<_, String>(3)?,
-                        "uploaded": row.get::<_, i64>(4)?,
-                    }))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .map_err(|e| e.to_string())?;
-    fs::create_dir_all(&discarded).map_err(|e| format!("COLLAB_CACHE_FAILED: {e}"))?;
-    let name = format!(
-        "{}-{}.json",
-        chrono::Local::now().format("%Y-%m-%d-%H-%M-%S"),
-        &format!("{:x}", Sha256::digest(document_id.as_bytes()))[..16]
-    );
-    let backup = json!({
-        "id": document_id,
-        "reason": reason,
-        "metadata": metadata,
-        "state": encode(state),
-        "updates": updates.into_iter().map(encode).collect::<Vec<_>>(),
-        "inputDrafts": drafts,
-        "resources": resources,
-    });
-    fs::write(discarded.join(name), backup.to_string())
-        .map_err(|e| format!("COLLAB_CACHE_FAILED: 备份协作缓存失败: {e}"))?;
     // 资源队列与本机附件不可由远端正文重建，保留到明确退出共享时再释放。
     for table in ["updates", "input_drafts", "document_drafts"] {
         tx.execute(
@@ -713,11 +658,13 @@ fn discard_cache(
     tx.execute("DELETE FROM sessions WHERE id=?1", [document_id])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    crate::logger::warn(format!("[collaboration] 协作缓存已备份后丢弃: {reason}"));
+    crate::logger::warn(format!(
+        "[collaboration] 协作缓存已保全为待恢复材料: {reason}"
+    ));
     Ok(())
 }
 
-/// 前端发现缓存与主库或服务器对不上时调用：备份后丢弃，随后按权威数据重建。
+/// 缓存不能用于当前基线时，先保全完整材料再释放活动行。
 #[tauri::command]
 pub fn collab_cache_discard(
     app: AppHandle,
@@ -726,11 +673,9 @@ pub fn collab_cache_discard(
 ) -> Result<(), String> {
     session_id(&document_id)?;
     let _lock = CACHE_WRITE_LOCK.lock().map_err(|_| "缓存保存锁不可用")?;
-    let directory = resolve_app_dir(&app)?.join("collaboration");
     let mut conn = session_store(&app)?;
     discard_cache(
         &mut conn,
-        &directory,
         &document_id,
         &reason.chars().take(200).collect::<String>(),
     )
@@ -1077,15 +1022,11 @@ fn confirm_input_drafts(
 #[tauri::command]
 pub fn collab_cache_list(app: AppHandle) -> Result<Vec<Value>, String> {
     let _lock = CACHE_WRITE_LOCK.lock().map_err(|_| "缓存保存锁不可用")?;
-    let directory = resolve_app_dir(&app)?.join("collaboration");
     let mut conn = session_store(&app)?;
-    list_cache(&mut conn, &directory)
+    list_cache(&mut conn)
 }
 /// 元数据读不出的缓存行备份后丢弃，不让整份列表失败。
-fn list_cache(
-    conn: &mut rusqlite::Connection,
-    directory: &std::path::Path,
-) -> Result<Vec<Value>, String> {
+fn list_cache(conn: &mut rusqlite::Connection) -> Result<Vec<Value>, String> {
     let rows = conn
         .prepare("SELECT id,metadata FROM sessions WHERE json_valid(metadata)=0 OR coalesce(json_extract(metadata,'$.mode'),'shared')='shared' ORDER BY id")
         .and_then(|mut statement| {
@@ -1101,7 +1042,7 @@ fn list_cache(
                 remember_recovery(conn, &value)?;
                 values.push(read_recovery(conn, &id)?.unwrap_or(value));
             }
-            _ => discard_cache(conn, directory, &id, "协作缓存元数据不可读")?,
+            _ => discard_cache(conn, &id, "协作缓存元数据不可读")?,
         }
     }
     let recovery = conn
@@ -1182,7 +1123,7 @@ mod cache_tests {
             let before = snapshot(&db);
             let directory =
                 std::env::temp_dir().join(format!("tau-preserved-cache-{}", uuid::Uuid::new_v4()));
-            assert!(read_cache_with_policy(&mut db, &directory, "doc", true).is_err());
+            assert!(read_cache_with_policy(&mut db, "doc", true).is_err());
             assert_eq!(snapshot(&db), before);
             assert!(!directory.exists());
         }
@@ -1269,15 +1210,10 @@ mod cache_tests {
         write_cache_snapshot(&mut db, initial).unwrap();
         db.execute("UPDATE sessions SET metadata='{broken'", [])
             .unwrap();
-        assert!(read_cache_or_discard(&mut db, &directory, "doc")
-            .unwrap()
-            .is_null());
+        assert!(read_cache_or_discard(&mut db, "doc").unwrap().is_null());
         let record = read_recovery(&db, "doc").unwrap().unwrap();
         assert_eq!(record["source"]["projectionRevision"], "observed");
-        assert_eq!(
-            list_cache(&mut db, &directory).unwrap()[0]["source"],
-            record["source"]
-        );
+        assert_eq!(list_cache(&mut db).unwrap()[0]["source"], record["source"]);
         let mut rebuilt = payload(&[3], None);
         rebuilt.metadata = record;
         write_cache_snapshot(&mut db, rebuilt).unwrap();
@@ -1291,13 +1227,11 @@ mod cache_tests {
             .contains("CLOSING"));
         db.execute("UPDATE sessions SET state_hash='broken'", [])
             .unwrap();
-        assert!(read_cache_or_discard(&mut db, &directory, "doc")
-            .unwrap()
-            .is_null());
+        assert!(read_cache_or_discard(&mut db, "doc").unwrap().is_null());
         drop(db);
         let mut db = open_session_store(&directory).unwrap();
         assert_eq!(
-            list_cache(&mut db, &directory).unwrap()[0]["close"]["revision"],
+            list_cache(&mut db).unwrap()[0]["close"]["revision"],
             "final-revision"
         );
         assert!(update_recovery(&mut db, "doc", "release").is_err());
@@ -1444,16 +1378,7 @@ mod cache_tests {
             1
         );
     }
-    fn discarded(directory: &std::path::Path) -> Vec<Value> {
-        fs::read_dir(directory.join("discarded"))
-            .map(|entries| {
-                entries
-                    .filter_map(|entry| fs::read_to_string(entry.ok()?.path()).ok())
-                    .filter_map(|text| serde_json::from_str(&text).ok())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
+
     #[test]
     fn corrupt_cache_is_backed_up_and_read_as_missing() {
         let directory = std::env::temp_dir().join(format!("tau-collab-{}", uuid::Uuid::new_v4()));
@@ -1465,14 +1390,19 @@ mod cache_tests {
         db.execute("INSERT INTO resources VALUES ('video','doc','clip.mp4','video/mp4','/resources/clip.mp4',2)", []).unwrap();
         db.execute("UPDATE sessions SET state_hash='broken'", [])
             .unwrap();
+        assert_eq!(read_cache_or_discard(&mut db, "doc").unwrap(), Value::Null);
+        for (table, expected) in [("updates", 1), ("resources", 2)] {
+            assert_eq!(db.query_row("SELECT count(*) FROM cache_recovery_members m JOIN recovery_records r ON r.id=m.record_id WHERE r.table_name=?1",[table],|row|row.get::<_,i64>(0)).unwrap(),expected);
+        }
         assert_eq!(
-            read_cache_or_discard(&mut db, &directory, "doc").unwrap(),
-            Value::Null
+            db.query_row(
+                "SELECT count(*) FROM cache_recovery_batches WHERE status='pending'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
         );
-        let backups = discarded(&directory);
-        assert_eq!(backups.len(), 1);
-        assert_eq!(backups[0]["updates"].as_array().unwrap().len(), 1);
-        assert_eq!(backups[0]["resources"].as_array().unwrap().len(), 2);
         assert_eq!(
             db.query_row(
                 "SELECT count(*) FROM resources WHERE document_id='doc'",
@@ -1489,9 +1419,7 @@ mod cache_tests {
         );
         // 丢弃后可按权威数据重新建立同一篇缓存
         write_cache_snapshot(&mut db, payload(&[4], None)).unwrap();
-        assert!(read_cache_or_discard(&mut db, &directory, "doc")
-            .unwrap()
-            .is_object());
+        assert!(read_cache_or_discard(&mut db, "doc").unwrap().is_object());
         // Windows 不允许删除仍被 SQLite 打开着的数据库文件，清理前先关闭连接
         drop(db);
         fs::remove_dir_all(&directory).unwrap();
@@ -1507,9 +1435,9 @@ mod cache_tests {
             [],
         )
         .unwrap();
-        let listed = list_cache(&mut db, &directory).unwrap();
+        let listed = list_cache(&mut db).unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(discarded(&directory).len(), 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM cache_recovery_batches WHERE document_id='bad' AND status='pending'",[],|row|row.get::<_,i64>(0)).unwrap(),1);
         drop(db);
         fs::remove_dir_all(&directory).unwrap();
     }

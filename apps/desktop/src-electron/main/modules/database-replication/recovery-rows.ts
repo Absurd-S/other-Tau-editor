@@ -162,11 +162,17 @@ export class RecoveryRowStore {
       .transaction(() => {
         if (this.db.pragma("schema_version", { simple: true }) !== this.#schema)
           throw new Error("保全期间结构发生变化，请重新检查");
+        const configured = this.db
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state'")
+          .get();
         if (
-          this.db
-            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state'")
-            .get() &&
-          this.db.prepare("SELECT 1 FROM replica_state LIMIT 1").get()
+          (configured && this.db.prepare("SELECT 1 FROM replica_state LIMIT 1").get()) ||
+          (!configured &&
+            this.db
+              .prepare(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name GLOB 'replica_*' LIMIT 1"
+              )
+              .get())
         )
           throw new Error("已有复制会话需经过显式迁移，不能绕过会话保全");
         const table = this.table(ref.table),

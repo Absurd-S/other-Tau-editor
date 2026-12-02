@@ -21,11 +21,10 @@ mod assistant_tasks;
 mod calendar;
 mod calendar_holidays;
 mod calendar_time;
-mod collaboration;
-mod common;
 pub(crate) mod capture;
 pub(crate) mod capture_registration;
-pub(crate) mod replica_bootstrap;
+mod collaboration;
+mod common;
 mod content_contracts;
 mod content_intent_history;
 mod content_intents;
@@ -33,8 +32,9 @@ mod content_preparation;
 pub(crate) mod legacy_history_payload;
 mod operation_preparation;
 mod pomodoro_columns;
+pub(crate) mod replica_bootstrap;
 pub use pomodoro_columns::{PomodoroColumnPreparationPage, PomodoroColumnPreparationPayload};
-mod recovery_rows;
+pub(crate) mod recovery_rows;
 pub use operation_preparation::{
     OperationPreparationPage, OperationPreparationPayload, OperationPreparationProgress,
 };
@@ -54,8 +54,8 @@ mod entity_refs_index;
 mod flashcard;
 mod home_stats;
 mod index_db;
-mod migrator;
 mod main_connection;
+mod migrator;
 mod plugin_app;
 mod query_database_migration;
 pub use plugin_app::*;
@@ -81,16 +81,16 @@ pub use plugin_data::*;
 pub use plugin_tasks::*;
 mod pomodoro;
 pub use plugin_kv::*;
+pub(crate) mod capture_exchange;
 mod project;
 mod query;
 mod reconcile;
 mod reminders;
 #[allow(dead_code)]
 mod replica_commit;
+pub(crate) mod replica_exchange;
 #[allow(dead_code)]
 mod replica_native;
-pub(crate) mod capture_exchange;
-pub(crate) mod replica_exchange;
 mod schema;
 mod search;
 mod sql_query;
@@ -126,15 +126,28 @@ pub struct CreateQuickCardPayload {
 
 #[cfg(test)]
 pub(crate) fn resource_input_read(conn: &rusqlite::Connection, id: i64) -> Result<Value, String> {
-    Ok(serde_json::json!({"detail":query::query_content_detail(conn,id)?,"state":content_state::read_response(conn,id)?}))
+    Ok(
+        serde_json::json!({"detail":query::query_content_detail(conn,id)?,"state":content_state::read_response(conn,id)?}),
+    )
 }
 #[cfg(test)]
-pub(crate) fn resource_plugin_read(conn: &rusqlite::Connection, reference: &str, plugin: &str) -> Result<Value, String> {
+pub(crate) fn resource_plugin_read(
+    conn: &rusqlite::Connection,
+    reference: &str,
+    plugin: &str,
+) -> Result<Value, String> {
     plugin_data::read_content(conn, reference, plugin)
 }
 pub(crate) fn ensure_resource_source(conn: &mut rusqlite::Connection) -> Result<(), String> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-    if tx.query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| row.get::<_, bool>(0)).map_err(|e| e.to_string())? {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    if tx
+        .query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {
+            row.get::<_, bool>(0)
+        })
+        .map_err(|e| e.to_string())?
+    {
         return Err("RESOURCE_MIGRATION_REQUIRED: 资料库身份尚未接管旧复制日志".into());
     }
     content_contracts::ensure_source(&tx, common::now_millis())?;
@@ -253,7 +266,11 @@ fn write_content_snapshot_in_zone(
     // 旧修订仅在契约层确认同内容重试后到达这里，不能再制造时间、流水或捕获事实。
     if already_current {
         return tx
-            .query_row("SELECT update_time FROM contents WHERE id=?1", [content_id], |row| row.get(0))
+            .query_row(
+                "SELECT update_time FROM contents WHERE id=?1",
+                [content_id],
+                |row| row.get(0),
+            )
             .map_err(|e| e.to_string());
     }
     let normalized_content = if content.is_array() {
@@ -741,7 +758,9 @@ pub(crate) fn content_preparation_scope(
     content_preparation::scope(&conn, generation)
 }
 
-pub(crate) fn history_generation(conn:&rusqlite::Connection)->Result<String,String>{schema::database_generation(conn)}
+pub(crate) fn history_generation(conn: &rusqlite::Connection) -> Result<String, String> {
+    schema::database_generation(conn)
+}
 
 pub(crate) fn content_cache_receipt_matches(
     app: &AppHandle,

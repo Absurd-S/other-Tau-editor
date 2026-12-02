@@ -7,6 +7,7 @@ import * as Y from "yjs";
 import { type CollaborationSession, type DocumentHistoryStore } from "@tau/collaboration";
 import { sqliteDocumentHistory } from "../content-runtime/closed-content-history";
 import { prepareCollaborationCache } from "./cache-schema";
+import { archiveCacheSession } from "./cache-recovery";
 import { writeContentSaveLog, contentSaveError } from "./persistence-diagnostics";
 
 export class CollaborationLocalStore {
@@ -86,15 +87,13 @@ export class CollaborationLocalStore {
     if (!row) throw new Error("协作内容本地缓存不存在");
     const doc = new Y.Doc({ gc: false });
     try {
-      if (row.state_hash && row.state_hash !== digest(row.state))
-        throw new Error("协作缓存快照摘要不匹配");
+      if (row.state_hash !== digest(row.state)) throw new Error("协作缓存快照摘要不匹配");
       Y.applyUpdate(doc, row.state);
       const updates = this.db
         .prepare("SELECT state,hash FROM updates WHERE document_id=? ORDER BY id")
         .all(id) as { state: Buffer; hash: string | null }[];
       for (const update of updates) {
-        if (update.hash && update.hash !== digest(update.state))
-          throw new Error("协作缓存增量摘要不匹配");
+        if (update.hash !== digest(update.state)) throw new Error("协作缓存增量摘要不匹配");
         Y.applyUpdate(doc, update.state);
       }
       const info = JSON.parse(row.metadata) as CollaborationSession;
@@ -166,40 +165,18 @@ export class CollaborationLocalStore {
       .get(id) as { count: number; bytes: number };
     return pending.count >= 128 || pending.bytes >= 512 * 1024;
   }
-  /**
-   * 无法恢复的缓存：原始快照与增量写入 discarded/ 备份后删除，
-   * 调用方随后按远端或主库重建，坏缓存不让功能停摆。
-   */
+  /** 恢复材料与资源持有提交成功后才释放活动缓存。 */
   discard(id: string, reason: string) {
-    const row = this.db.prepare("SELECT metadata,state FROM sessions WHERE id=?").get(id) as
-      | { metadata: string; state: Buffer }
-      | undefined;
-    if (!row) return;
-    const updates = this.db
-      .prepare("SELECT state FROM updates WHERE document_id=? ORDER BY id")
-      .all(id) as { state: Buffer }[];
-    const resources = this.db.prepare("SELECT * FROM resources WHERE document_id=?").all(id);
-    const directory = join(this.directory, "discarded");
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    // 备份文件名为 <时间戳>-<document>.json，按 document 摘要即可找到
-    const document = digest(Buffer.from(id)).slice(0, 16);
-    console.warn(
-      `[collab-cache] 无法恢复的缓存已备份并丢弃: document=${document}, reason=${reason}, updates=${updates.length}, resources=${resources.length}`
-    );
-    writeFileSync(
-      join(directory, `${Date.now()}-${document}.json`),
-      JSON.stringify({
-        id,
-        reason,
-        metadata: row.metadata,
-        state: row.state.toString("base64"),
-        updates: updates.map(update => update.state.toString("base64")),
-        resources,
-      }),
-      { mode: 0o600, flush: true }
-    );
-    if (resources.length) this.set(`resource-backup:${id}`, true);
-    this.remove(id, true);
+    return this.db
+      .transaction(() => {
+        if (!this.db.prepare("SELECT 1 FROM sessions WHERE id=?").get(id)) return;
+        const batch = archiveCacheSession(this.db, id, reason);
+        if (this.db.prepare("SELECT 1 FROM resources WHERE document_id=? LIMIT 1").get(id))
+          this.set(`resource-backup:${id}`, true);
+        this.remove(id, true);
+        return batch;
+      })
+      .immediate();
   }
   remove(id: string, preserveResources = false) {
     this.db.transaction(() => {

@@ -19,6 +19,8 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { CollaborationLocalStore } from "../local-store";
 import { sqliteDocumentHistory } from "../../content-runtime/closed-content-history";
+import recoverySchema from "@tau/db-schema/schema/main/57_recovery_records.sql?raw";
+import { readCacheRecoveryPackets } from "./cache-recovery.helpers";
 
 const directories: string[] = [];
 afterEach(() => {
@@ -220,6 +222,216 @@ it("读不出的设置值备份后按缺省处理", () => {
   expect(store.db.prepare("SELECT count(*) AS count FROM settings").get()).toEqual({ count: 0 });
   store.db.close();
 });
+
+it("活动缓存释放保全完整旧行、原编号、草稿、稳定历史与引用持有", () => {
+  const directory = workspace();
+  const store = new CollaborationLocalStore(directory);
+  store.db.exec(`ALTER TABLE sessions ADD COLUMN legacy_extra BLOB;
+    CREATE TABLE future_material(id INTEGER PRIMARY KEY,document_id TEXT,payload BLOB);
+    INSERT INTO future_material VALUES(1,'doc',x'0001ff');
+    INSERT INTO future_material VALUES(2,'other',x'ff');
+    INSERT INTO sessions VALUES('doc','{"id":"doc","source":{"librarySourceId":"source","contentDocumentId":"body"}}',x'0102','original-hash',x'0002ff');
+    INSERT INTO updates VALUES(9007199254740993,'doc',x'0304','original-update-hash');
+    INSERT INTO input_drafts VALUES('lib','doc','base',2,'view','node','code','input','rev',19,0,7);
+    INSERT INTO document_drafts VALUES('view','lib','doc','base',2,x'0506','draft-hash',21,0);
+    INSERT INTO entity_holds VALUES('lib','document:doc','editor','source','card','7');
+    INSERT INTO document_history_entries VALUES('["source","body"]',8,'history-operation','revision',8,2,'{}');
+    INSERT INTO document_history_payloads VALUES('["source","body"]',8,0,x'0708');`);
+  store.set("input-base:retained", { sequence: 19, value: "original code" });
+  const batch = store.discard("doc", "corrupt-cache");
+  expect(readCacheRecoveryPackets(store.db, "sessions")[0].legacy_extra).toEqual({
+    type: "blob",
+    bytes: Uint8Array.from([0, 2, 255]),
+  });
+  expect(readCacheRecoveryPackets(store.db, "updates")[0].id).toEqual({
+    type: "integer",
+    value: "9007199254740993",
+  });
+  expect(readCacheRecoveryPackets(store.db, "document_drafts")[0].state).toEqual({
+    type: "blob",
+    bytes: Uint8Array.from([5, 6]),
+  });
+  expect(readCacheRecoveryPackets(store.db, "input_drafts")[0].sequence).toEqual({
+    type: "integer",
+    value: "19",
+  });
+  expect(readCacheRecoveryPackets(store.db, "document_history_payloads")[0].state).toEqual({
+    type: "blob",
+    bytes: Uint8Array.from([7, 8]),
+  });
+  expect(readCacheRecoveryPackets(store.db, "future_material")).toEqual([
+    {
+      id: { type: "integer", value: "1" },
+      document_id: { type: "text", bytes: Uint8Array.from(Buffer.from("doc")) },
+      payload: { type: "blob", bytes: Uint8Array.from([0, 1, 255]) },
+    },
+  ]);
+  expect(
+    store.db
+      .prepare("SELECT source_id,entity_kind,entity_id FROM entity_holds WHERE holder=?")
+      .get(`recovery:${batch}`)
+  ).toEqual({ source_id: "source", entity_kind: "card", entity_id: "7" });
+  expect(store.db.prepare("SELECT * FROM sessions WHERE id='doc'").get()).toBeUndefined();
+  store.db.close();
+  const reopened = new CollaborationLocalStore(directory);
+  expect(
+    reopened.db.prepare("SELECT status FROM cache_recovery_batches WHERE id=?").get(batch)
+  ).toEqual({ status: "pending" });
+  expect(readCacheRecoveryPackets(reopened.db, "updates")[0].state).toEqual({
+    type: "blob",
+    bytes: Uint8Array.from([3, 4]),
+  });
+  reopened.db.close();
+});
+
+it.each(["part", "commit"])("缓存保全 %s 失败保留原行与队列，重试不留下半份材料", fault => {
+  const store = new CollaborationLocalStore(workspace());
+  store.db.exec(recoverySchema);
+  store.db.exec(
+    "INSERT INTO sessions(id,metadata,state) VALUES('doc','broken',x'0102'); INSERT INTO updates(id,document_id,state) VALUES(17,'doc',x'0304');"
+  );
+  if (fault === "part")
+    store.db.exec(
+      "CREATE TRIGGER fail_cache_archive BEFORE INSERT ON recovery_record_parts BEGIN SELECT RAISE(ABORT,'archive-part-fault'); END;"
+    );
+  else {
+    store.db.pragma("foreign_keys=ON");
+    store.db.exec(`CREATE TABLE archive_parent(id TEXT PRIMARY KEY);
+      CREATE TABLE archive_child(id TEXT REFERENCES archive_parent(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER fail_cache_archive AFTER DELETE ON sessions BEGIN INSERT INTO archive_child VALUES('missing'); END;`);
+  }
+  expect(() => store.discard("doc", "retained")).toThrow(
+    fault === "part" ? /archive-part-fault/ : /FOREIGN KEY/
+  );
+  expect(store.db.prepare("SELECT metadata,state FROM sessions").get()).toEqual({
+    metadata: "broken",
+    state: Buffer.from([1, 2]),
+  });
+  expect(store.db.prepare("SELECT id,state FROM updates").get()).toEqual({
+    id: 17,
+    state: Buffer.from([3, 4]),
+  });
+  expect(store.db.prepare("SELECT * FROM recovery_records").all()).toEqual([]);
+  expect(store.db.prepare("SELECT * FROM cache_recovery_batches").all()).toEqual([]);
+  store.db.exec("DROP TRIGGER fail_cache_archive");
+  store.discard("doc", "retained");
+  expect(readCacheRecoveryPackets(store.db, "updates")[0].state).toEqual({
+    type: "blob",
+    bytes: Uint8Array.from([3, 4]),
+  });
+  store.db.close();
+});
+
+it("版本 4 的缺失摘要不会在恢复队列升级时被重新认证", () => {
+  const directory = workspace();
+  const store = new CollaborationLocalStore(directory);
+  store.db.exec(
+    "INSERT INTO sessions(id,metadata,state,state_hash) VALUES('retained','broken',x'0102',NULL); PRAGMA user_version=4;"
+  );
+  store.db.close();
+  const upgraded = new CollaborationLocalStore(directory);
+  expect(
+    upgraded.db.prepare("SELECT state,state_hash FROM sessions WHERE id='retained'").get()
+  ).toEqual({ state: Buffer.from([1, 2]), state_hash: null });
+  expect(upgraded.db.pragma("user_version", { simple: true })).toBe(migration.version);
+  expect(() => upgraded.load("retained")).toThrow("摘要不匹配");
+  upgraded.db.close();
+});
+
+it.runIf(Boolean(process.env.TAU_CACHE_RECOVERY_ROOT))(
+  "真实缓存材料进入完整恢复队列，故障与进程中断保留可重试原件",
+  async () => {
+    const root = process.env.TAU_CACHE_RECOVERY_ROOT;
+    if (!root) throw new Error("缺少实际材料隔离目录");
+    const mode = process.env.TAU_CACHE_RECOVERY_MODE;
+    for (const label of ["local", "shared"]) {
+      if (process.env.TAU_CACHE_RECOVERY_LABEL && process.env.TAU_CACHE_RECOVERY_LABEL !== label)
+        continue;
+      const name =
+        mode === "crash" || mode === "recover"
+          ? "crash-desktop"
+          : mode === "cross"
+            ? "mobile"
+            : "desktop";
+      const directory = join(root, label, name);
+      const store = new CollaborationLocalStore(directory);
+      if (mode === "older") {
+        store.db.close();
+        const path = join(directory, "collaboration.db");
+        const digest = async () => {
+          const hash = createHash("sha256");
+          for await (const part of createReadStream(path)) hash.update(part);
+          return hash.digest("hex");
+        };
+        const before = await digest();
+        const old = await import(join(root, "old-client/cache-schema.ts"));
+        const db = new Database(path);
+        try {
+          expect(() => old.prepareCollaborationCache(db)).toThrow("COLLAB_CACHE_UPGRADE_REQUIRED");
+        } finally {
+          db.close();
+        }
+        expect(await digest()).toBe(before);
+        continue;
+      }
+      const ids = store.db.prepare("SELECT id FROM sessions ORDER BY id").pluck().all() as string[];
+      if (mode === "crash") {
+        store.db.pragma(`journal_mode=${process.env.TAU_CACHE_RECOVERY_JOURNAL ?? "WAL"}`);
+        store.db.exec(recoverySchema);
+        let parts = 0;
+        store.db.function("cache_recovery_crash", () => {
+          if (++parts === 8) {
+            writeFileSync(
+              join(directory, "writer-killed.json"),
+              JSON.stringify({ phase: "recovery-part", parts, pid: process.pid })
+            );
+            process.kill(process.pid, "SIGKILL");
+          }
+          return 0;
+        });
+        store.db.exec(
+          "CREATE TRIGGER archive_crash BEFORE INSERT ON recovery_record_parts BEGIN SELECT cache_recovery_crash(); END;"
+        );
+        store.discard(ids[0], "crash");
+        throw new Error("进程中断未触发");
+      }
+      if (mode === "cross") {
+        const batches = store.db
+          .prepare("SELECT id FROM cache_recovery_batches WHERE status='pending'")
+          .all();
+        expect(batches.length).toBeGreaterThan(0);
+        for (const record of store.db
+          .prepare("SELECT table_name FROM recovery_records GROUP BY table_name")
+          .pluck()
+          .all() as string[])
+          expect(readCacheRecoveryPackets(store.db, record).length).toBeGreaterThan(0);
+      } else {
+        expect(ids.length).toBeGreaterThan(0);
+        if (mode === "recover") {
+          expect(store.db.prepare("SELECT * FROM cache_recovery_batches").all()).toEqual([]);
+          store.db.exec("DROP TRIGGER archive_crash");
+        } else {
+          store.db.exec(recoverySchema);
+          store.db.pragma("foreign_keys=ON");
+          store.db.exec(`CREATE TABLE archive_parent(id TEXT PRIMARY KEY);
+            CREATE TABLE archive_child(id TEXT REFERENCES archive_parent(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER archive_failure AFTER DELETE ON sessions BEGIN INSERT INTO archive_child VALUES('missing'); END;`);
+          expect(() => store.discard(ids[0], "failure")).toThrow(/FOREIGN KEY/);
+          expect(store.db.prepare("SELECT id FROM sessions ORDER BY id").pluck().all()).toEqual(
+            ids
+          );
+          expect(store.db.prepare("SELECT * FROM cache_recovery_batches").all()).toEqual([]);
+          await store.db.backup(join(directory, "failed.db"));
+          store.db.exec("DROP TRIGGER archive_failure");
+        }
+        for (const id of ids) store.discard(id, "retained-material");
+        expect(store.db.prepare("SELECT id FROM sessions").all()).toEqual([]);
+      }
+      store.db.close();
+    }
+  },
+  120_000
+);
 
 it.runIf(Boolean(process.env.TAU_CACHE_UPGRADE_FIXTURE))(
   "实际缓存隔离副本保全旧材料并支持跨绑定、失败和崩溃后重试",

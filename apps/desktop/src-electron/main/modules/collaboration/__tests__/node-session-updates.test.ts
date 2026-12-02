@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,9 +11,7 @@ import { NodeSessionUpdates } from "../node-session-updates";
 import { SqliteNodeSessionJournal } from "../../content-runtime/sqlite-node-session-journal";
 import { ContentLocalState } from "../content-local-state";
 import type { RuntimeSession } from "../types";
-
-const directory = (store: CollaborationLocalStore) =>
-  (store as unknown as { directory: string }).directory;
+import { readCacheRecoveryPackets } from "./cache-recovery.helpers";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -236,10 +234,9 @@ describe("协议 2 桌面增量接纳", () => {
     store.db.prepare("UPDATE sessions SET metadata='bad' WHERE id=?").run(session.info.id);
     expect(store.list().map(info => info.id)).toEqual(["healthy"]);
     expect(store.db.prepare("SELECT 1 FROM sessions WHERE id='document'").get()).toBeUndefined();
-    const discarded = join(directory(store), "discarded");
-    const [file] = readdirSync(discarded);
-    const backup = JSON.parse(readFileSync(join(discarded, file), "utf8"));
-    expect(backup).toMatchObject({ id: "document", metadata: "bad" });
-    expect(backup.state.length).toBeGreaterThan(0);
+    const [backup] = readCacheRecoveryPackets(store.db, "sessions");
+    expect(backup.id).toEqual({ type: "text", bytes: Uint8Array.from(Buffer.from("document")) });
+    expect(backup.metadata).toEqual({ type: "text", bytes: Uint8Array.from(Buffer.from("bad")) });
+    expect(backup.state.type).toBe("blob");
   });
 });

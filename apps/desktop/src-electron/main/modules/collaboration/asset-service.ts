@@ -180,6 +180,14 @@ export class CollaborationAssetService {
   }
 
   removeDocumentCache(documentId: string) {
+    if (
+      this.store.db
+        .prepare(
+          "SELECT 1 FROM cache_recovery_batches WHERE document_id=? AND status='pending' LIMIT 1"
+        )
+        .get(documentId)
+    )
+      return;
     if (this.store.get(`resource-backup:${documentId}`, false)) return;
     rmSync(this.documentCacheDirectory(documentId), { recursive: true, force: true });
   }

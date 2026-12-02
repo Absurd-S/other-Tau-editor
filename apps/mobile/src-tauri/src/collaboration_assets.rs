@@ -69,6 +69,32 @@ fn with_store<T>(
     run(&session_store(app)?)
 }
 
+fn release_cache_files(
+    db: &rusqlite::Connection,
+    document: &str,
+    directory: &Path,
+) -> Result<(), String> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let retained:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cache_recovery_batches WHERE document_id=?1 AND status='pending')",[document],|row|row.get(0)).map_err(|e|e.to_string())?;
+    if retained {
+        return Ok(());
+    }
+    tx.execute("DELETE FROM resources WHERE document_id=?1", [document])
+        .map_err(|e| e.to_string())?;
+    let prefix = format!("owner-image:{document}:");
+    tx.execute(
+        "DELETE FROM settings WHERE substr(key,1,?1)=?2",
+        params![prefix.chars().count(), prefix],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    if directory.exists() {
+        fs::remove_dir_all(directory).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn row(app: &AppHandle, document: &str, id: &str) -> Result<Option<Resource>, String> {
     with_store(app, |db| {
         db.query_row(
@@ -779,24 +805,10 @@ pub async fn collab_resource(
             .map_err(|e| e.to_string())
         }),
         AssetAction::Release => {
-            with_store(&app, |db| {
-                db.execute(
-                    "DELETE FROM resources WHERE document_id=?1",
-                    [&context.document_id],
-                )
-                .map_err(|e| e.to_string())?;
-                let prefix = format!("owner-image:{}:", context.document_id);
-                db.execute(
-                    "DELETE FROM settings WHERE substr(key,1,?1)=?2",
-                    params![prefix.chars().count(), prefix],
-                )
-                .map_err(|e| e.to_string())?;
-                Ok(())
-            })?;
             let directory = cache_directory(&app, &context.document_id)?;
-            if directory.exists() {
-                fs::remove_dir_all(directory).map_err(|e| e.to_string())?;
-            }
+            with_store(&app, |db| {
+                release_cache_files(db, &context.document_id, &directory)
+            })?;
             Ok(Value::Null)
         }
     }
@@ -806,6 +818,42 @@ pub async fn collab_resource(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn pending_recovery_holds_original_files_and_upload_metadata_until_resolved() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!(
+            "../../../../packages/db-schema/schema/collaboration.sql"
+        ))
+        .unwrap();
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("original.png"), b"original-resource-bytes").unwrap();
+        db.execute_batch("INSERT INTO cache_recovery_batches(id,document_id,reason) VALUES('batch','doc','retained');
+            INSERT INTO resources VALUES('asset','doc','original.png','image/png','original.png',0);
+            INSERT INTO settings VALUES('owner-image:doc:asset','retained');").unwrap();
+        release_cache_files(&db, "doc", &root).unwrap();
+        assert_eq!(
+            fs::read(root.join("original.png")).unwrap(),
+            b"original-resource-bytes"
+        );
+        assert_eq!(
+            db.query_row("SELECT uploaded FROM resources", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        db.execute("UPDATE cache_recovery_batches SET status='resolved'", [])
+            .unwrap();
+        release_cache_files(&db, "doc", &root).unwrap();
+        assert!(!root.exists());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM resources", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
 
     #[test]
     fn generic_mime_images_are_detected_from_bytes() {

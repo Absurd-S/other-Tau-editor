@@ -18,7 +18,7 @@ export function prepareCollaborationCache(db: Database.Database) {
   db.pragma("synchronous = FULL");
   db.transaction(() => {
     const previous = version(db);
-    if (previous < migration.version) {
+    if (previous < migration.digestBeforeVersion) {
       for (const index of migration.replaceIndexes) db.exec(`DROP INDEX IF EXISTS ${quote(index)}`);
       for (const { table, column, definition, digestOf } of migration.columns) {
         if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))

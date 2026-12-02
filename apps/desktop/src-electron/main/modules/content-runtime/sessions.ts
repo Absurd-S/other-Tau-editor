@@ -274,7 +274,7 @@ export function loadCached(
     }
     doc?.destroy();
     const reason = error instanceof Error ? error.message : "协作缓存无法打开";
-    console.warn(`[collaboration] 会话 ${id} 缓存无法打开，已备份并丢弃后重建`, error);
+    console.warn(`[collaboration] 会话 ${id} 缓存无法打开，正在保全完整恢复材料`, error);
     runtime.store.discard(id, reason);
     runtime.contentState?.db
       .prepare("DELETE FROM entity_holds WHERE holder=?")

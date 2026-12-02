@@ -31,6 +31,21 @@ function database(encoding = "UTF-8") {
 const archive = (db: Database.Database) =>
   new RecoveryRowStore(db, "library-origin", new Set(["old_values"]));
 
+it("缺少主状态但残留旧复制材料时拒绝旁路保全，原队列与用户行保留", () => {
+  const db = database();
+  db.exec(
+    "CREATE TABLE replica_old_queue(id INTEGER PRIMARY KEY,bytes BLOB); INSERT INTO replica_old_queue VALUES(1,x'0001ff'); INSERT INTO old_values(id,bytes) VALUES(1,x'0203');"
+  );
+  expect(() =>
+    archive(db).capture({ table: "old_values", key: [1n] }, "unresolved", "component")
+  ).toThrow("显式迁移");
+  expect(db.prepare("SELECT bytes FROM replica_old_queue").pluck().get()).toEqual(
+    Buffer.from([0, 1, 255])
+  );
+  expect(db.prepare("SELECT bytes FROM old_values").pluck().get()).toEqual(Buffer.from([2, 3]));
+  expect(db.prepare("SELECT id FROM recovery_records").all()).toEqual([]);
+});
+
 it("保全并还原整数极值、实数位型、坏 UTF8 文本和空值，不以 JSON number 或转码损坏原件", () => {
   const db = database();
   db.prepare(

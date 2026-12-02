@@ -30,3 +30,18 @@ CREATE TABLE IF NOT EXISTS node_views (
       );
       CREATE INDEX IF NOT EXISTS document_drafts_document ON document_drafts(document_id,baseline_id,epoch,applied);
 CREATE INDEX IF NOT EXISTS updates_hash ON updates(document_id,hash) WHERE hash IS NOT NULL;
+CREATE TABLE IF NOT EXISTS cache_recovery_batches (
+  id TEXT PRIMARY KEY NOT NULL,
+  document_id TEXT NOT NULL,
+  scope_kind TEXT NOT NULL DEFAULT 'document' CHECK(scope_kind IN ('document','workspace')),
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','resolved'))
+);
+CREATE INDEX IF NOT EXISTS cache_recovery_document ON cache_recovery_batches(document_id,status);
+CREATE TABLE IF NOT EXISTS cache_recovery_members (
+  batch_id TEXT NOT NULL REFERENCES cache_recovery_batches(id) ON DELETE RESTRICT,
+  position INTEGER NOT NULL,
+  record_id TEXT NOT NULL REFERENCES recovery_records(id) ON DELETE RESTRICT,
+  PRIMARY KEY(batch_id,position),
+  UNIQUE(batch_id,record_id)
+);

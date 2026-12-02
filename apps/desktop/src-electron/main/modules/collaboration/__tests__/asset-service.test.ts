@@ -60,6 +60,23 @@ function setup() {
 }
 
 describe("发起共享时的资源处理", () => {
+  it("待恢复材料仍持有原资源目录，清理活动会话不会删除原文件", async () => {
+    const { assets, store } = setup();
+    const reference = await assets.keepLocalFile(DOCUMENT, {
+      name: "recovery.png",
+      mime: "image/png",
+      bytes: new TextEncoder().encode("retained-original-bytes"),
+    });
+    const path = must(assets.resolveLocalFile(reference, DOCUMENT), "retained original file");
+    store.db
+      .prepare("INSERT INTO sessions(id,metadata,state) VALUES(?,?,?)")
+      .run(DOCUMENT, '{"id":"doc-1"}', Buffer.from([0, 0]));
+    store.discard(DOCUMENT, "recovery-material");
+    store.remove(DOCUMENT);
+    store.delete(`resource-backup:${DOCUMENT}`);
+    assets.removeDocumentCache(DOCUMENT);
+    expect(readFileSync(path, "utf8")).toBe("retained-original-bytes");
+  });
   it.each(["cached", "download"])(
     "通用 MIME 的 BMP 图片仍按作者配置补存且重连不重复：%s",
     async kind => {

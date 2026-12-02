@@ -89,6 +89,7 @@ export async function setup(
   let serverDate: number | undefined;
   const client = {
     identities: new Map([[host.serverUrl, owner]]),
+    hasIdentity: (url: string) => client.identities.has(url),
     identity: async () => owner,
     serverTime: () => {
       if (serverDate === undefined) throw new Error("缺少服务端时间");

@@ -1,0 +1,10 @@
+{
+  "excludedPrefixes": ["sqlite_", "recovery_", "cache_recovery_", "replica_"],
+  "allRows": ["settings"],
+  "scopes": {
+    "sessions": { "column": "id", "prefix": "" },
+    "entity_holds": { "column": "holder", "prefix": "document:" }
+  },
+  "documentColumn": "document_id",
+  "workspaceColumn": "workspace_id"
+}

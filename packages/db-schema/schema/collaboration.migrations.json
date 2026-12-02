@@ -1,5 +1,6 @@
 {
-  "version": 4,
+  "version": 5,
+  "digestBeforeVersion": 4,
   "columns": [
     { "table": "sessions", "column": "state_hash", "definition": "TEXT", "digestOf": "state" },
     { "table": "updates", "column": "hash", "definition": "TEXT", "digestOf": "state" }

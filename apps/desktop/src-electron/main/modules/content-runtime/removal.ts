@@ -1,8 +1,6 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { randomUUID } from "node:crypto";
 import { removeAwarenessStates } from "y-protocols/awareness";
 import databaseModule from "../database";
+import { archiveCacheWorkspace } from "../collaboration/cache-recovery";
 import { unregisterContentSession } from "../collaboration/content-sessions";
 import { sourceDraftKey } from "../collaboration/content-local-state";
 import { contentDemotionKey } from "./local-content-demotion";
@@ -65,12 +63,14 @@ export function discardRemoteSession(
 ) {
   const id = session.info.id;
   if (runtime.sessions.get(id) !== session) return;
+  runtime.store.db.transaction(() => {
+    if (session.dirty || session.cacheWriteFailed) runtime.store.compact(id, session.doc);
+    runtime.store.discard(id, reason);
+  })();
   for (const [viewId, view] of runtime.views)
     if (view.documentId === id) runtime.removeView(viewId);
   unregisterContentSession(session);
   session.provider?.destroy();
-  if (session.dirty) runtime.store.compact(id, session.doc);
-  runtime.store.discard(id, reason);
   session.awareness.destroy();
   session.doc.destroy();
   runtime.sessions.delete(id);
@@ -85,8 +85,10 @@ export function releaseReplacedSession(
 ) {
   const id = session.info.id;
   // 先保全原始材料，磁盘失败时保留仍可重试的旧会话和视图。
-  if (session.dirty || session.cacheWriteFailed) runtime.store.compact(id, session.doc);
-  runtime.store.discard(id, reason);
+  runtime.store.db.transaction(() => {
+    if (session.dirty || session.cacheWriteFailed) runtime.store.compact(id, session.doc);
+    runtime.store.discard(id, reason);
+  })();
   for (const [viewId, view] of runtime.views)
     if (view.documentId === id) runtime.removeView(viewId);
   unregisterContentSession(session);
@@ -106,40 +108,13 @@ export function releaseLibrary(runtime: ContentSessionRuntime, name: string): vo
     const inputs = runtime.store.db
       .prepare("SELECT * FROM input_drafts WHERE workspace_id IN (?,?)")
       .all(...names) as { view_id: string; node_id: string; field: string; applied: number }[];
-    const documents = runtime.store.db
-      .prepare("SELECT * FROM document_drafts WHERE workspace_id IN (?,?) AND applied=0")
-      .all(...names) as (Record<string, unknown> & { state: Buffer })[];
     const demotions = runtime.store.db
       .prepare(
         `SELECT key,value FROM settings WHERE key GLOB ? AND
            CASE WHEN json_valid(value) THEN json_extract(value, '$.info.source.databaseName') END IN (?,?)`
       )
       .all(contentDemotionKey("*"), ...names) as { key: string; value: string }[];
-    const readBase = runtime.store.db.prepare("SELECT value FROM settings WHERE key=?");
-    const pending = inputs
-      .filter(row => !row.applied)
-      .map(row => {
-        const key = sourceDraftKey(row.view_id, row.node_id, row.field);
-        const base = readBase.get(key) as { value: string } | undefined;
-        return { ...row, base: base?.value };
-      });
-    if (pending.length || documents.length || demotions.length) {
-      const directory = join(dirname(runtime.store.db.name), "discarded");
-      mkdirSync(directory, { recursive: true, mode: 0o700 });
-      writeFileSync(
-        join(directory, `${Date.now()}-${randomUUID()}-drafts.json`),
-        JSON.stringify({
-          workspace,
-          inputDrafts: pending,
-          documentDrafts: documents.map(({ state, ...row }) => ({
-            ...row,
-            state: state.toString("base64"),
-          })),
-          ...(demotions.length ? { demotions } : {}),
-        }),
-        { mode: 0o600, flush: true }
-      );
-    }
+    archiveCacheWorkspace(runtime.store.db, names, "资料库已被下载替换", demotions.length > 0);
     for (const row of inputs)
       runtime.store.delete(sourceDraftKey(row.view_id, row.node_id, row.field));
     for (const { key } of demotions) runtime.store.delete(key);
@@ -150,7 +125,11 @@ export function releaseLibrary(runtime: ContentSessionRuntime, name: string): vo
       "entity_holds",
       "migrations",
     ])
-      runtime.store.db.prepare(`DELETE FROM ${table} WHERE workspace_id IN (?,?)`).run(...names);
+      runtime.store.db
+        .prepare(
+          `DELETE FROM ${table} WHERE workspace_id IN (?,?)${table === "entity_holds" ? " AND holder NOT GLOB 'recovery:*'" : ""}`
+        )
+        .run(...names);
   })();
   const candidates = new Map(runtime.store.list().map(info => [info.id, info]));
   for (const session of runtime.sessions.values()) candidates.set(session.info.id, session.info);

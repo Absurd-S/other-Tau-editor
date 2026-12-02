@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { cleanup, host, resetAfterEach } from "./manager-node-document.mocks";
 import Database from "better-sqlite3";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
@@ -15,12 +15,14 @@ import {
 import { applyNodeTreeContent } from "@tau/editor-collab";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import schema from "@tau/db-schema/schema/main.sql?raw";
+import recoverySchema from "@tau/db-schema/schema/main/57_recovery_records.sql?raw";
 import { ContentDocumentTable } from "../../tables/content-document";
 import { ContentIdentityTable } from "../../tables/content-identity";
 import type { RuntimeSession } from "../types";
 import { unregisterContentSession } from "../content-sessions";
 import { sourceDraftKey } from "../content-local-state";
 import { setup } from "./manager-node-document.helpers";
+import { readCacheRecoveryPackets } from "./cache-recovery.helpers";
 import { preserveSessionCheckpoints } from "../../content-runtime/drain";
 import { LocalContentSource } from "../../content-runtime/local-content-source";
 import { must } from "../../../test-support";
@@ -297,15 +299,7 @@ describe("冷缓存恢复与资料库切换", () => {
   });
 
   it("冷缓存损坏时备份后丢弃，打开正文按主库重建", async () => {
-    const {
-      local,
-      localSessions,
-      localDirectory,
-      db,
-      localStore: store,
-      localId,
-      event,
-    } = await setup();
+    const { local, localSessions, db, localStore: store, localId, event } = await setup();
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const previous = must(localSessions.get(localId), "localSessions.get(localId)");
     unregisterContentSession(previous);
@@ -319,13 +313,12 @@ describe("冷缓存恢复与资料库切换", () => {
       must(localSessions.get(localId), "localSessions.get(localId)").doc.getText("title")
     ).toBeDefined();
     expect(() => store.load(localId)).not.toThrow();
-    expect(readdirSync(join(localDirectory, "discarded"))).toHaveLength(1);
+    expect(readCacheRecoveryPackets(store.db, "sessions")).toHaveLength(1);
     expect(ContentDocumentTable.read(db, 7)).not.toBeNull();
   });
 
   it("共享冷缓存损坏不阻断目录刷新，打开时并发复用远端快照重建", async () => {
-    const { runtime, sharedDirectory, local, localSessions, store, localId, event, server, owner } =
-      await setup();
+    const { runtime, local, localSessions, store, localId, event, server, owner } = await setup();
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const { documentId } = await runtime.createContent(event, 7);
     const boardRoom = server.store.create(owner.id, "board");
@@ -378,11 +371,11 @@ describe("冷缓存恢复与资料库切换", () => {
     expect(rebuilt.info.serverUrl).toBe("http://test");
     expect(rebuilt.info.source?.contentId).toBe(7);
     expect((runtime as unknown as { error?: string }).error).toBeUndefined();
-    expect(readdirSync(join(sharedDirectory, "discarded"))).toHaveLength(1);
+    expect(readCacheRecoveryPackets(runtime.store.db, "sessions")).toHaveLength(1);
   });
 
   it("共享会话遇到远端换代：备份旧缓存后按远端快照重建，不冻结", async () => {
-    const { runtime, sharedDirectory, store, event } = await setup();
+    const { runtime, store, event } = await setup();
     const { documentId } = await runtime.createContent(event, 7);
     const shared = must(
       runtime.content.sessions.get(documentId),
@@ -406,6 +399,18 @@ describe("冷缓存恢复与资料库切换", () => {
     // 重建后第二次对齐看到的是新会话自身的代次，恢复真实协议响应
     const protocol = vi.mocked(client.request);
     const send = vi.spyOn(runtime.content, "broadcast");
+    store.db.exec(recoverySchema);
+    store.db.exec(
+      "CREATE TRIGGER archive_failure BEFORE INSERT ON recovery_record_parts BEGIN SELECT RAISE(ABORT,'archive-fault'); END;"
+    );
+    const views = new Map(runtime.content.views);
+    await expect(sync.syncRemoteDocument("http://test", { ...shared.info })).rejects.toThrow(
+      "archive-fault"
+    );
+    expect(runtime.content.sessions.get(documentId)).toBe(shared);
+    expect(shared.doc.isDestroyed).toBe(false);
+    expect(runtime.content.views).toEqual(views);
+    store.db.exec("DROP TRIGGER archive_failure");
     await sync
       .syncRemoteDocument("http://test", { ...shared.info })
       .finally(() => protocol.mockRestore());
@@ -417,7 +422,7 @@ describe("冷缓存恢复与资料库切换", () => {
     expect(rebuilt.info.frozen).toBeFalsy();
     expect(rebuilt.info.remoteVersionAvailable).toBeFalsy();
     expect(rebuilt.info.source?.contentId).toBe(7);
-    expect(readdirSync(join(sharedDirectory, "discarded"))).toHaveLength(1);
+    expect(readCacheRecoveryPackets(runtime.store.db, "sessions")).toHaveLength(1);
     expect(
       store.db.prepare("SELECT count(*) AS count FROM sessions WHERE id=?").get(documentId)
     ).toEqual({ count: 1 });
@@ -504,14 +509,7 @@ describe("冷缓存恢复与资料库切换", () => {
   });
 
   it("整库被下载替换后丢弃本库的本地缓存，重开正文读新库内容", async () => {
-    const {
-      local,
-      localSessions,
-      localDirectory,
-      event,
-      localStore: store,
-      localId,
-    } = await setup();
+    const { local, localSessions, event, localStore: store, localId } = await setup();
     const drain = await local.drainDatabase({
       databaseName: "library",
       reason: "database-change",
@@ -544,22 +542,38 @@ describe("冷缓存恢复与资料库切换", () => {
         "entity_holds",
         "migrations",
       ])
-        expect(store.db.prepare(`SELECT DISTINCT workspace_id FROM ${table}`).all()).toEqual([
-          { workspace_id: "other.db" },
-        ]);
+        expect(
+          store.db
+            .prepare(
+              `SELECT DISTINCT workspace_id FROM ${table}${table === "entity_holds" ? " WHERE holder NOT GLOB 'recovery:*'" : ""}`
+            )
+            .all()
+        ).toEqual([{ workspace_id: "other.db" }]);
     }
-    const discarded = join(localDirectory, "discarded");
-    const archives = readdirSync(discarded).filter(file => file.endsWith("-drafts.json"));
-    expect(archives).toHaveLength(1);
-    const archived = JSON.parse(readFileSync(join(discarded, archives[0]), "utf8"));
-    expect(archived.inputDrafts).toEqual([
-      expect.objectContaining({ value: "旧草稿", base: JSON.stringify({ value: "草稿基线" }) }),
-      expect.objectContaining({ value: "旧草稿" }),
+    const inputs = readCacheRecoveryPackets(store.db, "input_drafts");
+    expect(inputs.map(row => row.value)).toEqual([
+      { type: "text", bytes: Uint8Array.from(Buffer.from("旧草稿")) },
+      { type: "text", bytes: Uint8Array.from(Buffer.from("旧草稿")) },
     ]);
-    expect(archived.documentDrafts).toEqual([
-      expect.objectContaining({ state: "AQ==" }),
-      expect.objectContaining({ state: "AQ==" }),
+    expect(readCacheRecoveryPackets(store.db, "document_drafts").map(row => row.state)).toEqual([
+      { type: "blob", bytes: Uint8Array.from([1]) },
+      { type: "blob", bytes: Uint8Array.from([1]) },
     ]);
+    expect(
+      readCacheRecoveryPackets(store.db, "settings").some(
+        row =>
+          row.key.type === "text" &&
+          Buffer.from(row.key.bytes).toString("utf8") ===
+            sourceDraftKey("library", "node", "text") &&
+          row.value.type === "text" &&
+          Buffer.from(row.value.bytes).toString("utf8") === JSON.stringify({ value: "草稿基线" })
+      )
+    ).toBe(true);
+    expect(
+      store.db
+        .prepare("SELECT DISTINCT entity_id FROM entity_holds WHERE holder GLOB 'recovery:*'")
+        .all()
+    ).toEqual([{ entity_id: "old-entity" }]);
     expect(localSessions.has(localId)).toBe(false);
     expect(store.list().some(session => session.id === localId)).toBe(false);
     const opened = await local.open(event, { contentId: 7 });
@@ -646,15 +660,7 @@ describe("冷缓存恢复与资料库切换", () => {
   });
 
   it("同步替换释放未加载的冷缓存，之后按新库重新打开", async () => {
-    const {
-      local,
-      localSessions,
-      localDirectory,
-      localAssets,
-      event,
-      localStore: store,
-      localId,
-    } = await setup();
+    const { local, localSessions, localAssets, event, localStore: store, localId } = await setup();
     const session = must(localSessions.get(localId), "localSessions.get(localId)");
     const image = await prepareContentContract("tau.image", {
       type: "image",
@@ -696,12 +702,10 @@ describe("冷缓存恢复与资料库切换", () => {
     await local.releaseLibrary("library");
     expect(store.list().some(info => info.id === localId)).toBe(false);
     expect(readFileSync(path, "utf8")).toBe("待保全的图片");
-    const discarded = join(localDirectory, "discarded");
     expect(
-      readdirSync(discarded).some(name => {
-        const archived = JSON.parse(readFileSync(join(discarded, name), "utf8"));
-        return archived.resources?.some((resource: { path: string }) => resource.path === path);
-      })
+      readCacheRecoveryPackets(store.db, "resources").some(
+        row => row.path.type === "text" && Buffer.from(row.path.bytes).toString("utf8") === path
+      )
     ).toBe(true);
     expect((await local.open(event, { contentId: 7 })).frozen).toBe(false);
     localAssets.removeDocumentCache(localId);
