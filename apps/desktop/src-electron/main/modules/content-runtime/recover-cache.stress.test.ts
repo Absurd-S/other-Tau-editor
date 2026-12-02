@@ -5,7 +5,8 @@ import { createHash } from "node:crypto";
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import type { CollaborationSession } from "@tau/collaboration";
+import { indexCacheRecoveryPage, type CollaborationSession } from "@tau/collaboration";
+import { SqliteCacheRecovery } from "../collaboration/cache-recovery-store";
 import { CollaborationLocalStore } from "../collaboration/local-store";
 import { ContentLocalState } from "../collaboration/content-local-state";
 import { NodeSessionUpdates } from "../collaboration/node-session-updates";
@@ -16,6 +17,54 @@ import { recoverContentDrafts } from "./recovery";
 import { promoteCacheDrafts } from "./promote-cache-drafts";
 
 afterEach(() => vi.restoreAllMocks());
+
+it.runIf(Boolean(process.env.TAU_CACHE_DISCOVERY_OUTPUT))(
+  "真实缓存原行按页建立桌面来源索引，冷重开不再读取已索引的原字节",
+  async () => {
+    const root = process.env.TAU_CACHE_DISCOVERY_OUTPUT;
+    if (!root) throw new Error("missing discovery root");
+    const directory = join(root, "real", "desktop");
+    const report = [];
+    for (const name of readdirSync(directory, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name)) {
+      let store = new CollaborationLocalStore(join(directory, name));
+      try {
+        const port = new SqliteCacheRecovery(store.db);
+        let after = "",
+          pages = 0;
+        while (process.env.TAU_CACHE_DISCOVERY_COLD !== "1") {
+          const page = await indexCacheRecoveryPage(port, after, 1, () => undefined);
+          pages++;
+          after = page.after;
+          if (!page.hasMore) break;
+        }
+        const rows = store.db
+          .prepare("SELECT * FROM cache_recovery_sources ORDER BY record_id")
+          .all();
+        expect(rows.length).toBeGreaterThan(0);
+        store.db.close();
+        store = new CollaborationLocalStore(join(directory, name));
+        const reopened = new SqliteCacheRecovery(store.db),
+          parts = vi.spyOn(reopened, "parts");
+        await indexCacheRecoveryPage(reopened, "", 4, () => undefined);
+        expect(parts).not.toHaveBeenCalled();
+        report.push({ case: name, pages, sources: rows.length });
+      } finally {
+        store.db.close();
+      }
+    }
+    expect(report.length).toBeGreaterThan(0);
+    writeFileSync(
+      join(
+        directory,
+        process.env.TAU_CACHE_DISCOVERY_COLD === "1" ? "cold-report.json" : "report.json"
+      ),
+      JSON.stringify(report, null, 2)
+    );
+  },
+  120_000
+);
 
 it.runIf(Boolean(process.env.TAU_CACHE_PROMOTION_PARITY))(
   "原生与桌面识别同一份旧草稿的原字节指纹，跨宿主重开不重复交接",

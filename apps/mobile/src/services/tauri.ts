@@ -1334,6 +1334,34 @@ export async function readLocalCachePreparationPage(
   return page;
 }
 
+export async function readLocalRecoveryPreparationPage(
+  context: import("./content-write-context").ContentWriteContext,
+  options: { after?: string; limit?: number } = {}
+) {
+  assertContentWriteContext(context);
+  const page = await trackedInvoke<{
+    entries: LocalCachePreparationEntry[];
+    after: string;
+    hasMore: boolean;
+  }>("collab_local_recovery_preparation_page", {
+    payload: {
+      expectedDatabaseName: context.database,
+      expectedGeneration: context.generation,
+      after: options.after ?? "",
+      limit: options.limit ?? 4,
+    },
+  });
+  assertContentWriteContext(context);
+  return page;
+}
+export function collabCacheRecoveryIndex(payload: {
+  batchId: string;
+  recordId: string;
+  source: import("@tau/collaboration").CacheRecoverySource;
+}) {
+  return trackedInvoke<void>("collab_cache_recovery_index", { payload });
+}
+
 export async function confirmPreparedContentCache(
   context: import("./content-write-context").ContentWriteContext,
   detail: ContentDetailResponse,

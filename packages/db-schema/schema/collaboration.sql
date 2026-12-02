@@ -68,3 +68,16 @@ CREATE TABLE IF NOT EXISTS cache_recovery_drafts (
   document_id TEXT NOT NULL,
   batch_id TEXT NOT NULL REFERENCES cache_recovery_batches(id) ON DELETE RESTRICT
 );
+
+CREATE TABLE IF NOT EXISTS cache_recovery_sources (
+  record_id TEXT PRIMARY KEY NOT NULL,
+  batch_id TEXT NOT NULL,
+  source_key TEXT NOT NULL,
+  library_source_id TEXT,
+  document_id TEXT,
+  created_at INTEGER,
+  FOREIGN KEY(batch_id,record_id) REFERENCES cache_recovery_members(batch_id,record_id) ON DELETE RESTRICT,
+  CHECK ((library_source_id IS NULL AND document_id IS NULL AND created_at IS NULL)
+    OR (library_source_id IS NOT NULL AND document_id IS NOT NULL AND created_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS cache_recovery_sources_library ON cache_recovery_sources(library_source_id,record_id);

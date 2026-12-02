@@ -21,7 +21,9 @@ use tauri::AppHandle;
 use crate::setting::resolve_app_dir;
 
 mod cache_adoption;
+mod cache_discovery;
 mod cache_drafts;
+pub use cache_discovery::*;
 pub use cache_drafts::*;
 mod cache_recovery;
 pub use cache_adoption::*;

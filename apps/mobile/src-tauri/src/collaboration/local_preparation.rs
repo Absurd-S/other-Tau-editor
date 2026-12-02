@@ -109,6 +109,136 @@ fn read_page(
     })
 }
 
+#[derive(Debug)]
+struct RecoveryCandidate {
+    record: String,
+    document: String,
+    birth: i64,
+}
+fn recovery_candidates(
+    conn: &Connection,
+    source: &str,
+    payload: &LocalCachePreparationPayload,
+) -> Result<(Vec<RecoveryCandidate>, bool), String> {
+    if payload.limit == 0 || payload.limit > 64 || payload.after.len() > 64 {
+        return Err("CONTENT_PREPARATION_INVALID: 原件分页超过预算".into());
+    }
+    let mut query=conn.prepare("SELECT s.record_id,s.document_id,s.created_at FROM cache_recovery_sources s JOIN cache_recovery_batches b ON b.id=s.batch_id WHERE s.library_source_id=?1 AND s.record_id>?2 AND b.status='pending' AND b.scope_kind='document' ORDER BY s.record_id LIMIT ?3").map_err(|e|e.to_string())?;
+    let mut rows = query
+        .query_map(params![source, payload.after, payload.limit + 1], |row| {
+            Ok(RecoveryCandidate {
+                record: row.get(0)?,
+                document: row.get(1)?,
+                birth: row.get(2)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    let has_more = rows.len() > payload.limit;
+    rows.truncate(payload.limit);
+    Ok((rows, has_more))
+}
+fn resolve_recovery_page(
+    main: &Connection,
+    payload: &LocalCachePreparationPayload,
+    source: &str,
+    rows: Vec<RecoveryCandidate>,
+    has_more: bool,
+) -> Result<LocalCachePreparationPage, String> {
+    if database::history_generation(main)? != payload.expected_generation {
+        return Err("DATABASE_REPLACED: 原件发现上下文已失效".into());
+    }
+    let current: String = main
+        .query_row(
+            "SELECT source_id FROM library_identity WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if current != source {
+        return Err("CONTENT_SOURCE_CONFLICT: 原件发现资料库已变化".into());
+    }
+    let after = rows
+        .last()
+        .map(|row| row.record.clone())
+        .unwrap_or_else(|| payload.after.clone());
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut query = main
+        .prepare(include_str!(
+            "../../../../../packages/db-schema/schema/collaboration-recovery-target.sql"
+        ))
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let content: Option<i64> = query
+            .query_row(params![row.document, row.birth, source], |record| {
+                record.get(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(content_id) = content {
+            if content_id <= 0 || content_id > 9007199254740991 || !seen.insert(content_id) {
+                continue;
+            }
+            entries.push(LocalCachePreparationEntry {
+                cache_id: format!(
+                    "local:{}:{}:{}",
+                    source, row.document, payload.expected_generation
+                ),
+                content_id,
+                library_source_id: source.into(),
+                document_id: row.document,
+                created_at: row.birth,
+            });
+        }
+    }
+    Ok(LocalCachePreparationPage {
+        entries,
+        after,
+        has_more,
+    })
+}
+#[cfg(test)]
+pub(super) fn recovery_page(
+    cache: &Connection,
+    main: &Connection,
+    payload: &LocalCachePreparationPayload,
+) -> Result<LocalCachePreparationPage, String> {
+    let source: String = main
+        .query_row(
+            "SELECT source_id FROM library_identity WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let (rows, has_more) = recovery_candidates(cache, &source, payload)?;
+    resolve_recovery_page(main, payload, &source, rows, has_more)
+}
+#[tauri::command]
+pub fn collab_local_recovery_preparation_page(
+    app: AppHandle,
+    payload: LocalCachePreparationPayload,
+) -> Result<LocalCachePreparationPage, String> {
+    let source = database::content_preparation_scope(
+        &app,
+        &payload.expected_database_name,
+        &payload.expected_generation,
+    )?;
+    let (rows, has_more) = {
+        let _lock = CACHE_WRITE_LOCK.lock().map_err(|_| "缓存保存锁不可用")?;
+        recovery_candidates(&session_store(&app)?, &source, &payload)?
+    };
+    let mut main = database::open_active_database(&app)?;
+    if main.database_name() != payload.expected_database_name {
+        return Err("DATABASE_REPLACED: 原件发现资料库已切换".into());
+    }
+    let tx = main.transaction().map_err(|e| e.to_string())?;
+    let page = resolve_recovery_page(&tx, &payload, &source, rows, has_more)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(page)
+}
+
 #[tauri::command]
 pub fn collab_cache_confirm_prepared(
     app: AppHandle,

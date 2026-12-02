@@ -9,8 +9,8 @@ import { LocalContentCheckpoint } from "../local-content-checkpoint";
 import { localContentNative } from "./content-state-native";
 import type { ContentDetailResponse } from "../../types";
 import * as Y from "yjs";
-import { NodeTree, readDocumentIdentity } from "@tau/collaboration";
-import { recoverNativeCache } from "../cache-recovery";
+import { NodeTree, readDocumentIdentity, indexCacheRecoveryPage } from "@tau/collaboration";
+import { recoverNativeCache, NativeCacheRecovery } from "../cache-recovery";
 import type { CachedContentSession } from "../tauri";
 import {
   nativeCachePort,
@@ -27,6 +27,10 @@ const io = vi.hoisted(() => ({
   losePromotionAck: false,
 }));
 vi.mock("../tauri", () => ({
+  collabCacheRecoveryIndex: async (payload: unknown) => {
+    if (!io.port) throw new Error("no native cache");
+    return io.port.request({ action: "index", payload });
+  },
   collabCacheRecoveryRead: async (payload: Record<string, unknown>) => {
     if (!io.port) throw new Error("no native cache");
     return io.port.request({ action: "read", payload });
@@ -108,6 +112,82 @@ async function fixture(
   return { ...f, recover };
 }
 const run = it.runIf(Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN));
+run("只剩原行时按稳定正文和出生定位当前编号，改名与旧编号不影响恢复发现", async () => {
+  const f = await fixture("关闭正文的源码", false, true, false);
+  expect(f.read("SELECT id FROM sessions")).toEqual([]);
+  await f.port.request({
+    action: "mainSQL",
+    sql: "PRAGMA foreign_keys=ON; BEGIN; PRAGMA defer_foreign_keys=ON;UPDATE contents SET id=19 WHERE id=7;UPDATE content_documents SET content_id=19 WHERE content_id=7;COMMIT;",
+  });
+  const port = new NativeCacheRecovery();
+  await indexCacheRecoveryPage(port, "", 4, () => undefined);
+  const payload = {
+    expectedDatabaseName: "renamed",
+    expectedGeneration: "generation",
+    after: "",
+    limit: 4,
+  };
+  const page = await f.port.request<{ entries: { contentId: number; cacheId: string }[] }>({
+    action: "discoveryPage",
+    payload,
+  });
+  expect(page.entries).toMatchObject([{ contentId: 19, cacheId: f.metadata.id }]);
+  if (!f.metadata.source) throw new Error("source missing");
+  f.metadata.source.databaseName = "renamed";
+  f.metadata.source.contentId = 19;
+  await f.recover();
+  expect(code(f.doc)).toBe("关闭正文的源码");
+  await f.port.request({
+    action: "mainSQL",
+    sql: "UPDATE contents SET create_time=2 WHERE id=19;",
+  });
+  expect(
+    (await f.port.request<{ entries: unknown[] }>({ action: "discoveryPage", payload })).entries
+  ).toEqual([]);
+  await expect(
+    f.port.request({
+      action: "discoveryPage",
+      payload: { ...payload, expectedGeneration: "replaced" },
+    })
+  ).rejects.toThrow("DATABASE_REPLACED");
+});
+run("来源索引COMMIT失败保全原包，提交丢确认后重试不再读取未变化原字节", async () => {
+  const f = await fixture();
+  const originals = f.read("SELECT * FROM recovery_record_parts ORDER BY record_id,part_index");
+  await f.port.request({
+    action: "sql",
+    sql: "CREATE TABLE discovery_fault_parent(id TEXT PRIMARY KEY);CREATE TABLE discovery_fault_child(id TEXT REFERENCES discovery_fault_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_discovery AFTER INSERT ON cache_recovery_sources BEGIN INSERT INTO discovery_fault_child VALUES('missing');END;",
+  });
+  await expect(
+    indexCacheRecoveryPage(new NativeCacheRecovery(), "", 4, () => undefined)
+  ).rejects.toThrow("FOREIGN KEY");
+  expect(f.read("SELECT * FROM cache_recovery_sources")).toEqual([]);
+  expect(f.read("SELECT * FROM recovery_record_parts ORDER BY record_id,part_index")).toEqual(
+    originals
+  );
+  await f.port.request({ action: "sql", sql: "DROP TRIGGER fail_discovery;" });
+  const port = new NativeCacheRecovery(),
+    index = port.index.bind(port);
+  vi.spyOn(port, "index").mockImplementationOnce(async (...args) => {
+    await index(...args);
+    throw new Error("lost index acknowledgement");
+  });
+  await expect(indexCacheRecoveryPage(port, "", 4, () => undefined)).rejects.toThrow(
+    "lost index acknowledgement"
+  );
+  const reads = vi.spyOn(f.port, "request");
+  await indexCacheRecoveryPage(new NativeCacheRecovery(), "", 4, () => undefined);
+  expect(
+    reads.mock.calls.filter(
+      ([input]) =>
+        input.action === "read" && (input.payload as { action?: string })?.action === "parts"
+    )
+  ).toEqual([]);
+  expect(f.read("SELECT * FROM recovery_record_parts ORDER BY record_id,part_index")).toEqual(
+    originals
+  );
+});
+
 for (const archived of [false, true])
   run(
     `${archived ? "已归档" : "活动"}旧稿在两个编辑视图都退出前不转换纯文本`,

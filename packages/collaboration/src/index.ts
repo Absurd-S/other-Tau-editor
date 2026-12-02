@@ -36,6 +36,7 @@ export * from "./scoped-content-edit";
 export * from "./document-sync";
 export * from "./document-history";
 export * from "./cache-recovery";
+export * from "./cache-recovery-discovery";
 export * from "./document-history-edit";
 export * from "./history-resources";
 export { mapContractDocumentResources } from "./contract-resource-map";

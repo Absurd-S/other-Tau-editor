@@ -13,6 +13,8 @@ import {
   type CacheRecoveryMaterial,
   type CacheRecoveryPage,
   type CacheRecoveryPort,
+  type CacheRecoveryDiscoveryPort,
+  type CacheRecoverySource,
 } from "@tau/collaboration";
 import * as tauri from "./tauri";
 import { matchingInputDrafts, nodeRetentions } from "../features/collaboration/core/retention";
@@ -20,7 +22,7 @@ import { parseInvokeError } from "./errors";
 import { hasCacheDraftViews } from "./cache-draft-views";
 
 const PAGE_BYTES = 16 * 16 * 1024;
-export class NativeCacheRecovery implements CacheRecoveryPort {
+export class NativeCacheRecovery implements CacheRecoveryPort, CacheRecoveryDiscoveryPort {
   private readonly settings = new Map<string, string>();
   private async read<T>(payload: Record<string, unknown>): Promise<T> {
     try {
@@ -30,6 +32,20 @@ export class NativeCacheRecovery implements CacheRecoveryPort {
         throw new CacheRecoveryMaterialError("本机恢复原件损坏");
       throw error;
     }
+  }
+  unindexed(after: string, limit: number) {
+    return this.read<CacheRecoveryPage<CacheRecoveryMaterial>>({
+      action: "discovery",
+      after,
+      limit,
+    });
+  }
+  async index(material: CacheRecoveryMaterial, source: CacheRecoverySource) {
+    await tauri.collabCacheRecoveryIndex({
+      batchId: material.batchId,
+      recordId: material.id,
+      source,
+    });
   }
   pending(documentId: string) {
     return this.read<boolean>({ action: "pending", documentId });

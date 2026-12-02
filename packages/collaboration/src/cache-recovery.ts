@@ -140,9 +140,10 @@ const fields: Record<string, ReadonlySet<string>> = {
 
 /** 未解释的旧列只流式校验原件，不把整个原行载入内存。 */
 export async function readCacheRecoveryMaterial(
-  port: CacheRecoveryPort,
+  port: Pick<CacheRecoveryPort, "parts">,
   material: CacheRecoveryMaterial,
-  check: () => void
+  check: () => void,
+  selected?: ReadonlySet<string>
 ): Promise<Row> {
   if (
     !Number.isSafeInteger(material.bytes) ||
@@ -151,7 +152,7 @@ export async function readCacheRecoveryMaterial(
     material.parts !== Math.ceil(material.bytes / RECOVERY_PART_BYTES)
   )
     invalid("缓存恢复材料长度无效");
-  const wanted = fields[material.table];
+  const wanted = selected ?? fields[material.table];
   if (!wanted) invalid("缓存恢复材料类型尚未接管");
   const hash = sha256.create();
   let prefix = new Uint8Array(),

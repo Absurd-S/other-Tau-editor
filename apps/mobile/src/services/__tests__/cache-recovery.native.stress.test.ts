@@ -2,17 +2,18 @@
 import { expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { join, resolve } from "node:path";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import * as Y from "yjs";
 import {
+  indexCacheRecoveryPage,
   base64ToBytes,
   bytesToBase64,
   readDocumentIdentity,
   readNodeDocument,
 } from "@tau/collaboration";
 import type { CachedContentSession } from "../tauri";
-import { recoverNativeCache } from "../cache-recovery";
+import { recoverNativeCache, NativeCacheRecovery } from "../cache-recovery";
 import { nativeCachePort, nativeCacheFixture } from "./cache-recovery.native-ports";
 
 const io = vi.hoisted(() => ({
@@ -22,6 +23,10 @@ const io = vi.hoisted(() => ({
   crashPromotionAfter: false,
 }));
 vi.mock("../tauri", () => ({
+  collabCacheRecoveryIndex: async (payload: unknown) => {
+    if (!io.port) throw new Error("missing native port");
+    return io.port.request({ action: "index", payload });
+  },
   collabCacheRecoveryRead: async (payload: Record<string, unknown>) => {
     if (!io.port) throw new Error("missing native port");
     return io.port.request({ action: "read", payload });
@@ -56,6 +61,59 @@ vi.mock("../tauri", () => ({
     });
   },
 }));
+it.runIf(
+  Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN && process.env.TAU_CACHE_DISCOVERY_OUTPUT)
+)(
+  "真实缓存原行经Rust端口建立来源索引，重开后不重复读取已索引的原字节",
+  async () => {
+    const root = process.env.TAU_CACHE_DISCOVERY_OUTPUT;
+    if (!root) throw new Error("missing discovery root");
+    const directory = join(root, "real", "native"),
+      report = [];
+    for (const name of readdirSync(directory, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name)) {
+      let port = nativeCachePort(join(directory, name));
+      io.port = port;
+      try {
+        const access = new NativeCacheRecovery();
+        let after = "",
+          pages = 0;
+        while (process.env.TAU_CACHE_DISCOVERY_COLD !== "1") {
+          const page = await indexCacheRecoveryPage(access, after, 1, () => undefined);
+          pages++;
+          after = page.after;
+          if (!page.hasMore) break;
+        }
+        const db = new DatabaseSync(join(directory, name, "collaboration.db"), { readOnly: true });
+        const rows = db.prepare("SELECT * FROM cache_recovery_sources ORDER BY record_id").all();
+        db.close();
+        expect(rows.length).toBeGreaterThan(0);
+        await port.close();
+        port = nativeCachePort(join(directory, name));
+        io.port = port;
+        const reopened = new NativeCacheRecovery(),
+          parts = vi.spyOn(reopened, "parts");
+        await indexCacheRecoveryPage(reopened, "", 4, () => undefined);
+        expect(parts).not.toHaveBeenCalled();
+        report.push({ case: name, pages, sources: rows.length });
+      } finally {
+        await port.close();
+        io.port = undefined;
+      }
+    }
+    expect(report.length).toBeGreaterThan(0);
+    writeFileSync(
+      join(
+        directory,
+        process.env.TAU_CACHE_DISCOVERY_COLD === "1" ? "cold-report.json" : "report.json"
+      ),
+      JSON.stringify(report, null, 2)
+    );
+  },
+  120_000
+);
+
 const literal = (value: unknown) => "'" + String(value).replaceAll("'", "''") + "'";
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 it.runIf(

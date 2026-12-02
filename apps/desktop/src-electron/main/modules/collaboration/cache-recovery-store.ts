@@ -12,6 +12,8 @@ import {
   type CacheRecoveryAdoption,
   type CacheRecoveryAdoptionWrite,
   type CollaborationSession,
+  type CacheRecoverySource,
+  type CacheRecoveryDiscoveryPort,
 } from "@tau/collaboration";
 
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -19,7 +21,7 @@ const columns = `r.id,r.component_id AS batchId,r.table_name AS "table",r.source
   r.reason_code AS reason,r.byte_length AS bytes,r.part_count AS parts`;
 
 /** 只提供保全原件和原子接纳回执，不能释放恢复持有。 */
-export class SqliteCacheRecovery implements CacheRecoveryPort {
+export class SqliteCacheRecovery implements CacheRecoveryPort, CacheRecoveryDiscoveryPort {
   constructor(private readonly db: Database.Database) {}
 
   hasMaterials(info: CollaborationSession, doc: Y.Doc): boolean {
@@ -39,6 +41,63 @@ export class SqliteCacheRecovery implements CacheRecoveryPort {
         )
         .get(cacheRecoverySourceKey(info), identity.baselineId, identity.epoch)
     );
+  }
+
+  async unindexed(after: string, limit: number) {
+    if (
+      !this.db
+        .prepare(
+          "SELECT 1 FROM cache_recovery_batches WHERE status='pending' AND scope_kind='document' LIMIT 1"
+        )
+        .get()
+    )
+      return { entries: [], after, hasMore: false };
+    const entries = this.db
+      .prepare(`SELECT ${columns} FROM cache_recovery_members m
+      JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id
+      LEFT JOIN cache_recovery_sources s ON s.record_id=r.id
+      WHERE b.status='pending' AND b.scope_kind='document' AND r.table_name='sessions'
+      AND r.component_id=m.batch_id AND s.record_id IS NULL AND r.id>? ORDER BY r.id LIMIT ?`)
+      .all(after, limit + 1) as CacheRecoveryMaterial[];
+    const hasMore = entries.length > limit;
+    entries.length = Math.min(entries.length, limit);
+    return { entries, after: entries.at(-1)?.id ?? after, hasMore };
+  }
+  async index(material: CacheRecoveryMaterial, source: CacheRecoverySource) {
+    this.db
+      .transaction(() => {
+        const member = this.db
+          .prepare(`SELECT 1 FROM cache_recovery_members m
+        JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id
+        WHERE m.batch_id=? AND m.record_id=? AND r.table_name='sessions' AND r.component_id=m.batch_id
+        AND b.status='pending' AND b.scope_kind='document'`)
+          .get(material.batchId, material.id);
+        if (!member) throw new Error("缓存来源索引的原件已变化");
+        this.db
+          .prepare(`INSERT INTO cache_recovery_sources(record_id,batch_id,source_key,library_source_id,document_id,created_at)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(record_id) DO NOTHING`)
+          .run(
+            material.id,
+            material.batchId,
+            source.sourceKey,
+            source.librarySourceId,
+            source.documentId,
+            source.createdAt
+          );
+        const stored = this.db
+          .prepare(`SELECT source_key AS sourceKey,library_source_id AS librarySourceId,
+        document_id AS documentId,created_at AS createdAt FROM cache_recovery_sources WHERE record_id=?`)
+          .get(material.id) as CacheRecoverySource | undefined;
+        if (
+          !stored ||
+          stored.sourceKey !== source.sourceKey ||
+          stored.librarySourceId !== source.librarySourceId ||
+          stored.documentId !== source.documentId ||
+          stored.createdAt !== source.createdAt
+        )
+          throw new Error("缓存来源索引与原件冲突");
+      })
+      .immediate();
   }
 
   async batches(_cacheId: string, _sourceKey: string, after: string) {

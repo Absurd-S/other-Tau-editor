@@ -44,6 +44,7 @@ const io = vi.hoisted(() => ({
   beforeSave: undefined as ((id: number) => void) | undefined,
   page: vi.fn(),
   cachePage: vi.fn(),
+  recoveryPage: vi.fn(),
   beforeConfirm: undefined as (() => void) | undefined,
   history: vi.fn(),
 }));
@@ -92,6 +93,7 @@ vi.mock("../tauri", () => ({
   },
   readContentPreparationPage: (...args: unknown[]) => io.page(...args),
   readLocalCachePreparationPage: (...args: unknown[]) => io.cachePage(...args),
+  readLocalRecoveryPreparationPage: (...args: unknown[]) => io.recoveryPage(...args),
   confirmPreparedContentCache: async (
     _context: unknown,
     detail: ContentDetailResponse,
@@ -117,7 +119,8 @@ vi.mock("../tauri", () => ({
     }
     return true;
   },
-  collabCacheRecoveryRead: async () => false,
+  collabCacheRecoveryRead: async (payload: { action: string; after: string }) =>
+    payload.action === "discovery" ? { entries: [], after: payload.after, hasMore: false } : false,
   collabReadCache: async (id: string) => {
     await io.beforeRead?.();
     return structuredClone(io.caches.get(id) ?? null);
@@ -139,6 +142,8 @@ beforeEach(() => {
   io.afterSave = undefined;
   io.beforeSave = undefined;
   io.page.mockReset();
+  io.recoveryPage.mockReset();
+  io.recoveryPage.mockResolvedValue({ entries: [], after: "", hasMore: false });
   io.cachePage.mockReset();
   io.cachePage.mockResolvedValue({ entries: [], after: "", hasMore: false });
   io.beforeConfirm = undefined;
@@ -520,6 +525,25 @@ it("丢失提交回执后可重新读取准备，不重复正文或确认缓存�
   });
   expect(await native.load(7)).toEqual(committed);
   expect(io.caches).toEqual(before);
+});
+
+it("原件来源分页独立推进，同轮重复候选只按当前正文准备一次", async () => {
+  const { doc, head } = await fixture(),
+    id = cache(doc, head),
+    entry = cacheEntry(id);
+  io.page.mockResolvedValue({ contentIds: [], after: 0, hasMore: false });
+  io.cachePage.mockResolvedValue({ entries: [entry], after: id, hasMore: false });
+  io.recoveryPage
+    .mockResolvedValueOnce({ entries: [entry], after: "old-record", hasMore: true })
+    .mockResolvedValue({ entries: [], after: "old-record", hasMore: false });
+  const worker = new LocalContentPreparation(),
+    first = await worker.flush(context);
+  expect(first).toHaveLength(1);
+  expect(first[0]).toMatchObject({ contentId: 7, status: "prepared", pending: false });
+  io.cachePage.mockResolvedValue({ entries: [], after: "", hasMore: false });
+  expect(await worker.flush(context)).toEqual([]);
+  expect(io.recoveryPage.mock.calls[1]?.[1]).toMatchObject({ after: "old-record" });
+  expect(await savedText()).toEqual({ text: "原文", title: "原始标题" });
 });
 
 it("只有缓存输入的关闭正文也会被发现，保存后退出待处理队列", async () => {

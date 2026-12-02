@@ -37,6 +37,10 @@ fn record_id(id: &str) -> Result<(), String> {
     rename_all_fields = "camelCase"
 )]
 pub enum CacheRecoveryRead {
+    Discovery {
+        after: String,
+        limit: usize,
+    },
     Batches {
         after: String,
     },
@@ -126,6 +130,7 @@ fn material_error(reason: String) -> String {
 
 pub(super) fn read(conn: &Connection, payload: CacheRecoveryRead) -> Result<Value, String> {
     match payload {
+        CacheRecoveryRead::Discovery{after,limit} => super::cache_discovery::unindexed(conn,&after,limit),
         CacheRecoveryRead::InputSequence{document_id,baseline_id,epoch,view,node,field} => {
             for value in [&document_id,&baseline_id,&view,&node,&field] {session_id(value).map_err(corrupt)?;}
             if epoch<0 {return Err(corrupt("草稿代次无效"));}
@@ -673,6 +678,17 @@ mod tests {
                     &cache,
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?,
                 ),
+                "discoveryPage" => super::super::local_preparation::recovery_page(
+                    &cache,
+                    main.as_ref().ok_or("missing main")?,
+                    &serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?,
+                )
+                .and_then(|value| serde_json::to_value(value).map_err(|e| e.to_string())),
+                "index" => super::super::cache_discovery::index(
+                    &mut cache,
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?,
+                )
+                .map(|_| Value::Null),
                 "cache" => super::super::read_cache(
                     &mut cache,
                     input["id"].as_str().ok_or("missing cache")?,

@@ -3,6 +3,7 @@ import { scheduleIdleClose } from "./removal";
 import { recoverContentDrafts } from "./recovery";
 import { prepareContentHistory } from "./prepare-history";
 import databaseModule from "../database";
+import { ClosedCacheRecoveryDiscovery } from "./cache-recovery-discovery";
 
 export type ContentPreparationResult =
   | {
@@ -207,6 +208,8 @@ export class PendingContentPreparation {
   private nextLibrary = 0;
   private task?: ReturnType<typeof prepareContentPage>;
 
+  private recovery?: ClosedCacheRecoveryDiscovery;
+
   constructor(private readonly runtime: ContentSessionRuntime) {}
 
   flush(
@@ -219,23 +222,46 @@ export class PendingContentPreparation {
     const library = libraries[this.nextLibrary % libraries.length];
     this.nextLibrary = (this.nextLibrary + 1) % libraries.length;
     const [name, db] = library;
-    const task = this.runtime
-      .prepareContentPage(
+    const recovery = (this.recovery ??= new ClosedCacheRecoveryDiscovery(this.runtime.store));
+    const active = this.runtime.lifecycle.guard({ databaseName: name });
+    const check = () => {
+      this.runtime.databaseForEvent({ db, name });
+      active();
+    };
+    const task = (async () => {
+      await recovery.index(check);
+      check();
+      const page = await this.runtime.prepareContentPage(
         { db, name },
         {
           pendingOnly: true,
           includeUnprepared: includeUnprepared(name),
           after: this.cursors.get(db),
           limit: 8,
+          check,
         }
-      )
-      .then(page => {
-        this.cursors.set(db, page.hasMore ? page.after : 0);
-        return page;
-      })
-      .finally(() => {
-        this.task = undefined;
-      });
+      );
+      check();
+      const prepared = new Set(page.results.map(result => result.contentId));
+      for (const contentId of recovery.page(db)) {
+        check();
+        if (prepared.has(contentId)) continue;
+        try {
+          page.results.push(await this.runtime.prepareContent({ db, name }, contentId, check));
+        } catch (error) {
+          check();
+          page.results.push({
+            status: "failed",
+            contentId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      this.cursors.set(db, page.hasMore ? page.after : 0);
+      return page;
+    })().finally(() => {
+      this.task = undefined;
+    });
     this.task = task;
     return task;
   }

@@ -1,4 +1,6 @@
 import * as tauri from "./tauri";
+import { indexCacheRecoveryPage } from "@tau/collaboration";
+import { NativeCacheRecovery } from "./cache-recovery";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
 import { hasContentWriters, flushContentWriters } from "./contentWriteCoordinator";
 import { flushRetiredLocalContent } from "./localContentRetirement";
@@ -158,6 +160,8 @@ export async function prepareLocalContent(
 export class LocalContentPreparation {
   private after = 0;
   private cacheAfter = "";
+  private recoveryAfter = "";
+  private discoveryAfter = "";
   private context = "";
   private stopped = false;
   private task?: Promise<ContentPreparationResult[]>;
@@ -180,7 +184,15 @@ export class LocalContentPreparation {
         this.context = key;
         this.after = 0;
         this.cacheAfter = "";
+        this.recoveryAfter = "";
       }
+      const indexed = await indexCacheRecoveryPage(
+        new NativeCacheRecovery(),
+        this.discoveryAfter,
+        4,
+        check
+      );
+      this.discoveryAfter = indexed.hasMore ? indexed.after : "";
       const page = await tauri.readContentPreparationPage(context, {
         after: this.after,
         pendingOnly: true,
@@ -189,6 +201,11 @@ export class LocalContentPreparation {
       check();
       const cachePage = await tauri.readLocalCachePreparationPage(context, {
         after: this.cacheAfter,
+        limit: 4,
+      });
+      check();
+      const recoveryPage = await tauri.readLocalRecoveryPreparationPage(context, {
+        after: this.recoveryAfter,
         limit: 4,
       });
       check();
@@ -209,11 +226,12 @@ export class LocalContentPreparation {
       const prepared = new Set(
         results.filter(result => result.status !== "failed").map(result => result.cacheId)
       );
-      for (const entry of cachePage.entries) {
+      for (const entry of [...cachePage.entries, ...recoveryPage.entries]) {
         check();
         if (prepared.has(entry.cacheId)) continue;
         try {
           results.push(await prepareLocalContent(entry.contentId, context, check, entry));
+          prepared.add(entry.cacheId);
         } catch (error) {
           check();
           results.push({
@@ -226,6 +244,7 @@ export class LocalContentPreparation {
       }
       this.after = page.hasMore ? page.after : 0;
       this.cacheAfter = cachePage.hasMore ? cachePage.after : "";
+      this.recoveryAfter = recoveryPage.hasMore ? recoveryPage.after : "";
       return results;
     })().finally(() => {
       this.task = undefined;
