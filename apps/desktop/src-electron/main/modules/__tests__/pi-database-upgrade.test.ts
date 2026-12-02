@@ -1,8 +1,17 @@
 import MAIN_SCHEMA_SQL from "@tau/db-schema/schema/main.sql?raw";
 import { beforeAll, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { installDatabaseDownload } from "../database-download";
 import { must } from "../../test-support";
@@ -472,42 +481,485 @@ it.skipIf(process.env.TAU_DATABASE_RECONNECT_STRESS !== "1")(
   120_000
 );
 
-it("普通开库在结构整理前拒绝无登记旧捕获材料，原库文件和未确认分片逐字节保全", async () => {
-  paths.root = mkdtempSync(join(tmpdir(), "replica-opening-guard-"));
-  const file = join(paths.root, "data.db"),
-    original = new Database(file);
-  original.exec(MAIN_SCHEMA_SQL);
-  original.exec("INSERT INTO library_identity VALUES(1,'old-library','baseline',NULL,1)");
-  original
-    .prepare("INSERT INTO replica_capture_batches VALUES(1,'unconfirmed','{}',1,1,?)")
-    .run("c".repeat(64));
-  original.prepare("INSERT INTO replica_capture_parts VALUES(1,0,x'01',?)").run("c".repeat(64));
-  original.close();
-  await registerLibraries(["data.db"]);
-  const before = readFileSync(file);
-  const { default: database } = await import("../database");
-  try {
-    await expect(database.openDatabase("data.db", "maintenance")).rejects.toThrow(
-      "REPLICA_REGISTRATION_MIGRATION_REQUIRED"
-    );
-    expect(readFileSync(file).equals(before)).toBe(true);
-    expect(database.getDatabase("data.db")).toBeUndefined();
-    expect(existsSync(join(paths.root, "plugin-secrets.sqlite"))).toBe(false);
-    const verify = new Database(file, { readonly: true });
-    try {
-      expect(
-        verify.prepare("SELECT transaction_id FROM replica_capture_batches").pluck().get()
-      ).toBe("unconfirmed");
-      expect(verify.prepare("SELECT bytes FROM replica_capture_parts").pluck().get()).toEqual(
-        Buffer.from([1])
-      );
-      expect(verify.pragma("integrity_check", { simple: true })).toBe("ok");
-    } finally {
-      verify.close();
+it.each(["open", "close", "replace", "reconnect"])(
+  "%s在整理或历史归档前拒绝旧捕获材料，原库和本机代次保全",
+  async action => {
+    const material = process.env.TAU_REPLICA_GUARD_COPY;
+    paths.root = material
+      ? resolve("../../output/replica-business/closed-guard", randomUUID())
+      : mkdtempSync(join(tmpdir(), "replica-opening-guard-"));
+    mkdirSync(paths.root, { recursive: true });
+    const file = join(paths.root, "data.db");
+    if (material) copyFileSync(material, file);
+    const original = new Database(file);
+    if (!material) {
+      original.exec(MAIN_SCHEMA_SQL);
+      original.exec("INSERT INTO library_identity VALUES(1,'old-library','baseline',NULL,1)");
     }
-  } finally {
-    paths.handlers.clear();
-    await closeLibraryRuntimes();
-    rmSync(paths.root, { recursive: true, force: true });
+    const batch =
+      (original
+        .prepare("SELECT COALESCE(MAX(id),0) FROM replica_capture_batches")
+        .safeIntegers()
+        .pluck()
+        .get() as bigint) + 1n;
+    original
+      .prepare("INSERT INTO replica_capture_batches VALUES(?,'unconfirmed','{}',1,1,?)")
+      .run(batch, "c".repeat(64));
+    original
+      .prepare("INSERT INTO replica_capture_parts VALUES(?,0,x'01',?)")
+      .run(batch, "c".repeat(64));
+    original.close();
+    await registerLibraries(["data.db"]);
+    const before = readFileSync(file);
+    const { default: database } = await import("../database");
+    const { getPluginRegistry } = await import("../../services/plugin-workspaces");
+    const registration = await getPluginRegistry().changeScope("data.db", "original-file");
+    try {
+      const run = () =>
+        action === "open"
+          ? database.openDatabase("data.db", "maintenance")
+          : action === "reconnect"
+            ? database.reconnectForSync("data.db", "sync_download_reconnect")
+            : database.closeForSync("data.db", action === "replace");
+      await expect(run()).rejects.toThrow(
+        action === "open" || action === "close"
+          ? "REPLICA_REGISTRATION_MIGRATION_REQUIRED"
+          : "REPLICA_BRANCH_RECOVERY_REQUIRED"
+      );
+      const current = await getPluginRegistry().open("data.db");
+      expect({ id: current.id, epoch: current.changeEpoch }).toEqual(registration);
+      expect(readFileSync(file).equals(before)).toBe(true);
+      expect(database.getDatabase("data.db")).toBeUndefined();
+      expect(existsSync(join(paths.root, "plugin-secrets.sqlite"))).toBe(false);
+      const verify = new Database(file, { readonly: true });
+      try {
+        expect(
+          verify
+            .prepare("SELECT transaction_id FROM replica_capture_batches WHERE id=?")
+            .pluck()
+            .get(batch)
+        ).toBe("unconfirmed");
+        expect(
+          verify
+            .prepare("SELECT bytes FROM replica_capture_parts WHERE batch_id=?")
+            .pluck()
+            .get(batch)
+        ).toEqual(Buffer.from([1]));
+        expect(verify.pragma("integrity_check", { simple: true })).toBe("ok");
+        if (material) {
+          const sha256 = createHash("sha256").update(before).digest("hex");
+          writeFileSync(
+            join(paths.root, "summary.json"),
+            JSON.stringify(
+              {
+                action,
+                material,
+                file,
+                bytes: before.length,
+                sha256,
+                batch: String(batch),
+                contents: verify.prepare("SELECT count(*) FROM contents").pluck().get(),
+                registrationPreserved: true,
+              },
+              null,
+              2
+            )
+          );
+          console.info(`[closed-guard] ${paths.root}`);
+        }
+      } finally {
+        verify.close();
+      }
+    } finally {
+      paths.handlers.clear();
+      await closeLibraryRuntimes();
+      if (!material) rmSync(paths.root, { recursive: true, force: true });
+    }
   }
-});
+);
+
+it.each(["replace", "reconnect"])(
+  "%s保留尚未建立基线的本机登记意图，不改变原库或登记",
+  async action => {
+    paths.root = mkdtempSync(join(tmpdir(), "replica-intent-replace-"));
+    const file = join(paths.root, "intent.db"),
+      raw = new Database(file);
+    raw.exec(MAIN_SCHEMA_SQL);
+    raw.exec("INSERT INTO library_identity VALUES(1,'intent-source','original',NULL,1)");
+    raw.close();
+    await registerLibraries(["intent.db"]);
+    const { ReplicaRegistrations } = await import("@tau/database-replication/registration");
+    const { desktopReplicaRegistrations } =
+      await import("../database-replication/registration-storage");
+    const { libraryRegistry } = await import("../../services/library-storage/host");
+    const saved = new Map<string, string>();
+    const registrations = new ReplicaRegistrations({
+      read: async key => saved.get(key),
+      async compare(key, expected, value) {
+        if (saved.get(key) !== expected) return false;
+        saved.set(key, value);
+        return true;
+      },
+    });
+    const scope = {
+      sourceId: "intent-source",
+      generation: libraryRegistry.location("intent.db").id,
+    };
+    const requested = await registrations.request(
+      { ...scope, profileHash: "a".repeat(64), schemaRevision: 37, hasReplicaMaterial: false },
+      { providerId: "fixture.sync", initialization: "create" }
+    );
+    const registrationBytes = [...saved],
+      originalBytes = readFileSync(file);
+    const read = vi
+      .spyOn(desktopReplicaRegistrations, "read")
+      .mockImplementation(scope => registrations.read(scope));
+    const { default: database } = await import("../database");
+    try {
+      await expect(
+        action === "replace"
+          ? database.closeForSync("intent.db", true)
+          : database.reconnectForSync("intent.db", "sync_download_reconnect")
+      ).rejects.toThrow("REPLICA_BRANCH_RECOVERY_REQUIRED");
+      expect(readFileSync(file).equals(originalBytes)).toBe(true);
+      expect([...saved]).toEqual(registrationBytes);
+      expect(await registrations.read(scope)).toEqual(requested);
+      expect(database.getDatabase("intent.db")).toBeUndefined();
+    } finally {
+      read.mockRestore();
+      paths.handlers.clear();
+      await closeLibraryRuntimes();
+      rmSync(paths.root, { recursive: true, force: true });
+    }
+  }
+);
+
+it(
+  "已关库的恢复历史通过正式连接捕获，归档失败原地重试并向新端保全每次操作",
+  async () => {
+    const pressure = process.env.TAU_CLOSED_HISTORY_STRESS === "1";
+    const home = pressure
+      ? resolve("../../output/replica-business/closed-history", randomUUID())
+      : mkdtempSync(join(tmpdir(), "closed-history-"));
+    paths.root = join(home, ".editor");
+    mkdirSync(paths.root, { recursive: true });
+    const name = "history.db",
+      file = join(paths.root, name);
+    const previousHome = process.env.TAU_HOME_DIR,
+      previousValidation = process.env.TAU_REPLICA_VALIDATION;
+    const { startLocalReplicaRelay, LoopbackReplicaProvider } =
+      await import("../database-replication/local-relay");
+    const relay = await startLocalReplicaRelay({ database: join(home, "relay.db") });
+    const { noteValidationTables, noteValidationPolicies, validateNoteConnection } =
+      await import("../database-replication/content-validation");
+    const { DesktopReplicaHost } = await import("../database-replication/host");
+    const { withLocalHistoryStore } = await import("../content-runtime/composition");
+    const { LibraryHistory } = await import("../content-runtime/library-history");
+    const { prepareContentContract } = await import("@tau/db-schema/content-contracts");
+    const { createInitialNodeDocument, NodeTree, readNodeDocument } =
+      await import("@tau/collaboration");
+    const Y = await import("yjs");
+    const targetHost = new DesktopReplicaHost(() => undefined);
+    let document: InstanceType<typeof Y.Doc> | undefined, target: Database.Database | undefined;
+    let restoreFault: (() => void) | undefined;
+    let releaseLease: (() => void) | undefined;
+    const snapshots: string[] = [];
+    const cacheSnapshots: string[] = [];
+    const freezeCache = (label: string) => {
+      withLocalHistoryStore(
+        store => store.db.prepare("VACUUM INTO ?").run(join(home, label)),
+        name
+      );
+      cacheSnapshots.push(label);
+    };
+    const freeze = (label: string) => {
+      const db = new Database(file, { readonly: true });
+      try {
+        db.prepare("VACUUM INTO ?").run(join(home, label));
+        snapshots.push(label);
+      } finally {
+        db.close();
+      }
+    };
+    const { default: database } = await import("../database");
+    try {
+      process.env.TAU_HOME_DIR = home;
+      process.env.TAU_REPLICA_VALIDATION = "1";
+      writeFileSync(
+        join(paths.root, "replica-validation.json"),
+        JSON.stringify({
+          database: name,
+          tables: noteValidationTables,
+          profile: "basic-notes",
+          source: "closed-history",
+          epoch: "epoch",
+          actor: "source",
+          url: relay.url,
+          token: relay.token,
+          join: false,
+        })
+      );
+      const original = new Database(file);
+      original.exec(MAIN_SCHEMA_SQL);
+      original.exec("INSERT INTO library_identity VALUES(1,'closed-history','original',NULL,1)");
+      original.close();
+      await registerLibraries([name]);
+      await database.init();
+      const source = await database.openDatabase(name, "normal"),
+        connection = database.commandConnection(name);
+      const paragraph = await prepareContentContract("closed-history.paragraph", {
+        type: "paragraph",
+        dataVersion: 1,
+        kind: "block",
+        isVoid: false,
+      });
+      const doc = await createInitialNodeDocument(
+        { sourceId: "closed-history", documentId: "closed-document", revision: "initial" },
+        {
+          title: "",
+          bannerBg: "",
+          bannerPosition: "center",
+          content: [
+            {
+              type: "paragraph",
+              collabId: "p",
+              tauContract: paragraph.id,
+              children: [{ text: "原文" }],
+            },
+          ],
+        },
+        { [paragraph.id]: paragraph.contract }
+      );
+      document = doc;
+      source.transaction(() => {
+        const id = source
+          .prepare(
+            "INSERT INTO contents(create_time,update_time,content,count,ref_count)VALUES(1,1,'[]',0,1)"
+          )
+          .run().lastInsertRowid;
+        source
+          .prepare(
+            "INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)VALUES(?,'closed-document',4,'[]','')"
+          )
+          .run(id);
+        source
+          .prepare(
+            "INSERT INTO cards(create_time,update_time,tags,content_id,is_top)VALUES(1,1,'[]',?,0)"
+          )
+          .run(id);
+        source
+          .prepare("INSERT INTO content_document_states VALUES(?,'','',?)")
+          .run(id, Buffer.from(Y.encodeStateAsUpdate(doc)));
+      })();
+      await database.closeForSync(name);
+      expect(database.getDatabase(name)).toBeUndefined();
+      freeze("before-recovery.db");
+      const before = new Database(file, { readonly: true });
+      let oldEvents: { id: string; payload: Buffer }[], checkpoint: Buffer;
+      try {
+        oldEvents = before
+          .prepare("SELECT id,payload FROM replica_events ORDER BY id")
+          .all() as typeof oldEvents;
+        checkpoint = before.prepare("SELECT checkpoint FROM replica_state").pluck().get() as Buffer;
+      } finally {
+        before.close();
+      }
+      const tree = new NodeTree(doc),
+        expected: { operation: string; text: string }[] = [];
+      let text = "原文";
+      const count = pressure ? 64 : 4,
+        hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+      withLocalHistoryStore(store => {
+        for (let index = 1; index <= count + 1; index++) {
+          const prior = Y.encodeStateAsUpdate(doc),
+            vector = Y.encodeStateVector(doc);
+          if (index <= count) {
+            const added = `[${index}]`;
+            tree.insertText("p", text.length, added, null);
+            text += added;
+          } else {
+            tree.deleteText("p", 2, text.length - 2, null);
+            text = "原文";
+          }
+          const after = Y.encodeStateAsUpdate(doc),
+            operation = `recovered-${index}`;
+          store.history.append(JSON.stringify(["closed-history", "closed-document"]), {
+            operationId: operation,
+            actor: { actorId: "recovered-user", actorName: "恢复编辑" },
+            previousRevision: hash(prior),
+            revision: hash(after),
+            before: () => prior,
+            after: () => after,
+            update: Y.encodeStateAsUpdate(doc, vector),
+            mergeable: false,
+          });
+          expected.push({ operation, text });
+        }
+      }, name);
+      tree.dispose();
+      let cached: unknown;
+      withLocalHistoryStore(store => {
+        cached = store.db
+          .prepare("SELECT * FROM document_history_entries ORDER BY document_id,sequence")
+          .all();
+      }, name);
+      freezeCache("cache-before.db");
+      const { acquireDatabaseSyncLock } = await import("@tau/db-schema/sync");
+      const { libraryRegistry } = await import("../../services/library-storage/host");
+      releaseLease = acquireDatabaseSyncLock(libraryRegistry.databasePath(name));
+      const extension = await import("../../utils/sqlite-vec-loader");
+      const load = extension.loadSqliteVecExtension;
+      const intercepted = vi
+        .spyOn(extension, "loadSqliteVecExtension")
+        .mockImplementation(connection => {
+          load(connection);
+          connection.exec(
+            "CREATE TEMP TRIGGER fail_closed_archive BEFORE INSERT ON main.content_history_versions WHEN json_extract(NEW.metadata,'$.operationId')='recovered-2' BEGIN SELECT RAISE(ABORT,'closed archive fault');END"
+          );
+        });
+      restoreFault = () => intercepted.mockRestore();
+      await expect(database.closeForSync(name)).rejects.toThrow("closed archive fault");
+      restoreFault();
+      const retained = must(
+        database.getDatabase(name),
+        "failed archive retains managed connection"
+      );
+      expect(database.commandConnection(name)).toEqual(connection);
+      expect(retained.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+        oldEvents
+      );
+      expect(retained.prepare("SELECT count(*) FROM content_history_versions").pluck().get()).toBe(
+        0
+      );
+      withLocalHistoryStore(store => {
+        expect(
+          store.db
+            .prepare("SELECT * FROM document_history_entries ORDER BY document_id,sequence")
+            .all()
+        ).toEqual(cached);
+      }, name);
+      freezeCache("cache-failed.db");
+      freeze("archive-failed.db");
+      retained.exec("DROP TRIGGER fail_closed_archive");
+      await database.closeForSync(name);
+      releaseLease();
+      releaseLease = undefined;
+      freeze("archived-source.db");
+      const archived = new Database(file, { readonly: true });
+      try {
+        expect(archived.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(
+          checkpoint
+        );
+        const events = archived
+          .prepare("SELECT id,payload FROM replica_events ORDER BY id")
+          .all() as typeof oldEvents;
+        for (const event of oldEvents)
+          expect(events.find(item => item.id === event.id)?.payload).toEqual(event.payload);
+        expect(
+          events.some(item =>
+            JSON.parse(item.payload.toString("utf8")).mutations.some(
+              (mutation: { row: { table: string } }) =>
+                mutation.row.table === "content_history_versions"
+            )
+          )
+        ).toBe(true);
+        const history = new LibraryHistory(archived);
+        for (const item of expected) {
+          const sequence = archived
+            .prepare(
+              "SELECT sequence FROM content_history_versions WHERE json_extract(metadata,'$.operationId')=?"
+            )
+            .pluck()
+            .get(item.operation) as number;
+          const replay = history.replay("closed-document", sequence);
+          try {
+            expect(
+              readNodeDocument(replay)
+                .content[0].children?.map(node => node.text)
+                .join("")
+            ).toBe(item.text);
+          } finally {
+            replay.destroy();
+          }
+        }
+      } finally {
+        archived.close();
+      }
+      await database.openDatabase(name, "normal");
+      const status = must(paths.handlers.get("database-replica:status"), "replica status handler");
+      await vi.waitFor(() => expect(status({}, name).phase).toBe("idle"), { timeout: 10_000 });
+      target = new Database(join(home, "target.db"));
+      target.exec(MAIN_SCHEMA_SQL);
+      targetHost.register(name, {
+        configuration: { source: "closed-history", epoch: "epoch", actor: "target" },
+        schemaRevision: 1,
+        join: true,
+        policies: catalog => noteValidationPolicies(catalog, true),
+        validateConnection: db => validateNoteConnection(db, true),
+        provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
+      });
+      await targetHost.open(name, target, { databaseName: name, connectionId: "target" });
+      await targetHost.start(name);
+      const receivingHistory = new LibraryHistory(target);
+      for (const item of expected) {
+        const sequence = target
+          .prepare(
+            "SELECT sequence FROM content_history_versions WHERE json_extract(metadata,'$.operationId')=?"
+          )
+          .pluck()
+          .get(item.operation) as number;
+        const replay = receivingHistory.replay("closed-document", sequence);
+        try {
+          expect(
+            readNodeDocument(replay)
+              .content[0].children?.map(node => node.text)
+              .join("")
+          ).toBe(item.text);
+        } finally {
+          replay.destroy();
+        }
+      }
+      target.prepare("VACUUM INTO ?").run(join(home, "final-target.db"));
+      snapshots.push("final-target.db");
+      await database.closeForSync(name);
+      freeze("final-source.db");
+      freezeCache("cache-final.db");
+      writeFileSync(
+        join(home, "summary.json"),
+        JSON.stringify(
+          {
+            home,
+            expected,
+            snapshots,
+            cacheSnapshots,
+            originalEvents: oldEvents.map(item => ({ id: item.id, sha256: hash(item.payload) })),
+          },
+          null,
+          2
+        )
+      );
+      if (pressure) console.info(`[closed-history] ${home}`);
+    } finally {
+      restoreFault?.();
+      releaseLease?.();
+      await targetHost.close(name);
+      if (target?.open) target.close();
+      if (database.getDatabase(name)?.open) {
+        database.getDatabase(name)?.exec("DROP TRIGGER IF EXISTS temp.fail_closed_archive");
+        await database.closeForSync(name);
+      }
+      document?.destroy();
+      await relay.close();
+      if (previousHome === undefined) delete process.env.TAU_HOME_DIR;
+      else process.env.TAU_HOME_DIR = previousHome;
+      if (previousValidation === undefined) delete process.env.TAU_REPLICA_VALIDATION;
+      else process.env.TAU_REPLICA_VALIDATION = previousValidation;
+      database.databases.clear();
+      database.windowToDatabase.clear();
+      paths.handlers.clear();
+      await closeLibraryRuntimes();
+      if (!pressure) rmSync(home, { recursive: true, force: true });
+    }
+  },
+  process.env.TAU_CLOSED_HISTORY_STRESS === "1" ? 120_000 : 30_000
+);

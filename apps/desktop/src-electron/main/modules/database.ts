@@ -103,7 +103,10 @@ import { loadSqliteVecExtension } from "../utils/sqlite-vec-loader";
 import { executeReadOnlySql, type SqlQueryInput } from "./sql-query";
 import { assertDatabaseNotSyncing } from "@tau/db-schema/sync";
 import { assertCurrentMainSchema, ensureMainSchema } from "./main-schema";
-import { mainReplicaMaterial } from "@tau/database-replication/main/registration";
+import {
+  mainReplicaMaterial,
+  mainReplicaSource,
+} from "@tau/database-replication/main/registration";
 import { restoreDesktopReplicaRegistration } from "./database-replication/registration";
 import { desktopReplicaRegistrations } from "./database-replication/registration-storage";
 import { broadcastScheduleChange, isScheduleWrite } from "./schedule-changes";
@@ -387,6 +390,36 @@ class DatabaseModule implements Module {
   private openReadOnlyDatabase(name: string): Database.Database {
     const dbPath = libraryRegistry.databasePath(name);
     return new Database(dbPath, { readonly: true, fileMustExist: true });
+  }
+
+  private async assertWholeDatabaseReplacement(name: string): Promise<void> {
+    const refuse = () => {
+      throw new Error(
+        "REPLICA_BRANCH_RECOVERY_REQUIRED: 增量同步资料库需要显式分支恢复，不能整库覆盖原资料与队列"
+      );
+    };
+    if (this.replicaHost.configured(name)) refuse();
+    const location = libraryRegistry.location(name);
+    const opened = this.getDatabase(name);
+    const database = opened?.open
+      ? opened
+      : existsSync(libraryRegistry.databasePath(name))
+        ? this.openReadOnlyDatabase(name)
+        : undefined;
+    let sourceId = location.sourceId;
+    try {
+      if (database) {
+        if (mainReplicaMaterial(database)) refuse();
+        const actualSource = mainReplicaSource(database);
+        if (sourceId && actualSource !== sourceId)
+          throw new Error("DATABASE_IDENTITY_CHANGED: 原位置的资料库身份已变化，不能覆盖");
+        sourceId = actualSource ?? sourceId;
+      }
+    } finally {
+      if (database && database !== opened) database.close();
+    }
+    if (sourceId && (await desktopReplicaRegistrations.read({ sourceId, generation: location.id })))
+      refuse();
   }
 
   getDatabase(name: string): Database.Database | undefined {
@@ -891,7 +924,7 @@ class DatabaseModule implements Module {
 
   async reconnectForSync(name: string, source: DatabaseReconnectSource) {
     name = this.registeredDatabaseName(name);
-    if (this.replicaHost.configured(name)) throw new Error("增量同步资料库不能使用整库替换重连");
+    await this.assertWholeDatabaseReplacement(name);
     const key = JSON.stringify([this.formatDatabaseName(name), source]);
     const pending = this.syncReconnectTasks.get(key);
     if (pending) return pending;
@@ -920,34 +953,27 @@ class DatabaseModule implements Module {
 
   async closeForSync(name: string, replace = false) {
     name = this.registeredDatabaseName(name);
-    if (replace && this.replicaHost.configured(name))
-      throw new Error("增量同步资料库需要显式分支恢复，不能覆盖原队列");
+    if (replace) await this.assertWholeDatabaseReplacement(name);
     const drain = await prepareDurableDocuments({
       databaseName: name,
       reason: "database-sync",
       replace,
     });
     try {
-      if (replace) await getPluginRegistry().invalidateChanges(name);
-      const db = this.databases.get(name);
+      let db = this.getDatabase(name);
       const { captureLibraryHistory } = await import("./content-runtime/library-history");
       const { withLocalHistoryStore } = await import("./content-runtime/composition");
-      if (!db) {
+      if (!db?.open) {
         const path = libraryRegistry.databasePath(name);
-        if (existsSync(path)) {
-          const library = new Database(path, { fileMustExist: true });
-          try {
-            ensureMainSchema(library);
-            withLocalHistoryStore(
-              store => captureLibraryHistory(library, store, undefined, replace),
-              name
-            );
-          } finally {
-            library.close();
-          }
+        if (!existsSync(path)) {
+          drain.commit();
+          return;
         }
-        drain.commit();
-        return;
+        db = await this.openDatabase(name, "normal", true);
+      }
+      if (replace) {
+        await this.assertWholeDatabaseReplacement(name);
+        await getPluginRegistry().invalidateChanges(name);
       }
       withLocalHistoryStore(store => captureLibraryHistory(db, store, undefined, replace), name);
       if (!this.forceCheckpoint(name)) throw new Error("数据库仍在使用，不能安全关闭和同步");
