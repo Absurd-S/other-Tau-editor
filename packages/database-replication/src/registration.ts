@@ -1,0 +1,191 @@
+import { canonicalJson } from "@tau/db-schema/replication";
+import { encodeUtf8 } from "./bytes";
+import { createHash, randomUUID } from "./crypto";
+
+export interface ReplicaRegistrationScope {
+  readonly sourceId: string;
+  readonly generation: string;
+}
+export interface ReplicaRegistration extends ReplicaRegistrationScope {
+  readonly format: "tau-replica-registration";
+  readonly version: 1;
+  readonly epoch: string;
+  readonly actor: string;
+  readonly profileHash: string;
+  readonly schemaRevision: number;
+  readonly providerId: string;
+  readonly initialization: "create" | "join";
+  readonly phase: "requested" | "active";
+  readonly enabled: boolean;
+  readonly intentId: string;
+}
+export interface ReplicaRegistrationPort {
+  read(key: string): Promise<string | undefined>;
+  compare(key: string, expected: string | undefined, value: string): Promise<boolean>;
+}
+export interface ReplicaRegistrationLibrary extends ReplicaRegistrationScope {
+  readonly profileHash: string;
+  readonly schemaRevision: number;
+  readonly hasReplicaMaterial: boolean;
+}
+const fields = [
+  "format",
+  "version",
+  "sourceId",
+  "generation",
+  "epoch",
+  "actor",
+  "profileHash",
+  "schemaRevision",
+  "providerId",
+  "initialization",
+  "phase",
+  "enabled",
+  "intentId",
+];
+const identifier = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.length > 0 &&
+  !value.includes("\0") &&
+  encodeUtf8(value).length <= 256;
+const migration = () =>
+  new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 登记身份或结构不匹配，原登记和队列保留");
+
+export function replicaRegistrationKey(scope: ReplicaRegistrationScope): string {
+  if (!identifier(scope.sourceId) || !identifier(scope.generation)) throw migration();
+  return createHash("sha256")
+    .update(canonicalJson([scope.sourceId, scope.generation]))
+    .digest("hex");
+}
+export function readReplicaRegistration(
+  value: string,
+  scope: ReplicaRegistrationScope
+): ReplicaRegistration {
+  let data: ReplicaRegistration;
+  try {
+    data = JSON.parse(value) as ReplicaRegistration;
+    if (
+      !data ||
+      typeof data !== "object" ||
+      Array.isArray(data) ||
+      Object.keys(data).length !== fields.length ||
+      Object.keys(data).some(key => !fields.includes(key)) ||
+      data.format !== "tau-replica-registration" ||
+      data.version !== 1 ||
+      ![
+        data.sourceId,
+        data.generation,
+        data.epoch,
+        data.actor,
+        data.providerId,
+        data.intentId,
+      ].every(identifier) ||
+      data.actor.includes("#") ||
+      !/^[a-f0-9]{64}$/.test(data.profileHash) ||
+      !Number.isSafeInteger(data.schemaRevision) ||
+      data.schemaRevision < 1 ||
+      !["create", "join"].includes(data.initialization) ||
+      !["requested", "active"].includes(data.phase) ||
+      typeof data.enabled !== "boolean"
+    )
+      throw new Error("invalid registration");
+  } catch {
+    throw new Error("REPLICA_REGISTRATION_CORRUPT: 本机登记损坏或格式不兼容，原材料保留");
+  }
+  if (data.sourceId !== scope.sourceId || data.generation !== scope.generation) throw migration();
+  return data;
+}
+
+/** 本机安全存储先保存准确意图，基线就绪后才确认；重试不重新分配actor。 */
+export class ReplicaRegistrations {
+  constructor(private readonly port: ReplicaRegistrationPort) {}
+  async read(scope: ReplicaRegistrationScope): Promise<ReplicaRegistration | undefined> {
+    const value = await this.port.read(replicaRegistrationKey(scope));
+    return value === undefined ? undefined : readReplicaRegistration(value, scope);
+  }
+  async request(
+    library: ReplicaRegistrationLibrary,
+    input: {
+      readonly providerId: string;
+      readonly initialization: "create" | "join";
+      readonly epoch?: string;
+    }
+  ): Promise<ReplicaRegistration> {
+    const key = replicaRegistrationKey(library);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const raw = await this.port.read(key);
+      if (raw !== undefined) {
+        const existing = readReplicaRegistration(raw, library);
+        if (
+          existing.profileHash !== library.profileHash ||
+          existing.schemaRevision !== library.schemaRevision ||
+          (existing.phase === "active" && !library.hasReplicaMaterial)
+        )
+          throw migration();
+        if (
+          existing.providerId !== input.providerId ||
+          existing.initialization !== input.initialization ||
+          (input.epoch !== undefined && existing.epoch !== input.epoch)
+        )
+          throw new Error("REPLICA_REGISTRATION_CONFLICT: 已有另一份登记，原绑定和队列保留");
+        return existing;
+      }
+      if (library.hasReplicaMaterial) throw migration();
+      if (input.initialization === "join" && !input.epoch) throw migration();
+      const next = readReplicaRegistration(
+        canonicalJson({
+          format: "tau-replica-registration",
+          version: 1,
+          sourceId: library.sourceId,
+          generation: library.generation,
+          actor: randomUUID(),
+          epoch: input.epoch ?? randomUUID(),
+          profileHash: library.profileHash,
+          schemaRevision: library.schemaRevision,
+          providerId: input.providerId,
+          initialization: input.initialization,
+          phase: "requested",
+          enabled: true,
+          intentId: randomUUID(),
+        }),
+        library
+      );
+      if (await this.port.compare(key, undefined, canonicalJson(next))) return next;
+    }
+    throw new Error("REPLICA_REGISTRATION_CONFLICT: 登记同时变化，原材料保留，可重试");
+  }
+  async update(
+    expected: ReplicaRegistration,
+    patch: { readonly phase?: "active"; readonly enabled?: boolean }
+  ): Promise<ReplicaRegistration> {
+    const key = replicaRegistrationKey(expected);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const raw = await this.port.read(key);
+      if (raw === undefined) throw migration();
+      const current = readReplicaRegistration(raw, expected);
+      for (const field of fields.filter(field => !["phase", "enabled", "intentId"].includes(field)))
+        if (Reflect.get(current, field) !== Reflect.get(expected, field)) throw migration();
+      if (expected.phase === "active" && current.phase !== "active") throw migration();
+      if (
+        patch.enabled !== undefined &&
+        current.intentId !== expected.intentId &&
+        current.enabled !== patch.enabled
+      )
+        throw new Error("REPLICA_REGISTRATION_CONFLICT: 启停意图已变化，请读取当前登记后重试");
+      const next = readReplicaRegistration(
+        canonicalJson({
+          ...current,
+          ...patch,
+          intentId:
+            patch.enabled !== undefined && current.enabled !== patch.enabled
+              ? randomUUID()
+              : current.intentId,
+        }),
+        current
+      );
+      if (canonicalJson(current) === canonicalJson(next)) return current;
+      if (await this.port.compare(key, raw, canonicalJson(next))) return next;
+    }
+    throw new Error("REPLICA_REGISTRATION_CONFLICT: 登记同时变化，原材料保留，可重试");
+  }
+}

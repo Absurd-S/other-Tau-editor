@@ -1,0 +1,28 @@
+import { invoke } from "@tauri-apps/api/core";
+import { ReplicaRegistrations } from "@tau/database-replication/registration";
+
+const namespace = JSON.stringify(["@tau/replica", "host"]);
+export const mobileReplicaRegistrations = new ReplicaRegistrations({
+  async read(key) {
+    const result = await invoke<{ value?: string }>("plugin:plugin-secrets|access", {
+      namespace,
+      operation: "get",
+      key,
+    });
+    if (result.value !== undefined && typeof result.value !== "string")
+      throw new Error("REPLICA_REPLY_INVALID: 本机登记读取回执无效");
+    return result.value;
+  },
+  async compare(key, expected, value) {
+    const result = await invoke<{ applied: boolean }>("plugin:plugin-secrets|access", {
+      namespace,
+      operation: "compare",
+      key,
+      expected,
+      value,
+    });
+    if (typeof result.applied !== "boolean")
+      throw new Error("REPLICA_REPLY_INVALID: 本机登记写入回执无效");
+    return result.applied;
+  },
+});

@@ -7,10 +7,14 @@ private struct AccessArgs: Decodable {
   let operation: String
   let key: String?
   let value: String?
+  let expected: String?
 }
 
 class PluginSecretsPlugin: Plugin {
+  private let lock = NSRecursiveLock()
   @objc public func access(_ invoke: Invoke) throws {
+    lock.lock()
+    defer { lock.unlock() }
     let args = try invoke.parseArgs(AccessArgs.self)
     var query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
@@ -20,6 +24,21 @@ class PluginSecretsPlugin: Plugin {
     if args.operation != "clear" {
       guard let key = args.key else { invoke.reject("缺少凭据键"); return }
       query[kSecAttrAccount as String] = key
+    }
+    if args.operation == "compare" {
+      var read = query
+      read[kSecReturnData as String] = true
+      var item: CFTypeRef?
+      let status = SecItemCopyMatching(read as CFDictionary, &item)
+      let current: String?
+      if status == errSecItemNotFound { current = nil }
+      else if status == errSecSuccess {
+        guard let data = item as? Data, let value = String(data: data, encoding: .utf8)
+        else { invoke.reject("凭据格式无效"); return }
+        current = value
+      } else { invoke.reject("Keychain (\(status))"); return }
+      guard current.map({ Data($0.utf8) }) == args.expected.map({ Data($0.utf8) })
+      else { invoke.resolve(["applied": false]); return }
     }
     var status: OSStatus
     switch args.operation {
@@ -34,7 +53,7 @@ class PluginSecretsPlugin: Plugin {
         invoke.resolve(["value": value])
         return
       }
-    case "set":
+    case "set", "compare":
       guard let value = args.value else { invoke.reject("缺少凭据值"); return }
       let attributes: [String: Any] = [kSecValueData as String: Data(value.utf8)]
       var item = query.merging(attributes) { _, new in new }
@@ -50,7 +69,10 @@ class PluginSecretsPlugin: Plugin {
       invoke.reject("无效的凭据操作")
       return
     }
-    if status == errSecSuccess { invoke.resolve([:]) }
+    if status == errSecSuccess {
+      if args.operation == "compare" { invoke.resolve(["applied": true]) }
+      else { invoke.resolve([:]) }
+    }
     else { invoke.reject("Keychain (\(status))") }
   }
 }

@@ -11,6 +11,8 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
 import java.io.FileNotFoundException
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.security.KeyStore
 import java.security.MessageDigest
 import javax.crypto.Cipher
@@ -22,6 +24,23 @@ import javax.crypto.spec.GCMParameterSpec
 class PluginSecretsPlugin(private val activity: Activity) : Plugin(activity) {
   private fun digest(value: String) = MessageDigest.getInstance("SHA-256")
     .digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+
+  private fun readValue(file: AtomicFile, store: KeyStore, alias: String, key: String): String? {
+    val encrypted = try {
+      file.readFully()
+    } catch (missing: FileNotFoundException) {
+      if (file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()) throw missing
+      return null
+    }
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.DECRYPT_MODE, store.getKey(alias, null),
+      GCMParameterSpec(128, encrypted.copyOfRange(0, 12)))
+    cipher.updateAAD(key.toByteArray(Charsets.UTF_8))
+    return Charsets.UTF_8.newDecoder()
+      .onMalformedInput(CodingErrorAction.REPORT)
+      .onUnmappableCharacter(CodingErrorAction.REPORT)
+      .decode(ByteBuffer.wrap(cipher.doFinal(encrypted, 12, encrypted.size - 12))).toString()
+  }
 
   @Command
   @Synchronized
@@ -42,20 +61,17 @@ class PluginSecretsPlugin(private val activity: Activity) : Plugin(activity) {
         val file = AtomicFile(File(directory, digest(key)))
         when (operation) {
           "get" -> {
-            val encrypted = try {
-              file.readFully()
-            } catch (missing: FileNotFoundException) {
-              if (file.baseFile.exists()) throw missing
-              invoke.resolve(result)
-              return
-            }
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, store.getKey(alias, null),
-              GCMParameterSpec(128, encrypted.copyOfRange(0, 12)))
-            cipher.updateAAD(key.toByteArray(Charsets.UTF_8))
-            result.put("value", String(cipher.doFinal(encrypted, 12, encrypted.size - 12), Charsets.UTF_8))
+            readValue(file, store, alias, key)?.let { result.put("value", it) }
           }
-          "set" -> {
+          "set", "compare" -> {
+            if (operation == "compare") {
+              val expected = if (args.isNull("expected")) null else args.getString("expected")
+              if (readValue(file, store, alias, key) != expected) {
+                result.put("applied", false)
+                invoke.resolve(result)
+                return
+              }
+            }
             val value = args.getString("value")
             val secret = store.getKey(alias, null) as? SecretKey ?: KeyGenerator
               .getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
@@ -71,7 +87,12 @@ class PluginSecretsPlugin(private val activity: Activity) : Plugin(activity) {
             val stream = file.startWrite()
             try {
               stream.write(encrypted)
+              stream.fd.sync()
               file.finishWrite(stream)
+              if (operation == "compare") {
+                check(readValue(file, store, alias, key) == value) { "安全存储写入核验失败" }
+                result.put("applied", true)
+              }
             } catch (error: Exception) {
               file.failWrite(stream)
               throw error
