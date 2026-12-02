@@ -76,6 +76,7 @@ type SharedContentSessions = Pick<
   | "broadcast"
   | "changed"
   | "databaseForEvent"
+  | "contentUpdates"
   | "discardRemoteSession"
   | "find"
   | "findContent"

@@ -30,6 +30,38 @@ import { must } from "../../../test-support";
 afterEach(resetAfterEach);
 
 describe("冷缓存恢复与资料库切换", () => {
+  it("普通打开自动重接纳保全队列，回执失败后原连接和新建编辑会话可原地重试", async () => {
+    const {
+      sessionRuntime: runtime,
+      localSessions,
+      localStore: store,
+      event,
+      localId,
+      db,
+    } = await setup();
+    const old = must(localSessions.get(localId), "original session");
+    await runtime.project(old);
+    const before = ContentDocumentTable.read(db, 7);
+    old.doc.getText("title").insert(0, "旧队列未确认标题");
+    runtime.releaseReplacedSession(old, "需要自动接回原缓存");
+    store.db.exec(
+      `CREATE TEMP TRIGGER fail_normal_recovery BEFORE INSERT ON cache_recovery_adoption_materials BEGIN SELECT RAISE(ABORT,'normal recovery failed'); END;`
+    );
+    await expect(runtime.open(event, { contentId: 7 })).rejects.toThrow("normal recovery failed");
+    const opened = must(localSessions.get(localId), "retained session");
+    expect(opened.doc.getText("title").toString()).not.toContain("旧队列未确认标题");
+    expect(ContentDocumentTable.read(db, 7)).toEqual(before);
+    store.db.exec("DROP TRIGGER fail_normal_recovery");
+    await runtime.open(event, { contentId: 7 });
+    expect(localSessions.get(localId)).toBe(opened);
+    expect(opened.doc.getText("title").toString()).toContain("旧队列未确认标题");
+    await runtime.project(opened);
+    expect(db.open).toBe(true);
+    expect(store.db.prepare("SELECT status FROM cache_recovery_batches").pluck().all()).toEqual([
+      "pending",
+    ]);
+  });
+
   it("取消超时保存立即恢复编辑，迟到的资源准备不能再写入主库", async () => {
     const { local, sessionRuntime, localSessions, localAssets, db, localId } = await setup();
     const session = must(localSessions.get(localId), "local session");

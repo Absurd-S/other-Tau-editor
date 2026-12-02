@@ -1,5 +1,6 @@
 import type { ContentDatabase, ContentSessionRuntime } from ".";
 import { scheduleIdleClose } from "./removal";
+import { recoverArchivedCache } from "./recover-cache";
 import { prepareContentHistory } from "./prepare-history";
 import databaseModule from "../database";
 
@@ -90,6 +91,14 @@ export async function prepareContent(
       return { status: "pending", contentId };
     assertCurrent();
     if (repository.shared()) return { status: "shared", contentId };
+    if (borrowed)
+      await recoverArchivedCache(
+        runtime.store,
+        runtime.contentUpdates(),
+        session,
+        assertCurrent,
+        repository.checkpoint()?.state
+      );
     await runtime.project(session, assertCurrent);
     assertCurrent();
     if (repository.shared()) return { status: "shared", contentId };

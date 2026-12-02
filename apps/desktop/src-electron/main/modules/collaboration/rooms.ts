@@ -1,3 +1,4 @@
+import { recoverArchivedCache } from "../content-runtime/recover-cache";
 import * as Y from "yjs";
 import { WebSocket } from "ws";
 import {
@@ -67,6 +68,18 @@ export async function openSharedContent(
   }
   session.info.source = source;
   manager.store.metadata(session.info);
+  const opened = session;
+  await recoverArchivedCache(manager.store, manager.content.contentUpdates(), opened, () => {
+    check();
+    const current = findCollaborationBinding(db, target.contentId);
+    if (
+      manager.content.activeSession(id) !== opened ||
+      opened.info.source !== source ||
+      current?.document_id !== id ||
+      current.server_url !== binding.server_url
+    )
+      throw new Error("共享正文在恢复期间已变化");
+  });
   unregisterContentSession(session);
   registerContentSession(db, target.contentId, session);
   ContentTable.ensureTaskIds(db, target.contentId);
@@ -159,6 +172,10 @@ export async function openRoom(manager: CollaborationManager, id: string): Promi
     manager.assertContentRoom(room);
     session = await manager.openRemoteDocument(url, room);
   }
+  const opened = session;
+  await recoverArchivedCache(manager.store, manager.content.contentUpdates(), opened, () => {
+    if (manager.content.activeSession(id) !== opened) throw new Error("共享正文在恢复期间已关闭");
+  });
   const previous = session.info.source;
   const db = previous && databaseModule.getDatabase(previous.databaseName);
   if (db?.open && previous && session.info.role === "owner") {
@@ -312,6 +329,10 @@ export async function syncRemoteDocument(
       return;
     }
     manager.store.metadata(existing.info);
+    await recoverArchivedCache(manager.store, manager.content.contentUpdates(), existing, () => {
+      if (manager.content.activeSession(info.id) !== existing || existing.info.serverUrl !== url)
+        throw new Error("共享正文在恢复期间已变化");
+    });
     await manager.recoverReplacement(existing);
     return;
   }
@@ -374,6 +395,16 @@ export async function loadRemoteDocument(
     leaving: false,
   };
   const runtime = manager.content.install(session, doc);
+  await recoverArchivedCache(
+    manager.store,
+    manager.content.contentUpdates(),
+    runtime,
+    () => {
+      if (manager.content.activeSession(info.id) !== runtime || runtime.info.serverUrl !== url)
+        throw new Error("共享正文在恢复期间已变化");
+    },
+    Y.encodeStateAsUpdate(doc)
+  );
   manager.content.changed(runtime);
   void manager.recoverReplacement(runtime);
   return runtime;

@@ -121,7 +121,7 @@ export class NodeSessionUpdates {
       | {
           bytes: number;
           build: () => Promise<Uint8Array | null>;
-          commit?: () => void;
+          commit?: (candidate: Y.Doc) => void;
           authoritative?: true;
           history?: HistoryMetadata | false;
         },
@@ -209,7 +209,7 @@ export class NodeSessionUpdates {
                   session.cacheWriteFailed = false;
                   session.dirty = false;
                 }
-                if (scoped?.commit) this.journal.commitReceipt(scoped.commit);
+                if (scoped?.commit) this.journal.commitReceipt(() => scoped.commit?.(candidate));
                 journalSaved = true;
                 stage = "delta.confirm";
                 this.confirmDrafts(session.doc, session.info.id);
@@ -244,7 +244,7 @@ export class NodeSessionUpdates {
                 session.info.id,
                 delta,
                 () => session.retainNodeState?.(candidate),
-                scoped?.commit,
+                scoped?.commit ? () => scoped.commit?.(candidate) : undefined,
                 history
               );
               journalSaved = true;

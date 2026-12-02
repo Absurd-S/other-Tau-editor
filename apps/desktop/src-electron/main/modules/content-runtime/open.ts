@@ -16,6 +16,7 @@ import { ContentDocumentStateTable } from "../tables/content-document-state";
 import { findContentTitle, registerContentSession } from "../collaboration/content-sessions";
 import { localContentHistoryId } from "../collaboration/session-identity";
 import { recoverContentDrafts } from "./recovery";
+import { recoverArchivedCache } from "./recover-cache";
 import { importClosedContentHistory } from "./closed-content-history";
 import { reconcileContentState } from "./reconcile-content-state";
 import type { ContentOpenContext } from "./sharing";
@@ -369,6 +370,28 @@ export async function openContent(
     } finally {
       if (runtime.sessions.get(id)?.doc !== doc) doc.destroy();
     }
+  }
+  if (!session.info.frozen && !session.info.leaving) {
+    const opened = session,
+      source = opened.info.source,
+      checkpoint = repository.checkpoint();
+    await recoverArchivedCache(
+      runtime.store,
+      runtime.contentUpdates(),
+      opened,
+      () => {
+        check();
+        if (
+          runtime.sessions.get(id) !== opened ||
+          opened.info.source !== source ||
+          !source ||
+          !matches(source, repository.head()) ||
+          repository.shared()
+        )
+          throw new Error("正文在缓存恢复期间已变化，原材料保留");
+      },
+      checkpoint?.state
+    );
   }
   if (session.info.source?.contentCreatedAt !== head.createdAt) throw new Error("原内容关联已变化");
   registerContentSession(db, contentId, session);

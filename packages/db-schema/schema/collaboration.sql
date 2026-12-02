@@ -45,3 +45,21 @@ CREATE TABLE IF NOT EXISTS cache_recovery_members (
   PRIMARY KEY(batch_id,position),
   UNIQUE(batch_id,record_id)
 );
+CREATE TABLE IF NOT EXISTS cache_recovery_adoptions (
+  id TEXT PRIMARY KEY NOT NULL,
+  batch_id TEXT NOT NULL REFERENCES cache_recovery_batches(id) ON DELETE RESTRICT,
+  cache_id TEXT NOT NULL,
+  source_key TEXT NOT NULL,
+  baseline_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL,
+  state BLOB NOT NULL,
+  state_hash TEXT NOT NULL,
+  paths TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS cache_recovery_adoption_source
+  ON cache_recovery_adoptions(source_key,baseline_id,epoch,id);
+CREATE TABLE IF NOT EXISTS cache_recovery_adoption_materials (
+  adoption_id TEXT NOT NULL REFERENCES cache_recovery_adoptions(id) ON DELETE RESTRICT,
+  record_id TEXT NOT NULL REFERENCES recovery_records(id) ON DELETE RESTRICT,
+  PRIMARY KEY(adoption_id,record_id)
+);
