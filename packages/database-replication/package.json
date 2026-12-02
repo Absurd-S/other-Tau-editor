@@ -47,6 +47,7 @@
     "./main/content-projection": "./src/main/content-projection.ts",
     "./main/content-contracts": "./src/main/content-contracts.ts",
     "./main/storage": "./src/main/storage.ts",
+    "./main/registration": "./src/main/registration.ts",
     "./main/content-publication": "./src/main/content-publication.ts"
   },
   "scripts": {

@@ -100,6 +100,7 @@ export interface PreparedReplicaPlan {
   readonly prepared: true;
 }
 export interface ReplicaStoreOptions {
+  readonly initialization?: "create" | "resume";
   readonly projector?: ReplicaProjectorFactory;
   readonly eventWindow?: false | EventWindowLimits;
   readonly publicationPolicy?: (
@@ -214,6 +215,14 @@ export class ReplicaStore {
       configuration.actor.includes("#")
     )
       throw new Error("复制会话标识无效");
+    if (
+      options.initialization === "resume" &&
+      (!driver.db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state'")
+        .get() ||
+        !driver.db.prepare("SELECT 1 FROM replica_state WHERE id='main'").get())
+    )
+      throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 原复制基线缺失，禁止隐式新建");
     driver.db.exec(metadataSql);
     if (
       driver.db
@@ -245,6 +254,10 @@ export class ReplicaStore {
       declaredPolicies
     );
     const existing = store.stateOrNull();
+    if (options.initialization === "resume" && !existing)
+      throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 原复制基线缺失，禁止隐式新建");
+    if (options.initialization === "create" && existing)
+      throw new Error("REPLICA_BOOTSTRAP_CONFLICT: 基线已由另一开库建立，请重新核验原登记");
     if (existing) {
       if (
         driver.db.prepare("SELECT 1 FROM replica_publication_pending LIMIT 1").get() &&

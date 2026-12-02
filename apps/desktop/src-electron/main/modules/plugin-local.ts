@@ -43,6 +43,7 @@ import {
   pluginSyncSessions,
   acceptSyncRendererReply,
   releaseSyncRenderer,
+  markSyncRendererReady,
 } from "../services/plugin-sync";
 import userSetting from "./user-setting";
 import { getPluginPermissionStore } from "./plugin-permissions";
@@ -563,6 +564,14 @@ export default {
     ipcMain.handle("plugin-local:sync-release-window", event =>
       releaseSyncRenderer(event.sender.id)
     );
+    ipcMain.handle("plugin-local:sync-ready", event => {
+      if (
+        event.senderFrame !== event.sender.mainFrame ||
+        !getMainWindows().some(window => window.webContents === event.sender)
+      )
+        throw new Error("同步插件桥只能由所属主窗口登记");
+      markSyncRendererReady(event.sender.id);
+    });
     ipcMain.handle("plugin-local:sync-end", (event, session: string) =>
       pluginSyncSessions.end(event.sender.id, session)
     );

@@ -102,7 +102,10 @@ import mainContentIndexDBManager, {
 import { loadSqliteVecExtension } from "../utils/sqlite-vec-loader";
 import { executeReadOnlySql, type SqlQueryInput } from "./sql-query";
 import { assertDatabaseNotSyncing } from "@tau/db-schema/sync";
-import { ensureMainSchema } from "./main-schema";
+import { assertCurrentMainSchema, ensureMainSchema } from "./main-schema";
+import { mainReplicaMaterial } from "@tau/database-replication/main/registration";
+import { restoreDesktopReplicaRegistration } from "./database-replication/registration";
+import { desktopReplicaRegistrations } from "./database-replication/registration-storage";
 import { broadcastScheduleChange, isScheduleWrite } from "./schedule-changes";
 import { broadcastDatabaseChange } from "./database-notifications";
 import { OperationPreparationService } from "./database-replication/operation-preparation-service";
@@ -200,6 +203,42 @@ class DatabaseModule implements Module {
   /** 普通关库与上传重连保留命令上下文，明确覆盖才使旧任务失效。 */
   private readonly connectionIds = new Map<string, string>();
   private readonly replacedWindows = new Map<number, string>();
+  private readonly connectingOwners = new Map<number, { name: string }>();
+  private validationDatabase: string | undefined;
+
+  private async openReplicaProvider(
+    name: string,
+    registration: import("@tau/database-replication/registration").ReplicaRegistration,
+    signal: AbortSignal
+  ) {
+    signal.throwIfAborted();
+    const window = BrowserWindow.getAllWindows().find(
+      window =>
+        !window.isDestroyed() &&
+        (this.windowToDatabase.get(window.id) === name ||
+          this.connectingOwners.get(window.webContents.id)?.name === name)
+    );
+    if (!window) throw new Error("复制提供方等待所属资料库窗口就绪");
+    const [{ pluginSyncSessions }, { default: settings }] = await Promise.all([
+      import("../services/plugin-sync"),
+      import("./user-setting"),
+    ]);
+    const setting = (await settings.getSettingSnapshot()) as {
+      sync?: {
+        plugin?: { configurations?: Record<string, import("@tau/plugins/sync").JsonValue> };
+      };
+    };
+    const configs = setting.sync?.plugin?.configurations;
+    if (!configs || !Object.hasOwn(configs, registration.providerId))
+      throw new Error("原同步提供方配置不可用，原队列保留");
+    const config = configs[registration.providerId];
+    if (config === undefined) throw new Error("原同步提供方配置不可用，原队列保留");
+    signal.throwIfAborted();
+    return pluginSyncSessions.openReplica(window.webContents.id, registration.providerId, config, {
+      source: registration.sourceId,
+      epoch: registration.epoch,
+    });
+  }
 
   commandConnection(name: string): DatabaseConnection {
     const db = this.getDatabase(name);
@@ -219,7 +258,7 @@ class DatabaseModule implements Module {
       [...this.databases.keys()].find(
         candidate => this.formatDatabaseName(candidate) === normalized
       ) ?? this.addDbExtension(normalized);
-    if (!this.getDatabase(key)?.open) await this.openReadyDatabase(key, "normal");
+    if (!this.getDatabase(key)?.open) await this.openDatabase(key, "normal");
     return this.commandConnection(this.registeredDatabaseName(key));
   }
 
@@ -542,7 +581,7 @@ class DatabaseModule implements Module {
     return newDatabaseName;
   }
 
-  openDatabase(name: string, mode: DatabaseConnectMode = "maintenance", allowOwnedSync = false) {
+  private async openRawDatabase(name: string, mode: DatabaseConnectMode, allowOwnedSync: boolean) {
     const startedAt = Date.now();
     const dbPath = libraryRegistry.databasePath(name);
     assertDatabaseNotSyncing(dbPath, allowOwnedSync);
@@ -584,86 +623,27 @@ class DatabaseModule implements Module {
 
       const schemaStartAt = Date.now();
       step = "main-schema";
-      ensureMainSchema(database);
+      if (
+        this.formatDatabaseName(this.validationDatabase ?? "") !== this.formatDatabaseName(name)
+      ) {
+        this.replicaHost.unregister(name);
+        const location = libraryRegistry.location(name);
+        await restoreDesktopReplicaRegistration({
+          name,
+          database,
+          generation: location.id,
+          registrations: desktopReplicaRegistrations,
+          host: this.replicaHost,
+          resourceDirectory: libraryRegistry.paths(name).resources,
+          assertCurrentSchema: () => assertCurrentMainSchema(database),
+          provider: (registration, signal) => this.openReplicaProvider(name, registration, signal),
+        });
+      }
+      if (mainReplicaMaterial(database)) assertCurrentMainSchema(database);
+      else ensureMainSchema(database);
       log.info(
         `[database] openDatabase main schema done: db=${name}, elapsedMs=${Date.now() - schemaStartAt}`
       );
-
-      if (mode === "maintenance") {
-        const maintenanceStartAt = Date.now();
-        step = "maintenance";
-        TodoGroupTable.ensureSystemGroups(database);
-        DiaryTable.ensureDefaultTagSettings(database);
-        TodoCalendarSyncTable.ensureTodoCalendars(database);
-        try {
-          TodoCalendarSyncTable.cleanupOrphanedEvents(database);
-        } catch (error) {
-          log.error("[database] 清理孤立日历事件失败:", error);
-        }
-        try {
-          // 表回收先于正文回收：表按实际引用复活时 retain 正文，能救回同批待回收正文。
-          const collectedTables = DataTableTable.collectPendingTables(database, {
-            now: Date.now(),
-            graceMs: CONTENT_RELEASE_GRACE_MS,
-          });
-          if (collectedTables > 0)
-            log.info(`[database] 回收超宽限期数据表: db=${name}, count=${collectedTables}`);
-        } catch (error) {
-          log.error("[database] 回收待释放数据表失败:", error);
-        }
-        // 旧版本曾按本机安装清单标记数据；资料库可能仍在其他设备使用。
-        database.transaction(() => {
-          database
-            .prepare(
-              "UPDATE plugin_entities SET orphaned_time=NULL WHERE orphaned_time IS NOT NULL"
-            )
-            .run();
-          database
-            .prepare("UPDATE plugin_records SET orphaned_time=NULL WHERE orphaned_time IS NOT NULL")
-            .run();
-        })();
-        try {
-          // 白板页回收会释放页内嵌入的正文，排在正文回收之前
-          const purgedPages = WhiteboardContentTable.collectPendingReleases(database, {
-            now: Date.now(),
-            graceMs: CONTENT_RELEASE_GRACE_MS,
-          });
-          if (purgedPages > 0)
-            log.info(`[database] 回收超宽限期白板页: db=${name}, count=${purgedPages}`);
-        } catch (error) {
-          log.error("[database] 回收待释放白板页失败:", error);
-        }
-        try {
-          const purgedContents = ContentTable.collectPendingReleases(database, {
-            now: Date.now(),
-            graceMs: CONTENT_RELEASE_GRACE_MS,
-          });
-          if (purgedContents > 0)
-            log.info(`[database] 回收超宽限期正文: db=${name}, count=${purgedContents}`);
-        } catch (error) {
-          log.error("[database] 回收待释放正文失败:", error);
-        }
-        StatisticTable.doStatistic(database);
-        log.info(
-          `[database] openDatabase maintenance done: db=${name}, tableCount=${this.tables.length}, elapsedMs=${Date.now() - maintenanceStartAt}`
-        );
-
-        const pageCount = Number(database.pragma("page_count", { simple: true }));
-        const freelistCount = Number(database.pragma("freelist_count", { simple: true }));
-        const pageSize = Number(database.pragma("page_size", { simple: true }));
-        if (shouldVacuumDatabase({ pageCount, freelistCount, pageSize })) {
-          try {
-            const vacuumStartAt = Date.now();
-            database.exec("VACUUM");
-            database.pragma("wal_checkpoint(TRUNCATE)");
-            log.info(
-              `[database] openDatabase vacuum done: db=${name}, reclaimedPages=${freelistCount}, elapsedMs=${Date.now() - vacuumStartAt}`
-            );
-          } catch (error) {
-            console.error(`[database] openDatabase vacuum 失败: db=${name}`, error);
-          }
-        }
-      }
 
       log.info(
         `[database] openDatabase done: db=${name}, mode=${mode}, totalElapsedMs=${Date.now() - startedAt}`
@@ -677,6 +657,79 @@ class DatabaseModule implements Module {
       );
       database.close();
       throw error;
+    }
+  }
+
+  private maintainDatabase(database: Database.Database, name: string, physical: Database.Database) {
+    const maintenanceStartAt = Date.now();
+    TodoGroupTable.ensureSystemGroups(database);
+    DiaryTable.ensureDefaultTagSettings(database);
+    TodoCalendarSyncTable.ensureTodoCalendars(database);
+    try {
+      TodoCalendarSyncTable.cleanupOrphanedEvents(database);
+    } catch (error) {
+      log.error("[database] 清理孤立日历事件失败:", error);
+    }
+    try {
+      // 表回收先于正文回收：表按实际引用复活时 retain 正文，能救回同批待回收正文。
+      const collectedTables = DataTableTable.collectPendingTables(database, {
+        now: Date.now(),
+        graceMs: CONTENT_RELEASE_GRACE_MS,
+      });
+      if (collectedTables > 0)
+        log.info(`[database] 回收超宽限期数据表: db=${name}, count=${collectedTables}`);
+    } catch (error) {
+      log.error("[database] 回收待释放数据表失败:", error);
+    }
+    // 旧版本曾按本机安装清单标记数据；资料库可能仍在其他设备使用。
+    database.transaction(() => {
+      database
+        .prepare("UPDATE plugin_entities SET orphaned_time=NULL WHERE orphaned_time IS NOT NULL")
+        .run();
+      database
+        .prepare("UPDATE plugin_records SET orphaned_time=NULL WHERE orphaned_time IS NOT NULL")
+        .run();
+    })();
+    try {
+      // 白板页回收会释放页内嵌入的正文，排在正文回收之前
+      const purgedPages = WhiteboardContentTable.collectPendingReleases(database, {
+        now: Date.now(),
+        graceMs: CONTENT_RELEASE_GRACE_MS,
+      });
+      if (purgedPages > 0)
+        log.info(`[database] 回收超宽限期白板页: db=${name}, count=${purgedPages}`);
+    } catch (error) {
+      log.error("[database] 回收待释放白板页失败:", error);
+    }
+    try {
+      const purgedContents = ContentTable.collectPendingReleases(database, {
+        now: Date.now(),
+        graceMs: CONTENT_RELEASE_GRACE_MS,
+      });
+      if (purgedContents > 0)
+        log.info(`[database] 回收超宽限期正文: db=${name}, count=${purgedContents}`);
+    } catch (error) {
+      log.error("[database] 回收待释放正文失败:", error);
+    }
+    StatisticTable.doStatistic(database);
+    log.info(
+      `[database] openDatabase maintenance done: db=${name}, tableCount=${this.tables.length}, elapsedMs=${Date.now() - maintenanceStartAt}`
+    );
+
+    const pageCount = Number(database.pragma("page_count", { simple: true }));
+    const freelistCount = Number(database.pragma("freelist_count", { simple: true }));
+    const pageSize = Number(database.pragma("page_size", { simple: true }));
+    if (shouldVacuumDatabase({ pageCount, freelistCount, pageSize })) {
+      try {
+        const vacuumStartAt = Date.now();
+        physical.exec("VACUUM");
+        physical.pragma("wal_checkpoint(TRUNCATE)");
+        log.info(
+          `[database] openDatabase vacuum done: db=${name}, reclaimedPages=${freelistCount}, elapsedMs=${Date.now() - vacuumStartAt}`
+        );
+      } catch (error) {
+        console.error(`[database] openDatabase vacuum 失败: db=${name}`, error);
+      }
     }
   }
 
@@ -774,7 +827,7 @@ class DatabaseModule implements Module {
     });
   }
 
-  private openReadyDatabase(name: string, mode: DatabaseConnectMode, allowOwnedSync = false) {
+  openDatabase(name: string, mode: DatabaseConnectMode = "maintenance", allowOwnedSync = false) {
     name = this.registeredDatabaseName(name);
     const open = this.getDatabase(name);
     if (open?.open) return Promise.resolve(open);
@@ -782,14 +835,14 @@ class DatabaseModule implements Module {
     if (pending) return pending;
     const task = Promise.resolve()
       .then(async () => {
-        (await import("./content-runtime/composition")).getLocalContentRuntime(name);
-        await (await import("./whiteboard-documents")).default.forLibrary(name);
-        const database = this.openDatabase(
+        const database = await this.openRawDatabase(
           name,
           this.replicaHost.joining(name) ? "normal" : mode,
           allowOwnedSync
         );
         try {
+          (await import("./content-runtime/composition")).getLocalContentRuntime(name);
+          await (await import("./whiteboard-documents")).default.forLibrary(name);
           const key = this.formatDatabaseName(name);
           const connectionId = this.connectionIds.get(key) ?? randomUUID();
           this.connectionIds.set(key, connectionId);
@@ -799,6 +852,9 @@ class DatabaseModule implements Module {
           });
           bindContentWriteConnection(managed, name);
           this.databases.set(name, managed);
+          if (this.replicaHost.configured(name)) ensureMainSchema(managed);
+          if (mode === "maintenance" && !this.replicaHost.joining(name))
+            this.maintainDatabase(managed, name, database);
           // 先交付本机连接，再启动网络；离线不把资料库保持在加载状态。
           void this.replicaHost.start(name).catch(error => {
             log.warn("[database-replication] 首轮传输暂未完成，本机队列保留", {
@@ -808,7 +864,15 @@ class DatabaseModule implements Module {
           });
           return managed;
         } catch (error) {
+          let cleanup: unknown;
+          try {
+            await this.replicaHost.close(name);
+          } catch (failure) {
+            cleanup = failure;
+          }
           if (database.open) database.close();
+          this.databases.delete(name);
+          if (cleanup) throw new AggregateError([error, cleanup], "资料库打开失败且复制清理未完成");
           throw error;
         }
       })
@@ -835,7 +899,7 @@ class DatabaseModule implements Module {
         this.databases.delete(name);
         await mainContentIndexDBManager.closeDatabase(name);
       }
-      await this.openReadyDatabase(
+      await this.openDatabase(
         name,
         source === "sync_download_reconnect" ? "maintenance" : "normal",
         true
@@ -902,7 +966,10 @@ class DatabaseModule implements Module {
 
   async init() {
     const validation = readReplicaValidation();
-    if (validation) this.replicaHost.register(validation.database, validation.registration);
+    if (validation) {
+      this.validationDatabase = validation.database;
+      this.replicaHost.register(validation.database, validation.registration);
+    }
     ipcMain.handle("database-replica:status", (_event, name: string) =>
       this.replicaHost.status(name)
     );
@@ -952,7 +1019,7 @@ class DatabaseModule implements Module {
             this.databases.delete(name);
             await mainContentIndexDBManager.closeDatabase(name);
           }
-          await this.openReadyDatabase(
+          await this.openDatabase(
             name,
             connectMode,
             source === "sync_upload_reconnect" || source === "sync_download_reconnect"
@@ -1020,12 +1087,19 @@ class DatabaseModule implements Module {
               run
             )
           : run();
-      if (previousName && previousName !== name)
-        return withDurableDocuments(
-          { databaseName: previousName, windowId: ownerWindow?.id, reason: "database-change" },
-          connect
-        );
-      return connect();
+      const owner = { name };
+      this.connectingOwners.set(event.sender.id, owner);
+      try {
+        if (previousName && previousName !== name)
+          return await withDurableDocuments(
+            { databaseName: previousName, windowId: ownerWindow?.id, reason: "database-change" },
+            connect
+          );
+        return await connect();
+      } finally {
+        if (this.connectingOwners.get(event.sender.id) === owner)
+          this.connectingOwners.delete(event.sender.id);
+      }
     };
 
     ipcMain.handle(

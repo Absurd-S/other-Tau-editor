@@ -2,9 +2,10 @@ import { on, off, isElectron } from "@/electron";
 import type { SyncRendererMessage, SyncRendererReply } from "../../../shared/sync-renderer";
 import { deliverPluginReply } from "./bridge-reply";
 import { rendererSyncRegistry } from "./sync-registry";
+import { withModule } from "@/commands/module-init";
 
 export function connectSyncRenderer() {
-  if (!isElectron) return () => {};
+  if (!isElectron) return () => undefined;
   const receive = async (_event: unknown, message: SyncRendererMessage) => {
     let reply: SyncRendererReply;
     try {
@@ -23,7 +24,12 @@ export function connectSyncRenderer() {
     await deliverPluginReply("sync", message.requestId, reply);
   };
   on("plugin-sync:request", receive);
+  let disposed = false;
+  void withModule("plugin-local", async () => {
+    if (!disposed) await window.electron.invoke("plugin-local:sync-ready");
+  }).catch(error => console.warn("[plugin-bridge] 同步桥登记暂未完成", error));
   return () => {
+    disposed = true;
     off("plugin-sync:request", receive);
     void window.electron.invoke("plugin-local:sync-release-window").catch(() => undefined);
   };

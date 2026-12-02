@@ -1,6 +1,6 @@
 import MAIN_SCHEMA_SQL from "@tau/db-schema/schema/main.sql?raw";
 import { beforeAll, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -162,7 +162,7 @@ it("覆盖拒绝其他窗口及重载后迟到的旧请求，重连不切换活�
       toolDatabaseConnection: original.connectionId,
     };
     await save(b, [{ id: "旧修改", hidden: false }], queued);
-    const candidate = database.openDatabase("candidate.db", "normal");
+    const candidate = await database.openDatabase("candidate.db", "normal");
     candidate.prepare("INSERT INTO home_panel_layout VALUES('协调端',0,0,1)").run();
     candidate.close();
     await database.closeForSync("A.db", true);
@@ -227,7 +227,10 @@ it.each(["connect", "download"])("%s：版本标记缺失不阻止开库且保�
         )({ sender: {} }, "data");
   try {
     await Promise.all([connect(), connect()]);
-    expect(open).toHaveBeenCalledTimes(1);
+    const opened = await Promise.all(
+      open.mock.results.filter(result => result.type === "return").map(result => result.value)
+    );
+    expect(new Set(opened)).toEqual(new Set([database.getDatabase("data")]));
     expect(database.getDatabase("data")?.open).toBe(true);
     // 开库补齐标记，不删除已有业务表。
     const verify = new Database(file);
@@ -282,7 +285,7 @@ it("同内容覆盖复用向量，原始字段变化后只补变化条目", asyn
       },
     ],
   }));
-  let main = database.openDatabase("data.db", "normal");
+  let main = await database.openDatabase("data.db", "normal");
   try {
     main.exec(`
       INSERT INTO contents(id,create_time,update_time,content) VALUES
@@ -315,7 +318,7 @@ it("同内容覆盖复用向量，原始字段变化后只补变化条目", asyn
     const install = async () => {
       await indexManager.prepareDownload("data.db", file, staged);
       installDatabaseDownload(file, staged, "");
-      main = database.openDatabase("data.db", "normal");
+      main = await database.openDatabase("data.db", "normal");
       database.databases.set("data.db", main);
     };
     const reconcile = () =>
@@ -407,7 +410,7 @@ it.skipIf(process.env.TAU_DATABASE_RECONNECT_STRESS !== "1")(
       for (let round = 0; round < rounds; round++) {
         oldScopes.push({ toolDatabaseName: "A.db", toolDatabaseConnection: current.connectionId });
         new Database(join(paths.root, "candidate.db")).close();
-        const candidate = database.openDatabase("candidate.db", "normal");
+        const candidate = await database.openDatabase("candidate.db", "normal");
         candidate
           .prepare("INSERT INTO calendar(create_time,update_time,title,color) VALUES(1,1,?,'blue')")
           .run(`replacement-${round}`);
@@ -468,3 +471,43 @@ it.skipIf(process.env.TAU_DATABASE_RECONNECT_STRESS !== "1")(
   },
   120_000
 );
+
+it("普通开库在结构整理前拒绝无登记旧捕获材料，原库文件和未确认分片逐字节保全", async () => {
+  paths.root = mkdtempSync(join(tmpdir(), "replica-opening-guard-"));
+  const file = join(paths.root, "data.db"),
+    original = new Database(file);
+  original.exec(MAIN_SCHEMA_SQL);
+  original.exec("INSERT INTO library_identity VALUES(1,'old-library','baseline',NULL,1)");
+  original
+    .prepare("INSERT INTO replica_capture_batches VALUES(1,'unconfirmed','{}',1,1,?)")
+    .run("c".repeat(64));
+  original.prepare("INSERT INTO replica_capture_parts VALUES(1,0,x'01',?)").run("c".repeat(64));
+  original.close();
+  await registerLibraries(["data.db"]);
+  const before = readFileSync(file);
+  const { default: database } = await import("../database");
+  try {
+    await expect(database.openDatabase("data.db", "maintenance")).rejects.toThrow(
+      "REPLICA_REGISTRATION_MIGRATION_REQUIRED"
+    );
+    expect(readFileSync(file).equals(before)).toBe(true);
+    expect(database.getDatabase("data.db")).toBeUndefined();
+    expect(existsSync(join(paths.root, "plugin-secrets.sqlite"))).toBe(false);
+    const verify = new Database(file, { readonly: true });
+    try {
+      expect(
+        verify.prepare("SELECT transaction_id FROM replica_capture_batches").pluck().get()
+      ).toBe("unconfirmed");
+      expect(verify.prepare("SELECT bytes FROM replica_capture_parts").pluck().get()).toEqual(
+        Buffer.from([1])
+      );
+      expect(verify.pragma("integrity_check", { simple: true })).toBe("ok");
+    } finally {
+      verify.close();
+    }
+  } finally {
+    paths.handlers.clear();
+    await closeLibraryRuntimes();
+    rmSync(paths.root, { recursive: true, force: true });
+  }
+});

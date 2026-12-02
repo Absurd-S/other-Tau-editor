@@ -8,7 +8,23 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { canonicalJson } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  compileReplicationProfile,
+  replicaMetadataPolicies,
+  type TablePolicy,
+  type TableDefinition,
+} from "@tau/db-schema/replication";
+import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { bytesHash } from "@tau/database-replication/transport";
+import { inspectMainReplicaRegistration } from "@tau/database-replication/main/registration";
+import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
+import { restoreDesktopReplicaRegistration } from "../../main/modules/database-replication/registration";
+import {
+  LoopbackReplicaProvider,
+  startLocalReplicaRelay,
+} from "../../main/modules/database-replication/local-relay";
 import {
   ReplicaRegistrations,
   replicaRegistrationKey,
@@ -17,7 +33,11 @@ import { LocalSecrets } from "../../main/services/local-secrets";
 
 const stores: LocalSecrets[] = [],
   directories: string[] = [];
-afterEach(() => {
+const hosts: { host: DesktopReplicaHost; name: string }[] = [];
+const relays: Awaited<ReturnType<typeof startLocalReplicaRelay>>[] = [];
+afterEach(async () => {
+  for (const { host, name } of hosts.splice(0)) await host.close(name);
+  for (const relay of relays.splice(0)) await relay.close();
   for (const store of stores.splice(0)) store.close();
   for (const directory of directories.splice(0))
     rmSync(directory, { recursive: true, force: true });
@@ -32,11 +52,14 @@ const library = {
   hasReplicaMaterial: false,
 };
 const request = { providerId: "test.storage", initialization: "create" as const };
-function fixture() {
-  const directory = mkdtempSync(join(tmpdir(), "tau-registration-")),
+function fixture(persistent?: string) {
+  const directory = persistent ?? mkdtempSync(join(tmpdir(), "tau-registration-")),
     file = join(directory, "local.sqlite"),
     key = randomBytes(32);
-  directories.push(directory);
+  if (persistent) {
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, "fixture-key.bin"), key, { mode: 0o600 });
+  } else directories.push(directory);
   let unavailable = false;
   const cipher = () => {
     if (unavailable) throw new Error("fixture system key unavailable");
@@ -70,6 +93,7 @@ function fixture() {
     return { store, registrations, database: () => db };
   };
   return {
+    directory,
     open,
     unavailable: (value: boolean) => {
       unavailable = value;
@@ -123,6 +147,243 @@ it("并发登记只保留一份actor，重开保留启停意图且迟到恢复�
   expect(retry.actor).toBe(a.actor);
   expect(retry.epoch).toBe(a.epoch);
   expect(retry.enabled).toBe(false);
+});
+
+it("实际基线确认失败可沿原身份重开，暂停仍捕获本机写入，恢复只发送新事实", async () => {
+  const directory =
+    process.env.TAU_REPLICA_REGISTRATION_STRESS === "1"
+      ? resolve("../../output/replica-business/registered-host", randomUUID())
+      : undefined;
+  const f = fixture(directory),
+    secrets = f.open(),
+    published: string[] = [];
+  const publications: { actor: string; name: string }[] = [];
+  const freeze = (name: string, database: Database.Database) => {
+    if (directory) database.prepare("VACUUM INTO ?").run(join(directory, name));
+  };
+  const db = (name: string) => {
+    const value = new Database(join(f.directory, name));
+    value.exec(MAIN_SQL);
+    value
+      .prepare(
+        "INSERT OR IGNORE INTO library_identity VALUES(1,'registered-library','original-baseline',NULL,1)"
+      )
+      .run();
+    return value;
+  };
+  const source = db("source.db");
+  source.exec("INSERT INTO home_panel_layout VALUES('protected',0,0,1),('edited',1,0,1)");
+  const policies = (catalog: readonly TableDefinition[]) =>
+    Object.fromEntries(
+      catalog.map(table => [
+        table.name,
+        table.name === "home_panel_layout" ? {} : { scope: "local" },
+      ])
+    ) as Record<string, TablePolicy>;
+  const profile = await compileReplicationProfile(
+    readReplicationCatalog(source),
+    { ...policies(readReplicationCatalog(source)), ...replicaMetadataPolicies },
+    async bytes => bytesHash(bytes)
+  );
+  let registered = await secrets.registrations.request(
+    {
+      sourceId: "registered-library",
+      generation: "left-local",
+      profileHash: profile.hash,
+      schemaRevision: 37,
+      hasReplicaMaterial: false,
+    },
+    request
+  );
+  const scope = registered;
+  let opens = 0;
+  const relay = await startLocalReplicaRelay({ database: join(f.directory, "relay.db") });
+  relays.push(relay);
+  const host = new DesktopReplicaHost(() => undefined);
+  hosts.push({ host, name: "data.db" });
+  const restore = async (
+    name: string,
+    database: Database.Database,
+    generation: string,
+    targetHost = host
+  ) =>
+    restoreDesktopReplicaRegistration({
+      name,
+      database,
+      generation,
+      registrations: secrets.registrations,
+      host: targetHost,
+      resourceDirectory: f.directory,
+      policies,
+      assertCurrentSchema: () => {
+        if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='resource_blobs'").get())
+          throw new Error("fixture schema incomplete");
+      },
+      provider: async registration => {
+        opens++;
+        const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+        return new Proxy(provider, {
+          get(target, key) {
+            const value = Reflect.get(target, key, target);
+            if (key === "putImmutable")
+              return async (name: string, bytes: Uint8Array) => {
+                expect((await secrets.registrations.read(registration))?.phase).toBe("active");
+                published.push(name);
+                publications.push({ actor: registration.actor, name });
+                return target.putImmutable(name, bytes);
+              };
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      },
+    });
+  // 基线已耐久而安全存储确认失败：下一次开库必须恢复原基线，不能再造actor。
+  secrets
+    .database()
+    .exec(
+      "CREATE TRIGGER fail_ack BEFORE INSERT ON secrets BEGIN SELECT RAISE(ABORT,'fixture ready ack');END"
+    );
+  await restore("data.db", source, "left-local");
+  await expect(
+    host.open("data.db", source, { databaseName: "data.db", connectionId: "left" })
+  ).rejects.toThrow("fixture ready ack");
+  expect(opens).toBe(0);
+  if (directory) {
+    const failed = new Database(join(directory, "source.db"), { readonly: true });
+    try {
+      freeze("ack-failed.db", failed);
+    } finally {
+      failed.close();
+    }
+  }
+  secrets.database().exec("DROP TRIGGER fail_ack");
+  registered = await secrets.registrations.update(registered, { enabled: false });
+  const reopened = db("source.db");
+  const checkpoint = reopened.prepare("SELECT checkpoint FROM replica_state").pluck().get();
+  await restore("data.db", reopened, "left-local");
+  const managed = await host.open("data.db", reopened, {
+    databaseName: "data.db",
+    connectionId: "left",
+  });
+  await host.start("data.db");
+  expect(opens).toBe(0);
+  freeze("before-network.db", reopened);
+  managed.prepare("UPDATE home_panel_layout SET sort=9 WHERE panel_id='edited'").run();
+  expect(managed.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(1);
+  expect(managed.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(checkpoint);
+  const active = await secrets.registrations.read(scope);
+  if (!active) throw new Error("fixture registration missing after baseline confirmation");
+  expect(active.phase).toBe("active");
+  expect(active.actor).toBe(scope.actor);
+  freeze("paused.db", reopened);
+  registered = await secrets.registrations.update(active, { enabled: true });
+  await host.start("data.db");
+  const target = db("target.db"),
+    right = new DesktopReplicaHost(() => undefined);
+  hosts.push({ host: right, name: "target.db" });
+  await secrets.registrations.request(
+    {
+      sourceId: scope.sourceId,
+      generation: "right-local",
+      profileHash: profile.hash,
+      schemaRevision: 37,
+      hasReplicaMaterial: false,
+    },
+    { providerId: request.providerId, initialization: "join", epoch: scope.epoch }
+  );
+  await restore("target.db", target, "right-local", right);
+  const receiving = await right.open("target.db", target, {
+    databaseName: "target.db",
+    connectionId: "right",
+  });
+  await right.start("target.db");
+  expect(
+    receiving.prepare("SELECT panel_id,sort FROM home_panel_layout ORDER BY panel_id").all()
+  ).toEqual([
+    { panel_id: "edited", sort: 9 },
+    { panel_id: "protected", sort: 0 },
+  ]);
+  const beforePause = published.filter(name => name.includes("/events/")).length;
+  registered = await secrets.registrations.update(registered, { enabled: false });
+  await host.start("data.db");
+  expect(managed.open).toBe(true);
+  managed.prepare("UPDATE home_panel_layout SET sort=12 WHERE panel_id='edited'").run();
+  registered = await secrets.registrations.update(registered, { enabled: true });
+  await host.start("data.db");
+  await right.start("target.db");
+  expect(
+    receiving.prepare("SELECT sort FROM home_panel_layout WHERE panel_id='edited'").pluck().get()
+  ).toBe(12);
+  const newNames = published.filter(name => name.includes("/events/")).slice(beforePause);
+  expect(newNames.length).toBeGreaterThan(0);
+  expect(new Set(published.filter(name => name.includes("/events/"))).size).toBe(
+    published.filter(name => name.includes("/events/")).length
+  );
+  expect(managed.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(2);
+  if (directory) {
+    for (const [name, database] of [
+      ["final-source.db", reopened],
+      ["final-target.db", target],
+    ] as const)
+      database.prepare("VACUUM INTO ?").run(join(directory, name));
+    writeFileSync(
+      join(directory, "summary.json"),
+      JSON.stringify({ directory, scope, registered, published, publications, opens }, null, 2)
+    );
+    console.info(`[registered-host] ${directory}`);
+  }
+});
+
+it("普通主库门禁、旧队列缺登记和active基线缺失均在恢复前拒绝且不改写材料", async () => {
+  const f = fixture(),
+    secrets = f.open(),
+    database = new Database(":memory:");
+  try {
+    database.exec(MAIN_SQL);
+    database.exec("INSERT INTO library_identity VALUES(1,'library','baseline',NULL,1)");
+    await secrets.registrations.request(library, request);
+    const before = database.serialize();
+    await expect(
+      inspectMainReplicaRegistration(database, library.generation, secrets.registrations)
+    ).rejects.toMatchObject({ name: "MainReplicationNotReady" });
+    expect(database.serialize().equals(before)).toBe(true);
+    const selected = (catalog: readonly TableDefinition[]) =>
+      Object.fromEntries(
+        catalog.map(table => [
+          table.name,
+          table.name === "home_panel_layout" ? {} : { scope: "local" },
+        ])
+      ) as Record<string, TablePolicy>;
+    const profile = await compileReplicationProfile(
+      readReplicationCatalog(database),
+      { ...selected(readReplicationCatalog(database)), ...replicaMetadataPolicies },
+      async bytes => bytesHash(bytes)
+    );
+    const active = await secrets.registrations.request(
+      { ...library, generation: "active-local", profileHash: profile.hash },
+      request
+    );
+    await secrets.registrations.update(active, { phase: "active" });
+    await expect(
+      inspectMainReplicaRegistration(database, "active-local", secrets.registrations, selected)
+    ).rejects.toThrow("REPLICA_REGISTRATION_MIGRATION_REQUIRED");
+    expect(database.serialize().equals(before)).toBe(true);
+    database
+      .prepare(
+        "INSERT INTO replica_capture_batches(id,transaction_id,configuration,byte_length,part_count,payload_hash) VALUES(1,'old','{}',1,1,?)"
+      )
+      .run("c".repeat(64));
+    database
+      .prepare("INSERT INTO replica_capture_parts(batch_id,part,bytes,sha256) VALUES(1,0,x'01',?)")
+      .run("c".repeat(64));
+    const queued = database.serialize();
+    await expect(
+      inspectMainReplicaRegistration(database, "copied-local", secrets.registrations)
+    ).rejects.toThrow("REPLICA_REGISTRATION_MIGRATION_REQUIRED");
+    expect(database.serialize().equals(queued)).toBe(true);
+  } finally {
+    database.close();
+  }
 });
 
 it("登记确认语句或实际COMMIT失败时保留原密文和意图，重开沿同一身份完成确认", async () => {

@@ -444,3 +444,54 @@ it("订阅建立失败且旧提供方未释放时不重复创建，关闭重试�
   }
   expect(sessions.busy).toBe(false);
 });
+
+it("暂停排空迟到提供方，恢复使用新连接，最终关闭后不能再次恢复", async () => {
+  const entered = Promise.withResolvers<void>(),
+    late = Promise.withResolvers<
+      import("@tau/database-replication/transport").ReplicaObjectProvider & {
+        close(): Promise<void>;
+      }
+    >();
+  let connects = 0,
+    closes = 0,
+    firstSignal: AbortSignal | undefined;
+  const provider = () => ({
+    async get() {
+      return undefined;
+    },
+    putImmutable: async () => undefined,
+    async list() {
+      return { names: ["new-connection"] };
+    },
+    async close() {
+      closes++;
+    },
+  });
+  const session = new ReplicaProviderSession(async signal => {
+    connects++;
+    if (connects === 1) {
+      firstSignal = signal;
+      entered.resolve();
+      return late.promise;
+    }
+    return provider();
+  });
+  const pending = session.list(root);
+  const rejected = expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  await entered.promise;
+  const paused = session.pause();
+  await Promise.resolve();
+  expect(firstSignal?.aborted).toBe(true);
+  late.resolve(provider());
+  await paused;
+  await rejected;
+  expect(closes).toBe(1);
+  await expect(session.list(root)).rejects.toMatchObject({ name: "AbortError" });
+  await session.resume();
+  expect(await session.list(root)).toEqual({ names: ["new-connection"] });
+  expect(connects).toBe(2);
+  await session.close();
+  expect(closes).toBe(2);
+  await expect(session.resume()).rejects.toMatchObject({ name: "AbortError" });
+  expect(connects).toBe(2);
+});

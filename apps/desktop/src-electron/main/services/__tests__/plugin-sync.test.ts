@@ -5,6 +5,7 @@ import { PluginHost, createMemoryStorage } from "@tau/plugins/host";
 import { RendererSyncRegistry } from "../../../../src/app/plugins/sync-registry";
 vi.mock("electron", () => ({ app: { getVersion: () => "0.59.0" } }));
 import { PluginSyncSessions } from "../plugin-sync";
+import { libraryObjectRoot } from "@tau/database-replication/transport";
 const provider = (): SyncProvider => ({
   uploadFile: async () => true,
   downloadFile: async () => new Uint8Array([1]),
@@ -84,4 +85,53 @@ it("窗口失效后不再调用插件，停用后不能创建新提供方", asyn
   await expect(sessions.begin(10, "test.sync", {})).rejects.toThrow("未在当前窗口启用");
   expect(sessions.busy).toBe(false);
   await host.dispose();
+});
+
+it("复制在渲染桥就绪前不创建悬空任务，就绪后沿原提供方交换字节", async () => {
+  const objects = new Map<string, Uint8Array>();
+  const { host, registry } = await fixture(() => ({
+    ...provider(),
+    async createFileIfAbsent(name, bytes) {
+      if (objects.has(name)) return false;
+      objects.set(name, new Uint8Array(bytes));
+      return true;
+    },
+    async fileExists(name) {
+      return objects.has(name);
+    },
+    async downloadFile(name) {
+      const value = objects.get(name);
+      if (!value) throw new Error("missing fixture object");
+      return new Uint8Array(value);
+    },
+  }));
+  let ready = false;
+  const sessions = new PluginSyncSessions(
+    async () => undefined,
+    (_owner, request) => registry.execute(request),
+    () => {
+      if (!ready) throw new Error("renderer not ready");
+    }
+  );
+  const namespace = { source: "ready-library", epoch: "ready-epoch" };
+  try {
+    await expect(sessions.openReplica(10, "test.sync", {}, namespace)).rejects.toThrow(
+      "renderer not ready"
+    );
+    expect(sessions.busy).toBe(false);
+    expect(objects.size).toBe(0);
+    ready = true;
+    const session = await sessions.openReplica(10, "test.sync", {}, namespace);
+    const name = libraryObjectRoot(namespace.source, namespace.epoch) + "fixture.bin";
+    await session.putImmutable(name, new Uint8Array([3, 4]));
+    expect(await session.get(name)).toEqual(new Uint8Array([3, 4]));
+    ready = false;
+    await session.close();
+    await expect(sessions.openReplica(10, "test.sync", {}, namespace)).rejects.toThrow(
+      "renderer not ready"
+    );
+    expect(sessions.busy).toBe(false);
+  } finally {
+    await host.dispose();
+  }
 });

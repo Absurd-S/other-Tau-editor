@@ -21,6 +21,25 @@ import {
 const schemaHash = createHash("sha1").update(MAIN_SCHEMA_SQL).digest("hex");
 const independentRowIdTables = rowIdTables(MAIN_SCHEMA_SQL);
 
+export function assertCurrentMainSchema(db: Database.Database): void {
+  const meta = Object.fromEntries(
+    (
+      db
+        .prepare(
+          "SELECT key,value FROM schema_meta WHERE key IN ('main_schema_hash','main_schema_version')"
+        )
+        .all() as { key: string; value: string }[]
+    ).map(row => [row.key, row.value])
+  );
+  if (
+    meta.main_schema_hash !== schemaHash ||
+    meta.main_schema_version !== String(MAIN_SCHEMA_VERSION)
+  )
+    throw new Error(
+      "REPLICA_REGISTRATION_MIGRATION_REQUIRED: 已登记资料库须显式升级，原结构与队列保留"
+    );
+}
+
 /** 版本标记仅记录初始化结果，不作为开库门禁；结构与标记同事务提交。
  *  空库（没有任何表）是新建的工作区，在同一事务里标记等待首次启动选用途。 */
 export function ensureMainSchema(db: Database.Database): void {

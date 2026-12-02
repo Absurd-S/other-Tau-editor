@@ -1189,27 +1189,23 @@ class PiSessionHostModule {
                     databaseModule.getDatabase(library + ".db");
                   const database = shared?.open
                     ? shared
-                    : databaseModule.openDatabase(library, "normal");
-                  try {
-                    const descriptor = describePiSessionCatalog(
-                      database,
-                      target.sessionId,
-                      target.sessionFile,
-                      target.parentSession
+                    : await databaseModule.openDatabase(library, "normal");
+                  const descriptor = describePiSessionCatalog(
+                    database,
+                    target.sessionId,
+                    target.sessionFile,
+                    target.parentSession
+                  );
+                  const original =
+                    target.sessionId === (request.piSessionId ?? request.sessionId) &&
+                    library === databaseName;
+                  if (!original || descriptor.catalog || descriptor.parent) {
+                    chatScope = descriptor.chatScope;
+                    conversationKey = piConversationKey(
+                      library,
+                      descriptor.scope,
+                      target.sessionId
                     );
-                    const original =
-                      target.sessionId === (request.piSessionId ?? request.sessionId) &&
-                      library === databaseName;
-                    if (!original || descriptor.catalog || descriptor.parent) {
-                      chatScope = descriptor.chatScope;
-                      conversationKey = piConversationKey(
-                        library,
-                        descriptor.scope,
-                        target.sessionId
-                      );
-                    }
-                  } finally {
-                    if (database !== shared) database.close();
                   }
                 } else if (
                   target.sessionId !== (request.piSessionId ?? request.sessionId) ||
@@ -1355,8 +1351,10 @@ class PiSessionHostModule {
           if (
             !request.browserPageUrl ||
             PiSessionHostModule.libraryForSessionFile(target.sessionFile)
-          )
+          ) {
             assertDatabaseNotSyncing(libraryRegistry.databasePath(targetLibrary));
+            await databaseModule.ensureCommandConnection(targetLibrary);
+          }
           const hosted = PiSessionHostModule.sessions.get(request.sessionId);
           if (
             hosted &&
@@ -1645,14 +1643,10 @@ class PiSessionHostModule {
   private static adoptNativeCatalog(library: string, view: PiSessionView) {
     const shared =
       databaseModule.getDatabase(library) ?? databaseModule.getDatabase(library + ".db");
-    const database = shared?.open ? shared : databaseModule.openDatabase(library, "normal");
-    try {
-      const adoption = adoptPiSessionCatalog(database, library, view);
-      if (adoption.changed) databaseModule.notifyExternalWrite("chat-session:update", library);
-      return adoption;
-    } finally {
-      if (database !== shared) database.close();
-    }
+    if (!shared?.open) throw new Error("资料库连接已关闭，请重新连接后恢复会话目录");
+    const adoption = adoptPiSessionCatalog(shared, library, view);
+    if (adoption.changed) databaseModule.notifyExternalWrite("chat-session:update", library);
+    return adoption;
   }
 
   /**

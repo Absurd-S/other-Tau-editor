@@ -8,6 +8,8 @@ const profile = process.env.TAU_STARTUP_PROFILE;
 app.setPath("userData", profile);
 app.on("window-all-closed", () => undefined);
 const stages = new Set();
+const syncReady = new Set();
+const syncReplies = new Map();
 let failure;
 const fail = message => {
   failure ??= new Error(message);
@@ -31,6 +33,12 @@ for (const channel of ["refresh-window-min-size", "fonts:apply", "set-window-tit
   ipcMain.handle(channel, () => undefined);
 ipcMain.handle("get-home-dir", () => profile);
 ipcMain.handle("module-init:init-module", () => ({ success: true }));
+ipcMain.handle("plugin-local:sync-ready", event => {
+  syncReady.add(event.sender.id);
+});
+ipcMain.handle("plugin-local:sync-reply", (event, reply) => {
+  syncReplies.set(JSON.stringify([event.sender.id, reply.requestId]), reply);
+});
 const startupLibrary = {
   id: "startup-library",
   name: "startup.db",
@@ -214,6 +222,19 @@ async function verifyMain() {
     await win.webContents.executeJavaScript('Boolean(document.querySelector(".app main"))'),
     "业务壳层未提交"
   );
+  await until(() => syncReady.has(win.webContents.id), "同步插件桥就绪握手");
+  const requestId = "startup-sync-probe";
+  win.webContents.send("plugin-sync:request", {
+    kind: "open",
+    requestId,
+    session: requestId,
+    pluginId: "startup.missing",
+    config: {},
+  });
+  const replyKey = JSON.stringify([win.webContents.id, requestId]);
+  await until(() => syncReplies.has(replyKey), "同步插件桥实际回执");
+  assert.equal(typeof syncReplies.get(replyKey).error, "string", "未安装提供方必须返回明确错误");
+  console.log("同步插件桥生产握手及实际回执通过");
   console.log(
     `主窗口完整启动通过：模块、扩展、React 提交、设置、数据库与业务壳层就绪（${Date.now() - startedAt}ms）`
   );

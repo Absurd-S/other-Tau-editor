@@ -24,7 +24,8 @@ export class PluginSyncSessions {
   private readonly changing = new Set<string>();
   constructor(
     private readonly validate: (id: string) => Promise<void>,
-    private readonly send: Send
+    private readonly send: Send,
+    private readonly assertRendererReady: (owner: number) => void = () => undefined
   ) {}
   get busy() {
     return this.sessions.size > 0;
@@ -39,6 +40,7 @@ export class PluginSyncSessions {
     namespace: { source: string; epoch: string }
   ): Promise<PluginReplicaProvider> {
     const root = libraryObjectRoot(namespace.source, namespace.epoch);
+    this.assertRendererReady(owner);
     const session = await this.begin(owner, pluginId, config);
     return new PluginReplicaProvider(
       root,
@@ -124,7 +126,15 @@ const pending = new Map<
   { owner: number; resolve(value: unknown): void; reject(error: Error): void }
 >();
 const owners = new WeakSet<object>();
+const readyOwners = new Set<number>();
+export function markSyncRendererReady(owner: number): void {
+  const target = webContents.fromId(owner);
+  if (!target || target.isDestroyed()) throw new Error("同步窗口已关闭");
+  observeOwner(owner, target);
+  readyOwners.add(owner);
+}
 export function releaseSyncRenderer(owner: number) {
+  readyOwners.delete(owner);
   for (const [id, request] of pending)
     if (request.owner === owner) {
       pending.delete(id);
@@ -142,9 +152,7 @@ export function acceptSyncRendererReply(owner: number, reply: SyncRendererReply)
     request.reject(error);
   } else request.resolve(reply.result);
 }
-function sendToRenderer(owner: number, request: SyncRendererRequest): Promise<unknown> {
-  const target = webContents.fromId(owner);
-  if (!target || target.isDestroyed()) return Promise.reject(new Error("同步窗口已关闭"));
+function observeOwner(owner: number, target: Electron.WebContents): void {
   if (!owners.has(target)) {
     owners.add(target);
     const release = () => releaseSyncRenderer(owner);
@@ -152,6 +160,11 @@ function sendToRenderer(owner: number, request: SyncRendererRequest): Promise<un
     target.on("did-navigate", release);
     target.on("render-process-gone", release);
   }
+}
+function sendToRenderer(owner: number, request: SyncRendererRequest): Promise<unknown> {
+  const target = webContents.fromId(owner);
+  if (!target || target.isDestroyed()) return Promise.reject(new Error("同步窗口已关闭"));
+  observeOwner(owner, target);
   const requestId = randomUUID();
   return new Promise((resolve, reject) => {
     pending.set(requestId, { owner, resolve, reject });
@@ -163,10 +176,16 @@ function sendToRenderer(owner: number, request: SyncRendererRequest): Promise<un
     }
   });
 }
-export const pluginSyncSessions = new PluginSyncSessions(async pluginId => {
-  const directory = path.join(PathUtil.getAppDir(), "plugins");
-  const artifact = await getPluginPackageLoader(directory, app.getVersion()).load(pluginId);
-  if (artifact.manifest.id !== pluginId) throw new Error("插件身份无效");
-  if (!(await readLocalPluginState(directory)).enabled[pluginId])
-    throw new Error("同步插件尚未启用");
-}, sendToRenderer);
+export const pluginSyncSessions = new PluginSyncSessions(
+  async pluginId => {
+    const directory = path.join(PathUtil.getAppDir(), "plugins");
+    const artifact = await getPluginPackageLoader(directory, app.getVersion()).load(pluginId);
+    if (artifact.manifest.id !== pluginId) throw new Error("插件身份无效");
+    if (!(await readLocalPluginState(directory)).enabled[pluginId])
+      throw new Error("同步插件尚未启用");
+  },
+  sendToRenderer,
+  owner => {
+    if (!readyOwners.has(owner)) throw new Error("复制提供方等待所属窗口的插件桥就绪");
+  }
+);

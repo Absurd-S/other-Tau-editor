@@ -82,8 +82,9 @@ export class LocalSecrets {
   }
 }
 
+export const localSecretsPath = () => path.join(app.getPath("userData"), "plugin-secrets.sqlite");
 export const localSecrets = new LocalSecrets(
-  () => new Database(path.join(app.getPath("userData"), "plugin-secrets.sqlite")),
+  () => new Database(localSecretsPath()),
   () => {
     if (
       !safeStorage.isEncryptionAvailable() ||

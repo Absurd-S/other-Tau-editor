@@ -13,8 +13,9 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
   private opening: Promise<Provider> | undefined;
   private closing: Promise<void> | undefined;
   private closed = false;
+  private permanent = false;
   private connectionFailure: unknown;
-  private readonly controller = new AbortController();
+  private controller = new AbortController();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly watches = new Set<Watch>();
   private readonly cleanupFailures: unknown[] = [];
@@ -148,7 +149,7 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
       }
     };
   }
-  close(): Promise<void> {
+  pause(): Promise<void> {
     if (this.closing) return this.closing;
     this.closed = true;
     this.closing = Promise.resolve().then(async () => {
@@ -167,5 +168,18 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
       if (failures.length) throw new AggregateError(failures, "复制提供方清理未完成");
     });
     return this.closing;
+  }
+  async resume(): Promise<void> {
+    if (this.permanent) throw new DOMException("复制提供方会话已关闭", "AbortError");
+    await this.closing;
+    if (this.permanent) throw new DOMException("复制提供方会话已关闭", "AbortError");
+    if (!this.closed) return;
+    this.controller = new AbortController();
+    this.closing = undefined;
+    this.closed = false;
+  }
+  close(): Promise<void> {
+    this.permanent = true;
+    return this.pause();
   }
 }

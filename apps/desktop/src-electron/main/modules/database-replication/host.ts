@@ -47,6 +47,8 @@ export interface DesktopReplicaRegistration {
   readonly validationTables?: readonly string[];
   readonly validateConnection?: (database: Database.Database) => void;
   readonly resourceDirectory?: string;
+  readonly ready?: () => Promise<void>;
+  readonly enabled?: () => Promise<boolean>;
 }
 interface Session {
   store: ReplicaStore;
@@ -56,6 +58,7 @@ interface Session {
   validationTables?: readonly string[];
   resources?: ReplicaResourceFiles;
   closing?: Promise<void>;
+  lifecycle: Promise<void>;
 }
 interface Opening {
   readonly provider: ReplicaProviderSession;
@@ -82,6 +85,11 @@ export class DesktopReplicaHost {
   }
   configured(name: string): boolean {
     return this.registrations.has(key(name));
+  }
+  unregister(name: string): void {
+    if (this.sessions.has(key(name)) || this.openings.has(key(name)))
+      throw new Error("资料库复制仍在运行，先关闭原实例");
+    this.registrations.delete(key(name));
   }
   includes(name: string, table: string): boolean {
     return (
@@ -162,6 +170,8 @@ export class DesktopReplicaHost {
         storeOptions
       );
       check();
+      await registration.ready?.();
+      check();
       const resources =
         hasResources && registration.resourceDirectory
           ? new ReplicaResourceFiles(store, registration.resourceDirectory, provider)
@@ -180,6 +190,7 @@ export class DesktopReplicaHost {
         release: connectReplicaQueryNotifications(store, connection, this.notify),
         validationTables: registration.validationTables,
         resources,
+        lifecycle: Promise.resolve(),
       };
       this.sessions.set(key(name), session);
       return managedReplicaDatabase(store);
@@ -199,7 +210,32 @@ export class DesktopReplicaHost {
   async start(name: string): Promise<void> {
     const session = this.sessions.get(key(name));
     if (session?.closing) throw new DOMException("资料库复制正在关闭", "AbortError");
-    if (session) await session.sync.start();
+    if (!session) return;
+    const registration = this.registrations.get(key(name));
+    if (registration?.enabled && !(await registration.enabled())) {
+      const prior = session.lifecycle;
+      const task = Promise.all([
+        session.sync.stop(),
+        session.provider.pause(),
+        prior.catch(() => undefined),
+      ]).then(() => undefined);
+      session.lifecycle = task;
+      return task;
+    }
+    const task = session.lifecycle
+      .catch(() => undefined)
+      .then(async () => {
+        if (session.closing) throw new DOMException("资料库复制正在关闭", "AbortError");
+        if (registration?.enabled && !(await registration.enabled())) {
+          await Promise.all([session.sync.stop(), session.provider.pause()]);
+          return;
+        }
+        await session.provider.resume();
+        if (session.closing) throw new DOMException("资料库复制正在关闭", "AbortError");
+        await session.sync.start();
+      });
+    session.lifecycle = task;
+    await task;
   }
 
   async importResource(
@@ -241,6 +277,7 @@ export class DesktopReplicaHost {
     if (!session) return;
     return (session.closing ??= (async () => {
       const results = await Promise.allSettled([session.sync.stop(), session.provider.close()]);
+      await session.lifecycle.catch(() => undefined);
       try {
         session.release();
         session.store.close();
