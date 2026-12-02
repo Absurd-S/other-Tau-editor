@@ -59,6 +59,7 @@ export default {
     policy: contentDocumentReplicationPolicy,
   },
   content_document_states: {
+    storage: "content",
     pending: ["完整内嵌拥有者、资源和移动自动复制尚未接管"],
     policy: contentStateReplicationPolicy,
   },

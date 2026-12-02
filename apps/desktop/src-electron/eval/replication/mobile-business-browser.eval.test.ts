@@ -239,7 +239,7 @@ it.runIf(process.env.TAU_MOBILE_BUSINESS_BROWSER === "1")(
       await page.waitForFunction(() => Boolean(window.mobileBusiness), {}, { timeout: 30000 });
       const fixture: BusinessBrowserFixture = {
         scope,
-        options: { policies, maxBatches: 31, projections: ["calendar-records"] },
+        options: { policies, maxBatches: 31 },
         relayToken: relay.token,
       };
       await page.evaluate(value => window.mobileBusiness.open(value), fixture);

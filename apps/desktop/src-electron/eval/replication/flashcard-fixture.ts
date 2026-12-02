@@ -3,9 +3,8 @@ import declarations from "@tau/db-schema/schema/main/50_learning.replication";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
-import { flashcardReplicaProjection } from "@tau/database-replication/main/flashcard-projection";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
-import type { CapturedRow } from "@tau/database-replication/driver";
 
 export function flashcardPolicies(db: Database.Database) {
   const policies = noteValidationPolicies(readReplicationCatalog(db), false, true);
@@ -19,12 +18,9 @@ export function flashcardPolicies(db: Database.Database) {
   return policies;
 }
 export function flashcardProjection(db: Database.Database, profile: ReplicationProfile) {
-  const body = contentReplicaProjection(db, profile),
-    cards = flashcardReplicaProjection(db, profile);
-  return {
-    tables: [...new Set([...body.tables, ...cards.tables])],
-    apply(changes: readonly CapturedRow[] | undefined) {
-      return [...new Set([...body.apply(changes), ...cards.apply(changes)])];
-    },
-  };
+  const create = mainReplicaStoreOptions(flashcardPolicies(db), {
+    content: contentReplicaProjection,
+  }).projector;
+  if (!create) throw new Error("闪卡存储未装配读取投影");
+  return create(db, profile);
 }

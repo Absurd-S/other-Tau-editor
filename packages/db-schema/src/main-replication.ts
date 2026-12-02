@@ -1,7 +1,10 @@
 import type { TableDefinition, TablePolicy } from "./replication/profile";
 import { mainReplicationSources } from "./main-replication-sources.generated";
 
+export type MainReplicaStorage = "content" | "calendar-records" | "flashcards" | "whiteboard";
+
 export interface MainReplicationDeclaration {
+  readonly storage?: MainReplicaStorage;
   readonly policy?: TablePolicy;
   readonly pending?: readonly string[];
 }
@@ -74,4 +77,17 @@ export function requireMainReplicationPolicies(
   const audit = auditMainReplicationCatalog(catalog);
   if (audit.issues.length) throw new MainReplicationNotReady(audit.issues);
   return audit.policies;
+}
+
+/** 只有所选事实的存储类型参与宿主装配；本机表与投影不另起权威。 */
+export function mainReplicaStorageTypes(
+  policies: Readonly<Record<string, TablePolicy>>
+): readonly MainReplicaStorage[] {
+  const types = new Set<MainReplicaStorage>();
+  const sources: readonly MainReplicationSource[] = mainReplicationSources;
+  for (const source of sources)
+    for (const [name, declaration] of Object.entries(source.tables))
+      if (declaration.storage && policies[name] && (policies[name].scope ?? "fact") === "fact")
+        types.add(declaration.storage);
+  return [...types].sort();
 }

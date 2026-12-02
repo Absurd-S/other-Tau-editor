@@ -1,8 +1,6 @@
 import { mobileReplicaCodecs } from "../replica-codecs";
-import { calendarRecordProjection } from "@tau/database-replication/main/calendar-record-projection";
 import { mobileContentReplicaProjection } from "../replica-content-projection";
-import { flashcardReplicaProjection } from "@tau/database-replication/main/flashcard-projection";
-import { createContentPublicationPolicy } from "@tau/database-replication/main/content-publication";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import type { LogicalRow } from "@tau/db-schema/replication";
 import { createMobileReplicaEndpoint } from "../replica-endpoint";
 import type { ReplicaInvoke } from "../replica-capture";
@@ -36,34 +34,6 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
     if (typeof document !== "undefined")
       throw new Error("REPLICA_WORKER_REQUIRED: 规划只能运行于工作线程");
     const { scope, options } = request.input;
-    if (
-      options.projections?.some(
-        name => name !== "calendar-records" && name !== "content" && name !== "flashcards"
-      ) ||
-      new Set(options.projections).size !== (options.projections?.length ?? 0)
-    )
-      throw new Error("REPLICA_PROFILE_INVALID: 移动读取投影配置无效");
-    const projector = options.projections?.length
-      ? (
-          db: Parameters<typeof calendarRecordProjection>[0],
-          profile: Parameters<typeof calendarRecordProjection>[1]
-        ) => {
-          const projections =
-            options.projections?.map(name =>
-              name === "content"
-                ? mobileContentReplicaProjection(db, profile)
-                : name === "flashcards"
-                  ? flashcardReplicaProjection(db, profile)
-                  : calendarRecordProjection(db, profile)
-            ) ?? [];
-          return {
-            tables: [...new Set(projections.flatMap(projection => projection.tables))],
-            apply(changes: Parameters<ReturnType<typeof calendarRecordProjection>["apply"]>[0]) {
-              return [...new Set(projections.flatMap(projection => projection.apply(changes)))];
-            },
-          };
-        }
-      : undefined;
     endpoint = await createMobileReplicaEndpoint(
       scope,
       {
@@ -73,10 +43,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
         codecs: mobileReplicaCodecs,
         storeOptions: {
           eventWindow: options.eventWindow,
-          projector,
-          publicationPolicy: options.projections?.includes("content")
-            ? createContentPublicationPolicy()
-            : undefined,
+          ...mainReplicaStoreOptions(options.policies, { content: mobileContentReplicaProjection }),
         },
       },
       () => undefined,

@@ -235,7 +235,7 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
       await page.waitForFunction(() => Boolean(window.mobileBusiness), {}, { timeout: 30000 });
       await page.evaluate(input => window.mobileBusiness.open(input), {
         scope: { database: "library", configuration },
-        options: { policies, maxBatches: 31, projections: ["content"] as const },
+        options: { policies, maxBatches: 31 },
         relayToken: relay.token,
       });
       const flush = async () => {

@@ -23,6 +23,7 @@ export const whiteboardDocumentReplicationPolicy = {
 
 export default {
   whiteboard_documents: {
+    storage: "whiteboard",
     policy: whiteboardDocumentReplicationPolicy,
     pending: ["原位会话接收、完整拥有者及共享基线转换未接通"],
   },

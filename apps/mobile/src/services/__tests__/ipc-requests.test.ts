@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
+import { createMobileReplicaWorker } from "../replica-worker/endpoint";
+import { contentStateReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import { settleLibraryRequests } from "../ipc-requests";
 import { onReminderSourceChanged } from "../../features/reminders/changes";
 import {
@@ -201,4 +203,25 @@ it("等待真实写入超时时只记录命令与耗时，不记录内容", asyn
     { command: "todo_create_group", elapsedMs: 8000 },
   ]);
   expect(JSON.stringify(warn.mock.calls)).not.toContain("不应记录的私人内容");
+});
+
+it("未观察正文准备回执的旧捕获配置拒绝启动规划，等待显式迁移", async () => {
+  // 旧配置只捕获事实时，归档完成不会释放仍等待的发布组。
+  await expect(
+    createMobileReplicaWorker(
+      {
+        database: "library",
+        configuration: {
+          sourceId: "source",
+          generation: "generation",
+          epoch: "epoch",
+          actor: "actor",
+          profileHash: "a".repeat(64),
+          tables: ["content_document_states"],
+        },
+      },
+      { policies: { content_document_states: contentStateReplicationPolicy } },
+      () => undefined
+    )
+  ).rejects.toThrow("REPLICA_CAPTURE_MIGRATION_REQUIRED");
 });

@@ -17,7 +17,7 @@ import {
   validateNoteConnection,
 } from "../../main/modules/database-replication/content-validation";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
-import { contentPublicationPolicy } from "../../main/modules/database-replication/content-publication";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ContentDocumentStateTable } from "../../main/modules/tables/content-document-state";
 import { ContentDocumentTable } from "../../main/modules/tables/content-document";
@@ -66,18 +66,20 @@ async function peer(
     standardReplicaCodecs,
     {
       eventWindow: fullReplay ? false : undefined,
-      publicationPolicy: contentPublicationPolicy,
-      projector(database, profile) {
-        const projector = contentReplicaProjection(database, profile);
-        return {
-          tables: projector.tables,
-          apply(changes) {
-            const result = projector.apply(changes);
-            if (control.fail) throw new Error("body-projection-failure");
-            return result;
-          },
-        };
-      },
+      ...mainReplicaStoreOptions(policies, {
+        readContentCheckpoint: (db, id) => ContentDocumentStateTable.read(db, id),
+        content(database, profile) {
+          const projector = contentReplicaProjection(database, profile);
+          return {
+            tables: projector.tables,
+            apply(changes) {
+              const result = projector.apply(changes);
+              if (control.fail) throw new Error("body-projection-failure");
+              return result;
+            },
+          };
+        },
+      }),
     }
   );
   stores.push(store);
@@ -205,7 +207,7 @@ it("真实正文检查点的离线并发输入合并后，两端可读投影、�
   expect(left.outcomes().every(outcome => outcome.status === "applied")).toBe(true);
 });
 
-it("卡片与文章共用正文，删除其中一个入口后仍能跨端编辑，最后释放才移除正文", async () => {
+it("卡片与文章共用正文，删除其中一个入口后仍能跨端编辑，最后释放保留恢复原件", async () => {
   const left = await peer("a"),
     right = await peer("b", left.checkpoint());
   const db = managedReplicaDatabase(left);
@@ -232,10 +234,11 @@ it("卡片与文章共用正文，删除其中一个入口后仍能跨端编辑�
   ArticleTable.deleteArticleById(db, article.id);
   await deliver(left, right);
   for (const store of [left, right]) {
-    expect(store.driver.db.prepare("SELECT count(*) FROM contents").pluck().get()).toBe(0n);
+    // 物理回收仍等待跨副本保全水位，删完入口不能丢弃恢复原件。
+    expect(read(store, "shared", 0n)).toBe("共同正文-从文章继续写");
     expect(
-      store.driver.db.prepare("SELECT count(*) FROM content_document_states").pluck().get()
-    ).toBe(0n);
+      store.driver.db.prepare("SELECT 1 FROM cards UNION ALL SELECT 1 FROM articles").get()
+    ).toBeUndefined();
     expect(store.outcomes().every(outcome => outcome.status === "applied")).toBe(true);
   }
 });
@@ -271,7 +274,10 @@ it("冷写文章改名与另一端正文输入并发，标题从协同结构派�
   CardTable.deleteCard(db, cardId);
   ArticleTable.deleteArticleById(db, articleId);
   await deliver(left, right);
-  expect(right.driver.db.prepare("SELECT count(*) FROM contents").pluck().get()).toBe(0n);
+  expect(read(right, "document", 0n)).toBe("共同正文-离线正文");
+  expect(
+    right.driver.db.prepare("SELECT 1 FROM cards UNION ALL SELECT 1 FROM articles").get()
+  ).toBeUndefined();
 });
 
 it("两端离线创建本机同号正文后仍按稳定文档分开，后续编辑进入各自正文", async () => {
@@ -293,7 +299,7 @@ it("两端离线创建本机同号正文后仍按稳定文档分开，后续编�
   }
 });
 
-it("待办描述和正文同事务建立，附加文章及笔记入口删到最后一个才释放正文", async () => {
+it("待办描述和正文同事务建立，附加文章及笔记入口删到最后一个后保留无持有正文", async () => {
   const left = await peer("a"),
     right = await peer("b", left.checkpoint()),
     db = managedReplicaDatabase(left);
@@ -393,7 +399,7 @@ it("待办描述和正文同事务建立，附加文章及笔记入口删到最�
   removeTodo(db, linked.id);
   await deliver(left, right);
   for (const store of [left, right]) {
-    expect(store.driver.db.prepare("SELECT count(*) FROM contents").pluck().get()).toBe(0n);
+    expect(read(store, documentId, 0n)).toBe("待办正文-远端");
     expect(store.driver.db.prepare("SELECT count(*) FROM todo_note_link").pluck().get()).toBe(0n);
     expect(store.driver.db.pragma("foreign_key_check")).toEqual([]);
   }
@@ -437,10 +443,10 @@ it("Rust 持久端按同一正文规则双向增量，提交前退出不留下�
       policies,
       checkpoint,
       standardReplicaCodecs,
-      {
-        publicationPolicy: contentPublicationPolicy,
-        projector: (db, profile) => contentReplicaProjection(db, profile),
-      }
+      mainReplicaStoreOptions(policies, {
+        content: contentReplicaProjection,
+        readContentCheckpoint: (db, id) => ContentDocumentStateTable.read(db, id),
+      })
     );
   const append = (database: Database.Database, text: string) => {
     const contentId = Number(
@@ -538,6 +544,10 @@ it("Rust 持久端按同一正文规则双向增量，提交前退出不留下�
     expect(await phone.rows("SELECT count(*) AS n FROM content_document_cache_receipts")).toEqual([
       { n: 1n },
     ]);
+    const retained = await phone.rows(
+      "SELECT document_id,state_hash,state FROM content_document_states JOIN content_documents USING(content_id)"
+    );
+    const cache = await phone.rows("SELECT * FROM content_document_cache_receipts");
     removeTodo(
       source,
       Number(
@@ -546,10 +556,15 @@ it("Rust 持久端按同一正文规则双向增量，提交前退出不留下�
     );
     for (const frame of left.frames()) await phone.receive(frame);
     await phone.reconcile();
-    expect(await phone.rows("SELECT count(*) AS n FROM content_document_cache_receipts")).toEqual([
-      { n: 0n },
+    expect(await phone.rows("SELECT ref_count FROM content_snapshots")).toEqual([
+      { ref_count: 0n },
     ]);
-    expect(await phone.rows("SELECT count(*) AS n FROM contents")).toEqual([{ n: 0n }]);
+    expect(
+      await phone.rows(
+        "SELECT document_id,state_hash,state FROM content_document_states JOIN content_documents USING(content_id)"
+      )
+    ).toEqual(retained);
+    expect(await phone.rows("SELECT * FROM content_document_cache_receipts")).toEqual(cache);
     expect(await nativePeerRequest(native.connection, { command: "snapshot" })).toMatchObject({
       connectionGeneration: 1,
     });

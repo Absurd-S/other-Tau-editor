@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { assertMainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import type { ReplicaCheckpointSource } from "@tau/db-schema/replication";
 import type { ReplicaCommitted } from "@tau/database-replication/store";
 import type { ReplicaEndpoint } from "@tau/database-replication/transport";
@@ -31,6 +32,7 @@ export async function createMobileReplicaWorker(
 ) {
   check();
   if (signal?.aborted) throw new Error("REPLICA_CLOSED: 规划工作线程已取消");
+  assertMainReplicaCaptureTables(options.policies, scope.configuration.tables);
   const frozen = structuredClone(scope);
   const worker = new Worker(new URL("./runtime.worker.ts", import.meta.url), { type: "module" });
   let closed = false,

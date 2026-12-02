@@ -15,9 +15,7 @@ export type WorkerReplicaOptions = Pick<
   CapturedSourceOptions,
   "policies" | "maxBatches" | "maxBytes"
 > &
-  Pick<ReplicaStoreOptions, "eventWindow"> & {
-    readonly projections?: readonly ("calendar-records" | "content" | "flashcards")[];
-  };
+  Pick<ReplicaStoreOptions, "eventWindow">;
 export type WorkerReplicaDiagnostics = Awaited<
   ReturnType<typeof createMobileReplicaEndpoint>
 >["diagnostics"];

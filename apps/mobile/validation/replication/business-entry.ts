@@ -1,3 +1,4 @@
+import { mainReplicaStorageTypes } from "@tau/db-schema/main-replication";
 import { createMobileReplicaWorker } from "../../src/services/replica-worker/endpoint";
 import type { WorkerReplicaOptions } from "../../src/services/replica-worker/protocol";
 import type { MobileCaptureScope, ReplicaInvoke } from "../../src/services/replica-capture";
@@ -132,7 +133,7 @@ const transport: ReplicaInvoke = async <T>(
 const mobileBusiness = {
   async open(fixture: BusinessBrowserFixture) {
     historyScope =
-      fixture.options.projections?.includes("content") &&
+      mainReplicaStorageTypes(fixture.options.policies).includes("content") &&
       fixture.options.policies.content_history_versions?.scope !== "local"
         ? structuredClone(fixture.scope)
         : undefined;

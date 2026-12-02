@@ -8,7 +8,7 @@ import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
-import { calendarRecordProjection } from "@tau/database-replication/main/calendar-record-projection";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import CalendarEventTable from "../../main/modules/tables/calendar-event";
 import TodoCalendarSyncTable from "../../main/modules/tables/todo-calendar-sync";
 import type { TodoItem } from "@/types";
@@ -89,7 +89,9 @@ export async function calendarRecordReplica(
       {
         eventWindow: options.eventWindow,
         projector: (database, profile) => {
-          const projection = calendarRecordProjection(database, profile);
+          const create = mainReplicaStoreOptions(policies, {}).projector;
+          if (!create) throw new Error("日程存储未装配读取投影");
+          const projection = create(database, profile);
           return {
             tables: projection.tables,
             apply(changes) {

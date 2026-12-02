@@ -12,14 +12,11 @@ import {
   resourceNoteValidationTables,
   validateNoteConnection,
 } from "./content-validation";
-import { contentReplicaProjection } from "./content-projection";
-import { contentPublicationPolicy } from "./content-publication";
 import {
   whiteboardValidationTables,
   whiteboardValidationPolicies,
   validateWhiteboardConnection,
 } from "./whiteboard-validation";
-import { whiteboardReplicaProjection } from "./whiteboard-projection";
 
 /** 受控验证资料库采用正式宿主路径，范围不能由普通渲染请求放开。 */
 export function readReplicaValidation():
@@ -90,15 +87,6 @@ export function readReplicaValidation():
       resourceDirectory: resourceNotes
         ? join(PathUtil.getAppDir(), "replica-resources", data.database)
         : undefined,
-      storeOptions:
-        basicNotes || resourceNotes
-          ? {
-              publicationPolicy: contentPublicationPolicy,
-              projector: (database, profile) => contentReplicaProjection(database, profile),
-            }
-          : basicBoards
-            ? { projector: whiteboardReplicaProjection }
-            : undefined,
       validateConnection: basicTodos
         ? database => {
             const unsupported =

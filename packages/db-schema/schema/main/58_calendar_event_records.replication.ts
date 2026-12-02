@@ -29,6 +29,7 @@ export const calendarEventRecordPolicy: TablePolicy = {
 };
 export default {
   calendar_event_records: {
+    storage: "calendar-records",
     pending: ["用户日程规范权威、旧来源证明、正文持有与正式生产者尚未完成切换"],
     policy: { ...calendarEventRecordPolicy, scope: "local" },
   },

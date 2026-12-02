@@ -1,5 +1,14 @@
 import Database from "better-sqlite3";
 import { afterEach, expect, it, vi } from "vitest";
+vi.mock("electron");
+vi.mock("../../main/modules/video-note-index-queue");
+import * as Y from "yjs";
+import { createInitialNodeDocument } from "@tau/collaboration";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import {
+  noteValidationPolicies,
+  validateNoteConnection,
+} from "../../main/modules/database-replication/content-validation";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
 import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
@@ -131,5 +140,93 @@ it("提供方读取尚未返回时本机连接已可写，网络期间不持有�
   } finally {
     release();
     await start;
+  }
+});
+
+it("正文存储声明自动装配发布和接收投影，普通登记无需手选底层能力", async () => {
+  const relay = await startLocalReplicaRelay({ database: ":memory:" });
+  relays.push(relay);
+  const source = database(),
+    target = database();
+  const left = new DesktopReplicaHost(() => undefined),
+    right = new DesktopReplicaHost(() => undefined);
+  hosts.push(left, right);
+  for (const [host, actor, join] of [
+    [left, "a", false],
+    [right, "b", true],
+  ] as const)
+    host.register("data.db", {
+      configuration: { source: "content-host", epoch: "epoch", actor },
+      schemaRevision: 1,
+      join,
+      provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
+      policies: noteValidationPolicies,
+      validateConnection: db => validateNoteConnection(db, join),
+    });
+  const db = await left.open("data.db", source, {
+    databaseName: "data.db",
+    connectionId: "source",
+  });
+  await left.start("data.db");
+  const received = await right.open("data.db", target, {
+    databaseName: "data.db",
+    connectionId: "target",
+  });
+  await right.start("data.db");
+  const paragraph = await prepareContentContract("host.paragraph", {
+    type: "paragraph",
+    dataVersion: 1,
+    kind: "block",
+    isVoid: false,
+  });
+  const doc = await createInitialNodeDocument(
+    {
+      sourceId: String(db.prepare("SELECT source_id FROM library_identity").pluck().get()),
+      documentId: "host-document",
+      revision: "initial",
+    },
+    {
+      title: "",
+      bannerBg: "",
+      bannerPosition: "center",
+      content: [
+        {
+          type: "paragraph",
+          collabId: "p",
+          tauContract: paragraph.id,
+          children: [{ text: "自动装配正文" }],
+        },
+      ],
+    },
+    { [paragraph.id]: paragraph.contract }
+  );
+  try {
+    db.transaction(() => {
+      const id = db
+        .prepare(
+          "INSERT INTO contents(create_time,update_time,content,count,ref_count)VALUES(1,1,'[]',0,1)"
+        )
+        .run().lastInsertRowid;
+      db.prepare(
+        "INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)VALUES(?, 'host-document',4,'[]','')"
+      ).run(id);
+      db.prepare(
+        "INSERT INTO cards(create_time,update_time,tags,content_id,is_top)VALUES(1,1,'[]',?,0)"
+      ).run(id);
+      db.prepare("INSERT INTO content_document_states VALUES(?,'','',?)").run(
+        id,
+        Buffer.from(Y.encodeStateAsUpdate(doc))
+      );
+    })();
+    await vi.waitFor(() => {
+      const content = received.prepare("SELECT content FROM content_snapshots").pluck().get();
+      expect(
+        typeof content === "string" ? JSON.parse(content)[0]?.children[0]?.text : undefined
+      ).toBe("自动装配正文");
+    });
+    expect(received.prepare("SELECT ref_count FROM content_snapshots").pluck().get()).toBe(1);
+    expect(source.open && target.open).toBe(true);
+  } finally {
+    doc.destroy();
   }
 });

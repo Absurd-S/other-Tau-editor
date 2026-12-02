@@ -146,6 +146,7 @@ export default {
     pending: ["牌组meta中的完整来源引用及全部生产者尚未核验"],
   },
   flashcards: {
+    storage: "flashcards",
     policy: {
       references: [{ columns: ["deck_id"], targetTable: "flashcard_decks", targetColumns: ["id"] }],
       atomicGroups: [["type", "prompt", "detail", "data", "difficulty"], ["schedule_seed"]],

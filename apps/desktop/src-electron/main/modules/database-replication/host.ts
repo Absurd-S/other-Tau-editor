@@ -7,12 +7,19 @@ import {
   type TablePolicy,
   type ReplicaCodecs,
 } from "@tau/db-schema/replication";
-import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
+import {
+  requireMainReplicationPolicies,
+  mainReplicaStorageTypes,
+} from "@tau/db-schema/main-replication";
 import type { DatabaseConnection } from "@/types/database-connection";
 import type { DatabaseReplicaNotice } from "../../../../shared/database-reads";
 import { ReplicaDriver } from "./driver";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { ReplicaStore, type ReplicaConfiguration, type ReplicaStoreOptions } from "@tau/database-replication/store";
+import {
+  ReplicaStore,
+  type ReplicaConfiguration,
+  type ReplicaStoreOptions,
+} from "@tau/database-replication/store";
 import { managedReplicaDatabase } from "./managed";
 import {
   AutomaticReplicaSync,
@@ -88,6 +95,12 @@ export class DesktopReplicaHost {
     const policies =
       registration.policies?.(readReplicationCatalog(database)) ??
       requireMainReplicationPolicies(readReplicationCatalog(database));
+    const storeOptions = {
+      ...registration.storeOptions,
+      ...(mainReplicaStorageTypes(policies).length
+        ? (await import("./main-storage")).desktopMainReplicaStoreOptions(policies)
+        : {}),
+    };
     registration.validateConnection?.(database);
     const driver = new ReplicaDriver({}, database);
     let provider: Session["provider"] | undefined;
@@ -114,7 +127,7 @@ export class DesktopReplicaHost {
         checkpoint,
         undefined,
         { ...desktopReplicaCodecs, ...registration.codecs },
-        registration.storeOptions
+        storeOptions
       );
       const hasResources = store.profile.tables.some(table => table.name === "resource_blobs");
       if (hasResources && !registration.resourceDirectory)

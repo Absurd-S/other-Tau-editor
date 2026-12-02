@@ -1,0 +1,89 @@
+import { mainReplicaStorageTypes, type MainReplicaStorage } from "@tau/db-schema/main-replication";
+import { REPLICA_METADATA, type TablePolicy } from "@tau/db-schema/replication";
+import type { ReplicaProjectorFactory } from "../projections";
+import type { ReplicaStoreOptions } from "../store";
+import { calendarRecordProjection } from "./calendar-record-projection";
+import { flashcardReplicaProjection } from "./flashcard-projection";
+import { createContentPublicationPolicy } from "./content-publication";
+
+export interface MainReplicaStoragePorts {
+  readonly content?: ReplicaProjectorFactory;
+  readonly whiteboard?: ReplicaProjectorFactory;
+  readonly readContentCheckpoint?: Parameters<typeof createContentPublicationPolicy>[0];
+}
+
+/** 同一存储类型的投影与发布屏障必须配套，提供方只负责字节。 */
+export function mainReplicaStoreOptions(
+  policies: Readonly<Record<string, TablePolicy>>,
+  ports: MainReplicaStoragePorts
+): Pick<ReplicaStoreOptions, "projector" | "publicationPolicy"> {
+  const types = mainReplicaStorageTypes(policies);
+  const handlers: Record<MainReplicaStorage, ReplicaProjectorFactory | undefined> = {
+    content: ports.content,
+    whiteboard: ports.whiteboard,
+    flashcards: flashcardReplicaProjection,
+    "calendar-records": calendarRecordProjection,
+  };
+  const factories = types.map(type => {
+    const factory = handlers[type];
+    if (!factory) throw new Error(`REPLICA_STORAGE_UNAVAILABLE: 当前宿主尚未接入 ${type}`);
+    return factory;
+  });
+  return {
+    ...(factories.length
+      ? {
+          projector(database, profile) {
+            const projections = factories.map(create => create(database, profile));
+            return {
+              tables: [...new Set(projections.flatMap(projection => projection.tables))],
+              apply(changes) {
+                return [...new Set(projections.flatMap(projection => projection.apply(changes)))];
+              },
+            };
+          },
+        }
+      : {}),
+    ...(types.includes("content")
+      ? {
+          publicationPolicy: createContentPublicationPolicy(ports.readContentCheckpoint),
+        }
+      : {}),
+  };
+}
+
+/** 本机准备回执也会改变发布资格，必须与事实一起进入原生观察。 */
+export function mainReplicaCaptureTables(
+  policies: Readonly<Record<string, TablePolicy>>
+): readonly string[] {
+  const metadata = new Set<string>(REPLICA_METADATA);
+  const tables = new Set(
+    Object.entries(policies)
+      .filter(([name, policy]) => !metadata.has(name) && (policy.scope ?? "fact") !== "local")
+      .map(([name]) => name)
+  );
+  if (mainReplicaStorageTypes(policies).includes("content"))
+    for (const name of [
+      "collaboration_bindings",
+      "content_document_intents",
+      "content_document_intent_log",
+      "content_document_initial_states",
+      "content_document_projection_receipts",
+      "content_document_cache_receipts",
+      "content_document_history_receipts",
+      "task_assistant_content_pin",
+    ])
+      tables.add(name);
+  return [...tables].sort();
+}
+
+export function assertMainReplicaCaptureTables(
+  policies: Readonly<Record<string, TablePolicy>>,
+  tables: readonly string[]
+): void {
+  const captured = new Set(tables);
+  const missing = mainReplicaCaptureTables(policies).filter(name => !captured.has(name));
+  if (missing.length)
+    throw new Error(
+      `REPLICA_CAPTURE_MIGRATION_REQUIRED: 捕获缺少存储依赖 ${missing.join(",")}，原配置和队列保留`
+    );
+}

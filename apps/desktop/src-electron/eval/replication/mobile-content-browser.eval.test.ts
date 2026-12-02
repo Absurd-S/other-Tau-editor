@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
@@ -166,26 +167,7 @@ it.runIf(process.env.TAU_MOBILE_CONTENT_BROWSER === "1")(
       db.prepare("SELECT content FROM contents WHERE id=?").pluck().get(first.content_id)
     ).toBeNull();
     const policies = noteValidationPolicies(readReplicationCatalog(db), true, true);
-    const captureTables = [
-      ...new Set([
-        ...Object.entries(policies)
-          .filter(([, policy]) => policy.scope !== "local")
-          .map(([name]) => name),
-        "content_document_intents",
-        "content_document_intent_log",
-        "content_document_initial_states",
-        "content_document_projection_receipts",
-        "content_document_cache_receipts",
-        "content_document_history_receipts",
-      ]),
-    ]
-      .filter(
-        name =>
-          Boolean(
-            db.prepare("SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'").get(name)
-          ) && !name.startsWith("replica_")
-      )
-      .sort();
+    const captureTables = mainReplicaCaptureTables(policies);
     const sourceStore = await ReplicaStore.open(
       new ReplicaDriver({}, file),
       { source: "library", epoch: "mobile-content", actor: "mobile" },
@@ -364,7 +346,7 @@ it.runIf(process.env.TAU_MOBILE_CONTENT_BROWSER === "1")(
       progress("worker-open");
       await page.evaluate(input => window.mobileBusiness.open(input), {
         scope: { database: "library", configuration },
-        options: { policies, maxBatches: 31, projections: ["content"] as const },
+        options: { policies, maxBatches: 31 },
         relayToken: relay.token,
       });
       progress("worker-ready");
