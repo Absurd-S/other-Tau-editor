@@ -84,6 +84,57 @@ const acknowledgedInputs = (store: CollaborationLocalStore) =>
     .all();
 
 describe("原始缓存材料的自动重新接纳", () => {
+  it("资源准备期间新视图接管时不提交旧纯文本，关闭视图后仍能恢复", async () => {
+    const f = await archivedInputs();
+    let active = false,
+      intercept = true;
+    const queue = new NodeSessionUpdates(
+      new SqliteNodeSessionJournal(f.store),
+      f.state,
+      async () => {
+        if (intercept) active = true;
+        return null;
+      }
+    );
+    const before = Y.encodeStateAsUpdate(f.session.doc);
+    await expect(
+      recoverArchivedCache(
+        f.store,
+        queue,
+        f.session,
+        () => undefined,
+        undefined,
+        () => !active
+      )
+    ).rejects.toThrow("编辑视图已接管");
+    expect(Y.encodeStateAsUpdate(f.session.doc)).toEqual(before);
+    expect(acknowledgedInputs(f.store)).toEqual([]);
+    const untouched = f.store.load(f.session.info.id);
+    try {
+      expect(Y.encodeStateAsUpdate(untouched.doc)).toEqual(before);
+    } finally {
+      untouched.doc.destroy();
+    }
+    intercept = false;
+    active = false;
+    await recoverArchivedCache(
+      f.store,
+      queue,
+      f.session,
+      () => undefined,
+      undefined,
+      () => !active
+    );
+    expect(codeOf(f.session.doc)).toBe("恢复的源码");
+    expect(
+      f.store.db
+        .prepare(
+          "SELECT metadata FROM document_history_entries WHERE json_extract(metadata,'$.source')='cache-recovery'"
+        )
+        .all()
+    ).toHaveLength(1);
+  });
+
   it("正常输入已确认并让位为原包后，旧前缀稿不能在用户改回原文时复活", async () => {
     const f = await archivedInputs("旧稿：原文新增");
     f.state.saveInputDraft(

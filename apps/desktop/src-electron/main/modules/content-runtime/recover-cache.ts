@@ -14,7 +14,8 @@ export async function recoverArchivedCache(
   updates: NodeSessionUpdates,
   session: RuntimeSession,
   check: () => void,
-  trustedState?: Uint8Array
+  trustedState?: Uint8Array,
+  canRecoverInput: () => boolean = () => true
 ) {
   if (session.info.frozen || session.info.leaving || session.info.status !== "active") return;
   const port = new SqliteCacheRecovery(store.db);
@@ -44,6 +45,7 @@ export async function recoverArchivedCache(
             doc: session.doc,
             check: current,
             trustedState,
+            canRecoverInput,
           })) {
             plan = candidate;
             return candidate.state;
@@ -52,6 +54,8 @@ export async function recoverArchivedCache(
         },
         commit: candidate => {
           current();
+          if (plan?.recoveredInput && !canRecoverInput())
+            throw new Error("正文恢复期间编辑视图已接管，原稿保留");
           if (plan?.adoption) port.commit(session.info, plan.adoption, candidate, plan.paths);
         },
         get history() {

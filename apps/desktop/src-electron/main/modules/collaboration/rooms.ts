@@ -1,4 +1,3 @@
-import { recoverArchivedCache } from "../content-runtime/recover-cache";
 import * as Y from "yjs";
 import { WebSocket } from "ws";
 import {
@@ -69,7 +68,7 @@ export async function openSharedContent(
   session.info.source = source;
   manager.store.metadata(session.info);
   const opened = session;
-  await recoverArchivedCache(manager.store, manager.content.contentUpdates(), opened, () => {
+  await manager.content.recoverCache(opened, () => {
     check();
     const current = findCollaborationBinding(db, target.contentId);
     if (
@@ -173,7 +172,7 @@ export async function openRoom(manager: CollaborationManager, id: string): Promi
     session = await manager.openRemoteDocument(url, room);
   }
   const opened = session;
-  await recoverArchivedCache(manager.store, manager.content.contentUpdates(), opened, () => {
+  await manager.content.recoverCache(opened, () => {
     if (manager.content.activeSession(id) !== opened) throw new Error("共享正文在恢复期间已关闭");
   });
   const previous = session.info.source;
@@ -329,7 +328,7 @@ export async function syncRemoteDocument(
       return;
     }
     manager.store.metadata(existing.info);
-    await recoverArchivedCache(manager.store, manager.content.contentUpdates(), existing, () => {
+    await manager.content.recoverCache(existing, () => {
       if (manager.content.activeSession(info.id) !== existing || existing.info.serverUrl !== url)
         throw new Error("共享正文在恢复期间已变化");
     });
@@ -395,9 +394,7 @@ export async function loadRemoteDocument(
     leaving: false,
   };
   const runtime = manager.content.install(session, doc);
-  await recoverArchivedCache(
-    manager.store,
-    manager.content.contentUpdates(),
+  await manager.content.recoverCache(
     runtime,
     () => {
       if (manager.content.activeSession(info.id) !== runtime || runtime.info.serverUrl !== url)

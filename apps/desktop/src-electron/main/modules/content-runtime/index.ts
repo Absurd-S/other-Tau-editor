@@ -2,6 +2,7 @@ import { app, BrowserWindow, type Event, type IpcMainInvokeEvent } from "electro
 import type * as Y from "yjs";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
+import { recoverArchivedCache } from "./recover-cache";
 import { requestHistoryCompression } from "./history-compression";
 import { localSessionId } from "../collaboration/session-identity";
 import type {
@@ -594,6 +595,20 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
 
   contentUpdates() {
     return this.storage.nodeUpdates;
+  }
+
+  recoverCache(session: RuntimeSession, check: () => void, trustedState?: Uint8Array) {
+    return recoverArchivedCache(
+      this.store,
+      this.contentUpdates(),
+      session,
+      check,
+      trustedState,
+      () =>
+        !this.draining.has(session) &&
+        !session.drainingViews?.size &&
+        ![...this.views.values()].some(view => view.documentId === session.info.id)
+    );
   }
 
   async replaceContentSnapshot(

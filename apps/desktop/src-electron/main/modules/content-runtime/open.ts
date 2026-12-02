@@ -16,7 +16,6 @@ import { ContentDocumentStateTable } from "../tables/content-document-state";
 import { findContentTitle, registerContentSession } from "../collaboration/content-sessions";
 import { localContentHistoryId } from "../collaboration/session-identity";
 import { recoverContentDrafts } from "./recovery";
-import { recoverArchivedCache } from "./recover-cache";
 import { importClosedContentHistory } from "./closed-content-history";
 import { reconcileContentState } from "./reconcile-content-state";
 import type { ContentOpenContext } from "./sharing";
@@ -369,9 +368,7 @@ export async function openContent(
     const opened = session,
       source = opened.info.source,
       checkpoint = repository.checkpoint();
-    await recoverArchivedCache(
-      runtime.store,
-      runtime.contentUpdates(),
+    await runtime.recoverCache(
       opened,
       () => {
         check();

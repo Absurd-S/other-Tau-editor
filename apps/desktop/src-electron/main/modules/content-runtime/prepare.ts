@@ -1,6 +1,5 @@
 import type { ContentDatabase, ContentSessionRuntime } from ".";
 import { scheduleIdleClose } from "./removal";
-import { recoverArchivedCache } from "./recover-cache";
 import { recoverContentDrafts } from "./recovery";
 import { prepareContentHistory } from "./prepare-history";
 import databaseModule from "../database";
@@ -101,13 +100,7 @@ export async function prepareContent(
           recovered.info.source?.projectionRevision === repository.head()?.revision
         );
       });
-      await recoverArchivedCache(
-        runtime.store,
-        runtime.contentUpdates(),
-        session,
-        assertCurrent,
-        repository.checkpoint()?.state
-      );
+      await runtime.recoverCache(session, assertCurrent, repository.checkpoint()?.state);
     }
     await runtime.project(session, assertCurrent);
     assertCurrent();

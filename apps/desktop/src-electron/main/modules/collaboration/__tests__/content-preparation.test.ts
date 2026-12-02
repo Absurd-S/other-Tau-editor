@@ -12,6 +12,8 @@ import {
   contentProjectionsEqual,
 } from "@tau/collaboration";
 import type { Descendant } from "slate";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import { sourceDraftKey } from "../content-local-state";
 import { ContentDocumentTable } from "../../tables/content-document";
 import { ContentDocumentStateTable } from "../../tables/content-document-state";
 import { ContentDocumentIntents } from "../../tables/content-document-intents";
@@ -238,6 +240,82 @@ async function publicationReplica(raw: Database.Database) {
 }
 
 describe("正文后台准备", () => {
+  it("后台准备在活动源码视图存在时保留旧归档输入，视图退出后才恢复", async () => {
+    const contract = await prepareContentContract("example", {
+      type: "example.source",
+      dataVersion: 1,
+      kind: "block",
+      isVoid: true,
+      collaboration: { textFields: ["code"] },
+    });
+    const f = await setup(false, undefined, {
+      documentId: "active-source",
+      contracts: { [contract.id]: contract.contract },
+      content: [
+        {
+          type: "example.source",
+          collabId: "source",
+          tauContract: contract.id,
+          code: "原始源码",
+          children: [{ text: "" }],
+        },
+      ],
+    });
+    const session = must(f.localSessions.get(f.localId), "正在编辑的会话"),
+      identity = {
+        ...readDocumentIdentity(session.doc),
+        workspaceId: "library",
+        documentId: f.localId,
+      },
+      tree = new NodeTree(session.doc);
+    cleanup.push(() => tree.dispose());
+    f.localState.saveInputDraft(identity, "lost-view", {
+      nodeId: "source",
+      field: "code",
+      value: "待恢复旧稿",
+      revision: "old",
+      sequence: 1,
+    });
+    f.localStore.set(sourceDraftKey("lost-view", "source", "code"), {
+      value: "原始源码",
+      sequence: 1,
+    });
+    f.localStore.metadata(session.info);
+    f.localStore.compact(f.localId, session.doc);
+    f.localStore.discard(f.localId, "保全旧稿");
+    f.localStore.create(session.info, session.doc);
+    const evidence = process.env.TAU_DESKTOP_ACTIVE_CACHE_OUTPUT;
+    const snapshot = async (stage: string) => {
+      if (!evidence) return;
+      mkdirSync(evidence, { recursive: true });
+      await f.localStore.db.backup(join(evidence, `${stage}-cache.db`));
+      await f.db.backup(join(evidence, `${stage}-main.db`));
+    };
+    await snapshot("before");
+    f.sessionRuntime.views.set("editing-view", {
+      documentId: f.localId,
+      windowId: 1,
+      clientIds: [],
+      inputIdentity: identity,
+    });
+    await f.sessionRuntime.prepareContent(binding(f), 7);
+    expect(tree.textField("source", "code").toString()).toBe("原始源码");
+    expect(f.sessionRuntime.findContent("library", 7)).toBe(session);
+    expect(
+      f.localStore.db
+        .prepare(
+          "SELECT m.record_id FROM cache_recovery_adoption_materials m JOIN recovery_records r ON r.id=m.record_id WHERE r.table_name='input_drafts'"
+        )
+        .all()
+    ).toEqual([]);
+    await snapshot("blocked");
+    f.sessionRuntime.views.clear();
+    await f.sessionRuntime.prepareContent(binding(f), 7);
+    expect(tree.textField("source", "code").toString()).toBe("待恢复旧稿");
+    expect(ContentDocumentTable.read(f.db, 7)?.content[0].code).toBe("待恢复旧稿");
+    await snapshot("restored");
+  });
+
   it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
     "实际资料只读备份经冷写、正文准备与自动发布队列保留内容和等待边界",
     async () => {
