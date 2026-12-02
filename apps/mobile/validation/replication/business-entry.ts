@@ -114,6 +114,8 @@ const transport: ReplicaInvoke = async <T>(
     return result;
   }
   const names: Record<string, string> = {
+    replica_capture_registration: "registration",
+    replica_capture_extend: "extendCapture",
     replica_capture_observe: "observe",
     replica_capture_snapshot: "snapshot",
     replica_capture_inverse: "inverse",
@@ -127,7 +129,10 @@ const transport: ReplicaInvoke = async <T>(
       ? { action, request: value }
       : action === "snapshot"
         ? { action }
-        : { action, ...(action === "observe" ? { scope: value } : value) }
+        : {
+            action,
+            ...(action === "observe" || action === "registration" ? { scope: value } : value),
+          }
   );
 };
 const mobileBusiness = {

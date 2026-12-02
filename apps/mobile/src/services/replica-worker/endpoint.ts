@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { readCaptureRegistration } from "@tau/database-replication/capture-registration";
 import { assertMainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import type { ReplicaCheckpointSource } from "@tau/db-schema/replication";
 import type { ReplicaCommitted } from "@tau/database-replication/store";
@@ -14,6 +15,8 @@ import type {
 } from "./protocol";
 
 const nativeCommands = new Set([
+  "replica_capture_registration",
+  "replica_capture_extend",
   "replica_capture_observe",
   "replica_capture_snapshot",
   "replica_capture_inverse",
@@ -32,8 +35,10 @@ export async function createMobileReplicaWorker(
 ) {
   check();
   if (signal?.aborted) throw new Error("REPLICA_CLOSED: 规划工作线程已取消");
-  assertMainReplicaCaptureTables(options.policies, scope.configuration.tables);
   const frozen = structuredClone(scope);
+  const frozenOptions = structuredClone(options);
+  assertMainReplicaCaptureTables(frozenOptions.policies, frozen.configuration.tables);
+  let captureScope = frozen;
   const worker = new Worker(new URL("./runtime.worker.ts", import.meta.url), { type: "module" });
   let closed = false,
     sequence = 0;
@@ -131,14 +136,33 @@ export async function createMobileReplicaWorker(
         if (!incoming || typeof incoming !== "object")
           throw new Error("REPLICA_REQUEST_INVALID: 原生请求无效");
         const payload =
-          data.command === "replica_capture_observe" || data.command === "replica_capture_snapshot"
+          data.command === "replica_capture_registration"
             ? frozen
-            : { ...incoming, scope: frozen };
+            : data.command === "replica_capture_observe" ||
+                data.command === "replica_capture_snapshot"
+              ? captureScope
+              : data.command === "replica_capture_extend"
+                ? { ...incoming, scope: frozen, previous: captureScope.configuration }
+                : {
+                    ...incoming,
+                    scope: data.command === "replica_endpoint" ? frozen : captureScope,
+                  };
         const value = await trackLibraryRequest(
           transport<unknown>(data.command, { payload }),
           data.command
         );
         active();
+        if (data.command === "replica_capture_registration")
+          captureScope = {
+            ...frozen,
+            configuration: readCaptureRegistration(
+              value,
+              frozen.configuration,
+              frozenOptions.policies
+            ).configuration,
+          };
+        else if (data.command === "replica_capture_extend" && typeof value === "string")
+          captureScope = frozen;
         reply({ type: "nativeReply", id: data.id, ok: true, value });
       } catch (error) {
         reply({
@@ -163,7 +187,7 @@ export async function createMobileReplicaWorker(
     await Promise.allSettled([...native]);
   };
   try {
-    const opened = await request("open", { scope: frozen, options });
+    const opened = await request("open", { scope: frozen, options: frozenOptions });
     const endpoint: ReplicaEndpoint & {
       rows(sql: string): Promise<Record<string, unknown>[]>;
       refreshProjections(): Promise<void>;

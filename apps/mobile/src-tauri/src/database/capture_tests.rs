@@ -280,6 +280,38 @@ fn native_capture_ports() {
             .as_str()
             .ok_or("action missing")?
         {
+            "registration" => {
+                let scope: super::super::capture_exchange::CaptureScope =
+                    serde_json::from_value(input["scope"].clone()).map_err(|e| e.to_string())?;
+                if scope.database != "library" {
+                    return Err("DATABASE_REPLACED: capture registration fixture scope changed".into());
+                }
+                let tx = rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Deferred)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(super::super::capture_registration::inspect(
+                    &tx,
+                    &scope.configuration,
+                )?)
+                .map_err(|e| e.to_string())
+            }
+            "extendCapture" => {
+                let scope: super::super::capture_exchange::CaptureScope =
+                    serde_json::from_value(input["scope"].clone()).map_err(|e| e.to_string())?;
+                if scope.database != "library" {
+                    return Err("DATABASE_REPLACED: capture extension fixture scope changed".into());
+                }
+                let request = serde_json::from_value(
+                    json!({"previous":input["previous"],"expected":input["expected"]}),
+                )
+                .map_err(|e| e.to_string())?;
+                let result =
+                    super::super::capture_registration::extend(&db, &scope.configuration, &request)?;
+                if input["crashAfter"] == true && result.is_some() {
+                    std::process::exit(97);
+                }
+                Ok(json!(result))
+            }
+
             "observe" => {
                 let scope: super::super::capture_exchange::CaptureScope =
                     serde_json::from_value(input["scope"].clone()).map_err(|e| e.to_string())?;

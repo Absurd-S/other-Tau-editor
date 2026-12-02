@@ -422,3 +422,56 @@ pub async fn replica_capture_commit(
 #[cfg(test)]
 #[path = "capture_exchange_tests.rs"]
 mod tests;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureExtensionRequest {
+    pub scope: CaptureScope,
+    pub previous: CaptureConfiguration,
+    pub expected: String,
+}
+
+#[tauri::command]
+pub async fn replica_capture_registration(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: CaptureScope,
+) -> Result<super::capture_registration::CaptureRegistration, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = super::open_active_database(&app)?;
+        if db.database_name() != payload.database {
+            return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)
+            .map_err(|e| e.to_string())?;
+        super::capture_registration::inspect(&tx, &payload.configuration)
+    })
+    .await
+    .map_err(|_| "REPLICA_CAPTURE_FAILED: 捕获登记读取中断".to_string())?
+}
+
+#[tauri::command]
+pub async fn replica_capture_extend(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: CaptureExtensionRequest,
+) -> Result<Option<String>, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = super::open_active_database(&app)?;
+        if db.database_name() != payload.scope.database {
+            return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
+        }
+        super::capture_registration::extend(
+            &db,
+            &payload.scope.configuration,
+            &super::capture_registration::CaptureExtension {
+                previous: payload.previous,
+                expected: payload.expected,
+            },
+        )
+    })
+    .await
+    .map_err(|_| "REPLICA_CAPTURE_FAILED: 捕获配置切换中断，原材料保留".to_string())?
+}

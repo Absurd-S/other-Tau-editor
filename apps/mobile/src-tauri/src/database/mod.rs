@@ -24,6 +24,7 @@ mod calendar_time;
 mod collaboration;
 mod common;
 pub(crate) mod capture;
+pub(crate) mod capture_registration;
 mod content_contracts;
 mod content_intent_history;
 mod content_intents;

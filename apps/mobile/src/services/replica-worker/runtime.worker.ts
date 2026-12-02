@@ -3,6 +3,8 @@ import { mobileContentReplicaProjection } from "../replica-content-projection";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import type { LogicalRow } from "@tau/db-schema/replication";
 import { createMobileReplicaEndpoint } from "../replica-endpoint";
+import { createMobileCapturePlanner } from "../replica-capture";
+import { prepareCaptureRegistration } from "@tau/database-replication/capture-registration";
 import type { ReplicaInvoke } from "../replica-capture";
 import type { WorkerNativeReply, WorkerReplicaCall, WorkerReplicaReply } from "./protocol";
 
@@ -34,18 +36,33 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
     if (typeof document !== "undefined")
       throw new Error("REPLICA_WORKER_REQUIRED: 规划只能运行于工作线程");
     const { scope, options } = request.input;
+    const capturedOptions = {
+      policies: options.policies,
+      maxBatches: options.maxBatches,
+      maxBytes: options.maxBytes,
+      codecs: mobileReplicaCodecs,
+      storeOptions: {
+        eventWindow: options.eventWindow,
+        ...mainReplicaStoreOptions(options.policies, { content: mobileContentReplicaProjection }),
+      },
+    };
+    await prepareCaptureRegistration(scope.configuration, options.policies, {
+      check: () => undefined,
+      inspect: () => transport("replica_capture_registration", { payload: scope }),
+      extend: input => transport("replica_capture_extend", { payload: { scope, ...input } }),
+      async createPlanner(configuration) {
+        const capture = await createMobileCapturePlanner(
+          { ...scope, configuration },
+          capturedOptions,
+          () => undefined,
+          transport
+        );
+        return capture.planner;
+      },
+    });
     endpoint = await createMobileReplicaEndpoint(
       scope,
-      {
-        policies: options.policies,
-        maxBatches: options.maxBatches,
-        maxBytes: options.maxBytes,
-        codecs: mobileReplicaCodecs,
-        storeOptions: {
-          eventWindow: options.eventWindow,
-          ...mainReplicaStoreOptions(options.policies, { content: mobileContentReplicaProjection }),
-        },
-      },
+      capturedOptions,
       () => undefined,
       transport
     );

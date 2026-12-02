@@ -75,6 +75,8 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       return result;
     }
     const names: Record<string, string> = {
+      replica_capture_registration: "registration",
+      replica_capture_extend: "extendCapture",
       replica_capture_observe: "observe",
       replica_capture_snapshot: "snapshot",
       replica_capture_inverse: "inverse",
@@ -89,7 +91,10 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         ? { action, request: value }
         : action === "snapshot"
           ? { action }
-          : { action, ...(action === "observe" ? { scope: value } : value) }
+          : {
+              action,
+              ...(action === "observe" || action === "registration" ? { scope: value } : value),
+            }
     );
     if (command === "replica_capture_observe" && startupBarrier) {
       const barrier = startupBarrier;
@@ -245,7 +250,100 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       });
       return value;
     };
+    const originalCapture = scope.configuration;
+    scope.configuration = {
+      ...originalCapture,
+      tables: [...originalCapture.tables, "capture_preparation_receipts"].sort(),
+    };
+    await native({
+      action: "write",
+      sql: "UPDATE browser_facts SET label='migration-staged-input' WHERE id=1",
+    });
+    await native({ action: "failConversion" });
+    let migrationRefused = false;
+    try {
+      await openMobile();
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("native conversion fault"))
+        throw error;
+      migrationRefused = true;
+    }
+    const retained = await native<{ configuration: CapturedSourceConfiguration; pending: boolean }>(
+      { action: "registration", scope }
+    );
+    assert(
+      migrationRefused &&
+        retained.pending &&
+        canonicalJson(retained.configuration) === canonicalJson(originalCapture),
+      "capture migration swallowed its failure or changed the original configuration"
+    );
+    await native({ action: "resumeConversion" });
+    let migrationReached: () => void = () => undefined;
+    let migrationRelease: () => void = () => undefined;
+    const migrationReading = new Promise<void>(resolve => {
+      migrationReached = resolve;
+    });
+    const migrationRead = new Promise<void>(resolve => {
+      migrationRelease = resolve;
+    });
+    startupBarrier = { reached: migrationReached, wait: migrationRead };
+    const migrationController = new AbortController();
+    const migrating = createMobileReplicaWorker(
+      scope,
+      { policies: fixture.policies, maxBatches: 5 },
+      () => undefined,
+      transport,
+      migrationController.signal
+    );
+    const migrationCanceled = migrating.then(
+      () => {
+        throw new Error("canceled capture migration unexpectedly opened");
+      },
+      error => {
+        if (!(error instanceof Error) || !error.message.includes("REPLICA_CLOSED")) throw error;
+      }
+    );
+    await migrationReading;
+    migrationController.abort();
+    migrationRelease();
+    await migrationCanceled;
+    const afterCancellation = await native<{
+      configuration: CapturedSourceConfiguration;
+      pending: boolean;
+    }>({ action: "registration", scope });
+    assert(
+      afterCancellation.pending &&
+        canonicalJson(afterCancellation.configuration) === canonicalJson(originalCapture),
+      "canceling migration consumed input or replaced the original configuration"
+    );
     mobile = await openMobile();
+    const adopted = await native<{ configuration: CapturedSourceConfiguration; pending: boolean }>({
+      action: "registration",
+      scope,
+    });
+    assert(
+      !adopted.pending &&
+        canonicalJson(adopted.configuration) === canonicalJson(scope.configuration),
+      "worker did not drain and adopt the exact capture dependencies"
+    );
+    await native({
+      action: "write",
+      sql: "INSERT INTO capture_preparation_receipts VALUES(1,'prepared')",
+    });
+    assert(
+      (await native<{ pending: boolean }>({ action: "registration", scope })).pending,
+      "new local dependency was not captured"
+    );
+    await mobile.endpoint.reconcile();
+    assert(
+      !(await native<{ pending: boolean }>({ action: "registration", scope })).pending,
+      "local dependency capture was not confirmed"
+    );
+    const captureRegistration = {
+      failurePreserved: true,
+      extended: true,
+      localDependencyCaptured: true,
+    };
     heartbeat = setInterval(() => {
       heartbeatTicks++;
     }, 5);
@@ -689,6 +787,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     heartbeat = undefined;
     assert(heartbeatTicks > 0, "main thread did not continue while worker planned");
     return {
+      captureRegistration,
       peerImages: [finalDurable, receiver, oracle].map(store => ({
         actor: store.configuration.actor,
         image: Buffer.from(store.driver.db.serialize()).toString("base64"),

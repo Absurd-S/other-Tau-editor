@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     "./backlog": "./src/backlog.ts",
+    "./capture-registration": "./src/capture-registration.ts",
     "./capture": "./src/capture.ts",
     "./captured-source": "./src/captured-source.ts",
     "./cascade-install": "./src/cascade-install.ts",

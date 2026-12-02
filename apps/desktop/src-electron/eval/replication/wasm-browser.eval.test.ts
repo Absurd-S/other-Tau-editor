@@ -35,7 +35,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
     const schema = `${metadata};CREATE TABLE library_identity(id INTEGER PRIMARY KEY,source_id TEXT NOT NULL);INSERT INTO library_identity VALUES(1,'library');CREATE TABLE schema_meta(key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL);INSERT INTO schema_meta VALUES('local_generation','generation');CREATE TABLE browser_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL,score INTEGER NOT NULL,note TEXT NOT NULL,bytes BLOB,wide INTEGER);CREATE TABLE browser_refs(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER NOT NULL REFERENCES browser_facts(id));`;
     const ownedSchema =
       schema +
-      "CREATE TABLE browser_owned(owner INTEGER PRIMARY KEY REFERENCES browser_facts(id) ON DELETE CASCADE,native_note TEXT NOT NULL DEFAULT '',remote_note TEXT NOT NULL DEFAULT '');";
+      "CREATE TABLE browser_owned(owner INTEGER PRIMARY KEY REFERENCES browser_facts(id) ON DELETE CASCADE,native_note TEXT NOT NULL DEFAULT '',remote_note TEXT NOT NULL DEFAULT '');CREATE TABLE capture_preparation_receipts(id INTEGER PRIMARY KEY,note TEXT NOT NULL);";
     const file = join(directory, "main.db"),
       db = new Database(file);
     db.exec(ownedSchema);
@@ -167,6 +167,11 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       expect(db.prepare("SELECT score FROM browser_facts WHERE id=1").pluck().get()).toBe(74n);
       expect(result.receive.nativeHttpAndFullReplayEqual).toBe(true);
       expect(result.receive.crashes).toBe(2);
+      expect(result.captureRegistration).toEqual({
+        failurePreserved: true,
+        extended: true,
+        localDependencyCaptured: true,
+      });
       expect(result.worker.runtime).toBe("dedicated-worker");
       expect(result.worker.heartbeatTicks).toBeGreaterThan(0);
       expect(result.worker.checkpointPages).toBeGreaterThan(1);

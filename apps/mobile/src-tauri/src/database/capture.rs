@@ -31,7 +31,10 @@ fn failure(message: impl Into<String>) -> rusqlite::Error {
         Some(message.into()),
     )
 }
-fn validate(db: &Connection, configuration: &CaptureConfiguration) -> rusqlite::Result<()> {
+pub(super) fn validate(
+    db: &Connection,
+    configuration: &CaptureConfiguration,
+) -> rusqlite::Result<()> {
     if [
         &configuration.source_id,
         &configuration.generation,
