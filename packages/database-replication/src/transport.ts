@@ -3,6 +3,7 @@ import { createHash } from "./crypto";
 import { canonicalJson } from "@tau/db-schema/replication";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
 import { publishReplicaCheckpoint } from "./checkpoint-transfer";
+import { replicaObjectExists } from "./objects";
 import type { ReplicaCommitted, ReplicaConfiguration } from "./store";
 import type { ReplicaFramePage } from "./frame-pages";
 import type { PublicationFlushResult } from "./publication-queue";
@@ -231,7 +232,8 @@ export class AutomaticReplicaSync {
           page.frames.slice(offset, offset + 4).map(async frame => {
             const name = `${eventsRoot}${bytesHash(frame)}.bin`;
             if (!this.#published.has(name)) {
-              await this.provider.putImmutable(name, frame);
+              if (!(await replicaObjectExists(this.provider, name)))
+                await this.provider.putImmutable(name, frame);
               this.rememberPublished(name);
             }
           })
@@ -290,13 +292,13 @@ export class AutomaticReplicaSync {
       if (!/^[a-f0-9]{64}\.bin$/.test(suffix)) throw new Error("同步对象身份无效");
       return { name, hash: suffix.slice(0, -4) };
     });
+    // 固定本批候选，避免更新有界缓存时淘汰后面的已知对象并将其误判为缺失。
+    const candidates = records.filter(record => !this.#published.has(record.name));
     const known = new Set(
-      await this.endpoint.knownEncodings(
-        records.filter(record => !this.#published.has(record.name)).map(record => record.hash)
-      )
+      await this.endpoint.knownEncodings(candidates.map(record => record.hash))
     );
-    const missing = records.filter(({ name, hash }) => {
-      if (this.#published.has(name) || known.has(hash)) {
+    const missing = candidates.filter(({ name, hash }) => {
+      if (known.has(hash)) {
         this.rememberPublished(name);
         return false;
       }

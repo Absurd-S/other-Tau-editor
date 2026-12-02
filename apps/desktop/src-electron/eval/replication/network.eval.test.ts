@@ -24,6 +24,35 @@ import { schema } from "./fixture";
 import { openRustReplicaPeer } from "./rust-peer-fixture";
 import { NativeReplicaEndpoint } from "../../main/modules/database-replication/native-endpoint";
 
+function memoryObjects() {
+  const objects = new Map<string, Uint8Array>(),
+    writes: string[] = [];
+  return {
+    objects,
+    writes,
+    provider: {
+      async get(name: string) {
+        const bytes = objects.get(name);
+        return bytes && Uint8Array.from(bytes);
+      },
+      async putImmutable(name: string, bytes: Uint8Array) {
+        const known = objects.get(name);
+        if (known && !Buffer.from(known).equals(Buffer.from(bytes)))
+          throw new Error("不可变检查点内容改变");
+        writes.push(name);
+        objects.set(name, Uint8Array.from(bytes));
+      },
+      async list(prefix: string, after?: string) {
+        return {
+          names: [...objects.keys()]
+            .filter(name => name.startsWith(prefix) && (!after || name > after))
+            .sort(),
+        };
+      },
+    },
+  };
+}
+
 it.runIf(process.env.TAU_CHECKPOINT_BYTES === "1")(
   "少量大二进制检查点按字节拆分，来源分页变化不改变不可变清单且完整保留原件",
   async () => {
@@ -40,20 +69,7 @@ it.runIf(process.env.TAU_CHECKPOINT_BYTES === "1")(
       },
     });
     stores.push(source);
-    const objects = new Map<string, Uint8Array>();
-    const provider = {
-      async get(name: string) {
-        return objects.get(name);
-      },
-      async putImmutable(name: string, bytes: Uint8Array) {
-        const known = objects.get(name);
-        if (known && bytesHash(known) !== bytesHash(bytes)) throw new Error("不可变检查点内容改变");
-        objects.set(name, Uint8Array.from(bytes));
-      },
-      async list() {
-        return { names: [...objects.keys()] };
-      },
-    };
+    const { provider, writes } = memoryObjects();
     const checkpoint = source.checkpoint(),
       prefix = "large-checkpoint/";
     await publishReplicaCheckpoint(provider, prefix, {
@@ -63,7 +79,9 @@ it.runIf(process.env.TAU_CHECKPOINT_BYTES === "1")(
         yield checkpoint.rows;
       })(),
     });
+    const firstWrites = [...writes];
     await publishReplicaCheckpoint(provider, prefix, source.checkpointSource());
+    expect(writes).toEqual(firstWrites);
     const joined = await peer(await readReplicaCheckpoint(provider, prefix, source.profile));
     stores.push(joined);
     const actual = joined.driver.db.prepare("SELECT bits,wide FROM opaque ORDER BY wide").all() as {
@@ -75,6 +93,70 @@ it.runIf(process.env.TAU_CHECKPOINT_BYTES === "1")(
     );
   }
 );
+
+it("原基线重开只补缺片，清单冲突与损坏分页不覆盖原材料或安装半份事实", async () => {
+  const source = await peer(undefined, ":memory:", "checkpoint-resume", {
+    initialize: db => db.exec("INSERT INTO notes(title,body)VALUES('protected','original')"),
+  });
+  stores.push(source);
+  const { provider, objects, writes } = memoryObjects(),
+    prefix = "checkpoint-resume/";
+  const original = source.driver.db.serialize();
+  await publishReplicaCheckpoint(provider, prefix, source.checkpointSource());
+  const part = [...objects.keys()].find(name => name.includes("/checkpoint-parts/"));
+  if (!part) throw new Error("nonempty checkpoint fixture required");
+  const originalPart = objects.get(part),
+    manifestName = prefix + "checkpoint.json",
+    originalManifest = objects.get(manifestName);
+  if (!originalPart || !originalManifest)
+    throw new Error("checkpoint fixture missing original bytes");
+  objects.delete(part);
+  const before = writes.length;
+  await publishReplicaCheckpoint(provider, prefix, source.checkpointSource());
+  expect(writes.slice(before)).toEqual([part]);
+  expect(objects.get(part)).toEqual(originalPart);
+  const changed = JSON.parse(Buffer.from(originalManifest).toString("utf8"));
+  changed.header.id = "another-baseline";
+  const corrupted = Buffer.from(canonicalJson(changed));
+  objects.set(manifestName, corrupted);
+  const unchangedWrites = [...writes];
+  await expect(
+    publishReplicaCheckpoint(provider, prefix, source.checkpointSource())
+  ).rejects.toThrow("原基线冲突");
+  expect(writes).toEqual(unchangedWrites);
+  expect(objects.get(manifestName)).toEqual(corrupted);
+  objects.set(manifestName, originalManifest);
+  objects.set(part, new Uint8Array([255]));
+  const read = await readReplicaCheckpoint(provider, prefix, source.profile);
+  const directory = mkdtempSync(join(tmpdir(), "tau-checkpoint-retry-"));
+  directories.push(directory);
+  const targetFile = join(directory, "target.db");
+  await expect(peer(read, targetFile, "checkpoint-target")).rejects.toThrow("分页校验失败");
+  const failed = new Database(targetFile, { readonly: true });
+  try {
+    expect(failed.prepare("SELECT count(*) FROM notes").pluck().get()).toBe(0);
+  } finally {
+    failed.close();
+  }
+  expect(source.driver.db.serialize().equals(original)).toBe(true);
+  objects.set(part, originalPart);
+  const paginated = {
+    ...provider,
+    async list(prefix: string, after?: string) {
+      const page = await provider.list(prefix, after);
+      return { ...page, ...(!after && page.names.length === 1 ? { next: page.names[0] } : {}) };
+    },
+  };
+  await publishReplicaCheckpoint(paginated, prefix, source.checkpointSource());
+  expect(writes).toEqual(unchangedWrites);
+  const target = await peer(
+    await readReplicaCheckpoint(provider, prefix, source.profile),
+    targetFile,
+    "checkpoint-target"
+  );
+  stores.push(target);
+  expect(visible(target)).toEqual(visible(source));
+});
 
 it("自动通道如实报告准备等待，继续独立数据并从晚封存位置补传正文", async () => {
   const extra =
@@ -847,7 +929,10 @@ it("没有新修改时慢速同步不会被周期轮询饿死，就绪能够返�
   };
   const sync = new AutomaticReplicaSync(left, slower, 1, 10);
   syncs.push(sync);
-  vi.useFakeTimers();
+  // 只控制轮询与期限，真实传输和SQLite提交效果仍由原生事件循环推进。
+  vi.useFakeTimers({
+    toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
   let deadline: ReturnType<typeof setTimeout> | undefined;
   try {
     const bounded = new Promise<never>((_, reject) => {

@@ -8,12 +8,49 @@ import {
 } from "@tau/db-schema/replication";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
 import type { ReplicaObjectProvider } from "./transport";
+import { replicaObjectExists } from "./objects";
 
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 const MAX_PART_BYTES = 16 * 1024 * 1024;
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const encode = (value: unknown) => encodeUtf8(canonicalJson(value));
 type Part = { hash: string; rows: number; bytes: number };
+
+function readManifest(bytes: Uint8Array) {
+  if (bytes.length > MAX_MANIFEST_BYTES) throw new Error("检查点清单超出接纳预算");
+  const value = readObject(JSON.parse(decodeUtf8(bytes)));
+  if (value.format !== "checkpoint-pages-v1") throw new Error("检查点格式不兼容，请升级软件");
+  if (
+    typeof value.rowCount !== "number" ||
+    !Number.isSafeInteger(value.rowCount) ||
+    value.rowCount < 0 ||
+    !Array.isArray(value.parts)
+  )
+    throw new Error("检查点清单头无效");
+  const parts: Part[] = value.parts.map(input => {
+    const part = readObject(input);
+    if (
+      typeof part.hash !== "string" ||
+      !/^[a-f0-9]{64}$/.test(part.hash) ||
+      typeof part.rows !== "number" ||
+      !Number.isSafeInteger(part.rows) ||
+      part.rows < 1 ||
+      part.rows > 1000 ||
+      typeof part.bytes !== "number" ||
+      !Number.isSafeInteger(part.bytes) ||
+      part.bytes < 1 ||
+      part.bytes > MAX_PART_BYTES
+    )
+      throw new Error("检查点分页描述无效");
+    return { hash: part.hash, rows: part.rows, bytes: part.bytes };
+  });
+  if (
+    new Set(parts.map(part => part.hash)).size !== parts.length ||
+    parts.reduce((count, part) => count + part.rows, 0) !== value.rowCount
+  )
+    throw new Error("检查点分页重复或行数不一致");
+  return { header: value.header, rowCount: value.rowCount, parts };
+}
 
 export async function publishReplicaCheckpoint(
   provider: ReplicaObjectProvider,
@@ -22,6 +59,14 @@ export async function publishReplicaCheckpoint(
 ): Promise<void> {
   if (source.header.rows.length || !Number.isSafeInteger(source.rowCount) || source.rowCount < 0)
     throw new Error("检查点发布头无效");
+  const existingBytes = await provider.get(`${prefix}checkpoint.json`);
+  const existing = existingBytes && readManifest(existingBytes);
+  if (
+    existing &&
+    (existing.rowCount !== source.rowCount ||
+      canonicalJson(existing.header) !== canonicalJson(source.header))
+  )
+    throw new Error("不可变检查点清单与原基线冲突，原材料保留");
   const parts: Part[] = [];
   let count = 0,
     fragments: Uint8Array[] = [],
@@ -32,8 +77,16 @@ export async function publishReplicaCheckpoint(
     if (!partRows) return;
     const bytes = Buffer.concat([Buffer.from("["), ...fragments, Buffer.from("]")], length),
       digest = hash(bytes);
-    await provider.putImmutable(`${prefix}checkpoint-parts/${digest}.bin`, bytes);
-    parts.push({ hash: digest, rows: partRows, bytes: bytes.length });
+    const part = { hash: digest, rows: partRows, bytes: bytes.length };
+    if (
+      existing &&
+      (!existing.parts[parts.length] ||
+        canonicalJson(existing.parts[parts.length]) !== canonicalJson(part))
+    )
+      throw new Error("不可变检查点分页与原基线冲突，原材料保留");
+    const name = `${prefix}checkpoint-parts/${digest}.bin`;
+    if (!(await replicaObjectExists(provider, name))) await provider.putImmutable(name, bytes);
+    parts.push(part);
     fragments = [];
     length = 2;
     partRows = 0;
@@ -69,7 +122,15 @@ export async function publishReplicaCheckpoint(
     parts,
   });
   if (manifest.length > MAX_MANIFEST_BYTES) throw new Error("检查点清单超出接纳预算");
-  await provider.putImmutable(`${prefix}checkpoint.json`, manifest);
+  if (existingBytes) {
+    const confirmed = await provider.get(`${prefix}checkpoint.json`);
+    if (
+      !Buffer.from(existingBytes).equals(Buffer.from(manifest)) ||
+      (confirmed && !Buffer.from(confirmed).equals(Buffer.from(manifest)))
+    )
+      throw new Error("不可变检查点清单内容冲突，原材料保留");
+    if (!confirmed) await provider.putImmutable(`${prefix}checkpoint.json`, manifest);
+  } else await provider.putImmutable(`${prefix}checkpoint.json`, manifest);
 }
 
 export async function readReplicaCheckpoint(
@@ -78,40 +139,11 @@ export async function readReplicaCheckpoint(
   profile: ReplicationProfile
 ): Promise<ReplicaCheckpointSource> {
   const bytes = await provider.get(`${prefix}checkpoint.json`);
-  if (!bytes || bytes.length > MAX_MANIFEST_BYTES) throw new Error("检查点清单缺失或超出预算");
-  const value = readObject(JSON.parse(decodeUtf8(bytes)));
-  if (value.format !== "checkpoint-pages-v1") throw new Error("检查点格式不兼容，请升级软件");
+  if (!bytes) throw new Error("检查点清单缺失或超出预算");
+  const value = readManifest(bytes);
   const header = decodeReplicaCheckpoint(encode(value.header), profile);
-  if (
-    header.rows.length ||
-    typeof value.rowCount !== "number" ||
-    !Number.isSafeInteger(value.rowCount) ||
-    value.rowCount < 0 ||
-    !Array.isArray(value.parts)
-  )
-    throw new Error("检查点清单头无效");
-  const parts = value.parts.map(input => {
-    const part = readObject(input);
-    if (
-      typeof part.hash !== "string" ||
-      !/^[a-f0-9]{64}$/.test(part.hash) ||
-      typeof part.rows !== "number" ||
-      !Number.isSafeInteger(part.rows) ||
-      part.rows < 1 ||
-      part.rows > 1000 ||
-      typeof part.bytes !== "number" ||
-      !Number.isSafeInteger(part.bytes) ||
-      part.bytes < 1 ||
-      part.bytes > MAX_PART_BYTES
-    )
-      throw new Error("检查点分页描述无效");
-    return { hash: part.hash, rows: part.rows, bytes: part.bytes };
-  });
-  if (
-    new Set(parts.map(part => part.hash)).size !== parts.length ||
-    parts.reduce((count, part) => count + part.rows, 0) !== value.rowCount
-  )
-    throw new Error("检查点分页重复或行数不一致");
+  if (header.rows.length) throw new Error("检查点清单头无效");
+  const parts = value.parts;
   return {
     header,
     rowCount: value.rowCount,

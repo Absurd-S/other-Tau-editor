@@ -272,6 +272,7 @@ async function s3Server() {
     dropNextPut: false,
     dropNextRead: false,
     objects: new Map<string, Uint8Array>(),
+    puts: [] as string[],
   };
   const server = createServer((req, res) => {
     void (async () => {
@@ -304,6 +305,7 @@ async function s3Server() {
       if (req.method === "PUT") {
         const chunks: Uint8Array[] = [];
         for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        state.puts.push(key);
         if (req.headers["if-none-match"] !== "*") return fail(400, "MissingCondition");
         if (state.objects.has(key)) return fail(412, "PreconditionFailed");
         state.objects.set(key, Buffer.concat(chunks));
@@ -403,6 +405,16 @@ it("官方 S3 插件经真实宿主会话和 HTTP 完成双端增量、离线恢
   syncs.push(join);
   await join.start();
   expect(visible(late)).toEqual(visible(left));
+  await send.stop();
+  const beforeRestart = state.puts.length;
+  const restarted = new AutomaticReplicaSync(left, first.provider, 1, 60_000);
+  syncs.push(restarted);
+  await restarted.start();
+  expect(
+    state.puts
+      .slice(beforeRestart)
+      .filter(name => name.includes("/events/") || name.includes("/checkpoint"))
+  ).toEqual([]);
   for (const [name, hash] of original)
     expect(bytesHash(state.objects.get(name) ?? new Uint8Array())).toBe(hash);
   for (const store of stores) {

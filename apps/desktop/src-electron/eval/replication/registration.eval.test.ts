@@ -149,7 +149,7 @@ it("并发登记只保留一份actor，重开保留启停意图且迟到恢复�
   expect(retry.enabled).toBe(false);
 });
 
-it("实际基线确认失败可沿原身份重开，暂停仍捕获本机写入，恢复只发送新事实", async () => {
+it("实际基线确认失败可沿原身份重开，暂停与冷重开只发送新增事实", async () => {
   const directory =
     process.env.TAU_REPLICA_REGISTRATION_STRESS === "1"
       ? resolve("../../output/replica-business/registered-host", randomUUID())
@@ -320,9 +320,43 @@ it("实际基线确认失败可沿原身份重开，暂停仍捕获本机写入�
     published.filter(name => name.includes("/events/")).length
   );
   expect(managed.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(2);
+  freeze("before-cold.db", reopened);
+  await host.close("data.db");
+  const coldHost = new DesktopReplicaHost(() => undefined);
+  hosts.push({ host: coldHost, name: "data.db" });
+  const coldRaw = new Database(join(f.directory, "source.db"), { fileMustExist: true });
+  await restore("data.db", coldRaw, "left-local", coldHost);
+  const cold = await coldHost.open("data.db", coldRaw, {
+    databaseName: "data.db",
+    connectionId: "left-reopened",
+  });
+  const beforeCold = publications.filter(
+    item => item.name.includes("/events/") || item.name.includes("/checkpoint")
+  ).length;
+  await coldHost.start("data.db");
+  expect(
+    publications
+      .filter(item => item.name.includes("/events/") || item.name.includes("/checkpoint"))
+      .slice(beforeCold)
+  ).toEqual([]);
+  expect(cold.prepare("SELECT actor_id FROM replica_state").pluck().get()).toBe(scope.actor);
+  expect(cold.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(checkpoint);
+  freeze("after-cold.db", coldRaw);
+  cold.prepare("UPDATE home_panel_layout SET sort=15 WHERE panel_id='edited'").run();
+  await coldHost.start("data.db");
+  await right.start("target.db");
+  expect(
+    receiving.prepare("SELECT sort FROM home_panel_layout WHERE panel_id='edited'").pluck().get()
+  ).toBe(15);
+  expect(
+    publications.filter(item => item.name.includes("/events/")).slice(beforePause)
+  ).toHaveLength(2);
+  expect(new Set(published.filter(name => name.includes("/events/"))).size).toBe(
+    published.filter(name => name.includes("/events/")).length
+  );
   if (directory) {
     for (const [name, database] of [
-      ["final-source.db", reopened],
+      ["final-source.db", coldRaw],
       ["final-target.db", target],
     ] as const)
       database.prepare("VACUUM INTO ?").run(join(directory, name));
