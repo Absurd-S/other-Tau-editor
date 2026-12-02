@@ -4,10 +4,11 @@ import { afterEach, expect, it } from "vitest";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
-import { readDocumentIdentity } from "@tau/collaboration";
+import { readDocumentIdentity, readCacheRecoveryMaterial } from "@tau/collaboration";
 import { setup } from "../collaboration/__tests__/manager-node-document.helpers";
 import { sourceDraftKey } from "../collaboration/content-local-state";
 import { ContentDocumentTable } from "../tables/content-document";
+import { SqliteCacheRecovery } from "../collaboration/cache-recovery-store";
 import { ClosedCacheRecoveryDiscovery } from "./cache-recovery-discovery";
 
 afterEach(resetAfterEach);
@@ -124,4 +125,125 @@ it("损坏原包按页保留，后面的有效来源仍可发现且出生变化�
   expect(
     f.localStore.db.prepare("SELECT id FROM cache_recovery_batches WHERE status='pending'").all()
   ).toHaveLength(6);
+});
+
+it("整库缓存让位后的两份源码按原会话分别恢复，工作区材料不串正文", async () => {
+  const f = await source(),
+    first = ContentDocumentTable.read(f.db, 7);
+  if (!first) throw new Error("fixture source missing");
+  f.db.prepare("INSERT INTO contents(id,create_time,update_time,content) VALUES(8,2,2,'[]')").run();
+  ContentDocumentTable.commit(
+    f.db,
+    8,
+    {
+      documentId: "closed-source-2",
+      contracts: first.contracts,
+      content: [{ ...first.content[0], code: "乙原始源码" }],
+    },
+    { installDocument: true, count: 5 }
+  );
+  const opened = await f.sessionRuntime.open(f.event, { contentId: 8 });
+  await f.sessionRuntime.prepareContent({ db: f.db, name: "library" }, 8);
+  const second = f.localSessions.get(opened.documentId);
+  if (!second) throw new Error("fixture second missing");
+  const expected = [
+    { contentId: 7, session: f.session, value: "甲恢复源码", base: "原始源码" },
+    { contentId: 8, session: second, value: "乙恢复源码", base: "乙原始源码" },
+  ];
+  for (const item of expected) {
+    const identity = {
+        ...readDocumentIdentity(item.session.doc),
+        documentId: item.session.info.id,
+        workspaceId: "library",
+      },
+      view = `lost-${item.contentId}`;
+    f.localState.saveInputDraft(identity, view, {
+      nodeId: "source",
+      field: "code",
+      value: item.value,
+      revision: "old",
+      sequence: 1,
+    });
+    f.localStore.set(sourceDraftKey(view, "source", "code"), { value: item.base, sequence: 1 });
+    f.localStore.metadata(item.session.info);
+  }
+  const directory =
+    process.env.TAU_WORKSPACE_RECOVERY_OUTPUT &&
+    join(process.env.TAU_WORKSPACE_RECOVERY_OUTPUT, "desktop");
+  if (directory) {
+    mkdirSync(directory, { recursive: true });
+    await f.localStore.db.backup(join(directory, "source-cache.db"));
+  }
+  const infos = expected.map(item => ({
+    metadata: structuredClone(item.session.info),
+    contentId: item.contentId,
+    value: item.value,
+    base: item.base,
+  }));
+  f.sessionRuntime.releaseLibrary("library");
+  expect(f.localStore.list()).toEqual([]);
+  expect(f.localSessions.size).toBe(0);
+  expect(f.localStore.db.prepare("SELECT * FROM input_drafts").all()).toEqual([]);
+  if (directory) {
+    await f.localStore.db.backup(join(directory, "input.db"));
+    await f.localStore.db.backup(join(directory, "collaboration.db"));
+    await f.db.backup(join(directory, "main.db"));
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(join(directory, "expected.json"), JSON.stringify(infos, null, 2));
+  }
+  await f.sessionRuntime.preparePendingContent();
+  for (const item of infos)
+    expect(ContentDocumentTable.read(f.db, item.contentId)?.content[0].code).toBe(item.value);
+  expect(
+    f.localStore.db
+      .prepare(
+        "SELECT id FROM cache_recovery_batches WHERE scope_kind='workspace' AND status='pending'"
+      )
+      .all()
+  ).toHaveLength(1);
+  if (directory) {
+    await f.localStore.db.backup(join(directory, "result-cache.db"));
+    await f.db.backup(join(directory, "result-main.db"));
+  }
+});
+
+it("旧工作区只有同号会话时不猜测来源，原稿留在原包等待可信归属", async () => {
+  const f = await source(),
+    identity = {
+      ...readDocumentIdentity(f.session.doc),
+      documentId: f.localId,
+      workspaceId: "ghost-library",
+    };
+  f.localState.saveInputDraft(identity, "ghost-view", {
+    nodeId: "source",
+    field: "code",
+    value: "不同来源的旧输入",
+    revision: "old",
+    sequence: 1,
+  });
+  f.localStore.set(sourceDraftKey("ghost-view", "source", "code"), {
+    value: "原始源码",
+    sequence: 1,
+  });
+  f.localStore.metadata(f.session.info);
+  f.sessionRuntime.releaseLibrary("ghost-library");
+  await f.sessionRuntime.preparePendingContent();
+  expect(ContentDocumentTable.read(f.db, 7)?.content[0].code).toBe("原始源码");
+  const batch = f.localStore.db
+    .prepare("SELECT id,status FROM cache_recovery_batches WHERE scope_kind='workspace'")
+    .get() as { id: string; status: string };
+  expect(batch.status).toBe("pending");
+  const port = new SqliteCacheRecovery(f.localStore.db),
+    inputs = await port.materials(batch.id, "", "input_drafts");
+  expect(inputs.entries).toHaveLength(1);
+  const original = await readCacheRecoveryMaterial(port, inputs.entries[0], () => undefined);
+  expect(original.value).toBe("不同来源的旧输入");
+  expect(original.workspace_id).toBe("ghost-library");
+  expect(
+    f.localStore.db
+      .prepare(
+        "SELECT m.record_id FROM cache_recovery_adoption_materials m JOIN recovery_records r ON r.id=m.record_id WHERE r.table_name='input_drafts'"
+      )
+      .all()
+  ).toEqual([]);
 });

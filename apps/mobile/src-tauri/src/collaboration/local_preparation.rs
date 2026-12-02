@@ -123,7 +123,7 @@ fn recovery_candidates(
     if payload.limit == 0 || payload.limit > 64 || payload.after.len() > 64 {
         return Err("CONTENT_PREPARATION_INVALID: 原件分页超过预算".into());
     }
-    let mut query=conn.prepare("SELECT s.record_id,s.document_id,s.created_at FROM cache_recovery_sources s JOIN cache_recovery_batches b ON b.id=s.batch_id WHERE s.library_source_id=?1 AND s.record_id>?2 AND b.status='pending' AND b.scope_kind='document' ORDER BY s.record_id LIMIT ?3").map_err(|e|e.to_string())?;
+    let mut query=conn.prepare("SELECT s.record_id,s.document_id,s.created_at FROM cache_recovery_sources s JOIN cache_recovery_batches b ON b.id=s.batch_id WHERE s.library_source_id=?1 AND s.record_id>?2 AND b.status='pending' ORDER BY s.record_id LIMIT ?3").map_err(|e|e.to_string())?;
     let mut rows = query
         .query_map(params![source, payload.after, payload.limit + 1], |row| {
             Ok(RecoveryCandidate {

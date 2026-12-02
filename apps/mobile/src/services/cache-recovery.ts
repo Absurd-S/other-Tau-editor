@@ -13,6 +13,7 @@ import {
   type CacheRecoveryMaterial,
   type CacheRecoveryPage,
   type CacheRecoveryPort,
+  type CacheRecoveryBatch,
   type CacheRecoveryDiscoveryPort,
   type CacheRecoverySource,
 } from "@tau/collaboration";
@@ -51,7 +52,10 @@ export class NativeCacheRecovery implements CacheRecoveryPort, CacheRecoveryDisc
     return this.read<boolean>({ action: "pending", documentId });
   }
   batches(_cacheId: string, _sourceKey: string, after: string) {
-    return this.read<CacheRecoveryPage<{ id: string }>>({ action: "batches", after });
+    return this.read<CacheRecoveryPage<CacheRecoveryBatch>>({
+      action: "batches",
+      after,
+    });
   }
   materials(batchId: string, after: string, table: string) {
     return this.read<CacheRecoveryPage<CacheRecoveryMaterial>>({

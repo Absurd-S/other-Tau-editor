@@ -27,7 +27,7 @@ export class ClosedCacheRecoveryDiscovery {
     const rows = this.store.db
       .prepare(`SELECT s.record_id,s.document_id,s.created_at
       FROM cache_recovery_sources s JOIN cache_recovery_batches b ON b.id=s.batch_id
-      WHERE s.library_source_id=? AND s.record_id>? AND b.status='pending' AND b.scope_kind='document'
+      WHERE s.library_source_id=? AND s.record_id>? AND b.status='pending'
       ORDER BY s.record_id LIMIT 5`)
       .all(source, after) as { record_id: string; document_id: string; created_at: number }[];
     const hasMore = rows.length > 4;

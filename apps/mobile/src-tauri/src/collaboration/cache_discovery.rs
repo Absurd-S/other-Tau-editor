@@ -28,11 +28,17 @@ pub(super) fn unindexed(conn: &Connection, after: &str, limit: usize) -> Result<
     {
         return Err("CACHE_RECOVERY_CORRUPT: 索引分页超过预算".into());
     }
-    let pending: bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM cache_recovery_batches WHERE status='pending' AND scope_kind='document')",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+    let pending: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM cache_recovery_batches WHERE status='pending')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
     if !pending {
         return Ok(json!({"entries":[],"after":after,"hasMore":false}));
     }
-    let mut query=conn.prepare("SELECT r.id,r.component_id,r.table_name,r.source_id,r.reason_code,r.byte_length,r.part_count FROM cache_recovery_members m JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id LEFT JOIN cache_recovery_sources s ON s.record_id=r.id WHERE b.status='pending' AND b.scope_kind='document' AND r.table_name='sessions' AND r.component_id=m.batch_id AND s.record_id IS NULL AND r.id>?1 ORDER BY r.id LIMIT ?2").map_err(|e|e.to_string())?;
+    let mut query=conn.prepare("SELECT r.id,r.component_id,r.table_name,r.source_id,r.reason_code,r.byte_length,r.part_count FROM cache_recovery_members m JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id LEFT JOIN cache_recovery_sources s ON s.record_id=r.id WHERE b.status='pending' AND r.table_name='sessions' AND r.component_id=m.batch_id AND s.record_id IS NULL AND r.id>?1 ORDER BY r.id LIMIT ?2").map_err(|e|e.to_string())?;
     let mut entries=query.query_map(params![after,limit+1],|row|Ok(json!({"id":row.get::<_,String>(0)?,"batchId":row.get::<_,String>(1)?,"table":row.get::<_,String>(2)?,"source":row.get::<_,String>(3)?,"reason":row.get::<_,String>(4)?,"bytes":row.get::<_,i64>(5)?,"parts":row.get::<_,i64>(6)?}))).map_err(|e|e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
     let has_more = entries.len() > limit;
     entries.truncate(limit);
@@ -68,7 +74,7 @@ pub(super) fn index(conn: &mut Connection, payload: CacheRecoveryIndex) -> Resul
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let member:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cache_recovery_members m JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id WHERE m.batch_id=?1 AND m.record_id=?2 AND r.table_name='sessions' AND r.component_id=m.batch_id AND b.status='pending' AND b.scope_kind='document')",params![payload.batch_id,payload.record_id],|row|row.get(0)).map_err(|e|e.to_string())?;
+    let member:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cache_recovery_members m JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id WHERE m.batch_id=?1 AND m.record_id=?2 AND r.table_name='sessions' AND r.component_id=m.batch_id AND b.status='pending')",params![payload.batch_id,payload.record_id],|row|row.get(0)).map_err(|e|e.to_string())?;
     if !member {
         return Err("缓存来源索引的原件已变化".into());
     }

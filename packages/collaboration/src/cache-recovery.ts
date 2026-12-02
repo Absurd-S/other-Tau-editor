@@ -23,6 +23,9 @@ export interface CacheRecoveryMaterial {
 }
 export interface CacheRecoveryBatch {
   id: string;
+  scope?: "document" | "workspace";
+  scopeId?: string;
+  witness?: CacheRecoveryMaterial;
 }
 export interface CacheRecoveryPage<T> {
   entries: T[];
@@ -123,8 +126,16 @@ export function cacheRecoverySourceKey(info: CollaborationSession): string {
 const fields: Record<string, ReadonlySet<string>> = {
   sessions: new Set(["id", "metadata", "state", "state_hash"]),
   updates: new Set(["id", "document_id", "state", "hash"]),
-  document_drafts: new Set(["document_id", "baseline_id", "epoch", "state", "digest"]),
+  document_drafts: new Set([
+    "workspace_id",
+    "document_id",
+    "baseline_id",
+    "epoch",
+    "state",
+    "digest",
+  ]),
   input_drafts: new Set([
+    "workspace_id",
     "document_id",
     "baseline_id",
     "epoch",
@@ -264,6 +275,25 @@ const equalIdentity = (left: ReturnType<typeof readDocumentIdentity>, right: typ
 const sourceInputKey = (view: string, node: string, field: string) =>
   "input-base:" + digest(new TextEncoder().encode(JSON.stringify([view, node, field])));
 
+function ownsWorkspace(metadata: CollaborationSession, workspace: string) {
+  const owner = metadata.mode === "local" ? metadata.source?.databaseName : metadata.serverUrl;
+  if (typeof owner !== "string") return false;
+  return metadata.mode === "local"
+    ? owner.replace(/\.db$/, "") === workspace.replace(/\.db$/, "")
+    : owner === workspace;
+}
+function matchesRecoveryScope(batch: CacheRecoveryBatch, metadata: CollaborationSession) {
+  if (batch.scope !== "workspace") return true;
+  const workspaces: unknown = decode(() => JSON.parse(batch.scopeId ?? "null"));
+  if (
+    !Array.isArray(workspaces) ||
+    !workspaces.length ||
+    workspaces.some(value => typeof value !== "string")
+  )
+    invalid("工作区恢复范围不可解释");
+  return workspaces.some(workspace => ownsWorkspace(metadata, workspace));
+}
+
 /** 后继原稿的序号依据随原件保留，活动表退出不能使旧稿重新生效。 */
 async function inputHeads(
   options: Parameters<typeof prepareCacheRecoveries>[0],
@@ -280,7 +310,8 @@ async function inputHeads(
     for (const batch of page.entries) {
       const witness = new Y.Doc({ gc: false });
       try {
-        const material = (await port.materials(batch.id, "", "sessions")).entries[0];
+        const material =
+          batch.witness ?? (await port.materials(batch.id, "", "sessions")).entries[0];
         check();
         if (!material) continue;
         if (material.table !== "sessions" || material.batchId !== batch.id)
@@ -290,7 +321,8 @@ async function inputHeads(
         if (
           !metadata ||
           metadata.id !== text(row, "id") ||
-          cacheRecoverySourceKey(metadata) !== sourceKey
+          cacheRecoverySourceKey(metadata) !== sourceKey ||
+          !matchesRecoveryScope(batch, metadata)
         )
           continue;
         if (
@@ -329,6 +361,8 @@ async function inputHeads(
               text(row, "baseline_id") !== identity.baselineId ||
               integer(row, "epoch") !== BigInt(identity.epoch)
             )
+              continue;
+            if (batch.scope === "workspace" && !ownsWorkspace(metadata, text(row, "workspace_id")))
               continue;
             const sequence = integer(row, "sequence"),
               applied = integer(row, "applied");
@@ -432,9 +466,18 @@ export async function* prepareCacheRecoveries(options: {
             } while (true);
           };
           let session: { material: CacheRecoveryMaterial; row: Row } | undefined;
-          for await (const row of tableRows("sessions")) {
-            session = row;
-            break;
+          if (batch.witness) {
+            if (batch.witness.table !== "sessions" || batch.witness.batchId !== batch.id)
+              invalid("缓存恢复会话依据归属无效");
+            session = {
+              material: batch.witness,
+              row: await readCacheRecoveryMaterial(port, batch.witness, check),
+            };
+          } else {
+            for await (const row of tableRows("sessions")) {
+              session = row;
+              break;
+            }
           }
           if (!session) continue;
           const sessionRow = session.row;
@@ -450,7 +493,11 @@ export async function* prepareCacheRecoveries(options: {
               !Number.isSafeInteger(metadata.source.contentCreatedAt))
           )
             continue;
-          if (cacheRecoverySourceKey(metadata) !== sourceKey) continue;
+          if (
+            cacheRecoverySourceKey(metadata) !== sourceKey ||
+            !matchesRecoveryScope(batch, metadata)
+          )
+            continue;
           const candidate = new Y.Doc({ gc: false }),
             original = new Y.Doc({ gc: false }),
             archived = new Y.Doc({ gc: false });
@@ -475,9 +522,12 @@ export async function* prepareCacheRecoveries(options: {
             )
               continue;
             for await (const entry of tableRows("updates")) {
+              if (text(entry.row, "document_id") !== metadata.id) {
+                if (batch.scope === "workspace") continue;
+                invalid("原缓存增量归属不符");
+              }
               const update = bytes(entry.row, "state");
               if (text(entry.row, "hash") !== digest(update)) invalid("原缓存增量摘要不符");
-              if (text(entry.row, "document_id") !== metadata.id) invalid("原缓存增量归属不符");
               decode(() => Y.applyUpdate(original, update));
               records.push(entry.material.id);
             }
@@ -496,10 +546,19 @@ export async function* prepareCacheRecoveries(options: {
               paths.set(key, value);
             }
             for await (const entry of tableRows("document_drafts")) {
+              if (batch.scope === "workspace" && text(entry.row, "document_id") !== metadata.id)
+                continue;
               if (
                 text(entry.row, "document_id") !== metadata.id ||
                 text(entry.row, "baseline_id") !== identity.baselineId ||
                 integer(entry.row, "epoch") !== BigInt(identity.epoch)
+              ) {
+                pending = true;
+                continue;
+              }
+              if (
+                batch.scope === "workspace" &&
+                !ownsWorkspace(metadata, text(entry.row, "workspace_id"))
               ) {
                 pending = true;
                 continue;
@@ -534,7 +593,16 @@ export async function* prepareCacheRecoveries(options: {
             const tree = new NodeTree(candidate);
             try {
               for await (const entry of tableRows("input_drafts")) {
+                if (batch.scope === "workspace" && text(entry.row, "document_id") !== metadata.id)
+                  continue;
                 if (integer(entry.row, "applied") !== 0n) continue;
+                if (
+                  batch.scope === "workspace" &&
+                  !ownsWorkspace(metadata, text(entry.row, "workspace_id"))
+                ) {
+                  pending = true;
+                  continue;
+                }
                 if (!mayRecoverInput || options.canRecoverInput?.() === false) {
                   pending = true;
                   continue;

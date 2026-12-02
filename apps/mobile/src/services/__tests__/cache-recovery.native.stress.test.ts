@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import * as Y from "yjs";
 import {
+  NodeTree,
   indexCacheRecoveryPage,
   base64ToBytes,
   bytesToBase64,
@@ -19,6 +20,7 @@ import { nativeCachePort, nativeCacheFixture } from "./cache-recovery.native-por
 const io = vi.hoisted(() => ({
   port: undefined as ReturnType<typeof nativeCachePort> | undefined,
   loseAck: false,
+  beforeInputAdopt: undefined as (() => Promise<void>) | undefined,
   crashAfter: false,
   crashPromotionAfter: false,
 }));
@@ -37,6 +39,17 @@ vi.mock("../tauri", () => ({
   },
   collabAdoptCache: async (write: unknown, adoption: unknown, draftRevision: unknown) => {
     if (!io.port) throw new Error("missing native port");
+    if (
+      adoption &&
+      typeof adoption === "object" &&
+      "recoveredInput" in adoption &&
+      adoption.recoveredInput &&
+      io.beforeInputAdopt
+    ) {
+      const before = io.beforeInputAdopt;
+      io.beforeInputAdopt = undefined;
+      await before();
+    }
     const value = await io.port.request({
       action: "adopt",
       payload: { write, adoption, draftRevision },
@@ -61,6 +74,149 @@ vi.mock("../tauri", () => ({
     });
   },
 }));
+it.runIf(
+  Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN && process.env.TAU_WORKSPACE_RECOVERY_OUTPUT)
+)(
+  "桌面工作区原包经移动Rust端口分会话接纳，COMMIT失败和丢确认不串正文或重复历史",
+  async () => {
+    const root = process.env.TAU_WORKSPACE_RECOVERY_OUTPUT;
+    if (!root) throw new Error("missing workspace fixture");
+    const directory = join(root, "native"),
+      expected = JSON.parse(readFileSync(join(directory, "expected.json"), "utf8")) as {
+        metadata: CachedContentSession;
+        contentId: number;
+        value: string;
+        base: string;
+      }[];
+    expect(expected.length).toBeGreaterThan(1);
+    const port = nativeCachePort(directory);
+    io.port = port;
+    const read = <T>(sql: string) => {
+      const db = new DatabaseSync(join(directory, "collaboration.db"), { readOnly: true });
+      try {
+        return db.prepare(sql).all() as T[];
+      } finally {
+        db.close();
+      }
+    };
+    try {
+      await port.request({
+        action: "mainSQL",
+        sql: "INSERT OR REPLACE INTO schema_meta VALUES('local_generation','workspace-native',1);",
+      });
+      await port.request({
+        action: "sql",
+        sql: "CREATE TABLE workspace_fault_parent(id TEXT PRIMARY KEY);CREATE TABLE workspace_fault_child(id TEXT REFERENCES workspace_fault_parent(id) DEFERRABLE INITIALLY DEFERRED);",
+      });
+      let cursor = "";
+      for (;;) {
+        const page = await indexCacheRecoveryPage(
+          new NativeCacheRecovery(),
+          cursor,
+          1,
+          () => undefined
+        );
+        cursor = page.after;
+        if (!page.hasMore) break;
+      }
+      for (const item of expected) {
+        const db = new DatabaseSync(join(directory, "main.db"), { readOnly: true }),
+          row = db
+            .prepare("SELECT state,state_hash FROM content_document_states WHERE content_id=?")
+            .get(item.contentId);
+        db.close();
+        if (!row || !(row.state instanceof Uint8Array)) throw new Error("workspace state missing");
+        expect(createHash("sha256").update(row.state).digest("hex")).toBe(row.state_hash);
+        const doc = new Y.Doc({ gc: false });
+        Y.applyUpdate(doc, row.state);
+        const identity = readDocumentIdentity(doc),
+          source = item.metadata.source;
+        if (!source?.librarySourceId || !source.contentDocumentId)
+          throw new Error("workspace source missing");
+        const metadata: CachedContentSession = {
+          ...item.metadata,
+          id: `local:${source.librarySourceId}:${source.contentDocumentId}:workspace-native`,
+          baselineId: identity.baselineId,
+          epoch: identity.epoch,
+          source: { ...source, databaseName: "workspace", generation: "workspace-native" },
+        };
+        const restore = () =>
+          recoverNativeCache({
+            doc,
+            metadata,
+            paths: new Map(),
+            origin: "workspace-recovery",
+            check: () => undefined,
+          });
+        const code = () => {
+          const tree = new NodeTree(doc);
+          try {
+            return tree.textField("source", "code").toString();
+          } finally {
+            tree.dispose();
+          }
+        };
+        try {
+          await port.request({
+            action: "snapshot",
+            payload: {
+              documentId: metadata.id,
+              metadata,
+              resources: [],
+              references: [],
+              state: bytesToBase64(Y.encodeStateAsUpdate(doc)),
+            },
+          });
+          let captured = false;
+          io.beforeInputAdopt = async () => {
+            captured = true;
+            await port.request({
+              action: "backup",
+              path: join(directory, `before-${item.contentId}.db`),
+            });
+            await port.request({
+              action: "sql",
+              sql: "CREATE TEMP TRIGGER fail_workspace_adoption AFTER INSERT ON cache_recovery_adoption_materials BEGIN INSERT INTO workspace_fault_child VALUES('missing');END;",
+            });
+          };
+          await expect(restore()).rejects.toThrow("FOREIGN KEY");
+          expect(captured).toBe(true);
+          expect(code()).toBe(item.base);
+          await port.request({
+            action: "backup",
+            path: join(directory, `failed-${item.contentId}.db`),
+          });
+          await port.request({ action: "sql", sql: "DROP TRIGGER fail_workspace_adoption;" });
+          io.loseAck = true;
+          await expect(restore()).rejects.toThrow("native lost acknowledgement");
+          await restore();
+          await restore();
+          expect(code()).toBe(item.value);
+        } finally {
+          doc.destroy();
+        }
+      }
+      expect(
+        read(
+          "SELECT sequence FROM local_content_history WHERE json_extract(metadata,'$.source')='cache-recovery'"
+        )
+      ).toHaveLength(expected.length);
+      expect(
+        read(
+          "SELECT id FROM cache_recovery_batches WHERE scope_kind='workspace' AND status='pending'"
+        )
+      ).toHaveLength(1);
+      await port.request({ action: "backup", path: join(directory, "result-cache.db") });
+    } finally {
+      io.beforeInputAdopt = undefined;
+      io.loseAck = false;
+      await port.close();
+      io.port = undefined;
+    }
+  },
+  120_000
+);
+
 it.runIf(
   Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN && process.env.TAU_CACHE_DISCOVERY_OUTPUT)
 )(

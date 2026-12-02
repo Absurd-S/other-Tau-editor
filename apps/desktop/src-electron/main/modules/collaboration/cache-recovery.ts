@@ -53,6 +53,39 @@ export function archiveCacheWorkspace(
   return archiveCacheRows(db, JSON.stringify(workspaces), reason, workspaces);
 }
 
+function workspaceDocuments(
+  db: Database.Database,
+  tables: readonly string[],
+  workspaces: readonly string[]
+) {
+  const documents = new Set<string>();
+  const workspace = JSON.stringify(workspaces);
+  for (const table of tables) {
+    const columns = db.prepare(`PRAGMA table_xinfo(${quoteIdentifier(table)})`).all() as {
+      name: string;
+    }[];
+    if (
+      !columns.some(column => column.name === rules.workspaceColumn) ||
+      !columns.some(column => column.name === rules.documentColumn)
+    )
+      continue;
+    const column = quoteIdentifier(rules.documentColumn);
+    for (const row of db
+      .prepare(
+        `SELECT DISTINCT ${column} AS document FROM ${quoteIdentifier(table)} WHERE ${quoteIdentifier(rules.workspaceColumn)} IN (SELECT value FROM json_each(?)) AND typeof(${column})='text'`
+      )
+      .iterate(workspace) as Iterable<{ document: string }>)
+      documents.add(row.document);
+  }
+  for (const row of db
+    .prepare(
+      `SELECT id FROM sessions WHERE CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.mode')='local' AND json_extract(metadata,'$.source.databaseName') IN (SELECT value FROM json_each(?)) END`
+    )
+    .iterate(workspace) as Iterable<{ id: string }>)
+    documents.add(row.id);
+  return [...documents];
+}
+
 function archiveCacheRows(
   db: Database.Database,
   documentId: string,
@@ -71,13 +104,17 @@ function archiveCacheRows(
   db.prepare(
     "INSERT INTO cache_recovery_batches(id,document_id,scope_kind,reason) VALUES(?,?,?,?)"
   ).run(batch, documentId, workspaces ? "workspace" : "document", reason);
-  const aliases = db.prepare(identities).pluck().all({ document: documentId }) as string[];
   const tables = (
     db
       .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
       .pluck()
       .all() as string[]
   ).filter(name => !rules.excludedPrefixes.some(prefix => name.startsWith(prefix)));
+  const documents = workspaces ? workspaceDocuments(db, tables, workspaces) : [documentId];
+  const identify = db.prepare(identities).pluck();
+  const aliases = [
+    ...new Set(documents.flatMap(document => identify.all({ document }) as string[])),
+  ];
   const archive = new RecoveryRowStore(db, source, new Set(tables));
   const save = db.prepare(
     "INSERT INTO cache_recovery_members(batch_id,position,record_id) VALUES(?,?,?)"
@@ -90,20 +127,25 @@ function archiveCacheRows(
     }[];
     const scope = (rules.scopes as Record<string, Scope>)[table];
     const all = rules.allRows.includes(table);
-    const column = workspaces ? rules.workspaceColumn : (scope?.column ?? rules.documentColumn);
+    const workspaceScoped =
+      workspaces && columns.some(value => value.name === rules.workspaceColumn);
+    const column = workspaceScoped
+      ? rules.workspaceColumn
+      : (scope?.column ?? rules.documentColumn);
     if (!all && !columns.some(value => value.name === column)) continue;
     const keys = columns.filter(value => value.pk > 0).sort((a, b) => a.pk - b.pk);
     if (!keys.length) throw new Error("缓存材料缺少稳定主键，原记录保留");
-    const values = all
+    const selected = all
       ? []
-      : workspaces
+      : workspaceScoped
         ? [...workspaces]
         : scope
-          ? [scope.prefix + documentId]
+          ? documents.map(document => scope.prefix + document)
           : aliases;
+    const values = all ? [] : workspaces ? [JSON.stringify(selected)] : selected;
     const where = all
       ? ""
-      : ` WHERE ${quoteIdentifier(column)} IN (${values.map(() => "?").join(",")})${workspaces && table === "entity_holds" ? " AND holder NOT GLOB 'recovery:*'" : ""}`;
+      : ` WHERE ${quoteIdentifier(column)} IN (${workspaces ? "SELECT value FROM json_each(?)" : values.map(() => "?").join(",")})${workspaces && table === "entity_holds" ? " AND holder NOT GLOB 'recovery:*'" : ""}`;
     const names = keys.map(value => quoteIdentifier(value.name)).join(",");
     const select = `SELECT ${names} FROM ${quoteIdentifier(table)}${where}`;
     const first = db.prepare(`${select} ORDER BY ${names} LIMIT 1`).raw().safeIntegers(true);

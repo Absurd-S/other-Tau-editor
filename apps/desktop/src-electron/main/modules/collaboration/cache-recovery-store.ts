@@ -8,6 +8,7 @@ import {
   readCacheRecoveryMaterial,
   readDocumentIdentity,
   type CacheRecoveryPort,
+  type CacheRecoveryBatch,
   type CacheRecoveryMaterial,
   type CacheRecoveryAdoption,
   type CacheRecoveryAdoptionWrite,
@@ -26,11 +27,7 @@ export class SqliteCacheRecovery implements CacheRecoveryPort, CacheRecoveryDisc
 
   hasMaterials(info: CollaborationSession, doc: Y.Doc): boolean {
     if (
-      this.db
-        .prepare(
-          "SELECT 1 FROM cache_recovery_batches WHERE status='pending' AND scope_kind='document' LIMIT 1"
-        )
-        .get()
+      this.db.prepare("SELECT 1 FROM cache_recovery_batches WHERE status='pending' LIMIT 1").get()
     )
       return true;
     const identity = readDocumentIdentity(doc);
@@ -45,18 +42,14 @@ export class SqliteCacheRecovery implements CacheRecoveryPort, CacheRecoveryDisc
 
   async unindexed(after: string, limit: number) {
     if (
-      !this.db
-        .prepare(
-          "SELECT 1 FROM cache_recovery_batches WHERE status='pending' AND scope_kind='document' LIMIT 1"
-        )
-        .get()
+      !this.db.prepare("SELECT 1 FROM cache_recovery_batches WHERE status='pending' LIMIT 1").get()
     )
       return { entries: [], after, hasMore: false };
     const entries = this.db
       .prepare(`SELECT ${columns} FROM cache_recovery_members m
       JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id
       LEFT JOIN cache_recovery_sources s ON s.record_id=r.id
-      WHERE b.status='pending' AND b.scope_kind='document' AND r.table_name='sessions'
+      WHERE b.status='pending' AND r.table_name='sessions'
       AND r.component_id=m.batch_id AND s.record_id IS NULL AND r.id>? ORDER BY r.id LIMIT ?`)
       .all(after, limit + 1) as CacheRecoveryMaterial[];
     const hasMore = entries.length > limit;
@@ -70,7 +63,7 @@ export class SqliteCacheRecovery implements CacheRecoveryPort, CacheRecoveryDisc
           .prepare(`SELECT 1 FROM cache_recovery_members m
         JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id
         WHERE m.batch_id=? AND m.record_id=? AND r.table_name='sessions' AND r.component_id=m.batch_id
-        AND b.status='pending' AND b.scope_kind='document'`)
+        AND b.status='pending'`)
           .get(material.batchId, material.id);
         if (!member) throw new Error("缓存来源索引的原件已变化");
         this.db
@@ -101,13 +94,28 @@ export class SqliteCacheRecovery implements CacheRecoveryPort, CacheRecoveryDisc
   }
 
   async batches(_cacheId: string, _sourceKey: string, after: string) {
-    const entries = this.db
-      .prepare(`SELECT id FROM cache_recovery_batches
-      WHERE status='pending' AND scope_kind='document' AND id>? ORDER BY id LIMIT 17`)
-      .all(after) as { id: string }[];
-    const hasMore = entries.length > 16;
-    if (hasMore) entries.pop();
-    return { entries, after: entries.at(-1)?.id ?? after, hasMore };
+    if (
+      !this.db.prepare("SELECT 1 FROM cache_recovery_batches WHERE status='pending' LIMIT 1").get()
+    )
+      return { entries: [], after, hasMore: false };
+    const rows = this.db
+      .prepare(`SELECT ${columns},b.scope_kind AS scope,b.document_id AS scopeId FROM cache_recovery_members m
+      JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id
+      WHERE b.status='pending' AND r.table_name='sessions' AND r.component_id=m.batch_id
+      AND r.id>? ORDER BY r.id LIMIT 17`)
+      .all(after) as (CacheRecoveryMaterial & {
+      scope: "document" | "workspace";
+      scopeId: string;
+    })[];
+    const hasMore = rows.length > 16;
+    if (hasMore) rows.pop();
+    const entries: CacheRecoveryBatch[] = rows.map(({ scope, scopeId, ...witness }) => ({
+      id: witness.batchId,
+      scope,
+      scopeId,
+      witness,
+    }));
+    return { entries, after: rows.at(-1)?.id ?? after, hasMore };
   }
 
   async materials(batchId: string, after: string, table: string) {

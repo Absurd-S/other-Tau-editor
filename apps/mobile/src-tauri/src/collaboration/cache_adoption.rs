@@ -136,12 +136,19 @@ pub(super) fn read(conn: &Connection, payload: CacheRecoveryRead) -> Result<Valu
             if epoch<0 {return Err(corrupt("草稿代次无效"));}
             conn.query_row("SELECT sequence FROM input_drafts WHERE document_id=?1 AND baseline_id=?2 AND epoch=?3 AND view_id=?4 AND node_id=?5 AND field=?6",params![document_id,baseline_id,epoch,view,node,field],|row|row.get::<_,i64>(0)).optional().map(|value|json!(value.map(|v|v.to_string()))).map_err(sql)
         },
-        CacheRecoveryRead::Pending{document_id}=>conn.query_row("SELECT EXISTS(SELECT 1 FROM cache_recovery_batches WHERE status='pending' AND scope_kind='document') OR EXISTS(SELECT 1 FROM cache_recovery_adoptions) OR EXISTS(SELECT 1 FROM input_drafts WHERE document_id=?1 AND applied=0) OR EXISTS(SELECT 1 FROM document_drafts WHERE document_id=?1 AND applied=0)",[document_id],|row|row.get::<_,bool>(0)).map(|value|json!(value)).map_err(sql),
+        CacheRecoveryRead::Pending{document_id}=>conn.query_row("SELECT EXISTS(SELECT 1 FROM cache_recovery_batches WHERE status='pending') OR EXISTS(SELECT 1 FROM cache_recovery_adoptions) OR EXISTS(SELECT 1 FROM input_drafts WHERE document_id=?1 AND applied=0) OR EXISTS(SELECT 1 FROM document_drafts WHERE document_id=?1 AND applied=0)",[document_id],|row|row.get::<_,bool>(0)).map(|value|json!(value)).map_err(sql),
         CacheRecoveryRead::Batches{after}=>{
             if after.len()>256{return Err(corrupt("批次游标过大"));}
-            let mut query=conn.prepare("SELECT id FROM cache_recovery_batches WHERE status='pending' AND scope_kind='document' AND id>?1 ORDER BY id LIMIT 17").map_err(sql)?;
-            let entries=query.query_map([&after],|row|Ok(json!({"id":row.get::<_,String>(0)?}))).map_err(sql)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
-            Ok(page(entries,&after,"id",16))
+            let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM cache_recovery_batches WHERE status='pending')",[],|row|row.get(0)).map_err(sql)?;
+            if !pending {return Ok(json!({"entries":[],"after":after,"hasMore":false}));}
+            let mut query=conn.prepare("SELECT r.id,b.id,b.scope_kind,r.source_id,r.reason_code,r.byte_length,r.part_count,b.document_id FROM cache_recovery_members m JOIN recovery_records r ON r.id=m.record_id JOIN cache_recovery_batches b ON b.id=m.batch_id WHERE b.status='pending' AND r.table_name='sessions' AND r.component_id=m.batch_id AND r.id>?1 ORDER BY r.id LIMIT 17").map_err(sql)?;
+            let mut rows=query.query_map([&after],|row|{
+                let record:String=row.get(0)?;let batch:String=row.get(1)?;
+                Ok(json!({"cursor":record,"id":batch,"scope":row.get::<_,String>(2)?,"scopeId":row.get::<_,String>(7)?,"witness":{"id":record,"batchId":batch,"table":"sessions","source":row.get::<_,String>(3)?,"reason":row.get::<_,String>(4)?,"bytes":row.get::<_,i64>(5)?,"parts":row.get::<_,i64>(6)?}}))
+            }).map_err(sql)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
+            let more=rows.len()>16;rows.truncate(16);let cursor=rows.last().and_then(|row|row["cursor"].as_str()).unwrap_or(&after).to_owned();
+            for row in &mut rows {row.as_object_mut().unwrap().remove("cursor");}
+            Ok(json!({"entries":rows,"after":cursor,"hasMore":more}))
         },
         CacheRecoveryRead::Materials{batch_id,after,table}=>{
             if !TABLES.contains(&table.as_str()){return Err(corrupt("原件类型未获准读取"));}
