@@ -4,6 +4,18 @@ import { deliverPluginReply } from "./bridge-reply";
 import { rendererSyncRegistry } from "./sync-registry";
 import { withModule } from "@/commands/module-init";
 
+export function markSyncRendererReady(workspace: string, current: () => boolean): Promise<void> {
+  return withModule("plugin-local", async () => {
+    if (current()) await window.electron.invoke("plugin-local:sync-ready", workspace);
+  });
+}
+
+export function releaseSyncRenderer(): Promise<void> {
+  return withModule("plugin-local", () =>
+    window.electron.invoke("plugin-local:sync-release-window")
+  );
+}
+
 export function connectSyncRenderer() {
   if (!isElectron) return () => undefined;
   const receive = async (_event: unknown, message: SyncRendererMessage) => {
@@ -24,13 +36,8 @@ export function connectSyncRenderer() {
     await deliverPluginReply("sync", message.requestId, reply);
   };
   on("plugin-sync:request", receive);
-  let disposed = false;
-  void withModule("plugin-local", async () => {
-    if (!disposed) await window.electron.invoke("plugin-local:sync-ready");
-  }).catch(error => console.warn("[plugin-bridge] 同步桥登记暂未完成", error));
   return () => {
-    disposed = true;
     off("plugin-sync:request", receive);
-    void window.electron.invoke("plugin-local:sync-release-window").catch(() => undefined);
+    void releaseSyncRenderer().catch(() => undefined);
   };
 }

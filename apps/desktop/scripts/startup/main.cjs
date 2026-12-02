@@ -8,7 +8,7 @@ const profile = process.env.TAU_STARTUP_PROFILE;
 app.setPath("userData", profile);
 app.on("window-all-closed", () => undefined);
 const stages = new Set();
-const syncReady = new Set();
+const syncReady = new Map();
 const syncReplies = new Map();
 let failure;
 const fail = message => {
@@ -33,8 +33,9 @@ for (const channel of ["refresh-window-min-size", "fonts:apply", "set-window-tit
   ipcMain.handle(channel, () => undefined);
 ipcMain.handle("get-home-dir", () => profile);
 ipcMain.handle("module-init:init-module", () => ({ success: true }));
-ipcMain.handle("plugin-local:sync-ready", event => {
-  syncReady.add(event.sender.id);
+ipcMain.handle("plugin-local:sync-ready", (event, workspace) => {
+  assert.equal(typeof workspace, "string", "同步桥必须携带实际资料库归属");
+  syncReady.set(event.sender.id, workspace);
 });
 ipcMain.handle("plugin-local:sync-reply", (event, reply) => {
   syncReplies.set(JSON.stringify([event.sender.id, reply.requestId]), reply);
@@ -223,6 +224,11 @@ async function verifyMain() {
     "业务壳层未提交"
   );
   await until(() => syncReady.has(win.webContents.id), "同步插件桥就绪握手");
+  assert.equal(
+    syncReady.get(win.webContents.id),
+    startupLibrary.name,
+    "同步桥归属必须匹配已连接资料库"
+  );
   const requestId = "startup-sync-probe";
   win.webContents.send("plugin-sync:request", {
     kind: "open",

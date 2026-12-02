@@ -34,7 +34,7 @@ import type {
 import { DesktopPermissionBroker } from "./permissions";
 import { createDesktopFlashcards } from "./flashcards";
 import { desktopPluginServices } from "./services";
-import { connectSyncRenderer } from "./sync-bridge";
+import { connectSyncRenderer, markSyncRendererReady, releaseSyncRenderer } from "./sync-bridge";
 import { connectUploadRenderer } from "./upload-bridge";
 import { connectCollaborationImageStorage } from "@/services/collaboration-image-storage";
 import { connectTTSRenderer } from "./tts-bridge";
@@ -212,12 +212,19 @@ export function DesktopPluginProvider({ children }: { children: ReactNode }) {
         }
         const local = isElectron ? current.attachLocal(window.localStorage) : undefined;
         setSession({ workspaceId, runtime: current });
+        const ready = () => {
+          markMediaReady();
+          if (isElectron)
+            void markSyncRendererReady(workspaceId, () => !cancelled).catch(error =>
+              console.warn("[plugin-bridge] 同步桥登记暂未完成", error)
+            );
+        };
         if (local) {
           void local
             .refresh()
             .catch(() => undefined)
-            .finally(markMediaReady);
-        } else markMediaReady();
+            .finally(ready);
+        } else ready();
         startup.complete();
       })
       .catch(error => {
@@ -230,6 +237,7 @@ export function DesktopPluginProvider({ children }: { children: ReactNode }) {
       if (isElectron) off("plugin-local:state-changed", onLocalState);
       pendingCleanup = Promise.allSettled([
         previousCleanup,
+        isElectron ? releaseSyncRenderer() : Promise.resolve(),
         current ? current.dispose() : preparation,
       ]).then(results => {
         for (const result of results) {

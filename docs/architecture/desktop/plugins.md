@@ -144,6 +144,8 @@ MCP 本机设置只接受带 `transport` 的当前服务器结构，不将旧 `b
 
 ## 插件服务与提供方
 
+增量同步的窗口归属、运行时切换与提供方重绑遵循[复制传输生命周期](/docs/architecture/database-replication.md#传输与界面)。同步桥就绪登记带实际资料库范围，不能借用其他资料库的插件运行时。
+
 提供方连接配置归插件详情 › 设置：`ProviderAccountSettings` 管理 TTS/图片的多账号、模型和 ASR/视频/发布的单插件配置，复用现有持久化命令；`ProviderFormView`（字段区 `ProviderFormFields`，按调用方绑定写回）统一渲染 form 并显式保存，保存失败保留草稿，添加或保存不自动切换服务。图片模型复用宿主可搜索、可创建的 `Select`，插件声明的 `models` 只提供预置项，用户可输入任意非空模型 ID，保存与运行不按预置列表限制。插件详情为设置分区创建一个 `SettingsDraftController`（`@tau/plugins/settings-draft`），插件组件与 `ProviderFormView` 经 `useSettingsDraft` 报告改动、错误数、修改清单与保存/还原；`SettingsDraftBar` 在有改动时经 UI Portal 固定在窗口底部上方 24px，按设置区宽度水平居中，并为表单末尾预留滚动空间（⌘S 保存，错误时抖动并聚焦第一个 `aria-invalid` 字段），详情页离开守卫、切 tab/分组、切账号与 beforeunload 关窗都先经 `SettingsLeaveDialog`（保存并离开 / 继续编辑 / 放弃修改），「设置」tab 有改动时带圆点。不在设置分区内（发布抽屉自动保存、无控制器）时 `ProviderFormView` 保留卡脚保存栏。插件详情 › 设置统一用 `SettingsCard`（描边卡，详情页本身是一整张纸，不叠阴影卡）：卡头为身份与选用状态（同步/存储的选用卡、ASR/视频/发布的能力头、多账号的账号头——名称原位改名、「使用中」、⋯ 删除），form 分组与宿主控件（模型、音色复刻）为卡内小节；多账号在卡片上方以胶囊切换。插件自绘组件放进卡片正文（`SettingsCardBody`），不自带 Panel；AI 配置同为一张卡片。只有一个设置分区时不再重复渲染分区标题。应用设置保留当前 TTS 账号/模型/音色与试听、图片账号选择、ASR 选用；视频按 URL 匹配多个来源，只显示来源及配置入口。发布页「站点设置」抽屉以 `inline` 布局嵌入同一份 publish 配置并自动保存，与插件详情写同一份配置。Bilibili 扫码登录保留专用插件组件，同样在插件页承载。
 
 设置草稿的默认文案、惰性保存反馈和原始失败原因由[国际化边界](/docs/architecture/i18n.md)约束；语言变化不重新执行保存或连接测试。提供方表单分组以原始字段 key 序列保留身份，不用展示标题作 React key。

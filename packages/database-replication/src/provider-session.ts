@@ -1,6 +1,10 @@
 import type { ReplicaObjectProvider } from "./transport";
+import { ReplicaProviderSessionChanged } from "./transport";
 
-type Provider = ReplicaObjectProvider & { close?(): Promise<void> };
+type Provider = ReplicaObjectProvider & {
+  close?(): Promise<void>;
+  isCurrent?(): boolean;
+};
 interface Watch {
   readonly prefix: string;
   readonly changed: () => void;
@@ -15,6 +19,7 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
   private closed = false;
   private permanent = false;
   private connectionFailure: unknown;
+  private replaced = false;
   private controller = new AbortController();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly watches = new Set<Watch>();
@@ -27,7 +32,13 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
   }
   private bind(watch: Watch, provider: Provider): void {
     const stop = provider.watch?.(watch.prefix, () => {
-      if (!this.closed && this.watches.has(watch)) watch.changed();
+      if (
+        !this.closed &&
+        this.provider === provider &&
+        provider.isCurrent?.() !== false &&
+        this.watches.has(watch)
+      )
+        watch.changed();
     });
     if (this.closed || !this.watches.has(watch)) stop?.();
     else watch.stop = stop;
@@ -48,10 +59,26 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
   }
   private async open(): Promise<Provider> {
     this.check();
-    if (this.provider) return this.provider;
+    if (this.provider && this.provider.isCurrent?.() !== false) return this.provider;
     if (!this.opening) {
+      const previous = this.provider;
+      this.provider = undefined;
       const opening = Promise.resolve()
-        .then(() => {
+        .then(async () => {
+          if (previous) {
+            const failures = this.unbind();
+            try {
+              await previous.close?.();
+            } catch (error) {
+              failures.push(error);
+            }
+            if (failures.length) {
+              this.provider = previous;
+              this.connectionFailure = new AggregateError(failures, "原复制提供方清理未完成");
+              throw this.connectionFailure;
+            }
+            this.replaced = true;
+          }
           this.check();
           return this.connect(this.controller.signal);
         })
@@ -86,6 +113,10 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
             }
             throw error;
           }
+          if (this.replaced) {
+            this.replaced = false;
+            throw new ReplicaProviderSessionChanged("复制提供方已重绑，需重新核验远端水位");
+          }
           return provider;
         })
         .finally(() => {
@@ -102,6 +133,8 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
       this.check();
       const result = await body(provider);
       this.check();
+      if (this.provider !== provider || provider.isCurrent?.() === false)
+        throw new DOMException("复制提供方归属已变化，原请求不能交付", "AbortError");
       return result;
     })();
     this.pending.add(task);

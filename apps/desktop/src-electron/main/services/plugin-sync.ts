@@ -37,18 +37,44 @@ export class PluginSyncSessions {
     owner: number,
     pluginId: string,
     config: JsonValue,
-    namespace: { source: string; epoch: string }
+    namespace: { source: string; epoch: string },
+    current: () => boolean = () => true
   ): Promise<PluginReplicaProvider> {
     const root = libraryObjectRoot(namespace.source, namespace.epoch);
-    this.assertRendererReady(owner);
-    const session = await this.begin(owner, pluginId, config);
+    const assertCurrent = () => {
+      this.assertRendererReady(owner);
+      if (!current()) throw new DOMException("同步窗口归属已变化", "AbortError");
+    };
+    assertCurrent();
+    const session = await this.begin(owner, pluginId, config, assertCurrent);
+    const valid = () => {
+      const active = this.sessions.get(session);
+      if (!active || active.closing || !current()) return false;
+      try {
+        this.assertRendererReady(owner);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (!valid()) {
+      await this.end(owner, session);
+      throw new DOMException("同步窗口归属已变化", "AbortError");
+    }
     return new PluginReplicaProvider(
       root,
       (method, args) => this.call(owner, session, method, args),
-      () => this.end(owner, session)
+      () => this.end(owner, session),
+      undefined,
+      valid
     );
   }
-  async begin(owner: number, pluginId: string, config: JsonValue) {
+  async begin(
+    owner: number,
+    pluginId: string,
+    config: JsonValue,
+    assertCurrent: () => void = () => undefined
+  ) {
     if (this.changing.has(pluginId)) throw new Error("插件状态正在修改，请稍后重试");
     const id = randomUUID();
     const session: Session = {
@@ -58,12 +84,14 @@ export class PluginSyncSessions {
       ready: Promise.resolve().then(async () => {
         await this.validate(pluginId);
         if (!this.sessions.has(id)) throw new Error("同步窗口已关闭");
+        assertCurrent();
         return this.send(owner, { kind: "open", session: id, pluginId, config });
       }),
     };
     this.sessions.set(id, session);
     try {
       await session.ready;
+      if (this.sessions.get(id) !== session) throw new DOMException("同步窗口已关闭", "AbortError");
       return id;
     } catch (error) {
       this.sessions.delete(id);
@@ -126,12 +154,16 @@ const pending = new Map<
   { owner: number; resolve(value: unknown): void; reject(error: Error): void }
 >();
 const owners = new WeakSet<object>();
-const readyOwners = new Set<number>();
-export function markSyncRendererReady(owner: number): void {
+const readyOwners = new Map<number, string>();
+export function syncRendererWorkspace(owner: number): string | undefined {
+  return readyOwners.get(owner);
+}
+export function markSyncRendererReady(owner: number, workspace: string): void {
   const target = webContents.fromId(owner);
   if (!target || target.isDestroyed()) throw new Error("同步窗口已关闭");
   observeOwner(owner, target);
-  readyOwners.add(owner);
+  if (readyOwners.has(owner) && readyOwners.get(owner) !== workspace) releaseSyncRenderer(owner);
+  readyOwners.set(owner, workspace);
 }
 export function releaseSyncRenderer(owner: number) {
   readyOwners.delete(owner);

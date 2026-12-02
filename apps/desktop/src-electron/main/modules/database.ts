@@ -212,17 +212,20 @@ class DatabaseModule implements Module {
     signal: AbortSignal
   ) {
     signal.throwIfAborted();
-    const window = BrowserWindow.getAllWindows().find(
-      window =>
-        !window.isDestroyed() &&
-        (this.windowToDatabase.get(window.id) === name ||
-          this.connectingOwners.get(window.webContents.id)?.name === name)
-    );
+    const [{ pluginSyncSessions, syncRendererWorkspace }, { default: settings }] =
+      await Promise.all([import("../services/plugin-sync"), import("./user-setting")]);
+    const owns = (window: BrowserWindow) => {
+      if (window.isDestroyed()) return false;
+      const workspace = syncRendererWorkspace(window.webContents.id);
+      return (
+        workspace !== undefined &&
+        this.formatDatabaseName(workspace) === this.formatDatabaseName(name) &&
+        (this.connectingOwners.get(window.webContents.id)?.name ??
+          this.windowToDatabase.get(window.id)) === name
+      );
+    };
+    const window = BrowserWindow.getAllWindows().find(owns);
     if (!window) throw new Error("复制提供方等待所属资料库窗口就绪");
-    const [{ pluginSyncSessions }, { default: settings }] = await Promise.all([
-      import("../services/plugin-sync"),
-      import("./user-setting"),
-    ]);
     const setting = (await settings.getSettingSnapshot()) as {
       sync?: {
         plugin?: { configurations?: Record<string, import("@tau/plugins/sync").JsonValue> };
@@ -234,10 +237,13 @@ class DatabaseModule implements Module {
     const config = configs[registration.providerId];
     if (config === undefined) throw new Error("原同步提供方配置不可用，原队列保留");
     signal.throwIfAborted();
-    return pluginSyncSessions.openReplica(window.webContents.id, registration.providerId, config, {
-      source: registration.sourceId,
-      epoch: registration.epoch,
-    });
+    return pluginSyncSessions.openReplica(
+      window.webContents.id,
+      registration.providerId,
+      config,
+      { source: registration.sourceId, epoch: registration.epoch },
+      () => !signal.aborted && owns(window)
+    );
   }
 
   commandConnection(name: string): DatabaseConnection {

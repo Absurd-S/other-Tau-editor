@@ -87,6 +87,51 @@ it("窗口失效后不再调用插件，停用后不能创建新提供方", asyn
   await host.dispose();
 });
 
+it("提供方创建期间切库拒绝旧归属，原窗口释放后重新登记不会接纳旧会话", async () => {
+  let created = 0;
+  const { host, registry } = await fixture(() => {
+    created++;
+    return provider();
+  });
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  let current = true;
+  const sessions = new PluginSyncSessions(
+    async () => {
+      entered.resolve();
+      await release.promise;
+    },
+    (_owner, request) => registry.execute(request)
+  );
+  const opening = sessions.openReplica(
+    10,
+    "test.sync",
+    {},
+    { source: "a", epoch: "e" },
+    () => current
+  );
+  const rejected = expect(opening).rejects.toMatchObject({ name: "AbortError" });
+  await entered.promise;
+  current = false;
+  release.resolve();
+  await rejected;
+  expect(created).toBe(0);
+  expect(sessions.busy).toBe(false);
+  current = true;
+  const active = await sessions.openReplica(
+    10,
+    "test.sync",
+    {},
+    { source: "a", epoch: "e" },
+    () => current
+  );
+  sessions.releaseOwner(10);
+  await expect(active.list(active.root)).rejects.toMatchObject({ name: "AbortError" });
+  expect(sessions.busy).toBe(false);
+  await active.close();
+  await host.dispose();
+});
+
 it("复制在渲染桥就绪前不创建悬空任务，就绪后沿原提供方交换字节", async () => {
   const objects = new Map<string, Uint8Array>();
   const { host, registry } = await fixture(() => ({

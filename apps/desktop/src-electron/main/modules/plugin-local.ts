@@ -564,13 +564,14 @@ export default {
     ipcMain.handle("plugin-local:sync-release-window", event =>
       releaseSyncRenderer(event.sender.id)
     );
-    ipcMain.handle("plugin-local:sync-ready", event => {
+    ipcMain.handle("plugin-local:sync-ready", (event, workspace: string) => {
       if (
         event.senderFrame !== event.sender.mainFrame ||
         !getMainWindows().some(window => window.webContents === event.sender)
       )
         throw new Error("同步插件桥只能由所属主窗口登记");
-      markSyncRendererReady(event.sender.id);
+      if (typeof workspace !== "string" || !workspace) throw new Error("同步资料库范围无效");
+      markSyncRendererReady(event.sender.id, workspace);
     });
     ipcMain.handle("plugin-local:sync-end", (event, session: string) =>
       pluginSyncSessions.end(event.sender.id, session)

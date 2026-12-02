@@ -14,11 +14,15 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
     readonly root: string,
     private readonly call: Call,
     private readonly release: () => Promise<void>,
-    readonly maxObjectBytes = 128 * 1024 * 1024
+    readonly maxObjectBytes = 128 * 1024 * 1024,
+    private readonly current: () => boolean = () => true
   ) {
     if (!/^tau-replica-v1\/[a-f0-9]{64}\/$/.test(root)) throw new Error("插件复制资料库范围无效");
     if (!Number.isSafeInteger(maxObjectBytes) || maxObjectBytes < 1)
       throw new Error("插件复制对象预算无效");
+  }
+  isCurrent(): boolean {
+    return !this.#closed && this.current();
   }
   private name(name: string, prefix = false): void {
     const tail = name.slice(this.root.length);
@@ -37,9 +41,9 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
       throw new Error("同步对象越出插件资料库范围或名称无效");
   }
   private async request(method: Parameters<Call>[0], args: unknown[]): Promise<unknown> {
-    if (this.#closed) throw new DOMException("插件复制会话已结束", "AbortError");
+    if (!this.isCurrent()) throw new DOMException("插件复制会话已结束", "AbortError");
     const value = await this.call(method, args);
-    if (this.#closed) throw new DOMException("插件复制会话已结束", "AbortError");
+    if (!this.isCurrent()) throw new DOMException("插件复制会话已结束", "AbortError");
     return value;
   }
   async get(name: string): Promise<Uint8Array | undefined> {

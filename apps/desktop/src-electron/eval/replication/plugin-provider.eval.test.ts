@@ -1,9 +1,10 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { build } from "esbuild";
@@ -457,6 +458,56 @@ it("订阅建立失败且旧提供方未释放时不重复创建，关闭重试�
   expect(sessions.busy).toBe(false);
 });
 
+it("所属窗口失效后保留本机输入，新窗口重绑重新核验基线与发件水位", async () => {
+  const first = await plugin(new ObjectStorage(), 10),
+    replacement = await plugin(new ObjectStorage(), 20);
+  let current: PluginReplicaProvider | undefined = first.provider;
+  const session = new ReplicaProviderSession(async () => {
+    if (!current) throw new Error("waiting for library window");
+    return current;
+  });
+  const source = await peer(undefined, ":memory:", "rebound-source", {
+    initialize: db => db.exec("INSERT INTO notes(title,body)VALUES('protected','original')"),
+  });
+  stores.push(source);
+  const sender = new AutomaticReplicaSync(source, session, 1, 60_000);
+  syncs.push(sender);
+  try {
+    await sender.start();
+    source.write(db => db.exec("INSERT INTO notes(title,body)VALUES('first','before-switch')"));
+    await sender.flush();
+    const original = source.driver.db.prepare("SELECT checkpoint FROM replica_state").pluck().get();
+    first.sessions.releaseOwner(10);
+    current = undefined;
+    source.write(db => db.exec("INSERT INTO notes(title,body)VALUES('second','while-unbound')"));
+    await expect(sender.flush()).rejects.toThrow("waiting for library window");
+    expect(source.driver.db.open).toBe(true);
+    expect(source.driver.db.inTransaction).toBe(false);
+    expect(source.driver.db.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(2n);
+    current = replacement.provider;
+    await sender.flush();
+    expect(source.driver.db.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(
+      original
+    );
+    const target = await peer(
+      await readReplicaCheckpoint(replacement.provider, sender.dataRoot, source.profile),
+      ":memory:",
+      "rebound-target"
+    );
+    stores.push(target);
+    const receiver = new AutomaticReplicaSync(target, replacement.provider, 1, 60_000);
+    syncs.push(receiver);
+    await receiver.start();
+    expect(visible(target)).toEqual(visible(source));
+    expect(target.driver.db.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(2n);
+    expect(first.sessions.busy).toBe(false);
+    await receiver.stop();
+  } finally {
+    await sender.stop();
+    await session.close();
+  }
+});
+
 it("暂停排空迟到提供方，恢复使用新连接，最终关闭后不能再次恢复", async () => {
   const entered = Promise.withResolvers<void>(),
     late = Promise.withResolvers<
@@ -507,3 +558,144 @@ it("暂停排空迟到提供方，恢复使用新连接，最终关闭后不能�
   await expect(session.resume()).rejects.toMatchObject({ name: "AbortError" });
   expect(connects).toBe(2);
 });
+
+it.runIf(process.env.TAU_REPLICA_OWNER_STRESS === "1")(
+  "正式宿主经官方S3和HTTP在多次窗口释放、离线写入及新窗口重绑后保留原连接与并发字段",
+  async () => {
+    const { DesktopReplicaHost } = await import("../../main/modules/database-replication/host");
+    const { default: Database } = await import("better-sqlite3");
+    const { default: sql } = await import("@tau/db-schema/schema/main.sql?raw");
+    const directory = resolve("../../output/replica-business/owner-rebind", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const source = new Database(join(directory, "source.db")),
+      target = new Database(join(directory, "target.db"));
+    for (const db of [source, target]) {
+      db.exec(sql);
+      db.exec(
+        "CREATE TABLE owner_bytes(id INTEGER PRIMARY KEY AUTOINCREMENT,bits BLOB NOT NULL,wide INTEGER NOT NULL)"
+      );
+    }
+    source.exec("INSERT INTO home_panel_layout VALUES('edited',0,0,1),('protected',7,0,1)");
+    source
+      .prepare("INSERT INTO owner_bytes VALUES(1,?,?)")
+      .run(Buffer.alloc(65536, 165), 9007199254740993n);
+    const { state, create } = await s3Server();
+    let active: Awaited<ReturnType<typeof plugin>> | undefined = await plugin(create(), 100);
+    const receiving = await plugin(create(), 200);
+    const left = new DesktopReplicaHost(() => undefined),
+      right = new DesktopReplicaHost(() => undefined);
+    const names: string[] = [];
+    const freeze = (name: string, db: import("better-sqlite3").Database) => {
+      db.prepare("VACUUM INTO ?").run(join(directory, name));
+      names.push(name);
+    };
+    const localPolicies = (
+      catalog: readonly import("@tau/db-schema/replication").TableDefinition[]
+    ) =>
+      Object.fromEntries(
+        catalog.map(table => [
+          table.name,
+          ["home_panel_layout", "owner_bytes"].includes(table.name) ? {} : { scope: "local" },
+        ])
+      ) as Record<string, import("@tau/db-schema/replication").TablePolicy>;
+    for (const [host, actor, joining] of [
+      [left, "owner-source", false],
+      [right, "owner-target", true],
+    ] as const)
+      host.register("data.db", {
+        configuration: { ...namespace, actor },
+        schemaRevision: 1,
+        join: joining,
+        policies: localPolicies,
+        provider: async () => {
+          const provider = host === left ? active?.provider : receiving.provider;
+          if (!provider) throw new Error("waiting for library window");
+          return provider;
+        },
+      });
+    const phases: { round: number; uploads: number }[] = [];
+    try {
+      const a = await left.open("data.db", source, {
+        databaseName: "data.db",
+        connectionId: "original-left",
+      });
+      await left.start("data.db");
+      const b = await right.open("data.db", target, {
+        databaseName: "data.db",
+        connectionId: "original-right",
+      });
+      await right.start("data.db");
+      freeze("baseline-source.db", source);
+      const checkpoint = source.prepare("SELECT checkpoint FROM replica_state").pluck().get();
+      for (let round = 1; round <= 32; round++) {
+        const previous = active;
+        if (!previous) throw new Error("nonempty owner fixture required");
+        previous.sessions.releaseOwner(99 + round);
+        active = undefined;
+        const before = state.puts.length;
+        a.prepare("UPDATE home_panel_layout SET sort=? WHERE panel_id='edited'").run(round * 2);
+        await expect(left.start("data.db")).rejects.toThrow("waiting for library window");
+        b.prepare("UPDATE home_panel_layout SET hidden=? WHERE panel_id='edited'").run(round % 2);
+        await right.start("data.db");
+        await previous.host.dispose();
+        active = await plugin(create(), 100 + round);
+        if (round % 8 === 0) {
+          state.denied = true;
+          await expect(left.start("data.db")).rejects.toThrow();
+          state.denied = false;
+        }
+        await left.start("data.db");
+        await right.start("data.db");
+        expect(
+          a.prepare("SELECT sort,hidden FROM home_panel_layout WHERE panel_id='edited'").get()
+        ).toEqual({ sort: round * 2, hidden: round % 2 });
+        expect(
+          b.prepare("SELECT sort,hidden FROM home_panel_layout WHERE panel_id='edited'").get()
+        ).toEqual({ sort: round * 2, hidden: round % 2 });
+        expect(source.open && target.open).toBe(true);
+        expect(source.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(
+          checkpoint
+        );
+        expect(left.status("data.db").phase).toBe("idle");
+        if (round % 4 === 0) freeze(`round-${round}.db`, source);
+        phases.push({
+          round,
+          uploads: state.puts
+            .slice(before)
+            .filter(name => name.includes("/events/") || name.includes("/checkpoint")).length,
+        });
+      }
+      freeze("final-source.db", source);
+      freeze("final-target.db", target);
+      const facts = state.puts.filter(
+        name => name.includes("/events/") || name.includes("/checkpoint")
+      );
+      expect(new Set(facts).size).toBe(facts.length);
+      writeFileSync(
+        join(directory, "summary.json"),
+        JSON.stringify(
+          {
+            directory,
+            names,
+            phases,
+            puts: state.puts,
+            objects: [...state.objects].map(([name, bytes]) => ({
+              name,
+              bytes: Buffer.from(bytes).toString("base64"),
+              sha256: bytesHash(bytes),
+            })),
+          },
+          null,
+          2
+        )
+      );
+      console.info(`[owner-rebind] ${directory}`);
+    } finally {
+      await left.close("data.db");
+      await right.close("data.db");
+      if (source.open) source.close();
+      if (target.open) target.close();
+    }
+  },
+  120_000
+);

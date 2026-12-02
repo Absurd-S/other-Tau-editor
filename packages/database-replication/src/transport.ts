@@ -15,6 +15,7 @@ export interface ReplicaObjectChanges {
   readonly hasMore: boolean;
 }
 export class ReplicaProviderCursorExpired extends Error {}
+export class ReplicaProviderSessionChanged extends Error {}
 
 export interface ReplicaObjectProvider {
   get(name: string): Promise<Uint8Array | undefined>;
@@ -161,11 +162,24 @@ export class AutomaticReplicaSync {
     if (this.#status.phase === "error") throw new Error(this.#status.error);
   }
   private async pump(): Promise<void> {
+    let rebound = false;
     try {
       while (this.#running && this.#dirty) {
         this.#dirty = false;
         this.statusChanged({ phase: "syncing" });
-        await this.once();
+        try {
+          await this.once();
+        } catch (error) {
+          if (error instanceof ReplicaProviderSessionChanged) {
+            this.resetTransfers();
+            if (!rebound) {
+              rebound = true;
+              this.#dirty = true;
+              continue;
+            }
+          }
+          throw error;
+        }
       }
       if (this.#running)
         this.statusChanged({
@@ -186,6 +200,12 @@ export class AutomaticReplicaSync {
           resources: this.#resources,
         });
     }
+  }
+  private resetTransfers(): void {
+    this.#providerCursor = undefined;
+    this.#frameCursor = undefined;
+    this.#published.clear();
+    this.#checkpointUploaded = false;
   }
   private async once(): Promise<void> {
     const preparation = await this.endpoint.flushPublications?.();
@@ -253,10 +273,7 @@ export class AutomaticReplicaSync {
         } catch (error) {
           if (!(error instanceof ReplicaProviderCursorExpired) || !this.#providerCursor)
             throw error;
-          this.#providerCursor = undefined;
-          this.#frameCursor = undefined;
-          this.#published.clear();
-          this.#checkpointUploaded = false;
+          this.resetTransfers();
           this.#dirty = true;
           cursors.clear();
           changes = await this.provider.changes(eventsRoot);
