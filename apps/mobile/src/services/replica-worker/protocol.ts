@@ -15,7 +15,7 @@ export type WorkerReplicaOptions = Pick<
   CapturedSourceOptions,
   "policies" | "maxBatches" | "maxBytes"
 > &
-  Pick<ReplicaStoreOptions, "eventWindow">;
+  Pick<ReplicaStoreOptions, "eventWindow"> & { readonly bootstrap?: "create" };
 export type WorkerReplicaDiagnostics = Awaited<
   ReturnType<typeof createMobileReplicaEndpoint>
 >["diagnostics"];

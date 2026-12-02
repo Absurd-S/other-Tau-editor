@@ -7,10 +7,13 @@ import { join, resolve } from "node:path";
 import { createServer, build } from "vite";
 import { chromium } from "@playwright/test";
 import metadata from "@tau/db-schema/schema/main/54_replication.sql?raw";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { ReplicaStore } from "@tau/database-replication/store";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import type { TablePolicy } from "@tau/db-schema/replication";
+import {
+  compileReplicationProfile,
+  replicaMetadataPolicies,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import { bytesHash } from "@tau/database-replication/transport";
 import { startLocalReplicaRelay } from "../../main/modules/database-replication/local-relay";
 import { nativeResourcePort } from "./native-resource-port";
 import type { BrowserReplicaFixture } from "../../../../mobile/validation/replication/browser-entry";
@@ -38,6 +41,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       "CREATE TABLE browser_owned(owner INTEGER PRIMARY KEY REFERENCES browser_facts(id) ON DELETE CASCADE,native_note TEXT NOT NULL DEFAULT '',remote_note TEXT NOT NULL DEFAULT '');CREATE TABLE capture_preparation_receipts(id INTEGER PRIMARY KEY,note TEXT NOT NULL);";
     const file = join(directory, "main.db"),
       db = new Database(file);
+    db.defaultSafeIntegers();
     db.exec(ownedSchema);
     db.exec("INSERT INTO browser_facts(label,score,note)VALUES('initial',0,'initial')");
     db.exec("INSERT INTO browser_owned(owner)VALUES(1)");
@@ -50,21 +54,19 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         table.name.startsWith("browser_") ? {} : { scope: "local" },
       ])
     );
-    const baseline = await ReplicaStore.open(
-      new ReplicaDriver({}, db),
-      { source: "library", epoch: "browser", actor: "native-browser" },
-      policies
+    const profile = await compileReplicationProfile(
+      readReplicationCatalog(db),
+      { ...policies, ...replicaMetadataPolicies },
+      async bytes => bytesHash(bytes)
     );
     const configuration = {
       sourceId: "library",
       generation: "generation",
       epoch: "browser",
       actor: "native-browser",
-      profileHash: baseline.profile.hash,
-      tables: baseline.profile.tables.map(table => table.name),
+      profileHash: profile.hash,
+      tables: profile.tables.map(table => table.name),
     };
-    const state = db.prepare("SELECT * FROM replica_state").get() as Record<string, unknown>;
-    db.exec("DELETE FROM replica_state");
     const openNative = () =>
       nativeResourcePort(directory, join(directory, "native.log"), {
         test: "database::capture::tests::native_capture_ports",
@@ -129,11 +131,6 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
     });
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     try {
-      await port.request({ action: "configure", configuration });
-      const keys = Object.keys(state);
-      db.prepare(
-        `INSERT INTO replica_state(${keys.join(",")})VALUES(${keys.map(() => "?").join(",")})`
-      ).run(...Object.values(state));
       await server.listen();
       const address = server.httpServer?.address();
       if (!address || typeof address === "string")
@@ -172,6 +169,12 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         extended: true,
         localDependencyCaptured: true,
       });
+      expect(result.bootstrap).toEqual({
+        resumePreservesUnregistered: true,
+        failurePreserved: true,
+        canceledStartupDrained: true,
+        activated: true,
+      });
       expect(result.worker.runtime).toBe("dedicated-worker");
       expect(result.worker.heartbeatTicks).toBeGreaterThan(0);
       expect(result.worker.checkpointPages).toBeGreaterThan(1);
@@ -193,7 +196,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       await server.close();
       await relay.close();
       await port.close();
-      if (db.open) baseline.close();
+      if (db.open) db.close();
     }
   },
   480000

@@ -5,6 +5,11 @@ import type { LogicalRow } from "@tau/db-schema/replication";
 import { createMobileReplicaEndpoint } from "../replica-endpoint";
 import { createMobileCapturePlanner } from "../replica-capture";
 import { prepareCaptureRegistration } from "@tau/database-replication/capture-registration";
+import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
+import type { ReplicaBootstrapObservation } from "@tau/database-replication/bootstrap";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
+import { Buffer } from "@tau/database-replication/bytes";
 import type { ReplicaInvoke } from "../replica-capture";
 import type { WorkerNativeReply, WorkerReplicaCall, WorkerReplicaReply } from "./protocol";
 
@@ -46,6 +51,29 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
         ...mainReplicaStoreOptions(options.policies, { content: mobileContentReplicaProjection }),
       },
     };
+    if (options.bootstrap === "create")
+      await prepareReplicaBootstrap(
+        { ...capturedOptions, configuration: scope.configuration },
+        {
+          check: () => undefined,
+          async observe() {
+            const observation = await transport<
+              { status: "ready" } | { status: "snapshot"; stamp: string; image: string }
+            >("replica_bootstrap_observe", { payload: scope });
+            if (observation?.status === "snapshot" && typeof observation.image === "string")
+              return { ...observation, image: Buffer.from(observation.image, "base64") };
+            return observation as ReplicaBootstrapObservation;
+          },
+          async createDriver(image) {
+            const runtime = await WasmReplicaRuntime.create({ wasmUrl });
+            return runtime.open(image);
+          },
+          commit: input =>
+            transport("replica_bootstrap_commit", {
+              payload: { scope, ...input, bytes: Buffer.from(input.bytes).toString("base64") },
+            }),
+        }
+      );
     await prepareCaptureRegistration(scope.configuration, options.policies, {
       check: () => undefined,
       inspect: () => transport("replica_capture_registration", { payload: scope }),

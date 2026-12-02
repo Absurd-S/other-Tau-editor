@@ -23,6 +23,7 @@ import {
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import {
   LoopbackReplicaProvider,
@@ -372,4 +373,229 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
     }
   },
   300000
+);
+
+it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
+  "首次登记重规划并发输入，提交故障及提交后崩溃重开不覆盖原基线或新捕获",
+  async () => {
+    const directory = resolve("../../output/replica-business/bootstrap", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const file = join(directory, "main.db"),
+      db = new Database(file);
+    db.exec(
+      schema +
+        "CREATE TABLE bootstrap_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL,score INTEGER NOT NULL,bytes BLOB,wide INTEGER);"
+    );
+    db.exec(
+      "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1)"
+    );
+    for (let id = 1; id <= 64; id++)
+      db.prepare("INSERT INTO bootstrap_facts VALUES(?,?,0,x'00FF',9007199254740993)").run(
+        id,
+        `original-${id}`
+      );
+    const original = db.prepare("SELECT * FROM bootstrap_facts ORDER BY id").safeIntegers().all();
+    const policies: Record<string, TablePolicy> = Object.fromEntries(
+      readReplicationCatalog(db).map(table => [
+        table.name,
+        table.name === "bootstrap_facts" ? {} : { scope: "local" },
+      ])
+    );
+    const profile = await compileReplicationProfile(
+      readReplicationCatalog(db),
+      { ...policies, ...replicaMetadataPolicies },
+      async bytes => createHash("sha256").update(bytes).digest("hex")
+    );
+    const configuration: CapturedSourceConfiguration = {
+      sourceId: "library",
+      generation: "generation",
+      epoch: "bootstrap",
+      actor: "native",
+      profileHash: profile.hash,
+      tables: ["bootstrap_facts"],
+    };
+    const scope = { database: "library", configuration };
+    const open = () =>
+      nativeResourcePort(directory, join(directory, "native.log"), {
+        test: "database::capture::tests::native_capture_ports",
+        environment: { TAU_NATIVE_CAPTURE_DB: file },
+        marker: "TAU_NATIVE_CAPTURE_REPLY:",
+      });
+    let port = open(),
+      late = true,
+      crashAfter = false,
+      snapshots = 0,
+      stale = 0;
+    const prepare = (config = configuration) =>
+      prepareReplicaBootstrap(
+        { configuration: config, policies },
+        {
+          check: () => undefined,
+          async observe() {
+            const value = await port.request<
+              { status: "ready" } | { status: "snapshot"; stamp: string; image: string }
+            >({ action: "bootstrapObserve", scope: { ...scope, configuration: config } });
+            if (value.status === "ready") return value;
+            snapshots++;
+            return { ...value, image: Buffer.from(value.image, "base64") };
+          },
+          createDriver: async image => new ReplicaDriver({}, Buffer.from(image)),
+          async commit(input) {
+            if (late) {
+              late = false;
+              await port.request({
+                action: "write",
+                sql: "UPDATE bootstrap_facts SET score=score+5 WHERE id=1;INSERT INTO bootstrap_facts VALUES(65,'concurrent-input',7,x'FE01',9007199254740993)",
+              });
+            }
+            const result = await port.request<string | null>({
+              action: "bootstrapCommit",
+              scope,
+              ...input,
+              bytes: Buffer.from(input.bytes).toString("base64"),
+              crashAfter,
+            });
+            if (result === null) stale++;
+            return result;
+          },
+        }
+      );
+    try {
+      await expect(prepare({ ...configuration, profileHash: "b".repeat(64) })).rejects.toThrow(
+        "REPLICA_PROFILE_CHANGED"
+      );
+      await expect(prepare({ ...configuration, tables: ["contents"] })).rejects.toThrow(
+        "REPLICA_CAPTURE_MIGRATION_REQUIRED"
+      );
+      expect(db.prepare("SELECT * FROM bootstrap_facts ORDER BY id").safeIntegers().all()).toEqual(
+        original
+      );
+      await port.request({
+        action: "unmanaged",
+        sql: "CREATE TEMP TRIGGER fail_bootstrap BEFORE INSERT ON main.replica_capture_state BEGIN SELECT RAISE(ABORT,'bootstrap activation fault');END",
+      });
+      await expect(prepare()).rejects.toThrow("Native apply refused: 4");
+      expect(stale).toBe(1);
+      for (const name of [
+        "replica_state",
+        "replica_identity",
+        "replica_rows",
+        "replica_capture_state",
+        "replica_capture_batches",
+      ])
+        expect(db.prepare(`SELECT * FROM ${name}`).all()).toEqual([]);
+      expect(db.prepare("SELECT score FROM bootstrap_facts WHERE id=1").pluck().get()).toBe(5);
+      expect(db.prepare("SELECT label FROM bootstrap_facts WHERE id=65").pluck().get()).toBe(
+        "concurrent-input"
+      );
+      await db.backup(join(directory, "after-failed-activation.db"));
+      await port.request({ action: "unmanaged", sql: "DROP TRIGGER fail_bootstrap" });
+      crashAfter = true;
+      await expect(prepare()).rejects.toThrow("exited 98");
+      await port.close().catch(error => {
+        if (!(error instanceof Error) || !error.message.includes("exited 98")) throw error;
+      });
+      await db.backup(join(directory, "after-commit-crash.db"));
+      const committed = db.prepare("SELECT * FROM replica_state").get();
+      const identities = db
+        .prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth")
+        .all();
+      port = open();
+      crashAfter = false;
+      await port.request({
+        action: "write",
+        sql: "UPDATE bootstrap_facts SET score=score+1 WHERE id=1",
+      });
+      const pending = db
+        .prepare("SELECT * FROM replica_capture_parts ORDER BY batch_id,part")
+        .all();
+      expect(pending).toHaveLength(1);
+      await db.backup(join(directory, "before-retry.db"));
+      await prepare();
+      expect(db.prepare("SELECT * FROM replica_state").get()).toEqual(committed);
+      expect(
+        db.prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth").all()
+      ).toEqual(identities);
+      expect(
+        db.prepare("SELECT * FROM replica_capture_parts ORDER BY batch_id,part").all()
+      ).toEqual(pending);
+      await db.backup(join(directory, "after-retry.db"));
+      const planner = new CapturedSourcePlanner(
+        {
+          check: () => undefined,
+          observe: () => port.request({ action: "observe", scope }),
+          tail: input => nativeCaptureTail(port, configuration, input),
+          async snapshot() {
+            const value = await port.request<{ stamp: string; image: string }>({
+              action: "snapshot",
+            });
+            return { ...value, image: Buffer.from(value.image, "base64") };
+          },
+          async inverse(receipt) {
+            return Buffer.from(
+              await port.request<string>({ action: "inverse", scope, receipt }),
+              "base64"
+            );
+          },
+          commit: input =>
+            port.request({
+              action: "convert",
+              scope,
+              ...input,
+              bytes: Buffer.from(input.bytes).toString("base64"),
+            }),
+        },
+        {
+          configuration,
+          policies,
+          createDriver: bytes => new ReplicaDriver({}, Buffer.from(bytes)),
+        }
+      );
+      try {
+        expect((await planner.convert()).status).toBe("committed");
+        expect((await planner.convert()).status).toBe("idle");
+      } finally {
+        await planner.close();
+      }
+      expect(db.prepare("SELECT COUNT(*) FROM replica_events").pluck().get()).toBe(1);
+      expect(db.prepare("SELECT COUNT(*) FROM replica_capture_batches").pluck().get()).toBe(0);
+      const event = decodeReplicaEvent(
+        db.prepare("SELECT payload FROM replica_events").pluck().get() as Buffer,
+        profile,
+        { maxBytes: 64 * 1024 * 1024, maxMutations: 1000, maxDependencies: 1000 }
+      );
+      expect(event.mutations).toHaveLength(1);
+      expect(event.mutations[0].row.table).toBe("bootstrap_facts");
+      const target = db
+        .prepare(
+          "SELECT global_key FROM replica_identity WHERE table_name='bootstrap_facts' AND local_key=?"
+        )
+        .pluck()
+        .get(canonicalJson([{ kind: "integer", value: "1" }]));
+      expect(event.mutations[0].row.key).toBe(target);
+      expect(db.prepare("SELECT score FROM bootstrap_facts WHERE id=1").pluck().get()).toBe(6);
+      expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+      const report = {
+        directory,
+        snapshots,
+        stale,
+        rows: 65,
+        events: 1,
+        concurrentInputSeeded: true,
+        originalBaselineAndNewQueuePreserved: true,
+        constructionOnly: true,
+        fullObjectiveComplete: false,
+      };
+      writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));
+      writeFileSync(
+        resolve("../../output/replica-business/bootstrap-latest.json"),
+        JSON.stringify(report, null, 2)
+      );
+    } finally {
+      await port.close().catch(() => undefined);
+      db.close();
+    }
+  },
+  180000
 );

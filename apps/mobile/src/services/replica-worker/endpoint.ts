@@ -15,6 +15,8 @@ import type {
 } from "./protocol";
 
 const nativeCommands = new Set([
+  "replica_bootstrap_observe",
+  "replica_bootstrap_commit",
   "replica_capture_registration",
   "replica_capture_extend",
   "replica_capture_observe",
@@ -136,7 +138,8 @@ export async function createMobileReplicaWorker(
         if (!incoming || typeof incoming !== "object")
           throw new Error("REPLICA_REQUEST_INVALID: 原生请求无效");
         const payload =
-          data.command === "replica_capture_registration"
+          data.command === "replica_capture_registration" ||
+          data.command === "replica_bootstrap_observe"
             ? frozen
             : data.command === "replica_capture_observe" ||
                 data.command === "replica_capture_snapshot"
@@ -145,7 +148,11 @@ export async function createMobileReplicaWorker(
                 ? { ...incoming, scope: frozen, previous: captureScope.configuration }
                 : {
                     ...incoming,
-                    scope: data.command === "replica_endpoint" ? frozen : captureScope,
+                    scope:
+                      data.command === "replica_endpoint" ||
+                      data.command === "replica_bootstrap_commit"
+                        ? frozen
+                        : captureScope,
                   };
         const value = await trackLibraryRequest(
           transport<unknown>(data.command, { payload }),

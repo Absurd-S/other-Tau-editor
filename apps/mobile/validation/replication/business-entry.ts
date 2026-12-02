@@ -114,6 +114,8 @@ const transport: ReplicaInvoke = async <T>(
     return result;
   }
   const names: Record<string, string> = {
+    replica_bootstrap_observe: "bootstrapObserve",
+    replica_bootstrap_commit: "bootstrapCommit",
     replica_capture_registration: "registration",
     replica_capture_extend: "extendCapture",
     replica_capture_observe: "observe",
@@ -131,7 +133,9 @@ const transport: ReplicaInvoke = async <T>(
         ? { action }
         : {
             action,
-            ...(action === "observe" || action === "registration" ? { scope: value } : value),
+            ...(action === "observe" || action === "registration" || action === "bootstrapObserve"
+              ? { scope: value }
+              : value),
           }
   );
 };

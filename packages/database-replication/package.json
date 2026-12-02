@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./bootstrap": "./src/bootstrap.ts",
     "./backlog": "./src/backlog.ts",
     "./capture-registration": "./src/capture-registration.ts",
     "./capture": "./src/capture.ts",

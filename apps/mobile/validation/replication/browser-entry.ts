@@ -27,6 +27,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
   let host: MobileReplicaHost | undefined;
   let readBarrier: { reached(): void; wait: Promise<void> } | undefined;
   let startupBarrier: { reached(): void; wait: Promise<void> } | undefined;
+  let bootstrapBarrier: { reached(): void; wait: Promise<void> } | undefined;
   let receiveFaults = 0,
     crashes = 0,
     notices = 0;
@@ -75,6 +76,8 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       return result;
     }
     const names: Record<string, string> = {
+      replica_bootstrap_observe: "bootstrapObserve",
+      replica_bootstrap_commit: "bootstrapCommit",
       replica_capture_registration: "registration",
       replica_capture_extend: "extendCapture",
       replica_capture_observe: "observe",
@@ -93,7 +96,9 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
           ? { action }
           : {
               action,
-              ...(action === "observe" || action === "registration" ? { scope: value } : value),
+              ...(action === "observe" || action === "registration" || action === "bootstrapObserve"
+                ? { scope: value }
+                : value),
             }
     );
     if (command === "replica_capture_observe" && startupBarrier) {
@@ -102,7 +107,106 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       barrier.reached();
       await barrier.wait;
     }
+    if (command === "replica_bootstrap_observe" && bootstrapBarrier) {
+      const barrier = bootstrapBarrier;
+      bootstrapBarrier = undefined;
+      barrier.reached();
+      await barrier.wait;
+    }
     return result;
+  };
+  let unregisteredRefused = false;
+  try {
+    await createMobileReplicaWorker(
+      scope,
+      { policies: fixture.policies },
+      () => undefined,
+      transport
+    );
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes("REPLICA_CAPTURE_STOPPED"))
+      throw error;
+    unregisteredRefused = true;
+  }
+  assert(
+    unregisteredRefused &&
+      (await native<{ status: string }>({ action: "bootstrapObserve", scope })).status ===
+        "snapshot",
+    "resume silently reinitialized an unregistered library"
+  );
+  await native({
+    action: "unmanaged",
+    sql: "CREATE TEMP TRIGGER fail_bootstrap BEFORE INSERT ON main.replica_capture_state BEGIN SELECT RAISE(ABORT,'bootstrap commit fault');END",
+  });
+  let bootstrapRefused = false;
+  try {
+    await createMobileReplicaWorker(
+      scope,
+      { policies: fixture.policies, bootstrap: "create" },
+      () => undefined,
+      transport
+    );
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes("Native apply refused: 4"))
+      throw error;
+    bootstrapRefused = true;
+  }
+  assert(
+    bootstrapRefused &&
+      (await native<{ status: string }>({ action: "bootstrapObserve", scope })).status ===
+        "snapshot",
+    "failed bootstrap partially activated replication"
+  );
+  await native({ action: "unmanaged", sql: "DROP TRIGGER fail_bootstrap" });
+  let bootstrapReached: () => void = () => undefined;
+  let bootstrapRelease: () => void = () => undefined;
+  const bootstrapReading = new Promise<void>(resolve => {
+    bootstrapReached = resolve;
+  });
+  const bootstrapRead = new Promise<void>(resolve => {
+    bootstrapRelease = resolve;
+  });
+  bootstrapBarrier = { reached: bootstrapReached, wait: bootstrapRead };
+  const bootstrapController = new AbortController();
+  const bootstrapping = createMobileReplicaWorker(
+    scope,
+    { policies: fixture.policies, bootstrap: "create" },
+    () => undefined,
+    transport,
+    bootstrapController.signal
+  );
+  const bootstrapCanceled = bootstrapping.then(
+    () => {
+      throw new Error("canceled bootstrap unexpectedly opened");
+    },
+    error => {
+      if (!(error instanceof Error) || !error.message.includes("REPLICA_CLOSED")) throw error;
+    }
+  );
+  await bootstrapReading;
+  bootstrapController.abort();
+  bootstrapRelease();
+  await bootstrapCanceled;
+  assert(
+    (await native<{ status: string }>({ action: "bootstrapObserve", scope })).status === "snapshot",
+    "canceling bootstrap partially activated replication"
+  );
+  const initialized = await createMobileReplicaWorker(
+    scope,
+    { policies: fixture.policies, bootstrap: "create" },
+    () => undefined,
+    transport
+  );
+  await initialized.close();
+  assert(
+    (await native<{ status: string }>({ action: "bootstrapObserve", scope })).status === "ready",
+    "worker did not atomically activate the baseline and capture"
+  );
+  const bootstrap = {
+    resumePreservesUnregistered: true,
+    failurePreserved: true,
+    canceledStartupDrained: true,
+    activated: true,
   };
   const { runtime, planner } = await createMobileCapturePlanner(
     scope,
@@ -787,6 +891,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     heartbeat = undefined;
     assert(heartbeatTicks > 0, "main thread did not continue while worker planned");
     return {
+      bootstrap,
       captureRegistration,
       peerImages: [finalDurable, receiver, oracle].map(store => ({
         actor: store.configuration.actor,

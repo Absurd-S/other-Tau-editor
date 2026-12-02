@@ -25,6 +25,7 @@ mod collaboration;
 mod common;
 pub(crate) mod capture;
 pub(crate) mod capture_registration;
+pub(crate) mod replica_bootstrap;
 mod content_contracts;
 mod content_intent_history;
 mod content_intents;

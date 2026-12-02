@@ -431,6 +431,59 @@ pub struct CaptureExtensionRequest {
     pub expected: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicaBootstrapRequest {
+    pub scope: CaptureScope,
+    pub expected: String,
+    pub bytes: String,
+}
+
+#[tauri::command]
+pub async fn replica_bootstrap_observe(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: CaptureScope,
+) -> Result<super::replica_bootstrap::BootstrapObservation, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = super::open_active_database(&app)?;
+        if db.database_name() != payload.database {
+            return Err("DATABASE_REPLACED: 首次登记资料库已切换".into());
+        }
+        super::replica_bootstrap::observe(&db, &payload.configuration)
+    })
+    .await
+    .map_err(|_| "REPLICA_BOOTSTRAP_FAILED: 首次登记读取中断，原材料保留".to_string())?
+}
+
+#[tauri::command]
+pub async fn replica_bootstrap_commit(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: ReplicaBootstrapRequest,
+) -> Result<Option<String>, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    if payload.bytes.len() > MAX_BYTES.div_ceil(3) * 4 {
+        return Err("REPLICA_BOOTSTRAP_CAPACITY: 首次登记候选超过预算".into());
+    }
+    let bytes = STANDARD.decode(payload.bytes).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = super::open_active_database(&app)?;
+        if db.database_name() != payload.scope.database {
+            return Err("DATABASE_REPLACED: 首次登记资料库已切换".into());
+        }
+        super::replica_bootstrap::commit(
+            &db,
+            &payload.scope.configuration,
+            &payload.expected,
+            &bytes,
+        )
+    })
+    .await
+    .map_err(|_| "REPLICA_BOOTSTRAP_FAILED: 首次登记提交中断，原材料保留".to_string())?
+}
+
 #[tauri::command]
 pub async fn replica_capture_registration(
     app: AppHandle,

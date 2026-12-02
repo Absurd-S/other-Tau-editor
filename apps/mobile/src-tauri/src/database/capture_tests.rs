@@ -280,6 +280,40 @@ fn native_capture_ports() {
             .as_str()
             .ok_or("action missing")?
         {
+            "bootstrapObserve" => {
+                let scope: super::super::capture_exchange::CaptureScope =
+                    serde_json::from_value(input["scope"].clone()).map_err(|e| e.to_string())?;
+                if scope.database != "library" {
+                    return Err("DATABASE_REPLACED: bootstrap fixture scope changed".into());
+                }
+                serde_json::to_value(super::super::replica_bootstrap::observe(
+                    &db,
+                    &scope.configuration,
+                )?)
+                .map_err(|e| e.to_string())
+            }
+            "bootstrapCommit" => {
+                let scope: super::super::capture_exchange::CaptureScope =
+                    serde_json::from_value(input["scope"].clone()).map_err(|e| e.to_string())?;
+                if scope.database != "library" {
+                    return Err("DATABASE_REPLACED: bootstrap fixture scope changed".into());
+                }
+                let bytes = STANDARD
+                    .decode(input["bytes"].as_str().ok_or("bootstrap bytes missing")?)
+                    .map_err(|e| e.to_string())?;
+                let result = super::super::replica_bootstrap::commit(
+                    &db,
+                    &scope.configuration,
+                    input["expected"]
+                        .as_str()
+                        .ok_or("bootstrap waterline missing")?,
+                    &bytes,
+                )?;
+                if input["crashAfter"] == true && result.is_some() {
+                    std::process::exit(98);
+                }
+                Ok(json!(result))
+            }
             "registration" => {
                 let scope: super::super::capture_exchange::CaptureScope =
                     serde_json::from_value(input["scope"].clone()).map_err(|e| e.to_string())?;
