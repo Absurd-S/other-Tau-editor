@@ -30,6 +30,7 @@ import {
   projectLocalContent,
 } from "../services/load-local-content";
 import { captureContentWriteContext } from "../services/content-write-context";
+import { registerCacheDraftView } from "../services/cache-draft-views";
 import {
   LocalContentCheckpoint,
   type ContentCheckpointBinding,
@@ -150,6 +151,7 @@ export default function useLocalContentDocument(options: {
       tree: NodeTree | undefined;
     let dispose = () => {};
     let releaseResourceSource = () => {};
+    let releaseDraftView = () => {};
     let flush = async () => {};
     let retirementKey = "";
     let checkpoint: LocalContentCheckpoint | undefined;
@@ -372,6 +374,7 @@ export default function useLocalContentDocument(options: {
           return;
         }
         tree = new NodeTree(doc);
+        releaseDraftView = registerCacheDraftView(metadata);
         const viewId = crypto.randomUUID();
         let sequence = 0;
         const preserveDraft: NonNullable<
@@ -519,6 +522,7 @@ export default function useLocalContentDocument(options: {
       } catch (failure) {
         checkpoint?.dispose();
         releaseResourceSource();
+        releaseDraftView();
         dispose();
         tree?.dispose();
         doc.destroy();
@@ -542,6 +546,7 @@ export default function useLocalContentDocument(options: {
         await flush();
         checkpoint?.dispose();
         releaseResourceSource();
+        releaseDraftView();
         dispose();
         session.dispose();
         session.doc.destroy();

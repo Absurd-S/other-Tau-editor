@@ -104,6 +104,22 @@ export class SqliteCacheRecovery implements CacheRecoveryPort {
       if (!page.hasMore) return;
     } while (true);
   }
+  async inputSequence(
+    cacheId: string,
+    baselineId: string,
+    epoch: number,
+    view: string,
+    node: string,
+    field: string
+  ) {
+    const row = this.db
+      .prepare(
+        "SELECT sequence FROM input_drafts WHERE document_id=? AND baseline_id=? AND epoch=? AND view_id=? AND node_id=? AND field=?"
+      )
+      .safeIntegers(true)
+      .get(cacheId, baselineId, epoch, view, node, field) as { sequence: bigint } | undefined;
+    return row?.sequence.toString();
+  }
 
   async *adoptions(
     _cacheId: string,

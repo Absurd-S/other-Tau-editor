@@ -25,6 +25,13 @@ struct Cell {
     scalar: Option<[u8; 8]>,
 }
 
+struct SourceRecord {
+    where_sql: String,
+    cells: Vec<Cell>,
+    prefix: Vec<u8>,
+    length: usize,
+}
+
 pub(super) fn canonical_json(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Array(values) => format!(
@@ -174,42 +181,36 @@ impl<'a> RecoveryRowStore<'a> {
         Ok(())
     }
 
-    pub fn capture(
+    pub fn fingerprint(&self, table: &str, key: &[Value]) -> Result<String, String> {
+        if self.conn.is_autocommit() {
+            return Err("原行指纹需要一致性读取事务".into());
+        }
+        let SourceRecord {
+            where_sql,
+            cells,
+            prefix,
+            ..
+        } = self.source_record(table, key, "fingerprint", "fingerprint")?;
+        let mut hash = Sha256::new();
+        self.stream(table, &where_sql, key, &cells, &prefix, |bytes| {
+            hash.update(bytes);
+            Ok(())
+        })?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+    fn source_record(
         &self,
         table: &str,
         key: &[Value],
         reason: &str,
         component: &str,
-    ) -> Result<RecoveryPacket, String> {
-        if self.conn.is_autocommit() {
-            return Err("恢复材料需要原准备事务".into());
-        }
+    ) -> Result<SourceRecord, String> {
         if !self.allowed.contains(&table)
             || ["recovery_", "replica_", "sqlite_"]
                 .iter()
                 .any(|prefix| table.starts_with(prefix))
         {
             return Err("该表不在本次保全范围内".into());
-        }
-        let configured: bool = self
-            .conn
-            .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state')", [], |row| {
-                row.get(0)
-            })
-            .map_err(|e| e.to_string())?;
-        let active: bool = configured
-            && self
-                .conn
-                .query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {
-                    row.get(0)
-                })
-                .map_err(|e| e.to_string())?;
-        let incomplete: bool = !configured && self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name GLOB 'replica_*')",[],|row|row.get(0)).map_err(|e|e.to_string())?;
-        if active || incomplete {
-            return Err("已有复制会话需显式迁移，不能绕过会话保全".into());
-        }
-        if !valid_identifier(&json!(reason)) || !valid_identifier(&json!(component)) {
-            return Err("恢复材料归属无效".into());
         }
         let sql: String = self
             .conn
@@ -320,6 +321,57 @@ impl<'a> RecoveryRowStore<'a> {
         let length = cells.iter().try_fold(prefix.len(), |total, cell| {
             total.checked_add(cell.bytes).ok_or("恢复材料过大")
         })?;
+        Ok(SourceRecord {
+            where_sql,
+            cells,
+            prefix,
+            length,
+        })
+    }
+
+    pub fn capture(
+        &self,
+        table: &str,
+        key: &[Value],
+        reason: &str,
+        component: &str,
+    ) -> Result<RecoveryPacket, String> {
+        if self.conn.is_autocommit() {
+            return Err("恢复材料需要原准备事务".into());
+        }
+        if !self.allowed.contains(&table)
+            || ["recovery_", "replica_", "sqlite_"]
+                .iter()
+                .any(|prefix| table.starts_with(prefix))
+        {
+            return Err("该表不在本次保全范围内".into());
+        }
+        let configured: bool = self
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state')", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        let active: bool = configured
+            && self
+                .conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|e| e.to_string())?;
+        let incomplete: bool = !configured && self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name GLOB 'replica_*')",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+        if active || incomplete {
+            return Err("已有复制会话需显式迁移，不能绕过会话保全".into());
+        }
+        if !valid_identifier(&json!(reason)) || !valid_identifier(&json!(component)) {
+            return Err("恢复材料归属无效".into());
+        }
+        let SourceRecord {
+            where_sql,
+            cells,
+            prefix,
+            length,
+        } = self.source_record(table, key, reason, component)?;
         let mut hash = Sha256::new();
         self.stream(table, &where_sql, key, &cells, &prefix, |bytes| {
             hash.update(bytes);

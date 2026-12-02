@@ -1,30 +1,30 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { ContentSaveSnapshot } from "../content-document-state";
 import { LocalContentCheckpoint } from "../local-content-checkpoint";
 import { localContentNative } from "./content-state-native";
 import type { ContentDetailResponse } from "../../types";
 import * as Y from "yjs";
-import {
-  createNodeDocument,
-  NodeTree,
-  bytesToBase64,
-  readDocumentIdentity,
-} from "@tau/collaboration";
-import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import { NodeTree, readDocumentIdentity } from "@tau/collaboration";
 import { recoverNativeCache } from "../cache-recovery";
 import type { CachedContentSession } from "../tauri";
-import { nativeCachePort } from "./cache-recovery.native-ports";
+import {
+  nativeCachePort,
+  exportCacheDraftParity,
+  nativeCacheFixture,
+} from "./cache-recovery.native-ports";
+import { registerCacheDraftView } from "../cache-draft-views";
 
 const io = vi.hoisted(() => ({
   port: undefined as ReturnType<typeof nativeCachePort> | undefined,
   loseAck: false,
   beforeAdopt: undefined as (() => Promise<void>) | undefined,
+  beforePromote: undefined as (() => Promise<void>) | undefined,
+  losePromotionAck: false,
 }));
 vi.mock("../tauri", () => ({
   collabCacheRecoveryRead: async (payload: Record<string, unknown>) => {
@@ -35,15 +35,37 @@ vi.mock("../tauri", () => ({
     if (!io.port) throw new Error("no native cache");
     return io.port.request({ action: "cache", id });
   },
-  collabAdoptCache: async (write: unknown, adoption: unknown) => {
+  collabAdoptCache: async (write: unknown, adoption: unknown, draftRevision: unknown) => {
     if (!io.port) throw new Error("no native cache");
     const before = io.beforeAdopt;
     io.beforeAdopt = undefined;
     await before?.();
-    const value = await io.port.request({ action: "adopt", payload: { write, adoption } });
+    const value = await io.port.request({
+      action: "adopt",
+      payload: { write, adoption, draftRevision },
+    });
     if (io.loseAck) {
       io.loseAck = false;
       throw new Error("lost acknowledgement");
+    }
+    return value;
+  },
+  collabPromoteCache: async (
+    metadata: unknown,
+    expectedRevision: unknown,
+    draftRevision: unknown
+  ) => {
+    if (!io.port) throw new Error("no native cache");
+    const before = io.beforePromote;
+    io.beforePromote = undefined;
+    await before?.();
+    const value = await io.port.request({
+      action: "promote",
+      payload: { metadata, expectedRevision, draftRevision },
+    });
+    if (io.losePromotionAck) {
+      io.losePromotionAck = false;
+      throw new Error("lost promotion acknowledgement");
     }
     return value;
   },
@@ -52,6 +74,8 @@ const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   io.loseAck = false;
   io.beforeAdopt = undefined;
+  io.beforePromote = undefined;
+  io.losePromotionAck = false;
   for (const run of cleanup.splice(0).reverse()) await run();
   io.port = undefined;
 });
@@ -68,136 +92,286 @@ async function fixture(
   value = "未确认源码",
   shared = false,
   withDraft = true,
-  createCurrent = true
+  createCurrent = true,
+  archive = true
 ) {
-  const directory = mkdtempSync(join(tmpdir(), "tau-native-cache-recovery-"));
-  cleanup.push(() => rmSync(directory, { recursive: true, force: true }));
-  const port = nativeCachePort(directory);
-  io.port = port;
-  cleanup.push(() => port.close());
-  const mainSql = readFileSync(resolve("../../packages/db-schema/schema/main.sql"), "utf8");
-  await port.request({
-    action: "mainSQL",
-    sql:
-      mainSql +
-      "\nINSERT INTO schema_meta VALUES('local_generation','generation',1); INSERT INTO library_identity VALUES(1,'library','baseline',NULL,1); INSERT INTO contents(id,create_time,update_time,content) VALUES(7,1,1,'[]'); INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision) VALUES(7,'document',2,'[]','revision');",
-  });
-  const contract = await prepareContentContract("native-source", {
-    type: "source",
-    kind: "block",
-    isVoid: true,
-    dataVersion: 1,
-    collaboration: { textFields: ["code"] },
-  });
-  const doc = await createNodeDocument(
-    { documentId: "document", baselineId: "baseline", epoch: 0 },
-    {
-      title: "标题",
-      bannerBg: "",
-      bannerPosition: "center",
-      content: [
-        {
-          type: "source",
-          collabId: "source",
-          tauContract: contract.id,
-          code: "原文",
-          children: [{ text: "" }],
-        },
-      ],
+  const f = await nativeCacheFixture(cleanup, value, shared, withDraft, createCurrent, archive);
+  io.port = f.port;
+  const recover = () =>
+    recoverNativeCache({
+      doc: f.doc,
+      metadata: f.metadata,
+      paths: new Map(),
+      origin: "native-recovery",
+      check: () => undefined,
+    });
+  return { ...f, recover };
+}
+const run = it.runIf(Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN));
+for (const archived of [false, true])
+  run(
+    `${archived ? "已归档" : "活动"}旧稿在两个编辑视图都退出前不转换纯文本`,
+    async () => {
+      const f = await fixture("未确认源码", false, true, true, archived);
+      const first = registerCacheDraftView(f.metadata),
+        second = registerCacheDraftView(f.metadata);
+      cleanup.push(first, second);
+      await f.recover();
+      expect(code(f.doc)).toBe("原文离线");
+      if (archived)
+        expect(
+          f.read(
+            "SELECT id FROM cache_recovery_adoptions WHERE id IN (SELECT adoption_id FROM cache_recovery_adoption_materials WHERE record_id IN (SELECT id FROM recovery_records WHERE table_name='input_drafts'))"
+          )
+        ).toEqual([]);
+      else expect(f.read("SELECT id FROM cache_recovery_batches")).toEqual([]);
+      first();
+      await f.recover();
+      expect(code(f.doc)).toBe("原文离线");
+      second();
+      const replacement = registerCacheDraftView(f.metadata);
+      cleanup.push(replacement);
+      first();
+      second();
+      await f.recover();
+      expect(code(f.doc)).toBe("原文离线");
+      replacement();
+      await f.recover();
+      expect(code(f.doc)).toBe("未确认源码");
+      const state = Y.encodeStateAsUpdate(f.doc);
+      await f.recover();
+      expect(Y.encodeStateAsUpdate(f.doc)).toEqual(state);
     },
-    { [contract.id]: contract.contract }
+    30_000
   );
-  cleanup.push(() => doc.destroy());
-  const metadata: CachedContentSession = {
-    id: shared ? "document" : "local:library:document:generation",
-    mode: shared ? "shared" : "local",
-    ownerId: "local",
-    role: "owner",
-    status: "active",
-    members: [],
-    updatedAt: 1,
-    serverUrl: shared ? "https://collaboration.example" : "",
-    title: "标题",
-    connection: "connected",
-    pending: false,
-    leaving: false,
-    baselineId: "baseline",
-    epoch: 0,
-    source: {
-      databaseName: "library",
-      generation: "generation",
-      contentId: 7,
-      contentCreatedAt: 1,
-      librarySourceId: "library",
-      contentDocumentId: "document",
-      projectionRevision: "revision",
-    },
-  };
-  const base = Y.encodeStateAsUpdate(doc),
-    peer = new Y.Doc({ gc: false });
-  Y.applyUpdate(peer, base);
-  cleanup.push(() => peer.destroy());
-  const write = (state: Uint8Array) => ({
-    documentId: metadata.id,
-    metadata,
-    resources: [],
-    references: [],
-    state: bytesToBase64(state),
-  });
-  await port.request({ action: "snapshot", payload: write(base) });
-  const vector = Y.encodeStateVector(peer),
-    tree = new NodeTree(peer);
-  try {
-    tree.textField("source", "code").insert(2, "离线");
-  } finally {
-    tree.dispose();
-  }
-  await port.request({ action: "append", payload: write(Y.encodeStateAsUpdate(peer, vector)) });
-  if (withDraft)
-    await port.request({
+
+run(
+  "活动原稿交接COMMIT失败回滚全部原包和标记，重试才确认原稿",
+  async () => {
+    const f = await fixture("未确认源码", false, true, true, false);
+    await f.port.request({
+      action: "sql",
+      sql: "PRAGMA foreign_keys=ON;CREATE TABLE cache_recovery_fault_parent(id TEXT PRIMARY KEY);CREATE TABLE cache_recovery_fault_child(id TEXT REFERENCES cache_recovery_fault_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_promotion AFTER INSERT ON cache_recovery_drafts BEGIN INSERT INTO cache_recovery_fault_child VALUES('missing');END;",
+    });
+    const before = Y.encodeStateAsUpdate(f.doc);
+    await expect(f.recover()).rejects.toThrow("FOREIGN KEY");
+    expect(Y.encodeStateAsUpdate(f.doc)).toEqual(before);
+    expect(f.read("SELECT id FROM cache_recovery_drafts")).toEqual([]);
+    expect(f.read("SELECT id FROM cache_recovery_batches")).toEqual([]);
+    expect(
+      f.read(
+        "SELECT name FROM sqlite_schema WHERE name IN ('recovery_records','recovery_record_parts')"
+      )
+    ).toEqual([]);
+    expect(f.read("SELECT applied FROM input_drafts")).toEqual([{ applied: 0 }]);
+    await f.port.request({ action: "sql", sql: "DROP TRIGGER fail_promotion" });
+    await f.recover();
+    expect(code(f.doc)).toBe("未确认源码");
+    expect(f.read("SELECT applied FROM input_drafts")).toEqual([{ applied: 1 }]);
+  },
+  30_000
+);
+
+run(
+  "交接已提交但丢确认时保持原队列，重试不重复归档或输入",
+  async () => {
+    const f = await fixture("未确认源码", false, true, true, false);
+    io.losePromotionAck = true;
+    await expect(f.recover()).rejects.toThrow("lost promotion acknowledgement");
+    expect(f.read("SELECT applied FROM input_drafts")).toEqual([{ applied: 0 }]);
+    const packets = f.read(
+      "SELECT record_id,part_index,data FROM recovery_record_parts ORDER BY record_id,part_index"
+    );
+    await f.recover();
+    expect(code(f.doc)).toBe("未确认源码");
+    expect(
+      f.read(
+        "SELECT record_id,part_index,data FROM recovery_record_parts ORDER BY record_id,part_index"
+      )
+    ).toEqual(packets);
+  },
+  30_000
+);
+run(
+  "缓存让位前的后到草稿不能被旧修订释放，重读后才完整保全",
+  async () => {
+    const f = await fixture("较早输入", false, true, true, false);
+    const observed = await f.port.request<{ revision: string; draftRevision: string }>({
+      action: "cache",
+      id: f.metadata.id,
+    });
+    await f.port.request({
       action: "input",
       payload: {
-        documentId: metadata.id,
+        documentId: f.metadata.id,
         baselineId: "baseline",
         epoch: 0,
         viewId: "view",
         nodeId: "source",
         field: "code",
-        value,
-        revision: "revision",
-        sequence: 1,
+        value: "后到输入",
+        revision: "revision-2",
+        sequence: 2,
         baseValue: "原文离线",
       },
     });
-  await port.request({
-    action: "sql",
-    sql: `INSERT INTO settings VALUES('device-private',${sqlText(JSON.stringify({ secret: "fixture secret" }))});`,
-  });
-  await port.request({ action: "discard", id: metadata.id });
-  if (shared) {
-    metadata.role = "editor";
-    metadata.ownerId = "current-owner";
-  }
-  if (createCurrent) await port.request({ action: "snapshot", payload: write(base) });
-  const read = <T>(sql: string) => {
-    const db = new DatabaseSync(join(directory, "collaboration.db"), { readOnly: true });
-    try {
-      return db.prepare(sql).all() as T[];
-    } finally {
-      db.close();
-    }
-  };
-  const recover = () =>
-    recoverNativeCache({
-      doc,
-      metadata,
-      paths: new Map(),
-      origin: "native-recovery",
-      check: () => undefined,
+    await expect(
+      f.port.request({
+        action: "discard",
+        id: f.metadata.id,
+        expectedRevision: observed.revision,
+        draftRevision: observed.draftRevision,
+      })
+    ).rejects.toThrow("COLLAB_CACHE_CONFLICT");
+    expect(f.read("SELECT value,sequence FROM input_drafts")).toEqual([
+      { value: "后到输入", sequence: 2 },
+    ]);
+    expect(f.read("SELECT id FROM cache_recovery_batches")).toEqual([]);
+    const current = await f.port.request<{ revision: string; draftRevision: string }>({
+      action: "cache",
+      id: f.metadata.id,
     });
-  return { port, doc, metadata, base, peer, write, read, recover, directory };
-}
-const run = it.runIf(Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN));
+    await f.port.request({
+      action: "discard",
+      id: f.metadata.id,
+      expectedRevision: current.revision,
+      draftRevision: current.draftRevision,
+    });
+    await f.recover();
+    expect(code(f.doc)).toBe("后到输入");
+  },
+  30_000
+);
+
+for (const stage of ["promote", "adopt"] as const)
+  run(
+    `${stage === "promote" ? "交接" : "接纳"}期间后到的草稿由准确前缀保护并按更高序号恢复`,
+    async () => {
+      const f = await fixture("旧稿：原文离线", false, true, true, false);
+      io[stage === "promote" ? "beforePromote" : "beforeAdopt"] = async () => {
+        await f.port.request({
+          action: "input",
+          payload: {
+            documentId: f.metadata.id,
+            baselineId: "baseline",
+            epoch: 0,
+            viewId: "view",
+            nodeId: "source",
+            field: "code",
+            value: "后到输入",
+            revision: "revision-2",
+            sequence: 2,
+            baseValue: "原文离线",
+          },
+        });
+      };
+      await f.recover();
+      expect(code(f.doc)).toBe("后到输入");
+
+      expect(f.read("SELECT sequence,applied,value FROM input_drafts")).toEqual([
+        { sequence: 2, applied: 1, value: "后到输入" },
+      ]);
+      expect(
+        f.read(
+          "SELECT metadata FROM local_content_history WHERE json_extract(metadata,'$.source')='cache-recovery'"
+        )
+      ).toHaveLength(1);
+      await f.recover();
+      expect(code(f.doc)).toBe("后到输入");
+      if (stage === "adopt") {
+        const vector = Y.encodeStateVector(f.doc),
+          tree = new NodeTree(f.doc);
+        try {
+          const text = tree.textField("source", "code");
+          text.delete(0, text.length);
+          text.insert(0, "原文离线");
+        } finally {
+          tree.dispose();
+        }
+        await f.port.request({
+          action: "append",
+          payload: f.write(Y.encodeStateAsUpdate(f.doc, vector)),
+        });
+        const cached = await f.port.request<{ revision: string; draftRevision: string }>({
+          action: "cache",
+          id: f.metadata.id,
+        });
+        await f.port.request({
+          action: "discard",
+          id: f.metadata.id,
+          expectedRevision: cached.revision,
+          draftRevision: cached.draftRevision,
+        });
+        await f.port.request({
+          action: "snapshot",
+          payload: f.write(Y.encodeStateAsUpdate(f.doc)),
+        });
+        await f.recover();
+        expect(code(f.doc)).toBe("原文离线");
+      }
+    },
+    30_000
+  );
+
+run(
+  "实际输入生产者保留未知旧列，指纹也核验坏文本原字节与分片尾部",
+  async () => {
+    const f = await fixture("初稿", false, true, true, false);
+    await f.port.request({
+      action: "sql",
+      sql: "ALTER TABLE input_drafts ADD COLUMN future BLOB;ALTER TABLE input_drafts ADD COLUMN bad_text TEXT;UPDATE input_drafts SET future=zeroblob(16387),bad_text=CAST(x'61FF0062' AS TEXT)",
+    });
+    const observed = await f.port.request<{ draftRevision: string; revision: string }>({
+      action: "cache",
+      id: f.metadata.id,
+    });
+    await f.port.request({
+      action: "input",
+      payload: {
+        documentId: f.metadata.id,
+        baselineId: "baseline",
+        epoch: 0,
+        viewId: "view",
+        nodeId: "source",
+        field: "code",
+        value: "新版草稿",
+        revision: "revision-2",
+        sequence: 2,
+        baseValue: "原文离线",
+      },
+    });
+    const changed = await f.port.request<{ draftRevision: string; revision: string }>({
+      action: "cache",
+      id: f.metadata.id,
+    });
+    expect(changed.revision).toBe(observed.revision);
+    expect(changed.draftRevision).not.toBe(observed.draftRevision);
+    await f.port.request({
+      action: "sql",
+      sql: "UPDATE input_drafts SET bad_text=CAST(x'61FE0062' AS TEXT),future=CAST(substr(future,1,16386)||x'01' AS BLOB)",
+    });
+    const future = await f.port.request<{ draftRevision: string }>({
+      action: "cache",
+      id: f.metadata.id,
+    });
+    expect(future.draftRevision).not.toBe(changed.draftRevision);
+    if (process.env.TAU_CACHE_PROMOTION_PARITY)
+      await exportCacheDraftParity(
+        f.port,
+        process.env.TAU_CACHE_PROMOTION_PARITY,
+        f.metadata,
+        f.metadata.id
+      );
+    await f.recover();
+    expect(code(f.doc)).toBe("新版草稿");
+    expect(
+      f.read(
+        "SELECT length(future) AS bytes,hex(substr(future,16387,1)) AS tail,hex(CAST(bad_text AS BLOB)) AS bad FROM input_drafts"
+      )
+    ).toEqual([{ bytes: 16387, tail: "01", bad: "61FE0062" }]);
+  },
+  30_000
+);
 run(
   "同份未确认源码经两个真实原生缓存独立恢复后合并不重复",
   async () => {

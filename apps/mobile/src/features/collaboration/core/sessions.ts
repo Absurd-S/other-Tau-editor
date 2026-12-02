@@ -52,6 +52,11 @@ async function recoverSharedCache(
     check,
     trustedState,
     origin: cacheRecoveryOrigin,
+    settledDrafts: pending => {
+      session.inputDrafts.clear();
+      for (const draft of pending)
+        session.inputDrafts.set(JSON.stringify([draft.viewId, draft.nodeId, draft.field]), draft);
+    },
     prepare: async (reference, _field, paths) => {
       const value = paths.get(reference) ?? reference;
       const mapped = await tauri.collabResource<Record<string, string>>(
@@ -184,7 +189,8 @@ async function replaceSession(
     const cached = await tauri.collabReadCache(id, { preserveCorrupt: true });
     if (manager.sessions.get(id) !== session)
       throw new Error("COLLAB_SESSION_CHANGED: 共享会话已变化");
-    if (cached) await manager.discardCache(session.info, reason, cached.revision);
+    if (cached)
+      await manager.discardCache(session.info, reason, cached.revision, cached.draftRevision);
   } catch (failure) {
     if (manager.sessions.get(id) === session) {
       if (session.saveError) session.saveError.frozen = frozen;
@@ -249,7 +255,8 @@ export async function createSession(
         cached = await manager.discardCache(
           info,
           describeError(failure, "本机缓存不可读"),
-          cached.revision
+          cached.revision,
+          cached.draftRevision
         );
       }
     }
@@ -272,7 +279,12 @@ export async function createSession(
           // 远端已换代：旧缓存不能合入新基线，备份后按服务器内容重建
           doc.destroy();
           doc = new Y.Doc({ guid: info.id, gc: false });
-          cached = await manager.discardCache(info, "协作端基线已变化", cached.revision);
+          cached = await manager.discardCache(
+            info,
+            "协作端基线已变化",
+            cached.revision,
+            cached.draftRevision
+          );
         }
         trustedState = base64ToBytes(state);
         Y.applyUpdate(doc, trustedState);
@@ -312,6 +324,7 @@ export async function createSession(
       resourcesDirty: true,
       close,
     };
+    const confirmedDrafts = matchingInputDrafts(doc, [...session.inputDrafts.values()]);
     await tauri.collabWriteCache(
       {
         documentId: info.id,
@@ -324,10 +337,15 @@ export async function createSession(
         },
         state: bytesToBase64(Y.encodeStateAsUpdate(doc)),
         expectedRevision: cached?.revision,
-        confirmedDrafts: matchingInputDrafts(doc, [...session.inputDrafts.values()]),
+        confirmedDrafts,
       },
       true
     );
+    for (const draft of confirmedDrafts) {
+      const key = JSON.stringify([draft.viewId, draft.nodeId, draft.field]);
+      if (session.inputDrafts.get(key)?.sequence === draft.sequence)
+        session.inputDrafts.delete(key);
+    }
     await recoverSharedCache(manager, session, trustedState);
     session.nodeViews = await tauri.collabNodeViews(info.id);
     session.assetsPending = await tauri.collabResource<boolean>(
@@ -374,14 +392,17 @@ export async function createSession(
   }
 }
 
-/** 缓存可重建：备份后丢弃。返回 null 表示已无缓存。 */
+/** 完整原件先保全，再按所读前缀释放活动缓存。 */
 export async function discardCache(
   _manager: CollaborationManager,
   info: SharedDocumentInfo,
   reason: string,
-  expectedRevision?: string
+  expectedRevision?: string,
+  draftRevision?: string
 ): Promise<null> {
-  if (expectedRevision === undefined) await tauri.collabDiscardCache(info.id, reason);
+  if (draftRevision !== undefined)
+    await tauri.collabDiscardCache(info.id, reason, expectedRevision, draftRevision);
+  else if (expectedRevision === undefined) await tauri.collabDiscardCache(info.id, reason);
   else await tauri.collabDiscardCache(info.id, reason, expectedRevision);
   return null;
 }

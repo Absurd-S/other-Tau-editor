@@ -12,6 +12,7 @@ import * as tauri from "../../../services/tauri";
 import { collaborationManager } from "../core/manager";
 import { useCollaborationStore } from "../core/store";
 import { usePageResourceEffect } from "../../../router/PageResourceScope";
+import { registerCacheDraftView } from "../../../services/cache-draft-views";
 
 /** 本地写入与远端更新共用同一个 origin 对象即可，editor 层据此区分投影写入 */
 
@@ -60,6 +61,10 @@ export default function useCollaborationDocument(
     documentId ? state.sessions.find(item => item.id === documentId) : undefined
   );
   const runtime = collaborationManager.session(documentId);
+  usePageResourceEffect(
+    () => (runtime ? registerCacheDraftView(runtime.info) : undefined),
+    [runtime]
+  );
 
   // 曾就绪的会话消失＝共享已结束/已退出/被撤权（作者主动结束时属正常路径，不是连接失败）。
   // 用 ref 记录单调事实，避免会话消失的那一帧把「已结束」误判成「连不上」而弹重试。

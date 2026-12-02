@@ -2,18 +2,24 @@
 import { expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { join, resolve } from "node:path";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import * as Y from "yjs";
-import { base64ToBytes, bytesToBase64, readDocumentIdentity } from "@tau/collaboration";
+import {
+  base64ToBytes,
+  bytesToBase64,
+  readDocumentIdentity,
+  readNodeDocument,
+} from "@tau/collaboration";
 import type { CachedContentSession } from "../tauri";
 import { recoverNativeCache } from "../cache-recovery";
-import { nativeCachePort } from "./cache-recovery.native-ports";
+import { nativeCachePort, nativeCacheFixture } from "./cache-recovery.native-ports";
 
 const io = vi.hoisted(() => ({
   port: undefined as ReturnType<typeof nativeCachePort> | undefined,
   loseAck: false,
   crashAfter: false,
+  crashPromotionAfter: false,
 }));
 vi.mock("../tauri", () => ({
   collabCacheRecoveryRead: async (payload: Record<string, unknown>) => {
@@ -24,11 +30,11 @@ vi.mock("../tauri", () => ({
     if (!io.port) throw new Error("missing native port");
     return io.port.request({ action: "cache", id });
   },
-  collabAdoptCache: async (write: unknown, adoption: unknown) => {
+  collabAdoptCache: async (write: unknown, adoption: unknown, draftRevision: unknown) => {
     if (!io.port) throw new Error("missing native port");
     const value = await io.port.request({
       action: "adopt",
-      payload: { write, adoption },
+      payload: { write, adoption, draftRevision },
       crashAfter: io.crashAfter,
     });
     if (io.loseAck) {
@@ -37,9 +43,191 @@ vi.mock("../tauri", () => ({
     }
     return value;
   },
+  collabPromoteCache: async (
+    metadata: unknown,
+    expectedRevision: unknown,
+    draftRevision: unknown
+  ) => {
+    if (!io.port) throw new Error("missing native port");
+    return io.port.request({
+      action: "promote",
+      payload: { metadata, expectedRevision, draftRevision },
+      crashAfter: io.crashPromotionAfter,
+    });
+  },
 }));
 const literal = (value: unknown) => "'" + String(value).replaceAll("'", "''") + "'";
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+it.runIf(
+  Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN && process.env.TAU_CACHE_NATIVE_PROMOTION_CRASH)
+)(
+  "原生交接事务实际退出后保留原稿并沿普通恢复路径重试",
+  async () => {
+    const directory = process.env.TAU_CACHE_NATIVE_PROMOTION_CRASH;
+    if (!directory) throw new Error("missing crash fixture");
+    const mode = process.env.TAU_CACHE_NATIVE_MODE ?? "resume";
+    const db = new DatabaseSync(join(directory, "input.db"), { readOnly: true });
+    const { id } = db.prepare("SELECT id FROM sessions").get() as { id: string };
+    db.close();
+    const port = nativeCachePort(directory);
+    io.port = port;
+    const doc = new Y.Doc({ gc: false });
+    try {
+      const cached = await port.request<{
+        metadata: CachedContentSession;
+        state: string;
+        updates: string[];
+        inputDrafts: { value: string }[];
+      }>({ action: "cache", id });
+      expect(cached.inputDrafts.length).toBeGreaterThan(0);
+      Y.applyUpdate(doc, base64ToBytes(cached.state));
+      for (const update of cached.updates) Y.applyUpdate(doc, base64ToBytes(update));
+      const restore = () =>
+        recoverNativeCache({
+          doc,
+          metadata: cached.metadata,
+          paths: new Map(),
+          origin: "native-recovery",
+          check: () => undefined,
+        });
+      if (mode === "crash-before" || mode === "crash-after") {
+        if (mode === "crash-before")
+          await port.request({ action: "crashBefore", phase: "promotion" });
+        else io.crashPromotionAfter = true;
+        await expect(restore()).rejects.toThrow("native cache stopped");
+        expect((await port.closed).code).toBe(mode === "crash-before" ? 89 : 88);
+        return;
+      }
+      await restore();
+      expect(readNodeDocument(doc).content[0].code).toBe(cached.inputDrafts[0].value);
+      const state = Y.encodeStateAsUpdate(doc);
+      await restore();
+      expect(Y.encodeStateAsUpdate(doc)).toEqual(state);
+      await port.request({ action: "backup", path: join(directory, "reopened.db") });
+    } finally {
+      doc.destroy();
+      await port.close();
+      io.port = undefined;
+      io.crashPromotionAfter = false;
+    }
+  },
+  60_000
+);
+it.runIf(
+  Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN && process.env.TAU_CACHE_NATIVE_CAPACITY)
+)(
+  "合法输入容量边界保全原稿，超过整篇容量时不改正文，缩短后的新序号仍可恢复",
+  async () => {
+    const cleanup: (() => void | Promise<void>)[] = [];
+    const limit = 8 * 1024 * 1024;
+    try {
+      const f = await nativeCacheFixture(cleanup, "x".repeat(limit), false, true, true, false);
+      io.port = f.port;
+      const restore = () =>
+        recoverNativeCache({
+          doc: f.doc,
+          metadata: f.metadata,
+          paths: new Map(),
+          origin: "native-recovery",
+          check: () => undefined,
+        });
+      const output = process.env.TAU_CACHE_NATIVE_CAPACITY;
+      if (output) {
+        mkdirSync(output, { recursive: true });
+        await f.port.request({ action: "backup", path: join(output, "input.db") });
+      }
+      const input = {
+        documentId: f.metadata.id,
+        baselineId: "baseline",
+        epoch: 0,
+        viewId: "view",
+        nodeId: "source",
+        field: "code",
+        revision: "capacity",
+        baseValue: "原文离线",
+      };
+      await expect(
+        f.port.request({
+          action: "input",
+          payload: { ...input, sequence: 2, value: "x".repeat(limit + 1) },
+        })
+      ).rejects.toThrow("输入草稿超过容量");
+      expect(
+        f.read("SELECT length(CAST(value AS BLOB)) AS bytes,sequence,applied FROM input_drafts")
+      ).toEqual([{ bytes: limit, sequence: 1, applied: 0 }]);
+      await restore();
+      expect(readNodeDocument(f.doc).content[0].code).toBe("原文离线");
+      expect(
+        f.read("SELECT length(CAST(value AS BLOB)) AS bytes,sequence,applied FROM input_drafts")
+      ).toEqual([{ bytes: limit, sequence: 1, applied: 0 }]);
+      await f.port.request({
+        action: "input",
+        payload: { ...input, sequence: 2, value: "精简后继续恢复" },
+      });
+      await restore();
+      expect(readNodeDocument(f.doc).content[0].code).toBe("精简后继续恢复");
+      expect(f.read("SELECT sequence,applied FROM input_drafts")).toEqual([
+        { sequence: 2, applied: 1 },
+      ]);
+      const restored = Y.encodeStateAsUpdate(f.doc);
+      await restore();
+      expect(Y.encodeStateAsUpdate(f.doc)).toEqual(restored);
+      if (output)
+        await f.port.request({ action: "backup", path: join(output, "collaboration.db") });
+    } finally {
+      for (const dispose of cleanup.reverse()) await dispose();
+      io.port = undefined;
+    }
+  },
+  120_000
+);
+it.runIf(
+  Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN && process.env.TAU_CACHE_PROMOTION_PARITY)
+)(
+  "桌面已交接的相同旧草稿在原生重开后不再生成原包",
+  async () => {
+    const root = process.env.TAU_CACHE_PROMOTION_PARITY;
+    if (!root) throw new Error("missing parity root");
+    const { id } = JSON.parse(readFileSync(join(root, "expected.json"), "utf8")) as { id: string };
+    const directory = join(root, "desktop"),
+      port = nativeCachePort(directory);
+    const records = () => {
+      const db = new DatabaseSync(join(directory, "collaboration.db"), { readOnly: true });
+      try {
+        return db
+          .prepare(
+            "SELECT record_id,part_index,data FROM recovery_record_parts ORDER BY record_id,part_index"
+          )
+          .all();
+      } finally {
+        db.close();
+      }
+    };
+    try {
+      const before = records();
+      expect(before.length).toBeGreaterThan(0);
+      const cached = await port.request<{
+        metadata: CachedContentSession;
+        revision: string;
+        draftRevision: string;
+      }>({ action: "cache", id });
+      expect(
+        await port.request({
+          action: "promote",
+          payload: {
+            metadata: cached.metadata,
+            expectedRevision: cached.revision,
+            draftRevision: cached.draftRevision,
+          },
+        })
+      ).toBeNull();
+      expect(records()).toEqual(before);
+    } finally {
+      await port.close();
+    }
+  },
+  30_000
+);
 it.runIf(
   Boolean(process.env.TAU_NATIVE_CACHE_RECOVERY_BIN && process.env.TAU_CACHE_NATIVE_FIXTURE)
 )(
@@ -85,6 +273,18 @@ it.runIf(
           expect(entries.length).toBeGreaterThan(0);
           for (const entry of entries) {
             expect(hash(entry.state)).toBe(entry.state_hash);
+            if (process.env.TAU_CACHE_NATIVE_ARCHIVE_INPUT === "1") {
+              const legacy = await port.request<{ revision: string; draftRevision: string } | null>(
+                { action: "cache", id: entry.id }
+              );
+              if (legacy)
+                await port.request({
+                  action: "discard",
+                  id: entry.id,
+                  expectedRevision: legacy.revision,
+                  draftRevision: legacy.draftRevision,
+                });
+            }
             const original = JSON.parse(entry.metadata) as CachedContentSession;
             if (!original.source?.librarySourceId || !original.source.contentDocumentId)
               throw new Error("real source identity missing");

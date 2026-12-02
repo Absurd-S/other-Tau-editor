@@ -17,6 +17,7 @@ import {
 import * as tauri from "./tauri";
 import { matchingInputDrafts, nodeRetentions } from "../features/collaboration/core/retention";
 import { parseInvokeError } from "./errors";
+import { hasCacheDraftViews } from "./cache-draft-views";
 
 const PAGE_BYTES = 16 * 16 * 1024;
 export class NativeCacheRecovery implements CacheRecoveryPort {
@@ -30,8 +31,8 @@ export class NativeCacheRecovery implements CacheRecoveryPort {
       throw error;
     }
   }
-  pending() {
-    return this.read<boolean>({ action: "pending" });
+  pending(documentId: string) {
+    return this.read<boolean>({ action: "pending", documentId });
   }
   batches(_cacheId: string, _sourceKey: string, after: string) {
     return this.read<CacheRecoveryPage<{ id: string }>>({ action: "batches", after });
@@ -52,6 +53,26 @@ export class NativeCacheRecovery implements CacheRecoveryPort {
     });
     if (material) this.settings.set(material.id, key);
     return material ?? undefined;
+  }
+  async inputSequence(
+    documentId: string,
+    baselineId: string,
+    epoch: number,
+    view: string,
+    node: string,
+    field: string
+  ) {
+    return (
+      (await this.read<string | null>({
+        action: "inputSequence",
+        documentId,
+        baselineId,
+        epoch,
+        view,
+        node,
+        field,
+      })) ?? undefined
+    );
   }
   async parts(material: CacheRecoveryMaterial, after: number) {
     const parts = await this.read<string[]>({
@@ -152,6 +173,7 @@ export async function recoverNativeCache(options: {
   check(): void;
   origin: unknown;
   trustedState?: Uint8Array;
+  settledDrafts?(pending: readonly tauri.CachedInputDraft[]): void;
   prepare?(reference: string, field: string, paths: ReadonlyMap<string, string>): Promise<string>;
 }) {
   const { doc, metadata, paths, check } = options,
@@ -161,7 +183,8 @@ export async function recoverNativeCache(options: {
     metadata.frozen ||
     metadata.leaving ||
     metadata.status !== "active" ||
-    !(await port.pending())
+    (metadata.role !== "owner" && metadata.role !== "editor") ||
+    !(await port.pending(metadata.id))
   )
     return undefined;
   check();
@@ -181,6 +204,21 @@ export async function recoverNativeCache(options: {
           cached.metadata.epoch !== metadata.epoch
         )
           throw new Error("COLLAB_BASELINE_CHANGED: 恢复期间缓存基线已变化");
+        if (cached.pendingDrafts && !hasCacheDraftViews(metadata)) {
+          if (!cached.draftRevision)
+            throw new Error("COLLAB_CACHE_UPGRADE_REQUIRED: 草稿恢复端口缺少准确前缀");
+          check();
+          const promoted = await tauri.collabPromoteCache(
+            metadata,
+            cached.revision,
+            cached.draftRevision
+          );
+          check();
+          if (promoted) {
+            attempt = -1;
+            continue;
+          }
+        }
         Y.applyUpdate(current, base64ToBytes(cached.state));
         for (const update of cached.updates) Y.applyUpdate(current, base64ToBytes(update));
       }
@@ -193,6 +231,7 @@ export async function recoverNativeCache(options: {
         paths,
         check,
         trustedState: options.trustedState,
+        canRecoverInput: () => !hasCacheDraftViews(metadata),
       })) {
         if (!cached) {
           await validateNodeDocument(current, readDocumentIdentity(doc), doc, {
@@ -233,6 +272,7 @@ export async function recoverNativeCache(options: {
             resourcePaths: Object.fromEntries(plan.paths),
             pending: true,
           };
+          if (plan.recoveredInput && hasCacheDraftViews(metadata)) break;
           revision = await tauri.collabAdoptCache(
             {
               documentId: metadata.id,
@@ -242,7 +282,8 @@ export async function recoverNativeCache(options: {
               expectedRevision: cached?.revision,
               confirmedDrafts: matchingInputDrafts(candidate, cached?.inputDrafts ?? []),
             },
-            plan.adoption && { ...plan.adoption, recoveredInput: plan.recoveredInput }
+            plan.adoption && { ...plan.adoption, recoveredInput: plan.recoveredInput },
+            cached.draftRevision
           );
           check();
           Object.assign(metadata, next);
@@ -272,6 +313,7 @@ export async function recoverNativeCache(options: {
         metadata.resourcePaths = Object.fromEntries(paths);
         Y.applyUpdate(doc, Y.encodeStateAsUpdate(current), options.origin);
         revision = cached.revision;
+        if (!hasCacheDraftViews(metadata)) options.settledDrafts?.(cached.inputDrafts);
       }
       return revision;
     } catch (error) {

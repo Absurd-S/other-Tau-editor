@@ -49,6 +49,14 @@ export interface CacheRecoveryPort {
     table: string
   ): Promise<CacheRecoveryPage<CacheRecoveryMaterial>>;
   setting(batchId: string, key: string): Promise<CacheRecoveryMaterial | undefined>;
+  inputSequence(
+    cacheId: string,
+    baselineId: string,
+    epoch: number,
+    view: string,
+    node: string,
+    field: string
+  ): Promise<string | undefined>;
   parts(material: CacheRecoveryMaterial, after: number): Promise<readonly Uint8Array[]>;
   adoptions(
     cacheId: string,
@@ -255,6 +263,97 @@ const equalIdentity = (left: ReturnType<typeof readDocumentIdentity>, right: typ
 const sourceInputKey = (view: string, node: string, field: string) =>
   "input-base:" + digest(new TextEncoder().encode(JSON.stringify([view, node, field])));
 
+/** 后继原稿的序号依据随原件保留，活动表退出不能使旧稿重新生效。 */
+async function inputHeads(
+  options: Parameters<typeof prepareCacheRecoveries>[0],
+  sourceKey: string,
+  identity: ReturnType<typeof readDocumentIdentity>
+) {
+  const { port, info, check } = options,
+    heads = new Map<string, bigint>();
+  let after = "";
+  for (;;) {
+    const page = await port.batches(info.id, sourceKey, after);
+    check();
+    if (page.hasMore && page.after === after) invalid("缓存恢复批次游标没有前进");
+    for (const batch of page.entries) {
+      const witness = new Y.Doc({ gc: false });
+      try {
+        const material = (await port.materials(batch.id, "", "sessions")).entries[0];
+        check();
+        if (!material) continue;
+        if (material.table !== "sessions" || material.batchId !== batch.id)
+          invalid("原稿依据归属不符");
+        const row = await readCacheRecoveryMaterial(port, material, check);
+        const metadata = decode(() => JSON.parse(text(row, "metadata"))) as CollaborationSession;
+        if (
+          !metadata ||
+          metadata.id !== text(row, "id") ||
+          cacheRecoverySourceKey(metadata) !== sourceKey
+        )
+          continue;
+        if (
+          info.mode === "local" &&
+          (!metadata.source?.librarySourceId ||
+            !metadata.source.contentDocumentId ||
+            !Number.isSafeInteger(metadata.source.contentCreatedAt))
+        )
+          continue;
+        const state = bytes(row, "state"),
+          hash = digest(state);
+        if (
+          row.state_hash !== hash &&
+          (!options.trustedState || digest(options.trustedState) !== hash)
+        )
+          continue;
+        decode(() => Y.applyUpdate(witness, state));
+        if (
+          !equalIdentity(
+            decode(() => readDocumentIdentity(witness)),
+            identity
+          )
+        )
+          continue;
+        let cursor = "";
+        for (;;) {
+          const inputs = await port.materials(batch.id, cursor, "input_drafts");
+          check();
+          if (inputs.hasMore && inputs.after === cursor) invalid("原稿序号游标没有前进");
+          for (const material of inputs.entries) {
+            if (material.table !== "input_drafts" || material.batchId !== batch.id)
+              invalid("原稿序号归属不符");
+            const row = await readCacheRecoveryMaterial(port, material, check);
+            if (
+              text(row, "document_id") !== metadata.id ||
+              text(row, "baseline_id") !== identity.baselineId ||
+              integer(row, "epoch") !== BigInt(identity.epoch)
+            )
+              continue;
+            const sequence = integer(row, "sequence"),
+              applied = integer(row, "applied");
+            if (sequence < 1n || (applied !== 0n && applied !== 1n)) continue;
+            const key = sourceInputKey(
+              text(row, "view_id"),
+              text(row, "node_id"),
+              text(row, "field")
+            );
+            if (sequence > (heads.get(key) ?? 0n)) heads.set(key, sequence);
+          }
+          cursor = inputs.after;
+          if (!inputs.hasMore) break;
+        }
+      } catch (error) {
+        if (!(error instanceof CacheRecoveryMaterialError)) throw error;
+      } finally {
+        witness.destroy();
+      }
+    }
+    after = page.after;
+    if (!page.hasMore) break;
+  }
+  return heads;
+}
+
 /** 只形成候选，持久提交和向原文档应用增量由宿主写入协调器完成。 */
 export async function* prepareCacheRecoveries(options: {
   port: CacheRecoveryPort;
@@ -263,11 +362,16 @@ export async function* prepareCacheRecoveries(options: {
   trustedState?: Uint8Array;
   paths?: ReadonlyMap<string, string>;
   check(): void;
+  canRecoverInput?(): boolean;
 }): AsyncGenerator<CacheRecoveryPlan> {
   const { port, info, doc, check } = options;
   if (info.role !== "owner" && info.role !== "editor") return;
   const sourceKey = cacheRecoverySourceKey(info),
     identity = readDocumentIdentity(doc);
+  const mayRecoverInput = options.canRecoverInput?.() !== false;
+  const heads = mayRecoverInput
+    ? await inputHeads(options, sourceKey, identity)
+    : new Map<string, bigint>();
   const consumed = new Set<string>(),
     blocked = new Set<string>(),
     knownPaths = new Map(options.paths);
@@ -430,6 +534,10 @@ export async function* prepareCacheRecoveries(options: {
             try {
               for await (const entry of tableRows("input_drafts")) {
                 if (integer(entry.row, "applied") !== 0n) continue;
+                if (!mayRecoverInput || options.canRecoverInput?.() === false) {
+                  pending = true;
+                  continue;
+                }
                 if (
                   text(entry.row, "document_id") !== metadata.id ||
                   text(entry.row, "baseline_id") !== identity.baselineId ||
@@ -441,6 +549,29 @@ export async function* prepareCacheRecoveries(options: {
                 const node = text(entry.row, "node_id"),
                   field = text(entry.row, "field"),
                   value = text(entry.row, "value");
+                if (
+                  (heads.get(sourceInputKey(text(entry.row, "view_id"), node, field)) ?? 0n) >
+                  integer(entry.row, "sequence")
+                ) {
+                  pending = true;
+                  continue;
+                }
+                const sequence = await port.inputSequence(
+                  metadata.id,
+                  identity.baselineId,
+                  identity.epoch,
+                  text(entry.row, "view_id"),
+                  node,
+                  field
+                );
+                check();
+                if (
+                  sequence !== undefined &&
+                  decode(() => BigInt(sequence)) > integer(entry.row, "sequence")
+                ) {
+                  pending = true;
+                  continue;
+                }
                 if (
                   !tree.nodes.has(node) ||
                   tree.isDeleted(node) ||
@@ -468,6 +599,10 @@ export async function* prepareCacheRecoveries(options: {
                   sequence?: number;
                   value?: string;
                 };
+                if (options.canRecoverInput?.() === false) {
+                  pending = true;
+                  continue;
+                }
                 if (
                   !Number.isSafeInteger(saved.sequence) ||
                   BigInt(saved.sequence as number) !== integer(entry.row, "sequence") ||

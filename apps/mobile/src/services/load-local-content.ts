@@ -168,7 +168,8 @@ export async function loadLocalContent(options: {
           await tauri.collabDiscardCache(
             options.cacheId,
             error instanceof Error ? error.message : "本机缓存不可读",
-            cached.revision
+            cached.revision,
+            cached.draftRevision
           );
           cached = null;
         }
@@ -277,6 +278,9 @@ export async function loadLocalContent(options: {
           paths,
           check: options.check,
           origin: recoveryOrigin,
+          settledDrafts: pending => {
+            if (cached) cached.inputDrafts = [...pending];
+          },
           trustedState: checkpoint ? base64ToBytes(checkpoint.state) : undefined,
           prepare: (reference, field, currentPaths) =>
             tauri.prepareLibraryResource(

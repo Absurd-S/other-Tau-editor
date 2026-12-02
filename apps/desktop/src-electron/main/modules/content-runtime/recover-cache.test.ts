@@ -22,7 +22,7 @@ afterEach(() => {
 });
 const setup = () => setupNodeUpdates(cleanup);
 
-async function archivedInputs() {
+async function archivedInputs(value = "恢复的源码") {
   const f = await setup();
   f.session.info.source = {
     databaseName: "before.db",
@@ -42,7 +42,7 @@ async function archivedInputs() {
   f.state.saveInputDraft(identity, "lost-view", {
     nodeId: "source",
     field: "code",
-    value: "恢复的源码",
+    value,
     revision: "observed",
     sequence: 4,
   });
@@ -84,6 +84,55 @@ const acknowledgedInputs = (store: CollaborationLocalStore) =>
     .all();
 
 describe("原始缓存材料的自动重新接纳", () => {
+  it("正常输入已确认并让位为原包后，旧前缀稿不能在用户改回原文时复活", async () => {
+    const f = await archivedInputs("旧稿：原文新增");
+    f.state.saveInputDraft(
+      { workspaceId: "before", documentId: f.session.info.id, baselineId: "baseline", epoch: 0 },
+      "lost-view",
+      { nodeId: "source", field: "code", value: "后来的普通输入", revision: "new", sequence: 5 }
+    );
+    await recoverArchivedCache(f.store, f.queue, f.session, () => undefined);
+    const edit = async (value: string) => {
+      const peer = new Y.Doc({ gc: false });
+      Y.applyUpdate(peer, Y.encodeStateAsUpdate(f.session.doc));
+      const vector = Y.encodeStateVector(peer),
+        tree = new NodeTree(peer);
+      try {
+        const text = tree.textField("source", "code");
+        text.delete(0, text.length);
+        text.insert(0, value);
+        await f.queue.apply(f.session, Y.encodeStateAsUpdate(peer, vector), () => undefined);
+      } finally {
+        tree.dispose();
+        peer.destroy();
+      }
+    };
+    await edit("后来的普通输入");
+    await edit("原文新增");
+    f.store.compact(f.session.info.id, f.session.doc);
+    f.store.discard(f.session.info.id, "closed after confirmed input");
+    f.store.db.prepare("DELETE FROM input_drafts WHERE document_id=?").run(f.session.info.id);
+    f.store.create(f.session.info, f.session.doc);
+    await recoverArchivedCache(f.store, f.queue, f.session, () => undefined);
+    expect(codeOf(f.session.doc)).toBe("原文新增");
+  });
+  it("同视图的后到高序号原稿阻止旧归档重新执行，成功后旧稿也不会复活", async () => {
+    const f = await archivedInputs();
+    f.state.saveInputDraft(
+      { workspaceId: "before", documentId: f.session.info.id, baselineId: "baseline", epoch: 0 },
+      "lost-view",
+      { nodeId: "source", field: "code", value: "后到的新源码", revision: "new", sequence: 5 }
+    );
+    f.store.set(sourceDraftKey("lost-view", "source", "code"), { value: "原文新增", sequence: 5 });
+    await recoverArchivedCache(f.store, f.queue, f.session, () => undefined);
+    expect(codeOf(f.session.doc)).toBe("原文新增");
+    const { recoverContentDrafts } = await import("./recovery");
+    await recoverContentDrafts(f.store, f.session, f.queue, () => true);
+    expect(codeOf(f.session.doc)).toBe("后到的新源码");
+    await recoverArchivedCache(f.store, f.queue, f.session, () => undefined);
+    expect(codeOf(f.session.doc)).toBe("后到的新源码");
+    expect(f.state.hasPendingDrafts(f.session.info.id)).toBe(false);
+  });
   it("同份旧源码在两个独立缓存恢复后合并只保留一次输入", async () => {
     const f = await archivedInputs(),
       other = await forkCache(f),

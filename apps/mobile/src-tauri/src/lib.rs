@@ -386,6 +386,7 @@ pub fn run() {
             collaboration::collab_cache_read,
             collaboration::collab_cache_recovery_read,
             collaboration::collab_cache_adopt,
+            collaboration::collab_cache_promote,
             collaboration::collab_local_cache_preparation_page,
             collaboration::collab_cache_confirm_prepared,
             collaboration::collab_cache_discard,

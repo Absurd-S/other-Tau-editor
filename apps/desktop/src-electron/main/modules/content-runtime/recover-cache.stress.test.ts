@@ -17,6 +17,41 @@ import { promoteCacheDrafts } from "./promote-cache-drafts";
 
 afterEach(() => vi.restoreAllMocks());
 
+it.runIf(Boolean(process.env.TAU_CACHE_PROMOTION_PARITY))(
+  "原生与桌面识别同一份旧草稿的原字节指纹，跨宿主重开不重复交接",
+  async () => {
+    const root = process.env.TAU_CACHE_PROMOTION_PARITY;
+    if (!root) throw new Error("missing parity root");
+    for (const kind of ["native", "desktop"]) {
+      const store = new CollaborationLocalStore(join(root, kind));
+      try {
+        const entries = store.list();
+        expect(entries.length).toBeGreaterThan(0);
+        for (const info of entries) {
+          if (kind === "native") {
+            const records = store.db
+              .prepare(
+                "SELECT record_id,part_index,data FROM recovery_record_parts ORDER BY record_id,part_index"
+              )
+              .all();
+            expect(records.length).toBeGreaterThan(0);
+            expect(promoteCacheDrafts(store, info, () => undefined)).toBeUndefined();
+            expect(
+              store.db
+                .prepare(
+                  "SELECT record_id,part_index,data FROM recovery_record_parts ORDER BY record_id,part_index"
+                )
+                .all()
+            ).toEqual(records);
+          } else expect(typeof promoteCacheDrafts(store, info, () => undefined)).toBe("string");
+        }
+      } finally {
+        store.db.close();
+      }
+    }
+  }
+);
+
 it.runIf(Boolean(process.env.TAU_CACHE_DRAFT_PROMOTION_ROOT))(
   "真实活动缓存的旧草稿交接在提交失败丢确认和实际退出后保持原件",
   async () => {

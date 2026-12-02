@@ -21,6 +21,8 @@ use tauri::AppHandle;
 use crate::setting::resolve_app_dir;
 
 mod cache_adoption;
+mod cache_drafts;
+pub use cache_drafts::*;
 mod cache_recovery;
 pub use cache_adoption::*;
 mod cache_schema;
@@ -612,8 +614,9 @@ pub(crate) fn read_cache(
         .map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| e.to_string())?;
+    let (draft_revision, pending_drafts) = cache_drafts::observe(&conn, &document_id)?;
     Ok(
-        json!({"metadata":metadata,"state":base64::engine::general_purpose::STANDARD.encode(state),"updates":values,"revision":cache_revision(&conn,&document_id)?,"inputDrafts":drafts}),
+        json!({"metadata":metadata,"state":base64::engine::general_purpose::STANDARD.encode(state),"updates":values,"revision":cache_revision(&conn,&document_id)?,"inputDrafts":drafts,"draftRevision":draft_revision,"pendingDrafts":pending_drafts}),
     )
 }
 
@@ -623,13 +626,14 @@ fn discard_cache(
     document_id: &str,
     reason: &str,
 ) -> Result<(), String> {
-    discard_cache_with_revision(conn, document_id, reason, None)
+    discard_cache_with_revision(conn, document_id, reason, None, None)
 }
 fn discard_cache_with_revision(
     conn: &mut rusqlite::Connection,
     document_id: &str,
     reason: &str,
     expected: Option<&str>,
+    expected_drafts: Option<&str>,
 ) -> Result<(), String> {
     use rusqlite::OptionalExtension;
     let tx = conn
@@ -650,6 +654,9 @@ fn discard_cache_with_revision(
         if cache_revision(&tx, document_id)? != expected {
             return Err("COLLAB_CACHE_CONFLICT: 释放缓存前仍有新输入".into());
         }
+    }
+    if let Some(expected) = expected_drafts {
+        cache_drafts::assert_revision(&tx, document_id, expected)?;
     }
     cache_recovery::archive(&tx, document_id, reason)?;
     if let Ok(value) = serde_json::from_str::<Value>(&metadata) {
@@ -686,6 +693,7 @@ pub fn collab_cache_discard(
     document_id: String,
     reason: String,
     expected_revision: Option<String>,
+    expected_draft_revision: Option<String>,
 ) -> Result<(), String> {
     session_id(&document_id)?;
     let _lock = CACHE_WRITE_LOCK.lock().map_err(|_| "缓存保存锁不可用")?;
@@ -695,6 +703,7 @@ pub fn collab_cache_discard(
         &document_id,
         &reason.chars().take(200).collect::<String>(),
         expected_revision.as_deref(),
+        expected_draft_revision.as_deref(),
     )
 }
 
@@ -884,20 +893,22 @@ pub(crate) fn write_cache_snapshot(
     conn: &mut rusqlite::Connection,
     payload: SessionCacheWrite,
 ) -> Result<String, String> {
-    write_cache_snapshot_inner(conn, payload, None, false)
+    write_cache_snapshot_inner(conn, payload, None, false, None)
 }
 fn write_cache_snapshot_with_adoption(
     conn: &mut rusqlite::Connection,
     payload: SessionCacheWrite,
     adoption: Option<&cache_adoption::CacheAdoption>,
+    draft_revision: Option<&str>,
 ) -> Result<String, String> {
-    write_cache_snapshot_inner(conn, payload, adoption, true)
+    write_cache_snapshot_inner(conn, payload, adoption, true, draft_revision)
 }
 fn write_cache_snapshot_inner(
     conn: &mut rusqlite::Connection,
     payload: SessionCacheWrite,
     adoption: Option<&cache_adoption::CacheAdoption>,
     recovery: bool,
+    draft_revision: Option<&str>,
 ) -> Result<String, String> {
     let bytes = cache_bytes(&payload)?;
     let tx = conn
@@ -911,6 +922,9 @@ fn write_cache_snapshot_inner(
     }
     let metadata = cache_metadata(&tx, &payload)?;
     if recovery {
+        if let Some(expected) = draft_revision {
+            cache_drafts::assert_revision(&tx, &payload.document_id, expected)?;
+        }
         cache_adoption::assert_binding(&tx, &payload.metadata)?;
     }
     tx.execute("INSERT INTO sessions(id,metadata,state,state_hash) VALUES (?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata,state=excluded.state,state_hash=excluded.state_hash", rusqlite::params![payload.document_id,metadata,bytes,format!("{:x}",Sha256::digest(&bytes))]).map_err(|e| e.to_string())?;
@@ -1745,7 +1759,7 @@ fn save_input_draft(conn: &rusqlite::Connection, payload: InputDraft) -> Result<
             return Ok(());
         }
     }
-    conn.execute("INSERT INTO input_drafts VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11) ON CONFLICT(view_id,node_id,field) DO UPDATE SET value=excluded.value,revision=excluded.revision,sequence=excluded.sequence,applied=0,updated_at=excluded.updated_at",rusqlite::params![workspace,payload.document_id,payload.baseline_id,payload.epoch,payload.view_id,payload.node_id,payload.field,payload.value,payload.revision,payload.sequence,chrono::Utc::now().timestamp_millis()]).map_err(|e|e.to_string())?;
+    conn.execute("INSERT INTO input_drafts(workspace_id,document_id,baseline_id,epoch,view_id,node_id,field,value,revision,sequence,applied,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11) ON CONFLICT(view_id,node_id,field) DO UPDATE SET value=excluded.value,revision=excluded.revision,sequence=excluded.sequence,applied=0,updated_at=excluded.updated_at",rusqlite::params![workspace,payload.document_id,payload.baseline_id,payload.epoch,payload.view_id,payload.node_id,payload.field,payload.value,payload.revision,payload.sequence,chrono::Utc::now().timestamp_millis()]).map_err(|e|e.to_string())?;
     save_input_base(conn, &payload)?;
     Ok(())
 }

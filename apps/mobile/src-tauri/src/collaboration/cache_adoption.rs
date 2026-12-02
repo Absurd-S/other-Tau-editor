@@ -69,7 +69,17 @@ pub enum CacheRecoveryRead {
         id: String,
         after: String,
     },
-    Pending,
+    Pending {
+        document_id: Option<String>,
+    },
+    InputSequence {
+        document_id: String,
+        baseline_id: String,
+        epoch: i64,
+        view: String,
+        node: String,
+        field: String,
+    },
 }
 
 #[tauri::command]
@@ -116,7 +126,12 @@ fn material_error(reason: String) -> String {
 
 pub(super) fn read(conn: &Connection, payload: CacheRecoveryRead) -> Result<Value, String> {
     match payload {
-        CacheRecoveryRead::Pending=>conn.query_row("SELECT EXISTS(SELECT 1 FROM cache_recovery_batches WHERE status='pending' AND scope_kind='document') OR EXISTS(SELECT 1 FROM cache_recovery_adoptions)",[],|row|row.get::<_,bool>(0)).map(|value|json!(value)).map_err(sql),
+        CacheRecoveryRead::InputSequence{document_id,baseline_id,epoch,view,node,field} => {
+            for value in [&document_id,&baseline_id,&view,&node,&field] {session_id(value).map_err(corrupt)?;}
+            if epoch<0 {return Err(corrupt("草稿代次无效"));}
+            conn.query_row("SELECT sequence FROM input_drafts WHERE document_id=?1 AND baseline_id=?2 AND epoch=?3 AND view_id=?4 AND node_id=?5 AND field=?6",params![document_id,baseline_id,epoch,view,node,field],|row|row.get::<_,i64>(0)).optional().map(|value|json!(value.map(|v|v.to_string()))).map_err(sql)
+        },
+        CacheRecoveryRead::Pending{document_id}=>conn.query_row("SELECT EXISTS(SELECT 1 FROM cache_recovery_batches WHERE status='pending' AND scope_kind='document') OR EXISTS(SELECT 1 FROM cache_recovery_adoptions) OR EXISTS(SELECT 1 FROM input_drafts WHERE document_id=?1 AND applied=0) OR EXISTS(SELECT 1 FROM document_drafts WHERE document_id=?1 AND applied=0)",[document_id],|row|row.get::<_,bool>(0)).map(|value|json!(value)).map_err(sql),
         CacheRecoveryRead::Batches{after}=>{
             if after.len()>256{return Err(corrupt("批次游标过大"));}
             let mut query=conn.prepare("SELECT id FROM cache_recovery_batches WHERE status='pending' AND scope_kind='document' AND id>?1 ORDER BY id LIMIT 17").map_err(sql)?;
@@ -198,7 +213,7 @@ pub struct CacheAdoption {
     #[serde(default)]
     recovered_input: bool,
 }
-fn source_key(metadata: &Value) -> Result<String, String> {
+pub(super) fn source_key(metadata: &Value) -> Result<String, String> {
     let value = if metadata["mode"] == "local" {
         let source = &metadata["source"];
         if !source["librarySourceId"].is_string()
@@ -305,6 +320,7 @@ pub(super) fn commit(
 pub struct CacheAdoptionPayload {
     write: super::SessionCacheWrite,
     adoption: Option<CacheAdoption>,
+    draft_revision: Option<String>,
 }
 
 pub(super) fn write_scoped(
@@ -326,9 +342,19 @@ pub(super) fn write_scoped(
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(sql)?;
         crate::database::cache_adoption_scope(&tx, metadata)?;
-        super::write_cache_snapshot_with_adoption(cache, payload.write, payload.adoption.as_ref())
+        super::write_cache_snapshot_with_adoption(
+            cache,
+            payload.write,
+            payload.adoption.as_ref(),
+            payload.draft_revision.as_deref(),
+        )
     } else {
-        super::write_cache_snapshot_with_adoption(cache, payload.write, payload.adoption.as_ref())
+        super::write_cache_snapshot_with_adoption(
+            cache,
+            payload.write,
+            payload.adoption.as_ref(),
+            payload.draft_revision.as_deref(),
+        )
     }
 }
 
@@ -406,6 +432,7 @@ mod tests {
                 .as_bytes(),
         );
         CacheAdoptionPayload {
+            draft_revision: None,
             write: write(db, &[2, 3]),
             adoption: Some(CacheAdoption {
                 id,
@@ -589,7 +616,8 @@ mod tests {
             &mut db,
             metadata()["id"].as_str().unwrap(),
             "late input",
-            Some(&old)
+            Some(&old),
+            None
         )
         .unwrap_err()
         .contains("COLLAB_CACHE_CONFLICT"));
@@ -660,10 +688,12 @@ mod tests {
                 )
                 .map(|value| json!(value)),
                 "discard" => {
-                    super::super::discard_cache(
+                    super::super::discard_cache_with_revision(
                         &mut cache,
                         input["id"].as_str().ok_or("missing cache")?,
                         "native recovery port",
+                        input["expectedRevision"].as_str(),
+                        input["draftRevision"].as_str(),
                     )?;
                     Ok(Value::Null)
                 }
@@ -684,6 +714,23 @@ mod tests {
                     }
                     Ok(json!(value))
                 }
+                "promote" => {
+                    let value = super::super::cache_drafts::promote_scoped(
+                        main.as_mut(),
+                        &mut cache,
+                        serde_json::from_value(input["payload"].clone())
+                            .map_err(|e| e.to_string())?,
+                    )?;
+                    if input["crashAfter"] == true {
+                        std::fs::write(
+                            directory.join("writer-killed.json"),
+                            "{\"phase\":\"promotion-after-commit\"}",
+                        )
+                        .map_err(|e| e.to_string())?;
+                        std::process::exit(88);
+                    }
+                    Ok(json!(value))
+                }
                 "input" => {
                     let tx = cache
                         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -698,13 +745,19 @@ mod tests {
                 }
                 "crashBefore" => {
                     let marker = directory.join("writer-killed.json");
+                    let promotion = input["phase"] == "promotion";
+                    let phase = if promotion {
+                        "promotion-before-commit"
+                    } else {
+                        "adoption-before-commit"
+                    };
                     cache
                         .create_scalar_function(
                             "adoption_crash",
                             0,
                             rusqlite::functions::FunctionFlags::SQLITE_UTF8,
                             move |_| {
-                                std::fs::write(&marker, "{\"phase\":\"adoption-before-commit\"}")
+                                std::fs::write(&marker, json!({"phase":phase}).to_string())
                                     .unwrap();
                                 std::process::exit(89);
                                 #[allow(unreachable_code)]
@@ -712,7 +765,12 @@ mod tests {
                             },
                         )
                         .map_err(sql)?;
-                    cache.execute_batch("CREATE TEMP TRIGGER crash_adoption BEFORE INSERT ON cache_recovery_adoption_materials BEGIN SELECT adoption_crash();END;").map_err(sql)?;
+                    let table = if promotion {
+                        "cache_recovery_drafts"
+                    } else {
+                        "cache_recovery_adoption_materials"
+                    };
+                    cache.execute_batch(&format!("CREATE TEMP TRIGGER crash_adoption BEFORE INSERT ON {table} BEGIN SELECT adoption_crash();END;")).map_err(sql)?;
                     Ok(Value::Null)
                 }
                 "mainSQL" => {

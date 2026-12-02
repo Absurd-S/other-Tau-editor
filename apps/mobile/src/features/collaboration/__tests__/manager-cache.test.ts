@@ -767,7 +767,22 @@ it("源码草稿随实际增量确认，保存失败不清理未确认输入", a
     true
   );
   const state = bytesToBase64(Y.encodeStateAsUpdate(doc));
-  io.read.mockResolvedValue({ metadata: info, state, updates: [], revision: "cache-revision" });
+  io.read.mockResolvedValue({
+    metadata: info,
+    state,
+    updates: [],
+    revision: "cache-revision",
+    inputDrafts: [
+      {
+        viewId: "retired-view",
+        nodeId: "source",
+        field: "code",
+        value: "A",
+        revision: "old",
+        sequence: 4,
+      },
+    ],
+  });
   io.remote.mockResolvedValue({ state });
   io.draft.mockResolvedValue(undefined);
   const session = await manager.createSession(info),
@@ -781,6 +796,7 @@ it("源码草稿随实际增量确认，保存失败不清理未确认输入", a
     sequence: 1,
   };
   try {
+    expect(session.inputDrafts.size).toBe(0);
     await collaborationManager.preserveInputDraft("doc", draft);
     tree.textField("source", "code").insert(1, "B");
     await collaborationManager.flushCache("doc");
