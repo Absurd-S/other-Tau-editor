@@ -29,4 +29,4 @@ CREATE TABLE IF NOT EXISTS node_views (
         state BLOB NOT NULL,digest TEXT NOT NULL,sequence INTEGER NOT NULL,applied INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS document_drafts_document ON document_drafts(document_id,baseline_id,epoch,applied);
-CREATE UNIQUE INDEX IF NOT EXISTS updates_hash ON updates(document_id,hash) WHERE hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS updates_hash ON updates(document_id,hash) WHERE hash IS NOT NULL;

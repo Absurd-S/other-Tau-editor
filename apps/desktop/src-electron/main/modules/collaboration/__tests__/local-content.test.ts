@@ -1,5 +1,6 @@
 import { createTestDocument } from "@tau/collaboration/src/testing/node-document";
 import { BUILTIN_CONTENT_RESOURCES } from "@tau/db-schema/content-resources";
+import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -47,7 +48,7 @@ const temporary = () => {
 };
 
 describe("通用内容和本地恢复", () => {
-  it("本地缓存带版本，离线增量跨重启恢复，未知新版本备份后重建", async () => {
+  it("本地缓存带版本，离线增量跨重启恢复，未知新版本保留原件", async () => {
     const directory = temporary();
     const store = new CollaborationLocalStore(directory);
     const doc = await createTestDocument(
@@ -81,12 +82,10 @@ describe("通用内容和本地恢复", () => {
     const loaded = restored.load(session.id);
     expect(loaded.doc.getText("title").toString()).toBe("离线初始");
     loaded.doc.destroy();
-    // 较新版本写入的缓存同样备份后新建：缓存可按服务器重建，不阻断旧客户端使用
-    restored.db.pragma("user_version=4");
+    // 未确认离线输入不能在版本不符时被空缓存替代。
+    restored.db.pragma("user_version=99");
     restored.db.close();
-    const rebuilt = new CollaborationLocalStore(directory);
-    expect(rebuilt.list()).toEqual([]);
-    rebuilt.db.close();
+    expect(() => new CollaborationLocalStore(directory)).toThrow("COLLAB_CACHE_UPGRADE_REQUIRED");
   });
 
   it("另存资源移动到独立资源目录，删除会话缓存后副本仍可读取", async () => {
@@ -119,7 +118,11 @@ describe("通用内容和本地恢复", () => {
     );
     store.remove(documentId);
     rmSync(folder, { recursive: true, force: true });
-    const localPath = value.content[0].url as string;
+    const localPath = resolveLibraryResourcePath(value.content[0].url as string, {
+      directory,
+      home: tmpdir(),
+      locationId: "fixture",
+    });
     expect(existsSync(localPath)).toBe(true);
     expect(readFileSync(localPath, "utf8")).toBe("PNG-FIXTURE");
     expect(localPath).toContain(join("resources", "collaboration"));
@@ -143,7 +146,7 @@ describe("结束共享残留的重新发起判定", () => {
   });
 });
 
-it("旧缓存版本备份后新建，不阻断协作启动", () => {
+it("旧缓存版本原位升级保留设备身份", () => {
   const directory = temporary();
   const store = new CollaborationLocalStore(directory);
   store.set("identity:https://collab.example", "device");

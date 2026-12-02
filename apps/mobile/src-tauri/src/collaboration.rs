@@ -20,6 +20,7 @@ use tauri::AppHandle;
 
 use crate::setting::resolve_app_dir;
 
+mod cache_schema;
 pub(crate) mod local_preparation;
 pub use local_preparation::*;
 
@@ -482,118 +483,14 @@ pub fn collab_recovery(
     update_recovery(&mut session_store(&app)?, &document_id, &action)
 }
 
-/// 协作缓存可重建：文件版本不是当前格式（含较新版本写入）时整体移入 discarded/ 后新建，不阻断协作。
 fn open_session_store(directory: &std::path::Path) -> Result<rusqlite::Connection, String> {
     let path = directory.join("collaboration.db");
-    let conn =
+    let mut conn =
         rusqlite::Connection::open(&path).map_err(|e| format!("COLLAB_CACHE_FAILED: {e}"))?;
-    let version: i64 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap_or(-1);
-    let existing: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(true);
-    let mut settings = Vec::<(String, String)>::new();
-    let mut resources = Vec::<(String, String, String, String, String, i64)>::new();
-    let conn = if existing && version != 2 {
-        settings = conn
-            .prepare("SELECT key,value FROM settings")
-            .and_then(|mut query| {
-                query
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .unwrap_or_default();
-        let metadata = conn
-            .prepare("SELECT metadata FROM sessions")
-            .and_then(|mut query| {
-                query
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .unwrap_or_default();
-        for value in metadata
-            .into_iter()
-            .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .filter_map(|value| recovery_metadata(&value))
-        {
-            if let Some(id) = value["id"].as_str() {
-                let key = format!("session-recovery:{id}");
-                if !settings.iter().any(|(existing, _)| existing == &key) {
-                    settings.push((key, value.to_string()));
-                }
-            }
-        }
-        resources = conn
-            .prepare("SELECT id,document_id,name,mime,path,uploaded FROM resources")
-            .and_then(|mut query| {
-                query
-                    .query_map([], |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                        ))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .unwrap_or_default();
-        drop(conn);
-        let discarded = directory.join("discarded");
-        fs::create_dir_all(&discarded).map_err(|e| format!("COLLAB_CACHE_FAILED: {e}"))?;
-        let stamp = chrono::Local::now().format("%Y-%m-%d-%H-%M-%S");
-        for suffix in ["", "-wal", "-shm"] {
-            let source = directory.join(format!("collaboration.db{suffix}"));
-            if source.exists() {
-                fs::rename(
-                    &source,
-                    discarded.join(format!(
-                        "{stamp}-version-{version}-collaboration.db{suffix}"
-                    )),
-                )
-                .map_err(|e| format!("COLLAB_CACHE_FAILED: 备份旧协作缓存失败: {e}"))?;
-            }
-        }
-        crate::logger::warn(format!(
-            "[collaboration] 协作缓存版本 {version} 不是当前格式，已备份到 discarded/ 后重建"
-        ));
-        rusqlite::Connection::open(&path).map_err(|e| format!("COLLAB_CACHE_FAILED: {e}"))?
-    } else {
-        conn
-    };
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(|e| e.to_string())?;
-    conn.pragma_update(None, "synchronous", "FULL")
-        .map_err(|e| e.to_string())?;
-    conn.execute_batch(include_str!(
-        "../../../../packages/db-schema/schema/collaboration.sql"
-    ))
-    .map_err(|e| e.to_string())?;
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    crate::content_history::prepare(&tx).map_err(|error| error.to_string())?;
-    for (key, value) in settings {
-        tx.execute(
-            "INSERT OR IGNORE INTO settings(key,value) VALUES (?1,?2)",
-            rusqlite::params![key, value],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    for (id, document, name, mime, path, uploaded) in resources {
-        tx.execute("INSERT OR IGNORE INTO resources(id,document_id,name,mime,path,uploaded) VALUES (?1,?2,?3,?4,?5,?6)", rusqlite::params![id,document,name,mime,path,uploaded])
-            .map_err(|e| e.to_string())?;
-    }
-    tx.commit().map_err(|e| e.to_string())?;
-    conn.pragma_update(None, "user_version", 2)
-        .map_err(|e| e.to_string())?;
+    cache_schema::prepare(&mut conn)?;
     Ok(conn)
 }
+
 fn session_id(id: &str) -> Result<(), String> {
     if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
         return Err("COLLAB_CACHE_ID: 文档身份无效".into());
@@ -1123,12 +1020,12 @@ pub(crate) fn write_cache_update(
     if !bytes.is_empty() {
         let appended = tx
             .execute(
-                "INSERT OR IGNORE INTO updates(document_id,state,hash) VALUES (?1,?2,?3)",
-                rusqlite::params![
-                    payload.document_id,
-                    bytes,
-                    format!("{:x}", Sha256::digest(&bytes))
-                ],
+                cache_schema::APPEND_UPDATE,
+                rusqlite::named_params! {
+                    ":document": payload.document_id,
+                    ":state": bytes,
+                    ":hash": format!("{:x}", Sha256::digest(&bytes))
+                },
             )
             .map_err(|e| e.to_string())?;
         if appended != 0 {
@@ -1617,7 +1514,7 @@ mod cache_tests {
         fs::remove_dir_all(&directory).unwrap();
     }
     #[test]
-    fn unexpected_cache_version_is_backed_up_and_recreated() {
+    fn newer_cache_version_preserves_original_unconfirmed_material() {
         let directory = std::env::temp_dir().join(format!("tau-collab-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();
         {
@@ -1633,39 +1530,13 @@ mod cache_tests {
                 "source":{"librarySourceId":"original-library","contentDocumentId":"body","projectionRevision":"observed"}
             }).to_string()]).unwrap();
         }
-        let mut db = open_session_store(&directory).unwrap();
-        assert_eq!(
-            read_recovery(&db, "doc").unwrap().unwrap()["source"]["projectionRevision"],
-            "observed"
-        );
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM resources", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            db.query_row(
-                "SELECT value FROM settings WHERE key='owner-image:doc:asset'",
-                [],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
-            "https://owner.test/image.png"
-        );
-        write_cache_snapshot(&mut db, payload(&[1], None)).unwrap();
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            2
-        );
-        assert!(fs::read_dir(directory.join("discarded"))
-            .unwrap()
-            .any(|entry| entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains("version-9")));
-        drop(db);
+        let path = directory.join("collaboration.db");
+        let original = fs::read(&path).unwrap();
+        assert!(open_session_store(&directory)
+            .unwrap_err()
+            .contains("COLLAB_CACHE_UPGRADE_REQUIRED"));
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert!(!directory.join("discarded").exists());
         fs::remove_dir_all(&directory).unwrap();
     }
     #[test]

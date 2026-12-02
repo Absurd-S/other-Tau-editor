@@ -1,16 +1,12 @@
-import cacheSchema from "@tau/db-schema/schema/collaboration.sql?raw";
+import appendUpdate from "@tau/db-schema/schema/collaboration-update.sql?raw";
 import Database from "better-sqlite3";
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import * as Y from "yjs";
-import {
-  documentHistorySchema,
-  type CollaborationSession,
-  type DocumentHistoryStore,
-} from "@tau/collaboration";
+import { type CollaborationSession, type DocumentHistoryStore } from "@tau/collaboration";
 import { sqliteDocumentHistory } from "../content-runtime/closed-content-history";
-import type { ResourceRow } from "./asset-service";
+import { prepareCollaborationCache } from "./cache-schema";
 import { writeContentSaveLog, contentSaveError } from "./persistence-diagnostics";
 
 export class CollaborationLocalStore {
@@ -18,72 +14,18 @@ export class CollaborationLocalStore {
   readonly history: DocumentHistoryStore;
   constructor(
     private readonly directory: string,
-    private readonly filename = "collaboration.db"
+    filename = "collaboration.db"
   ) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const path = join(directory, filename);
     this.db = new Database(path);
     try {
-      const version = Number(this.db.pragma("user_version", { simple: true }));
-      const existing = this.db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'")
-        .get();
-      if (existing && version !== 3) this.db = this.rebuild(path, version);
-      this.db.pragma("journal_mode = WAL");
-      this.db.pragma("synchronous = FULL");
-      this.db.transaction(() => {
-        this.db.exec(cacheSchema);
-        this.db.exec(documentHistorySchema);
-        this.db.pragma("user_version=3");
-      })();
+      prepareCollaborationCache(this.db);
     } catch (failure) {
       if (this.db.open) this.db.close();
       throw failure;
     }
     this.history = sqliteDocumentHistory(this.db);
-  }
-  /**
-   * 缓存文件不是当前格式（含较新版本写入）：整份移入 discarded/ 后新建，不阻断协作。
-   * settings 里有设备身份与共享绑定，能读出的键值迁进新库；正文缓存随后按服务器或主库重建。
-   */
-  private rebuild(path: string, version: number): Database.Database {
-    let settings: { key: string; value: string }[] = [];
-    let resources: ResourceRow[] = [];
-    try {
-      settings = this.db.prepare("SELECT key,value FROM settings").all() as typeof settings;
-    } catch {
-      // 读不出的 settings 随原文件一起备份
-    }
-    try {
-      resources = this.db
-        .prepare("SELECT id,document_id,name,mime,path,uploaded FROM resources")
-        .all() as ResourceRow[];
-    } catch {
-      // 读不出的资源清单保留在原文件备份中。
-    }
-    this.db.close();
-    const discarded = join(this.directory, "discarded");
-    mkdirSync(discarded, { recursive: true, mode: 0o700 });
-    const stamp = `${Date.now()}-version-${version}`;
-    // 重建后共享正文需要重新同步，用户会以为内容变旧或丢失
-    console.warn(
-      `[collab-cache] 缓存格式与当前版本不符，原文件移入 discarded 后重建: version=${version}, settings=${settings.length}, resources=${resources.length}, file=${stamp}-${this.filename}`
-    );
-    for (const suffix of ["", "-wal", "-shm"])
-      if (existsSync(path + suffix))
-        renameSync(path + suffix, join(discarded, `${stamp}-${this.filename}${suffix}`));
-    const db = new Database(path);
-    db.exec(cacheSchema);
-    const insert = db.prepare("INSERT OR IGNORE INTO settings VALUES (?,?)");
-    const insertResource = db.prepare("INSERT OR IGNORE INTO resources VALUES (?,?,?,?,?,?)");
-    db.transaction(() => {
-      for (const row of settings)
-        if (typeof row.key === "string" && typeof row.value === "string")
-          insert.run(row.key, row.value);
-      for (const row of resources)
-        insertResource.run(row.id, row.document_id, row.name, row.mime, row.path, row.uploaded);
-    })();
-    return db;
   }
   get<T>(key: string, fallback: T): T {
     const row = this.db.prepare("SELECT value FROM settings WHERE key=?").get(key) as
@@ -195,8 +137,8 @@ export class CollaborationLocalStore {
     if (!this.db.prepare("SELECT 1 FROM sessions WHERE id=?").get(id))
       throw new Error("协作缓存会话已失效，尚未保存编辑");
     this.db
-      .prepare("INSERT OR IGNORE INTO updates(document_id,state,hash) VALUES (?,?,?)")
-      .run(id, Buffer.from(update), digest(update));
+      .prepare(appendUpdate)
+      .run({ document: id, state: Buffer.from(update), hash: digest(update) });
   }
   compact(id: string, doc: Y.Doc) {
     const started = performance.now();
