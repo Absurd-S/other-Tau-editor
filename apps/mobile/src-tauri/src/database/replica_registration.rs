@@ -268,6 +268,24 @@ pub(crate) fn observe(
 }
 
 #[tauri::command]
+pub async fn replica_pdf_annotations(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: super::pdf_preparation::AnnotationRequest,
+) -> Result<Value, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = super::open_active_database(&app)?;
+        if db.database_name() != payload.scope.database {
+            return Err("DATABASE_REPLACED: 原 PDF 资料库已切换".into());
+        }
+        super::pdf_preparation::annotations(&db, &payload)
+    })
+    .await
+    .map_err(|_| "PDF 批注准备中断，原材料保留".to_string())?
+}
+
+#[tauri::command]
 pub async fn replica_registration_prepare(
     app: AppHandle,
     window: WebviewWindow,
@@ -442,6 +460,133 @@ mod tests {
             )
             .unwrap(),
             9007199254740993
+        );
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_annotations_archive_and_update_together_with_stable_keys_and_original_queue_protection(
+    ) {
+        let (root, db) = registration_fixture();
+        db.execute_batch("INSERT INTO library_identity VALUES(1,'pdf-source','base',NULL,1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1)").unwrap();
+        for id in 1..=18 {
+            db.execute("INSERT INTO pdf_annotations(id,create_time,update_time,pdf_id,page_num,annotation_payload,notes,color)VALUES(?1,9007199254740995,2,7,0,'{\"id\":\"old-engine\"}','[]',x'00FF80')", [id]).unwrap();
+        }
+        db.execute_batch("UPDATE pdf_annotations SET notes=CAST(x'FF0080' AS TEXT) WHERE id=18")
+            .unwrap();
+        let request = |value: Value| {
+            serde_json::from_value::<super::super::pdf_preparation::AnnotationRequest>(value)
+                .unwrap()
+        };
+        let scope = json!({"database":"original.db","generation":"original-generation"});
+        let page =
+            super::super::pdf_preparation::annotations(&db, &request(json!({"scope":scope})))
+                .unwrap();
+        assert_eq!(page["rows"].as_array().unwrap().len(), 16);
+        let next = super::super::pdf_preparation::annotations(
+            &db,
+            &request(json!({"scope":scope,"after":"16"})),
+        )
+        .unwrap();
+        assert_eq!(next["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(next["rows"][1]["invalid"], 1);
+        let row = &page["rows"][0];
+        let commit = json!({"scope":scope,"commit":{"id":row["id"],"source":page["source"],"fingerprint":row["fingerprint"],"value":{"annotationKey":"stable-original","notes":"[]","areaData":null}}});
+        db.execute_batch("CREATE TEMP TRIGGER reject_annotation BEFORE UPDATE ON pdf_annotations BEGIN SELECT RAISE(ABORT,'annotation archive rollback');END").unwrap();
+        assert!(
+            super::super::pdf_preparation::annotations(&db, &request(commit.clone()))
+                .unwrap_err()
+                .contains("annotation archive rollback")
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM recovery_records", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(db
+            .query_row(
+                "SELECT annotation_key FROM pdf_annotations WHERE id=1",
+                [],
+                |r| r.get::<_, Option<String>>(0)
+            )
+            .unwrap()
+            .is_none());
+        db.execute_batch("DROP TRIGGER reject_annotation").unwrap();
+        super::super::pdf_preparation::annotations(&db, &request(commit)).unwrap();
+        let archive = super::super::recovery_rows::RecoveryRowStore::new(
+            &db,
+            "pdf-source",
+            &["pdf_annotations"],
+        )
+        .unwrap();
+        let original: String = db
+            .query_row("SELECT id FROM recovery_records", [], |r| r.get(0))
+            .unwrap();
+        archive.verify(&original).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT create_time FROM pdf_annotations WHERE id=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            9007199254740995
+        );
+        assert_eq!(
+            db.query_row("SELECT color FROM pdf_annotations WHERE id=1", [], |r| r
+                .get::<_, Vec<u8>>(0))
+                .unwrap(),
+            vec![0, 255, 128]
+        );
+        let page =
+            super::super::pdf_preparation::annotations(&db, &request(json!({"scope":scope})))
+                .unwrap();
+        let commit = json!({"scope":scope,"commit":{"id":"1","source":"pdf-source","fingerprint":page["rows"][0]["fingerprint"],"value":{"annotationKey":"stable-original","notes":"[]","areaData":null}}});
+        super::super::pdf_preparation::annotations(&db, &request(commit.clone())).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM recovery_records", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        db.execute(
+            "UPDATE pdf_annotations SET notes='[{\"id\":\"concurrent\"}]' WHERE id=1",
+            [],
+        )
+        .unwrap();
+        assert!(
+            super::super::pdf_preparation::annotations(&db, &request(commit))
+                .unwrap_err()
+                .contains("原行或来源已变化")
+        );
+        assert!(super::super::pdf_preparation::annotations(
+            &db,
+            &request(json!({"scope":{"database":"original.db","generation":"replaced"}}))
+        )
+        .unwrap_err()
+        .contains("DATABASE_REPLACED"));
+        super::super::pdf_preparation::annotations(&db, &request(json!({"scope":scope,"commit":{"id":"18","source":"pdf-source","fingerprint":next["rows"][1]["fingerprint"],"reason":"invalid-pdf-annotation"}}))).unwrap();
+        let preserved: String = db
+            .query_row(
+                "SELECT id FROM recovery_records WHERE component_id='pdf_annotations:18'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        archive.verify(&preserved).unwrap();
+        db.execute_batch("CREATE TABLE replica_unknown_queue(payload BLOB);INSERT INTO replica_unknown_queue VALUES(x'00FF80')").unwrap();
+        assert!(
+            super::super::pdf_preparation::annotations(&db, &request(json!({"scope":scope})))
+                .unwrap_err()
+                .contains("显式迁移")
+        );
+        assert_eq!(
+            db.query_row("SELECT payload FROM replica_unknown_queue", [], |r| r
+                .get::<_, Vec<u8>>(0))
+                .unwrap(),
+            vec![0, 255, 128]
         );
         drop(db);
         fs::remove_dir_all(root).unwrap();

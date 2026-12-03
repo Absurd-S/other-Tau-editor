@@ -46,6 +46,10 @@ import { Loading, cn, toast } from "@tau/ui";
 import { searchPdfContent, showInFolder } from "@/commands";
 import { useFindOwner } from "@/components/GlobalFindBar/findOwner";
 import { uploadResource } from "@/hooks/useUploadResource";
+import { readLibraryFileContext } from "@/commands/library-storage";
+import { readBinaryFile } from "@/commands/file";
+import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
+import type { LibraryFileContext } from "@/commands/contracts/library-storage";
 import { useOverlayDismiss } from "@/page/PageProvider";
 import { isEditableTarget } from "@tau/ui";
 import type { EHighlightColor, Pdf, PdfAnnotation, PdfSearchResult } from "@/types";
@@ -134,8 +138,19 @@ function waitTask<T>(task: {
 
 type SearchTask = ReturnType<PdfEngine["searchAllPages"]>;
 
-async function uploadBlob(blob: Blob, name: string): Promise<string> {
-  const url = await uploadResource(new File([blob], name, { type: blob.type || "image/png" }));
+const captureCommands = { readLibraryFileContext, readBinaryFile };
+
+async function uploadBlob(
+  blob: Blob,
+  name: string,
+  readContext: () => Promise<LibraryFileContext>
+): Promise<string> {
+  const context = await readContext();
+  const url = await uploadResource(
+    new File([blob], name, { type: blob.type || "image/png" }),
+    undefined,
+    context
+  );
   if (!url) throw new Error("上传未返回地址");
   return url;
 }
@@ -164,6 +179,7 @@ export function ReaderLayout({
   onOpenChat,
 }: ReaderLayoutProps) {
   usePdfI18n();
+  const { commands: files } = useDatabaseCommands(captureCommands, mainDbName);
 
   const prefs = useReaderPrefs();
   const annotations = useReaderAnnotations(pdf.id);
@@ -649,7 +665,11 @@ export function ReaderLayout({
       setOverlay(null);
       void (async () => {
         try {
-          const captureUrl = await uploadBlob(newArea.blob, `pdf-capture-${Date.now()}.png`);
+          const captureUrl = await uploadBlob(
+            newArea.blob,
+            `pdf-capture-${Date.now()}.png`,
+            files.readLibraryFileContext
+          );
           const { origin, size } = newArea.rect;
           await annotations.createArea(
             {
@@ -670,7 +690,11 @@ export function ReaderLayout({
       setOverlay(null);
       void (async () => {
         try {
-          const imageUrl = await uploadBlob(newArea.blob, `pdf-capture-${Date.now()}.png`);
+          const imageUrl = await uploadBlob(
+            newArea.blob,
+            `pdf-capture-${Date.now()}.png`,
+            files.readLibraryFileContext
+          );
           askWith({ kind: "area", pageNumber: newArea.pageIndex + 1, text: "", imageUrl });
         } catch (error) {
           console.error("[pdf-reader] 截图上传失败", error);
@@ -707,8 +731,13 @@ export function ReaderLayout({
       if (isRecord(target) && target.type === "area") {
         const url = target.areaData?.captureUrl;
         if (!url) return;
-        void fetch(url)
-          .then(res => res.blob())
+        void (
+          url.startsWith("tau-resource:")
+            ? files
+                .readBinaryFile(url)
+                .then(bytes => new Blob([Uint8Array.from(bytes).buffer], { type: "image/png" }))
+            : fetch(url).then(res => res.blob())
+        )
           .then(copyImage)
           .then(() => toast.success(pdfText("feedback.imageCopied")))
           .catch(() => toast.error(pdfText("feedback.imageCopyFailed")));

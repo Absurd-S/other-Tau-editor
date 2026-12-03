@@ -22,6 +22,53 @@ impl Drop for Directory {
 fn check() -> Result<(), String> {
     Ok(())
 }
+
+#[tokio::test]
+async fn remote_source_preserves_complete_bytes_and_discards_truncated_or_cancelled_inputs() {
+    use std::io::{Read, Write};
+    let dir = Directory::new();
+    let bytes = [137, 80, 78, 71, 0, 255, 128];
+    for mode in 0..3 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/source", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 2048]);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                if mode == 1 { 100 } else { bytes.len() }
+            )
+            .unwrap();
+            stream.write_all(&bytes).unwrap();
+        });
+        let calls = Cell::new(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            if mode == 2 && calls.get() >= 2 {
+                return Err("fixture scope replaced".to_string());
+            }
+            Ok(())
+        };
+        let result =
+            library_resources::archive_remote(&url, &dir.0.join("resources"), &check).await;
+        server.join().unwrap();
+        if mode == 0 {
+            let input = result.unwrap();
+            assert_eq!(fs::read(&input.path).unwrap(), bytes);
+            let manifest = import(&dir.0.join("cache"), &input.path, &|| Ok(())).unwrap();
+            assert_eq!(
+                fs::read(file_path(&dir.0.join("cache"), &manifest)).unwrap(),
+                bytes
+            );
+            drop(input);
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(fs::read_dir(dir.0.join("resources")).unwrap().count(), 0);
+    }
+}
+
 fn db() -> (Connection, ResourceScope) {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(include_str!(

@@ -66,6 +66,7 @@ import {
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 
 const stores: LocalSecrets[] = [],
   directories: string[] = [];
@@ -137,7 +138,7 @@ function fixture(persistent?: string) {
   };
 }
 
-it("普通登记先保全旧孤立与损坏书签，门禁或事务拒绝不丢原行，未知队列不被接管", async () => {
+it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事务拒绝不丢原行，未知队列不被接管", async () => {
   const f = fixture(),
     secrets = f.open(),
     db = new Database(join(f.directory, "pdf-source.db"));
@@ -146,6 +147,10 @@ it("普通登记先保全旧孤立与损坏书签，门禁或事务拒绝不丢�
     db.exec(
       "INSERT INTO library_identity VALUES(1,'pdf-source','base',NULL,1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1);INSERT INTO pdf_bookmarks VALUES(1,1,2,7,'{\"title\":\"valid\"}'),(2,3,4,999,'{\"title\":\"orphan\"}'),(3,5,6,7,CAST(x'FF0080' AS TEXT))"
     );
+    db.exec(
+      "INSERT INTO pdf_annotations(id,create_time,update_time,pdf_id,page_num,annotation_payload,notes)VALUES(8,9007199254740993,2,7,0,'{\"id\":\"old-engine\"}','[]')"
+    );
+    const originalAnnotation = db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get();
     const raw = () =>
         db
           .prepare(
@@ -164,22 +169,29 @@ it("普通登记先保全旧孤立与损坏书签，门禁或事务拒绝不丢�
       MainReplicationNotReady
     );
     expect(raw()).toEqual(before);
+    expect(db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get()).toEqual(
+      originalAnnotation
+    );
     const selected = new Set([
         "library_identity",
+        "entity_identities",
         "pdfs",
         "pdf_bookmarks",
+        "pdf_annotations",
         "resource_blobs",
         "recovery_records",
         "recovery_record_parts",
       ]),
       policies = (catalog: readonly TableDefinition[]) => {
         const audit = auditMainReplicationCatalog(catalog);
-        return Object.fromEntries(
-          catalog.map(table => [
-            table.name,
-            selected.has(table.name) ? audit.policies[table.name] : { scope: "local" },
-          ])
-        ) as Record<string, TablePolicy>;
+        return {
+          ...noteValidationPolicies(catalog, false, true),
+          ...Object.fromEntries(
+            [...selected]
+              .filter(name => name !== "entity_identities")
+              .map(name => [name, audit.policies[name]])
+          ),
+        };
       };
     db.exec(
       "CREATE TEMP TRIGGER reject_bookmark_prepare BEFORE DELETE ON pdf_bookmarks BEGIN SELECT RAISE(ABORT,'bookmark archive rollback');END"
@@ -194,7 +206,9 @@ it("普通登记先保全旧孤立与损坏书签，门禁或事务拒绝不丢�
     const registered = await requestDesktopReplicaRegistration({ ...input, policies }),
       archive = new RecoveryRowStore(db, "pdf-source", new Set(["pdf_bookmarks"]));
     const originals = db
-      .prepare("SELECT id,component_id FROM recovery_records ORDER BY component_id")
+      .prepare(
+        "SELECT id,component_id FROM recovery_records WHERE table_name='pdf_bookmarks' ORDER BY component_id"
+      )
       .all() as { id: string; component_id: string }[];
     expect(originals.map(record => record.component_id)).toEqual([
       "pdf_bookmarks:2",
@@ -212,11 +226,18 @@ it("普通登记先保全旧孤立与损坏书签，门禁或事务拒绝不丢�
       expect(value).toEqual({ type: "text", bytes: new Uint8Array(original.payload) });
     }
     expect(raw()).toEqual(before.slice(0, 1));
+    const annotation = db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get();
+    expect(annotation).toEqual({
+      ...(originalAnnotation as object),
+      annotation_key: "legacy-pdf-annotation:pdf-source:8",
+    });
+    const retainedCount = db.prepare("SELECT count(*) FROM recovery_records").pluck().get();
     expect((await requestDesktopReplicaRegistration({ ...input, policies })).actor).toBe(
       registered.actor
     );
-    expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(
-      originals.length
+    expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(retainedCount);
+    expect(db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get()).toEqual(
+      annotation
     );
     db.exec(
       "INSERT INTO pdf_bookmarks VALUES(4,1,2,999,'{\"title\":\"queued\"}');CREATE TABLE replica_unknown_queue(payload BLOB);INSERT INTO replica_unknown_queue VALUES(x'00FF80')"

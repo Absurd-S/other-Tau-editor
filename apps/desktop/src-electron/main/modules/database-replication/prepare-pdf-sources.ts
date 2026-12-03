@@ -4,6 +4,13 @@ import { RecoveryRowStore } from "./recovery-rows";
 import { prepareReplicaFileSource } from "./resource-source";
 import { quoteIdentifier } from "@tau/database-replication/catalog";
 import pendingBookmarks from "@tau/db-schema/src/replication/pdf-bookmarks-pending.sql?raw";
+import annotationPage from "@tau/db-schema/src/replication/pdf-annotations-page.sql?raw";
+import {
+  prepareLegacyPdfAnnotation,
+  type LegacyPdfAnnotation,
+  type PdfAnnotationPreparation,
+} from "@tau/database-replication/main/pdf-annotations";
+import { setImmediate } from "node:timers/promises";
 
 function preparationCheck(db: Database.Database, source: string, scope: () => void) {
   return () => {
@@ -26,6 +33,92 @@ function preparationCheck(db: Database.Database, source: string, scope: () => vo
     if (db.prepare("SELECT source_id FROM library_identity WHERE id=1").pluck().get() !== source)
       throw new Error("PDF 资源来源已变化，原资料保留");
   };
+}
+
+export async function prepareLegacyPdfAnnotations(
+  db: Database.Database,
+  input: { readonly source: string; readonly access: PdfAnnotationPreparation }
+): Promise<{ prepared: number; recovered: number }> {
+  if (db.inTransaction) throw new Error("PDF 批注准备不能持有业务写锁");
+  const check = preparationCheck(db, input.source, input.access.check);
+  const archive = new RecoveryRowStore(db, input.source, new Set(["pdf_annotations"]));
+  let after: string | null = null,
+    prepared = 0,
+    recovered = 0;
+  while (true) {
+    const rows = db.transaction(() => {
+      check();
+      return (
+        db.prepare(annotationPage).all({ after, limit: 16 }) as Omit<
+          LegacyPdfAnnotation,
+          "fingerprint"
+        >[]
+      ).map(raw => {
+        const row = { ...raw };
+        for (const key of ["annotationKey", "annotation", "notes", "areaData"] as const) {
+          try {
+            row[key] =
+              raw[key] === null
+                ? null
+                : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+                    raw[key] as unknown as Uint8Array
+                  );
+          } catch {
+            row[key] = null;
+            Object.assign(row, { invalid: 1 });
+          }
+        }
+        return {
+          ...row,
+          fingerprint: archive.fingerprint({ table: "pdf_annotations", key: [BigInt(row.id)] }),
+        };
+      });
+    })();
+    if (!rows.length) return { prepared, recovered };
+    for (const row of rows) {
+      const ref = { table: "pdf_annotations", key: [BigInt(row.id)] };
+      const current = () => {
+        check();
+        if (db.transaction(() => archive.fingerprint(ref))() !== row.fingerprint)
+          throw new Error("PDF 批注准备期间原行已变化，请重新读取后重试");
+      };
+      const result = await prepareLegacyPdfAnnotation(row, input.source, {
+        ...input.access,
+        check: current,
+      });
+      current();
+      db.transaction(() => {
+        current();
+        if ("value" in result) {
+          const value = result.value;
+          if (
+            value.annotationKey === row.annotationKey &&
+            value.notes === row.notes &&
+            value.areaData === row.areaData
+          )
+            return;
+          if (
+            !db
+              .prepare("SELECT 1 FROM pdf_annotations a JOIN pdfs p ON p.id=a.pdf_id WHERE a.id=?")
+              .get(BigInt(row.id))
+          )
+            throw new Error("PDF 批注拥有者已变化，原行保留");
+          archive.capture(ref, "legacy-pdf-annotation", `pdf_annotations:${row.id}`);
+          db.prepare(
+            "UPDATE pdf_annotations SET annotation_key=?,notes=?,area_data=? WHERE id=?"
+          ).run(value.annotationKey, value.notes, value.areaData, BigInt(row.id));
+          prepared++;
+        } else {
+          archive.capture(ref, result.reason, `pdf_annotations:${row.id}`);
+          db.prepare("DELETE FROM pdf_annotations WHERE id=?").run(BigInt(row.id));
+          recovered++;
+        }
+        check();
+      })();
+      after = row.id;
+    }
+    await setImmediate();
+  }
 }
 
 /** 失去拥有者或已损坏的旧书签以原 SQL 行参与复制，不用猜测其原 PDF。 */

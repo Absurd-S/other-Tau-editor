@@ -202,10 +202,7 @@ export default {
     policy: pdfReplicationPolicy,
     pending: ["旧原件来源、PDF 对话文件、全部资源读取入口与生命周期尚未闭环"],
   },
-  pdf_annotations: {
-    policy: pdfAnnotationReplicationPolicy,
-    pending: ["旧批注节点／资源与稳定键准备、删除恢复及实际消费者的完整验收尚未闭环"],
-  },
+  pdf_annotations: { policy: pdfAnnotationReplicationPolicy },
   pdf_bookmarks: { policy: pdfBookmarkReplicationPolicy },
   daily_notes: {
     policy: dailyNoteReplicationPolicy,

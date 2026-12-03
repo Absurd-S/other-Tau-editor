@@ -14,6 +14,8 @@ const boundary = vi.hoisted(() => ({
   ensure: vi.fn(),
   engine: {},
   bookmarks: vi.fn(),
+  annotations: vi.fn(),
+  updateAnnotation: vi.fn(),
   addBookmark: vi.fn(),
   removeBookmark: vi.fn(),
 }));
@@ -24,11 +26,11 @@ vi.mock("@/commands", () => ({
   rebuildPdfIndex: vi.fn(),
   addPdfAnnotation: vi.fn(),
   addPdfBookmark: boundary.addBookmark,
-  getPdfAnnotations: vi.fn(),
+  getPdfAnnotations: boundary.annotations,
   getPdfBookmarks: boundary.bookmarks,
   removePdfAnnotation: vi.fn(),
   removePdfBookmark: boundary.removeBookmark,
-  updatePdfAnnotation: vi.fn(),
+  updatePdfAnnotation: boundary.updateAnnotation,
 }));
 vi.mock("../../queries", () => ({
   useDatabaseReady: () => ({ database: "original.db", ready: true }),
@@ -78,7 +80,7 @@ vi.mock("@tau/editor", () => ({
 
 import { PdfReader } from "../PdfReader";
 import { NoteCard } from "../components/NoteCard";
-import { useReaderBookmarks } from "../data";
+import { useReaderAnnotations, useReaderBookmarks } from "../data";
 import {
   currentCommandScope,
   rememberDatabaseConnection,
@@ -110,6 +112,8 @@ beforeEach(() => {
   boundary.resolve.mockResolvedValue(pdf.filePath);
   boundary.statuses.mockResolvedValue([status]);
   boundary.ensure.mockResolvedValue(status);
+  boundary.bookmarks.mockResolvedValue([]);
+  boundary.annotations.mockResolvedValue([]);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   host = document.createElement("div");
   document.body.append(host);
@@ -252,84 +256,121 @@ it("编辑中的笔记按原 id 保存，接收端新增或重排的其他笔记
   expect(saved).toEqual([[incoming, { ...first, note: edited }]]);
 });
 
-it("书签接收通知刷新原阅读器并保留输入，旧写入的迟到回执只更新原连接缓存", async () => {
-  const connection = { databaseName: "original.db", connectionId: "bookmarks-original" },
-    replacement = { ...connection, connectionId: "bookmarks-reopened" },
-    bookmark = (id: number, title: string): PdfBookmark => ({
-      id,
-      pdfId: pdf.id,
-      createTime: 1,
-      updateTime: 1,
-      bookmark: { title, children: [] },
-    }),
-    first = bookmark(1, "original"),
-    remote = bookmark(2, "received"),
-    late = bookmark(3, "late"),
-    reopened = bookmark(4, "reopened"),
-    snapshots = new Map([
-      [connection.connectionId, [first]],
-      [replacement.connectionId, [reopened]],
-    ]);
-  rememberDatabaseConnection(connection);
-  boundary.bookmarks.mockImplementation(async () => {
-    const scope = currentCommandScope();
-    if (!scope?.databaseName || !scope.connectionId) throw new Error("书签读取未绑定原连接");
-    scope.onDatabaseRead?.({
-      databaseName: scope.databaseName,
-      connectionId: scope.connectionId,
-      tables: ["main.pdf_bookmarks"],
+it.each(["bookmarks", "annotations"] as const)(
+  "%s 接收刷新保留输入，旧写入回执与队列隔离于新连接",
+  async domain => {
+    const connection = { databaseName: "original.db", connectionId: "bookmarks-original" },
+      replacement = { ...connection, connectionId: "bookmarks-reopened" },
+      record = (id: number, title: string): PdfBookmark | PdfAnnotation => ({
+        id,
+        pdfId: pdf.id,
+        createTime: 1,
+        updateTime: 1,
+        ...(domain === "bookmarks"
+          ? { bookmark: { title, children: [] } }
+          : {
+              annotation: { id: "same-engine-object", pageIndex: 0 } as never,
+              notes: [{ id: title, note: [] }],
+            }),
+      }),
+      first = record(1, "original"),
+      remote = record(2, "received"),
+      late = record(domain === "bookmarks" ? 3 : 1, "late"),
+      reopened = record(4, "reopened"),
+      snapshots = new Map([
+        [connection.connectionId, [first]],
+        [replacement.connectionId, [reopened]],
+      ]);
+    rememberDatabaseConnection(connection);
+    boundary[domain].mockImplementation(async () => {
+      const scope = currentCommandScope();
+      if (!scope?.databaseName || !scope.connectionId) throw new Error("书签读取未绑定原连接");
+      scope.onDatabaseRead?.({
+        databaseName: scope.databaseName,
+        connectionId: scope.connectionId,
+        tables: [`main.pdf_${domain}`],
+      });
+      return structuredClone(snapshots.get(scope.connectionId) ?? []);
     });
-    return structuredClone(snapshots.get(scope.connectionId) ?? []);
-  });
-  let finish: ((value: PdfBookmark) => void) | undefined,
-    view: ReturnType<typeof useReaderBookmarks> | undefined;
-  boundary.addBookmark.mockImplementation(
-    () =>
-      new Promise<PdfBookmark>(resolve => {
+    let finish: ((value: PdfBookmark | PdfAnnotation) => void) | undefined,
+      view:
+        | { rows: readonly (PdfBookmark | PdfAnnotation)[]; save(): Promise<unknown> }
+        | undefined;
+    const pending = () =>
+      new Promise<PdfBookmark | PdfAnnotation>(resolve => {
         finish = resolve;
-      })
-  );
-  function Probe() {
-    view = useReaderBookmarks(pdf.id);
-    return <textarea defaultValue="draft" />;
+      });
+    boundary.addBookmark.mockImplementation(pending);
+    boundary.updateAnnotation.mockImplementation((value: PdfAnnotation) =>
+      currentCommandScope()?.connectionId === replacement.connectionId
+        ? Promise.resolve(value)
+        : pending()
+    );
+    function Probe() {
+      const bookmarks = useReaderBookmarks(pdf.id),
+        annotations = useReaderAnnotations(pdf.id);
+      view =
+        domain === "bookmarks"
+          ? { rows: bookmarks.bookmarks ?? [], save: () => bookmarks.add(3, "late") }
+          : {
+              rows: annotations.records ?? [],
+              save: () =>
+                annotations.updateNotes(annotations.records![0].id, [{ id: "local", note: [] }]),
+            };
+      return <textarea defaultValue="draft" />;
+    }
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <Probe />
+        </QueryClientProvider>
+      )
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(view?.rows).toEqual([first]);
+    const editor = host.querySelector("textarea");
+    if (!editor || !view) throw new Error("阅读器尚未准备");
+    editor.value = "local draft";
+    editor.focus();
+    editor.setSelectionRange(2, 5);
+    snapshots.set(connection.connectionId, [first, remote]);
+    await act(async () =>
+      refreshDatabaseQueries(client, { ...connection, tables: [`pdf_${domain}`], revision: "1" })
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(view.rows).toEqual([first, remote]);
+    expect(host.querySelector("textarea")).toBe(editor);
+    expect(editor.value).toBe("local draft");
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 5]);
+    const originalQuery = client
+      .getQueryCache()
+      .getAll()
+      .find(query => query.state.data === view?.rows);
+    if (!originalQuery) throw new Error("原书签查询未登记");
+    const saving = view.save();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => updateDatabaseConnection(replacement));
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(view.rows).toEqual([reopened]);
+    if (domain === "annotations") {
+      await act(async () => {
+        await view?.save();
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+    }
+    const current =
+      domain === "annotations" ? [{ ...reopened, notes: [{ id: "local", note: [] }] }] : [reopened];
+    if (!finish) throw new Error("原连接写入尚未发出");
+    await act(async () => {
+      finish?.(late);
+      await saving;
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(view.rows).toEqual(current);
+    expect(originalQuery.state.data).toEqual(
+      domain === "bookmarks" ? [first, remote, late] : [late, remote]
+    );
   }
-  await act(async () =>
-    root.render(
-      <QueryClientProvider client={client}>
-        <Probe />
-      </QueryClientProvider>
-    )
-  );
-  await act(async () => vi.advanceTimersByTimeAsync(0));
-  expect(view?.bookmarks).toEqual([first]);
-  const editor = host.querySelector("textarea");
-  if (!editor || !view) throw new Error("阅读器尚未准备");
-  editor.value = "local draft";
-  editor.focus();
-  editor.setSelectionRange(2, 5);
-  snapshots.set(connection.connectionId, [first, remote]);
-  await act(async () =>
-    refreshDatabaseQueries(client, { ...connection, tables: ["pdf_bookmarks"], revision: "1" })
-  );
-  await act(async () => vi.advanceTimersByTimeAsync(0));
-  expect(view.bookmarks).toEqual([first, remote]);
-  expect(host.querySelector("textarea")).toBe(editor);
-  expect(editor.value).toBe("local draft");
-  expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 5]);
-  const originalQuery = client
-    .getQueryCache()
-    .getAll()
-    .find(query => query.state.data === view?.bookmarks);
-  if (!originalQuery) throw new Error("原书签查询未登记");
-  const saving = view.add(3, "late");
-  await act(async () => updateDatabaseConnection(replacement));
-  await act(async () => vi.advanceTimersByTimeAsync(0));
-  expect(view.bookmarks).toEqual([reopened]);
-  if (!finish) throw new Error("原连接写入尚未发出");
-  await act(async () => {
-    finish?.(late);
-    await saving;
-  });
-  expect(view.bookmarks).toEqual([reopened]);
-  expect(originalQuery.state.data).toEqual([first, remote, late]);
-});
+);

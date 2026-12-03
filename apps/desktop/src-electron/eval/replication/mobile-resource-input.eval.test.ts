@@ -31,8 +31,144 @@ import {
   type ContentStateReadResponse,
 } from "../../../../mobile/src/services/content-document-state";
 import type { ContentDetailResponse } from "../../../../mobile/src/types";
+import { requestMobileReplicaRegistration } from "../../../../mobile/src/services/replica-registration";
+import { setActiveDatabase } from "../../../../mobile/src/services/database-runtime";
+import { ReplicaRegistrations } from "@tau/database-replication/registration";
+import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 
 const hash = (value: Uint8Array | string) => createHash("sha256").update(value).digest("hex");
+it("移动普通登记通过共用批注准备和Rust事务保全旧笔记与截图，重开重试保持身份和原字节", async () => {
+  const directory = resolve("../../output/replica-business/mobile-pdf-annotation", randomUUID()),
+    file = join(directory, "main.db"),
+    capture = join(directory, "resources", "original.png"),
+    bytes = Buffer.from([137, 80, 78, 71, 0, 255, 128]);
+  mkdirSync(join(directory, "resources"), { recursive: true });
+  writeFileSync(capture, bytes);
+  const db = new Database(file);
+  db.exec(schema);
+  db.exec(
+    "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1)"
+  );
+  db.prepare("INSERT INTO schema_meta VALUES('main_schema_version',?,1)").run(
+    String(SCHEMA_REVISION)
+  );
+  db.prepare(
+    'INSERT INTO pdf_annotations(id,create_time,update_time,pdf_id,page_num,annotation_payload,notes,area_data)VALUES(1,9007199254740993,2,7,0,\'{"id":"old-engine"}\',?,?)'
+  ).run(
+    JSON.stringify([
+      {
+        id: "old-note",
+        note: [
+          { type: "paragraph", children: [{ text: "旧移动笔记", bold: true }] },
+          { type: "image", url: capture, children: [{ text: "" }] },
+        ],
+      },
+    ]),
+    JSON.stringify({ captureUrl: capture })
+  );
+  const before = db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get();
+  db.close();
+  const port = nativeResourcePort(directory, join(directory, "native.log"), {
+      test: "database::capture::tests::native_capture_ports",
+      environment: { TAU_NATIVE_CAPTURE_DB: file },
+      marker: "TAU_NATIVE_CAPTURE_REPLY:",
+    }),
+    values = new Map<string, string>(),
+    registrations = new ReplicaRegistrations({
+      read: async key => values.get(key),
+      compare: async (key, expected, value) => {
+        if (values.get(key) !== expected) return false;
+        values.set(key, value);
+        return true;
+      },
+    }),
+    names: Record<string, string> = {
+      replica_registration_observe: "registrationObserve",
+      replica_registration_prepare: "registrationPrepare",
+      replica_pdf_annotations: "pdfAnnotations",
+      library_resource: "libraryResource",
+    };
+  setActiveDatabase("library");
+  try {
+    const input = {
+      context: { database: "library", generation: "generation", version: 0 },
+      check: () => undefined,
+      enrollment: { initialization: "create" as const, providerId: "test.storage" },
+      registrations,
+      transport: <T>(command: string, args?: Record<string, unknown>) => {
+        if (!names[command]) throw new Error(`unexpected native command ${command}`);
+        return port.request<T>({
+          action: names[command],
+          ...(command === "library_resource"
+            ? { payload: args?.payload }
+            : { request: args?.payload }),
+          ...(command === "replica_registration_observe" ? (args?.payload as object) : {}),
+        });
+      },
+      policies: (catalog: Parameters<typeof noteValidationPolicies>[0]) => {
+        const policies = noteValidationPolicies(catalog, false, true),
+          audit = auditMainReplicationCatalog(catalog);
+        for (const name of [
+          "pdfs",
+          "pdf_annotations",
+          "pdf_bookmarks",
+          "recovery_records",
+          "recovery_record_parts",
+        ])
+          policies[name] = audit.policies[name];
+        return policies;
+      },
+    };
+    const registered = await requestMobileReplicaRegistration(input);
+    const current = new Database(file, { readonly: true });
+    try {
+      const record = current.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get() as {
+          notes: string;
+          area_data: string;
+          create_time: bigint;
+        },
+        notes = JSON.parse(record.notes);
+      expect(record.create_time).toBe(9007199254740993n);
+      expect(notes[0].note[0].children).toEqual([{ text: "旧移动笔记", bold: true }]);
+      expect(JSON.parse(record.area_data).captureUrl).toBe(notes[0].note[1].url);
+      const reference = notes[0].note[1].url;
+      const original = current
+        .prepare("SELECT id FROM recovery_records WHERE table_name='pdf_annotations'")
+        .pluck()
+        .get() as string;
+      const archive = new (
+        await import("../../main/modules/database-replication/recovery-rows")
+      ).RecoveryRowStore(current, "library", new Set(["pdf_annotations"])).read(original);
+      expect(
+        archive.values[archive.header.columns.findIndex(column => column.name === "notes")]
+      ).toEqual({
+        type: "text",
+        bytes: new Uint8Array(Buffer.from((before as { notes: string }).notes)),
+      });
+      expect(readFileSync(capture)).toEqual(bytes);
+      expect(reference).toMatch(/^tau-resource:[0-9a-f]{64}$/);
+      const again = await requestMobileReplicaRegistration(input);
+      expect(again.actor).toBe(registered.actor);
+      expect(current.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get()).toEqual(
+        record
+      );
+      expect(
+        current
+          .prepare("SELECT id FROM recovery_records WHERE table_name='pdf_annotations'")
+          .pluck()
+          .all()
+      ).toEqual([original]);
+    } finally {
+      current.close();
+    }
+  } finally {
+    await port.close();
+    setActiveDatabase("");
+  }
+}, 120_000);
+
 it.runIf(process.env.TAU_MOBILE_RESOURCE_INPUT_PRESSURE === "1")(
   "真实正文通过移动资源准备和Rust新建冷写，在同路径覆盖、回滚、确认丢失和重开后逐版保持资源原件",
   async () => {

@@ -35,6 +35,7 @@ import { useScopedChat } from "@/hooks/useScopedChat";
 import type { Pdf, PdfIndexStatus } from "@/types";
 import { buildPdfCitationMarkerLabel, type PdfCitationTarget } from "@/utils/pdfCitation";
 import { applyQuote, type PdfQuote } from "../reader/annotationModel";
+import LocalImage from "@/components/LocalImage";
 
 const ChatContainer = lazy(() => import("@/components/ChatSidebar/ChatContainer"));
 
@@ -281,8 +282,8 @@ const PdfChatPanel = forwardRef<PdfChatPanelHandle, PdfChatPanelProps>(
       <div className="mb-2 flex flex-col gap-1.5">
         <div className="bg-surface border-line-1 rounded-tau-md flex items-start gap-2 border px-2.5 py-2">
           {quote.imageUrl && (
-            <img
-              src={quote.imageUrl}
+            <LocalImage
+              url={quote.imageUrl}
               alt={pdfText("quote.area")}
               className="border-line-1 rounded-tau-sm size-12 shrink-0 border object-cover"
             />

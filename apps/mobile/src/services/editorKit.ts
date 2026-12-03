@@ -16,14 +16,9 @@ import { IElementEditingPolicy, IUnknownElementNotice } from "@tau/editor/api";
  */
 import { createEditorKit, type EditorKit } from "@tau/editor";
 import { createImageExtensions } from "@tau/editor/extensions/media";
-import { standardExtensions } from "@tau/editor/presets/standard";
 import { createMarkdownPasteImportExtension, type EditorExtension } from "@tau/editor";
-import webviewExtension from "@tau/editor/extensions/webview";
-import { diagramExtensions } from "@tau/editor/extensions/diagram";
 import { previewMenuExtension } from "@tau/editor-source-view/menu";
-import codeBlockExtension from "@tau/editor/extensions/code-block";
-import { mathExtensions } from "@tau/editor/extensions/math";
-import emojiExtension from "@tau/editor/extensions/emoji";
+import { mobileBaseExtensions } from "./editor-base-extensions";
 import { flashcardBlankExtension } from "../features/flashcard/blank/FlashcardBlankExtension";
 import { mobileCardPreviewExtensions } from "../features/cards/editorExtensions";
 import { dictationPreviewExtension } from "../features/speechInput/dictationPreview";
@@ -43,14 +38,9 @@ function createMobileKit(extras: readonly EditorExtension[] = []): EditorKit {
   if (!kit) {
     kit = createEditorKit({
       extensions: [
-        ...standardExtensions,
-        ...diagramExtensions,
+        ...mobileBaseExtensions,
         previewMenuExtension,
-        codeBlockExtension,
-        ...mathExtensions,
-        emojiExtension,
         createMarkdownPasteImportExtension(mobileImportFromMarkdown),
-        webviewExtension,
         ...createImageExtensions({ appearance: mobileImageAppearance }),
         dictationPreviewExtension,
         recordingMarkerExtension,

@@ -30,6 +30,10 @@ import { mobileReplicaRegistrations } from "./replica-registration-storage";
 import { notifyReplicaIntent } from "./database-runtime";
 import { bootstrapMobileReplicaWorker } from "./replica-worker/endpoint";
 import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
+import {
+  prepareLegacyPdfAnnotation,
+  type LegacyPdfAnnotation,
+} from "@tau/database-replication/main/pdf-annotations";
 
 type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservation, "catalog"> & {
   readonly catalog: readonly ReplicationCatalogTable[];
@@ -104,7 +108,71 @@ export async function requestMobileReplicaRegistration(
     assertContentWriteContext(input.context);
   };
   const observed = await observeMobileReplicaRegistration(input);
-  (input.policies ?? requireMainReplicationPolicies)(observed.catalog);
+  const policies = (input.policies ?? requireMainReplicationPolicies)(observed.catalog);
+  if (
+    input.enrollment.initialization === "create" &&
+    !observed.hasReplicaMaterial &&
+    observed.sourceId &&
+    policies.pdf_annotations &&
+    (policies.pdf_annotations.scope ?? "fact") === "fact"
+  ) {
+    const request = async <T>(data: object) => {
+      check();
+      const result = await trackLibraryRequest(
+        (input.transport ?? invoke)<T>("replica_pdf_annotations", {
+          payload: {
+            scope: { database: input.context.database, generation: input.context.generation },
+            ...data,
+          },
+        }),
+        "replica_pdf_annotations"
+      );
+      check();
+      return result;
+    };
+    let after: string | null = null;
+    while (true) {
+      const page: { source: string; rows: LegacyPdfAnnotation[] } = await request({ after });
+      if (page.source !== observed.sourceId) throw new Error("PDF 批注原来源已变化，原材料保留");
+      if (!page.rows.length) break;
+      const { mobileInlineContractExtensions } = await import("./editor-base-extensions");
+      const { mobileContentPlugins } = await import("../app/plugins/content");
+      const catalog = await mobileContentPlugins.prepareEditorContracts(
+        mobileInlineContractExtensions
+      );
+      check();
+      for (const row of page.rows) {
+        const prepared = await prepareLegacyPdfAnnotation(row, page.source, {
+          check,
+          content: (nodes, contracts) =>
+            catalog.createDocument(nodes as import("slate").Descendant[], contracts),
+          resource: async reference => {
+            check();
+            const result = await trackLibraryRequest(
+              (input.transport ?? invoke)<string>("library_resource", {
+                payload: {
+                  scope: {
+                    expectedDatabaseName: input.context.database,
+                    expectedGeneration: input.context.generation,
+                    expectedSourceId: page.source,
+                  },
+                  action: "archive",
+                  reference,
+                },
+              }),
+              "library_resource"
+            );
+            check();
+            return result;
+          },
+        });
+        await request({
+          commit: { id: row.id, source: page.source, fingerprint: row.fingerprint, ...prepared },
+        });
+        after = row.id;
+      }
+    }
+  }
   const registration = await requestMainReplicaRegistrationObservation(
     await prepareMobileReplicaRegistration(input),
     input.registrations ?? mobileReplicaRegistrations,

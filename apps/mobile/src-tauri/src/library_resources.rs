@@ -18,6 +18,7 @@ pub struct ResourceScope {
 #[serde(rename_all = "camelCase")]
 pub enum ResourceAction {
     Prepare,
+    Archive,
     Resolve,
     ReadChunk,
     InstallChunk,
@@ -392,15 +393,89 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
                 }
             }
         }
-        ResourceAction::Prepare => unreachable!(),
+        ResourceAction::Prepare | ResourceAction::Archive => unreachable!(),
     }
 }
 
-#[tauri::command]
-pub async fn library_resource(app: AppHandle, payload: ResourceRequest) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || run(&app, &payload, None))
+pub(crate) async fn archive_remote(
+    reference: &str,
+    root: &Path,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<crate::plugin_files::TemporaryFile, String> {
+    use std::io::Write;
+    let mut response = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|_| "资源下载客户端不可用")?
+        .get(reference)
+        .send()
         .await
-        .map_err(|_| "RESOURCE_FAILED: 原生资源任务中断，原件保留".to_string())?
+        .map_err(|_| "资源下载失败，原引用保留")?
+        .error_for_status()
+        .map_err(|_| "资源来源拒绝下载，原引用保留")?;
+    check()?;
+    let expected = response.content_length();
+    let input = crate::plugin_files::TemporaryFile::new_in(root)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&input.path)
+        .map_err(|e| e.to_string())?;
+    let mut received = 0_u64;
+    while let Some(bytes) = response
+        .chunk()
+        .await
+        .map_err(|_| "资源来源未完整下载，原引用保留")?
+    {
+        check()?;
+        received = received
+            .checked_add(bytes.len() as u64)
+            .ok_or("资源长度超过容量")?;
+        if expected.is_some_and(|size| received > size) {
+            return Err("资源长度不符，原引用保留".into());
+        }
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+    }
+    if expected.is_some_and(|size| size != received) {
+        return Err("资源来源未完整下载，原引用保留".into());
+    }
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    check()?;
+    Ok(input)
+}
+
+#[tauri::command]
+pub async fn library_resource(
+    app: AppHandle,
+    mut payload: ResourceRequest,
+) -> Result<Value, String> {
+    let mut temporary = None;
+    if matches!(payload.action, ResourceAction::Archive) {
+        let source = active_source(&app, &payload.scope, None)?;
+        let check = || -> Result<(), String> {
+            if active_source(&app, &payload.scope, None)? != source {
+                return Err("CONTENT_SOURCE_CONFLICT: 资源准备来源已变化".into());
+            }
+            Ok(())
+        };
+        if payload.reference.starts_with("https://") || payload.reference.starts_with("http://") {
+            let input = archive_remote(
+                &payload.reference,
+                &crate::setting::resolve_app_dir(&app)?.join("resources"),
+                &check,
+            )
+            .await?;
+            payload.reference = input.path.to_string_lossy().into_owned();
+            temporary = Some(input);
+        }
+        payload.action = ResourceAction::Prepare;
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || run(&app, &payload, None))
+        .await
+        .map_err(|_| "RESOURCE_FAILED: 原生资源任务中断，原件保留".to_string())?;
+    drop(temporary);
+    result
 }
 
 #[tauri::command]

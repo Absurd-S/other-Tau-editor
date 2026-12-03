@@ -407,19 +407,33 @@ class DatabaseModule implements Module {
     return resourceContextForLocation(libraryRegistry.location(name));
   }
   importReplicaResource(name: string, path: string, check: () => void) {
-    return this.replicaHost.importResource(name, path, check);
+    if (this.replicaHost.includes(name, "resource_blobs"))
+      return this.replicaHost.importResource(name, path, check);
+    const local = this.localReplicaResources(name, check);
+    return local.files.importFile(path, local.check);
   }
   resolveReplicaResource(name: string, reference: string, check: () => void = () => undefined) {
     if (this.replicaHost.includes(name, "resource_blobs"))
       return this.replicaHost.resolveResource(name, reference, check);
+    const local = this.localReplicaResources(name, check);
+    return local.files.resolve(reference, local.check);
+  }
+  private localReplicaResources(name: string, check: () => void) {
     const db = this.getDatabase(name);
     if (!db?.open) throw new Error("附件所属资料库未连接");
     const context = this.replicaResourceContext(name);
     const files = new ReplicaResourceFiles(
-      { driver: { db }, write: body => db.transaction(() => body(db))() },
+      {
+        driver: { db },
+        write: body =>
+          db.transaction(() => {
+            current();
+            return body(db);
+          })(),
+      },
       join(context.directory, "resources")
     );
-    return files.resolve(reference, () => {
+    const current = () => {
       check();
       const current = this.replicaResourceContext(name);
       if (
@@ -428,7 +442,9 @@ class DatabaseModule implements Module {
         current.directory !== context.directory
       )
         throw new Error("附件所属资料库已变化");
-    });
+    };
+    current();
+    return { files, check: current };
   }
 
   /** 渲染进程发起的数据库写命令提交成功后回调（索引调度等据此感知内容变化） */

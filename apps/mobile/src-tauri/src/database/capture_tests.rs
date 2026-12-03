@@ -296,6 +296,14 @@ fn native_capture_ports() {
                 )?)
                 .map_err(|e| e.to_string())
             }
+            "pdfAnnotations" => {
+                let request: super::super::pdf_preparation::AnnotationRequest =
+                    serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?;
+                if request.scope.database != "library" {
+                    return Err("DATABASE_REPLACED: PDF fixture scope changed".into());
+                }
+                super::super::pdf_preparation::annotations(&db, &request)
+            }
             "registrationPrepare" => {
                 if input["request"]["database"] != "library" {
                     return Err("DATABASE_REPLACED: registration fixture scope changed".into());
@@ -673,6 +681,31 @@ fn native_capture_ports() {
                     .parent()
                     .ok_or("fixture root missing")?
                     .join("resource-cache");
+                if matches!(
+                    request.action,
+                    ResourceAction::Prepare | ResourceAction::Archive
+                ) {
+                    if request.reference.starts_with("tau-resource:") {
+                        if library_resources::read_manifest(&db, &request.reference)?.is_none() {
+                            return Err("RESOURCE_PENDING: fixture manifest absent".into());
+                        }
+                        return Ok(json!(request.reference));
+                    }
+                    let file = library_resources::managed_source(
+                        path.parent().ok_or("fixture root missing")?,
+                        &request.reference,
+                    )?;
+                    let manifest = crate::replica_resource_files::import(&root, &file, &|| Ok(()))?;
+                    library_resources::remember(
+                        &mut db,
+                        &request.scope,
+                        &source,
+                        &manifest,
+                        &crate::replica_resource_files::file_path(&root, &manifest),
+                        true,
+                    )?;
+                    return Ok(json!(format!("tau-resource:{}", manifest.root_hash)));
+                }
                 let manifest = library_resources::read_manifest(&db, &request.reference)?
                     .ok_or("RESOURCE_PENDING: fixture manifest absent")?;
                 let check = || Ok(());
@@ -724,7 +757,7 @@ fn native_capture_ports() {
                         }
                         Ok(json!(true))
                     }
-                    ResourceAction::Prepare => {
+                    ResourceAction::Prepare | ResourceAction::Archive => {
                         Err("fixture imports use managed resource preparation".into())
                     }
                 }

@@ -36,9 +36,13 @@ import { ensureMainSchema } from "../../main/modules/main-schema";
 import {
   prepareLegacyPdfSources,
   prepareLegacyPdfBookmarks,
+  prepareLegacyPdfAnnotations,
 } from "../../main/modules/database-replication/prepare-pdf-sources";
 import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
 import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentPluginRegistry } from "@tau/plugins/content";
+import { prepareReplicaFileSource } from "../../main/modules/database-replication/resource-source";
+import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -51,6 +55,15 @@ function catalogPolicies(
   selected: readonly string[] = ["resource_blobs"]
 ): Record<string, TablePolicy> {
   const audit = auditMainReplicationCatalog(catalog);
+  if (selected.includes("pdf_annotations"))
+    return {
+      ...noteValidationPolicies(catalog, false, true),
+      ...Object.fromEntries(
+        selected
+          .filter(name => name !== "entity_identities")
+          .map(name => [name, audit.policies[name]])
+      ),
+    };
   return Object.fromEntries(
     catalog.map(table => [
       table.name,
@@ -122,6 +135,9 @@ it("旧 PDF 先保全原行与文件，再从原库登记；重开重试不重�
     bytes = Buffer.from("%PDF-1.7\n原始文件\0\xff", "utf8"),
     originalBytes = Buffer.from([0, 255, 128, 23]);
   writeFileSync(local, bytes);
+  const capture = join(path, "截图.png"),
+    captureBytes = Buffer.from([137, 80, 78, 71, 0, 255, 128]);
+  writeFileSync(capture, captureBytes);
   db.prepare(
     "INSERT INTO pdfs(id,create_time,update_time,is_local,file_path,content,tags)VALUES(7,9007199254740993,2,1,?,?,'[]')"
   ).run(local, originalBytes);
@@ -133,7 +149,7 @@ it("旧 PDF 先保全原行与文件，再从原库登记；重开重试不重�
     source,
     files,
     directory: join(path, "download"),
-    localPath: (value: string) => (value === local ? local : null),
+    localPath: (value: string) => (value === local || value === capture ? value : null),
     download: async () => {
       throw new Error("unexpected network");
     },
@@ -154,6 +170,141 @@ it("旧 PDF 先保全原行与文件，再从原库登记；重开重试不重�
     db.prepare("SELECT file_path,create_time,content FROM pdfs WHERE id=7").safeIntegers(true).get()
   ).toEqual({ file_path: item.reference, create_time: 9007199254740993n, content: originalBytes });
   expect(readFileSync(local)).toEqual(bytes);
+  const catalog = await new ContentPluginRegistry().prepareElementContracts([
+      { id: "tau.paragraph", elements: [{ type: "paragraph", dataVersion: 1, kind: "block" }] },
+      {
+        id: "tau.image",
+        elements: [
+          {
+            type: "image",
+            dataVersion: 1,
+            kind: "block",
+            isVoid: true,
+            resources: [{ path: "url", kind: "image" }],
+          },
+        ],
+      },
+    ]),
+    oldNotes = JSON.stringify([
+      {
+        id: "original-note",
+        note: [
+          { type: "paragraph", children: [{ text: "旧笔记原文", bold: true }] },
+          { type: "image", url: capture, uninterpreted: capture, children: [{ text: "" }] },
+        ],
+      },
+    ]),
+    id = 9007199254740993n;
+  db.prepare(
+    'INSERT INTO pdf_annotations(id,create_time,update_time,pdf_id,page_num,annotation_payload,notes,area_data,color)VALUES(?,9007199254740995,2,7,0,\'{"id":"old-engine","pageIndex":0}\',?,?,?)'
+  ).run(id, oldNotes, JSON.stringify({ captureUrl: capture, rect: { x: 1 } }), originalBytes);
+  db.exec(
+    "INSERT INTO pdf_annotations(id,create_time,update_time,pdf_id,page_num,annotation_payload,notes)VALUES(2,1,2,999,0,'{\"id\":\"orphan\"}','[]'),(3,1,2,7,0,CAST(x'FF0080' AS TEXT),'[]')"
+  );
+  const damagedNotes = JSON.stringify([
+    { id: "damaged", note: [{ type: "paragraph", children: false }] },
+  ]);
+  db.prepare(
+    'INSERT INTO pdf_annotations(id,create_time,update_time,pdf_id,page_num,annotation_payload,notes)VALUES(4,1,2,7,0,\'{"id":"invalid-tree"}\',?)'
+  ).run(damagedNotes);
+  const annotationBefore = db
+      .prepare("SELECT * FROM pdf_annotations ORDER BY id")
+      .safeIntegers(true)
+      .all(),
+    access = {
+      check: input.check,
+      content: (
+        nodes: readonly unknown[],
+        contracts?: import("@tau/db-schema/content-contracts").ContentContractDictionary
+      ) => catalog.createDocument(nodes as never, contracts),
+      resource: (reference: string) => prepareReplicaFileSource(reference, input),
+    },
+    annotationInput = { source, access };
+  await expect(
+    prepareLegacyPdfAnnotations(db, {
+      source,
+      access: {
+        ...access,
+        resource: async () => {
+          throw new Error("fixture missing original");
+        },
+      },
+    })
+  ).rejects.toThrow("fixture missing original");
+  expect(db.prepare("SELECT * FROM pdf_annotations WHERE id=?").safeIntegers(true).get(id)).toEqual(
+    annotationBefore.find(row => (row as { id: bigint }).id === id)
+  );
+  const damagedArchive = db
+      .prepare("SELECT id FROM recovery_records WHERE component_id='pdf_annotations:4'")
+      .pluck()
+      .get() as string,
+    damagedRow = new RecoveryRowStore(db, source, new Set(["pdf_annotations"])).read(
+      damagedArchive
+    );
+  expect(
+    damagedRow.values[damagedRow.header.columns.findIndex(column => column.name === "notes")]
+  ).toEqual({ type: "text", bytes: new Uint8Array(Buffer.from(damagedNotes)) });
+  const archivesBefore = db
+    .prepare("SELECT count(*) FROM recovery_records WHERE reason_code='legacy-pdf-annotation'")
+    .pluck()
+    .get();
+  db.exec(
+    "CREATE TEMP TRIGGER fail_annotation_prepare BEFORE UPDATE ON pdf_annotations BEGIN SELECT RAISE(ABORT,'annotation archive rollback');END"
+  );
+  await expect(prepareLegacyPdfAnnotations(db, annotationInput)).rejects.toThrow(
+    "annotation archive rollback"
+  );
+  expect(
+    db
+      .prepare("SELECT count(*) FROM recovery_records WHERE reason_code='legacy-pdf-annotation'")
+      .pluck()
+      .get()
+  ).toBe(archivesBefore);
+  expect(
+    db.prepare("SELECT annotation_key FROM pdf_annotations WHERE id=?").pluck().get(id)
+  ).toBeNull();
+  db.exec("DROP TRIGGER fail_annotation_prepare");
+  expect(await prepareLegacyPdfAnnotations(db, annotationInput)).toEqual({
+    prepared: 1,
+    recovered: 0,
+  });
+  const annotation = db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get() as {
+      notes: string;
+      area_data: string;
+      annotation_key: string;
+      create_time: bigint;
+    },
+    preparedNotes = JSON.parse(annotation.notes),
+    captureReference = preparedNotes[0].note[1].url,
+    originalAnnotation = db
+      .prepare("SELECT id FROM recovery_records WHERE reason_code='legacy-pdf-annotation'")
+      .pluck()
+      .get() as string,
+    archivedAnnotation = new RecoveryRowStore(db, source, new Set(["pdf_annotations"])).read(
+      originalAnnotation
+    );
+  expect(annotation.create_time).toBe(9007199254740995n);
+  expect(preparedNotes[0].note[0].children).toEqual([{ text: "旧笔记原文", bold: true }]);
+  expect(preparedNotes[0].note[1].uninterpreted).toBe(capture);
+  expect(preparedNotes[0].note[1].tauContract).toEqual(expect.any(String));
+  expect(JSON.parse(annotation.area_data).captureUrl).toBe(captureReference);
+  expect(readFileSync((await files.resolve(captureReference))!)).toEqual(captureBytes);
+  const originalColumns = Object.fromEntries(
+    archivedAnnotation.header.columns.map((column, index) => [
+      column.name,
+      archivedAnnotation.values[index],
+    ])
+  );
+  expect(originalColumns.notes).toEqual({
+    type: "text",
+    bytes: new Uint8Array(Buffer.from(oldNotes)),
+  });
+  expect(originalColumns.color).toEqual({ type: "blob", bytes: new Uint8Array(originalBytes) });
+  expect(await prepareLegacyPdfAnnotations(db, annotationInput)).toEqual({
+    prepared: 0,
+    recovered: 0,
+  });
+  expect(db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get()).toEqual(annotation);
   await expect(files.transfer(item.reference)).rejects.toThrow("尚未登记");
   const bookmark =
     '{"title":"legacy","target":{"type":"destination","destination":{"pageIndex":0,"view":[]}},"children":[],"legacy":{"uninterpreted":true}}';
@@ -210,9 +361,12 @@ it("旧 PDF 先保全原行与文件，再从原库登记；重开重试不重�
     reopened.close();
   }
   const selected = [
+      "library_identity",
+      "entity_identities",
       "resource_blobs",
       "pdfs",
       "pdf_bookmarks",
+      "pdf_annotations",
       "recovery_records",
       "recovery_record_parts",
     ],
@@ -222,10 +376,23 @@ it("旧 PDF 先保全原行与文件，再从原库登记；重开重试不重�
     sender = new ReplicaResourceFiles(left, join(path, "left-files"), remote.provider),
     receiver = new ReplicaResourceFiles(right, join(path, "right-files"), remote.provider);
   await sender.transfer(item.reference);
+  await sender.transfer(captureReference);
   expect(await receiver.transfer(item.reference)).toBe(true);
   const resolved = await receiver.resolve(item.reference);
   if (!resolved) throw new Error("接收端 PDF 原件未就绪");
   expect(readFileSync(resolved)).toEqual(bytes);
+  expect(await receiver.transfer(captureReference)).toBe(true);
+  expect(readFileSync((await receiver.resolve(captureReference))!)).toEqual(captureBytes);
+  expect(
+    new RecoveryRowStore(right.driver.db, source, new Set(["pdf_annotations"])).read(
+      originalAnnotation
+    )
+  ).toEqual(archivedAnnotation);
+  const receivedAnnotation = right.driver.db
+    .prepare("SELECT notes,annotation_key FROM pdf_annotations")
+    .get() as { notes: string; annotation_key: string };
+  expect(JSON.parse(receivedAnnotation.notes)).toEqual(preparedNotes);
+  expect(receivedAnnotation.annotation_key).toBe(annotation.annotation_key);
   expect(
     new RecoveryRowStore(right.driver.db, source, new Set(["pdfs"])).read(item.original)
   ).toEqual(saved);

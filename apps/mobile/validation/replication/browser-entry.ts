@@ -86,6 +86,8 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     }
     const names: Record<string, string> = {
       replica_registration_observe: "registrationObserve",
+      replica_registration_prepare: "registrationPrepare",
+      replica_pdf_annotations: "pdfAnnotations",
       replica_bootstrap_observe: "bootstrapObserve",
       replica_bootstrap_commit: "bootstrapCommit",
       replica_capture_registration: "registration",

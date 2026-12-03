@@ -35,6 +35,12 @@ import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
 import { databaseQueryKey } from "@/services/command-context";
 
 const bookmarkCommands = { getPdfBookmarks, addPdfBookmark, removePdfBookmark };
+const annotationCommands = {
+  getPdfAnnotations,
+  addPdfAnnotation,
+  updatePdfAnnotation,
+  removePdfAnnotation,
+};
 
 const annotationsKey = (database: string, pdfId: number) =>
   ["pdfs", "annotations", database, pdfId] as const;
@@ -84,51 +90,55 @@ function placeholderObject(
   } as PdfAnnotationObject;
 }
 
+function useAnnotations(pdfId: number | null) {
+  const { database, ready } = useDatabaseReady();
+  const { commands, connectionId } = useDatabaseCommands(annotationCommands, database);
+  const key = useMemo(
+    () => databaseQueryKey(annotationsKey(database, pdfId ?? 0), connectionId),
+    [database, pdfId, connectionId]
+  );
+  const query = useDatabaseQuery(
+    annotationCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: key,
+      queryFn: async commands => (await commands.getPdfAnnotations(pdfId ?? 0)).map(revive),
+      enabled: ready && !!pdfId,
+      staleTime: Infinity,
+    }
+  );
+  return { query, key, commands, database };
+}
+
 /** 只读：白板 PDF 卡面的页边标记用，与阅读器共用同一份缓存 */
 export function usePdfAnnotationList(pdfId: number | null) {
-  const { database, ready } = useDatabaseReady();
-  return useQuery({
-    queryKey: annotationsKey(database, pdfId ?? 0),
-    queryFn: async () => (await getPdfAnnotations(pdfId ?? 0)).map(revive),
-    enabled: ready && !!pdfId,
-    staleTime: Infinity,
-  }).data;
+  return useAnnotations(pdfId).query.data;
 }
 
 export function useReaderAnnotations(pdfId: number) {
   const client = useQueryClient();
-  const { database, ready } = useDatabaseReady();
-  const key = annotationsKey(database, pdfId);
-  const query = useQuery({
-    queryKey: key,
-    queryFn: async () => (await getPdfAnnotations(pdfId)).map(revive),
-    enabled: ready,
-    staleTime: Infinity,
-  });
+  const { query, key, commands, database } = useAnnotations(pdfId);
+  const queues = useMemo(() => ({ key, tasks: new Map<string, Promise<unknown>>() }), [key]);
 
-  const keyRef = useRef(key);
-  keyRef.current = key;
-  const queues = useRef(new Map<string, Promise<unknown>>());
-
-  const read = useCallback(
-    () => client.getQueryData<PdfAnnotation[]>(keyRef.current) ?? [],
-    [client]
-  );
+  const read = useCallback(() => client.getQueryData<PdfAnnotation[]>(key) ?? [], [client, key]);
   const write = useCallback(
     (update: (records: PdfAnnotation[]) => PdfAnnotation[]) =>
-      client.setQueryData<PdfAnnotation[]>(keyRef.current, prev => update(prev ?? [])),
-    [client]
+      client.setQueryData<PdfAnnotation[]>(key, prev => update(prev ?? [])),
+    [client, key]
   );
   const touchLibrary = useCallback(
-    () => client.invalidateQueries({ queryKey: ["pdfs", "library"] }),
-    [client]
+    () => client.invalidateQueries({ queryKey: ["pdfs", "library", database] }),
+    [client, database]
   );
-  const serial = useCallback(<T>(uid: string, task: () => Promise<T>): Promise<T> => {
-    const previous = queues.current.get(uid) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(task);
-    queues.current.set(uid, next);
-    return next;
-  }, []);
+  const serial = useCallback(
+    <T>(uid: string, task: () => Promise<T>): Promise<T> => {
+      const previous = queues.tasks.get(uid) ?? Promise.resolve();
+      const next = previous.catch(() => undefined).then(task);
+      queues.tasks.set(uid, next);
+      return next;
+    },
+    [queues]
+  );
 
   const replace = useCallback(
     (record: PdfAnnotation) => write(list => list.map(r => (r.id === record.id ? record : r))),
@@ -143,7 +153,7 @@ export function useReaderAnnotations(pdfId: number) {
           const existing = read().find(r => r.annotation.id === object.id);
           if (!existing) {
             const created = revive(
-              await addPdfAnnotation({ pdfId, annotation: object, color, notes: [] })
+              await commands.addPdfAnnotation({ pdfId, annotation: object, color, notes: [] })
             );
             write(list => [...list, created]);
             void touchLibrary();
@@ -157,7 +167,11 @@ export function useReaderAnnotations(pdfId: number) {
             return existing;
           }
           const updated = revive(
-            await updatePdfAnnotation({ ...existing, annotation: object, color: nextColor })
+            await commands.updatePdfAnnotation({
+              ...existing,
+              annotation: object,
+              color: nextColor,
+            })
           );
           replace(updated);
           return updated;
@@ -168,14 +182,14 @@ export function useReaderAnnotations(pdfId: number) {
         serial(objectId, async () => {
           const existing = read().find(r => r.annotation.id === objectId);
           if (!existing) return null;
-          await removePdfAnnotation(existing.id);
+          await commands.removePdfAnnotation(existing.id);
           write(list => list.filter(r => r.id !== existing.id));
           void touchLibrary();
           return existing;
         }),
 
       remove: async (record: PdfAnnotation) => {
-        await removePdfAnnotation(record.id);
+        await commands.removePdfAnnotation(record.id);
         write(list => list.filter(r => r.id !== record.id));
         void touchLibrary();
       },
@@ -185,7 +199,7 @@ export function useReaderAnnotations(pdfId: number) {
         if (!target) return null;
         return serial(target.annotation.id, async () => {
           const latest = read().find(r => r.id === recordId) ?? target;
-          const updated = revive(await updatePdfAnnotation({ ...latest, notes }));
+          const updated = revive(await commands.updatePdfAnnotation({ ...latest, notes }));
           replace(updated);
           return updated;
         });
@@ -193,7 +207,7 @@ export function useReaderAnnotations(pdfId: number) {
 
       createArea: async (areaData: AreaAnnotationData, color?: EHighlightColor) => {
         const created = revive(
-          await addPdfAnnotation({
+          await commands.addPdfAnnotation({
             pdfId,
             annotation: placeholderObject("area", areaData.pageIndex, areaData.rect),
             color,
@@ -210,7 +224,7 @@ export function useReaderAnnotations(pdfId: number) {
       /** 页边批注：y 为 PDF 坐标里的纵向位置 */
       createMargin: async (pageIndex: number, y: number, notes: Note[]) => {
         const created = revive(
-          await addPdfAnnotation({
+          await commands.addPdfAnnotation({
             pdfId,
             annotation: placeholderObject("margin", pageIndex, { x: 0, y, width: 0, height: 0 }),
             notes,
@@ -223,7 +237,7 @@ export function useReaderAnnotations(pdfId: number) {
       },
 
       setAreaColor: async (record: PdfAnnotation, color: EHighlightColor) => {
-        const updated = revive(await updatePdfAnnotation({ ...record, color }));
+        const updated = revive(await commands.updatePdfAnnotation({ ...record, color }));
         replace(updated);
         return updated;
       },
@@ -231,7 +245,7 @@ export function useReaderAnnotations(pdfId: number) {
       /** 撤销删除：按原样（含笔记、颜色与原 id）重新落一条记录 */
       restore: async (record: PdfAnnotation) => {
         const created = revive(
-          await addPdfAnnotation({
+          await commands.addPdfAnnotation({
             id: record.id,
             annotationKey: record.annotationKey,
             pdfId,
@@ -247,7 +261,7 @@ export function useReaderAnnotations(pdfId: number) {
         return created;
       },
     }),
-    [pdfId, read, write, replace, serial, touchLibrary]
+    [pdfId, read, write, replace, serial, touchLibrary, commands]
   );
 
   return { records: query.data ?? null, ...actions };

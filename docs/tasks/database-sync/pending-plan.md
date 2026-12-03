@@ -1,6 +1,6 @@
 # 同步主线执行计划与待接管台账
 
-本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。盘点基线为 `7034527ee`，原有91项中已关闭pdf_bookmarks，剩余90项；部分已有局部实现和验证，不能据此视为从零未做。
+本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。盘点基线为 `7034527ee`，原有91项中已关闭pdf_bookmarks和pdf_annotations，剩余89项；部分已有局部实现和验证，不能据此视为从零未做。
 
 ## 当前纠偏阶段
 
@@ -8,7 +8,7 @@
 
 第一阶段结束即按2a → 2b → 2c → 3 → 4／5 → 6／1 → 旧资料／队列统一迁移 → 全库总验收的顺序推进。第二阶段冻结宿主、崩溃状态机、文件锁与新磁盘协议扩建；功能提交必须实际减少pending，或完成明确的旧资料／主库外文件／总验收闭环。复用既有精简定向测试，大型多端压力及独立全库回放只在阶段关口执行。每轮报告关闭表名与数量变化、冗余收敛、定向验证及缺口、下一组具体表名。
 
-中断前的PDF实现已从Git stash恢复到当前工作区，stash仍保留备份；本批关闭pdf_bookmarks，其余PDF改动仍保留明确缺口。实际schema已推进到38，146表／151索引；pdfs和pdf_annotations保留pending，普通全库门禁关闭。
+中断前的PDF实现已从Git stash恢复到当前工作区，stash仍保留备份；书签与批注已完成表内闭环。实际schema已推进到38，146表／151索引；pdfs继续保留pending，普通全库门禁关闭。
 
 ## 完成情况总览
 
@@ -57,7 +57,7 @@
 | 批次 | 范围                               | 待闭环项 | 处理时间与依赖                                                                                                       |
 | ---- | ---------------------------------- | -------: | -------------------------------------------------------------------------------------------------------------------- |
 | 1    | 正式宿主与稳定身份                 |        2 | 普通登记、配对、启停装配已有定向证据；完整产品、多库、旧材料与平台验收仍未完成。                                     |
-| 2a   | 资源、外部资料与来源生命周期       |       15 | 当前主线；先补共用资源与来源处理器，再随正文和业务接入逐项对账；缺原件的项目保留明确缺口。                           |
+| 2a   | 资源、外部资料与来源生命周期       |       14 | 当前主线；先补共用资源与来源处理器，再随正文和业务接入逐项对账；缺原件的项目保留明确缺口。                           |
 | 2b   | 正文、历史、关系与完整拥有者       |       22 | 紧接共用资源处理器；补实际生产者、持有／释放和旧历史接管。涉及“全部拥有者”的条目随后续业务接入回填，最终总对账销项。 |
 | 2c   | 持久会话、助理、操作历史与本机边界 |        8 | 与完整旧资料接管同阶段推进，处理JSONL／磁盘材料、旧profile与未确认队列；先分清用户事实、凭据和本机执行权。           |
 | 3    | 白板、表格、项目与动态拥有者       |       12 | 共用正文／资源能力可复用后，沿实际编辑、删除／恢复和动态引用入口逐组接入。                                           |
@@ -71,11 +71,11 @@
 - 每项必须核验：当前事实／拥有者／引用、全部实际生产者、旧资料及未确认队列、历史与资源生命周期、两端普通宿主、直接相关故障和独立对账。按适用范围明确证据；不适用需说明理由。
 - 每批结束更新完成工作、实际关闭条目、剩余缺口、提交与证据路径。只有局部证据时，更新子项进度并保留原 pending。
 - 资料／环境缺失的项目记录具体阻塞，继续其他可执行项目；缺少原件、未执行的平台和场景保持未完成。
-- 当前进行中为批次2a的资源生产者与旧材料接管；正式宿主未完成的完整产品／平台验收仍保留，不重复底座验证代替资料销项。pdf_bookmarks已销项，90条声明继续保留pending。
+- 当前进行中为批次2a的资源生产者与旧材料接管；正式宿主未完成的完整产品／平台验收仍保留，不重复底座验证代替资料销项。pdf_bookmarks和pdf_annotations已销项，89条声明继续保留pending；唯一进行中为pdfs的旧原件与对话持久文件接管。
 
 ## 单表核对口径
 
-当前实际catalog为146表、全部已分类，90张表仍保留pending；PDF三表已补policy，不能把增加声明当作业务销项。单表阻塞不再包含普通宿主／真机矩阵、全库总验收或其他业务全部拥有者；这些要求只保留在独立全局门禁和最终验收任务。
+当前实际catalog为146表、全部已分类，89张表仍保留pending；PDF三表已补policy，不能把增加声明当作业务销项。单表阻塞不再包含普通宿主／真机矩阵、全库总验收或其他业务全部拥有者；这些要求只保留在独立全局门禁和最终验收任务。
 
 | 表／最小组                                          | 现有实现可复用                           | 仅在所属批次核对的表内缺口                                     |
 | --------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------- |
@@ -102,26 +102,26 @@
 
 ### 2a · 资源、外部资料与来源生命周期
 
-当前仍在PDF三项：已接创建／更新与批注的事务外资源准备、规范文件读取、PDF拥有者引用、按稳定id合并笔记，以及批注稳定键与撤销恢复。桌面旧PDF原行／文件和孤立／损坏书签的保全端口已有定向证据；两端结构升级保留原SQL字节和未确认收件。书签保全已接入桌面普通登记与移动原生准备，分页／失败重试和未知队列拒绝通过；实际隔离库9份PDF、0条书签／批注的起点已只读核对，pdf_bookmarks销项。下一步完成旧批注节点／资源与稳定键准备，再闭环PDF对话文件、全部实际读取入口和真实资料对账；其余两表保留pending，详见[PDF进展](b2-results.md#pdf资源批注与结构升级的定向接管)。
+当前在PDF原件及外部材料接管。pdf_bookmarks与pdf_annotations已销项；批注已接两端普通登记的旧节点／资源与稳定键准备、原行指纹及归档事务，并覆盖损坏材料、重试、原连接接收刷新及迟到回执隔离。实际隔离库9份PDF、0条书签／批注的起点仍不足以代替非空旧资料与故障契约。下一步闭环PDF对话文件、旧原件准备装配、全部读取入口及真实资料对账；pdfs保留pending。详见[旧批注证据](b2-results.md#pdf旧批注与原连接消费者闭环)。
 
-| 项目                                                                                       | 完成情况                                                 |
-| ------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
-| [pdfs](/packages/db-schema/schema/main/10_core.replication.ts)                             | 待复核／闭环                                             |
-| [pdf_annotations](/packages/db-schema/schema/main/10_core.replication.ts)                  | 待复核／闭环                                             |
-| [pdf_bookmarks](/packages/db-schema/schema/main/10_core.replication.ts)                    | 已闭环：拥有者、载荷、并发删除、原操作载荷与两端旧行保全 |
-| [video_note_item](/packages/db-schema/schema/main/10_core.replication.ts#L219)             | 待复核／闭环                                             |
-| [video_notes](/packages/db-schema/schema/main/10_core.replication.ts#L220)                 | 待复核／闭环                                             |
-| [audio_note_sources](/packages/db-schema/schema/main/10_core.replication.ts#L223)          | 待复核／闭环                                             |
-| [audio_note_entries](/packages/db-schema/schema/main/10_core.replication.ts#L232)          | 待复核／闭环                                             |
-| [web_link](/packages/db-schema/schema/main/40_resource.replication.ts#L77)                 | 待复核／闭环                                             |
-| [web_clip](/packages/db-schema/schema/main/40_resource.replication.ts#L81)                 | 待复核／闭环                                             |
-| [web_note](/packages/db-schema/schema/main/40_resource.replication.ts#L85)                 | 待复核／闭环                                             |
-| [web_view_preference](/packages/db-schema/schema/main/40_resource.replication.ts#L89)      | 待复核／闭环                                             |
-| [entity_lineage](/packages/db-schema/schema/main/40_resource.replication.ts#L93)           | 待复核／闭环                                             |
-| [publish_selections](/packages/db-schema/schema/main/40_resource.replication.ts#L111)      | 待复核／闭环                                             |
-| [publish_history](/packages/db-schema/schema/main/40_resource.replication.ts#L113)         | 待复核／闭环                                             |
-| [resource_sync_blacklist](/packages/db-schema/schema/main/40_resource.replication.ts#L115) | 待复核／闭环                                             |
-| [transcriptions](/packages/db-schema/schema/main/40_resource.replication.ts#L118)          | 待复核／闭环                                             |
+| 项目                                                                                       | 完成情况                                                       |
+| ------------------------------------------------------------------------------------------ | -------------------------------------------------------------- |
+| [pdfs](/packages/db-schema/schema/main/10_core.replication.ts)                             | 待复核／闭环                                                   |
+| [pdf_annotations](/packages/db-schema/schema/main/10_core.replication.ts)                  | 已闭环：旧节点／资源与键准备、原行保全、删除恢复及原连接消费者 |
+| [pdf_bookmarks](/packages/db-schema/schema/main/10_core.replication.ts)                    | 已闭环：拥有者、载荷、并发删除、原操作载荷与两端旧行保全       |
+| [video_note_item](/packages/db-schema/schema/main/10_core.replication.ts#L219)             | 待复核／闭环                                                   |
+| [video_notes](/packages/db-schema/schema/main/10_core.replication.ts#L220)                 | 待复核／闭环                                                   |
+| [audio_note_sources](/packages/db-schema/schema/main/10_core.replication.ts#L223)          | 待复核／闭环                                                   |
+| [audio_note_entries](/packages/db-schema/schema/main/10_core.replication.ts#L232)          | 待复核／闭环                                                   |
+| [web_link](/packages/db-schema/schema/main/40_resource.replication.ts#L77)                 | 待复核／闭环                                                   |
+| [web_clip](/packages/db-schema/schema/main/40_resource.replication.ts#L81)                 | 待复核／闭环                                                   |
+| [web_note](/packages/db-schema/schema/main/40_resource.replication.ts#L85)                 | 待复核／闭环                                                   |
+| [web_view_preference](/packages/db-schema/schema/main/40_resource.replication.ts#L89)      | 待复核／闭环                                                   |
+| [entity_lineage](/packages/db-schema/schema/main/40_resource.replication.ts#L93)           | 待复核／闭环                                                   |
+| [publish_selections](/packages/db-schema/schema/main/40_resource.replication.ts#L111)      | 待复核／闭环                                                   |
+| [publish_history](/packages/db-schema/schema/main/40_resource.replication.ts#L113)         | 待复核／闭环                                                   |
+| [resource_sync_blacklist](/packages/db-schema/schema/main/40_resource.replication.ts#L115) | 待复核／闭环                                                   |
+| [transcriptions](/packages/db-schema/schema/main/40_resource.replication.ts#L118)          | 待复核／闭环                                                   |
 
 ### 2b · 正文、历史、关系与完整拥有者
 
