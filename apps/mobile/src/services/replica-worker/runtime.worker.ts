@@ -5,6 +5,8 @@ import type { LogicalRow } from "@tau/db-schema/replication";
 import { createMobileReplicaEndpoint } from "../replica-endpoint";
 import { createMobileCapturePlanner } from "../replica-capture";
 import { prepareCaptureRegistration } from "@tau/database-replication/capture-registration";
+import { readReplicaCheckpoint } from "@tau/database-replication/checkpoint-transfer";
+import { libraryObjectRoot } from "@tau/database-replication/transport";
 import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
 import type { ReplicaBootstrapObservation } from "@tau/database-replication/bootstrap";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
@@ -20,21 +22,23 @@ let nativeId = 0,
 const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
 const streams = new Map<number, AsyncIterator<readonly LogicalRow[], undefined>>();
 const post = (message: WorkerReplicaReply) => self.postMessage(message);
-const transport: ReplicaInvoke = <T>(command: string, args: { payload: unknown }) =>
+const boundary = <T>(message: (id: number) => WorkerReplicaReply): Promise<T> =>
   new Promise<T>((resolve, reject) => {
     if (pending.size >= 64) {
-      reject(new Error("REPLICA_CAPACITY: 在途原生请求超过预算"));
+      reject(new Error("REPLICA_CAPACITY: 在途宿主请求超过预算"));
       return;
     }
     const id = ++nativeId;
     pending.set(id, { resolve: value => resolve(value as T), reject });
     try {
-      post({ type: "native", id, command, args });
+      post(message(id));
     } catch (error) {
       pending.delete(id);
       reject(error);
     }
   });
+const transport: ReplicaInvoke = <T>(command: string, args: { payload: unknown }) =>
+  boundary<T>(id => ({ type: "native", id, command, args }));
 async function call(request: WorkerReplicaCall): Promise<unknown> {
   if (request.method === "open") {
     if (endpoint) throw new Error("REPLICA_OPEN: 工作线程已经持有资料库");
@@ -51,11 +55,24 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
         ...mainReplicaStoreOptions(options.policies, { content: mobileContentReplicaProjection }),
       },
     };
-    if (options.bootstrap === "create")
+    if (options.bootstrap === "create" || options.bootstrap === "join")
       await prepareReplicaBootstrap(
         { ...capturedOptions, configuration: scope.configuration },
         {
           check: () => undefined,
+          ...(options.bootstrap === "join"
+            ? {
+                checkpoint: (profile: import("@tau/db-schema/replication").ReplicationProfile) =>
+                  readReplicaCheckpoint(
+                    {
+                      get: name =>
+                        boundary<Uint8Array | undefined>(id => ({ type: "checkpoint", id, name })),
+                    },
+                    `${libraryObjectRoot(scope.configuration.sourceId, scope.configuration.epoch)}data/${options.schemaRevision}/${profile.hash}/`,
+                    profile
+                  ),
+              }
+            : {}),
           async observe() {
             const observation = await transport<
               { status: "ready" } | { status: "snapshot"; stamp: string; image: string }

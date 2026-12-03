@@ -739,7 +739,7 @@ it("移动普通提供方与桌面互读原字节，配置变化后拒绝迟到�
     scope
   );
   const mobile = await openMobileReplicaProvider(
-    { sync: desktop.registry },
+    desktop.registry,
     registration,
     new AbortController().signal,
     () => undefined

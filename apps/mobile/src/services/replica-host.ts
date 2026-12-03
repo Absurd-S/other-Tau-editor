@@ -124,17 +124,20 @@ export class MobileReplicaHost {
       this.publish({ phase: "syncing" });
       try {
         check();
+        if (this.registration.options.bootstrap === "join")
+          provider = new ReplicaProviderSession(signal => this.registration.provider(signal));
         worker = await createMobileReplicaWorker(
           this.registration.scope,
           this.registration.options,
           check,
           this.transport,
-          controller.signal
+          controller.signal,
+          provider
         );
         check();
         await this.registration.ready?.();
         check();
-        provider = new ReplicaProviderSession(signal => this.registration.provider(signal));
+        provider ??= new ReplicaProviderSession(signal => this.registration.provider(signal));
         const resources = worker.endpoint.profile.tables.some(
           table => table.name === "resource_blobs"
         )

@@ -1,8 +1,18 @@
-import { canonicalJson, REPLICA_METADATA } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  compileReplicationProfile,
+  replicaMetadataPolicies,
+  REPLICA_METADATA,
+  type ReplicaCheckpointSource,
+  type ReplicationProfile,
+} from "@tau/db-schema/replication";
 import type { CapturedSourceOptions } from "./captured-source";
 import type { ReplicaDriver } from "./driver";
 import { ReplicaStore } from "./store";
 import { standaloneImage } from "./physical";
+import { allocatorSequences } from "./allocator-sequences";
+import { readReplicationCatalog } from "./catalog";
+import { createHash } from "./crypto";
 
 export type ReplicaBootstrapObservation =
   | { readonly status: "ready" }
@@ -10,13 +20,18 @@ export type ReplicaBootstrapObservation =
 export interface ReplicaBootstrapAccess {
   observe(): Promise<ReplicaBootstrapObservation>;
   createDriver(image: Uint8Array): Promise<ReplicaDriver>;
-  commit(input: { expected: string; bytes: Uint8Array }): Promise<string | null>;
+  checkpoint?(profile: ReplicationProfile): Promise<ReplicaCheckpointSource>;
+  commit(input: {
+    expected: string;
+    bytes: Uint8Array;
+    join?: { tables: readonly string[]; sequences: Readonly<Record<string, string>> };
+  }): Promise<string | null>;
   check(): void;
 }
 
 const metadata = ["replica_state", "replica_identity", "replica_rows", "replica_capture_state"];
 
-/** 首次基线只规划元数据；捕获配置由原生与准确候选在同一短事务启用。 */
+/** 首次基线与捕获一起规划；加入只接纳共同检查点，不合并独立资料库。 */
 export async function prepareReplicaBootstrap(
   options: Omit<CapturedSourceOptions, "createDriver">,
   access: ReplicaBootstrapAccess
@@ -41,10 +56,31 @@ export async function prepareReplicaBootstrap(
     let driver: ReplicaDriver | undefined;
     let store: ReplicaStore | undefined;
     let bytes: Uint8Array;
+    let join:
+      | { tables: readonly string[]; sequences: Readonly<Record<string, string>> }
+      | undefined;
     try {
       driver = await access.createDriver(standaloneImage(observation.image));
       access.check();
       driver.startDelta([...new Set([...configuration.tables, ...REPLICA_METADATA])]);
+      let checkpoint: ReplicaCheckpointSource | undefined;
+      if (access.checkpoint) {
+        const profile = await compileReplicationProfile(
+          readReplicationCatalog(driver.db),
+          { ...policies, ...replicaMetadataPolicies },
+          async bytes => createHash("sha256").update(bytes).digest("hex")
+        );
+        access.check();
+        if (profile.hash !== configuration.profileHash)
+          throw new Error("REPLICA_PROFILE_CHANGED: 首次加入结构不匹配，原材料保留");
+        for (const table of profile.tables)
+          if (
+            driver.db.prepare(`SELECT 1 FROM "${table.name.replaceAll('"', '""')}" LIMIT 1`).get()
+          )
+            throw new Error("REPLICA_BOOTSTRAP_NOT_EMPTY: 加入不能覆盖现有资料");
+        checkpoint = await access.checkpoint(profile);
+        access.check();
+      }
       store = await ReplicaStore.open(
         driver,
         {
@@ -53,10 +89,10 @@ export async function prepareReplicaBootstrap(
           actor: configuration.actor,
         },
         policies,
-        undefined,
+        checkpoint,
         undefined,
         options.codecs,
-        options.storeOptions
+        { ...options.storeOptions, initialization: "create" }
       );
       access.check();
       if (store.profile.hash !== configuration.profileHash)
@@ -69,12 +105,23 @@ export async function prepareReplicaBootstrap(
         )
         .run(canonicalJson(configuration), driver.db.pragma("schema_version", { simple: true }));
       bytes = driver.takeDelta();
+      if (checkpoint)
+        join = {
+          tables: store.profile.tables.map(table => table.name).sort(),
+          sequences: allocatorSequences(driver, configuration.tables),
+        };
       if (
         !bytes.length ||
         bytes.length > 64 * 1024 * 1024 ||
-        driver.inspect(bytes).some(row => !metadata.some(name => name === row.table))
+        driver
+          .inspect(bytes)
+          .some(
+            row =>
+              !metadata.some(name => name === row.table) &&
+              !(join && configuration.tables.includes(row.table))
+          )
       )
-        throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线不能修改用户事实或超出预算");
+        throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线修改越出核验范围或超出预算");
     } finally {
       if (driver?.db.open) {
         driver.stopDelta();
@@ -83,7 +130,11 @@ export async function prepareReplicaBootstrap(
       }
     }
     access.check();
-    const committed = await access.commit({ expected: observation.stamp, bytes });
+    const committed = await access.commit({
+      expected: observation.stamp,
+      bytes,
+      ...(join ? { join } : {}),
+    });
     access.check();
     if (committed !== null) {
       if (typeof committed !== "string" || !committed)

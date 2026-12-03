@@ -225,18 +225,7 @@ pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<Replica
                 tables.push(row.table().to_owned());
             }
         }
-        let mut counters = BTreeMap::new();
-        for (table, value) in sequences {
-            let sequence = value
-                .parse::<i64>()
-                .ok()
-                .filter(|n| *n >= 0 && n.to_string() == *value)
-                .ok_or("REPLICA_INSTALL_INVALID: 分配水位无效")?;
-            if !allowed.contains(table) {
-                return Err("REPLICA_INSTALL_INVALID: 分配表超出捕获范围".into());
-            }
-            counters.insert(table.clone(), sequence);
-        }
+        let counters = replica_commit::allocator_counters(sequences, allowed)?;
         validate_state(db, &input.scope)?;
         let mut observed = allowed.clone();
         observed.extend(METADATA.iter().map(|name| name.to_string()));

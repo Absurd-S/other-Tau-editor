@@ -271,6 +271,7 @@ fn native_capture_ports() {
     let path = std::path::PathBuf::from(std::env::var("TAU_NATIVE_CAPTURE_DB").unwrap());
     let mut db = super::super::main_connection::MainConnection::open(&path).unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let mut join_commit_failure = false;
     for line in std::io::stdin().lock().lines() {
         let input: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
         if input["action"] == "stop" {
@@ -280,8 +281,20 @@ fn native_capture_ports() {
             .as_str()
             .ok_or("action missing")?
         {
+            "failJoinCommit" => {
+                join_commit_failure = true;
+                Ok(json!(true))
+            }
+            "resumeJoinCommit" => {
+                join_commit_failure = false;
+                Ok(json!(true))
+            }
             "registrationObserve" => {
-                serde_json::to_value(super::super::replica_registration::observe(&db, input["generation"].as_str().ok_or("generation missing")?)?).map_err(|e|e.to_string())
+                serde_json::to_value(super::super::replica_registration::observe(
+                    &db,
+                    input["generation"].as_str().ok_or("generation missing")?,
+                )?)
+                .map_err(|e| e.to_string())
             }
             "bootstrapObserve" => {
                 let scope: super::super::capture_exchange::CaptureScope =
@@ -304,14 +317,44 @@ fn native_capture_ports() {
                 let bytes = STANDARD
                     .decode(input["bytes"].as_str().ok_or("bootstrap bytes missing")?)
                     .map_err(|e| e.to_string())?;
-                let result = super::super::replica_bootstrap::commit(
-                    &db,
-                    &scope.configuration,
-                    input["expected"]
-                        .as_str()
-                        .ok_or("bootstrap waterline missing")?,
-                    &bytes,
-                )?;
+                let expected = input["expected"]
+                    .as_str()
+                    .ok_or("bootstrap waterline missing")?;
+                let result = if let Some(join) = input.get("join") {
+                    let join = serde_json::from_value(join.clone()).map_err(|e| e.to_string())?;
+                    if input["crashBefore"] == true || join_commit_failure {
+                        super::super::replica_bootstrap::commit_join_for_validation(
+                            &db,
+                            &scope.configuration,
+                            expected,
+                            &bytes,
+                            &join,
+                            || {
+                                if input["crashBefore"] == true {
+                                    std::process::exit(96);
+                                }
+                                db.execute("INSERT INTO join_commit_child VALUES(1,999)", [])
+                                    .map_err(|e| e.to_string())?;
+                                Ok(())
+                            },
+                        )?
+                    } else {
+                        super::super::replica_bootstrap::commit_join(
+                            &db,
+                            &scope.configuration,
+                            expected,
+                            &bytes,
+                            &join,
+                        )?
+                    }
+                } else {
+                    super::super::replica_bootstrap::commit(
+                        &db,
+                        &scope.configuration,
+                        expected,
+                        &bytes,
+                    )?
+                };
                 if input["crashAfter"] == true && result.is_some() {
                     std::process::exit(98);
                 }
@@ -321,7 +364,9 @@ fn native_capture_ports() {
                 let scope: super::super::capture_exchange::CaptureScope =
                     serde_json::from_value(input["scope"].clone()).map_err(|e| e.to_string())?;
                 if scope.database != "library" {
-                    return Err("DATABASE_REPLACED: capture registration fixture scope changed".into());
+                    return Err(
+                        "DATABASE_REPLACED: capture registration fixture scope changed".into(),
+                    );
                 }
                 let tx = rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Deferred)
                     .map_err(|e| e.to_string())?;
@@ -341,8 +386,11 @@ fn native_capture_ports() {
                     json!({"previous":input["previous"],"expected":input["expected"]}),
                 )
                 .map_err(|e| e.to_string())?;
-                let result =
-                    super::super::capture_registration::extend(&db, &scope.configuration, &request)?;
+                let result = super::super::capture_registration::extend(
+                    &db,
+                    &scope.configuration,
+                    &request,
+                )?;
                 if input["crashAfter"] == true && result.is_some() {
                     std::process::exit(97);
                 }

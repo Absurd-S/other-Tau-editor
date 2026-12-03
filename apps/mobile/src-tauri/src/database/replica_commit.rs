@@ -248,6 +248,48 @@ pub(crate) fn commit_observed(
     observed_tables: &[String],
     before_commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<String>, String> {
+    commit_observed_checked(
+        connection,
+        expected,
+        bytes,
+        sequences,
+        observed_tables,
+        || Ok(()),
+        before_commit,
+    )
+}
+
+pub(crate) fn allocator_counters(
+    values: &BTreeMap<String, String>,
+    allowed: &[String],
+) -> Result<BTreeMap<String, i64>, String> {
+    if values.len() > 256 {
+        return Err("REPLICA_INSTALL_CAPACITY: 分配水位超过预算".into());
+    }
+    let mut counters = BTreeMap::new();
+    for (table, value) in values {
+        let sequence = value
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n >= 0 && n.to_string() == *value)
+            .ok_or("REPLICA_INSTALL_INVALID: 分配水位无效")?;
+        if !allowed.contains(table) {
+            return Err("REPLICA_INSTALL_INVALID: 分配表超出捕获范围".into());
+        }
+        counters.insert(table.clone(), sequence);
+    }
+    Ok(counters)
+}
+
+pub(crate) fn commit_observed_checked(
+    connection: &Connection,
+    expected: &str,
+    bytes: &[u8],
+    sequences: &BTreeMap<String, i64>,
+    observed_tables: &[String],
+    before_apply: impl FnOnce() -> Result<(), String>,
+    before_commit: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<String>, String> {
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| e.to_string())?;
@@ -255,6 +297,7 @@ pub(crate) fn commit_observed(
         if token(connection)? != expected {
             return Ok(None);
         }
+        before_apply()?;
         let changes = replica_native::inspect(bytes)?;
         let mut tables = observed_tables.to_vec();
         for row in changes {

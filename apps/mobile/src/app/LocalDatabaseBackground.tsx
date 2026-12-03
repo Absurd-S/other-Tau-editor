@@ -41,7 +41,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         registrations: mobileReplicaRegistrations,
         check,
         provider: (registration, signal) =>
-          openMobileReplicaProvider(plugins, registration, signal, () => {
+          openMobileReplicaProvider(plugins.sync, registration, signal, () => {
             check();
             assertContentWriteContext(context);
           }),

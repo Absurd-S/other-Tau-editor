@@ -5,7 +5,7 @@ use super::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const BASELINE_METADATA: &[&str] = &[
@@ -14,6 +14,13 @@ const BASELINE_METADATA: &[&str] = &[
     "replica_rows",
     "replica_capture_state",
 ];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinBootstrap {
+    pub tables: Vec<String>,
+    pub sequences: BTreeMap<String, String>,
+}
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -101,7 +108,36 @@ pub(crate) fn commit(
     expected: &str,
     bytes: &[u8],
 ) -> Result<Option<String>, String> {
-    commit_with(db, configuration, expected, bytes, || Ok(()))
+    commit_with(db, configuration, expected, bytes, None, || Ok(()))
+}
+
+pub(crate) fn commit_join(
+    db: &Connection,
+    configuration: &CaptureConfiguration,
+    expected: &str,
+    bytes: &[u8],
+    join: &JoinBootstrap,
+) -> Result<Option<String>, String> {
+    commit_with(db, configuration, expected, bytes, Some(join), || Ok(()))
+}
+
+#[cfg(test)]
+pub(crate) fn commit_join_for_validation(
+    db: &Connection,
+    configuration: &CaptureConfiguration,
+    expected: &str,
+    bytes: &[u8],
+    join: &JoinBootstrap,
+    before_commit: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    commit_with(
+        db,
+        configuration,
+        expected,
+        bytes,
+        Some(join),
+        before_commit,
+    )
 }
 
 fn commit_with(
@@ -109,6 +145,7 @@ fn commit_with(
     configuration: &CaptureConfiguration,
     expected: &str,
     bytes: &[u8],
+    join: Option<&JoinBootstrap>,
     before_commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<String>, String> {
     if bytes.is_empty()
@@ -124,27 +161,77 @@ fn commit_with(
     }
     let rows = replica_native::inspect(bytes)?;
     if rows.is_empty()
-        || rows
-            .iter()
-            .any(|row| !BASELINE_METADATA.contains(&row.table()))
+        || rows.iter().any(|row| {
+            !BASELINE_METADATA.contains(&row.table())
+                && !(join.is_some()
+                    && configuration
+                        .tables
+                        .iter()
+                        .any(|table| table == row.table()))
+        })
     {
-        return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线只能提交复制元数据".into());
+        return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线越出核验范围".into());
     }
+    let counters = if let Some(join) = join {
+        if join.tables.is_empty()
+            || join.tables.len() > 256
+            || join.tables.windows(2).any(|pair| pair[0] >= pair[1])
+            || join
+                .tables
+                .iter()
+                .any(|table| !configuration.tables.contains(table))
+        {
+            return Err("REPLICA_BOOTSTRAP_INVALID: 加入事实范围无效".into());
+        }
+        replica_commit::allocator_counters(&join.sequences, &configuration.tables)?
+    } else {
+        BTreeMap::new()
+    };
     let mut observed = configuration.tables.clone();
     observed.extend(METADATA.iter().map(|name| name.to_string()));
     observed.push("replica_capture_state".into());
-    replica_commit::commit_observed(db, expected, bytes, &BTreeMap::new(), &observed, || {
-        capture::validate(db, configuration).map_err(|e| e.to_string())?;
-        let valid: bool = db.query_row(
+    replica_commit::commit_observed_checked(
+        db,
+        expected,
+        bytes,
+        &counters,
+        &observed,
+        || {
+            if !uninitialized(db, configuration)? {
+                return Err("REPLICA_BOOTSTRAP_CONFLICT: 原基线已变化".into());
+            }
+            if let Some(join) = join {
+                for table in &join.tables {
+                    let occupied: bool = db
+                        .query_row(
+                            &format!(
+                                "SELECT EXISTS(SELECT 1 FROM \"{}\")",
+                                table.replace('"', "\"\"")
+                            ),
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if occupied {
+                        return Err("REPLICA_BOOTSTRAP_NOT_EMPTY: 加入不能覆盖现有资料".into());
+                    }
+                }
+            }
+            Ok(())
+        },
+        || {
+            capture::validate(db, configuration).map_err(|e| e.to_string())?;
+            let valid: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)",
             params![configuration.source_id, configuration.epoch, configuration.actor, configuration.profile_hash], |row| row.get(0)
         ).map_err(|e| e.to_string())?;
-        if !valid {
-            return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线身份不匹配，原资料保留".into());
-        }
-        capture::verify_configuration(db, configuration)?;
-        before_commit()
-    })
+            if !valid {
+                return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线身份不匹配，原资料保留".into());
+            }
+            capture::verify_configuration(db, configuration)?;
+            before_commit()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -217,7 +304,7 @@ mod tests {
         db.execute_batch("DROP TRIGGER rewrite_bootstrap").unwrap();
         let stamp = replica_commit::token(&db).unwrap();
         // 安装核验之后制造延迟外键失败，确保实际到达最终COMMIT。
-        let error = commit_with(&db, &configuration, &stamp, &bytes, || {
+        let error = commit_with(&db, &configuration, &stamp, &bytes, None, || {
             db.execute("INSERT INTO commit_guard VALUES(1,999)", [])
                 .map_err(|e| e.to_string())?;
             Ok(())

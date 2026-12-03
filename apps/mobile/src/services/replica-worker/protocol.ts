@@ -15,7 +15,11 @@ export type WorkerReplicaOptions = Pick<
   CapturedSourceOptions,
   "policies" | "maxBatches" | "maxBytes"
 > &
-  Pick<ReplicaStoreOptions, "eventWindow"> & { readonly bootstrap?: "create" };
+  Pick<ReplicaStoreOptions, "eventWindow"> &
+  (
+    | { readonly bootstrap?: "create" }
+    | { readonly bootstrap: "join"; readonly schemaRevision: number }
+  );
 export type WorkerReplicaDiagnostics = Awaited<
   ReturnType<typeof createMobileReplicaEndpoint>
 >["diagnostics"];
@@ -56,4 +60,5 @@ export type WorkerNativeReply = { type: "nativeReply"; id: number } & (
 export type WorkerReplicaReply =
   | ({ type: "reply"; id: number } & ({ ok: true; value: unknown } | { ok: false; error: string }))
   | { type: "native"; id: number; command: string; args: { payload: unknown } }
+  | { type: "checkpoint"; id: number; name: string }
   | { type: "committed"; change: ReplicaCommitted };

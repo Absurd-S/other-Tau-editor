@@ -4,6 +4,7 @@ import { assertMainReplicaCaptureTables } from "@tau/database-replication/main/s
 import type { ReplicaCheckpointSource } from "@tau/db-schema/replication";
 import type { ReplicaCommitted } from "@tau/database-replication/store";
 import type { ReplicaEndpoint } from "@tau/database-replication/transport";
+import { libraryObjectRoot, type ReplicaObjectProvider } from "@tau/database-replication/transport";
 import type { MobileCaptureScope, ReplicaInvoke } from "../replica-capture";
 import { trackLibraryRequest } from "../ipc-requests";
 import type {
@@ -33,13 +34,21 @@ export async function createMobileReplicaWorker(
   options: WorkerReplicaOptions,
   check: () => void,
   transport: ReplicaInvoke = invoke,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  checkpointProvider?: Pick<ReplicaObjectProvider, "get">
 ) {
   check();
   if (signal?.aborted) throw new Error("REPLICA_CLOSED: 规划工作线程已取消");
   const frozen = structuredClone(scope);
   const frozenOptions = structuredClone(options);
   assertMainReplicaCaptureTables(frozenOptions.policies, frozen.configuration.tables);
+  if (
+    frozenOptions.bootstrap === "join" &&
+    (!checkpointProvider ||
+      !Number.isSafeInteger(frozenOptions.schemaRevision) ||
+      frozenOptions.schemaRevision < 1)
+  )
+    throw new Error("REPLICA_JOIN_REQUIRED: 首次加入缺少检查点字节端口或结构版本");
   let captureScope = frozen;
   const worker = new Worker(new URL("./runtime.worker.ts", import.meta.url), { type: "module" });
   let closed = false,
@@ -132,11 +141,47 @@ export async function createMobileReplicaWorker(
     const operation = (async () => {
       try {
         active();
+        if (data.type === "checkpoint") {
+          if (
+            frozenOptions.bootstrap !== "join" ||
+            !checkpointProvider ||
+            typeof data.name !== "string"
+          )
+            throw new Error("REPLICA_REQUEST_INVALID: 工作线程未登记检查点读取");
+          const prefix = `${libraryObjectRoot(frozen.configuration.sourceId, frozen.configuration.epoch)}data/${frozenOptions.schemaRevision}/${frozen.configuration.profileHash}/`;
+          const tail = data.name.startsWith(prefix) ? data.name.slice(prefix.length) : "";
+          if (tail !== "checkpoint.json" && !/^checkpoint-parts\/[a-f0-9]{64}\.bin$/.test(tail))
+            throw new Error("REPLICA_REQUEST_INVALID: 检查点请求越出资料库范围");
+          const value = await trackLibraryRequest(
+            checkpointProvider.get(data.name),
+            "replica_checkpoint_read"
+          );
+          active();
+          if (
+            value !== undefined &&
+            (!(value instanceof Uint8Array) ||
+              value.byteLength > (tail === "checkpoint.json" ? 4 : 16) * 1024 * 1024)
+          )
+            throw new Error("REPLICA_CAPACITY: 检查点字节超过预算或格式无效");
+          reply({ type: "nativeReply", id: data.id, ok: true, value });
+          return;
+        }
         if (!nativeCommands.has(data.command))
           throw new Error("REPLICA_REQUEST_INVALID: 工作线程原生命令无效");
         const incoming = data.args.payload;
         if (!incoming || typeof incoming !== "object")
           throw new Error("REPLICA_REQUEST_INVALID: 原生请求无效");
+        if (
+          (data.command === "replica_bootstrap_observe" ||
+            data.command === "replica_bootstrap_commit") &&
+          !frozenOptions.bootstrap
+        )
+          throw new Error("REPLICA_REQUEST_INVALID: 普通恢复不能重新登记基线");
+        if (
+          data.command === "replica_bootstrap_commit" &&
+          (frozenOptions.bootstrap === "join") !== Object.hasOwn(incoming, "join")
+        )
+          throw new Error("REPLICA_REQUEST_INVALID: 基线候选与登记模式不符");
         const payload =
           data.command === "replica_capture_registration" ||
           data.command === "replica_bootstrap_observe"

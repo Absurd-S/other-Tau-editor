@@ -134,7 +134,7 @@ export async function publishReplicaCheckpoint(
 }
 
 export async function readReplicaCheckpoint(
-  provider: ReplicaObjectProvider,
+  provider: Pick<ReplicaObjectProvider, "get">,
   prefix: string,
   profile: ReplicationProfile
 ): Promise<ReplicaCheckpointSource> {

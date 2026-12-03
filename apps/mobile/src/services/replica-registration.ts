@@ -75,8 +75,6 @@ export async function restoreMobileReplicaRegistration(input: {
       captured.profileHash !== registration.profileHash)
   )
     throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 原捕获配置身份不匹配，原材料保留");
-  if (!inspected.initialized && registration.initialization === "join")
-    throw new Error("REPLICA_JOIN_REQUIRED: 首次加入须接纳远端基线，原资料与登记保留");
   const current = async () => {
     check();
     const saved = await requireCurrentReplicaRegistration(input.registrations, registration);
@@ -104,7 +102,11 @@ export async function restoreMobileReplicaRegistration(input: {
       },
       options: {
         policies: inspected.policies,
-        ...(!inspected.initialized ? { bootstrap: "create" } : {}),
+        ...(!inspected.initialized
+          ? registration.initialization === "join"
+            ? { bootstrap: "join" as const, schemaRevision: registration.schemaRevision }
+            : { bootstrap: "create" as const }
+          : {}),
       },
       schemaRevision: registration.schemaRevision,
       enabled: async () => (await current()).enabled,

@@ -1,0 +1,320 @@
+import {
+  ReplicaRegistrations,
+  readReplicaRegistration,
+  replicaRegistrationKey,
+} from "@tau/database-replication/registration";
+import { canonicalJson } from "@tau/db-schema/replication";
+import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
+import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
+import { restoreMobileReplicaRegistration } from "../../src/services/replica-registration";
+import { setActiveDatabase } from "../../src/services/database-runtime";
+import { settleLibraryRequests } from "../../src/services/ipc-requests";
+import type { ReplicaInvoke } from "../../src/services/replica-capture";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+
+import type { MobileJoinFixture, MobileJoinResult } from "./join-fixture";
+
+const assert = (value: unknown, message: string) => {
+  if (!value) throw new Error(message);
+};
+
+export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<MobileJoinResult> {
+  const results: Record<string, unknown> = {};
+  setActiveDatabase("library");
+  const registrations = new ReplicaRegistrations({
+    read: async key => localStorage.getItem(key) ?? undefined,
+    async compare(key, expected, value) {
+      if ((localStorage.getItem(key) ?? undefined) !== expected) return false;
+      localStorage.setItem(key, value);
+      return true;
+    },
+  });
+  try {
+    for (const name of ["dirty", "pending", "race", "forged", "faults"]) {
+      const configuration = fixture.configurations[name];
+      if (!configuration) throw new Error("join case configuration missing");
+      const native = async <T>(input: unknown): Promise<T> => {
+        const response = await fetch(`/replica-native/${name}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(input),
+        });
+        const value = (await response.json()) as { result?: T; error?: string };
+        if (!response.ok || value.error)
+          throw new Error(value.error ?? "join native transport failed");
+        return value.result as T;
+      };
+      const scope = { database: "library", configuration };
+      const saved = readReplicaRegistration(
+        canonicalJson({
+          format: "tau-replica-registration",
+          version: 1,
+          sourceId: configuration.sourceId,
+          generation: configuration.generation,
+          epoch: configuration.epoch,
+          actor: configuration.actor,
+          profileHash: configuration.profileHash,
+          schemaRevision: SCHEMA_REVISION,
+          providerId: "join.http",
+          initialization: "join",
+          phase: "requested",
+          enabled: true,
+          intentId: crypto.randomUUID(),
+        }),
+        configuration
+      );
+      localStorage.setItem(replicaRegistrationKey(saved), canonicalJson(saved));
+      let crash: "before" | "after" | undefined,
+        race = name === "race" || name === "forged",
+        badPart = false,
+        badManifest = false,
+        partReads = 0;
+      let barrier: { reached(): void; wait: Promise<void> } | undefined;
+      let closed = false;
+      const check = () => {
+        if (closed) throw new Error("DATABASE_REPLACED: join case closed");
+      };
+      const transport: ReplicaInvoke = async <T>(
+        command: string,
+        args: { payload: unknown }
+      ): Promise<T> => {
+        const payload = args.payload as Record<string, unknown>;
+        if (command === "replica_endpoint") return native<T>({ action: "endpoint", payload });
+        const actions: Record<string, string> = {
+          replica_registration_observe: "registrationObserve",
+          replica_bootstrap_observe: "bootstrapObserve",
+          replica_bootstrap_commit: "bootstrapCommit",
+          replica_capture_registration: "registration",
+          replica_capture_extend: "extendCapture",
+          replica_capture_observe: "observe",
+          replica_capture_snapshot: "snapshot",
+          replica_capture_inverse: "inverse",
+          replica_capture_tail: "tail",
+          replica_capture_commit: "convert",
+        };
+        const action = actions[command];
+        if (!action) throw new Error("unknown join native request");
+        if (action === "bootstrapCommit" && race) {
+          race = false;
+          await native({
+            action: "business",
+            kind: "statement",
+            sql: "INSERT INTO home_panel_layout VALUES('concurrent-local',99,0,1)",
+          });
+          if (name === "forged")
+            payload.expected = (await native<{ stamp: string }>({ action: "snapshot" })).stamp;
+        }
+        return native<T>(
+          action === "tail"
+            ? { action, request: payload }
+            : action === "snapshot"
+              ? { action }
+              : {
+                  action,
+                  ...(["bootstrapObserve", "registration", "observe"].includes(action)
+                    ? { scope: payload }
+                    : payload),
+                  ...(action === "bootstrapCommit"
+                    ? { crashBefore: crash === "before", crashAfter: crash === "after" }
+                    : {}),
+                }
+        );
+      };
+      let host: Awaited<ReturnType<typeof restoreMobileReplicaRegistration>>;
+      const restore = () =>
+        restoreMobileReplicaRegistration({
+          context: { database: "library", generation: configuration.generation, version: 0 },
+          registrations,
+          check,
+          transport,
+          policies: () => fixture.policies,
+          async provider(_registration, signal) {
+            const actual = new HttpReplicaProvider(location.origin, fixture.relayToken);
+            return {
+              get: async (object: string) => {
+                signal.throwIfAborted();
+                let value = await actual.get(object);
+                if (badManifest && value && object.endsWith("/checkpoint.json")) {
+                  const manifest = JSON.parse(new TextDecoder().decode(value));
+                  manifest.header.source = "another-library";
+                  value = new TextEncoder().encode(JSON.stringify(manifest));
+                }
+                if (object.includes("/checkpoint-parts/")) {
+                  if ((await registrations.read(saved))?.phase === "requested") partReads++;
+                  if (badPart && value) value = new Uint8Array([0]);
+                  if (barrier) {
+                    const waiting = barrier;
+                    barrier = undefined;
+                    waiting.reached();
+                    await waiting.wait;
+                  }
+                }
+                signal.throwIfAborted();
+                return value;
+              },
+              putImmutable: (object: string, bytes: Uint8Array) => {
+                signal.throwIfAborted();
+                return actual.putImmutable(object, bytes);
+              },
+              list: (prefix: string, after?: string) => {
+                signal.throwIfAborted();
+                return actual.list(prefix, after);
+              },
+              changes: (prefix: string, cursor?: string) => {
+                signal.throwIfAborted();
+                return actual.changes(prefix, cursor);
+              },
+            };
+          },
+        });
+      const uninitialized = async () =>
+        assert(
+          (await native<{ status: string }>({ action: "bootstrapObserve", scope })).status ===
+            "snapshot",
+          "failed join retained a partial baseline"
+        );
+      const failure = async (body: () => Promise<unknown>, expected: string) => {
+        let failed = false;
+        let actual = "resolved";
+        try {
+          await body();
+        } catch (error) {
+          actual = error instanceof Error ? error.message : String(error);
+          failed = actual.includes(expected);
+        }
+        assert(failed, `join did not reject ${expected}: ${actual}`);
+      };
+      try {
+        if (name === "pending") {
+          await failure(restore, "REPLICA_REGISTRATION_MIGRATION_REQUIRED");
+          results[name] = { originalQueueRejected: true };
+          continue;
+        }
+        host = await restore();
+        if (!host) throw new Error("join registration absent");
+        const activeHost = host;
+        if (name === "dirty" || name === "race" || name === "forged") {
+          await failure(() => activeHost.resume(), "REPLICA_BOOTSTRAP_NOT_EMPTY");
+          await uninitialized();
+          assert(
+            (await registrations.read(saved))?.phase === "requested",
+            "rejected join confirmed intent"
+          );
+          results[name] = { originalFactsPreserved: true, partReads };
+          continue;
+        }
+        await native({ action: "backup", name: "before-failures.db" });
+        let reached: () => void = () => undefined,
+          release: () => void = () => undefined;
+        const reachedRead = new Promise<void>(resolve => {
+            reached = resolve;
+          }),
+          wait = new Promise<void>(resolve => {
+            release = resolve;
+          });
+        barrier = { reached, wait };
+        const opening = host.resume();
+        await reachedRead;
+        const pause = host.pause();
+        let drained = false;
+        const drain = settleLibraryRequests().then(() => {
+          drained = true;
+        });
+        await Promise.resolve();
+        assert(!drained, "canceled join ignored an active checkpoint read");
+        release();
+        await Promise.all([opening, pause, drain]);
+        await uninitialized();
+        badManifest = true;
+        await failure(() => activeHost.resume(), "检查点不属于当前资料库");
+        badManifest = false;
+        await uninitialized();
+        badPart = true;
+        await failure(() => activeHost.resume(), "检查点分页校验失败");
+        badPart = false;
+        await uninitialized();
+        await native({
+          action: "unmanaged",
+          sql: "CREATE TEMP TRIGGER join_statement_fault BEFORE INSERT ON main.replica_capture_state BEGIN SELECT RAISE(ABORT,'join statement fault');END",
+        });
+        await failure(() => activeHost.resume(), "Native apply refused");
+        await uninitialized();
+        await native({
+          action: "unmanaged",
+          sql: "DROP TRIGGER join_statement_fault",
+        });
+        await native({ action: "failJoinCommit" });
+        await failure(() => activeHost.resume(), "FOREIGN KEY constraint failed");
+        await uninitialized();
+        await native({ action: "resumeJoinCommit" });
+        await native({ action: "backup", name: "after-failures.db" });
+        crash = "before";
+        await failure(() => activeHost.resume(), "96");
+        await native({ action: "reopen" });
+        crash = undefined;
+        await uninitialized();
+        await native({ action: "backup", name: "after-crash-before.db" });
+        crash = "after";
+        await failure(() => activeHost.resume(), "98");
+        await native({ action: "reopen" });
+        crash = undefined;
+        const installed = await native<{
+          state: { actor: string };
+          capture: CapturedSourceConfiguration;
+        }>({ action: "registrationObserve", generation: configuration.generation });
+        assert(
+          installed.state.actor === saved.actor &&
+            canonicalJson(installed.capture) === canonicalJson(configuration),
+          "committed join changed the saved identity"
+        );
+        assert(
+          (await registrations.read(saved))?.phase === "requested",
+          "lost join reply confirmed intent"
+        );
+        await native({ action: "backup", name: "after-commit-crash.db" });
+        const beforeResume = partReads;
+        await host.resume();
+        assert(
+          partReads === beforeResume,
+          "committed join downloaded the original baseline again before ready"
+        );
+        assert(
+          (await registrations.read(saved))?.phase === "active",
+          "reopened join did not confirm original intent"
+        );
+        await host.pause();
+        await native({
+          action: "business",
+          kind: "statement",
+          sql: "UPDATE home_panel_layout SET sort=42,update_time=3 WHERE panel_id='edited'",
+        });
+        await native({ action: "backup", name: "after-offline-input.db" });
+        await native({ action: "editSource" });
+        await host.resume();
+        await native({ action: "flushSource" });
+        await host.resume();
+        await native({ action: "backup", name: "final-target.db" });
+        results[name] = {
+          cancelDrained: true,
+          badPartPreserved: true,
+          wrongManifestPreserved: true,
+          statementFailurePreserved: true,
+          commitFailurePreserved: true,
+          crashes: [96, 98],
+          sameActor: true,
+          committedBaselineNotReadAgain: true,
+          partReads,
+          registration: await registrations.read(saved),
+        };
+      } finally {
+        await host?.close();
+        closed = true;
+      }
+    }
+    return { cases: results, constructionOnly: true, fullObjectiveComplete: false };
+  } finally {
+    setActiveDatabase("");
+  }
+}
+
+window.runMobileJoinBrowser = runMobileJoinBrowser;

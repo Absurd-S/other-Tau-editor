@@ -7,7 +7,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use tauri::{AppHandle, WebviewWindow};
+use tauri::{AppHandle, Emitter, WebviewWindow};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE: usize = 256 * 1024 * 1024;
@@ -437,6 +437,8 @@ pub struct ReplicaBootstrapRequest {
     pub scope: CaptureScope,
     pub expected: String,
     pub bytes: String,
+    #[serde(default)]
+    pub join: Option<super::replica_bootstrap::JoinBootstrap>,
 }
 
 #[tauri::command]
@@ -473,12 +475,17 @@ pub async fn replica_bootstrap_commit(
         if db.database_name() != payload.scope.database {
             return Err("DATABASE_REPLACED: 首次登记资料库已切换".into());
         }
-        super::replica_bootstrap::commit(
-            &db,
-            &payload.scope.configuration,
-            &payload.expected,
-            &bytes,
-        )
+        let existed:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM replica_state)",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+        let committed = match &payload.join {
+            Some(join) => super::replica_bootstrap::commit_join(&db, &payload.scope.configuration, &payload.expected, &bytes, join),
+            None => super::replica_bootstrap::commit(&db, &payload.scope.configuration, &payload.expected, &bytes),
+        }?;
+        if committed.is_some() && !existed {
+            if let Some(join) = &payload.join {
+                let _ = app.emit("database:replica-committed", serde_json::json!({"database": payload.scope.database,"generation":payload.scope.configuration.generation,"tables":join.tables}));
+            }
+        }
+        Ok(committed)
     })
     .await
     .map_err(|_| "REPLICA_BOOTSTRAP_FAILED: 首次登记提交中断，原材料保留".to_string())?

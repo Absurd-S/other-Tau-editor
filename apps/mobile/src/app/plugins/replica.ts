@@ -3,19 +3,17 @@ import { libraryObjectRoot } from "@tau/database-replication/transport";
 import type { ReplicaRegistration } from "@tau/database-replication/registration";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { getMobileSettingSnapshot } from "../../services/mobileSettingsBridge";
-import type { MobilePluginRuntime } from "./runtime";
+import type { RendererSyncRegistry } from "@tau/plugins/provider-host";
 
 export async function openMobileReplicaProvider(
-  runtime: Pick<MobilePluginRuntime, "sync">,
+  registry: RendererSyncRegistry,
   registration: ReplicaRegistration,
   signal: AbortSignal,
   check: () => void
 ): Promise<PluginReplicaProvider> {
   check();
   signal.throwIfAborted();
-  const selected = runtime.sync
-    .list()
-    .find(item => item.context.pluginId === registration.providerId);
+  const selected = registry.list().find(item => item.context.pluginId === registration.providerId);
   const config = getMobileSettingSnapshot()?.sync.plugin?.configurations?.[registration.providerId];
   if (!selected || selected.context.signal.aborted || config === undefined)
     throw new Error("原同步提供方或配置不可用，原队列保留");
@@ -26,7 +24,7 @@ export async function openMobileReplicaProvider(
       return (
         !signal.aborted &&
         !selected.context.signal.aborted &&
-        runtime.sync.list().includes(selected) &&
+        registry.list().includes(selected) &&
         canonicalJson(
           getMobileSettingSnapshot()?.sync.plugin?.configurations?.[registration.providerId]
         ) === encoded
@@ -36,9 +34,9 @@ export async function openMobileReplicaProvider(
     }
   };
   const session = crypto.randomUUID();
-  await runtime.sync.execute({ kind: "open", session, pluginId: registration.providerId, config });
+  await registry.execute({ kind: "open", session, pluginId: registration.providerId, config });
   const release = async () => {
-    await runtime.sync.execute({ kind: "close", session });
+    await registry.execute({ kind: "close", session });
   };
   if (!current()) {
     await release();
@@ -46,7 +44,7 @@ export async function openMobileReplicaProvider(
   }
   return new PluginReplicaProvider(
     libraryObjectRoot(registration.sourceId, registration.epoch),
-    (method, args) => runtime.sync.execute({ kind: "call", session, method, args }),
+    (method, args) => registry.execute({ kind: "call", session, method, args }),
     release,
     undefined,
     current
