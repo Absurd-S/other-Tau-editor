@@ -304,6 +304,17 @@ class DatabaseModule implements Module {
   private readonly replicaHost = new DesktopReplicaHost(notice => {
     broadcastDatabaseChange("database:replica-committed", notice.databaseName, { ...notice });
     const database = this.databases.get(notice.databaseName);
+    if (database && notice.tables.some(table => ["pdfs", "resource_local_files"].includes(table)))
+      void import("./pdf-index-orchestrator")
+        .then(({ default: index }) => {
+          if (this.databases.get(notice.databaseName) !== database || !database.open) return;
+          return index.reconcileReplica(notice.databaseName);
+        })
+        .catch(error =>
+          log.warn("[database-replication] PDF 索引尚未完成", {
+            errorName: error instanceof Error ? error.name : "Error",
+          })
+        );
     if (
       database &&
       notice.tables.some(table =>

@@ -1,4 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import Database from "better-sqlite3";
+import schema from "@tau/db-schema/schema/main.sql?raw";
+import type { EnsurePdfIndexParams } from "../pdf-index-queue";
+import { ReplicaResourceFiles } from "../database-replication/resource-files";
 import { ipcMain } from "electron";
 import { shouldReusePdfIndex } from "../pdf-index-reuse";
 
@@ -15,13 +22,18 @@ const mockFns = vi.hoisted(() => ({
   onDatabaseChange: vi.fn(),
   getCurrentDatabaseName: vi.fn(() => "alpha.db"),
   closeAllForMainDB: vi.fn(),
+  getDatabase: vi.fn(),
+  replicaResourceContext: vi.fn(),
+  resolveReplicaResource: vi.fn(),
 }));
 
 vi.mock("../database", () => ({
   default: {
     onDatabaseChange: mockFns.onDatabaseChange,
     getCurrentDatabaseName: mockFns.getCurrentDatabaseName,
-    getDatabase: vi.fn(),
+    getDatabase: mockFns.getDatabase,
+    replicaResourceContext: mockFns.replicaResourceContext,
+    resolveReplicaResource: mockFns.resolveReplicaResource,
   },
 }));
 
@@ -52,13 +64,8 @@ vi.mock("./../search-core/pdf-search-adapter", () => ({
   createPdfSearchAdapter: vi.fn(),
 }));
 
-vi.mock("../tables/pdf", () => ({
-  default: {
-    getPdfById: vi.fn(),
-  },
-}));
-
 import pdfIndexQueue from "../pdf-index-queue";
+import pdfIndexOrchestrator from "../pdf-index-orchestrator";
 
 describe("shouldReusePdfIndex", () => {
   it("数据库切换时关闭上一个主库的 PDF sidecar 连接", async () => {
@@ -74,7 +81,8 @@ describe("shouldReusePdfIndex", () => {
     expect(registeredChannels).not.toContain("pdf-index:section-search");
 
     const changeHandler = mockFns.onDatabaseChange.mock.calls.at(-1)?.[0] as
-      ((dbName: string) => void) | undefined;
+      | ((dbName: string) => void)
+      | undefined;
     expect(changeHandler).toBeTypeOf("function");
 
     changeHandler?.("beta.db");
@@ -117,4 +125,120 @@ describe("shouldReusePdfIndex", () => {
       })
     ).toBe(false);
   });
+});
+
+describe("PDF 索引的同步资源读取", () => {
+  let db: Database.Database;
+  let root: string;
+  let files: ReplicaResourceFiles;
+  let receiptChanged: (() => void) | undefined;
+  const bytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0, 0xff, 0x0a]);
+  let indexed: { id: number; bytes: Buffer }[];
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "pdf-index-resource-"));
+    db = new Database(join(root, "alpha.db"));
+    db.exec(schema);
+    receiptChanged = undefined;
+    files = new ReplicaResourceFiles(
+      { driver: { db }, write: body => db.transaction(() => body(db))() },
+      join(root, "resources"),
+      undefined,
+      () => receiptChanged?.()
+    );
+    mockFns.getDatabase.mockReturnValue(db);
+    mockFns.replicaResourceContext.mockReturnValue({
+      directory: root,
+      home: root,
+      locationId: "alpha",
+    });
+    mockFns.resolveReplicaResource.mockImplementation((_name, reference, check) =>
+      files.resolve(reference, check)
+    );
+    indexed = [];
+    vi.spyOn(pdfIndexQueue, "ensureIndex").mockImplementation(
+      async (params: EnsurePdfIndexParams) => {
+        indexed.push({ id: params.pdfId, bytes: readFileSync(params.resolvedPath) });
+        return { pdfId: params.pdfId, state: "ready", pageCount: 1, updatedAt: null };
+      }
+    );
+  });
+  afterEach(() => {
+    vi.mocked(pdfIndexQueue.ensureIndex).mockRestore();
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+    mockFns.getDatabase.mockReset();
+    mockFns.replicaResourceContext.mockReset();
+    mockFns.resolveReplicaResource.mockReset();
+  });
+  const insert = (reference: string, id = 7) =>
+    db
+      .prepare(
+        "INSERT INTO pdfs(id,create_time,update_time,is_local,file_path,tags)VALUES(?,1,2,1,?,'[]')"
+      )
+      .run(id, reference);
+  const resource = async () => {
+    const path = join(root, "original.pdf");
+    writeFileSync(path, bytes);
+    return files.importFile(path);
+  };
+
+  it("原件稍后到齐时由本机回执唤醒读取原字节，不改写PDF", async () => {
+    const reference = await resource();
+    insert(reference);
+    const original = db.prepare("SELECT * FROM pdfs").all();
+    const local = (await files.resolve(reference))!;
+    rmSync(local);
+    await pdfIndexOrchestrator.reconcileReplica("alpha.db");
+    expect(indexed).toEqual([]);
+    let received: Promise<void> | undefined;
+    receiptChanged = () => {
+      received = pdfIndexOrchestrator.reconcileReplica("alpha.db");
+    };
+    writeFileSync(local, bytes);
+    await files.resolve(reference);
+    if (!received) throw new Error("原件到齐未发送本机回执通知");
+    await received;
+    expect(indexed).toEqual([{ id: 7, bytes }]);
+    expect(db.prepare("SELECT * FROM pdfs").all()).toEqual(original);
+  });
+
+  it("损坏引用不阻止后续PDF，旧本库路径仍按所属目录读取", async () => {
+    insert("tau-resource:invalid", 8);
+    writeFileSync(join(root, "legacy.pdf"), bytes);
+    insert("~/.editor/legacy.pdf");
+    await pdfIndexOrchestrator.reconcileReplica("alpha.db");
+    expect(indexed).toEqual([{ id: 7, bytes }]);
+  });
+
+  it.each(["来源修改", "拥有者删除", "原连接替换", "原位置改变"])(
+    "资源读取期间%s时不把旧字节交给索引",
+    async change => {
+      const reference = await resource();
+      insert(reference);
+      let arrived!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>(resolve => (arrived = resolve));
+      const waiting = new Promise<void>(resolve => (release = resolve));
+      mockFns.resolveReplicaResource.mockImplementation(async (_name, value, check) => {
+        const path = await files.resolve(value, check);
+        arrived();
+        await waiting;
+        return path;
+      });
+      const task = pdfIndexOrchestrator.reconcileReplica("alpha.db");
+      await started;
+      if (change === "来源修改") db.prepare("UPDATE pdfs SET file_path='new.pdf'").run();
+      else if (change === "拥有者删除") db.prepare("DELETE FROM pdfs").run();
+      else if (change === "原连接替换") mockFns.getDatabase.mockReturnValue(undefined);
+      else
+        mockFns.replicaResourceContext.mockReturnValue({
+          directory: join(root, "another-library"),
+          home: root,
+          locationId: "another",
+        });
+      release();
+      await task;
+      expect(indexed).toEqual([]);
+    }
+  );
 });

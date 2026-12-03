@@ -128,6 +128,7 @@ import { adoptPiSessionCatalog } from "../../main/modules/pi-session-adoption";
 import PdfTable from "../../main/modules/tables/pdf";
 import pdfIndexDBManager from "../../main/modules/pdf-index-db";
 import { projectSessionLog } from "@tau/database-replication/main/session-log";
+import type { DatabaseReplicaNotice } from "../../../shared/database-reads";
 
 const stores: LocalSecrets[] = [],
   directories: string[] = [];
@@ -424,7 +425,8 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
     const target = new Database(join(targetDirectory, "target.db"));
     target.exec(MAIN_SQL);
     sourceHost.databases.set("target.db", target);
-    const receiver = new DesktopReplicaHost(() => undefined);
+    const targetNotices: DatabaseReplicaNotice[] = [];
+    const receiver = new DesktopReplicaHost(notice => targetNotices.push(notice));
     hosts.push({ host: receiver, name: "target.db" });
     receiver.register("target.db", {
       configuration: {
@@ -461,6 +463,13 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
         });
       },
       { timeout: 8000 }
+    );
+    expect(targetNotices).toContainEqual(
+      expect.objectContaining({
+        databaseName: "target.db",
+        connectionId: "receiver",
+        tables: expect.arrayContaining(["resource_local_files"]),
+      })
     );
     const displayId = indexed.find(
       row => (JSON.parse(row.material) as SessionLogRecord).nativeId === "display-1"

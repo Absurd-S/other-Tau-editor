@@ -190,7 +190,19 @@ export class DesktopReplicaHost {
       check();
       const resources =
         hasResources && registration.resourceDirectory
-          ? new ReplicaResourceFiles(store, registration.resourceDirectory, provider)
+          ? new ReplicaResourceFiles(store, registration.resourceDirectory, provider, () =>
+              this.notify({
+                ...connection,
+                tables: ["resource_local_files"],
+                revision: String(
+                  driver.db
+                    .prepare("SELECT revision FROM replica_state WHERE id='main'")
+                    .safeIntegers(true)
+                    .pluck()
+                    .get()
+                ),
+              })
+            )
           : undefined;
       const sessionFiles = new Map<string, string>();
       const receivedSessions = new Map<string, string>();

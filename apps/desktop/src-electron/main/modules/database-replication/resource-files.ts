@@ -42,7 +42,8 @@ export class ReplicaResourceFiles {
   constructor(
     private readonly store: ResourceStore,
     readonly directory: string,
-    private readonly provider?: ReplicaObjectProvider
+    private readonly provider?: ReplicaObjectProvider,
+    private readonly localChanged?: () => void
   ) {
     if (!isAbsolute(directory)) throw new Error("资源缓存目录必须是绝对路径");
     if (store.configuration)
@@ -148,10 +149,14 @@ export class ReplicaResourceFiles {
         "INSERT INTO resource_local_files(blob_id,file_path)VALUES(?,?) ON CONFLICT(blob_id)DO UPDATE SET file_path=excluded.file_path WHERE file_path IS NOT excluded.file_path"
       ).run(manifest.rootHash, this.filePath(manifest.rootHash));
     });
+    this.localChanged?.();
   }
   private forget(id: string, check: Check) {
     this.checked(check);
-    this.store.write(db => db.prepare("DELETE FROM resource_local_files WHERE blob_id=?").run(id));
+    const result = this.store.write(db =>
+      db.prepare("DELETE FROM resource_local_files WHERE blob_id=?").run(id)
+    );
+    if (result.changes) this.localChanged?.();
   }
   private async verifyFile(manifest: ChunkManifest, check: Check): Promise<boolean> {
     const path = this.filePath(manifest.rootHash);
