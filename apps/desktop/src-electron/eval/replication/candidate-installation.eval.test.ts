@@ -1,0 +1,409 @@
+// @vitest-environment node
+import { expect, it, vi } from "vitest";
+vi.mock("electron");
+vi.mock("../../main/modules/video-note-index-queue");
+import Database from "better-sqlite3";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync, readFileSync, renameSync, copyFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { createServer, request as relayRequest } from "node:http";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaRegistrations } from "@tau/database-replication/registration";
+import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import type { TablePolicy } from "@tau/db-schema/replication";
+import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
+import { restoreDesktopReplicaRegistration } from "../../main/modules/database-replication/registration";
+import { assertCurrentMainSchema } from "../../main/modules/main-schema";
+import {
+  LoopbackReplicaProvider,
+  startLocalReplicaRelay,
+} from "../../main/modules/database-replication/local-relay";
+import { prepareDesktopReplicaLibrary } from "../../main/services/library-storage/replica-creation";
+import { installDesktopReplicaLibrary } from "../../main/services/library-storage/replica-installation";
+
+it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
+  "桌面独立候选安装失败保全原文件及队列，重开接续同一基线且不发布旧事实",
+  async () => {
+    const directory = resolve("../../output/replica-business/desktop-candidate", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const sourceDb = new Database(join(directory, "source.db"));
+    ensureMainSchema(sourceDb);
+    const identity = ContentIdentityTable.establishBaseline(sourceDb);
+    sourceDb.exec(
+      "WITH RECURSIVE n(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1024) INSERT INTO home_panel_layout SELECT 'baseline-'||i,i,0,1 FROM n"
+    );
+    const policies: Record<string, TablePolicy> = Object.fromEntries(
+      readReplicationCatalog(sourceDb).map(table => [table.name, { scope: "local" }])
+    );
+    policies.library_identity = libraryIdentityReplicationPolicy;
+    policies.home_panel_layout = {};
+    const source = await ReplicaStore.open(
+      new ReplicaDriver({}, sourceDb),
+      { source: identity.sourceId, epoch: "candidate", actor: "source" },
+      policies
+    );
+    const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
+    const sourceProvider = new LoopbackReplicaProvider(relay.url, relay.token);
+    const sync = new AutomaticReplicaSync(source, sourceProvider, SCHEMA_REVISION, 60000);
+    const objectRequests: { method: string; path: string }[] = [];
+    const trace = createServer((request, response) => {
+      objectRequests.push({ method: request.method ?? "", path: request.url ?? "" });
+      const actual = relayRequest(
+        new URL(request.url ?? "/", relay.url),
+        {
+          method: request.method,
+          headers: request.headers,
+        },
+        reply => {
+          response.writeHead(reply.statusCode ?? 502, reply.headers);
+          reply.pipe(response);
+        }
+      );
+      actual.on("error", () => {
+        response.writeHead(502);
+        response.end();
+      });
+      request.pipe(actual);
+    });
+    const results: unknown[] = [];
+    try {
+      await sync.start();
+      await new Promise<void>(resolve => trace.listen(0, "127.0.0.1", resolve));
+      const address = trace.address();
+      if (!address || typeof address === "string") throw new Error("missing trace address");
+      const provider = new LoopbackReplicaProvider(`http://127.0.0.1:${address.port}`, relay.token);
+      for (const scenario of [
+        "clean",
+        "interrupt",
+        "cancel",
+        "pause",
+        "legacy",
+        "ack",
+        "statement",
+        "commit",
+        "occupied",
+        "concurrent",
+        "replaced",
+        "corrupt",
+      ] as const) {
+        const profileDirectory = join(directory, scenario);
+        mkdirSync(profileDirectory);
+        const records = new Map<string, string>();
+        let loseAck = scenario === "ack";
+        const registrations = new ReplicaRegistrations({
+          async read(key) {
+            return records.get(key);
+          },
+          async compare(key, expected, value) {
+            if (records.get(key) !== expected) return false;
+            records.set(key, value);
+            if (loseAck && JSON.parse(value).phase === "active") {
+              loseAck = false;
+              throw new Error("ready acknowledgement lost");
+            }
+            return true;
+          },
+        });
+        const base = {
+          profileDirectory,
+          id: `candidate-${scenario}`,
+          name: "桌面配对资料",
+          enrollment: {
+            initialization: "join" as const,
+            providerId: "fixture.bytes",
+            pairing: JSON.stringify({
+              format: "tau-replica-pairing",
+              version: 1,
+              sourceId: identity.sourceId,
+              epoch: "candidate",
+              profileHash: source.profile.hash,
+              schemaRevision: SCHEMA_REVISION,
+            }),
+          },
+          registrations,
+          check: () => undefined,
+        };
+        await expect(prepareDesktopReplicaLibrary(base)).rejects.toThrow("尚未满足增量同步条件");
+        expect(records.size).toBe(0);
+        const input = { ...base, policies: () => policies };
+        const prepared = await prepareDesktopReplicaLibrary(input);
+        const file = join(prepared.directory, "data.db");
+        if (scenario === "legacy" || scenario === "occupied") {
+          const db = new Database(file);
+          db.exec("INSERT INTO home_panel_layout VALUES('original',8,7,6)");
+          if (scenario === "legacy")
+            db.exec(
+              "INSERT INTO replica_inbox(encoding_id,payload,status)VALUES('original',x'00FF0100','received')"
+            );
+          db.close();
+        }
+        const before = readFileSync(file);
+        writeFileSync(join(profileDirectory, "before.db"), before);
+        const controller = new AbortController();
+        let gets = 0;
+        let failed = false;
+        let busyRefused = false;
+        const injected = scenario === "statement" || scenario === "commit";
+        const realTransaction = Database.prototype.transaction;
+        const fault = injected
+          ? vi.spyOn(Database.prototype, "transaction").mockImplementation(function (
+              this: Database.Database,
+              body: (...args: unknown[]) => unknown
+            ) {
+              return realTransaction.call(this, (...args: unknown[]) => {
+                const result = body(...args);
+                if (
+                  this.name === file &&
+                  !failed &&
+                  this.prepare("SELECT 1 FROM replica_state WHERE id='main'").get()
+                ) {
+                  failed = true;
+                  if (scenario === "statement") throw new Error("candidate statement rejected");
+                  // 在安装核验结束后制造延迟外键失败，必须由真正的最终COMMIT回滚。
+                  this.exec(
+                    "CREATE TABLE candidate_parent(id INTEGER PRIMARY KEY);CREATE TABLE candidate_child(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES candidate_parent(id) DEFERRABLE INITIALLY DEFERRED);INSERT INTO candidate_child VALUES(1,999)"
+                  );
+                }
+                return result;
+              });
+            })
+          : undefined;
+        const checkpointProvider = {
+          async get(name: string) {
+            gets++;
+            if (!busyRefused) {
+              await expect(
+                installDesktopReplicaLibrary({ ...input, checkpointProvider: provider })
+              ).rejects.toThrow("REPLICA_CANDIDATE_BUSY");
+              busyRefused = true;
+            }
+            if (
+              name.includes("/checkpoint-parts/") &&
+              !failed &&
+              ["interrupt", "cancel", "pause", "concurrent", "replaced", "corrupt"].includes(
+                scenario
+              )
+            ) {
+              failed = true;
+              if (scenario === "interrupt") throw new Error("checkpoint connection interrupted");
+              if (scenario === "cancel") controller.abort(new Error("candidate cancelled"));
+              if (scenario === "pause")
+                await registrations.update(prepared.registration, { enabled: false });
+              if (scenario === "concurrent") {
+                const writer = new Database(file);
+                writer.exec("INSERT INTO home_panel_layout VALUES('concurrent-input',9,8,7)");
+                writer.close();
+              }
+              if (scenario === "replaced") {
+                renameSync(file, file + ".retained");
+                copyFileSync(file + ".retained", file);
+              }
+              if (scenario === "corrupt") {
+                const original = await provider.get(name);
+                if (!original) throw new Error("missing fixture checkpoint part");
+                const damaged = new Uint8Array(original);
+                damaged[0] ^= 255;
+                return damaged;
+              }
+            }
+            return provider.get(name);
+          },
+        };
+        let firstError: string | undefined;
+        try {
+          await installDesktopReplicaLibrary({
+            ...input,
+            checkpointProvider,
+            signal: controller.signal,
+          });
+        } catch (error) {
+          firstError = error instanceof Error ? error.message : String(error);
+        } finally {
+          fault?.mockRestore();
+        }
+        if (scenario === "clean") expect(firstError).toBeUndefined();
+        else
+          expect(firstError).toMatch(
+            {
+              interrupt: /connection interrupted/,
+              cancel: /candidate cancelled/,
+              pause: /PAUSED/,
+              legacy: /MIGRATION_REQUIRED/,
+              ack: /acknowledgement lost/,
+              statement: /statement rejected/,
+              commit: /FOREIGN KEY constraint failed/,
+              occupied: /BOOTSTRAP_NOT_EMPTY/,
+              concurrent: /BOOTSTRAP_NOT_EMPTY/,
+              replaced: /DATABASE_REPLACED/,
+              corrupt: /分页校验失败/,
+            }[scenario]
+          );
+        writeFileSync(join(profileDirectory, "after-first.db"), readFileSync(file));
+        if (["legacy", "occupied", "concurrent", "replaced"].includes(scenario)) {
+          if (scenario === "legacy" || scenario === "occupied") expect(gets).toBe(0);
+          if (scenario !== "concurrent") expect(readFileSync(file)).toEqual(before);
+          if (scenario === "replaced") expect(readFileSync(file + ".retained")).toEqual(before);
+          if (scenario === "concurrent") {
+            const retained = new Database(file);
+            expect(retained.prepare("SELECT * FROM home_panel_layout").all()).toEqual([
+              { panel_id: "concurrent-input", sort: 9, hidden: 8, update_time: 7 },
+            ]);
+            expect(retained.prepare("SELECT * FROM replica_state").all()).toEqual([]);
+            retained.close();
+          }
+          results.push({
+            scenario,
+            gets,
+            firstError,
+            requested: prepared.registration,
+            busyRefused,
+            records: [...records],
+          });
+          continue;
+        }
+        if (firstError && scenario !== "ack") {
+          const unchanged = new Database(file);
+          expect(unchanged.prepare("SELECT * FROM library_identity").all()).toEqual([]);
+          expect(unchanged.prepare("SELECT * FROM replica_state").all()).toEqual([]);
+          expect(unchanged.prepare("SELECT * FROM replica_rows").all()).toEqual([]);
+          expect(unchanged.prepare("SELECT * FROM replica_inbox").all()).toEqual([]);
+          unchanged.close();
+        }
+        if (scenario === "pause") {
+          const paused = await registrations.readGeneration(base.id);
+          if (!paused) throw new Error("missing paused registration");
+          await registrations.update(paused, { enabled: true });
+        }
+        const installed = await installDesktopReplicaLibrary({
+          ...input,
+          checkpointProvider: provider,
+        });
+        expect(installed.registration.actor).toBe(prepared.registration.actor);
+        expect(installed.registration.phase).toBe("active");
+        const target = new Database(file);
+        expect(
+          target.prepare("SELECT * FROM home_panel_layout ORDER BY panel_id").safeIntegers().all()
+        ).toEqual(sourceDb.prepare("SELECT * FROM home_panel_layout ORDER BY panel_id").all());
+        for (const table of [
+          "replica_events",
+          "replica_outbox",
+          "replica_inbox",
+          "replica_capture_batches",
+        ])
+          expect(target.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
+        expect(target.pragma("integrity_check", { simple: true })).toBe("ok");
+        target.close();
+        writeFileSync(join(profileDirectory, "after-install.db"), readFileSync(file));
+        let resumeGets = 0;
+        const reopened = await installDesktopReplicaLibrary({
+          ...input,
+          checkpointProvider: {
+            async get(name) {
+              resumeGets++;
+              return provider.get(name);
+            },
+          },
+        });
+        expect(resumeGets).toBe(0);
+        expect(reopened.registration).toEqual(installed.registration);
+        writeFileSync(join(profileDirectory, "after-resume.db"), readFileSync(file));
+        if (scenario === "clean") {
+          const database = new Database(file);
+          const host = new DesktopReplicaHost(() => undefined);
+          await restoreDesktopReplicaRegistration({
+            name: base.name,
+            database,
+            generation: base.id,
+            registrations,
+            host,
+            provider: async () => provider,
+            resourceDirectory: join(prepared.directory, "resources"),
+            assertCurrentSchema: () => assertCurrentMainSchema(database),
+            policies: () => policies,
+          });
+          try {
+            const managed = await host.open(base.name, database, {
+              databaseName: base.name,
+              connectionId: "candidate-adoption-contract",
+            });
+            const operations = [
+              "UPDATE home_panel_layout SET sort=2048 WHERE panel_id='baseline-1'",
+              "UPDATE home_panel_layout SET hidden=1 WHERE panel_id='baseline-2'",
+            ];
+            for (const sql of operations) managed.prepare(sql).run();
+            writeFileSync(
+              join(profileDirectory, "ordinary-operations.json"),
+              JSON.stringify(operations)
+            );
+            expect(database.prepare("SELECT * FROM replica_events").all()).toHaveLength(
+              operations.length
+            );
+          } finally {
+            await host.close(base.name);
+          }
+          const pending = readFileSync(file);
+          writeFileSync(join(profileDirectory, "pending-before-resume.db"), pending);
+          await installDesktopReplicaLibrary({
+            ...input,
+            checkpointProvider: {
+              async get() {
+                throw new Error("completed baseline must not be fetched again");
+              },
+            },
+          });
+          expect(readFileSync(file)).toEqual(pending);
+          writeFileSync(join(profileDirectory, "pending-after-resume.db"), readFileSync(file));
+        }
+        results.push({
+          scenario,
+          gets,
+          resumeGets,
+          firstError,
+          requested: prepared.registration,
+          installed: installed.registration,
+          records: [...records],
+          busyRefused,
+        });
+      }
+      expect(objectRequests.length).toBeGreaterThan(0);
+      expect(
+        objectRequests.filter(
+          request => request.method !== "GET" || !request.path.startsWith("/objects/")
+        )
+      ).toEqual([]);
+      writeFileSync(
+        join(directory, "summary.json"),
+        JSON.stringify(
+          {
+            directory,
+            results,
+            objectRequests,
+            constructionOnly: true,
+            fullObjectiveComplete: false,
+          },
+          null,
+          2
+        )
+      );
+      writeFileSync(
+        resolve("../../output/replica-business/desktop-candidate-latest.json"),
+        JSON.stringify({ directory })
+      );
+    } finally {
+      vi.restoreAllMocks();
+      await sync.stop();
+      await new Promise<void>((resolve, reject) =>
+        trace.close(error => (error ? reject(error) : resolve()))
+      );
+      await relay.close();
+      source.close();
+    }
+  },
+  120000
+);

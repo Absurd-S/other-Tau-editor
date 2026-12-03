@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
@@ -106,7 +107,7 @@ async function claimCandidate(root: string, request: ReplicaLibraryRequest): Pro
   return candidate;
 }
 
-export async function prepareDesktopReplicaLibrary(input: {
+type DesktopReplicaLibraryInput = {
   readonly profileDirectory: string;
   readonly id: string;
   readonly name: string;
@@ -116,7 +117,24 @@ export async function prepareDesktopReplicaLibrary(input: {
   readonly policies?: (
     catalog: readonly TableDefinition[]
   ) => Readonly<Record<string, TablePolicy>>;
-}) {
+};
+
+export async function prepareDesktopReplicaLibrary(input: DesktopReplicaLibraryInput) {
+  return withPreparedDesktopReplicaLibrary(input, async prepared => prepared);
+}
+
+export async function withPreparedDesktopReplicaLibrary<T>(
+  input: DesktopReplicaLibraryInput,
+  apply: (
+    prepared: {
+      candidate: ReplicaLibraryRequest;
+      directory: string;
+      registration: Awaited<ReturnType<typeof requestDesktopReplicaRegistration>>;
+    },
+    database: Database.Database,
+    check: () => void
+  ) => Promise<T>
+): Promise<T> {
   input.check();
   if (!path.isAbsolute(input.profileDirectory))
     throw new Error("REPLICA_CANDIDATE_INVALID: 配对候选须使用本机资料目录");
@@ -164,6 +182,7 @@ export async function prepareDesktopReplicaLibrary(input: {
       throw error;
     });
   await claimOwnership(candidate, "database.created", request.id);
+  const original = lstatSync(filename, { bigint: true });
   const db = new Database(filename, { fileMustExist: true });
   try {
     if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()) {
@@ -194,7 +213,48 @@ export async function prepareDesktopReplicaLibrary(input: {
       check: input.check,
       policies: input.policies,
     });
-    return { candidate: request, directory: candidate, registration };
+    const schemaCookie = String(db.pragma("schema_version", { simple: true }));
+    const check = () => {
+      input.check();
+      for (const directory of [path.dirname(candidate), candidate])
+        if (!lstatSync(directory).isDirectory())
+          throw new Error("REPLICA_CANDIDATE_INVALID: 原候选目录归属已变化");
+      for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+        try {
+          if (!lstatSync(filename + suffix).isFile())
+            throw new Error("REPLICA_CANDIDATE_INVALID: 原候选文件不能是目录或链接");
+        } catch (error) {
+          if (suffix && isMissingFile(error)) continue;
+          throw error;
+        }
+      }
+      const current = lstatSync(filename, { bigint: true });
+      if (current.ino !== original.ino || current.dev !== original.dev || current.size === 0n)
+        throw new Error("DATABASE_REPLACED: 原候选文件已移动或替换");
+      for (const marker of ["database.created", "schema.ready"])
+        if (
+          !lstatSync(path.join(candidate, marker)).isFile() ||
+          readFileSync(path.join(candidate, marker), "utf8") !== request.id
+        )
+          throw new Error("REPLICA_CANDIDATE_INVALID: 原候选准备见证已变化");
+      const marker = path.join(candidate, "candidate.json");
+      if (
+        !lstatSync(marker).isFile() ||
+        canonicalJson(JSON.parse(readFileSync(marker, "utf8"))) !==
+          canonicalJson({ format: "tau-replica-candidate", version: 1, request })
+      )
+        throw new Error("REPLICA_CANDIDATE_CHANGED: 原候选配对归属已变化");
+      assertCurrentMainSchema(db);
+      if (String(db.pragma("schema_version", { simple: true })) !== schemaCookie)
+        throw new Error("REPLICA_PROFILE_CHANGED: 原候选结构已变化");
+      if (
+        db.prepare("SELECT value FROM schema_meta WHERE key='local_generation'").pluck().get() !==
+        request.id
+      )
+        throw new Error("DATABASE_REPLACED: 原候选代次已变化");
+    };
+    check();
+    return await apply({ candidate: request, directory: candidate, registration }, db, check);
   } finally {
     db.close();
   }
