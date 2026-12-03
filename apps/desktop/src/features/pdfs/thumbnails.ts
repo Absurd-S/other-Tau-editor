@@ -70,23 +70,25 @@ export async function saveThumbnailFromBytes(
 /* ───────── 串行队列：同一时刻只渲染一个，队列清空后统一刷新列表 ───────── */
 
 const queued = new Set<string>();
-/** 本次运行里失败过的不再重试，免得坏文件每次进列表都重跑 */
+/** 已读取但无法渲染的同一文件不重复运行；原件未到齐仍可重试。 */
 const failed = new Set<string>();
 let running: Promise<void> = Promise.resolve();
 
 export function enqueueThumbnail(pdfId: number, filePath: string): void {
   const scope = currentCommandScope();
-  const key = JSON.stringify([scope?.databaseName, scope?.connectionId, pdfId]);
+  const key = JSON.stringify([scope?.databaseName, scope?.connectionId, pdfId, filePath]);
   const commands = bindDatabaseCommands({ readBinaryFile, savePdfThumbnail }, scope);
   if (queued.has(key) || failed.has(key)) return;
   queued.add(key);
   running = running.then(async () => {
+    let fileRead = false;
     try {
       const bytes = await commands.readBinaryFile(filePath);
+      fileRead = true;
       const { image, pageCount } = await renderThumbnail(bytes);
       await commands.savePdfThumbnail(pdfId, image, pageCount);
     } catch (error) {
-      failed.add(key);
+      if (fileRead) failed.add(key);
       console.warn(`[pdfs] 生成缩略图失败: id=${pdfId}`, error);
     } finally {
       queued.delete(key);

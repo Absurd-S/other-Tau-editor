@@ -20,6 +20,7 @@ import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
+import PdfTable from "../../main/modules/tables/pdf";
 import {
   AutomaticReplicaSync,
   libraryObjectRoot,
@@ -375,9 +376,18 @@ it("旧 PDF 先保全原行与文件，再从原库登记；重开重试不重�
     remote = memoryProvider(),
     sender = new ReplicaResourceFiles(left, join(path, "left-files"), remote.provider),
     receiver = new ReplicaResourceFiles(right, join(path, "right-files"), remote.provider);
+  const pendingLibrary = right.driver.readTables(() => PdfTable.getPdfLibrary(right.driver.db));
+  expect(pendingLibrary.tables).toEqual(
+    expect.arrayContaining(["main.pdfs", "main.resource_local_files"])
+  );
+  expect(pendingLibrary.value.find(pdf => pdf.filePath === item.reference)?.fileMissing).toBe(true);
   await sender.transfer(item.reference);
   await sender.transfer(captureReference);
   expect(await receiver.transfer(item.reference)).toBe(true);
+  expect(
+    PdfTable.getPdfLibrary(right.driver.db).find(pdf => pdf.filePath === item.reference)
+      ?.fileMissing
+  ).toBe(false);
   const resolved = await receiver.resolve(item.reference);
   if (!resolved) throw new Error("接收端 PDF 原件未就绪");
   expect(readFileSync(resolved)).toEqual(bytes);

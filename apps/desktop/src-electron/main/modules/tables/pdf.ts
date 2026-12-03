@@ -222,11 +222,18 @@ export default class PdfTable {
     const context = { directory: dirname(db.name), home: os.homedir(), locationId: "local" };
     const rows = db
       .prepare(
-        `SELECT p.*, (SELECT COUNT(*) FROM pdf_annotations a WHERE a.pdf_id = p.id) AS annotation_count
-         FROM pdfs p ORDER BY p.create_time DESC`
+        `SELECT p.*, f.file_path AS resource_file_path,
+           (SELECT COUNT(*) FROM pdf_annotations a WHERE a.pdf_id = p.id) AS annotation_count
+         FROM pdfs p LEFT JOIN resource_local_files f
+           ON f.blob_id=substr(p.file_path,length(:prefix)+1)
+             AND substr(p.file_path,1,length(:prefix))=:prefix
+         ORDER BY p.create_time DESC`
       )
-      .all() as SqliteRow[];
-    return rows.map(row => {
+      .all({ prefix: RESOURCE_REFERENCE_PREFIX }) as SqliteRow[];
+    return rows.map(({ resource_file_path: managedPath, ...row }) => {
+      const managed =
+        typeof row.file_path === "string" && row.file_path.startsWith(RESOURCE_REFERENCE_PREFIX);
+      const filePath = managed ? managedPath : row.file_path;
       const thumbnailPath = this.getThumbnailPath(db, row.id as number);
       const thumbnailVersion = existsSync(thumbnailPath) ? statSync(thumbnailPath).mtimeMs : null;
       return {
@@ -235,12 +242,8 @@ export default class PdfTable {
         thumbnailPath: thumbnailVersion === null ? null : thumbnailPath,
         thumbnailVersion,
         fileMissing:
-          Boolean(row.is_local) &&
-          !(
-            typeof row.file_path === "string" && row.file_path.startsWith(RESOURCE_REFERENCE_PREFIX)
-          ) &&
-          (!row.file_path ||
-            !existsSync(resolveLibraryResourcePath(row.file_path as string, context))),
+          (managed || Boolean(row.is_local)) &&
+          (!filePath || !existsSync(resolveLibraryResourcePath(filePath as string, context))),
       };
     });
   }

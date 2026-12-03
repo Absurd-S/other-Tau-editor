@@ -11,6 +11,8 @@ import { resolvePdfPath, usePdfActions } from "../queries";
 
 const boundary = vi.hoisted(() => ({
   files: new Map<string, Uint8Array>(),
+  reads: [] as string[],
+  thumbnails: new Map<number, { image: Uint8Array; pageCount: number }>(),
   create: vi.fn<(input: Omit<Pdf, "id" | "createTime" | "updateTime">) => Promise<Pdf>>(),
   update: vi.fn(),
   upload: vi.fn(),
@@ -23,9 +25,13 @@ vi.mock("@/commands", () => ({
     boundary.files.set(path, bytes);
   },
   readBinaryFile: async (path: string) => {
+    boundary.reads.push(path);
     const bytes = boundary.files.get(path);
     if (!bytes) throw new Error(`文件不存在：${path}`);
     return bytes;
+  },
+  savePdfThumbnail: async (id: number, image: Uint8Array, pageCount: number) => {
+    boundary.thumbnails.set(id, { image, pageCount });
   },
   createPdf: boundary.create,
   updatePdf: boundary.update,
@@ -92,6 +98,21 @@ vi.mock("@tau/ui", () => ({
   toast: { loading: vi.fn(), resolve: vi.fn(), dismiss: vi.fn(), warning: vi.fn(), error: vi.fn() },
 }));
 
+vi.mock("pdfjs-dist", () => ({
+  GlobalWorkerOptions: {},
+  getDocument: () => ({
+    promise: Promise.resolve({
+      numPages: 2,
+      getPage: async () => ({
+        getViewport: () => ({ width: 100, height: 200 }),
+        render: () => ({ promise: Promise.resolve() }),
+      }),
+      destroy: () => undefined,
+    }),
+  }),
+}));
+vi.mock("pdfjs-dist/build/pdf.worker.min.mjs?url", () => ({ default: "worker" }));
+
 const initial = structuredClone(useSettingStore.getState().setting);
 const bytes = Uint8Array.of(37, 80, 68, 70);
 let actions: ReturnType<typeof usePdfActions>;
@@ -108,6 +129,8 @@ beforeEach(async () => {
   vi.clearAllMocks();
   vi.stubGlobal("File", NodeFile);
   boundary.files.clear();
+  boundary.reads.length = 0;
+  boundary.thumbnails.clear();
   boundary.create.mockImplementation(async input => ({
     ...input,
     id: 14,
@@ -255,4 +278,33 @@ it("上传结果是本地路径时，保留原 PDF 记录与文件", async () =>
   );
   expect(boundary.update).not.toHaveBeenCalled();
   expect(boundary.files.get(pdf.filePath)).toEqual(bytes);
+});
+
+it("PDF原件暂不可读时，原件到齐后仍可生成缩略图", async () => {
+  const { enqueueThumbnail } =
+    await vi.importActual<typeof import("../thumbnails")>("../thumbnails");
+  const path = "/home/test/.editor/resources/arriving.pdf";
+  const context = vi
+    .spyOn(HTMLCanvasElement.prototype, "getContext")
+    .mockReturnValue({} as CanvasRenderingContext2D);
+  const blob = vi
+    .spyOn(HTMLCanvasElement.prototype, "toBlob")
+    .mockImplementation(callback =>
+      callback({ arrayBuffer: async () => Uint8Array.of(9, 8, 7).buffer } as Blob)
+    );
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    enqueueThumbnail(907, path);
+    await vi.waitFor(() => expect(boundary.reads).toEqual([path]));
+    boundary.files.set(path, bytes);
+    enqueueThumbnail(907, path);
+    await vi.waitFor(() =>
+      expect(boundary.thumbnails.get(907)).toEqual({ image: Uint8Array.of(9, 8, 7), pageCount: 2 })
+    );
+    expect(boundary.reads).toEqual([path, path]);
+  } finally {
+    context.mockRestore();
+    blob.mockRestore();
+    warning.mockRestore();
+  }
 });
