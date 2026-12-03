@@ -19,7 +19,7 @@ export default {
   content_links: { pending: ["无向边的全局规范化与本机端点顺序尚未接线"] },
   data_tables: {
     policy: dataTableReplicationPolicy,
-    pending: ["动态列的富文本／行详情引用、全部拥有者和资源投影尚未接线"],
+    pending: ["表内富文本／行详情的动态正文持有、字段类型切换及附件投影尚未闭环"],
   },
   data_table_views: { pending: ["表引用、视图配置及行列身份待核验"] },
   data_table_pending_releases: { policy: { scope: "local" } },

@@ -158,14 +158,14 @@ export default {
   white_board_content_pending_releases: { policy: { scope: "local" } },
   white_boards: {
     policy: whiteboardDirectoryReplicationPolicy,
-    pending: ["全部白板持有者和页面删除生命周期未接通"],
+    pending: ["白板目录的页面集合、活动页更换及目录删除时的页面持有尚未闭环"],
   },
   cards: {
-    pending: ["完整正文资源、历史及其余拥有者生命周期尚未接线"],
+    pending: ["卡片正文／封面资源、删除／恢复持有及旧卡片记录的生产者对账尚未闭环"],
     policy: cardReplicationPolicy,
   },
   articles: {
-    pending: ["正文／链接与封面资源、完整历史及全部拥有者生命周期尚未接线"],
+    pending: ["文章正文／链接／封面资源、创建／删除持有和旧文章记录准备尚未闭环"],
     policy: articleReplicationPolicy,
   },
   collaboration_bindings: { pending: ["外部共享绑定、出生保护与本机连接职责尚未接线"] },
@@ -178,11 +178,11 @@ export default {
   },
   diary_entries: {
     policy: diaryEntryReplicationPolicy,
-    pending: ["未分段旧正文准备、天气／心情图片资源及全库生命周期尚未接管"],
+    pending: ["未分段旧日记正文、天气／心情图片，以及日记删除／恢复的正文持有尚未接管"],
   },
   diary_segments: {
     policy: diarySegmentReplicationPolicy,
-    pending: ["完整历史资源、全部正文生产者与普通移动宿主尚未装配"],
+    pending: ["日记片段创建／编辑／删除的正文持有、历史附件准备及旧分段材料尚未闭环"],
   },
   diary_tag_settings: { policy: {} },
   home_panel_layout: { policy: {} },
@@ -212,7 +212,7 @@ export default {
     },
   },
   operation_daily_counts: {
-    pending: ["活动稳定目标身份及完整事实接管后的统计口径尚未装配"],
+    pending: ["统计触发器与接收后重算的活动计数口径尚需对账"],
     policy: { scope: "projection" },
   },
   statistic: { pending: ["历史统计快照载荷与唯一性待核验"] },

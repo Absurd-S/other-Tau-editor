@@ -11,7 +11,7 @@ import { assertContentWriteContext, type ContentWriteContext } from "./content-w
 import { notifyReplicaIntent } from "./database-runtime";
 import { mobileReplicaBackgroundStatus, stopMobileReplicaBackground } from "./replica-background";
 import {
-  admitMobileReplicaRegistration,
+  prepareMobileReplicaRegistration,
   observeMobileReplicaRegistration,
   requestMobileReplicaRegistration,
 } from "./replica-registration";
@@ -85,11 +85,7 @@ export async function setMobileReplicaControl(
         );
         check();
         if (!inspected) throw conflict();
-        const admitted = await admitMobileReplicaRegistration(
-          { ...input, check },
-          inspected.library,
-          saved.initialization
-        );
+        const admitted = await prepareMobileReplicaRegistration({ ...input, check });
         const confirmed = await inspectMainReplicaRegistrationObservation(
           admitted,
           registrations,

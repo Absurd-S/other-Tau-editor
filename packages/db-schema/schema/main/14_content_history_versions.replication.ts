@@ -45,11 +45,11 @@ export default {
       codecs: { data: "history-resources@1" },
       jsonReferences: { data: [{ path: ["resources", "*"], targetTable: "resource_blobs" }] },
     },
-    pending: ["完整历史资源准备及移动生命周期尚未装配"],
+    pending: ["历史资源集的旧路径转换、缺原件保留及逐版本发布／回收的移动写入口尚未闭环"],
   },
   content_document_history_receipts: { policy: { scope: "local" } },
   content_history_versions: {
     policy: contentHistoryReplicationPolicy,
-    pending: ["全部历史准备、发布水位、原件回收及移动运行时尚未完成接线"],
+    pending: ["旧版本链的来源接纳、发布／回收水位及移动归档／恢复／撤销入口尚需逐项对账"],
   },
 } satisfies MainReplicationDeclarations;

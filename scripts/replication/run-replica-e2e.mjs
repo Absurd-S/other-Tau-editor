@@ -43,14 +43,14 @@ writeFileSync(join(output, "package.json"), '{"type":"module"}');
 for (const script of process.argv.includes("--skip-build")
   ? []
   : ["../ensure-desktop-sqlite.mjs", "build-replica-e2e-mobile.mjs"]) {
-  const result = spawnSync(process.execPath, [join(root, "scripts/spikes", script)], {
+  const result = spawnSync(process.execPath, [join(root, "scripts/replication", script)], {
     stdio: "inherit",
   });
   if (result.error || result.status !== 0)
     throw result.error ?? new Error(`Build failed: ${script}`);
 }
 await build({
-  entryPoints: [join(root, "scripts/spikes/replica-e2e/worker.ts")],
+  entryPoints: [join(root, "scripts/replication/peer/worker.ts")],
   outfile: workerFile,
   bundle: true,
   platform: "node",

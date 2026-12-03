@@ -4,7 +4,7 @@
 
 代码包含真实 SQLite 捕获与耐久、通用身份／引用、逻辑版本、原子状态组、Yjs／计数／集合类型、规范顺序约束规划、原子 CAS 安装、不可变字节提供方、本地服务和界面通知接线。
 
-运行入口与命令在 [多设备验证说明](/scripts/spikes/replica-e2e/README.md)，实现边界在 [数据库增量复制架构](/docs/architecture/database-replication.md)。没有打开真实用户资料库，没有截图或视觉验收。
+运行入口与命令在 [多设备验证说明](/scripts/replication/peer/README.md)，实现边界在 [数据库增量复制架构](/docs/architecture/database-replication.md)。没有打开真实用户资料库，没有截图或视觉验收。
 
 ## 独立进程矩阵
 

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { nativeBuildEnv } from "../../../scripts/spikes/native-database-sync/build-env.mjs";
+import { nativeBuildEnv } from "./native-build-env.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const args = process.argv.slice(2);

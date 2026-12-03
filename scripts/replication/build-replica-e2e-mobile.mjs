@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { nativeBuildEnv } from "./native-database-sync/build-env.mjs";
+import { nativeBuildEnv } from "../../apps/mobile/scripts/native-build-env.mjs";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../.."),
   output = join(root, "output/replica-e2e"),
   cargo = join(output, "mobile");
@@ -25,7 +25,7 @@ const dependencies = ["rusqlite", "base64", "uuid", "regex", "sha2", "flate2"]
   .join("\n");
 writeFileSync(
   join(cargo, "Cargo.toml"),
-  `[package]\nname="tau-replica-mobile-peer"\nversion="0.0.0"\nedition="2021"\npublish=false\n[[bin]]\nname="tau-replica-mobile-peer"\npath="${join(root, "scripts/spikes/replica-e2e/mobile-peer.rs").replaceAll("\\", "/")}"\n[dependencies]\n${dependencies}\nserde={version="1",features=["derive"]}\nserde_json="1"\n`
+  `[package]\nname="tau-replica-mobile-peer"\nversion="0.0.0"\nedition="2021"\npublish=false\n[[bin]]\nname="tau-replica-mobile-peer"\npath="${join(root, "scripts/replication/peer/mobile-peer.rs").replaceAll("\\", "/")}"\n[dependencies]\n${dependencies}\nserde={version="1",features=["derive"]}\nserde_json="1"\n`
 );
 if (!existsSync(join(cargo, "product-lock.sha"))) {
   copyFileSync(join(root, "apps/mobile/src-tauri/Cargo.lock"), join(cargo, "Cargo.lock"));

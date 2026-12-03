@@ -61,19 +61,19 @@ export const entityIdentityReplicationPolicy = {
 export default {
   library_identity: {
     policy: libraryIdentityReplicationPolicy,
-    pending: ["普通产品新库配对、已有来源与旧材料接管尚未完成"],
+    pending: ["旧库来源／基线保全，以及复制／分支资料库时来源与本机代次的分离尚未闭环"],
   },
   content_documents: {
-    pending: ["完整正文引用、历史、资源及全部生产者尚未接入通用复制"],
+    pending: ["正文创建／替换／删除的协同状态、持有投影与历史附件发布，以及旧正文起点准备尚未闭环"],
     policy: contentDocumentReplicationPolicy,
   },
   content_document_states: {
     storage: "content",
-    pending: ["完整内嵌拥有者、资源和移动自动复制尚未接管"],
+    pending: ["协同状态内嵌实体／资源的依赖、原位接收投影及旧状态与未归档输入的接纳尚未闭环"],
     policy: contentStateReplicationPolicy,
   },
   entity_identities: {
-    pending: ["全部实体目标与旧复制日志身份转换尚未装配"],
+    pending: ["实体目录的逐类型目标适配、旧同号名称的出生证明与退役引用转换尚未闭环"],
     policy: entityIdentityReplicationPolicy,
   },
   content_entity_relations: {

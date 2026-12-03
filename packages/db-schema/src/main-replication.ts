@@ -15,7 +15,7 @@ export interface MainReplicationSource {
 }
 export interface MainReplicationIssue {
   readonly table: string;
-  readonly code: "unclassified" | "missing-table" | "pending";
+  readonly code: "unclassified" | "missing-table" | "pending" | "release-gate";
   readonly detail: string;
 }
 export interface MainReplicationAudit {
@@ -30,6 +30,19 @@ export class MainReplicationNotReady extends Error {
     super("当前资料库尚未满足增量同步条件，原资料保持不变");
     this.name = "MainReplicationNotReady";
   }
+}
+
+// 资料组销项不代替真实全库、旧队列迁移及普通多端入口的统一验收。
+const mainReplicationReleaseReady = false;
+export function assertMainReplicationRelease(): void {
+  if (!mainReplicationReleaseReady)
+    throw new MainReplicationNotReady([
+      {
+        table: "*",
+        code: "release-gate",
+        detail: "真实全库、旧资料／队列迁移与普通多端入口的总验收尚未完成",
+      },
+    ]);
 }
 
 export function auditMainReplicationCatalog(
@@ -76,6 +89,7 @@ export function requireMainReplicationPolicies(
 ): Readonly<Record<string, TablePolicy>> {
   const audit = auditMainReplicationCatalog(catalog);
   if (audit.issues.length) throw new MainReplicationNotReady(audit.issues);
+  assertMainReplicationRelease();
   return audit.policies;
 }
 

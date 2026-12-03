@@ -76,7 +76,7 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
         if (command === "replica_endpoint") return native<T>({ action: "endpoint", payload });
         const actions: Record<string, string> = {
           replica_registration_observe: "registrationObserve",
-          replica_registration_admit: "registrationAdmit",
+          replica_registration_prepare: "registrationPrepare",
           replica_bootstrap_observe: "bootstrapObserve",
           replica_bootstrap_commit: "bootstrapCommit",
           replica_capture_registration: "registration",
@@ -106,7 +106,7 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
             payload.expected = (await native<{ stamp: string }>({ action: "snapshot" })).stamp;
         }
         const result = await native<T>(
-          action === "registrationAdmit"
+          action === "registrationPrepare"
             ? { action, request: payload }
             : action === "tail"
               ? { action, request: payload }
@@ -122,11 +122,11 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
                       : {}),
                   }
         );
-        if (action === "registrationAdmit" && loseAdmissionReply) {
+        if (action === "registrationPrepare" && loseAdmissionReply) {
           loseAdmissionReply = false;
           throw new Error("admission reply lost");
         }
-        if (action === "registrationAdmit" && admissionBarrier) {
+        if (action === "registrationPrepare" && admissionBarrier) {
           const waiting = admissionBarrier;
           admissionBarrier = undefined;
           waiting.reached();

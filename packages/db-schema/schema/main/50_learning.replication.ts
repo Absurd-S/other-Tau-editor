@@ -162,7 +162,7 @@ export default {
       },
       columnDefaults: { due_time: sqlValue(0n) },
     },
-    pending: ["旧排期共同起点、题面／答案内资源与实体、全部写入口及普通移动宿主尚未接管"],
+    pending: ["闪卡旧排期共同起点、题面／答案中的资源和实体，以及编辑／复习／撤销写入口尚未闭环"],
   },
   flashcard_reviews: {
     policy: {
@@ -190,7 +190,7 @@ export default {
       ],
       atomicGroups: [["content_id", "ref_type", "title"]],
     },
-    pending: ["全部自定义正文拥有者、引用更换／释放及历史资源准备尚未接管"],
+    pending: ["自定义学习正文的创建／替换／删除持有，以及该正文历史附件准备尚未闭环"],
   },
   vibe_learning_resources: {
     policy: vibeLearningResourceReplicationPolicy,
@@ -202,7 +202,7 @@ export default {
   },
   vl_quiz_set: {
     policy: vibeLearningQuizSetReplicationPolicy,
-    pending: ["全部资源类型与项目级联删除的业务发布边界尚未装配"],
+    pending: ["学习资料各source_type的资源／转换材料，以及学习项目删除的级联发布边界尚未闭环"],
   },
   vl_quiz_item: {
     policy: vibeLearningQuizItemReplicationPolicy,

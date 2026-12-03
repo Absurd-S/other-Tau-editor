@@ -7,7 +7,7 @@
 安装工作区依赖和本机原生构建工具后运行：
 
 ```powershell
-node scripts/spikes/run-replica-e2e.mjs
+node scripts/replication/run-replica-e2e.mjs
 ```
 
 脚本根据自身定位 checkout，完成正式桌面 Node-API 依赖与同源 Rust 构建，并启动一个服务、两台电脑和三台手机模拟端。手机由独立 Node 规划进程与真实 rusqlite 存储进程组成，原生进程维持一个主库连接。首次建立规划缓存，正常操作交换事务净增量，水位失配才重建缓存；锁内只原子 CAS 安装，设备间不发送数据库文件。初次大映像的有界传输与正式移动 WebView 装配不由本入口代替。
@@ -26,7 +26,7 @@ node scripts/spikes/run-replica-e2e.mjs
 
 ```powershell
 $env:TAU_REPLICA_BENCH='1'
-node scripts/spikes/run-replica-e2e.mjs --stress-rounds 100
+node scripts/replication/run-replica-e2e.mjs --stress-rounds 100
 ```
 
 每轮五端离线分别提交计数、独立记录和带引用的表格状态，逆序恢复；周期重启 Rust 存储进程。最终按独立计数和记录集合对账，同时验证各端规范状态相等及事件无回声。结果记录每轮时延，不能外推为真机帧率或完整用户库验收。
@@ -38,7 +38,7 @@ node scripts/spikes/run-replica-e2e.mjs --stress-rounds 100
 ## 单独启动服务
 
 ```powershell
-node scripts/spikes/serve-replica.mjs --directory output/my-relay --port 8787
+node scripts/replication/serve-replica.mjs --directory output/my-relay --port 8787
 ```
 
 仅绑定回环地址；认证信息在指定目录的 `connection.json`，不输出令牌。相同目录保留对象和令牌；Ctrl+C 退出。省略端口则由系统分配。

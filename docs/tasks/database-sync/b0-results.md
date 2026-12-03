@@ -1,6 +1,6 @@
 # B0：真实驱动接入结果
 
-本批次完成当前 Windows 环境可复跑的原生基础和跨端验证。[运行入口与源码说明](/scripts/spikes/native-database-sync/README.md)。机器结果在 worktree 的 output/native-database-sync/summary.json，不提交二进制、临时库或用户数据。
+本批次完成当前 Windows 环境可复跑的原生基础和跨端验证。[正式桌面原生端口](/apps/desktop/native/sqlite-replication/README.md)；本批使用的早期探针现已退役。机器结果在 worktree 的 output/native-database-sync/summary.json，不提交二进制、临时库或用户数据。
 
 ## 结论
 

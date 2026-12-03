@@ -153,7 +153,7 @@ function run(command, args) {
     throw result.error || new Error("Command failed: " + command);
 }
 if (!process.argv.includes("--skip-build"))
-  run(process.execPath, [join(root, "scripts/spikes/build-replica-e2e-mobile.mjs")]);
+  run(process.execPath, [join(root, "scripts/replication/build-replica-e2e-mobile.mjs")]);
 const native = join(
   root,
   "output/native-database-sync/rust-target/debug/tau-replica-mobile-peer" +

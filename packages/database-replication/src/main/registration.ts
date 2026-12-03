@@ -128,8 +128,7 @@ export async function requestMainReplicaRegistrationObservation(
   selectPolicies: (
     catalog: readonly TableDefinition[]
   ) => Readonly<Record<string, TablePolicy>> = requireMainReplicationPolicies,
-  check: () => void = () => undefined,
-  admit?: (library: ReplicaRegistrationLibrary) => Promise<MainReplicaRegistrationObservation>
+  check: () => void = () => undefined
 ): Promise<ReplicaRegistration> {
   check();
   const policies = selectPolicies(observation.catalog);
@@ -151,38 +150,13 @@ export async function requestMainReplicaRegistrationObservation(
   if (!sourceId || (observation.sourceId !== undefined && sourceId !== observation.sourceId))
     throw migration();
   check();
-  let library: ReplicaRegistrationLibrary = {
+  const library: ReplicaRegistrationLibrary = {
     sourceId,
     generation: observation.generation,
     profileHash: profile.hash,
     schemaRevision: SCHEMA_REVISION,
     hasReplicaMaterial: observation.hasReplicaMaterial,
   };
-  if (admit) {
-    const current = await admit(library);
-    check();
-    if (
-      current.generation !== library.generation ||
-      (current.sourceId !== sourceId &&
-        !(
-          input.initialization === "join" &&
-          current.sourceId === undefined &&
-          !current.state &&
-          !current.hasReplicaMaterial
-        )) ||
-      current.schemaRevision !== library.schemaRevision
-    )
-      throw migration();
-    const verified = await compileReplicationProfile(
-      current.catalog,
-      { ...selectPolicies(current.catalog), ...replicaMetadataPolicies },
-      async bytes => createHash("sha256").update(bytes).digest("hex")
-    );
-    check();
-    if (verified.hash !== profile.hash) throw migration();
-    observation = current;
-    library = { ...library, hasReplicaMaterial: current.hasReplicaMaterial };
-  }
   const registration = await registrations.request(library, {
     providerId: input.providerId,
     initialization: input.initialization,

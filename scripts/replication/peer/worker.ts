@@ -11,16 +11,10 @@ import {
   readLogicalRows,
 } from "@tau/db-schema/replication";
 import type { ReplicaCheckpoint, TablePolicy } from "@tau/db-schema/replication";
-import {
-  ReplicaStore,
-  type ReplicaConfiguration,
-} from "@tau/database-replication/store";
+import { ReplicaStore, type ReplicaConfiguration } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../../apps/desktop/src-electron/main/modules/database-replication/driver";
 import { managedReplicaDatabase } from "../../../apps/desktop/src-electron/main/modules/database-replication/managed";
-import {
-  AutomaticReplicaSync,
-  bytesHash,
-} from "@tau/database-replication/transport";
+import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,

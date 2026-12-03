@@ -16,10 +16,10 @@ import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage
 import {
   requireCurrentReplicaRegistration,
   type ReplicaRegistration,
-  type ReplicaRegistrationLibrary,
   type ReplicaRegistrations,
   replicaPairing,
 } from "@tau/database-replication/registration";
+import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
 import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
 import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
 import { trackLibraryRequest } from "./ipc-requests";
@@ -57,14 +57,19 @@ function captureConfiguration(
     ].sort(),
   };
 }
-export async function observeMobileReplicaRegistration(input: ObservationInput) {
+export async function observeMobileReplicaRegistration(
+  input: ObservationInput,
+  command:
+    | "replica_registration_observe"
+    | "replica_registration_prepare" = "replica_registration_observe"
+) {
   input.check();
   assertContentWriteContext(input.context);
   const observation = await trackLibraryRequest(
-    (input.transport ?? invoke)<NativeRegistrationObservation>("replica_registration_observe", {
+    (input.transport ?? invoke)<NativeRegistrationObservation>(command, {
       payload: { database: input.context.database, generation: input.context.generation },
     }),
-    "replica_registration_observe"
+    command
   );
   input.check();
   assertContentWriteContext(input.context);
@@ -72,30 +77,8 @@ export async function observeMobileReplicaRegistration(input: ObservationInput) 
     throw new Error("DATABASE_REPLACED: 同步登记观察已失效");
   return { ...observation, catalog: resolveReplicationCatalog(observation.catalog) };
 }
-export async function admitMobileReplicaRegistration(
-  input: ObservationInput,
-  library: ReplicaRegistrationLibrary,
-  initialization: "create" | "join"
-) {
-  input.check();
-  assertContentWriteContext(input.context);
-  const observed = await trackLibraryRequest(
-    (input.transport ?? invoke)<NativeRegistrationObservation>("replica_registration_admit", {
-      payload: {
-        database: input.context.database,
-        generation: library.generation,
-        sourceId: library.sourceId,
-        profileHash: library.profileHash,
-        schemaRevision: library.schemaRevision,
-        initialization,
-      },
-    }),
-    "replica_registration_admit"
-  );
-  input.check();
-  assertContentWriteContext(input.context);
-  return { ...observed, catalog: resolveReplicationCatalog(observed.catalog) };
-}
+export const prepareMobileReplicaRegistration = (input: ObservationInput) =>
+  observeMobileReplicaRegistration(input, "replica_registration_prepare");
 export async function describeMobileReplicaLibrary(input: ObservationInput) {
   const inspected = await inspectMainReplicaRegistrationObservation(
     await observeMobileReplicaRegistration(input),
@@ -120,13 +103,14 @@ export async function requestMobileReplicaRegistration(
     input.check();
     assertContentWriteContext(input.context);
   };
+  const observed = await observeMobileReplicaRegistration(input);
+  (input.policies ?? requireMainReplicationPolicies)(observed.catalog);
   const registration = await requestMainReplicaRegistrationObservation(
-    await observeMobileReplicaRegistration(input),
+    await prepareMobileReplicaRegistration(input),
     input.registrations ?? mobileReplicaRegistrations,
     input.enrollment,
     input.policies,
-    check,
-    library => admitMobileReplicaRegistration(input, library, input.enrollment.initialization)
+    check
   );
   check();
   notifyReplicaIntent(input.context.database);
