@@ -60,6 +60,13 @@ function mount() {
 }
 const byLabel = (label: string) => host.querySelector<HTMLElement>(`[aria-label="${label}"]`);
 const textarea = () => host.querySelector("textarea")!;
+const writeDraft = (value: string) => {
+  const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+  act(() => {
+    set.call(textarea(), value);
+    textarea().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+};
 
 /** jsdom 没有 PointerEvent，用 MouseEvent 补上 pointerId（与 useHoldGesture 测试同法） */
 function pointer(target: HTMLElement, type: string) {
@@ -78,6 +85,7 @@ function pointer(target: HTMLElement, type: string) {
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
+  onSend.mockReset().mockReturnValue(true);
   speech.unavailable = null;
   images.convert.mockReset();
   host = document.createElement("div");
@@ -89,6 +97,59 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.useRealTimers();
+});
+
+it("等待发送回执时继续编辑的草稿不被成功回执清除，也不重复发起发送", async () => {
+  let finish!: (accepted: boolean) => void;
+  onSend.mockImplementationOnce(
+    () =>
+      new Promise<boolean>(resolve => {
+        finish = resolve;
+      })
+  );
+  mount();
+  writeDraft("先提交的问题");
+  act(() => byLabel(workspaceT("composer.send"))!.click());
+  expect(textarea().value).toBe("先提交的问题");
+  writeDraft("等待期间继续写下的草稿");
+  const input = textarea();
+  act(() => {
+    input.focus();
+    input.setSelectionRange(1, 3);
+    byLabel(workspaceT("composer.send"))!.click();
+  });
+  expect(onSend).toHaveBeenCalledOnce();
+  await act(async () => finish(true));
+  expect(textarea().value).toBe("等待期间继续写下的草稿");
+  expect(document.activeElement).toBe(input);
+  expect([input.selectionStart, input.selectionEnd]).toEqual([1, 3]);
+});
+
+it("输入区已离开后，迟到的发送回执不再清除外部持有的引用", async () => {
+  let finish!: (accepted: boolean) => void;
+  const change = vi.fn();
+  onSend.mockImplementationOnce(
+    () =>
+      new Promise<boolean>(resolve => {
+        finish = resolve;
+      })
+  );
+  act(() =>
+    root.render(
+      <ChatComposer
+        running={false}
+        mentions={[]}
+        onMentionsChange={change}
+        onSend={onSend}
+        onStop={vi.fn()}
+      />
+    )
+  );
+  writeDraft("离开前提交");
+  act(() => byLabel(workspaceT("composer.send"))!.click());
+  act(() => root.render(<div />));
+  await act(async () => finish(true));
+  expect(change).not.toHaveBeenCalled();
 });
 
 it("点麦克风只切到语音模式，不开始录音；键盘图标切回并聚焦输入框", () => {

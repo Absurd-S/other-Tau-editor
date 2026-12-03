@@ -208,7 +208,7 @@ export function ChatPage(props: {
                     text: prompt.text,
                   })),
                 })}
-                onSend={input => void send(input)}
+                onSend={send}
                 onStop={() => void stopRun(props.sessionId)}
               />
             </>

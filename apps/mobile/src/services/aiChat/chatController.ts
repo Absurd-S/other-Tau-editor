@@ -263,10 +263,16 @@ export function setChatModel(sessionId: string, model: AiModelRef) {
 
 async function follow(service: MobileAiService, state: ChatState, runId: string) {
   const { patch } = useChatStore.getState();
-  const unsubscribe = service.runs.subscribe(runId, notification => {
+  let finished = false;
+  let unsubscribe: () => void = () => undefined;
+  const stop = () => {
+    finished = true;
+    unsubscribe();
+  };
+  unsubscribe = service.runs.subscribe(runId, notification => {
     const current = useChatStore.getState().chats[state.sessionId];
     if (current?.databaseName !== state.databaseName || current.runId !== runId) {
-      if (notification.event.type !== "snapshot") unsubscribe();
+      if (notification.event.type !== "snapshot") stop();
       return;
     }
     if (notification.event.type === "snapshot") {
@@ -281,7 +287,7 @@ async function follow(service: MobileAiService, state: ChatState, runId: string)
       return;
     }
     const result = notification.event.result;
-    unsubscribe();
+    stop();
     patch(state.sessionId, {
       runId: null,
       status: "idle",
@@ -297,6 +303,7 @@ async function follow(service: MobileAiService, state: ChatState, runId: string)
     const settled = useChatStore.getState().chats[state.sessionId];
     if (settled) void refreshChatState(service, settled, () => undefined).catch(() => undefined);
   });
+  if (finished) unsubscribe();
 }
 
 /** 消息内容：图片在前（与桌面一致），文本带引用；只有引用没写字时补一句缺省问法 */
@@ -332,9 +339,9 @@ export async function sendMessage(
 ) {
   const value = typeof input === "string" ? { text: input } : input;
   const message = buildMessage(value);
-  if (!message.length) return;
+  if (!message.length) return false;
   const text = value.text.trim();
-  await runChat(sessionId, message, thinkingLevel, async (service, state, ref) => {
+  return runChat(sessionId, message, thinkingLevel, async (service, state, ref) => {
     // 就近对话的标题是「关于《篇名》」，不随首句改名
     if (state.messages.length || state.title !== "新对话") return;
     const titled = await service.sessions.patch(ref, state.revision, {
@@ -393,18 +400,31 @@ async function runChat(
     ref: { databaseName: string; sessionId: string }
   ) => Promise<void>
 ) {
-  const state = useChatStore.getState().chats[sessionId];
-  if (!state || state.runId) return;
-  if (!state.model) {
+  const before = useChatStore.getState().chats[sessionId];
+  if (!before || before.runId) return false;
+  if (!before.model) {
     useChatStore.getState().patch(sessionId, {
       error: { code: "AI_MODEL_UNAVAILABLE", message: "还没有为对话选择模型" },
     });
-    return;
+    return false;
   }
-  const { service, toolIds } = await capabilitiesFor(state.databaseName);
+  let capability: Awaited<ReturnType<typeof capabilitiesFor>>;
+  try {
+    capability = await capabilitiesFor(before.databaseName);
+  } catch (error) {
+    const current = useChatStore.getState().chats[sessionId];
+    if (current?.databaseName === before.databaseName && !current.runId)
+      useChatStore.getState().patch(sessionId, { error: toError(error) });
+    return false;
+  }
+  const { service, toolIds } = capability;
+  const state = useChatStore.getState().chats[sessionId];
+  if (!state || state.databaseName !== before.databaseName || state.runId || !state.model)
+    return false;
   const runId = crypto.randomUUID();
   const ref = { databaseName: state.databaseName, sessionId };
   useChatStore.getState().patch(sessionId, { runId, status: "preparing", error: null });
+  let accepted = false;
   try {
     await prepare(service, state, ref);
     const current = useChatStore.getState().chats[sessionId] ?? state;
@@ -425,11 +445,19 @@ async function runChat(
       ],
       interactionMode: "host",
     });
+    accepted = true;
     await follow(service, current, runId);
+    return true;
   } catch (error) {
-    useChatStore
-      .getState()
-      .patch(sessionId, { runId: null, status: "idle", error: toError(error) });
+    const current = useChatStore.getState().chats[sessionId];
+    if (current?.databaseName === state.databaseName && current.runId === runId) {
+      useChatStore
+        .getState()
+        .patch(sessionId, { runId: null, status: "idle", error: toError(error) });
+      const failed = useChatStore.getState().chats[sessionId];
+      void refreshChatState(service, failed, () => undefined).catch(() => undefined);
+    }
+    return accepted;
   }
 }
 

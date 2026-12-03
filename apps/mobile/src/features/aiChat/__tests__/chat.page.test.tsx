@@ -353,6 +353,49 @@ it("先打开尚缺文件的PDF对话，材料到齐通知后在原页面恢复�
   }
 });
 
+it("接收导致启动版本冲突时保留草稿，读取新历史后由用户原样重试", async () => {
+  setting = makeSetting(true);
+  const old = { role: Role.User, content: "旧PDF问题", piEntryIds: ["old"] };
+  service.sessions.get.mockResolvedValue(session("send-race", [old], "已有PDF对话"));
+  mount();
+  await open("aiChat", { sessionId: "send-race" });
+  await vi.waitFor(() => expect(useChatStore.getState().chats["send-race"]?.revision).toBe("r1"));
+  type("不能丢失的本机问题");
+  const input = activePage().querySelector("textarea")!;
+  service.sessions.get.mockResolvedValue({
+    ...session(
+      "send-race",
+      [old, { ...assistantText("新收到的PDF回答"), piEntryIds: ["remote"] }],
+      "已有PDF对话"
+    ),
+    revision: "received",
+  });
+  service.runs.start.mockRejectedValueOnce({
+    code: "AI_SESSION_REVISION_CONFLICT",
+    message: "会话已接收新历史",
+  });
+  await click(pressable(workspaceT("composer.send")));
+  await vi.waitFor(() =>
+    expect(useChatStore.getState().chats["send-race"].error?.code).toBe(
+      "AI_SESSION_REVISION_CONFLICT"
+    )
+  );
+  expect(input.value).toBe("不能丢失的本机问题");
+  await vi.waitFor(() =>
+    expect(useChatStore.getState().chats["send-race"].revision).toBe("received")
+  );
+  expect(service.runs.start).toHaveBeenCalledTimes(1);
+  await click(pressable(workspaceT("composer.send")));
+  await vi.waitFor(() => expect(service.runs.start).toHaveBeenCalledTimes(2));
+  expect(service.runs.start.mock.calls[1][0]).toEqual(
+    expect.objectContaining({
+      expectedRevision: "received",
+      message: [{ type: "text", text: "不能丢失的本机问题" }],
+    })
+  );
+  await vi.waitFor(() => expect(input.value).toBe(""));
+});
+
 it("新对话：首条消息才建会话，命名标题，流式回答后收尾", async () => {
   setting = makeSetting(true);
   service.sessions.create.mockResolvedValue(session("s1"));

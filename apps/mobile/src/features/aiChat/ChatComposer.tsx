@@ -3,7 +3,7 @@ import { useWorkspaceI18n } from "./workspace.i18n";
 // 生成中为停止、有文字或附件为发送、否则为语音 / 键盘切换。待发送的引用与图片挂在卡片第一行。
 // 语音模式与微信一致：上行换成「按住 说话」，松手发送；再点键盘图标回到打字并弹出键盘。
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   ArrowUp,
@@ -62,7 +62,7 @@ export function ChatComposer(props: {
     options: readonly ThinkingLevel[];
     onPick(level: ThinkingLevel): void;
   };
-  onSend(input: ChatInput): void;
+  onSend(input: ChatInput): boolean | Promise<boolean>;
   onStop(): void;
 }) {
   const { t, locale } = useWorkspaceI18n();
@@ -76,6 +76,14 @@ export function ChatComposer(props: {
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [selectedSkills, setSelectedSkills] = useState<AiSkillDescriptor[]>([]);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const submitting = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const reservation = useKeyboardReservation();
   const keyboardViewport = useKeyboardViewport();
@@ -98,6 +106,15 @@ export function ChatComposer(props: {
   const cameraRef = useRef<HTMLInputElement>(null);
   const albumRef = useRef<HTMLInputElement>(null);
   const mentions = props.mentions ?? localMentions;
+  const draft = { value, images, mentions, selectedSkills };
+  const latestDraft = useRef(draft);
+  if (
+    latestDraft.current.value !== value ||
+    latestDraft.current.images !== images ||
+    latestDraft.current.mentions !== mentions ||
+    latestDraft.current.selectedSkills !== selectedSkills
+  )
+    latestDraft.current = draft;
   const { thinking } = props;
   const thinkingOptions = THINKING_LEVEL_OPTIONS.map(option => ({
     value: option.value,
@@ -113,17 +130,32 @@ export function ChatComposer(props: {
   const showSend = hasPayload && !(voiceMode && !text);
 
   const send = (input: ChatInput) => {
-    if (props.running || props.disabled) return;
-    props.onSend({
-      ...input,
-      ...(selectedSkills.length ? { skillIds: selectedSkills.map(skill => skill.id) } : {}),
-    });
-    setValue("");
-    setImages([]);
-    setMentions([]);
-    setSelectedSkills([]);
-    // 发送后收起键盘，让回答占满屏幕
-    inputRef.current?.blur();
+    if (props.running || props.disabled || submitting.current) return;
+    submitting.current = true;
+    const before = latestDraft.current;
+    const complete = (accepted: boolean) => {
+      submitting.current = false;
+      if (!accepted || !mounted.current || latestDraft.current !== before) return;
+      setValue("");
+      setImages([]);
+      setMentions([]);
+      setSelectedSkills([]);
+      inputRef.current?.blur();
+    };
+    try {
+      const accepted = props.onSend({
+        ...input,
+        ...(selectedSkills.length ? { skillIds: selectedSkills.map(skill => skill.id) } : {}),
+      });
+      if (accepted && typeof accepted === "object")
+        void accepted.then(complete, () => {
+          submitting.current = false;
+        });
+      else complete(accepted);
+    } catch (error) {
+      submitting.current = false;
+      throw error;
+    }
   };
   const submit = () => {
     if (!hasPayload) return;

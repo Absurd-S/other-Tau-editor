@@ -1,5 +1,7 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { Role, type ChatSessionMessage } from "@tau/shared/chat-core";
+import type { AiRuntimeNotification } from "@tau/ai/runtime";
+import type { AiRunStartRequest } from "@tau/ai/contracts";
 import {
   buildMessage,
   createChat,
@@ -22,8 +24,10 @@ const service = vi.hoisted(() => ({
     })),
   },
   runs: {
-    start: vi.fn(async () => undefined),
-    subscribe: vi.fn(() => () => undefined),
+    start: vi.fn(async (_request: AiRunStartRequest) => undefined),
+    subscribe: vi.fn(
+      (_id: string, _listener: (event: AiRuntimeNotification) => void) => () => undefined
+    ),
   },
 }));
 vi.mock("../../ai", () => ({ getMobileAiService: () => service }));
@@ -215,6 +219,48 @@ it("每轮读取本库当前工具，插件新增和停用立即反映到聊天�
       toolIds: ["host:read", "plugin:calendar:lookup"],
     })
   );
+});
+
+it("能力准备重叠的两次发送只有第一条取得运行归属，另一条得到拒绝回执", async () => {
+  const results = await Promise.all([
+    sendMessage("chat-1", "先点的问题"),
+    sendMessage("chat-1", "后点的问题"),
+  ]);
+  expect(results).toEqual([true, false]);
+  expect(service.runs.start).toHaveBeenCalledOnce();
+  expect(useChatStore.getState().chats["chat-1"].runId).toBe(
+    service.runs.start.mock.calls[0][0].runId
+  );
+});
+
+it("订阅同步回放已结束运行时仍完成收尾并释放订阅，不把确认过的输入判作失败", async () => {
+  const messages: ChatSessionMessage[] = [
+    { role: Role.User, content: "已确认输入", piEntryIds: ["native-input"] },
+  ];
+  const stop = vi.fn();
+  service.sessions.get.mockResolvedValue({
+    row: { title: "已有对话" },
+    revision: "finished",
+    messages,
+  });
+  service.runs.subscribe.mockImplementationOnce((runId, listener) => {
+    const session = { databaseName: "one.db", sessionId: "chat-1" };
+    listener({
+      runId,
+      session,
+      seq: 1,
+      event: {
+        type: "settled",
+        result: { runId, session, outcome: "completed", committedRevision: "finished", messages },
+      },
+    });
+    return stop;
+  });
+  expect(await sendMessage("chat-1", "已确认输入")).toBe(true);
+  expect(useChatStore.getState().chats["chat-1"]).toEqual(
+    expect.objectContaining({ runId: null, revision: "finished", messages, error: null })
+  );
+  expect(stop).toHaveBeenCalledOnce();
 });
 
 it("手动 Skill 绑定消息并进入运行，历史重新生成仍携带原选择", async () => {
