@@ -2,7 +2,7 @@
  * 会话文件的改历史操作：迁移写出的文件能被 pi resume 续聊；编辑重发/重新生成挪叶子后
  * 重开仍落在新位置；删除单条消息对模型和界面都隐藏；建分支拷出新文件且 id 为指定值。
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -23,6 +23,7 @@ import {
   rewindToBeforeEntry,
   switchToVersion,
   writeSessionFile,
+  installSessionProjection,
 } from "../pi-session-files";
 import { ConversationTurnReader } from "../pi-conversation-turn";
 import type { RequestMessage } from "@/types";
@@ -56,6 +57,30 @@ if (typeof AbortSignal.any !== "function") {
 
 const workDirs: string[] = [];
 const sessions: AgentSession[] = [];
+it("接收落盘前本机文件变化或作用域失效时保留新输入并清理临时文件", () => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-receive-"));
+  workDirs.push(directory);
+  const file = join(directory, "session.jsonl");
+  const before = Buffer.from("before\n"),
+    local = Buffer.from("before\nlocal\n"),
+    received = Buffer.from("received\n");
+  writeFileSync(file, before);
+  let checks = 0;
+  expect(
+    installSessionProjection(file, before, received, () => {
+      if (++checks === 2) writeFileSync(file, local);
+    })
+  ).toBe(false);
+  expect(readFileSync(file)).toEqual(local);
+  checks = 0;
+  expect(() =>
+    installSessionProjection(file, local, received, () => {
+      if (++checks === 2) throw new Error("scope changed");
+    })
+  ).toThrow("scope changed");
+  expect(readFileSync(file)).toEqual(local);
+  expect(readdirSync(directory).filter(name => name.includes(".replica-"))).toEqual([]);
+});
 afterEach(async () => {
   for (const session of sessions.splice(0)) {
     await session.abort();

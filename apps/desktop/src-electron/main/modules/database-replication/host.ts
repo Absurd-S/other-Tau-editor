@@ -193,6 +193,7 @@ export class DesktopReplicaHost {
           ? new ReplicaResourceFiles(store, registration.resourceDirectory, provider)
           : undefined;
       const sessionFiles = new Map<string, string>();
+      const receivedSessions = new Map<string, string>();
       const captureSessions = profile.tables.some(table => table.name === "chat_session_records");
       const sync = new AutomaticReplicaSync(
         store,
@@ -201,21 +202,43 @@ export class DesktopReplicaHost {
         1000,
         resources &&
           (async check => {
+            const progress = await resources.sync(check);
             if (captureSessions) {
-              const { capturePdfSessionLogs } = await import("./prepare-pdf-sources");
+              const { capturePdfSessionLogs, receivePdfSessionLogs, readSessionResource } =
+                await import("./prepare-pdf-sources");
               const { replicaFilePreparation } =
                 await import("../content-runtime/file-source-input");
               const current = replicaDatabaseConnection(database);
+              const preparation = replicaFilePreparation(current, check);
               await capturePdfSessionLogs(
                 current,
                 {
-                  ...replicaFilePreparation(current, check),
+                  ...preparation,
                   source: registration.configuration.source,
+                  read: async reference => {
+                    const bytes = await readSessionResource(
+                      resources,
+                      reference,
+                      preparation.check
+                    );
+                    if (!bytes) throw new Error("会话原件尚未到齐，原文件保留");
+                    return bytes;
+                  },
                 },
                 sessionFiles
               );
+              await receivePdfSessionLogs(current, {
+                check: preparation.check,
+                source: registration.configuration.source,
+                cache: receivedSessions,
+                read: reference => readSessionResource(resources, reference, preparation.check),
+                install: async (path, before, after, currentCheck) => {
+                  const { default: sessions } = await import("../pi-session-host");
+                  return sessions.receiveSessionFile(path, before, after, currentCheck);
+                },
+              });
             }
-            return resources.sync(check);
+            return progress;
           })
       );
       const session: Session = {

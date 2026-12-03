@@ -75,7 +75,12 @@ import {
   resolveFileConflict,
   type HostedSessionState,
 } from "./pi-session-lifecycle";
-import { applySessionEditToFile, conversationTreeOf, type SessionEdit } from "./pi-session-files";
+import {
+  applySessionEditToFile,
+  conversationTreeOf,
+  installSessionProjection,
+  type SessionEdit,
+} from "./pi-session-files";
 import {
   checkoutWorkspaceBranch,
   listWorkspaceBranches,
@@ -261,6 +266,21 @@ class PiSessionHostModule {
   }
 
   private static readonly access = new PiSessionAccess();
+
+  public static async receiveSessionFile(
+    file: string,
+    before: Uint8Array | undefined,
+    after: Uint8Array,
+    check: () => void
+  ): Promise<boolean> {
+    if (PiSessionHostModule.findByFile(file)) return false;
+    const release = PiSessionHostModule.access.acquire([file]);
+    try {
+      return installSessionProjection(file, before, after, check);
+    } finally {
+      release();
+    }
+  }
   private static readonly creating = new Set<string>();
   private static stopping = false;
   private static readonly startups = new Map<string, { abort(): void; done: Promise<void> }>();

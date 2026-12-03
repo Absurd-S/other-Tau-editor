@@ -3,7 +3,7 @@ import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.re
 import { afterEach, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
@@ -29,6 +29,8 @@ import { binding, namespace, exchange, visible } from "./fixture";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import { projectSessionLog, prepareSessionLog } from "@tau/database-replication/main/session-log";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 
 const stores: ReplicaStore[] = [];
 it.each(["native", "wasm"] as const)(
@@ -323,6 +325,124 @@ it.each(["native", "wasm"] as const)(
       )
     ).toThrow("会话身份不能用作本机文件名");
     expect(canonicalJson(left.logicalRows())).toBe(beforeUnsafe);
+    const log = Object.fromEntries(
+      (
+        left.driver.db
+          .prepare("SELECT id,material FROM chat_session_records ORDER BY id")
+          .all() as { id: string; material: string }[]
+      ).map(row => [row.id, JSON.parse(row.material)])
+    );
+    const fileStores = [
+      new ReplicaResourceFiles(left, join(directory, "baseline")),
+      new ReplicaResourceFiles(left, join(directory, "left")),
+      new ReplicaResourceFiles(right, join(directory, "right")),
+    ];
+    const read = async (reference: string) => {
+      for (const files of fileStores) {
+        const path = await files.resolve(reference);
+        if (path) return readFileSync(path);
+      }
+      throw new Error("接收原字节未就绪");
+    };
+    const check = () => undefined;
+    const received = await projectSessionLog("session", log, undefined, "/receiver/work", {
+      read,
+      check,
+    });
+    if (!received) throw new Error("接收SDK文件未生成");
+    const sdkFile = join(directory, "received.jsonl");
+    writeFileSync(sdkFile, received);
+    const cold = SessionManager.open(sdkFile, directory);
+    expect(cold.getCwd()).toBe("/receiver/work");
+    expect(cold.getEntry(l)?.type).toBe("message");
+    expect(cold.getEntry(r)).toMatchObject({ type: "context_edit", targetId: ancestor });
+    const local = Buffer.concat([
+      Buffer.from(headerText + "\n"),
+      await read(log[ancestor].blob),
+      Buffer.from("\n"),
+      await read(log[l].blob),
+      Buffer.from("\n"),
+    ]);
+    const files = fileStores[0];
+    const archive = async (bytes: Uint8Array) => {
+      const path = join(directory, `capture-${randomUUID()}.json`);
+      writeFileSync(path, bytes);
+      return files.importFile(path, check);
+    };
+    const access = {
+      original: () => archive(local),
+      bytes: archive,
+      resource: async (ref: string) => ref,
+      read,
+      check,
+    };
+    const captured = await prepareSessionLog("session", local, canonicalJson(log), access);
+    const merged = await projectSessionLog("session", JSON.parse(captured), local, "", {
+      read,
+      check,
+    });
+    if (!merged) throw new Error("本机分支接收未完成");
+    expect(Buffer.from(merged).subarray(0, local.length)).toEqual(local);
+    writeFileSync(sdkFile, merged);
+    const sdk = SessionManager.open(sdkFile, directory);
+    expect(sdk.getBranch().some(entry => entry.id === "same-short-id")).toBe(true);
+    expect(sdk.getBranch().some(entry => entry.id === r)).toBe(false);
+    expect(sdk.getEntry(r)).toMatchObject({ type: "context_edit", targetId: "ancestor" });
+    expect(new Set(sdk.getEntries().map(entry => entry.id)).size).toBe(sdk.getEntries().length);
+    expect(JSON.parse(await prepareSessionLog("session", merged, captured, access))).toEqual(
+      JSON.parse(captured)
+    );
+    const nativeId = sdk.appendMessage({
+      role: "user",
+      content: "接收后继续输入",
+      timestamp: Date.now(),
+    });
+    const appended = JSON.parse(
+      await prepareSessionLog("session", readFileSync(sdkFile), captured, access)
+    );
+    const changed = Object.keys(appended).filter(id => !Object.hasOwn(JSON.parse(captured), id));
+    expect(changed.map(id => appended[id].nativeId)).toEqual([nativeId]);
+    expect(appended[changed[0]].parent).toBe(l);
+    const corrupt = new TextDecoder()
+      .decode(merged)
+      .split("\n")
+      .map(line => {
+        if (!line) return line;
+        const entry = JSON.parse(line);
+        return entry.id === r
+          ? JSON.stringify({ ...entry, replacement: { role: "user", content: "伪造" } })
+          : line;
+      })
+      .join("\n");
+    await expect(
+      prepareSessionLog("session", new TextEncoder().encode(corrupt), captured, access)
+    ).rejects.toThrow("投影与原件矛盾");
+    expect(
+      await projectSessionLog("session", log, undefined, "", { read: async () => undefined, check })
+    ).toBeUndefined();
+    const root = await projectSessionLog(
+      "session",
+      JSON.parse(captured),
+      new TextEncoder().encode(headerText + "\n"),
+      "",
+      { read, check }
+    );
+    if (!root) throw new Error("文件头位置未保留");
+    writeFileSync(sdkFile, root);
+    const rootSdk = SessionManager.open(sdkFile, directory);
+    const rootId = rootSdk.appendMessage({
+      role: "user",
+      content: "新的根分支",
+      timestamp: Date.now(),
+    });
+    const rootCaptured = JSON.parse(
+      await prepareSessionLog("session", readFileSync(sdkFile), captured, access)
+    );
+    const rootAdded = Object.keys(rootCaptured).filter(
+      id => !Object.hasOwn(JSON.parse(captured), id)
+    );
+    expect(rootAdded.map(id => rootCaptured[id].nativeId)).toEqual([rootId]);
+    expect(rootCaptured[rootAdded[0]].parent).toBeNull();
   }
 );
 it("内联笔记并发新增不互相覆盖，同条笔记的正文与契约共同竞争，附件按声明持有", async () => {

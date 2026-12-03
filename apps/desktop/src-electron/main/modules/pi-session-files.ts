@@ -15,9 +15,18 @@
  * - **叶子标记**（customType = desktop-leaf）：pi 加载文件时取**最后一条 entry** 为叶子，
  *   挪完叶子要追加一条不进上下文的 entry 把位置落盘，否则重开就回到了旧分支的末尾。
  */
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  openSync,
+  closeSync,
+} from "node:fs";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { recordSyncIo } from "./perf-record";
 import {
   CURRENT_SESSION_VERSION,
@@ -33,6 +42,38 @@ export type { ConversationTreeNode };
 
 export const DISPLAY_ENTRY_TYPE = "desktop-display";
 export const LEAF_ENTRY_TYPE = "desktop-leaf";
+
+export function installSessionProjection(
+  file: string,
+  before: Uint8Array | undefined,
+  after: Uint8Array,
+  check: () => void
+): boolean {
+  const unchanged = () =>
+    existsSync(file)
+      ? before !== undefined && readFileSync(file).equals(before)
+      : before === undefined;
+  check();
+  if (!unchanged()) return false;
+  mkdirSync(dirname(file), { recursive: true });
+  const temporary = `${file}.replica-${randomUUID()}.tmp`;
+  let created = false;
+  try {
+    const handle = openSync(temporary, "wx", 0o600);
+    created = true;
+    try {
+      writeFileSync(handle, after);
+    } finally {
+      closeSync(handle);
+    }
+    check();
+    if (!unchanged()) return false;
+    renameSync(temporary, file);
+    return true;
+  } finally {
+    if (created) rmSync(temporary, { force: true });
+  }
+}
 
 /** 会话树上的编辑操作，定位沿用原生 entry 身份。 */
 export type SessionEdit =

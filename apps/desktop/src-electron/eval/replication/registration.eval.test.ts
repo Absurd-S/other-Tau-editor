@@ -2,6 +2,15 @@
 import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.replication.ts";
 import { afterEach, expect, it, vi } from "vitest";
 vi.mock("electron");
+vi.mock("../../main/modules/pi-session-host", async () => {
+  const { installSessionProjection } = await import("../../main/modules/pi-session-files");
+  return {
+    default: {
+      receiveSessionFile: async (...args: Parameters<typeof installSessionProjection>) =>
+        installSessionProjection(...args),
+    },
+  };
+});
 const sourceHost = vi.hoisted(() => ({
   databases: new Map<string, import("better-sqlite3").Database>(),
 }));
@@ -394,11 +403,99 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
     expect(materials()).toEqual(indexed);
     expect(db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(captured);
     expect(db.open).toBe(true);
+    const sourceBeforeReceive = readFileSync(path);
+    const targetDirectory = join(f.directory, "receiver");
+    mkdirSync(targetDirectory, { recursive: true });
+    const target = new Database(join(targetDirectory, "target.db"));
+    target.exec(MAIN_SQL);
+    sourceHost.databases.set("target.db", target);
+    const receiver = new DesktopReplicaHost(() => undefined);
+    hosts.push({ host: receiver, name: "target.db" });
+    receiver.register("target.db", {
+      configuration: {
+        source: registration.sourceId,
+        epoch: registration.epoch,
+        actor: "receiver",
+      },
+      schemaRevision: SCHEMA_REVISION,
+      join: true,
+      policies: () => policies,
+      resourceDirectory: join(targetDirectory, "resources"),
+      provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
+    });
+    await host.start("pdf-log.db");
+    const receiving = await receiver.open("target.db", target, {
+      databaseName: "target.db",
+      connectionId: "receiver",
+    });
+    sourceHost.databases.set("target.db", receiving);
+    await receiver.start("target.db");
+    const targetFile = join(targetDirectory, "sessions", "target", "pdf-session.jsonl");
+    const recordId = indexed.find(
+      row => (JSON.parse(row.material) as SessionLogRecord).nativeId === nativeId
+    )?.id;
+    if (!recordId) throw new Error("SDK追加记录缺失");
+    await vi.waitFor(
+      () => {
+        expect(existsSync(targetFile)).toBe(true);
+        expect(
+          SessionManager.open(targetFile, dirname(targetFile)).getEntry(recordId)
+        ).toMatchObject({
+          type: "message",
+          message: { role: "user", content: "实际SDK追加" },
+        });
+      },
+      { timeout: 8000 }
+    );
+    const displayId = indexed.find(
+      row => (JSON.parse(row.material) as SessionLogRecord).nativeId === "display-1"
+    )?.id;
+    if (!displayId) throw new Error("附件展示记录缺失");
+    const receivedDisplay = SessionManager.open(targetFile, dirname(targetFile)).getEntry(
+      displayId
+    );
+    if (receivedDisplay?.type !== "custom") throw new Error("接收附件展示记录不可用");
+    const reference = (receivedDisplay.data as { content: { file: string }[] }).content[0].file;
+    expect(reference).toBe(displayRecord.assets["data.content.0.file"]);
+    const targetFiles = new ReplicaResourceFiles(
+      { driver: { db: target }, write: body => target.transaction(() => body(target))() },
+      join(targetDirectory, "resources")
+    );
+    await vi.waitFor(
+      async () => {
+        const path = await targetFiles.resolve(reference);
+        if (!path) throw new Error("接收附件原字节未就绪");
+        expect(readFileSync(path)).toEqual(attachmentBytes);
+      },
+      { timeout: 8000 }
+    );
+    const received = readFileSync(targetFile);
+    await receiver.start("target.db");
+    expect(readFileSync(targetFile)).toEqual(received);
+    expect(
+      target.prepare("SELECT id,material FROM chat_session_records ORDER BY id").all()
+    ).toEqual(indexed);
+    const receiverProfile = replicaDatabaseProfile(receiving);
+    if (!receiverProfile) throw new Error("接收捕获配置缺失");
+    const receivedEvents = target
+      .prepare("SELECT payload FROM replica_events")
+      .pluck()
+      .all() as Buffer[];
+    for (const bytes of receivedEvents) {
+      const event = decodeReplicaEvent(bytes, receiverProfile, {
+        maxBytes: 64 * 1024 * 1024,
+        maxMutations: 100000,
+        maxDependencies: 100000,
+      });
+      expect(event.actor).not.toBe("receiver");
+    }
+    expect(readFileSync(path)).toEqual(sourceBeforeReceive);
+    expect(target.open).toBe(true);
   } finally {
     for (const { host, name } of hosts.splice(0)) await host.close(name);
     if (db.open) db.close();
   }
-});
+}, 20000);
 
 it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
   "真实隔离旧库的PDF会话逐条归档且原库、原文件与原目录不变",

@@ -11,10 +11,11 @@ export interface SessionLogPreparation {
   original(): Promise<string>;
   bytes(bytes: Uint8Array): Promise<string>;
   resource(reference: string): Promise<string>;
+  read?(reference: string): Promise<Uint8Array>;
   check(): void;
 }
 
-function entryLinks(entry: SessionEntry, keys: ReadonlyMap<string, string>) {
+function entryLinks(entry: SessionEntry, keys: ReadonlyMap<string, string | null>) {
   const links: Record<string, string> = Object.create(null);
   const add = (path: string, target: unknown) => {
     if (target === null || target === undefined) return;
@@ -99,13 +100,51 @@ export async function prepareSessionLog(
   } as const;
   if (!Object.values(before).some(record => record.kind === "original"))
     append({ ...base, kind: "original", blob: await access.original() });
-  append({ ...base, kind: "header", blob: await access.bytes(new TextEncoder().encode(lines[0])) });
-  const keys = new Map<string, string>();
+  let knownHeader = false;
+  if (access.read) {
+    const header: Record<string, unknown> = { ...document.header };
+    delete header.cwd;
+    delete header.parentSession;
+    for (const record of Object.values(before).filter(record => record.kind === "header")) {
+      const original = readObject(
+        JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await access.read(record.blob)))
+      );
+      delete original.cwd;
+      delete original.parentSession;
+      if (canonicalJson(header) === canonicalJson(original)) {
+        knownHeader = true;
+        break;
+      }
+    }
+  }
+  if (!knownHeader)
+    append({
+      ...base,
+      kind: "header",
+      blob: await access.bytes(new TextEncoder().encode(lines[0])),
+    });
+  const keys = new Map<string, string | null>();
   for (const [index, entry] of document.entries.entries()) {
     access.check();
+    const cursor = sessionLogCursor(entry, keys, before);
+    if (cursor !== undefined) {
+      keys.set(entry.id, cursor);
+      continue;
+    }
     const parent = entry.parentId === null ? null : keys.get(entry.parentId);
     if (parent === undefined) throw new Error("会话记录父节点缺失，原文件保留");
     const links = entryLinks(entry, keys);
+    const projected = before[entry.id];
+    if (projected?.kind === "entry") {
+      if (!access.read) throw new Error("会话接收原字节尚未就绪，原文件保留");
+      const raw = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(await access.read(projected.blob))
+      );
+      if (!matchesSessionProjection(entry, projected, parent, links, raw))
+        throw new Error("会话接收投影与原件矛盾，原文件保留");
+      keys.set(entry.id, entry.id);
+      continue;
+    }
     const blob = await access.bytes(new TextEncoder().encode(lines[index + 1]));
     const old = oldEntries.get(signature({ nativeId: entry.id, blob, parent, links }));
     const material = old
@@ -125,6 +164,198 @@ export async function prepareSessionLog(
       if (log[target]?.kind !== "entry" || log[target].session !== session)
         throw new Error("会话材料缺少同会话历史引用，原资料保留");
   return canonicalJson(readSessionLog(log) satisfies SessionLog);
+}
+
+function setSessionPath(input: Record<string, unknown>, path: string, value: unknown) {
+  const parts = path.split(".");
+  let current: Record<string, unknown> | unknown[] = input;
+  if (parts.some(part => ["__proto__", "constructor", "prototype"].includes(part)))
+    throw new Error("会话原件引用路径无效");
+  for (const part of parts.slice(0, -1)) {
+    if (!Object.hasOwn(current, part)) throw new Error("会话原件引用路径不存在");
+    const next: unknown = (current as Record<string, unknown>)[part];
+    if (!next || typeof next !== "object") throw new Error("会话原件引用路径无效");
+    current = next as Record<string, unknown>;
+  }
+  const last = parts.at(-1);
+  if (!last || !Object.hasOwn(current, last)) throw new Error("会话原件引用路径不存在");
+  (current as Record<string, unknown>)[last] = value;
+}
+
+function matchesSessionProjection(
+  entry: SessionEntry,
+  record: SessionLogRecord,
+  parent: string | null,
+  links: Readonly<Record<string, string>>,
+  raw: unknown
+) {
+  if (parent !== record.parent || canonicalJson(links) !== canonicalJson(record.links))
+    return false;
+  const expected = structuredClone(readObject(raw));
+  expected.id = entry.id;
+  expected.parentId = entry.parentId;
+  for (const path of Object.keys(record.links)) setSessionPath(expected, path, entry[path]);
+  for (const [path, reference] of Object.entries(record.assets))
+    setSessionPath(expected, path, reference);
+  return canonicalJson(expected) === canonicalJson(entry);
+}
+
+function sessionLogCursor(
+  entry: SessionEntry,
+  keys: ReadonlyMap<string, string | null>,
+  log: SessionLog
+): string | null | undefined {
+  if (!entry.id.startsWith("replica_cursor_")) return undefined;
+  const parent = entry.parentId === null ? null : keys.get(entry.parentId);
+  const data = readObject(entry.data);
+  const watermark = typeof data.watermark === "string" ? data.watermark : "";
+  if (
+    parent === undefined ||
+    log[watermark]?.kind !== "entry" ||
+    canonicalJson(entry) !==
+      canonicalJson({
+        type: "custom",
+        id: `replica_cursor_${parent ?? "root"}_${watermark}`,
+        parentId: entry.parentId,
+        timestamp: entry.timestamp,
+        customType: "desktop-leaf",
+        data: { reason: "replica", watermark },
+      })
+  )
+    throw new Error("会话本机分支投影无效，原文件保留");
+  return parent;
+}
+
+/** SDK 文件只作接收投影；原字节与全局引用继续由不可变记录保管。 */
+export async function projectSessionLog(
+  session: string,
+  input: SessionLog,
+  current: Uint8Array | undefined,
+  cwd: string,
+  access: { read(reference: string): Promise<Uint8Array | undefined>; check(): void }
+): Promise<Uint8Array | undefined> {
+  const log = readSessionLog(input);
+  if (Object.values(log).some(record => record.session !== session))
+    throw new Error("会话接收材料属于另一会话");
+  const raw = new Map<string, Uint8Array>();
+  const nativeEntries = new Map<string, string[]>();
+  for (const [id, record] of Object.entries(log)) {
+    if (record.kind === "original") continue;
+    access.check();
+    const bytes = await access.read(record.blob);
+    if (!bytes) return undefined;
+    raw.set(id, bytes);
+    if (record.kind === "entry") {
+      const entries = nativeEntries.get(record.nativeId) ?? [];
+      entries.push(id);
+      nativeEntries.set(record.nativeId, entries);
+    }
+  }
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const decoded = (id: string) => {
+    const bytes = raw.get(id);
+    if (!bytes) throw new Error("会话接收原件缺失");
+    return decoder.decode(bytes);
+  };
+  const parsed = (id: string) => readObject(JSON.parse(decoded(id)));
+  const known = new Map<string, string | null>();
+  const ids = new Map<string, string>();
+  let prefix: string,
+    leaf: string | null = null,
+    timestamp: string;
+  if (current) {
+    prefix = decoder.decode(current);
+    const document = parseSessionFile(prefix);
+    if (document.header.id !== session || document.diagnostics.length)
+      throw new Error("会话本机原件身份或尾部无效，原文件保留");
+    timestamp = document.header.timestamp;
+    const lines = prefix.split("\n").filter(line => line.trim());
+    for (const [index, entry] of document.entries.entries()) {
+      const cursor = sessionLogCursor(entry, known, log);
+      if (cursor !== undefined) {
+        known.set(entry.id, cursor);
+        leaf = entry.id;
+        timestamp = entry.timestamp;
+        continue;
+      }
+      const parent = entry.parentId === null ? null : known.get(entry.parentId);
+      const links = entryLinks(entry, known);
+      const candidates =
+        log[entry.id]?.kind === "entry"
+          ? [entry.id]
+          : (nativeEntries.get(entry.id) ?? []).filter(id => decoded(id) === lines[index + 1]);
+      const id = candidates.find(
+        id =>
+          parent !== undefined &&
+          (id === entry.id
+            ? matchesSessionProjection(entry, log[id], parent, links, parsed(id))
+            : log[id].parent === parent && canonicalJson(log[id].links) === canonicalJson(links))
+      );
+      if (!id) throw new Error("会话本机记录尚未归档或已改写，原文件保留");
+      known.set(entry.id, id);
+      ids.set(id, entry.id);
+      leaf = entry.id;
+      timestamp = entry.timestamp;
+    }
+  } else {
+    const header = Object.keys(log)
+      .sort()
+      .find(id => log[id].kind === "header");
+    if (!header) return undefined;
+    const value = parsed(header);
+    if (value.type !== "session" || value.id !== session)
+      throw new Error("会话接收文件头与目录不一致");
+    value.cwd = cwd;
+    delete value.parentSession;
+    prefix = JSON.stringify(value) + "\n";
+    timestamp = String(value.timestamp);
+  }
+  const pending = newSessionLogRecords(log, new Set(ids.keys())).filter(
+    item => log[item.id].kind === "entry"
+  );
+  const final = pending.at(-1);
+  if (!final) return current;
+  const appended: string[] = [];
+  for (const { id } of pending) {
+    access.check();
+    const record = log[id],
+      entry = structuredClone(parsed(id));
+    if (entry.id !== record.nativeId || entry.type === "session")
+      throw new Error("会话接收原件身份与记录不一致");
+    entry.id = id;
+    entry.parentId = record.parent === null ? null : ids.get(record.parent);
+    if (entry.parentId === undefined) throw new Error("会话接收缺少父节点");
+    for (const [path, target] of Object.entries(record.links)) {
+      const local = ids.get(target);
+      if (!local) throw new Error("会话接收缺少内部引用");
+      setSessionPath(entry, path, local);
+    }
+    for (const [path, reference] of Object.entries(record.assets))
+      setSessionPath(entry, path, reference);
+    ids.set(id, id);
+    appended.push(JSON.stringify(entry));
+  }
+  if (current) {
+    const parent = leaf === null ? null : known.get(leaf);
+    if (parent === undefined) throw new Error("会话本机分支尚未接管");
+    const watermark = final.id;
+    const cursor = {
+      type: "custom",
+      id: `replica_cursor_${parent ?? "root"}_${watermark}`,
+      parentId: leaf,
+      timestamp,
+      customType: "desktop-leaf",
+      data: { reason: "replica", watermark },
+    };
+    appended.push(JSON.stringify(cursor));
+  }
+  const result = new TextEncoder().encode(
+    prefix + (prefix.endsWith("\n") ? "" : "\n") + appended.join("\n") + "\n"
+  );
+  const document = parseSessionFile(decoder.decode(result));
+  if (document.diagnostics.length) throw new Error("会话接收投影尾部不完整");
+  access.check();
+  return result;
 }
 
 /** 分页提交先写依赖，重试只补不存在的不可变记录。 */

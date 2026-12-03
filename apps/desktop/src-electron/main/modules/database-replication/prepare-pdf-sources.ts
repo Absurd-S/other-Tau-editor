@@ -6,10 +6,10 @@ import {
 } from "@tau/db-schema/replication";
 import { RecoveryRowStore } from "./recovery-rows";
 import { prepareReplicaFileSource, prepareReplicaBytes } from "./resource-source";
-import { open } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
 import { constants, lstatSync, type BigIntStats } from "node:fs";
 import { chatSessionDirOfDb, resolveSessionFile } from "../pi-session-paths";
-import { prepareSessionLog } from "@tau/database-replication/main/session-log";
+import { prepareSessionLog, projectSessionLog } from "@tau/database-replication/main/session-log";
 import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { quoteIdentifier } from "@tau/database-replication/catalog";
@@ -53,7 +53,10 @@ const fileFingerprint = (info: BigIntStats) =>
 
 export async function prepareLegacyPdfSessionLogs(
   db: Database.Database,
-  input: Parameters<typeof prepareReplicaFileSource>[1] & { readonly source: string }
+  input: Parameters<typeof prepareReplicaFileSource>[1] & {
+    readonly source: string;
+    readonly read?: (reference: string) => Promise<Uint8Array>;
+  }
 ): Promise<{ prepared: number }> {
   return preparePdfSessionLogs(db, {
     ...input,
@@ -66,19 +69,24 @@ export function capturePdfSessionLogs(
   input: Parameters<typeof prepareLegacyPdfSessionLogs>[1],
   cache: Map<string, string>
 ): Promise<{ prepared: number }> {
+  const check = sessionCaptureCheck(db, input.source, input.check);
+  return preparePdfSessionLogs(db, { ...input, check }, cache);
+}
+
+function sessionCaptureCheck(db: Database.Database, source: string, scope: () => void) {
   const profile = replicaDatabaseProfile(db);
   if (!profile?.tables.some(table => table.name === "chat_session_records"))
     throw new Error("PDF 对话原件尚未接入当前捕获范围，原文件保留");
   const check = () => {
-    input.check();
+    scope();
     if (
       !db.open ||
       replicaDatabaseProfile(db) !== profile ||
-      db.prepare("SELECT source_id FROM library_identity WHERE id=1").pluck().get() !== input.source
+      db.prepare("SELECT source_id FROM library_identity WHERE id=1").pluck().get() !== source
     )
       throw new Error("PDF 对话所属捕获会话已变化，原文件保留");
   };
-  return preparePdfSessionLogs(db, { ...input, check }, cache);
+  return check;
 }
 
 async function preparePdfSessionLogs(
@@ -182,6 +190,7 @@ async function preparePdfSessionLogs(
             original: () => prepareReplicaBytes(bytes, access),
             bytes: bytes => prepareReplicaBytes(bytes, access),
             resource: reference => prepareReplicaFileSource(reference, access),
+            read: input.read,
             check: current,
           })
         )
@@ -222,6 +231,104 @@ async function preparePdfSessionLogs(
     }
   }
 }
+
+export async function receivePdfSessionLogs(
+  db: Database.Database,
+  input: {
+    readonly source: string;
+    readonly check: () => void;
+    readonly read: (reference: string) => Promise<Uint8Array | undefined>;
+    readonly install: (
+      path: string,
+      before: Uint8Array | undefined,
+      after: Uint8Array,
+      check: () => void
+    ) => Promise<boolean>;
+    readonly cache: Map<string, string>;
+  }
+): Promise<void> {
+  const scope = sessionCaptureCheck(db, input.source, input.check);
+  const directory = chatSessionDirOfDb(db);
+  if (!directory || db.inTransaction)
+    throw new Error("PDF会话接收需要原持久连接且不能持有业务写锁");
+  const rows = db
+    .prepare("SELECT id,session_file,cwd FROM chat_session WHERE scope='pdf-chat' ORDER BY id")
+    .all() as {
+    id: string;
+    session_file: string;
+    cwd: string;
+  }[];
+  for (const row of rows) {
+    scope();
+    const path = resolveSessionFile(directory, row.session_file);
+    const witness = () => {
+      try {
+        return fileFingerprint(lstatSync(path, { bigint: true }));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+        throw error;
+      }
+    };
+    const count = db
+      .prepare("SELECT COUNT(*) FROM chat_session_records WHERE session_id=?")
+      .pluck()
+      .get(row.id);
+    const stamp = (file: string) =>
+      JSON.stringify([row.session_file, row.cwd, String(count), file]);
+    if (input.cache.get(row.id) === stamp(witness())) continue;
+    const material = db
+      .prepare("SELECT id,material FROM chat_session_records WHERE session_id=? ORDER BY id")
+      .all(row.id) as { id: string; material: string }[];
+    if (!material.length) continue;
+    const log = readSessionLog(
+      Object.fromEntries(material.map(record => [record.id, JSON.parse(record.material)]))
+    );
+    let before: Uint8Array | undefined;
+    try {
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        before = await file.readFile();
+      } finally {
+        await file.close();
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const check = () => {
+      scope();
+      const current = db
+        .prepare("SELECT session_file,cwd FROM chat_session WHERE id=? AND scope='pdf-chat'")
+        .get(row.id) as { session_file: string; cwd: string } | undefined;
+      if (current?.session_file !== row.session_file || current.cwd !== row.cwd)
+        throw new Error("PDF会话接收所属目录已变化，原文件保留");
+    };
+    const after = await projectSessionLog(row.id, log, before, row.cwd, {
+      read: input.read,
+      check,
+    });
+    check();
+    if (
+      after &&
+      ((before && Buffer.from(before).equals(after)) ||
+        (await input.install(path, before, after, check)))
+    )
+      input.cache.set(row.id, stamp(witness()));
+  }
+  const seen = new Set(rows.map(row => row.id));
+  for (const id of input.cache.keys()) if (!seen.has(id)) input.cache.delete(id);
+}
+
+export const readSessionResource = async (
+  files: { resolve(reference: string, check: () => void): Promise<string | undefined> },
+  reference: string,
+  check: () => void
+): Promise<Uint8Array | undefined> => {
+  check();
+  const path = await files.resolve(reference, check);
+  const bytes = path ? await readFile(path) : undefined;
+  check();
+  return bytes;
+};
 
 export async function prepareLegacyPdfAnnotations(
   db: Database.Database,
