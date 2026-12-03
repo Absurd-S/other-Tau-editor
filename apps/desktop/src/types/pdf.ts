@@ -37,12 +37,14 @@ export interface Pdf {
   fileName: string;
   filePath: string;
   remoteUrl: string;
-  /** 生成缩略图时顺带记录；未打开过的文件为 null */
+  /** 本机根据原件生成缩略图时记录；未读取过为 null */
   pageCount?: number | null;
   lastOpenTime?: number | null;
   /** 上次读到的页（从 1 开始） */
   lastPage?: number | null;
 }
+
+export type PdfFileIdentity = Pick<Pdf, "filePath" | "remoteUrl" | "isLocal">;
 
 /** PDF 列表条目：Pdf 行 + 主进程聚合的标注数与缩略图 */
 export interface PdfLibraryItem extends Pdf {

@@ -11,6 +11,7 @@ import {
   PdfPageContent,
   PdfOutlineNode,
   PdfLibraryItem,
+  PdfFileIdentity,
 } from "@/types";
 
 export const createPdf = async (
@@ -49,9 +50,10 @@ export const recordPdfPage = async (id: number, page: number): Promise<void> => 
 export const savePdfThumbnail = async (
   id: number,
   image: Uint8Array,
-  pageCount: number
+  pageCount: number,
+  source: PdfFileIdentity
 ): Promise<void> => {
-  await invoke("pdf:save-thumbnail", id, image, pageCount);
+  await invoke("pdf:save-thumbnail", id, image, pageCount, source);
 };
 
 export const addPdfAnnotation = async (annotation: CreatePdfAnnotation): Promise<PdfAnnotation> => {

@@ -129,7 +129,7 @@ export function usePdfActions() {
   const invalidate = () => client.invalidateQueries({ queryKey: ["pdfs"] });
 
   const importOne = async (file: File, upload: boolean) => {
-    const { context } = await captureLibraryFiles();
+    const { context, commands } = await captureLibraryFiles();
     const bound = bindDatabaseCommands({ createPdf }, context);
     const bytes = new Uint8Array(await file.arrayBuffer());
     let remoteUrl = "";
@@ -153,7 +153,13 @@ export function usePdfActions() {
       tags: [],
       category: "",
     });
-    await saveThumbnailFromBytes(pdf.id, bytes, context);
+    await saveThumbnailFromBytes(
+      pdf,
+      pdf.filePath.startsWith(RESOURCE_REFERENCE_PREFIX)
+        ? await commands.readBinaryFile(pdf.filePath)
+        : bytes,
+      context
+    );
   };
 
   return {
@@ -322,8 +328,8 @@ export function useCreatePdfRecord() {
     if (input.isLocal && input.filePath) {
       try {
         await saveThumbnailFromBytes(
-          pdf.id,
-          await commands.readBinaryFile(input.filePath),
+          pdf,
+          await commands.readBinaryFile(await resolvePdfPath(pdf, context)),
           context
         );
       } catch (error) {

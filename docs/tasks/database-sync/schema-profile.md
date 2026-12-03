@@ -87,7 +87,7 @@
 | `operation_daily_counts`               | P    | 从保留活动重算；远端旧日期到达须失效旧物化水位，按稳定目标身份聚合                                                                     |
 | `pdf_annotations`                      | F    | PDF拥有者与载荷原子组、稳定恢复键、逐条内联笔记及截图资源已接管；旧行准备见执行台账                                                    |
 | `pdf_bookmarks`                        | F    | PDF 引用和用户书签载荷，保留稳定成员身份                                                                                               |
-| `pdfs`                                 | M    | 元信息、标签、批注归属与阅读进度保留；托管资源规范引用；本机 file_path 解析不作为跨端文件地址                                          |
+| `pdfs`                                 | M    | 元信息、标签、批注归属与阅读进度保留；托管资源规范引用；页数与封面留本机，file_path 的本机解析不作跨端文件地址                         |
 | `plugin_create_receipts`               | M    | 全局请求去重身份与实体引用需迁入；运行中阶段留本机，已完成回执保留但不当作新创建重放                                                   |
 | `plugin_element_resources`             | F    | 库内保存的是节点资源字段声明，按plugin/type自然身份保留；声明与修订整体更新，不作为插件安装或执行授权                                  |
 | `plugin_entities`                      | F    | plugin/kind/key 的逻辑唯一身份；正文槽位与 meta 类型化；未安装插件的实体也保留                                                         |

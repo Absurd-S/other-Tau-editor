@@ -78,6 +78,7 @@ export const audioSourceReplicationPolicy = {
 } satisfies TablePolicy;
 
 export const pdfReplicationPolicy = {
+  columnScopes: { page_count: "local" },
   codecs: { tags: "set@1" },
   triggerRoles: { trg_entity_identity_pdfs_delete: "fact" },
   codecGroups: [

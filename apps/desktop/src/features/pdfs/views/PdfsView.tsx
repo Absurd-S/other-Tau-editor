@@ -81,7 +81,7 @@ export function PdfsView() {
   // 本地文件缺缩略图：后台串行补生成（远程文件要下载，等打开时再生成）
   useEffect(() => {
     for (const e of all) {
-      if (e.isLocal && !e.fileMissing && !e.thumbnailUrl) enqueueThumbnail(e.id, e.raw.filePath);
+      if (e.isLocal && !e.fileMissing && !e.thumbnailUrl) enqueueThumbnail(e.raw);
     }
   }, [all]);
 

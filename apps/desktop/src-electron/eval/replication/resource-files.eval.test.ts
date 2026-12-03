@@ -391,6 +391,37 @@ it("旧 PDF 先保全原行与文件，再从原库登记；重开重试不重�
   const resolved = await receiver.resolve(item.reference);
   if (!resolved) throw new Error("接收端 PDF 原件未就绪");
   expect(readFileSync(resolved)).toEqual(bytes);
+  const pdfAt = (store: ReplicaStore) => {
+    const pdf = PdfTable.getPdfLibrary(store.driver.db).find(
+      row => row.filePath === item.reference
+    );
+    if (!pdf) throw new Error("原件的当前PDF拥有者缺失");
+    return pdf;
+  };
+  const counts = [
+    [left, 12],
+    [right, 7],
+  ] as const;
+  for (const [store, count] of counts) {
+    const pdf = pdfAt(store);
+    const frames = store.frames();
+    store.write(db =>
+      PdfTable.saveThumbnail(db, pdf.id, new Uint8Array([1]), count, {
+        filePath: pdf.filePath,
+        isLocal: pdf.isLocal,
+        remoteUrl: pdf.remoteUrl || "",
+      })
+    );
+    expect(store.frames()).toEqual(frames);
+  }
+  left.write(db =>
+    db.prepare("UPDATE pdfs SET category='跨端元信息' WHERE id=?").run(pdfAt(left).id)
+  );
+  for (const frame of left.frames()) expect(await right.receive(frame)).toBe("known");
+  right.reconcile();
+  expect(pdfAt(right).category).toBe("跨端元信息");
+  expect(Number(pdfAt(left).pageCount)).toBe(12);
+  expect(Number(pdfAt(right).pageCount)).toBe(7);
   expect(await receiver.transfer(captureReference)).toBe(true);
   expect(readFileSync((await receiver.resolve(captureReference))!)).toEqual(captureBytes);
   expect(

@@ -6,7 +6,8 @@
 
 import { readBinaryFile, savePdfThumbnail } from "@/commands";
 import { queryClient } from "@/queryClient";
-import type { LibraryFileContext } from "@/commands/contracts/library-storage";
+import type { Pdf, PdfFileIdentity } from "@/types";
+import type { CommandScope } from "@/services/command-context";
 import { bindDatabaseCommands, currentCommandScope } from "@/services/command-context";
 
 /** 缩略图宽度（像素）：封面格约 140–180 CSS 像素，按 2 倍图出 */
@@ -52,16 +53,25 @@ async function renderThumbnail(
   }
 }
 
+type ThumbnailTarget = Pick<Pdf, "id"> & PdfFileIdentity;
+const fileIdentity = (pdf: PdfFileIdentity): PdfFileIdentity => ({
+  filePath: pdf.filePath || "",
+  isLocal: pdf.isLocal,
+  remoteUrl: pdf.remoteUrl || "",
+});
+
 /** 渲染并保存；失败只记日志（缩略图缺失时列表回落文字封面） */
 export async function saveThumbnailFromBytes(
-  pdfId: number,
+  pdf: ThumbnailTarget,
   bytes: Uint8Array,
-  input?: LibraryFileContext
+  input?: CommandScope
 ): Promise<void> {
+  const { id: pdfId } = pdf;
+  const source = fileIdentity(pdf);
   const commands = bindDatabaseCommands({ savePdfThumbnail }, input ?? currentCommandScope());
   try {
     const { image, pageCount } = await renderThumbnail(bytes);
-    await commands.savePdfThumbnail(pdfId, image, pageCount);
+    await commands.savePdfThumbnail(pdfId, image, pageCount, source);
   } catch (error) {
     console.warn(`[pdfs] 生成缩略图失败: id=${pdfId}`, error);
   }
@@ -74,9 +84,11 @@ const queued = new Set<string>();
 const failed = new Set<string>();
 let running: Promise<void> = Promise.resolve();
 
-export function enqueueThumbnail(pdfId: number, filePath: string): void {
+export function enqueueThumbnail(pdf: ThumbnailTarget): void {
+  const { id: pdfId, filePath } = pdf;
+  const source = fileIdentity(pdf);
   const scope = currentCommandScope();
-  const key = JSON.stringify([scope?.databaseName, scope?.connectionId, pdfId, filePath]);
+  const key = JSON.stringify([scope?.databaseName, scope?.connectionId, pdfId, source]);
   const commands = bindDatabaseCommands({ readBinaryFile, savePdfThumbnail }, scope);
   if (queued.has(key) || failed.has(key)) return;
   queued.add(key);
@@ -86,7 +98,7 @@ export function enqueueThumbnail(pdfId: number, filePath: string): void {
       const bytes = await commands.readBinaryFile(filePath);
       fileRead = true;
       const { image, pageCount } = await renderThumbnail(bytes);
-      await commands.savePdfThumbnail(pdfId, image, pageCount);
+      await commands.savePdfThumbnail(pdfId, image, pageCount, source);
     } catch (error) {
       if (fileRead) failed.add(key);
       console.warn(`[pdfs] 生成缩略图失败: id=${pdfId}`, error);

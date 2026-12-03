@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import log from "electron-log";
 import {
   Pdf,
+  PdfFileIdentity,
   PdfAnnotation,
   PdfBookmark,
   PdfLibraryItem,
@@ -17,12 +18,18 @@ import ChatSessionTable from "./chat-session";
 import type { SqliteRow } from "../../types/table";
 import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
 import os from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { asynchronousDatabaseCommand } from "../database-command";
 import { prepareReplicaFileInput } from "../content-runtime/file-source-input";
 import { canonicalJson, sqlValue, RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import { prepareReplicaAnnotationInput } from "../content-runtime/annotation-input";
 import type { NativeScalar } from "../database-replication/driver";
+
+const fileIdentity = (row: SqliteRow): PdfFileIdentity => ({
+  filePath: typeof row.file_path === "string" ? row.file_path : "",
+  isLocal: Boolean(row.is_local),
+  remoteUrl: typeof row.remote_url === "string" ? row.remote_url : "",
+});
 
 export default class PdfTable {
   static getListenEvents() {
@@ -212,10 +219,13 @@ export default class PdfTable {
     return pdfs.map(pdf => this.parsePdf(pdf));
   }
 
-  /** 缩略图按工作区数据库分目录：<编辑器目录>/pdf-thumbnails/<库名>/<id>.webp */
-  static getThumbnailPath(db: Database.Database, id: number): string {
+  /** 可重建缓存随原件来源分开，替换文件后不沿用旧封面。 */
+  static getThumbnailPath(db: Database.Database, id: number, source: PdfFileIdentity): string {
     const dbName = basename(db.name).replace(/\.db$/, "");
-    return join(dirname(db.name), "pdf-thumbnails", dbName, `${id}.webp`);
+    const version = createHash("sha256")
+      .update(JSON.stringify([source.filePath ?? "", source.isLocal, source.remoteUrl ?? ""]))
+      .digest("hex");
+    return join(dirname(db.name), "pdf-thumbnails", dbName, `${id}-${version}.webp`);
   }
 
   static getPdfLibrary(db: Database.Database): PdfLibraryItem[] {
@@ -234,7 +244,7 @@ export default class PdfTable {
       const managed =
         typeof row.file_path === "string" && row.file_path.startsWith(RESOURCE_REFERENCE_PREFIX);
       const filePath = managed ? managedPath : row.file_path;
-      const thumbnailPath = this.getThumbnailPath(db, row.id as number);
+      const thumbnailPath = this.getThumbnailPath(db, row.id as number, fileIdentity(row));
       const thumbnailVersion = existsSync(thumbnailPath) ? statSync(thumbnailPath).mtimeMs : null;
       return {
         ...this.parsePdf(row),
@@ -261,14 +271,23 @@ export default class PdfTable {
     db: Database.Database,
     id: number,
     image: Uint8Array,
-    pageCount: number
+    pageCount: number,
+    source: PdfFileIdentity
   ): void {
-    // 生成期间文件可能已被删除：行不存在就不落盘，免得留下孤儿缩略图
+    if (
+      !source ||
+      typeof source.filePath !== "string" ||
+      typeof source.remoteUrl !== "string" ||
+      typeof source.isLocal !== "boolean"
+    )
+      throw new Error("缩略图缺少原件来源，原PDF保留");
     const { changes } = db
-      .prepare("UPDATE pdfs SET page_count = ? WHERE id = ?")
-      .run(pageCount, id);
+      .prepare(
+        "UPDATE pdfs SET page_count = ? WHERE id = ? AND COALESCE(file_path,'') = ? AND is_local = ? AND COALESCE(remote_url,'') = ?"
+      )
+      .run(pageCount, id, source.filePath, Number(source.isLocal), source.remoteUrl);
     if (changes === 0) return;
-    const thumbnailPath = this.getThumbnailPath(db, id);
+    const thumbnailPath = this.getThumbnailPath(db, id, source);
     mkdirSync(dirname(thumbnailPath), { recursive: true });
     writeFileSync(thumbnailPath, image);
   }
@@ -281,6 +300,7 @@ export default class PdfTable {
         | undefined;
     const original = row();
     if (!original) return 0;
+    const thumbnailPath = this.getThumbnailPath(db, id, fileIdentity(original));
     const fingerprint = (value: Record<string, NativeScalar> | undefined) =>
       value && canonicalJson(Object.entries(value).map(([key, value]) => [key, sqlValue(value)]));
     const before = fingerprint(original);
@@ -301,7 +321,7 @@ export default class PdfTable {
     if (changes > 0) {
       pdfIndexDBManager.deleteDatabase(basename(db.name), id);
       try {
-        rmSync(this.getThumbnailPath(db, id), { force: true });
+        rmSync(thumbnailPath, { force: true });
       } catch (error) {
         log.error(`[PdfTable] 删除缩略图失败: id=${id}, ${error}`);
       }

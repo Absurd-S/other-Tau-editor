@@ -5,14 +5,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import useSettingStore, { EImageBed } from "@/stores/useSettingStore";
-import type { Pdf } from "@/types";
+import type { Pdf, PdfFileIdentity } from "@/types";
 import { toEntry } from "../model";
 import { resolvePdfPath, usePdfActions } from "../queries";
 
 const boundary = vi.hoisted(() => ({
   files: new Map<string, Uint8Array>(),
   reads: [] as string[],
-  thumbnails: new Map<number, { image: Uint8Array; pageCount: number }>(),
+  thumbnails: new Map<number, { image: Uint8Array; pageCount: number; source: PdfFileIdentity }>(),
   create: vi.fn<(input: Omit<Pdf, "id" | "createTime" | "updateTime">) => Promise<Pdf>>(),
   update: vi.fn(),
   upload: vi.fn(),
@@ -30,8 +30,13 @@ vi.mock("@/commands", () => ({
     if (!bytes) throw new Error(`文件不存在：${path}`);
     return bytes;
   },
-  savePdfThumbnail: async (id: number, image: Uint8Array, pageCount: number) => {
-    boundary.thumbnails.set(id, { image, pageCount });
+  savePdfThumbnail: async (
+    id: number,
+    image: Uint8Array,
+    pageCount: number,
+    source: PdfFileIdentity
+  ) => {
+    boundary.thumbnails.set(id, { image, pageCount, source });
   },
   createPdf: boundary.create,
   updatePdf: boundary.update,
@@ -284,6 +289,8 @@ it("PDF原件暂不可读时，原件到齐后仍可生成缩略图", async () =
   const { enqueueThumbnail } =
     await vi.importActual<typeof import("../thumbnails")>("../thumbnails");
   const path = "/home/test/.editor/resources/arriving.pdf";
+  const source = { filePath: path, isLocal: true, remoteUrl: "" };
+  const target = { id: 907, ...source };
   const context = vi
     .spyOn(HTMLCanvasElement.prototype, "getContext")
     .mockReturnValue({} as CanvasRenderingContext2D);
@@ -294,12 +301,16 @@ it("PDF原件暂不可读时，原件到齐后仍可生成缩略图", async () =
     );
   const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
   try {
-    enqueueThumbnail(907, path);
+    enqueueThumbnail(target);
     await vi.waitFor(() => expect(boundary.reads).toEqual([path]));
     boundary.files.set(path, bytes);
-    enqueueThumbnail(907, path);
+    enqueueThumbnail(target);
     await vi.waitFor(() =>
-      expect(boundary.thumbnails.get(907)).toEqual({ image: Uint8Array.of(9, 8, 7), pageCount: 2 })
+      expect(boundary.thumbnails.get(907)).toEqual({
+        image: Uint8Array.of(9, 8, 7),
+        pageCount: 2,
+        source,
+      })
     );
     expect(boundary.reads).toEqual([path, path]);
   } finally {

@@ -180,20 +180,68 @@ describe("PdfTable.removePdf", () => {
 });
 
 describe("PdfTable 缩略图", () => {
-  it("按库名保存缩略图，行不存在时不落盘", () => {
-    const thumb = join(paths.root, "pdf-thumbnails", "notes", "41.webp");
-    PdfTable.saveThumbnail(db, 41, new Uint8Array([1]), 3);
-    expect(existsSync(thumb)).toBe(false);
-    PdfTable.saveThumbnail(db, 42, new Uint8Array([1]), 3);
-    expect(readFileSync(join(paths.root, "pdf-thumbnails", "notes", "42.webp"))).toEqual(
-      Buffer.from([1])
-    );
+  const source = { filePath: "", isLocal: true, remoteUrl: "" };
+  const cached = (id = 42) => PdfTable.getPdfLibrary(db).find(pdf => pdf.id === id)?.thumbnailPath;
+
+  it("按库保存当前原件的缩略图，行不存在时不落盘", () => {
+    PdfTable.saveThumbnail(db, 41, new Uint8Array([1]), 3, source);
+    expect(existsSync(join(paths.root, "pdf-thumbnails"))).toBe(false);
+    PdfTable.saveThumbnail(db, 42, new Uint8Array([1]), 3, source);
+    const path = cached();
+    if (!path) throw new Error("当前原件的缩略图未保存");
+    expect(path.startsWith(join(paths.root, "pdf-thumbnails", "notes"))).toBe(true);
+    expect(readFileSync(path)).toEqual(Buffer.from([1]));
+    expect(PdfTable.getPdfById(db, 42).pageCount).toBe(3);
   });
 
-  it("删除提交后再清理缩略图", async () => {
-    const thumb = join(paths.root, "pdf-thumbnails", "notes", "42.webp");
-    PdfTable.saveThumbnail(db, 42, new Uint8Array([1]), 3);
+  it("删除提交后再清理当前原件的缩略图", async () => {
+    PdfTable.saveThumbnail(db, 42, new Uint8Array([1]), 3, source);
+    const path = cached();
+    if (!path) throw new Error("删除前缩略图未保存");
     await remove();
-    expect(existsSync(thumb)).toBe(false);
+    expect(existsSync(path)).toBe(false);
+    PdfTable.saveThumbnail(db, 42, new Uint8Array([2]), 9, source);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("换原件后拒绝迟到页数与封面，改名仍允许当前原件写回", () => {
+    for (const [before, after] of [
+      [
+        { ...source, filePath: "/original.pdf" },
+        { ...source, filePath: "/replacement.pdf" },
+      ],
+      [
+        { ...source, isLocal: false, remoteUrl: "https://example.test/a.pdf" },
+        { ...source, isLocal: false, remoteUrl: "https://example.test/b.pdf" },
+      ],
+      [
+        { ...source, filePath: `tau-resource:${"a".repeat(64)}` },
+        { ...source, filePath: `tau-resource:${"b".repeat(64)}` },
+      ],
+    ]) {
+      db.prepare("UPDATE pdfs SET file_path=?,is_local=?,remote_url=? WHERE id=42").run(
+        before.filePath,
+        Number(before.isLocal),
+        before.remoteUrl
+      );
+      PdfTable.saveThumbnail(db, 42, new Uint8Array([1]), 3, before);
+      const oldPath = cached();
+      if (!oldPath) throw new Error("原件缓存未保存");
+      db.prepare(
+        "UPDATE pdfs SET file_path=?,is_local=?,remote_url=?,file_name='并发改名',page_count=11 WHERE id=42"
+      ).run(after.filePath, Number(after.isLocal), after.remoteUrl);
+      expect(cached()).toBeNull();
+      PdfTable.saveThumbnail(db, 42, new Uint8Array([2]), 999, before);
+      expect(PdfTable.getPdfById(db, 42).pageCount).toBe(11);
+      expect(readFileSync(oldPath)).toEqual(Buffer.from([1]));
+      expect(cached()).toBeNull();
+      PdfTable.saveThumbnail(db, 42, new Uint8Array([3]), 7, after);
+      const newPath = cached();
+      if (!newPath) throw new Error("新原件缓存未保存");
+      expect(newPath).not.toBe(oldPath);
+      expect(readFileSync(newPath)).toEqual(Buffer.from([3]));
+      expect(PdfTable.getPdfById(db, 42).pageCount).toBe(7);
+      expect(PdfTable.getPdfById(db, 42).fileName).toBe("并发改名");
+    }
   });
 });

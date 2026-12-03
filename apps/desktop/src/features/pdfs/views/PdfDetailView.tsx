@@ -12,6 +12,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { FileX, PanelLeft } from "lucide-react";
 import { Button, IconButton, Loading, ResizeHandle, cn } from "@tau/ui";
 import { readBinaryFile, recordPdfOpen, recordPdfPage } from "@/commands";
+import { bindDatabaseCommands, getDatabaseConnection } from "@/services/command-context";
 import { syncLastPage } from "../lastPage";
 import { useOwnAssist, usePageChatPanel } from "@/app/assistOwner";
 import { useSidebarCollapsedWhile } from "@/app/useSidebarCollapsedWhile";
@@ -163,14 +164,25 @@ function PdfReaderPage({ pdf, annotationId }: { pdf: Pdf; annotationId: number |
     [flushPosition]
   );
 
-  // 还没有缩略图（页数为空即从未生成）：文件就位后补一张
-  const needsThumbnail = pdf.pageCount == null;
+  // 当前原件就位后补缓存，来源和连接随本次读取一起捕获。
   useEffect(() => {
-    if (!needsThumbnail || !file.resolvedPath) return;
-    void readBinaryFile(file.resolvedPath)
-      .then(bytes => saveThumbnailFromBytes(pdf.id, bytes))
-      .then(invalidateLibrary);
-  }, [needsThumbnail, file.resolvedPath, pdf.id, invalidateLibrary]);
+    const scope = getDatabaseConnection(database);
+    if (!scope || !file.resolvedPath) return;
+    const commands = bindDatabaseCommands({ readBinaryFile }, scope);
+    void commands
+      .readBinaryFile(file.resolvedPath)
+      .then(bytes => saveThumbnailFromBytes(pdf, bytes, scope))
+      .then(invalidateLibrary)
+      .catch(error => console.warn(`[pdfs] 生成缩略图失败: id=${pdf.id}`, error));
+  }, [
+    database,
+    file.resolvedPath,
+    pdf.id,
+    pdf.filePath,
+    pdf.isLocal,
+    pdf.remoteUrl,
+    invalidateLibrary,
+  ]);
 
   /* ───────── 对话栏 ───────── */
 
