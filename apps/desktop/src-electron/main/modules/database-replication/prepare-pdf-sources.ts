@@ -72,10 +72,11 @@ export async function prepareLegacyPdfSessionLogs(
 export function capturePdfSessionLogs(
   db: Database.Database,
   input: Parameters<typeof prepareLegacyPdfSessionLogs>[1],
-  cache: Map<string, string>
+  cache: Map<string, string>,
+  sessionIds?: ReadonlySet<string>
 ): Promise<{ prepared: number }> {
   const check = sessionCaptureCheck(db, input.source, input.check);
-  return preparePdfSessionLogs(db, { ...input, check }, cache);
+  return preparePdfSessionLogs(db, { ...input, check }, cache, sessionIds);
 }
 
 function sessionCaptureCheck(db: Database.Database, source: string, scope: () => void) {
@@ -97,7 +98,8 @@ function sessionCaptureCheck(db: Database.Database, source: string, scope: () =>
 async function preparePdfSessionLogs(
   db: Database.Database,
   input: Parameters<typeof prepareLegacyPdfSessionLogs>[1],
-  cache?: Map<string, string>
+  cache?: Map<string, string>,
+  sessionIds?: ReadonlySet<string>
 ): Promise<{ prepared: number }> {
   if (db.inTransaction) throw new Error("会话文件准备不能持有业务写锁");
   const directory = chatSessionDirOfDb(db);
@@ -116,16 +118,22 @@ async function preparePdfSessionLogs(
       orphan: number;
     }[];
     if (!page.length) {
+      if (sessionIds && [...sessionIds].some(id => !seen.has(id)))
+        throw new Error("待删除会话的原始材料未能全部保全，原文件保留");
       for (const id of cache?.keys() ?? []) if (!seen.has(id)) cache?.delete(id);
       return { prepared };
     }
     for (const row of page) {
       check();
-      if (row.invalid || row.orphan) throw new Error("PDF会话来源或拥有者无效，原资料保留");
       const decode = (bytes: Uint8Array) =>
         new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-      const id = decode(row.id),
-        path = resolveSessionFile(directory, decode(row.file));
+      const id = decode(row.id);
+      if (sessionIds && !sessionIds.has(id)) {
+        after = id;
+        continue;
+      }
+      if (row.invalid || row.orphan) throw new Error("PDF会话来源或拥有者无效，原资料保留");
+      const path = resolveSessionFile(directory, decode(row.file));
       seen.add(id);
       const ref = { table: "chat_session", key: [id] };
       const fingerprint = db.transaction(() => {

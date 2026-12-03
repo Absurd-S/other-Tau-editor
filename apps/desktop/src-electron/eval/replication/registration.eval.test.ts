@@ -4,10 +4,13 @@ import { afterEach, expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/pi-session-host", async () => {
   const { installSessionProjection } = await import("../../main/modules/pi-session-files");
+  const { PiSessionAccess } = await import("../../main/modules/pi-session-access");
+  const access = new PiSessionAccess();
   return {
     default: {
       receiveSessionFile: async (...args: Parameters<typeof installSessionProjection>) =>
         installSessionProjection(...args),
+      prepareFileRemoval: async (files: string[]) => access.acquire(files),
     },
   };
 });
@@ -30,6 +33,14 @@ vi.mock("../../main/modules/database", () => ({
         { driver: { db }, write: body => db.transaction(() => body(db))() },
         join(dirname(db.name), "resources")
       ).importFile(path, check);
+    },
+    resolveReplicaResource: (name: string, reference: string, check: () => void) => {
+      const db = sourceHost.databases.get(name);
+      if (!db) throw new Error("fixture source database missing");
+      return new ReplicaResourceFiles(
+        { driver: { db }, write: body => db.transaction(() => body(db))() },
+        join(dirname(db.name), "resources")
+      ).resolve(reference, check);
     },
   },
 }));
@@ -114,6 +125,9 @@ import { resolveSessionFile } from "../../main/modules/pi-session-paths";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { replicaDatabaseProfile } from "../../main/modules/database-replication/managed";
 import { adoptPiSessionCatalog } from "../../main/modules/pi-session-adoption";
+import PdfTable from "../../main/modules/tables/pdf";
+import pdfIndexDBManager from "../../main/modules/pdf-index-db";
+import { projectSessionLog } from "@tau/database-replication/main/session-log";
 
 const stores: LocalSecrets[] = [],
   directories: string[] = [];
@@ -510,6 +524,91 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
     }
     expect(readFileSync(path)).toEqual(sourceBeforeReceive);
     expect(target.open).toBe(true);
+    await Promise.all([host.pause("pdf-log.db"), receiver.pause("target.db")]);
+    const lastId = sdk.appendMessage({
+      role: "user",
+      content: "删除前尚未捕获的新问题",
+      timestamp: Date.now(),
+    });
+    const finalBytes = readFileSync(path);
+    expect(materials()).toEqual(indexed);
+    const rowsBeforeDelete = db.prepare("SELECT * FROM chat_session").all();
+    const indexCleanup = vi
+      .spyOn(pdfIndexDBManager, "deleteDatabase")
+      .mockImplementation(() => undefined);
+    try {
+      const broken = Buffer.concat([finalBytes, Buffer.from('{"type":')]);
+      writeFileSync(path, broken);
+      await expect(PdfTable.removePdf(live, 7)).rejects.toThrow("尾部未完成");
+      expect(readFileSync(path)).toEqual(broken);
+      expect(materials()).toEqual(indexed);
+      expect(db.prepare("SELECT * FROM chat_session").all()).toEqual(rowsBeforeDelete);
+      writeFileSync(path, finalBytes);
+      db.exec(
+        "CREATE TEMP TRIGGER reject_pdf_delete BEFORE DELETE ON pdfs BEGIN SELECT RAISE(ABORT,'pdf delete failure');END"
+      );
+      await expect(PdfTable.removePdf(live, 7)).rejects.toThrow("pdf delete failure");
+      expect(db.prepare("SELECT * FROM chat_session").all()).toEqual(rowsBeforeDelete);
+      expect(readFileSync(path)).toEqual(finalBytes);
+      const retained = materials();
+      expect(
+        retained
+          .filter(row => !indexed.some(old => old.id === row.id))
+          .map(row => JSON.parse(row.material).nativeId)
+      ).toEqual([lastId]);
+      for (const old of indexed) expect(retained.find(row => row.id === old.id)).toEqual(old);
+      db.exec("DROP TRIGGER reject_pdf_delete");
+      expect(await PdfTable.removePdf(live, 7)).toBe(1);
+      expect(existsSync(path)).toBe(false);
+      expect(materials()).toEqual(retained);
+      expect(db.prepare("SELECT id FROM chat_session").all()).toEqual([]);
+      await host.start("pdf-log.db");
+      await receiver.start("target.db");
+      await vi.waitFor(
+        async () => {
+          expect(target.prepare("SELECT id FROM pdfs WHERE id=7").all()).toEqual([]);
+          expect(
+            target.prepare("SELECT id FROM chat_session WHERE id='pdf-session'").all()
+          ).toEqual([]);
+          const rows = target
+            .prepare("SELECT id,material FROM chat_session_records ORDER BY id")
+            .all() as { id: string; material: string }[];
+          expect(rows).toEqual(retained);
+          const log = readSessionLog(
+            Object.fromEntries(rows.map(row => [row.id, JSON.parse(row.material)]))
+          );
+          const read = async (reference: string) => {
+            const file = await targetFiles.resolve(reference);
+            return file ? readFileSync(file) : undefined;
+          };
+          const record = Object.values(log).find(record => record.nativeId === lastId);
+          if (!record) throw new Error("删除前最后输入未接收");
+          expect(await read(record.blob)).toEqual(
+            Buffer.from(finalBytes.toString().split("\n").filter(Boolean).at(-1)!)
+          );
+          const restored = await projectSessionLog("pdf-session", log, undefined, "", {
+            read,
+            check: () => undefined,
+          });
+          if (!restored) throw new Error("删除历史原字节尚未到齐");
+          const replay = join(targetDirectory, "deleted-session-replay.jsonl");
+          writeFileSync(replay, restored);
+          const history = SessionManager.open(replay, targetDirectory).getBranch();
+          expect(
+            history
+              .filter(entry => entry.type === "message" && entry.message.role === "user")
+              .at(-1)
+          ).toEqual(
+            expect.objectContaining({
+              message: expect.objectContaining({ content: "删除前尚未捕获的新问题" }),
+            })
+          );
+        },
+        { timeout: 8000 }
+      );
+    } finally {
+      indexCleanup.mockRestore();
+    }
   } finally {
     for (const { host, name } of hosts.splice(0)) await host.close(name);
     if (db.open) db.close();

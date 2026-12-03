@@ -268,6 +268,27 @@ class PiSessionHostModule {
 
   private static readonly access = new PiSessionAccess();
 
+  public static async prepareFileRemoval(files: string[]): Promise<() => void> {
+    const release = PiSessionHostModule.access.acquire(files);
+    try {
+      const states = PiSessionHostModule.states().map(state => ({
+        ...state,
+        file: state.file ? canonicalSessionPath(state.file) : undefined,
+      }));
+      const ids = new Set<string>();
+      for (const file of files) {
+        const result = resolveFileConflict(states, canonicalSessionPath(file));
+        if ("reject" in result) throw new Error(result.reject);
+        result.dispose.forEach(id => ids.add(id));
+      }
+      await Promise.all([...ids].map(id => PiSessionHostModule.disposeSession(id)));
+      return release;
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
   public static async receiveSessionFile(
     file: string,
     before: Uint8Array | undefined,

@@ -215,15 +215,6 @@ export class DesktopReplicaHost {
                 {
                   ...preparation,
                   source: registration.configuration.source,
-                  read: async reference => {
-                    const bytes = await readSessionResource(
-                      resources,
-                      reference,
-                      preparation.check
-                    );
-                    if (!bytes) throw new Error("会话原件尚未到齐，原文件保留");
-                    return bytes;
-                  },
                 },
                 sessionFiles
               );

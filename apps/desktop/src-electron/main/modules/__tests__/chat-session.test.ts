@@ -36,6 +36,8 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
   beforeEach(() => {
     db = new Database(":memory:");
     db.exec(`
+      CREATE TABLE pdfs(id INTEGER PRIMARY KEY);
+      INSERT INTO pdfs VALUES(7),(8);
       CREATE TABLE chat_session (
         id TEXT PRIMARY KEY,
         scope TEXT NOT NULL,
@@ -75,20 +77,29 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
 
   it("采用已有原生文件时保留目标目录的用户元数据，并按真实投影更新消息数", () => {
     const session = native("existing-native");
-    const original = create(session.sessionId, {
-      sessionFile:
-        process.platform === "win32"
-          ? basename(session.sessionFile).toUpperCase()
-          : basename(session.sessionFile),
+    const original = {
+      ...create(session.sessionId, {
+        sessionFile:
+          process.platform === "win32"
+            ? basename(session.sessionFile).toUpperCase()
+            : basename(session.sessionFile),
+        scope: "main-chat",
+        title: "用户保留的标题",
+        titleDirty: true,
+        groupId: 7,
+        orderNum: 3,
+        archived: true,
+        source: "mobile",
+      }),
       scope: "pdf-chat",
       domainRef: "pdf-target",
-      title: "用户保留的标题",
-      titleDirty: true,
-      groupId: 7,
-      orderNum: 3,
-      archived: true,
-      source: "mobile",
-    });
+    };
+    // 旧目录的拥有者缺失也不能在采用时改挂到别的对象。
+    db.prepare("UPDATE chat_session SET scope=?,domain_ref=? WHERE id=?").run(
+      original.scope,
+      original.domainRef,
+      original.id
+    );
     session.sessionManager.appendSessionInfo("native file title");
     const result = adoptPiSessionCatalog(db, "target.db", session);
     expect(result.row).toMatchObject({
@@ -195,10 +206,10 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
     expect(updated).toMatchObject({ title: "新标题", titleDirty: true, groupId: 3 });
   });
 
-  it("删除只删这一行（分支都在会话文件内部），其它对话不受影响", () => {
+  it("删除只删这一行（分支都在会话文件内部），其它对话不受影响", async () => {
     create("a");
     create("b");
-    ChatSessionTable.remove(db, "a");
+    await ChatSessionTable.remove(db, "a");
     expect(ChatSessionTable.getById(db, "a")).toBeNull();
     expect(ChatSessionTable.getById(db, "b")).not.toBeNull();
   });

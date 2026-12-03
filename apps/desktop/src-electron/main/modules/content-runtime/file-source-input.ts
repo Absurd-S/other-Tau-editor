@@ -9,6 +9,7 @@ import {
 import { resourceReferenceId } from "@tau/db-schema/replication";
 import { prepareReplicaFileSource } from "../database-replication/resource-source";
 import { localResourcePath } from "../collaboration/local-resource-path";
+import { readFile } from "node:fs/promises";
 
 export async function prepareReplicaFileInput(
   db: Database.Database,
@@ -45,7 +46,9 @@ export async function prepareReplicaFileForDatabase(
 export function replicaFilePreparation(
   db: Database.Database,
   check: () => void
-): Parameters<typeof prepareReplicaFileSource>[1] {
+): Parameters<typeof prepareReplicaFileSource>[1] & {
+  read(reference: string): Promise<Uint8Array>;
+} {
   if (db.inTransaction) throw new Error("文件资源准备不能持有业务写锁");
   const physical = replicaDatabasePhysicalConnection(db);
   const name = [...databaseModule.databases].find(
@@ -75,6 +78,27 @@ export function replicaFilePreparation(
         databaseModule.importReplicaResource(name, path, check ?? current),
     },
     download: url => net.fetch(url, { signal: AbortSignal.timeout(60_000) }),
+    read: async reference => {
+      const path = await databaseModule.resolveReplicaResource(name, reference, current);
+      if (!path) throw new Error("会话原件尚未到齐，原文件保留");
+      const bytes = await readFile(path);
+      current();
+      return bytes;
+    },
     check: current,
   };
+}
+
+export async function prepareReplicaPdfSessionRemoval(
+  db: Database.Database,
+  ids: readonly string[],
+  check: () => void
+) {
+  if (!ids.length || !replicaDatabaseProfile(db)) return;
+  const source = db.prepare("SELECT source_id FROM library_identity WHERE id=1").pluck().get();
+  if (typeof source !== "string" || !source) throw new Error("会话所属资料库来源缺失，原资料保留");
+  const { capturePdfSessionLogs } = await import("../database-replication/prepare-pdf-sources");
+  const preparation = replicaFilePreparation(db, check);
+  await capturePdfSessionLogs(db, { ...preparation, source }, new Map(), new Set(ids));
+  preparation.check();
 }

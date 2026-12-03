@@ -16,6 +16,12 @@ import type {
   ChatSessionPatch,
   ChatSessionRow,
 } from "@/types/chat-session";
+import { canonicalJson, sqlValue } from "@tau/db-schema/replication";
+import { prepareReplicaPdfSessionRemoval } from "../content-runtime/file-source-input";
+import { asynchronousDatabaseCommand } from "../database-command";
+import type { NativeScalar } from "../database-replication/driver";
+
+type DeletedSession = Pick<ChatSessionRow, "id" | "scope" | "sessionFile">;
 
 interface RawRow {
   id: string;
@@ -68,7 +74,7 @@ export default class ChatSessionTable {
     return {
       "chat-session:create": this.create.bind(this),
       "chat-session:update": this.update.bind(this),
-      "chat-session:delete": this.remove.bind(this),
+      "chat-session:delete": asynchronousDatabaseCommand(this.remove.bind(this)),
       "chat-session:get": this.getById.bind(this),
       "chat-session:list": this.list.bind(this),
       "chat-session:pin": this.pin.bind(this),
@@ -96,54 +102,77 @@ export default class ChatSessionTable {
   }
 
   static create(db: Database.Database, input: ChatSessionInsert): ChatSessionRow {
-    const now = Date.now();
-    db.prepare(
-      `INSERT INTO chat_session
+    const created = db.transaction(() => {
+      this.assertPdfOwner(db, input.scope, input.domainRef ?? null);
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO chat_session
          (id, scope, domain_ref, session_file, cwd, title, title_dirty, group_id, order_num,
           archived, source, message_count, create_time, update_time)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      input.id,
-      input.scope,
-      input.domainRef ?? null,
-      input.sessionFile,
-      input.cwd ?? "",
-      input.title ?? "",
-      input.titleDirty ? 1 : 0,
-      input.groupId ?? null,
-      input.orderNum ?? null,
-      input.archived ? 1 : 0,
-      input.source ?? "desktop",
-      input.messageCount ?? 0,
-      input.createTime ?? now,
-      input.updateTime ?? input.createTime ?? now
-    );
+      ).run(
+        input.id,
+        input.scope,
+        input.domainRef ?? null,
+        input.sessionFile,
+        input.cwd ?? "",
+        input.title ?? "",
+        input.titleDirty ? 1 : 0,
+        input.groupId ?? null,
+        input.orderNum ?? null,
+        input.archived ? 1 : 0,
+        input.source ?? "desktop",
+        input.messageCount ?? 0,
+        input.createTime ?? now,
+        input.updateTime ?? input.createTime ?? now
+      );
+      return this.getById(db, input.id) as ChatSessionRow;
+    })();
     if (input.scope === "main-chat")
-      emitMemorySourceChanged(basename(db.name), {
-        kind: "chat",
-        id: input.id,
-      });
-    return this.getById(db, input.id) as ChatSessionRow;
+      emitMemorySourceChanged(basename(db.name), { kind: "chat", id: input.id });
+    return created;
+  }
+
+  private static assertPdfOwner(db: Database.Database, scope: string, domainRef: string | null) {
+    if (
+      scope === "pdf-chat" &&
+      !db.prepare("SELECT 1 FROM pdfs WHERE CAST(id AS TEXT)=?").get(domainRef)
+    )
+      throw new Error("PDF 已删除或不存在，原会话输入保留");
   }
 
   /** 部分更新：只写传入的字段（标题、分组、置顶、归档、消息数各自独立更新） */
   static update(db: Database.Database, id: string, patch: ChatSessionPatch): ChatSessionRow | null {
-    const assignments: string[] = [];
-    const params: unknown[] = [];
-    for (const [field, column] of Object.entries(COLUMN_BY_FIELD) as Array<
-      [keyof ChatSessionPatch, string]
-    >) {
-      if (patch[field] === undefined) continue;
-      assignments.push(`${column} = ?`);
-      params.push(toSqlValue(field, patch[field]));
-    }
-    if (patch.updateTime === undefined) {
-      assignments.push("update_time = ?");
-      params.push(Date.now());
-    }
-    if (assignments.length === 0) return this.getById(db, id);
-    db.prepare(`UPDATE chat_session SET ${assignments.join(", ")} WHERE id = ?`).run(...params, id);
-    return this.getById(db, id);
+    return db.transaction(() => {
+      if (patch.scope !== undefined || patch.domainRef !== undefined) {
+        const row = this.getById(db, id);
+        if (!row) return null;
+        this.assertPdfOwner(
+          db,
+          patch.scope ?? row.scope,
+          patch.domainRef === undefined ? row.domainRef : patch.domainRef
+        );
+      }
+      const assignments: string[] = [];
+      const params: unknown[] = [];
+      for (const [field, column] of Object.entries(COLUMN_BY_FIELD) as Array<
+        [keyof ChatSessionPatch, string]
+      >) {
+        if (patch[field] === undefined) continue;
+        assignments.push(`${column} = ?`);
+        params.push(toSqlValue(field, patch[field]));
+      }
+      if (patch.updateTime === undefined) {
+        assignments.push("update_time = ?");
+        params.push(Date.now());
+      }
+      if (assignments.length === 0) return this.getById(db, id);
+      db.prepare(`UPDATE chat_session SET ${assignments.join(", ")} WHERE id = ?`).run(
+        ...params,
+        id
+      );
+      return this.getById(db, id);
+    })();
   }
 
   static getById(db: Database.Database, id: string): ChatSessionRow | null {
@@ -206,14 +235,21 @@ export default class ChatSessionTable {
     return this.update(db, id, { orderNum: null });
   }
 
-  /**
-   * 删除目录行与它的会话文件（分支都在文件里，一起没了）。
-   * 文件在主进程这里一并删，调用方只删目录行就会留下孤儿文件（同步时还会被打包带走）。
-   * 调用方负责先释放这个会话的宿主（渲染端删除流程先 dispose）。
-   */
-  static remove(db: Database.Database, id: string): void {
+  /** PDF 对话先保全文件、提交后清理；其他场景仍由调用方先释放宿主。 */
+  static async remove(db: Database.Database, id: string): Promise<void> {
+    if (db.inTransaction) throw new Error("会话删除准备不能持有业务事务");
     const row = this.getById(db, id);
-    if (row) this.deleteRows(db, [row]);
+    if (row?.scope === "pdf-chat") {
+      await this.removePreparedPdfRows(
+        db,
+        () =>
+          db.prepare("SELECT * FROM chat_session WHERE id=?").safeIntegers(true).all(id) as Record<
+            string,
+            NativeScalar
+          >[],
+        () => undefined
+      );
+    } else if (row) this.deleteRows(db, [row]);
   }
 
   /** 所属对象被删（PDF 等）：该对象下的全部对话连文件一起删 */
@@ -227,6 +263,76 @@ export default class ChatSessionTable {
     return rows.map(row => row.id);
   }
 
+  static async removeDomainWithOwner<T>(
+    db: Database.Database,
+    scope: "pdf-chat",
+    domainRef: string,
+    removeOwner: () => T
+  ): Promise<T> {
+    const read = () =>
+      db
+        .prepare("SELECT * FROM chat_session WHERE scope=? AND domain_ref=? ORDER BY id")
+        .safeIntegers(true)
+        .all(scope, domainRef) as Record<string, NativeScalar>[];
+    return this.removePreparedPdfRows(db, read, removeOwner);
+  }
+
+  private static async removePreparedPdfRows<T>(
+    db: Database.Database,
+    read: () => Record<string, NativeScalar>[],
+    removeOwner: () => T
+  ): Promise<T> {
+    if (db.inTransaction) throw new Error("会话删除准备不能持有业务事务");
+    const initial = read();
+    if (
+      initial.some(
+        row =>
+          row.scope !== "pdf-chat" ||
+          typeof row.id !== "string" ||
+          typeof row.session_file !== "string"
+      )
+    )
+      throw new Error("会话身份或文件名不是文本，原资料保留");
+    const directory = chatSessionDirOfDb(db);
+    const files = directory
+      ? initial.map(row => resolveSessionFile(directory, String(row.session_file)))
+      : [];
+    const release = files.length
+      ? await (await import("../pi-session-host")).default.prepareFileRemoval(files)
+      : () => undefined;
+    try {
+      const fingerprint = (rows: Record<string, NativeScalar>[]) =>
+        canonicalJson(
+          rows.map(row => Object.entries(row).map(([key, value]) => [key, sqlValue(value)]))
+        );
+      const before = fingerprint(initial);
+      const check = () => {
+        if (!db.open || fingerprint(read()) !== before)
+          throw new Error("删除准备期间会话目录已变化，原文件保留");
+      };
+      check();
+      await prepareReplicaPdfSessionRemoval(
+        db,
+        initial.map(row => String(row.id)),
+        check
+      );
+      const rows = initial.map(row => ({
+        id: row.id as string,
+        scope: row.scope as string,
+        sessionFile: row.session_file as string,
+      }));
+      const result = db.transaction(() => {
+        check();
+        this.deleteCatalogRows(db, rows);
+        return removeOwner();
+      })();
+      this.cleanupDeletedRows(db, rows);
+      return result;
+    } finally {
+      release();
+    }
+  }
+
   /** 分组被删：对话移到未分组 */
   static clearGroup(db: Database.Database, groupId: number): void {
     db.prepare("UPDATE chat_session SET group_id = NULL WHERE group_id = ?").run(groupId);
@@ -234,9 +340,20 @@ export default class ChatSessionTable {
 
   private static deleteRows(db: Database.Database, rows: ChatSessionRow[]): void {
     if (rows.length === 0) return;
+    this.deleteCatalogRows(db, rows);
+    this.cleanupDeletedRows(db, rows);
+  }
+
+  private static deleteCatalogRows(db: Database.Database, rows: readonly DeletedSession[]): void {
     const remove = db.prepare("DELETE FROM chat_session WHERE id = ?");
     for (const row of rows) {
       remove.run(row.id);
+    }
+  }
+
+  private static cleanupDeletedRows(db: Database.Database, rows: readonly DeletedSession[]): void {
+    if (!rows.length) return;
+    for (const row of rows) {
       if (row.scope === "main-chat")
         emitMemorySourceChanged(basename(db.name), {
           kind: "chat",

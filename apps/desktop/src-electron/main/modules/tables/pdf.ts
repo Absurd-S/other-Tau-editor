@@ -65,7 +65,7 @@ export default class PdfTable {
         check();
         return db.transaction(() => this.updatePdf(db, { ...pdf, filePath }))();
       }),
-      "delete-pdf": this.removePdf.bind(this),
+      "delete-pdf": asynchronousDatabaseCommand(this.removePdf.bind(this)),
       "pdf:library": this.getPdfLibrary.bind(this),
       "pdf:record-open": this.recordOpen.bind(this),
       "pdf:record-page": this.recordPage.bind(this),
@@ -270,11 +270,23 @@ export default class PdfTable {
     writeFileSync(thumbnailPath, image);
   }
 
-  static removePdf(db: Database.Database, id: number): number {
+  static async removePdf(db: Database.Database, id: number): Promise<number> {
+    if (db.inTransaction) throw new Error("PDF 删除准备不能持有业务事务");
+    const row = () =>
+      db.prepare("SELECT * FROM pdfs WHERE id=?").safeIntegers(true).get(id) as
+        | Record<string, NativeScalar>
+        | undefined;
+    const original = row();
+    if (!original) return 0;
+    const fingerprint = (value: Record<string, NativeScalar> | undefined) =>
+      value && canonicalJson(Object.entries(value).map(([key, value]) => [key, sqlValue(value)]));
+    const before = fingerprint(original);
     const removeAnnotations = db.prepare("DELETE FROM pdf_annotations WHERE pdf_id = ?");
     const removeBookmarks = db.prepare("DELETE FROM pdf_bookmarks WHERE pdf_id = ?");
     const removePdf = db.prepare("DELETE FROM pdfs WHERE id = ?");
-    const tx = db.transaction(() => {
+    const changes = await ChatSessionTable.removeDomainWithOwner(db, "pdf-chat", String(id), () => {
+      if (fingerprint(row()) !== before)
+        throw new Error("删除准备期间 PDF 已变化，原资料保留，请重试");
       removeAnnotations.run(id);
       removeBookmarks.run(id);
       const result = removePdf.run(id);
@@ -283,11 +295,8 @@ export default class PdfTable {
       }
       return result.changes;
     });
-    const changes = tx();
     if (changes > 0) {
       pdfIndexDBManager.deleteDatabase(basename(db.name), id);
-      // PDF 对话（目录行 + 会话文件）随 PDF 一起删
-      ChatSessionTable.removeByDomain(db, "pdf-chat", String(id));
       try {
         rmSync(this.getThumbnailPath(db, id), { force: true });
       } catch (error) {
