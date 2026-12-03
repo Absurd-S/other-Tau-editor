@@ -11,6 +11,7 @@ import {
 } from "@tau/db-schema/replication";
 import { quoteIdentifier, readReplicationCatalog } from "../catalog";
 import { createHash } from "../crypto";
+import type { ReplicationStatus } from "../transport";
 import {
   readReplicaPairing,
   type ReplicaPairing,
@@ -62,6 +63,18 @@ export interface MainReplicaRegistration {
   readonly library: ReplicaRegistrationLibrary;
   readonly policies: Readonly<Record<string, TablePolicy>>;
   readonly initialized: boolean;
+}
+export interface MainReplicaControlStatus {
+  readonly registration?: Pick<
+    ReplicaRegistration,
+    "providerId" | "enabled" | "phase" | "intentId"
+  >;
+  readonly runtime: ReplicationStatus;
+}
+export interface MainReplicaControlRequest {
+  readonly enabled: boolean;
+  readonly providerId?: string;
+  readonly intentId?: string;
 }
 export interface MainReplicaRegistrationObservation {
   readonly sourceId?: string;

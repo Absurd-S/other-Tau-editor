@@ -481,7 +481,7 @@ it.skipIf(process.env.TAU_DATABASE_RECONNECT_STRESS !== "1")(
   120_000
 );
 
-it.each(["open", "close", "replace", "reconnect"])(
+it.each(["open", "close", "replace", "reconnect", "upload", "upload-lock"])(
   "%s在整理或历史归档前拒绝旧捕获材料，原库和本机代次保全",
   async action => {
     const material = process.env.TAU_REPLICA_GUARD_COPY;
@@ -515,12 +515,19 @@ it.each(["open", "close", "replace", "reconnect"])(
     const { getPluginRegistry } = await import("../../services/plugin-workspaces");
     const registration = await getPluginRegistry().changeScope("data.db", "original-file");
     try {
+      if (action === "upload") await database.init();
       const run = () =>
-        action === "open"
-          ? database.openDatabase("data.db", "maintenance")
-          : action === "reconnect"
-            ? database.reconnectForSync("data.db", "sync_download_reconnect")
-            : database.closeForSync("data.db", action === "replace");
+        action === "upload"
+          ? must(paths.handlers.get("close-database"), "close-database")({}, "data.db", false)
+          : action === "upload-lock"
+            ? import("../pi-session-host").then(({ default: sessions }) =>
+                sessions.acquireLibraryForSync("data.db")
+              )
+            : action === "open"
+              ? database.openDatabase("data.db", "maintenance")
+              : action === "reconnect"
+                ? database.reconnectForSync("data.db", "sync_download_reconnect")
+                : database.closeForSync("data.db", action === "replace");
       await expect(run()).rejects.toThrow(
         action === "open" || action === "close"
           ? "REPLICA_REGISTRATION_MIGRATION_REQUIRED"
@@ -578,7 +585,7 @@ it.each(["open", "close", "replace", "reconnect"])(
   }
 );
 
-it.each(["replace", "reconnect"])(
+it.each(["replace", "reconnect", "upload", "upload-lock"])(
   "%s保留尚未建立基线的本机登记意图，不改变原库或登记",
   async action => {
     paths.root = mkdtempSync(join(tmpdir(), "replica-intent-replace-"));
@@ -616,10 +623,17 @@ it.each(["replace", "reconnect"])(
       .mockImplementation(scope => registrations.read(scope));
     const { default: database } = await import("../database");
     try {
+      if (action === "upload") await database.init();
       await expect(
-        action === "replace"
-          ? database.closeForSync("intent.db", true)
-          : database.reconnectForSync("intent.db", "sync_download_reconnect")
+        action === "upload"
+          ? must(paths.handlers.get("close-database"), "close-database")({}, "intent.db", false)
+          : action === "upload-lock"
+            ? import("../pi-session-host").then(({ default: sessions }) =>
+                sessions.acquireLibraryForSync("intent.db")
+              )
+            : action === "replace"
+              ? database.closeForSync("intent.db", true)
+              : database.reconnectForSync("intent.db", "sync_download_reconnect")
       ).rejects.toThrow("REPLICA_BRANCH_RECOVERY_REQUIRED");
       expect(readFileSync(file).equals(originalBytes)).toBe(true);
       expect([...saved]).toEqual(registrationBytes);

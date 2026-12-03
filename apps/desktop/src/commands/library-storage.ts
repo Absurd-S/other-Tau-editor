@@ -4,6 +4,14 @@ import { withModule } from "./module-init";
 import { currentCommandScope } from "@/services/command-context";
 import type { LibraryFileScope } from "./contracts/library-storage";
 import type { ReplicaLibraryPairingRequest } from "@tau/database-replication/main/library-pairing";
+import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
+
+export const readReplicaControl = (scope: LibraryFileScope = { ...currentCommandScope() }) =>
+  withModule("setting", () => libraryStorageCommands.replicaStatus.call(scope));
+export const setReplicaControl = (
+  request: MainReplicaControlRequest,
+  scope: LibraryFileScope = { ...currentCommandScope() }
+) => withModule("setting", () => libraryStorageCommands.replicaControl.call(request, scope));
 
 export const readReplicaLibraryPairing = () =>
   withModule("setting", () => libraryStorageCommands.pairing.call());

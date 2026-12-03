@@ -1,0 +1,136 @@
+import type Database from "better-sqlite3";
+import { acquireDatabaseSyncLock, assertDatabaseSyncLockOwned } from "@tau/db-schema/sync";
+import {
+  assertMainReplicaRegistration,
+  mainReplicaSource,
+  type MainReplicaControlRequest,
+  type MainReplicaControlStatus,
+} from "@tau/database-replication/main/registration";
+import type { ReplicaRegistrations } from "@tau/database-replication/registration";
+import type { DatabaseConnection } from "@/types/database-connection";
+import { replicaDatabasePhysicalConnection } from "./managed";
+import {
+  requestDesktopReplicaRegistration,
+  restoreDesktopReplicaRegistration,
+} from "./registration";
+import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
+
+interface ControlInput {
+  readonly name: string;
+  readonly database: Database.Database;
+  readonly generation: string;
+  readonly connection: DatabaseConnection;
+  readonly registrations: ReplicaRegistrations;
+  readonly host: DesktopReplicaHost;
+  readonly check: () => void;
+}
+const conflict = () =>
+  new Error("REPLICA_REGISTRATION_CONFLICT: 启停意图已变化，请读取当前状态后重试");
+
+async function registration(input: ControlInput) {
+  input.check();
+  const saved = await input.registrations.readGeneration(input.generation);
+  input.check();
+  if (
+    saved &&
+    mainReplicaSource(replicaDatabasePhysicalConnection(input.database)) !== saved.sourceId
+  )
+    throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 当前来源与原登记不符，原材料保留");
+  return saved;
+}
+
+export async function readDesktopReplicaControl(
+  input: ControlInput
+): Promise<MainReplicaControlStatus> {
+  const saved = await registration(input);
+  return {
+    ...(saved
+      ? {
+          registration: {
+            providerId: saved.providerId,
+            enabled: saved.enabled,
+            phase: saved.phase,
+            intentId: saved.intentId,
+          },
+        }
+      : {}),
+    runtime: input.host.status(input.name),
+  };
+}
+
+export async function setDesktopReplicaControl(
+  input: ControlInput & {
+    readonly request: MainReplicaControlRequest;
+    readonly resourceDirectory: string;
+    readonly assertCurrentSchema: () => void;
+    readonly provider: Parameters<typeof restoreDesktopReplicaRegistration>[0]["provider"];
+    readonly report: (error: unknown) => void;
+    readonly policies?: DesktopReplicaRegistration["policies"];
+  }
+): Promise<MainReplicaControlStatus> {
+  const { request } = input;
+  if (
+    !request ||
+    typeof request.enabled !== "boolean" ||
+    (request.intentId !== undefined && typeof request.intentId !== "string") ||
+    (request.providerId !== undefined && typeof request.providerId !== "string")
+  )
+    throw conflict();
+  // 暂停不等待启用持有的文件租约，先保存意图并取消迟到打开。
+  const release = request.enabled
+    ? acquireDatabaseSyncLock(replicaDatabasePhysicalConnection(input.database).name)
+    : undefined;
+  const check = () => {
+    input.check();
+    if (release)
+      assertDatabaseSyncLockOwned(replicaDatabasePhysicalConnection(input.database).name);
+  };
+  try {
+    let saved = await registration({ ...input, check });
+    if (saved?.intentId !== request.intentId) throw conflict();
+    if (request.enabled) {
+      if (!request.providerId || (saved && saved.providerId !== request.providerId))
+        throw new Error("REPLICA_PROVIDER_CHANGED: 请使用原同步服务继续，原登记与队列保留");
+      if (saved)
+        assertMainReplicaRegistration(replicaDatabasePhysicalConnection(input.database), saved);
+      saved ??= await requestDesktopReplicaRegistration({
+        ...input,
+        enrollment: { initialization: "create", providerId: request.providerId },
+        check,
+      });
+      saved = await input.registrations.update(saved, { enabled: true });
+      check();
+      if (!input.host.attached(input.name, input.database)) {
+        await restoreDesktopReplicaRegistration(input);
+        check();
+        const connection = await input.host.open(input.name, input.database, input.connection);
+        if (connection !== input.database)
+          throw new Error("REPLICA_CONNECTION_CONFLICT: 普通连接入口不能在启用时更换");
+      }
+      check();
+      void input.host.start(input.name).catch(input.report);
+    } else {
+      if (!saved) throw conflict();
+      await input.registrations.update(saved, { enabled: false });
+      check();
+      await input.host.pause(input.name);
+      check();
+      const physical = replicaDatabasePhysicalConnection(input.database);
+      if (
+        !input.host.attached(input.name, input.database) &&
+        physical
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state'")
+          .get() &&
+        physical.prepare("SELECT 1 FROM replica_state WHERE id='main'").get()
+      ) {
+        await restoreDesktopReplicaRegistration(input);
+        check();
+        await input.host.open(input.name, input.database, input.connection);
+        check();
+      }
+    }
+  } finally {
+    release?.();
+  }
+  return readDesktopReplicaControl(input);
+}

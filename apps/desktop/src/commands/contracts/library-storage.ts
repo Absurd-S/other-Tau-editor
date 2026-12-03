@@ -5,6 +5,10 @@ import type {
   ReplicaLibraryPairingOperation,
   ReplicaLibraryPairingRequest,
 } from "@tau/database-replication/main/library-pairing";
+import type {
+  MainReplicaControlRequest,
+  MainReplicaControlStatus,
+} from "@tau/database-replication/main/registration";
 
 export type LibraryLayout = "legacy" | "directory";
 
@@ -100,6 +104,12 @@ export interface LibraryFileScope {
 }
 
 export const libraryStorageCommands = {
+  replicaStatus: command<[LibraryFileScope], MainReplicaControlStatus>(
+    "library-storage:replica-status"
+  ),
+  replicaControl: command<[MainReplicaControlRequest, LibraryFileScope], MainReplicaControlStatus>(
+    "library-storage:replica-control"
+  ),
   pairing: command<[], ReplicaLibraryPairingOperation | undefined>("library-storage:pairing"),
   pairingInfo: command<[], string>("library-storage:pairing-info"),
   retainPairing: command<[string, boolean], ReplicaLibraryPairingOperation>(

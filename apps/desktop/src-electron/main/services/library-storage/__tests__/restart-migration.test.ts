@@ -72,7 +72,7 @@ function read(location: LibraryLocation): string[] {
   }
 }
 beforeEach(async () => {
-  root = await fs.mkdtemp(path.join(os.tmpdir(), "tau-library-restart-"));
+  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tau-library-restart-")));
   registry = new LibraryRegistry({
     profileDirectory: () => path.join(root, "profile"),
     appDirectory: () => path.join(root, "app"),
@@ -95,7 +95,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
-  expect(path.dirname(path.resolve(root))).toBe(path.resolve(os.tmpdir()));
+  expect(path.dirname(path.resolve(root))).toBe(await fs.realpath(os.tmpdir()));
   expect(path.basename(root)).toMatch(/^tau-library-restart-/);
   await fs.rm(root, { recursive: true, force: true });
 });

@@ -140,5 +140,20 @@
   "pair.retain": "Keep and start another",
   "pair.resumeRetained": "Resume retained pairing",
   "pair.describe": "Show pairing information for this library",
-  "pair.localInfo": "Local pairing information"
+  "pair.localInfo": "Local pairing information",
+  "automatic.title": "Automatic sync",
+  "automatic.description": "Changes sync automatically to your other devices. Pausing preserves local changes and pending sync records.",
+  "automatic.off": "Automatic sync is off",
+  "automatic.paused": "Paused. Changes will sync when you resume.",
+  "automatic.error": "Sync needs a retry. Your data is preserved.",
+  "automatic.current": "Up to date",
+  "automatic.syncing": "Syncing",
+  "automatic.preparing": "Preparing automatic sync",
+  "automatic.waiting": "Waiting for the sync connection",
+  "automatic.enable": "Enable automatic sync",
+  "automatic.pause": "Pause automatic sync",
+  "automatic.resume": "Resume automatic sync",
+  "automatic.refresh": "Refresh status",
+  "automatic.providerFixed": "Continue using this library’s original sync service.",
+  "automatic.reading": "Reading sync status"
 }

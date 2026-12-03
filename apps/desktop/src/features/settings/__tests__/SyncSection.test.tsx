@@ -19,7 +19,9 @@ import {
 import { ResourceSyncStatus, type IFileSyncStatus, type ResourceSyncSnapshot } from "@/types";
 import useSettingStore, { ESync } from "@/stores/useSettingStore";
 import { SyncSection } from "../sections/SyncSection";
-import type { LibraryLocation } from "@/commands/contracts/library-storage";
+import type { LibraryLocation, LibraryFileScope } from "@/commands/contracts/library-storage";
+import { rememberDatabaseConnection } from "@/services/command-context";
+import type { MainReplicaControlStatus } from "@tau/database-replication/main/registration";
 
 const mocks = vi.hoisted(() => ({
   pluginState: "active",
@@ -28,6 +30,8 @@ const mocks = vi.hoisted(() => ({
   probe: vi.fn(async () => ({ version: 0 })),
 }));
 const libraries = vi.hoisted(() => ({
+  controlRead: vi.fn<(scope?: LibraryFileScope) => Promise<MainReplicaControlStatus>>(),
+  controlSet: vi.fn(),
   pairingRead: vi.fn(async () => undefined as unknown),
   pairingContinue: vi.fn(),
   pairingFinish: vi.fn(),
@@ -40,6 +44,8 @@ const libraries = vi.hoisted(() => ({
   detached: new Set<string>(),
 }));
 vi.mock("@/commands/library-storage", () => ({
+  readReplicaControl: libraries.controlRead,
+  setReplicaControl: libraries.controlSet,
   readReplicaLibraryPairing: libraries.pairingRead,
   continueReplicaLibraryPairing: libraries.pairingContinue,
   finishReplicaLibraryPairing: libraries.pairingFinish,
@@ -134,6 +140,8 @@ const providerSection = (pluginId: string, title: string) => ({
 });
 
 beforeEach(() => {
+  libraries.controlRead.mockReset().mockResolvedValue({ runtime: { phase: "stopped" } });
+  libraries.controlSet.mockReset();
   libraries.pairingRead.mockReset().mockResolvedValue(undefined);
   libraries.pairingContinue.mockReset();
   libraries.pairingFinish.mockReset();
@@ -204,6 +212,7 @@ beforeEach(() => {
       database: { active: "data.db", databases: [{ name: "data.db", version: 1 }] },
     },
   }));
+  rememberDatabaseConnection({ databaseName: "data.db", connectionId: "settings-fixture" });
   vi.mocked(retryFailedResourceSync).mockReset().mockResolvedValue({ ok: true });
   vi.mocked(startResourceSync).mockReset();
   vi.mocked(refreshResourceSyncStatuses).mockClear();
@@ -299,7 +308,7 @@ afterEach(() => {
 it("已启用插件仍在激活时等待，就绪后自动检查远程版本", async () => {
   mocks.pluginState = "activating";
   render();
-  expect(text()).toContain("准备中");
+  await vi.waitFor(() => expect(text()).toContain("准备中"));
   expect(button("检查").disabled).toBe(true);
   expect(button("同步到云端").disabled).toBe(true);
   await act(async () => {
@@ -320,7 +329,7 @@ it("已启用插件仍在激活时等待，就绪后自动检查远程版本", a
 it("插件激活失败不发起检查，恢复激活后自动检查", async () => {
   mocks.pluginState = "failed";
   render();
-  expect(text()).toContain("插件不可用");
+  await vi.waitFor(() => expect(text()).toContain("插件不可用"));
   expect(getRemoteDatabaseVersion).not.toHaveBeenCalled();
   mocks.pluginState = "active";
   render();
@@ -376,6 +385,7 @@ it("同步服务列表只显示摘要，未配置不可选，切换前先探测�
     ...container.querySelectorAll<HTMLInputElement>('input[type="radio"][value$=".sync"]'),
   ];
   expect(radios.map(radio => radio.checked)).toEqual([true, false]);
+  await vi.waitFor(() => expect(radios[1]?.disabled).toBe(false));
   await act(async () => radios[1].click());
   await vi.waitFor(() =>
     expect(useSettingStore.getState().setting.sync.plugin?.id).toBe("other.sync")
@@ -405,6 +415,7 @@ it("目标云端已有数据时确认后才切换", async () => {
   const radios = [
     ...container.querySelectorAll<HTMLInputElement>('input[type="radio"][value$=".sync"]'),
   ];
+  await vi.waitFor(() => expect(radios[1]?.disabled).toBe(false));
   await act(async () => radios[1].click());
   await vi.waitFor(() => expect(document.body.textContent).toContain("改为同步到 WebDAV"));
   expect(useSettingStore.getState().setting.sync.plugin?.id).toBe("test.sync");
@@ -724,4 +735,125 @@ it("切换语言保留进行中的数据库同步进度，不重发上传或重�
       desktopLocaleSource.setLocale(original);
     });
   }
+});
+
+it("自动同步在插件不可用时仍可暂停，暂停期间隐藏整库操作并等待回执", async () => {
+  mocks.pluginState = "failed";
+  const registration: NonNullable<MainReplicaControlStatus["registration"]> = {
+    providerId: "test.sync",
+    enabled: true,
+    phase: "active",
+    intentId: "original-intent",
+  };
+  const status: MainReplicaControlStatus = {
+    registration,
+    runtime: { phase: "error", error: "offline" },
+  };
+  libraries.controlRead.mockResolvedValue(status);
+  let finish: ((value: MainReplicaControlStatus) => void) | undefined;
+  libraries.controlSet.mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        finish = resolve;
+      })
+  );
+  render();
+  await vi.waitFor(() => expect(button(syncTranslator.t("automatic.pause")).disabled).toBe(false));
+  expect(getRemoteDatabaseVersion).not.toHaveBeenCalled();
+  await act(async () => button(syncTranslator.t("automatic.pause")).click());
+  expect(button(syncTranslator.t("automatic.pause")).disabled).toBe(true);
+  expect(libraries.controlSet).toHaveBeenCalledWith(
+    { enabled: false, providerId: "test.sync", intentId: "original-intent" },
+    { databaseName: "data.db", connectionId: "settings-fixture" }
+  );
+  const paused = {
+    registration: { ...registration, enabled: false, intentId: "paused-intent" },
+    runtime: { phase: "stopped" as const },
+  };
+  libraries.controlRead.mockResolvedValue(paused);
+  await act(async () => finish?.(paused));
+  await vi.waitFor(() => expect(button(syncTranslator.t("automatic.resume")).disabled).toBe(true));
+  expect(
+    [...container.querySelectorAll("button")].some(node =>
+      node.textContent?.includes(syncTranslator.t("action.uploadCloud"))
+    )
+  ).toBe(false);
+  expect(upload).not.toHaveBeenCalled();
+  expect(download).not.toHaveBeenCalled();
+  expect(startResourceSync).not.toHaveBeenCalled();
+});
+
+it("两库启停请求并行时各自解锁，迟到回执不能改变另一资料库状态", async () => {
+  const registration: NonNullable<MainReplicaControlStatus["registration"]> = {
+    providerId: "test.sync",
+    enabled: false,
+    phase: "active",
+    intentId: "paused-original",
+  };
+  const paused: MainReplicaControlStatus = { registration, runtime: { phase: "stopped" } };
+  const fresh: MainReplicaControlStatus = { runtime: { phase: "stopped" } };
+  let saved = paused;
+  libraries.controlRead.mockImplementation(async scope =>
+    scope?.databaseName === "data.db" ? saved : fresh
+  );
+  let finish: ((value: MainReplicaControlStatus) => void) | undefined;
+  libraries.controlSet.mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        finish = resolve;
+      })
+  );
+  render();
+  await vi.waitFor(() => expect(button(syncTranslator.t("automatic.resume")).disabled).toBe(false));
+  await act(async () => button(syncTranslator.t("automatic.resume")).click());
+  await act(async () => {
+    useSettingStore.setState(s => ({
+      setting: {
+        ...s.setting,
+        database: {
+          active: "other.db",
+          databases: [...s.setting.database.databases, { name: "other.db", version: 1 }],
+        },
+      },
+    }));
+    rememberDatabaseConnection({ databaseName: "other.db", connectionId: "other-connection" });
+  });
+  await vi.waitFor(() => expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(false));
+  let failNew: ((error: Error) => void) | undefined;
+  libraries.controlSet.mockImplementationOnce(
+    () =>
+      new Promise((_resolve, reject) => {
+        failNew = reject;
+      })
+  );
+  await act(async () => button(syncTranslator.t("automatic.enable")).click());
+  expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(true);
+  await act(async () => {
+    saved = {
+      registration: { ...registration, enabled: true, intentId: "resumed-original" },
+      runtime: { phase: "idle" },
+    };
+    finish?.(saved);
+  });
+  expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(true);
+  expect(
+    queryClient.getQueryData(["settings", "sync", "automatic", "other.db", "other-connection"])
+  ).toEqual(fresh);
+  await act(async () => failNew?.(new Error("not-ready")));
+  await vi.waitFor(() => expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(false));
+  expect(libraries.controlSet).toHaveBeenCalledWith(
+    { enabled: true, providerId: "test.sync", intentId: "paused-original" },
+    { databaseName: "data.db", connectionId: "settings-fixture" }
+  );
+  expect(libraries.controlSet).toHaveBeenCalledWith(
+    { enabled: true, providerId: "test.sync", intentId: undefined },
+    { databaseName: "other.db", connectionId: "other-connection" }
+  );
+  await act(async () => {
+    useSettingStore.setState(s => ({
+      setting: { ...s.setting, database: { ...s.setting.database, active: "data.db" } },
+    }));
+    rememberDatabaseConnection({ databaseName: "data.db", connectionId: "settings-fixture" });
+  });
+  await vi.waitFor(() => expect(button(syncTranslator.t("automatic.pause")).disabled).toBe(false));
 });

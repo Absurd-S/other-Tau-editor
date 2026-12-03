@@ -2,8 +2,8 @@
 
 import { formatDatabaseSyncStatus, type DatabaseSyncStatus } from "@tau/shared/sync-progress";
 import { syncTranslator, useSyncI18n } from "../sync/i18n";
-import { useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRef, useState, useSyncExternalStore } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CloudUpload, Database, Download, RefreshCw } from "lucide-react";
 import { localDatabaseVersion } from "@tau/db-schema/sync-protocol";
 import { Button, ConfirmDialog, Panel, ProgressStatus, toast } from "@tau/ui";
@@ -22,6 +22,15 @@ import { isProviderSection, ProviderChoiceList } from "../components/ProviderCho
 import { ResourceSyncCard, ResourceSyncFiles } from "./ResourceSync";
 import { useResourceSyncModel, type FileFilter } from "./useResourceSyncModel";
 import { PairLibrarySection } from "./PairLibrarySection";
+import { AutomaticSyncSection } from "./AutomaticSyncSection";
+import { readReplicaControl, setReplicaControl } from "@/commands/library-storage";
+import {
+  getWindowDatabaseConnection,
+  subscribeDatabaseConnections,
+} from "@/services/command-context";
+import { selectSyncProvider } from "@/services/storage-providers";
+import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
+import type { LibraryFileScope } from "@/commands/contracts/library-storage";
 
 type SyncTab = "overview" | "database";
 
@@ -57,6 +66,73 @@ export function SyncSection() {
   const isConfigured = isSyncConfigured(active, sync) && pluginEnabled;
   // 启用意图先于异步激活完成，检查与同步必须等待当前窗口的插件就绪。
   const isReady = isConfigured && pluginState === "active";
+  const connection = useSyncExternalStore(
+    subscribeDatabaseConnections,
+    getWindowDatabaseConnection
+  );
+  const controlScope: LibraryFileScope = {
+    databaseName: connection?.databaseName ?? database.active,
+    connectionId: connection?.connectionId ?? "",
+  };
+  const activeControl =
+    !!connection &&
+    connection.databaseName.replace(/\.db$/, "") === database.active.replace(/\.db$/, "");
+  const controlKey = [
+    "settings",
+    "sync",
+    "automatic",
+    controlScope.databaseName,
+    controlScope.connectionId,
+  ];
+  const automatic = useQuery({
+    queryKey: controlKey,
+    queryFn: () => readReplicaControl(controlScope),
+    retry: false,
+    refetchInterval: 1000,
+    enabled: activeControl,
+  });
+  const inFlight = useRef(new Set<string>());
+  const [controlPending, setControlPending] = useState<ReadonlySet<string>>(inFlight.current);
+  const controlOwner = JSON.stringify([controlScope.databaseName, controlScope.connectionId]);
+  const control = useMutation({
+    mutationFn: (input: {
+      request: MainReplicaControlRequest;
+      scope: LibraryFileScope;
+      key: typeof controlKey;
+    }) => setReplicaControl(input.request, input.scope),
+    onMutate: input => queryClient.cancelQueries({ queryKey: input.key, exact: true }),
+    onSuccess: async (status, input) => {
+      await queryClient.cancelQueries({ queryKey: input.key, exact: true });
+      queryClient.setQueryData(input.key, status);
+    },
+    onSettled: async (_status, _error, input) => {
+      await queryClient.invalidateQueries({ queryKey: input.key, exact: true });
+      inFlight.current.delete(JSON.stringify([input.scope.databaseName, input.scope.connectionId]));
+      setControlPending(new Set(inFlight.current));
+    },
+  });
+  const setAutomatic = (enabled: boolean) => {
+    if (inFlight.current.has(controlOwner)) return;
+    inFlight.current.add(controlOwner);
+    setControlPending(new Set(inFlight.current));
+    control.mutate({
+      scope: controlScope,
+      key: controlKey,
+      request: {
+        enabled,
+        providerId: selectedId,
+        intentId: automatic.data?.registration?.intentId,
+      },
+    });
+  };
+  const currentControl =
+    control.variables?.scope.databaseName === controlScope.databaseName &&
+    control.variables?.scope.connectionId === controlScope.connectionId;
+  const legacyAllowed =
+    activeControl &&
+    automatic.isSuccess &&
+    !automatic.data.registration &&
+    !controlPending.has(controlOwner);
 
   /* 远程版本：网络查询，配置就绪才拉；检查更新 refetch，同步/下载后手动更新。
      key 含当前库、服务与已保存配置：切换服务或在插件页保存新配置后重新探测 */
@@ -71,7 +147,7 @@ export function SyncSection() {
   const remoteQuery = useQuery({
     queryKey: remoteKey,
     queryFn: getRemoteDatabaseVersion,
-    enabled: isReady,
+    enabled: isReady && legacyAllowed,
     staleTime: Infinity,
     retry: false,
   });
@@ -80,7 +156,7 @@ export function SyncSection() {
   const hasUpdate = remoteKnown && remoteVersion > localVersion;
 
   const doUpload = async () => {
-    if (isSyncing || !isReady) return;
+    if (isSyncing || !isReady || !legacyAllowed) return;
     setIsSyncing(true);
     setSyncDirection("upload");
     setSyncPercent(0);
@@ -121,7 +197,7 @@ export function SyncSection() {
 
   /* 本地落后远程时拦截并警示风险，用户可强制继续 */
   const onSyncClick = () => {
-    if (isSyncing || !isReady) return;
+    if (isSyncing || !isReady || !legacyAllowed) return;
     if (hasUpdate) {
       setForceSyncConfirmOpen(true);
       return;
@@ -130,7 +206,7 @@ export function SyncSection() {
   };
 
   const onCheckUpdate = async () => {
-    if (!isReady || isSyncing) return;
+    if (!isReady || isSyncing || !legacyAllowed) return;
     setIsChecking(true);
     try {
       const remote = await getRemoteDatabaseVersion();
@@ -154,7 +230,7 @@ export function SyncSection() {
   };
 
   const onDownload = async () => {
-    if (isSyncing || !isReady) return;
+    if (isSyncing || !isReady || !legacyAllowed) return;
     setIsSyncing(true);
     setSyncDirection("download");
     setSyncPercent(0);
@@ -229,122 +305,139 @@ export function SyncSection() {
 
       {tab === "overview" ? (
         <>
+          <AutomaticSyncSection
+            status={activeControl ? automatic.data : undefined}
+            loading={!activeControl || automatic.isLoading}
+            busy={controlPending.has(controlOwner)}
+            ready={isReady && !isSyncing && !resourceSync.isSyncing}
+            error={(currentControl && control.error) || automatic.error || undefined}
+            onRead={() => void automatic.refetch()}
+            onSet={setAutomatic}
+          />
           <PairLibrarySection key={database.active} providerId={selectedId ?? ""} ready={isReady} />
-          <SettingsGroup bare>
-            <div className="grid grid-cols-2 gap-3">
-              <Panel pad="none" className="flex min-w-0 flex-col rounded-[14px] px-4 pt-4 pb-3.5">
-                <div className="text-tau-body-lg flex items-center gap-2 font-semibold">
-                  <Database size={15} strokeWidth={1.75} className="text-ink-2" />
-                  {syncTranslator.t("database")}
-                  <span className="ml-auto font-normal">{dbChip}</span>
-                </div>
-                <div className="text-tau-meta text-ink-2 mt-0.5 truncate">
-                  {database.active}
-                  {isConfigured &&
-                    ` · ${
-                      pluginSections.find(section => section.context.pluginId === selectedId)
-                        ?.definition.title ?? selectedId
-                    }`}
-                </div>
-                <SyncStats
-                  items={[
-                    { id: "local", label: syncTranslator.t("version.local"), value: localVersion },
-                    {
-                      id: "remote",
-                      label: syncTranslator.t("version.remote"),
-                      value: remoteKnown ? remoteVersion : "—",
-                      valueClassName: hasUpdate ? "text-accent-text" : !remoteKnown && "text-ink-3",
-                    },
-                  ]}
-                />
-                {isSyncing && (
-                  <ProgressStatus
-                    className="mt-4"
-                    value={syncPercent}
-                    label={syncStatus ? formatDatabaseSyncStatus(syncStatus, locale) : ""}
+          {legacyAllowed && (
+            <SettingsGroup bare>
+              <div className="grid grid-cols-2 gap-3">
+                <Panel pad="none" className="flex min-w-0 flex-col rounded-[14px] px-4 pt-4 pb-3.5">
+                  <div className="text-tau-body-lg flex items-center gap-2 font-semibold">
+                    <Database size={15} strokeWidth={1.75} className="text-ink-2" />
+                    {syncTranslator.t("database")}
+                    <span className="ml-auto font-normal">{dbChip}</span>
+                  </div>
+                  <div className="text-tau-meta text-ink-2 mt-0.5 truncate">
+                    {database.active}
+                    {isConfigured &&
+                      ` · ${
+                        pluginSections.find(section => section.context.pluginId === selectedId)
+                          ?.definition.title ?? selectedId
+                      }`}
+                  </div>
+                  <SyncStats
+                    items={[
+                      {
+                        id: "local",
+                        label: syncTranslator.t("version.local"),
+                        value: localVersion,
+                      },
+                      {
+                        id: "remote",
+                        label: syncTranslator.t("version.remote"),
+                        value: remoteKnown ? remoteVersion : "—",
+                        valueClassName: hasUpdate
+                          ? "text-accent-text"
+                          : !remoteKnown && "text-ink-3",
+                      },
+                    ]}
                   />
-                )}
-                <SyncActions>
-                  {!isConfigured ? (
-                    <span className="text-tau-meta text-ink-2">
-                      {syncTranslator.t("service.chooseHint")}
-                    </span>
-                  ) : hasUpdate ? (
-                    <>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        icon={Download}
-                        disabled={isSyncing || !isReady}
-                        onClick={() => setDownloadConfirmOpen(true)}
-                      >
-                        {syncTranslator.t("action.pull")}
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        icon={CloudUpload}
-                        loading={syncDirection === "upload"}
-                        loadingText={syncTranslator.t("progress.uploadPercent", {
-                          percent: Math.floor(syncPercent),
-                        })}
-                        disabled={isSyncing || !isReady}
-                        onClick={() => setForceSyncConfirmOpen(true)}
-                      >
-                        {syncTranslator.t("action.forceUpload")}
-                      </Button>
-                    </>
-                  ) : (
-                    <>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        icon={CloudUpload}
-                        loading={isSyncing}
-                        loadingText={syncTranslator.t("progress.syncPercent", {
-                          percent: Math.floor(syncPercent),
-                        })}
-                        disabled={!isReady || isSyncing}
-                        onClick={onSyncClick}
-                      >
-                        {syncTranslator.t("action.uploadCloud")}
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        icon={RefreshCw}
-                        loading={isChecking}
-                        loadingText={syncTranslator.t("action.checking")}
-                        disabled={!isReady || isSyncing}
-                        onClick={() => void onCheckUpdate()}
-                      >
-                        {syncTranslator.t("action.check")}
-                      </Button>
-                    </>
+                  {isSyncing && (
+                    <ProgressStatus
+                      className="mt-4"
+                      value={syncPercent}
+                      label={syncStatus ? formatDatabaseSyncStatus(syncStatus, locale) : ""}
+                    />
                   )}
-                </SyncActions>
-              </Panel>
-              {isConfigured ? (
-                <ResourceSyncCard
-                  model={resourceSync}
-                  ready={isReady}
-                  onSync={() => {
-                    setFileFilter("all");
-                    void resourceSync.handleSync();
-                  }}
-                />
-              ) : (
-                <Panel
-                  pad="none"
-                  className="text-tau-meta text-ink-2 grid place-items-center rounded-[14px] px-6 text-center"
-                >
-                  {syncTranslator.t("resource.serviceHint")}
+                  <SyncActions>
+                    {!isConfigured ? (
+                      <span className="text-tau-meta text-ink-2">
+                        {syncTranslator.t("service.chooseHint")}
+                      </span>
+                    ) : hasUpdate ? (
+                      <>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          icon={Download}
+                          disabled={isSyncing || !isReady}
+                          onClick={() => setDownloadConfirmOpen(true)}
+                        >
+                          {syncTranslator.t("action.pull")}
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          icon={CloudUpload}
+                          loading={syncDirection === "upload"}
+                          loadingText={syncTranslator.t("progress.uploadPercent", {
+                            percent: Math.floor(syncPercent),
+                          })}
+                          disabled={isSyncing || !isReady}
+                          onClick={() => setForceSyncConfirmOpen(true)}
+                        >
+                          {syncTranslator.t("action.forceUpload")}
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          icon={CloudUpload}
+                          loading={isSyncing}
+                          loadingText={syncTranslator.t("progress.syncPercent", {
+                            percent: Math.floor(syncPercent),
+                          })}
+                          disabled={!isReady || isSyncing}
+                          onClick={onSyncClick}
+                        >
+                          {syncTranslator.t("action.uploadCloud")}
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          icon={RefreshCw}
+                          loading={isChecking}
+                          loadingText={syncTranslator.t("action.checking")}
+                          disabled={!isReady || isSyncing}
+                          onClick={() => void onCheckUpdate()}
+                        >
+                          {syncTranslator.t("action.check")}
+                        </Button>
+                      </>
+                    )}
+                  </SyncActions>
                 </Panel>
-              )}
-            </div>
-          </SettingsGroup>
+                {isConfigured ? (
+                  <ResourceSyncCard
+                    model={resourceSync}
+                    ready={isReady}
+                    onSync={() => {
+                      setFileFilter("all");
+                      void resourceSync.handleSync();
+                    }}
+                  />
+                ) : (
+                  <Panel
+                    pad="none"
+                    className="text-tau-meta text-ink-2 grid place-items-center rounded-[14px] px-6 text-center"
+                  >
+                    {syncTranslator.t("resource.serviceHint")}
+                  </Panel>
+                )}
+              </div>
+            </SettingsGroup>
+          )}
 
-          {isConfigured && (
+          {legacyAllowed && isConfigured && (
             <ResourceSyncFiles
               ready={isReady}
               model={resourceSync}
@@ -362,10 +455,21 @@ export function SyncSection() {
               configurations={sync.plugin?.configurations}
               current={sync.plugin?.id ?? ""}
               from="sync"
-              disabled={isSyncing || resourceSync.isSyncing || resourceSync.refreshing}
+              disabled={
+                isSyncing ||
+                resourceSync.isSyncing ||
+                resourceSync.refreshing ||
+                !automatic.isSuccess ||
+                control.isPending
+              }
               probing={switcher.probing}
               addLabel={syncTranslator.t("service.add")}
-              onSelect={(pluginId, title) => void switcher.request(pluginId, title)}
+              onSelect={(pluginId, title) => {
+                const registered = automatic.data?.registration;
+                if (!registered) void switcher.request(pluginId, title);
+                else if (registered.providerId === pluginId) selectSyncProvider(pluginId);
+                else toast.error(syncTranslator.t("automatic.providerFixed"));
+              }}
             />
           </SettingsGroup>
           {switcher.dialog}
@@ -392,7 +496,7 @@ export function SyncSection() {
         }
         impact={syncTranslator.t("download.backup")}
         confirmText={syncTranslator.t("action.download")}
-        confirmDisabled={isSyncing || !isReady}
+        confirmDisabled={isSyncing || !isReady || !legacyAllowed}
         loadingText={syncTranslator.t("progress.downloadPercent", {
           percent: Math.floor(syncPercent),
         })}
@@ -410,7 +514,7 @@ export function SyncSection() {
         })}
         impact={syncTranslator.t("overwrite.remoteLoss")}
         confirmText={syncTranslator.t("action.forceSync")}
-        confirmDisabled={isSyncing || !isReady}
+        confirmDisabled={isSyncing || !isReady || !legacyAllowed}
         onConfirm={doUpload}
       />
     </>

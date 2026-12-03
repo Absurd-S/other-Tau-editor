@@ -20,7 +20,11 @@ import {
   type ReplicaConfiguration,
   type ReplicaStoreOptions,
 } from "@tau/database-replication/store";
-import { replicaDatabaseConnection, prepareReplicaDatabaseConnection } from "./managed";
+import {
+  replicaDatabaseConnection,
+  replicaDatabasePhysicalConnection,
+  prepareReplicaDatabaseConnection,
+} from "./managed";
 import {
   AutomaticReplicaSync,
   bytesHash,
@@ -59,6 +63,8 @@ interface Session {
   resources?: ReplicaResourceFiles;
   closing?: Promise<void>;
   lifecycle: Promise<void>;
+  generation: number;
+  wanted: boolean;
 }
 interface Opening {
   readonly provider: ReplicaProviderSession;
@@ -85,6 +91,11 @@ export class DesktopReplicaHost {
   }
   configured(name: string): boolean {
     return this.registrations.has(key(name));
+  }
+  attached(name: string, database: Database.Database): boolean {
+    return (
+      this.sessions.get(key(name))?.store.driver.db === replicaDatabasePhysicalConnection(database)
+    );
   }
   unregister(name: string): void {
     if (this.sessions.has(key(name)) || this.openings.has(key(name)))
@@ -196,6 +207,8 @@ export class DesktopReplicaHost {
         validationTables: registration.validationTables,
         resources,
         lifecycle: Promise.resolve(),
+        generation: 0,
+        wanted: false,
       };
       capture.complete(store);
       this.sessions.set(key(name), session);
@@ -219,29 +232,52 @@ export class DesktopReplicaHost {
     const session = this.sessions.get(key(name));
     if (session?.closing) throw new DOMException("资料库复制正在关闭", "AbortError");
     if (!session) return;
+    session.wanted = true;
+    const generation = ++session.generation;
+    const wanted = () => session.wanted && session.generation === generation && !session.closing;
     const registration = this.registrations.get(key(name));
     if (registration?.enabled && !(await registration.enabled())) {
-      const prior = session.lifecycle;
-      const task = Promise.all([
-        session.sync.stop(),
-        session.provider.pause(),
-        prior.catch(() => undefined),
-      ]).then(() => undefined);
-      session.lifecycle = task;
-      return task;
+      if (wanted()) await this.pause(name);
+      return;
     }
+    if (!wanted()) return;
     const task = session.lifecycle
       .catch(() => undefined)
       .then(async () => {
-        if (session.closing) throw new DOMException("资料库复制正在关闭", "AbortError");
+        if (!wanted()) return;
         if (registration?.enabled && !(await registration.enabled())) {
+          if (!wanted()) return;
+          session.wanted = false;
           await Promise.all([session.sync.stop(), session.provider.pause()]);
           return;
         }
+        if (!wanted()) return;
         await session.provider.resume();
-        if (session.closing) throw new DOMException("资料库复制正在关闭", "AbortError");
+        if (!wanted()) return;
         await session.sync.start();
       });
+    session.lifecycle = task;
+    await task;
+  }
+
+  async pause(name: string): Promise<void> {
+    const opening = this.openings.get(key(name));
+    if (opening) {
+      opening.closed = true;
+      const results = await Promise.allSettled([opening.provider.close(), opening.finished]);
+      const failed = results.find(result => result.status === "rejected");
+      if (failed?.status === "rejected") throw failed.reason;
+    }
+    const session = this.sessions.get(key(name));
+    if (!session) return;
+    session.wanted = false;
+    session.generation++;
+    const prior = session.lifecycle;
+    const task = Promise.all([
+      session.sync.stop(),
+      session.provider.pause(),
+      prior.catch(() => undefined),
+    ]).then(() => undefined);
     session.lifecycle = task;
     await task;
   }

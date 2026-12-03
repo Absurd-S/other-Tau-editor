@@ -137,5 +137,20 @@
   "pair.retain": "保留并重新填写",
   "pair.resumeRetained": "继续保留的配对",
   "pair.describe": "显示当前资料库的配对信息",
-  "pair.localInfo": "本机配对信息"
+  "pair.localInfo": "本机配对信息",
+  "automatic.title": "自动同步",
+  "automatic.description": "启用后，修改会自动同步到其他设备。暂停时保留本机修改和待同步记录。",
+  "automatic.off": "尚未启用自动同步",
+  "automatic.paused": "已暂停，修改会在恢复后继续同步",
+  "automatic.error": "同步需要重试，原资料已保留",
+  "automatic.current": "已同步",
+  "automatic.syncing": "正在同步",
+  "automatic.preparing": "正在准备自动同步",
+  "automatic.waiting": "等待自动同步连接",
+  "automatic.enable": "启用自动同步",
+  "automatic.pause": "暂停自动同步",
+  "automatic.resume": "恢复自动同步",
+  "automatic.refresh": "刷新状态",
+  "automatic.providerFixed": "请继续使用此资料库原来的同步服务。",
+  "automatic.reading": "正在读取同步状态"
 }

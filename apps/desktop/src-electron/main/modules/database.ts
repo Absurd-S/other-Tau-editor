@@ -113,6 +113,11 @@ import { broadcastScheduleChange, isScheduleWrite } from "./schedule-changes";
 import { broadcastDatabaseChange } from "./database-notifications";
 import { OperationPreparationService } from "./database-replication/operation-preparation-service";
 import { DesktopReplicaHost } from "./database-replication/host";
+import {
+  readDesktopReplicaControl,
+  setDesktopReplicaControl,
+} from "./database-replication/control";
+import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
 import { readReplicaValidation } from "./database-replication/validation";
 import { resourceContextForLocation } from "../services/library-storage/resource-context";
 
@@ -350,6 +355,52 @@ class DatabaseModule implements Module {
   replicaIncludes(name: string, table: string): boolean {
     return this.replicaHost.includes(name, table);
   }
+  private replicaControlContext(name: string, owner: () => void) {
+    name = this.registeredDatabaseName(name);
+    const database = this.getDatabase(name);
+    if (!database?.open) throw new Error("DATABASE_REPLACED: 原资料库尚未连接");
+    const location = libraryRegistry.location(name);
+    const connection = this.commandConnection(name);
+    const check = () => {
+      owner();
+      if (
+        this.getDatabase(name) !== database ||
+        !database.open ||
+        this.commandConnection(name).connectionId !== connection.connectionId ||
+        libraryRegistry.location(name).locationId !== location.locationId
+      )
+        throw new Error("DATABASE_REPLACED: 原资料库连接或位置已变化");
+    };
+    check();
+    return {
+      name,
+      database,
+      generation: location.id,
+      connection,
+      check,
+      registrations: desktopReplicaRegistrations,
+      host: this.replicaHost,
+    };
+  }
+  readReplicaControl(name: string, check: () => void) {
+    return readDesktopReplicaControl(this.replicaControlContext(name, check));
+  }
+  setReplicaControl(name: string, request: MainReplicaControlRequest, check: () => void) {
+    const context = this.replicaControlContext(name, check);
+    return setDesktopReplicaControl({
+      ...context,
+      request,
+      resourceDirectory: libraryRegistry.paths(context.name).resources,
+      assertCurrentSchema: () => assertCurrentMainSchema(context.database),
+      provider: (registration, signal) =>
+        this.openReplicaProvider(context.name, registration, signal),
+      report: error =>
+        log.warn("[database-replication] 自动同步暂未完成，原队列保留", {
+          databaseName: context.name,
+          errorName: error instanceof Error ? error.name : "Error",
+        }),
+    });
+  }
   replicaResourceContext(name: string) {
     return resourceContextForLocation(libraryRegistry.location(name));
   }
@@ -392,7 +443,7 @@ class DatabaseModule implements Module {
     return new Database(dbPath, { readonly: true, fileMustExist: true });
   }
 
-  private async assertWholeDatabaseReplacement(name: string): Promise<void> {
+  async assertWholeDatabaseReplacement(name: string): Promise<void> {
     const refuse = () => {
       throw new Error(
         "REPLICA_BRANCH_RECOVERY_REQUIRED: 增量同步资料库需要显式分支恢复，不能整库覆盖原资料与队列"
@@ -1417,9 +1468,10 @@ class DatabaseModule implements Module {
       });
     });
 
-    ipcMain.handle("close-database", (_event, name, replace?: boolean) =>
-      this.closeForSync(name, replace === true)
-    );
+    ipcMain.handle("close-database", async (_event, name, replace?: boolean) => {
+      await this.assertWholeDatabaseReplacement(name);
+      await this.closeForSync(name, replace === true);
+    });
 
     ipcMain.handle("close-all-database", async () =>
       withDurableDocuments({ reason: "database-change" }, async () => {

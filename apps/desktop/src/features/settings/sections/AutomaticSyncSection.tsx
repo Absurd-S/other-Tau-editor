@@ -1,0 +1,79 @@
+import type { MainReplicaControlStatus } from "@tau/database-replication/main/registration";
+import { Button } from "@tau/ui";
+import { SettingsGroup } from "../components/SettingsGroup";
+import { useSyncI18n } from "../sync/i18n";
+
+export function AutomaticSyncSection({
+  status,
+  error,
+  busy,
+  ready,
+  loading,
+  onSet,
+  onRead,
+}: {
+  status?: MainReplicaControlStatus;
+  error?: unknown;
+  busy: boolean;
+  ready: boolean;
+  loading: boolean;
+  onSet: (enabled: boolean) => void;
+  onRead: () => void;
+}) {
+  const { t } = useSyncI18n();
+  const registration = status?.registration;
+  const failure = error ?? status?.runtime.error;
+  const phase = loading
+    ? "reading"
+    : !status && failure
+      ? "error"
+      : !registration
+        ? "off"
+        : !registration.enabled
+          ? "paused"
+          : status?.runtime.phase === "error"
+            ? "error"
+            : registration.phase === "requested"
+              ? "preparing"
+              : status?.runtime.phase === "idle"
+                ? "current"
+                : status?.runtime.phase === "syncing"
+                  ? "syncing"
+                  : "waiting";
+  return (
+    <SettingsGroup title={t("automatic.title")} description={t("automatic.description")}>
+      <p role="status" className="text-tau-body text-ink-1">
+        {t(`automatic.${phase}`)}
+      </p>
+      {failure !== undefined && (
+        <p role="alert" className="text-danger text-tau-meta mt-2">
+          {failure instanceof Error ? failure.message : String(failure)}
+        </p>
+      )}
+      <div className="mt-3 flex gap-2">
+        <Button
+          variant="primary"
+          loading={busy}
+          disabled={busy || loading || !status || (!registration?.enabled && !ready)}
+          onClick={() => onSet(!registration?.enabled)}
+        >
+          {t(
+            !registration
+              ? "automatic.enable"
+              : registration.enabled
+                ? "automatic.pause"
+                : "automatic.resume"
+          )}
+        </Button>
+        {registration?.enabled && (
+          <Button disabled={busy || loading || !ready} onClick={() => onSet(true)}>
+            {t("action.retry")}
+          </Button>
+        )}
+        <Button disabled={busy || loading} onClick={onRead}>
+          {t("automatic.refresh")}
+        </Button>
+      </div>
+    </SettingsGroup>
+  );
+}

@@ -285,7 +285,7 @@ class PiSessionHostModule {
       "pi-session:lock-library",
       async (event, { databaseName }: { databaseName: string }) =>
         PiSessionHostModule.guard(async () => {
-          const release = await PiSessionHostModule.acquireLibrary(databaseName);
+          const release = await PiSessionHostModule.acquireLibraryForSync(databaseName);
           const unlock = () => {
             release();
             event.sender.removeListener("destroyed", unlock);
@@ -854,6 +854,19 @@ class PiSessionHostModule {
     );
   }
 
+  /** 整库任务先核验复制归属，取得租约后再次核验，不能先终结原会话。 */
+  public static async acquireLibraryForSync(databaseName: string): Promise<() => void> {
+    await databaseModule.assertWholeDatabaseReplacement(databaseName);
+    const release = await this.acquireLibrary(databaseName);
+    try {
+      await databaseModule.assertWholeDatabaseReplacement(databaseName);
+      return release;
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
   /** 桌面和 CLI 共享会话静默边界；CLI 已持有跨进程文件锁。 */
   public static async acquireLibrary(
     databaseName: string,
@@ -866,6 +879,9 @@ class PiSessionHostModule {
     let releaseFile: (() => void) | undefined;
     PiSessionHostModule.blockedDirectories.add(dir);
     try {
+      if (externalLock) {
+        if (!isDatabaseSyncLocked(databasePath)) throw new Error("CLI 尚未锁定数据库");
+      } else releaseFile = acquireDatabaseSyncLock(databasePath);
       const sessions = PiSessionHostModule.states().filter(
         item => item.file && dirname(item.file) === dir
       );
@@ -873,9 +889,6 @@ class PiSessionHostModule {
         throw new Error("此库仍有对话在运行，请停止回答后再同步");
       await Promise.all(sessions.map(item => PiSessionHostModule.disposeSession(item.id)));
       release = PiSessionHostModule.access.acquire([dir]);
-      if (externalLock) {
-        if (!isDatabaseSyncLocked(databasePath)) throw new Error("CLI 尚未锁定数据库");
-      } else releaseFile = acquireDatabaseSyncLock(databasePath);
       let released = false;
       const unlock = () => {
         if (released) return;
