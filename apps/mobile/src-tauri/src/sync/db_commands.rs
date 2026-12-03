@@ -127,6 +127,12 @@ async fn sync_upload_database_impl(
         ));
         response_err(&ctx.database_name, ctx.local_version, remote, error)
     };
+    let _ownership = match crate::setting::resolve_app_dir(&app)
+        .and_then(|root| crate::database::replica_library_lock::acquire(&root, &ctx.database_name))
+    {
+        Ok(ownership) => ownership,
+        Err(error) => return fail(0, AppError::new("SYNC_LIBRARY_BUSY", error)),
+    };
     if let Err(error) = crate::setting::resolve_app_dir(&app).and_then(|root| {
         crate::database::replica_registration::assert_legacy_sync(&root, &ctx.database_name)
     }) {
@@ -357,6 +363,12 @@ async fn sync_download_database_impl(
     let fail = |remote: u64, error: AppError| {
         response_err(&ctx.database_name, ctx.local_version, remote, error)
     };
+    let ownership = match crate::setting::resolve_app_dir(&app)
+        .and_then(|root| crate::database::replica_library_lock::acquire(&root, &ctx.database_name))
+    {
+        Ok(ownership) => ownership,
+        Err(error) => return fail(0, AppError::new("SYNC_LIBRARY_BUSY", error)),
+    };
     if let Err(error) = crate::setting::resolve_app_dir(&app).and_then(|root| {
         crate::database::replica_registration::assert_legacy_sync(&root, &ctx.database_name)
     }) {
@@ -445,6 +457,7 @@ async fn sync_download_database_impl(
         Err(error) => return fail(remote_version, error),
     }
     report(90.0, DatabaseSyncStatus::BackupReplace);
+    drop(ownership);
     if let Err(err) = crate::database::install_download(
         &app,
         &ctx.database_name,

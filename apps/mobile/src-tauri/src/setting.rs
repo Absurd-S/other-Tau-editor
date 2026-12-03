@@ -36,7 +36,13 @@ pub(crate) fn resolve_database_path_at(
     root: &std::path::Path,
     db_name: &str,
 ) -> Result<PathBuf, String> {
-    crate::database::replica_library_publication::resolve(root, db_name)
+    let path = crate::database::replica_library_publication::resolve(root, db_name)?;
+    if crate::database::replica_registration::admission(root, db_name)?.is_some()
+        && !path.try_exists().map_err(|e| e.to_string())?
+    {
+        return Err("REPLICA_ADMISSION_MISSING: 原同步资料库缺失，原准入与队列保留".into());
+    }
+    Ok(path)
 }
 
 pub fn normalize_database_name(input: &str) -> Result<String, String> {

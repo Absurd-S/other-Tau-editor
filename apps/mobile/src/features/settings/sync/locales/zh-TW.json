@@ -156,5 +156,20 @@
   "pair.retain": "保留並重新填寫",
   "pair.resumeRetained": "繼續保留的配對",
   "pair.describe": "顯示目前資料庫的配對資訊",
-  "pair.localInfo": "本機配對資訊"
+  "pair.localInfo": "本機配對資訊",
+  "automatic.title": "自動同步",
+  "automatic.description": "啟用後，修改會自動同步至其他裝置。暫停時保留本機修改和待同步記錄。",
+  "automatic.off": "尚未啟用自動同步",
+  "automatic.paused": "已暫停，修改會在恢復後繼續同步",
+  "automatic.error": "同步需要重試，原資料已保留",
+  "automatic.current": "已同步",
+  "automatic.syncing": "正在同步",
+  "automatic.preparing": "正在準備自動同步",
+  "automatic.waiting": "等待自動同步連線",
+  "automatic.enable": "啟用自動同步",
+  "automatic.pause": "暫停自動同步",
+  "automatic.resume": "恢復自動同步",
+  "automatic.refresh": "重新整理狀態",
+  "automatic.providerFixed": "請繼續使用此資料庫原來的同步服務。",
+  "automatic.reading": "正在讀取同步狀態"
 }

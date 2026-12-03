@@ -24,7 +24,7 @@ const INDEX_SCHEMA_SQL: &str = include_str!("../../../../../packages/db-schema/s
 const INDEX_VEC_TEMPLATE_SQL: &str =
     include_str!("../../../../../packages/db-schema/schema/index/20_vec_template.sql");
 
-fn main_schema_version() -> i64 {
+pub(super) fn main_schema_version() -> i64 {
     include_str!("../../../../../packages/db-schema/schema/main-version.json")
         .trim()
         .parse()

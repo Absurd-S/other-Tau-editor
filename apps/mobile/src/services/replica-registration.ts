@@ -16,6 +16,7 @@ import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage
 import {
   requireCurrentReplicaRegistration,
   type ReplicaRegistration,
+  type ReplicaRegistrationLibrary,
   type ReplicaRegistrations,
   replicaPairing,
 } from "@tau/database-replication/registration";
@@ -56,7 +57,7 @@ function captureConfiguration(
     ].sort(),
   };
 }
-async function observeMobileReplicaRegistration(input: ObservationInput) {
+export async function observeMobileReplicaRegistration(input: ObservationInput) {
   input.check();
   assertContentWriteContext(input.context);
   const observation = await trackLibraryRequest(
@@ -70,6 +71,30 @@ async function observeMobileReplicaRegistration(input: ObservationInput) {
   if (observation.generation !== input.context.generation)
     throw new Error("DATABASE_REPLACED: 同步登记观察已失效");
   return { ...observation, catalog: resolveReplicationCatalog(observation.catalog) };
+}
+export async function admitMobileReplicaRegistration(
+  input: ObservationInput,
+  library: ReplicaRegistrationLibrary,
+  initialization: "create" | "join"
+) {
+  input.check();
+  assertContentWriteContext(input.context);
+  const observed = await trackLibraryRequest(
+    (input.transport ?? invoke)<NativeRegistrationObservation>("replica_registration_admit", {
+      payload: {
+        database: input.context.database,
+        generation: library.generation,
+        sourceId: library.sourceId,
+        profileHash: library.profileHash,
+        schemaRevision: library.schemaRevision,
+        initialization,
+      },
+    }),
+    "replica_registration_admit"
+  );
+  input.check();
+  assertContentWriteContext(input.context);
+  return { ...observed, catalog: resolveReplicationCatalog(observed.catalog) };
 }
 export async function describeMobileReplicaLibrary(input: ObservationInput) {
   const inspected = await inspectMainReplicaRegistrationObservation(
@@ -100,7 +125,8 @@ export async function requestMobileReplicaRegistration(
     input.registrations ?? mobileReplicaRegistrations,
     input.enrollment,
     input.policies,
-    check
+    check,
+    library => admitMobileReplicaRegistration(input, library, input.enrollment.initialization)
   );
   check();
   notifyReplicaIntent(input.context.database);

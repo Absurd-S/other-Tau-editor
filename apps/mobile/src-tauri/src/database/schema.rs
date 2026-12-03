@@ -29,14 +29,19 @@ pub(super) fn ensure_main_file(root: &std::path::Path, name: &str) -> Result<Con
     };
     let path = crate::setting::resolve_database_path_at(root, name)?;
     let published = super::replica_library_publication::reservation(root, name)?.is_some();
-    let conn = if published {
+    let admitted = super::replica_registration::admission(root, name)?.is_some();
+    let conn = if published || admitted {
         Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
     } else {
         Connection::open(&path)
     }
     .map_err(|e| format!("DB_OPEN_FAILED: {e}"))?;
     super::replica_library_publication::validate_existing(root, name, &conn)?;
-    migrator::ensure_main_schema(&conn)?;
+    if admitted {
+        super::replica_registration::validate_admission(root, name, &conn)?;
+    } else {
+        migrator::ensure_main_schema(&conn)?;
+    }
     Ok(conn)
 }
 

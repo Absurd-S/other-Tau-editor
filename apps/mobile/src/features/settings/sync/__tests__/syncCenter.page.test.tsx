@@ -2,6 +2,9 @@ import { mobileLocaleSource } from "../../../../services/i18n";
 import { syncTranslator } from "../i18n";
 import { createStorageRuntime } from "../../__tests__/storageProviders";
 import { MobilePluginsContext } from "../../../../app/plugins/context";
+import { setActiveDatabase } from "../../../../services/database-runtime";
+import { mobileReplicaRegistrations } from "../../../../services/replica-registration-storage";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 let storageRuntime: Awaited<ReturnType<typeof createStorageRuntime>>;
 // 同步中心集成测试：经真实 router 入栈，覆盖状态卡主按钮（同步后顺带同步资源文件）、首次配置、出错、
 // 服务列表页点选切换（先探测云端再确认）、服务页显式保存与连接测试、选择层与离开确认、资源文件行与整库覆盖。
@@ -21,6 +24,49 @@ const tauriMock = vi.hoisted(() => ({
   syncCheckVersions: vi.fn(),
   selectPluginProvider: vi.fn(),
   savePluginProviderConfig: vi.fn(),
+  secrets: new Map<string, string>(),
+}));
+vi.mock("@tauri-apps/api/core", async importOriginal => ({
+  ...(await importOriginal<object>()),
+  invoke: async (
+    command: string,
+    input: { operation?: string; key?: string; expected?: string; value?: string }
+  ) => {
+    if (command === "database_generation") return "sync-center-generation";
+    if (command === "replica_registration_observe")
+      return {
+        sourceId: "library",
+        generation: "sync-center-generation",
+        schemaRevision: SCHEMA_REVISION,
+        hasReplicaMaterial: false,
+        catalog: [
+          {
+            name: "home_panel_layout",
+            sql: "CREATE TABLE home_panel_layout(panel_id TEXT PRIMARY KEY NOT NULL,sort INTEGER NOT NULL,hidden INTEGER NOT NULL DEFAULT 0,update_time INTEGER NOT NULL)",
+            columns: [
+              { name: "panel_id", type: "TEXT", notnull: 1, pk: 1, dflt_value: null },
+              { name: "sort", type: "INTEGER", notnull: 1, pk: 0, dflt_value: null },
+              { name: "hidden", type: "INTEGER", notnull: 1, pk: 0, dflt_value: "0" },
+              { name: "update_time", type: "INTEGER", notnull: 1, pk: 0, dflt_value: null },
+            ],
+            indexOrigins: [{ origin: "pk" }],
+            foreign: [],
+            indexes: [],
+            triggers: [],
+          },
+        ],
+      };
+    if (command === "plugin:plugin-secrets|access" && input.key) {
+      if (input.operation === "get") return { value: tauriMock.secrets.get(input.key) };
+      if (input.operation === "compare") {
+        if (tauriMock.secrets.get(input.key) !== input.expected) return { applied: false };
+        if (typeof input.value !== "string") throw new Error("secret boundary value missing");
+        tauriMock.secrets.set(input.key, input.value);
+        return { applied: true };
+      }
+    }
+    throw new Error(`unexpected native boundary: ${command}`);
+  },
 }));
 vi.mock("../../../../services/tauri", async importOriginal => ({
   ...(await importOriginal<object>()),
@@ -219,6 +265,8 @@ async function openCenter(app: AppContextValue): Promise<void> {
 
 describe("同步中心", () => {
   beforeEach(async () => {
+    tauriMock.secrets.clear();
+    setActiveDatabase("data.db");
     storageRuntime = await createStorageRuntime();
     vi.clearAllMocks();
     window.history.replaceState(null, "");
@@ -229,6 +277,66 @@ describe("同步中心", () => {
     act(() => root?.unmount());
     host?.remove();
     document.body.innerHTML = "";
+    setActiveDatabase("");
+  });
+
+  it("已有自动同步登记时隐藏整库动作，服务缺失仍可暂停且保留原登记", async () => {
+    const saved = await mobileReplicaRegistrations.request(
+      {
+        sourceId: "library",
+        generation: "sync-center-generation",
+        profileHash: "a".repeat(64),
+        schemaRevision: SCHEMA_REVISION,
+        hasReplicaMaterial: false,
+      },
+      { providerId: "tau.sync-s3", initialization: "create" }
+    );
+    const { app } = createApp({ setting: makeSetting("missing", false), versions: null });
+    mount(app);
+    act(() => {
+      getNavigator().push("settingsModule", { module: "database" });
+    });
+    await vi.waitFor(() =>
+      expect(findButton(syncTranslator.t("automatic.pause"), activePage())).not.toBeNull()
+    );
+    await click(findButton(syncTranslator.t("automatic.pause"), activePage()));
+    await vi.waitFor(async () =>
+      expect((await mobileReplicaRegistrations.readGeneration(saved.generation))?.enabled).toBe(
+        false
+      )
+    );
+    const paused = await mobileReplicaRegistrations.readGeneration(saved.generation);
+    expect(paused).toMatchObject({
+      actor: saved.actor,
+      epoch: saved.epoch,
+      providerId: saved.providerId,
+      enabled: false,
+    });
+    expect(paused?.intentId).not.toBe(saved.intentId);
+    expect(app.handleSyncUpload).not.toHaveBeenCalled();
+    expect(app.handleSyncDownload).not.toHaveBeenCalled();
+    expect(app.handleCheckVersions).not.toHaveBeenCalled();
+  });
+
+  it("普通启用先执行完整资料门禁，拒绝后不留下登记且原整库操作仍可用", async () => {
+    const { app } = createApp({
+      setting: makeSetting("s3"),
+      versions: { databaseName: "data.db", localVersion: 9, remoteVersion: 0 },
+    });
+    mount(app);
+    await openCenter(app);
+    await click(findButton(syncTranslator.t("automatic.enable"), activePage()));
+    await waitFor(() => Boolean(activePage()?.querySelector('[role="alert"]')));
+    expect(
+      await mobileReplicaRegistrations.readGeneration("sync-center-generation")
+    ).toBeUndefined();
+    await waitFor(() => {
+      const button = findButton(syncTranslator.t("action.uploadChanges"), activePage());
+      return button instanceof HTMLButtonElement && !button.disabled;
+    });
+    await click(findButton(syncTranslator.t("action.uploadChanges"), activePage()));
+    await waitFor(() => (app.handleSyncUpload as ReturnType<typeof vi.fn>).mock.calls.length > 0);
+    expect(app.handleSyncDownload).not.toHaveBeenCalled();
   });
 
   it("云端有更新时主按钮直接下载，进入页面自动检查一次", async () => {

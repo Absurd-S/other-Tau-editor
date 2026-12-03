@@ -58,6 +58,7 @@ import {
 import {
   inspectMainReplicaRegistrationObservation,
   type MainReplicaRegistrationObservation,
+  requestMainReplicaRegistrationObservation,
 } from "@tau/database-replication/main/registration";
 import {
   auditMainReplicationCatalog,
@@ -135,6 +136,70 @@ function fixture(persistent?: string) {
     },
   };
 }
+
+it("准入先于耐久登记，完整门禁与准入后的结构代次变化都保留原材料", async () => {
+  const f = fixture(),
+    secrets = f.open(),
+    db = new Database(":memory:");
+  try {
+    db.exec(MAIN_SQL);
+    db.exec("INSERT INTO library_identity VALUES(1,'admission-source','baseline',NULL,1)");
+    const observation: MainReplicaRegistrationObservation = {
+      sourceId: "admission-source",
+      generation: "admission-generation",
+      schemaRevision: SCHEMA_REVISION,
+      hasReplicaMaterial: false,
+      catalog: readReplicationCatalog(db),
+    };
+    const before = db.serialize();
+    let admissions = 0;
+    const enroll = (
+      policies?: (catalog: readonly TableDefinition[]) => Record<string, TablePolicy>,
+      admitted = observation
+    ) =>
+      requestMainReplicaRegistrationObservation(
+        observation,
+        secrets.registrations,
+        request,
+        policies,
+        () => undefined,
+        async () => {
+          admissions++;
+          return admitted;
+        }
+      );
+    await expect(enroll()).rejects.toBeInstanceOf(MainReplicationNotReady);
+    expect(admissions).toBe(0);
+    const policies = (catalog: readonly TableDefinition[]) =>
+      Object.fromEntries(
+        catalog.map(table => [
+          table.name,
+          table.name === "home_panel_layout" ? {} : { scope: "local" },
+        ])
+      ) as Record<string, TablePolicy>;
+    await expect(enroll(policies, { ...observation, generation: "replaced" })).rejects.toThrow(
+      "REPLICA_REGISTRATION_MIGRATION_REQUIRED"
+    );
+    const changed = new Database(db.serialize());
+    changed.exec("ALTER TABLE home_panel_layout ADD COLUMN another_fact TEXT");
+    const changedCatalog = readReplicationCatalog(changed);
+    changed.close();
+    await expect(
+      enroll(policies, {
+        ...observation,
+        catalog: changedCatalog,
+      })
+    ).rejects.toThrow("REPLICA_REGISTRATION_MIGRATION_REQUIRED");
+    expect(await secrets.registrations.readGeneration(observation.generation)).toBeUndefined();
+    expect(db.serialize().equals(before)).toBe(true);
+    const saved = await enroll(policies);
+    expect(saved.generation).toBe(observation.generation);
+    expect(saved.sourceId).toBe(observation.sourceId);
+    expect(db.serialize().equals(before)).toBe(true);
+  } finally {
+    db.close();
+  }
+});
 
 it("并发登记只保留一份actor，重开保留启停意图且迟到恢复不能覆盖新的暂停", async () => {
   const f = fixture(),

@@ -12,6 +12,7 @@ import {
 } from "../../src/services/replica-registration";
 import { setActiveDatabase } from "../../src/services/database-runtime";
 import { settleLibraryRequests } from "../../src/services/ipc-requests";
+import { setMobileReplicaControl } from "../../src/services/replica-control";
 import type { ReplicaInvoke } from "../../src/services/replica-capture";
 
 import type { MobileJoinFixture, MobileJoinResult } from "./join-fixture";
@@ -59,6 +60,8 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
         badPart = false,
         badManifest = false,
         partReads = 0;
+      let loseAdmissionReply = false;
+      let admissionBarrier: { reached(): void; wait: Promise<void> } | undefined;
       let joinProfile: string | undefined;
       let barrier: { reached(): void; wait: Promise<void> } | undefined;
       let closed = false;
@@ -73,6 +76,7 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
         if (command === "replica_endpoint") return native<T>({ action: "endpoint", payload });
         const actions: Record<string, string> = {
           replica_registration_observe: "registrationObserve",
+          replica_registration_admit: "registrationAdmit",
           replica_bootstrap_observe: "bootstrapObserve",
           replica_bootstrap_commit: "bootstrapCommit",
           replica_capture_registration: "registration",
@@ -101,21 +105,34 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
           if (name === "forged" || name === "scope-forged")
             payload.expected = (await native<{ stamp: string }>({ action: "snapshot" })).stamp;
         }
-        return native<T>(
-          action === "tail"
+        const result = await native<T>(
+          action === "registrationAdmit"
             ? { action, request: payload }
-            : action === "snapshot"
-              ? { action }
-              : {
-                  action,
-                  ...(["bootstrapObserve", "registration", "observe"].includes(action)
-                    ? { scope: payload }
-                    : payload),
-                  ...(action === "bootstrapCommit"
-                    ? { crashBefore: crash === "before", crashAfter: crash === "after" }
-                    : {}),
-                }
+            : action === "tail"
+              ? { action, request: payload }
+              : action === "snapshot"
+                ? { action }
+                : {
+                    action,
+                    ...(["bootstrapObserve", "registration", "observe"].includes(action)
+                      ? { scope: payload }
+                      : payload),
+                    ...(action === "bootstrapCommit"
+                      ? { crashBefore: crash === "before", crashAfter: crash === "after" }
+                      : {}),
+                  }
         );
+        if (action === "registrationAdmit" && loseAdmissionReply) {
+          loseAdmissionReply = false;
+          throw new Error("admission reply lost");
+        }
+        if (action === "registrationAdmit" && admissionBarrier) {
+          const waiting = admissionBarrier;
+          admissionBarrier = undefined;
+          waiting.reached();
+          await waiting.wait;
+        }
+        return result;
       };
       const enrollment = (policies?: () => typeof fixture.policies) =>
         requestMobileReplicaRegistration({
@@ -324,6 +341,26 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
           (await registrations.read(saved))?.phase === "active",
           "reopened join did not confirm original intent"
         );
+        const activeIntent = await registrations.read(saved);
+        if (!activeIntent) throw new Error("active control intent absent");
+        const context = { database: "library", generation: configuration.generation, version: 0 };
+        const control = (
+          enabled: boolean,
+          intentId: string,
+          providerId = saved.providerId,
+          fullGate = false
+        ) =>
+          setMobileReplicaControl({
+            context,
+            check,
+            registrations,
+            transport,
+            ...(!fullGate ? { policies: () => fixture.policies } : {}),
+            request: { enabled, intentId, providerId },
+          });
+        const paused = await control(false, activeIntent.intentId);
+        assert(paused.registration?.enabled === false, "ordinary pause did not persist intent");
+        // 夹具没有AppShell effect；显式执行其宿主清理，不把它算作普通后台验收。
         await host.pause();
         await native({
           action: "business",
@@ -331,6 +368,55 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
           sql: "UPDATE home_panel_layout SET sort=42,update_time=3 WHERE panel_id='edited'",
         });
         await native({ action: "backup", name: "after-offline-input.db" });
+        const pausedIntent = await registrations.read(saved);
+        if (!pausedIntent) throw new Error("paused control intent absent");
+        await failure(() => control(true, activeIntent.intentId), "REPLICA_REGISTRATION_CONFLICT");
+        await failure(
+          () => control(true, pausedIntent.intentId, "different.provider"),
+          "REPLICA_PROVIDER_CHANGED"
+        );
+        await failure(() => control(true, pausedIntent.intentId, saved.providerId, true), "同步");
+        loseAdmissionReply = true;
+        await failure(() => control(true, pausedIntent.intentId), "admission reply lost");
+        assert(
+          canonicalJson(await registrations.read(saved)) === canonicalJson(pausedIntent),
+          "rejected resume rewrote paused intent"
+        );
+        await native({ action: "backup", name: "after-rejected-resumes.db" });
+        const resumed = await control(true, pausedIntent.intentId);
+        assert(resumed.registration?.enabled === true, "ordinary resume did not persist intent");
+        const intermediate = await registrations.read(saved);
+        if (!intermediate) throw new Error("resumed control intent absent");
+        let reachedAdmission: () => void = () => undefined,
+          releaseAdmission: () => void = () => undefined;
+        const admissionReached = new Promise<void>(resolve => {
+          reachedAdmission = resolve;
+        });
+        admissionBarrier = {
+          reached: reachedAdmission,
+          wait: new Promise<void>(resolve => {
+            releaseAdmission = resolve;
+          }),
+        };
+        const lateResume = failure(
+          () => control(true, intermediate.intentId),
+          "REPLICA_REGISTRATION_CONFLICT"
+        );
+        await admissionReached;
+        await control(false, intermediate.intentId);
+        releaseAdmission();
+        await lateResume;
+        const latestPause = await registrations.read(saved);
+        if (!latestPause || latestPause.enabled)
+          throw new Error("late resume overwrote newer pause");
+        await control(true, latestPause.intentId);
+        const resumedIntent = await registrations.read(saved);
+        assert(
+          resumedIntent?.actor === saved.actor &&
+            resumedIntent.epoch === saved.epoch &&
+            resumedIntent.initialization === "join",
+          "ordinary resume rebound paired library"
+        );
         await native({ action: "editSource" });
         await host.resume();
         await native({ action: "flushSource" });
@@ -345,6 +431,16 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
           crashes: [96, 98],
           sameActor: true,
           committedBaselineNotReadAgain: true,
+          ordinaryControl: {
+            paused: pausedIntent,
+            resumed: resumedIntent,
+            staleIntentRefused: true,
+            wrongProviderRefused: true,
+            fullGateRefused: true,
+            lostAdmissionReplyPreserved: true,
+            lateResumeCannotOverwritePause: true,
+            appShellVerified: false,
+          },
           partReads,
           registration: await registrations.read(saved),
           enrollmentMaterials,

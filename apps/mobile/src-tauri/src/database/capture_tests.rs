@@ -296,6 +296,23 @@ fn native_capture_ports() {
                 )?)
                 .map_err(|e| e.to_string())
             }
+            "registrationAdmit" => {
+                if input["request"]["database"] != "library" {
+                    return Err("DATABASE_REPLACED: admission fixture scope changed".into());
+                }
+                let mut request: super::super::replica_registration::RegistrationAdmission =
+                    serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?;
+                request.database = path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .ok_or("admission fixture filename missing")?
+                    .into();
+                let root = path.parent().ok_or("admission fixture root missing")?;
+                let _ownership =
+                    super::super::replica_library_lock::acquire(root, &request.database)?;
+                let result = super::super::replica_registration::admit(root, &db, &request)?;
+                serde_json::to_value(result).map_err(|e| e.to_string())
+            }
             "bootstrapObserve" => {
                 let scope: super::super::capture_exchange::CaptureScope =
                     serde_json::from_value(input["scope"].clone()).map_err(|e| e.to_string())?;

@@ -1,7 +1,13 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
-import { MobileReplicaBackground, type ReplicaBackgroundLease } from "../replica-background";
+import {
+  MobileReplicaBackground,
+  type ReplicaBackgroundLease,
+  startMobileReplicaBackground,
+  stopMobileReplicaBackground,
+  mobileReplicaBackgroundStatus,
+} from "../replica-background";
 import { subscribeReplicaNotices } from "../replica-notices";
 import { setActiveDatabase } from "../database-runtime";
 
@@ -12,6 +18,13 @@ vi.mock("@tauri-apps/api/event", () => ({
     return () => {
       events.handlers.delete(callback);
     };
+  },
+}));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: async (command: string, input: { name: string }) => {
+    if (command !== "database_generation")
+      throw new Error(`unexpected native boundary: ${command}`);
+    return `generation-${input.name}`;
   },
 }));
 const releases: Array<() => void> = [],
@@ -73,6 +86,28 @@ afterEach(async () => {
   cleanup.splice(0).forEach(stop => stop());
   events.handlers.clear();
   setActiveDatabase("");
+});
+
+it("旧资料库的停止请求不能关闭当前资料库的普通通知租约", async () => {
+  setActiveDatabase("first");
+  const first = startMobileReplicaBackground("first");
+  leases.push(first);
+  await first.ready;
+  const previous = { database: "first", generation: "generation-first", version: 0 };
+  setActiveDatabase("second");
+  const second = startMobileReplicaBackground("second");
+  leases.push(second);
+  await second.ready;
+  const current = { database: "second", generation: "generation-second", version: 0 };
+  await expect(stopMobileReplicaBackground(previous)).rejects.toThrow("DATABASE_REPLACED");
+  expect(second.closed).toBe(false);
+  expect(events.handlers.size).toBe(1);
+  expect(mobileReplicaBackgroundStatus(current).phase).toBe("stopped");
+  await first.close();
+  expect(second.closed).toBe(false);
+  await stopMobileReplicaBackground(current);
+  expect(second.closed).toBe(true);
+  expect(events.handlers.size).toBe(0);
 });
 
 it("旧宿主排空前不启动新作用域，旧关闭回调不能释放后继宿主", async () => {

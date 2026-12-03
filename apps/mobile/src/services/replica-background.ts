@@ -1,10 +1,11 @@
 import type { RendererSyncRegistry } from "@tau/plugins/provider-host";
+import type { ReplicationStatus } from "@tau/database-replication/transport";
 import {
   assertContentWriteContext,
   captureContentWriteContext,
   type ContentWriteContext,
 } from "./content-write-context";
-import { closeBeforeLibraryReplacement } from "./database-runtime";
+import { closeBeforeLibraryReplacement, databaseReplacementState } from "./database-runtime";
 
 type Stop = () => Promise<void>;
 export interface ReplicaBackgroundSource {
@@ -96,15 +97,46 @@ export class MobileReplicaBackground {
 }
 
 const background = new MobileReplicaBackground();
+interface BackgroundOwner {
+  readonly database: string;
+  readonly version: number;
+  context?: ContentWriteContext;
+  lease?: ReplicaBackgroundLease;
+  status: ReplicationStatus;
+}
+let owner: BackgroundOwner | undefined;
+function ownsContext(current: BackgroundOwner, context: ContentWriteContext) {
+  return (
+    current.database === context.database &&
+    current.version === context.version &&
+    (!current.context || current.context.generation === context.generation)
+  );
+}
+export function mobileReplicaBackgroundStatus(context: ContentWriteContext): ReplicationStatus {
+  assertContentWriteContext(context);
+  return owner && ownsContext(owner, context) ? owner.status : { phase: "stopped" };
+}
+export async function stopMobileReplicaBackground(context: ContentWriteContext) {
+  assertContentWriteContext(context);
+  const current = owner;
+  if (current && ownsContext(current, context)) await current.lease?.close();
+  assertContentWriteContext(context);
+}
 export function startMobileReplicaBackground(
   database: string,
   registry?: RendererSyncRegistry
 ): ReplicaBackgroundLease {
+  const currentOwner: BackgroundOwner = {
+    database,
+    version: databaseReplacementState(database).version,
+    status: { phase: "stopped" },
+  };
   let context: ContentWriteContext | undefined;
   const lease = background.open({
     async subscribe(check) {
       context = await captureContentWriteContext(database);
       check();
+      currentOwner.context = context;
       const { subscribeReplicaNotices } = await import("./replica-notices");
       check();
       assertContentWriteContext(context);
@@ -144,9 +176,22 @@ export function startMobileReplicaBackground(
         await host.close();
         throw error;
       }
-      return bindMobileReplicaLifecycle(host);
+      const unsubscribe = host.onStatus(status => {
+        if (owner === currentOwner && !lease.closed) currentOwner.status = status;
+      });
+      currentOwner.status = host.status;
+      const stop = bindMobileReplicaLifecycle(host);
+      return async () => {
+        try {
+          await stop();
+        } finally {
+          unsubscribe();
+        }
+      };
     },
   });
+  currentOwner.lease = lease;
+  owner = currentOwner;
   const unregister = closeBeforeLibraryReplacement(database, async () => {
     await lease.close();
     unregister();
@@ -155,12 +200,18 @@ export function startMobileReplicaBackground(
   lease.close = async () => {
     await close();
     unregister();
+    if (owner === currentOwner) owner = undefined;
   };
   void lease.ready.catch(error => {
-    if (!lease.closed)
+    if (!lease.closed && owner === currentOwner) {
+      currentOwner.status = {
+        phase: "error",
+        error: error instanceof Error ? error.message : String(error),
+      };
       console.warn("[replica] 同步后台暂未恢复，原资料与队列保留", {
         errorName: error instanceof Error ? error.name : "Error",
       });
+    }
   });
   return lease;
 }

@@ -15,6 +15,11 @@ import {
 import { getMobileSettingSnapshot } from "../../../services/mobileSettingsBridge";
 import * as tauri from "../../../services/tauri";
 import { resolveSyncErrorMessage } from "./syncErrors";
+import {
+  captureContentWriteContext,
+  assertContentWriteContext,
+} from "../../../services/content-write-context";
+import { readMobileReplicaControl } from "../../../services/replica-control";
 
 interface Pending {
   providerId: string;
@@ -28,6 +33,16 @@ export function useSyncSwitch() {
   const app = useAppContext();
   const [probing, setProbing] = useState("");
   const [pending, setPending] = useState<Pending | null>(null);
+  const checkProvider = async (providerId: string) => {
+    const context = await captureContentWriteContext();
+    const status = await readMobileReplicaControl({
+      context,
+      check: () => assertContentWriteContext(context),
+    });
+    if (status.registration && status.registration.providerId !== providerId)
+      throw new Error(syncTranslator.t("automatic.providerFixed"));
+    return context;
+  };
 
   /** 读一次云端版本；后端从 setting.json 读配置，先等待排队中的写入落盘 */
   const probe = async (providerId: string) => {
@@ -46,12 +61,14 @@ export function useSyncSwitch() {
     if (!setting) return;
     try {
       await enqueueProviderConfigWrite(async () => {
+        const context = await checkProvider(providerId);
         const saved = await tauri.selectPluginProvider(
           setting.database.active,
           "sync",
           providerId,
           expected
         );
+        assertContentWriteContext(context);
         app.syncSettings.updateSetting(previous => mergeProviderSettings(previous, saved));
       });
       setPending(null);
@@ -65,6 +82,7 @@ export function useSyncSwitch() {
     if (probing) return;
     setProbing(providerId);
     try {
+      await checkProvider(providerId);
       const { versions, expected } = await probe(providerId);
       if (versions.remoteVersion === 0) await activate(providerId, name, expected);
       else setPending({ providerId, name, expected, versions });
