@@ -116,7 +116,9 @@ import { noteValidationPolicies } from "../../main/modules/database-replication/
 import {
   prepareLegacyPdfSessionLogs,
   prepareLegacyPdfSources,
+  capturePdfSessionLogs,
 } from "../../main/modules/database-replication/prepare-pdf-sources";
+import { replicaFilePreparation } from "../../main/modules/content-runtime/file-source-input";
 import { resourceReferenceId } from "@tau/db-schema/replication";
 import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
@@ -403,13 +405,13 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
       }[];
     const profile = replicaDatabaseProfile(live);
     if (!profile) throw new Error("live PDF profile missing");
+    const decodeLimits = {
+      maxBytes: 64 * 1024 * 1024,
+      maxMutations: 100000,
+      maxDependencies: 100000,
+    };
     const mutations = captured.flatMap(
-      row =>
-        decodeReplicaEvent(row.payload, profile, {
-          maxBytes: 64 * 1024 * 1024,
-          maxMutations: 100000,
-          maxDependencies: 100000,
-        }).mutations
+      row => decodeReplicaEvent(row.payload, profile, decodeLimits).mutations
     );
     const records = mutations.filter(change => change.row.table === "chat_session_records");
     expect(records.length).toBeGreaterThan(0);
@@ -615,6 +617,101 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
         },
         { timeout: 8000 }
       );
+      await Promise.all([host.pause("pdf-log.db"), receiver.pause("target.db")]);
+      const retainedFile = join(dirname(targetFile), "old-retained-name.jsonl");
+      renameSync(targetFile, retainedFile);
+      const late = SessionManager.open(retainedFile, dirname(retainedFile));
+      const lateId = late.appendMessage({
+        role: "user",
+        content: "远端删除后仍落盘的本机输入",
+        timestamp: Date.now(),
+      });
+      const lateBytes = readFileSync(retainedFile);
+      const duplicate = join(dirname(retainedFile), "injected-duplicate.jsonl");
+      writeFileSync(duplicate, lateBytes);
+      await expect(
+        capturePdfSessionLogs(
+          receiving,
+          {
+            ...replicaFilePreparation(receiving, () => undefined),
+            source: registration.sourceId,
+          },
+          new Map()
+        )
+      ).rejects.toThrow("多份原文件");
+      expect(readFileSync(retainedFile)).toEqual(lateBytes);
+      expect(readFileSync(duplicate)).toEqual(lateBytes);
+      expect(materials()).toEqual(retained);
+      rmSync(duplicate);
+      await receiver.start("target.db");
+      await host.start("pdf-log.db");
+      await vi.waitFor(
+        () => {
+          const added = materials().filter(row => !retained.some(old => old.id === row.id));
+          expect(added.map(row => JSON.parse(row.material).nativeId)).toEqual([lateId]);
+          expect(readFileSync(retainedFile)).toEqual(lateBytes);
+          expect(db.prepare("SELECT id FROM chat_session").all()).toEqual([]);
+          expect(target.prepare("SELECT id FROM chat_session").all()).toEqual([]);
+        },
+        { timeout: 6000 }
+      );
+      const lateMaterial = materials()
+        .map(row => JSON.parse(row.material) as SessionLogRecord)
+        .find(record => record.nativeId === lateId);
+      if (!lateMaterial) throw new Error("删除后的本机材料缺失");
+      const lateLine = lateBytes.toString().split("\n").filter(Boolean).at(-1);
+      if (!lateLine) throw new Error("删除后的最后一行原件缺失");
+      await vi.waitFor(
+        async () => {
+          const lateOriginal = await host.resolveResource("pdf-log.db", lateMaterial.blob);
+          if (!lateOriginal) throw new Error("删除后的本机原字节没有传到另一端");
+          expect(readFileSync(lateOriginal)).toEqual(Buffer.from(lateLine));
+        },
+        { timeout: 6000 }
+      );
+      for (const old of retained) expect(materials().find(row => row.id === old.id)).toEqual(old);
+      const beforeCold = materials();
+      const eventsBeforeCold = new Set(
+        (target.prepare("SELECT id FROM replica_events").all() as { id: string }[]).map(
+          row => row.id
+        )
+      );
+      await receiver.close("target.db");
+      const coldId = SessionManager.open(retainedFile, dirname(retainedFile)).appendMessage({
+        role: "user",
+        content: "重开前尚未捕获的原文件追加",
+        timestamp: Date.now(),
+      });
+      const coldDatabase = new Database(join(targetDirectory, "target.db"));
+      const cold = await receiver.open("target.db", coldDatabase, {
+        databaseName: "target.db",
+        connectionId: "reopened-receiver",
+      });
+      sourceHost.databases.set("target.db", cold);
+      await receiver.start("target.db");
+      await vi.waitFor(
+        () => {
+          expect(
+            materials()
+              .filter(row => !beforeCold.some(old => old.id === row.id))
+              .map(row => JSON.parse(row.material).nativeId)
+          ).toEqual([coldId]);
+          expect(coldDatabase.prepare("SELECT id FROM chat_session").all()).toEqual([]);
+        },
+        { timeout: 6000 }
+      );
+      for (const old of beforeCold) expect(materials().find(row => row.id === old.id)).toEqual(old);
+      const newEvents = (
+        coldDatabase.prepare("SELECT id,payload FROM replica_events").all() as {
+          id: string;
+          payload: Buffer;
+        }[]
+      ).filter(row => !eventsBeforeCold.has(row.id));
+      expect(newEvents.length).toBeGreaterThan(0);
+      for (const row of newEvents)
+        for (const mutation of decodeReplicaEvent(row.payload, profile, decodeLimits).mutations)
+          if (mutation.row.table === "chat_session_records")
+            for (const old of beforeCold) expect(mutation.row.key.includes(old.id)).toBe(false);
     } finally {
       indexCleanup.mockRestore();
     }

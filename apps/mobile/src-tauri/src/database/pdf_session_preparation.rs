@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const PAGE: &str =
@@ -59,6 +59,8 @@ enum Action {
     },
     Page {
         after: Option<String>,
+        #[serde(default)]
+        history: bool,
     },
     Begin {
         id: String,
@@ -125,7 +127,7 @@ fn target(
         return Ok(result);
     }
     guard(db, root, request)?;
-    let (name, row) = row(db, request, id)?;
+    let (name, row) = row(db, root, request, id)?;
     let path = store::session_dir(root, &request.scope.database)?.join(name);
     let (size, digest) = match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, "missing".into()),
@@ -221,11 +223,93 @@ fn guard(db: &Connection, root: &Path, request: &SessionRequest) -> Result<(), S
     }
     Ok(())
 }
-fn row(db: &Connection, request: &SessionRequest, id: &str) -> Result<(String, String), String> {
-    let (name, invalid): (Vec<u8>, bool) = db.query_row(
-        "SELECT CAST(session_file AS BLOB),typeof(session_file)<>'text' FROM chat_session s WHERE id=?1 AND scope='pdf-chat' AND EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=s.domain_ref)",
-        [id], |r| Ok((r.get(0)?, r.get(1)?)),
-    ).map_err(|_| "PDF 对话或拥有者已变化，原材料保留")?;
+fn retained_file(root: &Path, database: &str, id: &str) -> Result<Option<String>, String> {
+    let directory = store::session_dir(root, database)?;
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut found = None;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file()
+            || entry
+                .path()
+                .extension()
+                .is_none_or(|value| value != "jsonl")
+        {
+            continue;
+        }
+        let mut line = String::new();
+        let mut reader = BufReader::new(File::open(entry.path()).map_err(|e| e.to_string())?);
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0
+                || !line.trim().trim_start_matches('\u{feff}').trim().is_empty()
+            {
+                break;
+            }
+        }
+        let Ok(header) = serde_json::from_str::<Json>(line.trim().trim_start_matches('\u{feff}'))
+        else {
+            continue;
+        };
+        if header["type"] == "session" && header["id"] == id {
+            if found.is_some() {
+                return Err("同一会话有多份原文件，保留材料并拒绝选择".into());
+            }
+            found = Some(
+                entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| "会话文件名损坏")?,
+            );
+        }
+    }
+    Ok(found)
+}
+fn row(
+    db: &Connection,
+    root: &Path,
+    request: &SessionRequest,
+    id: &str,
+) -> Result<(String, String), String> {
+    let historical = request.capture.is_some()
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_session_records WHERE session_id=?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())?;
+    let original: Option<(Vec<u8>, bool, bool)> = db.query_row(
+        "SELECT CAST(session_file AS BLOB),typeof(session_file)<>'text',NOT EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=s.domain_ref) FROM chat_session s WHERE id=?1 AND scope='pdf-chat'",
+        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional().map_err(|e|e.to_string())?;
+    let Some((name, invalid, orphan)) = original else {
+        if !historical
+            || db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM chat_session WHERE id=?1)",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())?
+        {
+            return Err("PDF 对话或拥有者已变化，原材料保留".into());
+        }
+        if !identity(id) {
+            return Err("会话身份无效，原文件保留".into());
+        }
+        let name = retained_file(root, &request.scope.database, id)?
+            .unwrap_or_else(|| format!("{id}.jsonl"));
+        store::safe_file(&name)?;
+        return Ok((name, format!("deleted:{id}")));
+    };
+    if orphan && !historical {
+        return Err("PDF 对话或拥有者已变化，原材料保留".into());
+    }
     if invalid {
         return Err("PDF 对话文件名不是文本，原行保留".into());
     }
@@ -259,7 +343,7 @@ fn assert_snapshot(
         return tx.commit().map_err(|e| e.to_string());
     }
     guard(db, root, request)?;
-    let (name, fingerprint) = row(db, request, id)?;
+    let (name, fingerprint) = row(db, root, request, id)?;
     if fingerprint != snapshot.row
         || store::session_dir(root, &request.scope.database)?.join(name) != snapshot.path
         || witness(&snapshot.path)?.0 != snapshot.witness
@@ -277,7 +361,7 @@ fn snapshot(
     let tx =
         Transaction::new_unchecked(db, TransactionBehavior::Deferred).map_err(|e| e.to_string())?;
     guard(&tx, root, request)?;
-    let (name, row) = row(&tx, request, id)?;
+    let (name, row) = row(&tx, root, request, id)?;
     tx.commit().map_err(|e| e.to_string())?;
     let path = store::session_dir(root, &request.scope.database)?.join(name);
     let (witness, size) = witness(&path)?;
@@ -414,17 +498,17 @@ pub(crate) fn prepare(
         }
         _ => (),
     }
-    if let Action::Page { after } = &request.request {
+    if let Action::Page { after, history } = &request.request {
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
             .map_err(|e| e.to_string())?;
         guard(&tx, root, request)?;
         let rows = tx
             .prepare(PAGE)
             .map_err(|e| e.to_string())?
-            .query_map(rusqlite::named_params! {":after":after, ":limit":16}, |r| {
+            .query_map(rusqlite::named_params! {":after":after, ":limit":16, ":history":*history && request.capture.is_some()}, |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(1)?,
                     r.get::<_, bool>(2)?,
                     r.get::<_, bool>(3)?,
                 ))
@@ -434,12 +518,22 @@ pub(crate) fn prepare(
             .map_err(|e| e.to_string())?;
         let mut ids = Vec::new();
         for (id, name, invalid, orphan) in rows {
-            if invalid || orphan {
+            let id = String::from_utf8(id).map_err(|_| "PDF 对话编号损坏")?;
+            let historical = request.capture.is_some()
+                && tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM chat_session_records WHERE session_id=?1)",
+                        [&id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+            if invalid || (orphan && !historical) {
                 return Err("PDF 对话目录损坏或缺少拥有者，原材料保留".into());
             }
-            let name = String::from_utf8(name).map_err(|_| "PDF 对话文件名损坏")?;
-            store::safe_file(&name)?;
-            let id = String::from_utf8(id).map_err(|_| "PDF 对话编号损坏")?;
+            if let Some(name) = name {
+                let name = String::from_utf8(name).map_err(|_| "PDF 对话文件名损坏")?;
+                store::safe_file(&name)?;
+            }
             if !identity(&id) {
                 return Err("PDF 对话编号无效".into());
             }
@@ -459,7 +553,7 @@ pub(crate) fn prepare(
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
             .map_err(|e| e.to_string())?;
         guard(&tx, root, request)?;
-        let (name, _) = row(&tx, request, id)?;
+        let (name, _) = row(&tx, root, request, id)?;
         let path = store::session_dir(root, &request.scope.database)?.join(name);
         if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             && tx

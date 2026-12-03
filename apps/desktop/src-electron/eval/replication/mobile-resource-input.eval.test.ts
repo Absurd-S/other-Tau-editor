@@ -7,7 +7,7 @@ import Database from "better-sqlite3";
 import * as Y from "yjs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFileSync, writeFileSync, mkdirSync, renameSync, readdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, renameSync, readdirSync, rmSync } from "node:fs";
 import { parseSessionFile, projectSessionMessages } from "@tau/ai/session";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -758,6 +758,57 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       await expect(late.receive()).rejects.toThrow("DATABASE_REPLACED");
       expect(readFileSync(livePath)).toEqual(beforeLate);
       expect(readdirSync(join(directory, "ai-transfers"))).toEqual([]);
+
+      const beforeDelete = materials();
+      await port.request({
+        ...localCommit,
+        input: {
+          ...localCommit.input,
+          operationId: "unpolled-before-delete",
+          expectedRevision: (await info()).revision,
+          entries: [
+            {
+              ...localCommit.input.entries[0],
+              id: "unpolled-before-delete",
+              parentId: parseSessionFile(beforeLate.toString()).entries.at(-1)?.id,
+              message: { role: "user", content: "目录删除前尚未捕获的输入" },
+            },
+          ],
+        },
+      });
+      const deletedBytes = readFileSync(livePath);
+      await port.request({
+        action: "write",
+        sql: "DELETE FROM pdf_annotations WHERE pdf_id=7;DELETE FROM pdf_bookmarks WHERE pdf_id=7;DELETE FROM chat_session WHERE scope='pdf-chat' AND domain_ref='7';DELETE FROM pdfs WHERE id=7",
+      });
+      const deletedFile = join(dirname(livePath), "retained-legacy-name.jsonl");
+      renameSync(livePath, deletedFile);
+      await port.close();
+      port = openPort();
+      const reopened = mobilePdfSessionSync(scope, () => undefined, input.transport);
+      const duplicate = join(dirname(livePath), "injected-duplicate.jsonl");
+      writeFileSync(duplicate, deletedBytes);
+      await expect(reopened.capture()).rejects.toThrow("多份原文件");
+      expect(readFileSync(deletedFile)).toEqual(deletedBytes);
+      expect(readFileSync(duplicate)).toEqual(deletedBytes);
+      expect(materials()).toEqual(beforeDelete);
+      rmSync(duplicate);
+      expect(await reopened.capture()).toBe(1);
+      const added = materials().filter(row => !beforeDelete.some(old => old.id === row.id));
+      expect(added.map(row => JSON.parse(row.material).nativeId)).toEqual([
+        "unpolled-before-delete",
+      ]);
+      for (const old of beforeDelete)
+        expect(materials().find(row => row.id === old.id)).toEqual(old);
+      const deletedOriginal = JSON.parse(added[0].material).blob;
+      const deletedLine = deletedBytes.toString().split("\n").filter(Boolean).at(-1);
+      if (!deletedLine) throw new Error("删除前最后一行原件缺失");
+      expect(read(deletedOriginal)).toEqual(Buffer.from(deletedLine));
+      expect(readFileSync(deletedFile)).toEqual(deletedBytes);
+      expect(await reopened.capture()).toBe(0);
+      await convertCaptured();
+      expect(current.prepare("SELECT id FROM chat_session WHERE id='live-pdf'").all()).toEqual([]);
+      expect(current.prepare("SELECT id FROM pdfs WHERE id=7").all()).toEqual([]);
     } finally {
       current.close();
     }

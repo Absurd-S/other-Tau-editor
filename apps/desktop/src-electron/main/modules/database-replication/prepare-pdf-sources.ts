@@ -8,7 +8,7 @@ import { RecoveryRowStore } from "./recovery-rows";
 import { prepareReplicaFileSource, prepareReplicaBytes } from "./resource-source";
 import { open, readFile } from "node:fs/promises";
 import { constants, lstatSync, readFileSync, type BigIntStats } from "node:fs";
-import { chatSessionDirOfDb, resolveSessionFile } from "../pi-session-paths";
+import { chatSessionDirOfDb, resolveSessionFile, sessionFilesById } from "../pi-session-paths";
 import {
   prepareSessionLog,
   projectSessionLog,
@@ -107,13 +107,14 @@ async function preparePdfSessionLogs(
   const check = input.check;
   const rows = new RecoveryRowStore(db, input.source, new Set(["chat_session"]));
   const seen = new Set<string>();
+  let historicalFiles: ReadonlyMap<string, readonly string[]> | undefined;
   let after: string | null = null,
     prepared = 0;
   while (true) {
     check();
-    const page = db.prepare(sessionPage).all({ after, limit: 16 }) as {
+    const page = db.prepare(sessionPage).all({ after, limit: 16, history: cache ? 1 : 0 }) as {
       id: Buffer;
-      file: Buffer;
+      file: Buffer | null;
       invalid: number;
       orphan: number;
     }[];
@@ -132,22 +133,40 @@ async function preparePdfSessionLogs(
         after = id;
         continue;
       }
-      if (row.invalid || row.orphan) throw new Error("PDF会话来源或拥有者无效，原资料保留");
-      const path = resolveSessionFile(directory, decode(row.file));
+      const historical =
+        cache &&
+        db.prepare("SELECT 1 FROM chat_session_records WHERE session_id=? LIMIT 1").get(id);
+      if (row.invalid || (row.orphan && !historical))
+        throw new Error("PDF会话来源或拥有者无效，原资料保留");
       seen.add(id);
+      const retained = row.file
+        ? []
+        : ((historicalFiles ??= sessionFilesById(directory)).get(id) ?? []);
+      if (retained.length > 1) throw new Error("同一会话有多份原文件，保留材料并拒绝选择");
+      const path = row.file ? resolveSessionFile(directory, decode(row.file)) : retained[0];
+      if (!path) {
+        after = id;
+        continue;
+      }
       const ref = { table: "chat_session", key: [id] };
-      const fingerprint = db.transaction(() => {
+      const rowFingerprint = () => {
         check();
+        if (!row.file) {
+          if (db.prepare("SELECT 1 FROM chat_session WHERE id=?").get(id))
+            throw new Error("历史会话目录已变化，请重试");
+          return `deleted:${id}`;
+        }
         const current = db
           .prepare(
-            "SELECT CAST(session_file AS BLOB) FROM chat_session WHERE id=? AND scope='pdf-chat' AND EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=chat_session.domain_ref)"
+            "SELECT CAST(session_file AS BLOB) FROM chat_session WHERE id=? AND scope='pdf-chat' AND (? OR EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=chat_session.domain_ref))"
           )
           .pluck()
-          .get(id);
+          .get(id, historical ? 1 : 0);
         if (!(current instanceof Uint8Array) || !Buffer.from(current).equals(row.file))
           throw new Error("会话目录已变化，请重试");
         return rows.fingerprint(ref);
-      })();
+      };
+      const fingerprint = db.transaction(rowFingerprint)();
       let observed: BigIntStats;
       try {
         observed = lstatSync(path, { bigint: true });
@@ -189,9 +208,8 @@ async function preparePdfSessionLogs(
       const current = () => {
         check();
         if (
-          (db.inTransaction
-            ? rows.fingerprint(ref)
-            : db.transaction(() => rows.fingerprint(ref))()) !== fingerprint ||
+          (db.inTransaction ? rowFingerprint() : db.transaction(rowFingerprint)()) !==
+            fingerprint ||
           fileFingerprint(lstatSync(path, { bigint: true })) !== witness
         )
           throw new Error("会话准备期间原行或文件已变化，原资料保留");

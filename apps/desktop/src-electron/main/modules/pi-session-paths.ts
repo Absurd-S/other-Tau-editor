@@ -77,35 +77,52 @@ export const assertSafeSessionId = (sessionId: string): void => {
   if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) throw new Error(`非法的会话 id：${sessionId}`);
 };
 
-/**
- * 文件名先筛出候选，再用文件头核对完整 ID，避免带下划线的 ID 命中其他会话。
- */
+/** 文件头提供稳定身份；旧文件名和接收端的投影名称不参与身份。 */
+export const sessionFilesById = (sessionDir: string): ReadonlyMap<string, readonly string[]> => {
+  const files = new Map<string, string[]>();
+  if (!existsSync(sessionDir)) return files;
+  for (const entry of readdirSync(sessionDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+    const file = join(sessionDir, entry.name);
+    const id = sessionHeaderId(file);
+    if (id === undefined) continue;
+    const known = files.get(id) ?? [];
+    known.push(file);
+    files.set(id, known);
+  }
+  return files;
+};
+
 export const findSessionFileById = (sessionDir: string, sessionId: string): string | undefined => {
   assertSafeSessionId(sessionId);
-  if (!existsSync(sessionDir)) return undefined;
+  if (!existsSync(sessionDir)) return;
   const suffix = `_${sessionId}.jsonl`;
   for (const entry of readdirSync(sessionDir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith(suffix)) continue;
     const file = join(sessionDir, entry.name);
-    if (hasSessionHeader(file, sessionId)) return file;
+    if (sessionHeaderId(file) === sessionId) return file;
   }
-  return undefined;
 };
 
-function hasSessionHeader(file: string, sessionId: string): boolean {
+function sessionHeaderId(file: string): string | undefined {
   const fd = openSync(file, "r");
   try {
     const buffer = Buffer.alloc(8192);
     const length = readSync(fd, buffer, 0, buffer.length, 0);
     const head = buffer.subarray(0, length);
-    const newline = head.indexOf(10);
+    const lines = head.toString("utf8").split("\n");
+    const first = lines.findIndex(line => line.trim());
     const line =
-      newline >= 0 ? head.toString("utf8", 0, newline) : readFileSync(fd, "utf8").split("\n", 1)[0];
-    if (!line) return false;
+      first >= 0 && (first < lines.length - 1 || length < buffer.length)
+        ? lines[first]
+        : readFileSync(fd, "utf8")
+            .split("\n")
+            .find(line => line.trim());
+    if (!line) return;
     const header = JSON.parse(line.trim()) as { type?: string; id?: string } | null;
-    return header?.type === "session" && header.id === sessionId;
+    return header?.type === "session" && typeof header.id === "string" ? header.id : undefined;
   } catch (error) {
-    if (error instanceof SyntaxError) return false;
+    if (error instanceof SyntaxError) return;
     throw error;
   } finally {
     closeSync(fd);

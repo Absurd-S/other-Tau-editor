@@ -226,7 +226,11 @@ export async function prepareMobilePdfSessions(
   let prepared = 0;
   const seen = new Set<string>();
   while (true) {
-    const page: { ids: string[] } = await access.request({ action: "page", after });
+    const page: { ids: string[] } = await access.request({
+      action: "page",
+      after,
+      history: Boolean(cache),
+    });
     if (!page.ids.length) {
       for (const id of cache?.keys() ?? []) if (!seen.has(id)) cache?.delete(id);
       return prepared;
