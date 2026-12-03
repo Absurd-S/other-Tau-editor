@@ -1,0 +1,379 @@
+use super::super::{capture, replica_library_bootstrap as bootstrap, schema};
+use super::*;
+
+struct Fixture(PathBuf, PublishRequest);
+impl Fixture {
+    fn new() -> Self {
+        let root =
+            std::env::temp_dir().join(format!("tau-mobile-publication-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let candidate = ReplicaLibraryRequest {
+            id: "owned-candidate".into(),
+            name: "paired.db".into(),
+            intent: "a".repeat(64),
+        };
+        let configuration = CaptureConfiguration {
+            source_id: "source".into(),
+            generation: candidate.id.clone(),
+            epoch: "epoch".into(),
+            actor: "mobile".into(),
+            profile_hash: "b".repeat(64),
+            tables: vec!["home_panel_layout".into()],
+        };
+        let mut db = replica_library::prepare(&root, &candidate).unwrap();
+        db.execute_batch("INSERT INTO library_identity VALUES(1,'source','baseline',NULL,1)")
+            .unwrap();
+        capture::configure(&mut db, &configuration).unwrap();
+        // 此处只验存储保全；编码与真实首次加入由Worker/Rust集成验收覆盖。
+        db.execute("INSERT INTO replica_state VALUES('main','source','epoch',?1,'mobile',1,1,0,x'CAFE',x'BEEF')", [&configuration.profile_hash]).unwrap();
+        db.execute_batch("INSERT INTO replica_events VALUES('unconfirmed','mobile',1,1,x'00FFCAFEBABE',0);INSERT INTO replica_outbox VALUES('unconfirmed')").unwrap();
+        db.execute(
+            "INSERT INTO home_panel_layout VALUES('local-input',9007199254740993,0,1)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let directory = replica_library::candidate_path(&root, &candidate).unwrap();
+        fs::create_dir(directory.join("external")).unwrap();
+        fs::write(directory.join("external/original.bin"), [0, 255, 1, 0, 128]).unwrap();
+        Self(
+            root,
+            PublishRequest {
+                candidate,
+                configuration,
+            },
+        )
+    }
+    fn source(&self) -> PathBuf {
+        replica_library::candidate_path(&self.0, &self.1.candidate).unwrap()
+    }
+    fn destination(&self) -> PathBuf {
+        self.0
+            .join("replica-libraries")
+            .join(&self.1.candidate.name)
+            .join(&self.1.candidate.id)
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn publication_moves_original_bytes_queues_and_files_and_retry_keeps_new_normal_input() {
+    let fixture = Fixture::new();
+    let original = fs::read(fixture.source().join("data.db")).unwrap();
+    let published = publish(&fixture.0, &fixture.1).unwrap();
+    assert_eq!(published.database, "paired.db");
+    assert!(!fixture.source().exists());
+    let path = crate::setting::resolve_database_path_at(&fixture.0, "paired.db").unwrap();
+    assert_eq!(path, fixture.destination().join("data.db"));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(
+        fs::read(fixture.destination().join("external/original.bin")).unwrap(),
+        [0, 255, 1, 0, 128]
+    );
+    let db = schema::ensure_main_file(&fixture.0, "paired.db").unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT sort FROM home_panel_layout WHERE panel_id='local-input'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        9007199254740993
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT hex(payload) FROM replica_events WHERE id='unconfirmed'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "00FFCAFEBABE"
+    );
+    assert!(db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_outbox WHERE event_id='unconfirmed')",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+    let pending: i64 = db
+        .query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(pending > 0);
+    drop(db);
+    let db = MainConnection::open_existing(&path).unwrap();
+    db.execute(
+        "INSERT INTO home_panel_layout VALUES('ordinary-input',7,8,9)",
+        [],
+    )
+    .unwrap();
+    let live_changes = db.total_changes();
+    publish(&fixture.0, &fixture.1).unwrap();
+    assert_eq!(db.total_changes(), live_changes);
+    db.execute(
+        "UPDATE home_panel_layout SET sort=11 WHERE panel_id='ordinary-input'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let db = schema::ensure_main_file(&fixture.0, "paired.db").unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT sort FROM home_panel_layout WHERE panel_id='ordinary-input'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        11
+    );
+    assert!(db
+        .query_row(
+            "SELECT count(*)>?1 FROM replica_capture_batches",
+            [pending],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+    assert!(observe(&fixture.0, &fixture.1.candidate).unwrap().published);
+    assert!(replica_library::prepare(&fixture.0, &fixture.1.candidate).is_err());
+    assert!(!fixture.source().exists());
+}
+
+#[test]
+fn interrupted_reservation_move_or_ready_resumes_same_target_without_reinitialization() {
+    for stage in ["reserved", "moved", "ready", "registered"] {
+        let fixture = Fixture::new();
+        let original = fs::read(fixture.source().join("data.db")).unwrap();
+        assert!(
+            publish_for_validation(&fixture.0, &fixture.1, |actual| if actual == stage {
+                Err("interrupted".into())
+            } else {
+                Ok(())
+            })
+            .unwrap_err()
+            .contains("interrupted")
+        );
+        assert!(reservation(&fixture.0, "paired.db").unwrap().is_some());
+        let visible = stage == "ready" || stage == "registered";
+        assert_eq!(
+            observe(&fixture.0, &fixture.1.candidate).unwrap().published,
+            visible
+        );
+        assert_eq!(
+            schema::ensure_main_file(&fixture.0, "paired.db").is_ok(),
+            visible
+        );
+        assert!(replica_library::prepare(&fixture.0, &fixture.1.candidate).is_err());
+        assert_eq!(fixture.source().exists(), stage == "reserved");
+        publish(&fixture.0, &fixture.1).unwrap();
+        assert!(!fixture.source().exists());
+        assert!(!fixture.0.join("paired.db").exists());
+        assert_eq!(
+            fs::read(fixture.destination().join("data.db")).unwrap(),
+            original
+        );
+    }
+}
+
+#[test]
+fn active_candidate_lease_blocks_move_and_unrelated_legacy_library_remains_usable() {
+    let fixture = Fixture::new();
+    let owner = uuid::Uuid::new_v4().to_string();
+    let lease = bootstrap::acquire(
+        &fixture.0,
+        &owner,
+        bootstrap::CandidateBootstrapScope {
+            candidate: fixture.1.candidate.clone(),
+            configuration: fixture.1.configuration.clone(),
+        },
+    )
+    .unwrap();
+    assert!(publish(&fixture.0, &fixture.1)
+        .err()
+        .unwrap()
+        .contains("REPLICA_CANDIDATE_BUSY"));
+    let mut renamed = fixture.1.candidate.clone();
+    renamed.name = "another.db".into();
+    assert!(
+        super::super::replica_library_lock::acquire_candidate(&fixture.0, &renamed)
+            .err()
+            .unwrap()
+            .contains("REPLICA_CANDIDATE_BUSY")
+    );
+    assert!(schema::ensure_main_file(&fixture.0, "paired.db").is_err());
+    assert!(!fixture.0.join("paired.db").exists());
+    bootstrap::observe_candidate(&fixture.0, &owner, &fixture.1.candidate).unwrap();
+    let unrelated = schema::ensure_main_file(&fixture.0, "local.db").unwrap();
+    assert_eq!(
+        crate::setting::resolve_database_path_at(&fixture.0, "local.db").unwrap(),
+        fixture.0.join("local.db")
+    );
+    drop(unrelated);
+    bootstrap::release(&fixture.0, &owner, &lease).unwrap();
+    publish(&fixture.0, &fixture.1).unwrap();
+}
+
+#[test]
+fn collisions_and_changed_intent_preserve_local_database_and_original_candidate() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("paired.db"), b"original-user-database").unwrap();
+    let original = fs::read(fixture.source().join("data.db")).unwrap();
+    assert!(publish(&fixture.0, &fixture.1).is_err());
+    assert_eq!(
+        fs::read(fixture.0.join("paired.db")).unwrap(),
+        b"original-user-database"
+    );
+    assert!(reservation(&fixture.0, "paired.db").unwrap().is_none());
+    assert_eq!(
+        fs::read(fixture.source().join("data.db")).unwrap(),
+        original
+    );
+    fs::remove_file(fixture.0.join("paired.db")).unwrap();
+    publish_for_validation(&fixture.0, &fixture.1, |_| Err("stop".into()))
+        .err()
+        .unwrap();
+    let mut changed = fixture.1.candidate.clone();
+    changed.intent = "c".repeat(64);
+    assert!(observe(&fixture.0, &changed).is_err());
+    assert_eq!(
+        fs::read(fixture.source().join("data.db")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn missing_or_damaged_published_material_never_recreates_an_empty_library() {
+    for file in ["data.db", "schema.ready", "publication.ready"] {
+        let fixture = Fixture::new();
+        publish(&fixture.0, &fixture.1).unwrap();
+        let path = fixture.destination().join(file);
+        fs::rename(&path, path.with_extension("retained")).unwrap();
+        assert!(schema::ensure_main_file(&fixture.0, "paired.db").is_err());
+        assert!(!path.exists());
+        assert!(!fixture.source().exists());
+        assert!(!fixture.0.join("paired.db").exists());
+    }
+    let fixture = Fixture::new();
+    publish(&fixture.0, &fixture.1).unwrap();
+    fs::write(fixture.destination().join("publication.ready"), b"damaged").unwrap();
+    assert!(observe(&fixture.0, &fixture.1.candidate).is_err());
+    assert!(publish(&fixture.0, &fixture.1).is_err());
+    assert_eq!(
+        fs::read(fixture.destination().join("publication.ready")).unwrap(),
+        b"damaged"
+    );
+}
+
+#[test]
+fn old_full_database_installs_are_rejected_before_journal_or_backup_creation() {
+    let fixture = Fixture::new();
+    publish_for_validation(&fixture.0, &fixture.1, |_| Err("stop".into()))
+        .err()
+        .unwrap();
+    assert!(assert_legacy_install(&fixture.0, "paired.db")
+        .unwrap_err()
+        .contains("REPLICA_OVERWRITE_BLOCKED"));
+    assert!(crate::ai::install::prepare(&fixture.0, "paired.db", true).is_err());
+    assert!(!fixture.0.join("backup").exists());
+    assert!(!fixture.0.join("ai-installs").exists());
+    assert!(fixture.source().join("data.db").exists());
+}
+
+#[test]
+fn catalog_retry_preserves_active_library_versions_and_preferences() {
+    let fixture = Fixture::new();
+    let mut setting = crate::setting::load_or_init_setting_at(&fixture.0).unwrap();
+    crate::setting::ensure_database_entry(&mut setting, "working.db");
+    crate::setting::set_active_database_name(&mut setting, "working.db");
+    setting["darkMode"] = serde_json::json!(true);
+    crate::setting::save_setting_value_at(&fixture.0, &setting).unwrap();
+    publish_for_validation(&fixture.0, &fixture.1, |stage| {
+        if stage == "ready" {
+            Err("lost acknowledgement".into())
+        } else {
+            Ok(())
+        }
+    })
+    .err()
+    .unwrap();
+    let pending = crate::setting::load_or_init_setting_at(&fixture.0).unwrap();
+    assert_eq!(pending, setting);
+    publish(&fixture.0, &fixture.1).unwrap();
+    let complete = crate::setting::load_or_init_setting_at(&fixture.0).unwrap();
+    assert_eq!(
+        crate::setting::get_active_database_name(&complete),
+        "working.db"
+    );
+    assert_eq!(complete["darkMode"], setting["darkMode"]);
+    assert!(crate::setting::get_database_items(&setting)
+        .iter()
+        .all(|old| crate::setting::get_database_items(&complete)
+            .iter()
+            .any(|item| item.name == old.name && item.version == old.version)));
+    assert!(crate::setting::get_database_items(&complete)
+        .iter()
+        .any(|item| item.name == "paired.db"));
+    publish(&fixture.0, &fixture.1).unwrap();
+    assert_eq!(
+        crate::setting::load_or_init_setting_at(&fixture.0).unwrap(),
+        complete
+    );
+}
+
+#[test]
+fn unowned_target_and_corrupt_reservation_are_preserved_and_cannot_be_adopted() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("replica-libraries")).unwrap();
+    fs::create_dir_all(fixture.destination()).unwrap();
+    fs::write(fixture.destination().join("retained"), b"unknown-original").unwrap();
+    let original = fs::read(fixture.source().join("data.db")).unwrap();
+    assert!(publish(&fixture.0, &fixture.1).is_err());
+    assert!(reservation(&fixture.0, "paired.db").unwrap().is_none());
+    assert_eq!(
+        fs::read(fixture.destination().join("retained")).unwrap(),
+        b"unknown-original"
+    );
+    fs::create_dir(records(&fixture.0)).unwrap();
+    fs::write(records(&fixture.0).join("paired.db.json"), b"damaged").unwrap();
+    assert!(schema::ensure_main_file(&fixture.0, "paired.db").is_err());
+    assert!(publish(&fixture.0, &fixture.1).is_err());
+    assert_eq!(
+        fs::read(records(&fixture.0).join("paired.db.json")).unwrap(),
+        b"damaged"
+    );
+    assert_eq!(
+        fs::read(fixture.source().join("data.db")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn lost_publication_journal_cannot_recreate_the_logical_library_or_reuse_its_generation() {
+    for whole_directory in [false, true] {
+        let fixture = Fixture::new();
+        publish(&fixture.0, &fixture.1).unwrap();
+        let original = fs::read(fixture.destination().join("data.db")).unwrap();
+        let path = if whole_directory {
+            records(&fixture.0)
+        } else {
+            records(&fixture.0).join("paired.db.json")
+        };
+        fs::rename(path, fixture.0.join("retained-publication")).unwrap();
+        assert!(schema::ensure_main_file(&fixture.0, "paired.db").is_err());
+        assert!(replica_library::prepare(&fixture.0, &fixture.1.candidate).is_err());
+        let mut renamed = fixture.1.candidate.clone();
+        renamed.name = "changed.db".into();
+        assert!(replica_library::prepare(&fixture.0, &renamed).is_err());
+        assert!(!fixture.0.join("paired.db").exists());
+        assert!(!fixture.source().exists());
+        assert_eq!(
+            fs::read(fixture.destination().join("data.db")).unwrap(),
+            original
+        );
+    }
+}

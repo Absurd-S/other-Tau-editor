@@ -1,5 +1,5 @@
 use super::{main_connection::MainConnection, migrator, replica_registration};
-use rusqlite::{ffi, OptionalExtension};
+use rusqlite::{ffi, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -29,7 +29,7 @@ fn crash_at(stage: &str) {
     }
 }
 
-fn directory(path: &Path) -> Result<(), String> {
+pub(super) fn directory(path: &Path) -> Result<(), String> {
     match fs::create_dir(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -49,7 +49,7 @@ fn directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn sync_directory(path: &Path) -> Result<(), String> {
+pub(super) fn sync_directory(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     fs::File::open(path)
         .and_then(|file| file.sync_all())
@@ -59,8 +59,17 @@ fn sync_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn claim_file(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
-    let temporary = directory.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+pub(super) fn claim_file(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    claim_file_in(directory, name, bytes, directory)
+}
+
+pub(super) fn claim_file_in(
+    directory: &Path,
+    name: &str,
+    bytes: &[u8],
+    staging: &Path,
+) -> Result<(), String> {
+    let temporary = staging.join(format!("{}.tmp", uuid::Uuid::new_v4()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -98,7 +107,10 @@ fn verify_ownership(directory: &Path, name: &str, id: &str) -> Result<(), String
     Ok(())
 }
 
-fn candidate_path(root: &Path, request: &ReplicaLibraryRequest) -> Result<PathBuf, String> {
+pub(super) fn candidate_path(
+    root: &Path,
+    request: &ReplicaLibraryRequest,
+) -> Result<PathBuf, String> {
     if request.id.is_empty()
         || request.id.len() > 128
         || !request
@@ -118,7 +130,7 @@ fn candidate_path(root: &Path, request: &ReplicaLibraryRequest) -> Result<PathBu
     Ok(root.join("replica-candidates").join(&request.id))
 }
 
-fn verify_candidate(path: &Path, request: &ReplicaLibraryRequest) -> Result<(), String> {
+pub(super) fn verify_candidate(path: &Path, request: &ReplicaLibraryRequest) -> Result<(), String> {
     let filename = path.join("candidate.json");
     let info = fs::symlink_metadata(&filename).map_err(|e| e.to_string())?;
     if !info.is_file() || info.len() > 16 * 1024 {
@@ -187,7 +199,7 @@ fn verify_files(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_initialized(db: &MainConnection, id: &str) -> Result<(), String> {
+pub(super) fn verify_initialized(db: &Connection, id: &str) -> Result<(), String> {
     if migrator::needs_main_initialization(db)? {
         return Err(
             "REPLICA_CANDIDATE_MIGRATION_REQUIRED: 原候选须显式升级，不能重新初始化".into(),
@@ -217,10 +229,18 @@ fn ready_path(root: &Path, request: &ReplicaLibraryRequest) -> Result<PathBuf, S
             return Err("REPLICA_CANDIDATE_INVALID: 候选目录不能是链接或其他文件".into());
         }
     }
-    verify_candidate(&path, request)?;
-    verify_ownership(&path, "database.created", &request.id)?;
-    verify_ownership(&path, "schema.ready", &request.id)?;
-    verify_files(&path)?;
+    verify_ready_directory(&path, request)?;
+    Ok(path)
+}
+
+pub(super) fn verify_ready_directory(
+    path: &Path,
+    request: &ReplicaLibraryRequest,
+) -> Result<(), String> {
+    verify_candidate(path, request)?;
+    verify_ownership(path, "database.created", &request.id)?;
+    verify_ownership(path, "schema.ready", &request.id)?;
+    verify_files(path)?;
     if fs::metadata(path.join("data.db"))
         .map_err(|e| e.to_string())?
         .len()
@@ -228,7 +248,17 @@ fn ready_path(root: &Path, request: &ReplicaLibraryRequest) -> Result<PathBuf, S
     {
         return Err("REPLICA_CANDIDATE_DAMAGED: 已初始化候选的结构缺失，不能重建空库".into());
     }
-    Ok(path)
+    Ok(())
+}
+
+fn assert_unpublished(root: &Path, request: &ReplicaLibraryRequest) -> Result<(), String> {
+    candidate_path(root, request)?;
+    if super::replica_library_publication::reservation(root, &request.name)?.is_some() {
+        return Err(
+            "REPLICA_CANDIDATE_PUBLISHING: 候选已进入固定目标发布，不能重新准备或安装".into(),
+        );
+    }
+    super::replica_library_publication::assert_candidate_unpublished(root, request)
 }
 
 pub(crate) fn verify_connection(
@@ -236,6 +266,7 @@ pub(crate) fn verify_connection(
     request: &ReplicaLibraryRequest,
     db: &MainConnection,
 ) -> Result<(), String> {
+    assert_unpublished(root, request)?;
     ready_path(root, request)?;
     let mut moved = 0i32;
     let status = unsafe {
@@ -253,6 +284,14 @@ pub(crate) fn verify_connection(
 }
 
 pub(crate) fn open(root: &Path, request: &ReplicaLibraryRequest) -> Result<MainConnection, String> {
+    assert_unpublished(root, request)?;
+    open_prepared(root, request)
+}
+
+pub(super) fn open_prepared(
+    root: &Path,
+    request: &ReplicaLibraryRequest,
+) -> Result<MainConnection, String> {
     let path = ready_path(root, request)?;
     let db = MainConnection::open_existing(path.join("data.db")).map_err(|e| e.to_string())?;
     verify_initialized(&db, &request.id)?;
@@ -263,6 +302,7 @@ pub(crate) fn prepare(
     root: &Path,
     request: &ReplicaLibraryRequest,
 ) -> Result<MainConnection, String> {
+    assert_unpublished(root, request)?;
     let directory = candidate(root, request)?;
     let filename = directory.join("data.db");
     let allocated = directory.join("database.created");
@@ -321,6 +361,7 @@ pub async fn replica_library_prepare(
     tauri::async_runtime::spawn_blocking(move || {
         let root = crate::setting::resolve_app_dir(&app)?;
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let _ownership = super::replica_library_lock::acquire_candidate(&root, &payload)?;
         let db = prepare(&root, &payload)?;
         replica_registration::observe(&db, &payload.id)
     })
@@ -335,9 +376,13 @@ pub async fn replica_library_observe(
     payload: ReplicaLibraryRequest,
 ) -> Result<replica_registration::RegistrationObservation, String> {
     crate::plugin_transport::window_allowed(&window)?;
+    let owner = window.label().to_owned();
     tauri::async_runtime::spawn_blocking(move || {
-        let db = open(&crate::setting::resolve_app_dir(&app)?, &payload)?;
-        replica_registration::observe(&db, &payload.id)
+        super::replica_library_bootstrap::observe_candidate(
+            &crate::setting::resolve_app_dir(&app)?,
+            &owner,
+            &payload,
+        )
     })
     .await
     .map_err(|_| "REPLICA_CANDIDATE_INTERRUPTED: 配对观察中断，原候选保留".to_string())?

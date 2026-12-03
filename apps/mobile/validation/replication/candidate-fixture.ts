@@ -21,8 +21,20 @@ export interface MobileCandidateResult {
   readonly activeScopePreserved: boolean;
   readonly leaseReleased?: boolean;
 }
+
+export interface MobileCandidatePublicationResult {
+  readonly database?: string;
+  readonly failed?: string;
+  readonly commands: readonly string[];
+  readonly registration?: ReplicaRegistration;
+  readonly activeScopePreserved: boolean;
+  readonly fullGateRetained: boolean;
+}
 declare global {
   interface Window {
     runMobileCandidateBrowser(fixture: MobileCandidateFixture): Promise<MobileCandidateResult>;
+    publishMobileCandidateBrowser(
+      fixture: MobileCandidateFixture & { readonly fault?: string }
+    ): Promise<MobileCandidatePublicationResult>;
   }
 }

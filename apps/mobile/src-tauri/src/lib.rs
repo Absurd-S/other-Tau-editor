@@ -224,6 +224,8 @@ pub fn run() {
             database::replica_registration::replica_registration_observe,
             database::replica_library::replica_library_prepare,
             database::replica_library::replica_library_observe,
+            database::replica_library_publication::replica_library_publication_observe,
+            database::replica_library_publication::replica_library_publish,
             database::replica_library_bootstrap::replica_library_bootstrap_observe,
             database::replica_library_bootstrap::replica_library_bootstrap_commit,
             database::replica_library_bootstrap::replica_library_bootstrap_open,

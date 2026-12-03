@@ -38,6 +38,7 @@ struct Lease {
     root: PathBuf,
     scope: CandidateBootstrapScope,
     db: MainConnection,
+    ownership: Option<super::replica_library_lock::CandidateOwnership>,
 }
 
 fn leases() -> &'static Mutex<BTreeMap<String, Lease>> {
@@ -53,7 +54,6 @@ pub(crate) fn acquire(
     if scope.configuration.generation != scope.candidate.id {
         return Err("DATABASE_REPLACED: 基线候选代次与原登记不符".into());
     }
-    let db = replica_library::open(root, &scope.candidate)?;
     let mut current = leases()
         .lock()
         .map_err(|_| "REPLICA_CANDIDATE_BUSY: 候选租约不可用")?;
@@ -62,6 +62,26 @@ pub(crate) fn acquire(
     }) {
         return Err("REPLICA_CANDIDATE_BUSY: 候选仍由另一窗口持有".into());
     }
+    let reuse = current
+        .get(owner)
+        .is_some_and(|lease| lease.root == root && lease.scope.candidate == scope.candidate);
+    let ownership = if reuse {
+        None
+    } else {
+        Some(super::replica_library_lock::acquire_candidate(
+            root,
+            &scope.candidate,
+        )?)
+    };
+    let db = replica_library::open(root, &scope.candidate)?;
+    let ownership = ownership
+        .or_else(|| {
+            current
+                .get_mut(owner)
+                .and_then(|lease| lease.ownership.take())
+        })
+        .ok_or("REPLICA_CANDIDATE_CLOSED: 原候选排他凭据已结束")?;
+    ownership.verify()?;
     let id = uuid::Uuid::new_v4().to_string();
     current.insert(
         owner.into(),
@@ -70,6 +90,7 @@ pub(crate) fn acquire(
             root: root.into(),
             scope,
             db,
+            ownership: Some(ownership),
         },
     );
     Ok(id)
@@ -88,8 +109,38 @@ pub(super) fn with_lease<T>(
         .get_mut(owner)
         .filter(|lease| lease.id == id && lease.root == root)
         .ok_or("REPLICA_CANDIDATE_CLOSED: 原候选租约已结束")?;
+    lease
+        .ownership
+        .as_ref()
+        .ok_or("REPLICA_CANDIDATE_CLOSED: 原候选排他凭据已结束")?
+        .verify()?;
     replica_library::verify_connection(root, &lease.scope.candidate, &lease.db)?;
     apply(&mut lease.db, &lease.scope.configuration)
+}
+
+pub(crate) fn observe_candidate(
+    root: &Path,
+    owner: &str,
+    request: &ReplicaLibraryRequest,
+) -> Result<super::replica_registration::RegistrationObservation, String> {
+    let current = leases()
+        .lock()
+        .map_err(|_| "REPLICA_CANDIDATE_BUSY: 候选租约不可用")?;
+    if let Some(lease) = current
+        .get(owner)
+        .filter(|lease| lease.root == root && lease.scope.candidate == *request)
+    {
+        lease
+            .ownership
+            .as_ref()
+            .ok_or("REPLICA_CANDIDATE_CLOSED: 原候选排他凭据已结束")?
+            .verify()?;
+        replica_library::verify_connection(root, request, &lease.db)?;
+        return super::replica_registration::observe(&lease.db, &request.id);
+    }
+    let _ownership = super::replica_library_lock::acquire_candidate(root, request)?;
+    let db = replica_library::open(root, request)?;
+    super::replica_registration::observe(&db, &request.id)
 }
 
 pub(crate) fn release(root: &Path, owner: &str, id: &str) -> Result<(), String> {

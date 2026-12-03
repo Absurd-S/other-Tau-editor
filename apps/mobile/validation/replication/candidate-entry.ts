@@ -4,6 +4,7 @@ import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
 import {
   installMobileReplicaLibrary,
   prepareMobileReplicaLibrary,
+  publishMobileReplicaLibrary,
 } from "../../src/services/replica-registration";
 import {
   activeDatabase,
@@ -15,6 +16,82 @@ import type { MobileCandidateFixture, MobileCandidateResult } from "./candidate-
 
 const assert = (value: unknown, message: string) => {
   if (!value) throw new Error(message);
+};
+
+window.publishMobileCandidateBrowser = async fixture => {
+  setActiveDatabase("working-library");
+  const original = databaseReplacementState();
+  const commands: string[] = [];
+  const registrations = new ReplicaRegistrations({
+    async read(key) {
+      return localStorage.getItem(key) ?? undefined;
+    },
+    async compare() {
+      throw new Error("publication must retain original registration");
+    },
+  });
+  const transport: ReplicaInvoke = async <T>(
+    command: string,
+    args: { payload: unknown }
+  ): Promise<T> => {
+    commands.push(command);
+    const action =
+      command === "replica_library_publication_observe"
+        ? "publicationObserve"
+        : command === "replica_library_publish"
+          ? "publish"
+          : undefined;
+    if (!action) throw new Error("publication attempted to prepare or reinstall its old candidate");
+    const response = await fetch(`/candidate-native/${fixture.name}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        action,
+        payload: args.payload,
+        fault: action === "publish" ? fixture.fault : undefined,
+        kill: true,
+      }),
+    });
+    const reply = (await response.json()) as { result?: T; error?: string };
+    if (!response.ok || reply.error) throw new Error(reply.error ?? "publication transport failed");
+    return reply.result as T;
+  };
+  const base = {
+    id: `candidate-${fixture.name}`,
+    name: "paired.db",
+    enrollment: {
+      initialization: "join" as const,
+      providerId: "candidate.storage",
+      pairing: fixture.pairing,
+    },
+    registrations,
+    transport,
+    check: () => undefined,
+  };
+  let fullGateRetained = false;
+  try {
+    await publishMobileReplicaLibrary(base);
+    throw new Error("full publication gate unexpectedly opened");
+  } catch (error) {
+    if (!(error instanceof MainReplicationNotReady)) throw error;
+    fullGateRetained = true;
+  }
+  let database: string | undefined, failed: string | undefined;
+  try {
+    database = (await publishMobileReplicaLibrary({ ...base, policies: () => fixture.policies }))
+      .database;
+  } catch (error) {
+    failed = error instanceof Error ? error.message : String(error);
+  }
+  return {
+    database,
+    failed,
+    commands,
+    registration: await registrations.readGeneration(base.id),
+    fullGateRetained,
+    activeScopePreserved:
+      activeDatabase() === "working-library" && databaseReplacementState() === original,
+  };
 };
 
 window.runMobileCandidateBrowser = async (

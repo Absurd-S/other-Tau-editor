@@ -38,6 +38,23 @@ interface ObservationInput {
   readonly check: () => void;
   readonly transport?: ReplicaInvoke;
 }
+
+function captureConfiguration(
+  registration: ReplicaRegistration,
+  policies: Readonly<Record<string, TablePolicy>>,
+  retained?: CapturedSourceConfiguration
+): CapturedSourceConfiguration {
+  return {
+    sourceId: registration.sourceId,
+    generation: registration.generation,
+    epoch: registration.epoch,
+    actor: registration.actor,
+    profileHash: registration.profileHash,
+    tables: [
+      ...new Set([...mainReplicaCaptureTables(policies), ...(retained?.tables ?? [])]),
+    ].sort(),
+  };
+}
 async function observeMobileReplicaRegistration(input: ObservationInput) {
   input.check();
   assertContentWriteContext(input.context);
@@ -149,19 +166,7 @@ export async function installMobileReplicaLibrary(
   );
   if (!inspected) throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选缺少原登记");
   await current();
-  const configuration: CapturedSourceConfiguration = {
-    sourceId: registration.sourceId,
-    generation: registration.generation,
-    epoch: registration.epoch,
-    actor: registration.actor,
-    profileHash: registration.profileHash,
-    tables: [
-      ...new Set([
-        ...mainReplicaCaptureTables(inspected.policies),
-        ...(observed.capture?.tables ?? []),
-      ]),
-    ].sort(),
-  };
+  const configuration = captureConfiguration(registration, inspected.policies, observed.capture);
   const scope = { candidate: prepared.candidate, configuration };
   const invokeCandidate = input.transport ?? invoke;
   const lease = await trackLibraryRequest(
@@ -244,6 +249,71 @@ export async function installMobileReplicaLibrary(
   return result.value;
 }
 
+export async function publishMobileReplicaLibrary(
+  input: Parameters<typeof prepareMobileReplicaLibrary>[0] & { readonly signal?: AbortSignal }
+) {
+  const check = () => {
+    input.check();
+    input.signal?.throwIfAborted();
+  };
+  const candidate = mainReplicaLibraryRequest(input.id, input.name, input.enrollment);
+  const registrations = input.registrations ?? mobileReplicaRegistrations;
+  const observe = async () => {
+    check();
+    const value = await trackLibraryRequest(
+      (input.transport ?? invoke)<NativeRegistrationObservation & { published: boolean }>(
+        "replica_library_publication_observe",
+        { payload: candidate }
+      ),
+      "replica_library_publication_observe"
+    );
+    check();
+    if (value.generation !== candidate.id || typeof value.published !== "boolean")
+      throw new Error("REPLICA_REPLY_INVALID: 发布观察回执无效");
+    return { ...value, catalog: resolveReplicationCatalog(value.catalog) };
+  };
+  // 发布重试只观察原目标，不能重新准备或安装已迁出的候选。
+  const observed = await observe();
+  const inspected = await inspectMainReplicaRegistrationObservation(
+    observed,
+    registrations,
+    input.policies
+  );
+  if (!inspected || !inspected.initialized)
+    throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选基线未就绪，禁止发布");
+  let registration = inspected.registration;
+  const current = async () => {
+    check();
+    registration = await requireCurrentReplicaRegistration(registrations, registration);
+    check();
+    if (!registration.enabled || registration.phase !== "active")
+      throw new Error("REPLICA_REGISTRATION_PAUSED: 发布须有原活动登记，原材料保留");
+  };
+  await current();
+  const configuration = captureConfiguration(registration, inspected.policies, observed.capture);
+  const published = await trackLibraryRequest(
+    (input.transport ?? invoke)<{ database: string; generation: string }>(
+      "replica_library_publish",
+      { payload: { candidate, configuration } }
+    ),
+    "replica_library_publish"
+  );
+  await current();
+  if (published.database !== candidate.name || published.generation !== candidate.id)
+    throw new Error("REPLICA_REPLY_INVALID: 正式资料库发布回执无效");
+  const confirmed = await observe();
+  const verified = await inspectMainReplicaRegistrationObservation(
+    confirmed,
+    registrations,
+    input.policies
+  );
+  if (!confirmed.published || !verified?.initialized)
+    throw new Error("REPLICA_PUBLICATION_PENDING: 正式资料库尚未确认，固定目标保留");
+  assertObservedMainReplicaRegistration(confirmed, registration);
+  await current();
+  return { candidate, registration, database: published.database };
+}
+
 export async function restoreMobileReplicaRegistration(input: {
   readonly context: ContentWriteContext;
   readonly registrations: ReplicaRegistrations;
@@ -292,19 +362,7 @@ export async function restoreMobileReplicaRegistration(input: {
     {
       scope: {
         database: input.context.database,
-        configuration: {
-          sourceId: registration.sourceId,
-          generation: registration.generation,
-          epoch: registration.epoch,
-          actor: registration.actor,
-          profileHash: registration.profileHash,
-          tables: [
-            ...new Set([
-              ...mainReplicaCaptureTables(inspected.policies),
-              ...(captured?.tables ?? []),
-            ]),
-          ].sort(),
-        },
+        configuration: captureConfiguration(registration, inspected.policies, captured),
       },
       options: {
         policies: inspected.policies,

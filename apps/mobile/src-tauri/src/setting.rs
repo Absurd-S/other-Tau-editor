@@ -29,7 +29,14 @@ pub fn resolve_setting_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 pub fn resolve_database_path(app: &AppHandle, db_name: &str) -> Result<PathBuf, String> {
-    Ok(resolve_app_dir(app)?.join(db_name))
+    resolve_database_path_at(&resolve_app_dir(app)?, db_name)
+}
+
+pub(crate) fn resolve_database_path_at(
+    root: &std::path::Path,
+    db_name: &str,
+) -> Result<PathBuf, String> {
+    crate::database::replica_library_publication::resolve(root, db_name)
 }
 
 pub fn normalize_database_name(input: &str) -> Result<String, String> {
@@ -315,10 +322,16 @@ pub fn normalize_setting(raw: Value) -> Value {
 }
 
 pub fn save_setting_value(app: &AppHandle, setting: &Value) -> Result<(), String> {
+    save_setting_value_at(&resolve_app_dir(app)?, setting)
+}
+
+pub(crate) fn save_setting_value_at(
+    app_dir: &std::path::Path,
+    setting: &Value,
+) -> Result<(), String> {
     validate_setting_shape(setting)?;
-    let app_dir = resolve_app_dir(app)?;
     fs::create_dir_all(&app_dir).map_err(|e| format!("Failed to create app dir: {e}"))?;
-    let setting_path = resolve_setting_path(app)?;
+    let setting_path = app_dir.join("setting.json");
     let payload = serde_json::to_string_pretty(setting)
         .map_err(|e| format!("Failed to serialize setting: {e}"))?;
     let temporary = setting_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
@@ -339,13 +352,16 @@ pub fn save_setting_value(app: &AppHandle, setting: &Value) -> Result<(), String
 }
 
 pub fn load_or_init_setting(app: &AppHandle) -> Result<Value, String> {
-    let app_dir = resolve_app_dir(app)?;
+    load_or_init_setting_at(&resolve_app_dir(app)?)
+}
+
+pub(crate) fn load_or_init_setting_at(app_dir: &std::path::Path) -> Result<Value, String> {
     fs::create_dir_all(&app_dir).map_err(|e| format!("Failed to create app dir: {e}"))?;
 
-    let setting_path = resolve_setting_path(app)?;
+    let setting_path = app_dir.join("setting.json");
     if !setting_path.exists() {
         let setting = normalize_setting(json!({}));
-        save_setting_value(app, &setting)?;
+        save_setting_value_at(app_dir, &setting)?;
         return Ok(setting);
     }
 
@@ -363,7 +379,7 @@ pub fn load_or_init_setting(app: &AppHandle) -> Result<Value, String> {
     {
         return Ok(setting);
     }
-    save_setting_value(app, &setting)?;
+    save_setting_value_at(app_dir, &setting)?;
     Ok(setting)
 }
 
@@ -407,12 +423,19 @@ pub fn mutate_setting_value<T>(
     app: &AppHandle,
     update: impl FnOnce(&mut Value) -> Result<T, String>,
 ) -> Result<T, String> {
+    mutate_setting_value_at(&resolve_app_dir(app)?, update)
+}
+
+pub(crate) fn mutate_setting_value_at<T>(
+    app_dir: &std::path::Path,
+    update: impl FnOnce(&mut Value) -> Result<T, String>,
+) -> Result<T, String> {
     let _guard = SETTING_WRITE_LOCK
         .lock()
         .map_err(|_| "设置写入状态不可用")?;
-    let mut setting = load_or_init_setting(app)?;
+    let mut setting = load_or_init_setting_at(app_dir)?;
     let result = update(&mut setting)?;
-    save_setting_value(app, &setting)?;
+    save_setting_value_at(app_dir, &setting)?;
     Ok(result)
 }
 

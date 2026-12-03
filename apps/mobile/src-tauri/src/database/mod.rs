@@ -35,6 +35,8 @@ mod pomodoro_columns;
 pub(crate) mod replica_bootstrap;
 pub(crate) mod replica_library;
 pub(crate) mod replica_library_bootstrap;
+pub(crate) mod replica_library_lock;
+pub(crate) mod replica_library_publication;
 pub(crate) mod replica_registration;
 pub use pomodoro_columns::{PomodoroColumnPreparationPage, PomodoroColumnPreparationPayload};
 pub(crate) mod recovery_rows;

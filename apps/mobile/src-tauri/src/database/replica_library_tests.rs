@@ -42,6 +42,52 @@ fn native_replica_library_ports() {
         }
         let result: Result<serde_json::Value, String> = (|| {
             let owner = "candidate-native";
+            if input["action"] == "publicationObserve" {
+                let request =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                return serde_json::to_value(super::super::replica_library_publication::observe(
+                    &root, &request,
+                )?)
+                .map_err(|e| e.to_string());
+            }
+            if input["action"] == "publish" {
+                let request =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                return serde_json::to_value(
+                    super::super::replica_library_publication::publish_for_validation(
+                        &root,
+                        &request,
+                        |stage| {
+                            if input["fault"] == stage {
+                                println!("TAU_NATIVE_PUBLICATION_STAGE:{stage}");
+                                std::io::stdout().flush().unwrap();
+                                if input["kill"] == true {
+                                    std::process::Command::new("kill")
+                                        .arg("-KILL")
+                                        .arg(std::process::id().to_string())
+                                        .status()
+                                        .map_err(|e| e.to_string())?;
+                                    return Err("publication kill failed".into());
+                                }
+                                std::thread::park();
+                                return Err("publication interrupted".into());
+                            }
+                            Ok(())
+                        },
+                    )?,
+                )
+                .map_err(|e| e.to_string());
+            }
+            if input["action"] == "publishedInput" {
+                let name = input["database"].as_str().ok_or("database missing")?;
+                drop(super::super::schema::ensure_main_file(&root, name)?);
+                let db = MainConnection::open_existing(crate::setting::resolve_database_path_at(
+                    &root, name,
+                )?)
+                .map_err(|e| e.to_string())?;
+                db.execute("INSERT INTO home_panel_layout VALUES('published-native-input',9007199254740993,0,1)", []).map_err(|e| e.to_string())?;
+                return Ok(serde_json::Value::Null);
+            }
             if input["action"] == "leaseOpen" {
                 let scope =
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
@@ -107,13 +153,21 @@ fn native_replica_library_ports() {
             }
             let request: ReplicaLibraryRequest =
                 serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?;
-            let db = if input["action"] == "observe" {
-                open(&root, &request)?
-            } else {
-                prepare(&root, &request)?
-            };
+            if input["action"] == "observe" {
+                return serde_json::to_value(
+                    super::super::replica_library_bootstrap::observe_candidate(
+                        &root, owner, &request,
+                    )?,
+                )
+                .map_err(|e| e.to_string());
+            }
+            let _ownership =
+                super::super::replica_library_lock::acquire_candidate(&root, &request)?;
+            let db = prepare(&root, &request)?;
             if input["action"] == "seed" {
                 db.execute_batch("INSERT INTO home_panel_layout VALUES('retained',7,0,1);INSERT INTO replica_inbox(encoding_id,payload,status)VALUES('unconfirmed',x'00FF0100','received');PRAGMA wal_checkpoint(TRUNCATE)").map_err(|e| e.to_string())?;
+            } else if input["action"] == "candidateInput" {
+                db.execute("INSERT INTO home_panel_layout VALUES('candidate-native-input',9007199254740993,0,1)", []).map_err(|e| e.to_string())?;
             } else if input["action"] != "prepare" && input["action"] != "observe" {
                 return Err("candidate fixture action invalid".into());
             }

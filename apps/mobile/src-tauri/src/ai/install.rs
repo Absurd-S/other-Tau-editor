@@ -25,17 +25,19 @@ fn journal_path(root: &Path, database: &str) -> Result<PathBuf, String> {
     Ok(root.join("ai-installs").join(format!("{name}.json")))
 }
 pub fn prepare(root: &Path, database: &str, replaces_sessions: bool) -> Result<(), String> {
+    crate::database::replica_library_publication::assert_legacy_install(root, database)?;
+    let main = crate::setting::resolve_database_path_at(root, database)?;
     let journal = Journal {
         id: uuid::Uuid::new_v4().to_string(),
         database: database.into(),
-        had_database: root.join(database).exists(),
+        had_database: main.exists(),
         had_sessions: session_dir(root, database)?.exists(),
         replaces_sessions,
     };
     let backup = root.join("backup").join("ai-installs").join(&journal.id);
     fs::create_dir_all(&backup).map_err(|error| error.to_string())?;
     if journal.had_database {
-        fs::copy(root.join(database), backup.join("data.db")).map_err(|error| error.to_string())?;
+        fs::copy(&main, backup.join("data.db")).map_err(|error| error.to_string())?;
         // Windows 的 FlushFileBuffers 要求句柄具备写权限，只读打开会被拒绝访问
         OpenOptions::new()
             .read(true)
@@ -102,6 +104,7 @@ pub fn recover_locked(root: &Path, database: &str) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
+    crate::database::replica_library_publication::assert_legacy_install(root, database)?;
     let journal: Journal =
         serde_json::from_reader(File::open(&path).map_err(|error| error.to_string())?)
             .map_err(|error| format!("AI_STORAGE_FAILED:安装日志损坏：{error}"))?;
@@ -110,7 +113,7 @@ pub fn recover_locked(root: &Path, database: &str) -> Result<(), String> {
         return Err("AI_STORAGE_FAILED:安装日志不属于当前库".into());
     }
     let backup = root.join("backup").join("ai-installs").join(&journal.id);
-    let destination = root.join(database);
+    let destination = crate::setting::resolve_database_path_at(root, database)?;
     if journal.had_database {
         let temporary = root.join(format!("{}.recovering", database));
         fs::copy(backup.join("data.db"), &temporary)

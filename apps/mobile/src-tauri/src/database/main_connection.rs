@@ -7,6 +7,7 @@ use std::path::Path;
 pub struct MainConnection(Connection);
 
 impl MainConnection {
+    #[cfg(test)]
     pub(crate) fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
         Self::configure(Connection::open(path)?)
     }

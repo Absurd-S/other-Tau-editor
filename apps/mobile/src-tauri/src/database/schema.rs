@@ -2,36 +2,49 @@ use std::fs;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use tauri::AppHandle;
 
 use super::index_db;
-use super::migrator;
 use super::main_connection::MainConnection;
+use super::migrator;
 use crate::setting::{get_active_database_name, load_or_init_setting, resolve_database_path};
 
 pub fn ensure_database_file(app: &AppHandle, db_name: &str) -> Result<(), String> {
-    crate::ai::install::recover(&crate::setting::resolve_app_dir(app)?, db_name)?;
-    let database_path = resolve_database_path(app, db_name)
-        .map_err(|e| format!("DB_OPEN_FAILED: Failed to resolve database path: {e}"))?;
-    if !database_path.exists() {
-        if let Some(parent) = database_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("DB_OPEN_FAILED: Failed to create database directory: {e}"))?;
-        }
-    }
-    let conn = Connection::open(&database_path)
-        .map_err(|e| format!("DB_OPEN_FAILED: Failed to open database: {e}"))?;
-    migrator::ensure_main_schema(&conn)?;
+    let root = crate::setting::resolve_app_dir(app)?;
+    crate::ai::install::recover(&root, db_name)?;
+    let conn = ensure_main_file(&root, db_name)?;
     index_db::ensure_index_database(app, db_name, &conn)?;
     Ok(())
+}
+
+pub(super) fn ensure_main_file(root: &std::path::Path, name: &str) -> Result<Connection, String> {
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let initial = crate::setting::resolve_database_path_at(root, name)?;
+    // 新建与候选发布共用库名租约；现有普通库连接不受候选安装阻塞。
+    let _creation = if fs::symlink_metadata(&initial).is_err() {
+        Some(super::replica_library_lock::acquire(root, name)?)
+    } else {
+        None
+    };
+    let path = crate::setting::resolve_database_path_at(root, name)?;
+    let published = super::replica_library_publication::reservation(root, name)?.is_some();
+    let conn = if published {
+        Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    } else {
+        Connection::open(&path)
+    }
+    .map_err(|e| format!("DB_OPEN_FAILED: {e}"))?;
+    super::replica_library_publication::validate_existing(root, name, &conn)?;
+    migrator::ensure_main_schema(&conn)?;
+    Ok(conn)
 }
 
 pub fn open_database_by_name(app: &AppHandle, db_name: &str) -> Result<MainConnection, String> {
     ensure_database_file(app, db_name)?;
     let path = resolve_database_path(app, db_name)
         .map_err(|e| format!("DB_OPEN_FAILED: Failed to resolve database path: {e}"))?;
-    MainConnection::open(path).map_err(|e| format!("DB_OPEN_FAILED: {e}"))
+    MainConnection::open_existing(path).map_err(|e| format!("DB_OPEN_FAILED: {e}"))
 }
 
 pub fn open_active_database(app: &AppHandle) -> Result<ActiveConnection, String> {
@@ -124,7 +137,10 @@ pub(crate) fn install_download(
     download: &std::path::PathBuf,
     downloaded_sessions: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    crate::data_change_scope::invalidate(&crate::setting::resolve_app_dir(app)?, name)?;
+    let root = crate::setting::resolve_app_dir(app)?;
+    let _ownership = super::replica_library_lock::acquire(&root, name)?;
+    super::replica_library_publication::assert_legacy_install(&root, name)?;
+    crate::data_change_scope::invalidate(&root, name)?;
     let result = crate::plugin_transport::replace_database(name, || {
         install_download_locked(app, name, local_version, download, downloaded_sessions)
     });
