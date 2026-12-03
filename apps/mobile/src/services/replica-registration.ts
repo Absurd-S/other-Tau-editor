@@ -6,6 +6,8 @@ import {
 import {
   assertObservedMainReplicaRegistration,
   inspectMainReplicaRegistrationObservation,
+  requestMainReplicaRegistrationObservation,
+  type MainReplicaEnrollment,
   type MainReplicaRegistrationObservation,
 } from "@tau/database-replication/main/registration";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
@@ -20,11 +22,57 @@ import { trackLibraryRequest } from "./ipc-requests";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
 import type { ReplicaInvoke } from "./replica-capture";
 import { MobileReplicaHost, type MobileReplicaRegistration } from "./replica-host";
+import { mobileReplicaRegistrations } from "./replica-registration-storage";
+import { notifyReplicaIntent } from "./database-runtime";
 
 type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservation, "catalog"> & {
   readonly catalog: readonly ReplicationCatalogTable[];
   readonly capture?: CapturedSourceConfiguration;
 };
+interface ObservationInput {
+  readonly context: ContentWriteContext;
+  readonly check: () => void;
+  readonly transport?: ReplicaInvoke;
+}
+async function observeMobileReplicaRegistration(input: ObservationInput) {
+  input.check();
+  assertContentWriteContext(input.context);
+  const observation = await trackLibraryRequest(
+    (input.transport ?? invoke)<NativeRegistrationObservation>("replica_registration_observe", {
+      payload: { database: input.context.database, generation: input.context.generation },
+    }),
+    "replica_registration_observe"
+  );
+  input.check();
+  assertContentWriteContext(input.context);
+  if (observation.generation !== input.context.generation)
+    throw new Error("DATABASE_REPLACED: 同步登记观察已失效");
+  return { ...observation, catalog: resolveReplicationCatalog(observation.catalog) };
+}
+export async function requestMobileReplicaRegistration(
+  input: ObservationInput & {
+    readonly enrollment: MainReplicaEnrollment;
+    readonly registrations?: ReplicaRegistrations;
+    readonly policies?: (
+      catalog: readonly TableDefinition[]
+    ) => Readonly<Record<string, TablePolicy>>;
+  }
+): Promise<ReplicaRegistration> {
+  const check = () => {
+    input.check();
+    assertContentWriteContext(input.context);
+  };
+  const registration = await requestMainReplicaRegistrationObservation(
+    await observeMobileReplicaRegistration(input),
+    input.registrations ?? mobileReplicaRegistrations,
+    input.enrollment,
+    input.policies,
+    check
+  );
+  check();
+  notifyReplicaIntent(input.context.database);
+  return registration;
+}
 
 export async function restoreMobileReplicaRegistration(input: {
   readonly context: ContentWriteContext;
@@ -43,19 +91,7 @@ export async function restoreMobileReplicaRegistration(input: {
     input.check();
     assertContentWriteContext(input.context);
   };
-  const observe = async () => {
-    check();
-    const observation = await trackLibraryRequest(
-      (input.transport ?? invoke)<NativeRegistrationObservation>("replica_registration_observe", {
-        payload: { database: input.context.database, generation: input.context.generation },
-      }),
-      "replica_registration_observe"
-    );
-    check();
-    if (observation.generation !== input.context.generation)
-      throw new Error("DATABASE_REPLACED: 同步登记观察已失效");
-    return { ...observation, catalog: resolveReplicationCatalog(observation.catalog) };
-  };
+  const observe = () => observeMobileReplicaRegistration(input);
   const observation = await observe();
   const inspected = await inspectMainReplicaRegistrationObservation(
     observation,

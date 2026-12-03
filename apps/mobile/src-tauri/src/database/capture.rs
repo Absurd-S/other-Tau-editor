@@ -35,6 +35,19 @@ pub(super) fn validate(
     db: &Connection,
     configuration: &CaptureConfiguration,
 ) -> rusqlite::Result<()> {
+    validate_scope(db, configuration, false)
+}
+pub(super) fn validate_bootstrap(
+    db: &Connection,
+    configuration: &CaptureConfiguration,
+) -> rusqlite::Result<()> {
+    validate_scope(db, configuration, true)
+}
+fn validate_scope(
+    db: &Connection,
+    configuration: &CaptureConfiguration,
+    allow_missing_source: bool,
+) -> rusqlite::Result<()> {
     if [
         &configuration.source_id,
         &configuration.generation,
@@ -54,7 +67,11 @@ pub(super) fn validate(
     {
         return Err(failure("REPLICA_CAPTURE_INVALID: 捕获作用域或表清单无效"));
     }
-    let matches:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM library_identity l JOIN schema_meta m ON m.key='local_generation' WHERE l.id=1 AND l.source_id=?1 AND m.value=?2)",params![configuration.source_id,configuration.generation],|row|row.get(0))?;
+    let matches: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key='local_generation' AND value=?2) AND (EXISTS(SELECT 1 FROM library_identity WHERE id=1 AND source_id=?1) OR (?3 AND NOT EXISTS(SELECT 1 FROM library_identity)))",
+        params![configuration.source_id, configuration.generation, allow_missing_source],
+        |row| row.get(0),
+    )?;
     if !matches {
         return Err(failure(
             "DATABASE_REPLACED: 捕获来源或代次已变化，原事务保留",

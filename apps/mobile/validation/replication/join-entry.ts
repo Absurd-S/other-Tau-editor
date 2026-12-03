@@ -1,16 +1,18 @@
 import {
   ReplicaRegistrations,
-  readReplicaRegistration,
   replicaRegistrationKey,
+  replicaGenerationKey,
 } from "@tau/database-replication/registration";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
 import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
-import { restoreMobileReplicaRegistration } from "../../src/services/replica-registration";
+import {
+  requestMobileReplicaRegistration,
+  restoreMobileReplicaRegistration,
+} from "../../src/services/replica-registration";
 import { setActiveDatabase } from "../../src/services/database-runtime";
 import { settleLibraryRequests } from "../../src/services/ipc-requests";
 import type { ReplicaInvoke } from "../../src/services/replica-capture";
-import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 
 import type { MobileJoinFixture, MobileJoinResult } from "./join-fixture";
 
@@ -30,8 +32,16 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
     },
   });
   try {
-    for (const name of ["dirty", "pending", "race", "forged", "faults"]) {
-      const configuration = fixture.configurations[name];
+    for (const name of [
+      "dirty",
+      "pending",
+      "different",
+      "race",
+      "forged",
+      "scope-forged",
+      "faults",
+    ]) {
+      let configuration = fixture.configurations[name];
       if (!configuration) throw new Error("join case configuration missing");
       const native = async <T>(input: unknown): Promise<T> => {
         const response = await fetch(`/replica-native/${name}`, {
@@ -44,31 +54,12 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
           throw new Error(value.error ?? "join native transport failed");
         return value.result as T;
       };
-      const scope = { database: "library", configuration };
-      const saved = readReplicaRegistration(
-        canonicalJson({
-          format: "tau-replica-registration",
-          version: 1,
-          sourceId: configuration.sourceId,
-          generation: configuration.generation,
-          epoch: configuration.epoch,
-          actor: configuration.actor,
-          profileHash: configuration.profileHash,
-          schemaRevision: SCHEMA_REVISION,
-          providerId: "join.http",
-          initialization: "join",
-          phase: "requested",
-          enabled: true,
-          intentId: crypto.randomUUID(),
-        }),
-        configuration
-      );
-      localStorage.setItem(replicaRegistrationKey(saved), canonicalJson(saved));
       let crash: "before" | "after" | undefined,
-        race = name === "race" || name === "forged",
+        race = name === "race" || name === "forged" || name === "scope-forged",
         badPart = false,
         badManifest = false,
         partReads = 0;
+      let joinProfile: string | undefined;
       let barrier: { reached(): void; wait: Promise<void> } | undefined;
       let closed = false;
       const check = () => {
@@ -94,6 +85,12 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
         };
         const action = actions[command];
         if (!action) throw new Error("unknown join native request");
+        if (action === "bootstrapCommit") {
+          const join = payload.join as { profile: string; tables: string[] };
+          joinProfile ??= join.profile;
+          if (name === "scope-forged")
+            join.tables = join.tables.filter(table => table !== "home_panel_layout");
+        }
         if (action === "bootstrapCommit" && race) {
           race = false;
           await native({
@@ -101,7 +98,7 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
             kind: "statement",
             sql: "INSERT INTO home_panel_layout VALUES('concurrent-local',99,0,1)",
           });
-          if (name === "forged")
+          if (name === "forged" || name === "scope-forged")
             payload.expected = (await native<{ stamp: string }>({ action: "snapshot" })).stamp;
         }
         return native<T>(
@@ -120,6 +117,49 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
                 }
         );
       };
+      const enrollment = (policies?: () => typeof fixture.policies) =>
+        requestMobileReplicaRegistration({
+          context: { database: "library", generation: configuration.generation, version: 0 },
+          enrollment: { initialization: "join", providerId: "join.http", pairing: fixture.pairing },
+          registrations,
+          check,
+          transport,
+          policies,
+        });
+      let defaultRejected = false;
+      try {
+        await enrollment();
+      } catch (error) {
+        defaultRejected = error instanceof Error && error.name === "MainReplicationNotReady";
+      }
+      assert(defaultRejected, "ordinary enrollment bypassed the complete gate");
+      if (name === "pending" || name === "different") {
+        let rejected = false;
+        try {
+          await enrollment(() => fixture.policies);
+        } catch (error) {
+          rejected =
+            error instanceof Error &&
+            error.message.includes("REPLICA_REGISTRATION_MIGRATION_REQUIRED");
+        }
+        assert(rejected, "enrollment replaced original source or queue");
+        assert(
+          !(await registrations.readGeneration(configuration.generation)),
+          "rejected enrollment changed intent"
+        );
+        results[name] = {
+          originalQueueRejected: name === "pending",
+          originalSourceRejected: name === "different",
+        };
+        continue;
+      }
+      const saved = await enrollment(() => fixture.policies);
+      const enrollmentMaterials = {
+        registration: localStorage.getItem(replicaRegistrationKey(saved)),
+        generation: localStorage.getItem(replicaGenerationKey(saved.generation)),
+      };
+      configuration = { ...configuration, actor: saved.actor };
+      const scope = { database: "library", configuration };
       let host: Awaited<ReturnType<typeof restoreMobileReplicaRegistration>>;
       const restore = () =>
         restoreMobileReplicaRegistration({
@@ -185,22 +225,24 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
         assert(failed, `join did not reject ${expected}: ${actual}`);
       };
       try {
-        if (name === "pending") {
-          await failure(restore, "REPLICA_REGISTRATION_MIGRATION_REQUIRED");
-          results[name] = { originalQueueRejected: true };
-          continue;
-        }
         host = await restore();
         if (!host) throw new Error("join registration absent");
         const activeHost = host;
-        if (name === "dirty" || name === "race" || name === "forged") {
-          await failure(() => activeHost.resume(), "REPLICA_BOOTSTRAP_NOT_EMPTY");
+        if (name === "dirty" || name === "race" || name === "forged" || name === "scope-forged") {
+          await failure(
+            () => activeHost.resume(),
+            name === "scope-forged" ? "REPLICA_BOOTSTRAP_INVALID" : "REPLICA_BOOTSTRAP_NOT_EMPTY"
+          );
           await uninitialized();
           assert(
             (await registrations.read(saved))?.phase === "requested",
             "rejected join confirmed intent"
           );
-          results[name] = { originalFactsPreserved: true, partReads };
+          results[name] = {
+            originalFactsPreserved: true,
+            partReads,
+            profileScopeRefused: name === "scope-forged",
+          };
           continue;
         }
         await native({ action: "backup", name: "before-failures.db" });
@@ -305,6 +347,8 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
           committedBaselineNotReadAgain: true,
           partReads,
           registration: await registrations.read(saved),
+          enrollmentMaterials,
+          joinProfile,
         };
       } finally {
         await host?.close();

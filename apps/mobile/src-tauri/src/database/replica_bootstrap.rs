@@ -6,6 +6,7 @@ use super::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const BASELINE_METADATA: &[&str] = &[
@@ -20,6 +21,40 @@ const BASELINE_METADATA: &[&str] = &[
 pub struct JoinBootstrap {
     pub tables: Vec<String>,
     pub sequences: BTreeMap<String, String>,
+    pub profile: String,
+}
+
+fn join_tables(join: &JoinBootstrap, configuration: &CaptureConfiguration) -> Result<(), String> {
+    if join.profile.is_empty()
+        || join.profile.len() > 64 * 1024 * 1024
+        || format!("{:x}", Sha256::digest(join.profile.as_bytes())) != configuration.profile_hash
+    {
+        return Err("REPLICA_BOOTSTRAP_INVALID: 加入结构见证与原登记不符".into());
+    }
+    let material: serde_json::Value = serde_json::from_str(&join.profile)
+        .map_err(|_| "REPLICA_BOOTSTRAP_INVALID: 加入结构见证损坏")?;
+    let tables = material
+        .get("tables")
+        .and_then(|value| value.as_array())
+        .ok_or("REPLICA_BOOTSTRAP_INVALID: 加入结构见证缺少事实范围")?;
+    let names = tables
+        .iter()
+        .map(|table| {
+            table
+                .get("name")
+                .and_then(|value| value.as_str())
+                .ok_or("REPLICA_BOOTSTRAP_INVALID: 加入结构见证表身份无效")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if material.get("version").and_then(|value| value.as_u64()) != Some(1)
+        || names
+            .iter()
+            .copied()
+            .ne(join.tables.iter().map(String::as_str))
+    {
+        return Err("REPLICA_BOOTSTRAP_INVALID: 加入事实范围与原登记不符".into());
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -30,16 +65,17 @@ pub(crate) enum BootstrapObservation {
 }
 
 fn uninitialized(db: &Connection, configuration: &CaptureConfiguration) -> Result<bool, String> {
-    capture::validate(db, configuration).map_err(|e| e.to_string())?;
     let existing: bool = db
         .query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {
             row.get(0)
         })
         .map_err(|e| e.to_string())?;
     if existing {
+        capture::validate(db, configuration).map_err(|e| e.to_string())?;
         capture_registration::inspect(db, configuration)?;
         return Ok(false);
     }
+    capture::validate_bootstrap(db, configuration).map_err(|e| e.to_string())?;
     for name in METADATA.iter().copied().chain([
         "replica_capture_state",
         "replica_capture_batches",
@@ -159,6 +195,9 @@ fn commit_with(
         capture::verify_configuration(db, configuration)?;
         return Ok(Some(replica_commit::token(db)?));
     }
+    if join.is_none() {
+        capture::validate(db, configuration).map_err(|e| e.to_string())?;
+    }
     let rows = replica_native::inspect(bytes)?;
     if rows.is_empty()
         || rows.iter().any(|row| {
@@ -173,6 +212,7 @@ fn commit_with(
         return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线越出核验范围".into());
     }
     let counters = if let Some(join) = join {
+        join_tables(join, configuration)?;
         if join.tables.is_empty()
             || join.tables.len() > 256
             || join.tables.windows(2).any(|pair| pair[0] >= pair[1])
@@ -368,6 +408,101 @@ mod tests {
             .exists([])
             .unwrap());
     }
+    #[test]
+    fn missing_source_only_enters_read_only_join_observation_and_never_activates_partial_identity()
+    {
+        let (mut db, mut configuration) = fixture();
+        let profile = serde_json::json!({"version": 1, "tables": [{"name": "facts"}]}).to_string();
+        configuration.profile_hash = format!("{:x}", Sha256::digest(profile.as_bytes()));
+        db.execute_batch("DELETE FROM library_identity;DELETE FROM facts")
+            .unwrap();
+        let bytes = candidate(&configuration);
+        assert!(matches!(
+            observe(&db, &configuration).unwrap(),
+            BootstrapObservation::Snapshot { .. }
+        ));
+        assert!(capture::configure(&mut db, &configuration)
+            .unwrap_err()
+            .to_string()
+            .contains("DATABASE_REPLACED"));
+        let stamp = replica_commit::token(&db).unwrap();
+        assert!(commit(&db, &configuration, &stamp, &bytes)
+            .unwrap_err()
+            .contains("DATABASE_REPLACED"));
+        let join = JoinBootstrap {
+            tables: vec!["facts".into()],
+            sequences: BTreeMap::new(),
+            profile,
+        };
+        assert!(commit_join(&db, &configuration, &stamp, &bytes, &join)
+            .unwrap_err()
+            .contains("DATABASE_REPLACED"));
+        for table in [
+            "library_identity",
+            "facts",
+            "replica_state",
+            "replica_capture_state",
+        ] {
+            assert!(!db
+                .prepare(&format!("SELECT 1 FROM {table}"))
+                .unwrap()
+                .exists([])
+                .unwrap());
+        }
+        db.execute(
+            "INSERT INTO library_identity VALUES(1,'concurrent-source')",
+            [],
+        )
+        .unwrap();
+        let forged_stamp = replica_commit::token(&db).unwrap();
+        assert!(
+            commit_join(&db, &configuration, &forged_stamp, &bytes, &join)
+                .unwrap_err()
+                .contains("DATABASE_REPLACED")
+        );
+        assert_eq!(
+            db.query_row("SELECT source_id FROM library_identity", [], |row| row
+                .get::<_, String>(
+                0
+            ))
+            .unwrap(),
+            "concurrent-source"
+        );
+    }
+
+    #[test]
+    fn join_fact_scope_cannot_omit_nonempty_tables_or_replace_the_registered_profile() {
+        let (db, mut configuration) = fixture();
+        configuration.tables.push("library_identity".into());
+        let profile = serde_json::json!({"version": 1, "tables": [{"name": "facts"}, {"name": "library_identity"}]}).to_string();
+        configuration.profile_hash = format!("{:x}", Sha256::digest(profile.as_bytes()));
+        let bytes = candidate(&configuration);
+        let stamp = replica_commit::token(&db).unwrap();
+        let mut join = JoinBootstrap {
+            tables: vec!["library_identity".into()],
+            sequences: BTreeMap::new(),
+            profile,
+        };
+        assert!(commit_join(&db, &configuration, &stamp, &bytes, &join)
+            .unwrap_err()
+            .contains("REPLICA_BOOTSTRAP_INVALID"));
+        join.profile =
+            serde_json::json!({"version": 1, "tables": [{"name": "library_identity"}]}).to_string();
+        assert!(commit_join(&db, &configuration, &stamp, &bytes, &join)
+            .unwrap_err()
+            .contains("REPLICA_BOOTSTRAP_INVALID"));
+        assert_eq!(
+            db.query_row("SELECT label FROM facts", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "original"
+        );
+        assert!(!db
+            .prepare("SELECT 1 FROM replica_state")
+            .unwrap()
+            .exists([])
+            .unwrap());
+    }
+
     #[test]
     fn existing_material_and_user_fact_candidates_cannot_be_reinitialized() {
         let (db, configuration) = fixture();

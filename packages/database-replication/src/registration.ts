@@ -28,6 +28,55 @@ export interface ReplicaRegistrationLibrary extends ReplicaRegistrationScope {
   readonly schemaRevision: number;
   readonly hasReplicaMaterial: boolean;
 }
+export interface ReplicaPairing {
+  readonly format: "tau-replica-pairing";
+  readonly version: 1;
+  readonly sourceId: string;
+  readonly epoch: string;
+  readonly profileHash: string;
+  readonly schemaRevision: number;
+}
+export function readReplicaPairing(value: string): ReplicaPairing {
+  try {
+    if (encodeUtf8(value).length > 4096) throw new Error("pairing too large");
+    const data = JSON.parse(value) as ReplicaPairing;
+    const keys = ["format", "version", "sourceId", "epoch", "profileHash", "schemaRevision"];
+    if (
+      !data ||
+      typeof data !== "object" ||
+      Array.isArray(data) ||
+      Object.keys(data).length !== keys.length ||
+      Object.keys(data).some(key => !keys.includes(key)) ||
+      data.format !== "tau-replica-pairing" ||
+      data.version !== 1 ||
+      !identifier(data.sourceId) ||
+      !identifier(data.epoch) ||
+      !/^[a-f0-9]{64}$/.test(data.profileHash) ||
+      !Number.isSafeInteger(data.schemaRevision) ||
+      data.schemaRevision < 1
+    )
+      throw new Error("invalid pairing");
+    return data;
+  } catch {
+    throw new Error("REPLICA_PAIRING_INVALID: 配对资料无效或版本不兼容，原资料保留");
+  }
+}
+export function replicaPairing(registration: ReplicaRegistration): string {
+  if (registration.phase !== "active")
+    throw new Error("REPLICA_PAIRING_NOT_READY: 来源基线尚未就绪");
+  return canonicalJson(
+    readReplicaPairing(
+      canonicalJson({
+        format: "tau-replica-pairing",
+        version: 1,
+        sourceId: registration.sourceId,
+        epoch: registration.epoch,
+        profileHash: registration.profileHash,
+        schemaRevision: registration.schemaRevision,
+      })
+    )
+  );
+}
 const fields = [
   "format",
   "version",
@@ -56,6 +105,33 @@ export function replicaRegistrationKey(scope: ReplicaRegistrationScope): string 
   return createHash("sha256")
     .update(canonicalJson([scope.sourceId, scope.generation]))
     .digest("hex");
+}
+export function replicaGenerationKey(generation: string): string {
+  if (!identifier(generation)) throw migration();
+  return createHash("sha256")
+    .update(canonicalJson(["tau-replica-generation", 1, generation]))
+    .digest("hex");
+}
+function readGenerationScope(value: string, generation: string): ReplicaRegistrationScope {
+  let scope: ReplicaRegistrationScope;
+  try {
+    const data = JSON.parse(value);
+    if (
+      !data ||
+      typeof data !== "object" ||
+      Array.isArray(data) ||
+      Object.keys(data).length !== 2 ||
+      Object.keys(data).some(key => !["sourceId", "generation"].includes(key)) ||
+      !identifier(data.sourceId) ||
+      !identifier(data.generation)
+    )
+      throw new Error("invalid registration scope");
+    scope = data;
+  } catch {
+    throw new Error("REPLICA_REGISTRATION_CORRUPT: 本机代次登记损坏，原材料保留");
+  }
+  if (scope.generation !== generation) throw migration();
+  return scope;
 }
 export function readReplicaRegistration(
   value: string,
@@ -99,7 +175,44 @@ export function readReplicaRegistration(
 /** 本机安全存储先保存准确意图，基线就绪后才确认；重试不重新分配actor。 */
 export class ReplicaRegistrations {
   constructor(private readonly port: ReplicaRegistrationPort) {}
+  private async indexed(generation: string): Promise<ReplicaRegistrationScope | undefined> {
+    const raw = await this.port.read(replicaGenerationKey(generation));
+    return raw === undefined ? undefined : readGenerationScope(raw, generation);
+  }
+  private async assertScope(scope: ReplicaRegistrationScope): Promise<void> {
+    const indexed = await this.indexed(scope.generation);
+    if (indexed && indexed.sourceId !== scope.sourceId) throw migration();
+  }
+  private async remember(scope: ReplicaRegistrationScope): Promise<void> {
+    const key = replicaGenerationKey(scope.generation);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const raw = await this.port.read(key);
+      if (raw !== undefined) {
+        if (readGenerationScope(raw, scope.generation).sourceId !== scope.sourceId)
+          throw migration();
+        return;
+      }
+      if (
+        await this.port.compare(
+          key,
+          undefined,
+          canonicalJson({ sourceId: scope.sourceId, generation: scope.generation })
+        )
+      )
+        return;
+    }
+    throw new Error("REPLICA_REGISTRATION_CONFLICT: 本机代次登记同时变化，原材料保留");
+  }
+  async readGeneration(generation: string): Promise<ReplicaRegistration | undefined> {
+    const scope = await this.indexed(generation);
+    if (!scope) return;
+    const raw = await this.port.read(replicaRegistrationKey(scope));
+    if (raw === undefined)
+      throw new Error("REPLICA_REGISTRATION_INCOMPLETE: 本机登记尚未完成，请沿原配对重试");
+    return readReplicaRegistration(raw, scope);
+  }
   async read(scope: ReplicaRegistrationScope): Promise<ReplicaRegistration | undefined> {
+    await this.assertScope(scope);
     const value = await this.port.read(replicaRegistrationKey(scope));
     return value === undefined ? undefined : readReplicaRegistration(value, scope);
   }
@@ -113,6 +226,7 @@ export class ReplicaRegistrations {
   ): Promise<ReplicaRegistration> {
     const key = replicaRegistrationKey(library);
     for (let attempt = 0; attempt < 3; attempt++) {
+      await this.assertScope(library);
       const raw = await this.port.read(key);
       if (raw !== undefined) {
         const existing = readReplicaRegistration(raw, library);
@@ -128,6 +242,7 @@ export class ReplicaRegistrations {
           (input.epoch !== undefined && existing.epoch !== input.epoch)
         )
           throw new Error("REPLICA_REGISTRATION_CONFLICT: 已有另一份登记，原绑定和队列保留");
+        await this.remember(existing);
         return existing;
       }
       if (library.hasReplicaMaterial) throw migration();
@@ -150,6 +265,7 @@ export class ReplicaRegistrations {
         }),
         library
       );
+      await this.remember(next);
       if (await this.port.compare(key, undefined, canonicalJson(next))) return next;
     }
     throw new Error("REPLICA_REGISTRATION_CONFLICT: 登记同时变化，原材料保留，可重试");
@@ -160,6 +276,7 @@ export class ReplicaRegistrations {
   ): Promise<ReplicaRegistration> {
     const key = replicaRegistrationKey(expected);
     for (let attempt = 0; attempt < 3; attempt++) {
+      await this.assertScope(expected);
       const raw = await this.port.read(key);
       if (raw === undefined) throw migration();
       const current = readReplicaRegistration(raw, expected);
@@ -183,6 +300,7 @@ export class ReplicaRegistrations {
         }),
         current
       );
+      await this.remember(current);
       if (canonicalJson(current) === canonicalJson(next)) return current;
       if (await this.port.compare(key, raw, canonicalJson(next))) return next;
     }

@@ -2,6 +2,12 @@ import type { MainReplicationDeclarations } from "../../main-replication";
 import { sqlValue, type TablePolicy } from "../../replication";
 import { CONTENT_ENTITY_TABLES } from "../../content-identities";
 
+export const libraryIdentityReplicationPolicy = {
+  identity: "natural",
+  columnScopes: { confirmed_snapshot: "local" },
+  atomicGroups: [["source_id", "baseline_id", "create_time"]],
+} satisfies TablePolicy;
+
 export const contentDocumentReplicationPolicy = {
   identity: "natural",
   triggerRoles: {
@@ -53,7 +59,10 @@ export const entityIdentityReplicationPolicy = {
 } satisfies TablePolicy;
 
 export default {
-  library_identity: { pending: ["资料库配对与共同初始化基线尚未装配"] },
+  library_identity: {
+    policy: libraryIdentityReplicationPolicy,
+    pending: ["普通产品新库配对、已有来源与旧材料接管尚未完成"],
+  },
   content_documents: {
     pending: ["完整正文引用、历史、资源及全部生产者尚未接入通用复制"],
     policy: contentDocumentReplicationPolicy,

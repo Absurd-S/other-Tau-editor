@@ -2,7 +2,10 @@ import Database from "better-sqlite3";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ReplicaRegistrations } from "@tau/database-replication/registration";
+import {
+  ReplicaRegistrations,
+  replicaRegistrationKey,
+} from "@tau/database-replication/registration";
 import { LocalSecrets } from "../../main/services/local-secrets";
 
 // 独立进程故障夹具只替换系统密钥边界，登记状态机和SQLite事务均用生产实现。
@@ -36,7 +39,12 @@ async function run() {
     read: async key => secrets.get("@tau/replica", "host", key),
     async compare(key, expected, value) {
       const applied = secrets.compare("@tau/replica", "host", key, expected, value);
-      if (applied && ["create-lost-ack", "pause-lost-ack"].includes(operation)) process.exit(98);
+      if (
+        applied &&
+        key === replicaRegistrationKey(library) &&
+        ["create-lost-ack", "pause-lost-ack"].includes(operation)
+      )
+        process.exit(98);
       return applied;
     },
   });

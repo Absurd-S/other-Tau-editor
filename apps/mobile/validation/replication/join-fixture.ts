@@ -5,6 +5,7 @@ export interface MobileJoinFixture {
   readonly policies: Record<string, TablePolicy>;
   readonly configurations: Record<string, CapturedSourceConfiguration>;
   readonly relayToken: string;
+  readonly pairing: string;
 }
 export interface MobileJoinResult {
   readonly cases: Record<string, unknown>;

@@ -24,7 +24,11 @@ export interface ReplicaBootstrapAccess {
   commit(input: {
     expected: string;
     bytes: Uint8Array;
-    join?: { tables: readonly string[]; sequences: Readonly<Record<string, string>> };
+    join?: {
+      tables: readonly string[];
+      sequences: Readonly<Record<string, string>>;
+      profile: string;
+    };
   }): Promise<string | null>;
   check(): void;
 }
@@ -57,18 +61,22 @@ export async function prepareReplicaBootstrap(
     let store: ReplicaStore | undefined;
     let bytes: Uint8Array;
     let join:
-      | { tables: readonly string[]; sequences: Readonly<Record<string, string>> }
+      | { tables: readonly string[]; sequences: Readonly<Record<string, string>>; profile: string }
       | undefined;
     try {
       driver = await access.createDriver(standaloneImage(observation.image));
       access.check();
       driver.startDelta([...new Set([...configuration.tables, ...REPLICA_METADATA])]);
       let checkpoint: ReplicaCheckpointSource | undefined;
+      let profileMaterial: string | undefined;
       if (access.checkpoint) {
         const profile = await compileReplicationProfile(
           readReplicationCatalog(driver.db),
           { ...policies, ...replicaMetadataPolicies },
-          async bytes => createHash("sha256").update(bytes).digest("hex")
+          async bytes => {
+            profileMaterial = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+            return createHash("sha256").update(bytes).digest("hex");
+          }
         );
         access.check();
         if (profile.hash !== configuration.profileHash)
@@ -105,11 +113,15 @@ export async function prepareReplicaBootstrap(
         )
         .run(canonicalJson(configuration), driver.db.pragma("schema_version", { simple: true }));
       bytes = driver.takeDelta();
-      if (checkpoint)
+      if (checkpoint) {
+        if (profileMaterial === undefined)
+          throw new Error("REPLICA_BOOTSTRAP_INVALID: 加入缺少结构见证");
         join = {
           tables: store.profile.tables.map(table => table.name).sort(),
           sequences: allocatorSequences(driver, configuration.tables),
+          profile: profileMaterial,
         };
+      }
       if (
         !bytes.length ||
         bytes.length > 64 * 1024 * 1024 ||

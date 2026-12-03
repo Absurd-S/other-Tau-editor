@@ -34,7 +34,7 @@
 
 ## 紧接着的最小工作集
 
-1. **IN_PROGRESS：普通启用／配对的来源身份与登记入口。** 当前首次加入用例预先准备同源身份和请求登记；普通新资料库需要安全建立配对来源、选择准确远端基线，并保留失败／中断后的原身份和材料。不能通过改写有资料的来源、清空队列或局部profile绕过完整门禁。
+1. **IN_PROGRESS：普通产品的独立新库创建与配对装配。** 两端登记请求与恢复已共用完整门禁；空目标已能随基线取得来源身份，旧登记附加代次发现，结构见证防止省略非空事实表；七目标及独立对账见[证据](b2-results.md#普通配对登记与空目标来源身份)。下一步在业务首读／默认资料写入前创建和配对新库，再交付普通应用；不能清空已打开的库、旧队列或绕过完整门禁。
 2. 接通普通产品的启停／状态和既有整库入口互锁，验收保存意图、关闭、切库与重开；完整成功启用依赖后续资料声明接管，不能因准入未开放而停留在重复底座验收。
 3. 按2a／2b／2c及后续资料组闭环实际生产者和旧材料，逐项取得销项证据；每组同时做必要业务、故障及独立对账，全部齐备后再做正式全库总验收。
 
@@ -71,10 +71,10 @@
 
 共同子项“普通移动开库的已有登记恢复”已接入并定向验证；首次加入原子基线已定向验证；普通启用／配对、全部身份生产者及完整产品验收未完成，两项均继续pending。
 
-| 项目                                                                                         | 完成情况     |
-| -------------------------------------------------------------------------------------------- | ------------ |
-| [library_identity](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L56)  | 待复核／闭环 |
-| [entity_identities](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L67) | 待复核／闭环 |
+| 项目                                                                                         | 完成情况                                       |
+| -------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| [library_identity](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L62)  | 空目标来源与登记已验证；产品新库／旧材料未完成 |
+| [entity_identities](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L75) | 待复核／闭环                                   |
 
 ### 2a · 资源、外部资料与来源生命周期
 
@@ -102,9 +102,9 @@
 | 项目                                                                                                          | 完成情况     |
 | ------------------------------------------------------------------------------------------------------------- | ------------ |
 | [contents](/packages/db-schema/schema/main/10_core.replication.ts#L119)                                       | 待复核／闭环 |
-| [content_documents](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L58)                  | 待复核／闭环 |
-| [content_document_states](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L63)            | 待复核／闭环 |
-| [content_entity_relations](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L72)           | 待复核／闭环 |
+| [content_documents](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L66)                  | 待复核／闭环 |
+| [content_document_states](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L70)            | 待复核／闭环 |
+| [content_entity_relations](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L79)           | 待复核／闭环 |
 | [content_contract_definitions](/packages/db-schema/schema/main/11_contract_definitions.replication.ts#L6)     | 待复核／闭环 |
 | [content_document_blocks](/packages/db-schema/schema/main/13_content_blocks.replication.ts#L6)                | 待复核／闭环 |
 | [document_history_entries](/packages/db-schema/schema/main/13_content_blocks.replication.ts#L11)              | 待复核／闭环 |

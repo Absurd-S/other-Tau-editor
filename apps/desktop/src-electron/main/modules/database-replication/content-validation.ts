@@ -2,7 +2,10 @@ import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
 import { ContentIdentityTable } from "../tables/content-identity";
 import type Database from "better-sqlite3";
-import { entityIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication";
+import {
+  entityIdentityReplicationPolicy,
+  libraryIdentityReplicationPolicy,
+} from "@tau/db-schema/schema/main/11_content_contracts.replication";
 
 export const noteValidationTables = [
   "articles",
@@ -58,11 +61,7 @@ export function noteValidationPolicies(
       codecReferences: { state: [{ targetTable: "entity_identities", required: false }] },
     };
   for (const name of projectionTables) policies[name] = { scope: "projection" };
-  policies.library_identity = {
-    identity: "natural",
-    columnScopes: { confirmed_snapshot: "local" },
-    atomicGroups: [["source_id", "baseline_id", "create_time"]],
-  };
+  policies.library_identity = libraryIdentityReplicationPolicy;
   policies.entity_identities = {
     ...entityIdentityReplicationPolicy,
     references: [

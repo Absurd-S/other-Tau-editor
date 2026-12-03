@@ -10,10 +10,12 @@ import {
 } from "@tau/db-schema/replication";
 import { quoteIdentifier, readReplicationCatalog } from "../catalog";
 import { createHash } from "../crypto";
-import type {
-  ReplicaRegistration,
-  ReplicaRegistrationLibrary,
-  ReplicaRegistrations,
+import {
+  readReplicaPairing,
+  type ReplicaPairing,
+  type ReplicaRegistration,
+  type ReplicaRegistrationLibrary,
+  type ReplicaRegistrations,
 } from "../registration";
 
 const migration = () =>
@@ -26,7 +28,12 @@ export function mainReplicaMaterial(database: Database.Database): boolean {
       }[]
     ).map(row => row.name)
   );
-  return REPLICA_METADATA.some(
+  return [
+    ...REPLICA_METADATA,
+    "replica_capture_state",
+    "replica_capture_batches",
+    "replica_capture_parts",
+  ].some(
     name =>
       tables.has(name) &&
       Boolean(
@@ -63,6 +70,57 @@ export interface MainReplicaRegistrationObservation {
   readonly catalog: readonly TableDefinition[];
   readonly state?: { sourceId: string; epoch: string; actor: string; profileHash: string };
 }
+export type MainReplicaEnrollment =
+  | { readonly initialization: "create"; readonly providerId: string }
+  | { readonly initialization: "join"; readonly providerId: string; readonly pairing: string };
+
+export async function requestMainReplicaRegistrationObservation(
+  observation: MainReplicaRegistrationObservation,
+  registrations: ReplicaRegistrations,
+  input: MainReplicaEnrollment,
+  selectPolicies: (
+    catalog: readonly TableDefinition[]
+  ) => Readonly<Record<string, TablePolicy>> = requireMainReplicationPolicies,
+  check: () => void = () => undefined
+): Promise<ReplicaRegistration> {
+  check();
+  const policies = selectPolicies(observation.catalog);
+  if (observation.schemaRevision !== undefined && observation.schemaRevision !== SCHEMA_REVISION)
+    throw migration();
+  const profile = await compileReplicationProfile(
+    observation.catalog,
+    { ...policies, ...replicaMetadataPolicies },
+    async bytes => createHash("sha256").update(bytes).digest("hex")
+  );
+  let pairing: ReplicaPairing | undefined;
+  if (input.initialization === "join") {
+    pairing = readReplicaPairing(input.pairing);
+    if (pairing.schemaRevision !== SCHEMA_REVISION || pairing.profileHash !== profile.hash)
+      throw new Error("REPLICA_PROFILE_CHANGED: 配对结构不匹配，原资料保留");
+    if (!profile.tables.some(table => table.name === "library_identity")) throw migration();
+  }
+  const sourceId = pairing?.sourceId ?? observation.sourceId;
+  if (!sourceId || (observation.sourceId !== undefined && sourceId !== observation.sourceId))
+    throw migration();
+  check();
+  const registration = await registrations.request(
+    {
+      sourceId,
+      generation: observation.generation,
+      profileHash: profile.hash,
+      schemaRevision: SCHEMA_REVISION,
+      hasReplicaMaterial: observation.hasReplicaMaterial,
+    },
+    {
+      providerId: input.providerId,
+      initialization: input.initialization,
+      ...(pairing ? { epoch: pairing.epoch } : {}),
+    }
+  );
+  check();
+  assertObservedMainReplicaRegistration(observation, registration);
+  return registration;
+}
 
 export function assertObservedMainReplicaRegistration(
   observation: Pick<
@@ -71,11 +129,18 @@ export function assertObservedMainReplicaRegistration(
   >,
   registration: ReplicaRegistration
 ): boolean {
-  if (
-    observation.sourceId !== registration.sourceId ||
-    observation.generation !== registration.generation
-  )
+  if (observation.generation !== registration.generation) throw migration();
+  if (observation.sourceId !== registration.sourceId) {
+    if (
+      observation.sourceId === undefined &&
+      !observation.state &&
+      !observation.hasReplicaMaterial &&
+      registration.phase === "requested" &&
+      registration.initialization === "join"
+    )
+      return false;
     throw migration();
+  }
   const state = observation.state;
   if (state) {
     if (
@@ -120,6 +185,21 @@ export function assertMainReplicaRegistration(
   );
 }
 
+export function observeMainReplicaRegistration(
+  database: Database.Database,
+  generation: string
+): MainReplicaRegistrationObservation {
+  return database
+    .transaction(() => ({
+      sourceId: mainReplicaSource(database),
+      generation,
+      hasReplicaMaterial: mainReplicaMaterial(database),
+      catalog: readReplicationCatalog(database),
+      state: mainReplicaState(database),
+    }))
+    .deferred();
+}
+
 export async function inspectMainReplicaRegistrationObservation(
   observation: MainReplicaRegistrationObservation,
   registrations: ReplicaRegistrations,
@@ -128,11 +208,9 @@ export async function inspectMainReplicaRegistrationObservation(
   ) => Readonly<Record<string, TablePolicy>> = requireMainReplicationPolicies
 ): Promise<MainReplicaRegistration | undefined> {
   const { sourceId, generation, hasReplicaMaterial, catalog } = observation;
-  if (!sourceId) {
-    if (hasReplicaMaterial) throw migration();
-    return;
-  }
-  const registration = await registrations.read({ sourceId, generation });
+  const registration = sourceId
+    ? await registrations.read({ sourceId, generation })
+    : await registrations.readGeneration(generation);
   if (!registration) {
     if (hasReplicaMaterial) throw migration();
     return;
@@ -149,13 +227,15 @@ export async function inspectMainReplicaRegistrationObservation(
     async bytes => createHash("sha256").update(bytes).digest("hex")
   );
   if (profile.hash !== registration.profileHash) throw migration();
+  if (sourceId === undefined && !profile.tables.some(table => table.name === "library_identity"))
+    throw migration();
   const initialized = assertObservedMainReplicaRegistration(observation, registration);
   return {
     registration,
     policies,
     initialized,
     library: {
-      sourceId,
+      sourceId: registration.sourceId,
       generation,
       profileHash: profile.hash,
       schemaRevision: SCHEMA_REVISION,
@@ -175,13 +255,7 @@ export async function inspectMainReplicaRegistration(
 ): Promise<MainReplicaRegistration | undefined> {
   const cookie = database.pragma("schema_version", { simple: true });
   const inspected = await inspectMainReplicaRegistrationObservation(
-    {
-      sourceId: mainReplicaSource(database),
-      generation,
-      hasReplicaMaterial: mainReplicaMaterial(database),
-      catalog: readReplicationCatalog(database),
-      state: mainReplicaState(database),
-    },
+    observeMainReplicaRegistration(database, generation),
     registrations,
     selectPolicies
   );

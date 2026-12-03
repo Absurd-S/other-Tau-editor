@@ -5,6 +5,12 @@ let activeName = "";
 const idle = { version: 0, active: false };
 const replacements = new Map<string, typeof idle>();
 const listeners = new Set<() => void>();
+const replicaIntents = new Map<string, number>();
+export const replicaIntentVersion = (name: string) => replicaIntents.get(name) ?? 0;
+export const notifyReplicaIntent = (name: string) => {
+  replicaIntents.set(name, replicaIntentVersion(name) + 1);
+  for (const listener of listeners) listener();
+};
 type Preparation = () => Promise<(() => void) | void>;
 const preparations = new Map<string, Set<Preparation>>();
 const closures = new Map<string, Set<() => Promise<void>>>();

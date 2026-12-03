@@ -5,10 +5,14 @@ import { useMobilePlugins } from "./plugins/context";
 import {
   databaseReplacementState,
   subscribeDatabaseReplacement,
+  replicaIntentVersion,
 } from "../services/database-runtime";
 
 export function LocalDatabaseBackground({ database }: { database: string }) {
   const plugins = useMobilePlugins();
+  const intent = useSyncExternalStore(subscribeDatabaseReplacement, () =>
+    replicaIntentVersion(database)
+  );
   const replacement = useSyncExternalStore(subscribeDatabaseReplacement, () =>
     databaseReplacementState(database)
   );
@@ -25,7 +29,7 @@ export function LocalDatabaseBackground({ database }: { database: string }) {
         })
       );
     };
-  }, [database, plugins, replacement.active, replacement.version]);
+  }, [database, plugins, replacement.active, replacement.version, intent]);
   useEffect(() => {
     if (!database || replacement.active) return;
     let disposed = false;

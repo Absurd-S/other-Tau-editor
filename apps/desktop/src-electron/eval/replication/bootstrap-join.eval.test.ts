@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
 import schema from "@tau/db-schema/schema/main.sql?raw";
+import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { replicaMetadataPolicies, type TablePolicy } from "@tau/db-schema/replication";
@@ -38,17 +39,18 @@ it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
     const sql =
       schema +
       ";CREATE TABLE join_commit_parent(id INTEGER PRIMARY KEY);CREATE TABLE join_commit_child(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES join_commit_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TABLE join_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL,wide INTEGER NOT NULL,bytes BLOB NOT NULL);CREATE TABLE join_refs(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER NOT NULL REFERENCES join_facts(id));";
-    const initialize = (file: string, generation: string) => {
+    const initialize = (file: string, generation: string, source = false) => {
       const db = new Database(file);
       db.exec(sql);
-      db.prepare("INSERT INTO library_identity VALUES(1,'library','base',NULL,1)").run();
+      if (source)
+        db.prepare("INSERT INTO library_identity VALUES(1,'library','base',NULL,1)").run();
       db.prepare("INSERT INTO schema_meta VALUES('local_generation',?,1)").run(generation);
       db.prepare("INSERT INTO schema_meta VALUES('main_schema_version',?,1)").run(
         String(SCHEMA_REVISION)
       );
       return db;
     };
-    const sourceDatabase = initialize(join(directory, "source.db"), "source-generation");
+    const sourceDatabase = initialize(join(directory, "source.db"), "source-generation", true);
     sourceDatabase.exec(
       "INSERT INTO home_panel_layout VALUES('edited',0,0,1),('protected',7,0,1);WITH RECURSIVE n(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1024) INSERT INTO home_panel_layout SELECT 'baseline-'||i,i,0,1 FROM n;INSERT INTO join_facts VALUES(2,'first',9007199254740993,x'00FF'),(50,'second',9223372036854775806,x'FE0100');INSERT INTO join_refs(owner)VALUES(2),(50);"
     );
@@ -60,6 +62,7 @@ it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
           : { scope: "local" },
       ])
     );
+    policies.library_identity = libraryIdentityReplicationPolicy;
     const source = await ReplicaStore.open(
       new ReplicaDriver({}, sourceDatabase),
       { source: "library", epoch: "paired", actor: "join-source" },
@@ -91,6 +94,14 @@ it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
       policies: { ...policies, ...replicaMetadataPolicies },
       configurations: {},
       relayToken: relay.token,
+      pairing: JSON.stringify({
+        format: "tau-replica-pairing",
+        version: 1,
+        sourceId: "library",
+        epoch: "paired",
+        profileHash: source.profile.hash,
+        schemaRevision: SCHEMA_REVISION,
+      }),
     };
     const hashes: Record<string, string> = {};
     const digest = async (file: string) => {
@@ -98,10 +109,20 @@ it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
       for await (const chunk of createReadStream(file)) hash.update(chunk);
       return hash.digest("hex");
     };
-    for (const name of ["dirty", "pending", "race", "forged", "faults"]) {
+    for (const name of [
+      "dirty",
+      "pending",
+      "different",
+      "race",
+      "forged",
+      "scope-forged",
+      "faults",
+    ]) {
       const generation = `join-${name}`;
       const db = initialize(join(directory, `${name}.db`), generation);
       if (name === "dirty") db.exec("INSERT INTO home_panel_layout VALUES('keep-original',19,1,2)");
+      if (name === "different")
+        db.exec("INSERT INTO library_identity VALUES(1,'another-library','another-base',NULL,9)");
       if (name === "pending")
         db.exec(
           "INSERT INTO replica_inbox(encoding_id,payload,status)VALUES('old-unconfirmed',x'00FF0100','received')"
@@ -126,9 +147,10 @@ it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
           name: "join-native-validation",
           configureServer(current) {
             current.middlewares.use((request, response, next) => {
-              const match = /^\/replica-native\/(dirty|pending|race|forged|faults)$/.exec(
-                request.url ?? ""
-              );
+              const match =
+                /^\/replica-native\/(dirty|pending|different|race|forged|scope-forged|faults)$/.exec(
+                  request.url ?? ""
+                );
               if (!match) {
                 next();
                 return;
@@ -222,7 +244,7 @@ it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
       await stop();
       await sourceSync.stop();
       await sourceDatabase.backup(join(directory, "final-source.db"));
-      for (const name of ["dirty", "pending"])
+      for (const name of ["dirty", "pending", "different"])
         expect(await digest(join(directory, `${name}.db`))).toBe(hashes[name]);
       const target = new Database(join(directory, "faults.db"), {
         readonly: true,
@@ -260,7 +282,7 @@ it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
         );
         expect(
           target.prepare("SELECT actor_id FROM replica_state WHERE id='main'").pluck().get()
-        ).toBe(fixture.configurations.faults?.actor);
+        ).toBe((result.cases.faults as { registration: { actor: string } }).registration.actor);
       } finally {
         target.close();
       }

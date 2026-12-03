@@ -7,8 +7,41 @@ import {
 import {
   assertMainReplicaRegistration,
   inspectMainReplicaRegistration,
+  observeMainReplicaRegistration,
+  requestMainReplicaRegistrationObservation,
+  type MainReplicaEnrollment,
 } from "@tau/database-replication/main/registration";
+import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
 import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
+
+export async function requestDesktopReplicaRegistration(input: {
+  readonly database: Database.Database;
+  readonly generation: string;
+  readonly enrollment: MainReplicaEnrollment;
+  readonly registrations: ReplicaRegistrations;
+  readonly check: () => void;
+  readonly policies?: (
+    catalog: readonly TableDefinition[]
+  ) => Readonly<Record<string, TablePolicy>>;
+}): Promise<ReplicaRegistration> {
+  input.check();
+  const cookie = input.database.pragma("schema_version", { simple: true });
+  const check = () => {
+    input.check();
+    if (input.database.pragma("schema_version", { simple: true }) !== cookie)
+      throw new Error("REPLICA_PROFILE_CHANGED: 登记期间资料库结构已变化，原材料保留");
+  };
+  const registration = await requestMainReplicaRegistrationObservation(
+    observeMainReplicaRegistration(input.database, input.generation),
+    input.registrations,
+    input.enrollment,
+    input.policies,
+    check
+  );
+  check();
+  assertMainReplicaRegistration(input.database, registration);
+  return registration;
+}
 
 export async function restoreDesktopReplicaRegistration(input: {
   readonly name: string;

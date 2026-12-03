@@ -16,12 +16,16 @@ import {
   type TableDefinition,
 } from "@tau/db-schema/replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { bytesHash } from "@tau/database-replication/transport";
 import { inspectMainReplicaRegistration } from "@tau/database-replication/main/registration";
 import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
-import { restoreDesktopReplicaRegistration } from "../../main/modules/database-replication/registration";
+import {
+  requestDesktopReplicaRegistration,
+  restoreDesktopReplicaRegistration,
+} from "../../main/modules/database-replication/registration";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
@@ -29,6 +33,9 @@ import {
 import {
   ReplicaRegistrations,
   replicaRegistrationKey,
+  replicaGenerationKey,
+  replicaPairing,
+  readReplicaPairing,
 } from "@tau/database-replication/registration";
 import { LocalSecrets } from "../../main/services/local-secrets";
 import { nativeResourcePort } from "./native-resource-port";
@@ -163,6 +170,254 @@ it("并发登记只保留一份actor，重开保留启停意图且迟到恢复�
   expect(retry.actor).toBe(a.actor);
   expect(retry.epoch).toBe(a.epoch);
   expect(retry.enabled).toBe(false);
+});
+
+it("旧登记原密文不改写即可建立代次发现，未知或冲突索引不覆盖原意图", async () => {
+  const f = fixture(),
+    current = f.open();
+  const legacy = {
+    format: "tau-replica-registration",
+    version: 1,
+    sourceId: library.sourceId,
+    generation: library.generation,
+    profileHash: library.profileHash,
+    schemaRevision: library.schemaRevision,
+    actor: "legacy-actor",
+    epoch: "legacy-epoch",
+    providerId: request.providerId,
+    initialization: "create",
+    phase: "requested",
+    enabled: false,
+    intentId: "legacy-intent",
+  };
+  const record = legacy;
+  current.store.set(workspace, owner, replicaRegistrationKey(library), canonicalJson(record));
+  const cipher = () =>
+    current.database().prepare("SELECT key,value FROM secrets ORDER BY key").all();
+  const original = cipher();
+  expect(await current.registrations.readGeneration(library.generation)).toBeUndefined();
+  expect(await current.registrations.request(library, request)).toEqual(record);
+  expect(await current.registrations.readGeneration(library.generation)).toEqual(record);
+  expect(
+    cipher().filter(row => (row as { key: string }).key === replicaRegistrationKey(library))
+  ).toEqual(original);
+  const indexed = cipher();
+  await expect(
+    current.registrations.request({ ...library, sourceId: "another-library" }, request)
+  ).rejects.toThrow("REPLICA_REGISTRATION_MIGRATION_REQUIRED");
+  expect(cipher()).toEqual(indexed);
+  current.store.set(workspace, owner, replicaGenerationKey(library.generation), "{broken");
+  const corrupt = cipher();
+  await expect(current.registrations.readGeneration(library.generation)).rejects.toThrow(
+    "REPLICA_REGISTRATION_CORRUPT"
+  );
+  await expect(current.registrations.read(library)).rejects.toThrow("REPLICA_REGISTRATION_CORRUPT");
+  expect(cipher()).toEqual(corrupt);
+});
+
+it("代次意图中断及登记回执丢失都沿原配对重试，不改已保存actor或重绑其他来源", async () => {
+  const f = fixture(),
+    current = f.open();
+  let fault: "before" | "after" | undefined = "before";
+  const registrations = new ReplicaRegistrations({
+    read: async key => current.store.get(workspace, owner, key),
+    async compare(key, expected, value) {
+      if (key === replicaRegistrationKey(library) && fault === "before")
+        throw new Error("registration unavailable");
+      const applied = current.store.compare(workspace, owner, key, expected, value);
+      if (applied && key === replicaRegistrationKey(library) && fault === "after")
+        throw new Error("registration acknowledgement lost");
+      return applied;
+    },
+  });
+  await expect(registrations.request(library, request)).rejects.toThrow("registration unavailable");
+  await expect(registrations.readGeneration(library.generation)).rejects.toThrow(
+    "REPLICA_REGISTRATION_INCOMPLETE"
+  );
+  await expect(registrations.request({ ...library, sourceId: "other" }, request)).rejects.toThrow(
+    "REPLICA_REGISTRATION_MIGRATION_REQUIRED"
+  );
+  fault = "after";
+  await expect(registrations.request(library, request)).rejects.toThrow(
+    "registration acknowledgement lost"
+  );
+  const saved = await registrations.readGeneration(library.generation);
+  if (!saved) throw new Error("lost acknowledgement removed registration");
+  fault = undefined;
+  current.store.close();
+  const reopened = f.open();
+  expect(await reopened.registrations.request(library, request)).toEqual(saved);
+  expect(await reopened.registrations.readGeneration(library.generation)).toEqual(saved);
+  const competing = await Promise.allSettled([
+    reopened.registrations.request({ ...library, sourceId: "changed" }, request),
+    reopened.registrations.update(saved, { enabled: false }),
+  ]);
+  expect(competing[0]).toMatchObject({
+    status: "rejected",
+    reason: { message: expect.stringContaining("REPLICA_REGISTRATION_MIGRATION_REQUIRED") },
+  });
+  expect(competing[1]).toMatchObject({ status: "fulfilled", value: { enabled: false } });
+  const paused = await reopened.registrations.readGeneration(library.generation);
+  expect(paused?.actor).toBe(saved.actor);
+  expect(paused?.epoch).toBe(saved.epoch);
+});
+
+it("配对格式只携带已就绪来源，未知材料拒绝且重读往返保持同一身份", async () => {
+  const current = fixture().open(),
+    requested = await current.registrations.request(library, request);
+  expect(() => replicaPairing(requested)).toThrow("REPLICA_PAIRING_NOT_READY");
+  const active = await current.registrations.update(requested, { phase: "active" });
+  const pairing = readReplicaPairing(replicaPairing(active));
+  expect(pairing).toEqual({
+    format: "tau-replica-pairing",
+    version: 1,
+    sourceId: active.sourceId,
+    epoch: active.epoch,
+    profileHash: library.profileHash,
+    schemaRevision: library.schemaRevision,
+  });
+  expect(readReplicaPairing(canonicalJson(pairing))).toEqual(pairing);
+  for (const invalid of [
+    "not-json",
+    canonicalJson({ ...pairing, credential: "unexpected" }),
+    canonicalJson({ ...pairing, version: 2 }),
+    canonicalJson({ ...pairing, sourceId: "" }),
+    " ".repeat(4097),
+  ])
+    expect(() => readReplicaPairing(invalid)).toThrow("REPLICA_PAIRING_INVALID");
+});
+
+it("空桌面目标沿普通配对登记原子取得来源身份，原基线与后续增量分别保留", async () => {
+  const f = fixture(),
+    secrets = f.open(),
+    db = new Database(join(f.directory, "pair-source.db")),
+    target = new Database(join(f.directory, "pair-target.db"));
+  db.exec(MAIN_SQL);
+  target.exec(MAIN_SQL);
+  db.exec(
+    "INSERT INTO library_identity VALUES(1,'paired-source','paired-base',NULL,11);INSERT INTO home_panel_layout VALUES('original',7,0,1),('edited',2,0,1)"
+  );
+  const policies: Record<string, TablePolicy> = Object.fromEntries(
+    readReplicationCatalog(db).map(table => [table.name, { scope: "local" }])
+  );
+  policies.library_identity = libraryIdentityReplicationPolicy;
+  policies.home_panel_layout = {};
+  const enroll = (
+    database: Database.Database,
+    generation: string,
+    enrollment: Parameters<typeof requestDesktopReplicaRegistration>[0]["enrollment"],
+    select?: () => Record<string, TablePolicy>
+  ) =>
+    requestDesktopReplicaRegistration({
+      database,
+      generation,
+      enrollment,
+      registrations: secrets.registrations,
+      check: () => undefined,
+      policies: select,
+    });
+  const sourceIntent = await enroll(
+    db,
+    "pair-left",
+    { initialization: "create", providerId: request.providerId },
+    () => policies
+  );
+  const relay = await startLocalReplicaRelay({ database: join(f.directory, "pair-relay.db") });
+  relays.push(relay);
+  const host = new DesktopReplicaHost(() => undefined),
+    right = new DesktopReplicaHost(() => undefined);
+  hosts.push({ host, name: "source.db" }, { host: right, name: "target.db" });
+  const restore = (
+    database: Database.Database,
+    generation: string,
+    name: string,
+    instance: DesktopReplicaHost
+  ) =>
+    restoreDesktopReplicaRegistration({
+      name,
+      database,
+      generation,
+      registrations: secrets.registrations,
+      host: instance,
+      resourceDirectory: join(f.directory, "resources"),
+      assertCurrentSchema: () => undefined,
+      policies: () => policies,
+      provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
+    });
+  try {
+    await restore(db, "pair-left", "source.db", host);
+    await host.open("source.db", db, { databaseName: "source.db", connectionId: "pair-source" });
+    await host.start("source.db");
+    const active = await secrets.registrations.read(sourceIntent);
+    if (!active) throw new Error("source intent disappeared");
+    const enrollment = {
+      initialization: "join" as const,
+      providerId: request.providerId,
+      pairing: replicaPairing(active),
+    };
+    const untouched = target.serialize();
+    await expect(enroll(target, "pair-right", enrollment)).rejects.toBeInstanceOf(
+      MainReplicationNotReady
+    );
+    expect(target.serialize()).toEqual(untouched);
+    expect(await secrets.registrations.readGeneration("pair-right")).toBeUndefined();
+    await expect(
+      enroll(
+        target,
+        "pair-right",
+        {
+          ...enrollment,
+          pairing: canonicalJson({
+            ...readReplicaPairing(enrollment.pairing),
+            profileHash: "0".repeat(64),
+          }),
+        },
+        () => policies
+      )
+    ).rejects.toThrow("REPLICA_PROFILE_CHANGED");
+    expect(await secrets.registrations.readGeneration("pair-right")).toBeUndefined();
+    expect(target.serialize()).toEqual(untouched);
+    const joining = await enroll(target, "pair-right", enrollment, () => policies);
+    expect(target.prepare("SELECT * FROM library_identity").all()).toEqual([]);
+    expect(await secrets.registrations.readGeneration("pair-right")).toEqual(joining);
+    await restore(target, "pair-right", "target.db", right);
+    const managed = await right.open("target.db", target, {
+      databaseName: "target.db",
+      connectionId: "pair-target",
+    });
+    await right.start("target.db");
+    const beforeIdempotentRequest = target.serialize();
+    const repeated = await enroll(managed, "pair-right", enrollment, () => policies);
+    expect(repeated.actor).toBe(joining.actor);
+    expect(target.serialize()).toEqual(beforeIdempotentRequest);
+    expect(target.prepare("SELECT * FROM library_identity").all()).toEqual(
+      db.prepare("SELECT * FROM library_identity").all()
+    );
+    managed.prepare("UPDATE home_panel_layout SET hidden=1 WHERE panel_id='edited'").run();
+    await right.start("target.db");
+    await host.start("source.db");
+    await right.start("target.db");
+    for (const database of [db, target]) {
+      expect(
+        database
+          .prepare("SELECT panel_id,sort,hidden FROM home_panel_layout ORDER BY panel_id")
+          .all()
+      ).toEqual([
+        { panel_id: "edited", sort: 2n, hidden: 1n },
+        { panel_id: "original", sort: 7n, hidden: 0n },
+      ]);
+      expect(
+        database.prepare("SELECT source_id,baseline_id,create_time FROM library_identity").get()
+      ).toEqual({ source_id: "paired-source", baseline_id: "paired-base", create_time: 11n });
+    }
+    const confirmed = await secrets.registrations.readGeneration("pair-right");
+    expect(confirmed).toMatchObject({ actor: joining.actor, epoch: active.epoch, phase: "active" });
+  } finally {
+    await right.close("target.db");
+    await host.close("source.db");
+    if (target.open) target.close();
+    if (db.open) db.close();
+  }
 });
 
 it("实际基线确认失败可沿原身份重开，暂停与冷重开只发送新增事实", async () => {
@@ -385,6 +640,21 @@ it("实际基线确认失败可沿原身份重开，暂停与冷重开只发送�
 });
 
 it("普通主库门禁、旧队列缺登记和active基线缺失均在恢复前拒绝且不改写材料", async () => {
+  const oldCapture = new Database(":memory:");
+  try {
+    oldCapture.exec(MAIN_SQL);
+    oldCapture.exec(
+      "INSERT INTO library_identity VALUES(1,'capture-only','original',NULL,1);INSERT INTO replica_capture_state VALUES('main','{}',0)"
+    );
+    const original = oldCapture.serialize();
+    await expect(
+      inspectMainReplicaRegistration(oldCapture, "capture-local", fixture().open().registrations)
+    ).rejects.toThrow("REPLICA_REGISTRATION_MIGRATION_REQUIRED");
+    expect(oldCapture.serialize()).toEqual(original);
+  } finally {
+    oldCapture.close();
+  }
+
   const f = fixture(),
     secrets = f.open(),
     database = new Database(":memory:");
@@ -697,8 +967,10 @@ it.runIf(!!process.env.TAU_MOBILE_REGISTRATION_LIBRARY)(
         enabled: true,
         intentId: randomUUID(),
       });
+      if (!raw.sourceId) throw new Error("isolated source lacks its original identity");
+      const savedKey = replicaRegistrationKey({ sourceId: raw.sourceId, generation });
       const registrations = new ReplicaRegistrations({
-        read: async () => value,
+        read: async key => (key === savedKey ? value : undefined),
         compare: async () => {
           throw new Error("readonly observation attempted a registration write");
         },
