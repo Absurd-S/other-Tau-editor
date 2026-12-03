@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::database::MainConnection;
 use crate::plugin_files::{encode_chunk, CHUNK_BYTES};
 
 fn failure(error: impl std::fmt::Display) -> String {
@@ -310,8 +311,9 @@ struct Journal {
 }
 
 impl Store {
-    pub fn connection(&self) -> Result<Connection, String> {
-        Connection::open(self.root.join(&self.database)).map_err(failure)
+    pub fn connection(&self) -> Result<MainConnection, String> {
+        let path = crate::setting::resolve_database_path_at(&self.root, &self.database)?;
+        MainConnection::open_existing(path).map_err(failure)
     }
     pub fn directory(&self) -> Result<PathBuf, String> {
         session_dir(&self.root, &self.database)
@@ -716,6 +718,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
     struct Fixture(Store);
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -723,20 +726,83 @@ mod tests {
         }
     }
     fn fixture() -> Fixture {
+        fixture_with_capture(false)
+    }
+    fn fixture_with_capture(capture: bool) -> Fixture {
         let root = std::env::temp_dir().join(format!("ai-store-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let store = Store {
             root,
             database: "data.db".into(),
         };
-        store.connection().unwrap().execute_batch("CREATE TABLE chat_session(id TEXT PRIMARY KEY,scope TEXT NOT NULL,domain_ref TEXT,session_file TEXT NOT NULL,cwd TEXT NOT NULL DEFAULT '',title TEXT NOT NULL DEFAULT '',title_dirty INTEGER NOT NULL DEFAULT 0,group_id INTEGER,order_num INTEGER,archived INTEGER NOT NULL DEFAULT 0,source TEXT NOT NULL DEFAULT 'desktop',message_count INTEGER NOT NULL DEFAULT 0,create_time INTEGER NOT NULL,update_time INTEGER NOT NULL);").unwrap();
+        Connection::open(store.root.join(&store.database))
+            .unwrap()
+            .execute_batch(include_str!(
+                "../../../../../packages/db-schema/schema/main.sql"
+            ))
+            .unwrap();
+        if capture {
+            let mut db = store.connection().unwrap();
+            db.execute_batch("INSERT INTO library_identity VALUES(1,'source','baseline',NULL,1);
+                INSERT INTO schema_meta VALUES('local_generation','generation',1);
+                CREATE TABLE ai_capture_fault(mode TEXT);
+                CREATE TABLE ai_capture_commit_fault(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES chat_group(id) DEFERRABLE INITIALLY DEFERRED);
+                CREATE TRIGGER fail_ai_capture BEFORE INSERT ON replica_capture_parts WHEN EXISTS(SELECT 1 FROM ai_capture_fault WHERE mode='capture') BEGIN SELECT RAISE(ABORT,'ai capture fault');END;
+                CREATE TRIGGER fail_ai_commit AFTER INSERT ON replica_capture_parts WHEN EXISTS(SELECT 1 FROM ai_capture_fault WHERE mode='commit') BEGIN INSERT INTO ai_capture_commit_fault VALUES(1,-1);END;").unwrap();
+            crate::database::capture::configure(
+                &mut db,
+                &crate::database::capture::CaptureConfiguration {
+                    source_id: "source".into(),
+                    generation: "generation".into(),
+                    epoch: "epoch".into(),
+                    actor: "native".into(),
+                    profile_hash: "a".repeat(64),
+                    tables: vec!["chat_session".into()],
+                },
+            )
+            .unwrap();
+        }
         store.create(CreateSession{id:"session-1".into(),scope:"main-chat".into(),domain_ref:None,title:Some("验证会话".into()),cwd:None,header:json!({"type":"session","version":3,"id":"session-1","timestamp":"2026-10-29T00:00:00Z","cwd":""})}).unwrap();
         Fixture(store)
     }
+    fn captured(store: &Store) -> Vec<Vec<u8>> {
+        let db = store.connection().unwrap();
+        let mut batches = std::collections::BTreeMap::<i64, Vec<u8>>::new();
+        let mut statement = db
+            .prepare("SELECT batch_id,bytes FROM replica_capture_parts ORDER BY batch_id,part")
+            .unwrap();
+        for part in statement
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .unwrap()
+        {
+            let (id, bytes) = part.unwrap();
+            batches.entry(id).or_default().extend(bytes);
+        }
+        batches.into_values().collect()
+    }
+    fn replay_catalog(store: &Store) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        for bytes in captured(store) {
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            db.apply_strm(&mut bytes.as_slice(), None::<fn(&str) -> bool>, |_, _| {
+                rusqlite::session::ConflictAction::SQLITE_CHANGESET_ABORT
+            })
+            .unwrap();
+            db.execute_batch("COMMIT").unwrap();
+        }
+        db
+    }
     #[test]
     fn real_sqlite_session_cas_idempotency_and_branch_count() {
-        let fixture = fixture();
+        let fixture = fixture_with_capture(true);
         let store = &fixture.0;
+        assert_eq!(captured(store).len(), 1);
         let first = store.info("session-1").unwrap();
         let user = json!({"type":"message","id":"user-1","parentId":null,"timestamp":"2026-10-29T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"中文问题"}]}});
         let request = || CommitSession {
@@ -747,7 +813,10 @@ mod tests {
         };
         let second = store.commit(request()).unwrap();
         assert_eq!(second.row["messageCount"], 1);
+        let after_commit = captured(store);
+        assert_eq!(after_commit.len(), 2);
         assert_eq!(store.commit(request()).unwrap().revision, second.revision);
+        assert_eq!(captured(store), after_commit);
         assert!(store
             .commit(CommitSession {
                 session_id: "session-1".into(),
@@ -776,11 +845,33 @@ mod tests {
         assert!(store
             .patch("session-1", "old", json!({"title":"不应修改"}))
             .is_err());
+        store
+            .patch(
+                "session-1",
+                &third.revision,
+                json!({"title":"保留分支","archived":true}),
+            )
+            .unwrap();
+        let target = replay_catalog(store);
+        let row = target
+            .query_row(
+                "SELECT title,archived,message_count FROM chat_session WHERE id='session-1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row, ("保留分支".into(), 1, 0));
         assert_eq!(store.sync_files().unwrap().len(), 1);
     }
     #[test]
     fn recovery_finishes_catalog_write_after_file_was_committed() {
-        let fixture = fixture();
+        let fixture = fixture_with_capture(true);
         let store = &fixture.0;
         let before = store.info("session-1").unwrap();
         let target = store.path(&before.row).unwrap();
@@ -815,12 +906,68 @@ mod tests {
         assert_eq!(store.row("session-1").unwrap()["messageCount"], 0);
         store.recover().unwrap();
         assert_eq!(store.row("session-1").unwrap()["messageCount"], 1);
+        let recovered = captured(store);
+        assert_eq!(recovered.len(), 2);
         store.recover().unwrap();
+        assert_eq!(captured(store), recovered);
         assert_eq!(entries(&target).unwrap().len(), 2);
     }
     #[test]
+    fn failed_capture_or_commit_keeps_file_journal_and_retries_without_duplicate_catalog_events() {
+        // 文件已落位而目录事务失败时，原日志必须能补齐捕获，不能只恢复目录裸写。
+        for (mode, expected) in [
+            ("capture", "ai capture fault"),
+            ("commit", "FOREIGN KEY constraint failed"),
+        ] {
+            let fixture = fixture_with_capture(true);
+            let store = &fixture.0;
+            let first = store.info("session-1").unwrap();
+            let target = store.path(&first.row).unwrap();
+            let original = fs::read(&target).unwrap();
+            let queue = captured(store);
+            store
+                .connection()
+                .unwrap()
+                .execute("INSERT INTO ai_capture_fault VALUES(?1)", [mode])
+                .unwrap();
+            let message = json!({"type":"message","id":"retry-user","parentId":null,"timestamp":"2026-10-29T00:00:00Z","message":{"role":"user","content":"保留原输入"}});
+            let request = || CommitSession {
+                session_id: "session-1".into(),
+                operation_id: "retry-operation".into(),
+                expected_revision: first.revision.clone(),
+                entries: vec![message.clone()],
+            };
+            assert!(store.commit(request()).unwrap_err().contains(expected));
+            assert_eq!(store.row("session-1").unwrap(), first.row);
+            assert_eq!(captured(store), queue);
+            let committed_file = fs::read(&target).unwrap();
+            assert!(committed_file.starts_with(&original));
+            assert_eq!(entries(&target).unwrap()[1], message);
+            assert!(fs::read_dir(store.journal_dir()).unwrap().any(|entry| entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "json")));
+            store
+                .connection()
+                .unwrap()
+                .execute("DELETE FROM ai_capture_fault", [])
+                .unwrap();
+            store.recover().unwrap();
+            assert_eq!(store.row("session-1").unwrap()["messageCount"], 1);
+            let recovered = captured(store);
+            assert_eq!(recovered.len(), queue.len() + 1);
+            let revision = store.info("session-1").unwrap().revision;
+            store.recover().unwrap();
+            assert_eq!(store.commit(request()).unwrap().revision, revision);
+            assert_eq!(captured(store), recovered);
+            assert_eq!(fs::read(&target).unwrap(), committed_file);
+            assert!(fs::read_dir(store.journal_dir()).unwrap().next().is_none());
+        }
+    }
+    #[test]
     fn missing_files_do_not_become_empty_sync_manifests_and_delete_is_backed_up() {
-        let fixture = fixture();
+        let fixture = fixture_with_capture(true);
         let store = &fixture.0;
         let info = store.info("session-1").unwrap();
         let target = store.path(&info.row).unwrap();
@@ -829,6 +976,14 @@ mod tests {
         fs::rename(target.with_extension("saved"), &target).unwrap();
         store.remove("session-1", &info.revision).unwrap();
         assert!(store.row("session-1").is_err());
+        let target_catalog = replay_catalog(store);
+        assert_eq!(
+            target_catalog
+                .query_row("SELECT count(*) FROM chat_session", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
         assert_eq!(
             fs::read_dir(store.root.join("backup/ai-sessions"))
                 .unwrap()

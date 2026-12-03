@@ -4,6 +4,9 @@ use super::*;
 struct Fixture(PathBuf, PublishRequest);
 impl Fixture {
     fn new() -> Self {
+        Self::with_tables(vec!["home_panel_layout".into()])
+    }
+    fn with_tables(tables: Vec<String>) -> Self {
         let root =
             std::env::temp_dir().join(format!("tau-mobile-publication-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
@@ -18,7 +21,7 @@ impl Fixture {
             epoch: "epoch".into(),
             actor: "mobile".into(),
             profile_hash: "b".repeat(64),
-            tables: vec!["home_panel_layout".into()],
+            tables,
         };
         let mut db = replica_library::prepare(&root, &candidate).unwrap();
         db.execute_batch("INSERT INTO library_identity VALUES(1,'source','baseline',NULL,1)")
@@ -58,6 +61,65 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[test]
+fn ordinary_ai_catalog_uses_published_main_and_preserves_shadow_file_and_old_queue() {
+    use crate::ai::store::{CreateSession, Store};
+    let fixture = Fixture::with_tables(vec!["chat_session".into(), "home_panel_layout".into()]);
+    publish(&fixture.0, &fixture.1).unwrap();
+    let shadow = fixture.0.join("paired.db");
+    fs::write(&shadow, b"unrelated original bytes").unwrap();
+    let store = Store {
+        root: fixture.0.clone(),
+        database: "paired.db".into(),
+    };
+    let db = store.connection().unwrap();
+    let queued: Vec<u8> = db
+        .query_row(
+            "SELECT payload FROM replica_events WHERE id='unconfirmed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let before: i64 = db
+        .query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    store.create(CreateSession {id:"pdf-session".into(),scope:"pdf-chat".into(),domain_ref:Some("7".into()),title:Some("PDF 对话".into()),cwd:None,header:serde_json::json!({"type":"session","version":3,"id":"pdf-session","timestamp":"2026-12-03T00:00:00Z","cwd":""})}).unwrap();
+    assert_eq!(store.row("pdf-session").unwrap()["scope"], "pdf-chat");
+    let (scope, owner): (String, String) = db
+        .query_row(
+            "SELECT scope,domain_ref FROM chat_session WHERE id='pdf-session'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((scope.as_str(), owner.as_str()), ("pdf-chat", "7"));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        before + 1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT payload FROM replica_events WHERE id='unconfirmed'",
+            [],
+            |row| row.get::<_, Vec<u8>>(0)
+        )
+        .unwrap(),
+        queued
+    );
+    assert_eq!(fs::read(shadow).unwrap(), b"unrelated original bytes");
+    let missing = Store {
+        root: fixture.0.clone(),
+        database: "missing.db".into(),
+    };
+    assert!(missing.connection().is_err());
+    assert!(!fixture.0.join("missing.db").exists());
 }
 
 #[test]

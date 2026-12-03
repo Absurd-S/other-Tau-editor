@@ -61,6 +61,7 @@ mod flashcard;
 mod home_stats;
 mod index_db;
 mod main_connection;
+pub(crate) use main_connection::MainConnection;
 mod migrator;
 mod plugin_app;
 mod query_database_migration;
