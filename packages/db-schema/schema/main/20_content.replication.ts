@@ -15,7 +15,30 @@ export const dataTableReplicationPolicy = {
 
 export default {
   chat_group: { policy: {} },
-  chat_session: { pending: ["会话 JSONL 权威日志、类型化来源及本机路径尚未接线"] },
+  chat_session: {
+    pending: ["会话 JSONL 完整生产者与接收、类型化来源及本机路径尚未闭环"],
+  },
+  chat_session_records: {
+    policy: {
+      identity: "natural",
+      appendOnly: true,
+      references: [
+        {
+          columns: ["session_id"],
+          targetTable: "chat_session",
+          targetColumns: ["id"],
+          required: false,
+        },
+      ],
+      codecs: { material: "session-record@1" },
+      codecReferences: {
+        material: [
+          { targetTable: "resource_blobs", required: true },
+          { targetTable: "chat_session_records", required: true },
+        ],
+      },
+    },
+  },
   content_links: { pending: ["无向边的全局规范化与本机端点顺序尚未接线"] },
   data_tables: {
     policy: dataTableReplicationPolicy,

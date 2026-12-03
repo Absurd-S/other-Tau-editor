@@ -4,6 +4,7 @@ import { createHistoryResourceAdmission } from "./replica-history-resources";
 import { tableReplicaCodec } from "./replica-table";
 import { resourceSourceReplicaCodec } from "./replica-resource-source";
 import { inlineNotesReplicaCodec, resourceJsonReplicaCodec } from "./replica-inline-notes";
+import { sessionRecordReplicaCodec } from "./replica-session-log";
 export { resourceSourceReplicaCodec } from "./replica-resource-source";
 export { tableReplicaCodec } from "./replica-table";
 import diff from "fast-diff";
@@ -498,6 +499,7 @@ export const setReplicaCodec: ReplicaValueCodec = {
 };
 
 export const standardReplicaCodecs: ReplicaCodecs = {
+  "session-record@1": sessionRecordReplicaCodec,
   "resource-source@1": resourceSourceReplicaCodec,
   "inline-notes@1": inlineNotesReplicaCodec(recordListReplicaCodec),
   "area-capture@1": resourceJsonReplicaCodec([{ path: "captureUrl", kind: "image" }]),

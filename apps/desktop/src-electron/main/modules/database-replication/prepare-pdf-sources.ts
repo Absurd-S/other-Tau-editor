@@ -5,7 +5,13 @@ import {
   readSqlValue,
 } from "@tau/db-schema/replication";
 import { RecoveryRowStore } from "./recovery-rows";
-import { prepareReplicaFileSource } from "./resource-source";
+import { prepareReplicaFileSource, prepareReplicaBytes } from "./resource-source";
+import { open } from "node:fs/promises";
+import { constants, lstatSync, type BigIntStats } from "node:fs";
+import { chatSessionDirOfDb, resolveSessionFile } from "../pi-session-paths";
+import { prepareSessionLog } from "@tau/database-replication/main/session-log";
+import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
+import { canonicalJson } from "@tau/db-schema/replication";
 import { quoteIdentifier } from "@tau/database-replication/catalog";
 import pendingBookmarks from "@tau/db-schema/src/replication/pdf-bookmarks-pending.sql?raw";
 import annotationPage from "@tau/db-schema/src/replication/pdf-annotations-page.sql?raw";
@@ -38,6 +44,127 @@ function preparationCheck(db: Database.Database, source: string, scope: () => vo
     if (db.prepare("SELECT source_id FROM library_identity WHERE id=1").pluck().get() !== source)
       throw new Error("PDF 资源来源已变化，原资料保留");
   };
+}
+
+const fileFingerprint = (info: BigIntStats) =>
+  [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String).join(":");
+
+export async function prepareLegacyPdfSessionLogs(
+  db: Database.Database,
+  input: Parameters<typeof prepareReplicaFileSource>[1] & { readonly source: string }
+): Promise<{ prepared: number }> {
+  if (db.inTransaction) throw new Error("会话文件准备不能持有业务写锁");
+  const directory = chatSessionDirOfDb(db);
+  if (!directory) throw new Error("会话文件所属库没有持久目录");
+  const check = preparationCheck(db, input.source, input.check);
+  const rows = new RecoveryRowStore(db, input.source, new Set(["chat_session"]));
+  let after: string | null = null,
+    prepared = 0;
+  while (true) {
+    check();
+    const page = db
+      .prepare(`SELECT CAST(id AS BLOB) id,CAST(session_file AS BLOB) file,
+      typeof(id)<>'text' OR typeof(session_file)<>'text' invalid,
+      NOT EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=chat_session.domain_ref) orphan
+      FROM chat_session WHERE scope='pdf-chat' AND (? IS NULL OR id>?) ORDER BY id LIMIT 16`)
+      .all(after, after) as { id: Buffer; file: Buffer; invalid: number; orphan: number }[];
+    if (!page.length) return { prepared };
+    for (const row of page) {
+      check();
+      if (row.invalid || row.orphan) throw new Error("PDF会话来源或拥有者无效，原资料保留");
+      const decode = (bytes: Uint8Array) =>
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      const id = decode(row.id),
+        path = resolveSessionFile(directory, decode(row.file));
+      const ref = { table: "chat_session", key: [id] };
+      const { fingerprint, original } = db.transaction(() => {
+        check();
+        const current = db
+          .prepare(
+            "SELECT CAST(session_file AS BLOB) FROM chat_session WHERE id=? AND scope='pdf-chat' AND EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=chat_session.domain_ref)"
+          )
+          .pluck()
+          .get(id);
+        if (!(current instanceof Uint8Array) || !Buffer.from(current).equals(row.file))
+          throw new Error("会话目录已变化，请重试");
+        return {
+          fingerprint: rows.fingerprint(ref),
+          original: db
+            .prepare("SELECT id,material FROM chat_session_records WHERE session_id=?")
+            .all(id) as { id: string; material: string }[],
+        };
+      })();
+      const before = Object.fromEntries(
+        original.map(record => [record.id, JSON.parse(record.material)])
+      );
+      readSessionLog(before);
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      let bytes: Buffer, witness: string;
+      try {
+        const info = await file.stat({ bigint: true });
+        if (!info.isFile()) throw new Error("会话来源不是普通文件，原资料保留");
+        witness = fileFingerprint(info);
+        bytes = await file.readFile();
+        if (fileFingerprint(await file.stat({ bigint: true })) !== witness)
+          throw new Error("会话文件读取期间已变化，请重试");
+      } finally {
+        await file.close();
+      }
+      const current = () => {
+        check();
+        if (
+          (db.inTransaction
+            ? rows.fingerprint(ref)
+            : db.transaction(() => rows.fingerprint(ref))()) !== fingerprint ||
+          fileFingerprint(lstatSync(path, { bigint: true })) !== witness
+        )
+          throw new Error("会话准备期间原行或文件已变化，原资料保留");
+      };
+      const access = { ...input, check: current };
+      const value = readSessionLog(
+        JSON.parse(
+          await prepareSessionLog(id, bytes, canonicalJson(before), {
+            original: () => prepareReplicaBytes(bytes, access),
+            bytes: bytes => prepareReplicaBytes(bytes, access),
+            resource: reference => prepareReplicaFileSource(reference, access),
+            check: current,
+          })
+        )
+      );
+      const inserted = db.transaction(() => {
+        current();
+        let count = 0;
+        for (const [key, material] of Object.entries(value)) {
+          for (const reference of [material.blob, ...Object.values(material.assets)])
+            if (
+              !db
+                .prepare("SELECT 1 FROM resource_blobs WHERE id=?")
+                .get(resourceReferenceId(reference))
+            )
+              throw new Error("会话原件或附件资源清单缺失，原文件保留");
+          const text = canonicalJson(material satisfies SessionLogRecord);
+          const known = db
+            .prepare("SELECT session_id,material FROM chat_session_records WHERE id=?")
+            .get(key) as { session_id: string; material: string } | undefined;
+          if (known) {
+            if (known.session_id !== id || known.material !== text)
+              throw new Error("会话日志不可变材料存在矛盾");
+          } else {
+            db.prepare("INSERT INTO chat_session_records(id,session_id,material)VALUES(?,?,?)").run(
+              key,
+              id,
+              text
+            );
+            count++;
+          }
+        }
+        return count;
+      })();
+      prepared += inserted;
+      after = id;
+      await setImmediate();
+    }
+  }
 }
 
 export async function prepareLegacyPdfAnnotations(

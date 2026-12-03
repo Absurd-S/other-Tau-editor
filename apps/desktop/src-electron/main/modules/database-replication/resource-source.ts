@@ -4,6 +4,29 @@ import { randomUUID } from "node:crypto";
 import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
 import type { ReplicaResourceFiles } from "./resource-files";
 
+export async function prepareReplicaBytes(
+  bytes: Uint8Array,
+  input: Pick<Parameters<typeof prepareReplicaFileSource>[1], "directory" | "files" | "check">
+): Promise<string> {
+  input.check();
+  await mkdir(input.directory, { recursive: true });
+  const info = await lstat(input.directory);
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("资源暂存目录不是普通目录");
+  const path = join(input.directory, `.resource-input-${randomUUID()}.tmp`);
+  const file = await open(path, "wx", 0o600);
+  try {
+    input.check();
+    await file.writeFile(bytes);
+    await file.sync();
+    await file.close();
+    input.check();
+    return await input.files.importFile(path, input.check);
+  } finally {
+    await file.close().catch(() => undefined);
+    await rm(path, { force: true });
+  }
+}
+
 /** 文件来源先保全原字节，再交业务事务保存规范引用。 */
 export async function prepareReplicaFileSource(
   reference: string,

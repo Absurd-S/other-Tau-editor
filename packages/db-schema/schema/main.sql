@@ -555,6 +555,13 @@ CREATE TABLE IF NOT EXISTS chat_session (
         create_time INTEGER NOT NULL,
         update_time INTEGER NOT NULL
       );
+-- 会话日志原件与逐条记录按内容寻址；目录删除不物理删除历史材料。
+CREATE TABLE IF NOT EXISTS chat_session_records (
+        id TEXT PRIMARY KEY NOT NULL,
+        session_id TEXT NOT NULL,
+        material TEXT NOT NULL
+      );
+CREATE INDEX IF NOT EXISTS idx_chat_session_records_session ON chat_session_records(session_id,id);
 -- 正文之间的显式连接（无向边，一行一条；content_id 规范化为较小一侧）。
 -- 连接绑定 contents.id：共用同一份正文的身份（卡片、文章、项目文档、日记，及从卡片创建
 -- 而共用正文的项目文档）共享同一组连接。任一侧正文删除（引用计数归零）时整条边释放。

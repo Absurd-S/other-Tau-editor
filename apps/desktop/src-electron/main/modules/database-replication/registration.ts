@@ -19,6 +19,7 @@ import {
   prepareLegacyPdfAnnotations,
   prepareLegacyPdfBookmarks,
   prepareLegacyPdfSources,
+  prepareLegacyPdfSessionLogs,
 } from "./prepare-pdf-sources";
 import { replicaFilePreparation } from "../content-runtime/file-source-input";
 import { pdfAnnotationPreparation } from "../content-runtime/annotation-input";
@@ -77,6 +78,17 @@ export async function requestDesktopReplicaRegistration(input: {
       await prepareLegacyPdfAnnotations(database, {
         source: observation.sourceId,
         access: pdfAnnotationPreparation(input.database, check),
+      });
+    if (
+      policies.chat_session_records &&
+      policies.chat_session &&
+      (policies.chat_session_records.scope ?? "fact") === "fact" &&
+      (policies.chat_session.scope ?? "fact") === "fact" &&
+      database.prepare("SELECT 1 FROM chat_session WHERE scope='pdf-chat' LIMIT 1").get()
+    )
+      await prepareLegacyPdfSessionLogs(database, {
+        ...replicaFilePreparation(input.database, check),
+        source: observation.sourceId,
       });
   }
   const registration = await requestMainReplicaRegistrationObservation(

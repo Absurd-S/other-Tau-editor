@@ -817,6 +817,16 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `create_time`   | `INTEGER NOT NULL`                |
 | `update_time`   | `INTEGER NOT NULL`                |
 
+### `chat_session_records`
+
+会话原始文件、文件头和逐条记录的不可变材料索引；`material` 保存原字节与附件的规范资源引用及内部历史引用，目录删除后仍保留历史材料。
+
+| 字段         | SQLite 定义                 |
+| ------------ | --------------------------- |
+| `id`         | `TEXT PRIMARY KEY NOT NULL` |
+| `session_id` | `TEXT NOT NULL`             |
+| `material`   | `TEXT NOT NULL`             |
+
 ### `content_links`
 
 正文之间的显式连接（无向边，一行一条；`content_id` 恒为较小一侧）。连接绑定 `contents.id`，共用同一份正文的身份（卡片、文章、项目文档、日记及其投影）共享同一组连接。

@@ -35,7 +35,8 @@ import {
   existsSync,
   renameSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, relative, isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
@@ -50,7 +51,7 @@ import {
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { readReplicationCatalog, quoteIdentifier } from "@tau/database-replication/catalog";
 import { bytesHash } from "@tau/database-replication/transport";
 import {
   inspectMainReplicaRegistration,
@@ -90,6 +91,12 @@ import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
+import { prepareLegacyPdfSessionLogs } from "../../main/modules/database-replication/prepare-pdf-sources";
+import { resourceReferenceId } from "@tau/db-schema/replication";
+import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
+import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { resolveSessionFile } from "../../main/modules/pi-session-paths";
 
 const stores: LocalSecrets[] = [],
   directories: string[] = [];
@@ -161,6 +168,320 @@ function fixture(persistent?: string) {
     },
   };
 }
+
+it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试与后继追加不改写旧材料", async () => {
+  const f = fixture(),
+    secrets = f.open(),
+    db = new Database(join(f.directory, "pdf-log.db"));
+  try {
+    db.exec(MAIN_SQL);
+    db.exec(
+      "INSERT INTO library_identity VALUES(1,'pdf-log-source','base',NULL,1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1);INSERT INTO chat_session(id,scope,domain_ref,session_file,cwd,create_time,update_time)VALUES('pdf-session','pdf-chat','7','session.jsonl','/original/workspace',1,2)"
+    );
+    sourceHost.databases.set("pdf-log.db", db);
+    const directory = join(f.directory, "sessions", "pdf-log"),
+      path = join(directory, "session.jsonl");
+    mkdirSync(directory, { recursive: true });
+    mkdirSync(join(f.directory, "resources"), { recursive: true });
+    const attachment = join(f.directory, "resources", "original.bin"),
+      attachmentBytes = Buffer.from([0, 255, 128, 9]);
+    writeFileSync(attachment, attachmentBytes);
+    const header =
+      '{"type":"session","version":3,"id":"pdf-session","timestamp":"2026-12-03T00:00:00Z","cwd":"/original/workspace"}';
+    const user =
+      '{"type":"message","id":"user-1","parentId":null,"timestamp":"2026-12-03T00:00:01Z","message":{"role":"user","content":"原始问题"}}';
+    const display = JSON.stringify({
+      type: "custom",
+      customType: "desktop-display",
+      id: "display-1",
+      parentId: "user-1",
+      timestamp: "2026-12-03T00:00:02Z",
+      data: {
+        inputId: "external-input-id",
+        modelText: "原始问题",
+        content: [{ type: "file", file: attachment, fileName: "original.bin" }],
+      },
+    });
+    const omit =
+      '{"type":"context_edit","id":"omit-1","parentId":"display-1","targetId":"user-1","replacement":null,"timestamp":"2026-12-03T00:00:03Z"}';
+    const original = Buffer.from(`\r\n${[header, user, display, omit].join("\r\n")}\r\n\r\n`);
+    writeFileSync(path, original);
+    const catalog = readReplicationCatalog(db),
+      audit = auditMainReplicationCatalog(catalog);
+    const selected = new Set([
+      "library_identity",
+      "chat_session",
+      "chat_session_records",
+      "resource_blobs",
+    ]);
+    const policies = Object.fromEntries(
+      catalog.map(table => [
+        table.name,
+        selected.has(table.name) ? audit.policies[table.name] : { scope: "local" as const },
+      ])
+    );
+    const input = {
+      database: db,
+      generation: "pdf-log-generation",
+      enrollment: { initialization: "create" as const, providerId: "test" },
+      registrations: secrets.registrations,
+      policies: () => policies,
+      check: () => undefined,
+    };
+    const rawRow = db.prepare("SELECT * FROM chat_session").get();
+    db.exec(
+      "CREATE TEMP TRIGGER fail_session_material BEFORE INSERT ON chat_session_records WHEN json_extract(NEW.material,'$.kind')='entry' BEGIN SELECT RAISE(ABORT,'session material fault');END"
+    );
+    await expect(requestDesktopReplicaRegistration(input)).rejects.toThrow(
+      "session material fault"
+    );
+    expect(db.prepare("SELECT * FROM chat_session_records").all()).toEqual([]);
+    expect(db.prepare("SELECT * FROM chat_session").get()).toEqual(rawRow);
+    expect(readFileSync(path)).toEqual(original);
+    db.exec("DROP TRIGGER fail_session_material");
+    db.pragma("foreign_keys=ON");
+    db.exec(
+      "CREATE TEMP TABLE session_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE session_commit_fault(parent INTEGER REFERENCES session_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_session_commit AFTER INSERT ON main.chat_session_records BEGIN INSERT INTO session_commit_fault VALUES(-1);END"
+    );
+    await expect(requestDesktopReplicaRegistration(input)).rejects.toThrow(
+      "FOREIGN KEY constraint failed"
+    );
+    expect(db.prepare("SELECT * FROM chat_session_records").all()).toEqual([]);
+    expect(db.prepare("SELECT * FROM chat_session").get()).toEqual(rawRow);
+    expect(readFileSync(path)).toEqual(original);
+    db.exec(
+      "DROP TRIGGER fail_session_commit;DROP TABLE session_commit_fault;DROP TABLE session_parent"
+    );
+    const registration = await requestDesktopReplicaRegistration(input);
+    const materials = () =>
+      db.prepare("SELECT id,material FROM chat_session_records ORDER BY id").all() as {
+        id: string;
+        material: string;
+      }[];
+    const before = materials(),
+      log = readSessionLog(
+        Object.fromEntries(before.map(row => [row.id, JSON.parse(row.material)]))
+      );
+    const read = (reference: string) =>
+      readFileSync(
+        db
+          .prepare("SELECT file_path FROM resource_local_files WHERE blob_id=?")
+          .pluck()
+          .get(resourceReferenceId(reference)) as string
+      );
+    const find = (match: (record: SessionLogRecord) => boolean) => {
+      const row = Object.entries(log).find(([, record]) => match(record));
+      if (!row) throw new Error("预期会话记录缺失");
+      return row;
+    };
+    const byId = (nativeId: string) =>
+      find(record => record.kind === "entry" && record.nativeId === nativeId);
+    expect(
+      Object.values(log)
+        .filter(record => record.kind === "entry")
+        .map(record => record.nativeId)
+        .sort()
+    ).toEqual(["display-1", "omit-1", "user-1"]);
+    expect(read(find(record => record.kind === "original")[1].blob)).toEqual(original);
+    for (const [nativeId, text] of [
+      ["user-1", user],
+      ["display-1", display],
+      ["omit-1", omit],
+    ])
+      expect(read(byId(nativeId)[1].blob)).toEqual(Buffer.from(text + "\r"));
+    expect(read(find(record => record.kind === "header")[1].blob)).toEqual(
+      Buffer.from(header + "\r")
+    );
+    const displayRecord = byId("display-1")[1];
+    expect(displayRecord.parent).toBe(byId("user-1")[0]);
+    expect(byId("omit-1")[1].links.targetId).toBe(byId("user-1")[0]);
+    expect(displayRecord.unverifiedAssets).toEqual(["data.content.0.file"]);
+    expect(read(displayRecord.assets["data.content.0.file"])).toEqual(attachmentBytes);
+    expect(readFileSync(attachment)).toEqual(attachmentBytes);
+    expect((await requestDesktopReplicaRegistration(input)).actor).toBe(registration.actor);
+    expect(materials()).toEqual(before);
+    const next =
+      '{"type":"message","id":"user-2","parentId":"user-1","timestamp":"2026-12-03T00:00:04Z","message":{"role":"user","content":"新分支"}}';
+    writeFileSync(path, Buffer.concat([original, Buffer.from(next + "\n")]));
+    await requestDesktopReplicaRegistration(input);
+    const added = materials().filter(row => !before.some(old => old.id === row.id));
+    expect(added.map(row => (JSON.parse(row.material) as SessionLogRecord).nativeId)).toEqual([
+      "user-2",
+    ]);
+    for (const row of before) expect(materials().find(next => next.id === row.id)).toEqual(row);
+    const valid = readFileSync(path),
+      accepted = materials();
+    writeFileSync(path, Buffer.concat([valid, Buffer.from('{"type":')]));
+    await expect(requestDesktopReplicaRegistration(input)).rejects.toThrow("尾部未完成");
+    expect(materials()).toEqual(accepted);
+    expect(readFileSync(path)).toEqual(Buffer.concat([valid, Buffer.from('{"type":')]));
+  } finally {
+    db.close();
+  }
+});
+
+it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
+  "真实隔离旧库的PDF会话逐条归档且原库、原文件与原目录不变",
+  async () => {
+    const sample = process.env.TAU_PDF_SESSION_LIBRARY;
+    if (!sample) throw new Error("缺少带会话文件的一致性隔离副本");
+    const directory = resolve("../../output/replica-business/pdf-session-library", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const sourceFile = join(sample, "source.db"),
+      file = join(directory, "data.db");
+    const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+    const beforeHash = digest(readFileSync(sourceFile));
+    const source = new Database(sourceFile, { readonly: true, fileMustExist: true });
+    const columns = source.prepare("PRAGMA table_info(chat_session)").all() as { name: string }[];
+    const chatSql = `SELECT ${columns
+      .flatMap(column => {
+        const name = quoteIdentifier(column.name);
+        return [
+          `typeof(${name}) AS ${quoteIdentifier(column.name + "_type")}`,
+          `hex(CAST(${name} AS BLOB)) AS ${quoteIdentifier(column.name + "_bytes")}`,
+        ];
+      })
+      .join(",")} FROM chat_session ORDER BY id`;
+    const before = source.prepare(chatSql).safeIntegers(true).all();
+    const directoryHash = digest(Buffer.from(JSON.stringify(before)));
+    const byteProof = (bytes: Uint8Array) => ({ bytes: bytes.byteLength, sha256: digest(bytes) });
+    try {
+      await source.backup(file);
+    } finally {
+      source.close();
+    }
+    const db = new Database(file);
+    try {
+      ensureMainSchema(db);
+      const readiness = auditMainReplicationCatalog(readReplicationCatalog(db));
+      expect(readiness.total).toBeGreaterThan(0);
+      expect(readiness.classified).toBe(readiness.total);
+      expect(
+        readiness.issues.filter(
+          issue => issue.code === "unclassified" || issue.code === "missing-table"
+        )
+      ).toEqual([]);
+      const sourceId = ContentIdentityTable.establishBaseline(db).sourceId;
+      const rows = db
+        .prepare("SELECT id,session_file FROM chat_session WHERE scope='pdf-chat' ORDER BY id")
+        .all() as { id: string; session_file: string }[];
+      expect(rows.length).toBeGreaterThan(0);
+      const local = join(directory, "sessions", "data"),
+        originalFiles = new Map<string, Buffer>();
+      mkdirSync(local, { recursive: true });
+      for (const row of rows) {
+        const bytes = readFileSync(
+          resolveSessionFile(join(sample, "sessions", "data"), row.session_file)
+        );
+        originalFiles.set(row.id, bytes);
+        writeFileSync(resolveSessionFile(local, row.session_file), bytes);
+      }
+      const files = new ReplicaResourceFiles(
+        { driver: { db }, write: body => db.transaction(() => body(db))() },
+        join(directory, "resources")
+      );
+      const witness = JSON.parse(readFileSync(join(sample, "snapshot.json"), "utf8"));
+      if (typeof witness.summary?.source !== "string")
+        throw new Error("隔离副本缺少原资源路径见证");
+      const input = {
+        source: sourceId,
+        files,
+        directory: join(directory, "resources"),
+        check: () => undefined,
+        localPath: (reference: string) => {
+          const path = reference.startsWith("file://") ? fileURLToPath(reference) : reference;
+          const name = relative(join(dirname(witness.summary.source), "resources"), path);
+          if (name.startsWith("..") || isAbsolute(name))
+            throw new Error("资源来源不能映射到授权隔离副本");
+          return join(sample, "resources", name);
+        },
+        download: async (): Promise<Response> => {
+          throw new Error("远程历史原件缺少快照，原资料保留");
+        },
+      };
+      const first = await prepareLegacyPdfSessionLogs(db, input);
+      expect(first.prepared).toBeGreaterThan(0);
+      const accepted = db.prepare("SELECT * FROM chat_session_records ORDER BY id").all();
+      expect((await prepareLegacyPdfSessionLogs(db, input)).prepared).toBe(0);
+      expect(db.prepare("SELECT * FROM chat_session_records ORDER BY id").all()).toEqual(accepted);
+      let records = 0,
+        bytes = 0,
+        unverified = 0;
+      for (const row of rows) {
+        const original = originalFiles.get(row.id);
+        if (!original) throw new Error("实际PDF会话原件缺失");
+        const lines = original
+          .toString("utf8")
+          .split("\n")
+          .filter(line => line.trim());
+        const entries = new Map(lines.slice(1).map(line => [JSON.parse(line).id, line]));
+        const material = db
+          .prepare("SELECT material FROM chat_session_records WHERE session_id=?")
+          .pluck()
+          .all(row.id) as string[];
+        for (const text of material) {
+          const record = JSON.parse(text) as SessionLogRecord;
+          const path = await files.resolve(record.blob);
+          if (!path) throw new Error("会话原字节未就绪");
+          const expected =
+            record.kind === "original"
+              ? original
+              : Buffer.from(
+                  record.kind === "header" ? lines[0] : (entries.get(record.nativeId) ?? "")
+                );
+          expect(expected.byteLength).toBeGreaterThan(0);
+          expect(byteProof(readFileSync(path))).toEqual(byteProof(expected));
+          records++;
+          bytes += expected.length;
+          unverified += record.unverifiedAssets.length;
+        }
+        expect(material.length).toBe(entries.size + 2);
+        expect(
+          byteProof(
+            readFileSync(resolveSessionFile(join(sample, "sessions", "data"), row.session_file))
+          )
+        ).toEqual(byteProof(original));
+        expect(byteProof(readFileSync(resolveSessionFile(local, row.session_file)))).toEqual(
+          byteProof(original)
+        );
+      }
+      expect(digest(Buffer.from(JSON.stringify(db.prepare(chatSql).all())))).toBe(directoryHash);
+      expect(digest(readFileSync(sourceFile))).toBe(beforeHash);
+      const report = {
+        directory,
+        sessions: rows.length,
+        records,
+        verifiedBytes: bytes,
+        unverifiedAttachments: unverified,
+        sourceUnchanged: true,
+        fullObjectiveComplete: false,
+      };
+      writeFileSync(
+        "../../output/replica-business/main-policy-readiness.json",
+        JSON.stringify(
+          {
+            total: readiness.total,
+            classified: readiness.classified,
+            pending: readiness.issues.filter(issue => issue.code === "pending").length,
+            unclassified: readiness.issues.filter(issue => issue.code === "unclassified").length,
+            missing: readiness.issues.filter(issue => issue.code === "missing-table").length,
+            issues: readiness.issues,
+          },
+          null,
+          2
+        )
+      );
+      writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));
+      writeFileSync(
+        "../../output/replica-business/pdf-session-library-latest.json",
+        JSON.stringify(report, null, 2)
+      );
+    } finally {
+      db.close();
+    }
+  },
+  90000
+);
 
 it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事务拒绝不丢原行，未知队列不被接管", async () => {
   const f = fixture(),

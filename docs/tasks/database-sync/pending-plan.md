@@ -8,7 +8,7 @@
 
 第一阶段结束即按2a → 2b → 2c → 3 → 4／5 → 6／1 → 旧资料／队列统一迁移 → 全库总验收的顺序推进。第二阶段冻结宿主、崩溃状态机、文件锁与新磁盘协议扩建；功能提交必须实际减少pending，或完成明确的旧资料／主库外文件／总验收闭环。复用既有精简定向测试，大型多端压力及独立全库回放只在阶段关口执行。每轮报告关闭表名与数量变化、冗余收敛、定向验证及缺口、下一组具体表名。
 
-中断前的PDF实现已从Git stash恢复到当前工作区，stash仍保留备份；书签与批注已完成表内闭环。实际schema已推进到38，146表／151索引；pdfs继续保留pending，普通全库门禁关闭。
+中断前的PDF实现已从Git stash恢复到当前工作区，stash仍保留备份；书签与批注已完成表内闭环。实际schema已推进到38，147表／152索引；pdfs继续保留pending，普通全库门禁关闭。
 
 ## 完成情况总览
 
@@ -26,7 +26,7 @@
 1. 已完成有原会话见证的工作区级旧缓存恢复：两端双正文实际恢复、COMMIT失败与重试、原件及历史独立对账见[证据](b2-results.md#工作区原件的原会话见证与跨端恢复)。该子项未关闭任何全范围pending声明。
 2. 普通移动开库的已有登记恢复已接入并定向验证，见[证据](b2-results.md#正式移动宿主普通开库接入)。首次加入的原子基线、两端普通启停／配对装配已有定向证据；完整生命周期和真机验收继续保留缺口，主线转入资料生产者与旧材料接管。
 3. 进入下表各资料组，按依赖串行推进。每组使用“调查真实消费者 → 实现／旧材料迁移 → 定向业务与故障验收 → 独立对账 → 更新条目并提交”的同一循环。
-4. 完成全部资料后执行正式入口下的真实全库多端混合／规模／故障验收，以及最终平台、构建、文档和任务退役。各资料组的定向验收在组内完成。
+4. 完成全部资料后执行正式入口下的真实全库多端混合／规模／故障验收，以及最终平台、构建、文档和任务退役。各资料组的定向验收在组内完成。完整桌面构建已暴露x64包保留SQLite arm64预构建文件的产物检查失败；该全局打包缺口不能按渲染／Electron编译通过销项，见[构建证据](b2-results.md#pdf对话逐条原件与桌面登记准备)。
 
 ## 已完成子项：移动首次加入基线
 
@@ -71,11 +71,11 @@
 - 每项必须核验：当前事实／拥有者／引用、全部实际生产者、旧资料及未确认队列、历史与资源生命周期、两端普通宿主、直接相关故障和独立对账。按适用范围明确证据；不适用需说明理由。
 - 每批结束更新完成工作、实际关闭条目、剩余缺口、提交与证据路径。只有局部证据时，更新子项进度并保留原 pending。
 - 资料／环境缺失的项目记录具体阻塞，继续其他可执行项目；缺少原件、未执行的平台和场景保持未完成。
-- 当前进行中为批次2a的资源生产者与旧材料接管；正式宿主未完成的完整产品／平台验收仍保留，不重复底座验证代替资料销项。pdf_bookmarks和pdf_annotations已销项，89条声明继续保留pending；唯一进行中为pdfs的对话JSONL与持久资源接管；两端旧原件普通登记准备已接通。移动AI目录写入和既有文件日志恢复已接统一捕获，配对库沿统一路径写原发布库，见[目录捕获证据](b2-results.md#移动会话文件日志恢复与目录生产者捕获)。下一步仍是JSONL逐条事实、资源与原会话接收，不以目录捕获代替文件接管。
+- 当前进行中为批次2a的资源生产者与旧材料接管；正式宿主未完成的完整产品／平台验收仍保留，不重复底座验证代替资料销项。pdf_bookmarks和pdf_annotations已销项，89条声明继续保留pending；唯一进行中为pdfs的对话JSONL与持久资源接管；两端旧原件普通登记准备已接通。移动AI目录写入和既有文件日志恢复已接统一捕获，配对库沿统一路径写原发布库，见[目录捕获证据](b2-results.md#移动会话文件日志恢复与目录生产者捕获)。桌面旧PDF对话已接逐条资源准备和普通登记，见[会话原件证据](b2-results.md#pdf对话逐条原件与桌面登记准备)。下一步接移动旧文件、实际运行时增量和原会话接收；目录捕获与旧文件准备都不等于完整会话同步。
 
 ## 单表核对口径
 
-当前实际catalog为146表、全部已分类，89张表仍保留pending；PDF三表已补policy，不能把增加声明当作业务销项。单表阻塞不再包含普通宿主／真机矩阵、全库总验收或其他业务全部拥有者；这些要求只保留在独立全局门禁和最终验收任务。
+当前实际catalog为147表、全部已分类，89张表仍保留pending；PDF三表已补policy，不能把增加声明当作业务销项。单表阻塞不再包含普通宿主／真机矩阵、全库总验收或其他业务全部拥有者；这些要求只保留在独立全局门禁和最终验收任务。
 
 | 表／最小组                                          | 现有实现可复用                           | 仅在所属批次核对的表内缺口                                     |
 | --------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------- |
@@ -144,7 +144,7 @@
 | [daily_notes](/packages/db-schema/schema/main/10_core.replication.ts#L177)                                    | 待复核／闭环 |
 | [diary_entries](/packages/db-schema/schema/main/10_core.replication.ts#L181)                                  | 待复核／闭环 |
 | [diary_segments](/packages/db-schema/schema/main/10_core.replication.ts#L185)                                 | 待复核／闭环 |
-| [content_links](/packages/db-schema/schema/main/20_content.replication.ts#L19)                                | 待复核／闭环 |
+| [content_links](/packages/db-schema/schema/main/20_content.replication.ts#L42)                                | 待复核／闭环 |
 | [compose_boards](/packages/db-schema/schema/main/10_core.replication.ts#L156)                                 | 待复核／闭环 |
 | [knowledge_ai_insights](/packages/db-schema/schema/main/10_core.replication.ts#L157)                          | 待复核／闭环 |
 | [content_ai_insights](/packages/db-schema/schema/main/10_core.replication.ts#L148)                            | 待复核／闭环 |
@@ -172,9 +172,9 @@
 | [whiteboard_documents](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L28)        | 待复核／闭环 |
 | [whiteboard_document_pages](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L32)   | 待复核／闭环 |
 | [whiteboard_entity_relations](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L36) | 待复核／闭环 |
-| [data_tables](/packages/db-schema/schema/main/20_content.replication.ts#L22)                              | 待复核／闭环 |
-| [data_table_views](/packages/db-schema/schema/main/20_content.replication.ts#L24)                         | 待复核／闭环 |
-| [data_table_queries](/packages/db-schema/schema/main/20_content.replication.ts#L26)                       | 待复核／闭环 |
+| [data_tables](/packages/db-schema/schema/main/20_content.replication.ts#L43)                              | 待复核／闭环 |
+| [data_table_views](/packages/db-schema/schema/main/20_content.replication.ts#L47)                         | 待复核／闭环 |
+| [data_table_queries](/packages/db-schema/schema/main/20_content.replication.ts#L49)                       | 待复核／闭环 |
 | [project](/packages/db-schema/schema/main/30_project.replication.ts#L4)                                   | 待复核／闭环 |
 | [project_item](/packages/db-schema/schema/main/30_project.replication.ts#L5)                              | 待复核／闭环 |
 | [database_item](/packages/db-schema/schema/main/31_module_split.replication.ts#L35)                       | 待复核／闭环 |

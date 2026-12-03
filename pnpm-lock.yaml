@@ -2131,6 +2131,9 @@ importers:
       '@sqlite.org/sqlite-wasm':
         specifier: 3.54.1-build1
         version: 3.54.1-build1
+      '@tau/ai':
+        specifier: workspace:*
+        version: link:../ai
       '@tau/collaboration':
         specifier: workspace:*
         version: link:../collaboration

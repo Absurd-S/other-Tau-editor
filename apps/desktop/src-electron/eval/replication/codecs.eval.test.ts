@@ -12,8 +12,14 @@ import {
   sqlValue,
   nativeValue,
   readText,
+  readResourceManifest,
 } from "@tau/db-schema/replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { sessionLogRecord, immutableJsonValueReplicaCodec } from "@tau/collaboration/replication";
+import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { encodeUtf8, decodeUtf8 } from "@tau/database-replication/bytes";
@@ -23,6 +29,215 @@ import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 
 const stores: ReplicaStore[] = [];
+it.each(["native", "wasm"] as const)(
+  "会话原字节记录逐条发布，同编号并发分支均保留，旧事实与原件不随追加重发（%s）",
+  async backend => {
+    const directory = resolve("../../output/replica-business/session-records", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const wasm = await WasmReplicaRuntime.create();
+    const codecs = {
+      ...standardReplicaCodecs,
+      "resource-manifest@1": immutableJsonValueReplicaCodec(value => {
+        readResourceManifest(value, bytes => createHash("sha256").update(bytes).digest("hex"));
+      }),
+    };
+    const headerText =
+      '{"type":"session","version":3,"id":"session","timestamp":"2026-12-03T00:00:00Z","cwd":""}';
+    const make = async (actor: string, checkpoint?: ReplicaCheckpoint) => {
+      const driver =
+        actor === "right" || backend === "wasm"
+          ? wasm.open()
+          : new ReplicaDriver({ nativeBinding: binding });
+      driver.db.exec(MAIN_SQL);
+      if (!checkpoint) {
+        const path = join(directory, "header.json");
+        writeFileSync(path, headerText);
+        const files = new ReplicaResourceFiles(
+          { driver, write: body => driver.db.transaction(() => body(driver.db))() },
+          join(directory, "baseline")
+        );
+        const blob = await files.importFile(path, () => undefined);
+        const header = sessionLogRecord({
+          session: "session",
+          nativeId: "session",
+          kind: "header",
+          parent: null,
+          links: {},
+          blob,
+          assets: {},
+          unverifiedAssets: [],
+        });
+        driver.db
+          .prepare(
+            "INSERT INTO chat_session(id,scope,session_file,create_time,update_time)VALUES('session','pdf-chat','session.jsonl',1,1)"
+          )
+          .run();
+        for (const [id, material] of Object.entries(header))
+          driver.db
+            .prepare("INSERT INTO chat_session_records VALUES(?,?,?)")
+            .run(id, "session", canonicalJson(material));
+        const ancestorPath = join(directory, "ancestor.json");
+        writeFileSync(
+          ancestorPath,
+          JSON.stringify({
+            type: "message",
+            id: "ancestor",
+            parentId: null,
+            timestamp: "2026-12-03T00:00:00Z",
+            message: { role: "user", content: "共同历史" },
+          })
+        );
+        const ancestor = sessionLogRecord({
+          session: "session",
+          kind: "entry",
+          nativeId: "ancestor",
+          parent: null,
+          links: {},
+          blob: await files.importFile(ancestorPath, () => undefined),
+          assets: {},
+          unverifiedAssets: [],
+        });
+        for (const [id, material] of Object.entries(ancestor))
+          driver.db
+            .prepare("INSERT INTO chat_session_records VALUES(?,?,?)")
+            .run(id, "session", canonicalJson(material));
+      }
+      const catalog = readReplicationCatalog(driver.db),
+        audit = auditMainReplicationCatalog(catalog);
+      const selected = new Set(["chat_session", "chat_session_records", "resource_blobs"]);
+      const policies = Object.fromEntries(
+        catalog.map(table => [
+          table.name,
+          selected.has(table.name) ? audit.policies[table.name] : { scope: "local" as const },
+        ])
+      );
+      const store = await ReplicaStore.open(
+        driver,
+        { ...namespace, actor },
+        policies,
+        checkpoint,
+        undefined,
+        codecs
+      );
+      stores.push(store);
+      return store;
+    };
+    const left = await make("left"),
+      right = await make("right", left.checkpoint());
+    const ancestor = left.driver.db
+      .prepare(
+        "SELECT id FROM chat_session_records WHERE json_extract(material,'$.nativeId')='ancestor'"
+      )
+      .pluck()
+      .get() as string;
+    const baseline = new Set(left.logicalRows().map(row => `${row.ref.table}:${row.ref.key}`));
+    const append = async (store: ReplicaStore, actor: string) => {
+      const path = join(directory, `${actor}.json`);
+      writeFileSync(
+        path,
+        JSON.stringify(
+          actor === "right"
+            ? {
+                type: "context_edit",
+                id: "same-short-id",
+                parentId: "ancestor",
+                targetId: "ancestor",
+                replacement: null,
+                timestamp: "2026-12-03T00:00:01Z",
+              }
+            : {
+                type: "message",
+                id: "same-short-id",
+                parentId: "ancestor",
+                timestamp: "2026-12-03T00:00:01Z",
+                message: { role: "user", content: actor },
+              }
+        )
+      );
+      const files = new ReplicaResourceFiles(store, join(directory, actor));
+      const blob = await files.importFile(path, () => undefined);
+      const record = sessionLogRecord({
+        session: "session",
+        kind: "entry",
+        nativeId: "same-short-id",
+        parent: ancestor,
+        links: actor === "right" ? { targetId: ancestor } : {},
+        blob,
+        assets: {},
+        unverifiedAssets: [],
+      });
+      store.write(db => {
+        for (const [id, material] of Object.entries(record))
+          db.prepare("INSERT INTO chat_session_records VALUES(?,?,?)").run(
+            id,
+            "session",
+            canonicalJson(material)
+          );
+      });
+      return Object.keys(record)[0];
+    };
+    const l = await append(left, "left"),
+      r = await append(right, "right");
+    expect(l).not.toBe(r);
+    for (const store of [left, right]) {
+      for (const frame of store.frames()) {
+        const event = decodeReplicaEvent(frame, store.profile, {
+          maxBytes: 16 * 1024 * 1024,
+          maxMutations: 1000,
+          maxDependencies: 1000,
+        });
+        for (const mutation of event.mutations)
+          expect(baseline.has(`${mutation.row.table}:${mutation.row.key}`)).toBe(false);
+      }
+    }
+    await exchange(left, right, true);
+    await exchange(right, left, true);
+    await exchange(left, right, true);
+    const entries = (store: ReplicaStore) =>
+      (
+        store.driver.db
+          .prepare("SELECT id,material FROM chat_session_records ORDER BY id")
+          .all() as {
+          id: string;
+          material: string;
+        }[]
+      ).filter(row => JSON.parse(row.material).kind === "entry");
+    expect(entries(left).map(row => row.id)).toEqual([ancestor, l, r].sort());
+    expect(entries(right)).toEqual(entries(left));
+    const queue = left.frames().map(bytes => Buffer.from(bytes).toString("hex"));
+    expect(() =>
+      left.write(db => db.prepare("DELETE FROM chat_session_records WHERE id=?").run(l))
+    ).toThrow();
+    expect(() =>
+      left.write(db =>
+        db.prepare("UPDATE chat_session_records SET session_id='other' WHERE id=?").run(l)
+      )
+    ).toThrow();
+    expect(left.frames().map(bytes => Buffer.from(bytes).toString("hex"))).toEqual(queue);
+    expect(entries(right)).toEqual(entries(left));
+    const history = entries(left);
+    left.write(db => db.prepare("DELETE FROM chat_session WHERE id='session'").run());
+    await exchange(left, right);
+    for (const store of [left, right]) {
+      expect(store.driver.db.prepare("SELECT id FROM chat_session").all()).toEqual([]);
+      expect(entries(store)).toEqual(history);
+    }
+    left.write(db =>
+      db
+        .prepare(
+          "INSERT INTO chat_session(id,scope,session_file,create_time,update_time)VALUES('session','pdf-chat','session.jsonl',1,1)"
+        )
+        .run()
+    );
+    await exchange(left, right);
+    for (const store of [left, right]) {
+      expect(store.driver.db.prepare("SELECT id FROM chat_session").pluck().all()).toEqual([
+        "session",
+      ]);
+      expect(entries(store)).toEqual(history);
+    }
+  }
+);
 it("内联笔记并发新增不互相覆盖，同条笔记的正文与契约共同竞争，附件按声明持有", async () => {
   const paragraph = await prepareContentContract("tau.paragraph", {
       type: "paragraph",
