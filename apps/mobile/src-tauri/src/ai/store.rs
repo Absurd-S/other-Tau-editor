@@ -512,7 +512,9 @@ impl Store {
             }
             if target.exists() {
                 fs::rename(&target, backup.join(backup_name)).map_err(failure)?;
+                sync_directory(target.parent().unwrap())?;
             }
+            sync_directory(&backup)?;
             self.connection()?
                 .execute(
                     "DELETE FROM chat_session WHERE id=?1",
@@ -585,15 +587,18 @@ impl Store {
             } else {
                 self.apply_journal(&journal)?;
             }
-            match fs::remove_file(self.journal_dir().join(&journal.staged_name)) {
-                Ok(()) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => return Err(failure(error)),
-            }
-            fs::remove_file(path).map_err(failure)?;
-            sync_directory(&self.journal_dir())?;
+            self.finish_journal(&path, &journal)?;
         }
         Ok(())
+    }
+    fn finish_journal(&self, path: &Path, journal: &Journal) -> Result<(), String> {
+        match fs::remove_file(self.journal_dir().join(&journal.staged_name)) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(failure(error)),
+        }
+        fs::remove_file(path).map_err(failure)?;
+        sync_directory(&self.journal_dir())
     }
     fn transact(
         &self,
@@ -653,9 +658,16 @@ impl Store {
         file.sync_all().map_err(failure)?;
         sync_directory(&directory)?;
         self.apply_journal(&journal)?;
-        fs::remove_file(journal_path).map_err(failure)?;
-        let _ = fs::remove_file(staged);
-        Ok(())
+        if journal.row.is_none()
+            && journal
+                .previous_row
+                .as_ref()
+                .is_some_and(|row| row["scope"] == "pdf-chat")
+        {
+            let raw = fs::read(&journal_path).map_err(failure)?;
+            file_archive::archive(self, &journal_path, &journal, &raw)?;
+        }
+        self.finish_journal(&journal_path, &journal)
     }
     pub fn create(&self, input: CreateSession) -> Result<SessionInfo, String> {
         safe_id(&input.id)?;
@@ -815,6 +827,9 @@ impl Store {
         let info = self.info(id)?;
         if info.revision != revision {
             return Err("AI_SESSION_REVISION_CONFLICT:会话版本已变化".into());
+        }
+        if info.row["scope"] == "pdf-chat" {
+            file_archive::prepare(self)?;
         }
         let filename = info.row["sessionFile"].as_str().unwrap();
         self.transact(
@@ -1140,6 +1155,137 @@ mod tests {
             reopened.recover().unwrap();
             assert_eq!(captured(store), archived);
         }
+    }
+    #[test]
+    fn completed_pdf_removal_holds_backup_bytes_in_the_owning_library() {
+        for capture in [false, true] {
+            let fixture = fixture_with_capture(capture);
+            let store = &fixture.0;
+            let db = store.connection().unwrap();
+            db.execute(
+                "INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,1,1)",
+                [],
+            )
+            .unwrap();
+            let before = store.create(CreateSession{id:"pdf-session".into(),scope:"pdf-chat".into(),domain_ref:Some("7".into()),title:Some("删除前标题".into()),cwd:None,header:json!({"type":"session","version":3,"id":"pdf-session","timestamp":"2026-12-04T00:00:00Z","cwd":""})}).unwrap();
+            let path = store.path(&before.row).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            if capture {
+                db.execute("INSERT INTO ai_capture_fault VALUES('archive-commit')", [])
+                    .unwrap();
+                assert!(store
+                    .remove("pdf-session", &before.revision)
+                    .unwrap_err()
+                    .contains("FOREIGN KEY constraint failed"));
+                assert!(store.has_pending_material().unwrap());
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM chat_session_file_archives", [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    0
+                );
+                db.execute("DELETE FROM ai_capture_fault", []).unwrap();
+                store.recover().unwrap();
+            } else {
+                store.remove("pdf-session", &before.revision).unwrap();
+            }
+            assert!(!path.exists());
+            assert!(store.row("pdf-session").is_err());
+            assert!(!store.has_pending_material().unwrap());
+            let source: String = db
+                .query_row(
+                    "SELECT source_id FROM library_identity WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let (record, file, metadata): (String,String,String) = db.query_row("SELECT metadata_blob_id,backup_blob_id,backup_metadata_blob_id FROM chat_session_file_archives WHERE source_session='pdf-session'", [], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            let directory = crate::library_resources::directory(&store.root, &source);
+            let read = |blob: &str| {
+                let manifest =
+                    crate::library_resources::read_manifest(&db, &format!("tau-resource:{blob}"))
+                        .unwrap()
+                        .unwrap();
+                assert!(
+                    crate::replica_resource_files::verify(&directory, &manifest, &|| Ok(()))
+                        .unwrap()
+                );
+                fs::read(crate::replica_resource_files::file_path(
+                    &directory, &manifest,
+                ))
+                .unwrap()
+            };
+            let raw = read(&record);
+            let journal: Journal = serde_json::from_slice(&raw).unwrap();
+            assert!(journal.row.is_none());
+            assert_eq!(
+                journal.previous_row.as_ref().unwrap()["title"],
+                "删除前标题"
+            );
+            assert_eq!(read(&file), bytes);
+            let saved_metadata = read(&metadata);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&saved_metadata).unwrap(),
+                journal.previous_row.unwrap()
+            );
+            let backup = store
+                .root
+                .join("backup/ai-sessions")
+                .join(format!("{}-{}", journal.staged_name, journal.file_name));
+            assert_eq!(fs::read(&backup).unwrap(), bytes);
+            assert_eq!(
+                fs::read(backup.with_file_name(format!(
+                    "{}.metadata.json",
+                    backup.file_name().unwrap().to_str().unwrap()
+                )))
+                .unwrap(),
+                saved_metadata
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM pdfs WHERE id=7", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            let queue = captured(store);
+            store.recover().unwrap();
+            assert_eq!(captured(store), queue);
+        }
+    }
+    #[test]
+    fn unidentified_old_replica_material_blocks_pdf_removal_before_files_change() {
+        let fixture = fixture();
+        let store = &fixture.0;
+        let db = store.connection().unwrap();
+        db.execute(
+            "INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,1,1)",
+            [],
+        )
+        .unwrap();
+        let before = store.create(CreateSession{id:"pdf-session".into(),scope:"pdf-chat".into(),domain_ref:Some("7".into()),title:Some("原目录".into()),cwd:None,header:json!({"type":"session","version":3,"id":"pdf-session","timestamp":"2026-12-04T00:00:00Z","cwd":""})}).unwrap();
+        let path = store.path(&before.row).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        db.execute_batch("CREATE TABLE replica_old_queue(payload BLOB);INSERT INTO replica_old_queue VALUES(x'00FF80')").unwrap();
+        assert!(store
+            .remove("pdf-session", &before.revision)
+            .unwrap_err()
+            .contains("RESOURCE_MIGRATION_REQUIRED"));
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert_eq!(store.row("pdf-session").unwrap(), before.row);
+        assert_eq!(
+            db.query_row("SELECT payload FROM replica_old_queue", [], |r| r
+                .get::<_, Vec<u8>>(0))
+                .unwrap(),
+            vec![0, 255, 128]
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM library_identity", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(!store.root.join("backup/ai-sessions").exists());
+        assert!(!store.has_pending_material().unwrap());
     }
     #[test]
     fn first_pdf_creation_journal_does_not_resurrect_a_missing_catalog() {

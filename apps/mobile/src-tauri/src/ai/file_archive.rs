@@ -84,6 +84,46 @@ fn material(
     Ok(Some(value))
 }
 
+pub(super) fn prepare(store: &Store) -> Result<(), String> {
+    let mut db = store.connection()?;
+    let identified: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM library_identity WHERE id=1)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !identified {
+        crate::database::replica_registration::assert_legacy_sync(&store.root, &store.database)
+            .map_err(|error| {
+                if error.starts_with("REPLICA_BRANCH_RECOVERY_REQUIRED") {
+                    "RESOURCE_MIGRATION_REQUIRED: 会话归档缺少已接管的原来源，原资料与队列保留"
+                        .into()
+                } else {
+                    error
+                }
+            })?;
+        crate::database::ensure_resource_source(&mut db)?;
+    }
+    let scope = library_resources::ResourceScope {
+        expected_database_name: store.database.clone(),
+        expected_generation: crate::database::history_generation(&db)?,
+        expected_source_id: None,
+    };
+    library_resources::scope(&db, &scope)?;
+    if !crate::database::capture::replica_writes_allowed(
+        &db,
+        &[
+            "resource_blobs",
+            "resource_local_files",
+            "chat_session_file_archives",
+        ],
+    )? {
+        return Err("会话文件归档尚未接管原捕获，原日志和文件保留".into());
+    }
+    Ok(())
+}
+
 pub(super) fn archive(
     store: &Store,
     path: &Path,
@@ -112,6 +152,7 @@ pub(super) fn archive(
     {
         return Err("会话日志身份或摘要不完整，原材料保留".into());
     }
+    prepare(store)?;
     let db = store.connection()?;
     let scope = library_resources::ResourceScope {
         expected_database_name: store.database.clone(),

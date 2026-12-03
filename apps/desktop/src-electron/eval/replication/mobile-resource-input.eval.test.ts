@@ -911,6 +911,104 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           expect(JSON.parse(manifest).rootHash).toBe(blob);
           expect(read(`tau-resource:${blob}`)).toEqual(bytes);
         }
+        const beforeRemoval = new Set(
+          current.prepare("SELECT id FROM replica_events").pluck().all()
+        );
+        const completed = await port.request<{ revision: string; row: { sessionFile: string } }>({
+          action: "aiSession",
+          method: "create",
+          input: {
+            id: "completed-pdf",
+            scope: "pdf-chat",
+            domainRef: "8",
+            title: "正常删除前标题",
+            header: {
+              type: "session",
+              version: 3,
+              id: "completed-pdf",
+              timestamp: "2026-12-04T00:00:00Z",
+              cwd: "",
+            },
+          },
+        });
+        const appended = await port.request<{ revision: string }>({
+          action: "aiSession",
+          method: "commit",
+          input: {
+            sessionId: "completed-pdf",
+            operationId: "before-removal",
+            expectedRevision: completed.revision,
+            entries: [
+              {
+                type: "message",
+                id: "before-removal",
+                parentId: null,
+                timestamp: "2026-12-04T00:00:01Z",
+                message: { role: "user", content: "正常删除前的实际输入" },
+              },
+            ],
+          },
+        });
+        const completedPath = join(directory, "sessions/library", completed.row.sessionFile);
+        const completedBytes = readFileSync(completedPath);
+        await port.request({
+          action: "aiSession",
+          method: "remove",
+          id: "completed-pdf",
+          revision: appended.revision,
+        });
+        const completedArchive = current
+          .prepare(
+            "SELECT metadata_blob_id,backup_blob_id,backup_metadata_blob_id FROM chat_session_file_archives WHERE source_session='completed-pdf'"
+          )
+          .get() as {
+          metadata_blob_id: string;
+          backup_blob_id: string;
+          backup_metadata_blob_id: string;
+        };
+        const backupBytes = read(`tau-resource:${completedArchive.backup_blob_id}`);
+        expect(backupBytes).toEqual(completedBytes);
+        expect(
+          projectSessionMessages(parseSessionFile(backupBytes.toString()))
+            .filter(message => message.role === "user")
+            .map(message => message.content)
+        ).toEqual(["正常删除前的实际输入"]);
+        expect(parseSessionFile(backupBytes.toString()).entries.map(entry => entry.id)).toEqual([
+          "before-removal",
+        ]);
+        expect(
+          JSON.parse(read(`tau-resource:${completedArchive.metadata_blob_id}`).toString())
+            .previousRow.title
+        ).toBe("正常删除前标题");
+        expect(
+          JSON.parse(read(`tau-resource:${completedArchive.backup_metadata_blob_id}`).toString())
+            .domainRef
+        ).toBe("8");
+        await convertCaptured();
+        const afterRemoval = current
+          .prepare("SELECT id,payload FROM replica_events ORDER BY lamport,actor,sequence")
+          .all() as { id: string; payload: Buffer }[];
+        for (const frame of afterRemoval.filter(frame => !beforeRemoval.has(frame.id)).reverse())
+          expect(await peer.receive(frame.payload)).toBe("known");
+        peer.reconcile();
+        expect(
+          peerDriver.db.prepare("SELECT * FROM chat_session_file_archives ORDER BY id").all()
+        ).toEqual(current.prepare("SELECT * FROM chat_session_file_archives ORDER BY id").all());
+        expect(
+          peerDriver.db.prepare("SELECT id FROM chat_session WHERE id='completed-pdf'").all()
+        ).toEqual([]);
+        expect(peerDriver.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        const archiveQueue = current
+          .prepare("SELECT * FROM replica_capture_parts ORDER BY batch_id,part")
+          .all();
+        await port.close();
+        port = openPort();
+        await expect(
+          port.request({ action: "aiSession", method: "info", id: "completed-pdf" })
+        ).rejects.toThrow("AI_SESSION_NOT_FOUND");
+        expect(
+          current.prepare("SELECT * FROM replica_capture_parts ORDER BY batch_id,part").all()
+        ).toEqual(archiveQueue);
       } finally {
         peer.close();
       }

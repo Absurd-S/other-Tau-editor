@@ -201,7 +201,7 @@ export default {
   collaboration_bindings: { pending: ["外部共享绑定、出生保护与本机连接职责尚未接线"] },
   pdfs: {
     policy: pdfReplicationPolicy,
-    pending: ["旧原件来源、PDF 对话文件、全部资源读取入口与生命周期尚未闭环"],
+    pending: ["缺见证旧原件、旧全局对话备份的资料库归属、无元数据旧日志及完整恢复语义仍待接管"],
   },
   pdf_annotations: { policy: pdfAnnotationReplicationPolicy },
   pdf_bookmarks: { policy: pdfBookmarkReplicationPolicy },

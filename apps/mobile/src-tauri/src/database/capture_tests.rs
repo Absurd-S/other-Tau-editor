@@ -340,6 +340,13 @@ fn native_capture_ports() {
                             .map_err(|e| e.to_string())?,
                     )?,
                     Some("info") => store.info(input["id"].as_str().ok_or("session missing")?)?,
+                    Some("remove") => {
+                        store.remove(
+                            input["id"].as_str().ok_or("session missing")?,
+                            input["revision"].as_str().ok_or("revision missing")?,
+                        )?;
+                        return Ok(json!(true));
+                    }
                     _ => return Err("fixture AI method missing".into()),
                 };
                 serde_json::to_value(info).map_err(|e| e.to_string())
