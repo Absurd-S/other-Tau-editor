@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { LibraryLocation } from "@/commands/contracts/library-storage";
-import type { LibraryTree } from "./tree";
+import { isHashedLibraryTree as tree, type LibraryTree } from "./tree";
 import { isMissingFile, LibraryStorageError } from "./error";
 import { isAbsoluteDirectory, writeJsonAtomically } from "./files";
 import { parseLibraryLocation } from "./registry";
@@ -52,29 +52,6 @@ const phase = (value: unknown): value is LibraryMigrationPhase =>
     "committed",
     "complete",
   ].includes(value);
-
-function tree(value: unknown): value is LibraryTree {
-  return (
-    object(value) &&
-    Array.isArray(value.directories) &&
-    value.directories.every(item => typeof item === "string") &&
-    Array.isArray(value.files) &&
-    value.files.every(
-      file =>
-        object(file) &&
-        typeof file.relative === "string" &&
-        typeof file.identity === "string" &&
-        typeof file.size === "number" &&
-        Number.isSafeInteger(file.size) &&
-        file.size >= 0 &&
-        typeof file.mode === "number" &&
-        typeof file.atimeMs === "number" &&
-        typeof file.mtimeMs === "number" &&
-        typeof file.digest === "string" &&
-        /^[a-f\d]{64}$/.test(file.digest)
-    )
-  );
-}
 
 export async function readMigrationJob(filename: string): Promise<LibraryMigrationJob | null> {
   let raw: string;

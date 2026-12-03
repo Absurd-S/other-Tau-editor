@@ -11,7 +11,7 @@ let source: string;
 let target: string;
 
 beforeEach(async () => {
-  root = await fs.mkdtemp(path.join(os.tmpdir(), "tau-library-tree-中文 空格-"));
+  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tau-library-tree-中文 空格-")));
   source = path.join(root, "source");
   target = path.join(root, "target");
   await Promise.all([fs.mkdir(source), fs.mkdir(target)]);
@@ -24,7 +24,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  expect(path.dirname(path.resolve(root))).toBe(path.resolve(os.tmpdir()));
+  expect(path.dirname(path.resolve(root))).toBe(await fs.realpath(os.tmpdir()));
   expect(path.basename(root)).toMatch(/^tau-library-tree-/);
   await fs.rm(root, { recursive: true, force: true });
 });

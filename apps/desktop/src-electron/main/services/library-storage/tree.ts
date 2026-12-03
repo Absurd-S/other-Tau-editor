@@ -21,7 +21,33 @@ export interface LibraryTree {
   directories: string[];
 }
 
-function validateTreePaths(root: string, tree: LibraryTree): void {
+const treeRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+export function isHashedLibraryTree(value: unknown): value is LibraryTree {
+  return (
+    treeRecord(value) &&
+    Array.isArray(value.directories) &&
+    value.directories.every(item => typeof item === "string") &&
+    Array.isArray(value.files) &&
+    value.files.every(
+      file =>
+        treeRecord(file) &&
+        typeof file.relative === "string" &&
+        typeof file.identity === "string" &&
+        typeof file.size === "number" &&
+        Number.isSafeInteger(file.size) &&
+        file.size >= 0 &&
+        typeof file.mode === "number" &&
+        typeof file.atimeMs === "number" &&
+        typeof file.mtimeMs === "number" &&
+        typeof file.digest === "string" &&
+        /^[a-f\d]{64}$/.test(file.digest)
+    )
+  );
+}
+
+export function validateLibraryTreePaths(root: string, tree: LibraryTree): void {
   const files = new Set<string>();
   const directories = new Set<string>();
   for (const [relative, isFile] of [
@@ -105,7 +131,7 @@ export async function fingerprintLibraryTree(
   report?.(0, total);
   for (const file of pending) {
     const filename = await assertRealFile(directory, file.relative);
-    file.digest = await hashFile(filename, undefined, bytes => {
+    file.digest = await hashLibraryFile(filename, undefined, bytes => {
       hashed += bytes;
       report?.(hashed, total);
     });
@@ -118,7 +144,11 @@ export async function fingerprintLibraryTree(
 /** 读取进度回调收到的是本次新读入的字节数，调用方可跨多个文件累加。 */
 export type HashedBytes = (bytes: number) => void;
 
-async function hashFile(filename: string, bytes?: number, onBytes?: HashedBytes): Promise<string> {
+export async function hashLibraryFile(
+  filename: string,
+  bytes?: number,
+  onBytes?: HashedBytes
+): Promise<string> {
   const hash = createHash("sha256");
   if (bytes !== 0)
     for await (const chunk of createReadStream(
@@ -155,7 +185,7 @@ export async function verifyLibraryTree(
   { ignoredEmptyDirectories = [], onBytes, hash = true, verified }: VerifyTreeOptions = {}
 ): Promise<void> {
   const directory = await rootDirectory(root);
-  validateTreePaths(directory, expected);
+  validateLibraryTreePaths(directory, expected);
   const actual = await collectLibraryTree(directory);
   for (const relative of ignoredEmptyDirectories) {
     if (
@@ -184,7 +214,7 @@ export async function verifyLibraryTree(
       throw new LibraryStorageError("source-changed", "目录中的文件发生变化");
     const filename = await assertRealFile(directory, file.relative);
     const digest = hash ? original.digest : undefined;
-    if (digest && (await hashFile(filename, undefined, onBytes)) !== digest)
+    if (digest && (await hashLibraryFile(filename, undefined, onBytes)) !== digest)
       throw new LibraryStorageError("source-changed", "文件内容校验不一致");
     if (identity(await fs.lstat(filename)) !== file.identity)
       throw new LibraryStorageError("source-changed", "校验期间文件发生变化");
@@ -199,12 +229,12 @@ export async function verifyLibrarySelection(
   { onBytes, hash = true }: Pick<VerifyTreeOptions, "onBytes" | "hash"> = {}
 ): Promise<void> {
   const directory = await rootDirectory(root);
-  validateTreePaths(directory, expected);
+  validateLibraryTreePaths(directory, expected);
   for (const file of expected.files) {
     const filename = await assertRealFile(directory, file.relative);
     if (
       identity(await fs.lstat(filename)) !== file.identity ||
-      (hash && file.digest && (await hashFile(filename, undefined, onBytes)) !== file.digest)
+      (hash && file.digest && (await hashLibraryFile(filename, undefined, onBytes)) !== file.digest)
     )
       throw new LibraryStorageError("source-changed", "共享源中属于本库的文件发生变化");
     if (identity(await fs.lstat(filename)) !== file.identity)
@@ -236,7 +266,7 @@ async function discardCreated(
         info.size > created.file.size ||
         identity(await fs.lstat(input)) !== created.file.identity ||
         (await fs.realpath(filename)) !== filename ||
-        (await hashFile(filename)) !== (await hashFile(input, info.size))
+        (await hashLibraryFile(filename)) !== (await hashLibraryFile(input, info.size))
       )
         continue;
       if (identity(await fs.lstat(filename)) === identity(info)) await fs.unlink(filename);
@@ -275,8 +305,8 @@ export async function copyLibraryTree(
   const target = await rootDirectory(targetRoot);
   if (containsPath(source, target) || containsPath(target, source))
     throw new LibraryStorageError("invalid-path", "复制源和候选目录不能相同或互相包含");
-  validateTreePaths(source, original);
-  validateTreePaths(target, original);
+  validateLibraryTreePaths(source, original);
+  validateLibraryTreePaths(target, original);
   if ((await fs.readdir(target)).length)
     throw new LibraryStorageError("conflict", "候选目录非空，不能覆盖");
   await makeLibraryDirectoryPrivate(target);
@@ -398,8 +428,8 @@ export async function cleanupLibrarySource(
   const target = await rootDirectory(targetRoot);
   if (containsPath(source, target) || containsPath(target, source))
     throw new LibraryStorageError("invalid-path", "清理源和目标目录不能相同或互相包含");
-  validateTreePaths(source, original);
-  validateTreePaths(target, installed);
+  validateLibraryTreePaths(source, original);
+  validateLibraryTreePaths(target, installed);
   const retained: string[] = [];
   const installedFiles = new Map(installed.files.map(file => [file.relative, file]));
   for (const file of original.files) {
@@ -415,8 +445,8 @@ export async function cleanupLibrarySource(
         identity(before) !== file.identity ||
         before.size !== file.size ||
         destination.size !== expected.size ||
-        (await hashFile(from)) !== file.digest ||
-        (await hashFile(to)) !== expected.digest ||
+        (await hashLibraryFile(from)) !== file.digest ||
+        (await hashLibraryFile(to)) !== expected.digest ||
         identity(await fs.lstat(from)) !== identity(before) ||
         identity(await fs.lstat(to)) !== identity(destination)
       )

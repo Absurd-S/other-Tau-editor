@@ -29,7 +29,7 @@ const identity = (info: Awaited<ReturnType<typeof fs.lstat>> | null) =>
 
 export async function withLibraryDatabaseSnapshot<T>(
   filename: string,
-  read: (db: Database.Database) => T,
+  read: (db: Database.Database) => T | Promise<T>,
   options: { writableCopy?: boolean } = {}
 ): Promise<T> {
   await requireRegularFile(filename);
@@ -61,7 +61,7 @@ export async function withLibraryDatabaseSnapshot<T>(
         throw new LibraryStorageError("source-changed", "数据库在校验期间发生变化，请稍后重试");
     }
     db = new Database(copy, { readonly: !options.writableCopy, fileMustExist: true });
-    return read(db);
+    return await read(db);
   } finally {
     db?.close();
     for (const suffix of ["", "-wal", "-shm", "-journal"])

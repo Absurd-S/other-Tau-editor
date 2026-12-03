@@ -53,7 +53,9 @@ function content(filename: string) {
 }
 
 beforeEach(async () => {
-  root = await fs.mkdtemp(path.join(os.tmpdir(), "tau-library-migration-中文 空格-"));
+  root = await fs.realpath(
+    await fs.mkdtemp(path.join(os.tmpdir(), "tau-library-migration-中文 空格-"))
+  );
   profile = path.join(root, "profile");
   registry = openRegistry();
   const creation = new LibraryCreation({
@@ -88,7 +90,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  expect(path.dirname(path.resolve(root))).toBe(path.resolve(os.tmpdir()));
+  expect(path.dirname(path.resolve(root))).toBe(await fs.realpath(os.tmpdir()));
   expect(path.basename(root)).toMatch(/^tau-library-migration-/);
   await fs.rm(root, { recursive: true, force: true });
 });

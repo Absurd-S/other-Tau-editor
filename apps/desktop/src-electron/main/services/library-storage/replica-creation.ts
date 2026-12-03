@@ -1,7 +1,6 @@
 import fs from "node:fs/promises";
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { canonicalJson, type TableDefinition, type TablePolicy } from "@tau/db-schema/replication";
 import {
@@ -13,8 +12,14 @@ import type { ReplicaRegistrations } from "@tau/database-replication/registratio
 import { requestDesktopReplicaRegistration } from "../../modules/database-replication/registration";
 import { assertCurrentMainSchema, initializeReplicaMainSchema } from "../../modules/main-schema";
 import { isMissingFile } from "./error";
-import { normalizeLibraryName, requireRegularFile } from "./files";
+import {
+  normalizeLibraryName,
+  requireRegularFile,
+  claimLibraryFile,
+  syncLibraryDirectory,
+} from "./files";
 import { makeLibraryDirectoryPrivate } from "./platform-directories";
+import { withDesktopReplicaCandidate } from "./replica-library-scope";
 
 async function directory(filename: string): Promise<void> {
   await fs.mkdir(filename, { mode: 0o700 }).catch(error => {
@@ -26,38 +31,9 @@ async function directory(filename: string): Promise<void> {
   await makeLibraryDirectoryPrivate(filename);
 }
 
-async function syncDirectory(filename: string): Promise<void> {
-  if (process.platform === "win32") return;
-  const handle = await fs.open(filename, "r");
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-}
-
-async function claimFile(directory: string, name: string, content: string): Promise<void> {
-  const temporary = path.join(directory, randomUUID() + ".tmp");
-  const handle = await fs.open(temporary, "wx", 0o600);
-  try {
-    await handle.writeFile(content);
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
-    await fs.link(temporary, path.join(directory, name)).catch(error => {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    });
-    await syncDirectory(directory);
-  } finally {
-    await fs.unlink(temporary);
-  }
-}
-
 async function claimOwnership(directory: string, name: string, id: string): Promise<void> {
   const filename = path.join(directory, name);
-  await claimFile(directory, name, id);
+  await claimLibraryFile(directory, name, id);
   await requireRegularFile(filename);
   if ((await fs.stat(filename)).size > 128 || (await fs.readFile(filename, "utf8")) !== id)
     throw new Error("REPLICA_CANDIDATE_INVALID: 原候选文件归属无法确认");
@@ -66,10 +42,10 @@ async function claimOwnership(directory: string, name: string, id: string): Prom
 async function claimCandidate(root: string, request: ReplicaLibraryRequest): Promise<string> {
   const parent = path.join(root, "replica-candidates");
   await directory(parent);
-  await syncDirectory(root);
+  await syncLibraryDirectory(root);
   const candidate = path.join(parent, request.id);
   await directory(candidate);
-  await syncDirectory(parent);
+  await syncLibraryDirectory(parent);
   const filename = path.join(candidate, "candidate.json");
   const expected = canonicalJson({ format: "tau-replica-candidate", version: 1, request });
   const exists = await fs.lstat(filename).catch(error => {
@@ -91,7 +67,7 @@ async function claimCandidate(root: string, request: ReplicaLibraryRequest): Pro
     );
     if (original || markers.some(Boolean))
       throw new Error("REPLICA_CANDIDATE_INVALID: 原候选缺少归属记录，不能重新初始化");
-    await claimFile(candidate, "candidate.json", expected);
+    await claimLibraryFile(candidate, "candidate.json", expected);
   }
   await requireRegularFile(filename);
   if ((await fs.stat(filename)).size > 16 * 1024)
@@ -123,17 +99,46 @@ export async function prepareDesktopReplicaLibrary(input: DesktopReplicaLibraryI
   return withPreparedDesktopReplicaLibrary(input, async prepared => prepared);
 }
 
+type CandidateOperation<T> = (
+  prepared: {
+    candidate: ReplicaLibraryRequest;
+    directory: string;
+    registration: Awaited<ReturnType<typeof requestDesktopReplicaRegistration>>;
+  },
+  database: Database.Database,
+  check: () => void
+) => Promise<T>;
+
 export async function withPreparedDesktopReplicaLibrary<T>(
   input: DesktopReplicaLibraryInput,
-  apply: (
-    prepared: {
-      candidate: ReplicaLibraryRequest;
-      directory: string;
-      registration: Awaited<ReturnType<typeof requestDesktopReplicaRegistration>>;
-    },
-    database: Database.Database,
-    check: () => void
-  ) => Promise<T>
+  apply: CandidateOperation<T>
+): Promise<T> {
+  mainReplicaLibraryRequest(input.id, normalizeLibraryName(input.name), input.enrollment);
+  return withDesktopReplicaCandidate(input.profileDirectory, input.id, async owned => {
+    const check = () => {
+      input.check();
+      owned();
+      for (const filename of [
+        path.join(input.profileDirectory, "replica-candidates", input.id, "publication.json"),
+        path.join(input.profileDirectory, "replica-publications", input.id + ".json"),
+      ]) {
+        try {
+          lstatSync(filename);
+        } catch (error) {
+          if (isMissingFile(error)) continue;
+          throw error;
+        }
+        throw new Error("REPLICA_CANDIDATE_PUBLISHED: 原候选已进入发布，请恢复固定目标");
+      }
+    };
+    check();
+    return prepareCandidate({ ...input, check }, apply);
+  });
+}
+
+async function prepareCandidate<T>(
+  input: DesktopReplicaLibraryInput,
+  apply: CandidateOperation<T>
 ): Promise<T> {
   input.check();
   if (!path.isAbsolute(input.profileDirectory))
@@ -167,7 +172,7 @@ export async function withPreparedDesktopReplicaLibrary<T>(
     .then(async file => {
       try {
         await file.sync();
-        await syncDirectory(candidate);
+        await syncLibraryDirectory(candidate);
       } finally {
         await file.close();
       }

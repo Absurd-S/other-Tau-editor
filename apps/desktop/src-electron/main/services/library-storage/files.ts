@@ -58,18 +58,58 @@ export async function requireRegularFile(filename: string): Promise<void> {
     throw new LibraryStorageError("invalid-path", "数据库文件不能是目录或链接");
 }
 
-export async function writeJsonAtomically(filename: string, value: unknown): Promise<void> {
+export async function syncLibraryDirectory(filename: string): Promise<void> {
+  if (process.platform === "win32") return;
+  const handle = await fs.open(filename, "r");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function claimLibraryFile(
+  directory: string,
+  name: string,
+  content: string,
+  temporaryDirectory = directory
+): Promise<void> {
+  const temporary = path.join(temporaryDirectory, randomUUID() + ".tmp");
+  const handle = await fs.open(temporary, "wx", 0o600);
+  try {
+    await handle.writeFile(content);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  try {
+    await fs.link(temporary, path.join(directory, name)).catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    });
+    await syncLibraryDirectory(directory);
+  } finally {
+    await fs.unlink(temporary);
+  }
+}
+
+export async function writeJsonAtomically(
+  filename: string,
+  value: unknown,
+  options: { durable?: boolean } = {}
+): Promise<void> {
   await fs.mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
   const temporary = filename + "." + randomUUID() + ".tmp";
   try {
     const handle = await fs.open(temporary, "wx", 0o600);
     try {
       await handle.writeFile(JSON.stringify(value));
+      if (options.durable) await handle.sync();
       await handle.sync();
     } finally {
       await handle.close();
     }
     await fs.rename(temporary, filename);
+    if (options.durable) await syncLibraryDirectory(path.dirname(filename));
   } finally {
     await fs
       .rm(temporary, { force: true })
