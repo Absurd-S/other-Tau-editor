@@ -3,18 +3,70 @@ import type { ReplicaStore } from "@tau/database-replication/store";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
 
 const profileKey = Symbol("replica-profile");
-const profiles = new WeakMap<Database.Database, ReplicationProfile>();
+interface Connection {
+  readonly database: Database.Database;
+  readonly proxy: Database.Database;
+  store?: ReplicaStore;
+  opening?: object;
+  failure?: Error;
+}
+const connections = new WeakMap<Database.Database, Connection>();
+/** 登记观察与安装读取原连接，不经业务写入口打开观察事务。 */
+export function replicaDatabasePhysicalConnection(database: Database.Database): Database.Database {
+  return connections.get(database)?.database ?? database;
+}
+function connectionFor(database: Database.Database): Connection {
+  replicaDatabaseConnection(database);
+  const connection = connections.get(database);
+  if (!connection) throw new Error("REPLICA_CONNECTION_CONFLICT");
+  return connection;
+}
 
 export function replicaDatabaseProfile(
   database: Database.Database
 ): ReplicationProfile | undefined {
-  return profiles.get(database) ?? Reflect.get(database, profileKey);
+  return connections.get(database)?.store?.profile ?? Reflect.get(database, profileKey);
 }
 
-/** 宿主只替换连接工厂的返回值，普通业务沿用原有 SQL／事务接口。 */
 export function managedReplicaDatabase(store: ReplicaStore): Database.Database {
-  const database = store.driver.db;
-  profiles.set(database, store.profile);
+  const connection = connectionFor(store.driver.db);
+  if (connection.store && connection.store !== store)
+    throw new Error("REPLICA_CONNECTION_CONFLICT: 原连接已由另一复制会话接管");
+  connection.store = store;
+  return connection.proxy;
+}
+
+/** 初始化期间只暂停写入；失败后原连接与材料保留，继续原登记才能恢复捕获。 */
+export function prepareReplicaDatabaseConnection(database: Database.Database) {
+  const connection = connectionFor(database);
+  if (connection.database.inTransaction)
+    throw new Error("REPLICA_TRANSACTION_ACTIVE: 请等待原事务完成后启用同步");
+  if (connection.opening || connection.store)
+    throw new Error("REPLICA_CONNECTION_CONFLICT: 原连接仍由复制会话占用");
+  const opening = {};
+  connection.opening = opening;
+  return {
+    database: connection.database,
+    complete(store: ReplicaStore) {
+      if (connection.opening !== opening) throw new Error("REPLICA_CONNECTION_CONFLICT");
+      managedReplicaDatabase(store);
+      connection.failure = undefined;
+    },
+    finish(failedInitialization: boolean) {
+      if (connection.opening !== opening) return;
+      if (failedInitialization)
+        connection.failure = new Error(
+          "REPLICA_CONNECTION_RECOVERY_REQUIRED: 同步启用尚未完成，原连接与材料保留，请继续原登记"
+        );
+      connection.opening = undefined;
+    },
+  };
+}
+
+/** 从普通开库开始保留同一入口，既有语句在执行时选择当前捕获会话。 */
+export function replicaDatabaseConnection(database: Database.Database): Database.Database {
+  const existing = connections.get(database);
+  if (existing) return existing.proxy;
   let depth = 0;
   let safeIntegers = false;
   const publicValue = (value: unknown): unknown => {
@@ -27,10 +79,13 @@ export function managedReplicaDatabase(store: ReplicaStore): Database.Database {
     return value;
   };
   const write = <T>(body: () => T): T => {
-    if (depth) return body();
+    if (connection.opening)
+      throw new Error("REPLICA_CONNECTION_OPENING: 同步正在接管原连接，请稍后重试写入");
+    if (connection.failure) throw connection.failure;
+    if (depth || !connection.store) return body();
     depth++;
     try {
-      return store.write(() => body());
+      return connection.store.write(() => body());
     } finally {
       depth--;
     }
@@ -41,6 +96,7 @@ export function managedReplicaDatabase(store: ReplicaStore): Database.Database {
     if (cached) return cached;
     const proxy = new Proxy(statement, {
       get(target, key) {
+        if (key === "database") return connection.proxy;
         const value: unknown = Reflect.get(target, key, target);
         if (typeof value !== "function") return value;
         return (...args: unknown[]) => {
@@ -61,9 +117,10 @@ export function managedReplicaDatabase(store: ReplicaStore): Database.Database {
   };
   const proxy = new Proxy(database, {
     get(target, key) {
-      if (key === profileKey) return store.profile;
+      if (key === profileKey) return connection.store?.profile;
       if (key === "prepare")
-        return (sql: string) => wrapStatement(target.prepare(sql).safeIntegers(safeIntegers));
+        return (sql: string) =>
+          wrapStatement(target.prepare.call(proxy, sql).safeIntegers(safeIntegers));
       if (key === "defaultSafeIntegers")
         return (value = true) => {
           if (typeof value !== "boolean") throw new TypeError("safeIntegers 必须是布尔值");
@@ -82,24 +139,34 @@ export function managedReplicaDatabase(store: ReplicaStore): Database.Database {
         };
       if (key === "transaction")
         return (body: (...args: unknown[]) => unknown) => {
-          const execute = (
-            mode: "default" | "deferred" | "immediate" | "exclusive",
-            args: unknown[]
-          ) =>
-            write(() => {
-              const transaction = target.transaction(() => body(...args));
-              return mode === "default" ? transaction() : transaction[mode]();
+          const native = target.transaction(body);
+          const modes = ["default", "deferred", "immediate", "exclusive"] as const;
+          const wrappers = Object.fromEntries(
+            modes.map(mode => [
+              mode,
+              function (this: unknown, ...args: unknown[]) {
+                return write(() => Reflect.apply(native[mode], this, args));
+              },
+            ])
+          );
+          for (const mode of modes)
+            Object.defineProperties(wrappers[mode], {
+              ...Object.fromEntries(modes.map(key => [key, { value: wrappers[key] }])),
+              database: { value: proxy, enumerable: true },
             });
-          const transaction = Object.assign((...args: unknown[]) => execute("default", args), {
-            deferred: (...args: unknown[]) => execute("deferred", args),
-            immediate: (...args: unknown[]) => execute("immediate", args),
-            exclusive: (...args: unknown[]) => execute("exclusive", args),
-          });
-          return transaction;
+          return wrappers.default;
         };
       const value: unknown = Reflect.get(target, key, target);
-      return typeof value === "function" ? value.bind(target) : value;
+      return typeof value === "function"
+        ? (...args: unknown[]) => {
+            const result: unknown = Reflect.apply(value, target, args);
+            return result === target ? proxy : result;
+          }
+        : value;
     },
   });
+  const connection: Connection = { database, proxy };
+  connections.set(database, connection);
+  connections.set(proxy, connection);
   return proxy;
 }

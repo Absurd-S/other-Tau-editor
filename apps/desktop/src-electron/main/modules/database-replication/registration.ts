@@ -13,6 +13,7 @@ import {
 } from "@tau/database-replication/main/registration";
 import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
 import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
+import { replicaDatabasePhysicalConnection } from "./managed";
 
 export async function requestDesktopReplicaRegistration(input: {
   readonly database: Database.Database;
@@ -24,22 +25,23 @@ export async function requestDesktopReplicaRegistration(input: {
     catalog: readonly TableDefinition[]
   ) => Readonly<Record<string, TablePolicy>>;
 }): Promise<ReplicaRegistration> {
+  const database = replicaDatabasePhysicalConnection(input.database);
   input.check();
-  const cookie = input.database.pragma("schema_version", { simple: true });
+  const cookie = database.pragma("schema_version", { simple: true });
   const check = () => {
     input.check();
-    if (input.database.pragma("schema_version", { simple: true }) !== cookie)
+    if (database.pragma("schema_version", { simple: true }) !== cookie)
       throw new Error("REPLICA_PROFILE_CHANGED: 登记期间资料库结构已变化，原材料保留");
   };
   const registration = await requestMainReplicaRegistrationObservation(
-    observeMainReplicaRegistration(input.database, input.generation),
+    observeMainReplicaRegistration(database, input.generation),
     input.registrations,
     input.enrollment,
     input.policies,
     check
   );
   check();
-  assertMainReplicaRegistration(input.database, registration);
+  assertMainReplicaRegistration(database, registration);
   return registration;
 }
 
@@ -57,8 +59,9 @@ export async function restoreDesktopReplicaRegistration(input: {
   readonly assertCurrentSchema: () => void;
   readonly policies?: DesktopReplicaRegistration["policies"];
 }): Promise<boolean> {
+  const database = replicaDatabasePhysicalConnection(input.database);
   const inspected = await inspectMainReplicaRegistration(
-    input.database,
+    database,
     input.generation,
     input.registrations,
     input.policies
@@ -88,7 +91,7 @@ export async function restoreDesktopReplicaRegistration(input: {
       assertMainReplicaRegistration(database, registration);
     },
     async ready() {
-      if (!assertMainReplicaRegistration(input.database, registration))
+      if (!assertMainReplicaRegistration(database, registration))
         throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 登记基线未就绪，禁止发布");
       registration = await input.registrations.update(registration, { phase: "active" });
     },

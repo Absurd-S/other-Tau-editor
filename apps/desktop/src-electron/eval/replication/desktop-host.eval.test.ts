@@ -14,6 +14,12 @@ import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
 import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
 import {
+  requestDesktopReplicaRegistration,
+  restoreDesktopReplicaRegistration,
+} from "../../main/modules/database-replication/registration";
+import { ReplicaRegistrations } from "@tau/database-replication/registration";
+import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import {
   startLocalReplicaRelay,
   LoopbackReplicaProvider,
 } from "../../main/modules/database-replication/local-relay";
@@ -90,6 +96,9 @@ it("普通主库未通过范围门禁时不创建提供方，不登记复制状�
   const db = database(),
     host = new DesktopReplicaHost(() => undefined);
   hosts.push(host);
+  const connection = { databaseName: "data.db", connectionId: "original" };
+  const ordinary = await host.open("data.db", db, connection);
+  const originalStatement = ordinary.prepare("INSERT INTO home_panel_layout VALUES(?,0,0,1)");
   host.register("data.db", {
     configuration: { source: "host", epoch: "epoch", actor: "a" },
     schemaRevision: 1,
@@ -98,11 +107,238 @@ it("普通主库未通过范围门禁时不创建提供方，不登记复制状�
       throw new Error("provider must not be reached");
     },
   });
-  await expect(
-    host.open("data.db", db, { databaseName: "data.db", connectionId: "original" })
-  ).rejects.toThrow("尚未满足增量同步条件");
+  await expect(host.open("data.db", ordinary, connection)).rejects.toThrow("尚未满足增量同步条件");
   expect(db.prepare("SELECT count(*) FROM replica_state").pluck().get()).toBe(0);
   expect(db.open).toBe(true);
+  originalStatement.run("after-refused-enrollment");
+  expect(ordinary.prepare("SELECT panel_id FROM home_panel_layout").pluck().get()).toBe(
+    "after-refused-enrollment"
+  );
+});
+
+it("首次启用接管原连接及既有语句和事务，普通增量接收不更换已缓存的入口", async () => {
+  const source = database(),
+    target = database(),
+    left = new DesktopReplicaHost(() => undefined),
+    right = new DesktopReplicaHost(() => undefined);
+  hosts.push(left, right);
+  const connection = { databaseName: "data.db", connectionId: "already-open" };
+  const ordinary = await left.open("data.db", source, connection);
+  ordinary.exec("INSERT INTO home_panel_layout VALUES('untouched',0,0,1)");
+  ordinary.exec(
+    "CREATE TABLE failed_commit_parent(id INTEGER PRIMARY KEY);CREATE TABLE failed_commit_child(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES failed_commit_parent(id) DEFERRABLE INITIALLY DEFERRED)"
+  );
+  const directory =
+    process.env.TAU_EXISTING_CONNECTION_STRESS === "1"
+      ? resolve("../../output/replica-business/existing-connection", randomUUID())
+      : undefined;
+  if (directory) {
+    mkdirSync(directory, { recursive: true });
+    ordinary.exec(
+      "WITH RECURSIVE n(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1024) INSERT INTO home_panel_layout SELECT 'baseline-'||i,i,0,1 FROM n"
+    );
+    await source.backup(join(directory, "before-enrollment.db"));
+  }
+  const insert = ordinary.prepare("INSERT INTO home_panel_layout VALUES(?,0,0,1)");
+  const bound = ordinary.prepare("INSERT INTO home_panel_layout VALUES(?,0,0,1)").bind("bound");
+  const returning = ordinary.prepare(
+    "INSERT INTO home_panel_layout VALUES('returning',0,0,1) RETURNING panel_id"
+  );
+  const all = ordinary.prepare(
+    "INSERT INTO home_panel_layout VALUES('all',0,0,1) RETURNING panel_id"
+  );
+  const iterate = ordinary.prepare(
+    "UPDATE home_panel_layout SET hidden=1 WHERE panel_id IN ('bound','returning') RETURNING panel_id"
+  );
+  const nested = ordinary.transaction(() => {
+    insert.run("rolled-back");
+    throw new Error("rollback nested savepoint");
+  });
+  const transaction = ordinary.transaction(function (this: { panel: string }) {
+    insert.run(this.panel);
+    try {
+      nested();
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "rollback nested savepoint") throw error;
+    }
+  });
+  const failedCommit = ordinary.transaction(() => {
+    insert.run("failed-commit");
+    ordinary.prepare("INSERT INTO failed_commit_child VALUES(1,999)").run();
+  });
+  const relay = await startLocalReplicaRelay({ database: ":memory:" });
+  relays.push(relay);
+  for (const [host, actor, join] of [
+    [left, "source", false],
+    [right, "target", true],
+  ] as const)
+    host.register("data.db", {
+      configuration: { source: "existing-connection", epoch: "epoch", actor },
+      schemaRevision: 1,
+      join,
+      policies,
+      provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
+    });
+  expect(await left.open("data.db", ordinary, connection)).toBe(ordinary);
+  if (directory) await source.backup(join(directory, "after-baseline.db"));
+  expect(insert.database).toBe(ordinary);
+  expect(Reflect.get(transaction, "database")).toBe(ordinary);
+  bound.run();
+  expect(returning.get()).toEqual({ panel_id: "returning" });
+  expect([...iterate.iterate()].map(row => (row as { panel_id: string }).panel_id).sort()).toEqual([
+    "bound",
+    "returning",
+  ]);
+  transaction.exclusive.call({ panel: "transaction" });
+  expect(all.all()).toEqual([{ panel_id: "all" }]);
+  const beforeFailedCommit = source
+    .prepare("SELECT id,payload FROM replica_events ORDER BY id")
+    .all();
+  expect(() => failedCommit()).toThrow("FOREIGN KEY constraint failed");
+  expect(source.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+    beforeFailedCommit
+  );
+  expect(ordinary.prepare("SELECT * FROM failed_commit_child").all()).toEqual([]);
+  expect(
+    ordinary.prepare("SELECT panel_id FROM home_panel_layout WHERE panel_id='failed-commit'").get()
+  ).toBeUndefined();
+  expect(ordinary.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(5);
+  const events = source.prepare("SELECT payload FROM replica_events").pluck().all() as Buffer[];
+  expect(events.every(event => !/untouched|baseline-/.test(event.toString()))).toBe(true);
+  if (directory) await source.backup(join(directory, "after-input.db"));
+  await left.start("data.db");
+  const received = await right.open("data.db", target, {
+    databaseName: "data.db",
+    connectionId: "target",
+  });
+  const oldRead = received.prepare(
+    "SELECT panel_id,hidden FROM home_panel_layout WHERE panel_id NOT GLOB 'baseline-*' ORDER BY panel_id"
+  );
+  await right.start("data.db");
+  await vi.waitFor(() =>
+    expect(oldRead.all()).toEqual([
+      { panel_id: "all", hidden: 0 },
+      { panel_id: "bound", hidden: 1 },
+      { panel_id: "returning", hidden: 1 },
+      { panel_id: "transaction", hidden: 0 },
+      { panel_id: "untouched", hidden: 0 },
+    ])
+  );
+  insert.run("late");
+  await vi.waitFor(() => expect(oldRead.all()).toContainEqual({ panel_id: "late", hidden: 0 }));
+  if (directory) {
+    await source.backup(join(directory, "source-final.db"));
+    await target.backup(join(directory, "target-final.db"));
+    writeFileSync(
+      join(directory, "summary.json"),
+      JSON.stringify({ directory, fullObjectiveComplete: false }, null, 2)
+    );
+    console.info(`[existing-connection] ${directory}`);
+  }
+});
+
+it("首次启用确认失败保持原连接可读，禁止漏捕获写入，沿原基线重试后恢复旧语句", async () => {
+  const db = database(),
+    host = new DesktopReplicaHost(() => undefined);
+  hosts.push(host);
+  const connection = { databaseName: "data.db", connectionId: "original" };
+  const ordinary = await host.open("data.db", db, connection);
+  ordinary.exec("INSERT INTO home_panel_layout VALUES('before',0,0,1)");
+  ContentIdentityTable.establishBaseline(ordinary);
+  const insert = ordinary.prepare("INSERT INTO home_panel_layout VALUES(?,0,0,1)");
+  let reached!: () => void, release!: () => void;
+  const ready = new Promise<void>(resolve => {
+      reached = resolve;
+    }),
+    waiting = new Promise<void>(resolve => {
+      release = resolve;
+    });
+  const records = new Map<string, string>();
+  let interrupt = true;
+  const registrations = new ReplicaRegistrations({
+    read: async key => records.get(key),
+    async compare(key, expected, value) {
+      if (records.get(key) !== expected) return false;
+      records.set(key, value);
+      if (interrupt && JSON.parse(value).phase === "active") {
+        interrupt = false;
+        reached();
+        await waiting;
+        throw new Error("registration confirmation interrupted");
+      }
+      return true;
+    },
+  });
+  const request = {
+    database: ordinary,
+    generation: "original",
+    enrollment: { initialization: "create" as const, providerId: "original-provider" },
+    registrations,
+    check: () => undefined,
+    policies,
+  };
+  const requested = await requestDesktopReplicaRegistration(request);
+  const restoration = {
+    ...request,
+    name: "data.db",
+    host,
+    resourceDirectory: "unused",
+    assertCurrentSchema: () => undefined,
+    provider: async () => {
+      throw new Error("local capture must not open provider");
+    },
+  };
+  await restoreDesktopReplicaRegistration(restoration);
+  const opening = host.open("data.db", ordinary, connection);
+  const rejected = expect(opening).rejects.toThrow("registration confirmation interrupted");
+  await ready;
+  const baseline = db.prepare("SELECT * FROM replica_state").all();
+  expect(() => insert.run("during-opening")).toThrow("REPLICA_CONNECTION_OPENING");
+  expect(ordinary.prepare("SELECT panel_id FROM home_panel_layout").pluck().all()).toEqual([
+    "before",
+  ]);
+  release();
+  await rejected;
+  expect(ordinary.open).toBe(true);
+  expect(() => insert.run("after-failure")).toThrow("REPLICA_CONNECTION_RECOVERY_REQUIRED");
+  expect(db.prepare("SELECT * FROM replica_state").all()).toEqual(baseline);
+  const resumed = await requestDesktopReplicaRegistration(request);
+  expect({ ...resumed, phase: requested.phase }).toEqual(requested);
+  await restoreDesktopReplicaRegistration(restoration);
+  expect(await host.open("data.db", ordinary, connection)).toBe(ordinary);
+  expect(db.prepare("SELECT * FROM replica_state").all()).toEqual(baseline);
+  insert.run("after-retry");
+  expect(
+    ordinary.prepare("SELECT panel_id FROM home_panel_layout ORDER BY panel_id").pluck().all()
+  ).toEqual(["after-retry", "before"]);
+  expect(ordinary.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(1);
+});
+
+it("原事务尚在执行时拒绝首次启用，不改变原事务的提交或已缓存写入", async () => {
+  const db = database(),
+    host = new DesktopReplicaHost(() => undefined);
+  hosts.push(host);
+  const connection = { databaseName: "data.db", connectionId: "original" };
+  const ordinary = await host.open("data.db", db, connection);
+  host.register("data.db", {
+    configuration: { source: "original-transaction", epoch: "epoch", actor: "original" },
+    schemaRevision: 1,
+    join: false,
+    policies,
+    provider: async () => {
+      throw new Error("transaction must not reach provider");
+    },
+  });
+  let opening: Promise<Database.Database> | undefined;
+  ordinary.transaction(() => {
+    opening = host.open("data.db", ordinary, connection);
+    ordinary.exec("INSERT INTO home_panel_layout VALUES('original-commit',0,0,1)");
+  })();
+  await expect(opening).rejects.toThrow("REPLICA_TRANSACTION_ACTIVE");
+  expect(ordinary.prepare("SELECT panel_id FROM home_panel_layout").pluck().all()).toEqual([
+    "original-commit",
+  ]);
+  expect(ordinary.prepare("SELECT count(*) FROM replica_state").pluck().get()).toBe(0);
 });
 
 it("提供方读取尚未返回时本机连接已可写，网络期间不持有业务事务", async () => {

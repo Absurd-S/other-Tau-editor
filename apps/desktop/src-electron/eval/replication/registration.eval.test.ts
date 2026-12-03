@@ -371,7 +371,7 @@ it("空桌面目标沿普通配对登记原子取得来源身份，原基线与�
     await expect(enroll(target, "pair-right", enrollment)).rejects.toBeInstanceOf(
       MainReplicationNotReady
     );
-    expect(target.serialize()).toEqual(untouched);
+    expect(target.serialize().equals(untouched)).toBe(true);
     expect(await secrets.registrations.readGeneration("pair-right")).toBeUndefined();
     await expect(
       enroll(
@@ -388,7 +388,7 @@ it("空桌面目标沿普通配对登记原子取得来源身份，原基线与�
       )
     ).rejects.toThrow("REPLICA_PROFILE_CHANGED");
     expect(await secrets.registrations.readGeneration("pair-right")).toBeUndefined();
-    expect(target.serialize()).toEqual(untouched);
+    expect(target.serialize().equals(untouched)).toBe(true);
     const joining = await enroll(target, "pair-right", enrollment, () => policies);
     expect(target.prepare("SELECT * FROM library_identity").all()).toEqual([]);
     expect(await secrets.registrations.readGeneration("pair-right")).toEqual(joining);
@@ -401,7 +401,7 @@ it("空桌面目标沿普通配对登记原子取得来源身份，原基线与�
     const beforeIdempotentRequest = target.serialize();
     const repeated = await enroll(managed, "pair-right", enrollment, () => policies);
     expect(repeated.actor).toBe(joining.actor);
-    expect(target.serialize()).toEqual(beforeIdempotentRequest);
+    expect(target.serialize().equals(beforeIdempotentRequest)).toBe(true);
     expect(target.prepare("SELECT * FROM library_identity").all()).toEqual(
       db.prepare("SELECT * FROM library_identity").all()
     );

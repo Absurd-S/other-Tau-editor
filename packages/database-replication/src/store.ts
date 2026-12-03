@@ -1395,10 +1395,10 @@ export class ReplicaStore {
     }
     if (projected.length) this.notify("local", projected);
   }
-  close(): void {
+  close(options: { keepDatabase?: boolean } = {}): void {
     this.#listeners.clear();
     this.#factMirror?.close();
-    this.driver.close();
+    if (!options.keepDatabase) this.driver.close();
   }
   /** 隔离观察采用外部已确认增量后，旧派生依据不能继续充当核验结果。 */
   invalidatePlanning(): void {

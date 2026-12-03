@@ -20,7 +20,7 @@ import {
   type ReplicaConfiguration,
   type ReplicaStoreOptions,
 } from "@tau/database-replication/store";
-import { managedReplicaDatabase } from "./managed";
+import { replicaDatabaseConnection, prepareReplicaDatabaseConnection } from "./managed";
 import {
   AutomaticReplicaSync,
   bytesHash,
@@ -112,9 +112,11 @@ export class DesktopReplicaHost {
     connection: DatabaseConnection
   ): Promise<Database.Database> {
     const registration = this.registrations.get(key(name));
-    if (!registration) return database;
+    if (!registration) return replicaDatabaseConnection(database);
     if (this.sessions.has(key(name)) || this.openings.has(key(name)))
       throw new Error("资料库复制已经登记到另一连接");
+    const capture = prepareReplicaDatabaseConnection(database);
+    database = capture.database;
     const provider = new ReplicaProviderSession(signal => registration.provider(signal));
     let finish!: () => void;
     const opening: Opening = {
@@ -129,6 +131,8 @@ export class DesktopReplicaHost {
     };
     this.openings.set(key(name), opening);
     let store: ReplicaStore | undefined;
+    let initializing = false;
+    let initialized = false;
     try {
       const policies =
         registration.policies?.(readReplicationCatalog(database)) ??
@@ -160,6 +164,7 @@ export class DesktopReplicaHost {
             )
           : undefined;
       check();
+      initializing = true;
       store = await ReplicaStore.open(
         driver,
         registration.configuration,
@@ -192,16 +197,19 @@ export class DesktopReplicaHost {
         resources,
         lifecycle: Promise.resolve(),
       };
+      capture.complete(store);
       this.sessions.set(key(name), session);
-      return managedReplicaDatabase(store);
+      initialized = true;
+      return replicaDatabaseConnection(database);
     } catch (error) {
       try {
         await provider.close();
       } finally {
-        if (store) store.close();
+        if (store) store.close({ keepDatabase: true });
       }
       throw error;
     } finally {
+      capture.finish(initializing && !initialized);
       this.openings.delete(key(name));
       finish();
     }

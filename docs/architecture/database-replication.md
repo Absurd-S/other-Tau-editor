@@ -163,7 +163,7 @@ Tau 主库声明与 DDL 相邻，使用 `schema/main/*.replication.ts`；schema 
 
 ## 写入与安装
 
-本机 SQL 事务一起保存事实变化、映射、版本、不可变事件和待发索引，不等待传输或界面。`managedReplicaDatabase` 包装工厂返回的连接，普通 SQL、配置链和嵌套事务沿用既有接口。
+本机 SQL 事务一起保存事实变化、映射、版本、不可变事件和待发索引，不等待传输或界面。桌面普通工厂从首次开库起返回稳定的`replicaDatabaseConnection`；`managedReplicaDatabase`在同一入口接入捕获，既有连接、预编译／绑定语句及事务函数在执行时选择当前会话，语句和事务的database属性也保留这个入口。驱动和登记观察使用原物理连接，避免把内部安装或只读观察再捕获为用户写入。初始化期间拒绝新的业务写入；完整门禁拒绝不妨碍普通编辑，开始初始化后失败则保留原连接可读并阻止漏捕获写入，沿原登记／基线重试后恢复。普通接收和传输不更换入口，SQL、配置链、事务调用上下文及嵌套保存点沿用既有语义。
 
 移动原生事务边界可在业务提交前用 SQLite Session 捕获已配置物理表的净变化，原始 changeset 流式写入 `replica_capture_batches`／`replica_capture_parts`，与业务同事务提交；每片最多512KiB，单事务输出最多64MiB。配置绑定来源、代次、actor、epoch、profile与表清单及本机schema cookie，结构变化或配置失效拒绝写入，旧队列不能隐式换代。分片失败、保存点回滚、最终约束失败或进程中断均不留下半笔捕获；内部插入恢复原业务的last_insert_rowid回执。
 
