@@ -6,8 +6,13 @@ import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { createServer, build } from "vite";
 import { chromium } from "@playwright/test";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import metadata from "@tau/db-schema/schema/main/54_replication.sql?raw";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import {
+  readReplicationCatalog,
+  resolveReplicationCatalog,
+  type ReplicationCatalogTable,
+} from "@tau/database-replication/catalog";
 import {
   compileReplicationProfile,
   replicaMetadataPolicies,
@@ -35,7 +40,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
           rolldownOptions: { input: resolve("../mobile/validation/replication/index.html") },
         },
       });
-    const schema = `${metadata};CREATE TABLE library_identity(id INTEGER PRIMARY KEY,source_id TEXT NOT NULL);INSERT INTO library_identity VALUES(1,'library');CREATE TABLE schema_meta(key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL);INSERT INTO schema_meta VALUES('local_generation','generation');CREATE TABLE browser_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL,score INTEGER NOT NULL,note TEXT NOT NULL,bytes BLOB,wide INTEGER);CREATE TABLE browser_refs(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER NOT NULL REFERENCES browser_facts(id));`;
+    const schema = `${metadata};CREATE TABLE library_identity(id INTEGER PRIMARY KEY,source_id TEXT NOT NULL);INSERT INTO library_identity VALUES(1,'library');CREATE TABLE schema_meta(key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL);INSERT INTO schema_meta VALUES('local_generation','generation');INSERT INTO schema_meta VALUES('main_schema_version','${SCHEMA_REVISION}');CREATE TABLE browser_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL,score INTEGER NOT NULL,note TEXT NOT NULL,bytes BLOB,wide INTEGER);CREATE TABLE browser_refs(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER NOT NULL REFERENCES browser_facts(id));`;
     const ownedSchema =
       schema +
       "CREATE TABLE browser_owned(owner INTEGER PRIMARY KEY REFERENCES browser_facts(id) ON DELETE CASCADE,native_note TEXT NOT NULL DEFAULT '',remote_note TEXT NOT NULL DEFAULT '');CREATE TABLE capture_preparation_receipts(id INTEGER PRIMARY KEY,note TEXT NOT NULL);";
@@ -131,6 +136,23 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
     });
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     try {
+      const beforeObservation = db.serialize();
+      const observed = await port.request<{
+        catalog: ReplicationCatalogTable[];
+        sourceId: string;
+        generation: string;
+        hasReplicaMaterial: boolean;
+      }>({ action: "registrationObserve", generation: configuration.generation });
+      const catalog = resolveReplicationCatalog(observed.catalog);
+      expect(catalog.length).toBeGreaterThan(0);
+      expect(catalog).toEqual(readReplicationCatalog(db));
+      expect(observed.sourceId).toBe(configuration.sourceId);
+      expect(observed.generation).toBe(configuration.generation);
+      expect(observed.hasReplicaMaterial).toBe(false);
+      await expect(
+        port.request({ action: "registrationObserve", generation: "replaced-generation" })
+      ).rejects.toThrow("DATABASE_REPLACED");
+      expect(db.serialize()).toEqual(beforeObservation);
       await server.listen();
       const address = server.httpServer?.address();
       if (!address || typeof address === "string")
@@ -174,6 +196,17 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         failurePreserved: true,
         canceledStartupDrained: true,
         activated: true,
+      });
+      expect(result.registration).toEqual({
+        completeGateRetained: true,
+        missingIntentPreserved: true,
+        wrongIdentityPreserved: true,
+        lateLibraryRejected: true,
+        pausedQueuePreserved: true,
+        reopenUsesSameActor: true,
+        activeRegistrationLossStopped: true,
+        confirmationFailurePreserved: true,
+        confirmationLostAcknowledgementPreserved: true,
       });
       expect(result.worker.runtime).toBe("dedicated-worker");
       expect(result.worker.heartbeatTicks).toBeGreaterThan(0);

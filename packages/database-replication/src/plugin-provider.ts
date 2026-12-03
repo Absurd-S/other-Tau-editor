@@ -1,9 +1,8 @@
-import type { SyncProvider } from "@tau/plugins/sync";
-import { bytesHash } from "@tau/database-replication/transport";
-import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
+import { bytesHash } from "./transport";
+import type { ReplicaObjectProvider } from "./transport";
 
 type Call = (
-  method: Exclude<keyof SyncProvider, "uploadFile">,
+  method: "fileExists" | "downloadFile" | "listFiles" | "createFileIfAbsent",
   args: unknown[]
 ) => Promise<unknown>;
 

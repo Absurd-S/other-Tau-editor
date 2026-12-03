@@ -15,6 +15,7 @@ import {
   type TablePolicy,
   type TableDefinition,
 } from "@tau/db-schema/replication";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { bytesHash } from "@tau/database-replication/transport";
@@ -30,6 +31,21 @@ import {
   replicaRegistrationKey,
 } from "@tau/database-replication/registration";
 import { LocalSecrets } from "../../main/services/local-secrets";
+import { nativeResourcePort } from "./native-resource-port";
+import {
+  resolveReplicationCatalog,
+  type ReplicationCatalogTable,
+} from "@tau/database-replication/catalog";
+import {
+  inspectMainReplicaRegistrationObservation,
+  type MainReplicaRegistrationObservation,
+} from "@tau/database-replication/main/registration";
+import {
+  auditMainReplicationCatalog,
+  MainReplicationNotReady,
+} from "@tau/db-schema/main-replication";
+import { createReadStream } from "node:fs";
+import { createHash } from "node:crypto";
 
 const stores: LocalSecrets[] = [],
   directories: string[] = [];
@@ -617,4 +633,111 @@ it.runIf(process.env.TAU_REPLICA_REGISTRATION_STRESS === "1")(
     console.info(`[replica-registration] ${directory}`);
   },
   120_000
+);
+
+it.runIf(!!process.env.TAU_MOBILE_REGISTRATION_LIBRARY)(
+  "真实全库的原生登记观察与桌面结构一致，完整门禁拒绝且原字节保留",
+  async () => {
+    const directory = resolve(
+      "../../output/replica-business/mobile-registration-library",
+      randomUUID()
+    );
+    mkdirSync(directory, { recursive: true });
+    const sample = process.env.TAU_MOBILE_REGISTRATION_LIBRARY;
+    if (!sample) throw new Error("isolated library sample missing");
+    const source = new Database(sample, {
+      readonly: true,
+      fileMustExist: true,
+    });
+    const file = join(directory, "main.db");
+    try {
+      await source.backup(file);
+    } finally {
+      source.close();
+    }
+    const db = new Database(file, { readonly: true, fileMustExist: true });
+    const generation = db
+      .prepare("SELECT value FROM schema_meta WHERE key='local_generation'")
+      .pluck()
+      .get() as string;
+    const digest = async () => {
+      const hash = createHash("sha256");
+      for await (const chunk of createReadStream(file)) hash.update(chunk);
+      return hash.digest("hex");
+    };
+    const before = await digest();
+    const port = nativeResourcePort(directory, join(directory, "native.log"), {
+      test: "database::capture::tests::native_capture_ports",
+      environment: { TAU_NATIVE_CAPTURE_DB: file },
+      marker: "TAU_NATIVE_CAPTURE_REPLY:",
+    });
+    let report: unknown;
+    try {
+      const raw = await port.request<
+        Omit<MainReplicaRegistrationObservation, "catalog"> & { catalog: ReplicationCatalogTable[] }
+      >({ action: "registrationObserve", generation });
+      const catalog = resolveReplicationCatalog(raw.catalog);
+      expect(catalog.length).toBeGreaterThan(0);
+      expect(catalog).toEqual(readReplicationCatalog(db));
+      const audit = auditMainReplicationCatalog(catalog);
+      expect(audit.issues.some(issue => issue.code === "pending")).toBe(true);
+      // 全库门禁先于profile编译；待接管表尚无可发布profile，登记值仅用于拒绝路径。
+      const value = canonicalJson({
+        format: "tau-replica-registration",
+        version: 1,
+        sourceId: raw.sourceId,
+        generation,
+        epoch: raw.state?.epoch ?? randomUUID(),
+        actor: raw.state?.actor ?? randomUUID(),
+        profileHash: bytesHash(new TextEncoder().encode("uninitialized-registration-fixture")),
+        schemaRevision: SCHEMA_REVISION,
+        providerId: "fixture.storage",
+        initialization: "create",
+        phase: "requested",
+        enabled: true,
+        intentId: randomUUID(),
+      });
+      const registrations = new ReplicaRegistrations({
+        read: async () => value,
+        compare: async () => {
+          throw new Error("readonly observation attempted a registration write");
+        },
+      });
+      await expect(
+        inspectMainReplicaRegistrationObservation({ ...raw, catalog }, registrations)
+      ).rejects.toBeInstanceOf(MainReplicationNotReady);
+      await expect(
+        inspectMainReplicaRegistrationObservation(
+          { ...raw, catalog, schemaRevision: SCHEMA_REVISION + 1 },
+          registrations
+        )
+      ).rejects.toThrow("REPLICA_REGISTRATION_MIGRATION_REQUIRED");
+      await expect(
+        port.request({ action: "registrationObserve", generation: generation + "-replaced" })
+      ).rejects.toThrow("DATABASE_REPLACED");
+      report = {
+        directory,
+        tables: catalog.length,
+        classified: audit.classified,
+        pending: audit.issues.filter(issue => issue.code === "pending").length,
+        fullGateRetained: true,
+        nativeCatalogEqualsDesktop: true,
+      };
+    } finally {
+      await port.close();
+      db.close();
+    }
+    const after = await digest();
+    expect(after).toBe(before);
+    writeFileSync(
+      join(directory, "summary.json"),
+      JSON.stringify(
+        { ...(report as object), originalBytesPreserved: true, before, after },
+        null,
+        2
+      )
+    );
+    console.info(`[mobile-registration-library] ${directory}`);
+  },
+  120000
 );

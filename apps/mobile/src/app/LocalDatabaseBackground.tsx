@@ -1,14 +1,65 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { captureContentWriteContext } from "../services/content-write-context";
+import {
+  assertContentWriteContext,
+  captureContentWriteContext,
+} from "../services/content-write-context";
+import { useMobilePlugins } from "./plugins/context";
 import {
   databaseReplacementState,
   subscribeDatabaseReplacement,
 } from "../services/database-runtime";
 
 export function LocalDatabaseBackground({ database }: { database: string }) {
+  const plugins = useMobilePlugins();
   const replacement = useSyncExternalStore(subscribeDatabaseReplacement, () =>
     databaseReplacementState(database)
   );
+  useEffect(() => {
+    if (!database || !plugins || plugins.workspaceId !== database || replacement.active) return;
+    let disposed = false;
+    let stop: (() => Promise<void>) | undefined;
+    const check = () => {
+      if (disposed) throw new Error("DATABASE_REPLACED: 同步宿主已释放");
+    };
+    void (async () => {
+      const context = await captureContentWriteContext(database);
+      check();
+      const [
+        { restoreMobileReplicaRegistration },
+        { mobileReplicaRegistrations },
+        { bindMobileReplicaLifecycle },
+        { openMobileReplicaProvider },
+      ] = await Promise.all([
+        import("../services/replica-registration"),
+        import("../services/replica-registration-storage"),
+        import("../services/replica-host"),
+        import("./plugins/replica"),
+      ]);
+      check();
+      const host = await restoreMobileReplicaRegistration({
+        context,
+        registrations: mobileReplicaRegistrations,
+        check,
+        provider: (registration, signal) =>
+          openMobileReplicaProvider(plugins, registration, signal, () => {
+            check();
+            assertContentWriteContext(context);
+          }),
+      });
+      if (!host) return;
+      if (disposed) await host.close();
+      else stop = bindMobileReplicaLifecycle(host);
+    })().catch(error => {
+      if (!disposed)
+        console.warn("[replica] 同步登记暂未恢复，原资料与队列保留", {
+          errorName: error instanceof Error ? error.name : "Error",
+        });
+    });
+    return () => {
+      disposed = true;
+      void stop?.().catch(error => console.warn("[replica] 同步宿主关闭未完成", error));
+    };
+  }, [database, plugins, replacement.active, replacement.version]);
   useEffect(() => {
     if (!database || replacement.active) return;
     let disposed = false;

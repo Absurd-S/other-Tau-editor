@@ -5,7 +5,7 @@ import { readLocalPluginState } from "@tau/plugins/local-state";
 import type { JsonValue, SyncProvider } from "@tau/plugins/sync";
 import type { SyncRendererRequest, SyncRendererReply } from "../../../shared/sync-renderer";
 import PathUtil from "../utils/PathUtil";
-import { PluginReplicaProvider } from "../modules/database-replication/plugin-provider";
+import { PluginReplicaProvider } from "@tau/database-replication/plugin-provider";
 import { libraryObjectRoot } from "@tau/database-replication/transport";
 import { getPluginPackageLoader } from "./plugin-package-loader";
 

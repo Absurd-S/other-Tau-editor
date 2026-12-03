@@ -1,7 +1,8 @@
 import type Database from "better-sqlite3";
-import type {
-  ReplicaRegistration,
-  ReplicaRegistrations,
+import {
+  requireCurrentReplicaRegistration,
+  type ReplicaRegistration,
+  type ReplicaRegistrations,
 } from "@tau/database-replication/registration";
 import {
   assertMainReplicaRegistration,
@@ -33,17 +34,7 @@ export async function restoreDesktopReplicaRegistration(input: {
   input.assertCurrentSchema();
   let registration = inspected.registration;
   const current = async () => {
-    const saved = await input.registrations.read(registration);
-    if (
-      !saved ||
-      saved.actor !== registration.actor ||
-      saved.epoch !== registration.epoch ||
-      saved.profileHash !== registration.profileHash ||
-      saved.schemaRevision !== registration.schemaRevision ||
-      saved.providerId !== registration.providerId ||
-      saved.initialization !== registration.initialization
-    )
-      throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 本机登记已变化，原材料保留");
+    const saved = await requireCurrentReplicaRegistration(input.registrations, registration);
     registration = saved;
     return saved;
   };

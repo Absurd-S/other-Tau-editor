@@ -16,6 +16,8 @@ export interface MobileReplicaRegistration {
   readonly schemaRevision: number;
   readonly pollMilliseconds?: number;
   readonly provider: (signal: AbortSignal) => Promise<MobileReplicaProvider>;
+  readonly enabled?: () => Promise<boolean>;
+  readonly ready?: () => Promise<void>;
 }
 interface Session {
   readonly worker: Awaited<ReturnType<typeof createMobileReplicaWorker>>;
@@ -81,6 +83,23 @@ export class MobileReplicaHost {
     const generation = this.generation;
     return this.exclusive(async () => {
       if (!this.wanted || this.closed || generation !== this.generation) return;
+      try {
+        this.check();
+        if (this.registration.enabled && !(await this.registration.enabled())) {
+          await this.releaseSession();
+          if (this.wanted && generation === this.generation) this.publish({ phase: "stopped" });
+          return;
+        }
+      } catch (error) {
+        await this.releaseSession();
+        if (this.wanted && generation === this.generation)
+          this.publish({
+            phase: "error",
+            error: error instanceof Error ? error.message : String(error),
+          });
+        throw error;
+      }
+      if (!this.wanted || this.closed || generation !== this.generation) return;
       if (this.session?.worker.closed) {
         await this.retire(this.session);
         this.session = undefined;
@@ -112,6 +131,8 @@ export class MobileReplicaHost {
           this.transport,
           controller.signal
         );
+        check();
+        await this.registration.ready?.();
         check();
         provider = new ReplicaProviderSession(signal => this.registration.provider(signal));
         const resources = worker.endpoint.profile.tables.some(
@@ -167,6 +188,15 @@ export class MobileReplicaHost {
       const failed = results.find(result => result.status === "rejected");
       if (failed?.status === "rejected") throw failed.reason;
     })());
+  }
+  private async releaseSession(): Promise<void> {
+    this.controller?.abort();
+    const session = this.session;
+    try {
+      if (session) await this.retire(session);
+    } finally {
+      if (this.session === session) this.session = undefined;
+    }
   }
   pause(): Promise<void> {
     this.wanted = false;

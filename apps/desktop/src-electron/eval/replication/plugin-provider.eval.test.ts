@@ -16,7 +16,11 @@ import {
   bytesHash,
   libraryObjectRoot,
 } from "@tau/database-replication/transport";
-import { PluginReplicaProvider } from "../../main/modules/database-replication/plugin-provider";
+import { PluginReplicaProvider } from "@tau/database-replication/plugin-provider";
+import { openMobileReplicaProvider } from "../../../../mobile/src/app/plugins/replica";
+import { setMobileSettingSnapshot } from "../../../../mobile/src/services/mobileSettingsBridge";
+import { readReplicaRegistration } from "@tau/database-replication/registration";
+import { canonicalJson } from "@tau/db-schema/replication";
 import { readReplicaCheckpoint } from "@tau/database-replication/checkpoint-transfer";
 import { peer, visible, namespace } from "./fixture";
 import type { ReplicaStore } from "@tau/database-replication/store";
@@ -33,6 +37,7 @@ const hosts: PluginHost[] = [],
   servers: Server[] = [],
   directories: string[] = [];
 afterEach(async () => {
+  setMobileSettingSnapshot(null);
   for (const sync of syncs.splice(0)) await sync.stop();
   for (const provider of providers.splice(0)) await provider.close();
   for (const host of hosts.splice(0)) await host.dispose();
@@ -114,7 +119,7 @@ async function plugin(storage: SyncProvider, owner = 10) {
   );
   const provider = await sessions.openReplica(owner, "test.replica-storage", {}, namespace);
   providers.push(provider);
-  return { provider, sessions, host };
+  return { provider, sessions, host, registry };
 }
 
 it("真实插件会话并发发布不同内容时拒绝覆盖，重复和丢确认可回读确认", async () => {
@@ -699,3 +704,92 @@ it.runIf(process.env.TAU_REPLICA_OWNER_STRESS === "1")(
   },
   120_000
 );
+
+it("移动普通提供方与桌面互读原字节，配置变化后拒绝迟到下载且关闭等待在途操作", async () => {
+  const storage = new ObjectStorage();
+  const desktop = await plugin(storage);
+  const setting = {
+    database: { active: "library", databases: [] },
+    imageBed: { active: "local", enableCompression: false, local: { path: "" } },
+    sync: {
+      active: "plugin",
+      plugin: {
+        id: "test.replica-storage",
+        configurations: { "test.replica-storage": { endpoint: "first" } },
+      },
+    },
+  };
+  setMobileSettingSnapshot(setting);
+  const scope = { sourceId: namespace.source, generation: "mobile-generation" };
+  const registration = readReplicaRegistration(
+    canonicalJson({
+      ...scope,
+      format: "tau-replica-registration",
+      version: 1,
+      epoch: namespace.epoch,
+      actor: "mobile-provider",
+      profileHash: bytesHash(new Uint8Array([1])),
+      schemaRevision: 1,
+      providerId: "test.replica-storage",
+      initialization: "create",
+      phase: "active",
+      enabled: true,
+      intentId: randomUUID(),
+    }),
+    scope
+  );
+  const mobile = await openMobileReplicaProvider(
+    { sync: desktop.registry },
+    registration,
+    new AbortController().signal,
+    () => undefined
+  );
+  providers.push(mobile);
+  const name = root + "data/mobile-bytes.bin",
+    bytes = new Uint8Array([0, 255, 17]);
+  await mobile.putImmutable(name, bytes);
+  expect(await desktop.provider.get(name)).toEqual(bytes);
+  await desktop.provider.putImmutable(root + "data/desktop-bytes.bin", bytes.subarray(1));
+  expect(await mobile.get(root + "data/desktop-bytes.bin")).toEqual(bytes.subarray(1));
+  let reached: () => void = () => undefined,
+    release: () => void = () => undefined;
+  const started = new Promise<void>(resolve => {
+      reached = resolve;
+    }),
+    wait = new Promise<void>(resolve => {
+      release = resolve;
+    });
+  const download = storage.downloadFile.bind(storage);
+  storage.downloadFile = async value => {
+    reached();
+    await wait;
+    return download(value);
+  };
+  const reading = mobile.get(name);
+  await started;
+  setMobileSettingSnapshot({
+    ...setting,
+    sync: {
+      ...setting.sync,
+      plugin: {
+        ...setting.sync.plugin,
+        configurations: { "test.replica-storage": { endpoint: "replaced" } },
+      },
+    },
+  });
+  expect(mobile.isCurrent()).toBe(false);
+  let closed = false;
+  const closing = mobile.close().then(() => {
+    closed = true;
+  });
+  await Promise.resolve();
+  expect(closed).toBe(false);
+  release();
+  await expect(reading).rejects.toMatchObject({ name: "AbortError" });
+  await closing;
+  expect(storage.objects.get(name)).toEqual(bytes);
+  await expect(mobile.putImmutable(name, new Uint8Array([2]))).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  expect(storage.objects.get(name)).toEqual(bytes);
+});

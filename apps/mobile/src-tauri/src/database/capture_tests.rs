@@ -280,6 +280,9 @@ fn native_capture_ports() {
             .as_str()
             .ok_or("action missing")?
         {
+            "registrationObserve" => {
+                serde_json::to_value(super::super::replica_registration::observe(&db, input["generation"].as_str().ok_or("generation missing")?)?).map_err(|e|e.to_string())
+            }
             "bootstrapObserve" => {
                 let scope: super::super::capture_exchange::CaptureScope =
                     serde_json::from_value(input["scope"].clone()).map_err(|e| e.to_string())?;

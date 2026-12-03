@@ -55,28 +55,113 @@ export interface MainReplicaRegistration {
   readonly policies: Readonly<Record<string, TablePolicy>>;
   readonly initialized: boolean;
 }
-export function assertMainReplicaRegistration(
-  database: Database.Database,
+export interface MainReplicaRegistrationObservation {
+  readonly sourceId?: string;
+  readonly generation: string;
+  readonly schemaRevision?: number;
+  readonly hasReplicaMaterial: boolean;
+  readonly catalog: readonly TableDefinition[];
+  readonly state?: { sourceId: string; epoch: string; actor: string; profileHash: string };
+}
+
+export function assertObservedMainReplicaRegistration(
+  observation: Pick<
+    MainReplicaRegistrationObservation,
+    "sourceId" | "generation" | "state" | "hasReplicaMaterial"
+  >,
   registration: ReplicaRegistration
 ): boolean {
-  if (mainReplicaSource(database) !== registration.sourceId) throw migration();
-  const state = database
-    .prepare("SELECT source_id,epoch,actor_id,profile_hash FROM replica_state WHERE id='main'")
-    .get() as
-    | { source_id: string; epoch: string; actor_id: string; profile_hash: string }
-    | undefined;
+  if (
+    observation.sourceId !== registration.sourceId ||
+    observation.generation !== registration.generation
+  )
+    throw migration();
+  const state = observation.state;
   if (state) {
     if (
-      state.source_id !== registration.sourceId ||
+      state.sourceId !== registration.sourceId ||
       state.epoch !== registration.epoch ||
-      state.actor_id !== registration.actor ||
-      state.profile_hash !== registration.profileHash
+      state.actor !== registration.actor ||
+      state.profileHash !== registration.profileHash
     )
       throw migration();
     return true;
   }
-  if (registration.phase === "active" || mainReplicaMaterial(database)) throw migration();
+  if (registration.phase === "active" || observation.hasReplicaMaterial) throw migration();
   return false;
+}
+
+function mainReplicaState(database: Database.Database) {
+  if (
+    !database
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state'")
+      .get()
+  )
+    return;
+  return database
+    .prepare(
+      "SELECT source_id AS sourceId,epoch,actor_id AS actor,profile_hash AS profileHash FROM replica_state WHERE id='main'"
+    )
+    .get() as MainReplicaRegistrationObservation["state"];
+}
+
+export function assertMainReplicaRegistration(
+  database: Database.Database,
+  registration: ReplicaRegistration
+): boolean {
+  return assertObservedMainReplicaRegistration(
+    {
+      sourceId: mainReplicaSource(database),
+      generation: registration.generation,
+      state: mainReplicaState(database),
+      hasReplicaMaterial: mainReplicaMaterial(database),
+    },
+    registration
+  );
+}
+
+export async function inspectMainReplicaRegistrationObservation(
+  observation: MainReplicaRegistrationObservation,
+  registrations: ReplicaRegistrations,
+  selectPolicies: (
+    catalog: readonly TableDefinition[]
+  ) => Readonly<Record<string, TablePolicy>> = requireMainReplicationPolicies
+): Promise<MainReplicaRegistration | undefined> {
+  const { sourceId, generation, hasReplicaMaterial, catalog } = observation;
+  if (!sourceId) {
+    if (hasReplicaMaterial) throw migration();
+    return;
+  }
+  const registration = await registrations.read({ sourceId, generation });
+  if (!registration) {
+    if (hasReplicaMaterial) throw migration();
+    return;
+  }
+  if (
+    registration.schemaRevision !== SCHEMA_REVISION ||
+    (observation.schemaRevision !== undefined && observation.schemaRevision !== SCHEMA_REVISION)
+  )
+    throw migration();
+  const policies = selectPolicies(catalog);
+  const profile = await compileReplicationProfile(
+    catalog,
+    { ...policies, ...replicaMetadataPolicies },
+    async bytes => createHash("sha256").update(bytes).digest("hex")
+  );
+  if (profile.hash !== registration.profileHash) throw migration();
+  const initialized = assertObservedMainReplicaRegistration(observation, registration);
+  return {
+    registration,
+    policies,
+    initialized,
+    library: {
+      sourceId,
+      generation,
+      profileHash: profile.hash,
+      schemaRevision: SCHEMA_REVISION,
+      hasReplicaMaterial,
+    },
+  };
 }
 
 /** 实际catalog通过完整门禁后才恢复登记；局部策略只由受控宿主夹具注入。 */
@@ -88,41 +173,19 @@ export async function inspectMainReplicaRegistration(
     catalog: readonly TableDefinition[]
   ) => Readonly<Record<string, TablePolicy>> = requireMainReplicationPolicies
 ): Promise<MainReplicaRegistration | undefined> {
-  const sourceId = mainReplicaSource(database);
-  if (!sourceId) {
-    if (mainReplicaMaterial(database)) throw migration();
-    return;
-  }
-  const registration = await registrations.read({ sourceId, generation });
-  if (!registration) {
-    if (mainReplicaMaterial(database)) throw migration();
-    return;
-  }
-  if (registration.schemaRevision !== SCHEMA_REVISION) throw migration();
   const cookie = database.pragma("schema_version", { simple: true });
-  const catalog = readReplicationCatalog(database);
-  const policies = selectPolicies(catalog);
-  const profile = await compileReplicationProfile(
-    catalog,
-    { ...policies, ...replicaMetadataPolicies },
-    async bytes => createHash("sha256").update(bytes).digest("hex")
-  );
-  if (
-    cookie !== database.pragma("schema_version", { simple: true }) ||
-    profile.hash !== registration.profileHash
-  )
-    throw migration();
-  const initialized = assertMainReplicaRegistration(database, registration);
-  return {
-    registration,
-    policies,
-    initialized,
-    library: {
-      sourceId,
+  const inspected = await inspectMainReplicaRegistrationObservation(
+    {
+      sourceId: mainReplicaSource(database),
       generation,
-      profileHash: profile.hash,
-      schemaRevision: SCHEMA_REVISION,
       hasReplicaMaterial: mainReplicaMaterial(database),
+      catalog: readReplicationCatalog(database),
+      state: mainReplicaState(database),
     },
-  };
+    registrations,
+    selectPolicies
+  );
+  if (cookie !== database.pragma("schema_version", { simple: true })) throw migration();
+  if (inspected) assertMainReplicaRegistration(database, inspected.registration);
+  return inspected;
 }

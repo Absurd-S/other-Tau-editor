@@ -3,7 +3,15 @@ import type { CapturedSourceConfiguration } from "@tau/database-replication/capt
 import { createMobileCapturePlanner, type ReplicaInvoke } from "../../src/services/replica-capture";
 import { createMobileReplicaWorker } from "../../src/services/replica-worker/endpoint";
 import { settleLibraryRequests } from "../../src/services/ipc-requests";
-import { MobileReplicaHost } from "../../src/services/replica-host";
+import type { MobileReplicaHost } from "../../src/services/replica-host";
+import { restoreMobileReplicaRegistration } from "../../src/services/replica-registration";
+import { setActiveDatabase } from "../../src/services/database-runtime";
+import {
+  ReplicaRegistrations,
+  replicaRegistrationKey,
+  readReplicaRegistration,
+} from "@tau/database-replication/registration";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { Buffer } from "@tau/database-replication/bytes";
@@ -44,6 +52,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       throw new Error(value.error ?? `native failure ${response.status}`);
     return value.result as T;
   };
+  setActiveDatabase("library");
   const scope = { database: "library", configuration: fixture.configuration };
   const transport: ReplicaInvoke = async <T>(
     command: string,
@@ -76,6 +85,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       return result;
     }
     const names: Record<string, string> = {
+      replica_registration_observe: "registrationObserve",
       replica_bootstrap_observe: "bootstrapObserve",
       replica_bootstrap_commit: "bootstrapCommit",
       replica_capture_registration: "registration",
@@ -287,7 +297,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     assert(receiver.frames().length === 1, "browser concurrent baseline row was not found");
     const provider = new HttpReplicaProvider(location.origin, fixture.relayToken);
     for (const store of [sender, receiver]) {
-      const sync = new AutomaticReplicaSync(store, provider, 1, 60000);
+      const sync = new AutomaticReplicaSync(store, provider, SCHEMA_REVISION, 60000);
       syncs.push(sync);
       await sync.start();
     }
@@ -553,8 +563,8 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     }
     staleCommits += (await mobile.diagnostics()).receive.staleCommits;
     assert(staleCommits >= 4, "native CAS races never rejected stale candidates");
-    const liveSync = new AutomaticReplicaSync(mobile.endpoint, provider, 1, 60000);
-    const peerSync = new AutomaticReplicaSync(receiver, provider, 1, 60000);
+    const liveSync = new AutomaticReplicaSync(mobile.endpoint, provider, SCHEMA_REVISION, 60000);
+    const peerSync = new AutomaticReplicaSync(receiver, provider, SCHEMA_REVISION, 60000);
     syncs.push(liveSync, peerSync);
     await liveSync.start();
     await peerSync.start();
@@ -737,13 +747,127 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     const providerWait = new Promise<void>(resolve => {
       releaseProvider = resolve;
     });
-    host = new MobileReplicaHost(
-      {
-        scope,
-        options: { policies: fixture.policies, maxBatches: 5 },
-        schemaRevision: 1,
-        pollMilliseconds: 100,
-        provider: async signal => {
+    const savedScope = {
+      sourceId: fixture.configuration.sourceId,
+      generation: fixture.configuration.generation,
+    };
+    const registrationKey = replicaRegistrationKey(savedScope);
+    let saved = readReplicaRegistration(
+      canonicalJson({
+        ...savedScope,
+        format: "tau-replica-registration",
+        version: 1,
+        epoch: fixture.configuration.epoch,
+        actor: fixture.configuration.actor,
+        profileHash: fixture.configuration.profileHash,
+        schemaRevision: SCHEMA_REVISION,
+        providerId: "browser.http",
+        initialization: "create",
+        phase: "requested",
+        enabled: false,
+        intentId: crypto.randomUUID(),
+      }),
+      savedScope
+    );
+    localStorage.setItem(registrationKey, canonicalJson(saved));
+    let forgetRegistration = false;
+    let confirmationFault: "before" | "lost" | undefined;
+    const registrations = new ReplicaRegistrations({
+      read: async key =>
+        forgetRegistration ? undefined : (localStorage.getItem(key) ?? undefined),
+      async compare(key, expected, value) {
+        if ((localStorage.getItem(key) ?? undefined) !== expected) return false;
+        if (confirmationFault === "before" && JSON.parse(value).phase === "active")
+          throw new Error("registration confirmation failed");
+        localStorage.setItem(key, value);
+        if (confirmationFault === "lost" && JSON.parse(value).phase === "active")
+          throw new Error("registration confirmation acknowledgement lost");
+        return true;
+      },
+    });
+    const context = { database: "library", generation: savedScope.generation, version: 0 };
+    const checkRegistered = () => {
+      if (closed) throw new Error("browser host scope closed");
+    };
+    const observeBefore = await native<{ stamp: string }>({ action: "snapshot" });
+    const refusedRegistration = async (
+      expected: string,
+      policies?: () => typeof fixture.policies,
+      io = transport
+    ) => {
+      let refused = false;
+      try {
+        const value = await restoreMobileReplicaRegistration({
+          context,
+          registrations,
+          check: checkRegistered,
+          provider: async () => {
+            throw new Error("rejected registration opened a provider");
+          },
+          policies,
+          transport: io,
+        });
+        await value?.close();
+      } catch (error) {
+        refused =
+          error instanceof Error && (error.name === expected || error.message.includes(expected));
+      }
+      assert(refused, `registration did not preserve ${expected}`);
+    };
+    await refusedRegistration("MainReplicationNotReady");
+    forgetRegistration = true;
+    await refusedRegistration("REPLICA_REGISTRATION_MIGRATION_REQUIRED", () => fixture.policies);
+    forgetRegistration = false;
+    await refusedRegistration(
+      "REPLICA_REGISTRATION_MIGRATION_REQUIRED",
+      () => fixture.policies,
+      async <T>(command: string, args: { payload: unknown }) => {
+        const value = await transport<T>(command, args);
+        if (command === "replica_registration_observe")
+          return {
+            ...value,
+            state: { ...(value as { state: object }).state, actor: "different-actor" },
+          } as T;
+        return value;
+      }
+    );
+    let observed: () => void = () => undefined,
+      releaseObservation: () => void = () => undefined;
+    const observedRegistration = new Promise<void>(resolve => {
+      observed = resolve;
+    });
+    const observationWait = new Promise<void>(resolve => {
+      releaseObservation = resolve;
+    });
+    const delayedRegistration = refusedRegistration(
+      "DATABASE_REPLACED",
+      () => fixture.policies,
+      async <T>(command: string, args: { payload: unknown }) => {
+        const value = await transport<T>(command, args);
+        if (command === "replica_registration_observe") {
+          observed();
+          await observationWait;
+        }
+        return value;
+      }
+    );
+    await observedRegistration;
+    setActiveDatabase("another-library");
+    releaseObservation();
+    await delayedRegistration;
+    setActiveDatabase("library");
+    assert(
+      (await native<{ stamp: string }>({ action: "snapshot" })).stamp === observeBefore.stamp,
+      "registration rejection mutated original material"
+    );
+    const openRegistered = () =>
+      restoreMobileReplicaRegistration({
+        context,
+        registrations,
+        check: checkRegistered,
+        policies: () => fixture.policies,
+        transport,
+        provider: async (_registration, signal) => {
           if (failConnection) {
             failConnection = false;
             connectionFailures++;
@@ -791,15 +915,43 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
             },
           };
         },
-      },
-      () => {
-        if (closed) throw new Error("browser host scope closed");
-      },
-      transport
+      });
+    host = await openRegistered();
+    if (!host) throw new Error("saved mobile registration absent");
+    await host.resume();
+    assert(
+      host.status.phase === "stopped" && providerOpens === 0,
+      "paused registration opened network or a worker"
     );
-    const automaticPeer = new AutomaticReplicaSync(receiver, provider, 1, 60000);
+    saved = await registrations.update(saved, { enabled: true });
+    const automaticPeer = new AutomaticReplicaSync(receiver, provider, SCHEMA_REVISION, 60000);
     syncs.push(automaticPeer);
     await automaticPeer.start();
+    for (const fault of ["before", "lost"] as const) {
+      confirmationFault = fault;
+      let failed = false;
+      try {
+        await host.resume();
+      } catch (error) {
+        failed = error instanceof Error && error.message.includes("registration confirmation");
+      }
+      assert(
+        failed && providerOpens === 0,
+        "failed registration confirmation published to provider"
+      );
+      const retained = await registrations.read(savedScope);
+      const observedState = await native<{ state: { actor: string } }>({
+        action: "registrationObserve",
+        generation: savedScope.generation,
+      });
+      assert(
+        retained?.actor === saved.actor &&
+          retained.phase === (fault === "before" ? "requested" : "active") &&
+          observedState.state.actor === saved.actor,
+        "registration confirmation replaced the original identity"
+      );
+      confirmationFault = undefined;
+    }
     const startingHost = host.resume();
     await providerReached;
     const stoppingHost = host.pause();
@@ -875,6 +1027,21 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       } else await Promise.all([host.resume(), host.resume()]);
       await automaticPeer.flush();
     }
+    forgetRegistration = true;
+    let missingActiveRegistration = false;
+    try {
+      await host.resume();
+    } catch (error) {
+      missingActiveRegistration =
+        error instanceof Error && error.message.includes("REPLICA_REGISTRATION_MIGRATION_REQUIRED");
+    }
+    forgetRegistration = false;
+    assert(
+      missingActiveRegistration &&
+        host.status.phase === "error" &&
+        providerOpens === providerCloses,
+      "lost active registration retained a live provider session"
+    );
     await host.pause();
     assert(
       providerOpens === 7 && providerCloses === 7,
@@ -919,11 +1086,66 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       "paused remote input did not arrive"
     );
     await host.close();
+    const confirmed = await registrations.read(savedScope);
+    if (!confirmed) throw new Error("confirmed mobile registration missing");
+    saved = confirmed;
+    assert(
+      saved.phase === "active" && saved.actor === fixture.configuration.actor,
+      "ready confirmation changed saved identity"
+    );
+    saved = await registrations.update(saved, { enabled: false });
+    await native({
+      action: "write",
+      sql: "INSERT INTO capture_preparation_receipts VALUES(3,'paused-durable-registration')",
+    });
+    const beforeRegisteredReopen = await native<{
+      configuration: CapturedSourceConfiguration;
+      pending: boolean;
+    }>({ action: "registration", scope });
+    assert(beforeRegisteredReopen.pending, "paused input did not enter durable native capture");
+    await native({ action: "reopen" });
+    host = await openRegistered();
+    if (!host) throw new Error("reopened mobile registration absent");
+    await host.resume();
+    assert(
+      host.status.phase === "stopped" &&
+        (await native<{ pending: boolean }>({ action: "registration", scope })).pending,
+      "paused reopen consumed unconfirmed material"
+    );
+    saved = await registrations.update(saved, { enabled: true });
+    await host.resume();
+    await waitForHost();
+    await host.close();
+    const afterRegisteredReopen = await native<{
+      configuration: CapturedSourceConfiguration;
+      pending: boolean;
+    }>({ action: "registration", scope });
+    assert(
+      !afterRegisteredReopen.pending &&
+        canonicalJson(afterRegisteredReopen.configuration) ===
+          canonicalJson(beforeRegisteredReopen.configuration),
+      "registered reopen changed capture identity or lost its dependency range"
+    );
+    assert(
+      (await registrations.read(savedScope))?.actor === fixture.configuration.actor,
+      "registered reopen allocated another actor"
+    );
     clearInterval(heartbeat);
     heartbeat = undefined;
     assert(heartbeatTicks > 0, "main thread did not continue while worker planned");
     return {
       bootstrap,
+      registration: {
+        completeGateRetained: true,
+        missingIntentPreserved: true,
+        wrongIdentityPreserved: true,
+        lateLibraryRejected: true,
+        pausedQueuePreserved: true,
+        reopenUsesSameActor: true,
+        activeRegistrationLossStopped: true,
+        confirmationFailurePreserved: true,
+        confirmationLostAcknowledgementPreserved: true,
+      },
       captureRegistration,
       peerImages: [finalDurable, receiver, oracle].map(store => ({
         actor: store.configuration.actor,
@@ -974,6 +1196,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     await host?.close();
     await planner.close();
     closed = true;
+    setActiveDatabase("");
     for (const store of stores.reverse()) if (store.driver.db.open) store.close();
   }
 }

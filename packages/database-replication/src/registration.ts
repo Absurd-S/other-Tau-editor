@@ -189,3 +189,22 @@ export class ReplicaRegistrations {
     throw new Error("REPLICA_REGISTRATION_CONFLICT: 登记同时变化，原材料保留，可重试");
   }
 }
+
+/** 启停意图可更新，已登记的资料身份和提供方不能被异步恢复换掉。 */
+export async function requireCurrentReplicaRegistration(
+  registrations: ReplicaRegistrations,
+  expected: ReplicaRegistration
+): Promise<ReplicaRegistration> {
+  const saved = await registrations.read(expected);
+  if (
+    !saved ||
+    saved.actor !== expected.actor ||
+    saved.epoch !== expected.epoch ||
+    saved.profileHash !== expected.profileHash ||
+    saved.schemaRevision !== expected.schemaRevision ||
+    saved.providerId !== expected.providerId ||
+    saved.initialization !== expected.initialization
+  )
+    throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 本机登记已变化，原材料保留");
+  return saved;
+}
