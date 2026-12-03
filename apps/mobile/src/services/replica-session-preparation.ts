@@ -3,8 +3,13 @@ import { bytesHash } from "@tau/database-replication/transport";
 import {
   newSessionLogRecords,
   prepareSessionLog,
+  projectSessionLog,
 } from "@tau/database-replication/main/session-log";
-import { canonicalJson, resourceReferenceId } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  resourceReferenceId,
+  readResourceManifest,
+} from "@tau/db-schema/replication";
 import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
 import { invoke } from "@tauri-apps/api/core";
 import { archiveMobileReplicaResource } from "./replica-resources";
@@ -17,47 +22,200 @@ interface Access {
   check(): void;
 }
 
-export function mobilePdfSessionCapture(
+export function mobilePdfSessionSync(
   scope: MobileCaptureScope,
   check: () => void,
   transport: ReplicaInvoke = invoke
 ) {
-  const cache = new Map<string, string>();
+  const captured = new Map<string, string>();
+  const received = new Map<string, string>();
   const frozen = structuredClone(scope);
-  return () =>
-    prepareMobilePdfSessions(
-      {
-        check,
-        request: async <T>(request: object): Promise<T> => {
-          check();
-          const result = await trackLibraryRequest(
-            transport<T>("replica_pdf_sessions", {
-              payload: {
-                scope: { database: frozen.database, generation: frozen.configuration.generation },
-                source: frozen.configuration.sourceId,
-                capture: frozen.configuration,
-                request,
-              },
-            }),
-            "replica_pdf_sessions"
-          );
-          check();
-          return result;
-        },
-        resource: reference =>
-          archiveMobileReplicaResource(
-            {
-              database: frozen.database,
-              generation: frozen.configuration.generation,
-              sourceId: frozen.configuration.sourceId,
-            },
-            reference,
-            check,
-            transport
-          ),
-      },
-      cache
+  const payload = (request: object) => ({
+    scope: { database: frozen.database, generation: frozen.configuration.generation },
+    source: frozen.configuration.sourceId,
+    capture: frozen.configuration,
+    request,
+  });
+  const call = async <T>(request: object): Promise<T> => {
+    check();
+    const result = await trackLibraryRequest(
+      transport<T>("replica_pdf_sessions", { payload: payload(request) }),
+      "replica_pdf_sessions"
     );
+    check();
+    return result;
+  };
+  const access: Access = {
+    check,
+    request: call,
+    resource: reference =>
+      archiveMobileReplicaResource(
+        {
+          database: frozen.database,
+          generation: frozen.configuration.generation,
+          sourceId: frozen.configuration.sourceId,
+        },
+        reference,
+        check,
+        transport
+      ),
+  };
+  return {
+    capture: () => prepareMobilePdfSessions(access, captured),
+    receive: () =>
+      receiveMobilePdfSessions(
+        {
+          ...access,
+          install: async (id, revision, bytes) => {
+            check();
+            const stage = await trackLibraryRequest(
+              transport<{ leaseId: string; uploadId: string }>("replica_pdf_sessions", {
+                payload: payload({ action: "stageOpen" }),
+              }),
+              "replica_pdf_sessions"
+            );
+            try {
+              check();
+              for (let offset = 0; offset < bytes.length; offset += 64 * 1024)
+                await call({
+                  action: "stageWrite",
+                  ...stage,
+                  offset,
+                  data: Buffer.from(bytes.subarray(offset, offset + 64 * 1024)).toString("base64"),
+                });
+              return await access.request({
+                action: "install",
+                id,
+                revision,
+                ...stage,
+              });
+            } finally {
+              await trackLibraryRequest(
+                transport("replica_pdf_sessions", {
+                  payload: payload({ action: "stageClose", ...stage }),
+                }),
+                "replica_pdf_sessions"
+              );
+            }
+          },
+        },
+        received
+      ),
+  };
+}
+
+async function readSessionResource(
+  access: Access,
+  reference: string
+): Promise<Uint8Array | undefined> {
+  const id = resourceReferenceId(reference);
+  const raw = await access.request<unknown>({ action: "resource", reference });
+  if (raw === null) return undefined;
+  const manifest = readResourceManifest(raw, bytesHash);
+  if (manifest.rootHash !== id) throw new Error("PDF 对话原件清单身份不一致");
+  const chunks: Uint8Array[] = [];
+  for (const [part, expected] of manifest.chunks.entries()) {
+    const data = await access.request<unknown>({ action: "resource", reference, part });
+    if (data === null) return undefined;
+    if (typeof data !== "string" || data.length > Math.ceil(expected.size / 3) * 4)
+      throw new Error("PDF 对话原件分片超过预算");
+    const bytes = Buffer.from(data, "base64");
+    if (bytes.length !== expected.size || bytesHash(bytes) !== expected.sha256)
+      throw new Error("PDF 对话原件分片校验失败");
+    chunks.push(bytes);
+  }
+  access.check();
+  return Buffer.concat(chunks);
+}
+
+async function sessionRecords(access: Access, id: string, revision: string) {
+  const before: Record<string, SessionLogRecord> = Object.create(null);
+  let after: string | null = null;
+  while (true) {
+    const { records }: { records: { id: string; material: string }[] } = await access.request({
+      action: "records",
+      id,
+      revision,
+      after,
+    });
+    if (!records.length) return readSessionLog(before);
+    for (const record of records) before[record.id] = JSON.parse(record.material);
+    after = records[records.length - 1].id;
+  }
+}
+
+async function sessionBytes(access: Access, id: string, revision: string, size: number) {
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error("PDF 对话原字节长度无效");
+  const chunks: Uint8Array[] = [];
+  let offset = 0;
+  do {
+    const chunk = await access.request<{ data: string; nextOffset: number; eof: boolean }>({
+      action: "read",
+      id,
+      revision,
+      offset,
+    });
+    const bytes = Buffer.from(chunk.data, "base64");
+    if (
+      chunk.nextOffset !== offset + bytes.length ||
+      chunk.nextOffset > size ||
+      chunk.eof !== (chunk.nextOffset === size) ||
+      (!chunk.eof && !bytes.length)
+    )
+      throw new Error("PDF 对话原字节读取不完整，原文件保留");
+    chunks.push(bytes);
+    offset = chunk.nextOffset;
+  } while (offset < size);
+  return Buffer.concat(chunks);
+}
+
+async function receiveMobilePdfSessions(
+  access: Access & {
+    install(
+      id: string,
+      revision: string,
+      bytes: Uint8Array
+    ): Promise<{ applied: boolean; revision?: string }>;
+  },
+  cache = new Map<string, string>()
+): Promise<number> {
+  let after: string | null = null,
+    installed = 0;
+  const seen = new Set<string>();
+  while (true) {
+    const { ids }: { ids: string[] } = await access.request({ action: "page", after });
+    if (!ids.length) break;
+    for (const id of ids) {
+      seen.add(id);
+      const { size, revision } = await access.request<{ size: number | null; revision: string }>({
+        action: "target",
+        id,
+      });
+      const log = await sessionRecords(access, id, revision);
+      const stamp = (value: string) =>
+        bytesHash(
+          new TextEncoder().encode(canonicalJson({ revision: value, ids: Object.keys(log).sort() }))
+        );
+      if (cache.get(id) !== stamp(revision)) {
+        const before = size === null ? undefined : await sessionBytes(access, id, revision, size);
+        const bytes = await projectSessionLog(id, log, before, "", {
+          check: access.check,
+          read: reference => readSessionResource(access, reference),
+        });
+        if (bytes) {
+          const result = await access.install(id, revision, bytes);
+          if (result.applied) {
+            if (typeof result.revision !== "string") throw new Error("PDF 对话接收缺少文件见证");
+            cache.set(id, stamp(result.revision));
+            installed++;
+          }
+        }
+      }
+      after = id;
+    }
+  }
+  for (const id of cache.keys()) if (!seen.has(id)) cache.delete(id);
+  return installed;
 }
 
 export async function prepareMobilePdfSessions(
@@ -86,37 +244,8 @@ export async function prepareMobilePdfSessions(
       }
       const { revision, size } = current;
       const request = <T>(data: object) => access.request<T>({ id, revision, ...data });
-      const before: Record<string, SessionLogRecord> = Object.create(null);
-      let cursor: string | null = null;
-      while (true) {
-        const { records }: { records: { id: string; material: string }[] } = await request({
-          action: "records",
-          after: cursor,
-        });
-        if (!records.length) break;
-        for (const record of records) before[record.id] = JSON.parse(record.material);
-        cursor = records[records.length - 1].id;
-      }
-      readSessionLog(before);
-      const chunks: Uint8Array[] = [];
-      let offset = 0;
-      do {
-        const chunk = await request<{ data: string; nextOffset: number; eof: boolean }>({
-          action: "read",
-          offset,
-        });
-        const bytes = Buffer.from(chunk.data, "base64");
-        if (
-          chunk.nextOffset !== offset + bytes.length ||
-          chunk.nextOffset > size ||
-          chunk.eof !== (chunk.nextOffset === size) ||
-          (!chunk.eof && !bytes.length)
-        )
-          throw new Error("PDF 对话原字节读取不完整，原文件保留");
-        chunks.push(bytes);
-        offset = chunk.nextOffset;
-      } while (offset < size);
-      const bytes = Buffer.concat(chunks);
+      const before = await sessionRecords(access, id, revision);
+      const bytes = await sessionBytes(access, id, revision, size);
       const ranges = new Map<string, { offset: number; length: number }>();
       let start = 0;
       for (let index = 0; index <= bytes.length; index++) {
@@ -143,6 +272,11 @@ export async function prepareMobilePdfSessions(
               return archive(range);
             },
             resource: access.resource,
+            read: async reference => {
+              const bytes = await readSessionResource(access, reference);
+              if (!bytes) throw new Error("PDF 对话原件尚未恢复，原文件保留");
+              return bytes;
+            },
           })
         )
       );

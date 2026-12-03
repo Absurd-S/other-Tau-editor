@@ -198,14 +198,14 @@ fn entries(path: &Path) -> Result<Vec<Value>, String> {
     let file = File::open(path).map_err(failure)?;
     let mut result = Vec::new();
     let mut ids = HashSet::new();
-    for (index, line) in BufReader::new(file).lines().enumerate() {
+    for line in BufReader::new(file).lines() {
         let line = line.map_err(failure)?;
         if line.trim().is_empty() {
             continue;
         }
         let value: Value =
             serde_json::from_str(&line).map_err(|_| "AI_SESSION_INVALID:会话包含损坏记录")?;
-        if index == 0 {
+        if result.is_empty() {
             if value["type"] != "session" || value["version"] != 3 {
                 return Err("AI_SESSION_FORMAT_UNSUPPORTED:仅支持 pi 会话 v3".into());
             }
@@ -229,6 +229,49 @@ fn entries(path: &Path) -> Result<Vec<Value>, String> {
         return Err("AI_SESSION_INVALID:会话文件为空".into());
     }
     Ok(result)
+}
+
+pub(crate) fn install_projection(path: &Path, staged: &Path, id: &str) -> Result<usize, String> {
+    let values = entries(staged)?;
+    if values[0]["id"] != id {
+        return Err("AI_SESSION_INVALID:接收材料属于另一会话".into());
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err("AI_SESSION_INVALID:接收目标不是普通文件".into());
+            }
+            let mut original = File::open(path).map_err(failure)?;
+            let mut candidate = File::open(staged).map_err(failure)?;
+            let mut before = vec![0; CHUNK_BYTES];
+            let mut after = vec![0; CHUNK_BYTES];
+            loop {
+                let size = original.read(&mut before).map_err(failure)?;
+                if size == 0 {
+                    break;
+                }
+                candidate.read_exact(&mut after[..size]).map_err(failure)?;
+                if before[..size] != after[..size] {
+                    return Err("AI_SESSION_REVISION_CONFLICT:接收材料改写了本机历史".into());
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(failure(error)),
+    }
+    let parent = path.parent().ok_or("AI_SESSION_INVALID:会话目录无效")?;
+    fs::create_dir_all(parent).map_err(failure)?;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(staged)
+        .and_then(|file| file.sync_all())
+        .map_err(failure)?;
+    invalidate_file_hash(path)?;
+    invalidate_file_hash(staged)?;
+    fs::rename(staged, path).map_err(failure)?;
+    sync_directory(parent)?;
+    Ok(count_users(&values))
 }
 fn count_users(values: &[Value]) -> usize {
     let by_id: HashMap<&str, &Value> = values

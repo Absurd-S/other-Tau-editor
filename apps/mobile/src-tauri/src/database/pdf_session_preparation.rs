@@ -26,8 +26,37 @@ pub(crate) struct SessionRequest {
     request: Action,
 }
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 enum Action {
+    StageOpen,
+    StageWrite {
+        lease_id: String,
+        upload_id: String,
+        offset: usize,
+        data: String,
+    },
+    StageClose {
+        lease_id: String,
+        upload_id: String,
+    },
+    Target {
+        id: String,
+    },
+    Install {
+        id: String,
+        revision: String,
+        lease_id: String,
+        upload_id: String,
+    },
+    Resource {
+        reference: String,
+        part: Option<usize>,
+    },
     Page {
         after: Option<String>,
     },
@@ -80,6 +109,77 @@ struct Snapshot {
     witness: FileFingerprint,
     size: u64,
     revision: String,
+}
+
+fn target(
+    db: &Connection,
+    root: &Path,
+    request: &SessionRequest,
+    id: &str,
+) -> Result<(PathBuf, Option<u64>, String), String> {
+    if db.is_autocommit() {
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
+            .map_err(|e| e.to_string())?;
+        let result = target(&tx, root, request, id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(result);
+    }
+    guard(db, root, request)?;
+    let (name, row) = row(db, request, id)?;
+    let path = store::session_dir(root, &request.scope.database)?.join(name);
+    let (size, digest) = match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, "missing".into()),
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => (Some(witness(&path)?.1), store::file_hash(&path)?),
+    };
+    Ok((path, size, hash(format!("{row}:{digest}").as_bytes())))
+}
+
+fn install(
+    db: &Connection,
+    root: &Path,
+    request: &SessionRequest,
+    id: &str,
+    revision: &str,
+    lease: &str,
+    upload: &str,
+) -> Result<Json, String> {
+    if request.capture.is_none() {
+        return Err("PDF 对话接收缺少正式捕获归属".into());
+    }
+    let result = crate::ai::with_staged_upload(lease, upload, |staged| {
+        crate::ai::lifecycle::with_session(lease, id, false, |owned| {
+            if owned.database_name != request.scope.database {
+                return Err("DATABASE_REPLACED: 接收租约不属于当前库".into());
+            }
+            let tx = crate::database::capture::transaction_with_behavior(
+                db,
+                TransactionBehavior::Immediate,
+            )
+            .map_err(|e| e.to_string())?;
+            let (path, _, current) = target(&tx, root, request, id)?;
+            if current != revision {
+                return Ok(json!({"applied":false}));
+            }
+            let count = store::install_projection(&path, staged, id)?;
+            tx.execute(
+                "UPDATE chat_session SET message_count=?1 WHERE id=?2 AND message_count IS NOT ?1",
+                params![count, id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            let (_, _, revision) = target(db, root, request, id)?;
+            Ok(json!({"applied":true,"revision":revision}))
+        })
+    });
+    match result {
+        Err(error)
+            if error.starts_with("AI_SESSION_BUSY:") || error.starts_with("AI_LIBRARY_BUSY:") =>
+        {
+            Ok(json!({"applied":false}))
+        }
+        result => result,
+    }
 }
 fn guard(db: &Connection, root: &Path, request: &SessionRequest) -> Result<(), String> {
     let source = if let Some(configuration) = &request.capture {
@@ -237,6 +337,83 @@ pub(crate) fn prepare(
     root: &Path,
     request: &SessionRequest,
 ) -> Result<Json, String> {
+    match &request.request {
+        Action::StageOpen => {
+            guard(db, root, request)?;
+            if request.capture.is_none() {
+                return Err("PDF 对话接收缺少正式捕获归属".into());
+            }
+            let lease = crate::ai::lifecycle::acquire(&request.scope.database)?;
+            return match crate::ai::stage_open(root, &lease.lease_id) {
+                Ok(upload) => Ok(json!({"leaseId":lease.lease_id,"uploadId":upload})),
+                Err(error) => {
+                    let _ = crate::ai::lifecycle::release(&lease.lease_id);
+                    Err(error)
+                }
+            };
+        }
+        Action::StageWrite {
+            lease_id,
+            upload_id,
+            offset,
+            data,
+        } => {
+            guard(db, root, request)?;
+            crate::ai::stage_write(lease_id, upload_id, *offset, data)?;
+            return Ok(Json::Null);
+        }
+        Action::StageClose {
+            lease_id,
+            upload_id,
+        } => {
+            let _ = crate::ai::with_staged_upload(lease_id, upload_id, |_| Ok(()));
+            crate::ai::lifecycle::release(lease_id)?;
+            return Ok(Json::Null);
+        }
+        Action::Resource { reference, part } => {
+            guard(db, root, request)?;
+            let Some(manifest) = library_resources::read_manifest(db, reference)? else {
+                return Ok(Json::Null);
+            };
+            return if let Some(part) = part {
+                let directory = library_resources::directory(root, &request.source);
+                Ok(files::recover_chunk(&directory, &manifest, *part, &|| {
+                    guard(db, root, request)
+                })?
+                .map(|bytes| json!(crate::plugin_files::encode_chunk(&bytes)))
+                .unwrap_or(Json::Null))
+            } else {
+                serde_json::to_value(manifest).map_err(|e| e.to_string())
+            };
+        }
+        Action::Target { id } => {
+            let (_, size, revision) = target(db, root, request, id)?;
+            return Ok(json!({"size":size,"revision":revision}));
+        }
+        Action::Install {
+            id,
+            revision,
+            lease_id,
+            upload_id,
+        } => return install(db, root, request, id, revision, lease_id, upload_id),
+        Action::Records {
+            id,
+            revision,
+            after,
+        } => {
+            let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
+                .map_err(|e| e.to_string())?;
+            if target(&tx, root, request, id)?.2 != *revision {
+                return Err("PDF 对话准备见证已过期，请重试；原文件保留".into());
+            }
+            let records = tx.prepare("SELECT id,material FROM chat_session_records WHERE session_id=?1 AND (?2 IS NULL OR id>?2) ORDER BY id LIMIT 64").map_err(|e|e.to_string())?
+                .query_map(params![id,after], |r|Ok(json!({"id":r.get::<_,String>(0)?,"material":r.get::<_,String>(1)?}))).map_err(|e|e.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(json!({"records":records}));
+        }
+        _ => (),
+    }
     if let Action::Page { after } = &request.request {
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
             .map_err(|e| e.to_string())?;
@@ -273,11 +450,10 @@ pub(crate) fn prepare(
     }
     let (id, expected) = match &request.request {
         Action::Begin { id } => (id, None),
-        Action::Records { id, revision, .. }
-        | Action::Read { id, revision, .. }
+        Action::Read { id, revision, .. }
         | Action::Archive { id, revision, .. }
         | Action::Commit { id, revision, .. } => (id, Some(revision)),
-        Action::Page { .. } => unreachable!(),
+        _ => unreachable!(),
     };
     if matches!(&request.request, Action::Begin { .. }) && request.capture.is_some() {
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
@@ -323,16 +499,6 @@ pub(crate) fn prepare(
             Ok(
                 json!({"data":crate::plugin_files::encode_chunk(&bytes),"nextOffset":next,"eof":next==snapshot.size}),
             )
-        }
-        Action::Records { after, .. } => {
-            let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
-                .map_err(|e| e.to_string())?;
-            assert_snapshot(&tx, root, request, id, &snapshot)?;
-            let records = tx.prepare("SELECT id,material FROM chat_session_records WHERE session_id=?1 AND (?2 IS NULL OR id>?2) ORDER BY id LIMIT 64").map_err(|e|e.to_string())?
-                .query_map(params![id,after], |r|Ok(json!({"id":r.get::<_,String>(0)?,"material":r.get::<_,String>(1)?}))).map_err(|e|e.to_string())?
-                .collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
-            Ok(json!({"records":records}))
         }
         Action::Archive { offset, length, .. } => {
             let directory = library_resources::directory(root, &request.source);
@@ -401,6 +567,6 @@ pub(crate) fn prepare(
             tx.commit().map_err(|e| e.to_string())?;
             Ok(json!({"prepared":prepared}))
         }
-        Action::Page { .. } => unreachable!(),
+        _ => unreachable!(),
     }
 }

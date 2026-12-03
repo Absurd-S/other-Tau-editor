@@ -8,7 +8,7 @@ pub(crate) mod sync_cache;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
@@ -224,16 +224,22 @@ pub fn ai_session_stage_open(
     lease_id: String,
 ) -> Result<String, String> {
     window_allowed(&window)?;
-    lifecycle::with_lease(&lease_id, |_| Ok(()))?;
-    let directory = crate::setting::resolve_app_dir(&app)?.join("ai-transfers");
+    stage_open(&crate::setting::resolve_app_dir(&app)?, &lease_id)
+}
+pub(crate) fn stage_open(root: &Path, lease_id: &str) -> Result<String, String> {
+    lifecycle::with_lease(lease_id, |_| Ok(()))?;
+    let directory = root.join("ai-transfers");
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let id = uuid::Uuid::new_v4().to_string();
     let path = directory.join(&id);
-    OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)
-        .map_err(|error| error.to_string())?;
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&path).map_err(|error| error.to_string())?;
     let mut state = uploads()
         .lock()
         .map_err(|_| "AI_STORAGE_FAILED:上传状态不可用")?;
@@ -244,7 +250,7 @@ pub fn ai_session_stage_open(
     state.insert(
         id.clone(),
         Upload {
-            lease_id,
+            lease_id: lease_id.into(),
             path,
             size: 0,
         },
@@ -260,25 +266,58 @@ pub fn ai_session_stage_write(
     data: String,
 ) -> Result<(), String> {
     window_allowed(&window)?;
-    lifecycle::with_lease(&lease_id, |_| Ok(()))?;
-    let bytes = crate::plugin_files::decode_chunk(&data)?;
+    stage_write(&lease_id, &id, offset, &data)
+}
+pub(crate) fn stage_write(
+    lease_id: &str,
+    id: &str,
+    offset: usize,
+    data: &str,
+) -> Result<(), String> {
+    lifecycle::with_lease(lease_id, |_| Ok(()))?;
+    let bytes = crate::plugin_files::decode_chunk(data)?;
     let mut state = uploads()
         .lock()
         .map_err(|_| "AI_STORAGE_FAILED:上传状态不可用")?;
     let upload = state
-        .get_mut(&id)
+        .get_mut(id)
         .filter(|upload| upload.lease_id == lease_id)
         .ok_or("AI_STORAGE_FAILED:上传已失效")?;
-    if offset != upload.size || upload.size + bytes.len() > 32 * 1024 * 1024 {
-        return Err("AI_STORAGE_FAILED:上传位置无效或单次提交超过 32 MiB".into());
+    let size = upload
+        .size
+        .checked_add(bytes.len())
+        .filter(|size| *size as u64 <= 9_007_199_254_740_991)
+        .ok_or("AI_STORAGE_FAILED:上传长度超出安全范围")?;
+    if offset != upload.size {
+        return Err("AI_STORAGE_FAILED:上传位置无效".into());
     }
     OpenOptions::new()
         .append(true)
         .open(&upload.path)
         .and_then(|mut file| file.write_all(&bytes))
         .map_err(|error| error.to_string())?;
-    upload.size += bytes.len();
+    upload.size = size;
     Ok(())
+}
+pub(crate) fn with_staged_upload<T>(
+    lease_id: &str,
+    id: &str,
+    apply: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut state = uploads()
+        .lock()
+        .map_err(|_| "AI_STORAGE_FAILED:上传状态不可用")?;
+    if state
+        .get(id)
+        .is_some_and(|upload| upload.lease_id != lease_id)
+    {
+        return Err("AI_LIBRARY_CHANGED:上传不属于当前租约".into());
+    }
+    let upload = state.remove(id).ok_or("AI_STORAGE_FAILED:上传已失效")?;
+    drop(state);
+    let result = apply(&upload.path);
+    let _ = fs::remove_file(upload.path);
+    result
 }
 #[tauri::command]
 pub fn ai_session_stage_finish(
@@ -289,34 +328,21 @@ pub fn ai_session_stage_finish(
     discard: bool,
 ) -> Result<Option<SessionInfo>, String> {
     window_allowed(&window)?;
-    let mut state = uploads()
-        .lock()
-        .map_err(|_| "AI_STORAGE_FAILED:上传状态不可用")?;
-    if state
-        .get(&id)
-        .is_some_and(|upload| upload.lease_id != lease_id)
-    {
-        return Err("AI_LIBRARY_CHANGED:上传不属于当前租约".into());
-    }
-    let upload = state.remove(&id).ok_or("AI_STORAGE_FAILED:上传已失效")?;
-    drop(state);
-    let result = if discard {
-        Ok(None)
-    } else {
-        (serde_json::from_reader(
-            std::fs::File::open(&upload.path).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| format!("AI_SESSION_INVALID:{error}")))
-        .and_then(|input: CommitSession| {
-            let session_id = input.session_id.clone();
-            with_session_store(&app, &lease_id, &session_id, true, |store| {
-                store.commit(input)
+    with_staged_upload(&lease_id, &id, |path| {
+        if discard {
+            Ok(None)
+        } else {
+            (serde_json::from_reader(std::fs::File::open(path).map_err(|error| error.to_string())?)
+                .map_err(|error| format!("AI_SESSION_INVALID:{error}")))
+            .and_then(|input: CommitSession| {
+                let session_id = input.session_id.clone();
+                with_session_store(&app, &lease_id, &session_id, true, |store| {
+                    store.commit(input)
+                })
             })
-        })
-        .map(Some)
-    };
-    let _ = fs::remove_file(upload.path);
-    result
+            .map(Some)
+        }
+    })
 }
 #[tauri::command]
 pub fn ai_model_config(app: AppHandle, window: WebviewWindow) -> Result<Value, String> {

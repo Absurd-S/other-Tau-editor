@@ -339,9 +339,19 @@ fn native_capture_ports() {
                         serde_json::from_value(input["input"].clone())
                             .map_err(|e| e.to_string())?,
                     )?,
+                    Some("info") => store.info(input["id"].as_str().ok_or("session missing")?)?,
                     _ => return Err("fixture AI method missing".into()),
                 };
                 serde_json::to_value(info).map_err(|e| e.to_string())
+            }
+            "aiRun" => {
+                crate::ai::lifecycle::run(
+                    input["leaseId"].as_str().ok_or("lease missing")?,
+                    "receive-validation",
+                    input["active"].as_bool().ok_or("run state missing")?,
+                    Some("live-pdf"),
+                )?;
+                Ok(json!(true))
             }
             "registrationPrepare" => {
                 if input["request"]["database"] != "library" {

@@ -7,7 +7,8 @@ import Database from "better-sqlite3";
 import * as Y from "yjs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, renameSync, readdirSync } from "node:fs";
+import { parseSessionFile, projectSessionMessages } from "@tau/ai/session";
 import { createHash, randomUUID } from "node:crypto";
 import {
   createInitialNodeDocument,
@@ -48,7 +49,7 @@ import {
 } from "@tau/db-schema/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
-import { mobilePdfSessionCapture } from "../../../../mobile/src/services/replica-session-preparation";
+import { mobilePdfSessionSync } from "../../../../mobile/src/services/replica-session-preparation";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import { CapturedSourcePlanner } from "@tau/database-replication/captured-source";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
@@ -145,7 +146,10 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
   db.exec(
     "INSERT INTO chat_session(id,scope,domain_ref,session_file,cwd,title,create_time,update_time)VALUES('pdf-session','pdf-chat','7','old.jsonl','/original/workspace',x'FF0080',9007199254740993,2)"
   );
-  const sessionRow = db.prepare("SELECT * FROM chat_session").safeIntegers(true).get();
+  const sessionRow = db.prepare("SELECT * FROM chat_session").safeIntegers(true).get() as Record<
+    string,
+    unknown
+  >;
   db.close();
   const openPort = () =>
     nativeResourcePort(directory, join(directory, "native.log"), {
@@ -452,11 +456,12 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       });
       const livePath = join(directory, "sessions/library", created.row.sessionFile),
         liveBytes = readFileSync(livePath);
-      const captureLive = mobilePdfSessionCapture(
+      const liveSync = mobilePdfSessionSync(
         { database: "library", configuration },
         () => undefined,
         input.transport
       );
+      const captureLive = liveSync.capture;
       await port.request({
         action: "unmanaged",
         sql: "CREATE TEMP TRIGGER reject_live_session BEFORE INSERT ON chat_session_records WHEN NEW.session_id='live-pdf' BEGIN SELECT RAISE(ABORT,'live material failure');END",
@@ -471,11 +476,11 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         .all() as { batch_id: number; part: number }[];
       expect(queued.length).toBeGreaterThan(0);
       await expect(
-        mobilePdfSessionCapture(
+        mobilePdfSessionSync(
           { database: "library", configuration: { ...configuration, actor: "stale" } },
           () => undefined,
           input.transport
-        )()
+        ).capture()
       ).rejects.toThrow("CONFLICT");
       expect(
         current.prepare("SELECT * FROM replica_capture_parts ORDER BY batch_id,part").all()
@@ -512,45 +517,49 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       expect(
         current.prepare("SELECT * FROM replica_capture_parts ORDER BY batch_id,part").all()
       ).toEqual(queue);
-      const planner = new CapturedSourcePlanner(
-        {
-          check: () => undefined,
-          observe: () => port.request({ action: "observe", scope }),
-          tail: input => nativeCaptureTail(port, configuration, input),
-          snapshot: async () => {
-            const value = await port.request<{ stamp: string; image: string }>({
-              action: "snapshot",
-            });
-            return { ...value, image: Buffer.from(value.image, "base64") };
+      const convertCaptured = async () => {
+        const planner = new CapturedSourcePlanner(
+          {
+            check: () => undefined,
+            observe: () => port.request({ action: "observe", scope }),
+            tail: input => nativeCaptureTail(port, configuration, input),
+            snapshot: async () => {
+              const value = await port.request<{ stamp: string; image: string }>({
+                action: "snapshot",
+              });
+              return { ...value, image: Buffer.from(value.image, "base64") };
+            },
+            inverse: async receipt =>
+              Buffer.from(
+                await port.request<string>({ action: "inverse", scope, receipt }),
+                "base64"
+              ),
+            commit: input =>
+              port.request({
+                action: "convert",
+                scope,
+                ...input,
+                bytes: Buffer.from(input.bytes).toString("base64"),
+              }),
           },
-          inverse: async receipt =>
-            Buffer.from(
-              await port.request<string>({ action: "inverse", scope, receipt }),
-              "base64"
-            ),
-          commit: input =>
-            port.request({
-              action: "convert",
-              scope,
-              ...input,
-              bytes: Buffer.from(input.bytes).toString("base64"),
-            }),
-        },
-        {
-          configuration,
-          policies: livePolicies,
-          codecs: desktopReplicaCodecs,
-          createDriver: bytes => new ReplicaDriver({}, Buffer.from(bytes)),
+          {
+            configuration,
+            policies: livePolicies,
+            codecs: desktopReplicaCodecs,
+            createDriver: bytes => new ReplicaDriver({}, Buffer.from(bytes)),
+          }
+        );
+        try {
+          for (;;) {
+            const result = await planner.convert();
+            if (result.status === "idle" || (result.status === "committed" && !result.pending))
+              break;
+          }
+        } finally {
+          await planner.close();
         }
-      );
-      try {
-        for (;;) {
-          const result = await planner.convert();
-          if (result.status === "idle" || (result.status === "committed" && !result.pending)) break;
-        }
-      } finally {
-        await planner.close();
-      }
+      };
+      await convertCaptured();
       const events = current
         .prepare("SELECT payload FROM replica_events")
         .pluck()
@@ -566,6 +575,189 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           .pluck()
           .all()
       ).toEqual([original]);
+
+      const pdfRequest = <T>(request: object) =>
+        input.transport<T>("replica_pdf_sessions", {
+          payload: {
+            scope: { database: "library", generation: "generation" },
+            source: configuration.sourceId,
+            capture: configuration,
+            request,
+          },
+        });
+      const info = () =>
+        port.request<{ revision: string }>({ action: "aiSession", method: "info", id: "live-pdf" });
+      await port.request({
+        action: "aiSession",
+        method: "commit",
+        input: {
+          sessionId: "live-pdf",
+          operationId: "remote-successor",
+          expectedRevision: (await info()).revision,
+          entries: [
+            {
+              type: "message",
+              id: "remote-question",
+              parentId: "live-entry",
+              timestamp: "2026-12-03T00:00:02Z",
+              message: { role: "user", content: "接收的新问题" },
+            },
+          ],
+        },
+      });
+      expect(await captureLive()).toBe(1);
+      const receivedMaterials = materials();
+      await convertCaptured();
+      const publishedBeforeReceive = current
+        .prepare("SELECT id,payload FROM replica_events ORDER BY id")
+        .all();
+      const activity = current
+        .prepare("SELECT update_time FROM chat_session WHERE id='live-pdf'")
+        .get();
+      // 目标仅有旧文件前缀，原件事实已到达；复用同一原生端口检验文件接收。
+      writeFileSync(livePath, liveBytes);
+      const stage = await pdfRequest<{ leaseId: string; uploadId: string }>({
+        action: "stageOpen",
+      });
+      await port.request({ action: "aiRun", leaseId: stage.leaseId, active: true });
+      await liveSync.receive();
+      expect(readFileSync(livePath)).toEqual(liveBytes);
+      await port.request({ action: "aiRun", leaseId: stage.leaseId, active: false });
+      await pdfRequest({ action: "stageClose", ...stage });
+
+      await port.request({
+        action: "unmanaged",
+        sql: "UPDATE chat_session SET message_count=1 WHERE id='live-pdf';CREATE TEMP TRIGGER reject_received_count BEFORE UPDATE OF message_count ON chat_session WHEN NEW.id='live-pdf' BEGIN SELECT RAISE(ABORT,'received projection failure');END",
+      });
+      await expect(liveSync.receive()).rejects.toThrow("received projection failure");
+      const receivedBytes = readFileSync(livePath);
+      expect(receivedBytes.subarray(0, liveBytes.length)).toEqual(liveBytes);
+      expect(
+        projectSessionMessages(parseSessionFile(receivedBytes.toString()))
+          .filter(message => message.role === "user")
+          .map(message => message.content)
+      ).toEqual(["原生实际追加", "接收的新问题"]);
+      await port.request({ action: "unmanaged", sql: "DROP TRIGGER reject_received_count" });
+      await port.request({
+        action: "unmanaged",
+        sql: "CREATE TEMP TABLE received_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE received_child(parent INTEGER REFERENCES received_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER reject_received_commit AFTER UPDATE OF message_count ON chat_session WHEN NEW.id='live-pdf' BEGIN INSERT INTO received_child VALUES(999);END",
+      });
+      await expect(liveSync.receive()).rejects.toThrow("FOREIGN KEY constraint failed");
+      expect(readFileSync(livePath)).toEqual(receivedBytes);
+      expect(
+        current.prepare("SELECT message_count FROM chat_session WHERE id='live-pdf'").get()
+      ).toEqual({ message_count: 1 });
+      await port.request({
+        action: "unmanaged",
+        sql: "DROP TRIGGER reject_received_commit;DROP TABLE received_child;DROP TABLE received_parent",
+      });
+      expect(await liveSync.receive()).toBeGreaterThan(0);
+      expect(
+        current.prepare("SELECT message_count FROM chat_session WHERE id='live-pdf'").get()
+      ).toEqual({ message_count: 2 });
+      expect(
+        current.prepare("SELECT update_time FROM chat_session WHERE id='live-pdf'").get()
+      ).toEqual(activity);
+      expect(
+        current
+          .prepare("SELECT * FROM chat_session WHERE id='pdf-session'")
+          .safeIntegers(true)
+          .get()
+      ).toEqual({ ...sessionRow, message_count: 2n });
+      expect(readFileSync(sessionPath)).toEqual(valid);
+      expect(await captureLive()).toBe(0);
+      expect(materials()).toEqual(receivedMaterials);
+      await convertCaptured();
+      expect(current.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+        publishedBeforeReceive
+      );
+      expect(await liveSync.receive()).toBe(0);
+
+      renameSync(livePath, `${livePath}.owned-before-receive`);
+      expect(await liveSync.receive()).toBeGreaterThan(0);
+      const cold = parseSessionFile(readFileSync(livePath, "utf8"));
+      expect(
+        projectSessionMessages(cold)
+          .filter(message => message.role === "user")
+          .map(message => message.content)
+      ).toEqual(["原生实际追加", "接收的新问题"]);
+      expect(await captureLive()).toBe(0);
+      expect(materials()).toEqual(receivedMaterials);
+      const remoteParent = Object.entries(
+        readSessionLog(
+          Object.fromEntries(
+            (
+              current
+                .prepare("SELECT id,material FROM chat_session_records WHERE session_id='live-pdf'")
+                .all() as { id: string; material: string }[]
+            ).map(row => [row.id, JSON.parse(row.material)])
+          )
+        )
+      ).find(([, record]) => record.nativeId === "remote-question")?.[0];
+      expect(typeof remoteParent).toBe("string");
+      const localCommit = {
+        action: "aiSession",
+        method: "commit",
+        input: {
+          sessionId: "live-pdf",
+          operationId: "input-after-receive",
+          expectedRevision: (await info()).revision,
+          entries: [
+            {
+              type: "message",
+              id: "local-after-receive",
+              parentId: cold.entries.at(-1)?.id,
+              timestamp: "2026-12-03T00:00:03Z",
+              message: { role: "user", content: "接收后本机继续输入" },
+            },
+          ],
+        },
+      };
+      let localWon: Buffer | undefined;
+      const racing = mobilePdfSessionSync(
+        scope,
+        () => undefined,
+        async <T>(command: string, args: { payload: unknown }) => {
+          const request = (args.payload as { request?: { action: string; id?: string } }).request;
+          if (!localWon && request?.action === "install" && request.id === "live-pdf") {
+            await port.request(localCommit);
+            localWon = readFileSync(livePath);
+          }
+          return input.transport<T>(command, args);
+        }
+      );
+      await racing.receive();
+      if (!localWon) throw new Error("本机并发输入没有执行");
+      expect(readFileSync(livePath)).toEqual(localWon);
+      expect(await captureLive()).toBe(1);
+      const receivedSuccessor = (
+        current
+          .prepare("SELECT material FROM chat_session_records WHERE session_id='live-pdf'")
+          .pluck()
+          .all() as string[]
+      )
+        .map(raw => JSON.parse(raw))
+        .find(record => record.nativeId === "local-after-receive");
+      expect(receivedSuccessor?.parent).toBe(remoteParent);
+      expect(await captureLive()).toBe(0);
+
+      let expired = false;
+      const late = mobilePdfSessionSync(
+        scope,
+        () => {
+          if (expired) throw new Error("DATABASE_REPLACED: late projection");
+        },
+        async <T>(command: string, args: { payload: unknown }) => {
+          const result = await input.transport<T>(command, args);
+          if ((args.payload as { request?: { action: string } }).request?.action === "stageOpen")
+            expired = true;
+          return result;
+        }
+      );
+      const beforeLate = readFileSync(livePath);
+      await expect(late.receive()).rejects.toThrow("DATABASE_REPLACED");
+      expect(readFileSync(livePath)).toEqual(beforeLate);
+      expect(readdirSync(join(directory, "ai-transfers"))).toEqual([]);
     } finally {
       current.close();
     }
