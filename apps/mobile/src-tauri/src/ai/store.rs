@@ -570,7 +570,6 @@ impl Store {
                     )
                     .map_err(failure)?;
             let missing_catalog = row.is_some_and(|row| row["scope"] == "pdf-chat")
-                && journal.expected_hash.is_some()
                 && db
                     .query_row(
                         "SELECT NOT EXISTS(SELECT 1 FROM chat_session WHERE id=?1)",
@@ -925,6 +924,7 @@ mod tests {
             db.execute_batch("INSERT INTO library_identity VALUES(1,'source','baseline',NULL,1);
                 INSERT INTO schema_meta VALUES('local_generation','generation',1);
                 CREATE TABLE ai_capture_fault(mode TEXT);
+                CREATE TRIGGER fail_pdf_create BEFORE INSERT ON chat_session WHEN NEW.id='pdf-session' AND EXISTS(SELECT 1 FROM ai_capture_fault WHERE mode='pdf-create') BEGIN SELECT RAISE(ABORT,'pdf create failure');END;
                 CREATE TRIGGER fail_pdf_delete BEFORE DELETE ON chat_session WHEN OLD.id='pdf-session' AND EXISTS(SELECT 1 FROM ai_capture_fault WHERE mode='pdf-delete') BEGIN SELECT RAISE(ABORT,'pdf delete failure');END;
                 CREATE TRIGGER fail_pdf_append_saved BEFORE UPDATE ON chat_session WHEN NEW.id='pdf-session' AND EXISTS(SELECT 1 FROM ai_capture_fault WHERE mode='pdf-append') BEGIN SELECT RAISE(ABORT,'pdf append failure');END;
                 CREATE TRIGGER fail_ai_archive BEFORE INSERT ON chat_session_file_archives WHEN EXISTS(SELECT 1 FROM ai_capture_fault WHERE mode='archive') BEGIN SELECT RAISE(ABORT,'archive failure');END;
@@ -1139,6 +1139,82 @@ mod tests {
             );
             reopened.recover().unwrap();
             assert_eq!(captured(store), archived);
+        }
+    }
+    #[test]
+    fn first_pdf_creation_journal_does_not_resurrect_a_missing_catalog() {
+        // 首次创建没有旧文件摘要，不能据此认定目录从未提交或从未被删除。
+        for state in ["uncommitted", "deleted", "live"] {
+            let fixture = fixture_with_capture(true);
+            let store = &fixture.0;
+            let db = store.connection().unwrap();
+            db.execute_batch("INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,1,1);INSERT INTO ai_capture_fault VALUES('pdf-create')").unwrap();
+            assert!(store.create(CreateSession{id:"pdf-session".into(),scope:"pdf-chat".into(),domain_ref:Some("7".into()),title:Some("首次输入的标题".into()),cwd:None,header:json!({"type":"session","version":3,"id":"pdf-session","timestamp":"2026-12-04T00:00:00Z","cwd":""})}).unwrap_err().contains("pdf create failure"));
+            let marker = fs::read_dir(store.journal_dir())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|v| v == "json"))
+                .unwrap();
+            let raw = fs::read(&marker).unwrap();
+            let journal: Journal = serde_json::from_slice(&raw).unwrap();
+            assert!(journal.expected_hash.is_none());
+            let target = store.directory().unwrap().join(&journal.file_name);
+            let bytes = fs::read(&target).unwrap();
+            db.execute("DELETE FROM ai_capture_fault", []).unwrap();
+            if state != "uncommitted" {
+                store
+                    .save_row(journal.row.as_ref().unwrap(), false)
+                    .unwrap();
+                if state == "deleted" {
+                    db.execute("DELETE FROM chat_session WHERE id='pdf-session'", [])
+                        .unwrap();
+                } else {
+                    db.execute("UPDATE chat_session SET title='并发改名',title_dirty=1 WHERE id='pdf-session'", []).unwrap();
+                }
+            }
+            let queued = captured(store);
+            store.recover().unwrap();
+            assert_eq!(fs::read(&target).unwrap(), bytes);
+            assert!(!store.has_pending_material().unwrap());
+            if state == "live" {
+                assert_eq!(store.row("pdf-session").unwrap()["title"], "并发改名");
+                assert_eq!(captured(store), queued);
+            } else {
+                assert!(store.row("pdf-session").is_err());
+                let (metadata, file): (String, String) = db
+                    .query_row(
+                        "SELECT metadata_blob_id,file_blob_id FROM chat_session_file_archives",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                let directory = crate::library_resources::directory(&store.root, "source");
+                for (blob, original) in [(metadata, &raw), (file, &bytes)] {
+                    let manifest = crate::library_resources::read_manifest(
+                        &db,
+                        &format!("tau-resource:{blob}"),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(
+                        fs::read(crate::replica_resource_files::file_path(
+                            &directory, &manifest
+                        ))
+                        .unwrap(),
+                        *original
+                    );
+                }
+                let archived = captured(store);
+                assert_eq!(&archived[..queued.len()], queued.as_slice());
+                store.recover().unwrap();
+                assert_eq!(captured(store), archived);
+            }
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM pdfs WHERE id=7", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
         }
     }
     #[test]
