@@ -29,7 +29,8 @@ const nativeCommands = new Set([
 ]);
 
 /** 线程只持有规划副本；原生请求由当前WebView核验作用域并纳入切库排空。 */
-export async function createMobileReplicaWorker(
+async function createWorkerClient(
+  mode: "open" | "bootstrap",
   scope: MobileCaptureScope,
   options: WorkerReplicaOptions,
   check: () => void,
@@ -41,6 +42,8 @@ export async function createMobileReplicaWorker(
   if (signal?.aborted) throw new Error("REPLICA_CLOSED: 规划工作线程已取消");
   const frozen = structuredClone(scope);
   const frozenOptions = structuredClone(options);
+  if (mode === "bootstrap" && frozenOptions.bootstrap !== "join")
+    throw new Error("REPLICA_JOIN_REQUIRED: 独立候选只接受加入基线");
   assertMainReplicaCaptureTables(frozenOptions.policies, frozen.configuration.tables);
   if (
     frozenOptions.bootstrap === "join" &&
@@ -168,6 +171,12 @@ export async function createMobileReplicaWorker(
         }
         if (!nativeCommands.has(data.command))
           throw new Error("REPLICA_REQUEST_INVALID: 工作线程原生命令无效");
+        if (
+          mode === "bootstrap" &&
+          data.command !== "replica_bootstrap_observe" &&
+          data.command !== "replica_bootstrap_commit"
+        )
+          throw new Error("REPLICA_REQUEST_INVALID: 独立候选只允许基线观察与提交");
         const incoming = data.args.payload;
         if (!incoming || typeof incoming !== "object")
           throw new Error("REPLICA_REQUEST_INVALID: 原生请求无效");
@@ -238,8 +247,39 @@ export async function createMobileReplicaWorker(
     terminate(new Error("REPLICA_CLOSED: 规划工作线程已关闭"));
     await Promise.allSettled([...native]);
   };
+  return {
+    request,
+    close,
+    active,
+    listeners,
+    scope: frozen,
+    options: frozenOptions,
+    get closed() {
+      return closed;
+    },
+  };
+}
+
+export async function createMobileReplicaWorker(
+  scope: MobileCaptureScope,
+  options: WorkerReplicaOptions,
+  check: () => void,
+  transport: ReplicaInvoke = invoke,
+  signal?: AbortSignal,
+  checkpointProvider?: Pick<ReplicaObjectProvider, "get">
+) {
+  const client = await createWorkerClient(
+    "open",
+    scope,
+    options,
+    check,
+    transport,
+    signal,
+    checkpointProvider
+  );
+  const { request, close, active, listeners } = client;
   try {
-    const opened = await request("open", { scope: frozen, options: frozenOptions });
+    const opened = await request("open", { scope: client.scope, options: client.options });
     const endpoint: ReplicaEndpoint & {
       rows(sql: string): Promise<Record<string, unknown>[]>;
       refreshProjections(): Promise<void>;
@@ -273,7 +313,7 @@ export async function createMobileReplicaWorker(
                 yield next.value;
               }
             } finally {
-              if (!closed) await request("checkpointClose", source.stream);
+              if (!client.closed) await request("checkpointClose", source.stream);
             }
           })(),
         };
@@ -282,7 +322,7 @@ export async function createMobileReplicaWorker(
     return {
       endpoint,
       get closed() {
-        return closed;
+        return client.closed;
       },
       diagnostics: () => request("diagnostics", undefined),
       close,
@@ -290,5 +330,31 @@ export async function createMobileReplicaWorker(
   } catch (error) {
     await close();
     throw error;
+  }
+}
+
+export async function bootstrapMobileReplicaWorker(
+  scope: MobileCaptureScope,
+  options: Extract<WorkerReplicaOptions, { bootstrap: "join" }>,
+  check: () => void,
+  transport: ReplicaInvoke,
+  checkpointProvider: Pick<ReplicaObjectProvider, "get">,
+  signal?: AbortSignal
+): Promise<void> {
+  const client = await createWorkerClient(
+    "bootstrap",
+    scope,
+    options,
+    check,
+    transport,
+    signal,
+    checkpointProvider
+  );
+  try {
+    if (client.options.bootstrap !== "join")
+      throw new Error("REPLICA_JOIN_REQUIRED: 独立候选只接受加入基线");
+    await client.request("bootstrap", { scope: client.scope, options: client.options });
+  } finally {
+    await client.close();
   }
 }

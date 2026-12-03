@@ -10,6 +10,7 @@ import {
   mainReplicaLibraryRequest,
   type MainReplicaEnrollment,
   type MainReplicaRegistrationObservation,
+  type ReplicaLibraryRequest,
 } from "@tau/database-replication/main/registration";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import {
@@ -25,6 +26,8 @@ import type { ReplicaInvoke } from "./replica-capture";
 import { MobileReplicaHost, type MobileReplicaRegistration } from "./replica-host";
 import { mobileReplicaRegistrations } from "./replica-registration-storage";
 import { notifyReplicaIntent } from "./database-runtime";
+import { bootstrapMobileReplicaWorker } from "./replica-worker/endpoint";
+import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
 
 type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservation, "catalog"> & {
   readonly catalog: readonly ReplicationCatalogTable[];
@@ -75,6 +78,21 @@ export async function requestMobileReplicaRegistration(
   return registration;
 }
 
+async function observeReplicaCandidate(
+  candidate: ReplicaLibraryRequest,
+  input: Pick<ObservationInput, "check" | "transport">,
+  command: "replica_library_prepare" | "replica_library_observe"
+) {
+  input.check();
+  const value = await trackLibraryRequest(
+    (input.transport ?? invoke)<NativeRegistrationObservation>(command, { payload: candidate }),
+    command
+  );
+  input.check();
+  if (value.generation !== candidate.id) throw new Error("DATABASE_REPLACED: 配对候选代次已变化");
+  return { ...value, catalog: resolveReplicationCatalog(value.catalog) };
+}
+
 export async function prepareMobileReplicaLibrary(input: {
   readonly id: string;
   readonly name: string;
@@ -87,18 +105,7 @@ export async function prepareMobileReplicaLibrary(input: {
   ) => Readonly<Record<string, TablePolicy>>;
 }) {
   const candidate = mainReplicaLibraryRequest(input.id, input.name, input.enrollment);
-  const observe = async () => {
-    input.check();
-    const value = await trackLibraryRequest(
-      (input.transport ?? invoke)<NativeRegistrationObservation>("replica_library_prepare", {
-        payload: candidate,
-      }),
-      "replica_library_prepare"
-    );
-    input.check();
-    if (value.generation !== candidate.id) throw new Error("DATABASE_REPLACED: 配对候选代次已变化");
-    return { ...value, catalog: resolveReplicationCatalog(value.catalog) };
-  };
+  const observe = () => observeReplicaCandidate(candidate, input, "replica_library_prepare");
   const registration = await requestMainReplicaRegistrationObservation(
     await observe(),
     input.registrations ?? mobileReplicaRegistrations,
@@ -108,6 +115,133 @@ export async function prepareMobileReplicaLibrary(input: {
   );
   assertObservedMainReplicaRegistration(await observe(), registration);
   return { candidate, registration };
+}
+
+export async function installMobileReplicaLibrary(
+  input: Parameters<typeof prepareMobileReplicaLibrary>[0] & {
+    readonly checkpointProvider: Pick<ReplicaObjectProvider, "get">;
+    readonly signal?: AbortSignal;
+  }
+) {
+  const check = () => {
+    input.check();
+    input.signal?.throwIfAborted();
+  };
+  check();
+  const prepared = await prepareMobileReplicaLibrary({ ...input, check });
+  const registrations = input.registrations ?? mobileReplicaRegistrations;
+  let registration = prepared.registration;
+  const current = async () => {
+    check();
+    registration = await requireCurrentReplicaRegistration(registrations, registration);
+    check();
+    if (!registration.enabled)
+      throw new Error("REPLICA_REGISTRATION_PAUSED: 首次加入已暂停，原候选保留");
+    return registration;
+  };
+  const observe = () =>
+    observeReplicaCandidate(prepared.candidate, { ...input, check }, "replica_library_observe");
+  const observed = await observe();
+  const inspected = await inspectMainReplicaRegistrationObservation(
+    observed,
+    registrations,
+    input.policies
+  );
+  if (!inspected) throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选缺少原登记");
+  await current();
+  const configuration: CapturedSourceConfiguration = {
+    sourceId: registration.sourceId,
+    generation: registration.generation,
+    epoch: registration.epoch,
+    actor: registration.actor,
+    profileHash: registration.profileHash,
+    tables: [
+      ...new Set([
+        ...mainReplicaCaptureTables(inspected.policies),
+        ...(observed.capture?.tables ?? []),
+      ]),
+    ].sort(),
+  };
+  const scope = { candidate: prepared.candidate, configuration };
+  const invokeCandidate = input.transport ?? invoke;
+  const lease = await trackLibraryRequest(
+    invokeCandidate<string>("replica_library_bootstrap_open", { payload: scope }),
+    "replica_library_bootstrap_open"
+  );
+  if (typeof lease !== "string" || !lease || lease.length > 256)
+    throw new Error("REPLICA_REPLY_INVALID: 候选租约回执无效");
+  let result: { ok: true; value: typeof prepared } | { ok: false; error: unknown };
+  try {
+    check();
+    const transport: ReplicaInvoke = async <T>(
+      command: string,
+      args: { payload: unknown }
+    ): Promise<T> => {
+      await current();
+      let target: string, payload: unknown;
+      if (command === "replica_bootstrap_observe") {
+        target = "replica_library_bootstrap_observe";
+        payload = { lease };
+      } else if (command === "replica_bootstrap_commit") {
+        const proposal = args.payload as { expected: unknown; bytes: unknown; join: unknown };
+        target = "replica_library_bootstrap_commit";
+        payload = {
+          lease,
+          expected: proposal.expected,
+          bytes: proposal.bytes,
+          join: proposal.join,
+        };
+      } else throw new Error("REPLICA_REQUEST_INVALID: 独立候选只允许基线观察与提交");
+      const value = await invokeCandidate<T>(target, { payload });
+      await current();
+      return value;
+    };
+    await bootstrapMobileReplicaWorker(
+      { database: prepared.candidate.name, configuration },
+      {
+        policies: inspected.policies,
+        bootstrap: "join",
+        schemaRevision: registration.schemaRevision,
+      },
+      check,
+      transport,
+      {
+        async get(name) {
+          await current();
+          const value = await input.checkpointProvider.get(name);
+          await current();
+          return value;
+        },
+      },
+      input.signal
+    );
+    await current();
+    if (!assertObservedMainReplicaRegistration(await observe(), registration))
+      throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选基线未就绪，禁止发布");
+    registration = await registrations.update(await current(), { phase: "active" });
+    check();
+    result = { ok: true, value: { ...prepared, registration } };
+  } catch (error) {
+    result = { ok: false, error };
+  }
+  try {
+    await trackLibraryRequest(
+      invokeCandidate<void>("replica_library_bootstrap_close", { payload: { lease } }),
+      "replica_library_bootstrap_close"
+    );
+  } catch (cleanup) {
+    result = {
+      ok: false,
+      error: result.ok
+        ? cleanup
+        : new AggregateError(
+            [result.error, cleanup],
+            `候选安装与租约释放失败：${result.error instanceof Error ? result.error.message : String(result.error)}`
+          ),
+    };
+  }
+  if (!result.ok) throw result.error;
+  return result.value;
 }
 
 export async function restoreMobileReplicaRegistration(input: {

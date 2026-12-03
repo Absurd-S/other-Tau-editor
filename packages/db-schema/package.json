@@ -23,6 +23,7 @@
     "./src/diary/*.sql": "./src/diary/*.sql",
     "./src/calendar-records/*.sql": "./src/calendar-records/*.sql",
     "./src/operation-subject/*.sql": "./src/operation-subject/*.sql",
+    "./src/whiteboard-page-keys.sql": "./src/whiteboard-page-keys.sql",
     "./src/*": "./src/*.ts",
     "./content-metrics": "./content-metrics.ts",
     "./data-versions": "./data-versions.ts",

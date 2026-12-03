@@ -32,6 +32,7 @@ impl Drop for Fixture {
 #[test]
 #[ignore = "requires isolated candidate directory and serialized process fault requests"]
 fn native_replica_library_ports() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use std::io::BufRead;
     let root = PathBuf::from(std::env::var("TAU_NATIVE_RESOURCE_DIRECTORY").unwrap());
     for line in std::io::stdin().lock().lines() {
@@ -40,12 +41,80 @@ fn native_replica_library_ports() {
             break;
         }
         let result: Result<serde_json::Value, String> = (|| {
+            let owner = "candidate-native";
+            if input["action"] == "leaseOpen" {
+                let scope =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                return Ok(serde_json::json!(
+                    super::super::replica_library_bootstrap::acquire(&root, owner, scope)?
+                ));
+            }
+            if input["action"] == "leaseClose" {
+                let payload: super::super::replica_library_bootstrap::CandidateLease =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                super::super::replica_library_bootstrap::release(&root, owner, &payload.lease)?;
+                return Ok(serde_json::Value::Null);
+            }
+            if input["action"] == "bootstrapObserve" {
+                let scope =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                return serde_json::to_value(super::super::replica_library_bootstrap::observe(
+                    &root, owner, &scope,
+                )?)
+                .map_err(|e| e.to_string());
+            }
+            if input["action"] == "bootstrapCommit" {
+                let payload: super::super::replica_library_bootstrap::CandidateBootstrapRequest =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                let result = if input["fault"] == "before" || input["fault"] == "commit" {
+                    let bytes = STANDARD.decode(&payload.bytes).map_err(|e| e.to_string())?;
+                    super::super::replica_library_bootstrap::with_lease(
+                        &root,
+                        owner,
+                        &payload.lease,
+                        |db, configuration| {
+                            if input["fault"] == "commit" {
+                                db.commit_hook(Some(|| true)).map_err(|e| e.to_string())?;
+                            }
+                            let result =
+                                super::super::replica_bootstrap::commit_join_for_validation(
+                                    db,
+                                    configuration,
+                                    &payload.expected,
+                                    &bytes,
+                                    &payload.join,
+                                    || {
+                                        if input["fault"] == "before" {
+                                            std::process::exit(96);
+                                        }
+                                        Ok(())
+                                    },
+                                );
+                            if input["fault"] == "commit" {
+                                db.commit_hook(None::<fn() -> bool>)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            result
+                        },
+                    )?
+                } else {
+                    super::super::replica_library_bootstrap::commit(&root, owner, &payload)?
+                };
+                if input["fault"] == "after" && result.is_some() {
+                    std::process::exit(98);
+                }
+                return Ok(serde_json::json!(result));
+            }
             let request: ReplicaLibraryRequest =
                 serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?;
-            let db = prepare(&root, &request)?;
+            let db = if input["action"] == "observe" {
+                open(&root, &request)?
+            } else {
+                prepare(&root, &request)?
+            };
             if input["action"] == "seed" {
                 db.execute_batch("INSERT INTO home_panel_layout VALUES('retained',7,0,1);INSERT INTO replica_inbox(encoding_id,payload,status)VALUES('unconfirmed',x'00FF0100','received');PRAGMA wal_checkpoint(TRUNCATE)").map_err(|e| e.to_string())?;
-            } else if input["action"] != "prepare" {
+            } else if input["action"] != "prepare" && input["action"] != "observe" {
                 return Err("candidate fixture action invalid".into());
             }
             serde_json::to_value(replica_registration::observe(&db, &request.id)?)
@@ -58,6 +127,120 @@ fn native_replica_library_ports() {
         println!("TAU_NATIVE_CANDIDATE_REPLY:{reply}");
         std::io::stdout().flush().unwrap();
     }
+}
+
+#[test]
+fn candidate_observation_never_allocates_or_repairs_missing_material_and_never_writes_existing_facts(
+) {
+    let fixture = Fixture::new();
+    let request = fixture.request();
+    assert!(open(&fixture.0, &request).is_err());
+    assert!(!fixture.0.join("replica-candidates").exists());
+    let db = prepare(&fixture.0, &request).unwrap();
+    db.execute_batch("INSERT INTO home_panel_layout VALUES('original',7,0,1);INSERT INTO replica_inbox(encoding_id,payload,status)VALUES('unconfirmed',x'00FF','received');PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    drop(db);
+    let before = fs::read(fixture.database()).unwrap();
+    let db = open(&fixture.0, &request).unwrap();
+    assert_eq!(db.total_changes(), 0);
+    assert_eq!(
+        db.query_row("SELECT hex(payload) FROM replica_inbox", [], |row| row
+            .get::<_, String>(
+            0
+        ))
+        .unwrap(),
+        "00FF"
+    );
+    drop(db);
+    assert_eq!(fs::read(fixture.database()).unwrap(), before);
+    let marker = fixture.database().parent().unwrap().join("schema.ready");
+    fs::remove_file(&marker).unwrap();
+    assert!(open(&fixture.0, &request).is_err());
+    assert!(!marker.exists());
+    assert_eq!(fs::read(fixture.database()).unwrap(), before);
+}
+
+fn bootstrap_scope(
+    request: ReplicaLibraryRequest,
+) -> super::super::replica_library_bootstrap::CandidateBootstrapScope {
+    super::super::replica_library_bootstrap::CandidateBootstrapScope {
+        configuration: super::super::capture::CaptureConfiguration {
+            source_id: "source".into(),
+            generation: request.id.clone(),
+            epoch: "paired".into(),
+            actor: "actor".into(),
+            profile_hash: "a".repeat(64),
+            tables: vec!["home_panel_layout".into()],
+        },
+        candidate: request,
+    }
+}
+
+#[test]
+fn candidate_lease_preserves_cas_connection_and_stale_close_cannot_release_successor() {
+    use super::super::{replica_commit, replica_library_bootstrap as bootstrap};
+    let fixture = Fixture::new();
+    let request = fixture.request();
+    drop(prepare(&fixture.0, &request).unwrap());
+    let owner = uuid::Uuid::new_v4().to_string();
+    let scope = bootstrap_scope(request);
+    let first = bootstrap::acquire(&fixture.0, &owner, scope.clone()).unwrap();
+    let token = bootstrap::with_lease(&fixture.0, &owner, &first, |db, _| {
+        replica_commit::token(db)
+    })
+    .unwrap();
+    assert_eq!(
+        bootstrap::with_lease(&fixture.0, &owner, &first, |db, _| replica_commit::token(
+            db
+        ))
+        .unwrap(),
+        token
+    );
+    let next = bootstrap::acquire(&fixture.0, &owner, scope.clone()).unwrap();
+    bootstrap::release(&fixture.0, &owner, &first).unwrap();
+    assert!(bootstrap::with_lease(&fixture.0, &owner, &first, |_, _| Ok(())).is_err());
+    let token = bootstrap::with_lease(&fixture.0, &owner, &next, |db, _| replica_commit::token(db))
+        .unwrap();
+    let another = uuid::Uuid::new_v4().to_string();
+    assert!(bootstrap::acquire(&fixture.0, &another, scope)
+        .unwrap_err()
+        .contains("BUSY"));
+    assert!(bootstrap::with_lease(&fixture.0, &another, &next, |_, _| Ok(())).is_err());
+    let writer = MainConnection::open_existing(fixture.database()).unwrap();
+    writer
+        .execute(
+            "INSERT INTO home_panel_layout VALUES('late-input',9,0,1)",
+            [],
+        )
+        .unwrap();
+    drop(writer);
+    assert_ne!(
+        bootstrap::with_lease(&fixture.0, &owner, &next, |db, _| replica_commit::token(db))
+            .unwrap(),
+        token
+    );
+    bootstrap::release_window(&owner).unwrap();
+    assert!(bootstrap::with_lease(&fixture.0, &owner, &next, |_, _| Ok(())).is_err());
+}
+
+#[test]
+fn candidate_lease_refuses_replaced_file_even_when_copied_generation_matches() {
+    use super::super::replica_library_bootstrap as bootstrap;
+    let fixture = Fixture::new();
+    let request = fixture.request();
+    drop(prepare(&fixture.0, &request).unwrap());
+    let owner = uuid::Uuid::new_v4().to_string();
+    let lease = bootstrap::acquire(&fixture.0, &owner, bootstrap_scope(request)).unwrap();
+    let original = fixture.0.join("retained.db");
+    fs::rename(fixture.database(), &original).unwrap();
+    fs::copy(&original, fixture.database()).unwrap();
+    let before = fs::read(fixture.database()).unwrap();
+    assert!(
+        bootstrap::with_lease(&fixture.0, &owner, &lease, |_, _| Ok(()))
+            .unwrap_err()
+            .contains("DATABASE_REPLACED")
+    );
+    bootstrap::release_window(&owner).unwrap();
+    assert_eq!(fs::read(fixture.database()).unwrap(), before);
 }
 
 fn schema(db: &Connection) -> Vec<(String, String, Option<String>)> {

@@ -40,11 +40,13 @@ const boundary = <T>(message: (id: number) => WorkerReplicaReply): Promise<T> =>
 const transport: ReplicaInvoke = <T>(command: string, args: { payload: unknown }) =>
   boundary<T>(id => ({ type: "native", id, command, args }));
 async function call(request: WorkerReplicaCall): Promise<unknown> {
-  if (request.method === "open") {
+  if (request.method === "open" || request.method === "bootstrap") {
     if (endpoint) throw new Error("REPLICA_OPEN: 工作线程已经持有资料库");
     if (typeof document !== "undefined")
       throw new Error("REPLICA_WORKER_REQUIRED: 规划只能运行于工作线程");
     const { scope, options } = request.input;
+    if (request.method === "bootstrap" && options.bootstrap !== "join")
+      throw new Error("REPLICA_JOIN_REQUIRED: 独立候选只接受加入基线");
     const capturedOptions = {
       policies: options.policies,
       maxBatches: options.maxBatches,
@@ -91,6 +93,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
             }),
         }
       );
+    if (request.method === "bootstrap") return;
     await prepareCaptureRegistration(scope.configuration, options.policies, {
       check: () => undefined,
       inspect: () => transport("replica_capture_registration", { payload: scope }),

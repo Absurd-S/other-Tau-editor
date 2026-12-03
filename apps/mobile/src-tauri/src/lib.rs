@@ -91,6 +91,11 @@ pub fn run() {
         .plugin(tauri_plugin_native_record::init())
         .plugin(tauri_plugin_plugin_secrets::init())
         .plugin(tauri_plugin_local_notify::init())
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                let _ = database::replica_library_bootstrap::release_window(window.label());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             ai::ai_library_acquire,
             ai::ai_library_assert,
@@ -218,6 +223,11 @@ pub fn run() {
             database::read_content_preparation_page,
             database::replica_registration::replica_registration_observe,
             database::replica_library::replica_library_prepare,
+            database::replica_library::replica_library_observe,
+            database::replica_library_bootstrap::replica_library_bootstrap_observe,
+            database::replica_library_bootstrap::replica_library_bootstrap_commit,
+            database::replica_library_bootstrap::replica_library_bootstrap_open,
+            database::replica_library_bootstrap::replica_library_bootstrap_close,
             database::capture_exchange::replica_capture_registration,
             database::capture_exchange::replica_bootstrap_observe,
             database::capture_exchange::replica_bootstrap_commit,

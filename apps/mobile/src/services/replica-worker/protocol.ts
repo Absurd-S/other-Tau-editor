@@ -24,6 +24,13 @@ export type WorkerReplicaDiagnostics = Awaited<
   ReturnType<typeof createMobileReplicaEndpoint>
 >["diagnostics"];
 export interface WorkerReplicaCalls {
+  bootstrap: {
+    input: {
+      scope: MobileCaptureScope;
+      options: Extract<WorkerReplicaOptions, { bootstrap: "join" }>;
+    };
+    output: void;
+  };
   open: {
     input: { scope: MobileCaptureScope; options: WorkerReplicaOptions };
     output: { configuration: ReplicaConfiguration; profile: ReplicationProfile };

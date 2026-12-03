@@ -20,6 +20,12 @@ import {
 } from "../../main/modules/database-replication/local-relay";
 import { nativeResourcePort } from "./native-resource-port";
 import type { MobileJoinFixture } from "../../../../mobile/validation/replication/join-fixture";
+import type {
+  MobileCandidateFixture,
+  MobileCandidateResult,
+} from "../../../../mobile/validation/replication/candidate-fixture";
+import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
 
 it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
   "生产移动首次加入保留原目标、旧队列及失败原件，崩溃重开后原基线与新增修改分别接纳",
@@ -308,4 +314,318 @@ it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
     }
   },
   480000
+);
+
+it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
+  "独立候选沿生产工作线程原子加入并保留活动作用域，故障重开不更换原身份或重读已装基线",
+  async () => {
+    const directory = resolve("../../output/replica-business/mobile-candidate", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const site = join(directory, "site");
+    await build({
+      configFile: false,
+      root: resolve("../mobile"),
+      logLevel: "error",
+      build: {
+        outDir: site,
+        rolldownOptions: { input: resolve("../mobile/validation/replication/candidate.html") },
+      },
+    });
+    const sourceDb = new Database(join(directory, "source.db"));
+    ensureMainSchema(sourceDb);
+    ContentIdentityTable.establishBaseline(sourceDb);
+    const identity = ContentIdentityTable.library(sourceDb);
+    if (!identity) throw new Error("candidate source lacks its ordinary library identity");
+    sourceDb.exec(
+      "WITH RECURSIVE n(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1024) INSERT INTO home_panel_layout SELECT 'baseline-'||i,i,0,1 FROM n"
+    );
+    const policies: Record<string, TablePolicy> = Object.fromEntries(
+      readReplicationCatalog(sourceDb).map(table => [table.name, { scope: "local" }])
+    );
+    policies.library_identity = libraryIdentityReplicationPolicy;
+    policies.home_panel_layout = {};
+    const source = await ReplicaStore.open(
+      new ReplicaDriver({}, sourceDb),
+      { source: identity.sourceId, epoch: "candidate-pairing", actor: "candidate-source" },
+      policies
+    );
+    const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
+    const sourceSync = new AutomaticReplicaSync(
+      source,
+      new LoopbackReplicaProvider(relay.url, relay.token),
+      SCHEMA_REVISION,
+      60000
+    );
+    const workingFile = join(directory, "working.db");
+    const working = new Database(workingFile);
+    ensureMainSchema(working);
+    ContentIdentityTable.establishBaseline(working);
+    working.exec(
+      "INSERT INTO home_panel_layout VALUES('working-input',17,0,1);PRAGMA wal_checkpoint(TRUNCATE)"
+    );
+    const digest = async (file: string) => {
+      const hash = createHash("sha256");
+      for await (const bytes of createReadStream(file)) hash.update(bytes);
+      return hash.digest("hex");
+    };
+    const workingHash = await digest(workingFile);
+    await working.backup(join(directory, "working-before.db"));
+    const names: MobileCandidateFixture["name"][] = [
+      "clean",
+      "commit",
+      "before",
+      "after",
+      "legacy",
+      "cancel",
+      "pause",
+    ];
+    for (const name of names) mkdirSync(join(directory, name));
+    const file = (name: string) =>
+      join(directory, name, "replica-candidates", `candidate-${name}`, "data.db");
+    let active: { name: string; port: ReturnType<typeof nativeResourcePort> } | undefined;
+    let terminated = false;
+    const start = (name: string) => ({
+      name,
+      port: nativeResourcePort(join(directory, name), join(directory, name, "native.log"), {
+        test: "database::replica_library::tests::native_replica_library_ports",
+        environment: {},
+        marker: "TAU_NATIVE_CANDIDATE_REPLY:",
+      }),
+    });
+    const stop = async () => {
+      const current = active;
+      active = undefined;
+      if (current)
+        await current.port.close().catch(error => {
+          if (!(error instanceof Error) || !/(?:96|98)/.test(error.message)) throw error;
+        });
+    };
+    const backup = async (name: string, snapshot: string) => {
+      const db = new Database(file(name), { readonly: true, fileMustExist: true });
+      try {
+        await db.backup(join(directory, name, snapshot + ".db"));
+      } finally {
+        db.close();
+      }
+    };
+    const before = new Set<string>();
+    const objectRequests: { method: string; path: string }[] = [];
+    const server = await createServer({
+      configFile: false,
+      root: site,
+      logLevel: "error",
+      plugins: [
+        {
+          name: "candidate-native-validation",
+          configureServer(current) {
+            current.middlewares.use((request, response, next) => {
+              if (/^\/(objects|changes)(\/|\?|$)/.test(request.url ?? ""))
+                objectRequests.push({ method: request.method ?? "", path: request.url ?? "" });
+              const match =
+                /^\/candidate-native\/(clean|commit|before|after|legacy|cancel|pause)$/.exec(
+                  request.url ?? ""
+                );
+              if (!match) {
+                next();
+                return;
+              }
+              void (async () => {
+                try {
+                  const name = match[1];
+                  if (!name) throw new Error("candidate case missing");
+                  let body = "";
+                  for await (const chunk of request) body += String(chunk);
+                  const input = JSON.parse(body) as { action: string; name?: string };
+                  let result: unknown;
+                  if (input.action === "backup") {
+                    if (
+                      !input.name ||
+                      !/^(before|after-failure|after-install|after-resume)$/.test(input.name)
+                    )
+                      throw new Error("candidate backup name invalid");
+                    await backup(name, input.name);
+                    result = true;
+                  } else if (input.action === "reopen") {
+                    await stop();
+                    active = start(name);
+                    terminated = false;
+                    result = true;
+                  } else if (input.action === "leaseClose" && (!active || active.name !== name)) {
+                    result = null;
+                  } else if (input.action === "leaseClose" && terminated) {
+                    await stop();
+                    result = null;
+                  } else {
+                    if (!active || active.name !== name) {
+                      await stop();
+                      active = start(name);
+                      terminated = false;
+                    }
+                    if (
+                      (input.action === "bootstrapObserve" || input.action === "bootstrapCommit") &&
+                      !before.has(name)
+                    ) {
+                      await backup(name, "before");
+                      before.add(name);
+                    }
+                    try {
+                      result = await active.port.request(input);
+                    } catch (error) {
+                      if (error instanceof Error && /exited (96|98)\b/.test(error.message))
+                        terminated = true;
+                      throw error;
+                    }
+                  }
+                  response.setHeader("content-type", "application/json");
+                  response.end(JSON.stringify({ result }));
+                } catch (error) {
+                  response.statusCode = 500;
+                  response.setHeader("content-type", "application/json");
+                  response.end(
+                    JSON.stringify({
+                      error: error instanceof Error ? error.message : String(error),
+                    })
+                  );
+                }
+              })();
+            });
+          },
+        },
+      ],
+      server: {
+        host: "127.0.0.1",
+        port: 0,
+        fs: { allow: [resolve("../..")] },
+        proxy: { "/objects": relay.url, "/changes": relay.url },
+      },
+    });
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    const results: { initial: MobileCandidateResult; resumed?: MobileCandidateResult }[] = [];
+    try {
+      await sourceSync.start();
+      await sourceDb.backup(join(directory, "baseline-source.db"));
+      await server.listen();
+      const address = server.httpServer?.address();
+      if (!address || typeof address === "string") throw new Error("candidate server absent");
+      const origin = `http://127.0.0.1:${address.port}`;
+      browser = await chromium.launch({
+        headless: true,
+        channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
+      });
+      const page = await browser.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", error => errors.push(error.message));
+      for (const name of names) {
+        const fixture: MobileCandidateFixture = {
+          name,
+          pairing: JSON.stringify({
+            format: "tau-replica-pairing",
+            version: 1,
+            sourceId: identity.sourceId,
+            epoch: "candidate-pairing",
+            profileHash: source.profile.hash,
+            schemaRevision: SCHEMA_REVISION,
+          }),
+          policies: { ...policies, ...replicaMetadataPolicies },
+          relayUrl: origin,
+          relayToken: relay.token,
+        };
+        await page.goto(`${origin}/validation/replication/candidate.html`);
+        await page.waitForFunction(
+          () => typeof window.runMobileCandidateBrowser === "function",
+          {},
+          { timeout: 30000 }
+        );
+        const initial = await page.evaluate(
+          value => window.runMobileCandidateBrowser(value),
+          fixture
+        );
+        expect(initial.fullGateRetained).toBe(true);
+        expect(initial.activeScopePreserved).toBe(true);
+        await stop();
+        if (name === "legacy") {
+          expect(initial.checkpointReads).toBe(0);
+          results.push({ initial });
+          continue;
+        }
+        expect(initial.registration.phase).toBe("active");
+        expect(initial.leaseReleased).toBe(true);
+        await page.reload();
+        await page.waitForFunction(() => typeof window.runMobileCandidateBrowser === "function");
+        const resumed = await page.evaluate(value => window.runMobileCandidateBrowser(value), {
+          ...fixture,
+          resume: true,
+        });
+        expect(resumed.checkpointReads).toBe(0);
+        expect(resumed.leaseReleased).toBe(true);
+        expect(resumed.registration).toEqual(initial.registration);
+        expect(resumed.activeScopePreserved).toBe(true);
+        await stop();
+        const target = new Database(file(name), { readonly: true, fileMustExist: true });
+        try {
+          expect(
+            target.prepare("SELECT * FROM home_panel_layout ORDER BY panel_id").safeIntegers().all()
+          ).toEqual(
+            sourceDb
+              .prepare("SELECT * FROM home_panel_layout ORDER BY panel_id")
+              .safeIntegers()
+              .all()
+          );
+          expect(
+            target
+              .prepare("SELECT source_id,baseline_id,create_time FROM library_identity")
+              .safeIntegers()
+              .all()
+          ).toEqual(
+            sourceDb
+              .prepare("SELECT source_id,baseline_id,create_time FROM library_identity")
+              .safeIntegers()
+              .all()
+          );
+          expect(target.prepare("SELECT * FROM replica_events").all()).toEqual([]);
+          expect(target.prepare("SELECT * FROM replica_outbox").all()).toEqual([]);
+        } finally {
+          target.close();
+        }
+        results.push({ initial, resumed });
+      }
+      expect(errors).toEqual([]);
+      expect(objectRequests.length).toBeGreaterThan(0);
+      expect(
+        objectRequests.filter(
+          request => request.method !== "GET" || !request.path.startsWith("/objects/")
+        )
+      ).toEqual([]);
+      expect(working.open).toBe(true);
+      expect(await digest(workingFile)).toBe(workingHash);
+      await working.backup(join(directory, "working-after.db"));
+      writeFileSync(
+        join(directory, "summary.json"),
+        JSON.stringify(
+          {
+            directory,
+            sourceId: identity.sourceId,
+            profile: source.profile.hash,
+            workingHash,
+            results,
+            objectRequests,
+            constructionOnly: true,
+            fullObjectiveComplete: false,
+          },
+          null,
+          2
+        )
+      );
+      console.info(`[mobile-candidate] ${directory}`);
+    } finally {
+      await browser?.close();
+      await server.close();
+      await stop();
+      await sourceSync.stop();
+      await relay.close();
+      source.close();
+      working.close();
+    }
+  },
+  360000
 );

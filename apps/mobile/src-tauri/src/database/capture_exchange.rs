@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use tauri::{AppHandle, Emitter, WebviewWindow};
 
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE: usize = 256 * 1024 * 1024;
 pub(crate) const METADATA: &[&str] = &[
     "replica_state",
