@@ -15,6 +15,22 @@ export interface SessionLogPreparation {
   check(): void;
 }
 
+export function isSessionProjectionCursor(input: unknown): boolean {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return false;
+  const entry = input as Record<string, unknown>,
+    data = entry.data;
+  return (
+    entry.type === "custom" &&
+    entry.customType === "desktop-leaf" &&
+    typeof entry.id === "string" &&
+    entry.id.startsWith("replica_cursor_") &&
+    data !== null &&
+    typeof data === "object" &&
+    !Array.isArray(data) &&
+    (data as Record<string, unknown>).reason === "replica"
+  );
+}
+
 function entryLinks(entry: SessionEntry, keys: ReadonlyMap<string, string | null>) {
   const links: Record<string, string> = Object.create(null);
   const add = (path: string, target: unknown) => {
@@ -98,8 +114,15 @@ export async function prepareSessionLog(
     assets: {},
     unverifiedAssets: [],
   } as const;
-  if (!Object.values(before).some(record => record.kind === "original"))
-    append({ ...base, kind: "original", blob: await access.original() });
+  const hasOriginal = Object.values(before).some(record => record.kind === "original");
+  if (
+    !hasOriginal &&
+    document.entries.some(
+      entry => isSessionProjectionCursor(entry) || before[entry.id]?.kind === "entry"
+    )
+  )
+    throw new Error("接收会话的原始材料尚未到齐，原文件保留");
+  if (!hasOriginal) append({ ...base, kind: "original", blob: await access.original() });
   let knownHeader = false;
   if (access.read) {
     const header: Record<string, unknown> = { ...document.header };
@@ -237,6 +260,7 @@ export async function projectSessionLog(
   const log = readSessionLog(input);
   if (Object.values(log).some(record => record.session !== session))
     throw new Error("会话接收材料属于另一会话");
+  if (!Object.values(log).some(record => record.kind === "original")) return undefined;
   const raw = new Map<string, Uint8Array>();
   const nativeEntries = new Map<string, string[]>();
   for (const [id, record] of Object.entries(log)) {
@@ -335,9 +359,40 @@ export async function projectSessionLog(
     ids.set(id, id);
     appended.push(JSON.stringify(entry));
   }
-  if (current) {
-    const parent = leaf === null ? null : known.get(leaf);
-    if (parent === undefined) throw new Error("会话本机分支尚未接管");
+  {
+    const initial = leaf === null ? null : known.get(leaf);
+    if (initial === undefined) throw new Error("会话本机分支尚未接管");
+    let parent: string | null = initial;
+    const children = new Map<string | null, string[]>();
+    for (const [id, record] of Object.entries(log)) {
+      if (record.kind !== "entry") continue;
+      const siblings = children.get(record.parent) ?? [];
+      siblings.push(id);
+      children.set(record.parent, siblings);
+    }
+    const added = new Set(pending.map(record => record.id));
+    while (current) {
+      const next: string[] = children.get(parent) ?? [];
+      const child = next[0];
+      if (next.length !== 1 || !child || !added.has(child)) break;
+      parent = child;
+      leaf = ids.get(child) ?? null;
+      timestamp = String(parsed(child).timestamp);
+    }
+    if (!current) {
+      const latest = pending
+        .filter(record => !children.has(record.id))
+        .map(record => ({ id: record.id, at: Date.parse(String(parsed(record.id).timestamp)) }))
+        .sort(
+          (left, right) =>
+            left.at - right.at || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
+        )
+        .at(-1);
+      if (!latest) throw new Error("会话接收缺少初始分支");
+      parent = latest.id;
+      leaf = ids.get(parent) ?? null;
+      timestamp = String(parsed(parent).timestamp);
+    }
     const watermark = final.id;
     const cursor = {
       type: "custom",

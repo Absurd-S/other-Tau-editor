@@ -7,9 +7,11 @@ import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ChatMessage, ChatSessionMessage } from "@/types";
 import { adoptTranscript, piChatRuntime, type PiChatRuntimeDeps } from "../piChatRuntime";
 import { usePiInteractionStore } from "../piInteractions";
+import { receivePiSessionContext, forgetPiSessionContext } from "../piSessionContexts";
 
 const mocks = vi.hoisted(() => ({
   listeners: new Map<string, (event: AgentSessionEvent) => void>(),
+  transcript: vi.fn(),
 }));
 vi.mock("@/constants", () => ({ Role: { Assistant: "assistant", User: "user" } }));
 vi.mock("@/commands/piSession", () => ({
@@ -21,6 +23,7 @@ vi.mock("@/commands/piSession", () => ({
   piSessionInteractions: vi.fn().mockResolvedValue({ ok: true, snapshots: [] }),
   piSessionApproveTool: vi.fn(),
   piSessionAnswerQuestion: vi.fn(),
+  piSessionTranscript: mocks.transcript,
 }));
 
 const chatId = "chat-21";
@@ -76,7 +79,96 @@ const setup = (deps: Partial<PiChatRuntimeDeps>) => {
   return { container, deps: full };
 };
 
+const receivedContext = (epoch = "open") => ({
+  sessionId,
+  cwd: "/local",
+  sessionFile: "f.jsonl",
+  conversationKey: key,
+  historyRevision: "received-history",
+  context: {
+    runtimeId: sessionId,
+    generation: "process",
+    workspaceId: "data",
+    sessionId: chatId,
+    epoch,
+    revision: "received-history",
+  },
+});
+
 describe("piChatRuntime settled 投影回写与标题", () => {
+  it("接收历史只刷新消息投影，保留容器、clientId、标题和本机待发队列且不生成写入", async () => {
+    const { container, deps } = setup({ saveTitle: vi.fn(), generateTitle: vi.fn() });
+    const title = container.current.title;
+    const queued = [{ type: "text" as const, text: "本机待发输入" }];
+    piChatRuntime.enqueueMessage(key, queued);
+    mocks.transcript.mockResolvedValue({
+      ok: true,
+      messages: [
+        ...transcript(),
+        { clientId: "pi:remote", role: "user", content: [{ type: "text", text: "远端新问题" }] },
+      ],
+    });
+    receivePiSessionContext(receivedContext());
+    await flush();
+    expect(container.current.messages.map(message => message.clientId)).toEqual([
+      "local-user",
+      "local-answer",
+      "pi:remote",
+    ]);
+    expect(container.current.title).toBe(title);
+    expect(piChatRuntime.ensureConversation(key, baseChat(), deps)).toBe(container);
+    expect(piChatRuntime.dequeueMessage(key)).toEqual(queued);
+    expect(mocks.listeners.has(sessionId)).toBe(true);
+    expect(deps.settle).not.toHaveBeenCalled();
+    expect(deps.generateTitle).not.toHaveBeenCalled();
+    expect(deps.saveTitle).not.toHaveBeenCalled();
+  });
+
+  it.each(["input", "rebind"])("接收读取期间发生%s时迟到结果不能覆盖当前会话", async kind => {
+    const waiting = deferred<{ ok: boolean; messages: ChatSessionMessage[] }>();
+    const current = deferred<{ ok: boolean; messages: ChatSessionMessage[] }>();
+    const { container, deps } = setup({});
+    const original = container.current.messages;
+    mocks.transcript.mockReturnValueOnce(waiting.promise).mockReturnValueOnce(current.promise);
+    receivePiSessionContext(receivedContext());
+    if (kind === "input") piChatRuntime.setPending(key, true);
+    else receivePiSessionContext({ ...receivedContext("next-open"), historyRevision: undefined });
+    waiting.resolve({ ok: true, messages: [] });
+    await flush();
+    expect(container.current.messages).toBe(original);
+    expect(deps.publish).not.toHaveBeenCalled();
+    if (kind === "input") expect(piChatRuntime.isPending(key)).toBe(true);
+    else {
+      current.resolve({
+        ok: true,
+        messages: [
+          ...transcript(),
+          { clientId: "rebound", role: "assistant", content: "新宿主历史" } as ChatSessionMessage,
+        ],
+      });
+      await flush();
+      expect(container.current.messages.at(-1)?.content).toBe("新宿主历史");
+    }
+  });
+
+  it("发送准备取消后自动补读已接收历史，仍保留本机待发内容", async () => {
+    const { container } = setup({});
+    const original = container.current.messages;
+    const queued = [{ type: "text" as const, text: "取消后保留输入" }];
+    piChatRuntime.enqueueMessage(key, queued);
+    piChatRuntime.setPending(key, true);
+    mocks.transcript.mockResolvedValue({
+      ok: true,
+      messages: [...transcript(), { clientId: "remote", role: "assistant", content: "远端完成" }],
+    });
+    receivePiSessionContext(receivedContext());
+    await flush();
+    expect(container.current.messages).toBe(original);
+    piChatRuntime.setPending(key, false);
+    await flush();
+    expect(container.current.messages.at(-1)?.content).toBe("远端完成");
+    expect(piChatRuntime.dequeueMessage(key)).toEqual(queued);
+  });
   it("删除后迟到的投影不再发布", async () => {
     const waiting = deferred<ChatSessionMessage[] | null>();
     const { deps } = setup({ settle: () => waiting.promise });
@@ -87,9 +179,13 @@ describe("piChatRuntime settled 投影回写与标题", () => {
     expect(deps.publish).not.toHaveBeenCalled();
   });
   beforeEach(() => {
+    mocks.transcript.mockReset();
     usePiInteractionStore.setState({ sessions: {}, readySessions: {} });
   });
-  afterEach(() => piChatRuntime.disposeConversation(key));
+  afterEach(() => {
+    piChatRuntime.disposeConversation(key);
+    forgetPiSessionContext(sessionId, "process");
+  });
 
   it("用投影回写消息，但按位置沿用原 clientId（避免列表重挂载）", async () => {
     const { container, deps } = setup({});

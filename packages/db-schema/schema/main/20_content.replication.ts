@@ -21,7 +21,7 @@ export const chatSessionReplicationPolicy = {
     },
     { columns: ["group_id"], targetTable: "chat_group", targetColumns: ["id"], required: false },
   ],
-  columnScopes: { session_file: "projection", cwd: "local" },
+  columnScopes: { session_file: "projection", cwd: "local", message_count: "projection" },
   columnDefaults: { session_file: sqlValue("") },
 } satisfies TablePolicy;
 

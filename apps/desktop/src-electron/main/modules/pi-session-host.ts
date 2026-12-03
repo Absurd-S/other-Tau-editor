@@ -79,6 +79,7 @@ import {
   applySessionEditToFile,
   conversationTreeOf,
   installSessionProjection,
+  stageSessionProjection,
   type SessionEdit,
 } from "./pi-session-files";
 import {
@@ -113,7 +114,7 @@ import type { ChatSessionMessage, RequestMessage } from "@/types";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { basename, dirname, extname, join } from "node:path";
 import { readFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import type { PiSessionView, PiSessionControl } from "./pi-session-port";
 import type { PiToolAuthorizationInput } from "./pi-tool-permissions";
 import { RemotePiSession } from "./agent-runtime/session";
@@ -273,7 +274,52 @@ class PiSessionHostModule {
     after: Uint8Array,
     check: () => void
   ): Promise<boolean> {
-    if (PiSessionHostModule.findByFile(file)) return false;
+    const hosted = PiSessionHostModule.findByFile(file);
+    if (hosted) {
+      const control = hosted.control;
+      const id = [...PiSessionHostModule.sessions].find(([, item]) => item === hosted)?.[0];
+      if (!id || !before || !(control instanceof RemotePiSession)) return false;
+      const result = await PiSessionHostModule.runExclusiveSession(id, async signal => {
+        try {
+          check();
+          const staged = stageSessionProjection(file, after);
+          try {
+            const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+            const received = await control.receiveSessionProjection(
+              { candidate: staged.path, before: digest(before), after: digest(after) },
+              signal
+            );
+            check();
+            if (received.applied) {
+              if (hosted.contextChange) {
+                hosted.contextChange = {
+                  ...hosted.contextChange,
+                  context: control.operationContext,
+                  historyRevision: received.revision,
+                };
+                if (!hosted.sender.isDestroyed())
+                  hosted.sender.send("pi-session-context", hosted.contextChange);
+              }
+            }
+            return { ok: true as const, applied: received.applied };
+          } finally {
+            staged.dispose();
+          }
+        } catch (error) {
+          if (
+            error instanceof AgentProtocolError &&
+            ["SESSION_BUSY", "HISTORY_CONFLICT"].includes(error.code)
+          )
+            return { ok: true as const, applied: false };
+          return {
+            ok: false as const,
+            error: error instanceof Error ? error : new Error(String(error)),
+          };
+        }
+      });
+      if (!result.ok && result.error instanceof Error) throw result.error;
+      return result.ok && result.applied;
+    }
     const release = PiSessionHostModule.access.acquire([file]);
     try {
       return installSessionProjection(file, before, after, check);

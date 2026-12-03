@@ -87,7 +87,7 @@ it.each(["native", "wasm"] as const)(
             type: "message",
             id: "ancestor",
             parentId: null,
-            timestamp: "2026-12-03T00:00:00Z",
+            timestamp: "2026-12-05T00:00:00Z",
             message: { role: "user", content: "共同历史" },
           })
         );
@@ -102,6 +102,22 @@ it.each(["native", "wasm"] as const)(
           unverifiedAssets: [],
         });
         for (const [id, material] of Object.entries(ancestor))
+          driver.db
+            .prepare("INSERT INTO chat_session_records VALUES(?,?,?)")
+            .run(id, "session", canonicalJson(material));
+        const originalPath = join(directory, "original.jsonl");
+        writeFileSync(originalPath, headerText + "\n" + readFileSync(ancestorPath, "utf8") + "\n");
+        const original = sessionLogRecord({
+          session: "session",
+          kind: "original",
+          nativeId: "session",
+          parent: null,
+          links: {},
+          blob: await files.importFile(originalPath, () => undefined),
+          assets: {},
+          unverifiedAssets: [],
+        });
+        for (const [id, material] of Object.entries(original))
           driver.db
             .prepare("INSERT INTO chat_session_records VALUES(?,?,?)")
             .run(id, "session", canonicalJson(material));
@@ -356,6 +372,7 @@ it.each(["native", "wasm"] as const)(
     expect(cold.getCwd()).toBe("/receiver/work");
     expect(cold.getEntry(l)?.type).toBe("message");
     expect(cold.getEntry(r)).toMatchObject({ type: "context_edit", targetId: ancestor });
+    expect(cold.getBranch().some(entry => entry.id === l || entry.id === r)).toBe(true);
     const local = Buffer.concat([
       Buffer.from(headerText + "\n"),
       await read(log[ancestor].blob),
@@ -370,7 +387,9 @@ it.each(["native", "wasm"] as const)(
       return files.importFile(path, check);
     };
     const access = {
-      original: () => archive(local),
+      original: async (): Promise<string> => {
+        throw new Error("原件不可重复归档");
+      },
       bytes: archive,
       resource: async (ref: string) => ref,
       read,
@@ -420,9 +439,68 @@ it.each(["native", "wasm"] as const)(
     expect(
       await projectSessionLog("session", log, undefined, "", { read: async () => undefined, check })
     ).toBeUndefined();
+    const withoutOriginal = Object.fromEntries(
+      Object.entries(log).filter(([, record]) => record.kind !== "original")
+    );
+    expect(
+      await projectSessionLog("session", withoutOriginal, undefined, "", { read, check })
+    ).toBeUndefined();
+    await expect(
+      prepareSessionLog("session", merged, canonicalJson(withoutOriginal), access)
+    ).rejects.toThrow("原始材料尚未到齐");
+    const successorText = JSON.stringify({
+      type: "message",
+      id: "remote-next",
+      parentId: "same-short-id",
+      timestamp: "2026-12-04T01:00:00Z",
+      message: { role: "user", content: "远端唯一后继" },
+    });
+    const successor = sessionLogRecord({
+      session: "session",
+      kind: "entry",
+      nativeId: "remote-next",
+      parent: l,
+      links: {},
+      blob: await archive(new TextEncoder().encode(successorText)),
+      assets: {},
+      unverifiedAssets: [],
+    });
+    const extendedLog = { ...JSON.parse(captured), ...successor };
+    const successorId = Object.keys(successor)[0];
+    const advanced = await projectSessionLog("session", extendedLog, local, "", { read, check });
+    if (!advanced) throw new Error("唯一后继未接收");
+    writeFileSync(sdkFile, advanced);
+    expect(
+      SessionManager.open(sdkFile, directory)
+        .getBranch()
+        .some(entry => entry.id === successorId)
+    ).toBe(true);
+    expect(
+      JSON.parse(await prepareSessionLog("session", advanced, canonicalJson(extendedLog), access))
+    ).toEqual(extendedLog);
+    const rootText = JSON.stringify({
+      type: "message",
+      id: "other-root",
+      parentId: null,
+      timestamp: "2026-12-04T00:00:00Z",
+      message: { role: "user", content: "并发根" },
+    });
+    const rootLog = {
+      ...JSON.parse(captured),
+      ...sessionLogRecord({
+        session: "session",
+        kind: "entry",
+        nativeId: "other-root",
+        parent: null,
+        links: {},
+        blob: await archive(new TextEncoder().encode(rootText)),
+        assets: {},
+        unverifiedAssets: [],
+      }),
+    };
     const root = await projectSessionLog(
       "session",
-      JSON.parse(captured),
+      rootLog,
       new TextEncoder().encode(headerText + "\n"),
       "",
       { read, check }
@@ -436,11 +514,9 @@ it.each(["native", "wasm"] as const)(
       timestamp: Date.now(),
     });
     const rootCaptured = JSON.parse(
-      await prepareSessionLog("session", readFileSync(sdkFile), captured, access)
+      await prepareSessionLog("session", readFileSync(sdkFile), canonicalJson(rootLog), access)
     );
-    const rootAdded = Object.keys(rootCaptured).filter(
-      id => !Object.hasOwn(JSON.parse(captured), id)
-    );
+    const rootAdded = Object.keys(rootCaptured).filter(id => !Object.hasOwn(rootLog, id));
     expect(rootAdded.map(id => rootCaptured[id].nativeId)).toEqual([rootId]);
     expect(rootCaptured[rootAdded[0]].parent).toBeNull();
   }

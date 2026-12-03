@@ -32,6 +32,7 @@ import { createChatMessageClientId } from "@/services/chatMessageSchema";
 import {
   onPiSessionEvent,
   piSessionFindByScope,
+  piSessionTranscript,
   type PiSessionRecovery,
 } from "@/commands/piSession";
 import {
@@ -96,6 +97,7 @@ interface ConversationEntry {
   pendingSteers: PiPendingSteer[];
   sessionId: string | null;
   eventRevision: number;
+  historyReceipt?: { binding: string; revision: string; applied: boolean };
   reducer: PiChatEventReducer | null;
   unsubscribe: (() => void) | null;
   streaming: boolean;
@@ -190,6 +192,27 @@ class PiChatRuntime {
   }
   private acceptSessionContext(change: PiSessionContextChange): void {
     for (const [key, entry] of this.conversations) {
+      if (entry.sessionId === change.sessionId && key === change.conversationKey) {
+        const binding = JSON.stringify([
+          change.context.workspaceId,
+          change.context.sessionId,
+          change.context.generation,
+          change.context.epoch,
+        ]);
+        const revision =
+          change.historyRevision ??
+          (entry.historyReceipt && entry.historyReceipt.binding !== binding
+            ? change.context.revision
+            : undefined);
+        if (
+          revision &&
+          (entry.historyReceipt?.binding !== binding || entry.historyReceipt.revision !== revision)
+        ) {
+          const receipt = { binding, revision, applied: false };
+          entry.historyReceipt = receipt;
+          void this.refreshReceivedTranscript(key, entry, change, receipt);
+        }
+      }
       if (
         entry.sessionId !== change.sessionId ||
         !change.conversationKey ||
@@ -207,6 +230,47 @@ class PiChatRuntime {
       this.requeuePendingSteers(entry, key);
       if (change.failure) entry.deps.ui?.onStreamError?.(change.failure.message);
       this.notify(key);
+    }
+  }
+
+  private async refreshReceivedTranscript(
+    key: string,
+    entry: ConversationEntry,
+    change: PiSessionContextChange,
+    receipt: NonNullable<ConversationEntry["historyReceipt"]>
+  ): Promise<void> {
+    const sessionFile = change.catalog?.sessionFile ?? entry.chat.current.sessionFile;
+    if (!sessionFile || entry.streaming || entry.pending) return;
+    const messages = entry.chat.current.messages,
+      revision = entry.eventRevision;
+    try {
+      const result = await piSessionTranscript({
+        sessionFile,
+        databaseName: change.context.workspaceId,
+      });
+      const context = getPiSessionContext(change.sessionId)?.context;
+      if (!result.ok || !result.messages) throw new Error(result.error ?? "会话接收投影暂不可用");
+      if (
+        this.conversations.get(key) !== entry ||
+        entry.sessionId !== change.sessionId ||
+        entry.historyReceipt !== receipt ||
+        entry.eventRevision !== revision ||
+        entry.streaming ||
+        entry.pending ||
+        entry.chat.current.messages !== messages ||
+        context?.generation !== change.context.generation ||
+        context.epoch !== change.context.epoch
+      )
+        return;
+      entry.chat.current = {
+        ...adoptTranscript(entry.chat.current, result.messages),
+        compaction: result.compaction,
+      };
+      entry.deps.publish(entry.chat.current);
+      receipt.applied = true;
+      this.notify(key);
+    } catch (error) {
+      console.error("[piChatRuntime] 读取接收历史失败:", error);
     }
   }
 
@@ -433,6 +497,10 @@ class PiChatRuntime {
     const entry = this.conversations.get(key);
     if (entry) {
       entry.pending = pending;
+      if (!pending && entry.historyReceipt && !entry.historyReceipt.applied && entry.sessionId) {
+        const context = getPiSessionContext(entry.sessionId);
+        if (context) void this.refreshReceivedTranscript(key, entry, context, entry.historyReceipt);
+      }
       this.notify(key);
     }
   }

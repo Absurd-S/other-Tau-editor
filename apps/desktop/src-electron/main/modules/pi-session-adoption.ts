@@ -7,6 +7,7 @@ import { canonicalSessionPath } from "./pi-session-access";
 import { piEntriesToDesktopMessages } from "./pi-session-transcript";
 import { transcriptOf } from "./pi-session-host-core";
 import { piConversationKey } from "../../../shared/pi-session-context";
+import { isSessionProjectionCursor } from "@tau/database-replication/main/session-log";
 
 export function describePiSessionCatalog(
   database: Database.Database,
@@ -56,6 +57,7 @@ export function adoptPiSessionCatalog(
   const cwd = session.sessionManager.getCwd();
   const messages = piEntriesToDesktopMessages(transcriptOf(session.sessionManager));
   const messageCount = messages.filter(message => message.role === "user").length;
+  const received = isSessionProjectionCursor(session.sessionManager.getEntries().at(-1));
   let changed = false;
   const row = database.transaction(() => {
     const descriptor = describePiSessionCatalog(
@@ -67,7 +69,11 @@ export function adoptPiSessionCatalog(
     const existing = descriptor.catalog;
     if (existing) {
       if (existing.cwd === cwd && existing.messageCount === messageCount) return existing;
-      const updated = ChatSessionTable.update(database, existing.id, { cwd, messageCount });
+      const updated = ChatSessionTable.update(database, existing.id, {
+        cwd,
+        messageCount,
+        ...(received ? { updateTime: existing.updateTime } : {}),
+      });
       if (!updated)
         throw new AgentProtocolError("SESSION_CATALOG_CHANGED", "会话目录已变化", "unknown");
       changed = true;

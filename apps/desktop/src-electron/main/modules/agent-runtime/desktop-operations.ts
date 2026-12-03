@@ -3,7 +3,11 @@ import type { JsonValue } from "@tau/plugins";
 import type { AgentMethodContext } from "@tau/plugins/agent-peer";
 import { AgentProtocolError } from "@tau/plugins/agent-protocol";
 import { applyActiveTools, applyChatCompactionThreshold } from "../pi-session-host-core";
-import { applySessionEdit, closeDanglingToolCalls } from "../pi-session-files";
+import {
+  applySessionEdit,
+  closeDanglingToolCalls,
+  receiveActiveSessionProjection,
+} from "../pi-session-files";
 import { runtimeSessionEdit } from "./desktop-input";
 import { runtimeRecord, runtimeString } from "./validation";
 
@@ -27,6 +31,19 @@ export function registerDesktopOperations(
     withPrompt<T>(prompt: string, run: () => Promise<T>): Promise<T>;
   }
 ): void {
+  register("history", "receive", async value => {
+    const input = runtimeRecord(value, "会话接收");
+    const received = {
+      candidate: runtimeString(input.candidate, "接收材料"),
+      before: runtimeString(input.before, "原历史摘要"),
+      after: runtimeString(input.after, "接收材料摘要"),
+    };
+    const applied = await access.mutate(session =>
+      receiveActiveSessionProjection(session, received)
+    );
+    await access.checkpoint();
+    return applied;
+  });
   register("history", "edit", async value => {
     const input = runtimeRecord(value, "历史编辑");
     const edit = runtimeSessionEdit(input.edit);

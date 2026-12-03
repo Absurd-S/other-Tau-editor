@@ -113,6 +113,7 @@ import { ContentIdentityTable } from "../../main/modules/tables/content-identity
 import { resolveSessionFile } from "../../main/modules/pi-session-paths";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { replicaDatabaseProfile } from "../../main/modules/database-replication/managed";
+import { adoptPiSessionCatalog } from "../../main/modules/pi-session-adoption";
 
 const stores: LocalSecrets[] = [],
   directories: string[] = [];
@@ -470,6 +471,24 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
       { timeout: 8000 }
     );
     const received = readFileSync(targetFile);
+    const oldActivity = target
+      .prepare("SELECT update_time FROM chat_session WHERE id='pdf-session'")
+      .pluck()
+      .get();
+    const opened = SessionManager.open(targetFile, dirname(targetFile));
+    const adopted = adoptPiSessionCatalog(receiving, "target.db", {
+      sessionId: opened.getSessionId(),
+      sessionFile: targetFile,
+      sessionManager: opened,
+    });
+    expect(adopted.row.messageCount).toBe(
+      opened.getBranch().filter(entry => entry.type === "message" && entry.message.role === "user")
+        .length
+    );
+    expect(
+      target.prepare("SELECT update_time FROM chat_session WHERE id='pdf-session'").pluck().get()
+    ).toBe(oldActivity);
+    expect(opened.getBranch().some(entry => entry.id === recordId)).toBe(true);
     await receiver.start("target.db");
     expect(readFileSync(targetFile)).toEqual(received);
     expect(

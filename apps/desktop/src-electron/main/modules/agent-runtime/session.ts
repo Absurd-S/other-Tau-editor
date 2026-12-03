@@ -437,6 +437,20 @@ export class RemotePiSession implements PiSessionView, PiSessionControl, AgentSe
       signal
     );
   }
+  async receiveSessionProjection(
+    input: { candidate: string; before: string; after: string },
+    signal?: AbortSignal
+  ) {
+    const applied = await this.request(
+      "history",
+      "receive",
+      { ...input, expectedRevision: this.view.status.revision },
+      signal
+    );
+    if (typeof applied !== "boolean")
+      throw new AgentProtocolError("INVALID_NATIVE_RESULT", "会话接收结果无效", "unknown");
+    return { applied, revision: this.view.status.revision };
+  }
   async recover(): Promise<void> {
     await this.request("history", "recover");
   }

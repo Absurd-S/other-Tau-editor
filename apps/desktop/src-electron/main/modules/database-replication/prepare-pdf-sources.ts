@@ -7,9 +7,14 @@ import {
 import { RecoveryRowStore } from "./recovery-rows";
 import { prepareReplicaFileSource, prepareReplicaBytes } from "./resource-source";
 import { open, readFile } from "node:fs/promises";
-import { constants, lstatSync, type BigIntStats } from "node:fs";
+import { constants, lstatSync, readFileSync, type BigIntStats } from "node:fs";
 import { chatSessionDirOfDb, resolveSessionFile } from "../pi-session-paths";
-import { prepareSessionLog, projectSessionLog } from "@tau/database-replication/main/session-log";
+import {
+  prepareSessionLog,
+  projectSessionLog,
+  isSessionProjectionCursor,
+} from "@tau/database-replication/main/session-log";
+import { parseSessionFile, projectSessionMessages } from "@tau/ai/session";
 import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { quoteIdentifier } from "@tau/database-replication/catalog";
@@ -311,8 +316,20 @@ export async function receivePdfSessionLogs(
       after &&
       ((before && Buffer.from(before).equals(after)) ||
         (await input.install(path, before, after, check)))
-    )
+    ) {
+      check();
+      if (!readFileSync(path).equals(after)) continue;
+      const document = parseSessionFile(new TextDecoder("utf-8", { fatal: true }).decode(after));
+      if (isSessionProjectionCursor(document.entries.at(-1))) {
+        const count = projectSessionMessages(document).filter(
+          message => message.role === "user"
+        ).length;
+        db.prepare(
+          "UPDATE chat_session SET message_count=? WHERE id=? AND message_count IS NOT ?"
+        ).run(count, row.id, count);
+      }
       input.cache.set(row.id, stamp(witness()));
+    }
   }
   const seen = new Set(rows.map(row => row.id));
   for (const id of input.cache.keys()) if (!seen.has(id)) input.cache.delete(id);

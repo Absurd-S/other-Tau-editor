@@ -5,7 +5,8 @@
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { fauxProvider, fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -24,8 +25,11 @@ import {
   switchToVersion,
   writeSessionFile,
   installSessionProjection,
+  stageSessionProjection,
+  receiveActiveSessionProjection,
 } from "../pi-session-files";
 import { ConversationTurnReader } from "../pi-conversation-turn";
+import { NativePiRuntime, AgentRuntimeTerminal } from "../agent-runtime/native";
 import type { RequestMessage } from "@/types";
 
 /** 投影里第 n 条用户消息 / 回答带回的 entry id（界面按它们调改历史操作） */
@@ -149,6 +153,113 @@ const setup = () => {
 };
 
 describe("会话文件操作", () => {
+  it("活动SDK接收唯一后继后继续原会话，流式和未落盘分支选择不被接收覆盖", async () => {
+    const sessionDir = setup(),
+      file = join(sessionDir, writeTwoTurns(sessionDir));
+    const faux = fauxProvider({});
+    const modelRuntime = await createFauxModelRuntime(join(sessionDir, "..", "auth.json"), faux);
+    const runtime = await NativePiRuntime.create({
+      cwd: sessionDir,
+      agentDir: join(sessionDir, "..", ".pi-agent"),
+      modelRuntime,
+      model: faux.getModel(),
+      sessionManager: SessionManager.open(file, sessionDir),
+      terminal: new AgentRuntimeTerminal({ columns: 80, rows: 24, send: () => undefined }),
+    });
+    const session = runtime.session;
+    try {
+      const manager = session.sessionManager,
+        activeTools = session.getActiveToolNames(),
+        systemPrompt = session.systemPrompt;
+      const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+      const receive = (id: string) => {
+        const before = readFileSync(file);
+        const entry = {
+          type: "message",
+          id,
+          parentId: manager.getLeafId(),
+          timestamp: new Date().toISOString(),
+          message: user("远端新问题", 5),
+        };
+        const after = Buffer.concat([before, Buffer.from(JSON.stringify(entry) + "\n")]);
+        const staged = stageSessionProjection(file, after);
+        return {
+          before,
+          staged,
+          run: () =>
+            runtime.mutate(current =>
+              receiveActiveSessionProjection(current, {
+                candidate: staged.path,
+                before: digest(before),
+                after: digest(after),
+              })
+            ),
+        };
+      };
+      const received = receive("remote-question");
+      try {
+        expect(await received.run()).toBe(true);
+      } finally {
+        received.staged.dispose();
+      }
+      expect(session.sessionManager).toBe(manager);
+      expect(session.sessionId).toBe("migrated-1");
+      expect(session.getActiveToolNames()).toEqual(activeTools);
+      expect(session.systemPrompt).toBe(systemPrompt);
+      expect(manager.getLeafId()).toBe("remote-question");
+      let seen: string[] = [];
+      let release: (() => void) | undefined;
+      const held = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      faux.setResponses([
+        async context => {
+          seen = context.messages
+            .filter(message => message.role === "user")
+            .map(message =>
+              typeof message.content === "string"
+                ? message.content
+                : message.content
+                    .filter(block => block.type === "text")
+                    .map(block => (block.type === "text" ? block.text : ""))
+                    .join("")
+            );
+          await held;
+          return fauxAssistantMessage([fauxText("已保留原上下文")]);
+        },
+      ]);
+      const prompt = session.prompt("本机待发输入");
+      try {
+        await vi.waitFor(() => expect(session.isStreaming).toBe(true));
+        const busy = receive("busy-receive");
+        try {
+          await expect(busy.run()).rejects.toMatchObject({ code: "SESSION_BUSY" });
+          expect(readFileSync(file)).toEqual(busy.before);
+        } finally {
+          busy.staged.dispose();
+        }
+      } finally {
+        release?.();
+        await prompt;
+      }
+      expect(seen).toEqual(["第一问", "第二问", "远端新问题", "本机待发输入"]);
+      const selected = manager
+        .getBranch()
+        .find(entry => entry.type === "message" && entry.message.role === "user");
+      if (!selected) throw new Error("原分支缺失");
+      const unflushed = receive("stale-branch-receive");
+      manager.branch(selected.id);
+      try {
+        expect(await unflushed.run()).toBe(false);
+        expect(manager.getLeafId()).toBe(selected.id);
+        expect(readFileSync(file)).toEqual(unflushed.before);
+      } finally {
+        unflushed.staged.dispose();
+      }
+    } finally {
+      await runtime.dispose();
+    }
+  });
   it("迁移写出的文件能被 pi resume：模型看得到迁移过来的历史并接着答", async () => {
     const sessionDir = setup();
     const file = join(sessionDir, writeTwoTurns(sessionDir));

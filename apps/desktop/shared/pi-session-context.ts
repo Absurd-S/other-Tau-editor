@@ -20,4 +20,5 @@ export interface PiSessionContextChange {
   readonly catalog?: AiSessionRow;
   readonly modelRef?: { readonly providerId: string; readonly modelId: string };
   readonly failure?: AgentProtocolErrorData;
+  readonly historyRevision?: string;
 }

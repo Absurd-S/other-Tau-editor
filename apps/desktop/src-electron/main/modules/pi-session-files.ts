@@ -24,9 +24,14 @@ import {
   rmSync,
   openSync,
   closeSync,
+  constants,
+  fstatSync,
 } from "node:fs";
-import { randomUUID } from "node:crypto";
-import { join, dirname } from "node:path";
+import { randomUUID, createHash } from "node:crypto";
+import { join, dirname, resolve } from "node:path";
+import { canonicalJson } from "@tau/db-schema/replication";
+import { parseSessionFile } from "@tau/ai/session";
+import { isSessionProjectionCursor } from "@tau/database-replication/main/session-log";
 import { recordSyncIo } from "./perf-record";
 import {
   CURRENT_SESSION_VERSION,
@@ -43,36 +48,109 @@ export type { ConversationTreeNode };
 export const DISPLAY_ENTRY_TYPE = "desktop-display";
 export const LEAF_ENTRY_TYPE = "desktop-leaf";
 
+export function stageSessionProjection(file: string, bytes: Uint8Array) {
+  mkdirSync(dirname(file), { recursive: true });
+  const path = `${file}.replica-${randomUUID()}.tmp`;
+  const handle = openSync(path, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(handle, bytes);
+    } finally {
+      closeSync(handle);
+    }
+  } catch (error) {
+    rmSync(path, { force: true });
+    throw error;
+  }
+  return { path, dispose: () => rmSync(path, { force: true }) };
+}
+
+const sameProjectionSource = (file: string, before: Uint8Array | undefined) =>
+  existsSync(file)
+    ? before !== undefined && readFileSync(file).equals(before)
+    : before === undefined;
+
 export function installSessionProjection(
   file: string,
   before: Uint8Array | undefined,
   after: Uint8Array,
   check: () => void
 ): boolean {
-  const unchanged = () =>
-    existsSync(file)
-      ? before !== undefined && readFileSync(file).equals(before)
-      : before === undefined;
   check();
-  if (!unchanged()) return false;
-  mkdirSync(dirname(file), { recursive: true });
-  const temporary = `${file}.replica-${randomUUID()}.tmp`;
-  let created = false;
+  if (!sameProjectionSource(file, before)) return false;
+  const staged = stageSessionProjection(file, after);
   try {
-    const handle = openSync(temporary, "wx", 0o600);
-    created = true;
+    check();
+    if (!sameProjectionSource(file, before)) return false;
+    renameSync(staged.path, file);
+    return true;
+  } finally {
+    staged.dispose();
+  }
+}
+
+/** 在现有SDK串行修改入口内调用，接收不替换会话对象或本机运行配置。 */
+export function receiveActiveSessionProjection(
+  session: Pick<
+    import("@earendil-works/pi-coding-agent").AgentSession,
+    "sessionManager" | "refreshContext" | "isIdle" | "isPreparingInput"
+  >,
+  input: { candidate: string; before: string; after: string }
+): boolean {
+  if (!session.isIdle || session.isPreparingInput) return false;
+  const manager = session.sessionManager,
+    sourceFile = manager.getSessionFile();
+  const file = sourceFile ? resolve(sourceFile) : undefined;
+  if (!file || !existsSync(file)) return false;
+  const candidate = resolve(input.candidate);
+  if (
+    dirname(candidate) !== dirname(file) ||
+    !candidate.startsWith(`${file}.replica-`) ||
+    !candidate.endsWith(".tmp")
+  )
+    throw new Error("会话接收临时文件不属于当前会话");
+  const read = (path: string) => {
+    const handle = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
-      writeFileSync(handle, after);
+      if (!fstatSync(handle).isFile()) throw new Error("会话接收材料不是普通文件");
+      return readFileSync(handle);
     } finally {
       closeSync(handle);
     }
-    check();
-    if (!unchanged()) return false;
-    renameSync(temporary, file);
-    return true;
-  } finally {
-    if (created) rmSync(temporary, { force: true });
+  };
+  const before = read(file),
+    after = read(candidate);
+  const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+  if (digest(before) !== input.before) return false;
+  if (digest(after) !== input.after || !after.subarray(0, before.length).equals(before))
+    throw new Error("会话接收材料与原历史不一致");
+  const source = parseSessionFile(before.toString("utf8")),
+    target = parseSessionFile(after.toString("utf8"));
+  if (
+    source.diagnostics.length ||
+    target.diagnostics.length ||
+    source.header.id !== manager.getSessionId() ||
+    target.header.id !== manager.getSessionId()
+  )
+    throw new Error("会话接收材料身份或尾部无效");
+  if (canonicalJson(source.entries) !== canonicalJson(manager.getEntries())) return false;
+  const leaf = manager.getLeafId();
+  if ((source.entries.at(-1)?.id ?? null) !== leaf) return false;
+  let anchor = leaf;
+  while (anchor !== null) {
+    const entry = manager.getEntry(anchor);
+    if (!entry || !isSessionProjectionCursor(entry)) break;
+    anchor = entry.parentId;
   }
+  const targetEntries = new Map(target.entries.map(entry => [entry.id, entry]));
+  let tip = target.entries.at(-1)?.id ?? null;
+  while (tip !== null && tip !== anchor) tip = targetEntries.get(tip)?.parentId ?? null;
+  if (anchor !== null && tip !== anchor) return false;
+  if (!sameProjectionSource(file, before)) return false;
+  renameSync(candidate, file);
+  manager.setSessionFile(file);
+  session.refreshContext();
+  return true;
 }
 
 /** 会话树上的编辑操作，定位沿用原生 entry 身份。 */
