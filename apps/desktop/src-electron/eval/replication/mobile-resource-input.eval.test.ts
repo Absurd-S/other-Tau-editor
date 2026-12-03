@@ -779,7 +779,18 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       const deletedBytes = readFileSync(livePath);
       await port.request({
         action: "write",
-        sql: "DELETE FROM pdf_annotations WHERE pdf_id=7;DELETE FROM pdf_bookmarks WHERE pdf_id=7;DELETE FROM chat_session WHERE scope='pdf-chat' AND domain_ref='7';DELETE FROM pdfs WHERE id=7",
+        sql: "DELETE FROM pdf_annotations WHERE pdf_id=7;DELETE FROM pdf_bookmarks WHERE pdf_id=7;DELETE FROM pdfs WHERE id=7",
+      });
+      const deletedOwnerLease = await pdfRequest<{ leaseId: string; uploadId: string }>({
+        action: "stageOpen",
+      });
+      await expect(
+        port.request({ action: "aiRun", leaseId: deletedOwnerLease.leaseId, active: true })
+      ).rejects.toThrow("AI_SESSION_OWNER_MISSING");
+      await pdfRequest({ action: "stageClose", ...deletedOwnerLease });
+      await port.request({
+        action: "write",
+        sql: "DELETE FROM chat_session WHERE scope='pdf-chat' AND domain_ref='7'",
       });
       const deletedFile = join(dirname(livePath), "retained-legacy-name.jsonl");
       renameSync(livePath, deletedFile);

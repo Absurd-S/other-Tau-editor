@@ -4,11 +4,11 @@
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import ChatSessionTable from "../tables/chat-session";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, resolve, sep } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { adoptPiSessionCatalog } from "../pi-session-adoption";
+import { adoptPiSessionCatalog, assertPiSessionCatalogWritable } from "../pi-session-adoption";
 
 let nativeAvailable = true;
 try {
@@ -38,6 +38,7 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
     db.exec(`
       CREATE TABLE pdfs(id INTEGER PRIMARY KEY);
       INSERT INTO pdfs VALUES(7),(8);
+      CREATE TABLE chat_session_records(id TEXT PRIMARY KEY,session_id TEXT,material TEXT);
       CREATE TABLE chat_session (
         id TEXT PRIMARY KEY,
         scope TEXT NOT NULL,
@@ -101,7 +102,7 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
       original.id
     );
     session.sessionManager.appendSessionInfo("native file title");
-    const result = adoptPiSessionCatalog(db, "target.db", session);
+    const result = adoptPiSessionCatalog(db, "target.db", session, "pdf-chat:pdf-target");
     expect(result.row).toMatchObject({
       id: original.id,
       sessionFile: original.sessionFile,
@@ -148,6 +149,46 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
     });
     expect(() => adoptPiSessionCatalog(db, "target", session)).toThrow("不同会话文件");
     expect(ChatSessionTable.getById(db, original.id)).toEqual(original);
+  });
+
+  it("已归档对话被删除后，迟到的SDK采用不能改成主对话，原文件保持", () => {
+    const session = native("deleted-pdf");
+    create(session.sessionId, {
+      scope: "pdf-chat",
+      domainRef: "7",
+      sessionFile: basename(session.sessionFile),
+    });
+    db.prepare("INSERT INTO chat_session_records VALUES('original',?,'{}')").run(session.sessionId);
+    db.prepare("DELETE FROM chat_session WHERE id=?").run(session.sessionId);
+    const bytes = readFileSync(session.sessionFile);
+    expect(() => adoptPiSessionCatalog(db, "target", session)).toThrow("已删除");
+    expect(ChatSessionTable.getById(db, session.sessionId)).toBeNull();
+    expect(readFileSync(session.sessionFile)).toEqual(bytes);
+    const child = native(
+      "deleted-parent-fork",
+      session.sessionManager.getCwd(),
+      session.sessionFile
+    );
+    expect(() => adoptPiSessionCatalog(db, "target", child)).toThrow("父会话目录已删除");
+    expect(ChatSessionTable.getById(db, child.sessionId)).toBeNull();
+  });
+
+  it("拥有者或目录删除后拒绝PDF新输入，旧目录接管仍保留元数据", () => {
+    const session = native("pdf-admission");
+    create(session.sessionId, {
+      scope: "pdf-chat",
+      domainRef: "7",
+      sessionFile: basename(session.sessionFile),
+      title: "保留标题",
+    });
+    expect(() => assertPiSessionCatalogWritable(db, session, "pdf-chat:7")).not.toThrow();
+    db.prepare("DELETE FROM pdfs WHERE id=7").run();
+    expect(() => assertPiSessionCatalogWritable(db, session, "pdf-chat:7")).toThrow("PDF 已删除");
+    expect(adoptPiSessionCatalog(db, "target", session).row.title).toBe("保留标题");
+    db.prepare("DELETE FROM chat_session WHERE id=?").run(session.sessionId);
+    expect(() => assertPiSessionCatalogWritable(db, session, "pdf-chat:7")).toThrow("目录已删除");
+    expect(() => adoptPiSessionCatalog(db, "target", session, "pdf-chat:7")).toThrow("目录已删除");
+    expect(ChatSessionTable.getById(db, session.sessionId)).toBeNull();
   });
 
   it("手机创建的会话保留来源，不伪装为桌面会话", () => {

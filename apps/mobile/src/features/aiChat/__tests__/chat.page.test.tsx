@@ -396,6 +396,45 @@ it("接收导致启动版本冲突时保留草稿，读取新历史后由用户�
   await vi.waitFor(() => expect(input.value).toBe(""));
 });
 
+it("PDF拥有者删除导致启动拒绝时，原页面保留草稿与输入选区", async () => {
+  setting = makeSetting(true);
+  service.sessions.get.mockResolvedValue(
+    session(
+      "deleted-owner",
+      [{ role: Role.User, content: "旧问题", piEntryIds: ["old"] }],
+      "PDF对话"
+    )
+  );
+  mount();
+  await open("aiChat", { sessionId: "deleted-owner" });
+  await vi.waitFor(() =>
+    expect(useChatStore.getState().chats["deleted-owner"]?.revision).toBe("r1")
+  );
+  type("删除时仍在输入的问题");
+  const input = activePage().querySelector("textarea");
+  if (!input) throw new Error("原输入区缺失");
+  await act(async () => {
+    input.focus();
+    input.setSelectionRange(2, 5);
+  });
+  service.runs.start.mockRejectedValueOnce({
+    code: "AI_SESSION_OWNER_MISSING",
+    message: "PDF 已删除，原输入保留",
+  });
+  await click(pressable(workspaceT("composer.send")));
+  await vi.waitFor(() =>
+    expect(useChatStore.getState().chats["deleted-owner"].error?.code).toBe(
+      "AI_SESSION_OWNER_MISSING"
+    )
+  );
+  expect(activePage().querySelector("textarea")).toBe(input);
+  expect(input.value).toBe("删除时仍在输入的问题");
+  expect([input.selectionStart, input.selectionEnd]).toEqual([2, 5]);
+  expect(document.activeElement).toBe(input);
+  expect(useChatStore.getState().chats["deleted-owner"].status).toBe("idle");
+  expect(service.runs.start).toHaveBeenCalledTimes(1);
+});
+
 it("新对话：首条消息才建会话，命名标题，流式回答后收尾", async () => {
   setting = makeSetting(true);
   service.sessions.create.mockResolvedValue(session("s1"));

@@ -16,6 +16,32 @@ use crate::plugin_files::{encode_chunk, CHUNK_BYTES};
 fn failure(error: impl std::fmt::Display) -> String {
     format!("AI_STORAGE_FAILED:{error}")
 }
+fn assert_pdf_owner(db: &rusqlite::Connection, row: &Value) -> Result<(), String> {
+    if row["scope"] == "pdf-chat"
+        && !db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pdfs WHERE CAST(id AS TEXT)=?1)",
+                [row["domainRef"].as_str()],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(failure)?
+    {
+        return Err("AI_SESSION_OWNER_MISSING:PDF 已删除或不存在，原会话输入保留".into());
+    }
+    Ok(())
+}
+fn assert_row_write(db: &rusqlite::Connection, row: &Value, append: bool) -> Result<(), String> {
+    assert_pdf_owner(db, row)?;
+    let known: Option<bool> = db.query_row(
+        "SELECT session_file IS ?2 AND scope IS ?3 AND domain_ref IS ?4 FROM chat_session WHERE id=?1",
+        params![row["id"].as_str(),row["sessionFile"].as_str(),row["scope"].as_str(),row["domainRef"].as_str()],
+        |r| r.get(0),
+    ).optional().map_err(failure)?;
+    if known == Some(false) || (append && known.is_none()) {
+        return Err("AI_SESSION_REVISION_CONFLICT:会话目录已删除或改绑，原文件和输入保留".into());
+    }
+    Ok(())
+}
 pub fn sync_directory(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     File::open(path)
@@ -436,16 +462,37 @@ impl Store {
             eof: next_offset == info.size,
         })
     }
-    fn save_row(&self, value: &Value) -> Result<(), String> {
-        self.connection()?.execute("INSERT INTO chat_session(id,scope,domain_ref,session_file,cwd,title,title_dirty,group_id,order_num,archived,source,message_count,create_time,update_time) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,domain_ref=excluded.domain_ref,session_file=excluded.session_file,cwd=excluded.cwd,title=excluded.title,title_dirty=excluded.title_dirty,group_id=excluded.group_id,order_num=excluded.order_num,archived=excluded.archived,source=excluded.source,message_count=excluded.message_count,update_time=excluded.update_time",params![
+    pub(crate) fn assert_writable(&self, id: &str) -> Result<(), String> {
+        assert_pdf_owner(&*self.connection()?, &self.row(id)?)
+    }
+    fn save_row(&self, value: &Value, append: bool) -> Result<(), String> {
+        let mut db = self.connection()?;
+        let tx = db.transaction().map_err(failure)?;
+        assert_row_write(&tx, value, append)?;
+        if append {
+            tx.execute(
+                "UPDATE chat_session SET message_count=?1,update_time=?2 WHERE id=?3",
+                params![
+                    value["messageCount"].as_i64().unwrap_or(0),
+                    value["updateTime"].as_i64(),
+                    value["id"].as_str()
+                ],
+            )
+            .map_err(failure)?;
+        } else {
+            tx.execute("INSERT INTO chat_session(id,scope,domain_ref,session_file,cwd,title,title_dirty,group_id,order_num,archived,source,message_count,create_time,update_time) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(id) DO NOTHING",params![
             value["id"].as_str(),value["scope"].as_str(),value["domainRef"].as_str(),value["sessionFile"].as_str(),value["cwd"].as_str().unwrap_or(""),value["title"].as_str().unwrap_or(""),i64::from(value["titleDirty"].as_bool().unwrap_or(false)),value["groupId"].as_i64(),value["orderNum"].as_i64(),i64::from(value["archived"].as_bool().unwrap_or(false)),value["source"].as_str().unwrap_or("mobile"),value["messageCount"].as_i64().unwrap_or(0),value["createTime"].as_i64(),value["updateTime"].as_i64()
         ]).map_err(failure)?;
-        Ok(())
+        }
+        tx.commit().map_err(failure)
     }
     fn apply_journal(&self, journal: &Journal) -> Result<(), String> {
         safe_id(&journal.session_id)?;
         safe_file(&journal.file_name)?;
         safe_id(&journal.staged_name)?;
+        if let Some(row) = &journal.row {
+            assert_row_write(&*self.connection()?, row, journal.expected_hash.is_some())?;
+        }
         let target = self.directory()?.join(&journal.file_name);
         let staged = self.journal_dir().join(&journal.staged_name);
         if journal.row.is_none() {
@@ -487,7 +534,10 @@ impl Store {
             if Some(file_hash(&target)?) != journal.after_hash {
                 return Err("AI_STORAGE_FAILED:恢复文件与事务不一致".into());
             }
-            self.save_row(journal.row.as_ref().unwrap())?;
+            self.save_row(
+                journal.row.as_ref().unwrap(),
+                journal.expected_hash.is_some(),
+            )?;
         }
         Ok(())
     }
@@ -519,6 +569,9 @@ impl Store {
         operation: &str,
     ) -> Result<(), String> {
         safe_operation_id(operation)?;
+        if let Some(row) = &row {
+            assert_row_write(&*self.connection()?, row, original.is_some())?;
+        }
         let operation_key = format!("{:x}", Sha256::digest(operation.as_bytes()));
         let directory = self.journal_dir();
         fs::create_dir_all(&directory).map_err(failure)?;
@@ -680,14 +733,46 @@ impl Store {
         if info.revision != revision {
             return Err("AI_SESSION_REVISION_CONFLICT:会话版本已变化".into());
         }
-        let mut row = info.row;
-        for key in ["title", "titleDirty", "groupId", "orderNum", "archived"] {
+        let mut assignments = vec!["update_time=?1".to_string()];
+        let mut values = vec![rusqlite::types::Value::Integer(
+            chrono::Utc::now().timestamp_millis(),
+        )];
+        for (key, column) in [
+            ("title", "title"),
+            ("titleDirty", "title_dirty"),
+            ("groupId", "group_id"),
+            ("orderNum", "order_num"),
+            ("archived", "archived"),
+        ] {
             if let Some(value) = patch.get(key) {
-                row[key] = value.clone();
+                values.push(match value {
+                    Value::String(text) => rusqlite::types::Value::Text(text.clone()),
+                    Value::Bool(flag) => rusqlite::types::Value::Integer(i64::from(*flag)),
+                    Value::Null => rusqlite::types::Value::Null,
+                    Value::Number(number) => rusqlite::types::Value::Integer(
+                        number.as_i64().ok_or("AI_SESSION_INVALID:目录数字无效")?,
+                    ),
+                    _ => return Err("AI_SESSION_INVALID:目录字段无效".into()),
+                });
+                assignments.push(format!("{column}=?{}", values.len()));
             }
         }
-        row["updateTime"] = json!(chrono::Utc::now().timestamp_millis());
-        self.save_row(&row)?;
+        values.push(rusqlite::types::Value::Text(id.into()));
+        if self
+            .connection()?
+            .execute(
+                &format!(
+                    "UPDATE chat_session SET {} WHERE id=?{}",
+                    assignments.join(","),
+                    values.len()
+                ),
+                rusqlite::params_from_iter(values),
+            )
+            .map_err(failure)?
+            == 0
+        {
+            return Err("AI_SESSION_NOT_FOUND:会话目录已删除，原输入保留".into());
+        }
         self.info(id)
     }
     pub fn remove(&self, id: &str, revision: &str) -> Result<(), String> {
@@ -854,6 +939,107 @@ mod tests {
             db.execute_batch("COMMIT").unwrap();
         }
         db
+    }
+    #[test]
+    fn missing_pdf_owner_rejects_new_files_and_inputs_without_losing_existing_material() {
+        let fixture = fixture();
+        let store = &fixture.0;
+        let request = || CreateSession {
+            id: "pdf-session".into(),
+            scope: "pdf-chat".into(),
+            domain_ref: Some("7".into()),
+            title: Some("保留标题".into()),
+            cwd: None,
+            header: json!({"type":"session","version":3,"id":"pdf-session","timestamp":"2026-12-04T00:00:00Z","cwd":""}),
+        };
+        let files = store.sync_files().unwrap();
+        assert!(store
+            .create(request())
+            .unwrap_err()
+            .contains("AI_SESSION_OWNER_MISSING"));
+        assert_eq!(store.sync_files().unwrap(), files);
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,1,1)",
+                [],
+            )
+            .unwrap();
+        let before = store.create(request()).unwrap();
+        let path = store.path(&before.row).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute("DELETE FROM pdfs WHERE id=7", [])
+            .unwrap();
+        assert!(store
+            .assert_writable("pdf-session")
+            .unwrap_err()
+            .contains("AI_SESSION_OWNER_MISSING"));
+        assert!(store.commit(CommitSession {session_id:"pdf-session".into(),operation_id:"rejected-pdf-input".into(),expected_revision:before.revision.clone(),entries:vec![json!({"type":"message","id":"new-input","parentId":null,"message":{"role":"user","content":"不能丢失"}})]}).unwrap_err().contains("AI_SESSION_OWNER_MISSING"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!store.has_pending_material().unwrap());
+        let metadata = store
+            .patch(
+                "pdf-session",
+                &before.revision,
+                json!({"title":"旧资料仍可整理"}),
+            )
+            .unwrap();
+        assert_eq!(metadata.row["title"], "旧资料仍可整理");
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    #[test]
+    fn pdf_journal_recovery_keeps_deleted_catalog_and_preserves_concurrent_metadata() {
+        let fixture = fixture();
+        let store = &fixture.0;
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,1,1)",
+                [],
+            )
+            .unwrap();
+        let before = store.create(CreateSession{id:"pdf-session".into(),scope:"pdf-chat".into(),domain_ref:Some("7".into()),title:Some("原标题".into()),cwd:None,header:json!({"type":"session","version":3,"id":"pdf-session","timestamp":"2026-12-04T00:00:00Z","cwd":""})}).unwrap();
+        // 故障跨实际写连接注入，验证文件落盘后失败的耐久日志。
+        store.connection().unwrap().execute_batch("CREATE TRIGGER fail_pdf_append_saved BEFORE UPDATE ON chat_session WHEN NEW.id='pdf-session' BEGIN SELECT RAISE(ABORT,'pdf append failure');END").unwrap();
+        assert!(store.commit(CommitSession {session_id:"pdf-session".into(),operation_id:"pending-pdf-input".into(),expected_revision:before.revision,entries:vec![json!({"type":"message","id":"pending-input","parentId":null,"message":{"role":"user","content":"未确认的输入"}})]}).unwrap_err().contains("pdf append failure"));
+        let path = store.path(&before.row).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let journal = fs::read_dir(store.journal_dir())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|v| v == "json"))
+            .unwrap();
+        let pending = fs::read(&journal).unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_pdf_append_saved;DELETE FROM pdfs WHERE id=7")
+            .unwrap();
+        assert!(store
+            .recover()
+            .unwrap_err()
+            .contains("AI_SESSION_OWNER_MISSING"));
+        assert_eq!(fs::read(&journal).unwrap(), pending);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        store.connection().unwrap().execute_batch("INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,1,1);DELETE FROM chat_session WHERE id='pdf-session'").unwrap();
+        assert!(store
+            .recover()
+            .unwrap_err()
+            .contains("AI_SESSION_REVISION_CONFLICT"));
+        assert!(store.row("pdf-session").is_err());
+        assert_eq!(fs::read(&journal).unwrap(), pending);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        store.connection().unwrap().execute("INSERT INTO chat_session(id,scope,domain_ref,session_file,title,title_dirty,create_time,update_time)VALUES('pdf-session','pdf-chat','7',?1,'远端改名',1,1,1)",[before.row["sessionFile"].as_str()]).unwrap();
+        store.recover().unwrap();
+        assert_eq!(store.row("pdf-session").unwrap()["title"], "远端改名");
+        assert_eq!(store.row("pdf-session").unwrap()["messageCount"], 1);
+        assert!(!store.has_pending_material().unwrap());
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
     #[test]
     fn real_sqlite_session_cas_idempotency_and_branch_count() {

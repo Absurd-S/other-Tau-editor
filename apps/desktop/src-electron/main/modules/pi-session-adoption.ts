@@ -8,6 +8,8 @@ import { piEntriesToDesktopMessages } from "./pi-session-transcript";
 import { transcriptOf } from "./pi-session-host-core";
 import { piConversationKey } from "../../../shared/pi-session-context";
 import { isSessionProjectionCursor } from "@tau/database-replication/main/session-log";
+import { existsSync } from "node:fs";
+import { sessionHeaderId } from "./pi-session-paths";
 
 export function describePiSessionCatalog(
   database: Database.Database,
@@ -16,6 +18,10 @@ export function describePiSessionCatalog(
   parentSession?: string
 ) {
   const catalog = ChatSessionTable.getById(database, sessionId);
+  const removed = (id: string) =>
+    database.prepare("SELECT 1 FROM chat_session_records WHERE session_id=? LIMIT 1").get(id);
+  if (!catalog && removed(sessionId))
+    throw new AgentProtocolError("SESSION_CATALOG_DELETED", "会话目录已删除，原文件和输入保留");
   if (
     catalog &&
     canonicalSessionPath(join(dirname(file), catalog.sessionFile)) !== canonicalSessionPath(file)
@@ -32,6 +38,17 @@ export function describePiSessionCatalog(
     !catalog && parentFile && dirname(parentFile) === dirname(canonicalSessionPath(file))
       ? ChatSessionTable.getByFile(database, basename(parentFile))
       : null;
+  if (
+    !catalog &&
+    !parent &&
+    parentFile &&
+    dirname(parentFile) === dirname(canonicalSessionPath(file)) &&
+    existsSync(parentFile)
+  ) {
+    const id = sessionHeaderId(parentFile);
+    if (id && removed(id))
+      throw new AgentProtocolError("SESSION_CATALOG_DELETED", "父会话目录已删除，原文件和输入保留");
+  }
   const scope = catalog?.scope ?? parent?.scope ?? "main-chat";
   const domainRef = catalog?.domainRef ?? parent?.domainRef ?? null;
   return {
@@ -43,11 +60,38 @@ export function describePiSessionCatalog(
   };
 }
 
+function requirePdfCatalog(
+  row: ReturnType<typeof ChatSessionTable.getById>,
+  expectedScope?: string
+) {
+  if (
+    !row ||
+    row.scope !== "pdf-chat" ||
+    (expectedScope && expectedScope !== `pdf-chat:${row.domainRef}`)
+  )
+    throw new AgentProtocolError("SESSION_CATALOG_CHANGED", "PDF 对话目录已删除或改绑，原输入保留");
+  return row;
+}
+
+export function assertPiSessionCatalogWritable(
+  database: Database.Database,
+  session: Pick<PiSessionView, "sessionId" | "sessionFile">,
+  expectedScope?: string
+): void {
+  const row = session.sessionFile
+    ? describePiSessionCatalog(database, session.sessionId, session.sessionFile).catalog
+    : ChatSessionTable.getById(database, session.sessionId);
+  if (row?.scope !== "pdf-chat" && expectedScope?.split(":")[0] !== "pdf-chat") return;
+  const pdf = requirePdfCatalog(row, expectedScope);
+  ChatSessionTable.assertPdfOwner(database, pdf.scope, pdf.domainRef);
+}
+
 /** Adopt a native file into its owning library without changing any other conversation. */
 export function adoptPiSessionCatalog(
   database: Database.Database,
   library: string,
-  session: Pick<PiSessionView, "sessionId" | "sessionFile" | "sessionManager">
+  session: Pick<PiSessionView, "sessionId" | "sessionFile" | "sessionManager">,
+  expectedScope?: string
 ) {
   const file = session.sessionFile;
   const header = session.sessionManager.getHeader();
@@ -66,6 +110,8 @@ export function adoptPiSessionCatalog(
       file,
       header.parentSession
     );
+    if (expectedScope?.split(":")[0] === "pdf-chat")
+      requirePdfCatalog(descriptor.catalog, expectedScope);
     const existing = descriptor.catalog;
     if (existing) {
       if (existing.cwd === cwd && existing.messageCount === messageCount) return existing;

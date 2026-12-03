@@ -30,7 +30,11 @@ import type {
 } from "@/types/pi-session";
 import { runtimeRecord, runtimeString } from "./agent-runtime/validation";
 import { nativeRuntimeJson } from "./agent-runtime/json";
-import { adoptPiSessionCatalog, describePiSessionCatalog } from "./pi-session-adoption";
+import {
+  adoptPiSessionCatalog,
+  describePiSessionCatalog,
+  assertPiSessionCatalogWritable,
+} from "./pi-session-adoption";
 import { agentRendererServices } from "../services/agent-renderer-services";
 import { parsePiSessionToolPreparation } from "../../../shared/pi-session-assembly";
 import { piConversationKey, type PiSessionContextChange } from "../../../shared/pi-session-context";
@@ -617,6 +621,7 @@ class PiSessionHostModule {
       const hosted = PiSessionHostModule.sessions.get(sessionId);
       if (!hosted || hosted.sender !== event.sender) return { ok: false, missing: true };
       return PiSessionHostModule.runExclusiveSession(sessionId, async () => {
+        PiSessionHostModule.assertCatalogWritable(hosted);
         if (!hosted.session.isIdle) return { ok: false, error: "请等当前回答结束后再压缩" };
         hosted.manualCompaction = true;
         try {
@@ -653,6 +658,7 @@ class PiSessionHostModule {
         const hosted = PiSessionHostModule.sessions.get(sessionId);
         if (!hosted || hosted.sender !== event.sender) return { ok: false, error: "会话不存在" };
         return PiSessionHostModule.runWithSession(sessionId, async signal => {
+          PiSessionHostModule.assertCatalogWritable(hosted);
           const runId = hosted.session.activePromptRunId;
           if (runId === undefined) return { ok: false, reason: "not-streaming" };
           const piImages = await Promise.all(
@@ -660,6 +666,7 @@ class PiSessionHostModule {
           );
           signal.throwIfAborted();
           const inputId = randomUUID();
+          PiSessionHostModule.assertCatalogWritable(hosted);
           return hosted.control.steer(text, { inputId, signal, images: piImages, display, runId });
         });
       }
@@ -1548,7 +1555,14 @@ class PiSessionHostModule {
             try {
               const library = PiSessionHostModule.libraryForSessionFile(view.sessionFile);
               if (library && !hosted.childAgent) {
-                adoptedCatalog = PiSessionHostModule.adoptNativeCatalog(library, view);
+                adoptedCatalog = PiSessionHostModule.adoptNativeCatalog(
+                  library,
+                  view,
+                  view.sessionId === (request.piSessionId ?? request.sessionId) &&
+                    library === databaseName
+                    ? request.chatScope
+                    : undefined
+                );
                 metadataChanged = adoptedCatalog.changed;
                 hosted.scope = adoptedCatalog.conversationKey;
                 hosted.chatScope = adoptedCatalog.chatScope;
@@ -1567,7 +1581,11 @@ class PiSessionHostModule {
             }
           } else if (adoptedCatalog && view.isIdle) {
             try {
-              adoptedCatalog = PiSessionHostModule.adoptNativeCatalog(context.workspaceId, view);
+              adoptedCatalog = PiSessionHostModule.adoptNativeCatalog(
+                context.workspaceId,
+                view,
+                adoptedCatalog.chatScope
+              );
               metadataChanged = adoptedCatalog.changed;
             } catch (error) {
               failure = agentProtocolError(error).toJSON();
@@ -1748,13 +1766,23 @@ class PiSessionHostModule {
     return location?.name.replace(/\.db$/, "");
   }
 
-  private static adoptNativeCatalog(library: string, view: PiSessionView) {
+  private static adoptNativeCatalog(library: string, view: PiSessionView, expectedScope?: string) {
     const shared =
       databaseModule.getDatabase(library) ?? databaseModule.getDatabase(library + ".db");
     if (!shared?.open) throw new Error("资料库连接已关闭，请重新连接后恢复会话目录");
-    const adoption = adoptPiSessionCatalog(shared, library, view);
+    const adoption = adoptPiSessionCatalog(shared, library, view, expectedScope);
     if (adoption.changed) databaseModule.notifyExternalWrite("chat-session:update", library);
     return adoption;
+  }
+
+  private static assertCatalogWritable(hosted: HostedSession) {
+    const library =
+      PiSessionHostModule.libraryForSessionFile(hosted.session.sessionFile) ??
+      (hosted.chatScope?.split(":")[0] === "pdf-chat" ? hosted.databaseName : undefined);
+    if (!library) return;
+    const db = databaseModule.getDatabase(library) ?? databaseModule.getDatabase(`${library}.db`);
+    if (!db?.open) throw new Error("原资料库连接已关闭，原会话输入保留");
+    assertPiSessionCatalogWritable(db, hosted.session, hosted.chatScope);
   }
 
   /**
@@ -1813,6 +1841,8 @@ class PiSessionHostModule {
           if (!hosted || hosted.startup || !(hosted.control instanceof RemotePiSession))
             throw new AgentProtocolError("SESSION_NOT_READY", "原生会话控制尚未就绪");
           const execution = parseAgentExecutionStamp(source);
+          if (operation.domain === "history" && operation.method === "edit")
+            PiSessionHostModule.assertCatalogWritable(hosted);
           const value = await hosted.control.operate(operation, execution, signal);
           return { ok: true, value, execution };
         } catch (error) {
@@ -1843,6 +1873,7 @@ class PiSessionHostModule {
       if (hosted.operations.size > 1) return { ok: false, error: "Agent is already processing" };
       const inputId = randomUUID();
       try {
+        PiSessionHostModule.assertCatalogWritable(hosted);
         if (hosted.chatScope) {
           const setting = await userSettingModule.getSettingSnapshot();
           signal.throwIfAborted();
@@ -1853,6 +1884,7 @@ class PiSessionHostModule {
           (images ?? []).map(image => readPromptImage(image, signal, hosted.resourceContext))
         );
         signal.throwIfAborted();
+        PiSessionHostModule.assertCatalogWritable(hosted);
         hosted.lastActive = Date.now();
         await hosted.control.prompt(text, {
           inputId,

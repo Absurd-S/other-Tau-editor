@@ -98,6 +98,7 @@ pub fn ai_library_release(window: WebviewWindow, lease_id: String) -> Result<(),
 }
 #[tauri::command]
 pub fn ai_run_active(
+    app: AppHandle,
     window: WebviewWindow,
     lease_id: String,
     run_id: String,
@@ -105,7 +106,34 @@ pub fn ai_run_active(
     session_id: Option<String>,
 ) -> Result<(), String> {
     window_allowed(&window)?;
-    lifecycle::run(&lease_id, &run_id, active, session_id.as_deref())
+    set_run_active(
+        &crate::setting::resolve_app_dir(&app)?,
+        &lease_id,
+        &run_id,
+        active,
+        session_id.as_deref(),
+    )
+}
+pub(crate) fn set_run_active(
+    root: &Path,
+    lease_id: &str,
+    run_id: &str,
+    active: bool,
+    session_id: Option<&str>,
+) -> Result<(), String> {
+    if active {
+        if let Some(id) = session_id {
+            lifecycle::with_lease(lease_id, |lease| {
+                let store = Store {
+                    root: root.into(),
+                    database: lease.database_name.clone(),
+                };
+                store.recover()?;
+                store.assert_writable(id)
+            })?;
+        }
+    }
+    lifecycle::run(lease_id, run_id, active, session_id)
 }
 #[tauri::command]
 pub fn ai_session_create(

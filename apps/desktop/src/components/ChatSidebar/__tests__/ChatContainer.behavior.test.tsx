@@ -750,6 +750,34 @@ describe("运行中排队与停止", () => {
 });
 
 describe("发送失败与恢复", () => {
+  it("PDF启动被拒后的迟到草稿恢复，不覆盖用户已经继续输入的内容", async () => {
+    const chat = draftChat("deleted-pdf-input");
+    const { handle, Harness } = mountChat({ chat, chatScope: "pdf-chat:42" });
+    await act(async () => {
+      root.render(<Harness />);
+      await flushMicrotasks();
+    });
+    vi.useFakeTimers();
+    try {
+      ipc.overrides.set("pi-session:prompt", () => ({
+        ok: false,
+        error: "PDF 已删除或不存在，原会话输入保留",
+      }));
+      await send(handle, "原先的问题");
+      const input = inputShell.state;
+      if (!input) throw new Error("原输入区缺失");
+      input.text = "继续编辑的新草稿";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      expect(input.text).toBe("继续编辑的新草稿");
+      expect(promptPayloads().map(payload => payload.text)).toEqual(["原先的问题"]);
+      expect(input.setValues).not.toContain("原先的问题");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("prompt 被拒时展示错误、解除占用并恢复输入草稿，乐观消息保留", async () => {
     const chat = draftChat("draft-e1");
     const { handle, sendLoadingValues } = await renderChat({ chat });

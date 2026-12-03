@@ -104,7 +104,7 @@ export const findSessionFileById = (sessionDir: string, sessionId: string): stri
   }
 };
 
-function sessionHeaderId(file: string): string | undefined {
+export function sessionHeaderId(file: string): string | undefined {
   const fd = openSync(file, "r");
   try {
     const buffer = Buffer.alloc(8192);

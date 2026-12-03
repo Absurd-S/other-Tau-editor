@@ -133,7 +133,7 @@ export default class ChatSessionTable {
     return created;
   }
 
-  private static assertPdfOwner(db: Database.Database, scope: string, domainRef: string | null) {
+  static assertPdfOwner(db: Database.Database, scope: string, domainRef: string | null) {
     if (
       scope === "pdf-chat" &&
       !db.prepare("SELECT 1 FROM pdfs WHERE CAST(id AS TEXT)=?").get(domainRef)

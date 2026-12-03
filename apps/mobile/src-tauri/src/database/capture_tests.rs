@@ -345,7 +345,8 @@ fn native_capture_ports() {
                 serde_json::to_value(info).map_err(|e| e.to_string())
             }
             "aiRun" => {
-                crate::ai::lifecycle::run(
+                crate::ai::set_run_active(
+                    path.parent().ok_or("fixture root missing")?,
                     input["leaseId"].as_str().ok_or("lease missing")?,
                     "receive-validation",
                     input["active"].as_bool().ok_or("run state missing")?,

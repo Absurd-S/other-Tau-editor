@@ -2,7 +2,7 @@ import { sidebarT, sidebarNumber } from "../sidebar.binding";
 import { SidebarError, sidebarErrorText } from "../sidebar-errors";
 import { currentWhiteboardToolScope } from "@/services/whiteboard-documents/agent-scope";
 import type { Dispatch, RefObject, SetStateAction } from "react";
-import { useMemoizedFn } from "ahooks";
+import { useMemoizedFn, useUnmountedRef } from "ahooks";
 import { toast } from "@tau/ui";
 import { configureLlmAction } from "@/services/prerequisites";
 import type { ChatInputAreaHandle } from "@/components/ChatInputArea";
@@ -129,6 +129,7 @@ export function useChatSending({
   setHiddenPromptContext,
 }: ChatSendingOptions) {
   const message = toast;
+  const unmounted = useUnmountedRef();
 
   const sessionSetup = {
     chatProviderConfig,
@@ -301,8 +302,11 @@ export function useChatSending({
           );
           if (shouldClearInput && shouldRestoreInput && promptText) {
             setTimeout(() => {
-              editTextRef.current?.setValue(promptText);
-              editTextRef.current?.focusEnd();
+              if (unmounted.current || conversationKeyRef.current !== conversationKey) return;
+              const input = editTextRef.current;
+              if (!input || input.getValue().length) return;
+              input.setValue(promptText);
+              input.focusEnd();
             }, 100);
           }
           perf.end();

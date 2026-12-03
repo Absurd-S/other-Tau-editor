@@ -3,6 +3,7 @@ import type { ChatSessionSource, MessageContent, ThinkingLevel } from "@tau/shar
 export type AiErrorCode =
   | "AI_SESSION_BUSY"
   | "AI_SESSION_NOT_FOUND"
+  | "AI_SESSION_OWNER_MISSING"
   | "AI_SESSION_REVISION_CONFLICT"
   | "AI_SESSION_FILE_MISSING"
   | "AI_SESSION_FORMAT_UNSUPPORTED"
