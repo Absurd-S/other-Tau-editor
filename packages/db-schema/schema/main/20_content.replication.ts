@@ -65,6 +65,9 @@ export default {
       },
     },
   },
+  chat_session_file_archives: {
+    policy: { identity: "natural", appendOnly: true },
+  },
   content_links: { pending: ["无向边的全局规范化与本机端点顺序尚未接线"] },
   data_tables: {
     policy: dataTableReplicationPolicy,

@@ -35,6 +35,19 @@ CREATE TABLE IF NOT EXISTS chat_session_records (
         material TEXT NOT NULL
       );
 CREATE INDEX IF NOT EXISTS idx_chat_session_records_session ON chat_session_records(session_id,id);
+-- 文件事务的原始证据归档；源会话地址不重新绑定到当前目录。
+CREATE TABLE IF NOT EXISTS chat_session_file_archives (
+        id TEXT PRIMARY KEY NOT NULL,
+        source_session TEXT NOT NULL,
+        source_name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        metadata_blob_id TEXT NOT NULL REFERENCES resource_blobs(id),
+        file_blob_id TEXT REFERENCES resource_blobs(id),
+        staged_blob_id TEXT REFERENCES resource_blobs(id),
+        backup_blob_id TEXT REFERENCES resource_blobs(id),
+        backup_metadata_blob_id TEXT REFERENCES resource_blobs(id)
+      );
+CREATE INDEX IF NOT EXISTS idx_chat_session_file_archives_session ON chat_session_file_archives(source_session,id);
 -- 正文之间的显式连接（无向边，一行一条；content_id 规范化为较小一侧）。
 -- 连接绑定 contents.id：共用同一份正文的身份（卡片、文章、项目文档、日记，及从卡片创建
 -- 而共用正文的项目文档）共享同一组连接。任一侧正文删除（引用计数归零）时整条边释放。

@@ -183,7 +183,7 @@ fn install(
         result => result,
     }
 }
-fn guard(db: &Connection, root: &Path, request: &SessionRequest) -> Result<(), String> {
+fn guard_scope(db: &Connection, request: &SessionRequest) -> Result<(), String> {
     let source = if let Some(configuration) = &request.capture {
         super::capture::verify_configuration(db, configuration)?;
         if configuration.generation != request.scope.generation
@@ -213,6 +213,10 @@ fn guard(db: &Connection, root: &Path, request: &SessionRequest) -> Result<(), S
     if source != request.source {
         return Err("PDF 对话来源已变化，原文件和队列保留".into());
     }
+    Ok(())
+}
+fn guard(db: &Connection, root: &Path, request: &SessionRequest) -> Result<(), String> {
+    guard_scope(db, request)?;
     if (Store {
         root: root.into(),
         database: request.scope.database.clone(),
@@ -421,6 +425,20 @@ pub(crate) fn prepare(
     root: &Path,
     request: &SessionRequest,
 ) -> Result<Json, String> {
+    if matches!(&request.request, Action::Page { .. }) {
+        guard_scope(db, request)?;
+        let store = Store {
+            root: root.into(),
+            database: request.scope.database.clone(),
+        };
+        if store.has_pending_material()? {
+            if !db.is_autocommit() {
+                return Err("会话文件日志恢复不能持有业务事务".into());
+            }
+            let _maintenance = crate::ai::lifecycle::maintenance(&request.scope.database)?;
+            store.recover()?;
+        }
+    }
     match &request.request {
         Action::StageOpen => {
             guard(db, root, request)?;

@@ -827,6 +827,22 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `session_id` | `TEXT NOT NULL`             |
 | `material`   | `TEXT NOT NULL`             |
 
+### `chat_session_file_archives`
+
+已退出执行队列的会话文件事务原件；源地址只作历史证据，不重新归属到当前会话。资源外键持有原日志及当时存在的文件、暂存与备份字节，目录删除不会丢弃这些材料。
+
+| 字段                      | SQLite 定义                                   |
+| ------------------------- | --------------------------------------------- |
+| `id`                      | `TEXT PRIMARY KEY NOT NULL`                   |
+| `source_session`          | `TEXT NOT NULL`                               |
+| `source_name`             | `TEXT NOT NULL`                               |
+| `kind`                    | `TEXT NOT NULL`                               |
+| `metadata_blob_id`        | `TEXT NOT NULL REFERENCES resource_blobs(id)` |
+| `file_blob_id`            | `TEXT REFERENCES resource_blobs(id)`          |
+| `staged_blob_id`          | `TEXT REFERENCES resource_blobs(id)`          |
+| `backup_blob_id`          | `TEXT REFERENCES resource_blobs(id)`          |
+| `backup_metadata_blob_id` | `TEXT REFERENCES resource_blobs(id)`          |
+
 ### `content_links`
 
 正文之间的显式连接（无向边，一行一条；`content_id` 恒为较小一侧）。连接绑定 `contents.id`，共用同一份正文的身份（卡片、文章、项目文档、日记及其投影）共享同一组连接。

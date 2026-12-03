@@ -13,6 +13,9 @@ use sha2::{Digest, Sha256};
 use crate::database::MainConnection;
 use crate::plugin_files::{encode_chunk, CHUNK_BYTES};
 
+#[path = "file_archive.rs"]
+mod file_archive;
+
 fn failure(error: impl std::fmt::Display) -> String {
     format!("AI_STORAGE_FAILED:{error}")
 }
@@ -367,7 +370,7 @@ pub struct CommitSession {
     pub entries: Vec<Value>,
 }
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Journal {
     session_id: String,
     file_name: String,
@@ -551,11 +554,45 @@ impl Store {
             if path.extension().is_none_or(|value| value != "json") {
                 continue;
             }
-            let journal: Journal =
-                serde_json::from_reader(File::open(&path).map_err(failure)?).map_err(failure)?;
-            self.apply_journal(&journal)?;
-            let _ = fs::remove_file(self.journal_dir().join(&journal.staged_name));
+            let raw = fs::read(&path).map_err(failure)?;
+            let journal: Journal = serde_json::from_slice(&raw).map_err(failure)?;
+            let row = journal.row.as_ref().or(journal.previous_row.as_ref());
+            if row.is_none() {
+                return Err("会话旧日志缺少拥有者元数据，原日志和文件保留，需显式迁移".into());
+            }
+            let db = self.connection()?;
+            let missing_owner = row.is_some_and(|row| row["scope"] == "pdf-chat")
+                && db
+                    .query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM pdfs WHERE CAST(id AS TEXT)=?1)",
+                        [row.and_then(|v| v["domainRef"].as_str())],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(failure)?;
+            let missing_catalog = row.is_some_and(|row| row["scope"] == "pdf-chat")
+                && journal.expected_hash.is_some()
+                && db
+                    .query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM chat_session WHERE id=?1)",
+                        [&journal.session_id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(failure)?;
+            if missing_owner || missing_catalog {
+                safe_id(&journal.session_id)?;
+                safe_file(&journal.file_name)?;
+                safe_id(&journal.staged_name)?;
+                file_archive::archive(self, &path, &journal, &raw)?;
+            } else {
+                self.apply_journal(&journal)?;
+            }
+            match fs::remove_file(self.journal_dir().join(&journal.staged_name)) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(failure(error)),
+            }
             fs::remove_file(path).map_err(failure)?;
+            sync_directory(&self.journal_dir())?;
         }
         Ok(())
     }
@@ -888,6 +925,10 @@ mod tests {
             db.execute_batch("INSERT INTO library_identity VALUES(1,'source','baseline',NULL,1);
                 INSERT INTO schema_meta VALUES('local_generation','generation',1);
                 CREATE TABLE ai_capture_fault(mode TEXT);
+                CREATE TRIGGER fail_pdf_delete BEFORE DELETE ON chat_session WHEN OLD.id='pdf-session' AND EXISTS(SELECT 1 FROM ai_capture_fault WHERE mode='pdf-delete') BEGIN SELECT RAISE(ABORT,'pdf delete failure');END;
+                CREATE TRIGGER fail_pdf_append_saved BEFORE UPDATE ON chat_session WHEN NEW.id='pdf-session' AND EXISTS(SELECT 1 FROM ai_capture_fault WHERE mode='pdf-append') BEGIN SELECT RAISE(ABORT,'pdf append failure');END;
+                CREATE TRIGGER fail_ai_archive BEFORE INSERT ON chat_session_file_archives WHEN EXISTS(SELECT 1 FROM ai_capture_fault WHERE mode='archive') BEGIN SELECT RAISE(ABORT,'archive failure');END;
+                CREATE TRIGGER fail_ai_archive_commit AFTER INSERT ON chat_session_file_archives WHEN EXISTS(SELECT 1 FROM ai_capture_fault WHERE mode='archive-commit') BEGIN INSERT INTO ai_capture_commit_fault VALUES(1,-1);END;
                 CREATE TABLE ai_capture_commit_fault(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES chat_group(id) DEFERRABLE INITIALLY DEFERRED);
                 CREATE TRIGGER fail_ai_capture BEFORE INSERT ON replica_capture_parts WHEN EXISTS(SELECT 1 FROM ai_capture_fault WHERE mode='capture') BEGIN SELECT RAISE(ABORT,'ai capture fault');END;
                 CREATE TRIGGER fail_ai_commit AFTER INSERT ON replica_capture_parts WHEN EXISTS(SELECT 1 FROM ai_capture_fault WHERE mode='commit') BEGIN INSERT INTO ai_capture_commit_fault VALUES(1,-1);END;").unwrap();
@@ -899,7 +940,15 @@ mod tests {
                     epoch: "epoch".into(),
                     actor: "native".into(),
                     profile_hash: "a".repeat(64),
-                    tables: vec!["chat_session".into()],
+                    tables: [
+                        "chat_session",
+                        "chat_session_file_archives",
+                        "resource_blobs",
+                        "resource_local_files",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
                 },
             )
             .unwrap();
@@ -992,54 +1041,173 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
     #[test]
-    fn pdf_journal_recovery_keeps_deleted_catalog_and_preserves_concurrent_metadata() {
-        let fixture = fixture();
-        let store = &fixture.0;
-        store
-            .connection()
-            .unwrap()
-            .execute(
+    fn deleted_pdf_journals_archive_original_bytes_and_retry_without_resurrecting_catalog() {
+        for (mode, expected) in [
+            ("archive", "archive failure"),
+            ("archive-commit", "FOREIGN KEY constraint failed"),
+        ] {
+            let fixture = fixture_with_capture(true);
+            let store = &fixture.0;
+            let db = store.connection().unwrap();
+            db.execute_batch(
                 "INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,1,1)",
-                [],
             )
             .unwrap();
-        let before = store.create(CreateSession{id:"pdf-session".into(),scope:"pdf-chat".into(),domain_ref:Some("7".into()),title:Some("原标题".into()),cwd:None,header:json!({"type":"session","version":3,"id":"pdf-session","timestamp":"2026-12-04T00:00:00Z","cwd":""})}).unwrap();
-        // 故障跨实际写连接注入，验证文件落盘后失败的耐久日志。
-        store.connection().unwrap().execute_batch("CREATE TRIGGER fail_pdf_append_saved BEFORE UPDATE ON chat_session WHEN NEW.id='pdf-session' BEGIN SELECT RAISE(ABORT,'pdf append failure');END").unwrap();
-        assert!(store.commit(CommitSession {session_id:"pdf-session".into(),operation_id:"pending-pdf-input".into(),expected_revision:before.revision,entries:vec![json!({"type":"message","id":"pending-input","parentId":null,"message":{"role":"user","content":"未确认的输入"}})]}).unwrap_err().contains("pdf append failure"));
-        let path = store.path(&before.row).unwrap();
-        let bytes = fs::read(&path).unwrap();
-        let journal = fs::read_dir(store.journal_dir())
+            let before = store.create(CreateSession{id:"pdf-session".into(),scope:"pdf-chat".into(),domain_ref:Some("7".into()),title:Some("原标题".into()),cwd:None,header:json!({"type":"session","version":3,"id":"pdf-session","timestamp":"2026-12-04T00:00:00Z","cwd":""})}).unwrap();
+            // 真实文件已经落盘，目录写失败，留下生产格式的耐久日志。
+            db.execute("INSERT INTO ai_capture_fault VALUES('pdf-append')", [])
+                .unwrap();
+            assert!(store.commit(CommitSession {session_id:"pdf-session".into(),operation_id:"pending-pdf-input".into(),expected_revision:before.revision,entries:vec![json!({"type":"message","id":"pending-input","parentId":null,"message":{"role":"user","content":"未确认的输入"}})]}).unwrap_err().contains("pdf append failure"));
+            let path = store.path(&before.row).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let marker = fs::read_dir(store.journal_dir())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|v| v == "json"))
+                .unwrap();
+            let pending = fs::read(&marker).unwrap();
+            let journal: Journal = serde_json::from_slice(&pending).unwrap();
+            let staged = store.journal_dir().join(&journal.staged_name);
+            db.execute_batch(
+                "DELETE FROM ai_capture_fault;DELETE FROM chat_session WHERE id='pdf-session'",
+            )
+            .unwrap();
+            if mode == "archive" {
+                db.execute("DELETE FROM pdfs WHERE id=7", []).unwrap();
+            }
+            fs::write(&staged, b"damaged pending bytes").unwrap();
+            assert!(store.recover().unwrap_err().contains("暂存原件与日志不符"));
+            assert_eq!(fs::read(&marker).unwrap(), pending);
+            assert_eq!(fs::read(&staged).unwrap(), b"damaged pending bytes");
+            fs::write(&staged, &bytes).unwrap();
+            db.execute("INSERT INTO ai_capture_fault VALUES(?1)", [mode])
+                .unwrap();
+            assert!(store.recover().unwrap_err().contains(expected));
+            assert_eq!(fs::read(&marker).unwrap(), pending);
+            assert_eq!(fs::read(&staged).unwrap(), bytes);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM chat_session_file_archives", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            db.execute("DELETE FROM ai_capture_fault", []).unwrap();
+            // 模拟归档已提交、清理中断；重开必须认回原回执而非再次发布旧事实。
+            file_archive::archive(store, &marker, &journal, &pending).unwrap();
+            let archived = captured(store);
+            let (metadata, file, stage): (String,String,String) = db.query_row("SELECT metadata_blob_id,file_blob_id,staged_blob_id FROM chat_session_file_archives", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            let directory = crate::library_resources::directory(&store.root, "source");
+            for (blob, original) in [(metadata, &pending), (file, &bytes), (stage, &bytes)] {
+                let manifest =
+                    crate::library_resources::read_manifest(&db, &format!("tau-resource:{blob}"))
+                        .unwrap()
+                        .unwrap();
+                assert!(
+                    crate::replica_resource_files::verify(&directory, &manifest, &|| Ok(()))
+                        .unwrap()
+                );
+                assert_eq!(
+                    fs::read(crate::replica_resource_files::file_path(
+                        &directory, &manifest
+                    ))
+                    .unwrap(),
+                    *original
+                );
+            }
+            fs::remove_file(staged).unwrap();
+            let reopened = Store {
+                root: store.root.clone(),
+                database: store.database.clone(),
+            };
+            reopened.recover().unwrap();
+            assert_eq!(captured(store), archived);
+            assert!(!reopened.has_pending_material().unwrap());
+            assert!(store.row("pdf-session").is_err());
+            assert_eq!(fs::read(path).unwrap(), bytes);
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM chat_session_file_archives", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM pdfs WHERE id=7", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                i64::from(mode != "archive")
+            );
+            reopened.recover().unwrap();
+            assert_eq!(captured(store), archived);
+        }
+    }
+    #[test]
+    fn deleted_pdf_pending_removal_preserves_backup_metadata_and_original_file() {
+        let fixture = fixture_with_capture(true);
+        let store = &fixture.0;
+        let db = store.connection().unwrap();
+        db.execute(
+            "INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,1,1)",
+            [],
+        )
+        .unwrap();
+        let before = store.create(CreateSession{id:"pdf-session".into(),scope:"pdf-chat".into(),domain_ref:Some("7".into()),title:Some("删除前标题".into()),cwd:None,header:json!({"type":"session","version":3,"id":"pdf-session","timestamp":"2026-12-04T00:00:00Z","cwd":""})}).unwrap();
+        let bytes = fs::read(store.path(&before.row).unwrap()).unwrap();
+        db.execute("INSERT INTO ai_capture_fault VALUES('pdf-delete')", [])
+            .unwrap();
+        assert!(store
+            .remove("pdf-session", &before.revision)
+            .unwrap_err()
+            .contains("pdf delete failure"));
+        let marker = fs::read_dir(store.journal_dir())
             .unwrap()
             .map(|e| e.unwrap().path())
             .find(|p| p.extension().is_some_and(|v| v == "json"))
             .unwrap();
-        let pending = fs::read(&journal).unwrap();
-        store
-            .connection()
-            .unwrap()
-            .execute_batch("DROP TRIGGER fail_pdf_append_saved;DELETE FROM pdfs WHERE id=7")
-            .unwrap();
-        assert!(store
-            .recover()
-            .unwrap_err()
-            .contains("AI_SESSION_OWNER_MISSING"));
-        assert_eq!(fs::read(&journal).unwrap(), pending);
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        store.connection().unwrap().execute_batch("INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,1,1);DELETE FROM chat_session WHERE id='pdf-session'").unwrap();
-        assert!(store
-            .recover()
-            .unwrap_err()
-            .contains("AI_SESSION_REVISION_CONFLICT"));
-        assert!(store.row("pdf-session").is_err());
-        assert_eq!(fs::read(&journal).unwrap(), pending);
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        store.connection().unwrap().execute("INSERT INTO chat_session(id,scope,domain_ref,session_file,title,title_dirty,create_time,update_time)VALUES('pdf-session','pdf-chat','7',?1,'远端改名',1,1,1)",[before.row["sessionFile"].as_str()]).unwrap();
+        let raw = fs::read(&marker).unwrap();
+        let journal: Journal = serde_json::from_slice(&raw).unwrap();
+        let backup = store
+            .root
+            .join("backup/ai-sessions")
+            .join(format!("{}-{}", journal.staged_name, journal.file_name));
+        let metadata = backup.with_file_name(format!(
+            "{}.metadata.json",
+            backup.file_name().unwrap().to_str().unwrap()
+        ));
+        let metadata_bytes = fs::read(&metadata).unwrap();
+        db.execute_batch("DELETE FROM ai_capture_fault;DELETE FROM pdfs WHERE id=7;DELETE FROM chat_session WHERE id='pdf-session'").unwrap();
+        let mut older: Value = serde_json::from_slice(&raw).unwrap();
+        older.as_object_mut().unwrap().remove("previousRow");
+        let older_bytes = serde_json::to_vec(&older).unwrap();
+        fs::write(&marker, &older_bytes).unwrap();
+        assert!(store.recover().unwrap_err().contains("缺少拥有者元数据"));
+        assert_eq!(fs::read(&marker).unwrap(), older_bytes);
+        assert_eq!(fs::read(&backup).unwrap(), bytes);
+        fs::write(&marker, &raw).unwrap();
         store.recover().unwrap();
-        assert_eq!(store.row("pdf-session").unwrap()["title"], "远端改名");
-        assert_eq!(store.row("pdf-session").unwrap()["messageCount"], 1);
+        let (record, file, saved_metadata): (String,String,String) = db.query_row("SELECT metadata_blob_id,backup_blob_id,backup_metadata_blob_id FROM chat_session_file_archives", [], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let directory = crate::library_resources::directory(&store.root, "source");
+        for (blob, original) in [
+            (record, &raw),
+            (file, &bytes),
+            (saved_metadata, &metadata_bytes),
+        ] {
+            let manifest =
+                crate::library_resources::read_manifest(&db, &format!("tau-resource:{blob}"))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                fs::read(crate::replica_resource_files::file_path(
+                    &directory, &manifest
+                ))
+                .unwrap(),
+                *original
+            );
+        }
+        assert_eq!(fs::read(backup).unwrap(), bytes);
+        assert_eq!(fs::read(metadata).unwrap(), metadata_bytes);
         assert!(!store.has_pending_material().unwrap());
-        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(store.row("pdf-session").is_err());
     }
     #[test]
     fn real_sqlite_session_cas_idempotency_and_branch_count() {
@@ -1147,10 +1315,24 @@ mod tests {
         .unwrap();
         fs::rename(&stage, &target).unwrap();
         assert_eq!(store.row("session-1").unwrap()["messageCount"], 0);
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE chat_session SET title='远端改名',title_dirty=1 WHERE id='session-1'",
+                [],
+            )
+            .unwrap();
+        let before_recovery = captured(store);
         store.recover().unwrap();
+        assert_eq!(store.row("session-1").unwrap()["title"], "远端改名");
         assert_eq!(store.row("session-1").unwrap()["messageCount"], 1);
         let recovered = captured(store);
-        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered.len(), before_recovery.len() + 1);
+        assert_eq!(
+            &recovered[..before_recovery.len()],
+            before_recovery.as_slice()
+        );
         store.recover().unwrap();
         assert_eq!(captured(store), recovered);
         assert_eq!(entries(&target).unwrap().len(), 2);

@@ -51,6 +51,8 @@ import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
 import { mobilePdfSessionSync } from "../../../../mobile/src/services/replica-session-preparation";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
 import { CapturedSourcePlanner } from "@tau/database-replication/captured-source";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
@@ -214,6 +216,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           "pdf_bookmarks",
           "chat_session",
           "chat_session_records",
+          "chat_session_file_archives",
           "recovery_records",
           "recovery_record_parts",
         ])
@@ -420,6 +423,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
             }),
         }
       );
+      const baseline = await port.request<{ stamp: string; image: string }>({ action: "snapshot" });
       const created = await port.request<{ revision: string; row: { sessionFile: string } }>({
         action: "aiSession",
         method: "create",
@@ -586,7 +590,11 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           },
         });
       const info = () =>
-        port.request<{ revision: string }>({ action: "aiSession", method: "info", id: "live-pdf" });
+        port.request<{ revision: string; row: Record<string, unknown> }>({
+          action: "aiSession",
+          method: "info",
+          id: "live-pdf",
+        });
       await port.request({
         action: "aiSession",
         method: "commit",
@@ -777,6 +785,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         },
       });
       const deletedBytes = readFileSync(livePath);
+      const pendingRow = (await info()).row;
       await port.request({
         action: "write",
         sql: "DELETE FROM pdf_annotations WHERE pdf_id=7;DELETE FROM pdf_bookmarks WHERE pdf_id=7;DELETE FROM pdfs WHERE id=7",
@@ -794,6 +803,21 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       });
       const deletedFile = join(dirname(livePath), "retained-legacy-name.jsonl");
       renameSync(livePath, deletedFile);
+      // 保留旧格式未确认日志；拥有者随后删除，不能通过重建目录补交旧操作。
+      const journalDirectory = join(directory, "ai-journals/library");
+      mkdirSync(journalDirectory, { recursive: true });
+      const journalBytes = Buffer.from(
+        JSON.stringify({
+          sessionId: "live-pdf",
+          fileName: created.row.sessionFile,
+          stagedName: "pending-deleted-pdf-stage",
+          row: pendingRow,
+          expectedHash: hash(beforeLate),
+          afterHash: hash(deletedBytes),
+        })
+      );
+      writeFileSync(join(journalDirectory, "pending-deleted-pdf.json"), journalBytes);
+      writeFileSync(join(journalDirectory, "pending-deleted-pdf-stage"), deletedBytes);
       await port.close();
       port = openPort();
       const reopened = mobilePdfSessionSync(scope, () => undefined, input.transport);
@@ -816,10 +840,80 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       if (!deletedLine) throw new Error("删除前最后一行原件缺失");
       expect(read(deletedOriginal)).toEqual(Buffer.from(deletedLine));
       expect(readFileSync(deletedFile)).toEqual(deletedBytes);
+      const archived = current.prepare("SELECT * FROM chat_session_file_archives").all() as {
+        id: string;
+        source_session: string;
+        source_name: string;
+        kind: string;
+        metadata_blob_id: string;
+        file_blob_id: string | null;
+        staged_blob_id: string;
+      }[];
+      expect(archived).toHaveLength(1);
+      expect(archived[0].source_session).toBe("live-pdf");
+      expect(read(`tau-resource:${archived[0].metadata_blob_id}`)).toEqual(journalBytes);
+      expect(read(`tau-resource:${archived[0].staged_blob_id}`)).toEqual(deletedBytes);
+      expect(archived[0].file_blob_id).toBeNull();
+      expect(readdirSync(journalDirectory)).toEqual([]);
       expect(await reopened.capture()).toBe(0);
+      expect(current.prepare("SELECT * FROM chat_session_file_archives").all()).toEqual(archived);
       await convertCaptured();
       expect(current.prepare("SELECT id FROM chat_session WHERE id='live-pdf'").all()).toEqual([]);
       expect(current.prepare("SELECT id FROM pdfs WHERE id=7").all()).toEqual([]);
+      // 以增量前基线打开独立桌面引擎，实际接收乱序和重复帧核对资源外键。
+      const baselineFile = join(directory, "desktop-baseline.db");
+      writeFileSync(baselineFile, Buffer.from(baseline.image, "base64"));
+      const origin = await ReplicaStore.open(
+        new ReplicaDriver({}, baselineFile),
+        { source: "library", epoch: "live", actor: "mobile" },
+        livePolicies,
+        undefined,
+        undefined,
+        desktopReplicaCodecs,
+        desktopMainReplicaStoreOptions(livePolicies)
+      );
+      const checkpoint = origin.checkpoint();
+      origin.close();
+      const peerDriver = new ReplicaDriver({});
+      peerDriver.db.exec(schema);
+      const peer = await ReplicaStore.open(
+        peerDriver,
+        { source: "library", epoch: "live", actor: "desktop" },
+        livePolicies,
+        checkpoint,
+        undefined,
+        desktopReplicaCodecs,
+        desktopMainReplicaStoreOptions(livePolicies)
+      );
+      try {
+        const frames = current
+          .prepare("SELECT payload FROM replica_events ORDER BY sequence")
+          .pluck()
+          .all() as Buffer[];
+        for (const frame of [...frames].reverse()) expect(await peer.receive(frame)).toBe("known");
+        for (const frame of frames) expect(await peer.receive(frame)).toBe("known");
+        peer.reconcile();
+        expect(peerDriver.db.prepare("SELECT * FROM chat_session_file_archives").all()).toEqual(
+          archived
+        );
+        expect(peerDriver.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(
+          peerDriver.db.prepare("SELECT id FROM chat_session WHERE id='live-pdf'").all()
+        ).toEqual([]);
+        for (const [blob, bytes] of [
+          [archived[0].metadata_blob_id, journalBytes],
+          [archived[0].staged_blob_id, deletedBytes],
+        ] as const) {
+          const manifest = peerDriver.db
+            .prepare("SELECT manifest FROM resource_blobs WHERE id=?")
+            .pluck()
+            .get(blob) as string;
+          expect(JSON.parse(manifest).rootHash).toBe(blob);
+          expect(read(`tau-resource:${blob}`)).toEqual(bytes);
+        }
+      } finally {
+        peer.close();
+      }
     } finally {
       current.close();
     }
