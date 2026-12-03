@@ -1,0 +1,156 @@
+import type { RendererSyncRegistry } from "@tau/plugins/provider-host";
+import {
+  assertContentWriteContext,
+  captureContentWriteContext,
+  type ContentWriteContext,
+} from "./content-write-context";
+
+type Stop = () => Promise<void>;
+export interface ReplicaBackgroundSource {
+  subscribe(check: () => void): Promise<() => void>;
+  connect(check: () => void): Promise<Stop | undefined>;
+}
+export interface ReplicaBackgroundLease {
+  readonly ready: Promise<void>;
+  readonly closed: boolean;
+  close(): Promise<void>;
+}
+
+/** 新作用域等待旧宿主排空；迟到准备的资源也由原作用域释放。 */
+export class MobileReplicaBackground {
+  private current: ReplicaBackgroundLease | undefined;
+  open(source: ReplicaBackgroundSource): ReplicaBackgroundLease {
+    const before = this.current?.close() ?? Promise.resolve();
+    let disposed = false;
+    let unsubscribe: (() => void) | undefined;
+    let disconnect: Stop | undefined;
+    let disconnecting: Promise<void> | undefined;
+    let closing: Promise<void> | undefined;
+    const errors: unknown[] = [];
+    const check = () => {
+      if (disposed) throw new Error("DATABASE_REPLACED: 同步后台作用域已释放");
+    };
+    const stopNotices = () => {
+      const stop = unsubscribe;
+      unsubscribe = undefined;
+      try {
+        stop?.();
+      } catch (error) {
+        errors.push(error);
+      }
+    };
+    const stopConnection = () => {
+      if (!disconnect) return Promise.resolve();
+      if (!disconnecting) {
+        try {
+          disconnecting = disconnect();
+        } catch (error) {
+          disconnecting = Promise.reject(error);
+        }
+        void disconnecting.catch(() => undefined);
+      }
+      return disconnecting;
+    };
+    const ready = (async () => {
+      await before;
+      check();
+      unsubscribe = await source.subscribe(check);
+      check();
+      disconnect = await source.connect(check);
+      check();
+    })();
+    void ready.catch(() => undefined);
+    const lease: ReplicaBackgroundLease = {
+      ready,
+      get closed() {
+        return disposed;
+      },
+      close: () => {
+        disposed = true;
+        stopNotices();
+        void stopConnection().catch(() => undefined);
+        closing ??= (async () => {
+          try {
+            await before;
+          } catch (error) {
+            errors.push(error);
+          }
+          await ready.catch(() => undefined);
+          stopNotices();
+          try {
+            await stopConnection();
+          } catch (error) {
+            errors.push(error);
+          }
+          if (errors.length)
+            throw new AggregateError(errors, "REPLICA_BACKGROUND_CLOSE_FAILED: 原同步会话尚未排空");
+          if (this.current === lease) this.current = undefined;
+        })();
+        return closing;
+      },
+    };
+    this.current = lease;
+    return lease;
+  }
+}
+
+const background = new MobileReplicaBackground();
+export function startMobileReplicaBackground(
+  database: string,
+  registry?: RendererSyncRegistry
+): ReplicaBackgroundLease {
+  let context: ContentWriteContext | undefined;
+  const lease = background.open({
+    async subscribe(check) {
+      context = await captureContentWriteContext(database);
+      check();
+      const { subscribeReplicaNotices } = await import("./replica-notices");
+      check();
+      assertContentWriteContext(context);
+      return subscribeReplicaNotices(context);
+    },
+    async connect(check) {
+      if (!registry) return;
+      if (!context) throw new Error("DATABASE_REPLACED: 同步后台尚未取得资料库上下文");
+      const current = context;
+      const active = () => {
+        check();
+        assertContentWriteContext(current);
+      };
+      const [
+        { restoreMobileReplicaRegistration },
+        { mobileReplicaRegistrations },
+        { bindMobileReplicaLifecycle },
+        { openMobileReplicaProvider },
+      ] = await Promise.all([
+        import("./replica-registration"),
+        import("./replica-registration-storage"),
+        import("./replica-host"),
+        import("../app/plugins/replica"),
+      ]);
+      active();
+      const host = await restoreMobileReplicaRegistration({
+        context: current,
+        registrations: mobileReplicaRegistrations,
+        check: active,
+        provider: (registration, signal) =>
+          openMobileReplicaProvider(registry, registration, signal, active),
+      });
+      if (!host) return;
+      try {
+        active();
+      } catch (error) {
+        await host.close();
+        throw error;
+      }
+      return bindMobileReplicaLifecycle(host);
+    },
+  });
+  void lease.ready.catch(error => {
+    if (!lease.closed)
+      console.warn("[replica] 同步后台暂未恢复，原资料与队列保留", {
+        errorName: error instanceof Error ? error.name : "Error",
+      });
+  });
+  return lease;
+}
