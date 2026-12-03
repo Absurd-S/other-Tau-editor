@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { DndProvider } from "react-dnd";
 import { HTML5Backend } from "react-dnd-html5-backend";
-import { Editor as SlateEditor, Node, Transforms } from "slate";
+import { Editor as SlateEditor, Node, Transforms, createEditor } from "slate";
 import { Editor, createEditorKit } from "@tau/editor";
 import { defineElement, defineExtension } from "@tau/editor/api";
 import underline, { unwrapUnderline, wrapUnderline } from "@tau/editor/extensions/underline";
@@ -18,6 +18,86 @@ import type { NodeTreeEditor } from "../withNodeTree";
 import { applyRemoteDocumentUpdate, holdRemoteDocumentUpdates } from "../remoteUpdates";
 
 describe("稳定节点文档与真实编辑器", () => {
+  it("宿主冲刷覆盖同文档全部字段视图，释放后的旧视图不能再交付输入", async () => {
+    const tree = new NodeTree(new Y.Doc({ gc: false }));
+    const catalog = await ElementContractCatalog.prepare([
+      {
+        owner: "example",
+        elements: [
+          defineElement({
+            type: "example.code",
+            dataVersion: 1,
+            kind: "block",
+            isVoid: true,
+            collaboration: { textFields: ["code"] },
+            render: () => null,
+          }),
+        ],
+      },
+    ]);
+    await tree.installContracts(catalog.dictionary, null);
+    tree.insertNode(
+      {
+        type: "example.code",
+        code: "A",
+        tauContract: catalog.current("example.code")!.id,
+        children: [],
+      },
+      null,
+      0,
+      null
+    );
+    const source = createNodeTreeDocument(tree, { versions: catalog, normalizeOnConnect: false });
+    const first = source.binding!.install(createEditor()) as NodeTreeEditor;
+    const second = source.binding!.install(createEditor()) as NodeTreeEditor;
+    source.binding!.connect(first);
+    source.binding!.connect(second);
+    let left = "甲",
+      right = "乙";
+    const attach = (editor: NodeTreeEditor, take: () => string) => {
+      const field = editor.openNodeTextField(editor.children[0] as import("slate").Element, "code");
+      field.registerInput!(() => {
+        const value = take();
+        if (!value) return;
+        const head = field.getSnapshot();
+        field.edit({ offset: head.value.length, remove: 0, text: value, revision: head.revision });
+      });
+    };
+    attach(first, () => {
+      const value = left;
+      left = "";
+      return value;
+    });
+    attach(second, () => {
+      const value = right;
+      right = "";
+      return value;
+    });
+    try {
+      source.flushInputs();
+      expect(tree.read()[0].code).toBe("A甲乙");
+      source.binding!.disconnect(first);
+      left = "不能再交付";
+      right = "丙";
+      source.flushInputs();
+      expect(tree.read()[0].code).toBe("A甲乙丙");
+      const replay = new NodeTree(new Y.Doc({ gc: false }));
+      try {
+        Y.applyUpdate(replay.doc, Y.encodeStateAsUpdate(tree.doc));
+        expect(replay.read()[0].code).toBe("A甲乙丙");
+      } finally {
+        replay.dispose();
+        replay.doc.destroy();
+      }
+    } finally {
+      source.binding!.disconnect(second);
+      first.disposeNodeTree();
+      second.disposeNodeTree();
+      tree.dispose();
+      tree.doc.destroy();
+    }
+  });
+
   it("多个视图组词期间先保留原输入结构，最后一个视图结束后合入远端且不重复应用", () => {
     const local = new Y.Doc({ gc: false }),
       remote = new Y.Doc({ gc: false });

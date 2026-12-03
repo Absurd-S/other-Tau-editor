@@ -4,6 +4,7 @@ import {
   captureContentWriteContext,
   type ContentWriteContext,
 } from "./content-write-context";
+import { closeBeforeLibraryReplacement } from "./database-runtime";
 
 type Stop = () => Promise<void>;
 export interface ReplicaBackgroundSource {
@@ -146,6 +147,15 @@ export function startMobileReplicaBackground(
       return bindMobileReplicaLifecycle(host);
     },
   });
+  const unregister = closeBeforeLibraryReplacement(database, async () => {
+    await lease.close();
+    unregister();
+  });
+  const close = lease.close;
+  lease.close = async () => {
+    await close();
+    unregister();
+  };
   void lease.ready.catch(error => {
     if (!lease.closed)
       console.warn("[replica] 同步后台暂未恢复，原资料与队列保留", {

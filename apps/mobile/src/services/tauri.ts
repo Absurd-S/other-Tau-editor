@@ -83,7 +83,7 @@ import { logPerf } from "../utils/perf";
 import { invalidateCalendarAfterMutation } from "../features/calendar/cache";
 import { notifyReminderSourceChanged, publishReminderChange } from "../features/reminders/changes";
 import type { ContextEntity, EntityContext, PendingRefBatch } from "../features/context/types";
-import { databaseReplacementState } from "./database-runtime";
+import { activeDatabase, libraryRequestsFenced, replaceLocalLibrary } from "./database-runtime";
 import {
   assertContentWriteContext,
   captureContentWriteContext,
@@ -95,14 +95,12 @@ import { trackLibraryRequest } from "./ipc-requests";
 const LIBRARY_INDEPENDENT_COMMANDS = new Set(["sync_check_versions", "resource_sync_refresh"]);
 
 // IPC 计时包装：诊断卡顿时看每条命令的真实耗时（连接复用前后对比也靠它）
-function trackedInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (
-    databaseReplacementState().active &&
-    cmd !== "set_active_database" &&
-    /^(create|update|delete|remove|insert|move|reorder|archive|restore|toggle|complete|set|clear|save|batch)_/.test(
-      cmd
-    )
-  )
+function trackedInvoke<T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+  replacementControl = false
+): Promise<T> {
+  if (libraryRequestsFenced() && !replacementControl && !LIBRARY_INDEPENDENT_COMMANDS.has(cmd))
     return Promise.reject(new Error("DATABASE_REPLACED: 当前库正在恢复"));
   const start = performance.now();
   const task = invoke<T>(cmd, args)
@@ -244,8 +242,16 @@ export function getActiveDatabaseSize() {
   return trackedInvoke<number>("get_active_database_size");
 }
 
-export function setActiveDatabase(name: string) {
-  return trackedInvoke<ActiveDatabaseResponse>("set_active_database", { name });
+export function setActiveDatabase(name: string, adopt: (result: ActiveDatabaseResponse) => void) {
+  return replaceLocalLibrary(activeDatabase(), async () => {
+    const result = await trackedInvoke<ActiveDatabaseResponse>(
+      "set_active_database",
+      { name },
+      true
+    );
+    adopt(result);
+    return result;
+  });
 }
 
 export function getCardsOverview(params: { page: number; pageSize: number; query?: string }) {
@@ -1044,7 +1050,9 @@ export function syncUploadDatabase(onProgress?: (progress: SyncProgress) => void
 }
 
 export function syncDownloadDatabase(onProgress?: (progress: SyncProgress) => void) {
-  return runDatabaseSync("sync_download_database", onProgress);
+  return replaceLocalLibrary(activeDatabase(), () =>
+    runDatabaseSync("sync_download_database", onProgress)
+  );
 }
 
 async function runDatabaseSync(
@@ -1054,9 +1062,11 @@ async function runDatabaseSync(
   const channel = new Channel<SyncProgress>();
   channel.onmessage = progress => onProgress?.(progress);
   try {
-    return await trackedInvoke<SyncActionResponse>(command, {
-      onProgress: channel,
-    });
+    return await trackedInvoke<SyncActionResponse>(
+      command,
+      { onProgress: channel },
+      command === "sync_download_database"
+    );
   } finally {
     channel.onmessage = () => undefined;
   }

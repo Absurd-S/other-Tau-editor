@@ -5,6 +5,7 @@ import { MobilePluginProvider } from "./plugins/PluginProvider";
 // AppShell：全局数据编排 + Provider 组装。导航/页面/浮层全部交给 router。
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useMemoizedFn } from "ahooks";
 import { DndProvider } from "react-dnd";
 import { HTML5Backend } from "react-dnd-html5-backend";
@@ -55,7 +56,7 @@ import { HomeScreen } from "./HomeScreen";
 import { StartupCodeFailure } from "./StartupFailure";
 import { writeLastSyncTime } from "../features/settings/sync/syncState";
 import { IncomingFileHost } from "../features/markdownImport/IncomingFileHost";
-import { replaceLocalLibrary, setActiveDatabase } from "../services/database-runtime";
+import { setActiveDatabase } from "../services/database-runtime";
 import { ReminderHost } from "../features/reminders/ReminderHost";
 import { FeedbackInboxHost } from "../features/settings/feedback/FeedbackInboxHost";
 import { UpgradePromptSheet } from "../features/upgradePrompt/UpgradePromptSheet";
@@ -298,7 +299,9 @@ function AppShellInner() {
 
   const handleSwitchDatabase = useMemoizedFn(async (name: string) => {
     try {
-      const result = await tauri.setActiveDatabase(name);
+      const result = await tauri.setActiveDatabase(name, result => {
+        flushSync(() => bootstrap.adoptDatabase(result));
+      });
       const databaseName = result.activeDatabase || name;
       await emitDatabaseChange({
         reason: "switch",
@@ -347,18 +350,16 @@ function AppShellInner() {
   });
 
   const handleSyncDownload = useMemoizedFn(async () => {
-    return replaceLocalLibrary(databaseName, async () => {
-      const result = await syncSettings.runSyncAction("syncDownloadDatabase");
-      writeLastSyncTime(result.databaseName, Date.now());
-      await emitDatabaseChange({
-        reason: "syncDownload",
-        databaseName: result.databaseName,
-        localVersion: result.localVersion,
-        remoteVersion: result.remoteVersion,
-        timestamp: Date.now(),
-      });
-      return result;
+    const result = await syncSettings.runSyncAction("syncDownloadDatabase");
+    writeLastSyncTime(result.databaseName, Date.now());
+    await emitDatabaseChange({
+      reason: "syncDownload",
+      databaseName: result.databaseName,
+      localVersion: result.localVersion,
+      remoteVersion: result.remoteVersion,
+      timestamp: Date.now(),
     });
+    return result;
   });
 
   const handleResourceSyncRefresh = useMemoizedFn(async () => {

@@ -11,6 +11,7 @@ import {
   activeDatabase,
   databaseReplacementState,
   subscribeDatabaseReplacement,
+  prepareLibraryReplacement,
 } from "../services/database-runtime";
 import { useMemoizedFn, useThrottleFn } from "ahooks";
 import type { Descendant } from "slate";
@@ -288,6 +289,21 @@ export function useEditContent(
       : await writeTail.current;
     return saved && !optionsRef.current?.checkpoint?.()?.dirty;
   });
+
+  useEffect(() => {
+    if (!contentId || contentId <= 0 || options?.saveMode === false) return;
+    return prepareLibraryReplacement(databaseName, async () => {
+      await optionsRef.current?.beforeSave?.();
+      if (!(await flushNow())) throw new Error("DATABASE_BUSY: 正文输入尚未保存，原会话已保留");
+      return () => {
+        if (
+          optionsRef.current?.checkpoint?.()?.dirty ||
+          JSON.stringify(latestContentRef.current) !== lastSavedSnapshotRef.current
+        )
+          throw new Error("DATABASE_BUSY: 准备切库期间正文继续输入，请重试");
+      };
+    });
+  }, [databaseName, contentId, options?.saveMode, flushNow]);
 
   const retryLastFailed = useMemoizedFn(async () => {
     cancelThrottledSave();

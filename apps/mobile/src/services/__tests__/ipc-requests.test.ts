@@ -12,8 +12,17 @@ import {
   prepareOperationPage,
   prepareOperationBackgroundPage,
   prepareContentHistory,
+  setActiveDatabase as switchDatabase,
+  articleDelete,
+  getContentDetail,
 } from "../tauri";
-import { setActiveDatabase, databaseReplacementState } from "../database-runtime";
+import {
+  setActiveDatabase,
+  activeDatabase,
+  databaseReplacementState,
+  prepareLibraryReplacement,
+  closeBeforeLibraryReplacement,
+} from "../database-runtime";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("../../utils/perf", () => ({ logPerf: vi.fn() }));
@@ -224,4 +233,151 @@ it("未观察正文准备回执的旧捕获配置拒绝启动规划，等待显�
       () => undefined
     )
   ).rejects.toThrow("REPLICA_CAPTURE_MIGRATION_REQUIRED");
+});
+
+it("普通切库先保存输入并排空旧请求，切换期间所有业务前缀命令均不能落入新库", async () => {
+  setActiveDatabase("switch-first");
+  let nativeDatabase = "switch-first";
+  const facts = new Map<string, string[]>([
+    [nativeDatabase, []],
+    ["switch-second", []],
+  ]);
+  const local = deferred(),
+    closing = deferred(),
+    entered = deferred();
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "set_active_database") {
+      nativeDatabase = String((args as { name: string }).name);
+      return { activeDatabase: nativeDatabase, created: false };
+    }
+    if (command === "todo_create_group") {
+      const database = nativeDatabase;
+      const title = (args as { payload: { title: string } }).payload.title;
+      if (title === "original") await local.promise;
+      facts.get(database)!.push(title);
+      return { title };
+    }
+    if (command === "sync_check_versions") return {};
+    throw new Error(`unexpected replacement boundary ${command}`);
+  });
+  let input = "saved-before-switch";
+  cleanups.push(
+    prepareLibraryReplacement("switch-first", async () => {
+      await todoCreateGroup({ title: input });
+      input = "";
+      return () => {
+        if (input) throw new Error("DATABASE_BUSY: newer input");
+      };
+    })
+  );
+  cleanups.push(
+    closeBeforeLibraryReplacement("switch-first", async () => {
+      entered.resolve();
+      await closing.promise;
+    })
+  );
+  const original = todoCreateGroup({ title: "original" });
+  let adoptedWhileFenced = false;
+  const switching = switchDatabase("switch-second", result => {
+    setActiveDatabase(result.activeDatabase);
+    adoptedWhileFenced = databaseReplacementState().active;
+  });
+  await entered.promise;
+  await expect(todoCreateGroup({ title: "must-not-write" })).rejects.toThrow("DATABASE_REPLACED");
+  await expect(articleDelete(3)).rejects.toThrow("DATABASE_REPLACED");
+  await expect(getContentDetail(7)).rejects.toThrow("DATABASE_REPLACED");
+  await expect(switchDatabase("another", () => {})).rejects.toThrow("DATABASE_BUSY");
+  await syncCheckVersions();
+  closing.resolve();
+  await flush();
+  expect(nativeDatabase).toBe("switch-first");
+  local.resolve();
+  await original;
+  await switching;
+  await todoCreateGroup({ title: "new-library-input" });
+  expect(adoptedWhileFenced).toBe(true);
+  expect(databaseReplacementState().active).toBe(false);
+  expect(facts.get("switch-first")).toEqual(["saved-before-switch", "original"]);
+  expect(facts.get("switch-second")).toEqual(["new-library-input"]);
+});
+
+it("准备期间新增输入时保留原上下文，复核通过后才允许切库", async () => {
+  setActiveDatabase("preflight-library");
+  const version = databaseReplacementState().version;
+  let input = "first",
+    saved = "",
+    nativeDatabase = activeDatabase();
+  const saving = deferred(),
+    entered = deferred();
+  cleanups.push(
+    prepareLibraryReplacement(nativeDatabase, async () => {
+      saved = input;
+      return () => {
+        if (saved !== input) throw new Error("DATABASE_BUSY: newer input");
+      };
+    })
+  );
+  cleanups.push(
+    prepareLibraryReplacement(nativeDatabase, async () => {
+      entered.resolve();
+      await saving.promise;
+      return () => {};
+    })
+  );
+  vi.mocked(invoke).mockImplementation(async (_command, args) => {
+    nativeDatabase = String((args as { name: string }).name);
+    return { activeDatabase: nativeDatabase, created: false };
+  });
+  const switching = switchDatabase("after-preflight", result =>
+    setActiveDatabase(result.activeDatabase)
+  );
+  const failure = expect(switching).rejects.toThrow("DATABASE_BUSY");
+  await entered.promise;
+  input = "continued-typing";
+  saving.resolve();
+  await failure;
+  expect([nativeDatabase, activeDatabase()]).toEqual(["preflight-library", "preflight-library"]);
+  expect(databaseReplacementState()).toEqual({ version, active: false });
+  expect([saved, input]).toEqual(["first", "continued-typing"]);
+  await switchDatabase("after-preflight", result => setActiveDatabase(result.activeDatabase));
+  expect([nativeDatabase, saved]).toEqual(["after-preflight", "continued-typing"]);
+});
+
+it("旧宿主关闭失败时不执行原生切库，重试沿原资料继续", async () => {
+  setActiveDatabase("closing-library");
+  let nativeDatabase = activeDatabase(),
+    failed = true;
+  cleanups.push(
+    closeBeforeLibraryReplacement(nativeDatabase, async () => {
+      if (failed) throw new Error("provider close failed");
+    })
+  );
+  vi.mocked(invoke).mockImplementation(async (_command, args) => {
+    nativeDatabase = String((args as { name: string }).name);
+    return { activeDatabase: nativeDatabase, created: false };
+  });
+  await expect(
+    switchDatabase("closed-next", result => setActiveDatabase(result.activeDatabase))
+  ).rejects.toThrow("provider close failed");
+  expect([nativeDatabase, activeDatabase()]).toEqual(["closing-library", "closing-library"]);
+  expect(databaseReplacementState().active).toBe(false);
+  failed = false;
+  await switchDatabase("closed-next", result => setActiveDatabase(result.activeDatabase));
+  expect(nativeDatabase).toBe("closed-next");
+});
+
+it("旧准备回调重复释放不能移除后继编辑会话的输入守护", async () => {
+  setActiveDatabase("preparation-owner");
+  const old = prepareLibraryReplacement(activeDatabase(), async () => () => {});
+  old();
+  cleanups.push(
+    prepareLibraryReplacement(activeDatabase(), async () => {
+      throw new Error("DATABASE_BUSY: pending successor input");
+    })
+  );
+  old();
+  await expect(
+    switchDatabase("other", result => setActiveDatabase(result.activeDatabase))
+  ).rejects.toThrow("pending successor input");
+  expect(activeDatabase()).toBe("preparation-owner");
 });

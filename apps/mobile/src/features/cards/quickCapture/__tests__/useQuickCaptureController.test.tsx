@@ -20,9 +20,10 @@ vi.mock("../../../../services/tauri", () => ({
   collabWriteCache: vi.fn(),
   collabNodeViews: vi.fn(),
   readContentState: vi.fn(),
+  collabCacheRecoveryRead: async () => false,
 }));
 vi.mock("../../../../hooks/useLocalContentDocument", () => ({ default: vi.fn() }));
-vi.mock("../../../../components/toast", () => ({ toast: { info: vi.fn() } }));
+vi.mock("../../../../components/toast", () => ({ toast: { info: vi.fn(), error: vi.fn() } }));
 const actualLocalDocument = await vi.importActual<
   typeof import("../../../../hooks/useLocalContentDocument")
 >("../../../../hooks/useLocalContentDocument");

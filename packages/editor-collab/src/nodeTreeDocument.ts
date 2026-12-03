@@ -50,7 +50,7 @@ const compositionHolds = new WeakMap<Editor, () => void>();
 export function createNodeTreeDocument(
   tree: NodeTree,
   options: NodeTreeDocumentOptions = {}
-): EditorDocument {
+): EditorDocument & { flushInputs(): void } {
   if (options.collaboration && options.collaboration.doc !== tree.doc)
     throw new Error("协作上下文属于另一份文档");
   if (options.history) tree.attachUndoManager(options.history);
@@ -78,14 +78,15 @@ export function createNodeTreeDocument(
     ? (collaborationEditors.get(options.collaboration) ?? new Set<NodeTreeEditor>())
     : new Set<NodeTreeEditor>();
   if (options.collaboration) collaborationEditors.set(options.collaboration, editors);
+  const flushInputs = () => {
+    for (const current of editors) current.flushNodeTreeInputs();
+  };
   const retainEditor = (editor: NodeTreeEditor) => {
     editors.add(editor);
-    if (options.collaboration)
-      options.collaboration.flushLocal = () => {
-        for (const current of editors) current.flushNodeTreeInputs();
-      };
+    if (options.collaboration) options.collaboration.flushLocal = flushInputs;
   };
   return {
+    flushInputs,
     lineage: JSON.stringify([
       "node-tree",
       options.lineage ?? tree.doc.guid,

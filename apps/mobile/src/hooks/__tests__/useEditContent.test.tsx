@@ -6,6 +6,13 @@ import { useEditContent } from "../useEditContent";
 import { ContentEditIssueText } from "../../components/ContentEditIssueText";
 import { mobileLocaleSource } from "../../services/i18n";
 import * as tauri from "../../services/tauri";
+import {
+  databaseReplacementState,
+  replaceLocalLibrary,
+  setActiveDatabase,
+} from "../../services/database-runtime";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: async () => "generation" }));
 
 vi.mock("../../services/tauri", () => ({
   getContentDetail: vi.fn(),
@@ -132,13 +139,67 @@ function createHookController(): HookController {
 
 describe("useEditContent", () => {
   beforeEach(() => {
+    setActiveDatabase("");
     vi.clearAllMocks();
     mobileLocaleSource.setLocale("zh-CN");
   });
 
   afterEach(() => {
+    setActiveDatabase("");
     document.body.innerHTML = "";
     mobileLocaleSource.setLocale("zh-CN");
+  });
+
+  it("切库前先冲刷字段输入，保存失败保留原会话，重试保存最新输入后才交付切库", async () => {
+    setActiveDatabase("editor-switch");
+    const version = databaseReplacementState().version;
+    let durable = createContent("原文"),
+      pendingField = "字段待确认输入",
+      fail = true;
+    vi.mocked(tauri.getContentDetail).mockImplementation(async () => createDetail(701, durable));
+    vi.mocked(tauri.updateContent).mockImplementation(async request => {
+      durable = structuredClone(request.content as Descendant[]);
+      return createDetail(701, durable);
+    });
+    const controller = createHookController();
+    try {
+      await controller.render(701);
+      await controller.rerender({
+        beforeSave: async () => {
+          if (pendingField) {
+            controller.latest()!.handleEditorContentChange(createContent(pendingField));
+            pendingField = "";
+          }
+          if (fail) throw new Error("cache unavailable");
+        },
+      });
+      await act(async () => {
+        await expect(
+          replaceLocalLibrary("editor-switch", async () => {
+            throw new Error("must not switch with unsaved input");
+          })
+        ).rejects.toThrow("cache unavailable");
+      });
+      expect(textFromContent(durable)).toBe("原文");
+      expect(databaseReplacementState()).toEqual({ version, active: false });
+      fail = false;
+      const installed: string[] = [];
+      await act(async () => {
+        await replaceLocalLibrary("editor-switch", async () => {
+          installed.push(textFromContent(durable));
+        });
+      });
+      expect(installed).toEqual(["字段待确认输入"]);
+      pendingField = "下次切库前继续输入";
+      await act(async () => {
+        await replaceLocalLibrary("editor-switch", async () => {
+          installed.push(textFromContent(durable));
+        });
+      });
+      expect(installed).toEqual(["字段待确认输入", "下次切库前继续输入"]);
+    } finally {
+      await controller.cleanup();
+    }
   });
 
   it("应在初始化时加载 content 详情", async () => {

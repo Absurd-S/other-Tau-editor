@@ -5,12 +5,42 @@ let activeName = "";
 const idle = { version: 0, active: false };
 const replacements = new Map<string, typeof idle>();
 const listeners = new Set<() => void>();
+type Preparation = () => Promise<(() => void) | void>;
+const preparations = new Map<string, Set<Preparation>>();
+const closures = new Map<string, Set<() => Promise<void>>>();
+const busySnapshots = new Map<string, typeof idle>();
+let replacing = false;
+let fenced = false;
 
 export const activeDatabase = () => activeName;
 export const setActiveDatabase = (name: string) => {
   activeName = name;
 };
-export const databaseReplacementState = (name = activeName) => replacements.get(name) ?? idle;
+export const databaseReplacementState = (name = activeName) => {
+  const current = replacements.get(name) ?? idle;
+  if (!fenced || current.active) return current;
+  let busy = busySnapshots.get(name);
+  if (!busy || busy.version !== current.version) {
+    busy = { version: current.version, active: true };
+    busySnapshots.set(name, busy);
+  }
+  return busy;
+};
+export const libraryRequestsFenced = () => fenced;
+
+function register<T>(entries: Map<string, Set<T>>, name: string, value: T) {
+  const set = entries.get(name) ?? new Set<T>();
+  set.add(value);
+  entries.set(name, set);
+  return () => {
+    set.delete(value);
+    if (!set.size && entries.get(name) === set) entries.delete(name);
+  };
+}
+export const prepareLibraryReplacement = (name: string, prepare: Preparation) =>
+  register(preparations, name, prepare);
+export const closeBeforeLibraryReplacement = (name: string, close: () => Promise<void>) =>
+  register(closures, name, close);
 export const subscribeDatabaseReplacement = (listener: () => void) => {
   listeners.add(listener);
   return () => {
@@ -23,7 +53,8 @@ export const databaseGeneration = (name = activeName) =>
 function beginDatabaseReplacement(name = activeName) {
   if (databaseReplacementState(name).active) throw new Error("当前资料库正在替换");
   const update = (active: boolean) => {
-    replacements.set(name, { version: databaseReplacementState(name).version + 1, active });
+    fenced = active;
+    replacements.set(name, { version: (replacements.get(name) ?? idle).version + 1, active });
     for (const listener of listeners) listener();
   };
   update(true);
@@ -31,11 +62,33 @@ function beginDatabaseReplacement(name = activeName) {
 }
 
 export async function replaceLocalLibrary<T>(name: string, action: () => Promise<T>): Promise<T> {
-  const finish = beginDatabaseReplacement(name);
+  if (replacing) throw new Error("DATABASE_BUSY: 资料库切换或恢复尚未完成");
+  replacing = true;
   try {
-    await settleLibraryRequests();
-    return await action();
+    const observed = [...(preparations.get(name) ?? [])];
+    const checks: Array<() => void> = [];
+    for (const prepare of observed) {
+      const check = await prepare();
+      if (check) checks.push(check);
+    }
+    const current = preparations.get(name) ?? new Set<Preparation>();
+    if ([...current].some(prepare => !observed.includes(prepare)))
+      throw new Error("DATABASE_BUSY: 编辑会话已变化，请重试");
+    if (activeName !== name) throw new Error("DATABASE_REPLACED: 准备期间活动资料库已变化");
+    for (const check of checks) check();
+    const finish = beginDatabaseReplacement(name);
+    try {
+      const stopped = await Promise.allSettled(
+        [...(closures.get(name) ?? [])].map(async stop => stop())
+      );
+      const failure = stopped.find(result => result.status === "rejected");
+      if (failure?.status === "rejected") throw failure.reason;
+      await settleLibraryRequests();
+      return await action();
+    } finally {
+      finish();
+    }
   } finally {
-    finish();
+    replacing = false;
   }
 }

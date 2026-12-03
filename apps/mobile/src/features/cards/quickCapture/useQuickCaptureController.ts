@@ -2,7 +2,7 @@
 // 清空即删卡。原先寄生在 AppShell 的约 300 行逻辑下沉至此。
 
 import { cardsTranslator } from "../i18n";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import { useMemoizedFn } from "ahooks";
 import type { EditorRef } from "@tau/editor";
@@ -25,6 +25,12 @@ import {
   writeQuickCaptureDraft,
 } from "../quickCaptureDraft";
 import { toast } from "../../../components/toast";
+import {
+  activeDatabase,
+  databaseReplacementState,
+  prepareLibraryReplacement,
+  subscribeDatabaseReplacement,
+} from "../../../services/database-runtime";
 
 const QUICK_CAPTURE_DEBOUNCE_MS = 600;
 
@@ -34,6 +40,10 @@ export type QuickCaptureControllerDeps = {
 };
 
 export function useQuickCaptureController(deps: QuickCaptureControllerDeps) {
+  const database = activeDatabase();
+  const replacement = useSyncExternalStore(subscribeDatabaseReplacement, () =>
+    databaseReplacementState(database)
+  );
   const [saving, setSaving] = useState(false);
   const [detail, setDetail] = useState<ContentDetailResponse>();
   const metadataRef = useRef<ContentDetailResponse | undefined>(undefined);
@@ -204,6 +214,20 @@ export function useQuickCaptureController(deps: QuickCaptureControllerDeps) {
     onChange: handleContentChange,
   });
 
+  useEffect(
+    () =>
+      prepareLibraryReplacement(database, async () => {
+        clearDebounceTimer();
+        if (!(await flushQueue()))
+          throw new Error("DATABASE_BUSY: 快速收集输入尚未保存，原草稿已保留");
+        return () => {
+          if (dirtyRef.current || localDocument?.checkpoint?.dirty)
+            throw new Error("DATABASE_BUSY: 准备切库期间快速收集继续输入，请重试");
+        };
+      }),
+    [database, flushQueue, clearDebounceTimer, localDocument]
+  );
+
   const handleClear = useMemoizedFn(async (): Promise<boolean> => {
     if (saving) return false;
     clearDebounceTimer();
@@ -278,11 +302,19 @@ export function useQuickCaptureController(deps: QuickCaptureControllerDeps) {
       saving,
       editorRef,
       document: localDocument,
-      readonly: !detail && (saving || cardIdRef.current !== null),
+      readonly: replacement.active || (!detail && (saving || cardIdRef.current !== null)),
       onContentChange: handleContentChange,
       onClear: handleClear,
       requestClose,
     }),
-    [saving, detail, localDocument, handleContentChange, handleClear, requestClose]
+    [
+      saving,
+      detail,
+      localDocument,
+      replacement.active,
+      handleContentChange,
+      handleClear,
+      requestClose,
+    ]
   );
 }

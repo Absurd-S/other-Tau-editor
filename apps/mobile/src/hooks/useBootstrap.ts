@@ -1,12 +1,20 @@
 import { useMemo, useState } from "react";
 import { useMemoizedFn } from "ahooks";
-import type { BootstrapResponse, DatabaseListResponse, SyncVersionResponse } from "../types";
+import type {
+  ActiveDatabaseResponse,
+  BootstrapResponse,
+  DatabaseListResponse,
+  SyncVersionResponse,
+} from "../types";
 import * as tauri from "../services/tauri";
 
 export function useBootstrap() {
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [databases, setDatabases] = useState<DatabaseListResponse | null>(null);
   const [versions, setVersions] = useState<SyncVersionResponse | null>(null);
+  const adoptDatabase = useMemoizedFn((result: ActiveDatabaseResponse) => {
+    setDatabases(current => current && { ...current, activeDatabase: result.activeDatabase });
+  });
 
   const refreshDatabases = useMemoizedFn(async () => {
     const result = await tauri.listDatabases();
@@ -43,7 +51,17 @@ export function useBootstrap() {
       refreshDatabases,
       refreshVersions,
       setVersions,
+      adoptDatabase,
     }),
-    [bootstrap, databases, versions, initialize, refreshDatabases, refreshVersions, setVersions]
+    [
+      bootstrap,
+      databases,
+      versions,
+      initialize,
+      refreshDatabases,
+      refreshVersions,
+      setVersions,
+      adoptDatabase,
+    ]
   );
 }

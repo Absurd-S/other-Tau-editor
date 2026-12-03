@@ -541,7 +541,7 @@ export default function useLocalContentDocument(options: {
       cancelled = true;
       const session = tree;
       if (!session) return;
-      retireLocalContent(retirementKey, async () => {
+      retireLocalContent(retirementKey, databaseName, async () => {
         await checkpoint?.settle();
         await flush();
         checkpoint?.dispose();
@@ -611,7 +611,10 @@ export default function useLocalContentDocument(options: {
         const resources = kit.registry.get(IResourceService);
         const document: LocalContentDocument = {
           ...source,
-          flush: loaded.flush,
+          flush: async () => {
+            source.flushInputs();
+            await loaded.flush();
+          },
           editHistory: loaded.history,
           checkpoint: loaded.checkpoint,
           prepareResource: path => {

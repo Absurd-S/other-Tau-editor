@@ -1,3 +1,5 @@
+import { prepareLibraryReplacement } from "./database-runtime";
+
 type Retirement = { finish(): Promise<void>; running?: Promise<void> };
 const pending = new Map<string, Set<Retirement>>();
 
@@ -18,11 +20,19 @@ function finish(key: string, entry: Retirement): Promise<void> {
 }
 
 /** 保存失败的会话继续持有输入；重新打开同一正文前先重试收尾。 */
-export function retireLocalContent(key: string, close: () => Promise<void>) {
+export function retireLocalContent(key: string, database: string, close: () => Promise<void>) {
   const entries = pending.get(key) ?? new Set<Retirement>();
   const entry = { finish: close };
   entries.add(entry);
   pending.set(key, entries);
+  const unregister = prepareLibraryReplacement(database, async () => {
+    await finish(key, entry);
+  });
+  const original = entry.finish;
+  entry.finish = async () => {
+    await original();
+    unregister();
+  };
   void finish(key, entry).catch(error => console.error("[local-content] close failed", error));
 }
 
