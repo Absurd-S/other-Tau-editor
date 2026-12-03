@@ -34,6 +34,7 @@ export function useChatSession(options: {
   const chat = useChatStore(state => state.chats[options.sessionId]);
   const [loadError, setLoadError] = useState<Error | null>(null);
   const [created, setCreated] = useState(!options.isNew);
+  const ready = !created || !!(chat?.databaseName === databaseName && chat.revision);
   // 会话建好前临时选的模型；建好后以会话状态里的为准
   const [override, setOverride] = useState<LLMUsageConfigV2 | null>(null);
   const model = chat?.model ?? override ?? defaultModel;
@@ -50,17 +51,33 @@ export function useChatSession(options: {
     setCreated(!options.isNew);
     setLoadError(null);
     if (options.isNew || !databaseName) return;
-    openChat(databaseName, options.sessionId, defaultModel).catch(error =>
+    let active = true;
+    const previous = useChatStore.getState().chats[options.sessionId]?.revision;
+    openChat(databaseName, options.sessionId, defaultModel).catch(error => {
+      if (!active) return;
+      const current = useChatStore.getState().chats[options.sessionId];
+      if (
+        current?.databaseName === databaseName &&
+        current.revision &&
+        current.revision !== previous
+      )
+        return;
       setLoadError(
         error instanceof Error ? error : new WorkspaceError("error.load", "对话读取失败")
-      )
-    );
+      );
+    });
+    return () => {
+      active = false;
+    };
     // 只在会话变化时读取一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [options.sessionId, options.isNew, databaseName]);
+  useEffect(() => {
+    if (chat?.databaseName === databaseName && chat.revision) setLoadError(null);
+  }, [databaseName, chat?.databaseName, chat?.revision]);
 
   const send = async (input: ChatInput | string) => {
-    if (!model || !databaseName) return;
+    if (!model || !databaseName || !ready) return;
     if (!created) {
       try {
         await createChat(databaseName, options.sessionId, model, options.domain);
@@ -88,6 +105,7 @@ export function useChatSession(options: {
     model,
     modelInfo,
     running: !!chat?.runId,
+    ready,
     loadError: loadError?.message ? loadError : null,
     thinking,
     send,

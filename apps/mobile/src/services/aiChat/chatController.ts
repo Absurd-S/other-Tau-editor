@@ -69,6 +69,7 @@ const capabilities = new Map<
 >();
 /** 用户添加的远程 MCP 只在对话或 MCP 管理页用到时才连接，读 Skill 目录不触发网络 */
 const customMcpSync = new Map<string, () => void>();
+const historyReads = new WeakMap<object, Map<string, symbol>>();
 
 function capabilitiesFor(databaseName: string, options: { connectCustomMcp?: boolean } = {}) {
   let entry = capabilities.get(databaseName);
@@ -141,26 +142,89 @@ function setChat(state: ChatState) {
   useChatStore.setState(store => ({ chats: { ...store.chats, [state.sessionId]: state } }));
 }
 
+async function refreshChatState(service: MobileAiService, before: ChatState, check: () => void) {
+  if (before.runId) return;
+  const owner = capabilities.get(before.databaseName);
+  if (!owner) return;
+  check();
+  const reads = historyReads.get(owner) ?? new Map<string, symbol>();
+  historyReads.set(owner, reads);
+  const receipt = Symbol();
+  reads.set(before.sessionId, receipt);
+  try {
+    const snapshot = await service.sessions.get({
+      databaseName: before.databaseName,
+      sessionId: before.sessionId,
+    });
+    check();
+    const current = useChatStore.getState().chats[before.sessionId];
+    if (
+      capabilities.get(before.databaseName) !== owner ||
+      reads.get(before.sessionId) !== receipt ||
+      !current ||
+      current.databaseName !== before.databaseName ||
+      current.runId ||
+      current.revision !== before.revision ||
+      current.messages !== before.messages ||
+      (current.revision === snapshot.revision && current.title === snapshot.row.title)
+    )
+      return;
+    const clientIds = new Map(
+      current.messages
+        .filter(message => message.piEntryIds?.[0] && message.clientId)
+        .map(message => [`${message.role}:${message.piEntryIds![0]}`, message.clientId])
+    );
+    useChatStore.getState().patch(before.sessionId, {
+      title: snapshot.row.title,
+      revision: snapshot.revision,
+      messages: snapshot.messages.map(message => {
+        const clientId =
+          message.piEntryIds?.[0] && clientIds.get(`${message.role}:${message.piEntryIds[0]}`);
+        return clientId ? { ...message, clientId } : message;
+      }),
+    });
+  } finally {
+    if (reads.get(before.sessionId) === receipt) reads.delete(before.sessionId);
+  }
+}
+
+/** 读取已打开会话，不创建宿主能力、运行或新的本机授权。 */
+export async function refreshChatLibrary(databaseName: string, check: () => void) {
+  check();
+  const owner = capabilities.get(databaseName);
+  if (!owner) return;
+  const { service } = await owner;
+  check();
+  if (capabilities.get(databaseName) !== owner) return;
+  await Promise.all(
+    Object.values(useChatStore.getState().chats)
+      .filter(chat => chat.databaseName === databaseName && !chat.runId)
+      .map(chat => refreshChatState(service, chat, check))
+  );
+}
+
 export async function openChat(databaseName: string, sessionId: string, model: AiModelRef | null) {
   const existing = useChatStore.getState().chats[sessionId];
-  if (existing?.runId) return existing;
+  if (existing?.databaseName === databaseName && existing.runId) return existing;
+  if (existing?.databaseName !== databaseName)
+    setChat({
+      sessionId,
+      databaseName,
+      title: "",
+      revision: "",
+      messages: [],
+      runId: null,
+      status: "idle",
+      approvals: [],
+      questions: [],
+      error: null,
+      model,
+    });
   const { service } = await capabilitiesFor(databaseName);
-  const snapshot = await service.sessions.get({ databaseName, sessionId });
-  const state: ChatState = {
-    sessionId,
-    databaseName,
-    title: snapshot.row.title,
-    revision: snapshot.revision,
-    messages: snapshot.messages,
-    runId: null,
-    status: "idle",
-    approvals: [],
-    questions: [],
-    error: null,
-    model: existing?.model ?? model,
-  };
-  setChat(state);
-  return state;
+  const current = useChatStore.getState().chats[sessionId];
+  if (current?.databaseName === databaseName)
+    await refreshChatState(service, current, () => undefined);
+  return useChatStore.getState().chats[sessionId];
 }
 
 /** 新对话：先在本机建会话目录行，id 由调用方生成以便立即进入页面 */
@@ -200,6 +264,11 @@ export function setChatModel(sessionId: string, model: AiModelRef) {
 async function follow(service: MobileAiService, state: ChatState, runId: string) {
   const { patch } = useChatStore.getState();
   const unsubscribe = service.runs.subscribe(runId, notification => {
+    const current = useChatStore.getState().chats[state.sessionId];
+    if (current?.databaseName !== state.databaseName || current.runId !== runId) {
+      if (notification.event.type !== "snapshot") unsubscribe();
+      return;
+    }
     if (notification.event.type === "snapshot") {
       const snapshot = notification.event.snapshot;
       patch(state.sessionId, {
@@ -225,16 +294,8 @@ async function follow(service: MobileAiService, state: ChatState, runId: string)
           ? toError(result.error)
           : null,
     });
-    void service.sessions
-      .get({ databaseName: state.databaseName, sessionId: state.sessionId })
-      .then(snapshot =>
-        patch(state.sessionId, {
-          messages: snapshot.messages,
-          revision: snapshot.revision,
-          title: snapshot.row.title,
-        })
-      )
-      .catch(() => undefined);
+    const settled = useChatStore.getState().chats[state.sessionId];
+    if (settled) void refreshChatState(service, settled, () => undefined).catch(() => undefined);
   });
 }
 

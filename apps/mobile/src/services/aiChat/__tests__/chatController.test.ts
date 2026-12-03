@@ -1,10 +1,11 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { Role } from "@tau/shared/chat-core";
+import { Role, type ChatSessionMessage } from "@tau/shared/chat-core";
 import {
   buildMessage,
   createChat,
   regenerateLast,
   releaseChatLibrary,
+  refreshChatLibrary,
   sendMessage,
   useChatStore,
 } from "../chatController";
@@ -14,6 +15,11 @@ const service = vi.hoisted(() => ({
   sessions: {
     create: vi.fn(async () => ({ row: { title: "已有对话" }, messages: [], revision: "r1" })),
     editHistory: vi.fn(async () => ({ revision: "r2" })),
+    get: vi.fn(async () => ({
+      row: { title: "已有对话" },
+      messages: [] as ChatSessionMessage[],
+      revision: "r1",
+    })),
   },
   runs: {
     start: vi.fn(async () => undefined),
@@ -28,9 +34,168 @@ vi.mock("../hostTools", () => ({
 beforeEach(async () => {
   await releaseChatLibrary("one.db");
   vi.clearAllMocks();
+  service.sessions.get
+    .mockReset()
+    .mockResolvedValue({ row: { title: "已有对话" }, messages: [], revision: "r1" });
   service.tools.list.mockReturnValue([]);
   useChatStore.setState({ chats: {} });
   await createChat("one.db", "chat-1", { providerId: "provider", modelId: "model" });
+});
+
+it("接收历史只更新持久投影，同一消息保留客户端身份及本机模型和交互状态", async () => {
+  const message = {
+    role: Role.User,
+    content: "原问题",
+    clientId: "local-ui",
+    piEntryIds: ["old-entry"],
+  };
+  useChatStore
+    .getState()
+    .patch("chat-1", { messages: [message], error: { code: "local", message: "本机状态" } });
+  const before = useChatStore.getState().chats["chat-1"];
+  service.sessions.get.mockResolvedValueOnce({
+    row: { title: "远端改名" },
+    revision: "received",
+    messages: [
+      { ...message, clientId: "pi:old-entry" },
+      { role: Role.Assistant, content: "收到的回答", piEntryIds: ["new-entry"] },
+    ],
+  });
+  await refreshChatLibrary("one.db", () => undefined);
+  const after = useChatStore.getState().chats["chat-1"];
+  expect(after.messages.map(item => [item.content, item.clientId])).toEqual([
+    ["原问题", "local-ui"],
+    ["收到的回答", undefined],
+  ]);
+  expect(after.title).toBe("远端改名");
+  expect(after.revision).toBe("received");
+  expect(after.model).toBe(before.model);
+  expect(after.error).toBe(before.error);
+  expect(after.approvals).toBe(before.approvals);
+  expect(after.questions).toBe(before.questions);
+  expect(service.runs.start).not.toHaveBeenCalled();
+  expect(service.sessions.editHistory).not.toHaveBeenCalled();
+});
+
+it.each(["older-first", "newer-first"])("开页和接收重叠读取时只采用后发请求（%s）", async order => {
+  const finish: Array<(value: Awaited<ReturnType<typeof service.sessions.get>>) => void> = [];
+  service.sessions.get.mockImplementation(
+    () =>
+      new Promise(resolve => {
+        finish.push(resolve);
+      })
+  );
+  const first = refreshChatLibrary("one.db", () => undefined);
+  await vi.waitFor(() => expect(finish).toHaveLength(1));
+  const second = refreshChatLibrary("one.db", () => undefined);
+  await vi.waitFor(() => expect(finish).toHaveLength(2));
+  const old = {
+    row: { title: "早先读取" },
+    revision: "older",
+    messages: [{ role: Role.User, content: "旧事实" }],
+  };
+  const fresh = {
+    row: { title: "后发读取" },
+    revision: "newer",
+    messages: [{ role: Role.User, content: "最新事实" }],
+  };
+  if (order === "older-first") {
+    finish[0](old);
+    await first;
+    expect(useChatStore.getState().chats["chat-1"].revision).toBe("r1");
+    finish[1](fresh);
+    await second;
+  } else {
+    finish[1](fresh);
+    await second;
+    finish[0](old);
+    await first;
+  }
+  expect(useChatStore.getState().chats["chat-1"].revision).toBe("newer");
+  expect(useChatStore.getState().chats["chat-1"].messages.map(message => message.content)).toEqual([
+    "最新事实",
+  ]);
+});
+
+it("本机开始准备发送后，迟到的接收读取不覆盖当前消息或运行", async () => {
+  let finish!: (value: Awaited<ReturnType<typeof service.sessions.get>>) => void;
+  service.sessions.get.mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        finish = resolve;
+      })
+  );
+  const reading = refreshChatLibrary("one.db", () => undefined);
+  await vi.waitFor(() => expect(service.sessions.get).toHaveBeenCalledOnce());
+  await sendMessage("chat-1", "本机待发输入");
+  const preparing = useChatStore.getState().chats["chat-1"];
+  expect(preparing.runId).not.toBeNull();
+  finish({
+    row: { title: "旧接收" },
+    messages: [{ role: Role.User, content: "迟到历史" }],
+    revision: "late",
+  });
+  await reading;
+  expect(useChatStore.getState().chats["chat-1"]).toBe(preparing);
+  service.sessions.get.mockClear();
+  await refreshChatLibrary("one.db", () => undefined);
+  expect(service.sessions.get).not.toHaveBeenCalled();
+});
+
+it("本机历史已修改或宿主已释放时，旧读取即使同会话编号也不能写回", async () => {
+  let finish!: (value: Awaited<ReturnType<typeof service.sessions.get>>) => void;
+  service.sessions.get.mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        finish = resolve;
+      })
+  );
+  const reading = refreshChatLibrary("one.db", () => undefined);
+  await vi.waitFor(() => expect(service.sessions.get).toHaveBeenCalledOnce());
+  useChatStore.getState().patch("chat-1", {
+    revision: "local-edit",
+    messages: [{ role: Role.User, content: "本机新版本" }],
+  });
+  const changed = useChatStore.getState().chats["chat-1"];
+  finish({ row: { title: "旧接收" }, messages: [], revision: "late" });
+  await reading;
+  expect(useChatStore.getState().chats["chat-1"]).toBe(changed);
+  service.sessions.get.mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        finish = resolve;
+      })
+  );
+  const releasedRead = refreshChatLibrary("one.db", () => undefined);
+  await vi.waitFor(() => expect(service.sessions.get).toHaveBeenCalledTimes(2));
+  await releaseChatLibrary("one.db");
+  finish({ row: { title: "已释放宿主" }, messages: [], revision: "released" });
+  await releasedRead;
+  expect(useChatStore.getState().chats["chat-1"]).toBe(changed);
+});
+
+it("停止接收作用域后拒绝迟到结果，其他库的会话不参与读取", async () => {
+  useChatStore.getState().patch("chat-1", { databaseName: "other.db" });
+  await refreshChatLibrary("one.db", () => undefined);
+  expect(service.sessions.get).not.toHaveBeenCalled();
+  useChatStore.getState().patch("chat-1", { databaseName: "one.db" });
+  let active = true;
+  let finish!: (value: Awaited<ReturnType<typeof service.sessions.get>>) => void;
+  service.sessions.get.mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        finish = resolve;
+      })
+  );
+  const reading = refreshChatLibrary("one.db", () => {
+    if (!active) throw new Error("scope expired");
+  });
+  await vi.waitFor(() => expect(service.sessions.get).toHaveBeenCalledOnce());
+  const before = useChatStore.getState().chats["chat-1"];
+  active = false;
+  finish({ row: { title: "失效接收" }, messages: [], revision: "expired" });
+  await expect(reading).rejects.toThrow("scope expired");
+  expect(useChatStore.getState().chats["chat-1"]).toBe(before);
 });
 
 it("每轮读取本库当前工具，插件新增和停用立即反映到聊天请求", async () => {

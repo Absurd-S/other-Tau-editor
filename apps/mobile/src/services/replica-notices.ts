@@ -3,10 +3,11 @@ import type { QueryClient } from "@tanstack/react-query";
 import { getQueryClient } from "../router/query/PageQueryProvider";
 import { publishReminderChange } from "../features/reminders/changes";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
+import { MOBILE_AI_ENABLED } from "../config/aiFeature";
 
 export async function subscribeReplicaCommits(
   context: ContentWriteContext,
-  changed: () => void
+  changed: (tables: readonly string[]) => void
 ): Promise<() => void> {
   let closed = false;
   const stop = await listen<unknown>("database:replica-committed", ({ payload }) => {
@@ -26,7 +27,7 @@ export async function subscribeReplicaCommits(
     } catch {
       return;
     }
-    changed();
+    changed(tables as string[]);
   });
   return () => {
     closed = true;
@@ -40,7 +41,8 @@ export async function subscribeReplicaNotices(
   client: QueryClient = getQueryClient()
 ): Promise<() => void> {
   let closed = false,
-    dirty = false;
+    dirty = false,
+    chatsDirty = true;
   let task: Promise<void> | undefined;
   const active = () => {
     if (closed) return false;
@@ -58,17 +60,32 @@ export async function subscribeReplicaNotices(
       .then(async () => {
         while (dirty && active()) {
           dirty = false;
+          const chats = chatsDirty;
+          chatsDirty = false;
           await client.invalidateQueries({ refetchType: "active" }, { cancelRefetch: false });
+          if (chats && MOBILE_AI_ENABLED && active()) {
+            const { refreshChatLibrary } = await import("./aiChat/chatController");
+            if (active())
+              await refreshChatLibrary(context.database, () => {
+                if (!active()) throw new Error("DATABASE_REPLACED: 对话接收作用域已失效");
+              });
+          }
           if (active()) publishReminderChange();
         }
       })
-      .catch(error => console.warn("[replica] 增量已提交，查询刷新暂未完成", error))
+      .catch(error => {
+        if (active()) console.warn("[replica] 增量已提交，查询刷新暂未完成", error);
+      })
       .finally(() => {
         task = undefined;
         if (dirty && active()) refresh();
       });
   };
-  const stop = await subscribeReplicaCommits(context, refresh);
+  const stop = await subscribeReplicaCommits(context, tables => {
+    if (tables.some(table => table === "chat_session" || table === "chat_session_records"))
+      chatsDirty = true;
+    refresh();
+  });
   refresh();
   return () => {
     closed = true;

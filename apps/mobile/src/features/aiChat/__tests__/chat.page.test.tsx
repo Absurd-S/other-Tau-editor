@@ -8,16 +8,31 @@ import { conversationT } from "../conversation.binding";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { Role } from "@tau/shared/chat-core";
+import { QueryClient } from "@tanstack/react-query";
 import { PageHost, RouterProvider, getNavigator } from "../../../router";
 import { PageQueryProvider } from "../../../router/query/PageQueryProvider";
 import { AppContext, type AppContextValue } from "../../../app/AppContext";
 import { useChatStore, type ChatState } from "../../../services/aiChat/chatController";
 import type { SettingCompat } from "../../../types";
+import { subscribeReplicaNotices } from "../../../services/replica-notices";
+import { setActiveDatabase } from "../../../services/database-runtime";
 import "../../cards/pages/home.page";
 import "../pages/aiChat.page";
 import "../pages/aiChatHistory.page";
 
 type Listener = (notification: unknown) => void;
+const replica = vi.hoisted(() => ({
+  deliver: undefined as ((event: { payload: unknown }) => void) | undefined,
+}));
+vi.mock("@tauri-apps/api/event", async importOriginal => ({
+  ...(await importOriginal<object>()),
+  listen: async (name: string, listener: (event: { payload: unknown }) => void) => {
+    if (name === "database:replica-committed") replica.deliver = listener;
+    return () => {
+      if (replica.deliver === listener) replica.deliver = undefined;
+    };
+  },
+}));
 const service = vi.hoisted(() => {
   const listeners = new Map<string, Listener>();
   const skills = {
@@ -217,6 +232,125 @@ it("未给对话分配模型：显示引导并可去设置", async () => {
   await open("aiChat", { sessionId: "s1", isNew: "1" });
   await waitFor(() => text().includes("先接一个 AI 服务"));
   expect(text()).toContain("选择对话模型");
+});
+
+it("文件接收通知原位刷新PDF对话，保留输入框、草稿、选区和本机模型", async () => {
+  setting = makeSetting(true);
+  setActiveDatabase("data.db");
+  const old = {
+    role: Role.User,
+    content: "PDF原问题",
+    clientId: "local-question",
+    piEntryIds: ["old-question"],
+  };
+  service.sessions.get.mockResolvedValue(session("received-pdf", [old], "PDF原对话"));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let stop: () => void = () => undefined;
+  try {
+    mount();
+    await open("aiChat", { sessionId: "received-pdf" });
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().chats["received-pdf"]?.title).toBe("PDF原对话")
+    );
+    type("尚未发送的本机草稿");
+    const page = activePage(),
+      textarea = page.querySelector("textarea")!;
+    act(() => {
+      textarea.focus();
+      textarea.setSelectionRange(2, 5);
+    });
+    const model = useChatStore.getState().chats["received-pdf"].model;
+    await act(async () => {
+      stop = await subscribeReplicaNotices(
+        { database: "data.db", generation: "generation", version: 0 },
+        client
+      );
+    });
+    await vi.waitFor(() =>
+      expect(service.sessions.get.mock.calls.length).toBeGreaterThanOrEqual(2)
+    );
+    service.sessions.get.mockResolvedValue({
+      ...session(
+        "received-pdf",
+        [
+          { ...old, clientId: "pi:old-question" },
+          { ...assistantText("远端PDF回答"), piEntryIds: ["remote-answer"] },
+        ],
+        "PDF收到的标题"
+      ),
+      revision: "received",
+    });
+    await act(async () => {
+      replica.deliver?.({
+        payload: { database: "data.db", generation: "generation", tables: ["chat_session"] },
+      });
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().chats["received-pdf"].revision).toBe("received")
+      );
+    });
+    expect(activePage()).toBe(page);
+    expect(activePage().querySelector("textarea")).toBe(textarea);
+    expect(textarea.value).toBe("尚未发送的本机草稿");
+    expect([textarea.selectionStart, textarea.selectionEnd]).toEqual([2, 5]);
+    expect(document.activeElement).toBe(textarea);
+    expect(text()).toContain("远端PDF回答");
+    expect(useChatStore.getState().chats["received-pdf"].messages[0].clientId).toBe(
+      "local-question"
+    );
+    expect(useChatStore.getState().chats["received-pdf"].model).toBe(model);
+    expect(service.runs.start).not.toHaveBeenCalled();
+    expect(service.sessions.patch).not.toHaveBeenCalled();
+  } finally {
+    stop();
+    client.clear();
+    setActiveDatabase("");
+  }
+});
+
+it("先打开尚缺文件的PDF对话，材料到齐通知后在原页面恢复可用", async () => {
+  setting = makeSetting(true);
+  setActiveDatabase("data.db");
+  service.sessions.get.mockRejectedValueOnce(new Error("SDK 文件尚未收到"));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let stop: () => void = () => undefined;
+  try {
+    await act(async () => {
+      stop = await subscribeReplicaNotices(
+        { database: "data.db", generation: "generation", version: 0 },
+        client
+      );
+    });
+    mount();
+    await open("aiChat", { sessionId: "pending-pdf" });
+    await vi.waitFor(() => expect(activePage().querySelector('[role="alert"]')).not.toBeNull());
+    const page = activePage(),
+      textarea = page.querySelector("textarea")!;
+    type("等待原件时写下的草稿");
+    const sendButton = pressable(workspaceT("composer.send")) as HTMLButtonElement;
+    expect(sendButton.disabled).toBe(true);
+    service.sessions.get.mockResolvedValue(
+      session("pending-pdf", [{ role: Role.User, content: "已到齐的PDF历史" }], "已接收PDF对话")
+    );
+    await act(async () => {
+      replica.deliver?.({
+        payload: { database: "data.db", generation: "generation", tables: ["chat_session"] },
+      });
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().chats["pending-pdf"]?.revision).toBe("r1")
+      );
+    });
+    expect(activePage()).toBe(page);
+    expect(activePage().querySelector("textarea")).toBe(textarea);
+    expect(sendButton.disabled).toBe(false);
+    expect(textarea.value).toBe("等待原件时写下的草稿");
+    expect(activePage().querySelector('[role="alert"]')).toBeNull();
+    expect(text()).toContain("已到齐的PDF历史");
+    expect(service.runs.start).not.toHaveBeenCalled();
+  } finally {
+    stop();
+    client.clear();
+    setActiveDatabase("");
+  }
 });
 
 it("新对话：首条消息才建会话，命名标题，流式回答后收尾", async () => {

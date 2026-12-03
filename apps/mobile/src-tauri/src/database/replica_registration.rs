@@ -2,7 +2,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use tauri::{AppHandle, WebviewWindow};
+use tauri::{AppHandle, Emitter, WebviewWindow};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -297,11 +297,20 @@ pub async fn replica_pdf_sessions(
         if db.database_name() != payload.scope.database {
             return Err("DATABASE_REPLACED: 原 PDF 对话资料库已切换".into());
         }
-        super::pdf_session_preparation::prepare(
+        let reply = super::pdf_session_preparation::prepare(
             &db,
             &crate::setting::resolve_app_dir(&app)?,
             &payload,
-        )
+        )?;
+        if reply.get("applied").and_then(Value::as_bool) == Some(true) {
+            if let Err(error) = app.emit(
+                "database:replica-committed",
+                json!({"database":payload.scope.database,"generation":payload.scope.generation,"tables":["chat_session"]}),
+            ) {
+                eprintln!("PDF 对话文件已接收，发送查询通知失败: {error}");
+            }
+        }
+        Ok(reply)
     })
     .await
     .map_err(|_| "PDF 对话准备中断，原文件保留".to_string())?
