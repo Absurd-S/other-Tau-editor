@@ -22,6 +22,7 @@ const PAGE: &str =
 pub(crate) struct SessionRequest {
     pub scope: RegistrationScope,
     source: String,
+    capture: Option<super::capture::CaptureConfiguration>,
     request: Action,
 }
 #[derive(Deserialize)]
@@ -81,7 +82,33 @@ struct Snapshot {
     revision: String,
 }
 fn guard(db: &Connection, root: &Path, request: &SessionRequest) -> Result<(), String> {
-    if preparation_source(db, &request.scope.generation)? != request.source {
+    let source = if let Some(configuration) = &request.capture {
+        super::capture::verify_configuration(db, configuration)?;
+        if configuration.generation != request.scope.generation
+            || ![
+                "chat_session",
+                "chat_session_records",
+                "resource_blobs",
+                "resource_local_files",
+            ]
+            .iter()
+            .all(|name| configuration.tables.iter().any(|table| table == name))
+            || !super::capture::replica_writes_allowed(
+                db,
+                &[
+                    "chat_session_records",
+                    "resource_blobs",
+                    "resource_local_files",
+                ],
+            )?
+        {
+            return Err("PDF 对话原件尚未接入当前捕获范围，原文件和队列保留".into());
+        }
+        configuration.source_id.clone()
+    } else {
+        preparation_source(db, &request.scope.generation)?
+    };
+    if source != request.source {
         return Err("PDF 对话来源已变化，原文件和队列保留".into());
     }
     if (Store {
@@ -252,6 +279,26 @@ pub(crate) fn prepare(
         | Action::Commit { id, revision, .. } => (id, Some(revision)),
         Action::Page { .. } => unreachable!(),
     };
+    if matches!(&request.request, Action::Begin { .. }) && request.capture.is_some() {
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
+            .map_err(|e| e.to_string())?;
+        guard(&tx, root, request)?;
+        let (name, _) = row(&tx, request, id)?;
+        let path = store::session_dir(root, &request.scope.database)?.join(name);
+        if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM chat_session_records WHERE session_id=?1)",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())?
+        {
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(Json::Null);
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
     let snapshot = snapshot(db, root, request, id)?;
     if expected.is_some_and(|v| v != &snapshot.revision) {
         return Err("PDF 对话准备见证已过期，请重试；原文件保留".into());

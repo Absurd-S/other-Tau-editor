@@ -23,6 +23,7 @@ import {
   type PdfAnnotationPreparation,
 } from "@tau/database-replication/main/pdf-annotations";
 import { setImmediate } from "node:timers/promises";
+import { replicaDatabaseProfile } from "./managed";
 
 function preparationCheck(db: Database.Database, source: string, scope: () => void) {
   return () => {
@@ -54,11 +55,43 @@ export async function prepareLegacyPdfSessionLogs(
   db: Database.Database,
   input: Parameters<typeof prepareReplicaFileSource>[1] & { readonly source: string }
 ): Promise<{ prepared: number }> {
+  return preparePdfSessionLogs(db, {
+    ...input,
+    check: preparationCheck(db, input.source, input.check),
+  });
+}
+
+export function capturePdfSessionLogs(
+  db: Database.Database,
+  input: Parameters<typeof prepareLegacyPdfSessionLogs>[1],
+  cache: Map<string, string>
+): Promise<{ prepared: number }> {
+  const profile = replicaDatabaseProfile(db);
+  if (!profile?.tables.some(table => table.name === "chat_session_records"))
+    throw new Error("PDF 对话原件尚未接入当前捕获范围，原文件保留");
+  const check = () => {
+    input.check();
+    if (
+      !db.open ||
+      replicaDatabaseProfile(db) !== profile ||
+      db.prepare("SELECT source_id FROM library_identity WHERE id=1").pluck().get() !== input.source
+    )
+      throw new Error("PDF 对话所属捕获会话已变化，原文件保留");
+  };
+  return preparePdfSessionLogs(db, { ...input, check }, cache);
+}
+
+async function preparePdfSessionLogs(
+  db: Database.Database,
+  input: Parameters<typeof prepareLegacyPdfSessionLogs>[1],
+  cache?: Map<string, string>
+): Promise<{ prepared: number }> {
   if (db.inTransaction) throw new Error("会话文件准备不能持有业务写锁");
   const directory = chatSessionDirOfDb(db);
   if (!directory) throw new Error("会话文件所属库没有持久目录");
-  const check = preparationCheck(db, input.source, input.check);
+  const check = input.check;
   const rows = new RecoveryRowStore(db, input.source, new Set(["chat_session"]));
+  const seen = new Set<string>();
   let after: string | null = null,
     prepared = 0;
   while (true) {
@@ -69,7 +102,10 @@ export async function prepareLegacyPdfSessionLogs(
       invalid: number;
       orphan: number;
     }[];
-    if (!page.length) return { prepared };
+    if (!page.length) {
+      for (const id of cache?.keys() ?? []) if (!seen.has(id)) cache?.delete(id);
+      return { prepared };
+    }
     for (const row of page) {
       check();
       if (row.invalid || row.orphan) throw new Error("PDF会话来源或拥有者无效，原资料保留");
@@ -77,8 +113,9 @@ export async function prepareLegacyPdfSessionLogs(
         new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
       const id = decode(row.id),
         path = resolveSessionFile(directory, decode(row.file));
+      seen.add(id);
       const ref = { table: "chat_session", key: [id] };
-      const { fingerprint, original } = db.transaction(() => {
+      const fingerprint = db.transaction(() => {
         check();
         const current = db
           .prepare(
@@ -88,13 +125,30 @@ export async function prepareLegacyPdfSessionLogs(
           .get(id);
         if (!(current instanceof Uint8Array) || !Buffer.from(current).equals(row.file))
           throw new Error("会话目录已变化，请重试");
-        return {
-          fingerprint: rows.fingerprint(ref),
-          original: db
-            .prepare("SELECT id,material FROM chat_session_records WHERE session_id=?")
-            .all(id) as { id: string; material: string }[],
-        };
+        return rows.fingerprint(ref);
       })();
+      let observed: BigIntStats;
+      try {
+        observed = lstatSync(path, { bigint: true });
+      } catch (error) {
+        if (
+          cache &&
+          (error as NodeJS.ErrnoException).code === "ENOENT" &&
+          db.prepare("SELECT 1 FROM chat_session_records WHERE session_id=? LIMIT 1").get(id)
+        ) {
+          after = id;
+          continue;
+        }
+        throw error;
+      }
+      const stamp = fingerprint + ":" + fileFingerprint(observed);
+      if (cache?.get(id) === stamp) {
+        after = id;
+        continue;
+      }
+      const original = db
+        .prepare("SELECT id,material FROM chat_session_records WHERE session_id=?")
+        .all(id) as { id: string; material: string }[];
       const before = Object.fromEntries(
         original.map(record => [record.id, JSON.parse(record.material)])
       );
@@ -162,6 +216,7 @@ export async function prepareLegacyPdfSessionLogs(
         return count;
       })();
       prepared += inserted;
+      cache?.set(id, fingerprint + ":" + witness);
       after = id;
       await setImmediate();
     }

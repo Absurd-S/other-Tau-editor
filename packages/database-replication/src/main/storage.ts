@@ -61,13 +61,12 @@ export function mainReplicaCaptureTables(
       .filter(([name, policy]) => !metadata.has(name) && (policy.scope ?? "fact") !== "local")
       .map(([name]) => name)
   );
+  if (policies.resource_blobs && (policies.resource_blobs.scope ?? "fact") === "fact")
+    tables.add("resource_local_files");
   if (mainReplicaStorageTypes(policies).includes("content"))
     for (const name of [
       "collaboration_bindings",
       "content_document_intents",
-      "content_document_intent_log",
-      "content_document_initial_states",
-      "content_document_projection_receipts",
       "content_document_cache_receipts",
       "content_document_history_receipts",
       "task_assistant_content_pin",

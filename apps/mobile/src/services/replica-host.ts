@@ -8,6 +8,7 @@ import type { WorkerReplicaOptions } from "./replica-worker/protocol";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { MobileReplicaResources } from "./replica-resources";
 import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
+import { mobilePdfSessionCapture } from "./replica-session-preparation";
 
 type MobileReplicaProvider = ReplicaObjectProvider & { close?(): Promise<void> };
 export interface MobileReplicaRegistration {
@@ -149,12 +150,21 @@ export class MobileReplicaHost {
               this.transport
             )
           : undefined;
+        const captureSessions = worker.endpoint.profile.tables.some(
+          table => table.name === "chat_session_records"
+        )
+          ? mobilePdfSessionCapture(this.registration.scope, check, this.transport)
+          : undefined;
         const sync = new AutomaticReplicaSync(
           worker.endpoint,
           provider,
           this.registration.schemaRevision,
           this.registration.pollMilliseconds ?? 1000,
-          resources && (() => resources.sync())
+          resources &&
+            (async () => {
+              await captureSessions?.();
+              return resources.sync();
+            })
         );
         const unsubscribe = sync.onStatus(status => {
           if (!controller.signal.aborted && this.wanted && generation === this.generation)

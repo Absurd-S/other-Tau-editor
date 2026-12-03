@@ -24,7 +24,7 @@ import {
 } from "../../main/modules/content-runtime/library-history";
 import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
 import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
-import { nativeResourcePort } from "./native-resource-port";
+import { nativeCaptureTail, nativeResourcePort } from "./native-resource-port";
 import { prepareLibraryContentResources } from "../../../../mobile/src/services/library-content-resources";
 import {
   ContentSaveSnapshot,
@@ -39,14 +39,26 @@ import { noteValidationPolicies } from "../../main/modules/database-replication/
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { readSessionLog } from "@tau/collaboration/replication";
-import { resourceReferenceId } from "@tau/db-schema/replication";
+import {
+  compileReplicationProfile,
+  decodeReplicaEvent,
+  replicaMetadataPolicies,
+  resourceReferenceId,
+} from "@tau/db-schema/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { mobilePdfSessionCapture } from "../../../../mobile/src/services/replica-session-preparation";
+import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
+import { CapturedSourcePlanner } from "@tau/database-replication/captured-source";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 
 const hash = (value: Uint8Array | string) => createHash("sha256").update(value).digest("hex");
 it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后继分支只追加记录", async () => {
   const directory = resolve("../../output/replica-business/mobile-pdf-annotation", randomUUID()),
-    file = join(directory, "main.db"),
+    file = join(directory, "library.db"),
     capture = join(directory, "resources", "original.png"),
     bytes = Buffer.from([137, 80, 78, 71, 0, 255, 128]),
     pdfPath = join(directory, "resources", "original.pdf"),
@@ -359,6 +371,191 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       await expect(requestMobileReplicaRegistration(input)).rejects.toThrow("尾部未完成");
       expect(materials()).toEqual(validRecords);
       expect(readFileSync(sessionPath)).toEqual(Buffer.concat([valid, Buffer.from('{"type":')]));
+      writeFileSync(sessionPath, valid);
+      const owner = new Database(file, { readonly: true });
+      const livePolicies = input.policies(readReplicationCatalog(owner));
+      const profile = await compileReplicationProfile(
+        readReplicationCatalog(owner),
+        { ...livePolicies, ...replicaMetadataPolicies },
+        async bytes => hash(bytes)
+      );
+      owner.close();
+      const limits = { maxBytes: 16 * 1024 * 1024, maxMutations: 100000, maxDependencies: 100000 };
+      const configuration = {
+        sourceId: "library",
+        generation: "generation",
+        epoch: "live",
+        actor: "mobile",
+        profileHash: profile.hash,
+        tables: mainReplicaCaptureTables(livePolicies),
+      };
+      const scope = { database: "library", configuration };
+      await prepareReplicaBootstrap(
+        { configuration, policies: livePolicies, codecs: desktopReplicaCodecs },
+        {
+          check: () => undefined,
+          observe: async () => {
+            const value = await port.request<
+              { status: "ready" } | { status: "snapshot"; stamp: string; image: string }
+            >({ action: "bootstrapObserve", scope });
+            return value.status === "ready"
+              ? value
+              : { ...value, image: Buffer.from(value.image, "base64") };
+          },
+          createDriver: async image => new ReplicaDriver({}, Buffer.from(image)),
+          commit: input =>
+            port.request({
+              action: "bootstrapCommit",
+              scope,
+              ...input,
+              bytes: Buffer.from(input.bytes).toString("base64"),
+            }),
+        }
+      );
+      const created = await port.request<{ revision: string; row: { sessionFile: string } }>({
+        action: "aiSession",
+        method: "create",
+        input: {
+          id: "live-pdf",
+          scope: "pdf-chat",
+          domainRef: "7",
+          header: {
+            type: "session",
+            version: 3,
+            id: "live-pdf",
+            timestamp: "2026-12-03T00:00:00Z",
+            cwd: "",
+          },
+        },
+      });
+      await port.request({
+        action: "aiSession",
+        method: "commit",
+        input: {
+          sessionId: "live-pdf",
+          operationId: "live-input",
+          expectedRevision: created.revision,
+          entries: [
+            {
+              type: "message",
+              id: "live-entry",
+              parentId: null,
+              timestamp: "2026-12-03T00:00:01Z",
+              message: { role: "user", content: "原生实际追加" },
+            },
+          ],
+        },
+      });
+      const livePath = join(directory, "sessions/library", created.row.sessionFile),
+        liveBytes = readFileSync(livePath);
+      const captureLive = mobilePdfSessionCapture(
+        { database: "library", configuration },
+        () => undefined,
+        input.transport
+      );
+      await port.request({
+        action: "unmanaged",
+        sql: "CREATE TEMP TRIGGER reject_live_session BEFORE INSERT ON chat_session_records WHEN NEW.session_id='live-pdf' BEGIN SELECT RAISE(ABORT,'live material failure');END",
+      });
+      await expect(captureLive()).rejects.toThrow("live material failure");
+      expect(readFileSync(livePath)).toEqual(liveBytes);
+      expect(
+        current.prepare("SELECT id FROM chat_session_records WHERE session_id='live-pdf'").all()
+      ).toEqual([]);
+      const queued = current
+        .prepare("SELECT * FROM replica_capture_parts ORDER BY batch_id,part")
+        .all() as { batch_id: number; part: number }[];
+      expect(queued.length).toBeGreaterThan(0);
+      await expect(
+        mobilePdfSessionCapture(
+          { database: "library", configuration: { ...configuration, actor: "stale" } },
+          () => undefined,
+          input.transport
+        )()
+      ).rejects.toThrow("CONFLICT");
+      expect(
+        current.prepare("SELECT * FROM replica_capture_parts ORDER BY batch_id,part").all()
+      ).toEqual(queued);
+      await port.request({ action: "unmanaged", sql: "DROP TRIGGER reject_live_session" });
+      expect(await captureLive()).toBeGreaterThan(0);
+      const liveLog = readSessionLog(
+        Object.fromEntries(
+          (
+            current
+              .prepare("SELECT id,material FROM chat_session_records WHERE session_id='live-pdf'")
+              .all() as { id: string; material: string }[]
+          ).map(row => [row.id, JSON.parse(row.material)])
+        )
+      );
+      const liveLines = liveBytes.toString().split("\n").filter(Boolean);
+      for (const record of Object.values(liveLog)) {
+        const expected =
+          record.kind === "original"
+            ? liveBytes
+            : Buffer.from(record.kind === "header" ? liveLines[0] : liveLines[1]);
+        expect(read(record.blob)).toEqual(expected);
+      }
+      const indexed = materials(),
+        queue = current
+          .prepare("SELECT * FROM replica_capture_parts ORDER BY batch_id,part")
+          .all() as { batch_id: number; part: number }[];
+      for (const part of queued)
+        expect(queue.find(row => row.batch_id === part.batch_id && row.part === part.part)).toEqual(
+          part
+        );
+      expect(await captureLive()).toBe(0);
+      expect(materials()).toEqual(indexed);
+      expect(
+        current.prepare("SELECT * FROM replica_capture_parts ORDER BY batch_id,part").all()
+      ).toEqual(queue);
+      const planner = new CapturedSourcePlanner(
+        {
+          check: () => undefined,
+          observe: () => port.request({ action: "observe", scope }),
+          tail: input => nativeCaptureTail(port, configuration, input),
+          snapshot: async () => {
+            const value = await port.request<{ stamp: string; image: string }>({
+              action: "snapshot",
+            });
+            return { ...value, image: Buffer.from(value.image, "base64") };
+          },
+          inverse: async receipt =>
+            Buffer.from(
+              await port.request<string>({ action: "inverse", scope, receipt }),
+              "base64"
+            ),
+          commit: input =>
+            port.request({
+              action: "convert",
+              scope,
+              ...input,
+              bytes: Buffer.from(input.bytes).toString("base64"),
+            }),
+        },
+        {
+          configuration,
+          policies: livePolicies,
+          codecs: desktopReplicaCodecs,
+          createDriver: bytes => new ReplicaDriver({}, Buffer.from(bytes)),
+        }
+      );
+      try {
+        for (;;) {
+          const result = await planner.convert();
+          if (result.status === "idle" || (result.status === "committed" && !result.pending)) break;
+        }
+      } finally {
+        await planner.close();
+      }
+      const events = current
+        .prepare("SELECT payload FROM replica_events")
+        .pluck()
+        .all() as Buffer[];
+      expect(events.length).toBeGreaterThan(0);
+      for (const payload of events)
+        for (const mutation of decodeReplicaEvent(payload, profile, limits).mutations)
+          if (mutation.row.table === "chat_session_records")
+            for (const old of validRecords) expect(mutation.row.key.includes(old.id)).toBe(false);
       expect(
         current
           .prepare("SELECT id FROM recovery_records WHERE table_name='pdf_annotations'")

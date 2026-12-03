@@ -192,12 +192,31 @@ export class DesktopReplicaHost {
         hasResources && registration.resourceDirectory
           ? new ReplicaResourceFiles(store, registration.resourceDirectory, provider)
           : undefined;
+      const sessionFiles = new Map<string, string>();
+      const captureSessions = profile.tables.some(table => table.name === "chat_session_records");
       const sync = new AutomaticReplicaSync(
         store,
         provider,
         registration.schemaRevision,
         1000,
-        resources && (check => resources.sync(check))
+        resources &&
+          (async check => {
+            if (captureSessions) {
+              const { capturePdfSessionLogs } = await import("./prepare-pdf-sources");
+              const { replicaFilePreparation } =
+                await import("../content-runtime/file-source-input");
+              const current = replicaDatabaseConnection(database);
+              await capturePdfSessionLogs(
+                current,
+                {
+                  ...replicaFilePreparation(current, check),
+                  source: registration.configuration.source,
+                },
+                sessionFiles
+              );
+            }
+            return resources.sync(check);
+          })
       );
       const session: Session = {
         store,

@@ -6,6 +6,10 @@ import {
 } from "@tau/database-replication/main/session-log";
 import { canonicalJson, resourceReferenceId } from "@tau/db-schema/replication";
 import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
+import { invoke } from "@tauri-apps/api/core";
+import { archiveMobileReplicaResource } from "./replica-resources";
+import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
+import { trackLibraryRequest } from "./ipc-requests";
 
 interface Access {
   request<T>(request: object): Promise<T>;
@@ -13,18 +17,74 @@ interface Access {
   check(): void;
 }
 
-export async function prepareMobilePdfSessions(access: Access): Promise<number> {
+export function mobilePdfSessionCapture(
+  scope: MobileCaptureScope,
+  check: () => void,
+  transport: ReplicaInvoke = invoke
+) {
+  const cache = new Map<string, string>();
+  const frozen = structuredClone(scope);
+  return () =>
+    prepareMobilePdfSessions(
+      {
+        check,
+        request: async <T>(request: object): Promise<T> => {
+          check();
+          const result = await trackLibraryRequest(
+            transport<T>("replica_pdf_sessions", {
+              payload: {
+                scope: { database: frozen.database, generation: frozen.configuration.generation },
+                source: frozen.configuration.sourceId,
+                capture: frozen.configuration,
+                request,
+              },
+            }),
+            "replica_pdf_sessions"
+          );
+          check();
+          return result;
+        },
+        resource: reference =>
+          archiveMobileReplicaResource(
+            {
+              database: frozen.database,
+              generation: frozen.configuration.generation,
+              sourceId: frozen.configuration.sourceId,
+            },
+            reference,
+            check,
+            transport
+          ),
+      },
+      cache
+    );
+}
+
+export async function prepareMobilePdfSessions(
+  access: Access,
+  cache?: Map<string, string>
+): Promise<number> {
   let after: string | null = null;
   let prepared = 0;
+  const seen = new Set<string>();
   while (true) {
     const page: { ids: string[] } = await access.request({ action: "page", after });
-    if (!page.ids.length) return prepared;
+    if (!page.ids.length) {
+      for (const id of cache?.keys() ?? []) if (!seen.has(id)) cache?.delete(id);
+      return prepared;
+    }
     for (const id of page.ids) {
+      seen.add(id);
       access.check();
-      const { revision, size } = await access.request<{ revision: string; size: number }>({
+      const current = await access.request<{ revision: string; size: number } | null>({
         action: "begin",
         id,
       });
+      if (!current || cache?.get(id) === current.revision) {
+        after = id;
+        continue;
+      }
+      const { revision, size } = current;
       const request = <T>(data: object) => access.request<T>({ id, revision, ...data });
       const before: Record<string, SessionLogRecord> = Object.create(null);
       let cursor: string | null = null;
@@ -94,6 +154,7 @@ export async function prepareMobilePdfSessions(access: Access): Promise<number> 
         });
         prepared += result.prepared;
       }
+      cache?.set(id, revision);
       after = id;
     }
   }

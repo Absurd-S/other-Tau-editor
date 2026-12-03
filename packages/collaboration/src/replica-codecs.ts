@@ -449,7 +449,9 @@ function visibleSet(state: SetState): Map<string, unknown> {
 }
 export const setReplicaCodec: ReplicaValueCodec = {
   fromSql(values, previous, context) {
-    const next = members(sqlText(values)),
+    const next = members(
+        values.length === 1 && values[0]?.kind === "null" ? "[]" : sqlText(values)
+      ),
       state: SetState = previous ? setState(previous) : { adds: {}, removed: [] },
       before = visibleSet(state),
       removed = new Set(state.removed);
@@ -491,7 +493,9 @@ export const setReplicaCodec: ReplicaValueCodec = {
     return textValue({ adds, removed: [...new Set([...a.removed, ...b.removed])].sort() });
   },
   normalizeSql(values) {
-    const items = members(sqlText(values));
+    const items = members(
+      values.length === 1 && values[0]?.kind === "null" ? "[]" : sqlText(values)
+    );
     return [
       { kind: "text", value: canonicalJson([...items.keys()].sort().map(key => items.get(key))) },
     ];

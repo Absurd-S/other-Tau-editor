@@ -44,6 +44,7 @@ import { createRequire } from "node:module";
 import {
   canonicalJson,
   compileReplicationProfile,
+  decodeReplicaEvent,
   replicaMetadataPolicies,
   type TablePolicy,
   type TableDefinition,
@@ -97,6 +98,8 @@ import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replic
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
 import { resolveSessionFile } from "../../main/modules/pi-session-paths";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { replicaDatabaseProfile } from "../../main/modules/database-replication/managed";
 
 const stores: LocalSecrets[] = [],
   directories: string[] = [];
@@ -315,8 +318,73 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
     await expect(requestDesktopReplicaRegistration(input)).rejects.toThrow("尾部未完成");
     expect(materials()).toEqual(accepted);
     expect(readFileSync(path)).toEqual(Buffer.concat([valid, Buffer.from('{"type":')]));
+    writeFileSync(path, valid);
+    const relay = await startLocalReplicaRelay({ database: ":memory:" });
+    relays.push(relay);
+    const host = new DesktopReplicaHost(() => undefined);
+    hosts.push({ host, name: "pdf-log.db" });
+    host.register("pdf-log.db", {
+      configuration: {
+        source: registration.sourceId,
+        epoch: registration.epoch,
+        actor: registration.actor,
+      },
+      schemaRevision: SCHEMA_REVISION,
+      join: false,
+      policies: () => policies,
+      resourceDirectory: join(f.directory, "resources"),
+      provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
+    });
+    const live = await host.open("pdf-log.db", db, {
+      databaseName: "pdf-log.db",
+      connectionId: "pdf-source",
+    });
+    sourceHost.databases.set("pdf-log.db", live);
+    await host.start("pdf-log.db");
+    const baseline = materials(),
+      beforeSdk = db.prepare("SELECT * FROM chat_session").get();
+    const sdk = SessionManager.open(path, directory);
+    const nativeId = sdk.appendMessage({
+      role: "user",
+      content: "实际SDK追加",
+      timestamp: Date.now(),
+    });
+    expect(db.prepare("SELECT * FROM chat_session").get()).toEqual(beforeSdk);
+    await vi.waitFor(
+      () =>
+        expect(
+          materials()
+            .filter(row => !baseline.some(old => old.id === row.id))
+            .map(row => (JSON.parse(row.material) as SessionLogRecord).nativeId)
+        ).toEqual([nativeId]),
+      { timeout: 8000 }
+    );
+    const indexed = materials(),
+      captured = db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all() as {
+        id: string;
+        payload: Buffer;
+      }[];
+    const profile = replicaDatabaseProfile(live);
+    if (!profile) throw new Error("live PDF profile missing");
+    const mutations = captured.flatMap(
+      row =>
+        decodeReplicaEvent(row.payload, profile, {
+          maxBytes: 64 * 1024 * 1024,
+          maxMutations: 100000,
+          maxDependencies: 100000,
+        }).mutations
+    );
+    const records = mutations.filter(change => change.row.table === "chat_session_records");
+    expect(records.length).toBeGreaterThan(0);
+    for (const change of records)
+      for (const old of baseline) expect(change.row.key.includes(old.id)).toBe(false);
+    await host.start("pdf-log.db");
+    expect(materials()).toEqual(indexed);
+    expect(db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(captured);
+    expect(db.open).toBe(true);
   } finally {
-    db.close();
+    for (const { host, name } of hosts.splice(0)) await host.close(name);
+    if (db.open) db.close();
   }
 });
 
@@ -446,12 +514,120 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
         );
       }
       expect(digest(Buffer.from(JSON.stringify(db.prepare(chatSql).all())))).toBe(directoryHash);
+      const baseline = db.prepare("SELECT * FROM chat_session_records ORDER BY id").all() as {
+        id: string;
+        session_id: string;
+        material: string;
+      }[];
+      const selected = new Set([
+        "library_identity",
+        "chat_session",
+        "chat_session_records",
+        "resource_blobs",
+      ]);
+      const policies = Object.fromEntries(
+        readReplicationCatalog(db).map(table => [
+          table.name,
+          selected.has(table.name) ? readiness.policies[table.name] : { scope: "local" as const },
+        ])
+      );
+      const relay = await startLocalReplicaRelay({ database: ":memory:" });
+      relays.push(relay);
+      const host = new DesktopReplicaHost(() => undefined);
+      hosts.push({ host, name: "data.db" });
+      sourceHost.databases.set("data.db", db);
+      host.register("data.db", {
+        configuration: { source: sourceId, epoch: "real-pdf-runtime", actor: "real-pdf-runtime" },
+        schemaRevision: SCHEMA_REVISION,
+        join: false,
+        policies: () => policies,
+        resourceDirectory: join(directory, "resources"),
+        provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
+      });
+      const live = await host.open("data.db", db, {
+        databaseName: "data.db",
+        connectionId: "real-pdf-runtime",
+      });
+      sourceHost.databases.set("data.db", live);
+      await host.start("data.db");
+      const appended = rows.map(row => ({
+        session: row.id,
+        id: SessionManager.open(resolveSessionFile(local, row.session_file), local).appendMessage({
+          role: "user",
+          content: "隔离副本验收追加",
+          timestamp: Date.now(),
+        }),
+      }));
+      await vi.waitFor(
+        () => {
+          const entries = db
+            .prepare("SELECT session_id,material FROM chat_session_records")
+            .all() as { session_id: string; material: string }[];
+          for (const added of appended)
+            expect(
+              entries.some(row => {
+                const record = JSON.parse(row.material) as SessionLogRecord;
+                return row.session_id === added.session && record.nativeId === added.id;
+              })
+            ).toBe(true);
+        },
+        { timeout: 8000 }
+      );
+      const profile = replicaDatabaseProfile(live);
+      if (!profile) throw new Error("真实隔离PDF捕获配置缺失");
+      const events = db.prepare("SELECT payload FROM replica_events").pluck().all() as Buffer[];
+      const changes = events.flatMap(payload =>
+        decodeReplicaEvent(payload, profile, {
+          maxBytes: 64 * 1024 * 1024,
+          maxMutations: 100000,
+          maxDependencies: 100000,
+        }).mutations.filter(change => change.row.table === "chat_session_records")
+      );
+      expect(changes.length).toBe(appended.length);
+      for (const old of baseline) {
+        expect(db.prepare("SELECT * FROM chat_session_records WHERE id=?").get(old.id)).toEqual(
+          old
+        );
+        for (const change of changes) expect(change.row.key.includes(old.id)).toBe(false);
+      }
+      let runtimeBytes = 0;
+      for (const row of rows) {
+        const original = originalFiles.get(row.id);
+        if (!original) throw new Error("实际PDF会话原件缺失");
+        const current = readFileSync(resolveSessionFile(local, row.session_file));
+        expect(byteProof(current.subarray(0, original.length))).toEqual(byteProof(original));
+        const added = appended.find(item => item.session === row.id);
+        const raw = current
+          .toString("utf8")
+          .split("\n")
+          .find(line => line.trim() && JSON.parse(line).id === added?.id);
+        if (!raw) throw new Error("实际SDK追加原行缺失");
+        const material = db
+          .prepare(
+            "SELECT material FROM chat_session_records WHERE session_id=? AND json_extract(material,'$.nativeId')=?"
+          )
+          .pluck()
+          .get(row.id, added?.id) as string;
+        const path = await files.resolve((JSON.parse(material) as SessionLogRecord).blob);
+        if (!path) throw new Error("实际SDK追加原字节未就绪");
+        expect(byteProof(readFileSync(path))).toEqual(byteProof(Buffer.from(raw)));
+        runtimeBytes += Buffer.byteLength(raw);
+        expect(
+          byteProof(
+            readFileSync(resolveSessionFile(join(sample, "sessions", "data"), row.session_file))
+          )
+        ).toEqual(byteProof(original));
+      }
+      expect(digest(Buffer.from(JSON.stringify(db.prepare(chatSql).all())))).toBe(directoryHash);
       expect(digest(readFileSync(sourceFile))).toBe(beforeHash);
       const report = {
         directory,
         sessions: rows.length,
         records,
         verifiedBytes: bytes,
+        runtimeOperations: appended.length,
+        runtimeRecordMutations: changes.length,
+        runtimeVerifiedBytes: runtimeBytes,
         unverifiedAttachments: unverified,
         sourceUnchanged: true,
         fullObjectiveComplete: false,
@@ -477,7 +653,8 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
         JSON.stringify(report, null, 2)
       );
     } finally {
-      db.close();
+      for (const { host, name } of hosts.splice(0)) await host.close(name);
+      if (db.open) db.close();
     }
   },
   90000

@@ -810,6 +810,26 @@ it("并发计数增减保留双方贡献且不会把绝对值覆盖为单端结�
   expect(visible(left)).toEqual(visible(right));
 });
 
+it("旧NULL标签按空集合接纳，清空只移除已观察项并保留另一端新标签", () => {
+  const codec = standardReplicaCodecs["set@1"];
+  const context = (actor: string, sequence: string) => ({
+    actor,
+    event: `${actor}#${sequence}`,
+    clock: sequence,
+    sequence,
+  });
+  const empty = codec.fromSql([sqlValue(null)], undefined, context("a", "1"));
+  const value = (state: Parameters<typeof codec.toSql>[0]) =>
+    JSON.parse(String(nativeValue(codec.toSql(state)[0])));
+  expect(value(empty)).toEqual([]);
+  const before = codec.fromSql([sqlValue('["旧"]')], empty, context("a", "2"));
+  const cleared = codec.fromSql([sqlValue(null)], before, context("a", "3"));
+  const added = codec.fromSql([sqlValue('["旧","新"]')], before, context("b", "3"));
+  expect(value(codec.merge(cleared, added))).toEqual(["新"]);
+  expect(value(codec.merge(added, cleared))).toEqual(["新"]);
+  expect(codec.normalizeSql?.([sqlValue(null)])).toEqual(codec.toSql(empty));
+});
+
 it("集合并发添加与观察删除合并，不依赖 JSON 数组顺序", async () => {
   const left = await replica(),
     right = await replica(left.checkpoint());

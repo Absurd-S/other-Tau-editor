@@ -324,6 +324,25 @@ fn native_capture_ports() {
                     &request,
                 )
             }
+            "aiSession" => {
+                let store = crate::ai::store::Store {
+                    root: path.parent().ok_or("fixture root missing")?.into(),
+                    database: "library.db".into(),
+                };
+                store.recover()?;
+                let info = match input["method"].as_str() {
+                    Some("create") => store.create(
+                        serde_json::from_value(input["input"].clone())
+                            .map_err(|e| e.to_string())?,
+                    )?,
+                    Some("commit") => store.commit(
+                        serde_json::from_value(input["input"].clone())
+                            .map_err(|e| e.to_string())?,
+                    )?,
+                    _ => return Err("fixture AI method missing".into()),
+                };
+                serde_json::to_value(info).map_err(|e| e.to_string())
+            }
             "registrationPrepare" => {
                 if input["request"]["database"] != "library" {
                     return Err("DATABASE_REPLACED: registration fixture scope changed".into());
