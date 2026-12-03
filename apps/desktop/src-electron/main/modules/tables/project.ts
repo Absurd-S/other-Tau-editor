@@ -1,3 +1,4 @@
+import WebNoteTable from "./web-note";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
 import Database from "better-sqlite3";
 import { asynchronousDatabaseCommand } from "../database-command";
@@ -499,6 +500,9 @@ export default class ProjectTable {
   }
 
   private static cleanupDeletedItem(db: Database.Database, item: ProjectItem): void {
+    for (const note of WebNoteTable.listByProjectItemId(db, item.id))
+      WebNoteTable.remove(db, note.id);
+    db.prepare("DELETE FROM web_view_preference WHERE project_item_id=?").run(item.id);
     if (item.projectItemType === EProjectItemType.VideoNote) {
       VideoNoteTable.deleteVideoNote(db, item.refId);
     }

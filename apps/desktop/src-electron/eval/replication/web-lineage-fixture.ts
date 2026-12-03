@@ -16,8 +16,8 @@ export function webLineagePolicies(db: Database.Database) {
     references: entityLineageReplicationPolicy.references.map(reference => ({
       ...reference,
       variants: Object.fromEntries(
-        Object.entries(lineageTargetTables).filter(([, target]) =>
-          ["cards", "articles", "web_clip"].includes(target)
+        Object.entries(lineageTargetTables).filter(
+          ([, target]) => target === null || ["cards", "articles", "web_clip"].includes(target)
         )
       ),
     })),

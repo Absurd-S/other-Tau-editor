@@ -564,7 +564,9 @@ export function validateImplicitReferences(
       )
         continue;
       const variants: [string | undefined, string][] = reference.variants
-        ? Object.entries(reference.variants)
+        ? Object.entries(reference.variants).filter(
+            (entry): entry is [string, string] => entry[1] !== null
+          )
         : [[undefined, reference.table]];
       for (const [kind, target] of variants) {
         const arguments_: ReturnType<typeof bindValue>[] = [];

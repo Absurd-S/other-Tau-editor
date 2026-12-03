@@ -17,7 +17,7 @@ export interface ForeignKeyDefinition {
   readonly targetColumns: readonly string[];
   readonly required?: boolean;
   readonly discriminator?: string;
-  readonly variants?: Readonly<Record<string, string>>;
+  readonly variants?: Readonly<Record<string, string | null>>;
   readonly retains?: true;
 }
 export interface TableDefinition {
@@ -112,7 +112,7 @@ export interface ReplicationField {
     readonly columns: readonly string[];
     readonly required?: boolean;
     readonly discriminator?: string;
-    readonly variants?: Readonly<Record<string, string>>;
+    readonly variants?: Readonly<Record<string, string | null>>;
     readonly emptyValues?: readonly (readonly SqlValue[])[];
     readonly retains?: true;
   };
@@ -271,7 +271,7 @@ export async function compileReplicationProfile(
           continue;
         }
         const targets = foreignKey.variants
-          ? Object.values(foreignKey.variants)
+          ? Object.values(foreignKey.variants).filter((name): name is string => name !== null)
           : [foreignKey.targetTable];
         if (!targets.length || targets.some(target => !factNames.has(target)))
           throw new Error(`复制引用指向非事实表: ${table.name}`);

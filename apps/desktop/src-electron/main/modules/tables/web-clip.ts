@@ -1,3 +1,4 @@
+import ContentTable from "./content";
 import Database from "better-sqlite3";
 import { CreateWebClipPayload, UpdateWebClipPayload, WebClip } from "@/types";
 
@@ -40,7 +41,8 @@ export default class WebClipTable {
 
   static update(db: Database.Database, payload: UpdateWebClipPayload): WebClip {
     const existing = db.prepare(`SELECT * FROM web_clip WHERE id = ?`).get(payload.id) as
-      Record<string, unknown> | undefined;
+      | Record<string, unknown>
+      | undefined;
     if (!existing) {
       throw new Error(`Web clip ${payload.id} not found`);
     }
@@ -66,13 +68,15 @@ export default class WebClipTable {
 
   static getById(db: Database.Database, id: number): WebClip | null {
     const row = db.prepare(`SELECT * FROM web_clip WHERE id = ?`).get(id) as
-      Record<string, unknown> | undefined;
+      | Record<string, unknown>
+      | undefined;
     return row ? this.parse(row) : null;
   }
 
   static getByContentId(db: Database.Database, contentId: number): WebClip | null {
     const row = db.prepare(`SELECT * FROM web_clip WHERE content_id = ?`).get(contentId) as
-      Record<string, unknown> | undefined;
+      | Record<string, unknown>
+      | undefined;
     return row ? this.parse(row) : null;
   }
 
@@ -86,7 +90,10 @@ export default class WebClipTable {
   }
 
   static remove(db: Database.Database, id: number): number {
-    const stmt = db.prepare(`DELETE FROM web_clip WHERE id = ?`);
-    return stmt.run(id).changes;
+    const existing = this.getById(db, id);
+    if (!existing) return 0;
+    const changes = db.prepare(`DELETE FROM web_clip WHERE id = ?`).run(id).changes;
+    if (changes) ContentTable.deleteContent(db, existing.contentId);
+    return changes;
   }
 }

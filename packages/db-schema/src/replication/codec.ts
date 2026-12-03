@@ -55,7 +55,11 @@ function readDeclaredField(
     return decoded;
   }
   if (decoded.values.length !== field.columns.length) throw new Error("复制字段列数不匹配");
-  if (field.reference && !isEmptyReplicationReference(field, decoded.values))
+  if (
+    field.reference &&
+    !isEmptyReplicationReference(field, decoded.values) &&
+    !Object.values(field.reference.variants ?? {}).includes(null)
+  )
     throw new Error("非空外键必须使用稳定引用");
   if (!field.jsonReferences && !field.codecReferences) {
     if (decoded.references) throw new Error("普通字段不能携带结构化引用");
@@ -114,7 +118,13 @@ function readMutation(input: unknown, profile: ReplicationProfile, eventId: stri
   for (const field of table.fields) {
     const value = fields[field.id],
       reference = field.reference;
-    if (value?.kind !== "reference" || !reference?.variants || !reference.discriminator) continue;
+    if (
+      !value ||
+      !reference?.variants ||
+      !reference.discriminator ||
+      (value.kind === "values" && isEmptyReplicationReference(field, value.values))
+    )
+      continue;
     const selector = table.fields.find(
       field => field.columns.length === 1 && field.columns[0] === reference.discriminator
     );
@@ -127,7 +137,9 @@ function readMutation(input: unknown, profile: ReplicationProfile, eventId: stri
     if (
       !kind ||
       !Object.hasOwn(reference.variants, kind) ||
-      reference.variants[kind] !== value.target.table
+      (value.kind === "reference"
+        ? reference.variants[kind] !== value.target.table
+        : !isEmptyReplicationReference(field, value.values) && reference.variants[kind] !== null)
     )
       throw new Error("多态引用与判别列不一致");
   }

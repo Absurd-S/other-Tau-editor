@@ -123,7 +123,7 @@ export async function prepareReplicaMediaInput<T extends { type: string }>(
 
 export async function prepareLegacyMediaSources(
   db: Database.Database,
-  table: "video_notes" | "audio_note_sources",
+  table: "video_notes" | "audio_note_sources" | "web_link",
   source: string,
   check: () => void
 ): Promise<void> {
@@ -132,10 +132,12 @@ export async function prepareLegacyMediaSources(
   while (true) {
     check();
     const page = db.transaction(() => {
+      const selection =
+        table === "web_link"
+          ? "id,json_object('type',source_type,CASE WHEN source_type='local' THEN 'filePath' ELSE 'url' END,url) meta_info,'{}' speakers"
+          : "id,meta_info,speakers";
       const rows = db
-        .prepare(
-          `SELECT id, meta_info, speakers FROM ${table} WHERE (? IS NULL OR id>?) ORDER BY id LIMIT 16`
-        )
+        .prepare(`SELECT ${selection} FROM ${table} WHERE (? IS NULL OR id>?) ORDER BY id LIMIT 16`)
         .safeIntegers(true)
         .all(after, after) as { id: bigint; meta_info: string; speakers: string | null }[];
       return rows.map(row => ({
@@ -168,11 +170,14 @@ export async function prepareLegacyMediaSources(
         db.transaction(() => {
           current();
           archive.capture(ref, "legacy-media-source", `${table}:${row.id}`);
-          db.prepare(`UPDATE ${table} SET meta_info=?, speakers=? WHERE id=?`).run(
-            metadata,
-            speakers,
-            row.id
-          );
+          if (table === "web_link")
+            db.prepare("UPDATE web_link SET url=? WHERE id=?").run(reference, row.id);
+          else
+            db.prepare(`UPDATE ${table} SET meta_info=?, speakers=? WHERE id=?`).run(
+              metadata,
+              speakers,
+              row.id
+            );
         })();
       after = row.id;
     }

@@ -318,8 +318,12 @@ export function normalizeCapture(
         const selected = Object.hasOwn(field.reference.variants, selector)
           ? field.reference.variants[selector]
           : undefined;
-        if (!selected)
+        if (selected === undefined)
           throw new Error(`多态引用类型未声明: ${table.name}.${field.reference.discriminator}`);
+        if (selected === null) {
+          fields[field.id] = { kind: "values", values: values.map(sqlValue) };
+          continue;
+        }
         targetName = selected;
       }
       fields[field.id] = {

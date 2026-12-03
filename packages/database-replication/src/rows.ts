@@ -197,15 +197,15 @@ export class ReplicaRows {
               ) ||
               (field.reference?.required !== false &&
                 (validationReads.has(field.reference?.table ?? "") ||
-                  Object.values(field.reference?.variants ?? {}).some(name =>
-                    validationReads.has(name)
+                  Object.values(field.reference?.variants ?? {}).some(
+                    name => name !== null && validationReads.has(name)
                   ))) ||
               field.jsonReferences?.some(
                 reference =>
                   reference.required !== false &&
                   (validationReads.has(reference.targetTable) ||
                     Object.values(reference.variants ?? {}).some(
-                      name => name !== null && validationReads.has(name)
+                      name => name !== null && name !== null && validationReads.has(name)
                     ))
               )
           )

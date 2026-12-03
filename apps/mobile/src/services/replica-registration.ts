@@ -138,7 +138,7 @@ export async function requestMobileReplicaRegistration(
     !observed.hasReplicaMaterial &&
     observed.sourceId
   ) {
-    for (const table of ["video_notes", "audio_note_sources"] as const) {
+    for (const table of ["video_notes", "audio_note_sources", "web_link"] as const) {
       if (!policies[table] || (policies[table].scope ?? "fact") !== "fact") continue;
       let after: string | null = null;
       while (true) {

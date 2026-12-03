@@ -15,6 +15,12 @@ export const lineageTargetTables = {
   "vl-note": "vl_note",
   flashcard: "flashcards",
   "vl-project": "vibe_learning_project",
+  "vl-resource": "vibe_learning_resources",
+  "video-note": "video_notes",
+  "audio-note": "audio_note_sources",
+  "video-note-item": "video_note_item",
+  "audio-note-item": "audio_note_entries",
+  "web-page": null,
 } as const;
 export const entityLineageReplicationPolicy = {
   identity: "keyed",
@@ -39,6 +45,15 @@ export const entityLineageReplicationPolicy = {
   ],
   atomicGroups: [
     ["src_kind", "src_id", "src_anchor", "dst_kind", "dst_id", "relation", "create_time"],
+  ],
+} satisfies TablePolicy;
+export const webLinkReplicationPolicy = {
+  codecGroups: [
+    {
+      columns: ["url", "source_type"],
+      codec: "resource-source@1",
+      references: [{ targetTable: "resource_blobs", required: true }],
+    },
   ],
 } satisfies TablePolicy;
 export const webClipReplicationPolicy = {
@@ -73,24 +88,19 @@ export default {
   },
   resource_local_files: { policy: { scope: "local" } },
   web_link: {
-    policy: { atomicGroups: [["url", "source_type"]] },
-    pending: ["local来源的本机地址须规范资源化并确认拥有者，不能直接当远端可用地址"],
+    policy: webLinkReplicationPolicy,
   },
   web_clip: {
     policy: webClipReplicationPolicy,
-    pending: ["完整网页条目持有／移除及正文历史来源仍待接管"],
   },
   web_note: {
     policy: webNoteReplicationPolicy,
-    pending: ["全部项目网页拥有者与笔记创建／删除的正文持有尚未接管"],
   },
   web_view_preference: {
     policy: webViewPreferenceReplicationPolicy,
-    pending: ["偏好正文的归属校验与目标释放生命周期尚未装配"],
   },
   entity_lineage: {
     policy: entityLineageReplicationPolicy,
-    pending: ["旧弱引用与所有实体类型出生边界尚未准备，不能凭当前同号对象推断历史目标"],
   },
   publish_selections: {
     policy: {

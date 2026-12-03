@@ -25,6 +25,9 @@ export default class WebNoteTable {
   }
 
   static create(db: Database.Database, payload: CreateWebNotePayload): WebNote {
+    if (!db.prepare("SELECT 1 FROM project_item WHERE id=?").get(payload.projectItemId))
+      throw new Error("网页条目已删除");
+    if (!ContentTable.getContentById(db, payload.contentId)) throw new Error("网页笔记正文不存在");
     const now = Date.now();
     const stmt = db.prepare(`
       INSERT INTO web_note (create_time, update_time, project_item_id, content_id, title)
@@ -40,7 +43,8 @@ export default class WebNoteTable {
 
   static update(db: Database.Database, payload: UpdateWebNotePayload): WebNote {
     const existing = db.prepare(`SELECT * FROM web_note WHERE id = ?`).get(payload.id) as
-      Record<string, unknown> | undefined;
+      | Record<string, unknown>
+      | undefined;
     if (!existing) {
       throw new Error(`Web note ${payload.id} not found`);
     }
@@ -58,7 +62,8 @@ export default class WebNoteTable {
 
   static getById(db: Database.Database, id: number): WebNote | null {
     const row = db.prepare(`SELECT * FROM web_note WHERE id = ?`).get(id) as
-      Record<string, unknown> | undefined;
+      | Record<string, unknown>
+      | undefined;
     return row ? this.parse(row) : null;
   }
 
@@ -77,6 +82,9 @@ export default class WebNoteTable {
     const stmt = db.prepare(`DELETE FROM web_note WHERE id = ?`);
     const changes = stmt.run(id).changes;
     if (changes > 0) {
+      db.prepare(
+        "UPDATE web_view_preference SET preferred_content_id=NULL WHERE project_item_id=? AND preferred_content_id=?"
+      ).run(existing.projectItemId, existing.contentId);
       ContentTable.deleteContent(db, existing.contentId);
     }
     return changes;

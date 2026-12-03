@@ -783,6 +783,27 @@ mod tests {
             .unwrap(),
             "FF0080"
         );
+        db.execute("INSERT INTO web_link(id,create_time,update_time,title,url,source_type)VALUES(7,9007199254740993,2,'旧网页',?1,'local')", [path.to_str().unwrap()]).unwrap();
+        let media = |value: Value| {
+            super::super::media_preparation::prepare(&db, &serde_json::from_value(value).unwrap())
+        };
+        let page = media(json!({"scope":scope,"table":"web_link"})).unwrap();
+        let row = &page["rows"][0];
+        let commit = json!({"scope":scope,"table":"web_link","commit":{"id":row["id"],"source":page["source"],"fingerprint":row["fingerprint"],"metadata":json!({"type":"local","filePath":reference}).to_string()}});
+        media(commit.clone()).unwrap();
+        assert_eq!(
+            db.query_row("SELECT url FROM web_link WHERE id=7", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            reference
+        );
+        assert_eq!(
+            db.query_row("SELECT create_time FROM web_link WHERE id=7", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            9007199254740993
+        );
+        assert!(media(commit).unwrap_err().contains("原行或来源已变化"));
         db.execute_batch("CREATE TABLE replica_unknown_queue(payload BLOB);INSERT INTO replica_unknown_queue VALUES(x'00FF80')").unwrap();
         assert!(
             super::super::pdf_preparation::sources(&db, &request(json!({"scope":scope})))

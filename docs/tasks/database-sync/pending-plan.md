@@ -1,6 +1,6 @@
 # 同步主线执行计划与待接管台账
 
-本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。盘点基线为 `7034527ee`，原有91项中已关闭PDF三表与音视频四表，剩余84项；部分已有局部实现和验证，不能据此视为从零未做。
+本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。盘点基线为 `7034527ee`，原有91项中已关闭PDF三表、音视频四表和网页／来源五表，剩余79项；部分已有局部实现和验证，不能据此视为从零未做。
 
 ## 当前纠偏阶段
 
@@ -47,7 +47,7 @@
 1. **已实现普通产品启停／配对装配；完整生命周期验收仍待闭环。** 两端登记请求与恢复已共用完整门禁；空目标已能随基线取得来源身份，旧登记附加代次发现，结构见证防止省略非空事实表，见[来源配对](b2-results.md#普通配对登记与空目标来源身份)。两端独立候选准备已排除默认用户事实，见[候选准备](b2-results.md#配对新库的独立候选与默认事实边界)；移动候选已通过受限工作线程与连接租约安装基线，7种场景及独立对账见[候选基线](b2-results.md#移动独立候选的原子基线与连接租约)。桌面候选亦已完成共同隔离规划和原子安装，12场景及既有增量保全见[桌面候选基线](b2-results.md#桌面独立候选的完整原子基线)；桌面耐久发布的13项契约及五处真实强杀后恢复也已通过，见[桌面发布](b2-results.md#桌面候选的耐久发布与死亡进程恢复)。
    两端发布均保留候选id为最终本机代次，按耐久归属恢复固定目标，正式标记最后提交，重开不再初始化旧候选。移动已补同卷完整目录落位、普通主库路径解析和旧整库覆盖互锁；4处真实SIGKILL及原生19项契约、独立原字节／捕获对账见[移动发布](b2-results.md#移动候选的耐久发布与统一路径)。两端设置已接共用耐久配对请求、保留／恢复和普通切库接纳，阶段故障及独立对账见[配对流程](b2-results.md#耐久配对请求与普通设置入口)。桌面普通开库入口已支持原连接、既有预编译／绑定语句和事务函数在首次启用时接入捕获，确认失败的原基线恢复及独立对账见[原连接接管](b2-results.md#桌面首次启用的既有连接与语句接管)。桌面普通设置已接启用、暂停／恢复与状态，以及旧整库文件租约互锁，见[桌面启停](b2-results.md#桌面普通启停状态与整库互锁)。移动准入与普通启停／状态已接，原生互锁、暂停离线队列、恢复丢回执及新暂停竞态的定向验证和独立对账见[移动启停](b2-results.md#移动普通启停状态与原生准入互锁)；完整AppShell、移动正向产品配对、实际编辑会话和真机仍未证明。普通LibraryCreation生成新id并在preparing重试分配新暂存目录的语义只适用于普通空库，不用于配对基线。
 
-2. **IN_PROGRESS：批次2a组2网页与来源五表。** 音视频四表已在一个提交内闭环并实际移除pending（88→84），见[组1证据](b2-results.md#音视频四表的共同资源与正文拥有者闭环)。 普通启停装配已完成定向验证，继续进入资源／外部资料与来源生命周期的实际消费者调查和逐项闭环。完整产品启用依赖后续资料声明接管；两端完整窗口、AppShell、关闭／切库／重开和真机缺口继续保留，不以重复底座验收代替资料销项。
+2. **IN_PROGRESS：批次2a组3发布等四表。** 网页与来源五表在一个提交内闭环并实际移除pending（84→79），见[组2证据](b2-results.md#网页五表的来源与拥有者闭环)。 音视频四表已在一个提交内闭环并实际移除pending（88→84），见[组1证据](b2-results.md#音视频四表的共同资源与正文拥有者闭环)。 普通启停装配已完成定向验证，继续进入资源／外部资料与来源生命周期的实际消费者调查和逐项闭环。完整产品启用依赖后续资料声明接管；两端完整窗口、AppShell、关闭／切库／重开和真机缺口继续保留，不以重复底座验收代替资料销项。
 3. 按2a／2b／2c及后续资料组闭环实际生产者和旧材料，逐项取得销项证据；每组同时做必要业务、故障及独立对账，全部齐备后再做正式全库总验收。
 
 共享协作消费者已核对：session_store独立于活动主库，原生project_content_snapshot在事务内校验library_identity来源，不符返回library；不能仅因前台manager是单例就判定跨库写入并销毁会话。共享输入、录音和完整产品验收尚未整体证明，继续保留具体缺口；本次核对不关闭pending。
@@ -75,7 +75,7 @@
 
 ## 单表核对口径
 
-当前实际catalog为148表、全部已分类，84张表仍保留pending；PDF三表已补policy，不能把增加声明当作业务销项。单表阻塞不再包含普通宿主／真机矩阵、全库总验收或其他业务全部拥有者；这些要求只保留在独立全局门禁和最终验收任务。
+当前实际catalog为148表、全部已分类，79张表仍保留pending；PDF三表已补policy，不能把增加声明当作业务销项。单表阻塞不再包含普通宿主／真机矩阵、全库总验收或其他业务全部拥有者；这些要求只保留在独立全局门禁和最终验收任务。
 
 | 表／最小组                                          | 现有实现可复用                           | 仅在所属批次核对的表内缺口                                     |
 | --------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------- |
@@ -127,11 +127,11 @@ PDF三表已销项。pdfs的托管资源读写、索引／缩略图就绪、双�
 | [video_notes](/packages/db-schema/schema/main/10_core.replication.ts#L220)                 | 已闭环：共同资源、正文引用、实际生产者与旧行准备                   |
 | [audio_note_sources](/packages/db-schema/schema/main/10_core.replication.ts#L223)          | 已闭环：共同资源、正文引用、实际生产者与旧行准备                   |
 | [audio_note_entries](/packages/db-schema/schema/main/10_core.replication.ts#L232)          | 已闭环：共同资源、正文引用、实际生产者与旧行准备                   |
-| [web_link](/packages/db-schema/schema/main/40_resource.replication.ts#L77)                 | 待复核／闭环                                                       |
-| [web_clip](/packages/db-schema/schema/main/40_resource.replication.ts#L81)                 | 待复核／闭环                                                       |
-| [web_note](/packages/db-schema/schema/main/40_resource.replication.ts#L85)                 | 待复核／闭环                                                       |
-| [web_view_preference](/packages/db-schema/schema/main/40_resource.replication.ts#L89)      | 待复核／闭环                                                       |
-| [entity_lineage](/packages/db-schema/schema/main/40_resource.replication.ts#L93)           | 待复核／闭环                                                       |
+| [web_link](/packages/db-schema/schema/main/40_resource.replication.ts#L77)                 | 已闭环：来源原件、正文持有、偏好归属及类型化谱系                   |
+| [web_clip](/packages/db-schema/schema/main/40_resource.replication.ts#L81)                 | 已闭环：来源原件、正文持有、偏好归属及类型化谱系                   |
+| [web_note](/packages/db-schema/schema/main/40_resource.replication.ts#L85)                 | 已闭环：来源原件、正文持有、偏好归属及类型化谱系                   |
+| [web_view_preference](/packages/db-schema/schema/main/40_resource.replication.ts#L89)      | 已闭环：来源原件、正文持有、偏好归属及类型化谱系                   |
+| [entity_lineage](/packages/db-schema/schema/main/40_resource.replication.ts#L93)           | 已闭环：来源原件、正文持有、偏好归属及类型化谱系                   |
 | [publish_selections](/packages/db-schema/schema/main/40_resource.replication.ts#L111)      | 待复核／闭环                                                       |
 | [publish_history](/packages/db-schema/schema/main/40_resource.replication.ts#L113)         | 待复核／闭环                                                       |
 | [resource_sync_blacklist](/packages/db-schema/schema/main/40_resource.replication.ts#L115) | 待复核／闭环                                                       |

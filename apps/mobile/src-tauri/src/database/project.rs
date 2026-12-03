@@ -230,6 +230,7 @@ mod project_model_tests {
             conn.execute(&format!("INSERT INTO {source}(id,create_time,update_time,meta_info) VALUES(1,1,1,'{{}}')"), []).unwrap();
             conn.execute(&format!("INSERT INTO {entries}(create_time,update_time,{owner},content_id,title) VALUES(1,1,1,100,'笔记')"), []).unwrap();
             conn.execute("INSERT INTO chat_session(id,scope,domain_ref,session_file,create_time,update_time) VALUES('conversation',?1,'1','conversation.jsonl',1,1)", [format!("{kind}-chat")]).unwrap();
+            conn.execute_batch("INSERT INTO web_note(create_time,update_time,project_item_id,content_id,title)VALUES(1,1,10,100,'伴读');INSERT INTO web_view_preference VALUES(10,100);UPDATE contents SET ref_count=ref_count+1 WHERE id=100;").unwrap();
             let mut cleanup = MediaCleanup::default();
             assert_eq!(
                 detach_or_delete_subtree(&conn, None, 10, 1, &mut cleanup).unwrap(),
@@ -273,6 +274,17 @@ mod project_model_tests {
                 0
             );
             assert_eq!(cleanup.sessions, vec!["conversation.jsonl"]);
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM web_note", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM web_view_preference", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
         }
     }
 
@@ -632,6 +644,23 @@ fn detach_or_delete_subtree(
             )
             .map_err(|e| db_err("PROJECT_DELETE_FAILED", "detach external refs", e))?;
             continue;
+        }
+        let web_contents = tx
+            .prepare("SELECT content_id FROM web_note WHERE project_item_id=?1")
+            .map_err(|e| e.to_string())?
+            .query_map([id], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM web_note WHERE project_item_id=?1", [id])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM web_view_preference WHERE project_item_id=?1",
+            [id],
+        )
+        .map_err(|e| e.to_string())?;
+        for body in web_contents {
+            release_content_reference(tx, body)?;
         }
         tx.execute("DELETE FROM project_item WHERE id = ?1", params![id])
             .map_err(|e| db_err("PROJECT_DELETE_FAILED", "delete item", e))?;

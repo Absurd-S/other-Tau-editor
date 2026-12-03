@@ -1,3 +1,5 @@
+import { asynchronousDatabaseCommand } from "../database-command";
+import { prepareReplicaFileInput } from "../content-runtime/file-source-input";
 import Database from "better-sqlite3";
 import { CreateWebLinkPayload, UpdateWebLinkPayload, WebLink, WebLinkSourceType } from "@/types";
 import type { SqliteRow } from "../../types/table";
@@ -16,8 +18,32 @@ export default class WebLinkTable {
 
   static getListenEvents() {
     return {
-      "web-link:create": this.create.bind(this),
-      "web-link:update": this.update.bind(this),
+      "web-link:create": asynchronousDatabaseCommand(
+        async (db: Database.Database, payload: CreateWebLinkPayload) => {
+          const url =
+            payload.sourceType === "local"
+              ? await prepareReplicaFileInput(db, "web_link", payload.url)
+              : payload.url;
+          return db.transaction(() => this.create(db, { ...payload, url }))();
+        }
+      ),
+      "web-link:update": asynchronousDatabaseCommand(
+        async (db: Database.Database, payload: UpdateWebLinkPayload) => {
+          const before = this.getById(db, payload.id);
+          if (!before) throw new Error("网页来源不存在");
+          const type = payload.sourceType ?? before.sourceType;
+          const url =
+            type === "local"
+              ? await prepareReplicaFileInput(db, "web_link", payload.url ?? before.url)
+              : (payload.url ?? before.url);
+          return db.transaction(() => {
+            const current = this.getById(db, payload.id);
+            if (!current || current.url !== before.url || current.sourceType !== before.sourceType)
+              throw new Error("网页准备期间来源已变化，原行保留");
+            return this.update(db, { ...payload, url, sourceType: type });
+          })();
+        }
+      ),
       "web-link:get": this.getById.bind(this),
       "web-link:list-by-ids": this.listByIds.bind(this),
       "web-link:delete": this.remove.bind(this),

@@ -52,7 +52,12 @@ import { dirname, join, resolve } from "node:path";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { readNodeDocument } from "@tau/collaboration";
-import { resourceReferenceId, canonicalJson } from "@tau/db-schema/replication";
+import {
+  resourceReferenceId,
+  canonicalJson,
+  decodeReplicaEvent,
+  sqlValue,
+} from "@tau/db-schema/replication";
 import { resourceInputFixture } from "./resource-input-fixture";
 import { prepareReplicaContentInput } from "../../main/modules/content-runtime/resource-input";
 import CardTable from "../../main/modules/tables/card";
@@ -82,6 +87,17 @@ import AudioNoteItemTable from "../../main/modules/tables/audio-note-item";
 import VideoNoteItemTable from "../../main/modules/tables/video-note-item";
 import coreReplication from "@tau/db-schema/schema/main/10_core.replication";
 
+import WebLinkTable from "../../main/modules/tables/web-link";
+import WebNoteTable from "../../main/modules/tables/web-note";
+import WebClipTable from "../../main/modules/tables/web-clip";
+import WebViewPreferenceTable from "../../main/modules/tables/web-view-preference";
+import { recordClipArchive } from "../../main/modules/browser-companion/clip-archives";
+import resourceReplication, {
+  entityLineageReplicationPolicy,
+} from "@tau/db-schema/schema/main/40_resource.replication";
+
+import projectReplication from "@tau/db-schema/schema/main/30_project.replication";
+import { webPageReplicationPolicy } from "@tau/db-schema/schema/main/50_learning.replication";
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
@@ -742,4 +758,181 @@ it("旧音视频来源升级保全原行且业务提交失败可原处重试", a
     await prepareLegacyMediaSources(db, table, source, () => undefined);
     expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(recovered);
   }
+  db.prepare(
+    "INSERT INTO web_link(id,create_time,update_time,title,url,source_type)VALUES(7,9007199254740993,2,'原网页',?,'local')"
+  ).run(file);
+  await prepareLegacyMediaSources(db, "web_link", source, () => undefined);
+  const web = db.prepare("SELECT url,create_time FROM web_link").safeIntegers(true).get() as {
+    url: string;
+    create_time: bigint;
+  };
+  const resolved = await files.resolve(web.url);
+  if (!resolved) throw new Error("升级后网页原件缺失");
+  expect(readFileSync(resolved)).toEqual(bytes);
+  expect(web.create_time).toBe(9007199254740993n);
+});
+
+it("网页五表正式生产者传送本地原件、正文与URL谱系，偏好只接受所属笔记且删除后释放", async () => {
+  const path = pathFor("web-source-input"),
+    relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const selected = {
+    project_item: projectReplication.project_item.policy,
+    web_page: webPageReplicationPolicy,
+    web_link: resourceReplication.web_link.policy,
+    web_clip: resourceReplication.web_clip.policy,
+    web_note: resourceReplication.web_note.policy,
+    web_view_preference: resourceReplication.web_view_preference.policy,
+    entity_lineage: {
+      ...entityLineageReplicationPolicy,
+      references: entityLineageReplicationPolicy.references.map(reference => ({
+        ...reference,
+        variants: Object.fromEntries(
+          Object.entries(reference.variants).filter(
+            ([, table]) =>
+              table === null || ["cards", "articles", "web_clip", "project_item"].includes(table)
+          )
+        ),
+      })),
+    },
+  };
+  const left = await peer(path, "left", provider, undefined, false, undefined, selected);
+  const right = await peer(
+    path,
+    "right",
+    provider,
+    left.store.checkpoint(),
+    false,
+    db => {
+      for (const name of ["web_link", "web_clip", "web_note", "project_item"])
+        db.prepare("INSERT INTO sqlite_sequence(name,seq)VALUES(?,1000)").run(name);
+    },
+    selected
+  );
+  const file = join(left.directory, "resources", "original.html"),
+    bytes = Buffer.from("<html>原件\0</html>");
+  writeFileSync(file, bytes);
+  const link = await executeDatabaseCommand(
+    left.db,
+    WebLinkTable.getListenEvents()["web-link:create"],
+    left.db,
+    { title: "本地网页", url: file, sourceType: "local" }
+  );
+  const body = await create(left, file);
+  await prepareAndClose(left, body.contentId);
+  const owner = Number(
+    left.db
+      .prepare(
+        "INSERT INTO project_item(create_time,update_time,project_item_type,title)VALUES(1,1,'webview','网页')"
+      )
+      .run().lastInsertRowid
+  );
+  const note = await executeDatabaseCommand(
+    left.db,
+    WebNoteTable.getListenEvents()["web-note:create"],
+    left.db,
+    { projectItemId: owner, contentId: body.contentId, title: "伴读笔记" }
+  );
+  const clip = await executeDatabaseCommand(
+    left.db,
+    WebClipTable.getListenEvents()["web-clip:create"],
+    left.db,
+    { contentId: body.contentId, url: "https://example.test/source", title: "网页解析" }
+  );
+  recordClipArchive(left.db, {
+    url: "https://example.test/source",
+    pageTitle: "来源",
+    target: "card",
+    entityId: body.id,
+    engine: "smart",
+  });
+  await executeDatabaseCommand(
+    left.db,
+    WebViewPreferenceTable.getListenEvents()["web-view-preference:set"],
+    left.db,
+    { projectItemId: owner, preferredContentId: body.contentId }
+  );
+  expect(() =>
+    executeDatabaseCommand(
+      left.db,
+      WebViewPreferenceTable.getListenEvents()["web-view-preference:set"],
+      left.db,
+      { projectItemId: owner, preferredContentId: body.contentId + 1000 }
+    )
+  ).toThrow("不属于");
+  const edgeFrame = left.store
+    .frames()
+    .map(bytes => {
+      const frame = JSON.parse(new TextDecoder().decode(bytes));
+      return frame.event ?? frame;
+    })
+    .find(event =>
+      event.mutations.some(
+        (mutation: { row: { table: string } }) => mutation.row.table === "entity_lineage"
+      )
+    );
+  const edgeMutation = edgeFrame.mutations.find(
+    (mutation: { row: { table: string } }) => mutation.row.table === "entity_lineage"
+  );
+  const kindField = left.store.profile.tables
+    .find(table => table.name === "entity_lineage")
+    ?.fields.find(field => field.columns[0] === "src_kind");
+  if (!kindField) throw new Error("谱系判别字段缺失");
+  edgeMutation.fields[kindField.id] = { kind: "values", values: [sqlValue("card")] };
+  expect(() =>
+    decodeReplicaEvent(new TextEncoder().encode(JSON.stringify(edgeFrame)), left.store.profile, {
+      maxBytes: 16 * 1024 * 1024,
+      maxMutations: 10000,
+      maxDependencies: 10000,
+    })
+  ).toThrow("多态引用与判别列不一致");
+  const sync = async () => {
+    for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  };
+  for (const side of [left, right]) await side.sync.start();
+  await sync();
+  const receivedLink = right.db.prepare("SELECT id,url FROM web_link").get() as {
+    id: number;
+    url: string;
+  };
+  expect(receivedLink.id).not.toBe(link.id);
+  const resolved = await right.files.resolve(receivedLink.url);
+  if (!resolved) throw new Error("接收端网页原件缺失");
+  expect(readFileSync(resolved)).toEqual(bytes);
+  const receivedNote = right.db
+    .prepare("SELECT id,project_item_id,content_id FROM web_note")
+    .get() as { id: number; project_item_id: number; content_id: number };
+  expect(receivedNote.project_item_id).not.toBe(owner);
+  expect(
+    WebViewPreferenceTable.getByProjectItemId(right.db, receivedNote.project_item_id)
+      ?.preferredContentId
+  ).toBe(receivedNote.content_id);
+  const edge = right.db
+    .prepare("SELECT src_id,dst_id FROM entity_lineage WHERE src_kind='web-page'")
+    .get() as { src_id: string; dst_id: string };
+  expect(edge.src_id).toBe("https://example.test/source");
+  const remoteCard = right.db.prepare("SELECT id FROM cards").get() as { id: number };
+  expect(edge.dst_id).toBe(String(remoteCard.id));
+  await executeDatabaseCommand(
+    left.db,
+    WebNoteTable.getListenEvents()["web-note:delete"],
+    left.db,
+    note.id
+  );
+  await executeDatabaseCommand(
+    left.db,
+    WebClipTable.getListenEvents()["web-clip:delete"],
+    left.db,
+    clip.id
+  );
+  await sync();
+  expect(WebNoteTable.listByProjectItemId(right.db, receivedNote.project_item_id)).toEqual([]);
+  expect(
+    WebViewPreferenceTable.getByProjectItemId(right.db, receivedNote.project_item_id)
+      ?.preferredContentId
+  ).toBeNull();
+  expect(stored(right, receivedNote.content_id).content).toEqual(
+    stored(left, body.contentId).content
+  );
 });

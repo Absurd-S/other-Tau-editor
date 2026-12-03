@@ -24,6 +24,7 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
     let table = match request.table.as_str() {
         "audio_note_sources" => "audio_note_sources",
         "video_notes" => "video_notes",
+        "web_link" => "web_link",
         _ => return Err("媒体来源表无效".into()),
     };
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
@@ -66,7 +67,16 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             "legacy-media-source",
             &format!("{table}:{id}"),
         )?;
-        tx.execute(&format!("UPDATE {table} SET meta_info=?1,speakers=CASE WHEN speakers IS NULL OR speakers='' THEN '{{}}' ELSE speakers END WHERE id=?2"), rusqlite::params![commit.metadata,id]).map_err(|e|e.to_string())?;
+        if table == "web_link" {
+            let reference = location.ok_or("网页来源地址缺失")?;
+            tx.execute(
+                "UPDATE web_link SET url=?1 WHERE id=?2",
+                rusqlite::params![reference, id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(&format!("UPDATE {table} SET meta_info=?1,speakers=CASE WHEN speakers IS NULL OR speakers='' THEN '{{}}' ELSE speakers END WHERE id=?2"), rusqlite::params![commit.metadata,id]).map_err(|e|e.to_string())?;
+        }
         Json::Null
     } else {
         let after = request
@@ -75,7 +85,16 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             .map(str::parse::<i64>)
             .transpose()
             .map_err(|e| e.to_string())?;
-        let mut statement = tx.prepare(&format!("SELECT id,CAST(meta_info AS BLOB),speakers FROM {table} WHERE (?1 IS NULL OR id>?1) ORDER BY id LIMIT 16")).map_err(|e|e.to_string())?;
+        let selection = if table == "web_link" {
+            "id,CAST(json_object('type',source_type,CASE WHEN source_type='local' THEN 'filePath' ELSE 'url' END,url) AS BLOB),'{}'"
+        } else {
+            "id,CAST(meta_info AS BLOB),speakers"
+        };
+        let mut statement = tx
+            .prepare(&format!(
+                "SELECT {selection} FROM {table} WHERE (?1 IS NULL OR id>?1) ORDER BY id LIMIT 16"
+            ))
+            .map_err(|e| e.to_string())?;
         let rows = statement
             .query_map([after], |r| {
                 Ok((
