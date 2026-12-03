@@ -1233,3 +1233,31 @@ it("表格记录同时移动和新增后顺序收敛，记录标识不重复也�
   expect(new Set(ids).size).toBe(ids.length);
   expect([...ids].sort()).toEqual(["a", "b", "c", "left", "right"].sort());
 });
+
+it("媒体来源元数据整体往返，仅托管原件形成资源持有，未准备的本机来源拒绝发布", () => {
+  const codec = standardReplicaCodecs["resource-source@1"];
+  const context = { actor: "media", event: "media#1", clock: "1", sequence: "1" };
+  for (const meta of [
+    { type: "local", filePath: `tau-resource:${"a".repeat(64)}`, title: "原视频" },
+    { type: "recording", resourcePath: `tau-resource:${"b".repeat(64)}` },
+    { type: "remote", url: "https://example.test/movie" },
+    { type: "plugin", ref: { id: "original" } },
+    { type: "local", filePath: "" },
+  ]) {
+    const sql = [sqlValue(JSON.stringify(meta))];
+    const field = codec.fromSql(sql, undefined, context);
+    expect(codec.toSql(field)).toEqual(sql);
+    expect(codec.references?.(field)?.length).toBe(
+      ["local", "recording"].includes(meta.type) &&
+        ("filePath" in meta ? !!meta.filePath : "resourcePath" in meta)
+        ? 1
+        : 0
+    );
+  }
+  for (const meta of [
+    { type: "local", filePath: "/tmp/original.mp4" },
+    { type: "recording", resourcePath: "~/.editor/recording.wav" },
+    { type: "local" },
+  ])
+    expect(() => codec.fromSql([sqlValue(JSON.stringify(meta))], undefined, context)).toThrow();
+});

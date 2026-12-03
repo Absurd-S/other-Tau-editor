@@ -5,6 +5,8 @@ import { VideoNote } from "@/types";
 import { isVideoNoteInsights } from "@/types/video-note";
 import type { VideoCaptions } from "@tau/plugins";
 import Operation from "./operation";
+import { asynchronousDatabaseCommand } from "../database-command";
+import { prepareReplicaMediaInput } from "../content-runtime/file-source-input";
 import VideoNoteItemTable from "./video-note-item";
 import ChatSessionTable from "./chat-session";
 import videoNoteIndexQueue from "../video-note-index-queue";
@@ -29,9 +31,29 @@ interface VideoNoteRow {
 export default class VideoNoteTable {
   static getListenEvents() {
     return {
-      "create-empty-video-note": this.createEmptyVideoNote.bind(this),
-      "update-video-note": this.updateVideoNote.bind(this),
-      "delete-video-note": this.deleteVideoNote.bind(this),
+      "create-empty-video-note": asynchronousDatabaseCommand(
+        async (db: Database.Database, meta: VideoNote["metaInfo"]) => {
+          const prepared = await prepareReplicaMediaInput(db, "video_notes", meta);
+          return db.transaction(() => this.createEmptyVideoNote(db, prepared))();
+        }
+      ),
+      "update-video-note": asynchronousDatabaseCommand(
+        async (
+          db: Database.Database,
+          payload: { id: number; metaInfo?: VideoNote["metaInfo"] }
+        ) => {
+          const metaInfo =
+            payload.metaInfo &&
+            (await prepareReplicaMediaInput(db, "video_notes", payload.metaInfo));
+          return db.transaction(() => this.updateVideoNote(db, { ...payload, metaInfo }))();
+        }
+      ),
+      "delete-video-note": asynchronousDatabaseCommand(
+        async (db: Database.Database, id: number, ctx: CommandContext = fallbackCommandContext) =>
+          ChatSessionTable.removeDomainWithOwner(db, "video-note-chat", String(id), () =>
+            this.deleteVideoNote(db, id, ctx)
+          )
+      ),
       "get-video-note-by-id": this.getVideoNoteById.bind(this),
       "get-all-video-notes": this.getAllVideoNotes.bind(this),
       "update-video-note-description": this.updateDescription.bind(this),
@@ -128,8 +150,8 @@ export default class VideoNoteTable {
     const safeMetaInfo = metaInfo || { type: "local", filePath: "" };
 
     const stmt = db.prepare(`
-      INSERT INTO video_notes (create_time, update_time, meta_info, description, transcript)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO video_notes (create_time, update_time, meta_info, description, transcript, speakers)
+      VALUES (?, ?, ?, ?, ?, '{}')
     `);
     const now = Date.now();
     const result = stmt.run(now, now, JSON.stringify(safeMetaInfo), "", "");

@@ -60,14 +60,14 @@ export function describePiSessionCatalog(
   };
 }
 
-function requirePdfCatalog(
+function requireMediaCatalog(
   row: ReturnType<typeof ChatSessionTable.getById>,
   expectedScope?: string
 ) {
   if (
     !row ||
-    row.scope !== "pdf-chat" ||
-    (expectedScope && expectedScope !== `pdf-chat:${row.domainRef}`)
+    !["pdf-chat", "audio-note-chat", "video-note-chat"].includes(row.scope) ||
+    (expectedScope && expectedScope !== `${row.scope}:${row.domainRef}`)
   )
     throw new AgentProtocolError("SESSION_CATALOG_CHANGED", "PDF 对话目录已删除或改绑，原输入保留");
   return row;
@@ -81,9 +81,14 @@ export function assertPiSessionCatalogWritable(
   const row = session.sessionFile
     ? describePiSessionCatalog(database, session.sessionId, session.sessionFile).catalog
     : ChatSessionTable.getById(database, session.sessionId);
-  if (row?.scope !== "pdf-chat" && expectedScope?.split(":")[0] !== "pdf-chat") return;
-  const pdf = requirePdfCatalog(row, expectedScope);
-  ChatSessionTable.assertPdfOwner(database, pdf.scope, pdf.domainRef);
+  if (
+    !["pdf-chat", "audio-note-chat", "video-note-chat"].includes(
+      row?.scope ?? expectedScope?.split(":")[0] ?? ""
+    )
+  )
+    return;
+  const pdf = requireMediaCatalog(row, expectedScope);
+  ChatSessionTable.assertMediaOwner(database, pdf.scope, pdf.domainRef);
 }
 
 /** Adopt a native file into its owning library without changing any other conversation. */
@@ -110,8 +115,12 @@ export function adoptPiSessionCatalog(
       file,
       header.parentSession
     );
-    if (expectedScope?.split(":")[0] === "pdf-chat")
-      requirePdfCatalog(descriptor.catalog, expectedScope);
+    if (
+      ["pdf-chat", "audio-note-chat", "video-note-chat"].includes(
+        expectedScope?.split(":")[0] ?? ""
+      )
+    )
+      requireMediaCatalog(descriptor.catalog, expectedScope);
     const existing = descriptor.catalog;
     if (existing) {
       if (existing.cwd === cwd && existing.messageCount === messageCount) return existing;

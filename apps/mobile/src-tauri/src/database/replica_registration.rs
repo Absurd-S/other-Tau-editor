@@ -268,6 +268,24 @@ pub(crate) fn observe(
 }
 
 #[tauri::command]
+pub async fn replica_media_sources(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: super::media_preparation::Request,
+) -> Result<Value, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = super::open_active_database(&app)?;
+        if db.database_name() != payload.scope.database {
+            return Err("DATABASE_REPLACED: 媒体所属资料库已切换".into());
+        }
+        super::media_preparation::prepare(&db, &payload)
+    })
+    .await
+    .map_err(|_| "媒体准备中断，原资料保留".to_string())?
+}
+
+#[tauri::command]
 pub async fn replica_pdf_sources(
     app: AppHandle,
     window: WebviewWindow,
@@ -392,6 +410,59 @@ mod tests {
         )
         .unwrap();
         (root, db)
+    }
+
+    #[test]
+    fn media_source_upgrade_is_atomic_retryable_and_preserves_original_rows() {
+        let (root, db) = registration_fixture();
+        db.execute_batch("INSERT INTO library_identity VALUES(1,'media-source','base',NULL,1)")
+            .unwrap();
+        for table in ["audio_note_sources", "video_notes"] {
+            db.execute(&format!("INSERT INTO {table}(id,create_time,update_time,meta_info,speakers)VALUES(7,9007199254740993,2,?1,'')"), [r#"{"type":"online","ref":{"id":"retained"}}"#]).unwrap();
+            let call = |data: Value| {
+                super::super::media_preparation::prepare(
+                    &db,
+                    &serde_json::from_value(data).unwrap(),
+                )
+            };
+            let scope = json!({"database":"data.db","generation":"original-generation"});
+            let page = call(json!({"scope":scope,"table":table})).unwrap();
+            let row = &page["rows"][0];
+            let commit = json!({"scope":scope,"table":table,"commit":{"id":row["id"],"source":page["source"],"fingerprint":row["fingerprint"],"metadata":row["metadata"]}});
+            db.execute_batch(&format!("CREATE TEMP TRIGGER fail_media BEFORE UPDATE ON {table} BEGIN SELECT RAISE(ABORT,'media commit failure');END")).unwrap();
+            assert!(call(commit.clone())
+                .unwrap_err()
+                .contains("media commit failure"));
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM recovery_records", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                if table == "audio_note_sources" { 0 } else { 1 }
+            );
+            assert_eq!(
+                db.query_row(&format!("SELECT speakers FROM {table}"), [], |r| r
+                    .get::<_, String>(0))
+                    .unwrap(),
+                ""
+            );
+            db.execute_batch("DROP TRIGGER fail_media").unwrap();
+            call(commit.clone()).unwrap();
+            assert_eq!(
+                db.query_row(&format!("SELECT speakers FROM {table}"), [], |r| r
+                    .get::<_, String>(0))
+                    .unwrap(),
+                "{}"
+            );
+            assert_eq!(
+                db.query_row(&format!("SELECT create_time FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                9007199254740993
+            );
+            assert!(call(commit).unwrap_err().contains("原行或来源已变化"));
+        }
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

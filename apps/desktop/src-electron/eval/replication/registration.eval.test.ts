@@ -114,9 +114,9 @@ import { createHash } from "node:crypto";
 import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 import {
-  prepareLegacyPdfSessionLogs,
+  prepareLegacyMediaSessionLogs,
   prepareLegacyPdfSources,
-  capturePdfSessionLogs,
+  captureMediaSessionLogs,
 } from "../../main/modules/database-replication/prepare-pdf-sources";
 import { replicaFilePreparation } from "../../main/modules/content-runtime/file-source-input";
 import { resourceReferenceId } from "@tau/db-schema/replication";
@@ -630,7 +630,7 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
       const duplicate = join(dirname(retainedFile), "injected-duplicate.jsonl");
       writeFileSync(duplicate, lateBytes);
       await expect(
-        capturePdfSessionLogs(
+        captureMediaSessionLogs(
           receiving,
           {
             ...replicaFilePreparation(receiving, () => undefined),
@@ -801,10 +801,10 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
           throw new Error("远程历史原件缺少快照，原资料保留");
         },
       };
-      const first = await prepareLegacyPdfSessionLogs(db, input);
+      const first = await prepareLegacyMediaSessionLogs(db, input);
       expect(first.prepared).toBeGreaterThan(0);
       const accepted = db.prepare("SELECT * FROM chat_session_records ORDER BY id").all();
-      expect((await prepareLegacyPdfSessionLogs(db, input)).prepared).toBe(0);
+      expect((await prepareLegacyMediaSessionLogs(db, input)).prepared).toBe(0);
       expect(db.prepare("SELECT * FROM chat_session_records ORDER BY id").all()).toEqual(accepted);
       let records = 0,
         bytes = 0,

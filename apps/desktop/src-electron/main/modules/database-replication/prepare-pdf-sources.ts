@@ -56,27 +56,27 @@ function preparationCheck(db: Database.Database, source: string, scope: () => vo
 const fileFingerprint = (info: BigIntStats) =>
   [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String).join(":");
 
-export async function prepareLegacyPdfSessionLogs(
+export async function prepareLegacyMediaSessionLogs(
   db: Database.Database,
   input: Parameters<typeof prepareReplicaFileSource>[1] & {
     readonly source: string;
     readonly read?: (reference: string) => Promise<Uint8Array>;
   }
 ): Promise<{ prepared: number }> {
-  return preparePdfSessionLogs(db, {
+  return prepareMediaSessionLogs(db, {
     ...input,
     check: preparationCheck(db, input.source, input.check),
   });
 }
 
-export function capturePdfSessionLogs(
+export function captureMediaSessionLogs(
   db: Database.Database,
-  input: Parameters<typeof prepareLegacyPdfSessionLogs>[1],
+  input: Parameters<typeof prepareLegacyMediaSessionLogs>[1],
   cache: Map<string, string>,
   sessionIds?: ReadonlySet<string>
 ): Promise<{ prepared: number }> {
   const check = sessionCaptureCheck(db, input.source, input.check);
-  return preparePdfSessionLogs(db, { ...input, check }, cache, sessionIds);
+  return prepareMediaSessionLogs(db, { ...input, check }, cache, sessionIds);
 }
 
 function sessionCaptureCheck(db: Database.Database, source: string, scope: () => void) {
@@ -95,9 +95,9 @@ function sessionCaptureCheck(db: Database.Database, source: string, scope: () =>
   return check;
 }
 
-async function preparePdfSessionLogs(
+async function prepareMediaSessionLogs(
   db: Database.Database,
-  input: Parameters<typeof prepareLegacyPdfSessionLogs>[1],
+  input: Parameters<typeof prepareLegacyMediaSessionLogs>[1],
   cache?: Map<string, string>,
   sessionIds?: ReadonlySet<string>
 ): Promise<{ prepared: number }> {
@@ -158,7 +158,7 @@ async function preparePdfSessionLogs(
         }
         const current = db
           .prepare(
-            "SELECT CAST(session_file AS BLOB) FROM chat_session WHERE id=? AND scope='pdf-chat' AND (? OR EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=chat_session.domain_ref))"
+            "SELECT CAST(session_file AS BLOB) FROM chat_session WHERE id=? AND scope IN ('pdf-chat','audio-note-chat','video-note-chat') AND (? OR ((scope='pdf-chat' AND EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=chat_session.domain_ref)) OR (scope='audio-note-chat' AND EXISTS(SELECT 1 FROM audio_note_sources WHERE CAST(audio_note_sources.id AS TEXT)=chat_session.domain_ref)) OR (scope='video-note-chat' AND EXISTS(SELECT 1 FROM video_notes WHERE CAST(video_notes.id AS TEXT)=chat_session.domain_ref))))"
           )
           .pluck()
           .get(id, historical ? 1 : 0);
@@ -263,7 +263,7 @@ async function preparePdfSessionLogs(
   }
 }
 
-export async function receivePdfSessionLogs(
+export async function receiveMediaSessionLogs(
   db: Database.Database,
   input: {
     readonly source: string;
@@ -283,7 +283,9 @@ export async function receivePdfSessionLogs(
   if (!directory || db.inTransaction)
     throw new Error("PDF会话接收需要原持久连接且不能持有业务写锁");
   const rows = db
-    .prepare("SELECT id,session_file,cwd FROM chat_session WHERE scope='pdf-chat' ORDER BY id")
+    .prepare(
+      "SELECT id,session_file,cwd FROM chat_session WHERE scope IN ('pdf-chat','audio-note-chat','video-note-chat') ORDER BY id"
+    )
     .all() as {
     id: string;
     session_file: string;
@@ -328,7 +330,9 @@ export async function receivePdfSessionLogs(
     const check = () => {
       scope();
       const current = db
-        .prepare("SELECT session_file,cwd FROM chat_session WHERE id=? AND scope='pdf-chat'")
+        .prepare(
+          "SELECT session_file,cwd FROM chat_session WHERE id=? AND scope IN ('pdf-chat','audio-note-chat','video-note-chat')"
+        )
         .get(row.id) as { session_file: string; cwd: string } | undefined;
       if (current?.session_file !== row.session_file || current.cwd !== row.cwd)
         throw new Error("PDF会话接收所属目录已变化，原文件保留");

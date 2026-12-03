@@ -216,13 +216,13 @@ export class DesktopReplicaHost {
           (async check => {
             const progress = await resources.sync(check);
             if (captureSessions) {
-              const { capturePdfSessionLogs, receivePdfSessionLogs, readSessionResource } =
+              const { captureMediaSessionLogs, receiveMediaSessionLogs, readSessionResource } =
                 await import("./prepare-pdf-sources");
               const { replicaFilePreparation } =
                 await import("../content-runtime/file-source-input");
               const current = replicaDatabaseConnection(database);
               const preparation = replicaFilePreparation(current, check);
-              await capturePdfSessionLogs(
+              await captureMediaSessionLogs(
                 current,
                 {
                   ...preparation,
@@ -230,7 +230,7 @@ export class DesktopReplicaHost {
                 },
                 sessionFiles
               );
-              await receivePdfSessionLogs(current, {
+              await receiveMediaSessionLogs(current, {
                 check: preparation.check,
                 source: registration.configuration.source,
                 cache: receivedSessions,

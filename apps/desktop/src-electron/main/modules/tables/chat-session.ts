@@ -1,3 +1,4 @@
+import { replicaDatabaseProfile } from "../database-replication/managed";
 /**
  * pi 会话目录表：会话内容的事实源是 pi JSONL，本表只存列表与管理要用的轻量元数据，
  * **不存消息载荷**，所以列表查询是常数级的，不会把整库消息拉进内存。
@@ -17,7 +18,7 @@ import type {
   ChatSessionRow,
 } from "@/types/chat-session";
 import { canonicalJson, sqlValue } from "@tau/db-schema/replication";
-import { prepareReplicaPdfSessionRemoval } from "../content-runtime/file-source-input";
+import { prepareReplicaMediaSessionRemoval } from "../content-runtime/file-source-input";
 import { asynchronousDatabaseCommand } from "../database-command";
 import type { NativeScalar } from "../database-replication/driver";
 
@@ -103,7 +104,7 @@ export default class ChatSessionTable {
 
   static create(db: Database.Database, input: ChatSessionInsert): ChatSessionRow {
     const created = db.transaction(() => {
-      this.assertPdfOwner(db, input.scope, input.domainRef ?? null);
+      this.assertMediaOwner(db, input.scope, input.domainRef ?? null);
       const now = Date.now();
       db.prepare(
         `INSERT INTO chat_session
@@ -133,12 +134,16 @@ export default class ChatSessionTable {
     return created;
   }
 
-  static assertPdfOwner(db: Database.Database, scope: string, domainRef: string | null) {
+  static assertMediaOwner(db: Database.Database, scope: string, domainRef: string | null) {
     if (
-      scope === "pdf-chat" &&
-      !db.prepare("SELECT 1 FROM pdfs WHERE CAST(id AS TEXT)=?").get(domainRef)
+      ["pdf-chat", "audio-note-chat", "video-note-chat"].includes(scope) &&
+      !db
+        .prepare(
+          `SELECT 1 FROM ${scope === "pdf-chat" ? "pdfs" : scope === "audio-note-chat" ? "audio_note_sources" : "video_notes"} WHERE CAST(id AS TEXT)=?`
+        )
+        .get(domainRef)
     )
-      throw new Error("PDF 已删除或不存在，原会话输入保留");
+      throw new Error("对话拥有者已删除或不存在，原会话输入保留");
   }
 
   /** 部分更新：只写传入的字段（标题、分组、置顶、归档、消息数各自独立更新） */
@@ -147,7 +152,7 @@ export default class ChatSessionTable {
       if (patch.scope !== undefined || patch.domainRef !== undefined) {
         const row = this.getById(db, id);
         if (!row) return null;
-        this.assertPdfOwner(
+        this.assertMediaOwner(
           db,
           patch.scope ?? row.scope,
           patch.domainRef === undefined ? row.domainRef : patch.domainRef
@@ -240,7 +245,7 @@ export default class ChatSessionTable {
     if (db.inTransaction) throw new Error("会话删除准备不能持有业务事务");
     const row = this.getById(db, id);
     if (row?.scope === "pdf-chat") {
-      await this.removePreparedPdfRows(
+      await this.removePreparedMediaRows(
         db,
         () =>
           db.prepare("SELECT * FROM chat_session WHERE id=?").safeIntegers(true).all(id) as Record<
@@ -259,13 +264,17 @@ export default class ChatSessionTable {
         .prepare("SELECT * FROM chat_session WHERE scope = ? AND domain_ref = ?")
         .all(scope, domainRef) as RawRow[]
     ).map(row => this.parse(row));
-    this.deleteRows(db, rows);
+    this.deleteCatalogRows(db, rows);
+    // 旧同步删除调用仍在业务事务内，保留会话原文件供共同捕获管道读取末尾记录。
+    const preserve =
+      !!replicaDatabaseProfile(db) && ["audio-note-chat", "video-note-chat"].includes(scope);
+    this.cleanupDeletedRows(db, rows, !preserve);
     return rows.map(row => row.id);
   }
 
   static async removeDomainWithOwner<T>(
     db: Database.Database,
-    scope: "pdf-chat",
+    scope: "pdf-chat" | "audio-note-chat" | "video-note-chat",
     domainRef: string,
     removeOwner: () => T
   ): Promise<T> {
@@ -274,10 +283,10 @@ export default class ChatSessionTable {
         .prepare("SELECT * FROM chat_session WHERE scope=? AND domain_ref=? ORDER BY id")
         .safeIntegers(true)
         .all(scope, domainRef) as Record<string, NativeScalar>[];
-    return this.removePreparedPdfRows(db, read, removeOwner);
+    return this.removePreparedMediaRows(db, read, removeOwner);
   }
 
-  private static async removePreparedPdfRows<T>(
+  private static async removePreparedMediaRows<T>(
     db: Database.Database,
     read: () => Record<string, NativeScalar>[],
     removeOwner: () => T
@@ -287,7 +296,7 @@ export default class ChatSessionTable {
     if (
       initial.some(
         row =>
-          row.scope !== "pdf-chat" ||
+          !["pdf-chat", "audio-note-chat", "video-note-chat"].includes(String(row.scope)) ||
           typeof row.id !== "string" ||
           typeof row.session_file !== "string"
       )
@@ -311,7 +320,7 @@ export default class ChatSessionTable {
           throw new Error("删除准备期间会话目录已变化，原文件保留");
       };
       check();
-      await prepareReplicaPdfSessionRemoval(
+      await prepareReplicaMediaSessionRemoval(
         db,
         initial.map(row => String(row.id)),
         check
@@ -351,7 +360,11 @@ export default class ChatSessionTable {
     }
   }
 
-  private static cleanupDeletedRows(db: Database.Database, rows: readonly DeletedSession[]): void {
+  private static cleanupDeletedRows(
+    db: Database.Database,
+    rows: readonly DeletedSession[],
+    removeFiles = true
+  ): void {
     if (!rows.length) return;
     for (const row of rows) {
       if (row.scope === "main-chat")
@@ -372,7 +385,7 @@ export default class ChatSessionTable {
       }
     }
     const sessionDir = chatSessionDirOfDb(db);
-    if (!sessionDir) return;
+    if (!sessionDir || !removeFiles) return;
     for (const row of rows) {
       try {
         rmSync(resolveSessionFile(sessionDir, row.sessionFile), {

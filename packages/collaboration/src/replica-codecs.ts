@@ -5,7 +5,7 @@ import { tableReplicaCodec } from "./replica-table";
 import { resourceSourceReplicaCodec } from "./replica-resource-source";
 import { inlineNotesReplicaCodec, resourceJsonReplicaCodec } from "./replica-inline-notes";
 import { sessionRecordReplicaCodec } from "./replica-session-log";
-export { resourceSourceReplicaCodec } from "./replica-resource-source";
+export { resourceSourceReplicaCodec, mediaSourceLocation } from "./replica-resource-source";
 export { tableReplicaCodec } from "./replica-table";
 import diff from "fast-diff";
 import {

@@ -1,7 +1,6 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
 import type DatabaseType from "better-sqlite3";
-import type { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 const host = vi.hoisted(() => ({
   directory: "",
   databases: new Map<string, DatabaseType.Database>(),
@@ -37,11 +36,18 @@ vi.mock("../../main/modules/database", () => ({
   },
 }));
 vi.mock("../../main/utils/PathUtil", () => ({ default: { getAppDir: () => host.directory } }));
-vi.mock("../../main/modules/video-note-index-queue");
+vi.mock("../../main/modules/video-note-index-queue", () => ({
+  default: { enqueueTask: vi.fn(), cleanupVideoNoteArtifacts: vi.fn() },
+  audioNoteIndexQueue: { enqueueTask: vi.fn(), cleanupVideoNoteArtifacts: vi.fn() },
+}));
 vi.mock("../../main/modules/pdf-index-db", () => ({
   default: { deleteDatabase: () => undefined },
 }));
 import Database from "better-sqlite3";
+import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
+import { prepareLegacyMediaSources } from "../../main/modules/content-runtime/file-source-input";
 import { dirname, join, resolve } from "node:path";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -63,10 +69,18 @@ import type { ReplicaObjectProvider } from "@tau/database-replication/transport"
 import PdfTable from "../../main/modules/tables/pdf";
 import { PdfZoomMode } from "@embedpdf/models";
 import {
+  audioSourceReplicationPolicy,
+  videoSourceReplicationPolicy,
   pdfReplicationPolicy,
   pdfAnnotationReplicationPolicy,
   pdfBookmarkReplicationPolicy,
 } from "@tau/db-schema/schema/main/10_core.replication";
+
+import AudioNoteTable from "../../main/modules/tables/audio-note";
+import VideoNoteTable from "../../main/modules/tables/video-note";
+import AudioNoteItemTable from "../../main/modules/tables/audio-note-item";
+import VideoNoteItemTable from "../../main/modules/tables/video-note-item";
+import coreReplication from "@tau/db-schema/schema/main/10_core.replication";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -570,5 +584,162 @@ it("冷写准备期间另一笔提交或打开编辑器会拒绝旧候选，嵌�
     const local = await side.files.resolve(reference);
     if (!local) throw new Error("nested file missing");
     expect(["原件", "预览原件"]).toContain(readFileSync(local, "utf8"));
+  }
+});
+
+it("音视频正式生产者跨端保全原字节、正文拥有者及并发说话人名称，删除条目保留共享正文", async () => {
+  const path = pathFor("media-source-input");
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const selected = {
+    audio_note_sources: audioSourceReplicationPolicy,
+    video_notes: videoSourceReplicationPolicy,
+    audio_note_entries: coreReplication.audio_note_entries.policy,
+    video_note_item: coreReplication.video_note_item.policy,
+  };
+  const left = await peer(path, "left", provider, undefined, false, undefined, selected);
+  const right = await peer(
+    path,
+    "right",
+    provider,
+    left.store.checkpoint(),
+    false,
+    db => {
+      for (const name of [
+        "audio_note_sources",
+        "video_notes",
+        "audio_note_entries",
+        "video_note_item",
+      ])
+        db.prepare("INSERT INTO sqlite_sequence(name,seq)VALUES(?,1000)").run(name);
+    },
+    selected
+  );
+  const file = join(left.directory, "resources", "original.mp4");
+  const bytes = Buffer.from([0, 1, 255, 128, 7, 0, 43]);
+  writeFileSync(file, bytes);
+  const audio = await executeDatabaseCommand(
+    left.db,
+    AudioNoteTable.getListenEvents()["create-audio-note"],
+    left.db,
+    { type: "recording", resourcePath: file }
+  );
+  const video = await executeDatabaseCommand(
+    left.db,
+    VideoNoteTable.getListenEvents()["create-empty-video-note"],
+    left.db,
+    { type: "local", filePath: file }
+  );
+  const body = await create(left, file);
+  await prepareAndClose(left, body.contentId);
+  const audioItem = await executeDatabaseCommand(
+    left.db,
+    AudioNoteItemTable.getListenEvents()["audio-note-item:create"],
+    left.db,
+    { audioNoteId: audio.id, contentId: body.contentId, title: "音频笔记" }
+  );
+  await executeDatabaseCommand(
+    left.db,
+    VideoNoteItemTable.getListenEvents()["video-note-item:create"],
+    left.db,
+    { videoNoteId: video.id, contentId: body.contentId, title: "视频笔记" }
+  );
+  const sync = async () => {
+    for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  };
+  for (const side of [left, right]) await side.sync.start();
+  await sync();
+  const received = right.db.prepare("SELECT id,meta_info FROM audio_note_sources").get() as {
+    id: number;
+    meta_info: string;
+  };
+  const receivedVideo = right.db.prepare("SELECT id,meta_info FROM video_notes").get() as {
+    id: number;
+    meta_info: string;
+  };
+  expect(received.id).not.toBe(audio.id);
+  for (const reference of [
+    JSON.parse(received.meta_info).resourcePath,
+    JSON.parse(receivedVideo.meta_info).filePath,
+  ]) {
+    const resolved = await right.files.resolve(reference);
+    if (!resolved) throw new Error("接收端媒体原件未到齐");
+    expect(readFileSync(resolved)).toEqual(bytes);
+  }
+  const remoteAudioItem = AudioNoteItemTable.listByAudioNoteId(right.db, received.id)[0];
+  const remoteVideoItem = VideoNoteItemTable.getByVideoNoteId(right.db, receivedVideo.id);
+  expect(remoteAudioItem.contentId).toBe(remoteVideoItem?.contentId);
+  expect(stored(right, remoteAudioItem.contentId).content).toEqual(
+    stored(left, body.contentId).content
+  );
+  for (const [side, id, speakers] of [
+    [left, audio.id, { a: "甲" }],
+    [right, received.id, { b: "乙" }],
+  ] as const)
+    await executeDatabaseCommand(
+      side.db,
+      AudioNoteTable.getListenEvents()["update-audio-note-speaker-assignments"],
+      side.db,
+      { id, expectedSegments: [], expectedSpeakers: {}, speakerIds: [], speakers }
+    );
+  await sync();
+  expect(AudioNoteTable.getById(right.db, received.id).speakers).toEqual({ a: "甲", b: "乙" });
+  await executeDatabaseCommand(
+    left.db,
+    AudioNoteItemTable.getListenEvents()["audio-note-item:delete"],
+    left.db,
+    audioItem.id
+  );
+  await sync();
+  expect(AudioNoteItemTable.listByAudioNoteId(right.db, received.id)).toEqual([]);
+  expect(stored(right, remoteAudioItem.contentId).content).toEqual(
+    stored(left, body.contentId).content
+  );
+});
+
+it("旧音视频来源升级保全原行且业务提交失败可原处重试", async () => {
+  const directory = pathFor("media-source-upgrade");
+  const db = new Database(join(directory, "main.db"));
+  cleanup.push(() => {
+    db.close();
+  });
+  ensureMainSchema(db);
+  const source = ContentIdentityTable.establishBaseline(db).sourceId;
+  host.databases.set("legacy-media", db);
+  const files = new ReplicaResourceFiles(
+    { driver: { db }, write: body => db.transaction(() => body(db))() },
+    join(directory, "replica-resources")
+  );
+  host.resources.set("legacy-media", files);
+  const file = join(directory, "original.wav");
+  const bytes = Buffer.from([0, 255, 128, 6]);
+  writeFileSync(file, bytes);
+  for (const table of ["audio_note_sources", "video_notes"] as const) {
+    const metadata = JSON.stringify({ type: "local", filePath: file });
+    db.prepare(
+      `INSERT INTO ${table}(id,create_time,update_time,meta_info,speakers)VALUES(7,9007199254740993,2,?,'')`
+    ).run(metadata);
+    db.exec(
+      `CREATE TEMP TRIGGER fail_media BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(ABORT,'media commit failure');END`
+    );
+    await expect(prepareLegacyMediaSources(db, table, source, () => undefined)).rejects.toThrow(
+      "media commit failure"
+    );
+    expect(db.prepare(`SELECT meta_info FROM ${table}`).pluck().get()).toBe(metadata);
+    db.exec("DROP TRIGGER fail_media");
+    await prepareLegacyMediaSources(db, table, source, () => undefined);
+    const row = db
+      .prepare(`SELECT meta_info,speakers,create_time FROM ${table}`)
+      .safeIntegers(true)
+      .get() as { meta_info: string; speakers: string; create_time: bigint };
+    const resolved = await files.resolve(JSON.parse(row.meta_info).filePath);
+    if (!resolved) throw new Error("升级后原件缺失");
+    expect(readFileSync(resolved)).toEqual(bytes);
+    expect(row.speakers).toBe("{}");
+    expect(row.create_time).toBe(9007199254740993n);
+    const recovered = db.prepare("SELECT count(*) FROM recovery_records").pluck().get();
+    await prepareLegacyMediaSources(db, table, source, () => undefined);
+    expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(recovered);
   }
 });

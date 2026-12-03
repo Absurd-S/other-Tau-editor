@@ -73,7 +73,18 @@ export const articleReplicationPolicy = {
   },
 } satisfies TablePolicy;
 
+const mediaSourceReplicationPolicy = {
+  codecs: { meta_info: "resource-source@1", speakers: "json-object@1" },
+  codecReferences: { meta_info: [{ targetTable: "resource_blobs", required: true }] },
+  atomicGroups: [["transcript", "transcript_segments", "transcript_word_segments"]],
+} satisfies TablePolicy;
+export const videoSourceReplicationPolicy = {
+  ...mediaSourceReplicationPolicy,
+  triggerRoles: { trg_entity_identity_video_notes_delete: "fact" },
+} satisfies TablePolicy;
 export const audioSourceReplicationPolicy = {
+  ...mediaSourceReplicationPolicy,
+  columnScopes: { duration_ms: "local" },
   triggerRoles: { trg_entity_identity_audio_note_sources_delete: "fact" },
 } satisfies TablePolicy;
 
@@ -246,14 +257,19 @@ export default {
     policy: { scope: "projection" },
   },
   statistic: { pending: ["历史统计快照载荷与唯一性待核验"] },
-  video_note_item: { pending: ["视频／正文引用与实体身份投影尚未接线"] },
+  video_note_item: {
+    policy: {
+      references: [
+        { columns: ["video_note_id"], targetTable: "video_notes", targetColumns: ["id"] },
+        { columns: ["content_id"], targetTable: "contents", targetColumns: ["id"], retains: true },
+      ],
+    },
+  },
   video_notes: {
-    policy: { triggerRoles: { trg_entity_identity_video_notes_delete: "fact" } },
-    pending: ["媒体来源、转录与资源引用尚未接线"],
+    policy: videoSourceReplicationPolicy,
   },
   audio_note_sources: {
     policy: audioSourceReplicationPolicy,
-    pending: ["音频来源资源、转录／说话人并发与完整生产者生命周期尚未接线"],
   },
   audio_note_entries: {
     policy: {
@@ -262,6 +278,5 @@ export default {
         { columns: ["content_id"], targetTable: "contents", targetColumns: ["id"], retains: true },
       ],
     },
-    pending: ["音频笔记正文持有、删除与实体身份生命周期尚未接线"],
   },
 } satisfies MainReplicationDeclarations;

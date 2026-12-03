@@ -19,9 +19,12 @@ import {
   prepareLegacyPdfAnnotations,
   prepareLegacyPdfBookmarks,
   prepareLegacyPdfSources,
-  prepareLegacyPdfSessionLogs,
+  prepareLegacyMediaSessionLogs,
 } from "./prepare-pdf-sources";
-import { replicaFilePreparation } from "../content-runtime/file-source-input";
+import {
+  replicaFilePreparation,
+  prepareLegacyMediaSources,
+} from "../content-runtime/file-source-input";
 import { pdfAnnotationPreparation } from "../content-runtime/annotation-input";
 import { setImmediate } from "node:timers/promises";
 
@@ -50,6 +53,9 @@ export async function requestDesktopReplicaRegistration(input: {
     !observation.hasReplicaMaterial &&
     observation.sourceId
   ) {
+    for (const table of ["video_notes", "audio_note_sources"] as const)
+      if (policies[table] && (policies[table].scope ?? "fact") === "fact")
+        await prepareLegacyMediaSources(input.database, table, observation.sourceId, check);
     if (
       policies.pdfs &&
       (policies.pdfs.scope ?? "fact") === "fact" &&
@@ -84,9 +90,13 @@ export async function requestDesktopReplicaRegistration(input: {
       policies.chat_session &&
       (policies.chat_session_records.scope ?? "fact") === "fact" &&
       (policies.chat_session.scope ?? "fact") === "fact" &&
-      database.prepare("SELECT 1 FROM chat_session WHERE scope='pdf-chat' LIMIT 1").get()
+      database
+        .prepare(
+          "SELECT 1 FROM chat_session WHERE scope IN ('pdf-chat','audio-note-chat','video-note-chat') LIMIT 1"
+        )
+        .get()
     )
-      await prepareLegacyPdfSessionLogs(database, {
+      await prepareLegacyMediaSessionLogs(database, {
         ...replicaFilePreparation(input.database, check),
         source: observation.sourceId,
       });

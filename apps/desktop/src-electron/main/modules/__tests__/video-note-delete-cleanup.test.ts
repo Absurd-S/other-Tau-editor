@@ -111,11 +111,15 @@ describe("VideoNoteTable.deleteVideoNote", () => {
         sessionFile: `${id}.jsonl`,
       });
     }
+    const otherVideo = VideoNoteTable.createEmptyVideoNote(db, {
+      type: "local",
+      filePath: "/tmp/other.mp4",
+    });
     // 别的视频笔记的对话不受影响
     ChatSessionTable.create(db, {
       id: "chat-other",
       scope: "video-note-chat",
-      domainRef: String(videoNote.id + 1),
+      domainRef: String(otherVideo.id),
       sessionFile: "chat-other.jsonl",
     });
 

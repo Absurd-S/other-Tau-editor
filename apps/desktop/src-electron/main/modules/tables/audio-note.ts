@@ -4,6 +4,8 @@ import { basename } from "node:path";
 import type { AudioNote, TranscriptSegment } from "@/types";
 import { isVideoNoteInsights } from "@/types/video-note";
 import Operation from "./operation";
+import { asynchronousDatabaseCommand } from "../database-command";
+import { prepareReplicaMediaInput } from "../content-runtime/file-source-input";
 import { canonicalContractJson } from "@tau/db-schema/content-contracts";
 import AudioNoteItemTable from "./audio-note-item";
 import { ContentIdentityTable } from "./content-identity";
@@ -41,17 +43,41 @@ const isRecord = (value: unknown) => !!value && typeof value === "object" && !Ar
 export default class AudioNoteTable {
   static getListenEvents() {
     return {
-      "create-audio-note": this.create.bind(this),
+      "create-audio-note": asynchronousDatabaseCommand(
+        async (db: Database.Database, meta: AudioNote["metaInfo"]) => {
+          const prepared = await prepareReplicaMediaInput(db, "audio_note_sources", meta);
+          return db.transaction(() => this.create(db, prepared))();
+        }
+      ),
       "get-audio-note-by-id": this.getById.bind(this),
-      "update-audio-note-meta": this.updateMeta.bind(this),
+      "update-audio-note-meta": asynchronousDatabaseCommand(
+        async (db: Database.Database, payload: { id: number; metaInfo: AudioNote["metaInfo"] }) => {
+          const metaInfo = await prepareReplicaMediaInput(
+            db,
+            "audio_note_sources",
+            payload.metaInfo
+          );
+          return db.transaction(() => this.updateMeta(db, { ...payload, metaInfo }))();
+        }
+      ),
       "update-audio-note-duration": this.updateDuration.bind(this),
       "update-audio-note-transcript": this.updateTranscript.bind(this),
       "update-audio-note-insights": this.updateInsights.bind(this),
       "update-audio-note-speaker-assignments": this.updateSpeakerAssignments.bind(this),
       "edit-audio-note-transcript-segment": this.editTranscriptSegment.bind(this),
-      "delete-audio-note": this.remove.bind(this),
+      "delete-audio-note": asynchronousDatabaseCommand(
+        async (db: Database.Database, id: number, ctx: CommandContext = fallbackCommandContext) =>
+          ChatSessionTable.removeDomainWithOwner(db, "audio-note-chat", String(id), () =>
+            this.remove(db, id, ctx)
+          )
+      ),
       "audio-note:reference": this.reference.bind(this),
-      "audio-note:find-or-create": this.findOrCreate.bind(this),
+      "audio-note:find-or-create": asynchronousDatabaseCommand(
+        async (db: Database.Database, meta: AudioNote["metaInfo"]) => {
+          const prepared = await prepareReplicaMediaInput(db, "audio_note_sources", meta);
+          return db.transaction(() => this.findOrCreate(db, prepared))();
+        }
+      ),
     };
   }
 
@@ -81,7 +107,7 @@ export default class AudioNoteTable {
     const now = Date.now();
     const result = db
       .prepare(
-        `INSERT INTO audio_note_sources (create_time, update_time, meta_info) VALUES (?, ?, ?)`
+        `INSERT INTO audio_note_sources (create_time, update_time, meta_info, speakers) VALUES (?, ?, ?, '{}')`
       )
       .run(now, now, JSON.stringify(metaInfo));
     return this.getById(db, Number(result.lastInsertRowid));

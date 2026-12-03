@@ -33,7 +33,10 @@ const isWindowsAbsolutePath = (value: string) =>
 const isAbsoluteFilePath = (value: string) => value.startsWith("/") || isWindowsAbsolutePath(value);
 
 export const isLocalMediaPath = (value: string) =>
-  isAbsoluteFilePath(value) || /^file:/i.test(value) || !/^[a-z][a-z\d+.-]*:/i.test(value);
+  value.startsWith(RESOURCE_REFERENCE_PREFIX) ||
+  isAbsoluteFilePath(value) ||
+  /^file:/i.test(value) ||
+  !/^[a-z][a-z\d+.-]*:/i.test(value);
 
 const normalizeSlash = (value: string) => value.replace(/\\/g, "/");
 

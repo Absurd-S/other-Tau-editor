@@ -35,6 +35,7 @@ import {
   prepareLegacyPdfAnnotation,
   type LegacyPdfAnnotation,
 } from "@tau/database-replication/main/pdf-annotations";
+import { mediaSourceLocation } from "@tau/collaboration/replication";
 import { prepareMobilePdfSessions } from "./replica-session-preparation";
 
 type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservation, "catalog"> & {
@@ -112,7 +113,11 @@ export async function requestMobileReplicaRegistration(
   const observed = await observeMobileReplicaRegistration(input);
   const policies = (input.policies ?? requireMainReplicationPolicies)(observed.catalog);
   const requestPdf = async <T>(
-    command: "replica_pdf_sources" | "replica_pdf_annotations" | "replica_pdf_sessions",
+    command:
+      | "replica_pdf_sources"
+      | "replica_pdf_annotations"
+      | "replica_pdf_sessions"
+      | "replica_media_sources",
     data: object
   ) => {
     check();
@@ -128,6 +133,59 @@ export async function requestMobileReplicaRegistration(
     check();
     return result;
   };
+  if (
+    input.enrollment.initialization === "create" &&
+    !observed.hasReplicaMaterial &&
+    observed.sourceId
+  ) {
+    for (const table of ["video_notes", "audio_note_sources"] as const) {
+      if (!policies[table] || (policies[table].scope ?? "fact") !== "fact") continue;
+      let after: string | null = null;
+      while (true) {
+        const page: {
+          source: string;
+          rows: { id: string; metadata: string; speakers: string | null; fingerprint: string }[];
+        } = await requestPdf("replica_media_sources", { table, after });
+        if (page.source !== observed.sourceId) throw new Error("媒体来源已变化，原行保留");
+        if (!page.rows.length) break;
+        for (const row of page.rows) {
+          const meta = JSON.parse(row.metadata);
+          const location = mediaSourceLocation(meta);
+          const reference =
+            location?.reference &&
+            !(location.field === "url" && /^https?:\/\//i.test(location.reference))
+              ? await archiveMobileReplicaResource(
+                  {
+                    database: input.context.database,
+                    generation: input.context.generation,
+                    sourceId: page.source,
+                  },
+                  location.reference,
+                  check,
+                  input.transport
+                )
+              : location?.reference;
+          if (
+            (location && reference !== location.reference) ||
+            row.speakers === "" ||
+            row.speakers === null
+          )
+            await requestPdf("replica_media_sources", {
+              table,
+              commit: {
+                id: row.id,
+                source: page.source,
+                fingerprint: row.fingerprint,
+                metadata: location
+                  ? JSON.stringify({ ...meta, [location.field]: reference })
+                  : row.metadata,
+              },
+            });
+          after = row.id;
+        }
+      }
+    }
+  }
   if (
     input.enrollment.initialization === "create" &&
     !observed.hasReplicaMaterial &&

@@ -5,6 +5,7 @@
  * 移入资源目录并写回音频笔记；ffmpeg 不可用时保留原文件。下次打开时可恢复未结束的录音。
  */
 
+import { prepareReplicaMediaInput } from "./content-runtime/file-source-input";
 import { ipcMain, systemPreferences } from "electron";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -116,10 +117,19 @@ async function commit(sessionId: string, durationMs?: number) {
   try {
     if (databaseModule.getDatabase(info.database) !== db)
       throw new Error("录音所属资料库连接已变化");
+    const metaInfo = await prepareReplicaMediaInput(
+      db,
+      "audio_note_sources",
+      { type: "recording" as const, resourcePath },
+      () => {
+        if (databaseModule.getDatabase(info.database) !== db)
+          throw new Error("录音所属资料库连接已变化");
+      }
+    );
     saved = db.transaction(() => {
       const note = AudioNoteTable.updateMeta(db, {
         id: info.audioNoteId,
-        metaInfo: { type: "recording", resourcePath },
+        metaInfo,
       });
       return durationMs && durationMs > 0
         ? AudioNoteTable.updateDuration(db, { id: info.audioNoteId, durationMs })

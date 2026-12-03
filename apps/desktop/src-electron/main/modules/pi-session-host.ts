@@ -1778,7 +1778,11 @@ class PiSessionHostModule {
   private static assertCatalogWritable(hosted: HostedSession) {
     const library =
       PiSessionHostModule.libraryForSessionFile(hosted.session.sessionFile) ??
-      (hosted.chatScope?.split(":")[0] === "pdf-chat" ? hosted.databaseName : undefined);
+      (["pdf-chat", "audio-note-chat", "video-note-chat"].includes(
+        hosted.chatScope?.split(":")[0] ?? ""
+      )
+        ? hosted.databaseName
+        : undefined);
     if (!library) return;
     const db = databaseModule.getDatabase(library) ?? databaseModule.getDatabase(`${library}.db`);
     if (!db?.open) throw new Error("原资料库连接已关闭，原会话输入保留");

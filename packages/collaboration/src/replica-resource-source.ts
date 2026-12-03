@@ -1,6 +1,7 @@
 import {
   canonicalJson,
   readSqlValue,
+  readObject,
   resourceReferenceId,
   resourceValueReference,
   type FieldValue,
@@ -9,12 +10,42 @@ import {
 } from "@tau/db-schema/replication";
 import { jsonValueReplicaCodec, readReplicaJson } from "./replica-json-value";
 
+export function mediaSourceLocation(
+  value: unknown
+): { field: string; reference: string } | undefined {
+  const meta = readObject(value);
+  if (typeof meta.type !== "string" || !meta.type) throw new Error("媒体来源类型无效");
+  const field =
+    meta.type === "local"
+      ? "filePath"
+      : meta.type === "recording"
+        ? "resourcePath"
+        : meta.type === "remote"
+          ? "url"
+          : undefined;
+  if (!field) return undefined;
+  if (typeof meta[field] !== "string") throw new Error("媒体来源地址无效");
+  return { field, reference: meta[field] as string };
+}
+function resources(values: readonly SqlValue[]): string[] {
+  const first = values[0];
+  if (first?.kind !== "text") throw new Error("文件来源尚未保全为资料库资源");
+  if (first.value.startsWith("tau-resource:")) {
+    resourceReferenceId(first.value);
+    return [first.value];
+  }
+  if (values.length !== 1) throw new Error("文件来源尚未保全为资料库资源");
+  const location = mediaSourceLocation(readReplicaJson(first.value));
+  if (!location) return [];
+  if (!location.reference && location.field !== "url") return [];
+  if (location.field === "url" && /^https?:\/\//i.test(location.reference)) return [];
+  resourceReferenceId(location.reference);
+  return [location.reference];
+}
 function source(value: unknown): readonly SqlValue[] {
   if (!Array.isArray(value) || !value.length) throw new Error("文件来源字段缺少资源");
   const values = value.map(readSqlValue);
-  const reference = values[0];
-  if (reference?.kind !== "text") throw new Error("文件来源尚未保全为资料库资源");
-  resourceReferenceId(reference.value);
+  resources(values);
   return values;
 }
 
@@ -50,7 +81,7 @@ function decode(value: FieldValue): readonly SqlValue[] {
   return values;
 }
 
-/** 首列是内容寻址资源，其余来源属性随同一个版本竞争，不拼出另一份文件来源。 */
+/** 资源地址及来源属性（或媒体元数据）整体竞争，引用只从规范资源地址提取。 */
 export const resourceSourceReplicaCodec: ReplicaValueCodec = {
   fromSql(values, previous, context) {
     return packed(
@@ -71,8 +102,6 @@ export const resourceSourceReplicaCodec: ReplicaValueCodec = {
   },
   normalizeSql: source,
   references(value) {
-    const reference = decode(value)[0];
-    if (reference?.kind !== "text") throw new Error("文件来源缺少资源身份");
-    return [resourceValueReference(reference.value)];
+    return resources(decode(value)).map(resourceValueReference);
   },
 };

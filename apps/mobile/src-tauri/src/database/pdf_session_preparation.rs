@@ -288,7 +288,7 @@ fn row(
             )
             .map_err(|e| e.to_string())?;
     let original: Option<(Vec<u8>, bool, bool)> = db.query_row(
-        "SELECT CAST(session_file AS BLOB),typeof(session_file)<>'text',NOT EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=s.domain_ref) FROM chat_session s WHERE id=?1 AND scope='pdf-chat'",
+        "SELECT CAST(session_file AS BLOB),typeof(session_file)<>'text',NOT ((scope='pdf-chat' AND EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=s.domain_ref)) OR (scope='audio-note-chat' AND EXISTS(SELECT 1 FROM audio_note_sources WHERE CAST(audio_note_sources.id AS TEXT)=s.domain_ref)) OR (scope='video-note-chat' AND EXISTS(SELECT 1 FROM video_notes WHERE CAST(video_notes.id AS TEXT)=s.domain_ref))) FROM chat_session s WHERE id=?1 AND scope IN ('pdf-chat','audio-note-chat','video-note-chat')",
         [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ).optional().map_err(|e|e.to_string())?;
     let Some((name, invalid, orphan)) = original else {

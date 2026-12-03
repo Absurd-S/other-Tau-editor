@@ -10,6 +10,8 @@ import { resourceReferenceId } from "@tau/db-schema/replication";
 import { prepareReplicaFileSource } from "../database-replication/resource-source";
 import { localResourcePath } from "../collaboration/local-resource-path";
 import { readFile } from "node:fs/promises";
+import { RecoveryRowStore } from "../database-replication/recovery-rows";
+import { mediaSourceLocation } from "@tau/collaboration/replication";
 
 export async function prepareReplicaFileInput(
   db: Database.Database,
@@ -89,7 +91,7 @@ export function replicaFilePreparation(
   };
 }
 
-export async function prepareReplicaPdfSessionRemoval(
+export async function prepareReplicaMediaSessionRemoval(
   db: Database.Database,
   ids: readonly string[],
   check: () => void
@@ -97,8 +99,83 @@ export async function prepareReplicaPdfSessionRemoval(
   if (!ids.length || !replicaDatabaseProfile(db)) return;
   const source = db.prepare("SELECT source_id FROM library_identity WHERE id=1").pluck().get();
   if (typeof source !== "string" || !source) throw new Error("会话所属资料库来源缺失，原资料保留");
-  const { capturePdfSessionLogs } = await import("../database-replication/prepare-pdf-sources");
+  const { captureMediaSessionLogs } = await import("../database-replication/prepare-pdf-sources");
   const preparation = replicaFilePreparation(db, check);
-  await capturePdfSessionLogs(db, { ...preparation, source }, new Map(), new Set(ids));
+  await captureMediaSessionLogs(db, { ...preparation, source }, new Map(), new Set(ids));
   preparation.check();
+}
+
+export async function prepareReplicaMediaInput<T extends { type: string }>(
+  db: Database.Database,
+  table: string,
+  metadata: T,
+  check: () => void = () => undefined
+): Promise<T> {
+  const location = mediaSourceLocation(metadata);
+  if (
+    !location?.reference ||
+    (location.field === "url" && /^https?:\/\//i.test(location.reference))
+  )
+    return metadata;
+  const reference = await prepareReplicaFileInput(db, table, location.reference, check);
+  return { ...metadata, [location.field]: reference };
+}
+
+export async function prepareLegacyMediaSources(
+  db: Database.Database,
+  table: "video_notes" | "audio_note_sources",
+  source: string,
+  check: () => void
+): Promise<void> {
+  const archive = new RecoveryRowStore(db, source, new Set([table]));
+  let after: bigint | null = null;
+  while (true) {
+    check();
+    const page = db.transaction(() => {
+      const rows = db
+        .prepare(
+          `SELECT id, meta_info, speakers FROM ${table} WHERE (? IS NULL OR id>?) ORDER BY id LIMIT 16`
+        )
+        .safeIntegers(true)
+        .all(after, after) as { id: bigint; meta_info: string; speakers: string | null }[];
+      return rows.map(row => ({
+        ...row,
+        fingerprint: archive.fingerprint({ table, key: [row.id] }),
+      }));
+    })();
+    if (!page.length) return;
+    for (const row of page) {
+      const ref = { table, key: [row.id] };
+      const before = row.fingerprint;
+      const current = () => {
+        check();
+        if (db.transaction(() => archive.fingerprint(ref))() !== before)
+          throw new Error("媒体准备期间原行已变化，请重试");
+      };
+      const meta: unknown = JSON.parse(row.meta_info);
+      const location = mediaSourceLocation(meta);
+      const reference =
+        location?.reference &&
+        !(location.field === "url" && /^https?:\/\//i.test(location.reference))
+          ? await prepareReplicaFileForDatabase(db, location.reference, current)
+          : location?.reference;
+      const metadata =
+        location && reference !== location.reference
+          ? JSON.stringify({ ...(meta as object), [location.field]: reference })
+          : row.meta_info;
+      const speakers = row.speakers === "" || row.speakers === null ? "{}" : row.speakers;
+      if (metadata !== row.meta_info || speakers !== row.speakers)
+        db.transaction(() => {
+          current();
+          archive.capture(ref, "legacy-media-source", `${table}:${row.id}`);
+          db.prepare(`UPDATE ${table} SET meta_info=?, speakers=? WHERE id=?`).run(
+            metadata,
+            speakers,
+            row.id
+          );
+        })();
+      after = row.id;
+    }
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
 }
