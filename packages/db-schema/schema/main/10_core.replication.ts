@@ -199,10 +199,7 @@ export default {
     policy: articleReplicationPolicy,
   },
   collaboration_bindings: { pending: ["外部共享绑定、出生保护与本机连接职责尚未接线"] },
-  pdfs: {
-    policy: pdfReplicationPolicy,
-    pending: ["缺见证旧原件、旧全局对话备份的资料库归属、无元数据旧日志及完整恢复语义仍待接管"],
-  },
+  pdfs: { policy: pdfReplicationPolicy },
   pdf_annotations: { policy: pdfAnnotationReplicationPolicy },
   pdf_bookmarks: { policy: pdfBookmarkReplicationPolicy },
   daily_notes: {
