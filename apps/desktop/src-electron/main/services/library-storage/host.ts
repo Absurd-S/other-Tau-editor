@@ -110,6 +110,35 @@ export function registerLibraryStorageCommands(): void {
     if (!window || event.senderFrame !== sender.mainFrame)
       throw new Error("请在应用窗口中管理数据库");
   };
+  libraryStorageCommands.pairing.register(async event => {
+    assertWindow(event);
+    return (
+      await import("../../modules/database-replication/registration-storage")
+    ).desktopReplicaPairings.read();
+  });
+  libraryStorageCommands.pairingInfo.register(async event => {
+    assertWindow(event);
+    return (await import("./replica-pairing")).describeDesktopReplicaLibrary(event);
+  });
+  libraryStorageCommands.retainPairing.register(async (event, id, retained) => {
+    assertWindow(event);
+    if (typeof retained !== "boolean") throw new Error("REPLICA_PAIRING_CONFLICT: 配对操作无效");
+    return (
+      await import("../../modules/database-replication/registration-storage")
+    ).desktopReplicaPairings.setRetained(id, retained);
+  });
+  libraryStorageCommands.beginPairing.register(async (event, input) => {
+    assertWindow(event);
+    return (await import("./replica-pairing")).beginDesktopReplicaPairing(input);
+  });
+  libraryStorageCommands.continuePairing.register(async (event, id) => {
+    assertWindow(event);
+    return (await import("./replica-pairing")).continueDesktopReplicaPairing(event, id);
+  });
+  libraryStorageCommands.finishPairing.register(async (event, id) => {
+    assertWindow(event);
+    return (await import("./replica-pairing")).finishDesktopReplicaPairing(event, id);
+  });
   libraryStorageCommands.read.register(
     coded(async event => {
       assertWindow(event);

@@ -150,5 +150,18 @@
   "resource.descriptionSeparator": ", ",
   "hero.localVersion": "Local v{{version}}",
   "hero.remoteVersion": "Cloud v{{version}}",
-  "error.detail": "{{message}} ({{detail}})"
+  "error.detail": "{{message}} ({{detail}})",
+  "pair.title": "Connect a library from another device",
+  "pair.description": "Enter pairing information from your other device to add a new local library.",
+  "pair.retained": "A previous pairing is unfinished. Continue with its original request and saved data.",
+  "pair.name": "Local library name",
+  "pair.code": "Pairing information",
+  "pair.location": "Choose location",
+  "pair.add": "Add library",
+  "pair.continue": "Continue pairing",
+  "pair.nameInvalid": "Use letters, numbers, underscores, hyphens, and single dots in the name.",
+  "pair.retain": "Keep and start another",
+  "pair.resumeRetained": "Resume retained pairing",
+  "pair.describe": "Show pairing information for this library",
+  "pair.localInfo": "Local pairing information"
 }

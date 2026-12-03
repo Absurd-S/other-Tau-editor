@@ -1,8 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
-import { ReplicaRegistrations } from "@tau/database-replication/registration";
+import {
+  ReplicaRegistrations,
+  type ReplicaRegistrationPort,
+} from "@tau/database-replication/registration";
+import { ReplicaLibraryPairings } from "@tau/database-replication/main/library-pairing";
 
 const namespace = JSON.stringify(["@tau/replica", "host"]);
-export const mobileReplicaRegistrations = new ReplicaRegistrations({
+const port: ReplicaRegistrationPort = {
   async read(key) {
     const result = await invoke<{ value?: string }>("plugin:plugin-secrets|access", {
       namespace,
@@ -25,4 +29,6 @@ export const mobileReplicaRegistrations = new ReplicaRegistrations({
       throw new Error("REPLICA_REPLY_INVALID: 本机登记写入回执无效");
     return result.applied;
   },
-});
+};
+export const mobileReplicaRegistrations = new ReplicaRegistrations(port);
+export const mobileReplicaPairings = new ReplicaLibraryPairings(port);

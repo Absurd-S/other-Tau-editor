@@ -1,6 +1,10 @@
 import type { ModelStorageKind } from "./model-storage";
 import { command } from "@tau/rpc";
 import type { LibraryResourceContext } from "@tau/shared/resource-path";
+import type {
+  ReplicaLibraryPairingOperation,
+  ReplicaLibraryPairingRequest,
+} from "@tau/database-replication/main/library-pairing";
 
 export type LibraryLayout = "legacy" | "directory";
 
@@ -96,6 +100,21 @@ export interface LibraryFileScope {
 }
 
 export const libraryStorageCommands = {
+  pairing: command<[], ReplicaLibraryPairingOperation | undefined>("library-storage:pairing"),
+  pairingInfo: command<[], string>("library-storage:pairing-info"),
+  retainPairing: command<[string, boolean], ReplicaLibraryPairingOperation>(
+    "library-storage:retain-pairing"
+  ),
+  beginPairing: command<[ReplicaLibraryPairingRequest], ReplicaLibraryPairingOperation>(
+    "library-storage:begin-pairing"
+  ),
+  continuePairing: command<
+    [string],
+    { operation: ReplicaLibraryPairingOperation; location?: LibraryLocation }
+  >("library-storage:continue-pairing"),
+  finishPairing: command<[string], ReplicaLibraryPairingOperation>(
+    "library-storage:finish-pairing"
+  ),
   read: command<[], LibraryCatalogSnapshot>("library-storage:read"),
   create: command<[CreateLibraryRequest], CreatedLibrary>("library-storage:create"),
   open: command<[string], LibraryLocation>("library-storage:open"),

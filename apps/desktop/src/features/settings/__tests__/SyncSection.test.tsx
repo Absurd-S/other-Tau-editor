@@ -28,6 +28,10 @@ const mocks = vi.hoisted(() => ({
   probe: vi.fn(async () => ({ version: 0 })),
 }));
 const libraries = vi.hoisted(() => ({
+  pairingRead: vi.fn(async () => undefined as unknown),
+  pairingContinue: vi.fn(),
+  pairingFinish: vi.fn(),
+  connect: vi.fn(),
   read: vi.fn(),
   create: vi.fn(),
   detach: vi.fn(),
@@ -36,12 +40,16 @@ const libraries = vi.hoisted(() => ({
   detached: new Set<string>(),
 }));
 vi.mock("@/commands/library-storage", () => ({
+  readReplicaLibraryPairing: libraries.pairingRead,
+  continueReplicaLibraryPairing: libraries.pairingContinue,
+  finishReplicaLibraryPairing: libraries.pairingFinish,
   readLibraryCatalog: libraries.read,
   createLibrary: libraries.create,
   detachLibrary: libraries.detach,
   openLibraryDirectory: libraries.open,
   readLibraryMoves: async () => ({ blocking: false, operations: [] }),
 }));
+vi.mock("@/commands/database", () => ({ connectDatabaseByName: libraries.connect }));
 vi.mock("@/commands/file", () => ({ selectFile: vi.fn() }));
 
 vi.mock("@/commands", () => ({
@@ -126,6 +134,10 @@ const providerSection = (pluginId: string, title: string) => ({
 });
 
 beforeEach(() => {
+  libraries.pairingRead.mockReset().mockResolvedValue(undefined);
+  libraries.pairingContinue.mockReset();
+  libraries.pairingFinish.mockReset();
+  libraries.connect.mockReset();
   queryClient = new QueryClient();
   mocks.sections = [];
   libraries.created = [];
@@ -225,10 +237,63 @@ beforeEach(() => {
   document.body.appendChild(container);
   root = createRoot(container);
 });
+
+it("配对目标连接成功前不确认完成，接纳沿普通资料库状态保留原请求", async () => {
+  vi.useFakeTimers();
+  const request = {
+    id: "paired-id",
+    name: "paired.db",
+    providerId: "test.sync",
+    pairing: "retained pairing",
+    parent: "/data",
+  };
+  const operation = {
+    format: "tau-replica-library-pairing",
+    version: 1,
+    phase: "published",
+    request,
+  };
+  libraries.pairingRead.mockResolvedValue(operation);
+  const location: LibraryLocation = {
+    id: request.id,
+    name: request.name,
+    root: "/data/paired",
+    layout: "directory",
+    locationId: "paired-location",
+    historicalRoots: [],
+    modelDirectories: {},
+  };
+  libraries.created.push(location);
+  libraries.pairingContinue.mockResolvedValue({ operation, location });
+  let connected: (() => void) | undefined;
+  libraries.connect.mockImplementation(
+    () =>
+      new Promise<void>(resolve => {
+        connected = resolve;
+      })
+  );
+  libraries.pairingFinish.mockImplementation(async () => {
+    libraries.pairingRead.mockResolvedValue({ ...operation, phase: "complete" });
+  });
+  render();
+  await vi.waitFor(() => expect(button(syncTranslator.t("pair.continue")).disabled).toBe(false));
+  await act(async () => button(syncTranslator.t("pair.continue")).click());
+  await vi.waitFor(() =>
+    expect(useSettingStore.getState().setting.database.active).toBe("paired.db")
+  );
+  expect(libraries.pairingFinish).not.toHaveBeenCalled();
+  expect(libraries.connect).toHaveBeenCalledWith("paired.db");
+  if (!connected) throw new Error("ordinary target connection was not requested");
+  await act(async () => connected?.());
+  await vi.waitFor(() => expect(libraries.pairingFinish).toHaveBeenCalledWith(request.id));
+  await act(async () => vi.advanceTimersByTimeAsync(1000));
+  expect(button(syncTranslator.t("pair.add")).disabled).toBe(true);
+});
 afterEach(() => {
   act(() => root.unmount());
   queryClient.clear();
   document.body.innerHTML = "";
+  vi.useRealTimers();
 });
 
 it("已启用插件仍在激活时等待，就绪后自动检查远程版本", async () => {

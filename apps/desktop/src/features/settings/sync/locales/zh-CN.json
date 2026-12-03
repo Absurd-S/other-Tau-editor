@@ -124,5 +124,18 @@
   "switch.title": "改为同步到 {{name}}？",
   "switch.desktopDescription": "{{name}} 上已有一份数据库（v{{remote}}），本机为 v{{local}}。切换后{{effect}}。",
   "switch.pullEffect": "「拉取远程」会用云端版本替换本机数据库",
-  "switch.uploadEffect": "「同步到云端」会用本机数据库覆盖云端"
+  "switch.uploadEffect": "「同步到云端」会用本机数据库覆盖云端",
+  "pair.title": "连接其他设备的资料库",
+  "pair.description": "输入另一台设备提供的配对信息，添加为新的资料库。",
+  "pair.retained": "上次配对尚未结束，继续使用原请求和已保存的资料。",
+  "pair.name": "本机资料库名称",
+  "pair.code": "配对信息",
+  "pair.location": "选择位置",
+  "pair.add": "添加资料库",
+  "pair.continue": "继续配对",
+  "pair.nameInvalid": "名称只能包含字母、数字、下划线、短横线和单个句点。",
+  "pair.retain": "保留并重新填写",
+  "pair.resumeRetained": "继续保留的配对",
+  "pair.describe": "显示当前资料库的配对信息",
+  "pair.localInfo": "本机配对信息"
 }

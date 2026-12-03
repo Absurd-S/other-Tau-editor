@@ -297,22 +297,26 @@ function AppShellInner() {
     });
   }, [cards.patchCardsByContent]);
 
-  const handleSwitchDatabase = useMemoizedFn(async (name: string) => {
-    try {
-      const result = await tauri.setActiveDatabase(name, result => {
-        flushSync(() => bootstrap.adoptDatabase(result));
-      });
-      const databaseName = result.activeDatabase || name;
-      await emitDatabaseChange({
-        reason: "switch",
-        databaseName,
-        timestamp: Date.now(),
-      });
-      toast.success(shellT("database.switched", { name: databaseName }));
-    } catch (error) {
-      presentError(error, shellT("database.switchFailed"));
+  const handleSwitchDatabase = useMemoizedFn(
+    async (name: string, options?: { report?: boolean }) => {
+      try {
+        const result = await tauri.setActiveDatabase(name, result => {
+          flushSync(() => bootstrap.adoptDatabase(result));
+        });
+        const databaseName = result.activeDatabase || name;
+        await emitDatabaseChange({
+          reason: "switch",
+          databaseName,
+          timestamp: Date.now(),
+        });
+        if (options?.report !== false)
+          toast.success(shellT("database.switched", { name: databaseName }));
+      } catch (error) {
+        if (options?.report === false) throw error;
+        presentError(error, shellT("database.switchFailed"));
+      }
     }
-  });
+  );
 
   const handleSaveSetting = useMemoizedFn(async () => {
     try {

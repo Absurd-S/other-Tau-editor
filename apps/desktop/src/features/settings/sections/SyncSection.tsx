@@ -21,6 +21,7 @@ import { LocalDatabasePanel } from "./LocalDatabasePanel";
 import { isProviderSection, ProviderChoiceList } from "../components/ProviderChoiceList";
 import { ResourceSyncCard, ResourceSyncFiles } from "./ResourceSync";
 import { useResourceSyncModel, type FileFilter } from "./useResourceSyncModel";
+import { PairLibrarySection } from "./PairLibrarySection";
 
 type SyncTab = "overview" | "database";
 
@@ -228,6 +229,7 @@ export function SyncSection() {
 
       {tab === "overview" ? (
         <>
+          <PairLibrarySection key={database.active} providerId={selectedId ?? ""} ready={isReady} />
           <SettingsGroup bare>
             <div className="grid grid-cols-2 gap-3">
               <Panel pad="none" className="flex min-w-0 flex-col rounded-[14px] px-4 pt-4 pb-3.5">

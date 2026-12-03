@@ -38,6 +38,7 @@ import { useSyncProviders } from "./providers";
 import { countResources, resourceBadge, resourceSummary } from "./resourceState";
 import { syncFailureText, type SyncFailure } from "./syncErrors";
 import { deriveSyncHero, readLastSyncTime, type SyncHeroState, type SyncTone } from "./syncState";
+import { PairLibrarySection } from "./PairLibrarySection";
 
 export type SyncCenterProps = {
   setting: SettingCompat | null;
@@ -287,6 +288,7 @@ export function SyncCenterSection(props: SyncCenterProps) {
   return (
     <div className="page-enter space-y-1">
       <SyncHero hero={hero} lastSyncText={lastSyncText} versions={props.versions} />
+      <PairLibrarySection key={props.activeDatabase} providerId={provider.id} />
       {props.isSyncing && props.syncProgress && (
         <div className="setting-group px-[18px] py-4">
           <ProgressStatus

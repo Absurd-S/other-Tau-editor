@@ -127,6 +127,11 @@ async fn sync_upload_database_impl(
         ));
         response_err(&ctx.database_name, ctx.local_version, remote, error)
     };
+    if let Err(error) = crate::setting::resolve_app_dir(&app).and_then(|root| {
+        crate::database::replica_registration::assert_legacy_sync(&root, &ctx.database_name)
+    }) {
+        return fail(0, AppError::new("REPLICA_BRANCH_RECOVERY_REQUIRED", error));
+    }
     crate::logger::info(format!(
         "[sync] upload-start db={} plugin={} local={}",
         ctx.database_name,
@@ -352,6 +357,11 @@ async fn sync_download_database_impl(
     let fail = |remote: u64, error: AppError| {
         response_err(&ctx.database_name, ctx.local_version, remote, error)
     };
+    if let Err(error) = crate::setting::resolve_app_dir(&app).and_then(|root| {
+        crate::database::replica_registration::assert_legacy_sync(&root, &ctx.database_name)
+    }) {
+        return fail(0, AppError::new("REPLICA_BRANCH_RECOVERY_REQUIRED", error));
+    }
     let _maintenance = match crate::ai::lifecycle::maintenance(&ctx.database_name) {
         Ok(value) => value,
         Err(error) => return fail(0, AppError::new("AI_LIBRARY_BUSY", error)),

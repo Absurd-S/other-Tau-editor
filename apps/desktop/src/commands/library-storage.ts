@@ -3,6 +3,20 @@ import type { CreateLibraryRequest, MoveLibraryRequest } from "./contracts/libra
 import { withModule } from "./module-init";
 import { currentCommandScope } from "@/services/command-context";
 import type { LibraryFileScope } from "./contracts/library-storage";
+import type { ReplicaLibraryPairingRequest } from "@tau/database-replication/main/library-pairing";
+
+export const readReplicaLibraryPairing = () =>
+  withModule("setting", () => libraryStorageCommands.pairing.call());
+export const describeReplicaLibrary = () =>
+  withModule("setting", () => libraryStorageCommands.pairingInfo.call());
+export const retainReplicaLibraryPairing = (id: string, retained: boolean) =>
+  withModule("setting", () => libraryStorageCommands.retainPairing.call(id, retained));
+export const beginReplicaLibraryPairing = (input: ReplicaLibraryPairingRequest) =>
+  withModule("setting", () => libraryStorageCommands.beginPairing.call(input));
+export const continueReplicaLibraryPairing = (id: string) =>
+  withModule("setting", () => libraryStorageCommands.continuePairing.call(id));
+export const finishReplicaLibraryPairing = (id: string) =>
+  withModule("setting", () => libraryStorageCommands.finishPairing.call(id));
 
 export const readLibraryCatalog = () =>
   withModule("setting", () => libraryStorageCommands.read.call());

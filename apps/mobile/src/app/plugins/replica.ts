@@ -7,7 +7,7 @@ import type { RendererSyncRegistry } from "@tau/plugins/provider-host";
 
 export async function openMobileReplicaProvider(
   registry: RendererSyncRegistry,
-  registration: ReplicaRegistration,
+  registration: Pick<ReplicaRegistration, "providerId" | "sourceId" | "epoch">,
   signal: AbortSignal,
   check: () => void
 ): Promise<PluginReplicaProvider> {

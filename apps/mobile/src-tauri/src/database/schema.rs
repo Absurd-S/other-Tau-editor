@@ -140,6 +140,7 @@ pub(crate) fn install_download(
     let root = crate::setting::resolve_app_dir(app)?;
     let _ownership = super::replica_library_lock::acquire(&root, name)?;
     super::replica_library_publication::assert_legacy_install(&root, name)?;
+    super::replica_registration::assert_legacy_sync(&root, name)?;
     crate::data_change_scope::invalidate(&root, name)?;
     let result = crate::plugin_transport::replace_database(name, || {
         install_download_locked(app, name, local_version, download, downloaded_sessions)

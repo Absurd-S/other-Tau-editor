@@ -124,5 +124,18 @@
   "switch.title": "改為同步到 {{name}}？",
   "switch.desktopDescription": "{{name}} 上已有一份資料庫（v{{remote}}），本機為 v{{local}}。切換後{{effect}}。",
   "switch.pullEffect": "「拉取遠端」會用雲端版本替換本機資料庫",
-  "switch.uploadEffect": "「同步到雲端」會用本機資料庫覆蓋雲端"
+  "switch.uploadEffect": "「同步到雲端」會用本機資料庫覆蓋雲端",
+  "pair.title": "連接其他裝置的資料庫",
+  "pair.description": "輸入另一台裝置提供的配對資訊，加入為新的資料庫。",
+  "pair.retained": "上次配對尚未結束，繼續使用原請求和已儲存的資料。",
+  "pair.name": "本機資料庫名稱",
+  "pair.code": "配對資訊",
+  "pair.location": "選擇位置",
+  "pair.add": "加入資料庫",
+  "pair.continue": "繼續配對",
+  "pair.nameInvalid": "名稱只能包含字母、數字、底線、連字號和單個句點。",
+  "pair.retain": "保留並重新填寫",
+  "pair.resumeRetained": "繼續保留的配對",
+  "pair.describe": "顯示目前資料庫的配對資訊",
+  "pair.localInfo": "本機配對資訊"
 }

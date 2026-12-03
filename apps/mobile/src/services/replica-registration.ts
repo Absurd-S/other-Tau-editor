@@ -17,6 +17,7 @@ import {
   requireCurrentReplicaRegistration,
   type ReplicaRegistration,
   type ReplicaRegistrations,
+  replicaPairing,
 } from "@tau/database-replication/registration";
 import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
 import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
@@ -69,6 +70,17 @@ async function observeMobileReplicaRegistration(input: ObservationInput) {
   if (observation.generation !== input.context.generation)
     throw new Error("DATABASE_REPLACED: 同步登记观察已失效");
   return { ...observation, catalog: resolveReplicationCatalog(observation.catalog) };
+}
+export async function describeMobileReplicaLibrary(input: ObservationInput) {
+  const inspected = await inspectMainReplicaRegistrationObservation(
+    await observeMobileReplicaRegistration(input),
+    mobileReplicaRegistrations
+  );
+  input.check();
+  assertContentWriteContext(input.context);
+  if (!inspected?.initialized || inspected.registration.phase !== "active")
+    throw new Error("REPLICA_PAIRING_NOT_READY: 当前资料库的自动同步尚未就绪");
+  return replicaPairing(inspected.registration);
 }
 export async function requestMobileReplicaRegistration(
   input: ObservationInput & {
