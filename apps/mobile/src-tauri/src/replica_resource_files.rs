@@ -198,30 +198,29 @@ pub(crate) fn assemble(
     Ok(true)
 }
 
-pub(crate) fn import(
+fn read_parts(
     root: &Path,
-    source: &Path,
+    file: &mut impl Read,
+    size: u64,
     check: &impl Fn() -> Result<(), String>,
 ) -> Result<Manifest, String> {
     directory(root, check)?;
-    let mut file = File::open(source).map_err(|e| e.to_string())?;
-    let before = file.metadata().map_err(|e| e.to_string())?;
-    if !before.is_file() || before.len() > 9_007_199_254_740_991 {
-        return Err("RESOURCE_INVALID: 来源不是普通文件".into());
+    if size > 9_007_199_254_740_991 {
+        return Err("RESOURCE_CAPACITY: 来源超过清单合法容量".into());
     }
     let mut manifest = Manifest {
         format: protocol().format.clone(),
         version: protocol().version,
         name: "resource".into(),
-        size: before.len(),
+        size,
         root_hash: String::new(),
         chunks: vec![],
     };
     let mut offset = 0;
-    while offset < before.len() {
+    while offset < size {
         check()?;
         let mut bytes =
-            vec![0; std::cmp::min(protocol().chunk_bytes as u64, before.len() - offset) as usize];
+            vec![0; std::cmp::min(protocol().chunk_bytes as u64, size - offset) as usize];
         file.read_exact(&mut bytes)
             .map_err(|_| "RESOURCE_CHANGED: 导入期间来源长度变化，原件保留")?;
         let chunk = Chunk {
@@ -236,12 +235,7 @@ pub(crate) fn import(
         }
     }
     let mut trailing = [0];
-    let after = file.metadata().map_err(|e| e.to_string())?;
-    if file.read(&mut trailing).map_err(|e| e.to_string())? != 0
-        || before.len() != after.len()
-        || before.modified().map_err(|e| e.to_string())?
-            != after.modified().map_err(|e| e.to_string())?
-    {
+    if file.read(&mut trailing).map_err(|e| e.to_string())? != 0 {
         return Err("RESOURCE_CHANGED: 导入期间来源变化，原件保留".into());
     }
     manifest.root_hash = hash(&manifest.root_payload());
@@ -249,11 +243,69 @@ pub(crate) fn import(
         .map_err(|e| e.to_string())?
         .to_string();
     self::manifest(&raw, &manifest.root_hash)?;
+    Ok(manifest)
+}
+
+fn finish_import(
+    root: &Path,
+    manifest: Manifest,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<Manifest, String> {
     check()?;
     if !assemble(root, &manifest, check)? {
         return Err("RESOURCE_CORRUPT: 本机分片不完整".into());
     }
     Ok(manifest)
+}
+
+pub(crate) fn import(
+    root: &Path,
+    source: &Path,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<Manifest, String> {
+    let mut file = File::open(source).map_err(|e| e.to_string())?;
+    let before = file.metadata().map_err(|e| e.to_string())?;
+    if !before.is_file() {
+        return Err("RESOURCE_INVALID: 来源不是普通文件".into());
+    }
+    let manifest = read_parts(root, &mut file, before.len(), check)?;
+    let after = file.metadata().map_err(|e| e.to_string())?;
+    if before.len() != after.len()
+        || before.modified().map_err(|e| e.to_string())?
+            != after.modified().map_err(|e| e.to_string())?
+    {
+        return Err("RESOURCE_CHANGED: 导入期间来源变化，原件保留".into());
+    }
+    finish_import(root, manifest, check)
+}
+
+pub(crate) fn import_range(
+    root: &Path,
+    source: &Path,
+    offset: u64,
+    length: u64,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<Manifest, String> {
+    let mut file = File::open(source).map_err(|e| e.to_string())?;
+    let before = file.metadata().map_err(|e| e.to_string())?;
+    if !before.is_file()
+        || offset
+            .checked_add(length)
+            .is_none_or(|end| end > before.len())
+    {
+        return Err("RESOURCE_INVALID: 来源字节范围无效".into());
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let manifest = read_parts(root, &mut (&mut file).take(length), length, check)?;
+    let after = file.metadata().map_err(|e| e.to_string())?;
+    if before.len() != after.len()
+        || before.modified().map_err(|e| e.to_string())?
+            != after.modified().map_err(|e| e.to_string())?
+    {
+        return Err("RESOURCE_CHANGED: 导入期间来源变化，原件保留".into());
+    }
+    finish_import(root, manifest, check)
 }
 
 #[cfg(test)]

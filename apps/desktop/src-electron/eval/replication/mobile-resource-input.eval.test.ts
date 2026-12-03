@@ -4,7 +4,8 @@ vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 import Database from "better-sqlite3";
 import * as Y from "yjs";
-import { join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -37,9 +38,13 @@ import { ReplicaRegistrations } from "@tau/database-replication/registration";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { readSessionLog } from "@tau/collaboration/replication";
+import { resourceReferenceId } from "@tau/db-schema/replication";
+import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
 
 const hash = (value: Uint8Array | string) => createHash("sha256").update(value).digest("hex");
-it("移动普通登记通过共用批注准备和Rust事务保全旧笔记与截图，重开重试保持身份和原字节", async () => {
+it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后继分支只追加记录", async () => {
   const directory = resolve("../../output/replica-business/mobile-pdf-annotation", randomUUID()),
     file = join(directory, "main.db"),
     capture = join(directory, "resources", "original.png"),
@@ -77,13 +82,66 @@ it("移动普通登记通过共用批注准备和Rust事务保全旧笔记与截
     JSON.stringify({ captureUrl: capture })
   );
   const before = db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get();
+  const sessionPath = join(directory, "sessions/library/old.jsonl");
+  mkdirSync(join(directory, "sessions/library"), { recursive: true });
+  const sessionLines = [
+    JSON.stringify({
+      type: "session",
+      version: 3,
+      id: "pdf-session",
+      timestamp: "2026-12-03T00:00:00Z",
+      cwd: "/original/workspace",
+    }),
+  ];
+  for (let index = 0; index < 130; index++)
+    sessionLines.push(
+      JSON.stringify({
+        type: "message",
+        id: `entry-${index}`,
+        parentId: index ? `entry-${index - 1}` : null,
+        timestamp: "2026-12-03T00:00:01Z",
+        message: { role: "user", content: index === 7 ? "文🙂".repeat(28000) : `问题${index}` },
+      })
+    );
+  sessionLines.push(
+    JSON.stringify({
+      type: "custom",
+      customType: "desktop-display",
+      id: "display",
+      parentId: "entry-129",
+      timestamp: "2026-12-03T00:00:02Z",
+      data: {
+        inputId: "external-input",
+        modelText: "问题",
+        content: [{ type: "file", file: capture, fileName: "original.png" }],
+      },
+    })
+  );
+  sessionLines.push(
+    JSON.stringify({
+      type: "context_edit",
+      id: "omit",
+      parentId: "display",
+      targetId: "entry-0",
+      replacement: null,
+      timestamp: "2026-12-03T00:00:03Z",
+    })
+  );
+  const sessionBytes = Buffer.from(`\r\n${sessionLines.join("\r\n")}\r\n\r\n`);
+  writeFileSync(sessionPath, sessionBytes);
+  db.exec(
+    "INSERT INTO chat_session(id,scope,domain_ref,session_file,cwd,title,create_time,update_time)VALUES('pdf-session','pdf-chat','7','old.jsonl','/original/workspace',x'FF0080',9007199254740993,2)"
+  );
+  const sessionRow = db.prepare("SELECT * FROM chat_session").safeIntegers(true).get();
   db.close();
-  const port = nativeResourcePort(directory, join(directory, "native.log"), {
+  const openPort = () =>
+    nativeResourcePort(directory, join(directory, "native.log"), {
       test: "database::capture::tests::native_capture_ports",
       environment: { TAU_NATIVE_CAPTURE_DB: file },
       marker: "TAU_NATIVE_CAPTURE_REPLY:",
-    }),
-    values = new Map<string, string>(),
+    });
+  let port = openPort();
+  const values = new Map<string, string>(),
     registrations = new ReplicaRegistrations({
       read: async key => values.get(key),
       compare: async (key, expected, value) => {
@@ -97,24 +155,38 @@ it("移动普通登记通过共用批注准备和Rust事务保全旧笔记与截
       replica_registration_prepare: "registrationPrepare",
       replica_pdf_annotations: "pdfAnnotations",
       replica_pdf_sources: "pdfSources",
+      replica_pdf_sessions: "pdfSessions",
       library_resource: "libraryResource",
     };
   setActiveDatabase("library");
+  let commits = 0,
+    loseCommitAck = true;
   try {
     const input = {
       context: { database: "library", generation: "generation", version: 0 },
       check: () => undefined,
       enrollment: { initialization: "create" as const, providerId: "test.storage" },
       registrations,
-      transport: <T>(command: string, args?: Record<string, unknown>) => {
+      transport: async <T>(command: string, args?: Record<string, unknown>) => {
         if (!names[command]) throw new Error(`unexpected native command ${command}`);
-        return port.request<T>({
+        const result = await port.request<T>({
           action: names[command],
           ...(command === "library_resource"
             ? { payload: args?.payload }
             : { request: args?.payload }),
           ...(command === "replica_registration_observe" ? (args?.payload as object) : {}),
         });
+        if (
+          command === "replica_pdf_sessions" &&
+          (args?.payload as { request?: { action: string } } | undefined)?.request?.action ===
+            "commit" &&
+          ++commits === 2 &&
+          loseCommitAck
+        ) {
+          loseCommitAck = false;
+          throw new Error("session commit acknowledgement lost");
+        }
+        return result;
       },
       policies: (catalog: Parameters<typeof noteValidationPolicies>[0]) => {
         const policies = noteValidationPolicies(catalog, false, true),
@@ -123,6 +195,8 @@ it("移动普通登记通过共用批注准备和Rust事务保全旧笔记与截
           "pdfs",
           "pdf_annotations",
           "pdf_bookmarks",
+          "chat_session",
+          "chat_session_records",
           "recovery_records",
           "recovery_record_parts",
         ])
@@ -130,6 +204,27 @@ it("移动普通登记通过共用批注准备和Rust事务保全旧笔记与截
         return policies;
       },
     };
+    await expect(requestMobileReplicaRegistration(input)).rejects.toThrow(
+      "session commit acknowledgement lost"
+    );
+    const interrupted = new Database(file, { readonly: true });
+    const prefix = interrupted
+      .prepare("SELECT id,material FROM chat_session_records ORDER BY id")
+      .all() as { id: string; material: string }[];
+    interrupted.close();
+    expect(prefix.length).toBeGreaterThan(0);
+    const prefixLog = readSessionLog(
+      Object.fromEntries(prefix.map(row => [row.id, JSON.parse(row.material)]))
+    );
+    for (const record of Object.values(prefixLog))
+      for (const target of [
+        ...Object.values(record.links),
+        ...(record.parent ? [record.parent] : []),
+      ])
+        expect(prefixLog[target]?.kind).toBe("entry");
+    expect(readFileSync(sessionPath)).toEqual(sessionBytes);
+    await port.close();
+    port = openPort();
     const registered = await requestMobileReplicaRegistration(input);
     const current = new Database(file, { readonly: true });
     try {
@@ -139,6 +234,55 @@ it("移动普通登记通过共用批注准备和Rust事务保全旧笔记与截
           create_time: bigint;
         },
         notes = JSON.parse(record.notes);
+      const materials = () =>
+        current.prepare("SELECT id,material FROM chat_session_records ORDER BY id").all() as {
+          id: string;
+          material: string;
+        }[];
+      const accepted = materials();
+      const log = readSessionLog(
+        Object.fromEntries(accepted.map(row => [row.id, JSON.parse(row.material)]))
+      );
+      const read = (reference: string) =>
+        readFileSync(
+          current
+            .prepare("SELECT file_path FROM resource_local_files WHERE blob_id=?")
+            .pluck()
+            .get(resourceReferenceId(reference)) as string
+        );
+      const entries = Object.entries(log).filter(([, record]) => record.kind === "entry");
+      expect(entries.map(([, record]) => record.nativeId).sort()).toEqual(
+        sessionLines
+          .slice(1)
+          .map(line => (JSON.parse(line) as { id: string }).id)
+          .sort()
+      );
+      for (const line of sessionLines) {
+        const original = JSON.parse(line) as { id: string; type: string };
+        const match = Object.values(log).find(
+          record =>
+            record.kind === (original.type === "session" ? "header" : "entry") &&
+            record.nativeId === original.id
+        );
+        if (!match) throw new Error("prepared original line missing");
+        expect(read(match.blob)).toEqual(Buffer.from(line + "\r"));
+      }
+      const originalSession = Object.values(log).find(record => record.kind === "original");
+      if (!originalSession) throw new Error("session original missing");
+      expect(read(originalSession.blob)).toEqual(sessionBytes);
+      const display = entries.find(([, record]) => record.nativeId === "display")?.[1];
+      if (!display) throw new Error("prepared display record missing");
+      expect(read(display.assets["data.content.0.file"])).toEqual(bytes);
+      expect(display.unverifiedAssets).toEqual(["data.content.0.file"]);
+      const first = entries.find(([, record]) => record.nativeId === "entry-0")?.[0];
+      const omission = entries.find(([, record]) => record.nativeId === "omit")?.[1];
+      if (!first || !omission) throw new Error("prepared history reference missing");
+      expect(omission.links.targetId).toBe(first);
+      for (const prior of prefix) expect(accepted.find(row => row.id === prior.id)).toEqual(prior);
+      expect(current.prepare("SELECT * FROM chat_session").safeIntegers(true).get()).toEqual(
+        sessionRow
+      );
+      expect(readFileSync(sessionPath)).toEqual(sessionBytes);
       expect(record.create_time).toBe(9007199254740993n);
       expect(notes[0].note[0].children).toEqual([{ text: "旧移动笔记", bold: true }]);
       expect(JSON.parse(record.area_data).captureUrl).toBe(notes[0].note[1].url);
@@ -192,6 +336,29 @@ it("移动普通登记通过共用批注准备和Rust事务保全旧笔记与截
       expect(current.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get()).toEqual(
         record
       );
+      expect(materials()).toEqual(accepted);
+      const appended = JSON.stringify({
+        type: "message",
+        id: "later-branch",
+        parentId: "entry-0",
+        timestamp: "2026-12-03T00:00:04Z",
+        message: { role: "user", content: "后继分支" },
+      });
+      const valid = Buffer.concat([sessionBytes, Buffer.from(appended + "\n")]);
+      writeFileSync(sessionPath, valid);
+      await requestMobileReplicaRegistration(input);
+      expect(
+        materials()
+          .filter(row => !accepted.some(old => old.id === row.id))
+          .map(row => (JSON.parse(row.material) as { nativeId: string }).nativeId)
+      ).toEqual(["later-branch"]);
+      for (const prior of accepted)
+        expect(materials().find(row => row.id === prior.id)).toEqual(prior);
+      const validRecords = materials();
+      writeFileSync(sessionPath, Buffer.concat([valid, Buffer.from('{"type":')]));
+      await expect(requestMobileReplicaRegistration(input)).rejects.toThrow("尾部未完成");
+      expect(materials()).toEqual(validRecords);
+      expect(readFileSync(sessionPath)).toEqual(Buffer.concat([valid, Buffer.from('{"type":')]));
       expect(
         current
           .prepare("SELECT id FROM recovery_records WHERE table_name='pdf_annotations'")
@@ -206,6 +373,213 @@ it("移动普通登记通过共用批注准备和Rust事务保全旧笔记与截
     setActiveDatabase("");
   }
 }, 120_000);
+
+it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
+  "真实隔离旧库通过移动普通登记保全PDF对话原行与全部原字节",
+  async () => {
+    const sample = process.env.TAU_PDF_SESSION_LIBRARY;
+    if (!sample) throw new Error("缺少授权一致性副本");
+    const directory = resolve(
+      "../../output/replica-business/mobile-pdf-session-library",
+      randomUUID()
+    );
+    mkdirSync(join(directory, "sessions/library"), { recursive: true });
+    const file = join(directory, "library.db"),
+      sourceFile = join(sample, "source.db");
+    const sourceHash = hash(readFileSync(sourceFile));
+    const witness = JSON.parse(readFileSync(join(sample, "snapshot.json"), "utf8"));
+    if (typeof witness.summary?.source !== "string") throw new Error("授权副本缺少资源路径见证");
+    const source = new Database(sourceFile, { readonly: true, fileMustExist: true });
+    try {
+      await source.backup(file);
+    } finally {
+      source.close();
+    }
+    const db = new Database(file);
+    ensureMainSchema(db);
+    ContentIdentityTable.establishBaseline(db);
+    db.prepare(
+      "INSERT INTO schema_meta(key,value,updated_at)VALUES('local_generation','generation',1) ON CONFLICT(key)DO UPDATE SET value=excluded.value"
+    ).run();
+    const rows = db
+      .prepare("SELECT id,session_file FROM chat_session WHERE scope='pdf-chat' ORDER BY id")
+      .all() as { id: string; session_file: string }[];
+    if (!rows.length) throw new Error("授权副本没有PDF会话");
+    const columns = db.prepare("PRAGMA table_info(chat_session)").all() as { name: string }[];
+    const sql = `SELECT ${columns
+      .flatMap(({ name }) => {
+        const quoted = '"' + name.replaceAll('"', '""') + '"';
+        return [`typeof(${quoted})`, `hex(CAST(${quoted} AS BLOB))`];
+      })
+      .join(",")} FROM chat_session ORDER BY id`;
+    const rowHash = hash(JSON.stringify(db.prepare(sql).all()));
+    const originals = new Map<string, Buffer>();
+    const sessionFile = (row: { session_file: string }, root: string) => {
+      if (!/^[^/\\]+\.jsonl$/.test(row.session_file) || row.session_file.includes(".."))
+        throw new Error("授权会话文件名无效");
+      return join(root, row.session_file);
+    };
+    for (const row of rows) {
+      const bytes = readFileSync(sessionFile(row, join(sample, "sessions/data")));
+      originals.set(row.id, bytes);
+      writeFileSync(sessionFile(row, join(directory, "sessions/library")), bytes);
+    }
+    db.close();
+    const port = nativeResourcePort(directory, join(directory, "native.log"), {
+      test: "database::capture::tests::native_capture_ports",
+      environment: { TAU_NATIVE_CAPTURE_DB: file },
+      marker: "TAU_NATIVE_CAPTURE_REPLY:",
+    });
+    const values = new Map<string, string>();
+    const registrations = new ReplicaRegistrations({
+      read: async key => values.get(key),
+      compare: async (key, expected, value) => {
+        if (values.get(key) !== expected) return false;
+        values.set(key, value);
+        return true;
+      },
+    });
+    const names: Record<string, string> = {
+      replica_registration_observe: "registrationObserve",
+      replica_registration_prepare: "registrationPrepare",
+      replica_pdf_sessions: "pdfSessions",
+      library_resource: "libraryResource",
+    };
+    setActiveDatabase("library");
+    try {
+      const input = {
+        context: { database: "library", generation: "generation", version: 0 },
+        check: () => undefined,
+        enrollment: { initialization: "create" as const, providerId: "test.storage" },
+        registrations,
+        transport: <T>(command: string, args?: Record<string, unknown>) => {
+          if (!names[command]) throw new Error(`unexpected native command ${command}`);
+          let payload = args?.payload;
+          if (command === "library_resource") {
+            const request = payload as { reference: string };
+            if (!request.reference.startsWith("tau-resource:")) {
+              const path = request.reference.startsWith("file://")
+                ? fileURLToPath(request.reference)
+                : request.reference;
+              if (!isAbsolute(path)) throw new Error("历史附件没有授权原件快照");
+              const name = relative(join(dirname(witness.summary.source), "resources"), path);
+              if (name.startsWith("..") || isAbsolute(name))
+                throw new Error("历史附件不能映射到授权副本");
+              payload = { ...request, reference: join(sample, "resources", name) };
+            }
+          }
+          return port.request<T>({
+            action: names[command],
+            ...(command === "library_resource" ? { payload } : { request: payload }),
+            ...(command === "replica_registration_observe" ? (args?.payload as object) : {}),
+          });
+        },
+        policies: (catalog: Parameters<typeof noteValidationPolicies>[0]) => {
+          const audit = auditMainReplicationCatalog(catalog),
+            selected = new Set([
+              "library_identity",
+              "chat_session",
+              "chat_session_records",
+              "resource_blobs",
+            ]);
+          return Object.fromEntries(
+            catalog.map(table => [
+              table.name,
+              selected.has(table.name) ? audit.policies[table.name] : { scope: "local" as const },
+            ])
+          );
+        },
+      };
+      const registered = await requestMobileReplicaRegistration(input);
+      const current = new Database(file, { readonly: true });
+      try {
+        const read = (reference: string) =>
+          readFileSync(
+            current
+              .prepare("SELECT file_path FROM resource_local_files WHERE blob_id=?")
+              .pluck()
+              .get(resourceReferenceId(reference)) as string
+          );
+        const before = current
+          .prepare("SELECT id,material FROM chat_session_records ORDER BY id")
+          .all();
+        const proof = (bytes: Uint8Array) => ({ size: bytes.byteLength, sha256: hash(bytes) });
+        let records = 0,
+          verifiedBytes = 0,
+          unverifiedAttachments = 0;
+        for (const row of rows) {
+          const original = originals.get(row.id);
+          if (!original) throw new Error("授权原文件缺失");
+          const lines = original
+            .toString("utf8")
+            .split("\n")
+            .filter(line => line.trim());
+          const entries = new Map(
+            lines.slice(1).map(line => [(JSON.parse(line) as { id: string }).id, line])
+          );
+          const materials = current
+            .prepare("SELECT id,material FROM chat_session_records WHERE session_id=?")
+            .all(row.id) as { id: string; material: string }[];
+          const log = readSessionLog(
+            Object.fromEntries(materials.map(row => [row.id, JSON.parse(row.material)]))
+          );
+          for (const record of Object.values(log)) {
+            const expected =
+              record.kind === "original"
+                ? original
+                : Buffer.from(
+                    record.kind === "header" ? lines[0] : (entries.get(record.nativeId) ?? "")
+                  );
+            expect(expected.byteLength).toBeGreaterThan(0);
+            expect(proof(read(record.blob))).toEqual(proof(expected));
+            records++;
+            verifiedBytes += expected.length;
+            unverifiedAttachments += record.unverifiedAssets.length;
+          }
+          expect(materials.length).toBe(entries.size + 2);
+          expect(proof(readFileSync(sessionFile(row, join(sample, "sessions/data"))))).toEqual(
+            proof(original)
+          );
+          expect(
+            proof(readFileSync(sessionFile(row, join(directory, "sessions/library"))))
+          ).toEqual(proof(original));
+        }
+        expect((await requestMobileReplicaRegistration(input)).actor).toBe(registered.actor);
+        expect(
+          hash(
+            JSON.stringify(
+              current.prepare("SELECT id,material FROM chat_session_records ORDER BY id").all()
+            )
+          )
+        ).toBe(hash(JSON.stringify(before)));
+        expect(hash(JSON.stringify(current.prepare(sql).all()))).toBe(rowHash);
+        expect(hash(readFileSync(sourceFile))).toBe(sourceHash);
+        writeFileSync(
+          "../../output/replica-business/mobile-pdf-session-library-latest.json",
+          JSON.stringify(
+            {
+              directory,
+              sessions: rows.length,
+              records,
+              verifiedBytes,
+              unverifiedAttachments,
+              sourceUnchanged: true,
+              fullObjectiveComplete: false,
+            },
+            null,
+            2
+          )
+        );
+      } finally {
+        current.close();
+      }
+    } finally {
+      await port.close();
+      setActiveDatabase("");
+    }
+  },
+  120_000
+);
 
 it.runIf(process.env.TAU_MOBILE_RESOURCE_INPUT_PRESSURE === "1")(
   "真实正文通过移动资源准备和Rust新建冷写，在同路径覆盖、回滚、确认丢失和重开后逐版保持资源原件",

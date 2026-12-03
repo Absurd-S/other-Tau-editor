@@ -312,6 +312,18 @@ fn native_capture_ports() {
                 }
                 super::super::pdf_preparation::annotations(&db, &request)
             }
+            "pdfSessions" => {
+                let request: super::super::pdf_session_preparation::SessionRequest =
+                    serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?;
+                if request.scope.database != "library" {
+                    return Err("DATABASE_REPLACED: PDF fixture scope changed".into());
+                }
+                super::super::pdf_session_preparation::prepare(
+                    &db,
+                    path.parent().ok_or("fixture root missing")?,
+                    &request,
+                )
+            }
             "registrationPrepare" => {
                 if input["request"]["database"] != "library" {
                     return Err("DATABASE_REPLACED: registration fixture scope changed".into());

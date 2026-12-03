@@ -286,6 +286,28 @@ pub async fn replica_pdf_sources(
 }
 
 #[tauri::command]
+pub async fn replica_pdf_sessions(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: super::pdf_session_preparation::SessionRequest,
+) -> Result<Value, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = super::open_active_database(&app)?;
+        if db.database_name() != payload.scope.database {
+            return Err("DATABASE_REPLACED: 原 PDF 对话资料库已切换".into());
+        }
+        super::pdf_session_preparation::prepare(
+            &db,
+            &crate::setting::resolve_app_dir(&app)?,
+            &payload,
+        )
+    })
+    .await
+    .map_err(|_| "PDF 对话准备中断，原文件保留".to_string())?
+}
+
+#[tauri::command]
 pub async fn replica_pdf_annotations(
     app: AppHandle,
     window: WebviewWindow,
@@ -361,6 +383,83 @@ mod tests {
         )
         .unwrap();
         (root, db)
+    }
+
+    #[test]
+    fn legacy_pdf_session_commit_failure_preserves_raw_rows_and_pending_material() {
+        let (root, db) = registration_fixture();
+        db.execute_batch("PRAGMA foreign_keys=ON;INSERT INTO library_identity VALUES(1,'pdf-source','base',NULL,1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1);INSERT INTO chat_session(id,scope,domain_ref,session_file,cwd,title,create_time,update_time)VALUES('pdf-session','pdf-chat','7','original.jsonl','/original',x'FF0080',9007199254740993,2)").unwrap();
+        fs::create_dir_all(root.join("sessions/data")).unwrap();
+        let path = root.join("sessions/data/original.jsonl");
+        let bytes = b"original PDF session\0";
+        fs::write(&path, bytes).unwrap();
+        let call = |action: Value| {
+            super::super::pdf_session_preparation::prepare(&db, &root, &serde_json::from_value(json!({
+                "scope":{"database":"data.db","generation":"original-generation"},"source":"pdf-source","request":action
+            })).unwrap())
+        };
+        let fingerprint = || {
+            let tx = Transaction::new_unchecked(&db, TransactionBehavior::Deferred).unwrap();
+            let value = super::super::recovery_rows::RecoveryRowStore::new(
+                &tx,
+                "pdf-source",
+                &["chat_session"],
+            )
+            .unwrap()
+            .fingerprint(
+                "chat_session",
+                &[rusqlite::types::Value::Text("pdf-session".into())],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            value
+        };
+        let before = fingerprint();
+        let revision =
+            call(json!({"action":"begin","id":"pdf-session"})).unwrap()["revision"].clone();
+        let reference = call(json!({"action":"archive","id":"pdf-session","revision":revision,"offset":0,"length":bytes.len()})).unwrap();
+        let material = json!({"session":"pdf-session","kind":"original","nativeId":"pdf-session","parent":null,"links":{},"blob":reference,"assets":{},"unverifiedAssets":[]}).to_string();
+        let item = json!({"id":crate::chunked_sync::hash(material.as_bytes()),"material":material});
+        let commit =
+            json!({"action":"commit","id":"pdf-session","revision":revision,"records":[item]});
+        db.execute_batch("CREATE TABLE session_commit_parent(id INTEGER PRIMARY KEY);CREATE TABLE session_commit_guard(parent_id INTEGER REFERENCES session_commit_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_session_commit AFTER INSERT ON chat_session_records BEGIN INSERT INTO session_commit_guard VALUES(1);END").unwrap();
+        assert!(call(commit.clone()).unwrap_err().contains("FOREIGN KEY"));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM chat_session_records", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        db.execute_batch("DROP TRIGGER fail_session_commit")
+            .unwrap();
+        assert_eq!(call(commit.clone()).unwrap()["prepared"], 1);
+        assert_eq!(call(commit.clone()).unwrap()["prepared"], 0);
+        fs::write(&path, b"changed").unwrap();
+        assert!(call(commit.clone()).unwrap_err().contains("见证已过期"));
+        fs::write(&path, bytes).unwrap();
+        fs::create_dir_all(root.join("ai-journals/data")).unwrap();
+        let pending = root.join("ai-journals/data/unrecovered.stage");
+        fs::write(&pending, b"unconfirmed original").unwrap();
+        assert!(call(json!({"action":"page","after":null}))
+            .unwrap_err()
+            .contains("未恢复的文件日志"));
+        assert_eq!(fs::read(&pending).unwrap(), b"unconfirmed original");
+        fs::remove_file(&pending).unwrap();
+        db.execute_batch("CREATE TABLE replica_unknown_queue(payload BLOB);INSERT INTO replica_unknown_queue VALUES(x'00FF80')").unwrap();
+        assert!(call(json!({"action":"page","after":null}))
+            .unwrap_err()
+            .contains("显式迁移"));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM replica_unknown_queue", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(fingerprint(), before);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

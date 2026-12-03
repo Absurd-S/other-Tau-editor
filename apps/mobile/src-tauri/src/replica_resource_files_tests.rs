@@ -92,6 +92,41 @@ fn db() -> (Connection, ResourceScope) {
 }
 
 #[test]
+fn range_import_preserves_exact_bytes_and_refuses_invalid_or_changed_sources() {
+    let dir = Directory::new();
+    let root = dir.0.join("cache");
+    let source = dir.0.join("resources/session");
+    let bytes = b"\r\n{\"value\":\"original\"}\r\n\xFFtail";
+    fs::write(&source, bytes).unwrap();
+    let record = import_range(&root, &source, 2, 21, &check).unwrap();
+    assert_eq!(fs::read(file_path(&root, &record)).unwrap(), bytes[2..23]);
+    assert_eq!(fs::read(&source).unwrap(), bytes);
+    let whole = import_range(&root, &source, 0, bytes.len() as u64, &check).unwrap();
+    assert_eq!(
+        whole.root_hash,
+        import(&root, &source, &check).unwrap().root_hash
+    );
+    assert!(import_range(&root, &source, bytes.len() as u64, 1, &check).is_err());
+    assert!(import_range(&root, &source, u64::MAX, 1, &check).is_err());
+    assert_eq!(
+        import_range(&root, &source, bytes.len() as u64, 0, &check)
+            .unwrap()
+            .size,
+        0
+    );
+    let calls = Cell::new(0);
+    assert!(import_range(&root, &source, 2, 21, &|| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 4 {
+            fs::write(&source, b"replaced").unwrap();
+        }
+        Ok(())
+    })
+    .is_err());
+    assert_eq!(fs::read(file_path(&root, &record)).unwrap(), bytes[2..23]);
+}
+
+#[test]
 fn immutable_import_survives_same_path_overwrite_and_corrupt_files_recover_from_chunks() {
     let dir = Directory::new();
     let root = dir.0.join("cache");

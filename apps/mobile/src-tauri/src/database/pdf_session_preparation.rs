@@ -1,0 +1,359 @@
+use super::{
+    pdf_preparation::preparation_source, recovery_rows::RecoveryRowStore,
+    replica_registration::RegistrationScope,
+};
+use crate::ai::store::{self, FileFingerprint, Store};
+use crate::{chunked_sync::hash, library_resources, replica_resource_files as files};
+use rusqlite::{
+    params, types::Value, Connection, OptionalExtension, Transaction, TransactionBehavior,
+};
+use serde::Deserialize;
+use serde_json::{json, Value as Json};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+const PAGE: &str =
+    include_str!("../../../../../packages/db-schema/src/replication/pdf-sessions-page.sql");
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SessionRequest {
+    pub scope: RegistrationScope,
+    source: String,
+    request: Action,
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+enum Action {
+    Page {
+        after: Option<String>,
+    },
+    Begin {
+        id: String,
+    },
+    Records {
+        id: String,
+        revision: String,
+        after: Option<String>,
+    },
+    Read {
+        id: String,
+        revision: String,
+        offset: u64,
+    },
+    Archive {
+        id: String,
+        revision: String,
+        offset: u64,
+        length: u64,
+    },
+    Commit {
+        id: String,
+        revision: String,
+        records: Vec<PreparedRecord>,
+    },
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedRecord {
+    id: String,
+    material: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Record {
+    session: String,
+    kind: String,
+    native_id: String,
+    parent: Option<String>,
+    links: BTreeMap<String, String>,
+    blob: String,
+    assets: BTreeMap<String, String>,
+    unverified_assets: Vec<String>,
+}
+struct Snapshot {
+    row: String,
+    path: PathBuf,
+    witness: FileFingerprint,
+    size: u64,
+    revision: String,
+}
+fn guard(db: &Connection, root: &Path, request: &SessionRequest) -> Result<(), String> {
+    if preparation_source(db, &request.scope.generation)? != request.source {
+        return Err("PDF 对话来源已变化，原文件和队列保留".into());
+    }
+    if (Store {
+        root: root.into(),
+        database: request.scope.database.clone(),
+    })
+    .has_pending_material()?
+    {
+        return Err("PDF 对话仍有未恢复的文件日志，原日志和材料保留".into());
+    }
+    Ok(())
+}
+fn row(db: &Connection, request: &SessionRequest, id: &str) -> Result<(String, String), String> {
+    let (name, invalid): (Vec<u8>, bool) = db.query_row(
+        "SELECT CAST(session_file AS BLOB),typeof(session_file)<>'text' FROM chat_session s WHERE id=?1 AND scope='pdf-chat' AND EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=s.domain_ref)",
+        [id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).map_err(|_| "PDF 对话或拥有者已变化，原材料保留")?;
+    if invalid {
+        return Err("PDF 对话文件名不是文本，原行保留".into());
+    }
+    let name = String::from_utf8(name).map_err(|_| "PDF 对话文件名损坏，原行保留")?;
+    store::safe_file(&name)?;
+    let fingerprint = RecoveryRowStore::new(db, &request.source, &["chat_session"])?
+        .fingerprint("chat_session", &[Value::Text(id.into())])?;
+    Ok((name, fingerprint))
+}
+fn witness(path: &Path) -> Result<(FileFingerprint, u64), String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > 9_007_199_254_740_991
+    {
+        return Err("PDF 对话来源不是合法普通文件，原件保留".into());
+    }
+    Ok((FileFingerprint::of(&metadata)?, metadata.len()))
+}
+fn assert_snapshot(
+    db: &Connection,
+    root: &Path,
+    request: &SessionRequest,
+    id: &str,
+    snapshot: &Snapshot,
+) -> Result<(), String> {
+    if db.is_autocommit() {
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
+            .map_err(|e| e.to_string())?;
+        assert_snapshot(&tx, root, request, id, snapshot)?;
+        return tx.commit().map_err(|e| e.to_string());
+    }
+    guard(db, root, request)?;
+    let (name, fingerprint) = row(db, request, id)?;
+    if fingerprint != snapshot.row
+        || store::session_dir(root, &request.scope.database)?.join(name) != snapshot.path
+        || witness(&snapshot.path)?.0 != snapshot.witness
+    {
+        return Err("PDF 对话准备期间原行或文件已变化，请重试；原件保留".into());
+    }
+    Ok(())
+}
+fn snapshot(
+    db: &Connection,
+    root: &Path,
+    request: &SessionRequest,
+    id: &str,
+) -> Result<Snapshot, String> {
+    let tx =
+        Transaction::new_unchecked(db, TransactionBehavior::Deferred).map_err(|e| e.to_string())?;
+    guard(&tx, root, request)?;
+    let (name, row) = row(&tx, request, id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    let path = store::session_dir(root, &request.scope.database)?.join(name);
+    let (witness, size) = witness(&path)?;
+    let revision = hash(format!("{row}:{}", store::file_hash(&path)?).as_bytes());
+    let snapshot = Snapshot {
+        row,
+        path,
+        witness,
+        size,
+        revision,
+    };
+    assert_snapshot(db, root, request, id, &snapshot)?;
+    Ok(snapshot)
+}
+fn identity(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+fn digest(value: &str) -> bool {
+    files::id(&format!("tau-resource:{value}")).is_ok()
+}
+fn validate_record(db: &Connection, id: &str, item: &PreparedRecord) -> Result<Record, String> {
+    let mut value: Json = serde_json::from_str(&item.material).map_err(|e| e.to_string())?;
+    value.sort_all_objects();
+    let record: Record = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    if value.as_object().is_none_or(|v| v.len() != 8)
+        || value.to_string() != item.material
+        || hash(item.material.as_bytes()) != item.id
+        || record.session != id
+        || !identity(id)
+        || !identity(&record.native_id)
+        || !matches!(record.kind.as_str(), "original" | "header" | "entry")
+        || (record.kind != "entry" && (record.native_id != id || record.parent.is_some()))
+        || record.parent.as_ref().is_some_and(|v| !digest(v))
+        || record.links.values().any(|v| !digest(v))
+    {
+        return Err("PDF 对话记录摘要、身份或结构无效，原文件保留".into());
+    }
+    let mut unverified = HashSet::new();
+    for path in &record.unverified_assets {
+        if !record.assets.contains_key(path) || !unverified.insert(path) {
+            return Err("PDF 对话附件见证无效".into());
+        }
+    }
+    for reference in std::iter::once(&record.blob).chain(record.assets.values()) {
+        if library_resources::read_manifest(db, reference)?.is_none() {
+            return Err("PDF 对话原字节或附件清单尚未准备，原文件保留".into());
+        }
+    }
+    Ok(record)
+}
+
+pub(crate) fn prepare(
+    db: &Connection,
+    root: &Path,
+    request: &SessionRequest,
+) -> Result<Json, String> {
+    if let Action::Page { after } = &request.request {
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
+            .map_err(|e| e.to_string())?;
+        guard(&tx, root, request)?;
+        let rows = tx
+            .prepare(PAGE)
+            .map_err(|e| e.to_string())?
+            .query_map(rusqlite::named_params! {":after":after, ":limit":16}, |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        let mut ids = Vec::new();
+        for (id, name, invalid, orphan) in rows {
+            if invalid || orphan {
+                return Err("PDF 对话目录损坏或缺少拥有者，原材料保留".into());
+            }
+            let name = String::from_utf8(name).map_err(|_| "PDF 对话文件名损坏")?;
+            store::safe_file(&name)?;
+            let id = String::from_utf8(id).map_err(|_| "PDF 对话编号损坏")?;
+            if !identity(&id) {
+                return Err("PDF 对话编号无效".into());
+            }
+            ids.push(id);
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(json!({"ids":ids}));
+    }
+    let (id, expected) = match &request.request {
+        Action::Begin { id } => (id, None),
+        Action::Records { id, revision, .. }
+        | Action::Read { id, revision, .. }
+        | Action::Archive { id, revision, .. }
+        | Action::Commit { id, revision, .. } => (id, Some(revision)),
+        Action::Page { .. } => unreachable!(),
+    };
+    let snapshot = snapshot(db, root, request, id)?;
+    if expected.is_some_and(|v| v != &snapshot.revision) {
+        return Err("PDF 对话准备见证已过期，请重试；原文件保留".into());
+    }
+    match &request.request {
+        Action::Begin { .. } => Ok(json!({"revision":snapshot.revision,"size":snapshot.size})),
+        Action::Read { offset, .. } => {
+            if *offset > snapshot.size {
+                return Err("PDF 对话读取范围无效".into());
+            }
+            let mut file = File::open(&snapshot.path).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(*offset))
+                .map_err(|e| e.to_string())?;
+            let mut bytes = vec![
+                0;
+                (snapshot.size - offset).min(crate::plugin_files::CHUNK_BYTES as u64 / 2)
+                    as usize
+            ];
+            file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+            assert_snapshot(db, root, request, id, &snapshot)?;
+            let next = offset + bytes.len() as u64;
+            Ok(
+                json!({"data":crate::plugin_files::encode_chunk(&bytes),"nextOffset":next,"eof":next==snapshot.size}),
+            )
+        }
+        Action::Records { after, .. } => {
+            let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
+                .map_err(|e| e.to_string())?;
+            assert_snapshot(&tx, root, request, id, &snapshot)?;
+            let records = tx.prepare("SELECT id,material FROM chat_session_records WHERE session_id=?1 AND (?2 IS NULL OR id>?2) ORDER BY id LIMIT 64").map_err(|e|e.to_string())?
+                .query_map(params![id,after], |r|Ok(json!({"id":r.get::<_,String>(0)?,"material":r.get::<_,String>(1)?}))).map_err(|e|e.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(json!({"records":records}))
+        }
+        Action::Archive { offset, length, .. } => {
+            let directory = library_resources::directory(root, &request.source);
+            let check = || assert_snapshot(db, root, request, id, &snapshot);
+            let manifest =
+                files::import_range(&directory, &snapshot.path, *offset, *length, &check)?;
+            library_resources::remember_checked(
+                db,
+                &library_resources::ResourceScope {
+                    expected_database_name: request.scope.database.clone(),
+                    expected_generation: request.scope.generation.clone(),
+                    expected_source_id: Some(request.source.clone()),
+                },
+                &request.source,
+                &manifest,
+                &files::file_path(&directory, &manifest),
+                true,
+                |tx| assert_snapshot(tx, root, request, id, &snapshot),
+            )?;
+            Ok(json!(format!("tau-resource:{}", manifest.root_hash)))
+        }
+        Action::Commit { records, .. } => {
+            if records.len() > 64 {
+                return Err("PDF 对话记录提交超过分页预算".into());
+            }
+            let tx = crate::database::capture::transaction_with_behavior(
+                db,
+                TransactionBehavior::Immediate,
+            )
+            .map_err(|e| e.to_string())?;
+            assert_snapshot(&tx, root, request, id, &snapshot)?;
+            let mut prepared = 0;
+            for item in records {
+                let record = validate_record(&tx, id, item)?;
+                for target in record.parent.iter().chain(record.links.values()) {
+                    let raw: String = tx.query_row("SELECT material FROM chat_session_records WHERE id=?1 AND session_id=?2", params![target,id], |r|r.get(0)).map_err(|_|"PDF 对话缺少同会话历史引用")?;
+                    let parent: Record = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    if parent.kind != "entry"
+                        || parent.session != *id
+                        || hash(raw.as_bytes()) != *target
+                    {
+                        return Err("PDF 对话历史引用拥有者无效".into());
+                    }
+                }
+                let known: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT session_id,material FROM chat_session_records WHERE id=?1",
+                        [&item.id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if let Some((session, material)) = known {
+                    if session != *id || material != item.material {
+                        return Err("PDF 对话同一记录的原材料矛盾".into());
+                    }
+                } else {
+                    tx.execute(
+                        "INSERT INTO chat_session_records(id,session_id,material)VALUES(?1,?2,?3)",
+                        params![item.id, id, item.material],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    prepared += 1;
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(json!({"prepared":prepared}))
+        }
+        Action::Page { .. } => unreachable!(),
+    }
+}

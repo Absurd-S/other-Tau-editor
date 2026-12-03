@@ -126,3 +126,43 @@ export async function prepareSessionLog(
         throw new Error("会话材料缺少同会话历史引用，原资料保留");
   return canonicalJson(readSessionLog(log) satisfies SessionLog);
 }
+
+/** 分页提交先写依赖，重试只补不存在的不可变记录。 */
+export function newSessionLogRecords(log: SessionLog, known: ReadonlySet<string>) {
+  const pending = new Map(Object.entries(log).filter(([id]) => !known.has(id)));
+  const degrees = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  const ready: string[] = [];
+  for (const [id, record] of pending) {
+    const targets = new Set([
+      ...Object.values(record.links),
+      ...(record.parent ? [record.parent] : []),
+    ]);
+    let degree = 0;
+    for (const target of targets) {
+      if (log[target]?.kind !== "entry" || log[target].session !== record.session)
+        throw new Error("会话材料缺少同会话历史引用，原资料保留");
+      if (pending.has(target)) {
+        degree++;
+        const list = dependents.get(target) ?? [];
+        list.push(id);
+        dependents.set(target, list);
+      }
+    }
+    degrees.set(id, degree);
+    if (!degree) ready.push(id);
+  }
+  const records: { id: string; material: string }[] = [];
+  for (let index = 0; index < ready.length; index++) {
+    const id = ready[index];
+    records.push({ id, material: canonicalJson(pending.get(id)) });
+    for (const child of dependents.get(id) ?? []) {
+      const degree = degrees.get(child);
+      if (degree === undefined) throw new Error("会话历史引用依赖缺失");
+      degrees.set(child, degree - 1);
+      if (degree === 1) ready.push(child);
+    }
+  }
+  if (records.length !== pending.size) throw new Error("会话历史引用成环，原资料保留");
+  return records;
+}

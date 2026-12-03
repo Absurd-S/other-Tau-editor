@@ -188,12 +188,27 @@ pub(crate) fn remember(
     path: &Path,
     importing: bool,
 ) -> Result<(), String> {
+    remember_checked(db, scope_value, source, manifest, path, importing, |_| {
+        Ok(())
+    })
+}
+
+pub(crate) fn remember_checked(
+    db: &Connection,
+    scope_value: &ResourceScope,
+    source: &str,
+    manifest: &Manifest,
+    path: &Path,
+    importing: bool,
+    check: impl FnOnce(&Connection) -> Result<(), String>,
+) -> Result<(), String> {
     let tx =
         crate::database::capture::transaction_with_behavior(db, TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
     if scope(&tx, scope_value)? != source {
         return Err("CONTENT_SOURCE_CONFLICT: 资源所属库已变化".into());
     }
+    check(&tx)?;
     if importing
         && !crate::database::capture::replica_writes_allowed(
             &tx,

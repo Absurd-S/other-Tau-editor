@@ -16,6 +16,7 @@ import { quoteIdentifier } from "@tau/database-replication/catalog";
 import pendingBookmarks from "@tau/db-schema/src/replication/pdf-bookmarks-pending.sql?raw";
 import annotationPage from "@tau/db-schema/src/replication/pdf-annotations-page.sql?raw";
 import sourcePage from "@tau/db-schema/src/replication/pdf-sources-page.sql?raw";
+import sessionPage from "@tau/db-schema/src/replication/pdf-sessions-page.sql?raw";
 import {
   prepareLegacyPdfAnnotation,
   type LegacyPdfAnnotation,
@@ -62,12 +63,12 @@ export async function prepareLegacyPdfSessionLogs(
     prepared = 0;
   while (true) {
     check();
-    const page = db
-      .prepare(`SELECT CAST(id AS BLOB) id,CAST(session_file AS BLOB) file,
-      typeof(id)<>'text' OR typeof(session_file)<>'text' invalid,
-      NOT EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=chat_session.domain_ref) orphan
-      FROM chat_session WHERE scope='pdf-chat' AND (? IS NULL OR id>?) ORDER BY id LIMIT 16`)
-      .all(after, after) as { id: Buffer; file: Buffer; invalid: number; orphan: number }[];
+    const page = db.prepare(sessionPage).all({ after, limit: 16 }) as {
+      id: Buffer;
+      file: Buffer;
+      invalid: number;
+      orphan: number;
+    }[];
     if (!page.length) return { prepared };
     for (const row of page) {
       check();

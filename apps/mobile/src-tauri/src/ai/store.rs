@@ -69,7 +69,7 @@ pub fn safe_file(value: &str) -> Result<(), String> {
 const HASH_CACHE_CAPACITY: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct FileFingerprint {
+pub(crate) struct FileFingerprint {
     size: u64,
     modified: SystemTime,
     #[cfg(unix)]
@@ -78,7 +78,7 @@ pub(super) struct FileFingerprint {
     changed: (i64, i64),
 }
 impl FileFingerprint {
-    pub(super) fn of(metadata: &fs::Metadata) -> Result<Self, String> {
+    pub(crate) fn of(metadata: &fs::Metadata) -> Result<Self, String> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Ok(Self {
@@ -191,7 +191,7 @@ fn file_hash_with(
     }
     Err("AI_SESSION_REVISION_CONFLICT:计算摘要期间会话持续变化".into())
 }
-fn file_hash(path: &Path) -> Result<String, String> {
+pub(crate) fn file_hash(path: &Path) -> Result<String, String> {
     file_hash_with(path, hash_reader)
 }
 fn entries(path: &Path) -> Result<Vec<Value>, String> {
@@ -322,6 +322,17 @@ impl Store {
         self.root
             .join("ai-journals")
             .join(self.database.strip_suffix(".db").unwrap_or(&self.database))
+    }
+    pub(crate) fn has_pending_material(&self) -> Result<bool, String> {
+        match fs::read_dir(self.journal_dir()) {
+            Ok(mut entries) => entries
+                .next()
+                .transpose()
+                .map(|entry| entry.is_some())
+                .map_err(failure),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(failure(error)),
+        }
     }
     pub fn row(&self, id: &str) -> Result<Value, String> {
         safe_id(id)?;

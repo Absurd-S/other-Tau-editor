@@ -10,7 +10,7 @@ const ANNOTATION_PAGE: &str =
 const SOURCE_PAGE: &str =
     include_str!("../../../../../packages/db-schema/src/replication/pdf-sources-page.sql");
 
-fn preparation_source(db: &Connection, generation: &str) -> Result<String, String> {
+pub(super) fn preparation_source(db: &Connection, generation: &str) -> Result<String, String> {
     if super::history_generation(db)? != generation {
         return Err("DATABASE_REPLACED: 原 PDF 资料库代次已变化".into());
     }

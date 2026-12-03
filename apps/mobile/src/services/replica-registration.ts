@@ -35,6 +35,7 @@ import {
   prepareLegacyPdfAnnotation,
   type LegacyPdfAnnotation,
 } from "@tau/database-replication/main/pdf-annotations";
+import { prepareMobilePdfSessions } from "./replica-session-preparation";
 
 type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservation, "catalog"> & {
   readonly catalog: readonly ReplicationCatalogTable[];
@@ -111,7 +112,7 @@ export async function requestMobileReplicaRegistration(
   const observed = await observeMobileReplicaRegistration(input);
   const policies = (input.policies ?? requireMainReplicationPolicies)(observed.catalog);
   const requestPdf = async <T>(
-    command: "replica_pdf_sources" | "replica_pdf_annotations",
+    command: "replica_pdf_sources" | "replica_pdf_annotations" | "replica_pdf_sessions",
     data: object
   ) => {
     check();
@@ -206,6 +207,32 @@ export async function requestMobileReplicaRegistration(
         after = row.id;
       }
     }
+  }
+  if (
+    input.enrollment.initialization === "create" &&
+    !observed.hasReplicaMaterial &&
+    observed.sourceId &&
+    policies.chat_session &&
+    (policies.chat_session.scope ?? "fact") === "fact" &&
+    policies.chat_session_records &&
+    (policies.chat_session_records.scope ?? "fact") === "fact"
+  ) {
+    const sourceId = observed.sourceId;
+    await prepareMobilePdfSessions({
+      check,
+      request: request => requestPdf("replica_pdf_sessions", { source: sourceId, request }),
+      resource: reference =>
+        archiveMobileReplicaResource(
+          {
+            database: input.context.database,
+            generation: input.context.generation,
+            sourceId,
+          },
+          reference,
+          check,
+          input.transport
+        ),
+    });
   }
   const registration = await requestMainReplicaRegistrationObservation(
     await prepareMobileReplicaRegistration(input),
