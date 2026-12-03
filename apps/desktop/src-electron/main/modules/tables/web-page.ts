@@ -10,6 +10,7 @@ import {
 } from "@tau/shared/browser-companion";
 import { WEB_EXCERPT_SOURCE, type Excerpt } from "@/entity/excerpt/types";
 import ExcerptTable from "./excerpt";
+import { liveWebArchives } from "./web-archive";
 
 interface PageRow {
   url: string;
@@ -37,8 +38,15 @@ const likePattern = (query: string) => `%${query.replace(/[\\%_]/g, char => `\\$
 const activeExcerpt = (alias = "") =>
   `${alias}source_type = '${WEB_EXCERPT_SOURCE}' AND ${alias}is_deleted = 0`;
 
-/** 列进伴读库的页面：还有标注，或用户起过名 */
-const VISIBLE = `(p.custom_title IS NOT NULL OR s.count > 0)`;
+/** 已剪藏归档到 Tau（项目网页条目，或经 entity_lineage 记下的文章/卡片/Notebook） */
+const HAS_ARCHIVE = `EXISTS (SELECT 1 FROM (${liveWebArchives}) archive WHERE archive.url = p.url)`;
+
+/** 已有通过页面笔记存成的存活卡片 */
+const HAS_NOTE_CARD = `EXISTS (SELECT 1 FROM entity_lineage l JOIN cards c ON c.id = CAST(l.dst_id AS INTEGER)
+  WHERE l.src_kind = 'web-page' AND l.src_id = p.url AND l.dst_kind = 'card' AND l.relation = 'saved_from')`;
+
+/** 列进伴读库的页面：还有标注、用户起过名、已剪藏归档，或存过页面笔记卡片 */
+const VISIBLE = `(p.custom_title IS NOT NULL OR s.count > 0 OR ${HAS_ARCHIVE} OR ${HAS_NOTE_CARD})`;
 
 const STATS = `SELECT source_key AS url, COUNT(*) AS count, SUM(note != '') AS noted,
     ${HIGHLIGHT_COLORS.map(color => `SUM(color = '${color}') AS ${color}`).join(", ")},
@@ -140,6 +148,7 @@ export default class WebPageTable {
       args.push(params.url);
     }
     if (params.noted) where.push("s.noted > 0");
+    if (params.archived) where.push(HAS_ARCHIVE);
     if (params.query) {
       const pattern = likePattern(params.query);
       where.push(`(COALESCE(p.custom_title, p.page_title) LIKE ? ESCAPE '\\' OR p.url LIKE ? ESCAPE '\\'

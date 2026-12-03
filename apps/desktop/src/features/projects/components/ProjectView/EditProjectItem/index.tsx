@@ -10,6 +10,7 @@ import useEdit from "./useEdit";
 import { defaultProjectItemEventBus } from "@/utils";
 import { EditorRef } from "@tau/editor";
 import Editor from "@/components/ContentEditor";
+import { EditorBottomSpace } from "@/components/EditorBottomSpace";
 import { HistoryPanel, composeEditorMarks, useContentHistory } from "@/components/ContentHistory";
 import { History as HistoryIcon } from "lucide-react";
 import AddTag from "@/components/AddTag";
@@ -66,6 +67,8 @@ const cloneRange = (selection: Range | null): Range | null => {
     },
   };
 };
+
+const PROJECT_CARD_CONTEXT = { cardId: -1 };
 
 const EditProjectItem = (props: { projectItemId: number }) => {
   const { projectItemId } = props;
@@ -377,11 +380,7 @@ const EditProjectItem = (props: { projectItemId: number }) => {
                       className="mb-6"
                     />
                   </header>
-                  <EditCardContext.Provider
-                    value={{
-                      cardId: -1,
-                    }}
-                  >
+                  <EditCardContext.Provider value={PROJECT_CARD_CONTEXT}>
                     {insights.frame(
                       <ErrorBoundary>
                         <Editor
@@ -447,6 +446,7 @@ const EditProjectItem = (props: { projectItemId: number }) => {
                       setProjectItem(current => (current ? { ...current, tags } : current))
                     }
                   />
+                  <EditorBottomSpace editorRef={editorRef} />
                 </article>
                 {showInlineOutline && (
                   <div

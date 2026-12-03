@@ -203,7 +203,7 @@ AiRuntime 的会话与单发均经公共模型出站模块，任务路由、协�
 
 原生模块在 `src-tauri/src/ai/`：库租约包含库名与代次，会话运行占用按库/会话仲裁。切库和数据库同步忙时拒绝，替换后撤销旧租约、网络上下文及上传暂存；异步调用始终绑定原库，不通过执行时 activeDatabase 重定向。服务的 scoped 工具与 MCP 在调用前后复核库身份与租约，来源撤销或重连使旧快照失效。
 
-会话文件与目录提交通过 `ai-journals/<库名>/` 的暂存文件和事务日志协调：校验文件/目录 revision，完整暂存后刷盘，日志刷盘，再安装文件并更新 SQLite；打开存储和同步前完成遗留事务。相同 entry 已存在且内容相同时不重复追加；版本不符或恢复时文件已变化返回冲突。删除把原文件及目录元数据保存在 `backup/ai-sessions/`。主库保存标题、分组、归档等管理数据，messageCount 只统计当前路径的用户提问。
+会话文件与目录提交通过库专属的 AI 暂存目录和事务日志协调：校验文件/目录 revision，完整暂存后刷盘，日志刷盘，再安装文件并更新 SQLite；打开存储和同步前完成遗留事务。相同 entry 已存在且内容相同时不重复追加；版本不符或恢复时文件已变化返回冲突。删除把原文件及目录元数据保存在 `backup/ai-sessions/`。主库保存标题、分组、归档等管理数据，messageCount 只统计当前路径的用户提问。
 
 原生会话读取每块最多 128 KiB，JS 使用 UTF-8 增量解码；超过 64 KiB 的提交按 64 KiB 原始字节切片暂存，完整重组后提交。模型和 MCP 都使用标准 fetch / ReadableStream 适配原生 HTTP：上下文冻结目标地址与鉴权配置，只允许同源同路径前缀且不跟随重定向。模型 Key 不返回 WebView；公开配置移除 Key 与请求头，Rust 按真实 SDK 请求形状选择鉴权头，显式配置头优先。
 
@@ -294,7 +294,7 @@ iOS 原生输入辅助栏由启动服务统一处理，前端配件栏复用键�
 
 ## 同步与图片附件（设置）
 
-同步入口为设置「数据 · 同步」，保留状态卡、版本检查、数据库切换、整库覆盖和资源文件进度。上传入口为「数据 · 图片与附件」，保留目的地卡、本地保存、压缩开关和最近上传结果。数据库成功后继续触发资源文件同步；资源仍只增不删，失败保留真实错误。
+同步入口为设置「数据 · 同步」，保留状态卡、版本检查、数据库新建与切换、整库覆盖和资源文件进度。上传入口为「数据 · 图片与附件」，保留目的地卡、本地保存、压缩开关和最近上传结果。数据库成功后继续触发资源文件同步；资源仍只增不删，失败保留真实错误。
 
 数据库上传与下载通过本次命令的 Tauri Channel 推送 `SyncProgress`（`{ value, status }`，status 的结构见[宿主分块同步](/docs/architecture/storage-sync.md#分块传输与重试)），`useSyncSettings` 在应用壳层持有同一份同步进度，同步中心与整库覆盖页消费该快照；切页不取消传输，返回可继续查看，命令结束后清理通道回调与进度。两端使用公共 `ProgressStatus` 展示百分比和当前阶段；具体计数口径见[宿主分块同步](/docs/architecture/storage-sync.md#分块传输与重试)。
 
@@ -310,7 +310,11 @@ iOS 原生输入辅助栏由启动服务统一处理，前端配件栏复用键�
 
 `setting.json` 由 `src-tauri/src/setting.rs` 的 `load_or_init_setting` 读取，读取永不因内容拒绝：解析失败或根节点不是对象时从默认值重建；类型不符的字段（`SHAPE` 表）、旧内置服务账号与配置（`provider_settings::heal`）、不合当前结构的语音账号与选择（`tts_settings::heal`）被剔除，服务选择回落到插件（同步）或本地（上传、发布），随后补齐默认值。发生改动时先把原文件写成 `setting.json.<uuid>.bak`（0600），并记 warn 日志列出改动字段。严格校验 `validate_setting_shape` 只用于保存，写入不合规内容仍返回 `SETTING_INVALID`。
 
-启动由 `AppShell` 的 `startup` 编排：`bootstrap_app`（读设置、打开当前数据库）与读取设置快照是必需步骤，完成前显示初始化页，任一失败则以 `StartupFailure` 替代主界面，展示映射后的原因与原始错误并提供「重试」，重新执行整个启动，不挂载插件宿主与各业务模块。卡片列表、同步版本和资源状态在必需步骤之后读取，失败只提示，不阻断进入主界面。
+启动时先检查数据库登记。全新设备停在命名页，卡片查询、引用索引、字体读取和文件日志在用户建库后启动。登记缺失时从本机恢复：已有旧 `data.db` 时优先打开，只有一个主库时直接打开，其他多库情况由用户选择。设置中保留旧版按大小写区分的登记及各自版本。
+
+新建库保存在 `.editor/libraries/<规范名 UTF-8 的 SHA-256>/`，目录中的 `name` 保存完整规范名。主库文件使用该名称；当名称与 SQLite 附属文件后缀合计超过 255 个 UTF-8 字节时，本地文件使用 `data.db`。AI 会话和安装日志也随该目录隔离。旧主库沿用原路径；派生 SQLite 索引统一位于主库同级的 `indexes/` 目录，可由主库重建。云端目录仍按含后缀且保留大小写的规范名计算摘要，数据库分块清单的负载文件名固定为 `data.db`。界面仅在展示时去掉一次后缀。
+
+切换活动库会丢弃旧库的页面查询缓存和版本快照。新库的插件宿主就绪后再查询云版本，旧会话的响应不能写回。整库传输、资源同步和活动 AI 运行期间禁止切库。
 
 移动端原生插件桥要求 Tauri 至少为 2.11.3：插件命令回调与 Channel 发送先释放内部注册表锁，再向 WebView 返回结果，避免 iOS 主线程与后台回调互相等待。Rust、API 与 CLI 的具体版本以移动项目清单和锁文件为准。
 
@@ -333,12 +337,13 @@ AppShell 按资料库作用域装配插件，页面和设置复用 router 的身
 待办、日程、正文待办的提醒与倒计时番茄结束都用本地系统通知，不经推送服务器；提醒数据与桌面共用 `item_reminder` 口径（见[桌面提醒](/docs/architecture/desktop/home-features.md#提醒)），Rust 命令在 `src-tauri/src/database/reminders.rs`（`reminder_list / reminder_set / reminder_upcoming`）。
 
 - **范围**：截止任务（按所有已选偏移量排期）、周期待办（`remind_before` 为当天时刻，逐个未打卡实例提醒，实例与日历物化同源 `recurring_occurrences`）、独立日程（待办安排出的日程跟随待办）、正文待办（`taskReminder.at`；排除文档、已提升为独立待办、已勾选或已完成的实例不提醒）。有「排除节假日」规则时才取节假日，取不到按无节假日排期。
-- **原生插件**：`plugins/local-notify`（Rust 只注册，命令直通原生）+ `native-notify/`。Android 用 AlarmManager（有「闹钟和提醒」授权时准点，否则可延后）与三个通知渠道「待办提醒 / 日程提醒 / 番茄专注」，排期存 SharedPreferences，开机、应用更新、准点授权变化后重排；状态栏小图标 `ic_stat_tau` 是应用图标的单色剪影（按系统要求只取 alpha）。iOS 用 UNUserNotificationCenter，通知图标即应用图标。
+- **原生插件**：`plugins/local-notify`（Rust 只注册，命令直通原生）+ `native-notify/`。Android 用 AlarmManager（有「闹钟和提醒」授权时准点，否则可延后），到点通知使用「待办提醒 / 日程提醒 / 番茄专注」渠道，进行中的番茄使用独立静默渠道「番茄计时」；排期存 SharedPreferences，开机、应用更新、准点授权变化后重排。状态栏小图标 `ic_stat_tau` 是应用图标的单色剪影（按系统要求只取 alpha）。iOS 用 UNUserNotificationCenter，通知图标即应用图标。
 - **排期**：`features/reminders/scheduler` 取 14 天内的提醒，加上进行中的倒计时番茄（按剩余时长算到点时刻，循环番茄每个阶段一条），整体替换系统排期（iOS 系统上限 64 条，只排最近 50 条；Android 200 条）。启动、回到前台、影响提醒的写命令（含番茄开始 / 暂停 / 继续 / 结束 / 跳过休息 / 继续下一阶段与正文保存）之后合并重排（`changes.ts` 按命令名识别）。别的设备新建的提醒要同步下载后才会排进系统。
 - **按钮**：每条通知带 `actions`——`complete`（单次截止任务：「完成」会拉起应用后勾选）、`ack`（日程、周期实例、正文待办：「知道了」只关通知）、`none`（番茄）；前两种另有「N 分钟后」，原生直接重排，键为 `<owner>:snooze`，事项完成或删除后的下一次重排撤销。点通知本体打开对应待办 / 日程 / 正文（定位到该待办）/ 番茄页。点击与「完成」先入原生队列，`ReminderHost` 收到信号或回到前台时 `take_actions` 取走处理，冷启动不丢。
 - **前台**：应用在前台时原生不弹系统横幅，改发 `delivered`，由 `ReminderHost` 显示顶部横幅（应用图标 + 按钮同上 + 查看）；已在番茄页时不叠番茄横幅（页面自己展示完成态）。设置里可关掉横幅，改为前台也弹系统通知。
 - **即时通知**：插件另有 `post` 命令，立即发一条不排期的通知、不进排期表（当前用于[反馈回复](#日志与反馈)），应用在前台时照常弹系统横幅。点击同样进入原生动作队列，`ReminderHost` 取到 owner 为 `feedback` 的动作时打开对应对话。
-- **番茄**：会话在 Rust 内存里，WebView 挂起后页面计时器不走，回到前台才自动收尾；倒计时会话收尾时专注时长封顶为预设时长，结束时刻记为到点那一刻。应用在后台被系统回收时会话丢失，通知仍会响。循环预设（轮数 ≥ 2）的阶段同样在 Rust 内存里（`pomodoro_cycle.rs`，口径与 `packages/shared/pomodoro-cycle.ts` 一致）：页面不在前台时没有计时器，每次命令调用先按真实时间结算已到点的阶段，到点的专注按到点时刻落库（带 `cycle_id / cycle_round`），自动接续的下一阶段从上一阶段到点那一刻起算；「等我确认」时停在到点处。排期给每个阶段到点各排一条通知（等确认时只排当前阶段）。阶段提示音是本机设置（localStorage），前台时用共享的 Web Audio 合成音尽力播放，后台由通知声音提示。
+- **番茄**：会话在 Rust 内存里，应用进程被系统回收时会话丢失，已排期的通知仍会响。倒计时会话收尾时专注时长封顶为预设时长，结束时刻记为到点那一刻。循环预设（轮数 ≥ 2）的阶段同样在 Rust 内存里（`pomodoro_cycle.rs`，口径与 `packages/shared/pomodoro-cycle.ts` 一致）：每次命令调用先按真实时间结算已到点的阶段，到点的专注按到点时刻落库（带 `cycle_id / cycle_round`），自动接续的下一阶段从上一阶段到点那一刻起算；「等我确认」时停在到点处。排期给每个阶段到点各排一条通知（等确认时只排当前阶段）。iOS 在 WebView 挂起后由系统通知提醒，回到前台才结算。阶段提示音是本机设置（localStorage），前台时用共享的 Web Audio 合成音尽力播放，后台由通知声音提示。
+- **Android 番茄实时横幅**：`features/reminders/pomodoroLive.ts` 在启动、番茄写命令、切库与恢复前台时读取 Rust 的 `pomodoro_get_live_snapshot`，经 `sync_pomodoro_live` 推送给 `PomodoroLiveService`；无会话或通知权限关闭时收起。前台服务在通知栏与锁屏显示系统计时器，提供暂停、继续、结束、跳过休息和等待阶段的开始操作；点击本体进入专注页。Android 16 获授实时更新权限时请求 Promoted Live Updates，否则使用自定义通知。后台按钮与到点结算通过 `PomodoroLiveBridge` 的 JNI 直接调用 `pomodoro_live.rs`，沿用 Rust 活动会话与 SQLite，不依赖 WebView；原生按返回的活动快照刷新横幅、只重排番茄闹钟，并通知前端失效查询。前台服务另设到期兜底，与闹钟接收器原子取走排期，避免重复提醒。服务不在进程退出后自动恢复。
 - **偏好**：`setting.json` 的 `reminders`（本机，`features/reminders/settings.ts`）——新建截止任务 / 日程 / 全天日程的默认提醒（todo 在任务刚成为有截止时间的截止任务且没有提醒时由 `useTodoStore` 套用，日程在新建表单初始化与切换全天时套用；AI 工具新建的任务不套用）、稍后间隔（5–60 分钟，随排期写给原生，原生按钮在应用未运行时也用它）、前台横幅开关。
 - **权限**：首次在 `ReminderSheet` 勾选提醒时先说明再请求系统权限；被拒后面板顶部提示去设置。设置 › 提醒与通知显示授权状态、Android 准点授权、已排期数量与上述偏好。
 
@@ -420,9 +425,11 @@ Android 清单包含 RECORD_AUDIO/MODIFY_AUDIO_SETTINGS，iOS 包信息包含麦
 
 ## 日志与反馈
 
-日志统一落盘在 Rust 侧（`src-tauri/src/logger.rs`）：`<app_data_dir>/.editor/logs/session-<日期>_<时间>-<后缀>.log`，每次启动一个文件，单文件 10MB 轮转为 `*.old.log`，超过 3 天的 session 文件启动时清理。行格式与桌面 electron-log 一致（`[时间] [级别] 消息`），debug 只进开发终端不落盘；`lib.rs` 的 setup 中最先初始化，初始化之前的 Rust 日志先进内存缓冲（上限 256 条）。
+日志统一落盘在 Rust 侧（`src-tauri/src/logger.rs`）：`<app_data_dir>/.editor/logs/session-<日期>_<时间>-<后缀>.log`，每次启动一个文件，单文件 10MB 轮转为 `*.old.log`，超过 3 天的 session 文件启动时清理。行格式与桌面 electron-log 一致（`[时间] [级别] 消息`），debug 只进开发终端不落盘；确认已有活动数据库后初始化，初始化之前的 Rust 日志先进内存缓冲（上限 256 条）。
 
 前端 console 劫持（`src/utils/console-logger.ts`，main.tsx 首个 import 安装）：保留原输出同时经 `app_log` 命令写入同一文件（带 `[ui]` 来源标记）；单条 4000 字截断、每秒 100 条限流并汇总丢弃数，未捕获异常与 unhandledrejection 一并上报；非 Tauri 环境（浏览器 dev）不安装。关键埋点：插件加载/启用失败（runtime.ts 的 errors.set 处）、插件会话失败与安全模式（PluginProvider）、错误 toast 呈现（AppShell presentError）、同步结果（sync 的 response_ok/response_err 出口）、插件暂存/提交/应用待生效（plugins.rs）与协作服务启动失败、协作会话持久化失败（`features/collaboration/core`）。
+
+番茄钟记录会话操作、阶段到点与实际结算时间，提醒排期记录权限和到点时刻；不记录预设名称、通知标题或正文。通知插件把原生事件暂存于本机偏好，随权限查询、排期结果或前台动作读取携带原始发生时间汇入同一日志；缓存有上限，截断会留痕。Android 记录闹钟接收、前后台分流、通知提交与渠道状态；iOS 记录排期受理、前台展示和通知动作，恢复时观察通知中心仍保留的番茄通知。提交成功仅表示系统调用返回，不保证用户实际看到或听到。
 
 反馈入口在「我的 → 关于与更新 → 反馈」（settingsModule 的 `feedback` 模块，`features/settings/feedback/`），页内分「发送反馈 / 我的反馈」。表单含类型（问题/建议/其他）、正文（≤4000 字）、截图（≤3 张，前端压 WebP/JPEG 长边 1920 后暂存 Rust）、环境信息开关（版本/系统/主题，platform/arch 由 Rust 补齐）、日志开关。文本草稿持久化 localStorage（提交成功后清除），clientRequestId 按草稿签名生成、原样重试复用（服务端幂等）。
 

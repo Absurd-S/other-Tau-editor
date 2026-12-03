@@ -21,8 +21,8 @@ pub fn lock() -> Result<MutexGuard<'static, ()>, String> {
         .map_err(|_| "AI_STORAGE_FAILED:安装恢复锁不可用".into())
 }
 fn journal_path(root: &Path, database: &str) -> Result<PathBuf, String> {
-    let name = crate::setting::normalize_database_name(database)?;
-    Ok(root.join("ai-installs").join(format!("{name}.json")))
+    let name = crate::setting::stored_database_name(database)?;
+    Ok(crate::library_files::install_journal(root, &name))
 }
 pub fn prepare(root: &Path, database: &str, replaces_sessions: bool) -> Result<(), String> {
     crate::database::replica_library_publication::assert_legacy_install(root, database)?;
@@ -79,13 +79,13 @@ pub fn install_sessions(
         .map_err(|error| format!("AI_STORAGE_FAILED:备份原会话目录失败 {error}"))?;
     }
     match download {
-        Some(download) => fs::rename(download, destination)
+        Some(download) => fs::rename(download, &destination)
             .map_err(|error| format!("AI_STORAGE_FAILED:落位新会话目录失败 {error}")),
         // 未提供远端正文时保留原目录备份，不能把旧文件当成新库对应的历史。
-        None => fs::create_dir_all(destination)
+        None => fs::create_dir_all(&destination)
             .map_err(|error| format!("AI_STORAGE_FAILED:重建会话目录失败 {error}")),
     }?;
-    sync_directory(&root.join("sessions"))
+    sync_directory(destination.parent().unwrap())
         .map_err(|error| format!("AI_STORAGE_FAILED:同步会话根目录失败 {error}"))?;
     sync_directory(&root.join("backup").join("ai-installs").join(&journal.id))
         .map_err(|error| format!("AI_STORAGE_FAILED:同步安装备份目录失败 {error}"))
@@ -115,7 +115,7 @@ pub fn recover_locked(root: &Path, database: &str) -> Result<(), String> {
     let backup = root.join("backup").join("ai-installs").join(&journal.id);
     let destination = crate::setting::resolve_database_path_at(root, database)?;
     if journal.had_database {
-        let temporary = root.join(format!("{}.recovering", database));
+        let temporary = root.join(format!("{}.recovering", journal.id));
         fs::copy(backup.join("data.db"), &temporary)
             .map_err(|error| format!("AI_STORAGE_FAILED:恢复原库失败：{error}"))?;
         // Windows 的 FlushFileBuffers 要求句柄具备写权限，只读打开会被拒绝访问
@@ -154,30 +154,44 @@ mod tests {
     use super::*;
     #[test]
     fn interrupted_pair_install_restores_database_and_session_directory() {
+        let long_name = format!("{} O'Brien #%密.db", "学".repeat(100));
+        for (name, managed) in [("data.db", false), (long_name.as_str(), true)] {
+            verify_interrupted_install(name, managed);
+        }
+    }
+
+    fn verify_interrupted_install(name: &str, managed: bool) {
         let root = std::env::temp_dir().join(format!("ai-install-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        let database = rusqlite::Connection::open(root.join("data.db")).unwrap();
-        database
-            .execute_batch("CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES('old');")
-            .unwrap();
-        drop(database);
-        let sessions = session_dir(&root, "data.db").unwrap();
+        let initialize = |path: &Path| {
+            let database = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
+            database
+                .execute_batch("CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES('old');")
+                .map_err(|e| e.to_string())
+        };
+        if managed {
+            crate::library_files::create(&root, name, initialize, || Ok(())).unwrap();
+        } else {
+            initialize(&root.join(name)).unwrap();
+        }
+        let main = crate::library_files::main_path(&root, name);
+        let sessions = session_dir(&root, name).unwrap();
         fs::create_dir_all(&sessions).unwrap();
         fs::write(sessions.join("old.jsonl"), b"old").unwrap();
-        prepare(&root, "data.db", true).unwrap();
+        prepare(&root, name, true).unwrap();
         let replacement = root.join("new.db");
         let database = rusqlite::Connection::open(&replacement).unwrap();
         database
             .execute_batch("CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES('new');")
             .unwrap();
         drop(database);
-        fs::rename(replacement, root.join("data.db")).unwrap();
+        fs::rename(replacement, &main).unwrap();
         let incoming = root.join("incoming");
         fs::create_dir(&incoming).unwrap();
         fs::write(incoming.join("new.jsonl"), b"new").unwrap();
-        install_sessions(&root, "data.db", Some(&incoming)).unwrap();
-        recover(&root, "data.db").unwrap();
-        let database = rusqlite::Connection::open(root.join("data.db")).unwrap();
+        install_sessions(&root, name, Some(&incoming)).unwrap();
+        recover(&root, name).unwrap();
+        let database = rusqlite::Connection::open(&main).unwrap();
         assert_eq!(
             database
                 .query_row("SELECT value FROM sample", [], |row| row
@@ -188,7 +202,7 @@ mod tests {
         drop(database);
         assert!(sessions.join("old.jsonl").exists());
         assert!(!sessions.join("new.jsonl").exists());
-        recover(&root, "data.db").unwrap();
+        recover(&root, name).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

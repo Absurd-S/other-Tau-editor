@@ -13,6 +13,11 @@ import { useThemeStore } from "@tau/themes/react";
 import { DatabaseHostContext } from "./DatabaseHostContext";
 import { RelationContext } from "./RelationHostContext";
 import { emptyRelated } from "./core/relations";
+import { hasRelativeDateFilter } from "./core/dateFilter";
+import { hasTimeDependentFormula } from "./core/formula";
+import { hasRelativeDateHighlight, readTableViewOptions } from "./core/tableHighlight";
+import { getViewOptions } from "./core/viewOptions";
+import { useLocalDay } from "./hooks/useLocalDay";
 import { DatabaseSaveError } from "./core/reconcile";
 import { DatabaseWriteContext } from "./DatabaseWriteContext";
 import { DatabaseFocusContext } from "./DatabaseFocusContext";
@@ -100,7 +105,7 @@ const Database = forwardRef<DatabaseRef, DatabaseProps>(
     const rootRef = useRef<HTMLDivElement>(null);
     const restoreFocus = useMemoizedFn(() => {
       const active = document.activeElement;
-      if (active === document.body || !active?.isConnected) {
+      if (active === document.body || !active?.isConnected || active.closest("[inert]")) {
         rootRef.current?.focus({ preventScroll: true });
       }
     });
@@ -139,6 +144,40 @@ const Database = forwardRef<DatabaseRef, DatabaseProps>(
         ),
       []
     );
+
+    const usesLocalDay = store(state => {
+      if (
+        hasRelativeDateFilter(state.viewConfig.filters) ||
+        hasRelativeDateFilter(state.query.filters) ||
+        hasTimeDependentFormula(state.columns, state.viewConfig.footer)
+      ) {
+        return true;
+      }
+      const activeView = state.views.find(view => view.id === state.activeViewId);
+      if (activeView?.type === "table") {
+        return hasRelativeDateHighlight(readTableViewOptions(state.viewConfig).highlightRules);
+      }
+      if (activeView?.type !== "kanban") return false;
+      const kanbanOpts = getViewOptions<{
+        groupColumnId?: string;
+        swimlaneColumnId?: string;
+        dateBucketMode?: string;
+      }>(state.viewConfig, "kanban");
+      return state.columns.some(
+        col =>
+          pluginMgr.hasCapability(col.type, "date") &&
+          ((col.id === kanbanOpts?.groupColumnId &&
+            (kanbanOpts.dateBucketMode ?? "smart") === "smart") ||
+            (col.id === kanbanOpts?.swimlaneColumnId && col.id !== kanbanOpts.groupColumnId))
+      );
+    });
+    const localDay = useLocalDay(usesLocalDay);
+    const projectionDay = useRef(localDay);
+    useEffect(() => {
+      if (!usesLocalDay || projectionDay.current === localDay) return;
+      projectionDay.current = localDay;
+      store.getState().refreshProjection();
+    }, [usesLocalDay, localDay, store]);
 
     // 扩展命令的受控 API：readonly 跟随 prop，写方法在只读实例直接返回
     const readonlyRef = useRef(!!readonly);
@@ -560,6 +599,9 @@ const Database = forwardRef<DatabaseRef, DatabaseProps>(
                           onReorderViews={handleReorderViews}
                           theme={finalTheme}
                           bare={bare}
+                          readonly={!!readonly}
+                          allowViewEditing={Boolean(config?.allowViewEditing)}
+                          allowAddColumn={config?.allowAddColumn !== false}
                           toolbar={toolbar}
                           dataMenu={
                             <DataMenu

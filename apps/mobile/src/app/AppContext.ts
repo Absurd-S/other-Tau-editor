@@ -5,6 +5,7 @@ import { createContext, useContext } from "react";
 import type {
   CardsOverviewResponse,
   ResourceSyncActionResponse,
+  ResourceSyncStartOptions,
   SyncActionResponse,
   SyncVersionResponse,
 } from "../types";
@@ -25,13 +26,16 @@ export type AppContextValue = {
     query?: string;
   }) => Promise<CardsOverviewResponse | null>;
   handleDeleteCard: (cardId: number) => Promise<void>;
+  handleCreateDatabase: (name: string) => Promise<void>;
   handleSwitchDatabase: (name: string, options?: { report?: boolean }) => Promise<void>;
   handleSaveSetting: () => Promise<void>;
   handleCheckVersions: () => Promise<SyncVersionResponse>;
   handleSyncUpload: () => Promise<SyncActionResponse>;
   handleSyncDownload: () => Promise<SyncActionResponse>;
   handleResourceSyncRefresh: () => Promise<void>;
-  handleResourceSyncStart: () => Promise<ResourceSyncActionResponse>;
+  handleResourceSyncStart: (
+    options?: ResourceSyncStartOptions
+  ) => Promise<ResourceSyncActionResponse>;
   handleResourceSyncRetryFailed: () => Promise<ResourceSyncActionResponse>;
   handleResourceSyncCancel: () => Promise<ResourceSyncActionResponse>;
 };

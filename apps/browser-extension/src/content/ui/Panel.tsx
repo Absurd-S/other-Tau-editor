@@ -1,13 +1,34 @@
-import { useEffect, useRef, useState } from "react";
-import { EyeOff, Library, MoreHorizontal, Pin, RotateCcw, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  BellOff,
+  BookmarkCheck,
+  BookmarkPlus,
+  Check,
+  EyeOff,
+  FileText,
+  Library,
+  MoreHorizontal,
+  MousePointerClick,
+  Pin,
+  Play,
+  RotateCcw,
+  X,
+} from "lucide-react";
+import { COMPANION_METHODS, inspectWebPageUrl } from "@tau/shared/browser-companion";
 import { cn, IconButton } from "@tau/ui";
+import { hostSupportsMethod } from "../../shared/compat";
+import { detectVideoPlatform } from "../../shared/media";
+import { findAcademicPdfMeta } from "../page/media";
 import { useCompanion, type PanelTab } from "../state/store";
 import { useController, useEscLayer } from "./context";
 import { ChatTab } from "./ChatTab";
 import { AnnotationsTab } from "./AnnotationsTab";
 import { NoteTab } from "./NoteTab";
+import { ClipView } from "./ClipView";
+import { PdfHandoffView, VideoHandoffView } from "./HandoffViews";
 import { SessionNav } from "./SessionNav";
 import { useConnectionI18n } from "../i18n";
+import { useActionsI18n } from "../actions.i18n";
 
 const DEFAULT_WIDTH = 400;
 const MIN_WIDTH = 340;
@@ -43,18 +64,48 @@ const defaultFrame = (side: "left" | "right", orbRatio: number): Frame => {
 /** 浮窗面板：可拖可缩放，页签 对话 / 标注 / 笔记；Esc 关闭 */
 export function Panel() {
   const { t, locale } = useConnectionI18n();
+  const { t: ta } = useActionsI18n();
   const controller = useController();
   const open = useCompanion(state => state.panelOpen);
+  const clipOpen = useCompanion(state => state.clip.open);
+  const handoffView = useCompanion(state => state.handoffView);
+  const archived = useCompanion(state =>
+    Boolean(state.clip.lastArchive || state.clip.targets?.archives.length)
+  );
   const tab = useCompanion(state => state.tab);
   const side = useCompanion(state => state.side);
   const orbRatio = useCompanion(state => state.orbRatio);
-  const status = useCompanion(state => state.status.state);
+  const statusObj = useCompanion(state => state.status);
+  const status = statusObj.state;
+  const canPdfHandoff =
+    status !== "ready" || hostSupportsMethod(statusObj, COMPANION_METHODS.pdfInspect);
+  const canVideoHandoff =
+    status !== "ready" || hostSupportsMethod(statusObj, COMPANION_METHODS.videoInspect);
   const count = useCompanion(state => state.annotations.length);
+  const pageUrl = useCompanion(state => state.pageUrl);
+  const hiddenOnSite = useCompanion(state => state.hiddenOnSite);
+  const muteSelection = useCompanion(state => state.muteSelection);
+  useCompanion(state => state.layoutVersion);
   const [frame, setFrame] = useState<Frame | null>(null);
   const [menu, setMenu] = useState(false);
+  const [urlDetailOpen, setUrlDetailOpen] = useState(false);
   const [pinned, setPinned] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
-  useEscLayer(open, () => (menu ? setMenu(false) : controller.closePanel()));
+  const urlInfo = useMemo(() => inspectWebPageUrl(pageUrl || location.href), [pageUrl]);
+  const strippedCount = urlInfo?.stripped.length ?? 0;
+  const academicPdf = findAcademicPdfMeta(document);
+  const isVideoPage = useMemo(
+    () => detectVideoPlatform(pageUrl || location.href) !== null,
+    [pageUrl]
+  );
+
+  useEffect(() => {
+    setUrlDetailOpen(false);
+  }, [pageUrl]);
+
+  useEscLayer(open && !clipOpen && !handoffView, () =>
+    menu ? setMenu(false) : urlDetailOpen ? setUrlDetailOpen(false) : controller.closePanel()
+  );
 
   // 未固定时切到别的标签页就收起
   useEffect(() => {
@@ -136,111 +187,218 @@ export function Panel() {
       className="bg-surface shadow-float animate-tau-panel rounded-tau-lg fixed z-[35] flex flex-col overflow-hidden"
       style={current}
     >
-      <header
-        className="flex cursor-move items-center gap-2.5 py-3 pr-2.5 pl-3.5 select-none"
-        onPointerDown={startDrag}
-      >
-        <SiteIcon />
-        <div className="min-w-0 flex-1">
-          <b className="text-tau-body-lg text-ink-1 block truncate font-semibold">
-            {document.title || location.hostname}
-          </b>
-          <small className="text-tau-sm text-ink-3 flex items-center gap-1.5">
-            <span className="truncate">{location.hostname}</span>
-            <span className={cn("size-1.5 flex-none rounded-full", statusInfo.dot)} />
-            <span className="flex-none">{statusInfo.label}</span>
-          </small>
-        </div>
-        <IconButton
-          aria-label={pinned ? t("panel.unpin") : t("panel.pinHint")}
-          title={pinned ? t("panel.pinned") : t("panel.pin")}
-          className={cn("size-7", pinned && "bg-accent-soft text-accent-text")}
-          onClick={() => setPinned(value => !value)}
-        >
-          <Pin size={15} strokeWidth={1.8} />
-        </IconButton>
-        <div className="relative">
-          <IconButton
-            aria-label={t("panel.more")}
-            className="size-7"
-            onClick={() => setMenu(value => !value)}
+      {clipOpen ? (
+        <ClipView onStartDrag={startDrag} />
+      ) : handoffView === "pdf" ? (
+        <PdfHandoffView key={pageUrl} onStartDrag={startDrag} />
+      ) : handoffView === "video" ? (
+        <VideoHandoffView key={pageUrl} onStartDrag={startDrag} />
+      ) : (
+        <>
+          <header
+            className="flex cursor-move items-center gap-2.5 py-3 pr-2.5 pl-3.5 select-none"
+            onPointerDown={startDrag}
           >
-            <MoreHorizontal size={16} strokeWidth={1.8} />
-          </IconButton>
-          {menu && (
-            <div
-              role="menu"
-              className="bg-surface shadow-float rounded-tau-md absolute top-9 right-0 z-10 min-w-[200px] p-1"
+            <SiteIcon />
+            <div className="min-w-0 flex-1">
+              <b className="text-tau-body-lg text-ink-1 block truncate font-semibold">
+                {document.title || location.hostname}
+              </b>
+              <small className="text-tau-sm text-ink-3 flex items-center gap-1.5">
+                <span className="truncate">{location.hostname}</span>
+                <span className={cn("size-1.5 flex-none rounded-full", statusInfo.dot)} />
+                <span className="flex-none">{statusInfo.label}</span>
+                {strippedCount > 0 && (
+                  <button
+                    type="button"
+                    aria-expanded={urlDetailOpen}
+                    onClick={() => setUrlDetailOpen(value => !value)}
+                    className="bg-info-soft text-info text-tau-micro flex-none rounded-full px-1.5 py-0.5 hover:opacity-85"
+                  >
+                    {t("url.stripped", { count: strippedCount })}
+                  </button>
+                )}
+              </small>
+            </div>
+            {academicPdf && canPdfHandoff && (
+              <button
+                type="button"
+                title={ta("handoff.pdfHint")}
+                onClick={() => controller.openPdfHandoff()}
+                className="bg-accent-soft text-accent-text text-tau-micro rounded-tau-sm inline-flex h-7 flex-none items-center gap-1 px-2 font-medium hover:opacity-85"
+              >
+                <FileText size={13} strokeWidth={1.9} />
+                <span>{ta("handoff.pdfShort")}</span>
+              </button>
+            )}
+            {!(academicPdf && canPdfHandoff) && isVideoPage && canVideoHandoff && (
+              <button
+                type="button"
+                title={ta("handoff.videoHint")}
+                onClick={() => controller.openVideoHandoff()}
+                className="bg-accent-soft text-accent-text text-tau-micro rounded-tau-sm inline-flex h-7 flex-none items-center gap-1 px-2 font-medium hover:opacity-85"
+              >
+                <Play size={13} strokeWidth={1.9} />
+                <span>{ta("handoff.videoShort")}</span>
+              </button>
+            )}
+            <IconButton
+              aria-label={archived ? ta("orb.clipped") : ta("orb.clip")}
+              title={archived ? ta("orb.clipped") : ta("orb.clip")}
+              className={cn("size-7", archived && "bg-ok-soft text-ok")}
+              onClick={() => controller.openClip()}
             >
-              <MenuItem
-                icon={Library}
-                onClick={() => {
-                  setMenu(false);
-                  controller.openLibrary();
-                }}
+              {archived ? (
+                <BookmarkCheck size={15} strokeWidth={1.9} />
+              ) : (
+                <BookmarkPlus size={15} strokeWidth={1.8} />
+              )}
+            </IconButton>
+            <IconButton
+              aria-label={pinned ? t("panel.unpin") : t("panel.pinHint")}
+              title={pinned ? t("panel.pinned") : t("panel.pin")}
+              className={cn("size-7", pinned && "bg-accent-soft text-accent-text")}
+              onClick={() => setPinned(value => !value)}
+            >
+              <Pin size={15} strokeWidth={1.8} />
+            </IconButton>
+            <div className="relative">
+              <IconButton
+                aria-label={t("panel.more")}
+                className="size-7"
+                onClick={() => setMenu(value => !value)}
               >
-                {t("panel.library")}
-              </MenuItem>
-              <MenuItem
-                icon={EyeOff}
-                onClick={() => {
-                  setMenu(false);
-                  controller.hideOnSite();
-                }}
-              >
-                {t("panel.hide")}
-              </MenuItem>
-              <MenuItem
-                icon={RotateCcw}
-                onClick={() => {
-                  setMenu(false);
-                  setFrame(null);
-                }}
-              >
-                {t("panel.reset")}
-              </MenuItem>
+                <MoreHorizontal size={16} strokeWidth={1.8} />
+              </IconButton>
+              {menu && (
+                <div
+                  role="menu"
+                  className="bg-surface shadow-float rounded-tau-md absolute top-9 right-0 z-10 min-w-[228px] p-1"
+                >
+                  <MenuItem
+                    icon={Library}
+                    onClick={() => {
+                      setMenu(false);
+                      controller.openLibrary();
+                    }}
+                  >
+                    {t("panel.library")}
+                  </MenuItem>
+                  <div className="bg-line-1 my-1 h-px" />
+                  <div className="text-tau-micro text-ink-3 truncate px-2 py-1">
+                    {t("panel.siteSection", { site: location.hostname || "local" })}
+                  </div>
+                  <MenuItem
+                    icon={EyeOff}
+                    checked={hiddenOnSite}
+                    onClick={() => {
+                      void controller.setSitePref({ hideOrb: !hiddenOnSite });
+                    }}
+                  >
+                    {t("panel.hideOrb")}
+                  </MenuItem>
+                  <MenuItem
+                    icon={MousePointerClick}
+                    checked={muteSelection}
+                    onClick={() => {
+                      void controller.setSitePref({ muteSelection: !muteSelection });
+                    }}
+                  >
+                    {t("panel.muteSelection")}
+                  </MenuItem>
+                  <MenuItem
+                    icon={BellOff}
+                    onClick={() => {
+                      setMenu(false);
+                      void controller.toggleSiteDnd();
+                    }}
+                  >
+                    {hiddenOnSite && muteSelection ? t("panel.restoreSite") : t("panel.siteDnd")}
+                  </MenuItem>
+                  <div className="bg-line-1 my-1 h-px" />
+                  <MenuItem
+                    icon={RotateCcw}
+                    onClick={() => {
+                      setMenu(false);
+                      setFrame(null);
+                    }}
+                  >
+                    {t("panel.reset")}
+                  </MenuItem>
+                </div>
+              )}
+            </div>
+            <IconButton
+              aria-label={t("panel.close")}
+              title={t("panel.closeEsc")}
+              className="size-7"
+              onClick={() => controller.closePanel()}
+            >
+              <X size={16} strokeWidth={1.8} />
+            </IconButton>
+          </header>
+          {urlDetailOpen && urlInfo && strippedCount > 0 && (
+            <div className="bg-page border-line-1 rounded-tau-md mx-3.5 mb-2 border px-3 py-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-ink-1 font-medium">{t("url.normalizedTitle")}</span>
+                <button
+                  type="button"
+                  onClick={() => setUrlDetailOpen(false)}
+                  className="text-ink-3 hover:text-ink-1 text-[11px]"
+                >
+                  {t("url.collapse")}
+                </button>
+              </div>
+              <p className="text-ink-2 mt-1 leading-relaxed">{t("url.normalizedHint")}</p>
+              <div className="bg-surface text-ok mt-1.5 rounded px-2 py-1 font-mono text-[11px] break-all">
+                {urlInfo.canonical}
+              </div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-1 font-mono text-[10px]">
+                <span className="text-ink-3 font-sans">{t("url.ignoredParams")}</span>
+                {urlInfo.stripped.map((param, index) => (
+                  <span
+                    key={`${param.key}-${index}`}
+                    className="bg-danger-soft text-danger rounded px-1.5 py-0.5 line-through"
+                  >
+                    {param.key}
+                    {param.value ? `=${param.value.slice(0, 24)}` : ""}
+                  </span>
+                ))}
+              </div>
             </div>
           )}
-        </div>
-        <IconButton
-          aria-label={t("panel.close")}
-          title={t("panel.closeEsc")}
-          className="size-7"
-          onClick={() => controller.closePanel()}
-        >
-          <X size={16} strokeWidth={1.8} />
-        </IconButton>
-      </header>
-      <nav className="relative flex gap-[18px] px-4" aria-label={t("panel.tabs")}>
-        {TABS.map(item => (
-          <button
-            key={item}
-            type="button"
-            aria-current={tab === item}
-            onClick={() => controller.setTab(item)}
-            className={cn(
-              "relative inline-flex h-[34px] items-center gap-1 font-medium",
-              tab === item ? "text-ink-1" : "text-ink-3 hover:text-ink-2"
-            )}
-          >
-            {t(`tab.${item}`)}
-            {item === "annotations" && count > 0 && (
-              <span className="text-tau-micro text-ink-3 tabular-nums">
-                {count.toLocaleString(locale)}
-              </span>
-            )}
-            {tab === item && (
-              <span className="bg-accent absolute inset-x-0 bottom-1 h-0.5 rounded-full" />
-            )}
-          </button>
-        ))}
-        {tab === "chat" && status === "ready" && <SessionNav />}
-      </nav>
-      <div className="flex min-h-0 flex-1 flex-col">
-        {tab === "chat" && <ChatTab />}
-        {tab === "annotations" && <AnnotationsTab />}
-        {tab === "note" && <NoteTab />}
-      </div>
+          <nav className="relative flex gap-[18px] px-4" aria-label={t("panel.tabs")}>
+            {TABS.map(item => (
+              <button
+                key={item}
+                type="button"
+                aria-current={tab === item}
+                onClick={() => controller.setTab(item)}
+                className={cn(
+                  "relative inline-flex h-[34px] items-center gap-1 font-medium",
+                  tab === item ? "text-ink-1" : "text-ink-3 hover:text-ink-2"
+                )}
+              >
+                {t(`tab.${item}`)}
+                {item === "annotations" && count > 0 && (
+                  <span className="text-tau-micro text-ink-3 tabular-nums">
+                    {count.toLocaleString(locale)}
+                  </span>
+                )}
+                {tab === item && (
+                  <span className="bg-accent absolute inset-x-0 bottom-1 h-0.5 rounded-full" />
+                )}
+              </button>
+            ))}
+            {tab === "chat" && status === "ready" && <SessionNav />}
+          </nav>
+          <div className="flex min-h-0 flex-1 flex-col">
+            {tab === "chat" && <ChatTab />}
+            {tab === "annotations" && <AnnotationsTab />}
+            {tab === "note" && <NoteTab />}
+          </div>
+        </>
+      )}
       <div
         aria-hidden
         onPointerDown={startResize}
@@ -271,22 +429,32 @@ function SiteIcon() {
 
 function MenuItem({
   icon: Icon,
+  checked,
   onClick,
   children,
 }: {
   icon: typeof X;
+  checked?: boolean;
   onClick: () => void;
   children: React.ReactNode;
 }) {
   return (
     <button
       type="button"
-      role="menuitem"
+      role={checked === undefined ? "menuitem" : "menuitemcheckbox"}
+      aria-checked={checked}
       onClick={onClick}
       className="text-ink-1 hover:bg-hover rounded-tau-sm flex h-[30px] w-full items-center gap-2 px-2 text-left"
     >
-      <Icon size={15} strokeWidth={1.8} className="text-ink-2" />
-      {children}
+      <Icon size={15} strokeWidth={1.8} className="text-ink-2 flex-none" />
+      <span className="min-w-0 flex-1 truncate">{children}</span>
+      {checked !== undefined && (
+        <Check
+          size={14}
+          strokeWidth={2}
+          className={cn("flex-none", checked ? "text-accent-text opacity-100" : "opacity-0")}
+        />
+      )}
     </button>
   );
 }

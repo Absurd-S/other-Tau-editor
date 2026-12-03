@@ -17,6 +17,7 @@ import { prepareReplicaContentInput } from "../content-runtime/resource-input";
 import { assertReplicaContentResources } from "../content-runtime/resource-input-guard";
 
 interface ContentReplacementOptions {
+  check?: () => void;
   onAccepted?: () => void;
 }
 
@@ -84,6 +85,7 @@ export function bindContentReplacement(
         replace: replace
           ? value => {
               const check = () => {
+                options?.check?.();
                 if (!db.open || contentSession(db, contentId) !== session)
                   throw new Error("正文会话已变化，请重新读取");
               };
@@ -100,7 +102,10 @@ export function bindContentReplacement(
       };
     },
     transaction: apply => db.transaction(apply)(),
-    writeCold: (contentId, value) => writeColdContent(db, contentId, value),
+    writeCold: (contentId, value) => {
+      options?.check?.();
+      writeColdContent(db, contentId, value);
+    },
     notifyColdWrite: contentId => {
       ctx.broadcastOthers("content:updated", { databaseName: basename(db.name), contentId });
       emitContentWritten(db, contentId, "update");

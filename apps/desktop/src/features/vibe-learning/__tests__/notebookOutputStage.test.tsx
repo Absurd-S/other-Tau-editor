@@ -1,11 +1,23 @@
-import { act, useEffect, useRef, type ReactNode } from "react";
+import { act, useEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PluginEntityRecord } from "@/types/plugin-entities";
 
-const mocks = vi.hoisted(() => ({ outputs: vi.fn<() => Promise<PluginEntityRecord[]>>() }));
-vi.mock("@/electron", () => ({ on: vi.fn(), off: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  outputs: vi.fn<() => Promise<PluginEntityRecord[]>>(),
+  resources: vi.fn(),
+  listeners: new Map<
+    string,
+    (event: unknown, payload: { databaseName: string; projectId: number }) => void
+  >(),
+}));
+vi.mock("@/electron", () => ({
+  on: (name: string, listener: never) => mocks.listeners.set(name, listener),
+  off: (name: string, listener: never) => {
+    if (mocks.listeners.get(name) === listener) mocks.listeners.delete(name);
+  },
+}));
 vi.mock("@/commands/plugin-entities", () => ({ listNotebookPluginOutputs: mocks.outputs }));
 vi.mock("@/commands/vibe-learning-project", () => ({
   getVibeLearningProject: async () => ({ id: 7, title: "分布式" }),
@@ -13,7 +25,7 @@ vi.mock("@/commands/vibe-learning-project", () => ({
 }));
 vi.mock("@/commands/vibe-learning", () => ({
   getVLNotesByProjectId: async () => [],
-  getVLResourcesByProjectId: async () => [],
+  getVLResourcesByProjectId: mocks.resources,
 }));
 vi.mock("@/stores/useSettingStore", () => ({
   default: (select: (state: unknown) => unknown) =>
@@ -58,6 +70,7 @@ vi.mock("../views/VibeLearningView/stage/TaskStage", () => ({
 }));
 
 import VibeLearningView from "../views/VibeLearningView";
+import { useNotebookUpdates } from "../queries";
 import { useVLTaskStore, type VLTask } from "../views/VibeLearningView/tasks/store";
 import { setChatDatabase } from "@/services/chatDatabase";
 
@@ -75,6 +88,7 @@ const entity = {
 } as PluginEntityRecord;
 
 beforeEach(() => {
+  mocks.resources.mockResolvedValue([]);
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   localStorage.clear();
   localStorage.setItem(selectionKey, JSON.stringify({ kind: "plugin-output", id: 81 }));
@@ -114,6 +128,30 @@ async function waitFor(check: () => void) {
     await vi.waitFor(check);
   });
 }
+
+it("通知请求的资料在列表加载后打开，未转换的失败文档也保留在阅读区", async () => {
+  mocks.resources.mockResolvedValue([
+    {
+      id: 11,
+      projectId: 7,
+      name: "encrypted.pdf",
+      resourceType: "pdf",
+      sourceType: "local",
+      originalPath: "/encrypted.pdf",
+      markdownPath: null,
+    },
+  ]);
+  const consumed = vi.fn();
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <VibeLearningView projectId={7} requestedResourceId={11} onResourceOpened={consumed} />
+      </QueryClientProvider>
+    )
+  );
+  await waitFor(() => expect(readSelection()).toEqual({ kind: "resource", id: 11 }));
+  expect(consumed).toHaveBeenCalledOnce();
+});
 
 it("产物查询迟到时保留选择，加载成功后恢复阅读区；已确认删除时才清除选择", async () => {
   await mount();
@@ -157,4 +195,30 @@ it("列表刷新尚未拿到产物时仍能查看任务，取消删除产物后�
     kind: "plugin-output",
     id: 81,
   });
+});
+
+it("外部导入按资料库和 Notebook 刷新资料，同时失效列表缓存", async () => {
+  function Probe() {
+    const [version, setVersion] = useState(0);
+    const refresh = useRef(() => setVersion(value => value + 1));
+    useNotebookUpdates(7, refresh.current);
+    return <output>{version}</output>;
+  }
+  client.setQueryData(["vibe-learning", "list"], [{ id: 7 }]);
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <Probe />
+      </QueryClientProvider>
+    )
+  );
+  const update = mocks.listeners.get("vibe-learning:updated");
+  if (!update) throw new Error("未订阅 Notebook 导入事件");
+  await act(async () => update(null, { databaseName: "other.db", projectId: 7 }));
+  expect(client.getQueryState(["vibe-learning", "list"])?.isInvalidated).toBe(false);
+  await act(async () => update(null, { databaseName: "a.db", projectId: 8 }));
+  expect(client.getQueryState(["vibe-learning", "list"])?.isInvalidated).toBe(true);
+  expect(container.querySelector("output")?.value).toBe("0");
+  await act(async () => update(null, { databaseName: "a.db", projectId: 7 }));
+  expect(container.querySelector("output")?.value).toBe("1");
 });

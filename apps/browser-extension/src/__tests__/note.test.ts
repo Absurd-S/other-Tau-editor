@@ -1,7 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Descendant } from "slate";
-import { EMPTY_NOTE, isEmptyNote, loadDraft, notePreview, takePending } from "../note/draft";
-import { markdownToNodes } from "../note/kit";
+import {
+  EMPTY_NOTE,
+  isEmptyNote,
+  loadDraft,
+  loadNoteSnapshot,
+  notePreview,
+  appendPending,
+} from "../note/draft";
+import { NoteQueue } from "../background/note-queue";
+import { annotationsToMarkdown } from "../shared/annotations-export";
+import type { PendingExcerpt } from "../shared/note-storage";
+import { markdownToNodes } from "../note/markdown";
 import { extensionPageOf } from "../background/hub";
 import type { KeyValueStore } from "../background/connection";
 
@@ -47,13 +57,45 @@ describe("草稿", () => {
     expect(await loadDraft(storage, "https://a.com/x#h")).toEqual(nodes);
   });
 
-  it("没有草稿时是一个空段落；取走待追加的片段后清空队列", async () => {
-    const storage = memory({ "note-pending:https://a.com/x": ["> 摘录", "AI 回答"] });
-    expect(await loadDraft(storage, "https://a.com/x")).toEqual(EMPTY_NOTE);
-    const nodes = await takePending(storage, "https://a.com/x", markdownToNodes);
-    expect(types(nodes!)).toEqual(["blockquote", "paragraph"]);
-    expect(storage.data["note-pending:https://a.com/x"]).toBeUndefined();
-    expect(await takePending(storage, "https://a.com/x", markdownToNodes)).toBeNull();
+  it("两个入口同时追加时保留两份，消费旧批次只确认一次", async () => {
+    const url = "https://a.com/x";
+    const key = "note-pending:" + url;
+    const storage = memory({ [key]: ["> 旧摘录"] });
+    vi.stubGlobal("chrome", {
+      storage: {
+        local: {
+          get: async (k: string) => ({ [k]: storage.data[k] }),
+          set: async (entries: Record<string, unknown>) => Object.assign(storage.data, entries),
+        },
+      },
+    });
+    try {
+      const queue = new NoteQueue();
+      const initial = await loadDraft(storage, url);
+      expect(initial).toEqual(EMPTY_NOTE);
+      await Promise.all([queue.append(url + "#a", "第一条"), queue.append(url + "#b", "第二条")]);
+      const batch = (storage.data[key] as PendingExcerpt[]).slice(0, 2);
+      const merged = appendPending(initial, batch, markdownToNodes);
+      expect(types(merged)).toEqual(["blockquote", "paragraph"]);
+      expect(
+        await Promise.all([
+          queue.commit(url, batch, merged, "网页"),
+          queue.commit(url, batch, merged, "网页"),
+        ])
+      ).toEqual([true, false]);
+      expect(await loadDraft(storage, url)).toEqual(merged);
+      expect(storage.data[key]).toEqual([expect.objectContaining({ markdown: "第二条" })]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("来源标题和目的地址含 Markdown 标点时，导入仍得到原链接", () => {
+    const url = "https://example.com/a)b?q=a b&v=1";
+    const md = annotationsToMarkdown({ title: "[A] B]\nC", url }, [], "来源：");
+    const nodes = markdownToNodes(md);
+    expect(JSON.stringify(nodes)).toContain(JSON.stringify(new URL(url).href));
+    expect(JSON.stringify(nodes)).toContain("[A] B] C");
   });
 
   it("空笔记判断与预览", () => {
@@ -79,4 +121,46 @@ describe("extensionPageOf", () => {
       null
     );
   });
+});
+
+it("交接快照合并草稿与待追加摘录，但不清空或改写任一来源", async () => {
+  const url = "https://a.com/video";
+  const draft = markdownToNodes("已有正文");
+  const pending = [{ id: "excerpt", markdown: "> 待追加摘录" }];
+  const storage = memory({ ["note:" + url]: draft, ["note-pending:" + url]: pending });
+  const snapshot = await loadNoteSnapshot(storage, url, markdownToNodes);
+  expect(notePreview(snapshot)).toBe("已有正文");
+  expect(JSON.stringify(snapshot)).toContain("待追加摘录");
+  expect(storage.data["note:" + url]).toEqual(draft);
+  expect(storage.data["note-pending:" + url]).toEqual(pending);
+  const onlyPending = await loadNoteSnapshot(
+    memory({ ["note-pending:" + url]: pending }),
+    url,
+    markdownToNodes
+  );
+  expect(notePreview(onlyPending)).toContain("待追加摘录");
+});
+
+it("卡片保存只清除与提交快照相同的草稿，其他窗口的新编辑仍保留", async () => {
+  const url = "https://a.com/video";
+  const saved = markdownToNodes("提交快照"),
+    newer = markdownToNodes("其他窗口的新编辑");
+  const storage = memory({ ["note:" + url]: newer });
+  vi.stubGlobal("chrome", {
+    storage: {
+      local: {
+        get: async (key: string) => ({ [key]: storage.data[key] }),
+        set: async (values: Record<string, unknown>) => Object.assign(storage.data, values),
+      },
+    },
+  });
+  try {
+    const queue = new NoteQueue();
+    expect(await queue.clearSavedDraft(url, saved)).toBe(false);
+    expect(storage.data["note:" + url]).toEqual(newer);
+    expect(await queue.clearSavedDraft(url, newer)).toBe(true);
+    expect(isEmptyNote(storage.data["note:" + url] as Descendant[])).toBe(true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

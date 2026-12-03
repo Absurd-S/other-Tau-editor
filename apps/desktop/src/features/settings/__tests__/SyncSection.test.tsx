@@ -15,12 +15,19 @@ import {
   retryFailedResourceSync,
   startResourceSync,
   refreshResourceSyncStatuses,
+  scanLocalLargeResources,
+  addResourceSyncBlacklist,
+  planResourceSync,
 } from "@/commands";
 import { ResourceSyncStatus, type IFileSyncStatus, type ResourceSyncSnapshot } from "@/types";
 import useSettingStore, { ESync } from "@/stores/useSettingStore";
 import { SyncSection } from "../sections/SyncSection";
+import {
+  rememberDatabaseConnection,
+  updateDatabaseConnection,
+  invokingCommandScope,
+} from "@/services/command-context";
 import type { LibraryLocation, LibraryFileScope } from "@/commands/contracts/library-storage";
-import { rememberDatabaseConnection } from "@/services/command-context";
 import type { MainReplicaControlStatus } from "@tau/database-replication/main/registration";
 
 const mocks = vi.hoisted(() => ({
@@ -64,7 +71,29 @@ vi.mock("@/commands", () => ({
   retryFailedResourceSync: vi.fn(),
   startResourceSync: vi.fn(),
   refreshResourceSyncStatuses: vi.fn(),
+  scanLocalLargeResources: vi.fn(async () => ({
+    thresholdMB: 50,
+    normalUploadCount: 0,
+    normalTotalBytes: 0,
+    largePending: [],
+  })),
+  planResourceSync: vi.fn(async () => ({
+    thresholdMB: 50,
+    normalUploadCount: 0,
+    normalDownloadCount: 0,
+    normalTotalBytes: 0,
+    largePending: [],
+  })),
+  downloadSingleResourceFile: vi.fn(async () => ({ ok: true })),
+  listLocalSkipDownloads: vi.fn(async () => []),
+  addLocalSkipDownloads: vi.fn(async () => []),
+  removeLocalSkipDownloads: vi.fn(async () => []),
   listResourceSyncBlacklist: vi.fn(async () => [{ id: 1, fileName: "big.mov" }]),
+  addResourceSyncBlacklist: vi.fn(async (names: string[]) =>
+    names.map((fileName, idx) => ({ id: idx + 1, fileName, createTime: 1, updateTime: 1 }))
+  ),
+  removeResourceSyncBlacklist: vi.fn(async () => []),
+  clearResourceSyncBlacklist: vi.fn(async () => []),
   download: vi.fn(),
   upload: vi.fn(),
   getRemoteDatabaseVersion: vi.fn(async () => ({ version: 0 })),
@@ -197,8 +226,15 @@ beforeEach(() => {
   mocks.probe.mockReset().mockResolvedValue({ version: 0 });
   mocks.pluginState = "active";
   mocks.pluginEnabled = true;
-  vi.mocked(upload).mockReset();
-  vi.mocked(download).mockReset();
+  vi.mocked(upload).mockReset().mockResolvedValue(true);
+  vi.mocked(download).mockReset().mockResolvedValue(true);
+  vi.mocked(scanLocalLargeResources).mockReset().mockResolvedValue({
+    thresholdMB: 50,
+    normalUploadCount: 0,
+    normalTotalBytes: 0,
+    largePending: [],
+  });
+  vi.mocked(addResourceSyncBlacklist).mockClear();
   vi.mocked(getRemoteDatabaseVersion).mockReset();
   vi.mocked(getRemoteDatabaseVersion).mockResolvedValue({ version: 0 });
   useSettingStore.setState(s => ({
@@ -320,8 +356,8 @@ it("已启用插件仍在激活时等待，就绪后自动检查远程版本", a
 
   mocks.pluginState = "active";
   render();
-  await vi.waitFor(() => expect(text()).toContain("已是最新"));
-  expect(getRemoteDatabaseVersion).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(getRemoteDatabaseVersion).toHaveBeenCalledOnce());
+  expect(text()).not.toContain("准备中");
   expect(text()).not.toContain("检查失败");
   expect(button("检查").disabled).toBe(false);
 });
@@ -333,8 +369,8 @@ it("插件激活失败不发起检查，恢复激活后自动检查", async () =
   expect(getRemoteDatabaseVersion).not.toHaveBeenCalled();
   mocks.pluginState = "active";
   render();
-  await vi.waitFor(() => expect(text()).toContain("已是最新"));
-  expect(getRemoteDatabaseVersion).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(getRemoteDatabaseVersion).toHaveBeenCalledOnce());
+  expect(text()).not.toContain("插件不可用");
 });
 
 it("真实检查失败保留错误，手动检查成功后清除", async () => {
@@ -342,8 +378,7 @@ it("真实检查失败保留错误，手动检查成功后清除", async () => {
   render();
   await vi.waitFor(() => expect(text()).toContain("检查失败"));
   await act(async () => button("检查").click());
-  await vi.waitFor(() => expect(text()).toContain("已是最新"));
-  expect(getRemoteDatabaseVersion).toHaveBeenCalledTimes(2);
+  await vi.waitFor(() => expect(getRemoteDatabaseVersion).toHaveBeenCalledTimes(2));
   expect(text()).not.toContain("检查失败");
 });
 
@@ -426,14 +461,14 @@ it("目标云端已有数据时确认后才切换", async () => {
   expect(useSettingStore.getState().setting.sync.plugin?.id).toBe("other.sync");
 });
 
-it("同步请求返回前立即锁定按钮，结束后原地读取结果", async () => {
+it("统一同步先上传数据库再自动衔接资源同步，进行中锁定按钮并可单独停止资源", async () => {
   const previous = await vi.mocked(getResourceSyncSnapshot)({
     provider: "plugin",
     pluginId: "test.sync",
     config: {},
   });
   const idle: ResourceSyncSnapshot = {
-    progress: { ...previous.progress, status: "idle" },
+    progress: { ...previous.progress, status: "idle", errorCount: 0 },
     statusFile: null,
   };
   vi.mocked(getResourceSyncSnapshot).mockResolvedValue(idle);
@@ -445,18 +480,15 @@ it("同步请求返回前立即锁定按钮，结束后原地读取结果", asyn
       })
   );
   render();
-  await vi.waitFor(() => expect(text()).toContain("已是最新"));
-  const syncButton = [...container.querySelectorAll("button")].find(
-    item => item.textContent === "同步"
-  )!;
-  act(() => {
-    syncButton.click();
+  await vi.waitFor(() => expect(button("同步到云端").disabled).toBe(false));
+  const syncButton = button("同步到云端");
+  await act(async () => {
     syncButton.click();
   });
-  expect(startResourceSync).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(startResourceSync).toHaveBeenCalledOnce());
+  expect(upload).toHaveBeenCalledOnce();
   expect(syncButton.disabled).toBe(true);
-  expect(button("停止").disabled).toBe(false);
-  expect(container.querySelector('[role="progressbar"]')).toBeNull();
+  expect(button("仅停止资源传输").disabled).toBe(false);
   vi.mocked(getResourceSyncSnapshot).mockResolvedValue({
     ...previous,
     progress: {
@@ -479,6 +511,44 @@ it("同步请求返回前立即锁定按钮，结束后原地读取结果", asyn
   await vi.waitFor(() => expect(text()).toContain("上传超时"));
   expect(text()).toContain("new.pdf");
   expect(refreshResourceSyncStatuses).not.toHaveBeenCalled();
+});
+
+it("首次发现超阈值大文件时弹出确认窗，跳过并记住后写入库级排除再执行两阶段同步", async () => {
+  vi.mocked(getResourceSyncSnapshot).mockResolvedValue({
+    progress: {
+      status: "idle",
+      totalFiles: 0,
+      processedFiles: 0,
+      currentFile: null,
+      startTime: null,
+      uploadCount: 0,
+      downloadCount: 0,
+      skippedCount: 0,
+      errorCount: 0,
+    },
+    statusFile: null,
+  });
+  vi.mocked(scanLocalLargeResources).mockResolvedValue({
+    thresholdMB: 50,
+    normalUploadCount: 3,
+    normalTotalBytes: 3 * 1024 * 1024,
+    largePending: [{ name: "demo.mp4", direction: "upload", size: 120 * 1024 * 1024 }],
+  });
+  vi.mocked(startResourceSync).mockResolvedValue({ ok: true });
+
+  render();
+  await vi.waitFor(() => expect(button("同步到云端").disabled).toBe(false));
+  await act(async () => button("同步到云端").click());
+  await vi.waitFor(() => expect(document.body.textContent).toContain("demo.mp4"));
+  expect(upload).not.toHaveBeenCalled();
+
+  const skipBtn = [...document.body.querySelectorAll("button")].find(b =>
+    b.textContent?.includes("跳过大文件，立即同步其余内容")
+  ) as HTMLButtonElement;
+  await act(async () => skipBtn.click());
+  await vi.waitFor(() => expect(startResourceSync).toHaveBeenCalledOnce());
+  expect(addResourceSyncBlacklist).toHaveBeenCalledWith(["demo.mp4"]);
+  expect(upload).toHaveBeenCalledOnce();
 });
 
 it("在云端存储筛出失败原因，可单独重试该文件", async () => {
@@ -574,9 +644,9 @@ it("拉取远程后保留远程版本缓存", async () => {
   render();
   await vi.waitFor(() => {
     expect(
-      [...container.querySelector("dl")!.querySelectorAll("dd")].map(node =>
-        node.textContent?.trim()
-      )
+      [...container.querySelector("dl")!.querySelectorAll("dd")]
+        .slice(0, 2)
+        .map(node => node.textContent?.trim())
     ).toEqual(["1", "2"]);
   });
 
@@ -589,9 +659,9 @@ it("拉取远程后保留远程版本缓存", async () => {
 
   await vi.waitFor(() => {
     expect(
-      [...container.querySelector("dl")!.querySelectorAll("dd")].map(node =>
-        node.textContent?.trim()
-      )
+      [...container.querySelector("dl")!.querySelectorAll("dd")]
+        .slice(0, 2)
+        .map(node => node.textContent?.trim())
     ).toEqual(["2", "2"]);
   });
 });
@@ -856,4 +926,55 @@ it("两库启停请求并行时各自解锁，迟到回执不能改变另一资�
     rememberDatabaseConnection({ databaseName: "data.db", connectionId: "settings-fixture" });
   });
   await vi.waitFor(() => expect(button(syncTranslator.t("automatic.pause")).disabled).toBe(false));
+});
+
+it("换库后的资源规划与传输使用新连接，原连接不再执行命令", async () => {
+  rememberDatabaseConnection({ databaseName: "data.db", connectionId: "before-download" });
+  vi.mocked(getRemoteDatabaseVersion).mockResolvedValue({ version: 2 });
+  vi.mocked(download).mockImplementation(async () => {
+    updateDatabaseConnection({ databaseName: "data.db", connectionId: "after-download" });
+    return true;
+  });
+  const connections: Array<string | undefined> = [];
+  vi.mocked(planResourceSync).mockImplementationOnce(async () => {
+    connections.push(invokingCommandScope()?.connectionId);
+    return {
+      thresholdMB: 50,
+      normalUploadCount: 0,
+      normalDownloadCount: 0,
+      normalTotalBytes: 0,
+      largePending: [],
+    };
+  });
+  vi.mocked(startResourceSync).mockImplementationOnce(async () => {
+    connections.push(invokingCommandScope()?.connectionId);
+    return { ok: true };
+  });
+  render();
+  await vi.waitFor(() => expect(button("拉取远程")).toBeDefined());
+  await act(async () => button("拉取远程").click());
+  const confirm = [...document.body.querySelectorAll("button")].find(
+    node => node.textContent?.trim() === "下载"
+  );
+  if (!confirm) throw new Error("下载确认入口缺失");
+  await act(async () => confirm.click());
+  await vi.waitFor(() => expect(connections).toEqual(["after-download", "after-download"]));
+});
+
+it("资源比对的任务级失败保留可见错误，不能当成全部已同步", async () => {
+  vi.mocked(getRemoteDatabaseVersion).mockResolvedValue({ version: 1 });
+  const snapshot = await vi.mocked(getResourceSyncSnapshot)({
+    provider: "plugin",
+    pluginId: "test.sync",
+    config: {},
+  });
+  vi.mocked(getResourceSyncSnapshot).mockResolvedValue({
+    ...snapshot,
+    progress: { ...snapshot.progress, status: "error", errorCount: 0, message: "资源清单读取失败" },
+    statusFile: null,
+  });
+  render();
+  await vi.waitFor(() =>
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("资源清单读取失败")
+  );
 });

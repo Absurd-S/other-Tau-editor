@@ -39,6 +39,12 @@ class LocalNotifyPlugin(private val activity: Activity) : Plugin(activity) {
       plugin.main.post { plugin.trigger("action", JSObject()) }
     }
 
+    /** 通知栏按钮改变番茄状态后通知前台刷新查询 */
+    fun notifyPomodoroChanged() {
+      val plugin = instance ?: return
+      plugin.main.post { plugin.trigger("pomodoroChanged", JSObject()) }
+    }
+
     fun snoozeFromAction(context: Context, key: String) {
       val source = ReminderStore.entries(context)[key] ?: ReminderStore.recall(context, key) ?: return
       snooze(context, source)
@@ -71,10 +77,12 @@ class LocalNotifyPlugin(private val activity: Activity) : Plugin(activity) {
 
   override fun onResume() {
     foreground = true
+    NotifyDiagnostics.record(activity, "lifecycle foreground=true pending=${ReminderStore.entries(activity).size}")
   }
 
   override fun onPause() {
     foreground = false
+    NotifyDiagnostics.record(activity, "lifecycle foreground=false pending=${ReminderStore.entries(activity).size}")
   }
 
   /** 点通知本体或「完成」拉起的 Activity：取出 key 与动作，排队交给前端 */
@@ -85,10 +93,14 @@ class LocalNotifyPlugin(private val activity: Activity) : Plugin(activity) {
     intent.removeExtra(ReminderStore.EXTRA_KEY)
     intent.removeExtra(ReminderStore.EXTRA_ACTION)
     intent.removeExtra(ReminderStore.EXTRA_OWNER)
-    NotificationManagerCompat.from(activity).cancel(ReminderStore.notificationId(key))
+    if (key != PomodoroLiveService.LIVE_TAP_KEY) {
+      NotificationManagerCompat.from(activity).cancel(ReminderStore.notificationId(key))
+    }
     val payload = JSONObject().put("action", action).put("key", key).put("owner", owner)
     queueAction(activity, payload)
   }
+
+  fun isInForeground(): Boolean = foreground
 
   /** 到点时 App 在前台且前端开启了应用内横幅：交给前端展示，不发系统通知 */
   fun deliverInForeground(entry: ReminderEntry): Boolean {
@@ -113,11 +125,13 @@ class LocalNotifyPlugin(private val activity: Activity) : Plugin(activity) {
     result.put("notifications", notificationState())
     result.put("exactAlarm", if (ReminderStore.canExact(activity)) "granted" else "denied")
     result.put("pending", ReminderStore.entries(activity).size)
+    result.put("diagnostics", NotifyDiagnostics.take(activity))
     return result
   }
 
   @Command
   fun permissionState(invoke: Invoke) {
+    NotifyDiagnostics.record(activity, "permissions notifications=${notificationState()} exact_alarm=${ReminderStore.canExact(activity)}")
     invoke.resolve(stateObject())
   }
 
@@ -130,6 +144,7 @@ class LocalNotifyPlugin(private val activity: Activity) : Plugin(activity) {
 
   @PermissionCallback
   fun notificationPermissionResult(invoke: Invoke) {
+    NotifyDiagnostics.record(activity, "permission-result notifications=${notificationState()}")
     invoke.resolve(stateObject())
   }
 
@@ -173,6 +188,8 @@ class LocalNotifyPlugin(private val activity: Activity) : Plugin(activity) {
         next[entry.key] = entry
       }
       val current = ReminderStore.entries(activity)
+      NotifyDiagnostics.record(activity,
+        "schedule requested=${next.size} pomodoro=${next.values.count { it.kind == "pomodoro" }} previous=${current.size} notifications=${notificationState()} exact_alarm=${ReminderStore.canExact(activity)}")
       for ((key, entry) in current) {
         val keepSnooze = key.endsWith(":snooze") && activeOwners.contains(entry.owner)
         if (keepSnooze) next[key] = entry
@@ -180,8 +197,10 @@ class LocalNotifyPlugin(private val activity: Activity) : Plugin(activity) {
       }
       ReminderStore.save(activity, next)
       next.values.forEach { ReminderStore.arm(activity, it) }
+      NotifyDiagnostics.record(activity, "schedule-complete pending=${next.size}")
       invoke.resolve(stateObject())
     } catch (error: Exception) {
+      NotifyDiagnostics.record(activity, "schedule-failed error=${error.javaClass.simpleName}", "warn")
       invoke.reject(error.message ?: "提醒排期失败")
     }
   }
@@ -216,6 +235,7 @@ class LocalNotifyPlugin(private val activity: Activity) : Plugin(activity) {
   fun takeActions(invoke: Invoke) {
     val result = JSObject()
     result.put("actions", JSArray(ReminderStore.takeActions(activity).toString()))
+    result.put("diagnostics", NotifyDiagnostics.take(activity))
     invoke.resolve(result)
   }
 
@@ -240,5 +260,25 @@ class LocalNotifyPlugin(private val activity: Activity) : Plugin(activity) {
       args.optString("channelName", "通知"), title, args.optString("body", "")
     )
     invoke.resolve()
+  }
+
+  /** 同步进行中番茄的锁屏/通知栏常驻实时横幅；snapshot 为空时停止前台服务 */
+  @Command
+  fun syncPomodoroLive(invoke: Invoke) {
+    try {
+      val args = invoke.getArgs()
+      ReminderStore.savePomodoroLiveUi(activity, args.optJSONObject("ui"))
+      val raw = args.optJSONObject("snapshot")
+      val snapshot = raw?.let(PomodoroLiveSnapshot::fromJson)
+      PomodoroLiveService.sync(activity, snapshot)
+      invoke.resolve()
+    } catch (error: Exception) {
+      NotifyDiagnostics.record(
+        activity,
+        "pomodoro-live-sync-failed error=${error.javaClass.simpleName}",
+        "warn",
+      )
+      invoke.reject(error.message ?: "同步番茄实时横幅失败")
+    }
   }
 }

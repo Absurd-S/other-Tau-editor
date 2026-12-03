@@ -66,60 +66,76 @@ impl Drop for Fixture {
 #[test]
 fn ordinary_ai_catalog_uses_published_main_and_preserves_shadow_file_and_old_queue() {
     use crate::ai::store::{CreateSession, Store};
-    let fixture = Fixture::with_tables(vec!["chat_session".into(), "home_panel_layout".into()]);
-    publish(&fixture.0, &fixture.1).unwrap();
-    let shadow = fixture.0.join("paired.db");
-    fs::write(&shadow, b"unrelated original bytes").unwrap();
-    let store = Store {
-        root: fixture.0.clone(),
-        database: "paired.db".into(),
-    };
-    let db = store.connection().unwrap();
-    let queued: Vec<u8> = db
-        .query_row(
-            "SELECT payload FROM replica_events WHERE id='unconfirmed'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let before: i64 = db
-        .query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    store.create(CreateSession {id:"pdf-session".into(),scope:"pdf-chat".into(),domain_ref:Some("7".into()),title:Some("PDF 对话".into()),cwd:None,header:serde_json::json!({"type":"session","version":3,"id":"pdf-session","timestamp":"2026-12-03T00:00:00Z","cwd":""})}).unwrap();
-    assert_eq!(store.row("pdf-session").unwrap()["scope"], "pdf-chat");
-    let (scope, owner): (String, String) = db
-        .query_row(
-            "SELECT scope,domain_ref FROM chat_session WHERE id='pdf-session'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!((scope.as_str(), owner.as_str()), ("pdf-chat", "7"));
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap(),
-        before + 1
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT payload FROM replica_events WHERE id='unconfirmed'",
-            [],
-            |row| row.get::<_, Vec<u8>>(0)
-        )
-        .unwrap(),
-        queued
-    );
-    assert_eq!(fs::read(shadow).unwrap(), b"unrelated original bytes");
-    let missing = Store {
-        root: fixture.0.clone(),
-        database: "missing.db".into(),
-    };
-    assert!(missing.connection().is_err());
-    assert!(!fixture.0.join("missing.db").exists());
+    for managed in [false, true] {
+        let fixture = Fixture::with_tables(vec!["chat_session".into(), "home_panel_layout".into()]);
+        if managed {
+            crate::library_files::create(
+                &fixture.0,
+                "paired.db",
+                |path| {
+                    fs::copy(fixture.source().join("data.db"), path)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        } else {
+            publish(&fixture.0, &fixture.1).unwrap();
+        }
+        let shadow = fixture.0.join("paired.db");
+        fs::write(&shadow, b"unrelated original bytes").unwrap();
+        let store = Store {
+            root: fixture.0.clone(),
+            database: "paired.db".into(),
+        };
+        let db = store.connection().unwrap();
+        let queued: Vec<u8> = db
+            .query_row(
+                "SELECT payload FROM replica_events WHERE id='unconfirmed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let before: i64 = db
+            .query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        store.create(CreateSession {id:"pdf-session".into(),scope:"pdf-chat".into(),domain_ref:Some("7".into()),title:Some("PDF 对话".into()),cwd:None,header:serde_json::json!({"type":"session","version":3,"id":"pdf-session","timestamp":"2026-12-03T00:00:00Z","cwd":""})}).unwrap();
+        assert_eq!(store.row("pdf-session").unwrap()["scope"], "pdf-chat");
+        let (scope, owner): (String, String) = db
+            .query_row(
+                "SELECT scope,domain_ref FROM chat_session WHERE id='pdf-session'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((scope.as_str(), owner.as_str()), ("pdf-chat", "7"));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+            before + 1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT payload FROM replica_events WHERE id='unconfirmed'",
+                [],
+                |row| row.get::<_, Vec<u8>>(0)
+            )
+            .unwrap(),
+            queued
+        );
+        assert_eq!(fs::read(shadow).unwrap(), b"unrelated original bytes");
+        let missing = Store {
+            root: fixture.0.clone(),
+            database: "missing.db".into(),
+        };
+        assert!(missing.connection().is_err());
+        assert!(!fixture.0.join("missing.db").exists());
+    }
 }
 
 #[test]
@@ -296,6 +312,23 @@ fn collisions_and_changed_intent_preserve_local_database_and_original_candidate(
         original
     );
     fs::remove_file(fixture.0.join("paired.db")).unwrap();
+    crate::library_files::create(
+        &fixture.0,
+        "paired.db",
+        |path| {
+            fs::copy(fixture.source().join("data.db"), path)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+        || Ok(()),
+    )
+    .unwrap();
+    let managed = crate::library_files::main_path(&fixture.0, "paired.db");
+    assert_eq!(resolve(&fixture.0, "paired.db").unwrap(), managed);
+    assert!(publish(&fixture.0, &fixture.1).is_err());
+    assert_eq!(fs::read(&managed).unwrap(), original);
+    assert!(reservation(&fixture.0, "paired.db").unwrap().is_none());
+    fs::remove_dir_all(managed.parent().unwrap()).unwrap();
     publish_for_validation(&fixture.0, &fixture.1, |_| Err("stop".into()))
         .err()
         .unwrap();

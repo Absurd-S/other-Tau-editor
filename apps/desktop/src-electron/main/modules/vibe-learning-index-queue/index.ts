@@ -5,7 +5,12 @@ import { libraryExecution, libraryRegistry } from "../../services/library-storag
 import log from "electron-log";
 import { libraryMediaCache } from "../library-media-cache";
 import type { Module } from "../../types/module";
-import type { TaskProgress, VLSearchResult } from "@/types/vibe-learning";
+import type {
+  TaskProgress,
+  VLSearchResult,
+  VLResourceFailure,
+  VLResourceProcessingStatus,
+} from "@/types/vibe-learning";
 import {
   getEmbeddingConfig,
   clearEmbeddingConfigCache,
@@ -74,6 +79,7 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
 
   // 内存中记录当前正在处理的任务状态
   processingStatus: Map<number, TaskStatus> = new Map();
+  resourceFailures = new Map<number, VLResourceFailure>();
   // 记录最近一次“带进度”的状态，用于重启后快照同步
   taskProgressMap: Map<number, { status: TaskStatus; taskProgress: TaskProgress }> = new Map();
 
@@ -300,11 +306,22 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
     log.info("[VibeLearningIndexQueue] Module initialized");
   }
 
-  isTaskStale(task: Pick<IndexTask, "resourceId" | "generation">): boolean {
+  isTaskStale(
+    task: Pick<
+      IndexTask,
+      "resourceId" | "generation" | "superseded" | "mainDbName" | "connectionId"
+    >
+  ): boolean {
     return isTaskStale(this, task);
   }
 
-  throwIfTaskStale(task: Pick<IndexTask, "resourceId" | "generation">, stage: string): void {
+  throwIfTaskStale(
+    task: Pick<
+      IndexTask,
+      "resourceId" | "generation" | "superseded" | "mainDbName" | "connectionId"
+    >,
+    stage: string
+  ): void {
     return throwIfTaskStale(this, task, stage);
   }
 
@@ -362,9 +379,7 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
     return getResourceStatus(this, resourceId);
   }
 
-  getResourceStatuses(
-    resourceIds: number[]
-  ): Record<number, { status: TaskStatus | null; taskProgress?: TaskProgress }> {
+  getResourceStatuses(resourceIds: number[]): Record<number, VLResourceProcessingStatus> {
     return getResourceStatuses(this, resourceIds);
   }
 
@@ -456,7 +471,10 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
     projectId: number,
     resourceId: number,
     content: string,
-    task?: Pick<IndexTask, "resourceId" | "generation">
+    task?: Pick<
+      IndexTask,
+      "resourceId" | "generation" | "superseded" | "mainDbName" | "connectionId"
+    >
   ): Promise<void> {
     return createIndex(this, mainDbName, projectId, resourceId, content, task);
   }
@@ -466,7 +484,10 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
     projectId: number,
     resourceId: number,
     content: string,
-    task?: Pick<IndexTask, "resourceId" | "generation">
+    task?: Pick<
+      IndexTask,
+      "resourceId" | "generation" | "superseded" | "mainDbName" | "connectionId"
+    >
   ): Promise<void> {
     return createEmbeddingOnly(this, mainDbName, projectId, resourceId, content, task);
   }

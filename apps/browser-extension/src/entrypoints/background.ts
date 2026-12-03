@@ -4,6 +4,8 @@ import { AnnotationStore } from "../background/annotation-store";
 import { CompanionHub, extensionPageOf, type PortLike } from "../background/hub";
 import { describeClient } from "../background/client-info";
 import { LibraryTab } from "../background/library-tab";
+import { migrateStorageUrls } from "../background/url-migration";
+import { CompanionAction } from "../background/action";
 import { PORT_NAME, type ExtensionPageMessage, type ExtensionPageReply } from "../shared/messages";
 import { STATUS_KEY } from "../shared/note-storage";
 
@@ -17,6 +19,7 @@ const storage: KeyValueStore = {
 };
 
 export default defineBackground(() => {
+  const migrationReady = migrateStorageUrls(chrome.storage.local).catch(() => undefined);
   const hub = new CompanionHub();
   const connection = new CompanionConnection({
     storage,
@@ -33,7 +36,7 @@ export default defineBackground(() => {
     },
     onNotification: (method, data) => hub.onNotification(method, data),
     onRequest: (method, params) => hub.onRequest(method, params),
-    onReady: () => void annotations.flush(),
+    onReady: () => void migrationReady.then(() => annotations.flush()),
   });
   const annotations = new AnnotationStore(storage, {
     isReady: () => connection.current.state === "ready",
@@ -47,7 +50,7 @@ export default defineBackground(() => {
     },
     chrome.runtime.getURL("/library.html")
   );
-  hub.bind(connection, annotations, library);
+  hub.bind(connection, annotations, library, migrationReady);
 
   chrome.runtime.onConnect.addListener(port => {
     // 只接受本扩展内容脚本的端口
@@ -68,11 +71,23 @@ export default defineBackground(() => {
       );
     return true;
   });
+  const action = new CompanionAction();
+  const actionFailed = (error: unknown) =>
+    console.warn("[browser-companion] 更新扩展入口失败", error);
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (changeInfo.url || changeInfo.status === "complete")
+      void action.update({ ...tab, id: tabId }).catch(actionFailed);
+  });
+  chrome.tabs.onActivated.addListener(
+    ({ tabId }) => void action.refresh(tabId).catch(actionFailed)
+  );
+  chrome.tabs.onRemoved.addListener(tabId => action.remove(tabId));
   chrome.commands.onCommand.addListener((command, tab) => {
-    if (command === "toggle-companion") hub.toggle(tab?.id);
+    if (command === "toggle-companion" && tab) void action.toggle(tab).catch(actionFailed);
     if (command === "open-library") void library.open();
   });
-  chrome.action.onClicked.addListener(tab => hub.toggle(tab.id));
+  chrome.action.onClicked.addListener(tab => void action.toggle(tab).catch(actionFailed));
+  void action.initialize().catch(actionFailed);
 
   void connection.start();
 });

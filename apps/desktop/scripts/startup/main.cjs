@@ -80,6 +80,7 @@ ipcMain.handle("workspace-preferences:get", () => ({ disabledFeatures: [], onboa
 ipcMain.handle("home-layout:get", () => []);
 ipcMain.handle("app-feedback:inbox", () => ({ items: [], revision: 0, lastSyncedAt: null }));
 ipcMain.handle("pi-session:interactions", () => ({ ok: true, snapshots: [] }));
+ipcMain.handle("browser-companion:pending-handoffs", () => []);
 ipcMain.handle("pi-session:ui-prompts", () => []);
 ipcMain.handle("plugin-agent:services-ready", () => undefined);
 ipcMain.handle("plugin-agent:services-release", () => undefined);

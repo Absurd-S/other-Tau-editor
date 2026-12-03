@@ -6,11 +6,23 @@ import type {
 } from "@tau/shared/chat-core";
 import type {
   ChatSessionSummary,
+  ClipArchiveRecord,
+  ClipTargetKind,
+  ClipTargetsResult,
   HighlightColor,
   ModelOption,
   WebAnnotation,
 } from "@tau/shared/browser-companion";
-import type { ConnectionStatus } from "../../shared/messages";
+import type { ConnectionStatus, OpenPageOption } from "../../shared/messages";
+import { DEFAULT_READING_PREFS, type ReadingPrefs } from "../../shared/reading-prefs";
+
+export interface AttachedImage {
+  dataUrl: string;
+  mimeType: string;
+  alt: string;
+  url: string;
+  bytes: number;
+}
 
 export type PanelTab = "chat" | "annotations" | "note";
 export type QuickKind = "explain" | "translate" | "summarize";
@@ -72,6 +84,8 @@ export interface ChatState {
   runId: string | null;
   error: ChatIssue | null;
   quote: QuoteContext | null;
+  attachedImage: AttachedImage | null;
+  comparePages: OpenPageOption[];
   usePage: boolean;
   useAnnotations: boolean;
   models: ModelOption[];
@@ -79,6 +93,39 @@ export interface ChatState {
   /** Tau 推来的等待项（工具审批、ask-question），按 toolCallId 对应到工具行 */
   approvals: AiRunApprovalRequest[];
   questions: AiRunQuestionRequest[];
+}
+
+export interface ClipState {
+  submitting: boolean;
+  open: boolean;
+  picking: boolean;
+  regionLabel: string | null;
+  wordCount: number;
+  imageCount: number;
+  author: string;
+  hasDraftNote: boolean;
+  loading: boolean;
+  targets: ClipTargetsResult | null;
+  unsupported: boolean;
+  error: string | null;
+  uploading: { done: number; total: number } | null;
+  running: {
+    taskId: string;
+    chars: number;
+    target: ClipTargetKind;
+    translated: boolean;
+  } | null;
+  lastArchive: ClipArchiveRecord | null;
+}
+
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
+export interface ToastNotice {
+  message: string;
+  action?: ToastAction;
 }
 
 export interface CompanionState {
@@ -91,21 +138,46 @@ export interface CompanionState {
   /** 悬浮球中心离视口顶部的比例（0–1），按站点记忆 */
   orbRatio: number;
   hiddenOnSite: boolean;
+  muteSelection: boolean;
+  readingPrefs: ReadingPrefs;
   coachSeen: boolean;
   annotations: WebAnnotation[];
   /** 页面上找不到原文的标注 id */
   unlocated: string[];
   filter: HighlightColor | null;
+  notedOnly: boolean;
+  converting: string[];
+  appending: boolean;
   selection: SelectionTarget | null;
   editingNoteId: string | null;
   pinnedNoteId: string | null;
   hoverNoteId: string | null;
   bubble: QuickBubble | null;
   chat: ChatState;
-  toast: string | null;
+  clip: ClipState;
+  handoffView: "pdf" | "video" | null;
+  toast: ToastNotice | null;
   /** 滚动 / 尺寸 / DOM 变化后递增，页边标记据此重算位置 */
   layoutVersion: number;
 }
+
+export const initialClip = (): ClipState => ({
+  submitting: false,
+  open: false,
+  picking: false,
+  regionLabel: null,
+  wordCount: 0,
+  imageCount: 0,
+  author: "",
+  hasDraftNote: false,
+  loading: false,
+  targets: null,
+  unsupported: false,
+  error: null,
+  uploading: null,
+  running: null,
+  lastArchive: null,
+});
 
 export const initialChat = (sessionId: string): ChatState => ({
   loaded: false,
@@ -116,6 +188,8 @@ export const initialChat = (sessionId: string): ChatState => ({
   runId: null,
   error: null,
   quote: null,
+  attachedImage: null,
+  comparePages: [],
   usePage: true,
   useAnnotations: false,
   models: [],
@@ -132,16 +206,23 @@ export const useCompanion = create<CompanionState>()(() => ({
   side: "right",
   orbRatio: 0.62,
   hiddenOnSite: false,
+  muteSelection: false,
+  readingPrefs: { ...DEFAULT_READING_PREFS },
   coachSeen: true,
   annotations: [],
   unlocated: [],
   filter: null,
+  notedOnly: false,
+  converting: [],
+  appending: false,
   selection: null,
   editingNoteId: null,
   pinnedNoteId: null,
   hoverNoteId: null,
   bubble: null,
   chat: initialChat(""),
+  clip: initialClip(),
+  handoffView: null,
   toast: null,
   layoutVersion: 0,
 }));
@@ -154,9 +235,10 @@ export const patchChat = (patch: Partial<ChatState> | ((chat: ChatState) => Part
     chat: { ...state.chat, ...(typeof patch === "function" ? patch(state.chat) : patch) },
   }));
 
-let toastTimer: ReturnType<typeof setTimeout> | undefined;
-export const showToast = (message: string) => {
-  setState({ toast: message });
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => setState({ toast: null }), 2400);
-};
+export const patchClip = (patch: Partial<ClipState> | ((clip: ClipState) => Partial<ClipState>)) =>
+  setState(state => ({
+    clip: { ...state.clip, ...(typeof patch === "function" ? patch(state.clip) : patch) },
+  }));
+
+export const showToast = (message: string, action?: ToastAction) =>
+  setState({ toast: { message, action } });

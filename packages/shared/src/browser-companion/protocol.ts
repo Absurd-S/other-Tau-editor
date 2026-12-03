@@ -11,6 +11,8 @@ import type { AiRunEventNotification, AiRunStartParams } from "../chat-core/aiRu
 import type { ChatSessionMessage } from "../chat-core/messages";
 
 export const BROWSER_COMPANION_PATH = "/browser";
+/** 扩展与桌面的单帧传输容量，包含信封、正文和附件。 */
+export const COMPANION_MAX_FRAME_BYTES = 64 * 1024 * 1024;
 /** 仅唤起桌面主窗口，连接与授权仍走本机 WebSocket。 */
 export const BROWSER_COMPANION_DEEP_LINK = "tau://browser-companion";
 /** 「Tau 伴读」在 Chrome 应用商店的详情页（Edge 也可从这里安装） */
@@ -57,13 +59,34 @@ export const COMPANION_METHODS = {
   // 标注与笔记
   annotationsList: "annotations.list",
   annotationsSync: "annotations.sync",
+  annotationsToCard: "annotations.toCard",
   noteSave: "note.save",
   noteOpen: "note.open",
+  /** 某网页已保存的笔记卡片（跨端回显）与最近卡片标签建议 */
+  noteContext: "note.context",
+  // 整页剪藏
+  clipTargets: "clip.targets",
+  clipUploadImage: "clip.uploadImage",
+  clipStart: "clip.start",
+  clipEvent: "clip.event",
+  clipOpen: "clip.open",
+  // 在线 PDF 与视频送到 Tau
+  pdfInspect: "pdf.inspect",
+  pdfImport: "pdf.import",
+  pdfOpen: "pdf.open",
+  videoInspect: "video.inspect",
+  videoImport: "video.import",
+  videoOpen: "video.open",
+  pluginsOpen: "plugins.open",
+  // 多页面批量送入 Notebook
+  notebookList: "notebook.list",
+  notebookBatchImport: "notebook.batchImport",
   // 伴读库（跨页面的管理视角）
   libraryPages: "library.pages",
   librarySites: "library.sites",
   libraryFeed: "library.feed",
   libraryRename: "library.rename",
+  libraryNotes: "library.notes",
   // 外观（桌面 → 扩展，通知）
   appearanceChanged: "appearance.changed",
 } as const;
@@ -83,12 +106,28 @@ export const METHOD_SCOPES: Readonly<Record<string, CompanionScope>> = {
   [COMPANION_METHODS.modelsList]: "chat",
   [COMPANION_METHODS.annotationsList]: "annotations",
   [COMPANION_METHODS.annotationsSync]: "annotations",
+  [COMPANION_METHODS.annotationsToCard]: "notes",
   [COMPANION_METHODS.libraryPages]: "annotations",
   [COMPANION_METHODS.librarySites]: "annotations",
   [COMPANION_METHODS.libraryFeed]: "annotations",
   [COMPANION_METHODS.libraryRename]: "annotations",
+  [COMPANION_METHODS.libraryNotes]: "notes",
   [COMPANION_METHODS.noteSave]: "notes",
   [COMPANION_METHODS.noteOpen]: "notes",
+  [COMPANION_METHODS.noteContext]: "notes",
+  [COMPANION_METHODS.clipTargets]: "notes",
+  [COMPANION_METHODS.clipUploadImage]: "notes",
+  [COMPANION_METHODS.clipStart]: "notes",
+  [COMPANION_METHODS.clipOpen]: "notes",
+  [COMPANION_METHODS.pdfInspect]: "notes",
+  [COMPANION_METHODS.pdfImport]: "notes",
+  [COMPANION_METHODS.pdfOpen]: "notes",
+  [COMPANION_METHODS.videoInspect]: "notes",
+  [COMPANION_METHODS.videoImport]: "notes",
+  [COMPANION_METHODS.videoOpen]: "notes",
+  [COMPANION_METHODS.pluginsOpen]: "notes",
+  [COMPANION_METHODS.notebookList]: "notes",
+  [COMPANION_METHODS.notebookBatchImport]: "notes",
 };
 
 export const RPC_FRAME = {
@@ -180,10 +219,17 @@ export interface AppearanceData {
   mode: "light" | "dark";
 }
 
+export const COMPANION_CAPABILITIES = ["chat.images"] as const;
+export type CompanionCapability = (typeof COMPANION_CAPABILITIES)[number];
+
 export interface ReadyData {
   scopes: CompanionScope[];
   appVersion: string;
   appearance: AppearanceData;
+  /** 宿主支持的扩展 RPC 方法清单；旧版 Tau 不返回该字段 */
+  methods?: string[];
+  /** 宿主支持的附加能力标记；旧版 Tau 不返回该字段 */
+  capabilities?: CompanionCapability[];
 }
 
 // ———————— 对话 ————————
@@ -254,6 +300,26 @@ export interface WebAnnotation {
   note: string;
   anchor: WebAnchor | null;
   createdAt: number;
+  /** 若该条摘录已转为卡片，回显最新且仍存在的卡片 ID（只读展示，同步时忽略） */
+  cardId?: number;
+  /** 本页详情使用的全部存活衍生卡片，最新在前 */
+  cardIds?: number[];
+  connectionId?: string;
+}
+
+export interface AnnotationToCardParams {
+  url: string;
+  title?: string;
+  annotationId: string;
+  connectionId?: string;
+  /** 点击时看到的原文与批注，用于检出过期快照 */
+  text?: string;
+  note?: string;
+}
+
+export interface AnnotationToCardResult {
+  connectionId: string;
+  cardId: number;
 }
 
 export interface AnnotationsSyncParams {
@@ -267,10 +333,176 @@ export interface NoteSaveParams {
   url: string;
   title: string;
   content: unknown[];
+  /** 可选轻量归档标签（支持层级标签如 `架构/本地优先`） */
+  tags?: string[];
+  /** 是否置顶 */
+  isTop?: boolean;
 }
 
 export interface NoteSaveResult {
   cardId: number;
+  connectionId: string;
+  tags: string[];
+  isTop: boolean;
+  savedAt: number;
+}
+
+/** 某网页通过页面笔记存成的一张卡片（来自 Tau 谱系回显） */
+export interface NoteSavedCard {
+  cardId: number;
+  preview: string;
+  tags: string[];
+  isTop: boolean;
+  savedAt: number;
+  updatedAt: number;
+  connectionId?: string;
+}
+
+export interface NoteContextParams {
+  url: string;
+}
+
+export interface NoteContextResult {
+  connectionId: string;
+  cards: NoteSavedCard[];
+  recentTags: string[];
+}
+
+export interface LibraryNotePage {
+  url: string;
+  host: string;
+  title: string;
+  updatedAt: number;
+  cards: NoteSavedCard[];
+}
+
+export interface LibraryNotesResult {
+  connectionId: string;
+  items: LibraryNotePage[];
+}
+
+// ———————— 整页剪藏 ————————
+
+export const CLIP_TARGETS = ["project", "article", "card", "notebook"] as const;
+export type ClipTargetKind = (typeof CLIP_TARGETS)[number];
+
+export const CLIP_ENGINES = ["llm", "smart"] as const;
+export type ClipEngine = (typeof CLIP_ENGINES)[number];
+export const CLIP_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
+
+export interface ClipProjectParentOption {
+  id: number;
+  title: string;
+  /** 相对项目根的缩进深度（0 起） */
+  depth: number;
+}
+
+export interface ClipProjectOption {
+  id: number;
+  title: string;
+  itemCount: number;
+  webCount: number;
+  lastOpenTime: number | null;
+  parents: ClipProjectParentOption[];
+}
+
+export interface ClipNotebookOption {
+  id: number;
+  title: string;
+  resourceCount: number;
+  updateTime: number;
+}
+
+/** 该网页已归档到 Tau 的一条真实记录（只返回目标实体仍存在的记录） */
+export interface ClipArchiveRecord {
+  connectionId?: string;
+  target: ClipTargetKind;
+  /** project: projectItemId; article: articleId; card: cardId; notebook: resourceId */
+  entityId: number;
+  /** project: projectId; notebook: notebookId */
+  containerId?: number;
+  containerTitle?: string;
+  title: string;
+  engine?: ClipEngine;
+  translated?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ClipTargetsParams {
+  url: string;
+}
+
+export interface ClipTargetsResult {
+  contextId: string;
+  tasks: ClipEventNotification[];
+  hasLlmModel: boolean;
+  llmModelLabel?: string;
+  projects: ClipProjectOption[];
+  notebooks: ClipNotebookOption[];
+  articleTags: string[];
+  cardTags: string[];
+  archives: ClipArchiveRecord[];
+}
+
+export interface ClipUploadImageParams {
+  contextId: string;
+  dataBase64: string;
+  mimeType: string;
+  fileName: string;
+}
+
+export interface ClipUploadImageResult {
+  url: string;
+}
+
+export interface ClipAnnotationSnapshot {
+  color: HighlightColor;
+  text: string;
+  note: string;
+}
+
+export interface ClipStartParams {
+  contextId: string;
+  taskId: string;
+  url: string;
+  title: string;
+  html: string;
+  target: ClipTargetKind;
+  engine: ClipEngine;
+  translateToChinese?: boolean;
+  projectId?: number;
+  parentProjectItemId?: number;
+  notebookId?: number;
+  tags?: string[];
+  updateEntityId?: number;
+  annotations?: ClipAnnotationSnapshot[];
+  noteNodes?: unknown[];
+  imageMap?: Record<string, string>;
+}
+
+export type ClipStartResult =
+  | { status: "done"; archive: ClipArchiveRecord }
+  | { status: "running"; taskId: string };
+
+export type ClipEventNotification =
+  | {
+      taskId: string;
+      url: string;
+      type: "progress";
+      chars: number;
+      target?: ClipTargetKind;
+      translated?: boolean;
+    }
+  | { taskId: string; url: string; type: "done"; archive: ClipArchiveRecord }
+  | { taskId: string; url: string; type: "error"; error: string; cancelled?: boolean };
+
+export interface ClipOpenParams {
+  connectionId?: string;
+  target: ClipTargetKind;
+  entityId: number;
+  containerId?: number;
+  contextId?: string;
 }
 
 // ———————— 伴读库 ————————
@@ -295,6 +527,8 @@ export interface WebPageSummary {
   colors: Partial<Record<HighlightColor, number>>;
   /** 最近一条标注的时间；没有标注时为页面记录的更新时间 */
   lastTime: number;
+  /** 该页已归档到 Tau 的记录（项目网页 / 文章 / 卡片 / Notebook） */
+  archives?: ClipArchiveRecord[];
 }
 
 export interface LibraryPagesParams {
@@ -308,6 +542,8 @@ export interface LibraryPagesParams {
   url?: string;
   /** 只要带批注的页面 */
   noted?: boolean;
+  /** 只要已剪藏归档的页面 */
+  archived?: boolean;
 }
 
 export interface LibraryList<T> {
@@ -344,3 +580,135 @@ export interface LibraryRenameParams {
 
 /** 从 Tau 打开网页划线时附在 URL 上的 hash（桌面 excerpt 同值） */
 export const WEB_HIGHLIGHT_HASH = "tau-hl";
+
+// ———————— 在线 PDF 与视频送到 Tau ————————
+
+/** 扩展端下载 PDF 副本经本机 WebSocket 传给 Tau 的单文件字节上限（Base64 后低于 64MB 帧上限） */
+export const PDF_UPLOAD_MAX_BYTES = 40 * 1024 * 1024;
+
+export type PdfImportMode = "remote" | "upload";
+
+export interface PdfExistingRecord {
+  id: number;
+  fileName: string;
+  isLocal: boolean;
+  pageCount: number | null;
+  lastPage: number | null;
+  annotationCount: number;
+  tags: string[];
+}
+
+export interface PdfInspectParams {
+  url: string;
+}
+
+export interface PdfInspectResult {
+  connectionId: string;
+  existing: PdfExistingRecord | null;
+  recentTags: string[];
+}
+
+export interface PdfImportParams {
+  url: string;
+  connectionId: string;
+  fileName?: string;
+  mode?: PdfImportMode;
+  /** mode === "upload" 时携带 PDF 原文 Base64（扩展以浏览器登录态拉取） */
+  dataBase64?: string;
+  tags?: string[];
+}
+
+export interface PdfImportResult {
+  pdfId: number;
+  connectionId: string;
+  fileName: string;
+  isLocal: boolean;
+}
+
+export interface PdfOpenParams {
+  pdfId: number;
+  connectionId?: string;
+}
+
+export interface VideoExistingRecord {
+  videoNoteId: number;
+  projectId: number;
+  itemId: number;
+  projectTitle: string;
+  title: string;
+  noteCount: number;
+}
+
+export interface VideoInspectParams {
+  url: string;
+}
+
+export interface VideoInspectResult {
+  connectionId: string;
+  provider: { id: string; name: string } | null;
+  providerError?: string;
+  isDirectVideo: boolean;
+  projects: ClipProjectOption[];
+  existing: VideoExistingRecord[];
+}
+
+export interface VideoImportParams {
+  url: string;
+  connectionId: string;
+  title?: string;
+  projectId: number;
+  parentProjectItemId?: number;
+  /** 可选同步本页页面笔记（编辑器原生 Slate 节点）为视频笔记正文 */
+  noteNodes?: unknown[];
+  noteTitle?: string;
+}
+
+export interface VideoImportResult {
+  videoNoteId: number;
+  projectId: number;
+  itemId: number;
+  connectionId: string;
+  title: string;
+}
+
+export interface VideoOpenParams {
+  projectId: number;
+  itemId: number;
+  connectionId?: string;
+}
+
+export interface PluginsOpenParams {
+  tab?: string;
+}
+
+// ———————— 多页面调研批量送入 Notebook ————————
+
+export interface NotebookListResult {
+  connectionId: string;
+  notebooks: ClipNotebookOption[];
+}
+
+export interface NotebookBatchImportPage {
+  url: string;
+  title?: string;
+  /** 可选正文 Markdown（例如当前打开标签页的实时正文）；缺省时由桌面用已同步标注与来源拼装 */
+  markdown?: string;
+}
+
+export interface NotebookBatchImportParams {
+  connectionId?: string;
+  /** 写入已有 Notebook；与 newNotebookTitle 二选一 */
+  notebookId?: number;
+  /** 新建 Notebook 标题；与 notebookId 二选一 */
+  newNotebookTitle?: string;
+  pages: NotebookBatchImportPage[];
+  openInTau?: boolean;
+}
+
+export interface NotebookBatchImportResult {
+  notebookId: number;
+  connectionId: string;
+  title: string;
+  importedCount: number;
+  created: boolean;
+}

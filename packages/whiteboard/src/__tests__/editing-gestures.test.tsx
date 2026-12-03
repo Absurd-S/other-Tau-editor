@@ -268,6 +268,55 @@ it("锁定导图拒绝粘贴和结构菜单，子节点解锁会解锁中心主�
   expect(board.children[0].locked).not.toBe(true);
 });
 
+// 回归：锁定导图不进入 MindPlugin/DraggingState，左键 pointerdown 若不 preventDefault，
+// 原生 mousedown 会把焦点转到 SVG portal 宿主 <g data-element-host> 并触发浏览器聚焦框。
+it("点击锁定导图时阻止 pointerdown 默认聚焦行为且保留点选，可编辑节点不拦截", () => {
+  const root = MindUtil.layout({
+    ...buildMindRootElement(100, 100, 13),
+    id: "root",
+    width: 120,
+    height: 60,
+    locked: true,
+    defaultFocus: false,
+  });
+  const { board } = setup([root]);
+  const readonlySlate = document.createElement("div");
+  readonlySlate.setAttribute("data-slate-editor", "true");
+  readonlySlate.setAttribute("contenteditable", "false");
+  const down = new MouseEvent("pointerdown", {
+    bubbles: true,
+    cancelable: true,
+    button: 0,
+    clientX: 120,
+    clientY: 120,
+  }) as PointerEvent;
+  Object.defineProperty(down, "target", { value: readonlySlate });
+  board.onPointerDown(down);
+  expect(down.defaultPrevented).toBe(true);
+  const up = new MouseEvent("pointerup", {
+    bubbles: true,
+    button: 0,
+    clientX: 120,
+    clientY: 120,
+  }) as PointerEvent;
+  board.onPointerUp(up);
+  board.onGlobalPointerUp(up);
+  expect(board.selection.selectedElements.map(el => el.id)).toEqual(["root"]);
+
+  const editable = document.createElement("div");
+  editable.setAttribute("contenteditable", "true");
+  const editableDown = new MouseEvent("pointerdown", {
+    bubbles: true,
+    cancelable: true,
+    button: 0,
+    clientX: 400,
+    clientY: 400,
+  }) as PointerEvent;
+  Object.defineProperty(editableDown, "target", { value: editable });
+  board.onPointerDown(editableDown);
+  expect(editableDown.defaultPrevented).toBe(false);
+});
+
 it.each([false, true])(
   "Alt 拖动导图保留原图，落点产生独立副本且可一次撤销，文档=%s",
   async document => {
@@ -371,6 +420,45 @@ async function renderBoard(children: BoardElement[]) {
   Object.defineProperty(container, "clientHeight", { value: 700 });
   return { board: current, host, container };
 }
+
+// 回归：容器只移动位置不会触发 ResizeObserver，旧坐标曾让节点拖动变成偏移的框选。
+it("画布只移动位置后仍能点选导图节点，并从下一处位置开始拖动", async () => {
+  const node = {
+    ...buildMindRootElement(100, 100, 13),
+    id: "mind",
+    width: 100,
+    defaultFocus: false,
+  };
+  const { board, container } = await renderBoard([node]);
+  let origin = { x: 238, y: 50 };
+  container.getBoundingClientRect = () => new DOMRect(origin.x, origin.y, 1000, 700);
+  board.invalidateContainerRect();
+  const pointer = (type: string, clientX: number, clientY: number) =>
+    act(async () => {
+      container.dispatchEvent(
+        new MouseEvent(type, {
+          clientX,
+          clientY,
+          button: 0,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+
+  await pointer("pointermove", 358, 170);
+  origin = { x: 0, y: 0 };
+  await pointer("pointerdown", 120, 120);
+  await pointer("pointerup", 120, 120);
+  expect(board.selection.selectedElements.map(element => element.id)).toEqual(["mind"]);
+
+  origin = { x: 120, y: 80 };
+  await pointer("pointerdown", 240, 200);
+  await pointer("pointermove", 300, 240);
+  expect(board.selection.selectArea ?? null).toBeNull();
+  await pointer("pointerup", 300, 240);
+  expect(board.children[0]).toMatchObject({ id: "mind", x: 160, y: 140 });
+});
 
 it("选中时解锁会重新启用缩放手柄", async () => {
   const { board, host, container } = await renderBoard([

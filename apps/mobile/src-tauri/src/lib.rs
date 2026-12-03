@@ -19,6 +19,7 @@ mod image_settings;
 mod incoming_file;
 #[cfg(target_os = "ios")]
 mod ios_input_accessory;
+mod library_files;
 mod library_resources;
 mod logger;
 mod mcp_settings;
@@ -330,6 +331,7 @@ pub fn run() {
             database::pomodoro_reorder_presets,
             database::pomodoro_delete_preset,
             database::pomodoro_get_active_session,
+            database::pomodoro_get_live_snapshot,
             database::pomodoro_start_session,
             database::pomodoro_pause_session,
             database::pomodoro_resume_session,
@@ -396,6 +398,16 @@ pub fn run() {
             sync::resource_sync_cancel,
             sync::resource_sync_get_progress,
             sync::resource_sync_get_status,
+            sync::resource_sync_scan_local_large,
+            sync::resource_sync_plan,
+            sync::resource_sync_download_file,
+            sync::resource_sync_blacklist_list,
+            sync::resource_sync_blacklist_add,
+            sync::resource_sync_blacklist_remove,
+            sync::resource_sync_skip_downloads_list,
+            sync::resource_sync_skip_downloads_add,
+            sync::resource_sync_skip_downloads_remove,
+            sync::resource_sync_inspect_file,
             collaboration::collab_get_identity,
             collaboration::collab_update_nickname,
             collaboration::collab_request,
@@ -429,6 +441,7 @@ pub fn run() {
             // 最先打开日志文件，后续所有模块的启动输出才能落盘
             logger::init(app.handle());
             history_preparation::start(app.handle().clone());
+            database::register_pomodoro_live_app(app.handle().clone());
             #[cfg(target_os = "ios")]
             {
                 use tauri::Manager;

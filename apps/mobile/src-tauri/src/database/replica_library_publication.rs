@@ -125,7 +125,7 @@ fn is_ready(directory: &Path, publication: &Publication) -> Result<bool, String>
 }
 
 pub(crate) fn resolve(root: &Path, name: &str) -> Result<PathBuf, String> {
-    let name = crate::setting::normalize_database_name(name)?;
+    let name = crate::setting::stored_database_name(name)?;
     let Some(publication) = reservation(root, &name)? else {
         if existing_directory(&root.join("replica-libraries"))? {
             match fs::symlink_metadata(namespace(root, &name)) {
@@ -138,7 +138,7 @@ pub(crate) fn resolve(root: &Path, name: &str) -> Result<PathBuf, String> {
                 }
             }
         }
-        return Ok(root.join(name));
+        return Ok(crate::library_files::main_path(root, &name));
     };
     let directory = verify_target(root, &publication)?;
     if !is_ready(&directory, &publication)? {
@@ -285,6 +285,11 @@ fn publish_with(
             return Err("REPLICA_PUBLICATION_CHANGED: 原发布归属不符，原材料保留".into());
         }
     } else {
+        if crate::library_files::main_path(root, &payload.candidate.name)
+            != root.join(&payload.candidate.name)
+        {
+            return Err("REPLICA_PUBLICATION_CONFLICT: 已有同名本机资料，不能覆盖".into());
+        }
         if fs::symlink_metadata(namespace(root, &payload.candidate.name)).is_ok() {
             return Err("REPLICA_PUBLICATION_CONFLICT: 未认领的正式目标已存在，不能覆盖".into());
         }

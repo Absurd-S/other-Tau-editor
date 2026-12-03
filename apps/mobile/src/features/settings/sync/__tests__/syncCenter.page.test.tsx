@@ -1,3 +1,4 @@
+import { mobilePluginState } from "../../../../app/plugins/content";
 import { mobileLocaleSource } from "../../../../services/i18n";
 import { syncTranslator } from "../i18n";
 import { createStorageRuntime } from "../../__tests__/storageProviders";
@@ -24,6 +25,7 @@ const tauriMock = vi.hoisted(() => ({
   syncCheckVersions: vi.fn(),
   selectPluginProvider: vi.fn(),
   savePluginProviderConfig: vi.fn(),
+  resourceSyncPlan: vi.fn(),
   secrets: new Map<string, string>(),
 }));
 vi.mock("@tauri-apps/api/core", async importOriginal => ({
@@ -73,9 +75,12 @@ vi.mock("../../../../services/tauri", async importOriginal => ({
   syncCheckVersions: tauriMock.syncCheckVersions,
   selectPluginProvider: tauriMock.selectPluginProvider,
   savePluginProviderConfig: tauriMock.savePluginProviderConfig,
+  resourceSyncPlan: tauriMock.resourceSyncPlan,
 }));
 
-const toastSpies = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), info: vi.fn() }));
+const toastSpies = vi.hoisted(() =>
+  Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn(), info: vi.fn() })
+);
 vi.mock("../../../../components/toast", () => ({ toast: toastSpies }));
 
 function makeSetting(active: string, s3Configured = true): SettingCompat {
@@ -183,6 +188,7 @@ function createApp(options: {
       statusFile: options.resourceStatusFile ?? null,
       isResourceSyncing: false,
     },
+    handleCreateDatabase: vi.fn(async () => {}),
     handleSwitchDatabase: vi.fn(async () => {}),
     handleSaveSetting: vi.fn(async () => {}),
     handleCheckVersions: vi.fn(
@@ -269,6 +275,14 @@ describe("同步中心", () => {
     setActiveDatabase("data.db");
     storageRuntime = await createStorageRuntime();
     vi.clearAllMocks();
+    mobilePluginState.set({ phase: "ready", database: "data.db", message: "" });
+    tauriMock.resourceSyncPlan.mockResolvedValue({
+      thresholdMb: 50,
+      normalUploadCount: 0,
+      normalDownloadCount: 0,
+      normalTotalBytes: 0,
+      largePending: [],
+    });
     window.history.replaceState(null, "");
   });
 
@@ -491,6 +505,27 @@ describe("同步中心", () => {
     expect(findButton("设为当前", activePage())?.hasAttribute("disabled")).toBe(true);
   });
 
+  it("未配置云端时也能进入本机数据库并提交新库名", async () => {
+    const { app } = createApp({ setting: makeSetting("s3", false), versions: null });
+    mount(app);
+    await openCenter(app);
+    await click(findButton(syncTranslator.t("database"), activePage()));
+    await click(findButton("新建", activePage()));
+    await vi.waitFor(() =>
+      expect(document.getElementById("create-database-name")).toBeInstanceOf(HTMLInputElement)
+    );
+    const input = document.getElementById("create-database-name") as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        input,
+        " 工作资料.DB "
+      );
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(findButton("创建并切换", document.body));
+    expect(app.handleCreateDatabase).toHaveBeenCalledWith("工作资料.db");
+  });
+
   it("服务列表点选：云端已有数据时先确认再切换", async () => {
     const versions = { databaseName: "data.db", localVersion: 131, remoteVersion: 131 };
     const harness = createApp({ setting: makeSetting("s3"), versions });
@@ -692,5 +727,62 @@ describe("同步中心", () => {
     } finally {
       await act(async () => mobileLocaleSource.setLocale(original));
     }
+  });
+
+  it("下载换库期间等待对应插件就绪，规划失败不会静默启动资源", async () => {
+    const versions = { databaseName: "data.db", localVersion: 1, remoteVersion: 2 };
+    const { app } = createApp({ setting: makeSetting("s3"), versions });
+    mobilePluginState.set({ phase: "ready", database: "data.db", message: "" });
+    tauriMock.resourceSyncPlan
+      .mockReset()
+      .mockRejectedValue(new Error("SYNC_PLUGIN_FAILED:规划不可用"));
+    vi.mocked(app.handleSyncDownload).mockImplementation(async () => {
+      mobilePluginState.set({ phase: "starting", database: "data.db", message: "" });
+      return {
+        ok: true,
+        message: "下载成功",
+        databaseName: "data.db",
+        localVersion: 2,
+        remoteVersion: 2,
+      };
+    });
+    mount(app);
+    await openCenter(app);
+    await click(findButton("下载更新", activePage()));
+    expect(tauriMock.resourceSyncPlan).not.toHaveBeenCalled();
+    expect(app.handleResourceSyncStart).not.toHaveBeenCalled();
+    await act(async () =>
+      mobilePluginState.set({ phase: "ready", database: "data.db", message: "" })
+    );
+    await vi.waitFor(() => expect(tauriMock.resourceSyncPlan).toHaveBeenCalledOnce());
+    expect(app.handleResourceSyncStart).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(activePage()?.textContent).toContain("规划不可用"));
+  });
+  it("拉取后的大文件必须经用户勾选才进入资源启动参数", async () => {
+    const versions = { databaseName: "data.db", localVersion: 1, remoteVersion: 2 };
+    const { app } = createApp({ setting: makeSetting("s3"), versions });
+    tauriMock.resourceSyncPlan.mockResolvedValue({
+      thresholdMb: 50,
+      normalUploadCount: 0,
+      normalDownloadCount: 0,
+      normalTotalBytes: 0,
+      largePending: [{ name: "selected.mp4", direction: "download", size: 86 * 1024 * 1024 }],
+    });
+    mount(app);
+    await openCenter(app);
+    await click(findButton("下载更新", activePage()));
+    await vi.waitFor(() => expect(findButton("selected.mp4")).not.toBeNull());
+    expect(app.handleResourceSyncStart).not.toHaveBeenCalled();
+    await click(findButton("selected.mp4"));
+    const confirm = [...document.querySelectorAll("button")].find(button =>
+      button.textContent?.startsWith(syncTranslator.t("action.syncNow"))
+    );
+    await click(confirm ?? null);
+    await vi.waitFor(() =>
+      expect(app.handleResourceSyncStart).toHaveBeenCalledExactlyOnceWith({
+        approvedLargeFiles: ["selected.mp4"],
+        largeFileThresholdMb: 50,
+      })
+    );
   });
 });

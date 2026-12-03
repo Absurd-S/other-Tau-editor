@@ -1,7 +1,10 @@
+import { NoteQueue } from "../background/note-queue";
+import type { PendingExcerpt } from "../shared/note-storage";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import type { Descendant } from "slate";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { Transforms, type Descendant, type Editor as SlateEditor } from "slate";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { getNoteKit } from "../note/kit";
 import { I18nRuntimeProvider } from "@tau/i18n/react";
 import { extensionI18n, bindExtensionLanguage } from "../shared/i18n";
 import { noteTranslator } from "../note/i18n";
@@ -14,10 +17,12 @@ const listeners = new Set<
 const sent: unknown[] = [];
 const saveNote = vi.fn(async () => ({ cardId: 7 }));
 
+const queue = new NoteQueue();
 const setLocal = async (items: Record<string, unknown>) => {
+  const old = { ...store };
   Object.assign(store, items);
   const changes = Object.fromEntries(
-    Object.entries(items).map(([key, value]) => [key, { newValue: value }])
+    Object.entries(items).map(([key, value]) => [key, { oldValue: old[key], newValue: value }])
   );
   listeners.forEach(listener => listener(changes, "local"));
 };
@@ -37,7 +42,28 @@ vi.stubGlobal("chrome", {
     },
   },
   runtime: {
-    sendMessage: async (message: { method: string }) => {
+    sendMessage: async (message: {
+      method: string;
+      params: { url: string; title: string; expected: PendingExcerpt[]; draft: Descendant[] };
+    }) => {
+      if (message.method === "note.commitPending")
+        return {
+          ok: true,
+          result: await queue.commit(
+            message.params.url,
+            message.params.expected,
+            message.params.draft,
+            message.params.title
+          ),
+        };
+      if (message.method === "note.clearSavedDraft")
+        return {
+          ok: true,
+          result: await queue.clearSavedDraft(
+            message.params.url,
+            message.params.expected as unknown as Descendant[]
+          ),
+        };
       sent.push(message);
       return message.method === "note.save"
         ? { ok: true, result: await saveNote() }
@@ -62,8 +88,26 @@ history.replaceState(
 let container: HTMLDivElement;
 let root: Root;
 let NoteApp: typeof import("../note/NoteApp").NoteApp;
+let currentEditor: SlateEditor;
+const captureGroup = {
+  type: "test.capture",
+  plugins: [
+    (editor: SlateEditor) => {
+      currentEditor = editor;
+      return editor;
+    },
+  ],
+};
+const pluginGroups = getNoteKit().assembly.pluginGroups as {
+  type: string;
+  plugins: ((editor: SlateEditor) => SlateEditor)[];
+}[];
 beforeAll(async () => {
+  pluginGroups.push(captureGroup);
   NoteApp = (await import("../note/NoteApp")).NoteApp;
+});
+afterAll(() => {
+  pluginGroups.splice(pluginGroups.indexOf(captureGroup), 1);
 });
 const flush = () =>
   act(async () => {
@@ -108,6 +152,7 @@ describe("笔记页", () => {
     expect(container.querySelector("[data-slate-editor]")?.textContent).toContain("旧草稿");
     const editor = container.querySelector("[data-slate-editor]");
     const before = store[`note:${URL_KEY}`];
+    const sentBeforeLocale = [...sent];
     const stopLanguage = bindExtensionLanguage(document.documentElement);
     for (const locale of ["zh-TW", "en-US"]) {
       await act(async () =>
@@ -121,7 +166,7 @@ describe("笔记页", () => {
       expect(container.querySelector("[data-slate-editor]")).toBe(editor);
       expect(store[`note:${URL_KEY}`]).toBe(before);
       expect(document.documentElement.lang).toBe(locale);
-      expect(sent).toEqual([]);
+      expect(sent).toEqual(sentBeforeLocale);
     }
     stopLanguage();
     // 编辑器缺省只读，笔记页必须可编辑
@@ -132,7 +177,7 @@ describe("笔记页", () => {
     await act(async () => setLocal({ [`note-pending:${URL_KEY}`]: ["> 摘录的一句"] }));
     await flush();
     expect(container.querySelector("[data-slate-editor]")?.textContent).toContain("摘录的一句");
-    expect(store[`note-pending:${URL_KEY}`]).toBeUndefined();
+    expect(store[`note-pending:${URL_KEY}`]).toEqual([]);
 
     const save = [...container.querySelectorAll("button")].find(
       button => button.textContent === noteTranslator.t("saveCard")
@@ -175,6 +220,47 @@ describe("笔记页", () => {
     )!;
     expect(save.disabled).toBe(true);
   });
+});
+
+it("同页两处笔记编辑器只消费一次，新打开的编辑器读到已汇总的草稿", async () => {
+  const secondHost = document.createElement("div");
+  document.body.append(secondHost);
+  const secondRoot = createRoot(secondHost);
+  const app = (
+    <I18nRuntimeProvider runtime={extensionI18n}>
+      <NoteApp />
+    </I18nRuntimeProvider>
+  );
+  try {
+    await act(async () => {
+      root.render(app);
+      secondRoot.render(app);
+    });
+    await editorReady();
+    await vi.waitFor(() => expect(secondHost.querySelector("[data-slate-editor]")).not.toBeNull());
+    await act(async () => {
+      await queue.append(URL_KEY + "#hash", "> 一段摘录");
+    });
+    await vi.waitFor(() => {
+      for (const host of [container, secondHost]) {
+        expect(
+          host.querySelector("[data-slate-editor]")?.textContent?.match(/一段摘录/g)
+        ).toHaveLength(1);
+      }
+    });
+    await act(async () => {
+      secondRoot.render(null);
+    });
+    await act(async () => {
+      secondRoot.render(app);
+    });
+    await vi.waitFor(() =>
+      expect(secondHost.querySelector("[data-slate-editor]")?.textContent).toContain("一段摘录")
+    );
+  } finally {
+    act(() => secondRoot.unmount());
+    secondHost.remove();
+  }
 });
 
 it("保存进行中换语不重发或清草稿，结果仅按原页面标题和原节点保存", async () => {
@@ -234,4 +320,140 @@ it("保存进行中换语不重发或清草稿，结果仅按原页面标题和�
   await act(async () => finish?.({ cardId: 17 }));
   expect(saveNote).toHaveBeenCalledTimes(1);
   expect(store[`notes-saved:${URL_KEY}`]).toMatchObject([{ cardId: 17, preview: "用户正文原文" }]);
+});
+
+it("保存请求进行中继续编辑时，新正文仍保留在草稿且不会误入已提交卡片", async () => {
+  store[`note:${URL_KEY}`] = [
+    { type: "paragraph", children: [{ type: "formatted", text: "提交前" }] },
+  ];
+  store["companion.status"] = { state: "ready" };
+  const pending = Promise.withResolvers<{ cardId: number }>();
+  saveNote.mockImplementationOnce(() => pending.promise);
+  await act(async () =>
+    root.render(
+      <I18nRuntimeProvider runtime={extensionI18n}>
+        <NoteApp />
+      </I18nRuntimeProvider>
+    )
+  );
+  await editorReady();
+  const save = [...container.querySelectorAll("button")].find(
+    button => button.textContent === noteTranslator.t("saveCard")
+  );
+  if (!save) throw new Error("笔记保存入口未挂载");
+  await act(async () => save.click());
+  await vi.waitFor(() => expect(saveNote).toHaveBeenCalledTimes(1));
+  await act(async () => {
+    Transforms.select(currentEditor, { path: [0, 0], offset: 3 });
+    Transforms.insertText(currentEditor, "之后继续编辑");
+  });
+  await act(async () => pending.resolve({ cardId: 31 }));
+  const request = sent.find(item => (item as { method: string }).method === "note.save") as {
+    params: { content: Descendant[] };
+  };
+  expect(JSON.stringify(request.params.content)).not.toContain("之后继续编辑");
+  expect(JSON.stringify(store[`note:${URL_KEY}`])).toContain("之后继续编辑");
+  expect(container.querySelector("[data-slate-editor]")?.textContent).toContain("之后继续编辑");
+});
+
+it("视频消息限定父页面来源，普通时间戳点击只 seek，修饰键点击保留外部打开", async () => {
+  const frame = document.createElement("iframe");
+  document.body.append(frame);
+  const parent = frame.contentWindow;
+  if (!parent) throw new Error("父窗口尚未创建");
+  const previousParent = Object.getOwnPropertyDescriptor(window, "parent");
+  if (!previousParent) throw new Error("无法读取父窗口属性");
+  Object.defineProperty(window, "parent", { configurable: true, value: parent });
+  const post = vi.spyOn(parent, "postMessage").mockImplementation(() => undefined);
+  const open = vi.spyOn(window, "open").mockImplementation(() => null);
+  store[`note:${URL_KEY}`] = [
+    {
+      type: "paragraph",
+      children: [
+        { type: "formatted", text: "" },
+        { type: "link", url: URL_KEY + "#t=30", children: [{ type: "formatted", text: "时间戳" }] },
+        { type: "formatted", text: "" },
+      ],
+    },
+  ];
+  try {
+    await act(async () =>
+      root.render(
+        <I18nRuntimeProvider runtime={extensionI18n}>
+          <NoteApp />
+        </I18nRuntimeProvider>
+      )
+    );
+    await editorReady();
+    const message = (origin: string, currentTime = 12) =>
+      act(async () =>
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: parent,
+            origin,
+            data: { type: "tau:video-state", present: true, currentTime, duration: 100 },
+          })
+        )
+      );
+    await message("https://evil.example");
+    const ignored = new KeyboardEvent("keydown", {
+      altKey: true,
+      code: "KeyT",
+      key: "†",
+      cancelable: true,
+      bubbles: true,
+    });
+    window.dispatchEvent(ignored);
+    expect(ignored.defaultPrevented).toBe(false);
+    await message("https://a.com");
+    const anchor = container.querySelector("a[href]");
+    if (!anchor) throw new Error("时间链接未挂载");
+    post.mockClear();
+    await act(async () =>
+      anchor.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    );
+    expect(open).not.toHaveBeenCalled();
+    expect(post).toHaveBeenCalledWith({ type: "tau:video-seek", seconds: 30 }, "https://a.com");
+    post.mockClear();
+    await act(async () =>
+      anchor.dispatchEvent(
+        new MouseEvent("click", { metaKey: true, bubbles: true, cancelable: true })
+      )
+    );
+    expect(open).toHaveBeenCalledWith(URL_KEY + "#t=30", "_blank", "noopener,noreferrer");
+    expect(post).not.toHaveBeenCalled();
+    const shortcut = new KeyboardEvent("keydown", {
+      altKey: true,
+      code: "KeyT",
+      key: "†",
+      cancelable: true,
+      bubbles: true,
+    });
+    await act(async () => window.dispatchEvent(shortcut));
+    expect(shortcut.defaultPrevented).toBe(true);
+    expect(JSON.stringify(currentEditor.children)).toContain("#t=12");
+    await act(async () =>
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: parent,
+          origin: "https://a.com",
+          data: { type: "tau:note-flush", id: "before-handoff" },
+        })
+      )
+    );
+    await vi.waitFor(() =>
+      expect(post).toHaveBeenCalledWith(
+        { type: "tau:note-flushed", id: "before-handoff" },
+        "https://a.com"
+      )
+    );
+    expect(JSON.stringify(store[`note:${URL_KEY}`])).toContain("#t=12");
+    await act(async () => root.render(null));
+    expect(JSON.stringify(store[`note:${URL_KEY}`])).toContain("#t=12");
+  } finally {
+    Object.defineProperty(window, "parent", previousParent);
+    post.mockRestore();
+    open.mockRestore();
+    frame.remove();
+  }
 });

@@ -10,6 +10,10 @@ import {
   imagePreviewCacheKey,
   resolveMediaSource,
 } from "@/utils/mediaSource";
+import {
+  MissingSyncedResourceCard,
+  useMissingSyncedResource,
+} from "@/components/MissingSyncedResourceCard";
 
 interface ILocalImageProps {
   url: string;
@@ -45,6 +49,14 @@ const LocalImage = forwardRef<HTMLImageElement, ILocalImageProps>((props, ref) =
     const timer = setTimeout(() => setAttempt(value => value + 1), 1000);
     return () => clearTimeout(timer);
   }, [waiting, url, attempt]);
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  const missing = useMissingSyncedResource(url, {
+    onDownloaded: () => {
+      previewCache.delete(cacheKey);
+      setReloadNonce(n => n + 1);
+    },
+  });
 
   useEffect(() => {
     let active = true;
@@ -88,18 +100,45 @@ const LocalImage = forwardRef<HTMLImageElement, ILocalImageProps>((props, ref) =
     return () => {
       active = false;
     };
-  }, [cacheKey, url, autoCacheRemoteImage, alt, remoteResourceToLocalService, attempt]);
+  }, [
+    cacheKey,
+    url,
+    autoCacheRemoteImage,
+    alt,
+    remoteResourceToLocalService,
+    attempt,
+    reloadNonce,
+  ]);
 
   const onError = useMemoizedFn(() => {
     // 缓存的地址失效了（本地缓存文件被清等）就作废，下次挂载重新解析
     previewCache.delete(cacheKey);
-    // 先回退到原始地址重试一次；仍失败才交给调用方兜底
+    // 先回退到原始地址重试一次；仍失败才检查是否因同步跳过或交回调用方兜底
     if (previewUrl !== url) {
       setPreviewUrl(url);
       return;
     }
+    if (missing.fileName) {
+      void missing.inspect().then(found => {
+        if (!found) onLoadError?.();
+      });
+      return;
+    }
     onLoadError?.();
   });
+
+  if (missing.info) {
+    return (
+      <MissingSyncedResourceCard
+        info={missing.info}
+        kind="image"
+        displayName={alt}
+        downloading={missing.downloading}
+        error={missing.error}
+        onDownload={() => void missing.download()}
+      />
+    );
+  }
 
   if (isConverting || !previewUrl) return null;
 

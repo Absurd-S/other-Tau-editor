@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Copy,
   Languages,
+  Layers,
   List,
   MessageCircle,
   MessageSquareText,
@@ -11,8 +12,13 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { HIGHLIGHT_COLORS, type HighlightColor } from "@tau/shared/browser-companion";
+import {
+  COMPANION_METHODS,
+  HIGHLIGHT_COLORS,
+  type HighlightColor,
+} from "@tau/shared/browser-companion";
 import { cn } from "@tau/ui";
+import { hostSupportsMethod } from "../../shared/compat";
 import { HIGHLIGHT_HEX } from "../page/highlights";
 import { useCompanion } from "../state/store";
 import { useController, useEscLayer } from "./context";
@@ -53,6 +59,10 @@ export function SelectionToolbar() {
   const controller = useController();
   const selection = useCompanion(state => state.selection);
   const annotations = useCompanion(state => state.annotations);
+  const status = useCompanion(state => state.status);
+  const canToCard =
+    status.state !== "ready" || hostSupportsMethod(status, COMPANION_METHODS.annotationsToCard);
+  const shortcuts = useCompanion(state => state.readingPrefs.selectionShortcuts);
   const ref = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState(false);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
@@ -71,7 +81,7 @@ export function SelectionToolbar() {
       12,
       Math.min(innerWidth - width - 12, rect.left + rect.width / 2 - width / 2)
     );
-    let top = rect.top - 38 - TOOLBAR_GAP;
+    let top = rect.top - ref.current.offsetHeight - TOOLBAR_GAP;
     if (top < 12) top = rect.bottom + TOOLBAR_GAP;
     setPosition({ left, top });
   }, [selection]);
@@ -87,14 +97,14 @@ export function SelectionToolbar() {
       role="toolbar"
       aria-label={t("selection.actions")}
       onMouseDown={event => event.preventDefault()}
-      className="bg-surface shadow-float animate-tau-pop rounded-tau-md fixed z-40 flex h-[38px] items-center gap-0.5 px-[5px]"
+      className="bg-surface shadow-float animate-tau-pop rounded-tau-md fixed z-40 flex min-h-[38px] max-w-[calc(100vw-24px)] flex-wrap items-center gap-0.5 px-[5px]"
       style={position ?? { left: -9999, top: -9999 }}
     >
-      {HIGHLIGHT_COLORS.map(color => (
+      {HIGHLIGHT_COLORS.map((color, index) => (
         <button
           key={color}
           type="button"
-          title={t(`highlight.${color}`)}
+          title={shortcuts ? `${t(`highlight.${color}`)} (${index + 1})` : t(`highlight.${color}`)}
           aria-label={t(`highlight.${color}`)}
           onClick={() => controller.highlight(color)}
           className="hover:bg-hover rounded-tau-sm grid h-7 w-[26px] place-items-center"
@@ -103,11 +113,22 @@ export function SelectionToolbar() {
         </button>
       ))}
       <Divider />
-      <ToolButton icon={MessageSquareText} onClick={() => controller.annotate()}>
+      <ToolButton
+        icon={MessageSquareText}
+        tooltip={t("annotation.create")}
+        shortcut={shortcuts ? "N" : undefined}
+        onClick={() => controller.annotate()}
+      >
         {t("annotation.create")}
       </ToolButton>
       <div className="relative">
-        <ToolButton icon={Sparkles} accent onClick={() => setMenu(open => !open)}>
+        <ToolButton
+          icon={Sparkles}
+          accent
+          tooltip={t("ask")}
+          shortcut={shortcuts ? "A" : undefined}
+          onClick={() => setMenu(open => !open)}
+        >
           {t("ask")}
           <ChevronDown size={13} strokeWidth={1.8} className="text-ink-3 -ml-0.5" />
         </ToolButton>
@@ -133,18 +154,42 @@ export function SelectionToolbar() {
       </div>
       {selection.annotationId ? (
         <>
+          {canToCard && (
+            <ToolButton
+              icon={Layers}
+              tooltip={t("annotations.toCard")}
+              shortcut={shortcuts ? "C" : undefined}
+              onClick={() => {
+                const id = selection.annotationId;
+                controller.clearSelection();
+                if (id) void controller.annotationToCard(id);
+              }}
+            >
+              {t("annotations.toCard")}
+            </ToolButton>
+          )}
           <Divider />
           <ToolButton
             icon={Trash2}
             danger
-            onClick={() => controller.removeAnnotation(selection.annotationId!)}
+            tooltip={t("delete")}
+            shortcut={shortcuts ? "Delete" : undefined}
+            onClick={() => {
+              const id = selection.annotationId;
+              if (id) controller.removeAnnotation(id);
+            }}
           >
             {t("delete")}
           </ToolButton>
         </>
       ) : (
         <>
-          <ToolButton icon={Quote} onClick={() => controller.excerpt()}>
+          <ToolButton
+            icon={Quote}
+            tooltip={t("excerpt")}
+            shortcut={shortcuts ? "Q" : undefined}
+            onClick={() => controller.excerpt()}
+          >
             {t("excerpt")}
           </ToolButton>
           <Divider />
@@ -161,6 +206,8 @@ function ToolButton({
   icon: Icon,
   children,
   label,
+  tooltip,
+  shortcut,
   accent,
   danger,
   onClick,
@@ -168,14 +215,18 @@ function ToolButton({
   icon: typeof Copy;
   children?: React.ReactNode;
   label?: string;
+  tooltip?: string;
+  shortcut?: string;
   accent?: boolean;
   danger?: boolean;
   onClick: () => void;
 }) {
+  const titleBase = label ?? tooltip;
+  const title = titleBase ? (shortcut ? `${titleBase} (${shortcut})` : titleBase) : undefined;
   return (
     <button
       type="button"
-      title={label}
+      title={title}
       aria-label={label}
       onClick={onClick}
       className={cn(

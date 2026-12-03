@@ -5,6 +5,7 @@ import { ControllerContext } from "../content/ui/context";
 import { SelectionToolbar } from "../content/ui/SelectionToolbar";
 import { Panel } from "../content/ui/Panel";
 import { NoteEditor } from "../content/ui/Annotations";
+import { ImageOverlay } from "../content/ui/ImageOverlay";
 import { actionsTranslator } from "../content/actions.i18n";
 import { initialChat, useCompanion } from "../content/state/store";
 import { extensionLocaleSource } from "../shared/i18n";
@@ -25,6 +26,8 @@ const controller = {
   retryConnect: vi.fn(),
   openTau: vi.fn(),
   hideOnSite: vi.fn(),
+  excerptImage: vi.fn(),
+  askImage: vi.fn(),
   chat: { content: () => ({ blocks: [], length: 6100, title: "", url: "" }) },
 } as never;
 
@@ -61,6 +64,59 @@ afterEach(() => {
 });
 
 const rect = { top: 200, left: 100, bottom: 220, right: 300, width: 200, height: 20 };
+
+it("图片胶囊点击后可再次出现，并在换页或图片移除时关闭", async () => {
+  vi.useFakeTimers();
+  const article = document.createElement("article");
+  article.textContent = "正文".repeat(200);
+  const image = document.createElement("img");
+  image.src = "https://images.test/a.png";
+  Object.defineProperties(image, {
+    complete: { value: true },
+    naturalWidth: { value: 400 },
+    naturalHeight: { value: 300 },
+  });
+  image.getBoundingClientRect = () => ({
+    ...rect,
+    width: 400,
+    height: 300,
+    x: 100,
+    y: 200,
+    toJSON: () => ({}),
+  });
+  article.append(image);
+  document.body.append(article);
+  useCompanion.setState({
+    hiddenOnSite: false,
+    muteSelection: false,
+    readingPrefs: { imageHoverPill: true, selectionShortcuts: true },
+  });
+  try {
+    render(<ImageOverlay />);
+    const hover = async () =>
+      act(async () => {
+        image.dispatchEvent(new MouseEvent("pointermove", { bubbles: true }));
+        vi.advanceTimersByTime(270);
+      });
+    await hover();
+    const pill = container.querySelector('[role="toolbar"]');
+    if (!pill) throw new Error("未显示图片胶囊");
+    await act(async () =>
+      pill.dispatchEvent(new MouseEvent("pointerover", { bubbles: true, relatedTarget: image }))
+    );
+    await act(async () => pill.querySelector("button")!.click());
+    await hover();
+    expect(container.querySelector('[role="toolbar"]')).not.toBeNull();
+    await act(async () => useCompanion.setState({ pageUrl: "https://new.test/" }));
+    expect(container.querySelector('[role="toolbar"]')).toBeNull();
+    await hover();
+    await act(async () => image.remove());
+    expect(container.querySelector('[role="toolbar"]')).toBeNull();
+  } finally {
+    article.remove();
+    vi.useRealTimers();
+  }
+});
 
 describe("选区工具条", () => {
   it("没有选区时不渲染；新选区给五色、批注、问 AI、摘录、复制", async () => {
@@ -223,4 +279,92 @@ describe("批注草稿", () => {
     await act(async () => button(actionsTranslator.t("save"))!.click());
     expect((controller as any).saveNoteOf).toHaveBeenCalledExactlyOnceWith(item.id, "未保存的内容");
   });
+});
+
+it("剪藏层中的 Select 先消费 Esc，第二次 Esc 才退出剪藏", async () => {
+  const { Select, PortalScope } = await import("@tau/ui");
+  const { useEscLayer } = await import("../content/ui/context");
+  const close = vi.fn();
+  function ClipLayer() {
+    useEscLayer(true, close);
+    return (
+      <PortalScope>
+        <Select options={[{ value: "root", label: "Root" }]} />
+      </PortalScope>
+    );
+  }
+  const host = document.createElement("tau-companion");
+  document.body.append(host);
+  const shadow = host.attachShadow({ mode: "closed" });
+  const mount = document.createElement("div");
+  shadow.append(mount);
+  const scopedRoot = createRoot(mount);
+  try {
+    await act(async () => scopedRoot.render(<ClipLayer />));
+    const trigger = shadow.querySelector('[role="combobox"]');
+    if (!trigger) throw new Error("missing select trigger");
+    await act(async () =>
+      trigger.dispatchEvent(new MouseEvent("click", { bubbles: true, composed: true }))
+    );
+    await act(async () =>
+      trigger.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+        })
+      )
+    );
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(close).not.toHaveBeenCalled();
+    await act(async () =>
+      trigger.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+        })
+      )
+    );
+    expect(close).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => scopedRoot.unmount());
+    host.remove();
+  }
+});
+
+it("选区模式拦截页面控件激活，退出后完整归还事件", async () => {
+  const { RegionPickerOverlay } = await import("../content/ui/RegionPickerOverlay");
+  const { initialClip } = await import("../content/state/store");
+  const selected = vi.fn(),
+    activated = vi.fn();
+  const pageButton = document.createElement("button");
+  pageButton.addEventListener("mousedown", activated);
+  document.body.append(pageButton);
+  const pickingController = { clip: { selectRegion: selected, cancelPicking: vi.fn() } } as never;
+  try {
+    useCompanion.setState({ clip: { ...initialClip(), picking: true } });
+    await act(async () =>
+      root.render(
+        <ControllerContext.Provider value={pickingController}>
+          <RegionPickerOverlay />
+        </ControllerContext.Provider>
+      )
+    );
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    pageButton.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+    expect(activated).not.toHaveBeenCalled();
+    await act(async () =>
+      pageButton.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    );
+    expect(selected).toHaveBeenCalledWith(pageButton);
+    await act(async () => useCompanion.setState({ clip: initialClip() }));
+    pageButton.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    expect(activated).toHaveBeenCalledTimes(1);
+  } finally {
+    pageButton.remove();
+  }
 });

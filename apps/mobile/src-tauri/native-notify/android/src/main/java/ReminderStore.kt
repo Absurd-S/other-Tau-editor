@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import org.json.JSONArray
@@ -23,10 +24,13 @@ object ReminderStore {
   private const val KEY_SHOWN = "shown"
   private const val KEY_SNOOZE = "snooze_minutes"
   private const val KEY_CHANNELS = "ui_channels"
+  private const val KEY_POMODORO_LIVE_UI = "pomodoro_live_ui"
   private const val SHOWN_LIMIT = 20
   const val CHANNEL_TODO = "tau_todo_reminders"
   const val CHANNEL_EVENT = "tau_event_reminders"
   const val CHANNEL_POMODORO = "tau_pomodoro"
+  /** 进行中番茄的常驻实时横幅渠道（静默但锁屏可见，避免被折叠到静音区） */
+  const val CHANNEL_POMODORO_LIVE = "tau_pomodoro_live"
   /** 不排期、立即发出的通知（反馈回复） */
   const val CHANNEL_INSTANT = "tau_instant"
   const val EXTRA_KEY = "tau_reminder_key"
@@ -66,6 +70,74 @@ object ReminderStore {
     val array = JSONArray()
     entries.values.forEach { array.put(it.toJson()) }
     prefs(context).edit().putString(KEY_ENTRIES, array.toString()).apply()
+  }
+
+  /** 原子取出一条已到点排期，保证 AlarmReceiver 与前台服务到期兜底不会重复弹通知 */
+  @Synchronized
+  fun takeEntry(context: Context, key: String): ReminderEntry? {
+    val map = entries(context)
+    val entry = map.remove(key) ?: return null
+    save(context, map)
+    return entry
+  }
+
+  @Synchronized
+  fun takeDuePomodoroEntries(context: Context, untilMs: Long): List<ReminderEntry> {
+    val map = entries(context)
+    val due = map.values.filter { it.kind == "pomodoro" && it.at <= untilMs }
+    if (due.isEmpty()) return emptyList()
+    due.forEach {
+      map.remove(it.key)
+      disarm(context, it.key)
+    }
+    save(context, map)
+    return due
+  }
+
+  /** 仅替换排期表中的番茄条目，不影响待办与日程提醒 */
+  @Synchronized
+  fun replacePomodoroAlarms(context: Context, alarms: List<PomodoroLiveAlarm>, ui: PomodoroLiveUi) {
+    val map = entries(context)
+    val oldKeys = map.values.filter { it.kind == "pomodoro" }.map { it.key }
+    oldKeys.forEach {
+      map.remove(it)
+      disarm(context, it)
+    }
+    val added = alarms.map { ui.formatAlarmEntry(it) }
+    added.forEach { map[it.key] = it }
+    save(context, map)
+    added.forEach { arm(context, it) }
+  }
+
+  fun savePomodoroLiveUi(context: Context, raw: JSONObject?) {
+    if (raw == null) return
+    val normalized = PomodoroLiveUi.fromJson(raw)
+    prefs(context).edit().putString(KEY_POMODORO_LIVE_UI, normalized.toJson().toString()).apply()
+    ensurePomodoroLiveChannel(context, normalized.channelName, normalized.channelDescription)
+  }
+
+  fun loadPomodoroLiveUi(context: Context): PomodoroLiveUi {
+    val raw = prefs(context).getString(KEY_POMODORO_LIVE_UI, null) ?: return PomodoroLiveUi()
+    return try {
+      PomodoroLiveUi.fromJson(JSONObject(raw))
+    } catch (_: Exception) {
+      PomodoroLiveUi()
+    }
+  }
+
+  fun ensurePomodoroLiveChannel(context: Context, name: String, description: String) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    val manager = context.getSystemService(NotificationManager::class.java)
+    val channel = manager.getNotificationChannel(CHANNEL_POMODORO_LIVE)
+      ?: NotificationChannel(CHANNEL_POMODORO_LIVE, name, NotificationManager.IMPORTANCE_DEFAULT).apply {
+        setSound(null, null)
+        enableVibration(false)
+        setShowBadge(false)
+        lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+      }
+    channel.name = name
+    channel.description = description
+    manager.createNotificationChannel(channel)
   }
 
   /** 已送达的提醒留底（有上限）：通知按钮「稍后」需要原条目，进程可能已被回收 */
@@ -151,11 +223,15 @@ object ReminderStore {
   fun arm(context: Context, entry: ReminderEntry) {
     val manager = context.getSystemService(AlarmManager::class.java)
     val pending = alarmIntent(context, entry.key)
-    if (canExact(context)) manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, entry.at, pending)
+    val exact = canExact(context)
+    if (entry.kind == "pomodoro") NotifyDiagnostics.record(context,
+      "alarm-arm key=${entry.key} at=${entry.at} in_ms=${entry.at - System.currentTimeMillis()} exact=$exact")
+    if (exact) manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, entry.at, pending)
     else manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, entry.at, pending)
   }
 
   fun disarm(context: Context, key: String) {
+    if (key.startsWith("pomodoro:")) NotifyDiagnostics.record(context, "alarm-cancel key=$key")
     context.getSystemService(AlarmManager::class.java).cancel(alarmIntent(context, key))
   }
 
@@ -181,7 +257,7 @@ object ReminderStore {
   private fun launchIntent(context: Context, entry: ReminderEntry, action: String): PendingIntent? =
     launchIntent(context, entry.key, entry.owner, action)
 
-  private fun launchIntent(context: Context, key: String, owner: String, action: String): PendingIntent? {
+  internal fun launchIntent(context: Context, key: String, owner: String, action: String): PendingIntent? {
     val launch = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null
     launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
       .putExtra(EXTRA_KEY, key).putExtra(EXTRA_ACTION, action).putExtra(EXTRA_OWNER, owner)
@@ -224,6 +300,13 @@ object ReminderStore {
       "pomodoro" -> Triple(CHANNEL_POMODORO, "番茄专注", NotificationCompat.CATEGORY_ALARM)
       else -> Triple(CHANNEL_TODO, "待办", NotificationCompat.CATEGORY_REMINDER)
     }
+    val manager = context.getSystemService(NotificationManager::class.java)
+    val channelState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) manager.getNotificationChannel(channel) else null
+    val enabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
+    val power = context.getSystemService(PowerManager::class.java)
+    NotifyDiagnostics.record(context,
+      "notification-post key=${entry.key} at=${entry.at} delay_ms=${System.currentTimeMillis() - entry.at} enabled=$enabled channel=$channel importance=${channelState?.importance} sound=${channelState?.let { it.sound != null }} interruption_filter=${manager.currentInterruptionFilter} idle=${power.isDeviceIdleMode} battery_exempt=${power.isIgnoringBatteryOptimizations(context.packageName)}",
+      if (!enabled || channelState?.importance == NotificationManager.IMPORTANCE_NONE) "warn" else "info")
     val builder = NotificationCompat.Builder(context, channel)
       .setSmallIcon(R.drawable.ic_stat_tau)
       .setContentTitle(entry.title)
@@ -244,8 +327,9 @@ object ReminderStore {
     launchIntent(context, entry, ACTION_TAP)?.let { builder.setContentIntent(it) }
     try {
       NotificationManagerCompat.from(context).notify(notificationId(entry.key), builder.build())
+      NotifyDiagnostics.record(context, "notification-submitted key=${entry.key}")
     } catch (_: SecurityException) {
-      // 用户关掉了通知权限：静默放弃，设置页会提示
+      NotifyDiagnostics.record(context, "notification-denied key=${entry.key}", "warn")
     }
   }
 }

@@ -4,7 +4,11 @@
  * 扩展虽经配对授权，参数仍当不可信输入：只收 http(s) URL，条数与长度有上限，超出整页拒绝。
  */
 
-import { HIGHLIGHT_COLORS, WEB_HIGHLIGHT_HASH } from "@tau/shared/browser-companion";
+import {
+  HIGHLIGHT_COLORS,
+  WEB_HIGHLIGHT_HASH,
+  normalizeWebPageUrl as normalizeSharedWebPageUrl,
+} from "@tau/shared/browser-companion";
 import type { ExcerptAnchor, ExcerptInput } from "./types";
 
 export const WEB_PAGE_LIMITS = {
@@ -15,16 +19,9 @@ export const WEB_PAGE_LIMITS = {
   urlChars: 4000,
 } as const;
 
-/** 页面键：只去掉 #hash，查询参数与大小写原样保留（扩展侧同一规则） */
+/** 页面键：复用共享归一化规则（去 #hash、剥离追踪参数、参数字典序稳定排列） */
 export function normalizeWebPageUrl(url: string): string | null {
-  if (typeof url !== "string" || url.length > WEB_PAGE_LIMITS.urlChars) return null;
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-  } catch {
-    return null;
-  }
-  return url.split("#")[0];
+  return normalizeSharedWebPageUrl(url, WEB_PAGE_LIMITS.urlChars);
 }
 
 /** 网页摘录打开时带上标注 id，伴读扩展据此滚到那条标注 */
@@ -87,14 +84,15 @@ export function parseWebPagePayload(raw: unknown): WebPageExcerpts {
     const id = str(item.id, "id", 100);
     if (!id) throw new Error("标注 id 不能为空");
     const quote = str(item.text, "text", WEB_PAGE_LIMITS.quoteChars).trim();
-    if (!quote) continue;
+    const note = item.note == null ? "" : str(item.note, "note", WEB_PAGE_LIMITS.noteChars).trim();
+    if (!quote && !note) continue;
     if (!(HIGHLIGHT_COLORS as readonly unknown[]).includes(item.color)) {
       throw new Error("标注颜色无效");
     }
     inputs.push({
       externalId: id,
       quote,
-      note: item.note == null ? "" : str(item.note, "note", WEB_PAGE_LIMITS.noteChars).trim(),
+      note,
       location: "",
       url: webExcerptUrl(url, id),
       anchor: parseAnchor(item.anchor),

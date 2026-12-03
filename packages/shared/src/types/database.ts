@@ -57,25 +57,39 @@ export interface DatabaseDataChange {
 // ============ View Types ============
 
 /**
- * 数据表视图类型：内置四值为 BUILT_IN_VIEW_TYPES（"table" / "gallery" / "calendar" / "kanban"）；
+ * 数据表视图类型：内置六值为 BUILT_IN_VIEW_TYPES（"table" / "gallery" / "calendar" / "kanban" / "timeline" / "chart"）；
  * 扩展贡献的视图要求带命名空间（如 "acme.timeline"，含 "."），以免与内置及其它扩展冲突。
  * 持久化列 data_table_views.type 为 TEXT，不约束取值。
  */
 export type DataTableViewType = string;
 
 /** 内置视图类型（顺序即创建弹窗与类型下拉的展示顺序） */
-export const BUILT_IN_VIEW_TYPES = ["table", "gallery", "calendar", "kanban"] as const;
+export const BUILT_IN_VIEW_TYPES = [
+  "table",
+  "gallery",
+  "calendar",
+  "kanban",
+  "timeline",
+  "chart",
+] as const;
 
 export interface GalleryViewConfig {
   coverType: "detail" | "image";
   coverImageColumnId?: string;
 }
 
+export type CalendarViewMode = "month" | "week";
+
 export interface CalendarViewConfig {
   dateColumnId?: string;
+  mode?: CalendarViewMode;
+  /** 周起始日：1 为周一（默认），0 为周日 */
+  weekStartsOn?: 0 | 1;
 }
 
 export type KanbanCardTemplate = "compact" | "task" | "detail";
+
+export type KanbanDateBucketMode = "smart" | "day" | "week" | "month";
 
 export interface KanbanCardDisplayConfig {
   template?: KanbanCardTemplate;
@@ -88,6 +102,91 @@ export interface KanbanViewConfig {
   groupColumnId: string;
   columnOrder?: string[];
   cardDisplay?: KanbanCardDisplayConfig;
+  /** 日期列分组时的时间分桶模式（默认 smart：已逾期 / 本周内 / 下周及以后 / 无日期） */
+  dateBucketMode?: KanbanDateBucketMode;
+  /** 可选次级分组（泳道）列 id */
+  swimlaneColumnId?: string;
+  /** 是否隐藏没有卡片的空列 */
+  hideEmptyColumns?: boolean;
+}
+
+export type TimelineZoom = "day" | "week" | "month" | "quarter";
+
+export interface TimelineViewConfig {
+  startDateColumnId?: string;
+  endDateColumnId?: string;
+  colorColumnId?: string;
+  zoom?: TimelineZoom;
+  showSidebar?: boolean;
+}
+
+export type ChartViewKind =
+  | "bar"
+  | "line"
+  | "combo"
+  | "donut"
+  | "scatter"
+  | "radar"
+  | "funnel"
+  | "treemap"
+  | "heatmap"
+  | "kpi";
+
+export type ChartDateBucket = "day" | "week" | "month" | "quarter" | "year";
+
+export type ChartAggOp = "count" | "sum" | "avg" | "min" | "max" | "median";
+
+export type ChartSortMode = "desc" | "asc" | "label";
+
+export interface ChartViewConfig {
+  kind?: ChartViewKind;
+  dimensionColumnId?: string;
+  scatterXColumnId?: string;
+  scatterYColumnId?: string;
+  heatmapDateColumnId?: string;
+  dateBucket?: ChartDateBucket;
+  agg?: ChartAggOp;
+  valueColumnId?: string;
+  splitColumnId?: string;
+  secondaryValueColumnId?: string;
+  sizeColumnId?: string;
+  sort?: ChartSortMode;
+  horizontal?: boolean;
+  stacked?: boolean;
+  area?: boolean;
+  solidPie?: boolean;
+  showLabels?: boolean;
+  showReferenceLine?: boolean;
+  heatmapWeeks?: number;
+  kpiTarget?: number;
+  configCollapsed?: boolean;
+}
+
+export type TableRowHeight = "compact" | "medium" | "tall";
+
+export type TableHighlightColor = "red" | "amber" | "green" | "blue" | "purple" | "muted";
+
+export type TableHighlightScope = "row" | "cell";
+
+export interface TableHighlightRule {
+  id: string;
+  enabled: boolean;
+  scope: TableHighlightScope;
+  fieldId: string | null;
+  operator: string | null;
+  value: CellValue | null;
+  color: TableHighlightColor;
+}
+
+export interface TableViewOptions {
+  /** 已折叠的分组键 */
+  collapsedGroups?: string[];
+  /** 行高与自动换行档位：compact 40px / medium 60px / tall 96px */
+  rowHeight?: TableRowHeight;
+  /** 冻结左侧前 N 个可见数据列（0–3；> 0 时序号列同步固定） */
+  frozenColumnCount?: number;
+  /** 条件高亮规则列表 */
+  highlightRules?: TableHighlightRule[];
 }
 
 export interface TableViewConfig {
@@ -154,6 +253,30 @@ export type FormulaValueType = "number" | "text" | "boolean" | "date";
 export type FormulaBinaryOp = "+" | "-" | "*" | "/";
 export type FormulaCompareOp = ">" | ">=" | "<" | "<=" | "==" | "!=" | "contains";
 
+export type FormulaFn =
+  | "today"
+  | "now"
+  | "dateDiff"
+  | "dateAdd"
+  | "formatDate"
+  | "year"
+  | "month"
+  | "day"
+  | "round"
+  | "floor"
+  | "ceil"
+  | "abs"
+  | "min"
+  | "max"
+  | "length"
+  | "trim"
+  | "replace"
+  | "lower"
+  | "upper"
+  | "coalesce"
+  | "toNumber"
+  | "toText";
+
 /**
  * 受限表达式树：只在存储与校验层使用，不向用户展示。
  * column 只出现在单行公式里，aggregate 只出现在表尾组合表达式里。
@@ -168,7 +291,8 @@ export type FormulaExpr =
   | { kind: "not"; operand: FormulaExpr }
   | { kind: "if"; test: FormulaExpr; then: FormulaExpr; else: FormulaExpr }
   | { kind: "concat"; parts: FormulaExpr[] }
-  | { kind: "empty"; operand: FormulaExpr };
+  | { kind: "empty"; operand: FormulaExpr }
+  | { kind: "call"; fn: FormulaFn; args: FormulaExpr[] };
 
 /** 公式列的 ColumnDef.config；output 由校验推导后写入 */
 export interface FormulaColumnConfig {

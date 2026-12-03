@@ -1,3 +1,4 @@
+import { libraryExecution } from "../../services/library-storage/host";
 /**
  * 浏览器伴读（主进程）：扩展经 `ws://127.0.0.1:24678/browser` 直连本模块。
  *
@@ -17,6 +18,8 @@ import log from "electron-log";
 import WebSocket, { WebSocketServer } from "ws";
 import {
   BROWSER_COMPANION_PATH,
+  COMPANION_CAPABILITIES,
+  COMPANION_MAX_FRAME_BYTES,
   COMPANION_METHODS,
   HANDSHAKE_TIMEOUT_MS,
   METHOD_SCOPES,
@@ -54,18 +57,40 @@ import { dismissNotification, routeNotification } from "../../windows/notificati
 import { notificationT } from "../notification-locale";
 import type { BrowserCompanionSnapshot, PairPrompt } from "@/types/browser-companion";
 import { BrowserClientStore } from "../../services/browser-clients";
-import { CompanionPeer, MAX_FRAME_BYTES } from "./peer";
+import { CompanionPeer } from "./peer";
 import { isClientId, isExtensionOrigin, PairingGate } from "./pairing-gate";
 import { createCompanionRunDriver } from "./run-driver";
 import {
+  annotationToCard,
+  assertAnnotationCardOpen,
+  getNoteContext,
   listAnnotations,
   listLibraryFeed,
+  listLibraryNotes,
   listLibraryPages,
   listLibrarySites,
   renameLibraryPage,
   saveNote,
   syncAnnotations,
 } from "./library";
+import {
+  importPdf,
+  importVideo,
+  inspectPdf,
+  inspectVideo,
+  openPdf,
+  openPlugins,
+  openVideoNote,
+} from "./handoff";
+import { batchImportToNotebook, listNotebooks } from "./notebook-batch";
+import { handoffNavigation } from "./handoff-navigation";
+import { ClipRendererBridge } from "./clip";
+import {
+  validateClipOpenParams,
+  validateClipStartParams,
+  validateClipUploadImageParams,
+} from "./clip-input";
+import type { ClipEventNotification } from "@tau/shared/browser-companion";
 
 /** 同时在等用户裁决的配对请求上限（防弹窗轰炸） */
 const MAX_PENDING_PAIRS = 3;
@@ -115,6 +140,7 @@ class BrowserCompanionModule {
   private readonly connections = new Set<Connection>();
   private readonly pending = new Map<string, PendingPair>();
   private readonly runs = new Map<string, Connection>();
+  private readonly clipBridge = new ClipRendererBridge();
   private registry!: BrowserRunRegistry;
   private appearance: AppearanceData = { theme: "paper", mode: "light" };
   private appearanceGeneration = 0;
@@ -149,7 +175,7 @@ class BrowserCompanionModule {
         connection?.peer.notify(COMPANION_METHODS.runEvent, data);
       }
     );
-    this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: COMPANION_MAX_FRAME_BYTES });
     serverModule.registerUpgradeRoute(BROWSER_COMPANION_PATH, (request, socket, head) =>
       this.handleUpgrade(request, socket, head)
     );
@@ -256,7 +282,13 @@ class BrowserCompanionModule {
     connection.scopes = new Set(scopes);
     connection.peer.setHandler((method, params) => this.dispatch(connection, method, params));
     this.broadcastChanged();
-    return { scopes, appVersion: app.getVersion(), appearance: this.appearance };
+    return {
+      scopes,
+      appVersion: app.getVersion(),
+      appearance: this.appearance,
+      methods: Object.keys(METHOD_SCOPES),
+      capabilities: [...COMPANION_CAPABILITIES],
+    };
   }
 
   private async requestPair(connection: Connection, value: Record<string, unknown>) {
@@ -373,6 +405,8 @@ class BrowserCompanionModule {
   // ———————— 已授权连接的方法 ————————
 
   private dispatch(connection: Connection, method: string, params: unknown): unknown {
+    const owner = connection.clientId;
+    if (!owner) throw new Error("尚未完成授权");
     const scope = METHOD_SCOPES[method];
     if (!scope) throw new Error(`未知方法：${method}`);
     if (!connection.scopes.has(scope)) throw new Error("没有这项权限，请在 Tau 设置中开启");
@@ -477,6 +511,8 @@ class BrowserCompanionModule {
         return listAnnotations(value.url);
       case COMPANION_METHODS.annotationsSync:
         return syncAnnotations(params);
+      case COMPANION_METHODS.annotationsToCard:
+        return annotationToCard(params);
       case COMPANION_METHODS.libraryPages:
         return listLibraryPages(params);
       case COMPANION_METHODS.librarySites:
@@ -485,16 +521,59 @@ class BrowserCompanionModule {
         return listLibraryFeed(params);
       case COMPANION_METHODS.libraryRename:
         return renameLibraryPage(params);
+      case COMPANION_METHODS.libraryNotes:
+        return listLibraryNotes();
       case COMPANION_METHODS.noteSave:
         return saveNote(params);
+      case COMPANION_METHODS.noteContext:
+        return getNoteContext(params);
       case COMPANION_METHODS.noteOpen: {
         const cardId = Number(value.cardId);
         if (!Number.isSafeInteger(cardId) || cardId <= 0) throw new Error("卡片无效");
+        if (value.connectionId !== undefined) assertAnnotationCardOpen(cardId, value.connectionId);
         showOrCreateMainWindow();
         const [win] = getMainWindows();
         win?.webContents.send("browser-companion:open-card", cardId);
         return { ok: true };
       }
+      case COMPANION_METHODS.clipTargets:
+        return this.clipBridge.targets(params, owner);
+      case COMPANION_METHODS.clipUploadImage:
+        return this.clipBridge.uploadImage(validateClipUploadImageParams(params), owner);
+      case COMPANION_METHODS.clipStart: {
+        const validated = validateClipStartParams(params);
+        return this.clipBridge.startClip(validated, owner, event => {
+          for (const active of this.connections)
+            if (active.clientId === owner && !active.peer.isClosed)
+              active.peer.notify(COMPANION_METHODS.clipEvent, event);
+        });
+      }
+      case COMPANION_METHODS.clipOpen: {
+        const target = validateClipOpenParams(params);
+        this.clipBridge.assertOpen(target, owner);
+        showOrCreateMainWindow();
+        const [win] = getMainWindows();
+        win?.webContents.send("browser-companion:open-clip", target);
+        return { ok: true };
+      }
+      case COMPANION_METHODS.pdfInspect:
+        return inspectPdf(params);
+      case COMPANION_METHODS.pdfImport:
+        return importPdf(params);
+      case COMPANION_METHODS.pdfOpen:
+        return openPdf(params);
+      case COMPANION_METHODS.videoInspect:
+        return inspectVideo(params);
+      case COMPANION_METHODS.videoImport:
+        return importVideo(params);
+      case COMPANION_METHODS.videoOpen:
+        return openVideoNote(params);
+      case COMPANION_METHODS.pluginsOpen:
+        return openPlugins(params);
+      case COMPANION_METHODS.notebookList:
+        return listNotebooks();
+      case COMPANION_METHODS.notebookBatchImport:
+        return batchImportToNotebook(params);
       default:
         throw new Error(`未知方法：${method}`);
     }
@@ -569,6 +648,17 @@ class BrowserCompanionModule {
   }
 
   private registerIpc(): void {
+    ipcMain.handle("browser-companion:pending-handoffs", event => {
+      fromMainWindow(event);
+      const [win] = getMainWindows();
+      return win?.webContents === event.sender ? handoffNavigation.pending() : [];
+    });
+    ipcMain.handle("browser-companion:ack-handoff", (event, id: string) => {
+      fromMainWindow(event);
+      const [win] = getMainWindows();
+      if (win?.webContents === event.sender && typeof id === "string")
+        handoffNavigation.acknowledge(id);
+    });
     ipcMain.handle("browser-companion:snapshot", event => {
       fromMainWindow(event);
       return this.snapshot();
@@ -634,6 +724,66 @@ class BrowserCompanionModule {
       fromMainWindow(event);
       await this.store.setAcceptNew(accept === true);
       this.broadcastChanged();
+    });
+    ipcMain.handle(
+      "browser-companion:clip-prepare",
+      async (event, input: { taskId: string; noteNodes: unknown; noteTitle?: string }) => {
+        fromMainWindow(event);
+        if (event.senderFrame !== event.sender.mainFrame) throw new Error("无效剪藏来源");
+        const task = this.clipBridge.task(input.taskId, event.sender.id);
+        const { prepareClipTask } = await import("./clip-save");
+        return libraryExecution.run(task.context.databaseName, task.context.locationId, () =>
+          prepareClipTask(task, input.noteNodes, input.noteTitle)
+        );
+      }
+    );
+    ipcMain.handle(
+      "browser-companion:clip-save",
+      async (event, input: { taskId: string; nodes: unknown; markdown: unknown }) => {
+        fromMainWindow(event);
+        if (event.senderFrame !== event.sender.mainFrame) throw new Error("无效剪藏来源");
+        const task = this.clipBridge.task(input.taskId, event.sender.id);
+        const { saveClipTask } = await import("./clip-save");
+        const archive = await libraryExecution.run(
+          task.context.databaseName,
+          task.context.locationId,
+          () => saveClipTask(task, input.nodes, input.markdown)
+        );
+        this.clipBridge.complete(task, archive);
+        return { archive, webClipId: task.webClipId, contentId: task.contentId };
+      }
+    );
+    ipcMain.on(
+      "browser-bridge:clip-result",
+      (event, payload: { requestId: string; result?: unknown; error?: string }) => {
+        const win = BrowserWindow.fromWebContents(event.sender);
+        if (!win || !isMainWindow(win) || event.senderFrame !== event.sender.mainFrame) return;
+        if (
+          !payload ||
+          typeof payload.requestId !== "string" ||
+          (payload.error !== undefined && typeof payload.error !== "string")
+        )
+          return;
+        this.clipBridge.resolveResult(
+          payload.requestId,
+          payload.result,
+          payload.error,
+          event.sender.id
+        );
+      }
+    );
+    ipcMain.on("browser-bridge:clip-event", (event, payload: ClipEventNotification) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (!win || !isMainWindow(win)) return;
+      if (event.senderFrame !== event.sender.mainFrame) return;
+      if (
+        !payload ||
+        typeof payload.taskId !== "string" ||
+        typeof payload.url !== "string" ||
+        !["progress", "error"].includes(payload.type)
+      )
+        return;
+      this.clipBridge.emitEvent(payload, event.sender.id);
     });
     // 主题只在渲染端：主窗口上报，转给所有已授权连接
     ipcMain.on("browser-companion:appearance", (event, appearance: AppearanceData) => {

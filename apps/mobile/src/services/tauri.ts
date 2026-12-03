@@ -24,6 +24,7 @@ import type {
   CardsOverviewResponse,
   UnifiedSearchResponse,
   CollaborationBinding,
+  DatabaseItem,
   DatabaseListResponse,
   DiaryEntry,
   HomeStats,
@@ -240,6 +241,14 @@ export function listDatabases() {
 /** 当前激活数据库文件大小（字节，含 WAL/SHM） */
 export function getActiveDatabaseSize() {
   return trackedInvoke<number>("get_active_database_size");
+}
+
+export function createDatabase(name: string, adopt: (result: DatabaseItem) => void) {
+  return replaceLocalLibrary(activeDatabase(), async () => {
+    const result = await trackedInvoke<DatabaseItem>("create_database", { name }, true);
+    adopt(result);
+    return result;
+  });
 }
 
 export function setActiveDatabase(name: string, adopt: (result: ActiveDatabaseResponse) => void) {
@@ -579,6 +588,8 @@ export function entityRefsPending(limit: number) {
 }
 
 export function entityRefsApply(payload: {
+  database: string;
+  generation: string;
   applied: Array<{
     contentId: number;
     updateTime: number;
@@ -901,9 +912,32 @@ export function pomodoroDeletePreset(id: number) {
   return trackedInvoke<number>("pomodoro_delete_preset", { payload: { id } });
 }
 
+export interface PomodoroLiveSnapshot {
+  sessionId: number;
+  owner: string;
+  presetName: string;
+  status: "running" | "paused" | "waiting";
+  mode: "countdown" | "countup";
+  phase: "focus" | "break" | "long-break";
+  waitingNext?: "focus" | "break" | "long-break";
+  round?: number;
+  rounds?: number;
+  elapsedMs: number;
+  remainMs?: number;
+  targetAt?: number;
+  syncedAt: number;
+}
+
 /** 读取活动会话；循环会话里已经到点的阶段会先结算（到点的专注随之落库） */
 export function pomodoroGetActiveSession() {
   return trackedInvoke<PomodoroSession | null>("pomodoro_get_active_session", {
+    timeZone: localTimeZone(),
+  });
+}
+
+/** 读取进行中番茄的实时横幅快照（含预设名与系统计时器基准时刻） */
+export function pomodoroGetLiveSnapshot() {
+  return trackedInvoke<PomodoroLiveSnapshot | null>("pomodoro_get_live_snapshot", {
     timeZone: localTimeZone(),
   });
 }
@@ -1076,8 +1110,10 @@ export function resourceSyncRefresh() {
   return trackedInvoke<ResourceSyncStatusFile | null>("resource_sync_refresh");
 }
 
-export function resourceSyncStart() {
-  return trackedInvoke<ResourceSyncActionResponse>("resource_sync_start");
+export function resourceSyncStart(options?: import("../types").ResourceSyncStartOptions) {
+  return options
+    ? trackedInvoke<ResourceSyncActionResponse>("resource_sync_start", { options })
+    : trackedInvoke<ResourceSyncActionResponse>("resource_sync_start");
 }
 
 export function resourceSyncRetryFailed() {
@@ -1094,6 +1130,72 @@ export function resourceSyncGetProgress() {
 
 export function resourceSyncGetStatus() {
   return trackedInvoke<ResourceSyncStatusFile | null>("resource_sync_get_status");
+}
+
+export function resourceSyncScanLocalLarge(thresholdMb?: number) {
+  return trackedInvoke<import("../types").LocalLargeScanResult>(
+    "resource_sync_scan_local_large",
+    thresholdMb !== undefined ? { thresholdMb } : undefined
+  );
+}
+
+export function resourceSyncPlan(thresholdMb?: number) {
+  return trackedInvoke<import("../types").ResourceSyncPlan>(
+    "resource_sync_plan",
+    thresholdMb !== undefined ? { thresholdMb } : undefined
+  );
+}
+
+export function resourceSyncDownloadFile(fileName: string) {
+  return trackedInvoke<ResourceSyncActionResponse>("resource_sync_download_file", { fileName });
+}
+
+export function resourceSyncBlacklistList() {
+  return trackedInvoke<import("../types").ResourceSyncBlacklistItem[]>(
+    "resource_sync_blacklist_list"
+  );
+}
+
+export function resourceSyncBlacklistAdd(fileNames: string[]) {
+  return trackedInvoke<import("../types").ResourceSyncBlacklistItem[]>(
+    "resource_sync_blacklist_add",
+    { fileNames }
+  );
+}
+
+export function resourceSyncBlacklistRemove(fileNames: string[]) {
+  return trackedInvoke<import("../types").ResourceSyncBlacklistItem[]>(
+    "resource_sync_blacklist_remove",
+    { fileNames }
+  );
+}
+
+export function resourceSyncSkipDownloadsList() {
+  return trackedInvoke<import("../types").LocalSkipDownloadItem[]>(
+    "resource_sync_skip_downloads_list"
+  );
+}
+
+export function resourceSyncSkipDownloadsAdd(
+  items: Array<{ fileName: string; fileSize?: number | null }>
+) {
+  return trackedInvoke<import("../types").LocalSkipDownloadItem[]>(
+    "resource_sync_skip_downloads_add",
+    { items }
+  );
+}
+
+export function resourceSyncSkipDownloadsRemove(fileNames: string[]) {
+  return trackedInvoke<import("../types").LocalSkipDownloadItem[]>(
+    "resource_sync_skip_downloads_remove",
+    { fileNames }
+  );
+}
+
+export function resourceSyncInspectFile(fileName: string) {
+  return trackedInvoke<import("../types").MissingResourceInfo>("resource_sync_inspect_file", {
+    fileName,
+  });
 }
 
 // Android 保留字符串 IPC，每次只编码当前块，文件大小不受 IPC 消息大小约束。

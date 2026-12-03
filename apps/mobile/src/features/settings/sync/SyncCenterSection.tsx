@@ -1,12 +1,17 @@
-// 同步中心：状态卡回答「数据库同步了没」，拇指区一个主按钮（同步数据库后顺带同步资源文件），
-// 服务 / 数据库 / 资源文件 / 整库覆盖下沉为普通行。资源文件跟随同一个同步服务。
+// 同步中心：统一一个主按钮完成数据库、对话与资源文件同步，首次遇超限大文件先弹轻量确认表；
+// 下方提供启动静默检查开关、大文件阈值、跳过名单一键恢复及整库覆盖入口。
 
 import { formatDatabaseSyncStatus } from "@tau/shared/sync-progress";
+import {
+  LARGE_FILE_THRESHOLD_PRESETS_MB,
+  normalizeLargeFileThresholdMB,
+} from "@tau/shared/sync-large-files";
 import { syncTranslator, syncCount, useSyncI18n, syncDisplayContext } from "./i18n";
 import { formatRelativeTime } from "../storage/format";
 import { storageDisplayContext } from "../storage/i18n";
-import { useEffect, useState } from "react";
-import { ProgressStatus } from "@tau/ui";
+import { formatSyncFileSize } from "./format";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ProgressStatus, Switch } from "@tau/ui";
 import {
   ChevronRight,
   CircleCheck,
@@ -20,15 +25,22 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import type {
+  LargeFileCandidate,
+  LocalSkipDownloadItem,
   ResourceSyncActionResponse,
+  ResourceSyncBlacklistItem,
   ResourceSyncProgress,
+  ResourceSyncStartOptions,
   ResourceSyncStatusFile,
   SettingCompat,
   SyncActionResponse,
   SyncProgress,
   SyncVersionResponse,
 } from "../../../types";
+import * as tauri from "../../../services/tauri";
+import { waitForMobilePluginReady } from "../../../app/plugins/content";
 import { GroupLabel } from "../../../components/GroupLabel";
+import { databaseDisplayName } from "../../../services/database-name";
 import { toast } from "../../../components/toast";
 import { useNavigator, usePageLifecycle } from "../../../router";
 import type { SettingModuleKey } from "../components/types";
@@ -42,6 +54,7 @@ import { PairLibrarySection } from "./PairLibrarySection";
 import { AutomaticSyncSection } from "./AutomaticSyncSection";
 import { useAutomaticSync } from "./useAutomaticSync";
 import { useMobilePlugins } from "../../../app/plugins/context";
+import { LargeFileConfirmSheet, type MobileLargeFileDecision } from "./LargeFileConfirmSheet";
 
 export type SyncCenterProps = {
   setting: SettingCompat | null;
@@ -55,8 +68,17 @@ export type SyncCenterProps = {
   resourceProgress: ResourceSyncProgress | null;
   resourceStatusFile: ResourceSyncStatusFile | null;
   onResourceSyncRefresh: () => Promise<void>;
-  onResourceSyncStart: () => Promise<ResourceSyncActionResponse>;
+  onResourceSyncStart: (options?: ResourceSyncStartOptions) => Promise<ResourceSyncActionResponse>;
+  onUpdateSetting?: (
+    updater: (prev: SettingCompat) => SettingCompat,
+    options?: { persist?: boolean }
+  ) => void;
   onOpenModule: (module: SettingModuleKey) => void;
+};
+
+type PendingLargePrompt = {
+  mode: "upload" | "download-resources";
+  files: LargeFileCandidate[];
 };
 
 const BADGE_TONE = {
@@ -124,7 +146,7 @@ function SyncHero(props: {
           <span>
             {syncTranslator.t("hero.remoteVersion", { version: props.versions.remoteVersion })}
           </span>
-          <span className="truncate">{props.versions.databaseName}</span>
+          <span className="truncate">{databaseDisplayName(props.versions.databaseName)}</span>
         </p>
       )}
     </section>
@@ -184,6 +206,12 @@ export function SyncCenterSection(props: SyncCenterProps) {
   const [checking, setChecking] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [failure, setFailure] = useState<SyncFailure | null>(null);
+  const [largePrompt, setLargePrompt] = useState<PendingLargePrompt | null>(null);
+  const [uploadBlacklist, setUploadBlacklist] = useState<ResourceSyncBlacklistItem[]>([]);
+  const [localSkipDownloads, setLocalSkipDownloads] = useState<LocalSkipDownloadItem[]>([]);
+  const [restoringName, setRestoringName] = useState<string | null>(null);
+  const pendingPlan = useRef<AbortController | null>(null);
+  useEffect(() => () => pendingPlan.current?.abort(), []);
   const errorMessage = failure ? syncFailureText(failure) : null;
 
   const providers = useSyncProviders();
@@ -191,12 +219,28 @@ export function SyncCenterSection(props: SyncCenterProps) {
   const configured = Boolean(props.setting && provider?.isConfigured(props.setting));
   const syncing = props.isSyncing || submitting;
   const busy = syncing || checking;
+  const thresholdMB = normalizeLargeFileThresholdMB(props.setting?.sync.largeFileThresholdMB);
+  const checkUpdateOnLaunch = props.setting?.sync.checkUpdateOnLaunch !== false;
+
+  const loadExclusions = useCallback(async () => {
+    try {
+      const [bl, dl] = await Promise.all([
+        tauri.resourceSyncBlacklistList().catch(() => []),
+        tauri.resourceSyncSkipDownloadsList().catch(() => []),
+      ]);
+      if (Array.isArray(bl)) setUploadBlacklist(bl);
+      if (Array.isArray(dl)) setLocalSkipDownloads(dl);
+    } catch {
+      // 测试或旧环境缺少命令时忽略
+    }
+  }, []);
 
   const check = async (options?: { silent?: boolean }) => {
     if (!configured || busy || automatic.blocked) return;
     setChecking(true);
     // 资源账本与数据库版本并行刷新；资源侧失败只影响那一行的徽标，不打断数据库检查
     void props.onResourceSyncRefresh().catch(() => undefined);
+    void loadExclusions();
     try {
       await props.onCheckVersions();
       setFailure(null);
@@ -232,34 +276,27 @@ export function SyncCenterSection(props: SyncCenterProps) {
     syncDisplayContext()
   );
 
-  const runPrimary = async () => {
-    if (automatic.blocked || busy) return;
-    if (hero.primaryAction === "check") {
-      await check();
-      return;
-    }
+  const startResourcesSafely = (approvedLargeFiles?: string[]) => {
+    if (automatic.blocked) return;
+    const startOptions = { approvedLargeFiles, largeFileThresholdMb: thresholdMB };
+    void props.onResourceSyncStart(startOptions).catch(error => {
+      toast({
+        type: "warning",
+        text: syncTranslator.t("feedback.resourceStartFailed", {
+          reason: syncFailureText({ cause: error, fallback: "error.retry" }),
+        }),
+      });
+    });
+  };
+
+  const executeUploadFlow = async (approvedLargeFiles?: string[]) => {
+    if (automatic.blocked) return;
     setSubmitting(true);
     try {
-      let direction = hero.primaryAction;
-      if (direction === "smart") {
-        const latest = await props.onCheckVersions();
-        direction = latest.localVersion >= latest.remoteVersion ? "upload" : "download";
-      }
-      if (direction === "upload") await props.onSyncUpload();
-      else await props.onSyncDownload();
+      await props.onSyncUpload();
       setFailure(null);
-      toast.success(
-        syncTranslator.t(direction === "upload" ? "feedback.uploaded" : "feedback.downloadComplete")
-      );
-      // 数据库完成后顺带同步资源文件；它在后台跑，失败会体现在「资源文件」行上
-      void props.onResourceSyncStart().catch(error => {
-        toast({
-          type: "warning",
-          text: syncTranslator.t("feedback.resourceStartFailed", {
-            reason: syncFailureText({ cause: error, fallback: "error.retry" }),
-          }),
-        });
-      });
+      toast.success(syncTranslator.t("feedback.uploaded"));
+      startResourcesSafely(approvedLargeFiles);
     } catch (error) {
       const nextFailure: SyncFailure = { cause: error, fallback: "error.sync" };
       const message = syncFailureText(nextFailure);
@@ -267,6 +304,168 @@ export function SyncCenterSection(props: SyncCenterProps) {
       toast.error(message);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const executeDownloadFlow = async () => {
+    if (automatic.blocked) return;
+    setSubmitting(true);
+    try {
+      await props.onSyncDownload();
+      setFailure(null);
+      toast.success(syncTranslator.t("feedback.downloadComplete"));
+      // 拉取数据库后再规划远端新增大文件，避免先弹窗却没拿到新引用列表
+      const controller = new AbortController();
+      pendingPlan.current = controller;
+      try {
+        await waitForMobilePluginReady(controller.signal, props.activeDatabase ?? undefined);
+        const plan = await tauri.resourceSyncPlan(thresholdMB);
+        if (controller.signal.aborted) return;
+        if (plan && plan.largePending.length > 0) {
+          setLargePrompt({ mode: "download-resources", files: plan.largePending });
+          return;
+        }
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setFailure({ cause: error, fallback: "error.retry" });
+        toast({
+          type: "warning",
+          text: syncTranslator.t("feedback.resourceStartFailed", {
+            reason: syncFailureText({ cause: error, fallback: "error.retry" }),
+          }),
+        });
+        return;
+      } finally {
+        if (pendingPlan.current === controller) pendingPlan.current = null;
+      }
+      startResourcesSafely();
+    } catch (error) {
+      const nextFailure: SyncFailure = { cause: error, fallback: "error.sync" };
+      const message = syncFailureText(nextFailure);
+      setFailure(nextFailure);
+      toast.error(message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const runPrimary = async () => {
+    if (automatic.blocked || busy) return;
+    if (hero.primaryAction === "check") {
+      await check();
+      return;
+    }
+    let direction = hero.primaryAction;
+    if (direction === "smart") {
+      setSubmitting(true);
+      try {
+        const latest = await props.onCheckVersions();
+        direction = latest.localVersion >= latest.remoteVersion ? "upload" : "download";
+      } catch (error) {
+        const nextFailure: SyncFailure = { cause: error, fallback: "error.sync" };
+        setFailure(nextFailure);
+        toast.error(syncFailureText(nextFailure));
+        setSubmitting(false);
+        return;
+      }
+      setSubmitting(false);
+    }
+
+    if (direction === "upload") {
+      try {
+        const scan = await tauri.resourceSyncScanLocalLarge(thresholdMB);
+        if (scan && scan.largePending.length > 0) {
+          setLargePrompt({ mode: "upload", files: scan.largePending });
+          return;
+        }
+      } catch {
+        // 本地快扫不可用时直接走上传
+      }
+      await executeUploadFlow();
+      return;
+    }
+    await executeDownloadFlow();
+  };
+
+  const handleLargeDecision = async (decision: MobileLargeFileDecision) => {
+    const prompt = largePrompt;
+    setLargePrompt(null);
+    if (!prompt) return;
+    if (decision.rememberSkipped) {
+      try {
+        if (decision.skippedUploadNames.length > 0) {
+          const nextBl = await tauri.resourceSyncBlacklistAdd(decision.skippedUploadNames);
+          setUploadBlacklist(nextBl);
+        }
+        if (decision.skippedDownloadItems.length > 0) {
+          const nextDl = await tauri.resourceSyncSkipDownloadsAdd(decision.skippedDownloadItems);
+          setLocalSkipDownloads(nextDl);
+        }
+      } catch {
+        // 忽略写入异常，仍按本次选择继续同步
+      }
+    }
+    if (prompt.mode === "upload") {
+      await executeUploadFlow(decision.approvedNames);
+      return;
+    }
+    startResourcesSafely(decision.approvedNames);
+  };
+
+  const updateSyncField = (patch: Partial<SettingCompat["sync"]>) => {
+    props.onUpdateSetting?.(
+      prev => ({
+        ...prev,
+        sync: { ...prev.sync, ...patch },
+      }),
+      { persist: true }
+    );
+  };
+
+  const excludedRows = useMemo(() => {
+    const uploadSet = new Set(uploadBlacklist.map(item => item.fileName));
+    const list: Array<{
+      key: string;
+      fileName: string;
+      scope: "upload" | "download";
+      fileSize?: number | null;
+    }> = uploadBlacklist.map(item => ({
+      key: `upload:${item.fileName}`,
+      fileName: item.fileName,
+      scope: "upload",
+    }));
+    for (const item of localSkipDownloads) {
+      if (uploadSet.has(item.fileName)) continue;
+      list.push({
+        key: `download:${item.fileName}`,
+        fileName: item.fileName,
+        scope: "download",
+        fileSize: item.fileSize,
+      });
+    }
+    return list;
+  }, [uploadBlacklist, localSkipDownloads]);
+
+  const handleRestore = async (fileName: string, scope: "upload" | "download") => {
+    if (restoringName) return;
+    setRestoringName(fileName);
+    try {
+      if (scope === "upload") {
+        setUploadBlacklist(await tauri.resourceSyncBlacklistRemove([fileName]));
+        toast.success(syncTranslator.t("exclude.restored", { name: fileName }));
+        startResourcesSafely([fileName]);
+      } else {
+        setLocalSkipDownloads(await tauri.resourceSyncSkipDownloadsRemove([fileName]));
+        const result = await tauri.resourceSyncDownloadFile(fileName);
+        if (!result.ok) {
+          toast.error(result.message);
+        } else {
+          toast.success(syncTranslator.t("exclude.restored", { name: fileName }));
+          void props.onResourceSyncRefresh().catch(() => undefined);
+        }
+      }
+    } finally {
+      setRestoringName(null);
     }
   };
 
@@ -291,11 +490,26 @@ export function SyncCenterSection(props: SyncCenterProps) {
   if (!props.setting) {
     return null;
   }
+  const databaseRow = (
+    <GroupRow onClick={() => props.onOpenModule("databases")} disabled={syncing}>
+      <span className="bg-tag-3-soft text-tag-3 grid h-[34px] w-[34px] shrink-0 place-items-center rounded-xl">
+        <Database size={17} strokeWidth={1.9} aria-hidden="true" />
+      </span>
+      <span className="text-ink-1 text-tau-body min-w-0 flex-1 font-medium">
+        {syncTranslator.t("database")}
+      </span>
+      <span className="text-ink-3 text-tau-meta max-w-[45%] truncate">
+        {databaseDisplayName(props.activeDatabase)}
+      </span>
+      <ChevronRight size={16} className="text-ink-3" aria-hidden="true" />
+    </GroupRow>
+  );
   if (!provider || !configured) {
     return (
       <div className="page-enter">
         {automaticSection}
         <FirstRunView setting={props.setting} onOpenProvider={openProvider} />
+        <GroupCard>{databaseRow}</GroupCard>
       </div>
     );
   }
@@ -376,18 +590,7 @@ export function SyncCenterSection(props: SyncCenterProps) {
 
       <GroupLabel>{syncTranslator.t("contents")}</GroupLabel>
       <GroupCard>
-        <GroupRow onClick={() => props.onOpenModule("databases")} disabled={syncing}>
-          <span className="bg-tag-3-soft text-tag-3 grid h-[34px] w-[34px] shrink-0 place-items-center rounded-xl">
-            <Database size={17} strokeWidth={1.9} aria-hidden="true" />
-          </span>
-          <span className="text-ink-1 text-tau-body min-w-0 flex-1 font-medium">
-            {syncTranslator.t("database")}
-          </span>
-          <span className="text-ink-3 text-tau-meta max-w-[45%] truncate">
-            {props.activeDatabase}
-          </span>
-          <ChevronRight size={16} className="text-ink-3" aria-hidden="true" />
-        </GroupRow>
+        {databaseRow}
         {!automatic.blocked && (
           <GroupRow onClick={() => props.onOpenModule("sync-status-resource")}>
             <span className="bg-tag-4-soft text-tag-4 grid h-[34px] w-[34px] shrink-0 place-items-center rounded-xl">
@@ -420,6 +623,92 @@ export function SyncCenterSection(props: SyncCenterProps) {
 
       {!automatic.blocked && (
         <>
+          {props.onUpdateSetting && (
+            <>
+              <GroupLabel>{syncTranslator.t("rules.title")}</GroupLabel>
+              <GroupCard>
+                <div className="flex items-center justify-between gap-3 px-4 py-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-ink-1 text-tau-body font-medium">
+                      {syncTranslator.t("rules.launchCheck")}
+                    </div>
+                    <div className="text-ink-3 text-tau-sm">
+                      {syncTranslator.t("rules.launchCheckHint")}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={checkUpdateOnLaunch}
+                    onCheckedChange={checked => updateSyncField({ checkUpdateOnLaunch: checked })}
+                    aria-label={syncTranslator.t("rules.launchCheck")}
+                  />
+                </div>
+                <div className="border-line-2 border-t px-4 py-3">
+                  <div className="text-ink-1 text-tau-body font-medium">
+                    {syncTranslator.t("rules.threshold")}
+                  </div>
+                  <div className="text-ink-3 text-tau-sm mb-2.5">
+                    {syncTranslator.t("rules.thresholdHint")}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {LARGE_FILE_THRESHOLD_PRESETS_MB.map(preset => {
+                      const active = thresholdMB === preset;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => updateSyncField({ largeFileThresholdMB: preset })}
+                          className={`text-tau-sm h-7 rounded-full px-3 transition-colors ${
+                            active
+                              ? "bg-accent-soft text-accent-text font-semibold"
+                              : "bg-page text-ink-2"
+                          }`}
+                        >
+                          {preset === 0 ? syncTranslator.t("rules.unlimited") : `${preset} MB`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </GroupCard>
+            </>
+          )}
+
+          {excludedRows.length > 0 && (
+            <>
+              <GroupLabel>{syncTranslator.t("exclude.title")}</GroupLabel>
+              <GroupCard>
+                {excludedRows.map(row => (
+                  <div
+                    key={row.key}
+                    className="border-line-2 flex items-center gap-3 border-t px-4 py-3 first:border-t-0"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-ink-1 text-tau-body truncate font-medium">
+                        {row.fileName}
+                      </div>
+                      <div className="text-ink-3 text-tau-sm truncate">
+                        {row.fileSize
+                          ? `${formatSyncFileSize(row.fileSize, syncDisplayContext().locale)} · `
+                          : ""}
+                        {row.scope === "upload"
+                          ? syncTranslator.t("exclude.scopeUpload")
+                          : syncTranslator.t("exclude.scopeDownload")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={restoringName === row.fileName}
+                      onClick={() => void handleRestore(row.fileName, row.scope)}
+                      className="bg-page text-accent-text text-tau-sm h-8 shrink-0 rounded-full px-3 font-semibold disabled:opacity-50"
+                    >
+                      {syncTranslator.t("exclude.restore")}
+                    </button>
+                  </div>
+                ))}
+              </GroupCard>
+            </>
+          )}
+
           <GroupLabel>{syncTranslator.t("more")}</GroupLabel>
           <GroupCard>
             <GroupRow onClick={() => props.onOpenModule("sync-overwrite")} disabled={syncing}>
@@ -432,6 +721,14 @@ export function SyncCenterSection(props: SyncCenterProps) {
               <ChevronRight size={16} className="text-ink-3" aria-hidden="true" />
             </GroupRow>
           </GroupCard>
+
+          <LargeFileConfirmSheet
+            open={largePrompt !== null}
+            thresholdMB={thresholdMB}
+            files={largePrompt?.files ?? []}
+            onCancel={() => setLargePrompt(null)}
+            onConfirm={decision => void handleLargeDecision(decision)}
+          />
         </>
       )}
     </div>

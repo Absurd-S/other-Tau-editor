@@ -1,10 +1,13 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownUp,
+  Eye,
   Filter,
+  Highlighter,
   Layers,
   MoreHorizontal,
   Plus,
+  Rows3,
   Search,
   SlidersHorizontal,
   Table2,
@@ -14,13 +17,18 @@ import { useMemoizedFn } from "ahooks";
 import { useDrag, useDrop } from "react-dnd";
 import { cn, Menu, Popover, Tooltip } from "@tau/ui";
 import { EditText, EditTextHandle } from "@tau/ui";
-import { DatabaseView, type DatabaseToolbarOptions } from "./types";
+import { DatabaseView, type DatabaseToolbarOptions, type TableViewOptions } from "./types";
 import { useDatabaseStore } from "./hooks";
 import GroupPanel from "./GroupPanel";
 import SortPanel from "./SortPanel";
 import PluginManager from "./PluginManager";
 import FilterPanel from "./FilterPanel";
+import FieldsPanel, { countHiddenViewColumns } from "./FieldsPanel";
+import TableLayoutPanel from "./TableLayoutPanel";
+import HighlightRulesPanel from "./HighlightRulesPanel";
 import { countFilterConditions } from "./core/filterTree";
+import { readTableViewOptions } from "./core/tableHighlight";
+import { getViewOptions } from "./core/viewOptions";
 import ViewTypeSelectModal from "./ViewTypeSelectModal";
 import ViewEditPanel from "./ViewEditPanel";
 import { DatabaseViewType } from "./types";
@@ -53,12 +61,16 @@ interface ViewTabsProps {
   theme: "light" | "dark";
   /** 铺在页面纸上：左右内距对齐纸内其它行（px-8） */
   bare?: boolean;
+  readonly?: boolean;
+  allowViewEditing?: boolean;
+  allowAddColumn?: boolean;
   toolbar?: DatabaseToolbarOptions;
   /** 工具栏最右的「⋯」：导入、导出与复制视图 */
   dataMenu?: React.ReactNode;
 }
 
 interface ViewTabItemProps {
+  canEditView: boolean;
   view: DatabaseView;
   index: number;
   isActive: boolean;
@@ -87,6 +99,7 @@ const ViewTabItem: React.FC<ViewTabItemProps> = memo(
     index,
     isActive,
     isEditing,
+    canEditView,
     allowDelete,
     columns,
     pluginManager,
@@ -176,7 +189,7 @@ const ViewTabItem: React.FC<ViewTabItemProps> = memo(
         onClick={() => onActivate(view.id)}
         onDoubleClick={event => {
           event.stopPropagation();
-          if (!isEditing) {
+          if (canEditView && !isEditing) {
             onStartEdit(view.id, view.name);
           }
         }}
@@ -195,37 +208,39 @@ const ViewTabItem: React.FC<ViewTabItemProps> = memo(
           onPressEnter={commitChange}
           isSlateEditor={true}
         />
-        <Menu
-          trigger={
-            <button
-              ref={moreButtonRef}
-              type="button"
-              title={t("view.tabActions")}
-              className={cn(
-                "text-ink-3 hover:bg-hover hover:text-ink-1 -mr-1 grid size-[22px] place-items-center rounded-[6px] opacity-0 transition-opacity",
-                "focus-visible:opacity-100 group-hover/tab:opacity-100 aria-expanded:opacity-100"
-              )}
-              onClick={e => e.stopPropagation()}
-            >
-              <MoreHorizontal className="size-4" strokeWidth={1.75} />
-            </button>
-          }
-        >
-          <Menu.Item onSelect={handleEditClick}>{t("common.edit")}</Menu.Item>
-          {allowDelete && (
-            <Menu.Item
-              danger
-              onSelect={() => {
-                onDelete?.(view.id);
-              }}
-            >
-              {t("common.delete")}
-            </Menu.Item>
-          )}
-        </Menu>
+        {canEditView && (
+          <Menu
+            trigger={
+              <button
+                ref={moreButtonRef}
+                type="button"
+                title={t("view.tabActions")}
+                className={cn(
+                  "text-ink-3 hover:bg-hover hover:text-ink-1 -mr-1 grid size-[22px] place-items-center rounded-[6px] opacity-0 transition-opacity",
+                  "focus-visible:opacity-100 group-hover/tab:opacity-100 aria-expanded:opacity-100"
+                )}
+                onClick={e => e.stopPropagation()}
+              >
+                <MoreHorizontal className="size-4" strokeWidth={1.75} />
+              </button>
+            }
+          >
+            <Menu.Item onSelect={handleEditClick}>{t("common.edit")}</Menu.Item>
+            {allowDelete && (
+              <Menu.Item
+                danger
+                onSelect={() => {
+                  onDelete?.(view.id);
+                }}
+              >
+                {t("common.delete")}
+              </Menu.Item>
+            )}
+          </Menu>
+        )}
         <Popover
           anchor={moreButtonRef.current}
-          open={showEditPopover}
+          open={canEditView && showEditPopover}
           onOpenChange={setShowEditPopover}
           placement="bottom-end"
           arrow={false}
@@ -377,6 +392,9 @@ const ViewTabs: React.FC<ViewTabsProps> = memo(
     onReorderViews,
     theme,
     bare = false,
+    readonly = false,
+    allowViewEditing = false,
+    allowAddColumn = true,
     toolbar,
     dataMenu,
   }) => {
@@ -387,9 +405,16 @@ const ViewTabs: React.FC<ViewTabsProps> = memo(
       viewConfig,
       setGroupBy,
       columns,
+      visibleColumnCount,
+      related,
       setSorts,
       setFilters,
+      setViewOptions,
       setActiveViewId,
+      toggleColumnHidden,
+      setHiddenColumnIds,
+      reorderColumn,
+      requestColumnAction,
       searchKeyword,
       setQuery,
     } = useDatabaseStore(state => ({
@@ -398,15 +423,25 @@ const ViewTabs: React.FC<ViewTabsProps> = memo(
       viewConfig: state.viewConfig,
       setGroupBy: state.setGroupBy,
       columns: state.columns,
+      visibleColumnCount: state.projection.columnIds.length,
+      related: state.related,
       setSorts: state.setSorts,
       setFilters: state.setFilters,
+      setViewOptions: state.setViewOptions,
       setActiveViewId: state.setActiveViewId,
+      toggleColumnHidden: state.toggleColumnHidden,
+      setHiddenColumnIds: state.setHiddenColumnIds,
+      reorderColumn: state.reorderColumn,
+      requestColumnAction: state.requestColumnAction,
       searchKeyword: state.query.text,
       setQuery: state.setQuery,
     }));
     const [showGrouping, setShowGrouping] = useState(false);
     const [showSorting, setShowSorting] = useState(false);
     const [showFilter, setShowFilter] = useState(false);
+    const [showFields, setShowFields] = useState(false);
+    const [showTableLayout, setShowTableLayout] = useState(false);
+    const [showHighlight, setShowHighlight] = useState(false);
     const [showViewTypeSelect, setShowViewTypeSelect] = useState(false);
 
     // 切换视图时清空搜索词并收起搜索框（不跨视图保留）
@@ -415,26 +450,62 @@ const ViewTabs: React.FC<ViewTabsProps> = memo(
       if (previousViewIdRef.current !== activeViewId) {
         previousViewIdRef.current = activeViewId;
         if (searchKeyword !== "") setQuery({ text: "" });
+        setShowFields(false);
+        setShowTableLayout(false);
+        setShowHighlight(false);
       }
     }, [activeViewId, searchKeyword, setQuery]);
 
     const filterButtonRef = useRef<HTMLButtonElement>(null);
     const sortButtonRef = useRef<HTMLButtonElement>(null);
     const groupButtonRef = useRef<HTMLButtonElement>(null);
+    const fieldsButtonRef = useRef<HTMLButtonElement>(null);
+    const layoutButtonRef = useRef<HTMLButtonElement>(null);
+    const highlightButtonRef = useRef<HTMLButtonElement>(null);
     const mergedButtonRef = useRef<HTMLButtonElement>(null);
-    // 视图栏窄时筛选 / 排序 / 分组并成一个按钮，面板锚到实际点击的那个按钮
+    // 视图栏窄时筛选 / 排序 / 分组 / 字段 / 行高 / 高亮并成一个按钮，面板锚到实际点击的那个按钮
     const [panelAnchor, setPanelAnchor] = useState<HTMLElement | null>(null);
     const openPanel = (anchor: HTMLElement | null, open: (value: boolean) => void) => {
       setPanelAnchor(anchor);
       open(true);
     };
 
+    const activeView = views.find(view => view.id === activeViewId);
+    const isTableView = !activeView || activeView.type === "table";
+    const canGroup = viewRegistry.get(activeView?.type ?? "table")?.grouping === undefined;
+    const canEditView = !readonly || allowViewEditing;
+    const showFieldsTool = isTableView && canEditView && columns.length > 0;
+    const showTableTools = isTableView && canEditView && columns.length > 0;
+    const hiddenColumnCount = useMemo(
+      () => (showFieldsTool ? countHiddenViewColumns(columns, viewConfig.hiddenColumnIds) : 0),
+      [showFieldsTool, columns, viewConfig.hiddenColumnIds]
+    );
+    const tableOptions = useMemo(() => readTableViewOptions(viewConfig), [viewConfig]);
+    const frozenColumnCount = Math.min(tableOptions.frozenColumnCount, visibleColumnCount);
+    const layoutActive =
+      showTableTools && (tableOptions.rowHeight !== "compact" || frozenColumnCount > 0);
+    const activeHighlightCount = useMemo(
+      () => (showTableTools ? tableOptions.highlightRules.filter(rule => rule.enabled).length : 0),
+      [showTableTools, tableOptions.highlightRules]
+    );
+
+    const updateTableOptions = useMemoizedFn((patch: Partial<TableViewOptions>) => {
+      const existing = getViewOptions<TableViewOptions>(viewConfig, "table") ?? {};
+      setViewOptions("table", { ...existing, ...patch });
+    });
+
     const filterCount = useMemo(
       () => countFilterConditions(viewConfig.filters),
       [viewConfig.filters]
     );
     const sortCount = viewConfig.sorts?.length ?? 0;
-    const mergedCount = filterCount + sortCount + (viewConfig.groupBy !== null ? 1 : 0);
+    const mergedCount =
+      filterCount +
+      sortCount +
+      (canGroup && viewConfig.groupBy !== null ? 1 : 0) +
+      (hiddenColumnCount > 0 ? 1 : 0) +
+      (layoutActive ? 1 : 0) +
+      activeHighlightCount;
 
     const orderedIds = useMemo(() => views.map(view => view.id), [views]);
     const orderedIdsRef = useRef<number[]>(orderedIds);
@@ -457,7 +528,7 @@ const ViewTabs: React.FC<ViewTabsProps> = memo(
     });
 
     const handleDelete = useMemoizedFn((viewId: number) => {
-      if (!onDeleteView) return;
+      if (!canEditView || !onDeleteView) return;
       if (editingId === viewId) {
         stopEditing();
       }
@@ -469,7 +540,7 @@ const ViewTabs: React.FC<ViewTabsProps> = memo(
     });
 
     const handleCommit = useMemoizedFn(async (viewId: number, value: string, fallback: string) => {
-      if (editingId !== viewId) return;
+      if (!canEditView || editingId !== viewId) return;
       const trimmed = value.trim();
       if (!trimmed) {
         stopEditing();
@@ -492,7 +563,7 @@ const ViewTabs: React.FC<ViewTabsProps> = memo(
     });
 
     const handleReorder = useMemoizedFn((nextOrderedIds: number[]) => {
-      if (!onReorderViews) return;
+      if (!canEditView || !onReorderViews) return;
       const serialized = JSON.stringify(nextOrderedIds);
       if (serialized === previousOrderRef.current) return;
       previousOrderRef.current = serialized;
@@ -502,6 +573,7 @@ const ViewTabs: React.FC<ViewTabsProps> = memo(
 
     const handleCreateView = useMemoizedFn(
       (type: DatabaseViewType, name: string, columnId?: string) => {
+        if (!canEditView) return;
         onCreateView?.(type, name, columnId);
         setShowViewTypeSelect(false);
       }
@@ -509,7 +581,7 @@ const ViewTabs: React.FC<ViewTabsProps> = memo(
 
     const handleUpdateView = useMemoizedFn(
       async (viewId: number, name: string, type: DatabaseViewType, viewOptions?: unknown) => {
-        if (!onUpdateView) return;
+        if (!canEditView || !onUpdateView) return;
         await onUpdateView(viewId, {
           name,
           type,
@@ -535,7 +607,8 @@ const ViewTabs: React.FC<ViewTabsProps> = memo(
               view={view}
               index={index}
               isActive={view.id === activeViewId}
-              isEditing={editingId === view.id}
+              canEditView={canEditView}
+              isEditing={canEditView && editingId === view.id}
               allowDelete={views.length > 1}
               columns={columns}
               pluginManager={pluginManager}
@@ -549,146 +622,328 @@ const ViewTabs: React.FC<ViewTabsProps> = memo(
               onUpdateView={handleUpdateView}
             />
           ))}
-          <Tooltip content={t("view.newView")}>
-            <button
-              type="button"
-              className="text-ink-3 hover:bg-hover hover:text-ink-1 ease-tau-out -ml-2 grid size-6 shrink-0 place-items-center rounded-[6px] transition-colors duration-[160ms]"
-              onClick={() => setShowViewTypeSelect(true)}
-            >
-              <Plus className="size-4" strokeWidth={1.75} />
-            </button>
-          </Tooltip>
+          {canEditView && (
+            <Tooltip content={t("view.newView")}>
+              <button
+                type="button"
+                className="text-ink-3 hover:bg-hover hover:text-ink-1 ease-tau-out -ml-2 grid size-6 shrink-0 place-items-center rounded-[6px] transition-colors duration-[160ms]"
+                onClick={() => setShowViewTypeSelect(true)}
+              >
+                <Plus className="size-4" strokeWidth={1.75} />
+              </button>
+            </Tooltip>
+          )}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
           {toolbar?.extra}
           <CollapsibleSearch value={searchKeyword} onChange={text => setQuery({ text })} />
-          <ToolbarPill
-            active={filterCount > 0}
-            count={filterCount}
-            label={t("view.filter")}
-            icon={Filter}
-            buttonRef={filterButtonRef}
-            className="hidden @min-[720px]/db-toolbar:flex"
-            onClick={() =>
-              showFilter ? setShowFilter(false) : openPanel(filterButtonRef.current, setShowFilter)
-            }
-          />
-          <Popover
-            anchor={panelAnchor}
-            open={showFilter}
-            onOpenChange={setShowFilter}
-            placement="bottom-end"
-            arrow={false}
-            className="max-w-[420px]"
-          >
-            <FilterPanel
-              columns={columns}
-              filters={viewConfig.filters ?? null}
-              pluginManager={pluginManager}
-              onChange={nextFilters => setFilters(nextFilters)}
-              onClose={() => setShowFilter(false)}
-              theme={theme}
-            />
-          </Popover>
-          <ToolbarPill
-            active={sortCount > 0}
-            count={sortCount}
-            label={t("view.sort")}
-            icon={ArrowDownUp}
-            buttonRef={sortButtonRef}
-            className="hidden @min-[720px]/db-toolbar:flex"
-            onClick={() =>
-              showSorting ? setShowSorting(false) : openPanel(sortButtonRef.current, setShowSorting)
-            }
-          />
-          <Popover
-            anchor={panelAnchor}
-            open={showSorting}
-            onOpenChange={setShowSorting}
-            placement="bottom-end"
-            arrow={false}
-          >
-            <SortPanel
-              pluginManager={pluginManager}
-              columns={columns}
-              sorts={viewConfig.sorts ?? []}
-              onChange={nextSorts => setSorts(nextSorts)}
-              onClose={() => setShowSorting(false)}
-            />
-          </Popover>
-          <ToolbarPill
-            active={viewConfig.groupBy !== null}
-            label={t("view.group")}
-            icon={Layers}
-            buttonRef={groupButtonRef}
-            className="hidden @min-[720px]/db-toolbar:flex"
-            onClick={() =>
-              showGrouping
-                ? setShowGrouping(false)
-                : openPanel(groupButtonRef.current, setShowGrouping)
-            }
-          />
-          <Menu
-            align="end"
-            trigger={
-              <button
-                ref={mergedButtonRef}
-                type="button"
-                aria-label={t("view.mergedLabelAria")}
-                className={cn(
-                  "ease-tau-out flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] px-2.5 whitespace-nowrap transition-[background-color,color] duration-[160ms] @min-[720px]/db-toolbar:hidden",
-                  mergedCount > 0
-                    ? "bg-accent-soft text-accent-text"
-                    : "text-ink-3 hover:bg-hover hover:text-ink-1 active:bg-press"
-                )}
+          {canEditView && (
+            <>
+              <ToolbarPill
+                active={filterCount > 0}
+                count={filterCount}
+                label={t("view.filter")}
+                icon={Filter}
+                buttonRef={filterButtonRef}
+                className="hidden @min-[720px]/db-toolbar:flex"
+                onClick={() =>
+                  showFilter
+                    ? setShowFilter(false)
+                    : openPanel(filterButtonRef.current, setShowFilter)
+                }
+              />
+              <Popover
+                anchor={panelAnchor}
+                open={showFilter}
+                onOpenChange={setShowFilter}
+                placement="bottom-end"
+                arrow={false}
+                className="max-w-[472px]"
               >
-                <SlidersHorizontal className="size-[13px]" strokeWidth={1.75} />
-                <span className="text-tau-meta">{t("view.mergedLabel")}</span>
-                {mergedCount > 0 && (
-                  <span className="text-[10.5px] font-bold tabular-nums">{mergedCount}</span>
-                )}
-              </button>
-            }
-          >
-            {(
-              [
-                ["filter", Filter, filterCount, setShowFilter],
-                ["sort", ArrowDownUp, sortCount, setShowSorting],
-                ["group", Layers, viewConfig.groupBy !== null ? 1 : 0, setShowGrouping],
-              ] as const
-            ).map(([id, Icon, count, open]) => (
-              <Menu.Item
-                key={id}
-                icon={<Icon />}
-                kbd={count ? String(count) : undefined}
-                // 等菜单关闭、焦点归还后再开面板，免得面板被同一次点击判定为外部点击而关掉
-                onSelect={() =>
-                  requestAnimationFrame(() => openPanel(mergedButtonRef.current, open))
+                <FilterPanel
+                  columns={columns}
+                  related={related}
+                  filters={viewConfig.filters ?? null}
+                  pluginManager={pluginManager}
+                  onChange={nextFilters => setFilters(nextFilters)}
+                  onClose={() => setShowFilter(false)}
+                  theme={theme}
+                />
+              </Popover>
+              <ToolbarPill
+                active={sortCount > 0}
+                count={sortCount}
+                label={t("view.sort")}
+                icon={ArrowDownUp}
+                buttonRef={sortButtonRef}
+                className="hidden @min-[720px]/db-toolbar:flex"
+                onClick={() =>
+                  showSorting
+                    ? setShowSorting(false)
+                    : openPanel(sortButtonRef.current, setShowSorting)
+                }
+              />
+              <Popover
+                anchor={panelAnchor}
+                open={showSorting}
+                onOpenChange={setShowSorting}
+                placement="bottom-end"
+                arrow={false}
+              >
+                <SortPanel
+                  pluginManager={pluginManager}
+                  columns={columns}
+                  sorts={viewConfig.sorts ?? []}
+                  onChange={nextSorts => setSorts(nextSorts)}
+                  onClose={() => setShowSorting(false)}
+                />
+              </Popover>
+              {canGroup && (
+                <ToolbarPill
+                  active={viewConfig.groupBy !== null}
+                  label={t("view.group")}
+                  icon={Layers}
+                  buttonRef={groupButtonRef}
+                  className="hidden @min-[720px]/db-toolbar:flex"
+                  onClick={() =>
+                    showGrouping
+                      ? setShowGrouping(false)
+                      : openPanel(groupButtonRef.current, setShowGrouping)
+                  }
+                />
+              )}
+              {showFieldsTool && (
+                <ToolbarPill
+                  active={hiddenColumnCount > 0}
+                  count={hiddenColumnCount}
+                  label={t("view.fields")}
+                  icon={Eye}
+                  buttonRef={fieldsButtonRef}
+                  className="hidden @min-[720px]/db-toolbar:flex"
+                  onClick={() =>
+                    showFields
+                      ? setShowFields(false)
+                      : openPanel(fieldsButtonRef.current, setShowFields)
+                  }
+                />
+              )}
+              {showTableTools && (
+                <>
+                  <ToolbarPill
+                    active={layoutActive}
+                    count={frozenColumnCount > 0 ? frozenColumnCount : undefined}
+                    label={t("table.layout.trigger")}
+                    icon={Rows3}
+                    buttonRef={layoutButtonRef}
+                    className="hidden @min-[720px]/db-toolbar:flex"
+                    onClick={() =>
+                      showTableLayout
+                        ? setShowTableLayout(false)
+                        : openPanel(layoutButtonRef.current, setShowTableLayout)
+                    }
+                  />
+                  <ToolbarPill
+                    active={activeHighlightCount > 0}
+                    count={activeHighlightCount}
+                    label={t("table.highlight.trigger")}
+                    icon={Highlighter}
+                    buttonRef={highlightButtonRef}
+                    className="hidden @min-[720px]/db-toolbar:flex"
+                    onClick={() =>
+                      showHighlight
+                        ? setShowHighlight(false)
+                        : openPanel(highlightButtonRef.current, setShowHighlight)
+                    }
+                  />
+                </>
+              )}
+              <Menu
+                align="end"
+                trigger={
+                  <button
+                    ref={mergedButtonRef}
+                    type="button"
+                    aria-label={t("view.mergedLabelAria")}
+                    className={cn(
+                      "ease-tau-out flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] px-2.5 whitespace-nowrap transition-[background-color,color] duration-[160ms] @min-[720px]/db-toolbar:hidden",
+                      mergedCount > 0
+                        ? "bg-accent-soft text-accent-text"
+                        : "text-ink-3 hover:bg-hover hover:text-ink-1 active:bg-press"
+                    )}
+                  >
+                    <SlidersHorizontal className="size-[13px]" strokeWidth={1.75} />
+                    <span className="text-tau-meta">{t("view.mergedLabel")}</span>
+                    {mergedCount > 0 && (
+                      <span className="text-[10.5px] font-bold tabular-nums">{mergedCount}</span>
+                    )}
+                  </button>
                 }
               >
-                {t(`view.${id}` as const)}
-              </Menu.Item>
-            ))}
-          </Menu>
-          <Popover
-            anchor={panelAnchor}
-            open={showGrouping}
-            onOpenChange={setShowGrouping}
-            placement="bottom-end"
-            arrow={false}
-          >
-            <GroupPanel
-              pluginManager={pluginManager}
-              columns={columns}
-              config={viewConfig.groupBy ?? null}
-              onClose={() => setShowGrouping(false)}
-              onSubmit={groupBy => setGroupBy(groupBy)}
-            />
-          </Popover>
+                {(
+                  [
+                    ["filter", Filter, filterCount, setShowFilter],
+                    ["sort", ArrowDownUp, sortCount, setShowSorting],
+                    ["group", Layers, viewConfig.groupBy !== null ? 1 : 0, setShowGrouping],
+                  ] as const
+                )
+                  .filter(([id]) => id !== "group" || canGroup)
+                  .map(([id, Icon, count, open]) => (
+                    <Menu.Item
+                      key={id}
+                      icon={<Icon />}
+                      kbd={count ? String(count) : undefined}
+                      // 等菜单关闭、焦点归还后再开面板，免得面板被同一次点击判定为外部点击而关掉
+                      onSelect={() =>
+                        requestAnimationFrame(() => openPanel(mergedButtonRef.current, open))
+                      }
+                    >
+                      {t(`view.${id}` as const)}
+                    </Menu.Item>
+                  ))}
+                {showFieldsTool && (
+                  <>
+                    <Menu.Separator />
+                    <Menu.Item
+                      icon={<Eye />}
+                      kbd={hiddenColumnCount ? String(hiddenColumnCount) : undefined}
+                      onSelect={() =>
+                        requestAnimationFrame(() =>
+                          openPanel(mergedButtonRef.current, setShowFields)
+                        )
+                      }
+                    >
+                      {t("view.fields")}
+                    </Menu.Item>
+                  </>
+                )}
+                {showTableTools && (
+                  <>
+                    <Menu.Item
+                      icon={<Rows3 />}
+                      kbd={
+                        frozenColumnCount > 0
+                          ? String(frozenColumnCount)
+                          : tableOptions.rowHeight !== "compact"
+                            ? t(`table.rowHeight.${tableOptions.rowHeight}` as const)
+                            : undefined
+                      }
+                      onSelect={() =>
+                        requestAnimationFrame(() =>
+                          openPanel(mergedButtonRef.current, setShowTableLayout)
+                        )
+                      }
+                    >
+                      {t("table.layout.trigger")}
+                    </Menu.Item>
+                    <Menu.Item
+                      icon={<Highlighter />}
+                      kbd={activeHighlightCount ? String(activeHighlightCount) : undefined}
+                      onSelect={() =>
+                        requestAnimationFrame(() =>
+                          openPanel(mergedButtonRef.current, setShowHighlight)
+                        )
+                      }
+                    >
+                      {t("table.highlight.trigger")}
+                    </Menu.Item>
+                  </>
+                )}
+              </Menu>
+              <Popover
+                anchor={panelAnchor}
+                open={canGroup && showGrouping}
+                onOpenChange={setShowGrouping}
+                placement="bottom-end"
+                arrow={false}
+              >
+                <GroupPanel
+                  pluginManager={pluginManager}
+                  columns={columns}
+                  config={viewConfig.groupBy ?? null}
+                  onClose={() => setShowGrouping(false)}
+                  onSubmit={groupBy => setGroupBy(groupBy)}
+                />
+              </Popover>
+              {showFieldsTool && (
+                <Popover
+                  anchor={panelAnchor}
+                  open={showFields}
+                  onOpenChange={setShowFields}
+                  placement="bottom-end"
+                  arrow={false}
+                >
+                  <FieldsPanel
+                    columns={columns}
+                    viewConfig={viewConfig}
+                    pluginManager={pluginManager}
+                    readonly={readonly}
+                    allowAddColumn={allowAddColumn}
+                    onToggleHidden={toggleColumnHidden}
+                    onSetHiddenColumnIds={setHiddenColumnIds}
+                    onReorderColumn={reorderColumn}
+                    onEditColumn={
+                      readonly
+                        ? undefined
+                        : columnId => {
+                            setShowFields(false);
+                            requestColumnAction({ kind: "edit", columnId });
+                          }
+                    }
+                    onAddColumn={
+                      !readonly && allowAddColumn
+                        ? () => {
+                            setShowFields(false);
+                            requestColumnAction({ kind: "create" });
+                          }
+                        : undefined
+                    }
+                  />
+                </Popover>
+              )}
+              {showTableTools && (
+                <>
+                  <Popover
+                    anchor={panelAnchor}
+                    open={showTableLayout}
+                    onOpenChange={setShowTableLayout}
+                    placement="bottom-end"
+                    arrow={false}
+                  >
+                    <TableLayoutPanel
+                      rowHeight={tableOptions.rowHeight}
+                      frozenColumnCount={frozenColumnCount}
+                      visibleColumnCount={visibleColumnCount}
+                      onRowHeightChange={rowHeight => updateTableOptions({ rowHeight })}
+                      onFrozenColumnCountChange={frozenColumnCount =>
+                        updateTableOptions({ frozenColumnCount })
+                      }
+                    />
+                  </Popover>
+                  <Popover
+                    anchor={panelAnchor}
+                    open={showHighlight}
+                    onOpenChange={setShowHighlight}
+                    placement="bottom-end"
+                    arrow={false}
+                    className="max-w-[544px]"
+                  >
+                    <HighlightRulesPanel
+                      columns={columns}
+                      related={related}
+                      rules={tableOptions.highlightRules}
+                      pluginManager={pluginManager}
+                      onChange={highlightRules => updateTableOptions({ highlightRules })}
+                      theme={theme}
+                    />
+                  </Popover>
+                </>
+              )}
+            </>
+          )}
           {dataMenu}
         </div>
         <ViewTypeSelectModal
-          open={showViewTypeSelect}
+          open={canEditView && showViewTypeSelect}
           onCancel={() => setShowViewTypeSelect(false)}
           onConfirm={handleCreateView}
           columns={columns}

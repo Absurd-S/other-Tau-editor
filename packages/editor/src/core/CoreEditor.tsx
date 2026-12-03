@@ -2,6 +2,7 @@ import { bindEditorI18n } from "../i18n-runtime";
 import { EditorText, useEditorI18nRuntime } from "../i18n";
 import { IEditorTextFields } from "../../source-contracts";
 import { createLocalTextFields } from "./kit/localTextFields";
+import { withParagraphBodyInsertion } from "./utils/insertElement";
 import { bindElementDefinitions } from "./api/elementVersions";
 import {
   useCallback,
@@ -157,6 +158,10 @@ const EDITABLE_CLASS = [
 const EMPTY_EDITOR_CONTENT: Descendant[] = [
   { type: "paragraph", children: [{ type: "formatted", text: "" }] },
 ];
+
+// slate-react 在空文档带 placeholder 时会注入行内 minHeight（单行高）覆盖 className 的 min-h-*；
+// 未显式指定 style.minHeight 时显式置 undefined，交由 CSS 控制以免输入首字时高度跳变。
+const DEFAULT_EDITABLE_STYLE: CSSProperties = { minHeight: undefined };
 
 let editorInstanceCounter = 0;
 
@@ -344,6 +349,7 @@ const Index = memo(
       initializeSubmissionScope(slateEditor);
       const definitions = assembly.extensions.flatMap(extension => extension.elements ?? []);
       bindElementDefinitions(slateEditor, definitions);
+      withParagraphBodyInsertion(slateEditor);
       const localFields = initialBinding
         ? undefined
         : createLocalTextFields(slateEditor, definitions);
@@ -623,6 +629,16 @@ const Index = memo(
       onInit && onInit(editor, instance.initialValue);
     }, [editor, instance, onInit]);
 
+    const editableStyle = useMemo<CSSProperties>(
+      () =>
+        props.style === undefined
+          ? DEFAULT_EDITABLE_STYLE
+          : props.style.minHeight !== undefined
+            ? props.style
+            : { ...props.style, minHeight: undefined },
+      [props.style]
+    );
+
     const content = (
       <EditorThemeScope service={registry?.tryGet(IThemeService)}>
         {scope => (
@@ -660,7 +676,7 @@ const Index = memo(
                     props.ariaLabelledBy ?? (usesDefaultLabel ? defaultLabelId : undefined)
                   }
                   className={cn(EDITABLE_CLASS, focusMode && FOCUS_MODE_CLASS, props.className)}
-                  style={props.style}
+                  style={editableStyle}
                   readOnly={readonly}
                   renderElement={renderElement}
                   renderLeaf={renderLeaf}

@@ -1,11 +1,20 @@
 import { useEffect, useState } from "react";
 import { Globe } from "lucide-react";
 import { create } from "zustand";
-import { Button, Dialog, DialogBody, Switch } from "@tau/ui";
+import { Button, Dialog, DialogBody, Switch, toast } from "@tau/ui";
 import { useThemeStore } from "@tau/themes/react";
-import { REQUIRED_SCOPES, type CompanionScope } from "@tau/shared/browser-companion";
+import {
+  REQUIRED_SCOPES,
+  type ClipOpenParams,
+  type CompanionScope,
+} from "@tau/shared/browser-companion";
 import { off, on, send } from "@/electron";
-import { decidePairPrompt, getPendingPairPrompts } from "@/commands/browser-companion";
+import {
+  acknowledgeCompanionHandoff,
+  decidePairPrompt,
+  getPendingCompanionHandoffs,
+  getPendingPairPrompts,
+} from "@/commands/browser-companion";
 import { showAndFocusWindow } from "@/commands/window";
 import { openContent } from "@/services/open-content";
 import { openPage } from "@/services/page-navigation";
@@ -14,6 +23,11 @@ import type { PairPrompt } from "@/types/browser-companion";
 import { companionScopeMeta, clientLabel } from "./labels";
 import { useBrowserCompanionI18n } from "./i18n";
 import { useDesktopLocale } from "@/app/i18n/react";
+import {
+  getWindowDatabaseConnection,
+  subscribeDatabaseConnections,
+} from "@/services/command-context";
+import { browserCompanionTranslator } from "./i18n";
 
 const usePairPrompts = create<{ prompts: PairPrompt[] }>()(() => ({ prompts: [] }));
 
@@ -48,17 +62,93 @@ export function BrowserCompanionHost() {
     const onOpenChat = (_event: unknown, target: { url: string; session: string }) => {
       void showAndFocusWindow().then(() => openPage("browser-chat", target));
     };
+    const onOpenClip = (_event: unknown, target: ClipOpenParams) => {
+      void showAndFocusWindow().then(() => {
+        if (target.target === "project") {
+          if (target.containerId) {
+            openPage("project-detail", { id: target.containerId, itemId: target.entityId });
+          } else {
+            void openContent("project-item", target.entityId);
+          }
+          return;
+        }
+        if (target.target === "article") {
+          void openContent("article", target.entityId);
+          return;
+        }
+        if (target.target === "card") {
+          void openContent("card", target.entityId);
+          return;
+        }
+        if (target.target === "notebook") {
+          openPage("vibe-learning-detail", { id: target.containerId ?? target.entityId });
+        }
+      });
+    };
+    let disposed = false;
+    let draining = false;
+    let requested = false;
+    const drainHandoffs = async () => {
+      requested = true;
+      if (draining) return;
+      draining = true;
+      try {
+        while (requested && !disposed) {
+          requested = false;
+          const pending = await getPendingCompanionHandoffs();
+          for (const { id, target } of pending) {
+            if (disposed) return;
+            if (target.kind !== "plugins" && !getWindowDatabaseConnection()) return;
+            await showAndFocusWindow();
+            if (disposed) return;
+            if (
+              target.kind !== "plugins" &&
+              target.connectionId !== getWindowDatabaseConnection()?.connectionId
+            ) {
+              toast.error(browserCompanionTranslator.t("handoff.libraryChanged"));
+            } else if (target.kind === "pdf") {
+              openPage("pdf-detail", { pdfId: target.pdfId });
+            } else if (target.kind === "video") {
+              openPage("project-detail", { id: target.projectId, itemId: target.itemId });
+            } else if (target.kind === "notebook") {
+              openPage("vibe-learning-detail", { id: target.notebookId });
+            } else {
+              openPage("plugins", { tab: target.tab });
+            }
+            await acknowledgeCompanionHandoff(id);
+          }
+        }
+      } catch (error) {
+        console.error("[browser-companion] 打开交接目标失败", error);
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : browserCompanionTranslator.t("handoff.openFailed")
+        );
+      } finally {
+        draining = false;
+      }
+    };
+    const onHandoffPending = () => void drainHandoffs();
+    const stopConnections = subscribeDatabaseConnections(onHandoffPending);
     on("browser-companion:open-card", onOpenCard);
     on("browser-companion:open-chat", onOpenChat);
+    on("browser-companion:open-clip", onOpenClip);
+    on("browser-companion:handoff-pending", onHandoffPending);
+    onHandoffPending();
     // 窗口重载期间到达的请求从主进程补拉
     void getPendingPairPrompts()
       .then(prompts => prompts.forEach(addPrompt))
       .catch(() => {});
     return () => {
+      disposed = true;
+      stopConnections();
       off("browser-companion:pair-prompt", onPrompt);
       off("browser-companion:pair-closed", onClosed);
       off("browser-companion:open-card", onOpenCard);
       off("browser-companion:open-chat", onOpenChat);
+      off("browser-companion:open-clip", onOpenClip);
+      off("browser-companion:handoff-pending", onHandoffPending);
     };
   }, []);
 

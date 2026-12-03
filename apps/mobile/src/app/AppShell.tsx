@@ -1,6 +1,7 @@
 import { StartupLoadingText } from "./StartupFailure";
 import { shellT } from "./shell.binding";
 import { cardsTranslator } from "../features/cards/i18n";
+import { waitForMobilePluginReady } from "./plugins/content";
 import { MobilePluginProvider } from "./plugins/PluginProvider";
 // AppShell：全局数据编排 + Provider 组装。导航/页面/浮层全部交给 router。
 
@@ -48,17 +49,21 @@ import {
   OverlayHost,
   PageHost,
   PageQueryProvider,
+  getQueryClient,
   RouterDevTools,
   RouterProvider,
 } from "../router";
 import { AppContext, type AppContextValue } from "./AppContext";
+import { FirstDatabaseGate } from "./FirstDatabaseGate";
 import { HomeScreen } from "./HomeScreen";
 import { StartupCodeFailure } from "./StartupFailure";
+import { databaseDisplayName } from "../services/database-name";
 import { writeLastSyncTime } from "../features/settings/sync/syncState";
 import { IncomingFileHost } from "../features/markdownImport/IncomingFileHost";
 import { setActiveDatabase } from "../services/database-runtime";
 import { ReminderHost } from "../features/reminders/ReminderHost";
 import { FeedbackInboxHost } from "../features/settings/feedback/FeedbackInboxHost";
+import { SyncLaunchProbeHost } from "../features/settings/sync/SyncLaunchProbeHost";
 import { UpgradePromptSheet } from "../features/upgradePrompt/UpgradePromptSheet";
 import { CollaborationBackground } from "../features/collaboration/CollaborationBackground";
 import { LocalDatabaseBackground } from "./LocalDatabaseBackground";
@@ -115,6 +120,7 @@ async function withTimeout<T>(
 
 type StartupState =
   | { phase: "starting" }
+  | { phase: "needs-database" }
   | { phase: "failed"; code: string; detail: string }
   | { phase: "ready" };
 
@@ -132,11 +138,13 @@ function AppShellInner() {
   const windowClass = useWindowClass();
   const databaseName = bootstrap.databases?.activeDatabase ?? "";
   setActiveDatabase(databaseName);
-  const cards = useCardsQuery();
+  const [startupState, setStartupState] = useState<StartupState>({ phase: "starting" });
+  const ready = startupState.phase === "ready";
+  const cards = useCardsQuery(ready ? databaseName : "");
   const syncSettings = useSyncSettings();
   const resourceSync = useResourceSync();
   const initialized = useRef(false);
-  const [startupState, setStartupState] = useState<StartupState>({ phase: "starting" });
+  const changingDatabase = useRef(false);
 
   const presentError = useMemoizedFn(
     (error: unknown, fallback: string, type: "error" | "info" | "success" = "error") => {
@@ -185,12 +193,15 @@ function AppShellInner() {
             remoteVersion: event.remoteVersion,
           }
         : null;
+    if (event.reason === "switch") {
+      bootstrap.selectDatabase(event.databaseName);
+      getQueryClient().removeQueries();
+    }
     if (downloadedVersions) bootstrap.setVersions(downloadedVersions);
     const taskResults = await Promise.allSettled([
       syncSettings.loadSetting(),
       bootstrap.refreshDatabases(),
-      refreshCardsSafe({ page: 1 }),
-      downloadedVersions ? Promise.resolve() : refreshVersionsSafe(),
+      event.reason === "switch" ? Promise.resolve() : refreshCardsSafe({ page: 1 }),
       useTodoStore.getState().reloadAfterDatabaseChange(targetDatabaseName),
       useDiaryStore.getState().reloadAfterDatabaseChange(targetDatabaseName),
       invalidateCalendarQueries(),
@@ -199,7 +210,6 @@ function AppShellInner() {
       shellT("refresh.settings"),
       shellT("refresh.databases"),
       shellT("refresh.cards"),
-      shellT("refresh.sync"),
       shellT("refresh.tasks"),
       shellT("refresh.diary"),
       shellT("refresh.calendar"),
@@ -222,7 +232,11 @@ function AppShellInner() {
   const startup = useMemoizedFn(async () => {
     setStartupState({ phase: "starting" });
     try {
-      await bootstrap.initialize();
+      const boot = await bootstrap.initialize();
+      if (boot.needsDatabase) {
+        setStartupState({ phase: "needs-database" });
+        return false;
+      }
       await syncSettings.loadSetting();
     } catch (error) {
       const parsed = parseInvokeError(error);
@@ -232,25 +246,26 @@ function AppShellInner() {
         code: parsed.code,
         detail: String(error ?? "").replace(/^Error:\s*/, ""),
       });
-      return;
+      return false;
     }
     setStartupState({ phase: "ready" });
-    try {
-      await cards.refreshCards({ page: 1 });
-    } catch (error) {
-      presentError(error, shellT("cards.readFailed"));
-    }
-    try {
-      await bootstrap.refreshVersions();
-    } catch {
-      // 同步未配置时版本检查会失败，忽略
-    }
-    try {
-      await resourceSync.refreshResourceStatus();
-    } catch {
-      // 资源同步未配置时会失败，忽略
-    }
+    return true;
   });
+
+  const { refreshVersions } = bootstrap;
+  const { refreshResourceStatus } = resourceSync;
+  const syncProviderId = syncSettings.safeSetting?.sync.plugin?.id;
+  useEffect(() => {
+    if (!ready || !databaseName || !syncProviderId) return;
+    const controller = new AbortController();
+    void waitForMobilePluginReady(controller.signal, databaseName)
+      .then(async () => {
+        if (controller.signal.aborted) return;
+        await Promise.allSettled([refreshVersions(), refreshResourceStatus()]);
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [ready, databaseName, syncProviderId, refreshVersions, refreshResourceStatus]);
 
   useEffect(() => {
     if (initialized.current) return;
@@ -274,11 +289,18 @@ function AppShellInner() {
   useEffect(() => initThemeRuntime(), []);
 
   // 正文字体：所选字体已下载时注册 FontFace 并切换正文 font-family
-  useReadingFontRuntime(normalizeReadingFontId(syncSettings.safeSetting?.appearance?.readingFont));
+  useReadingFontRuntime(
+    normalizeReadingFontId(syncSettings.safeSetting?.appearance?.readingFont),
+    ready
+  );
 
   // entity_refs 引用索引对账：启动一次 + 监听主进程 reconcile 就绪事件（保存、同步下载、切库）
-  useEffect(() => setupEntityRefsRebuild(), []);
+  useEffect(
+    () => (ready && databaseName ? setupEntityRefsRebuild() : undefined),
+    [ready, databaseName]
+  );
 
+  const { patchCardsByContent } = cards;
   // 内容编辑广播：更新卡片列表缓存
   useEffect(() => {
     return subscribeContentUpdateAll(payload => {
@@ -289,16 +311,52 @@ function AppShellInner() {
         payload.updateTime > 0
           ? payload.updateTime
           : Date.now();
-      cards.patchCardsByContent({
+      patchCardsByContent({
         contentId: payload.contentId,
         content: normalizedContent,
         updateTime,
       });
     });
-  }, [cards.patchCardsByContent]);
+  }, [patchCardsByContent]);
+
+  const handleCreateFirstDatabase = useMemoizedFn(async (name: string) => {
+    const created = await tauri.createDatabase(name, item => {
+      flushSync(() => bootstrap.selectDatabase(item.name));
+    });
+    if (!(await startup())) return;
+    toast.success(shellT("database.created", { name: databaseDisplayName(created.name || name) }));
+  });
+
+  const handleCreateDatabase = useMemoizedFn(async (name: string) => {
+    if (changingDatabase.current || syncSettings.isSyncing || resourceSync.isResourceSyncing)
+      throw new Error("SYNC_BUSY");
+    changingDatabase.current = true;
+    try {
+      const created = await tauri.createDatabase(name, item => {
+        flushSync(() => bootstrap.selectDatabase(item.name));
+      });
+      const createdName = created.name || name;
+      await emitDatabaseChange({
+        reason: "switch",
+        databaseName: createdName,
+        timestamp: Date.now(),
+      });
+      toast.success(
+        shellT("database.createdAndSwitched", { name: databaseDisplayName(createdName) })
+      );
+    } finally {
+      changingDatabase.current = false;
+    }
+  });
 
   const handleSwitchDatabase = useMemoizedFn(
     async (name: string, options?: { report?: boolean }) => {
+      if (bootstrap.databases?.activeDatabase === name) return;
+      if (changingDatabase.current || syncSettings.isSyncing || resourceSync.isResourceSyncing) {
+        if (options?.report === false) throw new Error("SYNC_BUSY");
+        return;
+      }
+      changingDatabase.current = true;
       try {
         const result = await tauri.setActiveDatabase(name, result => {
           flushSync(() => bootstrap.adoptDatabase(result));
@@ -310,10 +368,12 @@ function AppShellInner() {
           timestamp: Date.now(),
         });
         if (options?.report !== false)
-          toast.success(shellT("database.switched", { name: databaseName }));
+          toast.success(shellT("database.switched", { name: databaseDisplayName(databaseName) }));
       } catch (error) {
         if (options?.report === false) throw error;
         presentError(error, shellT("database.switchFailed"));
+      } finally {
+        changingDatabase.current = false;
       }
     }
   );
@@ -370,13 +430,7 @@ function AppShellInner() {
     await resourceSync.refreshResourceStatus();
   });
 
-  const handleResourceSyncStart = useMemoizedFn(async () => {
-    const result = await resourceSync.startResourceSync();
-    if (!result.ok) {
-      throw new Error(`${result.code ?? "RESOURCE_SYNC_FAILED"}:${result.message}`);
-    }
-    return result;
-  });
+  const handleResourceSyncStart = resourceSync.startResourceSync;
 
   const handleResourceSyncRetryFailed = useMemoizedFn(async () => {
     const result = await resourceSync.retryFailedResourceSync();
@@ -417,6 +471,7 @@ function AppShellInner() {
       cards,
       refreshCardsSafe,
       handleDeleteCard,
+      handleCreateDatabase,
       handleSwitchDatabase,
       handleSaveSetting,
       handleCheckVersions,
@@ -437,6 +492,7 @@ function AppShellInner() {
       presentError,
       refreshCardsSafe,
       handleDeleteCard,
+      handleCreateDatabase,
       handleSwitchDatabase,
       handleSaveSetting,
       handleCheckVersions,
@@ -482,6 +538,24 @@ function AppShellInner() {
     );
   }
 
+  if (startupState.phase === "needs-database") {
+    return (
+      <KeyboardViewportProvider>
+        <FirstDatabaseGate
+          onCreate={handleCreateFirstDatabase}
+          recovered={bootstrap.bootstrap?.databases ?? []}
+          onRecover={async name => {
+            await tauri.setActiveDatabase(name, result => {
+              flushSync(() => bootstrap.adoptDatabase(result));
+            });
+            await startup();
+          }}
+        />
+        <ToastViewport />
+      </KeyboardViewportProvider>
+    );
+  }
+
   if (startupState.phase === "failed") {
     return (
       <StartupCodeFailure
@@ -520,6 +594,7 @@ function AppShellInner() {
                       <IncomingFileHost />
                       <ReminderHost />
                       <FeedbackInboxHost />
+                      <SyncLaunchProbeHost />
                       {import.meta.env.DEV && <RouterDevTools />}
                     </main>
                   </MobilePluginProvider>
