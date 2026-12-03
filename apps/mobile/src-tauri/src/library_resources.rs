@@ -408,12 +408,20 @@ pub(crate) async fn archive_remote(
         .build()
         .map_err(|_| "资源下载客户端不可用")?
         .get(reference)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await
         .map_err(|_| "资源下载失败，原引用保留")?
         .error_for_status()
         .map_err(|_| "资源来源拒绝下载，原引用保留")?;
     check()?;
+    if response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err("资源来源使用了未解码传输编码，原引用保留".into());
+    }
     let expected = response.content_length();
     let input = crate::plugin_files::TemporaryFile::new_in(root)?;
     let mut file = std::fs::OpenOptions::new()
@@ -459,7 +467,9 @@ pub async fn library_resource(
             }
             Ok(())
         };
-        if payload.reference.starts_with("https://") || payload.reference.starts_with("http://") {
+        if reqwest::Url::parse(&payload.reference)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        {
             let input = archive_remote(
                 &payload.reference,
                 &crate::setting::resolve_app_dir(&app)?.join("resources"),

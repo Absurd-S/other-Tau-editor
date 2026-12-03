@@ -43,14 +43,22 @@ it("移动普通登记通过共用批注准备和Rust事务保全旧笔记与截
   const directory = resolve("../../output/replica-business/mobile-pdf-annotation", randomUUID()),
     file = join(directory, "main.db"),
     capture = join(directory, "resources", "original.png"),
-    bytes = Buffer.from([137, 80, 78, 71, 0, 255, 128]);
+    bytes = Buffer.from([137, 80, 78, 71, 0, 255, 128]),
+    pdfPath = join(directory, "resources", "original.pdf"),
+    pdfBytes = Buffer.from("%PDF-1.7\nlegacy mobile original\0");
   mkdirSync(join(directory, "resources"), { recursive: true });
   writeFileSync(capture, bytes);
+  writeFileSync(pdfPath, pdfBytes);
   const db = new Database(file);
   db.exec(schema);
   db.exec(
     "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1)"
   );
+  db.prepare("UPDATE pdfs SET file_path=? WHERE id=7").run(pdfPath);
+  for (let id = 8; id < 25; id++)
+    db.prepare(
+      "INSERT INTO pdfs(id,create_time,update_time,is_local,file_path)VALUES(?,1,2,1,?)"
+    ).run(id, pdfPath);
   db.prepare("INSERT INTO schema_meta VALUES('main_schema_version',?,1)").run(
     String(SCHEMA_REVISION)
   );
@@ -88,6 +96,7 @@ it("移动普通登记通过共用批注准备和Rust事务保全旧笔记与截
       replica_registration_observe: "registrationObserve",
       replica_registration_prepare: "registrationPrepare",
       replica_pdf_annotations: "pdfAnnotations",
+      replica_pdf_sources: "pdfSources",
       library_resource: "libraryResource",
     };
   setActiveDatabase("library");
@@ -148,9 +157,38 @@ it("移动普通登记通过共用批注准备和Rust事务保全旧笔记与截
         bytes: new Uint8Array(Buffer.from((before as { notes: string }).notes)),
       });
       expect(readFileSync(capture)).toEqual(bytes);
+      const pdfReference = current
+        .prepare("SELECT file_path FROM pdfs WHERE id=7")
+        .pluck()
+        .get() as string;
+      expect(pdfReference).toMatch(/^tau-resource:[0-9a-f]{64}$/);
+      const pdfOriginalId = current
+          .prepare("SELECT id FROM recovery_records WHERE table_name='pdfs'")
+          .pluck()
+          .get() as string,
+        pdfOriginal = new (
+          await import("../../main/modules/database-replication/recovery-rows")
+        ).RecoveryRowStore(current, "library", new Set(["pdfs"])).read(pdfOriginalId);
+      expect(
+        pdfOriginal.values[
+          pdfOriginal.header.columns.findIndex(column => column.name === "file_path")
+        ]
+      ).toEqual({ type: "text", bytes: new Uint8Array(Buffer.from(pdfPath)) });
+      expect(readFileSync(pdfPath)).toEqual(pdfBytes);
+      const preparedPdfs = current
+          .prepare("SELECT * FROM pdfs ORDER BY id")
+          .safeIntegers(true)
+          .all(),
+        preparedManifests = current.prepare("SELECT * FROM resource_blobs ORDER BY id").all();
       expect(reference).toMatch(/^tau-resource:[0-9a-f]{64}$/);
       const again = await requestMobileReplicaRegistration(input);
       expect(again.actor).toBe(registered.actor);
+      expect(current.prepare("SELECT * FROM pdfs ORDER BY id").safeIntegers(true).all()).toEqual(
+        preparedPdfs
+      );
+      expect(current.prepare("SELECT * FROM resource_blobs ORDER BY id").all()).toEqual(
+        preparedManifests
+      );
       expect(current.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get()).toEqual(
         record
       );

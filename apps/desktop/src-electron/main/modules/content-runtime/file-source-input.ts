@@ -33,6 +33,19 @@ export async function prepareReplicaFileForDatabase(
   reference: string,
   check: () => void
 ): Promise<string> {
+  const preparation = replicaFilePreparation(db, check);
+  if (
+    reference.startsWith("tau-resource:") &&
+    !db.prepare("SELECT 1 FROM resource_blobs WHERE id=?").get(resourceReferenceId(reference))
+  )
+    throw new Error("文件资源清单缺失，原引用保留");
+  return prepareReplicaFileSource(reference, preparation);
+}
+
+export function replicaFilePreparation(
+  db: Database.Database,
+  check: () => void
+): Parameters<typeof prepareReplicaFileSource>[1] {
   if (db.inTransaction) throw new Error("文件资源准备不能持有业务写锁");
   const physical = replicaDatabasePhysicalConnection(db);
   const name = [...databaseModule.databases].find(
@@ -54,12 +67,7 @@ export async function prepareReplicaFileForDatabase(
       throw new Error("文件准备期间资料库来源已变化，原资料保留");
   };
   current();
-  if (
-    reference.startsWith("tau-resource:") &&
-    !db.prepare("SELECT 1 FROM resource_blobs WHERE id=?").get(resourceReferenceId(reference))
-  )
-    throw new Error("文件资源清单缺失，原引用保留");
-  return prepareReplicaFileSource(reference, {
+  return {
     directory: join(context.directory, "resources"),
     localPath: value => localResourcePath(value, context),
     files: {
@@ -68,5 +76,5 @@ export async function prepareReplicaFileForDatabase(
     },
     download: url => net.fetch(url, { signal: AbortSignal.timeout(60_000) }),
     check: current,
-  });
+  };
 }

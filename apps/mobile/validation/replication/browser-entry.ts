@@ -88,6 +88,8 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       replica_registration_observe: "registrationObserve",
       replica_registration_prepare: "registrationPrepare",
       replica_pdf_annotations: "pdfAnnotations",
+      replica_pdf_sources: "pdfSources",
+      library_resource: "libraryResource",
       replica_bootstrap_observe: "bootstrapObserve",
       replica_bootstrap_commit: "bootstrapCommit",
       replica_capture_registration: "registration",
@@ -102,16 +104,20 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     if (!action) throw new Error("unexpected mobile capture command");
     const value = args.payload as Record<string, unknown>;
     const result = await native<T>(
-      action === "tail"
+      action === "tail" || ["registrationPrepare", "pdfAnnotations", "pdfSources"].includes(action)
         ? { action, request: value }
-        : action === "snapshot"
-          ? { action }
-          : {
-              action,
-              ...(action === "observe" || action === "registration" || action === "bootstrapObserve"
-                ? { scope: value }
-                : value),
-            }
+        : action === "libraryResource"
+          ? { action, payload: value }
+          : action === "snapshot"
+            ? { action }
+            : {
+                action,
+                ...(action === "observe" ||
+                action === "registration" ||
+                action === "bootstrapObserve"
+                  ? { scope: value }
+                  : value),
+              }
     );
     if (command === "replica_capture_observe" && startupBarrier) {
       const barrier = startupBarrier;

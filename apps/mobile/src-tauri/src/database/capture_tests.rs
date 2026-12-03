@@ -296,6 +296,14 @@ fn native_capture_ports() {
                 )?)
                 .map_err(|e| e.to_string())
             }
+            "pdfSources" => {
+                let request: super::super::pdf_preparation::SourceRequest =
+                    serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?;
+                if request.scope.database != "library" {
+                    return Err("DATABASE_REPLACED: PDF fixture scope changed".into());
+                }
+                super::super::pdf_preparation::sources(&db, &request)
+            }
             "pdfAnnotations" => {
                 let request: super::super::pdf_preparation::AnnotationRequest =
                     serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?;

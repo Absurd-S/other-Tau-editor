@@ -30,6 +30,7 @@ import { mobileReplicaRegistrations } from "./replica-registration-storage";
 import { notifyReplicaIntent } from "./database-runtime";
 import { bootstrapMobileReplicaWorker } from "./replica-worker/endpoint";
 import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
+import { archiveMobileReplicaResource } from "./replica-resources";
 import {
   prepareLegacyPdfAnnotation,
   type LegacyPdfAnnotation,
@@ -109,6 +110,58 @@ export async function requestMobileReplicaRegistration(
   };
   const observed = await observeMobileReplicaRegistration(input);
   const policies = (input.policies ?? requireMainReplicationPolicies)(observed.catalog);
+  const requestPdf = async <T>(
+    command: "replica_pdf_sources" | "replica_pdf_annotations",
+    data: object
+  ) => {
+    check();
+    const result = await trackLibraryRequest(
+      (input.transport ?? invoke)<T>(command, {
+        payload: {
+          scope: { database: input.context.database, generation: input.context.generation },
+          ...data,
+        },
+      }),
+      command
+    );
+    check();
+    return result;
+  };
+  if (
+    input.enrollment.initialization === "create" &&
+    !observed.hasReplicaMaterial &&
+    observed.sourceId &&
+    policies.pdfs &&
+    (policies.pdfs.scope ?? "fact") === "fact"
+  ) {
+    let after: string | null = null;
+    while (true) {
+      const page: {
+        source: string;
+        rows: { id: string; reference: string; fingerprint: string }[];
+      } = await requestPdf("replica_pdf_sources", { after });
+      if (page.source !== observed.sourceId) throw new Error("PDF 原件来源已变化，原行和文件保留");
+      if (!page.rows.length) break;
+      for (const row of page.rows) {
+        if (!row.reference.startsWith("tau-resource:")) {
+          const reference = await archiveMobileReplicaResource(
+            {
+              database: input.context.database,
+              generation: input.context.generation,
+              sourceId: page.source,
+            },
+            row.reference,
+            check,
+            input.transport
+          );
+          await requestPdf("replica_pdf_sources", {
+            commit: { id: row.id, source: page.source, fingerprint: row.fingerprint, reference },
+          });
+        }
+        after = row.id;
+      }
+    }
+  }
   if (
     input.enrollment.initialization === "create" &&
     !observed.hasReplicaMaterial &&
@@ -116,23 +169,12 @@ export async function requestMobileReplicaRegistration(
     policies.pdf_annotations &&
     (policies.pdf_annotations.scope ?? "fact") === "fact"
   ) {
-    const request = async <T>(data: object) => {
-      check();
-      const result = await trackLibraryRequest(
-        (input.transport ?? invoke)<T>("replica_pdf_annotations", {
-          payload: {
-            scope: { database: input.context.database, generation: input.context.generation },
-            ...data,
-          },
-        }),
-        "replica_pdf_annotations"
-      );
-      check();
-      return result;
-    };
     let after: string | null = null;
     while (true) {
-      const page: { source: string; rows: LegacyPdfAnnotation[] } = await request({ after });
+      const page: { source: string; rows: LegacyPdfAnnotation[] } = await requestPdf(
+        "replica_pdf_annotations",
+        { after }
+      );
       if (page.source !== observed.sourceId) throw new Error("PDF 批注原来源已变化，原材料保留");
       if (!page.rows.length) break;
       const { mobileInlineContractExtensions } = await import("./editor-base-extensions");
@@ -146,27 +188,19 @@ export async function requestMobileReplicaRegistration(
           check,
           content: (nodes, contracts) =>
             catalog.createDocument(nodes as import("slate").Descendant[], contracts),
-          resource: async reference => {
-            check();
-            const result = await trackLibraryRequest(
-              (input.transport ?? invoke)<string>("library_resource", {
-                payload: {
-                  scope: {
-                    expectedDatabaseName: input.context.database,
-                    expectedGeneration: input.context.generation,
-                    expectedSourceId: page.source,
-                  },
-                  action: "archive",
-                  reference,
-                },
-              }),
-              "library_resource"
-            );
-            check();
-            return result;
-          },
+          resource: reference =>
+            archiveMobileReplicaResource(
+              {
+                database: input.context.database,
+                generation: input.context.generation,
+                sourceId: page.source,
+              },
+              reference,
+              check,
+              input.transport
+            ),
         });
-        await request({
+        await requestPdf("replica_pdf_annotations", {
           commit: { id: row.id, source: page.source, fingerprint: row.fingerprint, ...prepared },
         });
         after = row.id;

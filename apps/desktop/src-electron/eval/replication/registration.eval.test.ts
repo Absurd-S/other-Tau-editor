@@ -1,6 +1,28 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
 vi.mock("electron");
+const sourceHost = vi.hoisted(() => ({
+  databases: new Map<string, import("better-sqlite3").Database>(),
+}));
+vi.mock("../../main/modules/database", () => ({
+  default: {
+    databases: sourceHost.databases,
+    getDatabase: (name: string) => sourceHost.databases.get(name),
+    replicaResourceContext: (name: string) => {
+      const db = sourceHost.databases.get(name);
+      if (!db) throw new Error("fixture source database missing");
+      return { directory: dirname(db.name), home: dirname(dirname(db.name)), locationId: db.name };
+    },
+    importReplicaResource: (name: string, path: string, check: () => void) => {
+      const db = sourceHost.databases.get(name);
+      if (!db) throw new Error("fixture source database missing");
+      return new ReplicaResourceFiles(
+        { driver: { db }, write: body => db.transaction(() => body(db))() },
+        join(dirname(db.name), "resources")
+      ).importFile(path, check);
+    },
+  },
+}));
 import Database from "better-sqlite3";
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
 import {
@@ -13,7 +35,8 @@ import {
   existsSync,
   renameSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
@@ -73,6 +96,7 @@ const stores: LocalSecrets[] = [],
 const hosts: { host: DesktopReplicaHost; name: string }[] = [];
 const relays: Awaited<ReturnType<typeof startLocalReplicaRelay>>[] = [];
 afterEach(async () => {
+  sourceHost.databases.clear();
   for (const { host, name } of hosts.splice(0)) await host.close(name);
   for (const relay of relays.splice(0)) await relay.close();
   for (const store of stores.splice(0)) store.close();
@@ -147,6 +171,12 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
     db.exec(
       "INSERT INTO library_identity VALUES(1,'pdf-source','base',NULL,1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1);INSERT INTO pdf_bookmarks VALUES(1,1,2,7,'{\"title\":\"valid\"}'),(2,3,4,999,'{\"title\":\"orphan\"}'),(3,5,6,7,CAST(x'FF0080' AS TEXT))"
     );
+    const originalPath = join(f.directory, "original.pdf"),
+      originalBytes = Buffer.from("%PDF-1.7\noriginal registration bytes\0");
+    writeFileSync(originalPath, originalBytes);
+    db.prepare("UPDATE pdfs SET file_path=? WHERE id=7").run(originalPath);
+    sourceHost.databases.set("pdf-source.db", db);
+    const originalPdf = db.prepare("SELECT * FROM pdfs").get();
     db.exec(
       "INSERT INTO pdf_annotations(id,create_time,update_time,pdf_id,page_num,annotation_payload,notes)VALUES(8,9007199254740993,2,7,0,'{\"id\":\"old-engine\"}','[]')"
     );
@@ -169,6 +199,7 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
       MainReplicationNotReady
     );
     expect(raw()).toEqual(before);
+    expect(db.prepare("SELECT * FROM pdfs").get()).toEqual(originalPdf);
     expect(db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get()).toEqual(
       originalAnnotation
     );
@@ -200,7 +231,18 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
       "bookmark archive rollback"
     );
     expect(raw()).toEqual(before);
-    expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(0);
+    const pdfOriginalId = db
+        .prepare("SELECT id FROM recovery_records WHERE table_name='pdfs'")
+        .pluck()
+        .get() as string,
+      pdfOriginal = new RecoveryRowStore(db, "pdf-source", new Set(["pdfs"])).read(pdfOriginalId);
+    expect(
+      pdfOriginal.values[
+        pdfOriginal.header.columns.findIndex(column => column.name === "file_path")
+      ]
+    ).toEqual({ type: "text", bytes: new Uint8Array(Buffer.from(originalPath)) });
+    expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(1);
+    expect(readFileSync(originalPath)).toEqual(originalBytes);
     expect(await secrets.registrations.readGeneration(input.generation)).toBeUndefined();
     db.exec("DROP TRIGGER reject_bookmark_prepare");
     const registered = await requestDesktopReplicaRegistration({ ...input, policies }),

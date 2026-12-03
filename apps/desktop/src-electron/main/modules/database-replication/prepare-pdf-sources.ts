@@ -1,10 +1,15 @@
 import type Database from "better-sqlite3";
-import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
+import {
+  RESOURCE_REFERENCE_PREFIX,
+  resourceReferenceId,
+  readSqlValue,
+} from "@tau/db-schema/replication";
 import { RecoveryRowStore } from "./recovery-rows";
 import { prepareReplicaFileSource } from "./resource-source";
 import { quoteIdentifier } from "@tau/database-replication/catalog";
 import pendingBookmarks from "@tau/db-schema/src/replication/pdf-bookmarks-pending.sql?raw";
 import annotationPage from "@tau/db-schema/src/replication/pdf-annotations-page.sql?raw";
+import sourcePage from "@tau/db-schema/src/replication/pdf-sources-page.sql?raw";
 import {
   prepareLegacyPdfAnnotation,
   type LegacyPdfAnnotation,
@@ -158,72 +163,66 @@ export async function prepareLegacyPdfSources(
   input: Parameters<typeof prepareReplicaFileSource>[1] & {
     readonly source: string;
     readonly limit?: number;
+    readonly after?: string;
   }
 ): Promise<{
   prepared: readonly { id: string; reference: string; original: string }[];
   hasMore: boolean;
+  after?: string;
 }> {
   const limit = input.limit ?? 16;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 64)
     throw new Error("PDF 资源准备分页预算无效");
+  if (input.after !== undefined) readSqlValue({ kind: "integer", value: input.after });
   if (db.inTransaction) throw new Error("PDF 资源准备不能持有业务写锁");
   const check = preparationCheck(db, input.source, input.check);
   check();
   const archive = new RecoveryRowStore(db, input.source, new Set(["pdfs"]));
-  const rows = db
-    .prepare("SELECT id,file_path,remote_url,is_local FROM pdfs ORDER BY id")
-    .safeIntegers(true)
-    .iterate() as IterableIterator<{
-    id: bigint;
-    file_path: string | null;
-    remote_url: string | null;
-    is_local: bigint;
-  }>;
-  const pending: {
-    id: bigint;
-    file_path: string | null;
-    remote_url: string | null;
-    is_local: bigint;
-  }[] = [];
-  for (const row of rows) {
-    if (row.file_path?.startsWith(RESOURCE_REFERENCE_PREFIX)) {
-      if (
-        !db
-          .prepare("SELECT 1 FROM resource_blobs WHERE id=?")
-          .get(resourceReferenceId(row.file_path))
-      )
-        throw new Error("PDF 资源清单缺失，原引用保留");
-    } else pending.push(row);
-    if (pending.length > limit) break;
-  }
-  const prepared: { id: string; reference: string; original: string }[] = [];
-  for (const row of pending.slice(0, limit)) {
+  const rows = db.transaction(() => {
     check();
-    const ref = { table: "pdfs", key: [row.id] };
+    return (
+      db.prepare(sourcePage).all({ after: input.after ?? null, limit: limit + 1 }) as {
+        id: string;
+        reference: Buffer;
+        invalid: number;
+      }[]
+    ).map(row => ({
+      ...row,
+      fingerprint: archive.fingerprint({ table: "pdfs", key: [BigInt(row.id)] }),
+    }));
+  })();
+  const prepared: { id: string; reference: string; original: string }[] = [];
+  for (const row of rows.slice(0, limit)) {
+    check();
+    let source: string;
+    try {
+      if (row.invalid) throw new Error("storage class");
+      source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(row.reference);
+    } catch {
+      throw new Error("旧 PDF 来源文本损坏，原行和文件保留");
+    }
+    if (source.startsWith(RESOURCE_REFERENCE_PREFIX)) {
+      if (!db.prepare("SELECT 1 FROM resource_blobs WHERE id=?").get(resourceReferenceId(source)))
+        throw new Error("PDF 资源清单缺失，原引用保留");
+      continue;
+    }
+    const ref = { table: "pdfs", key: [BigInt(row.id)] };
     const fingerprint = () => db.transaction(() => archive.fingerprint(ref))();
-    const { before, value } = db.transaction(() => ({
-      before: archive.fingerprint(ref),
-      value: db
-        .prepare("SELECT file_path,remote_url,is_local FROM pdfs WHERE id=?")
-        .safeIntegers(true)
-        .get(row.id) as typeof row,
-    }))();
     const current = () => {
       check();
-      if (fingerprint() !== before) throw new Error("PDF 资源准备期间原行已变化，请重新读取后重试");
+      if (fingerprint() !== row.fingerprint)
+        throw new Error("PDF 资源准备期间原行已变化，请重新读取后重试");
     };
-    const reference = await prepareReplicaFileSource(
-      value.file_path || (value.is_local === 0n ? value.remote_url : "") || "",
-      { ...input, check: current }
-    );
+    const reference = await prepareReplicaFileSource(source, { ...input, check: current });
     current();
     const original = db.transaction(() => {
       current();
       const record = archive.capture(ref, "legacy-pdf-source", `pdfs:${row.id}`);
-      db.prepare("UPDATE pdfs SET file_path=? WHERE id=?").run(reference, row.id);
+      db.prepare("UPDATE pdfs SET file_path=? WHERE id=?").run(reference, BigInt(row.id));
       return record.id;
     })();
     prepared.push({ id: String(row.id), reference, original });
   }
-  return { prepared, hasMore: pending.length > limit };
+  const hasMore = rows.length > limit;
+  return { prepared, hasMore, ...(hasMore ? { after: rows[limit - 1].id } : {}) };
 }

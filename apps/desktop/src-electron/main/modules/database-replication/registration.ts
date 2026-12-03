@@ -15,7 +15,12 @@ import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
 import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
 import { replicaDatabasePhysicalConnection } from "./managed";
 import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
-import { prepareLegacyPdfAnnotations, prepareLegacyPdfBookmarks } from "./prepare-pdf-sources";
+import {
+  prepareLegacyPdfAnnotations,
+  prepareLegacyPdfBookmarks,
+  prepareLegacyPdfSources,
+} from "./prepare-pdf-sources";
+import { replicaFilePreparation } from "../content-runtime/file-source-input";
 import { pdfAnnotationPreparation } from "../content-runtime/annotation-input";
 import { setImmediate } from "node:timers/promises";
 
@@ -44,6 +49,24 @@ export async function requestDesktopReplicaRegistration(input: {
     !observation.hasReplicaMaterial &&
     observation.sourceId
   ) {
+    if (
+      policies.pdfs &&
+      (policies.pdfs.scope ?? "fact") === "fact" &&
+      database.prepare("SELECT 1 FROM pdfs LIMIT 1").get()
+    ) {
+      const preparation = replicaFilePreparation(input.database, check);
+      let after: string | undefined;
+      while (true) {
+        const page = await prepareLegacyPdfSources(database, {
+          ...preparation,
+          source: observation.sourceId,
+          after,
+        });
+        if (!page.hasMore) break;
+        after = page.after;
+        await setImmediate();
+      }
+    }
     if (policies.pdf_bookmarks && (policies.pdf_bookmarks.scope ?? "fact") === "fact") {
       while (prepareLegacyPdfBookmarks(database, { source: observation.sourceId, check }).hasMore) {
         await setImmediate();

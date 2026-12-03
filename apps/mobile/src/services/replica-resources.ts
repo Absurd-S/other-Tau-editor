@@ -18,6 +18,32 @@ interface ResourceEndpoint {
 const chunkHash = async (bytes: Uint8Array) =>
   Buffer.from(await crypto.subtle.digest("SHA-256", Uint8Array.from(bytes).buffer)).toString("hex");
 
+export async function archiveMobileReplicaResource(
+  scope: { readonly database: string; readonly generation: string; readonly sourceId: string },
+  reference: string,
+  check: () => void,
+  transport: ReplicaInvoke = invoke
+): Promise<string> {
+  check();
+  const result = await trackLibraryRequest(
+    transport<string>("library_resource", {
+      payload: {
+        scope: {
+          expectedDatabaseName: scope.database,
+          expectedGeneration: scope.generation,
+          expectedSourceId: scope.sourceId,
+        },
+        action: "archive",
+        reference,
+      },
+    }),
+    "library_resource"
+  );
+  check();
+  resourceReferenceId(result);
+  return result;
+}
+
 /** 清单随事实复制，分片逐个校验；完整原件确认后才记录本机可用。 */
 export class MobileReplicaResources {
   private after = "";

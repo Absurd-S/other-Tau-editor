@@ -7,6 +7,8 @@ const PENDING_BOOKMARKS: &str =
     include_str!("../../../../../packages/db-schema/src/replication/pdf-bookmarks-pending.sql");
 const ANNOTATION_PAGE: &str =
     include_str!("../../../../../packages/db-schema/src/replication/pdf-annotations-page.sql");
+const SOURCE_PAGE: &str =
+    include_str!("../../../../../packages/db-schema/src/replication/pdf-sources-page.sql");
 
 fn preparation_source(db: &Connection, generation: &str) -> Result<String, String> {
     if super::history_generation(db)? != generation {
@@ -47,6 +49,103 @@ fn preparation_source(db: &Connection, generation: &str) -> Result<String, Strin
         }
     }
     Ok(source)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SourceRequest {
+    pub scope: super::replica_registration::RegistrationScope,
+    after: Option<String>,
+    commit: Option<SourceCommit>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourceCommit {
+    id: String,
+    source: String,
+    fingerprint: String,
+    reference: String,
+}
+
+pub(super) fn sources(db: &Connection, request: &SourceRequest) -> Result<Json, String> {
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let source = preparation_source(&tx, &request.scope.generation)?;
+    let archive = RecoveryRowStore::new(&tx, &source, &["pdfs"])?;
+    let result = if let Some(commit) = &request.commit {
+        let id = commit.id.parse::<i64>().map_err(|_| "PDF 编号无效")?;
+        if source != commit.source
+            || archive.fingerprint("pdfs", &[Value::Integer(id)])? != commit.fingerprint
+        {
+            return Err("PDF 资源准备期间原行或来源已变化，请重新读取后重试".into());
+        }
+        if crate::library_resources::read_manifest(&tx, &commit.reference)?.is_none() {
+            return Err("PDF 原件清单尚未准备，原来源保留".into());
+        }
+        let unchanged: bool = tx
+            .query_row(
+                "SELECT file_path IS ?1 FROM pdfs WHERE id=?2",
+                rusqlite::params![commit.reference, id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !unchanged {
+            archive.capture(
+                "pdfs",
+                &[Value::Integer(id)],
+                "legacy-pdf-source",
+                &format!("pdfs:{id}"),
+            )?;
+            tx.execute(
+                "UPDATE pdfs SET file_path=?1 WHERE id=?2",
+                rusqlite::params![commit.reference, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Json::Null
+    } else {
+        if request
+            .after
+            .as_ref()
+            .is_some_and(|s| s.parse::<i64>().is_err())
+        {
+            return Err("PDF 分页无效".into());
+        }
+        let rows = tx
+            .prepare(SOURCE_PAGE)
+            .map_err(|e| e.to_string())?
+            .query_map(
+                rusqlite::named_params! { ":after": request.after, ":limit": 16 },
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        let mut prepared = Vec::new();
+        for (id, bytes, invalid) in rows {
+            if invalid {
+                return Err("旧 PDF 来源文本损坏，原行和文件保留".into());
+            }
+            let reference =
+                String::from_utf8(bytes).map_err(|_| "旧 PDF 来源文本损坏，原行和文件保留")?;
+            if reference.starts_with("tau-resource:")
+                && crate::library_resources::read_manifest(&tx, &reference)?.is_none()
+            {
+                return Err("PDF 资源清单缺失，原引用保留".into());
+            }
+            let key = id.parse::<i64>().map_err(|e| e.to_string())?;
+            prepared.push(json!({"id":id,"reference":reference,"fingerprint":archive.fingerprint("pdfs", &[Value::Integer(key)])?}));
+        }
+        json!({"source":source,"rows":prepared})
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
 }
 
 #[derive(Deserialize)]

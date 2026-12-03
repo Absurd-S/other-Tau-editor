@@ -268,6 +268,24 @@ pub(crate) fn observe(
 }
 
 #[tauri::command]
+pub async fn replica_pdf_sources(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: super::pdf_preparation::SourceRequest,
+) -> Result<Value, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = super::open_active_database(&app)?;
+        if db.database_name() != payload.scope.database {
+            return Err("DATABASE_REPLACED: 原 PDF 资料库已切换".into());
+        }
+        super::pdf_preparation::sources(&db, &payload)
+    })
+    .await
+    .map_err(|_| "PDF 原件准备中断，原来源保留".to_string())?
+}
+
+#[tauri::command]
 pub async fn replica_pdf_annotations(
     app: AppHandle,
     window: WebviewWindow,
@@ -460,6 +478,143 @@ mod tests {
             )
             .unwrap(),
             9007199254740993
+        );
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_pdf_source_commit_failure_preserves_originals_and_unknown_queue() {
+        let (root, mut db) = registration_fixture();
+        db.execute_batch("PRAGMA foreign_keys=ON;INSERT INTO library_identity VALUES(1,'pdf-source','base',NULL,1);INSERT INTO pdfs(id,create_time,update_time,is_local,remote_url,content)VALUES(9007199254740993,9007199254740995,2,0,'https://example.test/original.pdf',x'00FF80')").unwrap();
+        fs::create_dir(root.join("resources")).unwrap();
+        let path = root.join("resources/original.pdf");
+        let bytes = b"%PDF-1.7\noriginal bytes\0";
+        fs::write(&path, bytes).unwrap();
+        let directory = root.join("resource-cache");
+        let manifest =
+            crate::replica_resource_files::import(&directory, &path, &|| Ok(())).unwrap();
+        let resource_scope = crate::library_resources::ResourceScope {
+            expected_database_name: "original.db".into(),
+            expected_generation: "original-generation".into(),
+            expected_source_id: Some("pdf-source".into()),
+        };
+        crate::library_resources::remember(
+            &mut db,
+            &resource_scope,
+            "pdf-source",
+            &manifest,
+            &crate::replica_resource_files::file_path(&directory, &manifest),
+            true,
+        )
+        .unwrap();
+        let reference = format!("tau-resource:{}", manifest.root_hash);
+        let scope = json!({"database":"original.db","generation":"original-generation"});
+        let request = |value: Value| {
+            serde_json::from_value::<super::super::pdf_preparation::SourceRequest>(value).unwrap()
+        };
+        let page =
+            super::super::pdf_preparation::sources(&db, &request(json!({"scope":scope}))).unwrap();
+        assert_eq!(page["rows"][0]["id"], "9007199254740993");
+        assert_eq!(
+            page["rows"][0]["reference"],
+            "https://example.test/original.pdf"
+        );
+        let commit = json!({"scope":scope,"commit":{"id":page["rows"][0]["id"],"source":page["source"],"fingerprint":page["rows"][0]["fingerprint"],"reference":reference}});
+        db.execute_batch("CREATE TABLE source_commit_parent(id INTEGER PRIMARY KEY);CREATE TABLE source_commit_guard(parent_id INTEGER REFERENCES source_commit_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_pdf_commit AFTER UPDATE OF file_path ON pdfs BEGIN INSERT INTO source_commit_guard VALUES(1);END").unwrap();
+        assert!(
+            super::super::pdf_preparation::sources(&db, &request(commit.clone()))
+                .unwrap_err()
+                .contains("FOREIGN KEY")
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM recovery_records", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(db
+            .query_row("SELECT file_path FROM pdfs", [], |r| r
+                .get::<_, Option<String>>(0))
+            .unwrap()
+            .is_none());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        db.execute_batch("DROP TRIGGER fail_pdf_commit;DROP TABLE source_commit_guard;DROP TABLE source_commit_parent").unwrap();
+        super::super::pdf_preparation::sources(&db, &request(commit)).unwrap();
+        let original: String = db
+            .query_row("SELECT id FROM recovery_records", [], |r| r.get(0))
+            .unwrap();
+        let archive =
+            super::super::recovery_rows::RecoveryRowStore::new(&db, "pdf-source", &["pdfs"])
+                .unwrap();
+        archive.verify(&original).unwrap();
+        assert_eq!(
+            archive
+                .peek_text(&original, "remote_url", 1024)
+                .unwrap()
+                .as_deref(),
+            Some("https://example.test/original.pdf")
+        );
+        assert_eq!(
+            db.query_row("SELECT create_time FROM pdfs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            9007199254740995
+        );
+        assert_eq!(
+            db.query_row("SELECT content FROM pdfs", [], |r| r.get::<_, Vec<u8>>(0))
+                .unwrap(),
+            vec![0, 255, 128]
+        );
+        let page =
+            super::super::pdf_preparation::sources(&db, &request(json!({"scope":scope}))).unwrap();
+        assert_eq!(page["rows"][0]["reference"], reference);
+        let commit = json!({"scope":scope,"commit":{"id":page["rows"][0]["id"],"source":page["source"],"fingerprint":page["rows"][0]["fingerprint"],"reference":reference}});
+        super::super::pdf_preparation::sources(&db, &request(commit.clone())).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM recovery_records", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        db.execute("UPDATE pdfs SET category='concurrent'", [])
+            .unwrap();
+        assert!(
+            super::super::pdf_preparation::sources(&db, &request(commit))
+                .unwrap_err()
+                .contains("原行或来源已变化")
+        );
+        assert!(super::super::pdf_preparation::sources(
+            &db,
+            &request(json!({"scope":scope,"after":"9007199254740993"}))
+        )
+        .unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        db.execute_batch("INSERT INTO pdfs(id,create_time,update_time,is_local,file_path)VALUES(99,1,2,1,CAST(x'FF0080' AS TEXT))").unwrap();
+        assert!(
+            super::super::pdf_preparation::sources(&db, &request(json!({"scope":scope})))
+                .unwrap_err()
+                .contains("来源文本损坏")
+        );
+        assert_eq!(
+            db.query_row("SELECT hex(file_path) FROM pdfs WHERE id=99", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "FF0080"
+        );
+        db.execute_batch("CREATE TABLE replica_unknown_queue(payload BLOB);INSERT INTO replica_unknown_queue VALUES(x'00FF80')").unwrap();
+        assert!(
+            super::super::pdf_preparation::sources(&db, &request(json!({"scope":scope})))
+                .unwrap_err()
+                .contains("显式迁移")
+        );
+        assert_eq!(
+            db.query_row("SELECT payload FROM replica_unknown_queue", [], |r| r
+                .get::<_, Vec<u8>>(0))
+                .unwrap(),
+            vec![0, 255, 128]
         );
         drop(db);
         fs::remove_dir_all(root).unwrap();
