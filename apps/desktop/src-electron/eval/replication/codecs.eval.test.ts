@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.replication.ts";
 import { afterEach, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
@@ -27,10 +28,11 @@ import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { binding, namespace, exchange, visible } from "./fixture";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 
 const stores: ReplicaStore[] = [];
 it.each(["native", "wasm"] as const)(
-  "会话原字节记录逐条发布，同编号并发分支均保留，旧事实与原件不随追加重发（%s）",
+  "会话原字节与类型化拥有者跨端保全，同号分支及本机路径互不覆盖（%s）",
   async backend => {
     const directory = resolve("../../output/replica-business/session-records", randomUUID());
     mkdirSync(directory, { recursive: true });
@@ -108,7 +110,11 @@ it.each(["native", "wasm"] as const)(
       const policies = Object.fromEntries(
         catalog.map(table => [
           table.name,
-          selected.has(table.name) ? audit.policies[table.name] : { scope: "local" as const },
+          selected.has(table.name)
+            ? audit.policies[table.name]
+            : ["chat_group", ...Object.values(chatSessionOwnerTables)].includes(table.name)
+              ? { triggerRoles: audit.policies[table.name].triggerRoles }
+              : { scope: "local" as const },
         ])
       );
       const store = await ReplicaStore.open(
@@ -117,7 +123,8 @@ it.each(["native", "wasm"] as const)(
         policies,
         checkpoint,
         undefined,
-        codecs
+        codecs,
+        mainReplicaStoreOptions(policies, {})
       );
       stores.push(store);
       return store;
@@ -236,6 +243,86 @@ it.each(["native", "wasm"] as const)(
       ]);
       expect(entries(store)).toEqual(history);
     }
+    const originalPdf = left.write(
+      db =>
+        db.prepare("INSERT INTO pdfs(create_time,update_time,is_local)VALUES(101,1,1)").run()
+          .lastInsertRowid
+    );
+    const otherPdf = right.write(
+      db =>
+        db.prepare("INSERT INTO pdfs(create_time,update_time,is_local)VALUES(202,1,1)").run()
+          .lastInsertRowid
+    );
+    expect(originalPdf).toBe(otherPdf);
+    const sourceGroup = left.write(
+      db =>
+        db.prepare("INSERT INTO chat_group(name,create_time,update_time)VALUES('source',1,1)").run()
+          .lastInsertRowid
+    );
+    const targetGroup = right.write(
+      db =>
+        db.prepare("INSERT INTO chat_group(name,create_time,update_time)VALUES('target',1,1)").run()
+          .lastInsertRowid
+    );
+    expect(sourceGroup).toBe(targetGroup);
+    right.write(db =>
+      db.exec("UPDATE chat_session SET cwd='/receiver/work',session_file='receiver.jsonl'")
+    );
+    left.write(db =>
+      db
+        .prepare(
+          "UPDATE chat_session SET domain_ref=?,group_id=?,cwd='/source/work',session_file='source-only.jsonl' WHERE id='session'"
+        )
+        .run(String(originalPdf), sourceGroup)
+    );
+    await exchange(left, right, true);
+    await exchange(right, left, true);
+    const target = right.driver.db
+      .prepare(
+        "SELECT c.domain_ref,c.group_id,c.cwd,c.session_file,p.create_time,g.name FROM chat_session c JOIN pdfs p ON p.id=c.domain_ref JOIN chat_group g ON g.id=c.group_id WHERE c.id='session'"
+      )
+      .get() as {
+      domain_ref: string;
+      group_id: bigint;
+      cwd: string;
+      session_file: string;
+      create_time: bigint;
+      name: string;
+    };
+    expect(target.create_time).toBe(101n);
+    expect(target.name).toBe("source");
+    expect(target.domain_ref).not.toBe(String(otherPdf));
+    expect(target.group_id).not.toBe(targetGroup);
+    expect(target.cwd).toBe("/receiver/work");
+    expect(target.session_file).toBe("receiver.jsonl");
+    expect(left.driver.db.prepare("SELECT cwd,session_file FROM chat_session").get()).toEqual({
+      cwd: "/source/work",
+      session_file: "source-only.jsonl",
+    });
+    const fresh = await make("fresh", left.checkpoint());
+    fresh.reconcile();
+    expect(fresh.driver.db.prepare("SELECT cwd,session_file FROM chat_session").get()).toEqual({
+      cwd: "",
+      session_file: "session.jsonl",
+    });
+    const beforeLocal = left.driver.db
+      .prepare("SELECT id,payload FROM replica_events ORDER BY id")
+      .all();
+    left.write(db =>
+      db.exec("UPDATE chat_session SET cwd='/another/work',session_file='another.jsonl'")
+    );
+    expect(
+      left.driver.db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()
+    ).toEqual(beforeLocal);
+    const beforeUnsafe = canonicalJson(left.logicalRows());
+    expect(() =>
+      left.write(db =>
+        db.exec(
+          "INSERT INTO chat_session(id,scope,session_file,create_time,update_time)VALUES('../escape','main-chat','',1,1)"
+        )
+      )
+    ).toThrow("会话身份不能用作本机文件名");
+    expect(canonicalJson(left.logicalRows())).toBe(beforeUnsafe);
   }
 );
 it("内联笔记并发新增不互相覆盖，同条笔记的正文与契约共同竞争，附件按声明持有", async () => {

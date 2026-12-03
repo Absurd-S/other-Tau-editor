@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.replication.ts";
 import { afterEach, expect, it, vi } from "vitest";
 vi.mock("electron");
 const sourceHost = vi.hoisted(() => ({
@@ -92,7 +93,10 @@ import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
-import { prepareLegacyPdfSessionLogs } from "../../main/modules/database-replication/prepare-pdf-sources";
+import {
+  prepareLegacyPdfSessionLogs,
+  prepareLegacyPdfSources,
+} from "../../main/modules/database-replication/prepare-pdf-sources";
 import { resourceReferenceId } from "@tau/db-schema/replication";
 import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
@@ -186,6 +190,9 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
       path = join(directory, "session.jsonl");
     mkdirSync(directory, { recursive: true });
     mkdirSync(join(f.directory, "resources"), { recursive: true });
+    const pdf = join(f.directory, "resources", "original.pdf");
+    writeFileSync(pdf, Buffer.from("%PDF-1.7\nowned conversation fixture\n"));
+    db.prepare("UPDATE pdfs SET file_path=? WHERE id=7").run(pdf);
     const attachment = join(f.directory, "resources", "original.bin"),
       attachmentBytes = Buffer.from([0, 255, 128, 9]);
     writeFileSync(attachment, attachmentBytes);
@@ -216,11 +223,16 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
       "chat_session",
       "chat_session_records",
       "resource_blobs",
+      "pdfs",
     ]);
     const policies = Object.fromEntries(
       catalog.map(table => [
         table.name,
-        selected.has(table.name) ? audit.policies[table.name] : { scope: "local" as const },
+        selected.has(table.name)
+          ? audit.policies[table.name]
+          : ["chat_group", ...Object.values(chatSessionOwnerTables)].includes(table.name)
+            ? { triggerRoles: audit.policies[table.name].triggerRoles }
+            : { scope: "local" as const },
       ])
     );
     const input = {
@@ -457,6 +469,7 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
         directory: join(directory, "resources"),
         check: () => undefined,
         localPath: (reference: string) => {
+          if (/^https?:\/\//i.test(reference)) return null;
           const path = reference.startsWith("file://") ? fileURLToPath(reference) : reference;
           const name = relative(join(dirname(witness.summary.source), "resources"), path);
           if (name.startsWith("..") || isAbsolute(name))
@@ -514,6 +527,34 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
         );
       }
       expect(digest(Buffer.from(JSON.stringify(db.prepare(chatSql).all())))).toBe(directoryHash);
+      let after: string | undefined;
+      try {
+        while (true) {
+          const page = await prepareLegacyPdfSources(db, { ...input, after });
+          if (!page.hasMore) break;
+          after = page.after;
+        }
+      } catch (error) {
+        expect(digest(readFileSync(sourceFile))).toBe(beforeHash);
+        writeFileSync(
+          "../../output/replica-business/pdf-session-library-latest.json",
+          JSON.stringify(
+            {
+              directory,
+              status: "blocked",
+              phase: "pdf-owner-originals",
+              sessions: rows.length,
+              records,
+              verifiedBytes: bytes,
+              sourceUnchanged: true,
+              fullObjectiveComplete: false,
+            },
+            null,
+            2
+          )
+        );
+        throw error;
+      }
       const baseline = db.prepare("SELECT * FROM chat_session_records ORDER BY id").all() as {
         id: string;
         session_id: string;
@@ -524,11 +565,16 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
         "chat_session",
         "chat_session_records",
         "resource_blobs",
+        "pdfs",
       ]);
       const policies = Object.fromEntries(
         readReplicationCatalog(db).map(table => [
           table.name,
-          selected.has(table.name) ? readiness.policies[table.name] : { scope: "local" as const },
+          selected.has(table.name)
+            ? readiness.policies[table.name]
+            : ["chat_group", ...Object.values(chatSessionOwnerTables)].includes(table.name)
+              ? { triggerRoles: readiness.policies[table.name].triggerRoles }
+              : { scope: "local" as const },
         ])
       );
       const relay = await startLocalReplicaRelay({ database: ":memory:" });

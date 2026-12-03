@@ -1,7 +1,12 @@
 import type { TableDefinition, TablePolicy } from "./replication/profile";
 import { mainReplicationSources } from "./main-replication-sources.generated";
 
-export type MainReplicaStorage = "content" | "calendar-records" | "flashcards" | "whiteboard";
+export type MainReplicaStorage =
+  | "content"
+  | "calendar-records"
+  | "flashcards"
+  | "whiteboard"
+  | "chat-sessions";
 
 export interface MainReplicationDeclaration {
   readonly storage?: MainReplicaStorage;

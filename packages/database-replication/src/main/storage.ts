@@ -5,6 +5,7 @@ import type { ReplicaStoreOptions } from "../store";
 import { calendarRecordProjection } from "./calendar-record-projection";
 import { flashcardReplicaProjection } from "./flashcard-projection";
 import { createContentPublicationPolicy } from "./content-publication";
+import { chatSessionReplicaProjection } from "./chat-session-projection";
 
 export interface MainReplicaStoragePorts {
   readonly content?: ReplicaProjectorFactory;
@@ -23,6 +24,7 @@ export function mainReplicaStoreOptions(
     whiteboard: ports.whiteboard,
     flashcards: flashcardReplicaProjection,
     "calendar-records": calendarRecordProjection,
+    "chat-sessions": chatSessionReplicaProjection,
   };
   const factories = types.map(type => {
     const factory = handlers[type];

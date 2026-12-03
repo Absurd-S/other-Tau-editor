@@ -1,5 +1,29 @@
 import type { MainReplicationDeclarations } from "../../main-replication";
-import type { TablePolicy } from "../../replication";
+import { sqlValue, type TablePolicy } from "../../replication";
+
+export const chatSessionOwnerTables = {
+  "pdf-chat": "pdfs",
+  "video-note-chat": "video_notes",
+  "audio-note-chat": "audio_note_sources",
+  "vibe-learning-chat": "vibe_learning_project",
+} as const;
+
+export const chatSessionReplicationPolicy = {
+  identity: "natural",
+  references: [
+    {
+      columns: ["domain_ref"],
+      targetTable: "pdfs",
+      targetColumns: ["id"],
+      discriminator: "scope",
+      variants: chatSessionOwnerTables,
+      required: false,
+    },
+    { columns: ["group_id"], targetTable: "chat_group", targetColumns: ["id"], required: false },
+  ],
+  columnScopes: { session_file: "projection", cwd: "local" },
+  columnDefaults: { session_file: sqlValue("") },
+} satisfies TablePolicy;
 
 export const dataTableReplicationPolicy = {
   codecGroups: [
@@ -16,7 +40,9 @@ export const dataTableReplicationPolicy = {
 export default {
   chat_group: { policy: {} },
   chat_session: {
-    pending: ["会话 JSONL 完整生产者与接收、类型化来源及本机路径尚未闭环"],
+    storage: "chat-sessions",
+    policy: chatSessionReplicationPolicy,
+    pending: ["活动SDK会话接收、完整生命周期及非PDF场景JSONL生产者／旧文件接管尚未闭环"],
   },
   chat_session_records: {
     policy: {

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.replication.ts";
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
@@ -213,6 +214,9 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           "recovery_record_parts",
         ])
           policies[name] = audit.policies[name];
+        for (const name of ["chat_group", ...Object.values(chatSessionOwnerTables)])
+          if ((policies[name]?.scope ?? "fact") !== "fact")
+            policies[name] = { triggerRoles: audit.policies[name].triggerRoles };
         return policies;
       },
     };
@@ -682,7 +686,11 @@ it.runIf(!!process.env.TAU_PDF_SESSION_LIBRARY)(
           return Object.fromEntries(
             catalog.map(table => [
               table.name,
-              selected.has(table.name) ? audit.policies[table.name] : { scope: "local" as const },
+              selected.has(table.name)
+                ? audit.policies[table.name]
+                : ["chat_group", ...Object.values(chatSessionOwnerTables)].includes(table.name)
+                  ? { triggerRoles: audit.policies[table.name].triggerRoles }
+                  : { scope: "local" as const },
             ])
           );
         },

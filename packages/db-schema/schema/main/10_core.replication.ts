@@ -249,7 +249,10 @@ export default {
   },
   statistic: { pending: ["历史统计快照载荷与唯一性待核验"] },
   video_note_item: { pending: ["视频／正文引用与实体身份投影尚未接线"] },
-  video_notes: { pending: ["媒体来源、转录与资源引用尚未接线"] },
+  video_notes: {
+    policy: { triggerRoles: { trg_entity_identity_video_notes_delete: "fact" } },
+    pending: ["媒体来源、转录与资源引用尚未接线"],
+  },
   audio_note_sources: {
     policy: audioSourceReplicationPolicy,
     pending: ["音频来源资源、转录／说话人并发与完整生产者生命周期尚未接线"],
