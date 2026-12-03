@@ -23,6 +23,7 @@
     "./src/diary/*.sql": "./src/diary/*.sql",
     "./src/calendar-records/*.sql": "./src/calendar-records/*.sql",
     "./src/operation-subject/*.sql": "./src/operation-subject/*.sql",
+    "./src/replication/*.sql": "./src/replication/*.sql",
     "./src/whiteboard-page-keys.sql": "./src/whiteboard-page-keys.sql",
     "./src/flashcard-schedule-seed.sql": "./src/flashcard-schedule-seed.sql",
     "./src/*": "./src/*.ts",

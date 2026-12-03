@@ -19,6 +19,53 @@ import { canonicalContractJson, prepareContentContract } from "@tau/db-schema/co
 import { readContractDictionary } from "@tau/database-replication/main/content-contract-store";
 import OperationTable from "../tables/operation";
 
+it("旧 PDF 批注升级保留原 SQL 字节与未确认队列，失败回滚，成功不伪造旧批注身份", () => {
+  db.exec(currentSchema);
+  db.exec(
+    "DROP INDEX idx_pdf_annotation_key;ALTER TABLE pdf_annotations DROP COLUMN annotation_key;INSERT INTO pdf_annotations(id,create_time,update_time,pdf_id,page_num,annotation_payload,notes)VALUES(9,9007199254740993,2,77,0,CAST(x'00FF80' AS TEXT),'[]');INSERT INTO replica_inbox VALUES('pdf-queued',x'00FF80',NULL,'received',NULL);INSERT INTO schema_meta VALUES('main_schema_version','37',1)"
+  );
+  const original = db
+      .prepare(
+        "SELECT id,create_time,CAST(annotation_payload AS BLOB) AS payload,notes FROM pdf_annotations"
+      )
+      .safeIntegers(true)
+      .get(),
+    queue = db.prepare("SELECT * FROM replica_inbox").all();
+  db.exec(
+    "CREATE TRIGGER reject_pdf_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'pdf-upgrade-failure');END"
+  );
+  expect(() => ensureMainSchema(db)).toThrow("pdf-upgrade-failure");
+  expect(
+    (db.pragma("table_info(pdf_annotations)") as { name: string }[]).some(
+      column => column.name === "annotation_key"
+    )
+  ).toBe(false);
+  expect(
+    db
+      .prepare(
+        "SELECT id,create_time,CAST(annotation_payload AS BLOB) AS payload,notes FROM pdf_annotations"
+      )
+      .safeIntegers(true)
+      .get()
+  ).toEqual(original);
+  expect(db.prepare("SELECT * FROM replica_inbox").all()).toEqual(queue);
+  db.exec("DROP TRIGGER reject_pdf_upgrade");
+  ensureMainSchema(db);
+  expect(
+    db
+      .prepare(
+        "SELECT id,create_time,CAST(annotation_payload AS BLOB) AS payload,notes FROM pdf_annotations"
+      )
+      .safeIntegers(true)
+      .get()
+  ).toEqual(original);
+  expect(db.prepare("SELECT annotation_key FROM pdf_annotations").pluck().get()).toBeNull();
+  expect(db.prepare("SELECT * FROM replica_inbox").all()).toEqual(queue);
+  const changes = db.prepare("SELECT total_changes()").pluck().get();
+  ensureMainSchema(db);
+  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
+});
+
 it("配对空库取得完整当前结构和固定代次，不在远端基线前生成用户事实", () => {
   initializeReplicaMainSchema(db, "pairing-generation");
   assertCurrentMainSchema(db);

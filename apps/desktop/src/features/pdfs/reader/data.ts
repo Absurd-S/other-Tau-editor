@@ -30,6 +30,11 @@ import type {
 } from "@/types";
 import { useDatabaseReady } from "../queries";
 import { targetPage } from "./outline";
+import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
+import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
+import { databaseQueryKey } from "@/services/command-context";
+
+const bookmarkCommands = { getPdfBookmarks, addPdfBookmark, removePdfBookmark };
 
 const annotationsKey = (database: string, pdfId: number) =>
   ["pdfs", "annotations", database, pdfId] as const;
@@ -228,6 +233,7 @@ export function useReaderAnnotations(pdfId: number) {
         const created = revive(
           await addPdfAnnotation({
             id: record.id,
+            annotationKey: record.annotationKey,
             pdfId,
             annotation: record.annotation,
             color: record.color,
@@ -256,15 +262,21 @@ export const bookmarkPage = (bookmark: PdfBookmark): number | null => targetPage
 export function useReaderBookmarks(pdfId: number) {
   const client = useQueryClient();
   const { database, ready } = useDatabaseReady();
-  const key = bookmarksKey(database, pdfId);
-  const query = useQuery({
-    queryKey: key,
-    queryFn: () => getPdfBookmarks(pdfId),
-    enabled: ready,
-    staleTime: Infinity,
-  });
-  const keyRef = useRef(key);
-  keyRef.current = key;
+  const { commands, connectionId } = useDatabaseCommands(bookmarkCommands, database);
+  const key = useMemo(
+    () => databaseQueryKey(bookmarksKey(database, pdfId), connectionId),
+    [database, pdfId, connectionId]
+  );
+  const query = useDatabaseQuery(
+    bookmarkCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: key,
+      queryFn: commands => commands.getPdfBookmarks(pdfId),
+      enabled: ready,
+      staleTime: Infinity,
+    }
+  );
 
   const actions = useMemo(
     () => ({
@@ -281,17 +293,17 @@ export function useReaderBookmarks(pdfId: number) {
           },
           children: [],
         };
-        const created = await addPdfBookmark({ pdfId, bookmark: object });
-        client.setQueryData<PdfBookmark[]>(keyRef.current, prev => [...(prev ?? []), created]);
+        const created = await commands.addPdfBookmark({ pdfId, bookmark: object });
+        client.setQueryData<PdfBookmark[]>(key, prev => [...(prev ?? []), created]);
       },
       remove: async (bookmark: PdfBookmark) => {
-        await removePdfBookmark(bookmark.id);
-        client.setQueryData<PdfBookmark[]>(keyRef.current, prev =>
+        await commands.removePdfBookmark(bookmark.id);
+        client.setQueryData<PdfBookmark[]>(key, prev =>
           (prev ?? []).filter(b => b.id !== bookmark.id)
         );
       },
     }),
-    [client, pdfId]
+    [client, pdfId, commands, key]
   );
 
   return { bookmarks: query.data ?? null, ...actions };

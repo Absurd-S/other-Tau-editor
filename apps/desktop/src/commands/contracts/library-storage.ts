@@ -133,6 +133,7 @@ export const libraryStorageCommands = {
   moves: command<[], LibraryMoveSnapshot>("library-storage:moves"),
   move: command<[MoveLibraryRequest], void>("library-storage:move"),
   context: command<[LibraryFileScope?], LibraryFileContext>("library-storage:context"),
+  resolveResource: command<[string, LibraryFileScope?], string>("library-storage:resolve-resource"),
   remoteCached: command<[string, LibraryFileScope?], string | null>(
     "library-storage:remote-cached"
   ),

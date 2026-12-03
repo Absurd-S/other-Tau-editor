@@ -8,7 +8,8 @@ import {
 import { resolvePath } from "@/commands/extra";
 import { normalizeLocalResourcePath } from "@tau/shared/resource-path";
 import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
-import { readLibraryFileContext } from "@/commands/library-storage";
+import { readLibraryFileContext, resolveLibraryResource } from "@/commands/library-storage";
+import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import type { LibraryFileContext } from "@/commands/contracts/library-storage";
 import { bindDatabaseCommands } from "@/services/command-context";
 
@@ -75,21 +76,26 @@ export const toLocalMediaPreviewUrl = async (
   input?: LibraryFileContext
 ): Promise<{ url: string; method: LocalMediaPreviewMethod }> => {
   const context = input ?? (await readLibraryFileContext().catch(() => undefined));
+  let path = absolutePath;
+  if (path.startsWith(RESOURCE_REFERENCE_PREFIX)) {
+    if (!context) throw new Error("本库附件缺少资料库上下文");
+    path = await resolveLibraryResource(path, context);
+  }
   const editorDir = context?.directory;
   if (
     editorDir &&
-    isSubPath(absolutePath, editorDir) &&
-    !isSubPath(absolutePath, `${normalizeSlash(editorDir)}/collaboration`)
+    isSubPath(path, editorDir) &&
+    !isSubPath(path, `${normalizeSlash(editorDir)}/collaboration`)
   ) {
-    const url = await convertFileSrc(absolutePath, context);
+    const url = await convertFileSrc(path, context);
     return { url, method: "app-protocol" };
   }
 
   const read = context
     ? bindDatabaseCommands({ readBinaryFile }, context).readBinaryFile
     : readBinaryFile;
-  const data = (await read(absolutePath)) as Uint8Array<ArrayBuffer>;
-  const ext = await getFileExtension(absolutePath);
+  const data = (await read(path)) as Uint8Array<ArrayBuffer>;
+  const ext = await getFileExtension(path);
   const blob = new Blob([data], { type: getMediaMimeType(ext) });
   return { url: URL.createObjectURL(blob), method: "blob" };
 };
@@ -196,6 +202,10 @@ export const resolveLocalMediaPath = async (rawValue: string, input?: LibraryFil
   }
 
   const context = input ?? (await readLibraryFileContext().catch(() => undefined));
+  if (trimmedValue.startsWith(RESOURCE_REFERENCE_PREFIX)) {
+    if (!context) throw new Error("本库附件缺少资料库上下文");
+    return resolveLibraryResource(trimmedValue, context);
+  }
   if (context) {
     const resolved = resolveLibraryResourcePath(trimmedValue, context);
     if (resolved !== trimmedValue || isAbsoluteFilePath(resolved))

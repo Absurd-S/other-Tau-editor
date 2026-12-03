@@ -9,6 +9,7 @@ import {
 import { existsSync } from "node:fs";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import type { DatabaseConnection } from "@/types/database-connection";
 import log from "electron-log";
 import { recordIpcCall, recordDatabaseCommand } from "./perf-monitor";
@@ -113,6 +114,7 @@ import { broadcastScheduleChange, isScheduleWrite } from "./schedule-changes";
 import { broadcastDatabaseChange } from "./database-notifications";
 import { OperationPreparationService } from "./database-replication/operation-preparation-service";
 import { DesktopReplicaHost } from "./database-replication/host";
+import { ReplicaResourceFiles } from "./database-replication/resource-files";
 import {
   readDesktopReplicaControl,
   setDesktopReplicaControl,
@@ -408,7 +410,25 @@ class DatabaseModule implements Module {
     return this.replicaHost.importResource(name, path, check);
   }
   resolveReplicaResource(name: string, reference: string, check: () => void = () => undefined) {
-    return this.replicaHost.resolveResource(name, reference, check);
+    if (this.replicaHost.includes(name, "resource_blobs"))
+      return this.replicaHost.resolveResource(name, reference, check);
+    const db = this.getDatabase(name);
+    if (!db?.open) throw new Error("附件所属资料库未连接");
+    const context = this.replicaResourceContext(name);
+    const files = new ReplicaResourceFiles(
+      { driver: { db }, write: body => db.transaction(() => body(db))() },
+      join(context.directory, "resources")
+    );
+    return files.resolve(reference, () => {
+      check();
+      const current = this.replicaResourceContext(name);
+      if (
+        this.getDatabase(name) !== db ||
+        current.locationId !== context.locationId ||
+        current.directory !== context.directory
+      )
+        throw new Error("附件所属资料库已变化");
+    });
   }
 
   /** 渲染进程发起的数据库写命令提交成功后回调（索引调度等据此感知内容变化） */

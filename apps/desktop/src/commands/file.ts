@@ -2,7 +2,9 @@ import { invoke } from "@/electron";
 import { platform } from "@/platform";
 import type { FileSelectOptions } from "@tau/platform";
 import type { LibraryFileContext } from "./contracts/library-storage";
-import { readLibraryFileContext } from "./library-storage";
+import { readLibraryFileContext, resolveLibraryResource } from "./library-storage";
+import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
+import { bindDatabaseCommands, currentCommandScope } from "@/services/command-context";
 import { libraryResourceUrl, resolveLibraryResourcePath } from "@tau/shared/resource-path";
 import { isElectron } from "@/electron";
 
@@ -44,6 +46,14 @@ export const getFileExtension = async (filePath: string): Promise<string> => {
 };
 
 export const readBinaryFile = async (filePath: string): Promise<Uint8Array> => {
+  if (filePath.startsWith(RESOURCE_REFERENCE_PREFIX)) {
+    const scope = { ...currentCommandScope() };
+    const resolved = await resolveLibraryResource(filePath, scope);
+    return bindDatabaseCommands(
+      { read: (filename: string) => platform.localFile.readBinaryFile(filename) },
+      scope
+    ).read(resolved);
+  }
   return platform.localFile.readBinaryFile(filePath);
 };
 
@@ -138,6 +148,10 @@ export const convertFileSrc = async (
 ): Promise<string> => {
   const context =
     input ?? (isElectron ? await readLibraryFileContext().catch(() => undefined) : undefined);
+  if (filePath.startsWith(RESOURCE_REFERENCE_PREFIX)) {
+    if (!context) throw new Error("本库附件缺少资料库上下文");
+    filePath = await resolveLibraryResource(filePath, context);
+  }
   if (context) {
     const filename = resolveLibraryResourcePath(filePath, context);
     const root = context.directory.replace(/\\/g, "/").replace(/\/+$/, "");

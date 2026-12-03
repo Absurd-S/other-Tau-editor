@@ -594,6 +594,8 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `pdfs`
 
+物理删除通过 `trg_entity_identity_pdfs_delete` 退役本机 PDF 稳定身份；复制安装期间不由触发器另造退役事实。
+
 | 字段             | SQLite 定义                         |
 | ---------------- | ----------------------------------- |
 | `id`             | `INTEGER PRIMARY KEY AUTOINCREMENT` |
@@ -624,6 +626,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `notes`              | `TEXT NOT NULL`                     |
 | `type`               | `TEXT`                              |
 | `area_data`          | `TEXT`                              |
+| `annotation_key`     | `TEXT`                              |
 
 ### `pdf_bookmarks`
 

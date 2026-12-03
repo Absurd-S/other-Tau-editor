@@ -4,7 +4,7 @@ import {
   MANIFEST_BYTES,
   type ChunkManifest,
 } from "../chunked-storage";
-import { canonicalJson } from "./value";
+import { canonicalJson, sqlValue, type ValueReference } from "./value";
 
 export const RESOURCE_REFERENCE_PREFIX = "tau-resource:";
 export function resourceReferenceId(reference: string): string {
@@ -12,6 +12,19 @@ export function resourceReferenceId(reference: string): string {
   if (!reference.startsWith(RESOURCE_REFERENCE_PREFIX) || !/^[a-f0-9]{64}$/.test(id))
     throw new Error("资料库资源身份无效");
   return id;
+}
+
+export function resourceValueReference(reference: string): ValueReference {
+  return {
+    required: true,
+    target: {
+      table: "resource_blobs",
+      birth: "keyed",
+      key: canonicalJson([
+        ["id", { kind: "values", values: [sqlValue(resourceReferenceId(reference))] }],
+      ]),
+    },
+  };
 }
 
 /** 资源身份按分片长度和摘要决定，名称与本机路径不参与共同材料。 */

@@ -20,8 +20,183 @@ import { encodeUtf8, decodeUtf8 } from "@tau/database-replication/bytes";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { binding, namespace, exchange, visible } from "./fixture";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
 
 const stores: ReplicaStore[] = [];
+it("内联笔记并发新增不互相覆盖，同条笔记的正文与契约共同竞争，附件按声明持有", async () => {
+  const paragraph = await prepareContentContract("tau.paragraph", {
+      type: "paragraph",
+      dataVersion: 1,
+      kind: "block",
+    }),
+    image = await prepareContentContract("tau.image", {
+      type: "image",
+      dataVersion: 1,
+      kind: "block",
+      isVoid: true,
+      resources: [{ path: "url", kind: "image" }],
+    }),
+    codec = standardReplicaCodecs["inline-notes@1"],
+    context = (actor: string, sequence = "1") => ({
+      actor,
+      event: `${actor}#${sequence}`,
+      clock: sequence,
+      sequence,
+    }),
+    text = (id: string) => ({
+      id,
+      note: [{ type: "paragraph", tauContract: paragraph.id, children: [{ text: id }] }],
+      contracts: { [paragraph.id]: paragraph.contract },
+    }),
+    photo = (id: string, reference: string) => ({
+      id,
+      note: [
+        {
+          type: "image",
+          tauContract: image.id,
+          url: reference,
+          untyped: "/private/untyped-is-not-an-attachment",
+          children: [{ text: "" }],
+        },
+      ],
+      contracts: { [image.id]: image.contract },
+    }),
+    before = codec.fromSql([sqlValue("[]")], undefined, context("baseline")),
+    a = codec.merge(
+      before,
+      codec.fromSql([sqlValue(JSON.stringify([text("a")]))], before, context("a"))
+    ),
+    b = codec.merge(
+      before,
+      codec.fromSql([sqlValue(JSON.stringify([text("b")]))], before, context("b"))
+    ),
+    merged = codec.merge(a, b);
+  const read = (value: typeof merged) => {
+    const sql = codec.toSql(value)[0];
+    if (sql.kind !== "text") throw new Error("笔记不是文本");
+    return JSON.parse(sql.value) as ReturnType<typeof text>[];
+  };
+  expect(
+    read(merged)
+      .map(note => note.id)
+      .sort()
+  ).toEqual(["a", "b"]);
+  expect(read(codec.merge(b, a))).toEqual(read(merged));
+  const reference = `tau-resource:${"a".repeat(64)}`,
+    changed = codec.merge(
+      merged,
+      codec.fromSql(
+        [sqlValue(JSON.stringify([photo("a", reference), text("b")]))],
+        merged,
+        context("a", "2")
+      )
+    ),
+    concurrent = codec.merge(
+      merged,
+      codec.fromSql(
+        [sqlValue(JSON.stringify([text("a"), photo("b", reference)]))],
+        merged,
+        context("b", "2")
+      )
+    ),
+    final = codec.merge(changed, concurrent);
+  expect(read(final).map(note => note.note[0].type)).toEqual(["image", "image"]);
+  expect(codec.references?.(final)).toEqual([
+    {
+      required: true,
+      target: {
+        table: "resource_blobs",
+        birth: "keyed",
+        key: canonicalJson([["id", { kind: "values", values: [sqlValue("a".repeat(64))] }]]),
+      },
+    },
+  ]);
+  for (const values of [
+    [photo("x", "/tmp/local.png")],
+    [{ id: "x", note: [{ type: "image", url: reference, children: [{ text: "" }] }] }],
+    [text("x"), text("x")],
+  ])
+    expect(() =>
+      codec.fromSql([sqlValue(JSON.stringify(values))], undefined, context("bad"))
+    ).toThrow();
+  expect(read(codec.merge(final, final))).toEqual(read(final));
+});
+it("区域截图保留完整载荷和空值，拒绝未保全的路径并从规范引用声明资源依赖", () => {
+  const codec = standardReplicaCodecs["area-capture@1"],
+    context = { actor: "a", event: "a#1", clock: "1", sequence: "1" },
+    value = {
+      captureUrl: `tau-resource:${"b".repeat(64)}`,
+      rect: { x: 0, y: 1, width: 2, height: 3 },
+      pageIndex: 0,
+      extension: { unchanged: true },
+    },
+    field = codec.fromSql([sqlValue(JSON.stringify(value))], undefined, context);
+  expect(codec.toSql(field)).toEqual([sqlValue(canonicalJson(value))]);
+  expect(codec.references?.(field)?.map(reference => reference.target.table)).toEqual([
+    "resource_blobs",
+  ]);
+  const empty = codec.fromSql([sqlValue(null)], undefined, context);
+  expect(codec.toSql(empty)).toEqual([sqlValue(null)]);
+  expect(codec.references?.(empty)).toEqual([]);
+  expect(() =>
+    codec.fromSql(
+      [sqlValue(JSON.stringify({ ...value, captureUrl: "/tmp/local.png" }))],
+      undefined,
+      context
+    )
+  ).toThrow();
+});
+it("文件来源按一个版本合并，引用从实际资源读取且拒绝本机地址", () => {
+  const codec = standardReplicaCodecs["resource-source@1"];
+  const original = [sqlValue(`tau-resource:${"a".repeat(64)}`), sqlValue(1n), sqlValue(null)];
+  const changed = [
+    sqlValue(`tau-resource:${"b".repeat(64)}`),
+    sqlValue(0n),
+    sqlValue("https://example.test/other.pdf"),
+  ];
+  const before = codec.fromSql(original, undefined, {
+    actor: "a",
+    event: "a#1",
+    clock: "1",
+    sequence: "1",
+  });
+  const after = codec.fromSql(changed, before, {
+    actor: "b",
+    event: "b#1",
+    clock: "1",
+    sequence: "1",
+  });
+  expect(codec.toSql(codec.merge(before, after))).toEqual(changed);
+  expect(codec.toSql(codec.merge(after, before))).toEqual(changed);
+  expect(codec.toSql(codec.merge(before, before))).toEqual(original);
+  expect(codec.references?.(after)).toEqual([
+    {
+      required: true,
+      target: {
+        table: "resource_blobs",
+        birth: "keyed",
+        key: canonicalJson([["id", { kind: "values", values: [sqlValue("b".repeat(64))] }]]),
+      },
+    },
+  ]);
+  for (const reference of [
+    "/tmp/original.pdf",
+    "~/.editor/resources/original.pdf",
+    "https://example.test/original.pdf",
+    "tau-resource:damaged",
+    "",
+  ]) {
+    expect(() =>
+      codec.fromSql([sqlValue(reference), ...original.slice(1)], before, {
+        actor: "a",
+        event: "a#2",
+        clock: "2",
+        sequence: "2",
+      })
+    ).toThrow();
+  }
+  expect(codec.toSql(before)).toEqual(original);
+});
 it("共享UTF8编解码保留BOM和子视图，损坏字节的替代规则与原生Buffer一致", () => {
   const text = "\ufeff中文😀\0line\n",
     encoded = encodeUtf8(text),

@@ -1,5 +1,6 @@
 import { Descendant } from "slate";
 import type { PdfAnnotationObject, PdfBookmarkObject } from "@embedpdf/models";
+import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 
 export enum EHighlightColor {
   Red = "red",
@@ -13,6 +14,7 @@ export enum EHighlightColor {
 export interface Note {
   id: string;
   note: Descendant[];
+  contracts?: ContentContractDictionary;
 }
 
 // 区域标注数据
@@ -65,6 +67,7 @@ export type CreatePdfBookmark = Omit<PdfBookmark, "id" | "createTime" | "updateT
 
 export interface PdfAnnotation {
   id: number;
+  annotationKey?: string;
   createTime: number;
   updateTime: number;
   pdfId: number;

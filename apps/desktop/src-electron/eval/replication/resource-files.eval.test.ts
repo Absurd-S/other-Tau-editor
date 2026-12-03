@@ -33,6 +33,12 @@ import {
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { exchange } from "./fixture";
 import { ensureMainSchema } from "../../main/modules/main-schema";
+import {
+  prepareLegacyPdfSources,
+  prepareLegacyPdfBookmarks,
+} from "../../main/modules/database-replication/prepare-pdf-sources";
+import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -40,28 +46,31 @@ afterEach(async () => {
 });
 const config = { source: "resources", epoch: "epoch" };
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-function catalogPolicies(catalog: readonly TableDefinition[]): Record<string, TablePolicy> {
+function catalogPolicies(
+  catalog: readonly TableDefinition[],
+  selected: readonly string[] = ["resource_blobs"]
+): Record<string, TablePolicy> {
   const audit = auditMainReplicationCatalog(catalog);
   return Object.fromEntries(
     catalog.map(table => [
       table.name,
-      table.name === "resource_blobs" ? audit.policies[table.name] : { scope: "local" },
+      selected.includes(table.name) ? audit.policies[table.name] : { scope: "local" },
     ])
   );
 }
-const policies = (db: Database.Database) => catalogPolicies(readReplicationCatalog(db));
 async function peer(
   path: string,
   actor: string,
   checkpoint?: ReplicaCheckpoint,
-  fullReplay = false
+  fullReplay = false,
+  selected?: readonly string[]
 ) {
   const db = new Database(path);
   db.exec(schema);
   const store = await ReplicaStore.open(
     new ReplicaDriver({}, db),
     { ...config, actor },
-    policies(db),
+    catalogPolicies(readReplicationCatalog(db), selected),
     checkpoint,
     undefined,
     desktopReplicaCodecs,
@@ -99,6 +108,197 @@ function memoryProvider() {
   };
   return { objects, reads, writes, provider };
 }
+
+it("旧 PDF 先保全原行与文件，再从原库登记；重开重试不重复归档，跨端仍能读取原字节", async () => {
+  const path = directory("pdf-source-upgrade"),
+    filename = join(path, "left.db"),
+    db = new Database(filename);
+  cleanup.push(() => {
+    if (db.open) db.close();
+  });
+  ensureMainSchema(db);
+  const source = ContentIdentityTable.establishBaseline(db).sourceId;
+  const local = join(path, "旧文件.pdf"),
+    bytes = Buffer.from("%PDF-1.7\n原始文件\0\xff", "utf8"),
+    originalBytes = Buffer.from([0, 255, 128, 23]);
+  writeFileSync(local, bytes);
+  db.prepare(
+    "INSERT INTO pdfs(id,create_time,update_time,is_local,file_path,content,tags)VALUES(7,9007199254740993,2,1,?,?,'[]')"
+  ).run(local, originalBytes);
+  const files = new ReplicaResourceFiles(
+    { driver: { db }, write: body => db.transaction(() => body(db))() },
+    join(path, "left-files")
+  );
+  const input = {
+    source,
+    files,
+    directory: join(path, "download"),
+    localPath: (value: string) => (value === local ? local : null),
+    download: async () => {
+      throw new Error("unexpected network");
+    },
+    check: () => undefined,
+  };
+  const page = await prepareLegacyPdfSources(db, input);
+  expect(page.hasMore).toBe(false);
+  const item = page.prepared[0];
+  if (!item) throw new Error("PDF 没有完成资源准备");
+  const saved = new RecoveryRowStore(db, source, new Set(["pdfs"])).read(item.original);
+  const originals = Object.fromEntries(
+    saved.header.columns.map((column, index) => [column.name, saved.values[index]])
+  );
+  expect(originals.create_time).toEqual({ type: "integer", value: "9007199254740993" });
+  expect(originals.file_path).toEqual({ type: "text", bytes: new Uint8Array(Buffer.from(local)) });
+  expect(originals.content).toEqual({ type: "blob", bytes: new Uint8Array(originalBytes) });
+  expect(
+    db.prepare("SELECT file_path,create_time,content FROM pdfs WHERE id=7").safeIntegers(true).get()
+  ).toEqual({ file_path: item.reference, create_time: 9007199254740993n, content: originalBytes });
+  expect(readFileSync(local)).toEqual(bytes);
+  await expect(files.transfer(item.reference)).rejects.toThrow("尚未登记");
+  const bookmark =
+    '{"title":"legacy","target":{"type":"destination","destination":{"pageIndex":0,"view":[]}},"children":[],"legacy":{"uninterpreted":true}}';
+  db.prepare("INSERT INTO pdf_bookmarks VALUES(10,1,2,7,?)").run(bookmark);
+  db.exec(
+    "INSERT INTO pdf_bookmarks VALUES(11,3,4,999,'{\"title\":\"orphan\"}'),(12,5,6,7,CAST(x'FF0080' AS TEXT));CREATE TEMP TRIGGER fail_bookmark_prepare BEFORE DELETE ON pdf_bookmarks BEGIN SELECT RAISE(ABORT,'bookmark archive rollback');END"
+  );
+  const bookmarksBefore = db
+      .prepare("SELECT id,CAST(bookmark_payload AS BLOB) AS payload FROM pdf_bookmarks ORDER BY id")
+      .all(),
+    archiveCount = db.prepare("SELECT count(*) FROM recovery_records").pluck().get();
+  expect(() => prepareLegacyPdfBookmarks(db, input)).toThrow("bookmark archive rollback");
+  expect(
+    db
+      .prepare("SELECT id,CAST(bookmark_payload AS BLOB) AS payload FROM pdf_bookmarks ORDER BY id")
+      .all()
+  ).toEqual(bookmarksBefore);
+  expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(archiveCount);
+  db.exec("DROP TRIGGER fail_bookmark_prepare");
+  const orphan = prepareLegacyPdfBookmarks(db, { ...input, limit: 1 }),
+    damaged = prepareLegacyPdfBookmarks(db, { ...input, limit: 1 });
+  expect(orphan.hasMore).toBe(true);
+  expect(damaged.hasMore).toBe(false);
+  expect(prepareLegacyPdfBookmarks(db, input)).toEqual({ recovered: [], hasMore: false });
+  const bookmarkArchive = new RecoveryRowStore(db, source, new Set(["pdf_bookmarks"])),
+    recoveredBookmarks = [...orphan.recovered, ...damaged.recovered].map(id => ({
+      id,
+      original: bookmarkArchive.read(id),
+    }));
+  expect(recoveredBookmarks.map(row => row.original.header.reason)).toEqual([
+    "orphan-pdf-bookmark",
+    "invalid-pdf-bookmark",
+  ]);
+  const raw = recoveredBookmarks[1].original;
+  expect(
+    raw.values[raw.header.columns.findIndex(column => column.name === "bookmark_payload")]
+  ).toEqual({ type: "text", bytes: Uint8Array.of(255, 0, 128) });
+  expect(db.prepare("SELECT bookmark_payload FROM pdf_bookmarks").pluck().all()).toEqual([
+    bookmark,
+  ]);
+  db.close();
+  const reopened = new Database(filename);
+  try {
+    expect(
+      await prepareLegacyPdfSources(reopened, {
+        ...input,
+        files: new ReplicaResourceFiles(
+          { driver: { db: reopened }, write: body => reopened.transaction(() => body(reopened))() },
+          join(path, "left-files")
+        ),
+      })
+    ).toEqual({ prepared: [], hasMore: false });
+  } finally {
+    reopened.close();
+  }
+  const selected = [
+      "resource_blobs",
+      "pdfs",
+      "pdf_bookmarks",
+      "recovery_records",
+      "recovery_record_parts",
+    ],
+    left = await peer(filename, "left", undefined, false, selected),
+    right = await peer(join(path, "right.db"), "right", left.checkpoint(), false, selected),
+    remote = memoryProvider(),
+    sender = new ReplicaResourceFiles(left, join(path, "left-files"), remote.provider),
+    receiver = new ReplicaResourceFiles(right, join(path, "right-files"), remote.provider);
+  await sender.transfer(item.reference);
+  expect(await receiver.transfer(item.reference)).toBe(true);
+  const resolved = await receiver.resolve(item.reference);
+  if (!resolved) throw new Error("接收端 PDF 原件未就绪");
+  expect(readFileSync(resolved)).toEqual(bytes);
+  expect(
+    new RecoveryRowStore(right.driver.db, source, new Set(["pdfs"])).read(item.original)
+  ).toEqual(saved);
+  expect(right.driver.db.prepare("SELECT file_path FROM pdfs").pluck().all()).toEqual([
+    item.reference,
+  ]);
+  expect(
+    right.driver.db.prepare("SELECT bookmark_payload FROM pdf_bookmarks").pluck().all()
+  ).toEqual([bookmark]);
+  for (const row of recoveredBookmarks)
+    expect(
+      new RecoveryRowStore(right.driver.db, source, new Set(["pdf_bookmarks"])).read(row.id)
+    ).toEqual(row.original);
+});
+
+it("旧 PDF 下载、并发改写和业务提交失败保留原行，未知未确认队列拒绝迁移，修复后可原处重试", async () => {
+  const path = directory("pdf-source-retry"),
+    db = new Database(join(path, "main.db"));
+  cleanup.push(() => {
+    if (db.open) db.close();
+  });
+  ensureMainSchema(db);
+  const source = ContentIdentityTable.establishBaseline(db).sourceId;
+  db.exec(
+    "INSERT INTO pdfs(id,create_time,update_time,is_local,remote_url,tags)VALUES(3,1,2,0,'https://example.test/original.pdf','[]')"
+  );
+  const before = db.prepare("SELECT * FROM pdfs").get(),
+    files = new ReplicaResourceFiles(
+      { driver: { db }, write: body => db.transaction(() => body(db))() },
+      join(path, "files")
+    ),
+    input = {
+      source,
+      files,
+      directory: join(path, "download"),
+      localPath: () => null,
+      check: () => undefined,
+      download: async () => new Response("incomplete", { headers: { "content-length": "100" } }),
+    };
+  await expect(prepareLegacyPdfSources(db, input)).rejects.toThrow("未完整下载");
+  expect(db.prepare("SELECT * FROM pdfs").get()).toEqual(before);
+  expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(0);
+  expect(readdirSync(input.directory)).toEqual([]);
+  input.download = async () => {
+    db.exec("UPDATE pdfs SET category='concurrent' WHERE id=3");
+    return new Response("current bytes");
+  };
+  await expect(prepareLegacyPdfSources(db, input)).rejects.toThrow("原行已变化");
+  expect(db.prepare("SELECT file_path FROM pdfs").pluck().get()).toBeNull();
+  input.download = async () => new Response("current bytes");
+  db.exec(
+    "CREATE TEMP TRIGGER fail_pdf_source BEFORE UPDATE OF file_path ON pdfs BEGIN SELECT RAISE(ABORT,'pdf source commit failed'); END"
+  );
+  await expect(prepareLegacyPdfSources(db, input)).rejects.toThrow("pdf source commit failed");
+  expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(0);
+  expect(db.prepare("SELECT file_path FROM pdfs").pluck().get()).toBeNull();
+  db.exec("DROP TRIGGER fail_pdf_source");
+  const ready = await prepareLegacyPdfSources(db, input);
+  expect(ready.prepared.map(row => row.id)).toEqual(["3"]);
+  expect(db.prepare("SELECT remote_url,category FROM pdfs").get()).toEqual({
+    remote_url: "https://example.test/original.pdf",
+    category: "concurrent",
+  });
+  db.exec(
+    "INSERT INTO pdfs(id,create_time,update_time,is_local,remote_url,tags)VALUES(4,1,2,0,'https://example.test/second.pdf','[]'); CREATE TABLE replica_unknown_queue(payload BLOB); INSERT INTO replica_unknown_queue VALUES(x'00FF80')"
+  );
+  const queued = db.prepare("SELECT * FROM pdfs ORDER BY id").all();
+  await expect(prepareLegacyPdfSources(db, input)).rejects.toThrow("显式迁移");
+  expect(db.prepare("SELECT payload FROM replica_unknown_queue").pluck().get()).toEqual(
+    Buffer.from([0, 255, 128])
+  );
+  expect(db.prepare("SELECT * FROM pdfs ORDER BY id").all()).toEqual(queued);
+});
 
 it("分片上传中断、坏片与晚到补片后从原文件继续，只有完整校验后才报告可用", async () => {
   const path = directory("resource-files-recovery"),

@@ -31,6 +31,27 @@ vi.mock("@/commands", () => ({
   updatePdf: boundary.update,
   getFileBaseName: async (value: string) => posix.basename(value),
 }));
+vi.mock("@/electron", async importOriginal => ({
+  ...(await importOriginal<typeof import("@/electron")>()),
+  invoke: async (channel: string, ...args: unknown[]) => {
+    if (channel === "module-init:init-module") return { success: true };
+    if (channel === "sync:file-write") {
+      const [path, offset, bytes] = args as [string, number, Uint8Array];
+      const existing =
+          offset === 0 ? new Uint8Array() : (boundary.files.get(path) ?? new Uint8Array()),
+        written = new Uint8Array(Math.max(existing.length, offset + bytes.length));
+      written.set(existing);
+      written.set(bytes, offset);
+      boundary.files.set(path, written);
+      return;
+    }
+    if (channel === "remove-file") {
+      boundary.files.delete(String(args[0]));
+      return;
+    }
+    throw new Error(`unexpected IPC: ${channel}`);
+  },
+}));
 vi.mock("@/commands/file", () => ({
   getHomeDir: async () => "/home/test",
   getSep: async () => "/",
@@ -56,6 +77,11 @@ vi.mock("@/commands/library-storage", () => ({
   }),
   getRemoteResourceMapping: async () => null,
   rememberRemoteResource: vi.fn(),
+  resolveLibraryResource: async (reference: string) => {
+    const path = `/home/test/.editor/resources/blobs/${reference.slice("tau-resource:".length)}.bin`;
+    if (!boundary.files.has(path)) throw new Error("资源尚未就绪");
+    return path;
+  },
 }));
 vi.mock("@/commands/extra", () => ({
   resolvePath: async (value: string) => posix.normalize(value),
@@ -174,6 +200,25 @@ it("旧记录把本地路径标成远程时，仍能定位原 PDF 文件", async
     filePath: "",
     isLocal: false,
     remoteUrl: "~/.editor/resources/paper.pdf",
+    tags: [],
+    category: "",
+    createTime: 1,
+    updateTime: 1,
+  });
+  expect(resolved).toBe(path);
+  expect(boundary.files.get(resolved)).toEqual(bytes);
+});
+
+it("规范 PDF 文件引用优先读取已校验本机原件，不回退到远程来源地址", async () => {
+  const reference = `tau-resource:${"a".repeat(64)}`,
+    path = `/home/test/.editor/resources/blobs/${"a".repeat(64)}.bin`;
+  boundary.files.set(path, bytes);
+  const resolved = await resolvePdfPath({
+    id: 14,
+    fileName: "paper.pdf",
+    filePath: reference,
+    isLocal: false,
+    remoteUrl: "https://example.test/original.pdf",
     tags: [],
     category: "",
     createTime: 1,

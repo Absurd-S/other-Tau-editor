@@ -15,6 +15,7 @@ pub(crate) fn prepare_registration(
     db: &Connection,
     generation: &str,
 ) -> Result<RegistrationObservation, String> {
+    super::pdf_preparation::prepare_bookmarks(db, generation)?;
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let actual: Option<String> = tx
@@ -324,6 +325,98 @@ mod tests {
         )
         .unwrap();
         (root, db)
+    }
+
+    #[test]
+    fn registration_prepares_legacy_bookmarks_in_pages_and_preserves_unknown_queue() {
+        let (root, db) = registration_fixture();
+        db.execute_batch("INSERT INTO library_identity VALUES(1,'pdf-source','base',NULL,1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1);INSERT INTO pdf_bookmarks VALUES(1,1,2,7,'{\"title\":\"valid\"}');INSERT INTO pdf_bookmarks VALUES(21,9007199254740993,2,7,CAST(x'FF0080' AS TEXT))").unwrap();
+        for id in 2..21 {
+            db.execute(
+                "INSERT INTO pdf_bookmarks VALUES(?1,1,2,999,?2)",
+                rusqlite::params![id, format!("{{\"title\":\"orphan-{id}\"}}")],
+            )
+            .unwrap();
+        }
+        db.execute_batch("CREATE TEMP TRIGGER reject_bookmark_prepare BEFORE DELETE ON pdf_bookmarks BEGIN SELECT RAISE(ABORT,'bookmark archive rollback');END").unwrap();
+        assert!(prepare_registration(&db, "original-generation")
+            .err()
+            .unwrap()
+            .contains("bookmark archive rollback"));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM recovery_records", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM pdf_bookmarks", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            21
+        );
+        db.execute_batch("DROP TRIGGER reject_bookmark_prepare")
+            .unwrap();
+        prepare_registration(&db, "original-generation").unwrap();
+        let records = db.prepare("SELECT id,component_id,reason_code FROM recovery_records WHERE table_name='pdf_bookmarks' ORDER BY component_id").unwrap().query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        let archive = super::super::recovery_rows::RecoveryRowStore::new(
+            &db,
+            "pdf-source",
+            &["pdf_bookmarks"],
+        )
+        .unwrap();
+        assert_eq!(records.len(), 20);
+        for (id, component, reason) in &records {
+            archive.verify(id).unwrap();
+            if component == "pdf_bookmarks:21" {
+                assert_eq!(reason, "invalid-pdf-bookmark");
+                assert_eq!(db.query_row("SELECT substr(data,-3) FROM recovery_record_parts WHERE record_id=?1 ORDER BY part_index DESC LIMIT 1",[id],|r|r.get::<_,Vec<u8>>(0)).unwrap(),vec![255,0,128]);
+            } else {
+                assert_eq!(reason, "orphan-pdf-bookmark");
+                let number = component.strip_prefix("pdf_bookmarks:").unwrap();
+                assert_eq!(
+                    archive.peek_text(id, "bookmark_payload", 1024).unwrap(),
+                    Some(format!("{{\"title\":\"orphan-{number}\"}}"))
+                );
+            }
+        }
+        assert_eq!(
+            db.query_row("SELECT bookmark_payload FROM pdf_bookmarks", [], |r| r
+                .get::<_, String>(
+                0
+            ))
+            .unwrap(),
+            "{\"title\":\"valid\"}"
+        );
+        prepare_registration(&db, "original-generation").unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM recovery_records", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            20
+        );
+        db.execute_batch("INSERT INTO pdf_bookmarks VALUES(22,1,2,999,'{\"title\":\"queued orphan\"}');CREATE TABLE replica_unknown_queue(payload BLOB);INSERT INTO replica_unknown_queue VALUES(x'00FF80')").unwrap();
+        assert!(prepare_registration(&db, "original-generation")
+            .err()
+            .unwrap()
+            .contains("显式迁移"));
+        assert_eq!(
+            db.query_row(
+                "SELECT bookmark_payload FROM pdf_bookmarks WHERE id=22",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "{\"title\":\"queued orphan\"}"
+        );
+        assert_eq!(
+            db.query_row("SELECT payload FROM replica_unknown_queue", [], |r| r
+                .get::<_, Vec<u8>>(0))
+                .unwrap(),
+            vec![0, 255, 128]
+        );
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

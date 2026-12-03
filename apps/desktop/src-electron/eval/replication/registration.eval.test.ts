@@ -65,6 +65,7 @@ import {
 } from "@tau/db-schema/main-replication";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
+import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
 
 const stores: LocalSecrets[] = [],
   directories: string[] = [];
@@ -83,7 +84,7 @@ const library = {
   sourceId: "library",
   generation: "local-library",
   profileHash: "a".repeat(64),
-  schemaRevision: 37,
+  schemaRevision: SCHEMA_REVISION,
   hasReplicaMaterial: false,
 };
 const request = { providerId: "test.storage", initialization: "create" as const };
@@ -135,6 +136,104 @@ function fixture(persistent?: string) {
     },
   };
 }
+
+it("普通登记先保全旧孤立与损坏书签，门禁或事务拒绝不丢原行，未知队列不被接管", async () => {
+  const f = fixture(),
+    secrets = f.open(),
+    db = new Database(join(f.directory, "pdf-source.db"));
+  try {
+    db.exec(MAIN_SQL);
+    db.exec(
+      "INSERT INTO library_identity VALUES(1,'pdf-source','base',NULL,1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1);INSERT INTO pdf_bookmarks VALUES(1,1,2,7,'{\"title\":\"valid\"}'),(2,3,4,999,'{\"title\":\"orphan\"}'),(3,5,6,7,CAST(x'FF0080' AS TEXT))"
+    );
+    const raw = () =>
+        db
+          .prepare(
+            "SELECT id,pdf_id,CAST(bookmark_payload AS BLOB) AS payload FROM pdf_bookmarks ORDER BY id"
+          )
+          .all(),
+      before = raw();
+    const input = {
+      database: db,
+      generation: "pdf-generation",
+      enrollment: request,
+      registrations: secrets.registrations,
+      check: () => undefined,
+    };
+    await expect(requestDesktopReplicaRegistration(input)).rejects.toBeInstanceOf(
+      MainReplicationNotReady
+    );
+    expect(raw()).toEqual(before);
+    const selected = new Set([
+        "library_identity",
+        "pdfs",
+        "pdf_bookmarks",
+        "resource_blobs",
+        "recovery_records",
+        "recovery_record_parts",
+      ]),
+      policies = (catalog: readonly TableDefinition[]) => {
+        const audit = auditMainReplicationCatalog(catalog);
+        return Object.fromEntries(
+          catalog.map(table => [
+            table.name,
+            selected.has(table.name) ? audit.policies[table.name] : { scope: "local" },
+          ])
+        ) as Record<string, TablePolicy>;
+      };
+    db.exec(
+      "CREATE TEMP TRIGGER reject_bookmark_prepare BEFORE DELETE ON pdf_bookmarks BEGIN SELECT RAISE(ABORT,'bookmark archive rollback');END"
+    );
+    await expect(requestDesktopReplicaRegistration({ ...input, policies })).rejects.toThrow(
+      "bookmark archive rollback"
+    );
+    expect(raw()).toEqual(before);
+    expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(0);
+    expect(await secrets.registrations.readGeneration(input.generation)).toBeUndefined();
+    db.exec("DROP TRIGGER reject_bookmark_prepare");
+    const registered = await requestDesktopReplicaRegistration({ ...input, policies }),
+      archive = new RecoveryRowStore(db, "pdf-source", new Set(["pdf_bookmarks"]));
+    const originals = db
+      .prepare("SELECT id,component_id FROM recovery_records ORDER BY component_id")
+      .all() as { id: string; component_id: string }[];
+    expect(originals.map(record => record.component_id)).toEqual([
+      "pdf_bookmarks:2",
+      "pdf_bookmarks:3",
+    ]);
+    for (const record of originals) {
+      const decoded = archive.read(record.id),
+        value =
+          decoded.values[
+            decoded.header.columns.findIndex(column => column.name === "bookmark_payload")
+          ],
+        original = before.find(
+          row => (row as { id: number }).id === Number(record.component_id.split(":")[1])
+        ) as { payload: Buffer };
+      expect(value).toEqual({ type: "text", bytes: new Uint8Array(original.payload) });
+    }
+    expect(raw()).toEqual(before.slice(0, 1));
+    expect((await requestDesktopReplicaRegistration({ ...input, policies })).actor).toBe(
+      registered.actor
+    );
+    expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(
+      originals.length
+    );
+    db.exec(
+      "INSERT INTO pdf_bookmarks VALUES(4,1,2,999,'{\"title\":\"queued\"}');CREATE TABLE replica_unknown_queue(payload BLOB);INSERT INTO replica_unknown_queue VALUES(x'00FF80')"
+    );
+    const queued = raw();
+    await expect(requestDesktopReplicaRegistration({ ...input, policies })).rejects.toThrow(
+      "显式迁移"
+    );
+    expect(raw()).toEqual(queued);
+    expect(db.prepare("SELECT payload FROM replica_unknown_queue").pluck().get()).toEqual(
+      Buffer.from([0, 255, 128])
+    );
+    expect(await secrets.registrations.readGeneration(input.generation)).toEqual(registered);
+  } finally {
+    db.close();
+  }
+});
 
 it("并发登记只保留一份actor，重开保留启停意图且迟到恢复不能覆盖新的暂停", async () => {
   const f = fixture(),
@@ -473,7 +572,7 @@ it("实际基线确认失败可沿原身份重开，暂停与冷重开只发送�
       sourceId: "registered-library",
       generation: "left-local",
       profileHash: profile.hash,
-      schemaRevision: 37,
+      schemaRevision: SCHEMA_REVISION,
       hasReplicaMaterial: false,
     },
     request
@@ -569,7 +668,7 @@ it("实际基线确认失败可沿原身份重开，暂停与冷重开只发送�
       sourceId: scope.sourceId,
       generation: "right-local",
       profileHash: profile.hash,
-      schemaRevision: 37,
+      schemaRevision: SCHEMA_REVISION,
       hasReplicaMaterial: false,
     },
     { providerId: request.providerId, initialization: "join", epoch: scope.epoch }

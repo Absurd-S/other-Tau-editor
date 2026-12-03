@@ -31,6 +31,7 @@ mod content_intents;
 mod content_preparation;
 pub(crate) mod legacy_history_payload;
 mod operation_preparation;
+mod pdf_preparation;
 mod pomodoro_columns;
 pub(crate) mod replica_bootstrap;
 pub(crate) mod replica_library;

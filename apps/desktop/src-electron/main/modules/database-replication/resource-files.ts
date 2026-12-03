@@ -22,6 +22,10 @@ import type { ReplicaStore } from "@tau/database-replication/store";
 
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 type Check = () => void;
+type ResourceStore = Pick<ReplicaStore, "write"> & {
+  readonly driver: Pick<ReplicaStore["driver"], "db">;
+  readonly configuration?: ReplicaStore["configuration"];
+};
 export interface ReplicaResourceProgress {
   readonly examined: number;
   readonly pending: number;
@@ -31,17 +35,18 @@ export interface ReplicaResourceProgress {
 /** 清单随业务库复制，文件和校验过的分片留在宿主目录，重开可继续未完成传输。 */
 export class ReplicaResourceFiles {
   private after = "";
-  private readonly root: string;
+  private readonly root?: string;
   private readonly published = new Set<string>();
   private readonly completed = new Set<string>();
   private readonly failures = new Map<string, string>();
   constructor(
-    private readonly store: Pick<ReplicaStore, "configuration" | "driver" | "write">,
+    private readonly store: ResourceStore,
     readonly directory: string,
-    private readonly provider: ReplicaObjectProvider
+    private readonly provider?: ReplicaObjectProvider
   ) {
     if (!isAbsolute(directory)) throw new Error("资源缓存目录必须是绝对路径");
-    this.root = `${libraryObjectRoot(store.configuration.source, store.configuration.epoch)}resources/`;
+    if (store.configuration)
+      this.root = `${libraryObjectRoot(store.configuration.source, store.configuration.epoch)}resources/`;
   }
   private get db(): Database.Database {
     return this.store.driver.db;
@@ -71,6 +76,7 @@ export class ReplicaResourceFiles {
     return join(this.directory, "blobs", `${id}.bin`);
   }
   private object(hash: string) {
+    if (!this.root) throw new Error("资源尚未登记同步来源，原文件保留");
     return `${this.root}chunks/${hash}.bin`;
   }
   private rememberPublished(hash: string) {
@@ -200,6 +206,7 @@ export class ReplicaResourceFiles {
     }
   }
   async importFile(path: string, check: Check = () => undefined): Promise<string> {
+    if (this.db.inTransaction) throw new Error("资源读取不能持有业务写锁");
     if (!isAbsolute(path)) throw new Error("导入资源必须使用明确的本机绝对路径");
     await this.directories(check);
     const file = await open(path, "r");
@@ -260,6 +267,8 @@ export class ReplicaResourceFiles {
     return this.filePath(id);
   }
   async transfer(reference: string, check: Check = () => undefined): Promise<boolean> {
+    const provider = this.provider;
+    if (!provider || !this.root) throw new Error("资源尚未登记同步来源，原文件保留");
     const id = resourceReferenceId(reference),
       manifest = this.manifest(id);
     if (!manifest) return false;
@@ -278,12 +287,12 @@ export class ReplicaResourceFiles {
       }
       if (bytes) {
         if (!this.published.has(part.sha256)) {
-          await this.provider.putImmutable(this.object(part.sha256), bytes);
+          await provider.putImmutable(this.object(part.sha256), bytes);
           this.checked(check);
           this.rememberPublished(part.sha256);
         }
       } else {
-        bytes = await this.provider.get(this.object(part.sha256));
+        bytes = await provider.get(this.object(part.sha256));
         this.checked(check);
         if (!bytes) return false;
         if (bytes.length !== part.size || digest(bytes) !== part.sha256)

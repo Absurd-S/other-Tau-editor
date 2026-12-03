@@ -1,6 +1,64 @@
 use super::*;
 
 #[test]
+fn pdf_annotation_upgrade_preserves_raw_values_and_unconfirmed_queue() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
+    db.execute_batch("DROP INDEX idx_pdf_annotation_key;ALTER TABLE pdf_annotations DROP COLUMN annotation_key;INSERT INTO pdf_annotations(id,create_time,update_time,pdf_id,page_num,annotation_payload,notes)VALUES(9,9007199254740993,2,77,0,CAST(x'00FF80' AS TEXT),'[]');INSERT INTO replica_inbox VALUES('pdf-queued',x'00FF80',NULL,'received',NULL);INSERT INTO schema_meta VALUES('main_schema_version','37',1);CREATE TRIGGER reject_pdf_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'pdf-upgrade-failure');END").unwrap();
+    let original = || {
+        db.query_row(
+            "SELECT id,create_time,CAST(annotation_payload AS BLOB),notes FROM pdf_annotations",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let before = original();
+    assert!(ensure_main_schema(&db)
+        .unwrap_err()
+        .contains("pdf-upgrade-failure"));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM pragma_table_info('pdf_annotations') WHERE name='annotation_key'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(original(), before);
+    db.execute_batch("DROP TRIGGER reject_pdf_upgrade").unwrap();
+    ensure_main_schema(&db).unwrap();
+    assert_eq!(original(), before);
+    assert!(db
+        .query_row("SELECT annotation_key FROM pdf_annotations", [], |r| r
+            .get::<_, Option<
+            String,
+        >>(
+            0
+        ))
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db.query_row(
+            "SELECT hex(payload) FROM replica_inbox WHERE encoding_id='pdf-queued'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "00FF80"
+    );
+    assert!(!needs_main_initialization(&db).unwrap());
+}
+
+#[test]
 fn audio_identity_upgrade_preserves_queue_and_retires_only_source_deletions() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(&MAIN_SCHEMA_SQL.replace("\r\n", "\n").replace(

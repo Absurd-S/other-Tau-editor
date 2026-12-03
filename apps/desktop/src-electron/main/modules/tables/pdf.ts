@@ -9,6 +9,7 @@ import {
   PdfLibraryItem,
   EHighlightColor,
   PdfAnnotationType,
+  CreatePdfAnnotation,
 } from "@/types";
 import Operation from "./operation";
 import pdfIndexDBManager from "../pdf-index-db";
@@ -16,21 +17,87 @@ import ChatSessionTable from "./chat-session";
 import type { SqliteRow } from "../../types/table";
 import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
 import os from "node:os";
+import { randomUUID } from "node:crypto";
+import { asynchronousDatabaseCommand } from "../database-command";
+import { prepareReplicaFileInput } from "../content-runtime/file-source-input";
+import { canonicalJson, sqlValue, RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
+import { prepareReplicaAnnotationInput } from "../content-runtime/annotation-input";
+import type { NativeScalar } from "../database-replication/driver";
 
 export default class PdfTable {
   static getListenEvents() {
     return {
-      "create-pdf": this.createPdf.bind(this),
+      "create-pdf": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: Omit<Pdf, "id" | "createTime" | "updateTime">) => {
+          const pdf = structuredClone(input);
+          const filePath = await prepareReplicaFileInput(
+            db,
+            "pdfs",
+            pdf.filePath,
+            undefined,
+            !pdf.isLocal ? pdf.remoteUrl : ""
+          );
+          return db.transaction(() => this.createPdf(db, { ...pdf, filePath }))();
+        }
+      ),
       "get-pdf-by-id": this.getPdfById.bind(this),
       "get-pdf-list": this.getPdfList.bind(this),
-      "update-pdf": this.updatePdf.bind(this),
+      "update-pdf": asynchronousDatabaseCommand(async (db: Database.Database, input: Pdf) => {
+        const pdf = structuredClone(input);
+        const witness = () => {
+          const row = db.prepare("SELECT * FROM pdfs WHERE id=?").safeIntegers(true).get(pdf.id) as
+            | Record<string, NativeScalar>
+            | undefined;
+          if (!row) throw new Error("PDF 已删除，原输入保留");
+          return canonicalJson(Object.entries(row).map(([key, value]) => [key, sqlValue(value)]));
+        };
+        const original = witness();
+        const check = () => {
+          if (witness() !== original) throw new Error("PDF 已变化，原输入保留，请重新读取后重试");
+        };
+        const filePath = await prepareReplicaFileInput(
+          db,
+          "pdfs",
+          pdf.filePath,
+          check,
+          !pdf.isLocal ? pdf.remoteUrl : ""
+        );
+        check();
+        return db.transaction(() => this.updatePdf(db, { ...pdf, filePath }))();
+      }),
       "delete-pdf": this.removePdf.bind(this),
       "pdf:library": this.getPdfLibrary.bind(this),
       "pdf:record-open": this.recordOpen.bind(this),
       "pdf:record-page": this.recordPage.bind(this),
       "pdf:save-thumbnail": this.saveThumbnail.bind(this),
-      "add-pdf-annotation": this.addPdfAnnotation.bind(this),
-      "update-pdf-annotation": this.updatePdfAnnotation.bind(this),
+      "add-pdf-annotation": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: CreatePdfAnnotation) => {
+          const prepared = await prepareReplicaAnnotationInput(db, input);
+          return db.transaction(() => this.addPdfAnnotation(db, prepared))();
+        }
+      ),
+      "update-pdf-annotation": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: PdfAnnotation) => {
+          const annotation = structuredClone(input);
+          const row = () => {
+            const value = db
+              .prepare("SELECT * FROM pdf_annotations WHERE id=?")
+              .safeIntegers(true)
+              .get(annotation.id) as Record<string, NativeScalar> | undefined;
+            if (!value) throw new Error("PDF 批注已删除，原输入保留");
+            return canonicalJson(
+              Object.entries(value).map(([key, value]) => [key, sqlValue(value)])
+            );
+          };
+          const before = row(),
+            check = () => {
+              if (row() !== before) throw new Error("PDF 批注已变化，原输入保留，请重新读取后重试");
+            };
+          const prepared = await prepareReplicaAnnotationInput(db, annotation, check);
+          check();
+          return db.transaction(() => this.updatePdfAnnotation(db, prepared))();
+        }
+      ),
       "get-pdf-annotations": this.getPdfAnnotations.bind(this),
       "delete-pdf-annotation": this.removePdfAnnotation.bind(this),
       "add-pdf-bookmark": this.addPdfBookmark.bind(this),
@@ -59,6 +126,7 @@ export default class PdfTable {
   static parsePdfAnnotation(record: SqliteRow): PdfAnnotation {
     return {
       id: record.id as number,
+      annotationKey: (record.annotation_key as string | null) ?? undefined,
       createTime: record.create_time as number,
       updateTime: record.update_time as number,
       pdfId: record.pdf_id as number,
@@ -168,6 +236,9 @@ export default class PdfTable {
         thumbnailVersion,
         fileMissing:
           Boolean(row.is_local) &&
+          !(
+            typeof row.file_path === "string" && row.file_path.startsWith(RESOURCE_REFERENCE_PREFIX)
+          ) &&
           (!row.file_path ||
             !existsSync(resolveLibraryResourcePath(row.file_path as string, context))),
       };
@@ -245,8 +316,8 @@ export default class PdfTable {
         : null;
     const stmt = db.prepare(`
       INSERT INTO pdf_annotations
-      (id, pdf_id, page_num, annotation_payload, color, notes, type, area_data, create_time, update_time)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, pdf_id, page_num, annotation_payload, color, notes, type, area_data, create_time, update_time, annotation_key)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const now = Date.now();
     const res = stmt.run(
@@ -259,7 +330,8 @@ export default class PdfTable {
       annotation.type ?? null,
       annotation.areaData ? JSON.stringify(annotation.areaData) : null,
       now,
-      now
+      now,
+      annotation.annotationKey ?? randomUUID()
     );
 
     Operation.insertOperation(db, "pdf-annotation", "insert", res.lastInsertRowid, now);

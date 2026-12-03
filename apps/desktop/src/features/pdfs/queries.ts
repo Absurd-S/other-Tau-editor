@@ -35,6 +35,7 @@ import type { LibraryFileContext } from "@/commands/contracts/library-storage";
 import { bindDatabaseCommands } from "@/services/command-context";
 import { copyFileToLocal } from "@/utils/resouce";
 import { resolveLocalMediaPath } from "@/utils/localMediaPath";
+import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 
 const hasBridge = typeof window !== "undefined" && Boolean(window.electron);
 
@@ -115,6 +116,8 @@ export function usePdfDetail(id: number) {
 
 /** 文件实际所在的本地路径：远程文件会下载到缓存 */
 export async function resolvePdfPath(pdf: Pdf, context?: LibraryFileContext): Promise<string> {
+  if (pdf.filePath.startsWith(RESOURCE_REFERENCE_PREFIX))
+    return resolveLocalMediaPath(pdf.filePath, context);
   if (pdf.isLocal) return resolveLocalMediaPath(pdf.filePath, context);
   if (!pdf.remoteUrl) throw new Error("无法定位 PDF 文件");
   return remoteResourceToLocal(pdf.remoteUrl, undefined, context);

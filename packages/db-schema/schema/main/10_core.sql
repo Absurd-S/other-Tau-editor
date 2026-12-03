@@ -130,8 +130,10 @@ CREATE TABLE IF NOT EXISTS pdf_annotations (
         color TEXT,
         notes TEXT NOT NULL,
         type TEXT,
-        area_data TEXT
+        area_data TEXT,
+        annotation_key TEXT
       );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pdf_annotation_key ON pdf_annotations(annotation_key) WHERE annotation_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS pdf_bookmarks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         create_time INTEGER NOT NULL,

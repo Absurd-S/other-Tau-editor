@@ -38,6 +38,9 @@ vi.mock("../../main/modules/database", () => ({
 }));
 vi.mock("../../main/utils/PathUtil", () => ({ default: { getAppDir: () => host.directory } }));
 vi.mock("../../main/modules/video-note-index-queue");
+vi.mock("../../main/modules/pdf-index-db", () => ({
+  default: { deleteDatabase: () => undefined },
+}));
 import Database from "better-sqlite3";
 import { dirname, join, resolve } from "node:path";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -57,6 +60,13 @@ import {
   LoopbackReplicaProvider,
 } from "../../main/modules/database-replication/local-relay";
 import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
+import PdfTable from "../../main/modules/tables/pdf";
+import { PdfZoomMode } from "@embedpdf/models";
+import {
+  pdfReplicationPolicy,
+  pdfAnnotationReplicationPolicy,
+  pdfBookmarkReplicationPolicy,
+} from "@tau/db-schema/schema/main/10_core.replication";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -65,7 +75,7 @@ afterEach(async () => {
   host.resources.clear();
   vi.restoreAllMocks();
 });
-const { peer, input, create, stored, write, prepareAndClose, localContent, hash } =
+const { peer, input, create, stored, write, prepareAndClose, localContent, hash, contracts } =
   resourceInputFixture(host, cleanup);
 type Peer = Awaited<ReturnType<typeof peer>>;
 const noNetwork: ReplicaObjectProvider = {
@@ -89,6 +99,193 @@ const facts = (side: Peer) =>
       "content_history_versions",
     ].map(table => [table, side.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()])
   );
+
+it("PDF 正式创建与批注入口保全文件和截图，并发新增笔记、书签删除和撤销批注跨端保留", async () => {
+  const path = pathFor("pdf-resource-input"),
+    remote = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => remote.close());
+  const provider = new LoopbackReplicaProvider(remote.url, remote.token),
+    selected = {
+      pdfs: pdfReplicationPolicy,
+      pdf_annotations: pdfAnnotationReplicationPolicy,
+      pdf_bookmarks: pdfBookmarkReplicationPolicy,
+    },
+    left = await peer(path, "left", provider, undefined, false, undefined, selected),
+    right = await peer(
+      path,
+      "right",
+      provider,
+      left.store.checkpoint(),
+      false,
+      db => {
+        for (const name of ["pdfs", "pdf_annotations", "pdf_bookmarks"])
+          db.prepare("INSERT INTO sqlite_sequence(name,seq)VALUES(?,1000)").run(name);
+      },
+      selected
+    );
+  const original = join(left.directory, "resources", "original.pdf"),
+    picture = join(left.directory, "resources", "capture.png"),
+    originalBytes = Buffer.from("%PDF-1.7\nsource\0unchanged"),
+    pictureBytes = Buffer.from([137, 80, 78, 71, 0, 255, 128]);
+  writeFileSync(original, originalBytes);
+  writeFileSync(picture, pictureBytes);
+  const command = PdfTable.getListenEvents(),
+    pdf = await executeDatabaseCommand(left.db, command["create-pdf"], left.db, {
+      fileName: "original.pdf",
+      filePath: original,
+      isLocal: true,
+      remoteUrl: "",
+      tags: [],
+      category: "default",
+    }),
+    { image, paragraph } = await contracts(),
+    imageNote = {
+      id: "image-note",
+      note: [
+        {
+          type: "image" as const,
+          collabId: "annotation-image",
+          tauContract: image.id,
+          url: picture,
+          children: [{ type: "formatted" as const, text: "" }],
+        },
+      ],
+      contracts: { [image.id]: image.contract },
+    },
+    annotation = await executeDatabaseCommand(left.db, command["add-pdf-annotation"], left.db, {
+      pdfId: pdf.id,
+      annotation: { id: "engine-object", pageIndex: 0 } as never,
+      notes: [imageNote],
+      type: "area",
+      areaData: { captureUrl: picture, pageIndex: 0, rect: { x: 0, y: 0, width: 10, height: 10 } },
+    }),
+    bookmark = await executeDatabaseCommand(left.db, command["add-pdf-bookmark"], left.db, {
+      pdfId: pdf.id,
+      bookmark: {
+        title: "original",
+        target: {
+          type: "destination",
+          destination: { pageIndex: 0, zoom: { mode: PdfZoomMode.Unknown }, view: [] },
+        },
+        children: [],
+      },
+    });
+  const sync = async () => {
+    for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  };
+  for (const side of [left, right]) await side.sync.start();
+  await sync();
+  const rightPdf = PdfTable.getPdfList(right.db)[0];
+  if (!rightPdf) throw new Error("接收端 PDF 缺失");
+  expect(rightPdf.id).not.toBe(pdf.id);
+  const remoteAnnotation = PdfTable.getPdfAnnotations(right.db, rightPdf.id)[0],
+    remoteBookmark = PdfTable.getPdfBookmarks(right.db, rightPdf.id)[0];
+  if (!remoteAnnotation || !remoteBookmark) throw new Error("接收端批注／书签缺失");
+  expect(remoteAnnotation.pdfId).toBe(rightPdf.id);
+  expect(remoteBookmark.bookmark).toEqual(bookmark.bookmark);
+  for (const [reference, bytes] of [
+    [rightPdf.filePath, originalBytes],
+    [remoteAnnotation.areaData?.captureUrl, pictureBytes],
+  ] as const) {
+    if (!reference) throw new Error("托管资源引用缺失");
+    const resolved = await right.files.resolve(reference);
+    if (!resolved) throw new Error("接收端原字节未就绪");
+    expect(readFileSync(resolved)).toEqual(bytes);
+  }
+  const extraNote = (id: string) => ({
+    id,
+    note: [
+      {
+        type: "paragraph" as const,
+        collabId: id,
+        tauContract: paragraph.id,
+        children: [{ type: "formatted" as const, text: id }],
+      },
+    ],
+    contracts: { [paragraph.id]: paragraph.contract },
+  });
+  await executeDatabaseCommand(left.db, command["update-pdf-annotation"], left.db, {
+    ...annotation,
+    notes: [...annotation.notes, extraNote("left-note")],
+  });
+  await executeDatabaseCommand(right.db, command["update-pdf-annotation"], right.db, {
+    ...remoteAnnotation,
+    notes: [...remoteAnnotation.notes, extraNote("right-note")],
+  });
+  executeDatabaseCommand(right.db, command["delete-pdf-bookmark"], right.db, remoteBookmark.id);
+  executeDatabaseCommand(left.db, command["update-pdf-bookmark"], left.db, {
+    ...bookmark,
+    bookmark: { ...bookmark.bookmark, title: "concurrent" },
+  });
+  await sync();
+  for (const side of [left, right]) {
+    const parent = PdfTable.getPdfList(side.db)[0];
+    expect(
+      PdfTable.getPdfAnnotations(side.db, parent.id)[0]
+        .notes.map(note => note.id)
+        .sort()
+    ).toEqual(["image-note", "left-note", "right-note"]);
+    expect(PdfTable.getPdfBookmarks(side.db, parent.id)).toEqual([]);
+  }
+  const restoredInput = PdfTable.getPdfAnnotationById(left.db, annotation.id);
+  executeDatabaseCommand(left.db, command["delete-pdf-annotation"], left.db, annotation.id);
+  const restored = await executeDatabaseCommand(
+    left.db,
+    command["add-pdf-annotation"],
+    left.db,
+    restoredInput
+  );
+  expect(restored.id).toBe(annotation.id);
+  await sync();
+  const final = PdfTable.getPdfAnnotations(right.db, rightPdf.id);
+  expect(final.map(record => record.notes.map(note => note.id).sort())).toEqual([
+    ["image-note", "left-note", "right-note"],
+  ]);
+  expect(final[0].areaData).toEqual(restored.areaData);
+  expect(canonicalJson(left.store.logicalRows())).toBe(canonicalJson(right.store.logicalRows()));
+  const recorded = left.db
+    .prepare("SELECT id,payload FROM replica_events ORDER BY actor,sequence")
+    .all() as { id: string; payload: Buffer }[];
+  const history = recorded.flatMap(frame => {
+    const event = JSON.parse(frame.payload.toString("utf8")) as {
+      mutations: {
+        kind: string;
+        row: { table: string };
+        fields?: Record<string, { kind: string; values?: { kind: string; value: string }[] }>;
+      }[];
+    };
+    return event.mutations.filter(mutation => mutation.row.table === "pdf_bookmarks");
+  });
+  expect(history.map(mutation => mutation.kind).sort()).toEqual(["create", "delete", "update"]);
+  const payloads = history
+    .filter(mutation => mutation.kind !== "delete")
+    .map(mutation => {
+      const value = mutation.fields?.bookmark_payload?.values?.[0];
+      if (value?.kind !== "text") throw new Error("用户书签操作缺少原始载荷");
+      return JSON.parse(value.value);
+    });
+  expect(payloads.sort((a, b) => a.title.localeCompare(b.title))).toEqual([
+    { ...bookmark.bookmark, title: "concurrent" },
+    bookmark.bookmark,
+  ]);
+  await executeDatabaseCommand(left.db, command["add-pdf-bookmark"], left.db, {
+    pdfId: pdf.id,
+    bookmark: bookmark.bookmark,
+  });
+  await sync();
+  executeDatabaseCommand(left.db, command["delete-pdf"], left.db, pdf.id);
+  await sync();
+  expect(PdfTable.getPdfList(right.db)).toEqual([]);
+  expect(right.db.prepare("SELECT * FROM pdf_bookmarks").all()).toEqual([]);
+  expect(right.db.prepare("SELECT * FROM pdf_annotations").all()).toEqual([]);
+  const retained = await right.files.resolve(rightPdf.filePath);
+  if (!retained) throw new Error("已删除 PDF 的历史原件被提前丢弃");
+  expect(readFileSync(retained)).toEqual(originalBytes);
+  for (const record of recorded)
+    expect(
+      left.db.prepare("SELECT payload FROM replica_events WHERE id=?").pluck().get(record.id)
+    ).toEqual(record.payload);
+});
 
 it("正式新建和关闭正文后的替换在提交前保全附件，覆盖同路径并重开后三端历史仍读到各版原件", async () => {
   const path = pathFor("resource-input-runtime"),

@@ -144,8 +144,10 @@ CREATE TABLE IF NOT EXISTS pdf_annotations (
         color TEXT,
         notes TEXT NOT NULL,
         type TEXT,
-        area_data TEXT
+        area_data TEXT,
+        annotation_key TEXT
       );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pdf_annotation_key ON pdf_annotations(annotation_key) WHERE annotation_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS pdf_bookmarks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         create_time INTEGER NOT NULL,
@@ -2603,6 +2605,13 @@ WHEN COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0
 BEGIN
   UPDATE entity_identities SET retired_at = CAST(strftime('%s','now') AS INTEGER) * 1000
   WHERE entity_kind = 'audio-note' AND local_id = OLD.id AND retired_at IS NULL;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_entity_identity_pdfs_delete
+AFTER DELETE ON pdfs
+WHEN COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0
+BEGIN
+  UPDATE entity_identities SET retired_at = CAST(strftime('%s','now') AS INTEGER) * 1000
+  WHERE entity_kind = 'pdf' AND local_id = OLD.id AND retired_at IS NULL;
 END;
 
 -- 旧端可读旧日期与分钟；只改墙钟字段而留下旧 UTC 时刻会产生矛盾。

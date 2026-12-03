@@ -320,6 +320,21 @@ fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> R
             }
         }
         upgrade_create_receipts(&tx)?;
+        let annotation_columns = tx
+            .prepare("PRAGMA table_info(pdf_annotations)")
+            .map_err(|e| e.to_string())?
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        if !annotation_columns.is_empty()
+            && !annotation_columns
+                .iter()
+                .any(|column| column == "annotation_key")
+        {
+            tx.execute_batch("ALTER TABLE pdf_annotations ADD COLUMN annotation_key TEXT")
+                .map_err(|e| e.to_string())?;
+        }
         let operation_columns = tx
             .prepare("PRAGMA table_info(operation)")
             .map_err(|e| e.to_string())?

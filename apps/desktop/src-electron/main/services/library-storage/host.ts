@@ -201,6 +201,25 @@ export function registerLibraryStorageCommands(): void {
     const { fileContextForEvent } = await import("./request");
     return fileContextForEvent(event, scope);
   });
+  libraryStorageCommands.resolveResource.register(async (event, reference, scope) => {
+    assertWindow(event);
+    const { fileContextForEvent } = await import("./request");
+    const original = fileContextForEvent(event, scope);
+    const { default: database } = await import("../../modules/database");
+    const check = () => {
+      const current = fileContextForEvent(event, original);
+      if (
+        current.connectionId !== original.connectionId ||
+        current.locationId !== original.locationId
+      )
+        throw new Error("DATABASE_REPLACED: 原附件所属资料库已变化");
+    };
+    check();
+    const path = await database.resolveReplicaResource(original.databaseName, reference, check);
+    check();
+    if (!path) throw new Error("附件仍在同步，请稍后重试");
+    return path;
+  });
   libraryStorageCommands.remoteCached.register(async (event, url, scope) => {
     assertWindow(event);
     const { fileContextForEvent } = await import("./request");

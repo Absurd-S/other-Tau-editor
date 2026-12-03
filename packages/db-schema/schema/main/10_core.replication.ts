@@ -77,6 +77,35 @@ export const audioSourceReplicationPolicy = {
   triggerRoles: { trg_entity_identity_audio_note_sources_delete: "fact" },
 } satisfies TablePolicy;
 
+export const pdfReplicationPolicy = {
+  codecs: { tags: "set@1" },
+  triggerRoles: { trg_entity_identity_pdfs_delete: "fact" },
+  codecGroups: [
+    {
+      columns: ["file_path", "is_local", "remote_url"],
+      codec: "resource-source@1",
+      references: [{ targetTable: "resource_blobs", required: true }],
+    },
+  ],
+} satisfies TablePolicy;
+export const pdfAnnotationReplicationPolicy = {
+  slotKey: "annotation_key",
+  references: [{ columns: ["pdf_id"], targetTable: "pdfs", targetColumns: ["id"], retains: true }],
+  atomicGroups: [["pdf_id", "page_num", "annotation_payload", "type", "area_data"]],
+  codecs: { notes: "inline-notes@1", area_data: "area-capture@1" },
+  codecReferences: {
+    notes: [
+      { targetTable: "resource_blobs", required: true },
+      { targetTable: "entity_identities", required: false },
+    ],
+    area_data: [{ targetTable: "resource_blobs", required: true }],
+  },
+} satisfies TablePolicy;
+export const pdfBookmarkReplicationPolicy = {
+  references: [{ columns: ["pdf_id"], targetTable: "pdfs", targetColumns: ["id"], retains: true }],
+  atomicGroups: [["pdf_id", "bookmark_payload"]],
+} satisfies TablePolicy;
+
 export const dailyNoteReplicationPolicy = {
   references: [
     { columns: ["content_id"], targetTable: "contents", targetColumns: ["id"], retains: true },
@@ -169,9 +198,15 @@ export default {
     policy: articleReplicationPolicy,
   },
   collaboration_bindings: { pending: ["外部共享绑定、出生保护与本机连接职责尚未接线"] },
-  pdfs: { pending: ["托管资源与本机路径映射尚未接线"] },
-  pdf_annotations: { pending: ["PDF 引用与批注载荷合并待核验"] },
-  pdf_bookmarks: { pending: ["PDF 引用与书签载荷待核验"] },
+  pdfs: {
+    policy: pdfReplicationPolicy,
+    pending: ["旧原件来源、PDF 对话文件、全部资源读取入口与生命周期尚未闭环"],
+  },
+  pdf_annotations: {
+    policy: pdfAnnotationReplicationPolicy,
+    pending: ["旧批注节点／资源与稳定键准备、删除恢复及实际消费者的完整验收尚未闭环"],
+  },
+  pdf_bookmarks: { policy: pdfBookmarkReplicationPolicy },
   daily_notes: {
     policy: dailyNoteReplicationPolicy,
     pending: ["旧同日多记录的使用语义、完整正文历史和资源准备尚未接管"],

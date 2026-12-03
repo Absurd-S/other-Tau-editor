@@ -123,6 +123,12 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
       upgradeReplicationKeys(db, MAIN_SCHEMA_SQL);
       upgradeEntityIdentities(db, MAIN_SCHEMA_SQL);
       upgradeCreateReceipts(db, MAIN_SCHEMA_SQL);
+      const annotationColumns = db.pragma("table_info(pdf_annotations)") as { name: string }[];
+      if (
+        annotationColumns.length &&
+        !annotationColumns.some(column => column.name === "annotation_key")
+      )
+        db.exec("ALTER TABLE pdf_annotations ADD COLUMN annotation_key TEXT");
       const operationColumns = db.pragma("table_info(operation)") as { name: string }[];
       if (operationColumns.length && !operationColumns.some(column => column.name === "subject"))
         db.exec("ALTER TABLE operation ADD COLUMN subject TEXT");

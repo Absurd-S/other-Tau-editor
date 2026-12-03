@@ -50,6 +50,7 @@ export function NoteCard({
     const existing = record?.notes?.[0]?.note;
     return existing && existing.length ? existing : emptyValue();
   });
+  const [noteId] = useState(() => record?.notes?.[0]?.id ?? uuid());
   const [saving, setSaving] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
   useOverlayDismiss(onCancel);
@@ -59,12 +60,16 @@ export function NoteCard({
     if (!savable || saving) return;
     setSaving(true);
     try {
-      const base = record?.notes?.[0];
-      await onSave([base ? { ...base, note: value } : { id: uuid(), note: value }]);
+      const notes = record?.notes ?? [],
+        base = notes.find(note => note.id === noteId);
+      const edited = { ...base, id: noteId, note: value };
+      await onSave(
+        base ? notes.map(note => (note.id === noteId ? edited : note)) : [...notes, edited]
+      );
     } finally {
       setSaving(false);
     }
-  }, [record, savable, saving, value, onSave]);
+  }, [record, savable, saving, value, onSave, noteId]);
 
   const focusEnd = useCallback((editor: SlateEditor) => {
     window.setTimeout(() => {

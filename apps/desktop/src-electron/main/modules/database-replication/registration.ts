@@ -14,6 +14,9 @@ import {
 import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
 import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
 import { replicaDatabasePhysicalConnection } from "./managed";
+import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
+import { prepareLegacyPdfBookmarks } from "./prepare-pdf-sources";
+import { setImmediate } from "node:timers/promises";
 
 export async function requestDesktopReplicaRegistration(input: {
   readonly database: Database.Database;
@@ -33,11 +36,25 @@ export async function requestDesktopReplicaRegistration(input: {
     if (database.pragma("schema_version", { simple: true }) !== cookie)
       throw new Error("REPLICA_PROFILE_CHANGED: 登记期间资料库结构已变化，原材料保留");
   };
+  const observation = observeMainReplicaRegistration(database, input.generation);
+  const policies = (input.policies ?? requireMainReplicationPolicies)(observation.catalog);
+  if (
+    input.enrollment.initialization === "create" &&
+    !observation.hasReplicaMaterial &&
+    observation.sourceId &&
+    policies.pdf_bookmarks &&
+    (policies.pdf_bookmarks.scope ?? "fact") === "fact"
+  ) {
+    while (prepareLegacyPdfBookmarks(database, { source: observation.sourceId, check }).hasMore) {
+      await setImmediate();
+      check();
+    }
+  }
   const registration = await requestMainReplicaRegistrationObservation(
     observeMainReplicaRegistration(database, input.generation),
     input.registrations,
     input.enrollment,
-    input.policies,
+    () => policies,
     check
   );
   check();

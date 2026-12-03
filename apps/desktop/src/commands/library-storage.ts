@@ -43,6 +43,10 @@ export const moveLibraryDirectory = (request: MoveLibraryRequest) =>
 export const readLibraryFileContext = (
   scope: LibraryFileScope | undefined = currentCommandScope()
 ) => withModule("setting", () => libraryStorageCommands.context.call(scope));
+export const resolveLibraryResource = (
+  reference: string,
+  scope: LibraryFileScope | undefined = currentCommandScope()
+) => withModule("setting", () => libraryStorageCommands.resolveResource.call(reference, scope));
 export const getRemoteResourceMapping = (
   url: string,
   scope: LibraryFileScope | undefined = currentCommandScope()

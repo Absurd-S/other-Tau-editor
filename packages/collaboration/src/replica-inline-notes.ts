@@ -1,0 +1,140 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import {
+  NODE_CONTRACT_PROPERTY,
+  validateContentContractsWithDigest,
+} from "@tau/db-schema/content-contracts";
+import {
+  contentResourceSlots,
+  contentResourceValues,
+  type ContentResourceSpec,
+} from "@tau/db-schema/content-resources";
+import {
+  CONTENT_ENTITY_NODE_CONTRACTS,
+  isContentEntityReference,
+} from "@tau/db-schema/content-identities";
+import {
+  canonicalJson,
+  readObject,
+  sqlValue,
+  resourceValueReference,
+  type FieldValue,
+  type ReplicaValueCodec,
+  type SqlValue,
+  type ValueReference,
+} from "@tau/db-schema/replication";
+import { jsonValueReplicaCodec, readReplicaJson } from "./replica-json-value";
+
+function json(values: readonly SqlValue[]): unknown {
+  if (values.length !== 1 || values[0]?.kind !== "text") throw new Error("内联笔记要求 JSON 文本");
+  return readReplicaJson(values[0].value);
+}
+const encoded = (value: unknown): readonly SqlValue[] => [sqlValue(canonicalJson(value))];
+const digest = (value: string) =>
+  Array.from(sha256(new TextEncoder().encode(value)), byte =>
+    byte.toString(16).padStart(2, "0")
+  ).join("");
+
+/** 笔记的节点与契约属于同一版本，引用只按已核验的节点声明解释。 */
+function documentReferences(value: unknown): ValueReference[] {
+  const document = readObject(value),
+    contracts = validateContentContractsWithDigest(document.contracts, digest),
+    references: ValueReference[] = [];
+  if (!Array.isArray(document.content)) throw new Error("内联笔记正文无效");
+  const visit = (value: unknown) => {
+    const node = readObject(value);
+    if (!Array.isArray(node.children)) {
+      if (typeof node.text !== "string") throw new Error("内联笔记文本无效");
+      return;
+    }
+    const id = node[NODE_CONTRACT_PROPERTY],
+      contract = typeof id === "string" && contracts[id];
+    if (!contract || contract.domain !== "editor-node" || contract.type !== node.type)
+      throw new Error("内联笔记节点契约尚未准备");
+    for (const slot of contentResourceSlots(node, contract.resources))
+      for (const reference of contentResourceValues(slot))
+        references.push(resourceValueReference(reference));
+    const entity = CONTENT_ENTITY_NODE_CONTRACTS[contract.type];
+    if (entity && entity.owner === contract.owner) {
+      const target = node.entityRef;
+      if (!isContentEntityReference(target) || target.kind !== entity.kind)
+        throw new Error("内联笔记实体槽缺少稳定身份");
+      references.push({
+        required: false,
+        target: {
+          table: "entity_identities",
+          birth: "keyed",
+          key: canonicalJson([
+            ["entity_id", { kind: "values", values: [sqlValue(target.entityId)] }],
+            ["entity_kind", { kind: "values", values: [sqlValue(target.kind)] }],
+          ]),
+        },
+      });
+    }
+    for (const child of node.children) visit(child);
+  };
+  for (const node of document.content) visit(node);
+  return references;
+}
+
+export function inlineNotesReplicaCodec(records: ReplicaValueCodec): ReplicaValueCodec {
+  const pack = (values: readonly SqlValue[]) => {
+    const list = json(values);
+    if (!Array.isArray(list)) throw new Error("内联笔记要求列表");
+    return encoded(
+      list.map(value => {
+        const { note, contracts, ...row } = readObject(value),
+          document = { content: note, contracts };
+        documentReferences(document);
+        return { ...row, note: document };
+      })
+    );
+  };
+  const unpack = (value: FieldValue): readonly SqlValue[] => {
+    const list = json(records.toSql(value));
+    if (!Array.isArray(list)) throw new Error("内联笔记要求列表");
+    return encoded(
+      list.map(value => {
+        const { note, ...row } = readObject(value),
+          document = readObject(note);
+        documentReferences(document);
+        return { ...row, note: document.content, contracts: document.contracts };
+      })
+    );
+  };
+  return {
+    fromSql: (values, previous, context) => records.fromSql(pack(values), previous, context),
+    toSql: unpack,
+    merge: records.merge,
+    normalizeSql(values) {
+      records.normalizeSql?.(pack(values));
+      return encoded(json(values));
+    },
+    references(value) {
+      const list = json(unpack(value)) as Record<string, unknown>[];
+      return [
+        ...new Map(
+          list
+            .flatMap(row => documentReferences({ content: row.note, contracts: row.contracts }))
+            .map(reference => [canonicalJson(reference), reference])
+        ).values(),
+      ];
+    },
+  };
+}
+
+export function resourceJsonReplicaCodec(specs: readonly ContentResourceSpec[]): ReplicaValueCodec {
+  const references = (value: unknown) =>
+    contentResourceSlots(value, specs).flatMap(slot =>
+      contentResourceValues(slot).map(resourceValueReference)
+    );
+  const register = jsonValueReplicaCodec(value => {
+    references(value);
+  });
+  return {
+    ...register,
+    references(value) {
+      const sql = register.toSql(value)[0];
+      return sql?.kind === "text" ? references(readReplicaJson(sql.value)) : [];
+    },
+  };
+}

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
-import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
+import type { ReplicaCheckpoint, TablePolicy } from "@tau/db-schema/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
@@ -55,7 +55,8 @@ export function contentResourceFixture(
     provider: ReplicaObjectProvider,
     checkpoint?: ReplicaCheckpoint,
     fullReplay = false,
-    seed?: (db: Database.Database) => void
+    seed?: (db: Database.Database) => void,
+    additionalPolicies: Readonly<Record<string, TablePolicy>> = {}
   ) {
     const directory = join(root, actor);
     mkdirSync(join(directory, "resources"), { recursive: true });
@@ -67,7 +68,10 @@ export function contentResourceFixture(
     const store = await ReplicaStore.open(
       new ReplicaDriver({}, database),
       { ...namespace, actor },
-      noteValidationPolicies(readReplicationCatalog(database), includeHistory, true),
+      {
+        ...noteValidationPolicies(readReplicationCatalog(database), includeHistory, true),
+        ...additionalPolicies,
+      },
       checkpoint,
       undefined,
       desktopReplicaCodecs,

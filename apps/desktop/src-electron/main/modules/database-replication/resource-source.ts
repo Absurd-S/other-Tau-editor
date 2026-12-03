@@ -1,0 +1,74 @@
+import { mkdir, lstat, open, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
+import type { ReplicaResourceFiles } from "./resource-files";
+
+/** 文件来源先保全原字节，再交业务事务保存规范引用。 */
+export async function prepareReplicaFileSource(
+  reference: string,
+  input: {
+    readonly files: Pick<ReplicaResourceFiles, "importFile">;
+    readonly directory: string;
+    readonly localPath: (reference: string) => string | null;
+    readonly download: (url: string) => Promise<Response>;
+    readonly check: () => void;
+  }
+): Promise<string> {
+  input.check();
+  if (reference.startsWith(RESOURCE_REFERENCE_PREFIX)) {
+    resourceReferenceId(reference);
+    return reference;
+  }
+  const local = input.localPath(reference);
+  if (local) return input.files.importFile(local, input.check);
+  if (!/^https?:\/\//i.test(reference)) throw new Error("文件来源不可用，原资料保留");
+  const response = await input.download(reference);
+  try {
+    input.check();
+    if (!response.ok) throw new Error(`文件来源下载失败: ${response.status}`);
+    const length = response.headers.get("content-length");
+    const expected =
+      !response.headers.get("content-encoding") && length !== null && /^\d+$/.test(length)
+        ? Number(length)
+        : undefined;
+    if (expected !== undefined && !Number.isSafeInteger(expected))
+      throw new Error("文件来源长度超过容量，原资料保留");
+    await mkdir(input.directory, { recursive: true });
+    input.check();
+    const info = await lstat(input.directory);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("资源暂存目录不是普通目录");
+    const temporary = join(input.directory, `.resource-input-${randomUUID()}.tmp`);
+    const file = await open(temporary, "wx", 0o600);
+    try {
+      const reader = response.body?.getReader();
+      let received = 0;
+      try {
+        while (reader) {
+          input.check();
+          const next = await reader.read();
+          input.check();
+          if (next.done) break;
+          received += next.value.byteLength;
+          if (!Number.isSafeInteger(received) || (expected !== undefined && received > expected))
+            throw new Error("文件来源长度不一致，原资料保留");
+          await file.writeFile(next.value);
+        }
+      } finally {
+        await reader?.cancel().catch(() => undefined);
+        reader?.releaseLock();
+      }
+      if (expected !== undefined && received !== expected)
+        throw new Error("文件来源未完整下载，原资料保留");
+      await file.sync();
+      await file.close();
+      input.check();
+      return await input.files.importFile(temporary, input.check);
+    } finally {
+      await file.close().catch(() => undefined);
+      await rm(temporary, { force: true });
+    }
+  } finally {
+    if (response.body && !response.body.locked) await response.body.cancel().catch(() => undefined);
+  }
+}

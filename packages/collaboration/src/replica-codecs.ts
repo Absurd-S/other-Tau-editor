@@ -2,6 +2,9 @@ import * as Y from "yjs";
 import { historyPayloadReplicaCodec } from "./replica-history-payload";
 import { createHistoryResourceAdmission } from "./replica-history-resources";
 import { tableReplicaCodec } from "./replica-table";
+import { resourceSourceReplicaCodec } from "./replica-resource-source";
+import { inlineNotesReplicaCodec, resourceJsonReplicaCodec } from "./replica-inline-notes";
+export { resourceSourceReplicaCodec } from "./replica-resource-source";
 export { tableReplicaCodec } from "./replica-table";
 import diff from "fast-diff";
 import {
@@ -28,7 +31,7 @@ import {
   readObject,
   readReference,
   sqlValue,
-  resourceReferenceId,
+  resourceValueReference,
   RESOURCE_REFERENCE_PREFIX,
   validateHistoryResourceSet,
 } from "@tau/db-schema/replication";
@@ -210,23 +213,7 @@ export const nodeDocumentResourceReplicaCodec: ReplicaValueCodec = {
       return [
         ...(nodeDocumentReferenceReplicaCodec.references?.(value) ?? []),
         ...collectNodeDocumentResources(doc).flatMap(reference =>
-          reference.startsWith(RESOURCE_REFERENCE_PREFIX)
-            ? [
-                {
-                  required: true,
-                  target: {
-                    table: "resource_blobs",
-                    birth: "keyed",
-                    key: canonicalJson([
-                      [
-                        "id",
-                        { kind: "values", values: [sqlValue(resourceReferenceId(reference))] },
-                      ],
-                    ]),
-                  },
-                },
-              ]
-            : []
+          reference.startsWith(RESOURCE_REFERENCE_PREFIX) ? [resourceValueReference(reference)] : []
         ),
       ];
     } finally {
@@ -511,6 +498,9 @@ export const setReplicaCodec: ReplicaValueCodec = {
 };
 
 export const standardReplicaCodecs: ReplicaCodecs = {
+  "resource-source@1": resourceSourceReplicaCodec,
+  "inline-notes@1": inlineNotesReplicaCodec(recordListReplicaCodec),
+  "area-capture@1": resourceJsonReplicaCodec([{ path: "captureUrl", kind: "image" }]),
   "history-payload@1": historyPayloadReplicaCodec,
   "history-resources@1": {
     ...immutableJsonValueReplicaCodec(validateHistoryResourceSet),
