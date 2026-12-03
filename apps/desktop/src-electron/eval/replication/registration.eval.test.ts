@@ -3,7 +3,16 @@ import { afterEach, expect, it, vi } from "vitest";
 vi.mock("electron");
 import Database from "better-sqlite3";
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+  statSync,
+  existsSync,
+  renameSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
@@ -20,7 +29,10 @@ import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { bytesHash } from "@tau/database-replication/transport";
-import { inspectMainReplicaRegistration } from "@tau/database-replication/main/registration";
+import {
+  inspectMainReplicaRegistration,
+  mainReplicaLibraryRequest,
+} from "@tau/database-replication/main/registration";
 import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
 import {
   requestDesktopReplicaRegistration,
@@ -1012,4 +1024,152 @@ it.runIf(!!process.env.TAU_MOBILE_REGISTRATION_LIBRARY)(
     console.info(`[mobile-registration-library] ${directory}`);
   },
   120000
+);
+
+it.runIf(process.env.TAU_REPLICA_CANDIDATE_STRESS === "1")(
+  "配对候选在归属、文件分配和结构提交后实际退出，重开续用原文件并保全未确认材料",
+  async () => {
+    const directory = resolve("../../output/replica-business/candidate-creation", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const digest = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
+    const reports: object[] = [];
+    for (const stage of ["owned", "allocated", "initialized"] as const) {
+      const root = join(directory, stage);
+      mkdirSync(root);
+      const enrollment = {
+        initialization: "join" as const,
+        providerId: "candidate.storage",
+        pairing: JSON.stringify({
+          format: "tau-replica-pairing",
+          version: 1,
+          sourceId: "remote-library",
+          epoch: "paired",
+          profileHash: "a".repeat(64),
+          schemaRevision: SCHEMA_REVISION,
+        }),
+      };
+      const request = mainReplicaLibraryRequest(`candidate-${stage}`, "paired.db", enrollment);
+      const file = join(root, "replica-candidates", request.id, "data.db");
+      const marker = join(root, "replica-candidates", request.id, "candidate.json");
+      const open = (crash?: string) =>
+        nativeResourcePort(root, join(root, crash ? "crash.log" : "resume.log"), {
+          test: "database::replica_library::tests::native_replica_library_ports",
+          environment: { TAU_NATIVE_CANDIDATE_CRASH: crash ?? "" },
+          marker: "TAU_NATIVE_CANDIDATE_REPLY:",
+        });
+      const crashed = open(stage);
+      await expect(crashed.request({ action: "prepare", request })).rejects.toThrow("exited 95");
+      await expect(crashed.close()).rejects.toThrow("exited 95");
+      const originalMarker = digest(marker);
+      const originalFile = existsSync(file)
+        ? { inode: statSync(file).ino, digest: digest(file) }
+        : undefined;
+      expect(Boolean(originalFile)).toBe(stage !== "owned");
+      if (stage === "initialized") {
+        const crashedDb = new Database(file, { readonly: true, fileMustExist: true });
+        try {
+          await crashedDb.backup(join(root, "crashed.db"));
+        } finally {
+          crashedDb.close();
+        }
+      }
+      let tables = 0;
+      const resumed = open();
+      try {
+        const observation = await resumed.request<
+          Omit<MainReplicaRegistrationObservation, "catalog"> & {
+            catalog: ReplicationCatalogTable[];
+          }
+        >({ action: "prepare", request });
+        expect(observation.generation).toBe(request.id);
+        expect(observation.sourceId).toBeUndefined();
+        expect(observation.hasReplicaMaterial).toBe(false);
+        const catalog = resolveReplicationCatalog(observation.catalog);
+        tables = catalog.length;
+        const audit = auditMainReplicationCatalog(catalog);
+        expect(audit.issues.filter(issue => issue.code !== "pending")).toEqual([]);
+        expect(audit.issues.some(issue => issue.code === "pending")).toBe(true);
+        const db = new Database(file, { readonly: true, fileMustExist: true });
+        try {
+          const facts = catalog.filter(
+            table => (audit.policies[table.name].scope ?? "fact") === "fact"
+          );
+          expect(facts.length).toBeGreaterThan(0);
+          for (const table of facts)
+            expect(
+              db.prepare(`SELECT * FROM "${table.name.replaceAll('"', '""')}"`).all(),
+              table.name
+            ).toEqual([]);
+          await db.backup(join(root, "empty.db"));
+        } finally {
+          db.close();
+        }
+        expect(digest(marker)).toBe(originalMarker);
+        if (originalFile) expect(statSync(file).ino).toBe(originalFile.inode);
+        await resumed.request({ action: "seed", request });
+      } finally {
+        await resumed.close();
+      }
+      const before = digest(file),
+        inode = statSync(file).ino;
+      const backup = async (name: string) => {
+        const db = new Database(file, { readonly: true, fileMustExist: true });
+        try {
+          await db.backup(join(root, name));
+        } finally {
+          db.close();
+        }
+      };
+      await backup("before.db");
+      const reopened = open();
+      try {
+        const value = await reopened.request<MainReplicaRegistrationObservation>({
+          action: "prepare",
+          request,
+        });
+        expect(value.hasReplicaMaterial).toBe(true);
+        await expect(
+          reopened.request({
+            action: "prepare",
+            request: mainReplicaLibraryRequest(request.id, request.name, {
+              ...enrollment,
+              providerId: "changed.storage",
+            }),
+          })
+        ).rejects.toThrow("REPLICA_CANDIDATE_CHANGED");
+        const retained = file + ".retained";
+        renameSync(file, retained);
+        await expect(reopened.request({ action: "prepare", request })).rejects.toThrow(
+          "REPLICA_CANDIDATE_MISSING"
+        );
+        expect(existsSync(file)).toBe(false);
+        expect(digest(retained)).toBe(before);
+        writeFileSync(file, new Uint8Array());
+        await expect(reopened.request({ action: "prepare", request })).rejects.toThrow(
+          "REPLICA_CANDIDATE_DAMAGED"
+        );
+        expect(statSync(file).size).toBe(0);
+        rmSync(file);
+        renameSync(retained, file);
+      } finally {
+        await reopened.close();
+      }
+      await backup("after.db");
+      expect(digest(file)).toBe(before);
+      expect(statSync(file).ino).toBe(inode);
+      expect(digest(marker)).toBe(originalMarker);
+      reports.push({
+        stage,
+        request,
+        tables,
+        before,
+        after: digest(file),
+        inodePreserved: true,
+        ownershipPreserved: true,
+      });
+    }
+    writeFileSync(join(directory, "summary.json"), JSON.stringify({ directory, reports }, null, 2));
+    console.info(`[replica-candidate-creation] ${directory}`);
+  },
+  180000
 );

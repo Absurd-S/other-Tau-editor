@@ -3,6 +3,7 @@ import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
 import {
   compileReplicationProfile,
+  canonicalJson,
   replicaMetadataPolicies,
   REPLICA_METADATA,
   type TableDefinition,
@@ -73,6 +74,39 @@ export interface MainReplicaRegistrationObservation {
 export type MainReplicaEnrollment =
   | { readonly initialization: "create"; readonly providerId: string }
   | { readonly initialization: "join"; readonly providerId: string; readonly pairing: string };
+
+export interface ReplicaLibraryRequest {
+  readonly id: string;
+  readonly name: string;
+  readonly intent: string;
+}
+
+export function mainReplicaLibraryRequest(
+  id: string,
+  name: string,
+  enrollment: Extract<MainReplicaEnrollment, { initialization: "join" }>
+): ReplicaLibraryRequest {
+  if (
+    typeof id !== "string" ||
+    !/^[A-Za-z\d_-]{1,128}$/.test(id) ||
+    typeof name !== "string" ||
+    !name ||
+    new TextEncoder().encode(name).length > 512 ||
+    typeof enrollment.providerId !== "string" ||
+    !enrollment.providerId ||
+    enrollment.providerId.includes("\0") ||
+    new TextEncoder().encode(enrollment.providerId).length > 256
+  )
+    throw new Error("REPLICA_CANDIDATE_INVALID: 配对候选身份无效");
+  const pairing = readReplicaPairing(enrollment.pairing);
+  return {
+    id,
+    name,
+    intent: createHash("sha256")
+      .update(canonicalJson(["tau-replica-candidate", 1, enrollment.providerId, pairing]))
+      .digest("hex"),
+  };
+}
 
 export async function requestMainReplicaRegistrationObservation(
   observation: MainReplicaRegistrationObservation,

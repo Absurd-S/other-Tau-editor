@@ -6,12 +6,56 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import version from "@tau/db-schema/schema/main-version.json";
-import { ensureMainSchema } from "../main-schema";
+import {
+  assertCurrentMainSchema,
+  ensureMainSchema,
+  initializeReplicaMainSchema,
+} from "../main-schema";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import currentSchema from "@tau/db-schema/schema/main.sql?raw";
 import { getNextModuleEntityId, getNextTaskEntityId } from "../tables/module-entity-id";
 import { canonicalContractJson, prepareContentContract } from "@tau/db-schema/content-contracts";
 import { readContractDictionary } from "@tau/database-replication/main/content-contract-store";
 import OperationTable from "../tables/operation";
+
+it("配对空库取得完整当前结构和固定代次，不在远端基线前生成用户事实", () => {
+  initializeReplicaMainSchema(db, "pairing-generation");
+  assertCurrentMainSchema(db);
+  const catalog = readReplicationCatalog(db),
+    audit = auditMainReplicationCatalog(catalog);
+  expect(audit.issues.filter(issue => issue.code !== "pending")).toEqual([]);
+  const facts = catalog.filter(table => (audit.policies[table.name].scope ?? "fact") === "fact");
+  expect(facts.length).toBeGreaterThan(0);
+  for (const table of facts)
+    expect(
+      db.prepare(`SELECT * FROM "${table.name.replaceAll('"', '""')}"`).all(),
+      table.name
+    ).toEqual([]);
+  expect(
+    db.prepare("SELECT value FROM schema_meta WHERE key='local_generation'").pluck().get()
+  ).toBe("pairing-generation");
+  const changes = db.prepare("SELECT total_changes()").pluck().get();
+  ensureMainSchema(db);
+  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
+});
+
+it("配对初始化拒绝旧队列和仅有视图的库，拒绝前不变更原结构或输入", () => {
+  db.exec("CREATE VIEW retained AS SELECT 'original' AS value");
+  const before = db.prepare("SELECT * FROM sqlite_schema").all();
+  expect(() => initializeReplicaMainSchema(db, "join")).toThrow("REPLICA_TARGET_NOT_EMPTY");
+  expect(db.prepare("SELECT * FROM sqlite_schema").all()).toEqual(before);
+  db.exec("DROP VIEW retained");
+  ensureMainSchema(db);
+  db.exec(
+    "INSERT INTO replica_inbox(encoding_id,payload,status)VALUES('unconfirmed',x'00FF','received')"
+  );
+  const rows = db.prepare("SELECT * FROM replica_inbox").all(),
+    changes = db.prepare("SELECT total_changes()").pluck().get();
+  expect(() => initializeReplicaMainSchema(db, "join")).toThrow("REPLICA_TARGET_NOT_EMPTY");
+  expect(db.prepare("SELECT * FROM replica_inbox").all()).toEqual(rows);
+  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
+});
 
 it("旧音频删除规则升级失败保全身份与队列，成功后接收不重造退役而来源删除仍退役", () => {
   db.exec(

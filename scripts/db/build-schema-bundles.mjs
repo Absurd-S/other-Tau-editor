@@ -49,7 +49,7 @@ const indexSegments = [
   "index/80_doc_tasks.sql",
 ];
 
-function readSegment(relativePath) {
+function readSegment(relativePath, userDefaults = true) {
   const absolutePath = path.join(schemaDir, relativePath);
   if (!fs.existsSync(absolutePath)) {
     throw new Error(`缺少 SQL 分片文件: ${absolutePath}`);
@@ -58,11 +58,23 @@ function readSegment(relativePath) {
   if (!content) {
     throw new Error(`SQL 分片文件为空: ${absolutePath}`);
   }
-  return content;
+  const expanded = content.replace(
+    /^-- @user-defaults (defaults\/[a-z0-9_-]+\.sql)(\r?)$/gm,
+    (_, defaults, carriageReturn) => {
+      const sql = fs.readFileSync(path.join(schemaDir, defaults), "utf8").trim();
+      if (!sql || sql.includes("@user-defaults"))
+        throw new Error(`用户默认资料 SQL 无效: ${defaults}`);
+      return userDefaults
+        ? sql.replace(/\r?\n/g, carriageReturn + "\n") + carriageReturn
+        : carriageReturn;
+    }
+  );
+  if (expanded.includes("@user-defaults")) throw new Error(`用户默认资料声明无效: ${relativePath}`);
+  return expanded;
 }
 
-function buildBundle(headerComment, segments) {
-  const blocks = segments.map(readSegment);
+function buildBundle(headerComment, segments, userDefaults = true) {
+  const blocks = segments.map(segment => readSegment(segment, userDefaults));
   return `${headerComment}\n\n${blocks.join("\n\n")}\n`;
 }
 
@@ -116,6 +128,14 @@ function main() {
   );
 
   writeBundle("main.sql", mainBundle);
+  writeBundle(
+    "main-replica.sql",
+    buildBundle(
+      "-- 统一数据库主库 schema（按域拆分后汇总）\n-- 请优先修改 schema/main/*.sql",
+      mainSegments,
+      false
+    )
+  );
   writeBundle("index.sql", indexBundle);
   const replicationSources = buildReplicationSources();
 

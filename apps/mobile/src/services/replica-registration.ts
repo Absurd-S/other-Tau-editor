@@ -7,6 +7,7 @@ import {
   assertObservedMainReplicaRegistration,
   inspectMainReplicaRegistrationObservation,
   requestMainReplicaRegistrationObservation,
+  mainReplicaLibraryRequest,
   type MainReplicaEnrollment,
   type MainReplicaRegistrationObservation,
 } from "@tau/database-replication/main/registration";
@@ -72,6 +73,41 @@ export async function requestMobileReplicaRegistration(
   check();
   notifyReplicaIntent(input.context.database);
   return registration;
+}
+
+export async function prepareMobileReplicaLibrary(input: {
+  readonly id: string;
+  readonly name: string;
+  readonly enrollment: Extract<MainReplicaEnrollment, { initialization: "join" }>;
+  readonly check: () => void;
+  readonly transport?: ReplicaInvoke;
+  readonly registrations?: ReplicaRegistrations;
+  readonly policies?: (
+    catalog: readonly TableDefinition[]
+  ) => Readonly<Record<string, TablePolicy>>;
+}) {
+  const candidate = mainReplicaLibraryRequest(input.id, input.name, input.enrollment);
+  const observe = async () => {
+    input.check();
+    const value = await trackLibraryRequest(
+      (input.transport ?? invoke)<NativeRegistrationObservation>("replica_library_prepare", {
+        payload: candidate,
+      }),
+      "replica_library_prepare"
+    );
+    input.check();
+    if (value.generation !== candidate.id) throw new Error("DATABASE_REPLACED: 配对候选代次已变化");
+    return { ...value, catalog: resolveReplicationCatalog(value.catalog) };
+  };
+  const registration = await requestMainReplicaRegistrationObservation(
+    await observe(),
+    input.registrations ?? mobileReplicaRegistrations,
+    input.enrollment,
+    input.policies,
+    input.check
+  );
+  assertObservedMainReplicaRegistration(await observe(), registration);
+  return { candidate, registration };
 }
 
 export async function restoreMobileReplicaRegistration(input: {

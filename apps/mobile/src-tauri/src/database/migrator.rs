@@ -18,6 +18,8 @@ use super::recovery_rows;
 mod calendar_records;
 
 const MAIN_SCHEMA_SQL: &str = include_str!("../../../../../packages/db-schema/schema/main.sql");
+const REPLICA_SCHEMA_SQL: &str =
+    include_str!("../../../../../packages/db-schema/schema/main-replica.sql");
 const INDEX_SCHEMA_SQL: &str = include_str!("../../../../../packages/db-schema/schema/index.sql");
 const INDEX_VEC_TEMPLATE_SQL: &str =
     include_str!("../../../../../packages/db-schema/schema/index/20_vec_template.sql");
@@ -235,6 +237,37 @@ pub(super) fn needs_main_initialization(conn: &Connection) -> Result<bool, Strin
 }
 
 pub fn ensure_main_schema(conn: &Connection) -> Result<(), String> {
+    prepare_main_schema(conn, None)
+}
+
+fn assert_empty_replica_schema(conn: &Connection) -> Result<(), String> {
+    let occupied: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if occupied {
+        return Err("REPLICA_TARGET_NOT_EMPTY: 配对初始化只接受全新空库，原资料与队列保留".into());
+    }
+    Ok(())
+}
+
+pub(super) fn initialize_replica_schema(conn: &Connection, generation: &str) -> Result<(), String> {
+    if generation.is_empty()
+        || generation.len() > 128
+        || !generation
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Err("REPLICA_SCOPE_INVALID: 新库代次无效".into());
+    }
+    assert_empty_replica_schema(conn)?;
+    prepare_main_schema(conn, Some(generation))
+}
+
+fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> Result<(), String> {
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
@@ -256,6 +289,9 @@ pub fn ensure_main_schema(conn: &Connection) -> Result<(), String> {
     let result = (|| {
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
+        if replica_generation.is_some() {
+            assert_empty_replica_schema(&tx)?;
+        }
         let foreign_keys = row_ids::foreign_key_errors(&tx)?;
         row_ids::migrate(&tx, &tables)?;
         content_history::migrate(&tx)?;
@@ -574,8 +610,12 @@ pub fn ensure_main_schema(conn: &Connection) -> Result<(), String> {
         crate::history_payload::upgrade(&tx)?;
         tx.execute_batch("DROP VIEW IF EXISTS document_task_invalid_parts")
             .map_err(|e| e.to_string())?;
-        tx.execute_batch(MAIN_SCHEMA_SQL)
-            .map_err(|e| format!("DB_SCHEMA_MIGRATION_FAILED: Failed to apply main schema: {e}"))?;
+        tx.execute_batch(if replica_generation.is_some() {
+            REPLICA_SCHEMA_SQL
+        } else {
+            MAIN_SCHEMA_SQL
+        })
+        .map_err(|e| format!("DB_SCHEMA_MIGRATION_FAILED: Failed to apply main schema: {e}"))?;
         calendar_records::bootstrap(&tx, calendar_bootstrap, now_millis())?;
         tx.execute_batch("UPDATE content_documents SET state_established=1 WHERE state_established=0
             AND EXISTS(SELECT 1 FROM content_document_states s WHERE s.content_id=content_documents.content_id)").map_err(|e|e.to_string())?;
@@ -587,21 +627,26 @@ pub fn ensure_main_schema(conn: &Connection) -> Result<(), String> {
         if !row_ids::foreign_key_errors(&tx)?.is_subset(&foreign_keys) {
             return Err("主库编号升级引入了外键不一致".into());
         }
-        tx.execute(
-            "INSERT INTO diary_tag_settings(name,color,sort,create_time,update_time)
+        if replica_generation.is_none() {
+            tx.execute(
+                "INSERT INTO diary_tag_settings(name,color,sort,create_time,update_time)
          VALUES(?1,'#52c41a',0,?2,?2),('月记','#fa8c16',1,?2,?2)
          ON CONFLICT(name) DO NOTHING",
-            params!["周记", now_millis()],
-        )
-        .map_err(|e| {
-            format!("DB_SCHEMA_MIGRATION_FAILED: Failed to seed diary tag settings: {e}")
-        })?;
+                params!["周记", now_millis()],
+            )
+            .map_err(|e| {
+                format!("DB_SCHEMA_MIGRATION_FAILED: Failed to seed diary tag settings: {e}")
+            })?;
+        }
         set_meta(
             &tx,
             "main_schema_version",
             &main_schema_version().to_string(),
         )?;
         set_meta(&tx, "main_schema_hash", &compute_hash(MAIN_SCHEMA_SQL))?;
+        if let Some(generation) = replica_generation {
+            set_meta(&tx, "local_generation", generation)?;
+        }
         tx.commit().map_err(|e| {
             format!("DB_SCHEMA_MIGRATION_FAILED: Failed to commit schema update: {e}")
         })?;

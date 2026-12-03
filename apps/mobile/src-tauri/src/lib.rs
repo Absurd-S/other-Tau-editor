@@ -217,6 +217,7 @@ pub fn run() {
             database::read_content_state,
             database::read_content_preparation_page,
             database::replica_registration::replica_registration_observe,
+            database::replica_library::replica_library_prepare,
             database::capture_exchange::replica_capture_registration,
             database::capture_exchange::replica_bootstrap_observe,
             database::capture_exchange::replica_bootstrap_commit,

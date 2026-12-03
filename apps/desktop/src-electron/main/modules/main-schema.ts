@@ -4,6 +4,7 @@ import DocumentTaskIdentitiesTable from "./tables/document-task-identities";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import MAIN_SCHEMA_SQL from "@tau/db-schema/schema/main.sql?raw";
+import REPLICA_SCHEMA_SQL from "@tau/db-schema/schema/main-replica.sql?raw";
 import MAIN_SCHEMA_VERSION from "@tau/db-schema/schema/main-version.json";
 import { migrateRowIds, rowIdTables, seedRowIdSequences } from "./main-row-ids";
 import { upgradeReplicationKeys } from "./main-replication-keys";
@@ -43,6 +44,22 @@ export function assertCurrentMainSchema(db: Database.Database): void {
 /** 版本标记仅记录初始化结果，不作为开库门禁；结构与标记同事务提交。
  *  空库（没有任何表）是新建的工作区，在同一事务里标记等待首次启动选用途。 */
 export function ensureMainSchema(db: Database.Database): void {
+  prepareMainSchema(db);
+}
+
+function assertEmptyReplicaSchema(db: Database.Database): void {
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get())
+    throw new Error("REPLICA_TARGET_NOT_EMPTY: 配对初始化只接受全新空库，原资料与队列保留");
+}
+
+export function initializeReplicaMainSchema(db: Database.Database, generation: string): void {
+  if (!/^[A-Za-z\d_-]{1,128}$/.test(generation))
+    throw new Error("REPLICA_SCOPE_INVALID: 新库代次无效");
+  assertEmptyReplicaSchema(db);
+  prepareMainSchema(db, generation);
+}
+
+function prepareMainSchema(db: Database.Database, replicaGeneration?: string): void {
   const tables = db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
     .all() as { name: string }[];
@@ -98,6 +115,7 @@ export function ensureMainSchema(db: Database.Database): void {
   db.pragma("foreign_keys = OFF");
   try {
     db.transaction(() => {
+      if (replicaGeneration !== undefined) assertEmptyReplicaSchema(db);
       const foreignKeys = new Set(foreignKeyErrors().map(row => JSON.stringify(row)));
       migrateRowIds(db, independentRowIdTables);
       upgradeContentHistory(db);
@@ -289,7 +307,7 @@ export function ensureMainSchema(db: Database.Database): void {
       upgradeContentContractStorage(db);
       upgradeHistoryPayload(db);
       db.exec("DROP VIEW IF EXISTS document_task_invalid_parts");
-      db.exec(MAIN_SCHEMA_SQL);
+      db.exec(replicaGeneration === undefined ? MAIN_SCHEMA_SQL : REPLICA_SCHEMA_SQL);
       bootstrapCalendarRecords(db, calendarRecordsBootstrap);
       db.exec(`UPDATE content_documents SET state_established=1 WHERE state_established=0
         AND EXISTS(SELECT 1 FROM content_document_states s WHERE s.content_id=content_documents.content_id)`);
@@ -307,7 +325,8 @@ export function ensureMainSchema(db: Database.Database): void {
       const now = Date.now();
       write.run("main_schema_version", String(MAIN_SCHEMA_VERSION), now);
       write.run("main_schema_hash", schemaHash, now);
-      if (tables.length === 0)
+      if (replicaGeneration !== undefined) write.run("local_generation", replicaGeneration, now);
+      else if (tables.length === 0)
         db.prepare(
           "INSERT OR IGNORE INTO workspace_preferences (key, value, update_time) VALUES (?, ?, ?)"
         ).run(FEATURE_ONBOARDING_KEY, "pending", now);

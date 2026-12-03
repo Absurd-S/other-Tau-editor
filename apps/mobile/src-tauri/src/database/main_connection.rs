@@ -8,7 +8,15 @@ pub struct MainConnection(Connection);
 
 impl MainConnection {
     pub(crate) fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
-        let connection = Connection::open(path)?;
+        Self::configure(Connection::open(path)?)
+    }
+    pub(crate) fn open_existing(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        Self::configure(Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?)
+    }
+    fn configure(connection: Connection) -> rusqlite::Result<Self> {
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
         Ok(Self::new(connection))
     }

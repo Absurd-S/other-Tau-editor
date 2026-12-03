@@ -1,0 +1,252 @@
+use super::{main_connection::MainConnection, migrator, replica_registration};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, WebviewWindow};
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicaLibraryRequest {
+    pub id: String,
+    pub name: String,
+    pub intent: String,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct CandidateMarker {
+    format: String,
+    version: u32,
+    request: ReplicaLibraryRequest,
+}
+
+#[cfg(test)]
+fn crash_at(stage: &str) {
+    if std::env::var("TAU_NATIVE_CANDIDATE_CRASH").ok().as_deref() == Some(stage) {
+        std::process::exit(95);
+    }
+}
+
+fn directory(path: &Path) -> Result<(), String> {
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    if !fs::symlink_metadata(path)
+        .map_err(|e| e.to_string())?
+        .is_dir()
+    {
+        return Err("REPLICA_CANDIDATE_INVALID: 候选目录不能是链接或其他文件".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn sync_directory(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn claim_file(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let temporary = directory.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary).map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    // 原意图与文件归属只认领一次；并发请求不能覆盖已确认记录。
+    match fs::hard_link(&temporary, directory.join(name)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    sync_directory(directory)?;
+    fs::remove_file(temporary).map_err(|e| e.to_string())
+}
+
+fn claim_ownership(directory: &Path, name: &str, id: &str) -> Result<(), String> {
+    claim_file(directory, name, id.as_bytes())?;
+    let filename = directory.join(name);
+    let ownership = fs::symlink_metadata(&filename).map_err(|e| e.to_string())?;
+    if !ownership.is_file()
+        || ownership.len() > 128
+        || fs::read(filename).map_err(|e| e.to_string())? != id.as_bytes()
+    {
+        return Err("REPLICA_CANDIDATE_INVALID: 原候选文件归属无法确认".into());
+    }
+    Ok(())
+}
+
+fn candidate(root: &Path, request: &ReplicaLibraryRequest) -> Result<PathBuf, String> {
+    if request.id.is_empty()
+        || request.id.len() > 128
+        || !request
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        || request.name.len() > 512
+        || crate::setting::normalize_database_name(&request.name)? != request.name
+        || request.intent.len() != 64
+        || !request
+            .intent
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err("REPLICA_CANDIDATE_INVALID: 配对候选身份无效".into());
+    }
+    let parent = root.join("replica-candidates");
+    directory(&parent)?;
+    sync_directory(root)?;
+    let path = parent.join(&request.id);
+    directory(&path)?;
+    sync_directory(&parent)?;
+    let filename = path.join("candidate.json");
+    let expected = CandidateMarker {
+        format: "tau-replica-candidate".into(),
+        version: 1,
+        request: request.clone(),
+    };
+    match fs::symlink_metadata(&filename) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if ["data.db", "database.created", "schema.ready"]
+                .iter()
+                .any(|name| fs::symlink_metadata(path.join(name)).is_ok())
+            {
+                return Err("REPLICA_CANDIDATE_INVALID: 原候选缺少归属记录，不能重新初始化".into());
+            }
+            claim_file(
+                &path,
+                "candidate.json",
+                &serde_json::to_vec(&expected).map_err(|e| e.to_string())?,
+            )?;
+        }
+        Err(error) => return Err(error.to_string()),
+    }
+    let info = fs::symlink_metadata(&filename).map_err(|e| e.to_string())?;
+    if !info.is_file() || info.len() > 16 * 1024 {
+        return Err("REPLICA_CANDIDATE_INVALID: 候选归属记录无效，原材料保留".into());
+    }
+    let actual: CandidateMarker =
+        serde_json::from_slice(&fs::read(&filename).map_err(|e| e.to_string())?)
+            .map_err(|_| "REPLICA_CANDIDATE_INVALID: 候选归属记录损坏，原材料保留")?;
+    if actual != expected {
+        return Err("REPLICA_CANDIDATE_CHANGED: 配对请求已变化，原候选与队列保留".into());
+    }
+    #[cfg(test)]
+    crash_at("owned");
+    Ok(path)
+}
+
+pub(crate) fn prepare(
+    root: &Path,
+    request: &ReplicaLibraryRequest,
+) -> Result<MainConnection, String> {
+    let directory = candidate(root, request)?;
+    let filename = directory.join("data.db");
+    let allocated = directory.join("database.created");
+    if fs::symlink_metadata(&filename).is_err() && fs::symlink_metadata(&allocated).is_ok() {
+        return Err("REPLICA_CANDIDATE_MISSING: 原候选文件缺失，不能重建空库".into());
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&filename) {
+        Ok(file) => {
+            file.sync_all().map_err(|e| e.to_string())?;
+            sync_directory(&directory)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        match fs::symlink_metadata(directory.join(format!("data.db{suffix}"))) {
+            Ok(info) if info.is_file() => {}
+            Err(error) if !suffix.is_empty() && error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                return Err("REPLICA_CANDIDATE_INVALID: 候选数据库及附属材料必须是普通文件".into())
+            }
+        }
+    }
+    claim_ownership(&directory, "database.created", &request.id)?;
+    #[cfg(test)]
+    crash_at("allocated");
+    let db = MainConnection::open_existing(&filename).map_err(|e| e.to_string())?;
+    let empty: bool = db
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if empty {
+        if fs::symlink_metadata(directory.join("schema.ready")).is_ok() {
+            return Err("REPLICA_CANDIDATE_DAMAGED: 已初始化候选的结构缺失，不能重建空库".into());
+        }
+        migrator::initialize_replica_schema(&db, &request.id)?;
+    } else {
+        if migrator::needs_main_initialization(&db)? {
+            return Err(
+                "REPLICA_CANDIDATE_MIGRATION_REQUIRED: 原候选须显式升级，不能重新初始化".into(),
+            );
+        }
+        let generation: Option<String> = db
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key='local_generation'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if generation.as_deref() != Some(&request.id) {
+            return Err("DATABASE_REPLACED: 原候选代次已变化，原资料与队列保留".into());
+        }
+        super::document_task_identities::prepare(&db)?;
+    }
+    claim_ownership(&directory, "schema.ready", &request.id)?;
+    #[cfg(test)]
+    crash_at("initialized");
+    Ok(db)
+}
+
+#[tauri::command]
+pub async fn replica_library_prepare(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: ReplicaLibraryRequest,
+) -> Result<replica_registration::RegistrationObservation, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = crate::setting::resolve_app_dir(&app)?;
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let db = prepare(&root, &payload)?;
+        replica_registration::observe(&db, &payload.id)
+    })
+    .await
+    .map_err(|_| "REPLICA_CANDIDATE_INTERRUPTED: 配对准备中断，原候选保留".to_string())?
+}
+
+#[cfg(test)]
+#[path = "replica_library_tests.rs"]
+mod tests;

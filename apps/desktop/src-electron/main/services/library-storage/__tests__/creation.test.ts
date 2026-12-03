@@ -8,6 +8,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LibraryCreation } from "../creation";
 import { libraryDatabaseFiles } from "../database-files";
 import { LibraryRegistry } from "../registry";
+import { prepareDesktopReplicaLibrary } from "../replica-creation";
+import { initializeReplicaMainSchema } from "../../../modules/main-schema";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { ReplicaRegistrations } from "@tau/database-replication/registration";
+import { compileReplicationProfile, type TablePolicy } from "@tau/db-schema/replication";
+import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication";
+import schemaRevision from "@tau/db-schema/schema/main-version.json";
 
 let root: string;
 let profile: string;
@@ -58,7 +65,9 @@ function readFixture(filename: string) {
 }
 
 beforeEach(async () => {
-  root = await fs.mkdtemp(path.join(os.tmpdir(), "tau-library-create-中文 空格-"));
+  root = await fs.realpath(
+    await fs.mkdtemp(path.join(os.tmpdir(), "tau-library-create-中文 空格-"))
+  );
   profile = path.join(root, "profile");
   parent = path.join(root, "选择的位置");
   registry = openRegistry();
@@ -67,9 +76,142 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  expect(path.dirname(path.resolve(root))).toBe(path.resolve(os.tmpdir()));
+  expect(path.dirname(path.resolve(root))).toBe(await fs.realpath(os.tmpdir()));
   expect(path.basename(root)).toMatch(/^tau-library-create-/);
   await fs.rm(root, { recursive: true, force: true });
+});
+
+async function pairingFixture() {
+  await fs.mkdir(profile, { recursive: true });
+  const database = new Database(":memory:");
+  const records = new Map<string, string>();
+  let loseAcknowledgement = false;
+  const registrations = new ReplicaRegistrations({
+    async read(key) {
+      return records.get(key);
+    },
+    async compare(key, expected, value) {
+      if (records.get(key) !== expected) return false;
+      records.set(key, value);
+      if (loseAcknowledgement && JSON.parse(value).format === "tau-replica-registration") {
+        loseAcknowledgement = false;
+        throw new Error("candidate registration acknowledgement lost");
+      }
+      return true;
+    },
+  });
+  try {
+    initializeReplicaMainSchema(database, "profile-observation");
+    const catalog = readReplicationCatalog(database);
+    const policies: Record<string, TablePolicy> = Object.fromEntries(
+      catalog.map(table => [table.name, { scope: "local" }])
+    );
+    policies.library_identity = libraryIdentityReplicationPolicy;
+    policies.home_panel_layout = {};
+    const compiled = await compileReplicationProfile(catalog, policies, async bytes =>
+      createHash("sha256").update(bytes).digest("hex")
+    );
+    const input = {
+      profileDirectory: profile,
+      id: randomUUID(),
+      name: "配对的新资料",
+      enrollment: {
+        initialization: "join" as const,
+        providerId: "local-provider",
+        pairing: JSON.stringify({
+          format: "tau-replica-pairing",
+          version: 1,
+          sourceId: "remote-library",
+          epoch: "paired",
+          profileHash: compiled.hash,
+          schemaRevision,
+        }),
+      },
+      registrations,
+      check: () => undefined,
+    };
+    return {
+      input,
+      policies,
+      records,
+      loseAcknowledgement: () => {
+        loseAcknowledgement = true;
+      },
+    };
+  } finally {
+    database.close();
+  }
+}
+
+describe("配对候选与普通建库隔离", () => {
+  it("完整准入仍拒绝未接管资料，候选保留而普通资料库目录不被登记", async () => {
+    const { input, records } = await pairingFixture();
+    await expect(prepareDesktopReplicaLibrary(input)).rejects.toThrow("尚未满足增量同步条件");
+    expect(records.size).toBe(0);
+    expect(registry.snapshot().libraries).toEqual([]);
+    const candidate = path.join(profile, "replica-candidates", input.id, "data.db");
+    const db = new Database(candidate, { fileMustExist: true });
+    try {
+      expect(db.prepare("SELECT * FROM library_identity").all()).toEqual([]);
+      expect(db.prepare("SELECT * FROM workspace_preferences").all()).toEqual([]);
+      expect(db.prepare("SELECT * FROM excerpt_provider").all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("登记丢确认后的重试复用原代次和身份，改变配对意图或出现旧队列时保全同一原文件", async () => {
+    const { input, policies, records, loseAcknowledgement } = await pairingFixture();
+    const options = { ...input, policies: () => policies };
+    loseAcknowledgement();
+    await expect(prepareDesktopReplicaLibrary(options)).rejects.toThrow("acknowledgement lost");
+    const committed = [...records];
+    const originalFilename = path.join(profile, "replica-candidates", input.id, "data.db");
+    const originalInode = (await fs.stat(originalFilename)).ino;
+    const first = await prepareDesktopReplicaLibrary(options);
+    expect([...records]).toEqual(committed);
+    expect((await fs.stat(originalFilename)).ino).toBe(originalInode);
+    const filename = path.join(first.directory, "data.db");
+    const inode = (await fs.stat(filename)).ino;
+    const retried = await prepareDesktopReplicaLibrary(options);
+    expect(retried.registration.actor).toBe(first.registration.actor);
+    expect(retried.registration.intentId).toBe(first.registration.intentId);
+    expect(retried.candidate).toEqual(first.candidate);
+    expect((await fs.stat(filename)).ino).toBe(inode);
+    const metadata = [...records];
+    await expect(
+      prepareDesktopReplicaLibrary({
+        ...options,
+        enrollment: { ...input.enrollment, providerId: "changed" },
+      })
+    ).rejects.toThrow("REPLICA_CANDIDATE_CHANGED");
+    const db = new Database(filename, { fileMustExist: true });
+    try {
+      db.exec(
+        "INSERT INTO replica_inbox(encoding_id,payload,status)VALUES('original',x'00FF0100','received');PRAGMA wal_checkpoint(TRUNCATE)"
+      );
+    } finally {
+      db.close();
+    }
+    const before = await digest(filename);
+    await expect(prepareDesktopReplicaLibrary(options)).rejects.toThrow("MIGRATION_REQUIRED");
+    expect((await fs.stat(filename)).ino).toBe(inode);
+    expect(await digest(filename)).toBe(before);
+    expect([...records]).toEqual(metadata);
+    expect(registry.snapshot().libraries).toEqual([]);
+    const retained = filename + ".retained";
+    await fs.rename(filename, retained);
+    await expect(prepareDesktopReplicaLibrary(options)).rejects.toThrow(
+      "REPLICA_CANDIDATE_MISSING"
+    );
+    await expect(fs.lstat(filename)).rejects.toMatchObject({ code: "ENOENT" });
+    await fs.writeFile(filename, Buffer.alloc(0));
+    await expect(prepareDesktopReplicaLibrary(options)).rejects.toThrow(
+      "REPLICA_CANDIDATE_DAMAGED"
+    );
+    expect((await fs.stat(filename)).size).toBe(0);
+    expect(await digest(retained)).toBe(before);
+  });
 });
 
 describe("实际建库与登记的跨文件提交", () => {

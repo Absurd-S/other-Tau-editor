@@ -15,6 +15,7 @@
 3. 检查并更新 `scripts/db/check-schema-parity.mjs` 的表/索引数量及相关断言；数量不变时保留原常量。数量变化时脚本常量必须与 SQL 同一提交更新，禁止只改 SQL 不改校验脚本。
 4. 表字段变化同步 `packages/ai/src/skills/internal/database-schema.md`，包括全字段及建表顺序；`apps/desktop/src/constants/internal-skills/__tests__/database-schema.test.ts` 对账二者，漂移即测试失败。
 5. 必需的初始记录放共享 SQL 或现有初始化函数，不借历史升级函数写入。
+   用户默认资料放 `schema/defaults/*.sql`，在相邻主库分片用 `-- @user-defaults defaults/<名称>.sql` 引入。构建器将其展开进普通 `main.sql`，同源生成的 `main-replica.sql` 保留相同结构并排除这些默认事实，供配对空候选安装远端基线。原生初始化函数中的默认事实也须遵循此边界；两种实际结构由 schema 验证对账，完整事实表为空由配对初始化契约验证。
 
 ## 3. 同步读写消费者
 
