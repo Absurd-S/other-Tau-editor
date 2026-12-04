@@ -18,6 +18,7 @@ export type UseEditDatabaseResult = DatabaseHookResult;
 
 // Dependency injection interface
 export interface UseEditDatabaseDeps {
+  subscribe?: (changed: () => void) => () => void;
   updateDataTableChanges?: (input: {
     id: DataTableTarget;
     rows: DatabaseRowChanges;
@@ -69,25 +70,41 @@ export function useEditDatabase(
 
     let active = true;
     setIssue(undefined);
-    deps
-      .getDataTableDetail(tableId)
-      .then(({ table: dataTable, views: viewList }) => {
-        if (!active) return;
-        setLoadedTarget(targetKey);
-        if (!dataTable || !viewList) return;
-        setTable(dataTable);
-        setViews(viewList);
-        setActiveViewId(dataTable.activeViewId ?? viewList[0]?.id ?? null);
-      })
-      .catch(failure => {
-        if (!active) return;
-        setTable(null);
-        setLoadedTarget(targetKey);
-        setIssue({ kind: "read", cause: failure });
-      });
+    const read = (initial: boolean) => {
+      const request = ++nextRequest.current;
+      return deps
+        .getDataTableDetail(tableId)
+        .then(({ table: dataTable, views: viewList }) => {
+          if (!active || request < lastSnapshot.current) return;
+          lastSnapshot.current = request;
+          setLoadedTarget(targetKey);
+          if (!dataTable || !viewList) return;
+          setTable(dataTable);
+          setViews(viewList);
+          setActiveViewId(previous =>
+            !initial && viewList.some(view => view.id === previous)
+              ? previous
+              : (viewList.find(view => view.id === dataTable.activeViewId)?.id ??
+                viewList[0]?.id ??
+                null)
+          );
+          setIssue(undefined);
+        })
+        .catch(failure => {
+          if (!active || request < lastSnapshot.current) return;
+          setLoadedTarget(targetKey);
+          if (initial) setTable(null);
+          setIssue({ kind: "read", cause: failure });
+        });
+    };
+    const stop = deps.subscribe?.(() => {
+      void read(false);
+    });
+    void read(true);
 
     return () => {
       active = false;
+      stop?.();
       setTable(null);
       setViews([]);
       setActiveViewId(null);

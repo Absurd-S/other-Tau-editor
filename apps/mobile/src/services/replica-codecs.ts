@@ -1,6 +1,8 @@
+import { storedFieldModels } from "@tau/database/model";
 import {
   immutableJsonValueReplicaCodec,
   standardReplicaCodecs,
+  tableModelReplicaCodec,
   whiteboardReplicaCodec,
   whiteboardDocumentReplicaCodec,
 } from "@tau/collaboration/replication";
@@ -10,6 +12,7 @@ import { validateContentContractsSync } from "@tau/database-replication/main/con
 
 export const mobileReplicaCodecs: ReplicaCodecs = {
   ...standardReplicaCodecs,
+  "data-table@2": tableModelReplicaCodec(storedFieldModels),
   "whiteboard-state@1": whiteboardReplicaCodec(validateContentContractsSync),
   "whiteboard-document@2": whiteboardDocumentReplicaCodec(validateContentContractsSync),
   "resource-manifest@1": immutableJsonValueReplicaCodec(value => {

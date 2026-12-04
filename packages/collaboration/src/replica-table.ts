@@ -1,4 +1,10 @@
 import * as Y from "yjs";
+import { isSafeResource } from "./resource-policy";
+import {
+  contentResourceSlots,
+  contentResourceValues,
+  type ContentResourceDeclarations,
+} from "@tau/db-schema/content-resources";
 import {
   canonicalJson,
   nativeValue,
@@ -6,6 +12,7 @@ import {
   readReference,
   referenceKey,
   orderedValueReferences,
+  resourceValueReference,
   mapJsonPath,
   sqlValue,
   type FieldValue,
@@ -364,7 +371,8 @@ export const tableReplicaCodec = createTableCodec();
 /** 字段路径来自宿主 model；共同状态只保存可移植身份及其耐久持有。 */
 export function tableReferenceReplicaCodec(
   definitions: Readonly<Record<string, readonly (readonly string[])[]>>,
-  knownTypes?: readonly string[]
+  knownTypes?: readonly string[],
+  resourceDefinitions: ContentResourceDeclarations = {}
 ): ReplicaValueCodec {
   const base = createTableCodec(true);
   const contentPaths = Object.fromEntries(
@@ -389,17 +397,24 @@ export function tableReferenceReplicaCodec(
     if (value === null || value === 0) return;
     const raw = readObject(value),
       target = readReference(raw.$tauRef);
-    if (Object.keys(raw).length !== 2 || raw.$type !== "number" || target.table !== "contents")
+    if (
+      Object.keys(raw).length !== 2 ||
+      raw.$type !== "number" ||
+      !["contents", "data_tables"].includes(target.table)
+    )
       throw new Error("表格正文引用不是可移植数字身份");
-    return { target, required: true };
+    return { target, required: target.table === "contents" };
   };
   const storedReferences = (doc: Y.Doc): ValueReference[] => {
     const result: ValueReference[] = [];
     for (const [key, value] of doc.getMap<unknown>("references")) {
       const target = readReference(value);
-      if (target.table !== "contents" || referenceKey(target) !== key)
+      if (
+        !["contents", "data_tables", "resource_blobs"].includes(target.table) ||
+        referenceKey(target) !== key
+      )
         throw new Error("表格耐久引用身份无效");
-      result.push({ target, required: true });
+      result.push({ target, required: target.table !== "data_tables" });
     }
     return orderedValueReferences(result);
   };
@@ -410,6 +425,10 @@ export function tableReferenceReplicaCodec(
       if (ref) references.push(ref);
       return value;
     };
+    for (const id of doc.getMap<boolean>("columns").keys()) {
+      const column = schema(part(doc, "columns", id, "record"));
+      if (column.type === "relation") mapJsonPath(column, ["config", "targetTableId"], collect);
+    }
     for (const rowId of doc.getMap<boolean>("rows").keys()) {
       const props = part(doc, "rows", rowId, "properties");
       if (props.has("detailContentId")) collect(props.get("detailContentId"));
@@ -425,6 +444,13 @@ export function tableReferenceReplicaCodec(
         )
           throw new Error("表格单元格类型槽位无效");
         for (const path of contentPaths[epoch[2]] ?? []) mapJsonPath({ value }, path, collect);
+        for (const slot of contentResourceSlots({ value }, resourceDefinitions[epoch[2]]))
+          for (const reference of contentResourceValues(slot)) {
+            if (reference.startsWith("tau-resource:"))
+              references.push(resourceValueReference(reference));
+            else if (!isSafeResource(reference) || reference.startsWith("tau-collab"))
+              throw new Error("表格附件尚未通过共同资源准备入口保全");
+          }
       }
     }
     return orderedValueReferences(references);
@@ -450,6 +476,20 @@ export function tableReferenceReplicaCodec(
       }
       return [
         {
+          column: 0,
+          definitions: value.columns.flatMap((column, index) =>
+            column.type === "relation"
+              ? [
+                  {
+                    path: [String(index), "config", "targetTableId"],
+                    targetTable: "data_tables",
+                    required: false,
+                  },
+                ]
+              : []
+          ),
+        },
+        {
           column: 1,
           definitions: [
             {
@@ -468,7 +508,7 @@ export function tableReferenceReplicaCodec(
             ),
           ],
         },
-      ];
+      ].filter(group => group.definitions.length > 0);
     },
     fromSql(values, previous, context) {
       const delta = base.fromSql(values, previous, context),
@@ -532,4 +572,26 @@ export function tableReferenceReplicaCodec(
       }
     },
   };
+}
+
+export function tableModelReplicaCodec(
+  models: readonly {
+    type: string;
+    contentRefs?: unknown;
+    contentRefPaths?: readonly (readonly string[])[];
+    resources?: ContentResourceDeclarations[string];
+  }[]
+): ReplicaValueCodec {
+  for (const model of models)
+    if (model.contentRefs && !model.contentRefPaths)
+      throw new Error(`表格字段 ${model.type} 尚未声明正文引用路径`);
+  return tableReferenceReplicaCodec(
+    Object.fromEntries(
+      models.flatMap(model => (model.contentRefPaths ? [[model.type, model.contentRefPaths]] : []))
+    ),
+    models.map(model => model.type),
+    Object.fromEntries(
+      models.flatMap(model => (model.resources ? [[model.type, model.resources]] : []))
+    )
+  );
 }

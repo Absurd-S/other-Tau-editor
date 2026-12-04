@@ -9,13 +9,8 @@ import { getAllProjectItems } from "@/commands/project";
 import { queryClient } from "@/queryClient";
 import { bindDatabaseCommands } from "@/services/command-context";
 import useSettingStore from "@/stores/useSettingStore";
-import {
-  builtInFieldModels,
-  tableToMarkdown,
-  tableRowTitles,
-  type SelectOption,
-} from "@tau/database/model";
-import { desktopFieldModels } from "@/features/shared/database/desktopFieldModels";
+import { tableToMarkdown, tableRowTitles, type SelectOption } from "@tau/database/model";
+import { storedFieldModels as dataFieldModels } from "@tau/database/model";
 import type { DataTable, DatabaseItemSummary, ProjectItem } from "@/types";
 import type { ToolExecutionContext, ToolExecutionResult, ToolParameterSchema } from "@/types";
 import type { MCPProviderDefinition } from "./types";
@@ -28,9 +23,6 @@ import {
   type RowUpsertInput,
 } from "./data-table-write-normalize";
 import { normalizeQueryDefinitionInput, runQueryInSandbox } from "./data-table-query-runner";
-
-/** 消费的字段 model 登记：内置 + 桌面私有字段 */
-const dataFieldModels = [...builtInFieldModels, ...desktopFieldModels];
 
 const DEFAULT_MAX_ROWS = 100;
 const MAX_ROWS_LIMIT = 500;

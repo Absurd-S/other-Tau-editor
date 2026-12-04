@@ -1,3 +1,4 @@
+import { tableReplicaProjection } from "./table-projection";
 import { operationCountProjection } from "./operation-count-projection";
 import { whiteboardReplicaProjection } from "./whiteboard-projection";
 import { mainReplicaStorageTypes, type MainReplicaStorage } from "@tau/db-schema/main-replication";
@@ -27,6 +28,7 @@ export function mainReplicaStoreOptions(
     "calendar-records": calendarRecordProjection,
     "chat-sessions": chatSessionReplicaProjection,
     operations: operationCountProjection,
+    tables: tableReplicaProjection,
   };
   const factories = types.map(type => {
     const factory = handlers[type];

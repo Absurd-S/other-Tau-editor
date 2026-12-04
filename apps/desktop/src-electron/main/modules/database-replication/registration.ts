@@ -1,3 +1,4 @@
+import { prepareLegacyTableResources } from "../content-runtime/table-input";
 import { prepareAssistantOrigin } from "../task-assistant/ownership";
 import type Database from "better-sqlite3";
 import {
@@ -62,6 +63,12 @@ export async function requestDesktopReplicaRegistration(input: {
     !observation.hasReplicaMaterial &&
     observation.sourceId
   ) {
+    if (
+      policies.data_tables &&
+      (policies.data_tables.scope ?? "fact") === "fact" &&
+      policies.resource_blobs
+    )
+      await prepareLegacyTableResources(input.database, observation.sourceId, check);
     for (const table of [
       "diary_entries",
       "articles",

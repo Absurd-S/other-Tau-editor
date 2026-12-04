@@ -30,6 +30,7 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         "web_link" => "web_link",
         "transcriptions" => "transcriptions",
         "resource_sync_blacklist" => "resource_sync_blacklist",
+        "data_tables" => "data_tables",
         _ => return Err("媒体来源表无效".into()),
     };
     let column = if table == "diary_entries" {
@@ -88,7 +89,24 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             "legacy-media-source",
             &format!("{table}:{id}"),
         )?;
-        if table == "resource_sync_blacklist" {
+        if table == "data_tables" {
+            let columns = meta["columns"].as_array().ok_or("表格列定义无效")?;
+            let rows = meta["rows"].as_array().ok_or("表格行定义无效")?;
+            let original: String = tx
+                .query_row("SELECT columns FROM data_tables WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| e.to_string())?;
+            if serde_json::from_str::<Json>(&original).map_err(|e| e.to_string())? != json!(columns)
+            {
+                return Err("表格资源准备不能更改列定义，原件保留".into());
+            }
+            tx.execute(
+                "UPDATE data_tables SET rows=?1 WHERE id=?2",
+                rusqlite::params![json!(rows).to_string(), id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else if table == "resource_sync_blacklist" {
             let reference = location.ok_or("排除资源身份缺失")?;
             let id_value = reference
                 .strip_prefix("tau-resource:")
@@ -132,7 +150,9 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             .map_err(|e| e.to_string())?;
         let diary_selection =
             format!("id,CAST(COALESCE({column},'{{\"type\":\"absent\"}}') AS BLOB),'{{}}'");
-        let selection = if table == "diary_entries" {
+        let selection = if table == "data_tables" {
+            "id,CAST(json_object('type','table','columns',json(columns),'rows',json(rows)) AS BLOB),'{}'"
+        } else if table == "diary_entries" {
             diary_selection.as_str()
         } else if table == "articles" {
             "id,CAST(json_object('type','local','filePath',COALESCE(banner_bg,'')) AS BLOB),'{}'"

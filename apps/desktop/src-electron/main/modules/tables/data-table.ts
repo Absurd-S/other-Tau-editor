@@ -1,3 +1,4 @@
+import { prepareReplicaTableResources, tableInputFence } from "../content-runtime/table-input";
 import { hasDurableEntityHold } from "../durable-entity-holds";
 import Database from "better-sqlite3";
 import {
@@ -15,7 +16,7 @@ import DataTableViewTable from "./data-table-view";
 import ContentTable from "./content";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type { DataTableTarget } from "@tau/shared/database-types";
-import { dataFieldModels } from "./field-models";
+import { storedFieldModels as dataFieldModels } from "@tau/database/model";
 import DataTableQueryTable from "./data-table-query";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
 import { basename } from "node:path";
@@ -38,13 +39,63 @@ import {
 export default class DataTableTable {
   static getListenEvents() {
     return {
-      "data-table:create": this.create.bind(this),
+      "data-table:create": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: CreateDataTable) => {
+          const rows = await prepareReplicaTableResources(
+            db,
+            input.columns ?? [],
+            input.rows ?? []
+          );
+          return db.transaction(() => this.create(db, { ...input, rows }))();
+        }
+      ),
       "data-table:create-pending": this.createPending.bind(this),
-      "data-table:update": this.update.bind(this),
-      "data-table:patch-row": this.patchRow.bind(this),
+      "data-table:update": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: UpdateDataTable, ctx?: CommandContext) => {
+          const id = ContentIdentityTable.requireTarget(db, "data-table", input.id);
+          const check = tableInputFence(db, id);
+          const rows = await prepareReplicaTableResources(
+            db,
+            input.columns ?? [],
+            input.rows ?? [],
+            { check }
+          );
+          check();
+          return this.update(db, { ...input, rows }, ctx);
+        }
+      ),
+      "data-table:patch-row": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: PatchDataTableRow, ctx?: CommandContext) => {
+          const id = ContentIdentityTable.requireTarget(db, "data-table", input.tableId);
+          const check = tableInputFence(db, id);
+          const table = this.getById(db, id);
+          if (!table) return false;
+          const rows = await prepareReplicaTableResources(
+            db,
+            table.columns,
+            [{ id: input.rowId, ...input.patch }],
+            { check }
+          );
+          check();
+          const { id: _id, ...patch } = rows[0];
+          return this.patchRow(db, { ...input, patch }, ctx);
+        }
+      ),
       "data-table:apply-changes": asynchronousDatabaseCommand(
-        async (db: Database.Database, input: ApplyDataTableChanges, ctx?: CommandContext) =>
-          this.applyChanges(db, input, ctx)
+        async (db: Database.Database, input: ApplyDataTableChanges, ctx?: CommandContext) => {
+          const id = ContentIdentityTable.requireTarget(db, "data-table", input.id);
+          const check = tableInputFence(db, id);
+          const table = this.getById(db, id);
+          if (!table) return null;
+          const upsert = await prepareReplicaTableResources(
+            db,
+            input.columns ?? table.columns,
+            input.rows.upsert,
+            { check }
+          );
+          check();
+          return this.applyChanges(db, { ...input, rows: { ...input.rows, upsert } }, ctx);
+        }
       ),
       "data-table:get-by-id": this.getById.bind(this),
       "data-table:get-detail": this.getDetail.bind(this),

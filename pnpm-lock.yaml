@@ -1118,6 +1118,9 @@ importers:
       '@tau/collaboration':
         specifier: workspace:*
         version: link:../../packages/collaboration
+      '@tau/database':
+        specifier: workspace:*
+        version: link:../../packages/database
       '@tau/database-replication':
         specifier: workspace:*
         version: link:../../packages/database-replication

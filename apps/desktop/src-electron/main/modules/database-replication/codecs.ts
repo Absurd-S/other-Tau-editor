@@ -2,10 +2,10 @@ import {
   standardReplicaCodecs,
   whiteboardReplicaCodec,
   whiteboardDocumentReplicaCodec,
-  tableReferenceReplicaCodec,
+  tableModelReplicaCodec,
   immutableJsonValueReplicaCodec,
 } from "@tau/collaboration/replication";
-import { dataFieldModels } from "../tables/field-models";
+import { storedFieldModels as dataFieldModels } from "@tau/database/model";
 import { validateContentContractsSync } from "@tau/db-schema/content-contracts-node";
 import {
   readResourceManifest,
@@ -26,14 +26,5 @@ export const desktopReplicaCodecs: ReplicaCodecs = {
   }),
   "whiteboard-state@1": whiteboardReplicaCodec(validateContentContractsSync),
   "whiteboard-document@2": whiteboardDocumentReplicaCodec(validateContentContractsSync),
-  "data-table@2": tableReferenceReplicaCodec(
-    Object.fromEntries(
-      dataFieldModels.flatMap(model => {
-        if (model.contentRefs && !model.contentRefPaths)
-          throw new Error(`表格字段 ${model.type} 尚未声明正文引用路径`);
-        return model.contentRefPaths ? [[model.type, model.contentRefPaths]] : [];
-      })
-    ),
-    dataFieldModels.map(model => model.type)
-  ),
+  "data-table@2": tableModelReplicaCodec(dataFieldModels),
 };

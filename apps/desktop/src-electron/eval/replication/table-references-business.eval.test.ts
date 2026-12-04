@@ -9,7 +9,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { collectContentResources } from "@tau/db-schema/content-resources";
 import { setImmediate } from "node:timers/promises";
-import { dataFieldModels } from "../../main/modules/tables/field-models";
+import { storedFieldModels as dataFieldModels } from "@tau/database/model";
 import type { ICreateContent } from "@/types/content";
 import ContentTable from "../../main/modules/tables/content";
 import DataTableTable from "../../main/modules/tables/data-table";

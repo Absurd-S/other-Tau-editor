@@ -166,3 +166,68 @@ it.each([new Error(""), new Error("raw table diagnostic"), "raw non-Error cause"
     }
   }
 );
+
+it("接收通知原位重读表格与视图，保留活动页和本机输入并在卸载后解除订阅", async () => {
+  let changed: (() => void) | undefined;
+  let source: DataTable = {
+    id: 1,
+    createTime: 1,
+    updateTime: 1,
+    activeViewId: 1,
+    columns: [],
+    rows: [{ id: "row", value: "原值" }],
+  };
+  const views = [1, 2].map(id => ({
+    id,
+    tableId: 1,
+    name: String(id),
+    type: "table",
+    config: {},
+    order: id,
+    createTime: 1,
+    updateTime: 1,
+  }));
+  const deps = {
+    subscribe: (receive: () => void) => {
+      changed = receive;
+      return () => {
+        changed = undefined;
+      };
+    },
+    getDataTableDetail: async () => ({ table: source, views }),
+    setActiveDataTableView: async () => true,
+  } as unknown as UseEditDatabaseDeps;
+  let result: DatabaseHookResult | null = null;
+  function Probe() {
+    result = useEditDatabase(1, deps);
+    return (
+      <>
+        <textarea defaultValue="本机初始输入" />
+        <output>{result?.table?.rows[0].value}</output>
+      </>
+    );
+  }
+  const host = document.createElement("div"),
+    root = createRoot(host);
+  document.body.append(host);
+  try {
+    await act(async () => root.render(<Probe />));
+    await act(async () => {
+      await result!.onActiveViewIdChange!(2);
+    });
+    const input = host.querySelector("textarea")!;
+    input.value = "尚未提交的本机草稿";
+    source = { ...source, activeViewId: 1, rows: [{ id: "row", value: "远端修改" }] };
+    await act(async () => {
+      changed!();
+    });
+    expect(host.querySelector("output")?.textContent).toBe("远端修改");
+    expect(result!.activeViewId).toBe(2);
+    expect(host.querySelector("textarea")).toBe(input);
+    expect(input.value).toBe("尚未提交的本机草稿");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+  expect(changed).toBeUndefined();
+});

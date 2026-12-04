@@ -1,3 +1,5 @@
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import { mobileReplicaCodecs } from "../../../../mobile/src/services/replica-codecs";
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
 vi.mock("electron");
@@ -14,8 +16,6 @@ import {
 import { setImmediate } from "node:timers/promises";
 import DataTableTable from "../../main/modules/tables/data-table";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
-import { contentPublicationPolicy } from "../../main/modules/database-replication/content-publication";
-import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import type Database from "better-sqlite3";
 import { NativeReplicaEndpoint } from "../../main/modules/database-replication/native-endpoint";
 import { openRustReplicaPeer } from "./rust-peer-fixture";
@@ -161,8 +161,8 @@ it("真实 Rust 持久端接收动态正文引用，反向换行详情及退出�
       { ...namespace, actor: "native" },
       policies(left.driver.db),
       checkpoint,
-      desktopReplicaCodecs,
-      { publicationPolicy: contentPublicationPolicy, projector: contentReplicaProjection }
+      mobileReplicaCodecs,
+      mainReplicaStoreOptions(policies(left.driver.db), { content: contentReplicaProjection })
     );
   try {
     phone = await open(left.checkpoint());
@@ -426,3 +426,87 @@ it.runIf(process.env.TAU_TABLE_REFERENCES_STRESS === "1")(
   },
   240000
 );
+
+it("关联表和视图按跨端身份还原，远端查询修改推进本机修订并拒绝旧编辑", async () => {
+  const { default: Views } = await import("../../main/modules/tables/data-table-view");
+  const { default: Queries } = await import("../../main/modules/tables/data-table-query");
+  const left = await peer("left"),
+    right = await peer("right", left.checkpoint());
+  right.write(db => createOwnedTable(db, { columns: [], rows: [{ id: "collision" }] }));
+  let targetId = 0,
+    sourceId = 0,
+    queryId = 0;
+  left.write(db => {
+    targetId = createOwnedTable(db, {
+      columns: [{ id: "title", type: "text", title: "标题" }],
+      rows: [{ id: "target-row", title: "关联目标" }],
+    }).id;
+    sourceId = createOwnedTable(db, {
+      columns: [
+        { id: "related", type: "relation", title: "关联", config: { targetTableId: targetId } },
+      ],
+      rows: [{ id: "source-row", related: ["target-row"] }],
+    }).id;
+    queryId = createOwnedTable(db, { columns: [], rows: [] }).id;
+    Queries.attach(ordinary(db), queryId, {
+      version: 1,
+      language: "dsl",
+      code: "TABLE title FROM cards",
+    });
+    Views.create(ordinary(db), {
+      tableId: sourceId,
+      name: "自定视图",
+      order: 0,
+      type: "acme.view",
+      config: { rowOrder: ["source-row"], columnOrder: ["related"] },
+    });
+  });
+  await exchange(left, right, true);
+  const received = table(right.driver.db, "source-row"),
+    target = table(right.driver.db, "target-row");
+  expect(target.id).not.toBe(targetId);
+  expect(received.columns[0].config).toMatchObject({ targetTableId: target.id });
+  expect(received.rows[0].related).toEqual(["target-row"]);
+  const view = Views.listByTableId(ordinary(right.driver.db), received.id).find(
+    v => v.type === "acme.view"
+  );
+  expect(view?.config.rowOrder).toEqual(["source-row"]);
+  expect(view?.config.columnOrder).toEqual(["related"]);
+  const receivedQuery = right.driver.db
+    .prepare("SELECT table_id FROM data_table_queries")
+    .pluck()
+    .get() as bigint;
+  const before = Queries.get(ordinary(right.driver.db), Number(receivedQuery))!;
+  left.write(db =>
+    Queries.update(ordinary(db), {
+      tableId: queryId,
+      expectedRevision: 1,
+      definition: { version: 1, language: "dsl", code: "TABLE title FROM articles" },
+    })
+  );
+  await exchange(left, right, true);
+  expect(Queries.get(ordinary(right.driver.db), Number(receivedQuery))?.revision).toBeGreaterThan(
+    before.revision
+  );
+  const queue = right.frames();
+  expect(() =>
+    right.write(db =>
+      Queries.update(ordinary(db), {
+        tableId: Number(receivedQuery),
+        expectedRevision: before.revision,
+        definition: before.definition,
+      })
+    )
+  ).toThrow("重新读取");
+  expect(right.frames()).toEqual(queue);
+  expect(Queries.get(ordinary(right.driver.db), Number(receivedQuery))?.definition.code).toBe(
+    "TABLE title FROM articles"
+  );
+  right.write(db => Views.remove(ordinary(db), { id: view!.id, tableId: received.id }));
+  await exchange(right, left, true);
+  expect(
+    Views.listByTableId(ordinary(left.driver.db), sourceId).some(v => v.type === "acme.view")
+  ).toBe(false);
+  assertHealthy(left);
+  assertHealthy(right);
+});

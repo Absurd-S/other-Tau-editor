@@ -13,7 +13,7 @@ import {
 } from "@tau/shared/query-database";
 import type { ColumnDef } from "@tau/shared/database-types";
 import { isDerivedFieldType, tableRowTitles } from "@tau/database/model";
-import { dataFieldModels } from "./field-models";
+import { storedFieldModels as dataFieldModels } from "@tau/database/model";
 import PluginDataTable from "./plugin-data";
 import PluginReadonlyTable from "./plugin-data-readonly";
 import type { PluginDataEntity, PluginReadonlyEntity } from "@/types/plugin-data";

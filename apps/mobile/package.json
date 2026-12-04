@@ -77,7 +77,8 @@
     "@tau/chat-ui": "workspace:*",
     "@tau/ai": "workspace:*",
     "@tau/i18n": "workspace:*",
-    "@tau/database-replication": "workspace:*"
+    "@tau/database-replication": "workspace:*",
+    "@tau/database": "workspace:*"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.3.3",

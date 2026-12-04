@@ -307,7 +307,7 @@ Qwen 运行包、部分语音二进制另有 profile `bin/` 路径，仅改权�
 
 迁移推荐默认保留本库已引用且确实存在的缓存，不在迁移中联网重新下载；直接引用 `remote-resources` 本地文件的内容更应作为必需本地资源处理。没有本库引用的文件留在旧共享池，归属未确认不等于可删除。新目录下之后是否自动生成缓存仍遵循原配置，不随迁移偷偷改变使用行为。
 
-证据：[资源声明与 preview](/packages/db-schema/content-resources.ts)、[插件资源声明容错](/apps/desktop/src-electron/main/modules/tables/plugin-element-resources.ts)、[数据表图片字段](/apps/desktop/src/features/shared/database/plugins/ImagePlugin/model.ts)、[数据表附件字段](/apps/desktop/src/features/shared/database/plugins/AttachmentPlugin/model.ts)、[远程映射](/apps/desktop/src/utils/resouce.ts)、[媒体缓存策略](/apps/desktop/src/utils/mediaSource.ts)、[视频笔记取源](/apps/desktop/src/components/VideoNotePanel/useVideoNoteSource.tsx)、[缓存设置](/apps/desktop/src/features/settings/sections/CacheSection.tsx)。
+证据：[资源声明与 preview](/packages/db-schema/content-resources.ts)、[插件资源声明容错](/apps/desktop/src-electron/main/modules/tables/plugin-element-resources.ts)、[数据表图片字段](/packages/database/src/model/resource-fields.ts)、[数据表附件字段](/packages/database/src/model/resource-fields.ts)、[远程映射](/apps/desktop/src/utils/resouce.ts)、[媒体缓存策略](/apps/desktop/src/utils/mediaSource.ts)、[视频笔记取源](/apps/desktop/src/components/VideoNotePanel/useVideoNoteSource.tsx)、[缓存设置](/apps/desktop/src/features/settings/sections/CacheSection.tsx)。
 
 ## 11. 本次交付与下一步
 

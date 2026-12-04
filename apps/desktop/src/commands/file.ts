@@ -18,7 +18,14 @@ export interface DirectoryChangedPayload {
 
 export type TextFileChangedListener = (_event: unknown, payload: TextFileChangedPayload) => void;
 export const showInFolder = async (path: string) => {
-  await platform.shell.showInFolder(path);
+  const scope = { ...currentCommandScope() };
+  const filename = path.startsWith(RESOURCE_REFERENCE_PREFIX)
+    ? await resolveLibraryResource(path, scope)
+    : path;
+  await bindDatabaseCommands(
+    { show: (value: string) => platform.shell.showInFolder(value) },
+    scope
+  ).show(filename);
 };
 
 export const getEditorDir = async () => {

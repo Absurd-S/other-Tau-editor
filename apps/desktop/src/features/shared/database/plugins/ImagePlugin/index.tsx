@@ -2,7 +2,7 @@ import { CellPlugin } from "@tau/database";
 import { Image } from "lucide-react";
 import { Renderer } from "./components";
 import { ImagePluginValue, ImagePluginConfig } from "./types";
-import { imageFieldModel } from "./model";
+import { imageFieldModel } from "@tau/database/model";
 
 const ImagePlugin: CellPlugin<ImagePluginConfig> = {
   type: "image",

@@ -1,6 +1,6 @@
 # 同步主线执行计划与待接管台账
 
-本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。盘点基线为 `7034527ee`，原有91项中已关闭PDF三表、音视频四表、网页／来源五表、发布／转录四表、正文核心四表、历史五表、文章／正文来源三表、日记三表、正文关系／白板组合三表、洞见两表、共享绑定、聊天目录及助理本机pin、助理操作、活动／统计三表、原始活动恢复、工作区偏好及白板五表，剩余41项；部分已有局部实现和验证，不能据此视为从零未做。
+本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。盘点基线为 `7034527ee`，原有91项中已关闭PDF三表、音视频四表、网页／来源五表、发布／转录四表、正文核心四表、历史五表、文章／正文来源三表、日记三表、正文关系／白板组合三表、洞见两表、共享绑定、聊天目录及助理本机pin、助理操作、活动／统计三表、原始活动恢复、工作区偏好及白板五表、多维表格三表，剩余38项；部分已有局部实现和验证，不能据此视为从零未做。
 
 ## 当前纠偏阶段
 
@@ -47,7 +47,7 @@
 1. **已实现普通产品启停／配对装配；完整生命周期验收仍待闭环。** 两端登记请求与恢复已共用完整门禁；空目标已能随基线取得来源身份，旧登记附加代次发现，结构见证防止省略非空事实表，见[来源配对](b2-results.md#普通配对登记与空目标来源身份)。两端独立候选准备已排除默认用户事实，见[候选准备](b2-results.md#配对新库的独立候选与默认事实边界)；移动候选已通过受限工作线程与连接租约安装基线，7种场景及独立对账见[候选基线](b2-results.md#移动独立候选的原子基线与连接租约)。桌面候选亦已完成共同隔离规划和原子安装，12场景及既有增量保全见[桌面候选基线](b2-results.md#桌面独立候选的完整原子基线)；桌面耐久发布的13项契约及五处真实强杀后恢复也已通过，见[桌面发布](b2-results.md#桌面候选的耐久发布与死亡进程恢复)。
    两端发布均保留候选id为最终本机代次，按耐久归属恢复固定目标，正式标记最后提交，重开不再初始化旧候选。移动已补同卷完整目录落位、普通主库路径解析和旧整库覆盖互锁；4处真实SIGKILL及原生19项契约、独立原字节／捕获对账见[移动发布](b2-results.md#移动候选的耐久发布与统一路径)。两端设置已接共用耐久配对请求、保留／恢复和普通切库接纳，阶段故障及独立对账见[配对流程](b2-results.md#耐久配对请求与普通设置入口)。桌面普通开库入口已支持原连接、既有预编译／绑定语句和事务函数在首次启用时接入捕获，确认失败的原基线恢复及独立对账见[原连接接管](b2-results.md#桌面首次启用的既有连接与语句接管)。桌面普通设置已接启用、暂停／恢复与状态，以及旧整库文件租约互锁，见[桌面启停](b2-results.md#桌面普通启停状态与整库互锁)。移动准入与普通启停／状态已接，原生互锁、暂停离线队列、恢复丢回执及新暂停竞态的定向验证和独立对账见[移动启停](b2-results.md#移动普通启停状态与原生准入互锁)；完整AppShell、移动正向产品配对、实际编辑会话和真机仍未证明。普通LibraryCreation生成新id并在preparing重试分配新暂存目录的语义只适用于普通空库，不用于配对基线。
 
-2. **IN_PROGRESS：批次3多维表格三表。** 白板五表完成共同装配、资源原件与历史拥有材料、旧快照／目录接管和共享代次契约，46→41；保留本机活动页与外部执行边界，未证明的原件和平台继续留统一缺口。下一组为data_tables／data_table_views／data_table_queries，复用现有data-table@2及声明持有。
+2. **IN_PROGRESS：批次3项目与动态拥有者四表。** 多维表格三表完成共同字段规则、双端codec、资源准备、旧行保全、关联身份、视图／查询及原位刷新，41→38；下一组为project／project_item／database_item／vibe_learning_project，复用既有正文与资源管道。
 3. 按2a／2b／2c及后续资料组闭环实际生产者和旧材料，逐项取得销项证据；每组同时做必要业务、故障及独立对账，全部齐备后再做正式全库总验收。
 
 共享协作消费者已核对：session_store独立于活动主库，原生project_content_snapshot在事务内校验library_identity来源，不符返回library；不能仅因前台manager是单例就判定跨库写入并销毁会话。共享输入、录音和完整产品验收尚未整体证明，继续保留具体缺口；本次核对不关闭pending。
@@ -62,7 +62,7 @@
 | 2a   | 资源、外部资料与来源生命周期       |        0 | 指定16表已销项；缺原件及无目标历史材料保留统一缺口，不扩建恢复体系。                         |
 | 2b   | 正文、历史、关系与完整拥有者       |        1 | 仅cards真实旧行缺正文，代码生产者已闭环；原件保留与用户处置选项见统一缺口。                  |
 | 2c   | 持久会话、助理、操作历史与本机边界 |        0 | 全部表级代码闭环；旧profile与未确认队列跨版本重编码继续作为独立全局任务。                    |
-| 3    | 白板、表格、项目与动态拥有者       |        7 | 白板五表已闭环；共用正文／资源能力可复用后，沿实际编辑、删除／恢复和动态引用入口逐组接入。   |
+| 3    | 白板、表格、项目与动态拥有者       |        4 | 白板五表及多维表格三表已闭环，继续项目与动态拥有者的实际写入和引用。                         |
 | 4    | 待办、日历、周期与计时             |       15 | 前述基础接管后，统一规范权威、旧出生证据、周期／发生状态和实际生产者，再做多端混合业务验收。 |
 | 5    | 学习、闪卡、测验与漫步             |       11 | 复用已完成的资源／正文／日程处理器，补各实际写入口、旧排期基线及题面／答案中的引用和原件。   |
 | 6    | 插件持久资料                       |        5 | 复用稳定实体、正文、资源和执行权边界，闭环隐式引用、撤销材料、幂等请求及目标生命期。         |
@@ -192,9 +192,9 @@ PDF三表已销项。pdfs的托管资源读写、索引／缩略图就绪、双�
 | [whiteboard_documents](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L28)        | 已闭环       |
 | [whiteboard_document_pages](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L32)   | 已闭环       |
 | [whiteboard_entity_relations](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L36) | 已闭环       |
-| [data_tables](/packages/db-schema/schema/main/20_content.replication.ts#L43)                              | 待复核／闭环 |
-| [data_table_views](/packages/db-schema/schema/main/20_content.replication.ts#L47)                         | 待复核／闭环 |
-| [data_table_queries](/packages/db-schema/schema/main/20_content.replication.ts#L49)                       | 待复核／闭环 |
+| [data_tables](/packages/db-schema/schema/main/20_content.replication.ts#L43)                              | 已闭环       |
+| [data_table_views](/packages/db-schema/schema/main/20_content.replication.ts#L47)                         | 已闭环       |
+| [data_table_queries](/packages/db-schema/schema/main/20_content.replication.ts#L49)                       | 已闭环       |
 | [project](/packages/db-schema/schema/main/30_project.replication.ts#L4)                                   | 待复核／闭环 |
 | [project_item](/packages/db-schema/schema/main/30_project.replication.ts#L5)                              | 待复核／闭环 |
 | [database_item](/packages/db-schema/schema/main/31_module_split.replication.ts#L35)                       | 待复核／闭环 |

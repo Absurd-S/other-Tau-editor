@@ -2,7 +2,7 @@ import { CellPlugin } from "@tau/database";
 import { FileText } from "lucide-react";
 import { Renderer } from "./components/index";
 import { RichTextPluginValue, RichTextPluginConfig } from "./types";
-import { richTextFieldModel } from "./model";
+import { richTextFieldModel } from "@tau/database/model";
 
 const RichTextPlugin: CellPlugin<RichTextPluginConfig> = {
   type: "rich-text",

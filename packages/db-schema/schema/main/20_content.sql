@@ -86,3 +86,10 @@ CREATE TABLE IF NOT EXISTS data_table_queries (
         revision INTEGER NOT NULL DEFAULT 1,
         update_time INTEGER NOT NULL
       );
+CREATE TRIGGER IF NOT EXISTS trg_data_table_query_revision
+AFTER UPDATE OF definition ON data_table_queries
+WHEN OLD.definition IS NOT NEW.definition
+AND (SELECT active FROM replica_install_context WHERE id='main')=0
+BEGIN
+  UPDATE data_table_queries SET revision=OLD.revision+1 WHERE table_id=NEW.table_id;
+END;

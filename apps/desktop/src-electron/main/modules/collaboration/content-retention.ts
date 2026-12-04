@@ -7,7 +7,7 @@ import {
 } from "@tau/db-schema/content-identities";
 import { whiteboardEmbedPageId } from "@/entity/whiteboard-refs";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
-import { dataFieldModels } from "../tables/field-models";
+import { storedFieldModels as dataFieldModels } from "@tau/database/model";
 import type { ContentLocalState } from "./content-local-state";
 
 type Kind = ContentEntityKind | "content";

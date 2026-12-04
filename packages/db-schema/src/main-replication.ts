@@ -7,7 +7,8 @@ export type MainReplicaStorage =
   | "flashcards"
   | "whiteboard"
   | "chat-sessions"
-  | "operations";
+  | "operations"
+  | "tables";
 
 export interface MainReplicationDeclaration {
   readonly storage?: MainReplicaStorage;

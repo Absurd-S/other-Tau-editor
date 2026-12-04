@@ -17,7 +17,7 @@ import {
 } from "@tau/db-schema/replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import { collectContentRefs, toFieldModelMap } from "@tau/database/model";
-import { dataFieldModels } from "../../main/modules/tables/field-models";
+import { storedFieldModels as dataFieldModels } from "@tau/database/model";
 import DataTableTable from "../../main/modules/tables/data-table";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";

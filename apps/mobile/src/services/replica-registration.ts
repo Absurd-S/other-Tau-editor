@@ -1,3 +1,5 @@
+import { mapTableResources, storedFieldModels } from "@tau/database/model";
+import { isSafeResource } from "@tau/collaboration";
 import { invoke } from "@tauri-apps/api/core";
 import {
   resolveReplicationCatalog,
@@ -146,6 +148,7 @@ export async function requestMobileReplicaRegistration(
       "web_link",
       "transcriptions",
       "resource_sync_blacklist",
+      "data_tables",
     ].flatMap<{ table: string; column?: string }>(table =>
       table === "diary_entries"
         ? ["weather", "mood"].map(column => ({ table, column }))
@@ -162,6 +165,47 @@ export async function requestMobileReplicaRegistration(
         if (!page.rows.length) break;
         for (const row of page.rows) {
           const meta = JSON.parse(row.metadata);
+          if (table === "data_tables") {
+            const rows = await mapTableResources(
+              meta.columns,
+              meta.rows,
+              storedFieldModels,
+              async (reference, field) => {
+                check();
+                if (
+                  !reference.startsWith("tau-resource:") &&
+                  !/^https?:\/\//i.test(reference) &&
+                  isSafeResource(reference, field) &&
+                  !reference.startsWith("tau-collab")
+                )
+                  return reference;
+                return archiveMobileReplicaResource(
+                  {
+                    database: input.context.database,
+                    generation: input.context.generation,
+                    sourceId: page.source,
+                  },
+                  reference,
+                  check,
+                  input.transport ?? invoke
+                );
+              }
+            );
+            check();
+            if (JSON.stringify(rows) !== JSON.stringify(meta.rows))
+              await requestPdf("replica_file_sources", {
+                table,
+                after,
+                commit: {
+                  id: row.id,
+                  source: page.source,
+                  fingerprint: row.fingerprint,
+                  metadata: JSON.stringify({ ...meta, rows }),
+                },
+              });
+            after = row.id;
+            continue;
+          }
           const location = mediaSourceLocation(meta);
           let reference: string | undefined;
           try {

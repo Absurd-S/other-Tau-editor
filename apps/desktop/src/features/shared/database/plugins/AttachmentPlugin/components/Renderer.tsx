@@ -1,3 +1,4 @@
+import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import React, { memo, useState, useRef } from "react";
 import { Popover as TauPopover, ConfirmDialog, toast } from "@tau/ui";
 import { Cloud, FileText, Folder, Plus, X } from "lucide-react";
@@ -32,7 +33,7 @@ const AttachmentRenderer: React.FC<AttachmentRendererProps> = memo(
     // 点击文件打开所在位置
     const handleFileClick = useMemoizedFn(async (attachment: AttachmentItem) => {
       try {
-        if (attachment.isLocal) {
+        if (attachment.isLocal || attachment.filePath.startsWith(RESOURCE_REFERENCE_PREFIX)) {
           await showInFolder(attachment.filePath);
         } else {
           const loadingId = toast.loading(`正在下载 ${attachment.fileName}...`);

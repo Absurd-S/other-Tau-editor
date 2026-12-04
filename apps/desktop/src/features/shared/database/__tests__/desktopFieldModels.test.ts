@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { collectContentRefs } from "@tau/database/model";
-import { desktopFieldModels } from "../desktopFieldModels";
+import { resourceFieldModels as desktopFieldModels } from "@tau/database/model";
 import type { ColumnDef, RowData } from "@tau/database/model";
 
 const modelOf = (type: string) => {

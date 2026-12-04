@@ -31,3 +31,12 @@ export { DatabaseSaveError, revertRejectedData } from "../core/reconcile";
 export type { RawCell } from "../core/cells";
 export { toCsv, parseDelimited, type ExportCell } from "../core/clipboard";
 export { compileFormulaColumn, type CompiledFormulaColumn } from "./formula";
+
+export {
+  richTextFieldModel,
+  imageFieldModel,
+  attachmentFieldModel,
+  resourceFieldModels,
+  mapTableResources,
+} from "./resource-fields";
+export { storedFieldModels } from "./stored-fields";

@@ -1,10 +1,13 @@
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { expect } from "vitest";
 import Database from "better-sqlite3";
 import { createInitialNodeDocument } from "@tau/collaboration";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import type { ReplicaCheckpoint, TablePolicy } from "@tau/db-schema/replication";
 import type { ICreateContent } from "@/types/content";
-import { dataTableReplicationPolicy } from "@tau/db-schema/schema/main/20_content.replication";
+import contentRules, {
+  dataTableReplicationPolicy,
+} from "@tau/db-schema/schema/main/20_content.replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import ContentTable from "../../main/modules/tables/content";
 import DatabaseItemTable from "../../main/modules/tables/database-item";
@@ -17,7 +20,6 @@ import { ContentDocumentStateTable } from "../../main/modules/tables/content-doc
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
-import { contentPublicationPolicy } from "../../main/modules/database-replication/content-publication";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
@@ -42,6 +44,8 @@ export function ordinary(db: Database.Database) {
 export function policies(db: Database.Database): Record<string, TablePolicy> {
   const result = noteValidationPolicies(readReplicationCatalog(db));
   result.data_tables = dataTableReplicationPolicy;
+  result.data_table_views = contentRules.data_table_views.policy;
+  result.data_table_queries = contentRules.data_table_queries.policy;
   result.database_item = databaseItemReplicationPolicy;
   return result;
 }
@@ -51,7 +55,12 @@ export function createOwnedTable(
 ) {
   const connection = ordinary(db);
   const owner = DatabaseItemTable.create(connection, { title: "持久列表拥有者" });
-  const result = DataTableTable.update(connection, { ...value, id: owner.dataTableId });
+  const initial = DataTableTable.getById(connection, owner.dataTableId)!;
+  const result = DataTableTable.update(connection, {
+    ...value,
+    id: owner.dataTableId,
+    expected: initial,
+  });
   if (!result) throw new Error("列表表格创建失败");
   return result;
 }
@@ -75,18 +84,19 @@ export async function peer(
     desktopReplicaCodecs,
     {
       eventWindow: fullReplay ? false : undefined,
-      publicationPolicy: contentPublicationPolicy,
-      projector(database, profile) {
-        const projection = contentReplicaProjection(database, profile);
-        return {
-          tables: projection.tables,
-          apply(changes) {
-            const tables = projection.apply(changes);
-            if (control.fail) throw new Error("table-reference projection interrupted");
-            return tables;
-          },
-        };
-      },
+      ...mainReplicaStoreOptions(policies(db), {
+        content(database, profile) {
+          const projection = contentReplicaProjection(database, profile);
+          return {
+            tables: projection.tables,
+            apply(changes) {
+              const tables = projection.apply(changes);
+              if (control.fail) throw new Error("table-reference projection interrupted");
+              return tables;
+            },
+          };
+        },
+      }),
     }
   );
   cleanup.push(() => {

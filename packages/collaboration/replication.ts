@@ -7,5 +7,5 @@ export {
   type SessionLogRecord,
 } from "./src/replica-session-log";
 export { whiteboardReplicaCodec, whiteboardDocumentReplicaCodec } from "./src/replica-whiteboard";
-export { tableReferenceReplicaCodec } from "./src/replica-table";
+export { tableReferenceReplicaCodec, tableModelReplicaCodec } from "./src/replica-table";
 export { createHistoryResourceAdmission } from "./src/replica-history-resources";

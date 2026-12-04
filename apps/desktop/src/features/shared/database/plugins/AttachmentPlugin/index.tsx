@@ -2,7 +2,7 @@ import { CellPlugin } from "@tau/database";
 import { Paperclip } from "lucide-react";
 import { Renderer } from "./components/index";
 import { AttachmentPluginValue, AttachmentPluginConfig } from "./types";
-import { attachmentFieldModel } from "./model";
+import { attachmentFieldModel } from "@tau/database/model";
 
 const AttachmentPlugin: CellPlugin<AttachmentPluginConfig> = {
   type: "attachment",

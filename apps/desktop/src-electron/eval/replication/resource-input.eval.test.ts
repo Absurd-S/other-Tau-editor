@@ -2195,3 +2195,159 @@ it("白板原资产与历史拥有文件经共同资源管道跨端保全，接�
   expect(readFileSync(original)).toEqual(bytes);
   expect(readFileSync(oldFile)).toEqual(older);
 });
+
+it("表格实际编辑入口保全附件原字节，字段换型保留历史资源且失败无半行", async () => {
+  const { default: contentRules } =
+    await import("@tau/db-schema/schema/main/20_content.replication");
+  const { databaseItemReplicationPolicy } =
+    await import("@tau/db-schema/schema/main/31_module_split.replication");
+  const { default: Tables } = await import("../../main/modules/tables/data-table");
+  const { default: Items } = await import("../../main/modules/tables/database-item");
+  const { readFileSync } = await import("node:fs");
+  const path = pathFor("table-group-resources"),
+    relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const selected = {
+    data_tables: contentRules.data_tables.policy,
+    data_table_views: contentRules.data_table_views.policy,
+    data_table_queries: contentRules.data_table_queries.policy,
+    database_item: databaseItemReplicationPolicy,
+  };
+  const left = await peer(path, "left", provider, undefined, false, undefined, selected),
+    right = await peer(
+      path,
+      "right",
+      provider,
+      left.store.checkpoint(),
+      false,
+      undefined,
+      selected
+    );
+  const original = Buffer.from([0, 255, 128, 3, 9]);
+  const filename = join(left.directory, "picked-original.bin");
+  writeFileSync(filename, original);
+  const owner = Items.create(left.db, { title: "附件拥有者" });
+  const columns = [
+    { id: "file", title: "文件", type: "attachment" },
+    { id: "image", title: "图", type: "image" },
+  ];
+  const values = [
+    {
+      id: "row",
+      file: [{ id: "asset", fileName: "original.bin", filePath: filename, isLocal: true }],
+      image: [{ id: "image", url: filename, alt: "原图" }],
+    },
+  ];
+  await executeDatabaseCommand(left.db, Tables.getListenEvents()["data-table:update"], left.db, {
+    id: owner.dataTableId,
+    columns,
+    rows: values,
+  });
+  const before = Tables.getById(left.db, owner.dataTableId)!;
+  expect(before.rows[0].file[0].filePath).toMatch(/^tau-resource:/);
+  expect(values[0].file[0].filePath).toBe(filename);
+  for (const side of [left, right]) await side.sync.start();
+  const settle = async () => {
+    for (let n = 0; n < 2; n++) for (const side of [left, right]) await side.sync.flush();
+  };
+  await settle();
+  const received = right.db
+    .prepare(
+      "SELECT id FROM data_tables WHERE EXISTS(SELECT 1 FROM json_each(rows) WHERE json_extract(value,'$.id')='row')"
+    )
+    .pluck()
+    .get() as number;
+  const remote = Tables.getById(right.db, received)!;
+  const reference = remote.rows[0].file[0].filePath;
+  expect(readFileSync((await right.files.resolve(reference))!)).toEqual(original);
+  const frames = left.store.frames();
+  left.db.exec(
+    "CREATE TEMP TRIGGER fail_table BEFORE UPDATE ON data_tables BEGIN SELECT RAISE(ABORT,'table disk failure'); END"
+  );
+  await expect(
+    executeDatabaseCommand(left.db, Tables.getListenEvents()["data-table:apply-changes"], left.db, {
+      id: owner.dataTableId,
+      rows: { upsert: [{ id: "row", file: [] }], remove: [] },
+    })
+  ).rejects.toThrow("table disk failure");
+  expect(Tables.getById(left.db, owner.dataTableId)?.rows).toEqual(before.rows);
+  expect(left.store.frames()).toEqual(frames);
+  left.db.exec("DROP TRIGGER fail_table");
+  await executeDatabaseCommand(
+    left.db,
+    Tables.getListenEvents()["data-table:apply-changes"],
+    left.db,
+    {
+      id: owner.dataTableId,
+      columns: [{ ...columns[0], type: "text" }, columns[1]],
+      rows: { upsert: [{ id: "row", file: "换成文本" }], remove: [] },
+    }
+  );
+  await settle();
+  expect(Tables.getById(right.db, received)?.rows[0].file).toBe("换成文本");
+  expect(readFileSync((await right.files.resolve(reference))!)).toEqual(original);
+});
+
+it("旧表格附件准备失败保留原SQL字节，重试保全原行且重复准备无新归档", async () => {
+  const { prepareLegacyTableResources } =
+    await import("../../main/modules/content-runtime/table-input");
+  const { RecoveryRowStore } =
+    await import("../../main/modules/database-replication/recovery-rows");
+  const directory = pathFor("table-group-upgrade"),
+    db = new Database(join(directory, "main.db"));
+  cleanup.push(() => {
+    db.close();
+  });
+  ensureMainSchema(db);
+  const source = ContentIdentityTable.establishBaseline(db).sourceId;
+  mkdirSync(join(directory, "resources"));
+  const filename = join(directory, "resources", "old.bin");
+  const bytes = Buffer.from([255, 0, 128, 17]);
+  writeFileSync(filename, bytes);
+  const rows = ` [ { "id":"old-row", "file":[{"filePath":${JSON.stringify(filename)},"fileName":"原件","extension":17}] } ] `;
+  db.prepare(
+    "INSERT INTO data_tables(id,create_time,update_time,columns,rows)VALUES(9007199254740993,9007199254740993,2,?,?)"
+  ).run('[{"id":"file","type":"attachment","title":"附件"}]', rows);
+  host.databases.set("legacy-table", db);
+  const files = new ReplicaResourceFiles(
+    { driver: { db }, write: body => db.transaction(() => body(db))() },
+    join(directory, "replica-resources")
+  );
+  host.resources.set("legacy-table", files);
+  db.exec(
+    "CREATE TEMP TRIGGER fail_table_upgrade BEFORE UPDATE ON data_tables BEGIN SELECT RAISE(ABORT,'legacy table failure');END"
+  );
+  await expect(prepareLegacyTableResources(db, source, () => undefined)).rejects.toThrow(
+    "legacy table failure"
+  );
+  expect(db.prepare("SELECT rows FROM data_tables WHERE id=9007199254740993").pluck().get()).toBe(
+    rows
+  );
+  expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(0);
+  db.exec("DROP TRIGGER fail_table_upgrade");
+  await prepareLegacyTableResources(db, source, () => undefined);
+  const recovered = db
+    .prepare("SELECT id FROM recovery_records WHERE table_name='data_tables'")
+    .pluck()
+    .get() as string;
+  const archive = new RecoveryRowStore(db, source, new Set(["data_tables"])).read(recovered);
+  expect(
+    archive.values[archive.header.columns.findIndex(column => column.name === "rows")]
+  ).toEqual({ type: "text", bytes: new Uint8Array(Buffer.from(rows)) });
+  expect(
+    db
+      .prepare("SELECT create_time FROM data_tables WHERE id=9007199254740993")
+      .safeIntegers(true)
+      .pluck()
+      .get()
+  ).toBe(9007199254740993n);
+  const current = JSON.parse(
+    db.prepare("SELECT rows FROM data_tables WHERE id=9007199254740993").pluck().get() as string
+  );
+  expect(readFileSync((await files.resolve(current[0].file[0].filePath))!)).toEqual(bytes);
+  await prepareLegacyTableResources(db, source, () => undefined);
+  expect(
+    db.prepare("SELECT id FROM recovery_records WHERE table_name='data_tables'").pluck().all()
+  ).toEqual([recovered]);
+});

@@ -85,6 +85,12 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
     "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1)"
   );
   db.prepare("UPDATE pdfs SET file_path=? WHERE id=7").run(pdfPath);
+  const tableRows = JSON.stringify([
+    { id: "row", image: [{ id: "asset", url: capture, alt: "旧表格图" }] },
+  ]);
+  db.prepare(
+    "INSERT INTO data_tables(id,create_time,update_time,columns,rows)VALUES(7,9007199254740993,2,?,?)"
+  ).run(JSON.stringify([{ id: "image", title: "图", type: "image" }]), tableRows);
   for (let id = 8; id < 25; id++)
     db.prepare(
       "INSERT INTO pdfs(id,create_time,update_time,is_local,file_path)VALUES(?,1,2,1,?)"
@@ -229,6 +235,9 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           "chat_session_file_archives",
           "recovery_records",
           "recovery_record_parts",
+          "data_tables",
+          "data_table_views",
+          "data_table_queries",
         ])
           policies[name] = audit.policies[name];
         for (const name of ["chat_group", ...Object.values(chatSessionOwnerTables)])
@@ -241,6 +250,16 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       "session commit acknowledgement lost"
     );
     const interrupted = new Database(file, { readonly: true });
+    const migratedRows = JSON.parse(
+      interrupted.prepare("SELECT rows FROM data_tables WHERE id=7").pluck().get() as string
+    );
+    expect(migratedRows[0].image[0].url).toMatch(/^tau-resource:/);
+    expect(
+      interrupted
+        .prepare("SELECT count(*) FROM recovery_records WHERE table_name='data_tables'")
+        .pluck()
+        .get()
+    ).toBe(1);
     const prefix = interrupted
       .prepare("SELECT id,material FROM chat_session_records ORDER BY id")
       .all() as { id: string; material: string }[];

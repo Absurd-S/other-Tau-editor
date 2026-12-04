@@ -1,3 +1,6 @@
+import useSettingStore from "@/stores/useSettingStore";
+import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
+import type { DatabaseReplicaNotice } from "../shared/database-reads";
 import { RemoteVideoFailure } from "../shared/remote-video-failure";
 import { remoteVideoFailureText } from "@/services/remote-video-failure.binding";
 import { connectDesktopI18n } from "./app/i18n/connect";
@@ -79,6 +82,32 @@ const Application = () => {
     []
   );
 
+  const databaseName = useSettingStore(state => state.setting.database.active);
+  const { commands: scopedEditDatabaseDeps, connectionId } = useDatabaseCommands(
+    editDatabaseDeps,
+    databaseName
+  );
+  const connectedEditDatabaseDeps = useMemo<UseEditDatabaseDeps>(
+    () => ({
+      ...scopedEditDatabaseDeps,
+      subscribe(changed) {
+        const receive = (_event: unknown, notice: DatabaseReplicaNotice) => {
+          if (
+            notice.databaseName.replace(/\.db$/, "") === databaseName.replace(/\.db$/, "") &&
+            notice.connectionId === connectionId &&
+            notice.tables.some(table =>
+              ["data_tables", "data_table_views", "data_table_queries"].includes(table)
+            )
+          )
+            changed();
+        };
+        on("database:replica-committed", receive);
+        return () => off("database:replica-committed", receive);
+      },
+    }),
+    [scopedEditDatabaseDeps, databaseName, connectionId]
+  );
+
   const remoteVideoDeps: UseRemoteVideoDeps = useMemo(
     () => ({
       cacheVideo: async (options, onProgress) => {
@@ -141,7 +170,7 @@ const Application = () => {
     <PluginEnvironmentProvider source={desktopPluginEnvironment}>
       <WindowFocusContext.Provider value={isFocused}>
         <RemoteVideoDepsProvider deps={remoteVideoDeps}>
-          <EditDatabaseDepsProvider deps={editDatabaseDeps}>
+          <EditDatabaseDepsProvider deps={connectedEditDatabaseDeps}>
             <div
               style={{
                 height: "100%",

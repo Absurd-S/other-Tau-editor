@@ -43,7 +43,11 @@ export const dataTableReplicationPolicy = {
     {
       columns: ["columns", "rows"],
       codec: "data-table@2",
-      references: [{ targetTable: "contents", required: true, retains: true }],
+      references: [
+        { targetTable: "contents", required: true, retains: true },
+        { targetTable: "data_tables", required: false },
+        { targetTable: "resource_blobs", required: true },
+      ],
     },
   ],
   columnScopes: { ref_count: "projection", active_view_id: "local" },
@@ -90,11 +94,22 @@ export default {
     policy: { identity: "natural", appendOnly: true },
   },
   content_links: { policy: contentLinkReplicationPolicy },
-  data_tables: {
-    policy: dataTableReplicationPolicy,
-    pending: ["表内富文本／行详情的动态正文持有、字段类型切换及附件投影尚未闭环"],
+  data_tables: { policy: dataTableReplicationPolicy },
+  data_table_views: {
+    policy: {
+      references: [{ columns: ["table_id"], targetTable: "data_tables", targetColumns: ["id"] }],
+      atomicGroups: [["type", "config"]],
+    },
   },
-  data_table_views: { pending: ["表引用、视图配置及行列身份待核验"] },
   data_table_pending_releases: { policy: { scope: "local" } },
-  data_table_queries: { pending: ["查询定义引用与本机修订职责尚未接线"] },
+  data_table_queries: {
+    storage: "tables",
+    policy: {
+      identity: "natural",
+      references: [{ columns: ["table_id"], targetTable: "data_tables", targetColumns: ["id"] }],
+      columnScopes: { revision: "projection" },
+      columnDefaults: { revision: sqlValue(1n) },
+      triggerRoles: { trg_data_table_query_revision: "projection" },
+    },
+  },
 } satisfies MainReplicationDeclarations;
