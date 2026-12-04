@@ -32,7 +32,7 @@ export default class WorkspacePreferencesTable {
       const list = patch.disabledFeatures;
       if (
         !Array.isArray(list) ||
-        list.length > MAX_DISABLED ||
+        list.length > Math.max(MAX_DISABLED, this.get(db).disabledFeatures.length) ||
         list.some(id => typeof id !== "string" || !id || id.length > 128)
       )
         throw new Error("功能清单无效");

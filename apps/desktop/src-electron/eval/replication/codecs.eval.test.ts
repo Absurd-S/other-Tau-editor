@@ -22,6 +22,8 @@ import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import { ReplicaStore } from "@tau/database-replication/store";
+import WorkspacePreferencesTable from "../../main/modules/tables/workspace-preferences";
+import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { encodeUtf8, decodeUtf8 } from "@tau/database-replication/bytes";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
@@ -1375,5 +1377,103 @@ it.each([false, true])(
     expect(current.seenAt).toBeUndefined();
     expect(nativeValue(final[knowledge ? 5 : 3]!)).toBe("new-model");
     expect(codec.toSql(seed)).toEqual(codec.normalizeSql?.(values(original)));
+  }
+);
+
+it.each(["native", "wasm"] as const)(
+  "工作区偏好独立增删功能、原文本与合法并发容量跨端保全，失败可直接重试（%s）",
+  async backend => {
+    const wasm = await WasmReplicaRuntime.create();
+    const make = async (actor: string, checkpoint?: ReplicaCheckpoint) => {
+      const driver =
+        actor === "right" && backend === "wasm"
+          ? wasm.open()
+          : new ReplicaDriver({ nativeBinding: binding });
+      driver.db.exec(MAIN_SQL);
+      if (!checkpoint)
+        driver.db.exec(`INSERT INTO workspace_preferences VALUES
+        ('features.disabled','["base"]',1),('features.onboarding','pending',1),
+        ('future.ordered',' ["z", "a", "z"] ',1)`);
+      const catalog = readReplicationCatalog(driver.db),
+        audit = auditMainReplicationCatalog(catalog);
+      const policies = Object.fromEntries(
+        catalog.map(table => [
+          table.name,
+          table.name === "workspace_preferences"
+            ? audit.policies[table.name]
+            : { scope: "local" as const },
+        ])
+      );
+      const store = await ReplicaStore.open(
+        driver,
+        { ...namespace, actor },
+        policies,
+        checkpoint,
+        undefined,
+        standardReplicaCodecs,
+        mainReplicaStoreOptions(policies, {})
+      );
+      stores.push(store);
+      store.reconcile();
+      return { store, db: managedReplicaDatabase(store) };
+    };
+    const left = await make("left"),
+      right = await make("right", left.store.checkpoint());
+    WorkspacePreferencesTable.save(left.db, { disabledFeatures: ["left"], onboarding: "done" });
+    WorkspacePreferencesTable.save(right.db, { disabledFeatures: ["base", "right"] });
+    await exchange(left.store, right.store);
+    await exchange(right.store, left.store);
+    for (const peer of [left, right]) {
+      expect(WorkspacePreferencesTable.get(peer.db)).toEqual({
+        disabledFeatures: ["left", "right"],
+        onboarding: "done",
+      });
+      expect(
+        peer.db
+          .prepare("SELECT value FROM workspace_preferences WHERE key='future.ordered'")
+          .pluck()
+          .get()
+      ).toBe(' ["z", "a", "z"] ');
+    }
+    const before = canonicalJson(left.store.logicalRows()),
+      frames = left.store.frames();
+    left.store.driver.db.exec(
+      "CREATE TRIGGER fail_preferences BEFORE UPDATE ON workspace_preferences WHEN NEW.key='features.onboarding' BEGIN SELECT RAISE(ABORT,'injected preference failure'); END"
+    );
+    expect(() =>
+      WorkspacePreferencesTable.save(left.db, {
+        disabledFeatures: ["rollback"],
+        onboarding: "pending",
+      })
+    ).toThrow("injected preference failure");
+    expect(canonicalJson(left.store.logicalRows())).toBe(before);
+    expect(left.store.frames()).toEqual(frames);
+    left.store.driver.db.exec("DROP TRIGGER fail_preferences");
+    WorkspacePreferencesTable.save(left.db, { disabledFeatures: [], onboarding: "pending" });
+    await exchange(left.store, right.store);
+    await exchange(right.store, left.store);
+    const a = Array.from({ length: 200 }, (_, n) => `left-${n}`),
+      b = Array.from({ length: 200 }, (_, n) => `right-${n}`);
+    WorkspacePreferencesTable.save(left.db, { disabledFeatures: a });
+    WorkspacePreferencesTable.save(right.db, { disabledFeatures: b });
+    await exchange(left.store, right.store);
+    await exchange(right.store, left.store);
+    expect(new Set(WorkspacePreferencesTable.get(left.db).disabledFeatures)).toEqual(
+      new Set([...a, ...b])
+    );
+    const merged = WorkspacePreferencesTable.get(left.db).disabledFeatures;
+    WorkspacePreferencesTable.save(left.db, {
+      disabledFeatures: merged.filter(id => id !== "left-0"),
+    });
+    await exchange(left.store, right.store);
+    await exchange(right.store, left.store);
+    expect(new Set(WorkspacePreferencesTable.get(right.db).disabledFeatures)).toEqual(
+      new Set([...a.slice(1), ...b])
+    );
+    const unchanged = left.store.frames();
+    left.store.write(db => db.exec("UPDATE workspace_preferences SET value=value"));
+    expect(left.store.frames()).toEqual(unchanged);
+    for (const frame of right.store.frames()) await left.store.receive(frame);
+    expect(WorkspacePreferencesTable.get(left.db)).toEqual(WorkspacePreferencesTable.get(right.db));
   }
 );

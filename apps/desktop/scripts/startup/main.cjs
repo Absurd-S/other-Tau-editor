@@ -76,7 +76,20 @@ ipcMain.handle("plugin-local:scan", () => ({ directory: profile, entries: [], up
 ipcMain.handle("plugin-local:catalog", () => ({ items: [] }));
 ipcMain.handle("plugin-permissions:snapshot", () => ({}));
 ipcMain.handle("get-window-state", () => ({ maximized: false, fullscreen: false }));
-ipcMain.handle("workspace-preferences:get", () => ({ disabledFeatures: [], onboarding: "done" }));
+ipcMain.handle("workspace-preferences:get", (_event, metadata) => {
+  const value = { disabledFeatures: [], onboarding: "done" };
+  return metadata?.databaseReadTracking === 1
+    ? {
+        databaseReadTracking: 1,
+        value,
+        receipt: {
+          databaseName: metadata.toolDatabaseName,
+          connectionId: metadata.toolDatabaseConnection,
+          tables: ["main.workspace_preferences"],
+        },
+      }
+    : value;
+});
 ipcMain.handle("home-layout:get", () => []);
 ipcMain.handle("app-feedback:inbox", () => ({ items: [], revision: 0, lastSyncedAt: null }));
 ipcMain.handle("pi-session:interactions", () => ({ ok: true, snapshots: [] }));

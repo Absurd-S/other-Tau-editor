@@ -1,8 +1,10 @@
 import { insightSnapshotReplicaCodec } from "./replica-insights";
+import { keyedTextReplicaCodec } from "./replica-keyed-text";
 import { chatSessionOwnerSqlReferences } from "@tau/db-schema/schema/main/20_content.replication.ts";
 import {
   contentInsightSqlReferences,
   knowledgeInsightSqlReferences,
+  workspacePreferenceSetKeys,
 } from "@tau/db-schema/schema/main/10_core.replication.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -723,4 +725,9 @@ export const standardReplicaCodecs: ReplicaCodecs = {
   "counter-zero@1": zeroCounterReplicaCodec,
   "max-integer@1": maxIntegerReplicaCodec,
   "set@1": setReplicaCodec,
+  "workspace-preference@1": keyedTextReplicaCodec(
+    "key",
+    workspacePreferenceSetKeys,
+    setReplicaCodec
+  ),
 };

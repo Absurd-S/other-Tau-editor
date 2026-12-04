@@ -1,4 +1,8 @@
+import useSettingStore from "@/stores/useSettingStore";
 import { act } from "react";
+import { useFeatures } from "../featureQueries";
+import { currentCommandScope, rememberDatabaseConnection } from "@/services/command-context";
+import { refreshDatabaseQueries } from "@/services/database-query";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -115,7 +119,11 @@ it("功能偏好写入中换语保留乐观选择与查询身份，不重发保�
     const selected = preset();
     await act(async () => selected.click());
     expect(native.save).toHaveBeenCalledTimes(1);
-    const before = client.getQueryData(["workspace", "preferences"]),
+    const before = client.getQueryData([
+        "workspace",
+        "preferences",
+        useSettingStore.getState().setting.database.active,
+      ]),
       reads = native.read.mock.calls.length,
       keys = client
         .getQueryCache()
@@ -125,7 +133,13 @@ it("功能偏好写入中换语保留乐观选择与查询身份，不重发保�
       await act(async () => desktopLocaleSource.setLocale(locale));
       expect(preset()).toBe(selected);
       expect(selected.getAttribute("aria-pressed")).toBe("false");
-      expect(client.getQueryData(["workspace", "preferences"])).toBe(before);
+      expect(
+        client.getQueryData([
+          "workspace",
+          "preferences",
+          useSettingStore.getState().setting.database.active,
+        ])
+      ).toBe(before);
       expect(
         client
           .getQueryCache()
@@ -147,6 +161,79 @@ it("功能偏好写入中换语保留乐观选择与查询身份，不重发保�
       });
       await Promise.resolve();
       desktopLocaleSource.setLocale(original);
+    });
+  }
+});
+
+it("收到所属资料库偏好后原位刷新，其他连接通知不干扰本机输入", async () => {
+  const original = useSettingStore.getState().setting.database.active;
+  const connection = { databaseName: "preference-receive.db", connectionId: "preference-live" };
+  const state = useSettingStore.getState();
+  useSettingStore.setState({
+    setting: {
+      ...state.setting,
+      database: { ...state.setting.database, active: connection.databaseName },
+    },
+  });
+  rememberDatabaseConnection(connection);
+  let hidden: string[] = [];
+  native.read.mockImplementation(async () => {
+    currentCommandScope()?.onDatabaseRead?.({
+      ...connection,
+      tables: ["main.workspace_preferences"],
+    });
+    return { disabledFeatures: hidden, onboarding: "done" };
+  });
+  function Probe() {
+    const features = useFeatures();
+    return (
+      <>
+        <input aria-label="local input" defaultValue="unfinished" />
+        <button disabled={!features.isEnabled("cards")}>cards</button>
+      </>
+    );
+  }
+  try {
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <Probe />
+        </QueryClientProvider>
+      )
+    );
+    await vi.waitFor(() => expect(native.read).toHaveBeenCalled());
+    const input = host.querySelector("input")!,
+      button = host.querySelector("button")!;
+    input.value = "local draft";
+    hidden = ["cards"];
+    await act(async () =>
+      refreshDatabaseQueries(client, {
+        ...connection,
+        connectionId: "other",
+        tables: ["workspace_preferences"],
+        revision: "1",
+      })
+    );
+    expect(button.disabled).toBe(false);
+    await act(async () =>
+      refreshDatabaseQueries(client, {
+        ...connection,
+        tables: ["workspace_preferences"],
+        revision: "2",
+      })
+    );
+    await vi.waitFor(() => expect(button.disabled).toBe(true));
+    expect(host.querySelector("input")).toBe(input);
+    expect(input.value).toBe("local draft");
+  } finally {
+    await act(async () => {
+      const current = useSettingStore.getState();
+      useSettingStore.setState({
+        setting: {
+          ...current.setting,
+          database: { ...current.setting.database, active: original },
+        },
+      });
     });
   }
 });

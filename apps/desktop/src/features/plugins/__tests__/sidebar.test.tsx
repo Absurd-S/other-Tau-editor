@@ -1,3 +1,4 @@
+import useSettingStore from "@/stores/useSettingStore";
 import { act } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRoot } from "react-dom/client";
@@ -38,7 +39,10 @@ function queryClient() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
-  client.setQueryData(["workspace", "preferences"], { disabledFeatures: [], onboarding: "done" });
+  client.setQueryData(
+    ["workspace", "preferences", useSettingStore.getState().setting.database.active],
+    { disabledFeatures: [], onboarding: "done" }
+  );
   clients.push(client);
   return client;
 }

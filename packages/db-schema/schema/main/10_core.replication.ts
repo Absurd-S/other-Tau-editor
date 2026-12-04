@@ -92,6 +92,12 @@ export const knowledgeInsightReplicationPolicy = {
   ],
 } satisfies TablePolicy;
 
+export const workspacePreferenceSetKeys = ["features.disabled"] as const;
+export const workspacePreferenceReplicationPolicy = {
+  identity: "natural",
+  codecs: { value: "workspace-preference@1" },
+} satisfies TablePolicy;
+
 export const statisticReplicationPolicy = {
   identity: "keyed",
   identityKey: ["date", "statistic_type"],
@@ -386,7 +392,7 @@ export default {
   },
   diary_tag_settings: { policy: {} },
   home_panel_layout: { policy: {} },
-  workspace_preferences: { pending: ["不同偏好键的集合／寄存器类型尚未分型"] },
+  workspace_preferences: { policy: workspacePreferenceReplicationPolicy },
   operation: {
     storage: "operations",
     policy: {

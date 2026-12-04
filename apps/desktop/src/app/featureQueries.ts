@@ -5,12 +5,13 @@
 
 import { featureTranslator } from "./features.i18n";
 import { useCallback } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@tau/ui";
-import {
-  getWorkspacePreferences,
-  saveWorkspacePreferences,
-} from "@/commands/workspace-preferences";
+import * as preferenceCommands from "@/commands/workspace-preferences";
+import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
+import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
+import useSettingStore from "@/stores/useSettingStore";
+import { databaseQueryKey } from "@/services/command-context";
 import type { WorkspacePreferences } from "@/types/workspace-preferences";
 import { isFeatureEnabled } from "./features";
 
@@ -18,25 +19,34 @@ const PREFERENCES_KEY = ["workspace", "preferences"] as const;
 const EMPTY: readonly string[] = [];
 
 export function useWorkspacePreferences() {
-  return useQuery({
-    queryKey: PREFERENCES_KEY,
-    queryFn: getWorkspacePreferences,
-    refetchOnWindowFocus: true,
-  });
+  const databaseName = useSettingStore(state => state.setting.database.active);
+  const { connectionId } = useDatabaseCommands(preferenceCommands, databaseName);
+  return useDatabaseQuery(
+    preferenceCommands,
+    { databaseName, connectionId },
+    {
+      queryKey: databaseQueryKey([...PREFERENCES_KEY, databaseName], connectionId),
+      queryFn: commands => commands.getWorkspacePreferences(),
+      refetchOnWindowFocus: true,
+    }
+  );
 }
 
 export function useSaveWorkspacePreferences() {
   const queryClient = useQueryClient();
+  const databaseName = useSettingStore(state => state.setting.database.active);
+  const { commands, connectionId } = useDatabaseCommands(preferenceCommands, databaseName);
+  const key = databaseQueryKey([...PREFERENCES_KEY, databaseName], connectionId);
   return (patch: Partial<WorkspacePreferences>): Promise<boolean> => {
-    const previous = queryClient.getQueryData<WorkspacePreferences>(PREFERENCES_KEY);
-    if (previous) queryClient.setQueryData(PREFERENCES_KEY, { ...previous, ...patch });
-    return saveWorkspacePreferences(patch).then(
+    const previous = queryClient.getQueryData<WorkspacePreferences>(key);
+    if (previous) queryClient.setQueryData(key, { ...previous, ...patch });
+    return commands.saveWorkspacePreferences(patch).then(
       saved => {
-        queryClient.setQueryData(PREFERENCES_KEY, saved);
+        queryClient.setQueryData(key, saved);
         return true;
       },
       () => {
-        queryClient.setQueryData(PREFERENCES_KEY, previous);
+        queryClient.setQueryData(key, previous);
         toast.error(featureTranslator.t("error.save"));
         return false;
       }

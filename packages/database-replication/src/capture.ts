@@ -246,6 +246,9 @@ export function normalizeCapture(
   const fieldsFor = (input: CapturedInput): Record<string, FieldValue> => {
     const table = replicationTable(profile, input.change.table);
     const fields: Record<string, FieldValue> = Object.create(null);
+    const row = Object.fromEntries(
+      table.columns.map((column, index) => [column.name, sqlValue(input.values[index]!)])
+    );
     const resolveJsonReference: Parameters<typeof encodeJsonReferences>[2] = (
       value,
       definition
@@ -288,6 +291,7 @@ export function normalizeCapture(
             event: header.id,
             clock: header.clock,
             sequence: header.sequence,
+            row,
           });
           const merged = previous ? codec.merge(previous, encoded) : encoded;
           if (field.codecReferences) {
@@ -302,7 +306,7 @@ export function normalizeCapture(
           }
           if (
             canonicalJson(codec.toSql(merged)) !==
-            canonicalJson(codec.normalizeSql ? codec.normalizeSql(sql) : sql)
+            canonicalJson(codec.normalizeSql ? codec.normalizeSql(sql, row) : sql)
           )
             throw new Error(`合并类型不能还原本机写入，保留原状态: ${table.name}.${field.id}`);
           if (encoded.kind !== "values") throw new Error("合并类型不能返回整列引用");

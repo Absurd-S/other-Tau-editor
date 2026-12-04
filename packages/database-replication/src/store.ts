@@ -600,7 +600,7 @@ export class ReplicaStore {
             if (!value) throw new Error("复制审计列缺失");
             return value;
           });
-          const after = normalize ? normalize(before) : before;
+          const after = normalize ? normalize(before, Object.fromEntries(values)) : before;
           for (const [index, column] of field.columns.entries()) {
             const value = after[index];
             if (!value) throw new Error("复制审计类型列数无效");

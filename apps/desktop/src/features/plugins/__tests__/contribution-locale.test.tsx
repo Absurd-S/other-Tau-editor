@@ -1,3 +1,4 @@
+import useSettingStore from "@/stores/useSettingStore";
 import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -70,7 +71,10 @@ it("公开声明经桌面导航与菜单刷新仍保留页面草稿、打开菜�
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
-  client.setQueryData(["workspace", "preferences"], { disabledFeatures: [], onboarding: "done" });
+  client.setQueryData(
+    ["workspace", "preferences", useSettingStore.getState().setting.database.active],
+    { disabledFeatures: [], onboarding: "done" }
+  );
   let runtime: DesktopPluginRuntime | undefined;
   const noop = vi.fn();
   function App() {
