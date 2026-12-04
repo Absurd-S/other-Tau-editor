@@ -33,5 +33,6 @@
     "todo_recurrence_history",
     "todo_recurrence_projection_state",
     "todo_schedule_occurrence"
-  ]
+  ],
+  "flashcards": ["flashcards"]
 }

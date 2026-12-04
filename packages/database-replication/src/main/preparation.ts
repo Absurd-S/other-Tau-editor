@@ -4,6 +4,7 @@ import type { TablePolicy } from "@tau/db-schema/replication";
 import type { ReplicaBootstrapAccess } from "../bootstrap";
 import { taskRecurrenceBootstrapPreparation } from "./prepare-task-recurrence";
 import { prepareLegacyPomodoroCalendars } from "./prepare-pomodoro-calendars";
+import { prepareLegacyFlashcardSchedules } from "./flashcard-projection";
 import { prepareLegacyCalendarRecords } from "./prepare-calendar-records";
 
 export function mainReplicaBootstrapPreparation(
@@ -12,13 +13,28 @@ export function mainReplicaBootstrapPreparation(
 ): ReplicaBootstrapAccess["preparation"] {
   const types = mainReplicaStorageTypes(policies);
   const recurrence = types.includes("task-recurrence"),
-    calendar = types.includes("calendar-records");
-  if (!calendar) return recurrence ? taskRecurrenceBootstrapPreparation(source) : undefined;
+    calendar = types.includes("calendar-records"),
+    flashcards = types.includes("flashcards");
+  if (!calendar && !flashcards)
+    return recurrence ? taskRecurrenceBootstrapPreparation(source) : undefined;
+  const base: keyof typeof preparationTables | undefined = calendar
+    ? recurrence
+      ? "main"
+      : "calendar-records"
+    : recurrence
+      ? "task-recurrence"
+      : undefined;
+  const kinds: (keyof typeof preparationTables)[] = [
+    ...(base ? [base] : []),
+    ...(flashcards ? ["flashcards" as const] : []),
+  ];
   return {
-    kind: recurrence ? "main" : "calendar-records",
-    tables: preparationTables[recurrence ? "main" : "calendar-records"],
+    kind: kinds.join("+"),
+    tables: [...new Set(kinds.flatMap(kind => preparationTables[kind]))],
     run(database, check) {
       if (recurrence) taskRecurrenceBootstrapPreparation(source).run(database, check);
+      if (flashcards) prepareLegacyFlashcardSchedules(database, check);
+      if (!calendar) return;
       let after: bigint | undefined;
       do {
         check();

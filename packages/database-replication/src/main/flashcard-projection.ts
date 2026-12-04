@@ -1,4 +1,6 @@
 import type Database from "better-sqlite3";
+import seedScheduleSql from "@tau/db-schema/src/flashcard-schedule-seed.sql?raw";
+import { mainReplicaMaterial } from "./registration";
 import {
   compareStamp,
   compareText,
@@ -30,7 +32,7 @@ interface Seed {
 }
 const integer = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value);
-function seedOf(raw: unknown): Seed {
+export function readFlashcardScheduleSeed(raw: unknown): Seed {
   if (typeof raw !== "string") throw new Error("闪卡尚未准备共同排期起点，原进度保留");
   const value: unknown = JSON.parse(raw);
   if (!value || typeof value !== "object") throw new Error("闪卡排期起点无效");
@@ -49,6 +51,39 @@ function seedOf(raw: unknown): Seed {
     throw new Error("闪卡排期起点版本或数值无效，原进度保留");
   return seed as Seed;
 }
+/** 初次基线只把现有排期封为共同起点，不重放无法证明算法版本的旧评分。 */
+export function prepareLegacyFlashcardSchedules(db: Database.Database, check: () => void): void {
+  if (mainReplicaMaterial(db)) throw new Error("已有复制材料需显式迁移，不能重新准备闪卡起点");
+  const read = db
+    .prepare("SELECT id FROM flashcards WHERE schedule_seed IS NULL ORDER BY id LIMIT 64")
+    .safeIntegers(true);
+  const seed = db.prepare(seedScheduleSql);
+  while (true) {
+    check();
+    const rows = read.all() as { id: bigint }[];
+    if (!rows.length) return;
+    db.transaction(() => {
+      for (const row of rows) {
+        if (
+          db
+            .prepare(
+              "SELECT 1 FROM flashcard_reviews WHERE card_id=? AND schedule_version IS NOT NULL LIMIT 1"
+            )
+            .get(row.id)
+        )
+          throw new Error(
+            `REPLICA_LEGACY_MATERIAL: 闪卡 ${row.id} 有版本评分但缺共同起点，原记录保留`
+          );
+        seed.run(row.id);
+        readFlashcardScheduleSeed(
+          db.prepare("SELECT schedule_seed FROM flashcards WHERE id=?").pluck().get(row.id)
+        );
+      }
+      check();
+    })();
+  }
+}
+
 type Review = {
   card_id: bigint;
   rating: string;
@@ -115,7 +150,7 @@ export function flashcardReplicaProjection(
       );
       let changed = false;
       for (const card of cards) {
-        const seed = seedOf(card.schedule_seed);
+        const seed = readFlashcardScheduleSeed(card.schedule_seed);
         let due = seed.dueTime,
           last = seed.lastReviewTime,
           count = seed.reviewCount,

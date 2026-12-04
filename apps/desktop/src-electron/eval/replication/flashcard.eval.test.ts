@@ -3,7 +3,8 @@ import { afterEach, expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 import schema from "@tau/db-schema/schema/main.sql?raw";
-import seedSql from "@tau/db-schema/src/flashcard-schedule-seed.sql?raw";
+import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
+import { prepareLegacyFlashcardSchedules } from "@tau/database-replication/main/flashcard-projection";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
@@ -180,7 +181,9 @@ it("旧历史只作为保留材料，首次准备保存原排期而新增评分�
     "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(1,'old deck',1,1);INSERT INTO flashcards(id,deck_id,type,prompt,data,due_time,last_review_time,review_count,memory_stability,memory_difficulty,status,create_time,update_time)VALUES(7,1,'qa','[]','{}',1700100000000,1700000000000,9,5.25,4.5,'review',1,2);INSERT INTO flashcard_reviews(card_id,deck_id,rating,review_time,interval)VALUES(7,1,'easy',1600000000000,123)";
   const driver = new ReplicaDriver();
   driver.db.exec(schema + sql);
-  driver.db.prepare(seedSql).run(7);
+  const preparation = mainReplicaBootstrapPreparation("library", flashcardPolicies(driver.db));
+  if (!preparation) throw new Error("闪卡首次准备未装配");
+  preparation.run(driver.db, () => undefined);
   const store = await ReplicaStore.open(
     driver,
     { source: "library", epoch: "flashcards", actor: "a" },
@@ -212,4 +215,38 @@ it("旧历史只作为保留材料，首次准备保存原排期而新增评分�
       .pluck()
       .get()
   ).toBe(123n);
+});
+
+it("旧卡共同起点失败回滚，带版本评分或未知队列不能被重新解释", () => {
+  const driver = new ReplicaDriver();
+  driver.db.exec(schema);
+  driver.db.exec(
+    "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(1,'old',1,1);INSERT INTO flashcards(id,deck_id,type,prompt,data,due_time,review_count,status,create_time,update_time)VALUES(7,1,'qa','[]','{}',100,3,'review',1,2);CREATE TRIGGER fail_seed BEFORE UPDATE OF schedule_seed ON flashcards BEGIN SELECT RAISE(ABORT,'seed-failure');END"
+  );
+  try {
+    const before = driver.db.prepare("SELECT * FROM flashcards").all();
+    expect(() => prepareLegacyFlashcardSchedules(driver.db, () => undefined)).toThrow(
+      "seed-failure"
+    );
+    expect(driver.db.prepare("SELECT * FROM flashcards").all()).toEqual(before);
+    driver.db.exec(
+      "DROP TRIGGER fail_seed;INSERT INTO flashcard_reviews(card_id,deck_id,rating,review_time,interval,schedule_version)VALUES(7,1,'normal',10,100,1)"
+    );
+    expect(() => prepareLegacyFlashcardSchedules(driver.db, () => undefined)).toThrow(
+      "有版本评分但缺共同起点"
+    );
+    expect(driver.db.prepare("SELECT * FROM flashcards").all()).toEqual(before);
+    driver.db.exec(
+      "DELETE FROM flashcard_reviews;INSERT INTO replica_inbox VALUES('unknown',x'00FF80',NULL,'received',NULL)"
+    );
+    expect(() => prepareLegacyFlashcardSchedules(driver.db, () => undefined)).toThrow(
+      "已有复制材料需显式迁移"
+    );
+    expect(driver.db.prepare("SELECT hex(payload) FROM replica_inbox").pluck().get()).toBe(
+      "00FF80"
+    );
+    expect(driver.db.prepare("SELECT * FROM flashcards").all()).toEqual(before);
+  } finally {
+    driver.db.close();
+  }
 });

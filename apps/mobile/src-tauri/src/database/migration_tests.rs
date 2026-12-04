@@ -2418,3 +2418,55 @@ fn project_description_upgrade_preserves_raw_sql_and_unconfirmed_queue_on_retry(
         );
     }
 }
+
+#[test]
+fn flashcard_inline_upgrade_preserves_original_bytes_and_unconfirmed_queue() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
+    db.execute_batch("ALTER TABLE flashcards DROP COLUMN prompt_contracts;ALTER TABLE flashcards DROP COLUMN detail_contracts;INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(1,'old',1,1);INSERT INTO flashcards(id,deck_id,type,prompt,detail,data,due_time,review_count,status,create_time,update_time)VALUES(7,1,'qa',CAST(x'FF0080' AS TEXT),'retained detail','{}',100,3,'review',9007199254740993,2);INSERT INTO replica_inbox VALUES('flashcard-queued',x'00FF80',NULL,'received',NULL);CREATE TRIGGER fail_flashcard_inline_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'flashcard-inline-failure');END").unwrap();
+    let original = || {
+        db.query_row(
+            "SELECT CAST(prompt AS BLOB),detail,create_time,due_time,review_count FROM flashcards",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let before = original();
+    assert!(ensure_main_schema(&db)
+        .unwrap_err()
+        .contains("flashcard-inline-failure"));
+    assert_eq!(original(), before);
+    assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('flashcards') WHERE name IN ('prompt_contracts','detail_contracts')", [], |r|r.get::<_,i64>(0)).unwrap(),0);
+    db.execute_batch("DROP TRIGGER fail_flashcard_inline_upgrade")
+        .unwrap();
+    ensure_main_schema(&db).unwrap();
+    ensure_main_schema(&db).unwrap();
+    assert_eq!(original(), before);
+    assert_eq!(
+        db.query_row(
+            "SELECT prompt_contracts,detail_contracts FROM flashcards",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        )
+        .unwrap(),
+        ("{}".into(), "{}".into())
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT hex(payload) FROM replica_inbox WHERE encoding_id='flashcard-queued'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "00FF80"
+    );
+}

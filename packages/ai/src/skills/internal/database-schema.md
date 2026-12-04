@@ -1408,7 +1408,9 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `deck_id`           | `INTEGER NOT NULL`                                     |
 | `type`              | `TEXT NOT NULL`                                        |
 | `prompt`            | `TEXT NOT NULL`                                        |
+| `prompt_contracts`  | `TEXT NOT NULL DEFAULT '{}'`                           |
 | `detail`            | `TEXT DEFAULT ''`                                      |
+| `detail_contracts`  | `TEXT NOT NULL DEFAULT '{}'`                           |
 | `data`              | `TEXT NOT NULL`                                        |
 | `tags`              | `TEXT DEFAULT '[]'`                                    |
 | `difficulty`        | `TEXT DEFAULT 'standard'`                              |

@@ -1,6 +1,6 @@
 # 主库复制范围与一次性整理草案
 
-阅读入口：[任务总览](README.md)。本清单基于通用复制实现前的 113 张非系统表，并补入主库正文协同检查点；不包含视图、索引、虚拟索引、独立本机日志库和外部文件。当前schema42主库共 148 张表，新增的复制元数据（含本机原生捕获配置／批次／分片）、本机正文意图／缓存确认、周期投影回执及日程来源回执不属于用户事实；`recovery_records`／`recovery_record_parts` 原始恢复材料参与复制，原编号只作来源证据，`operation_recovery` 保存原始活动包的时间及统计主体。资源清单 `resource_blobs` 参与复制，本机就绪路径 `resource_local_files` 留本机，资源字节仍是独立文件。用户日程的规范记录另存于 `calendar_event_records`，相邻calendar-records声明自动装配为日程权威，读取事件与自动映射为本机投影。定义见 [复制架构](/docs/architecture/database-replication.md) 与 [正文存储](/docs/architecture/content-storage.md#标题与冷写意图)。模拟始终使用隔离副本，原资料库未写入。
+阅读入口：[任务总览](README.md)。本清单基于通用复制实现前的 113 张非系统表，并补入主库正文协同检查点；不包含视图、索引、虚拟索引、独立本机日志库和外部文件。当前schema43主库共 148 张表，新增的复制元数据（含本机原生捕获配置／批次／分片）、本机正文意图／缓存确认、周期投影回执及日程来源回执不属于用户事实；`recovery_records`／`recovery_record_parts` 原始恢复材料参与复制，原编号只作来源证据，`operation_recovery` 保存原始活动包的时间及统计主体。资源清单 `resource_blobs` 参与复制，本机就绪路径 `resource_local_files` 留本机，资源字节仍是独立文件。用户日程的规范记录另存于 `calendar_event_records`，相邻calendar-records声明自动装配为日程权威，读取事件与自动映射为本机投影。定义见 [复制架构](/docs/architecture/database-replication.md) 与 [正文存储](/docs/architecture/content-storage.md#标题与冷写意图)。模拟始终使用隔离副本，原资料库未写入。
 
 这是覆盖全部表名的方案盘点，不是已经可编译的完整字段 profile。B2 仍需把每列、UNIQUE、CHECK、JSON／多态引用、触发器和所有实际生产者落实为同源声明与迁移；未核验项必须阻止正式启用，不能因为表在文档里出现就当作接线完成。
 

@@ -164,10 +164,20 @@ pub(crate) fn preparation_tables(kind: &str) -> Result<Vec<String>, String> {
         "../../../../../packages/db-schema/schema/main/replica-preparation.json"
     ))
     .map_err(|e| e.to_string())?;
-    declarations
-        .get(kind)
-        .cloned()
-        .ok_or_else(|| "REPLICA_PREPARATION_SCOPE: 未知首次准备类型".into())
+    let mut tables = Vec::new();
+    let kinds: Vec<_> = kind.split('+').collect();
+    if kinds.len() > declarations.len() {
+        return Err("REPLICA_PREPARATION_SCOPE: 首次准备类型超过范围".into());
+    }
+    for selected in kinds {
+        let declared = declarations
+            .get(selected)
+            .ok_or("REPLICA_PREPARATION_SCOPE: 未知首次准备类型")?;
+        tables.extend(declared.iter().cloned());
+    }
+    tables.sort();
+    tables.dedup();
+    Ok(tables)
 }
 
 pub(crate) fn commit_prepared(

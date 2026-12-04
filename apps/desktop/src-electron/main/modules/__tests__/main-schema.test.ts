@@ -149,11 +149,12 @@ it("闪卡排期升级保留原进度与旧评分，失败回滚且不会从旧�
   db.exec(
     currentSchema
       .replace(/\s*schedule_seed TEXT,/, "")
+      .replace(/\s*(prompt_contracts|detail_contracts) TEXT NOT NULL DEFAULT '\{\}',/g, "")
       .replace(/\s*suspended INTEGER NOT NULL DEFAULT 0 CHECK\(suspended IN \(0,1\)\),/, "")
       .replace(/\s*schedule_version INTEGER,/, "")
   );
   db.exec(
-    "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(3,'old deck',1,2);INSERT INTO flashcards(id,deck_id,type,prompt,data,due_time,last_review_time,review_count,memory_stability,memory_difficulty,status,create_time,update_time)VALUES(7,3,'qa','[]','{}',1700100000000,1700000000000,9,5.25,4.5,'suspended',3,4);INSERT INTO flashcard_reviews(id,card_id,deck_id,rating,review_time,interval)VALUES(8,7,3,'easy',1600000000000,123);INSERT INTO schema_meta VALUES('main_schema_version','34',1)"
+    "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(3,'old deck',1,2);INSERT INTO flashcards(id,deck_id,type,prompt,data,due_time,last_review_time,review_count,memory_stability,memory_difficulty,status,create_time,update_time)VALUES(7,3,'qa','[]','{}',1700100000000,1700000000000,9,5.25,4.5,'suspended',3,4);INSERT INTO flashcard_reviews(id,card_id,deck_id,rating,review_time,interval)VALUES(8,7,3,'easy',1600000000000,123);INSERT INTO schema_meta VALUES('main_schema_version','34',1);INSERT INTO replica_inbox VALUES('flashcard-queued',x'00FF80',NULL,'received',NULL)"
   );
   const before = db.prepare("SELECT * FROM flashcards").get();
   const history = db.prepare("SELECT * FROM flashcard_reviews").get();
@@ -170,11 +171,21 @@ it("闪卡排期升级保留原进度与旧评分，失败回滚且不会从旧�
   expect(card.schedule_seed).toBeNull();
   expect(card.suspended).toBe(0);
   expect(review.schedule_version).toBeNull();
+  expect(card.prompt_contracts).toBe("{}");
+  expect(card.detail_contracts).toBe("{}");
+  delete card.prompt_contracts;
+  delete card.detail_contracts;
   delete card.schedule_seed;
   delete card.suspended;
   delete review.schedule_version;
   expect(card).toEqual(before);
   expect(review).toEqual(history);
+  expect(
+    db
+      .prepare("SELECT hex(payload) FROM replica_inbox WHERE encoding_id='flashcard-queued'")
+      .pluck()
+      .get()
+  ).toBe("00FF80");
 });
 
 it("正文任务转出槽位升级保留旧待办和关联，失败不留下半个字段且重开不重写", () => {

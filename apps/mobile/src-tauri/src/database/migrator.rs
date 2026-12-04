@@ -521,6 +521,8 @@ fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> R
                 "flashcards",
                 vec![
                     ("schedule_seed", "TEXT"),
+                    ("prompt_contracts", "TEXT NOT NULL DEFAULT '{}'"),
+                    ("detail_contracts", "TEXT NOT NULL DEFAULT '{}'"),
                     (
                         "suspended",
                         "INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1))",

@@ -19,6 +19,7 @@ import { createHash, randomUUID } from "node:crypto";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import {
   canonicalJson,
+  sqlValue,
   compileReplicationProfile,
   decodeReplicaEvent,
   replicaMetadataPolicies,
@@ -635,6 +636,9 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
     db.prepare(
       "INSERT INTO todo_recurrence_completion(recurrence_id,scheduled_date,completed_at,create_time) VALUES(800,?,800,700)"
     ).run(dateTime("2026-02-01") + 123);
+    db.exec(
+      "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(1,'old deck',1,1);INSERT INTO flashcards(id,deck_id,type,prompt,detail,data,due_time,review_count,status,create_time,update_time)VALUES(910,1,'qa','[]','[]','{}',100,9,'review',1,2);INSERT INTO flashcard_reviews(card_id,deck_id,rating,review_time,interval)VALUES(910,1,'easy',10,123)"
+    );
     const policies: Record<string, TablePolicy> = Object.fromEntries(
       readReplicationCatalog(db).map(table => [table.name, { scope: "local" }])
     );
@@ -654,8 +658,23 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
       "todo_occurrence_override",
       "recovery_records",
       "recovery_record_parts",
+      "flashcard_decks",
+      "flashcards",
+      "flashcard_reviews",
+      "flashcard_references",
     ] as const)
       policies[table] = declarations[table].policy;
+    policies.flashcard_references = {
+      ...policies.flashcard_references,
+      columnScopes: { content_id: "local" },
+      columnDefaults: { content_id: sqlValue(0n) },
+      atomicGroups: policies.flashcard_references.atomicGroups?.map(group =>
+        group.filter(column => column !== "content_id")
+      ),
+      references: policies.flashcard_references.references?.filter(
+        ref => !ref.columns.includes("content_id")
+      ),
+    };
     policies.todo_item = {
       ...policies.todo_item,
       columnScopes: { description_content_id: "local" },
@@ -743,6 +762,9 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
       expect(db.prepare("SELECT start_date FROM todo_recurrence").pluck().get()).toBe(
         dateTime("2026-01-01") + 123
       );
+      expect(
+        db.prepare("SELECT schedule_seed,review_count,due_time FROM flashcards").get()
+      ).toEqual({ schedule_seed: null, review_count: 9, due_time: 100 });
       await port.request({ action: "unmanaged", sql: "DROP TRIGGER reject_initial_rule" });
       await prepare();
       expect(
@@ -757,6 +779,13 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
           db.prepare("SELECT state_json FROM todo_occurrence_override").pluck().get() as string
         )
       ).toMatchObject({ completedAt: 800, completionCreatedAt: 700 });
+      expect(
+        JSON.parse(db.prepare("SELECT schedule_seed FROM flashcards").pluck().get() as string)
+      ).toMatchObject({ version: 1, reviewCount: 9, dueTime: 100 });
+      expect(db.prepare("SELECT interval,schedule_version FROM flashcard_reviews").get()).toEqual({
+        interval: 123,
+        schedule_version: null,
+      });
       const before = db.prepare("SELECT * FROM recovery_records ORDER BY id").all();
       expect(before.length).toBeGreaterThan(0);
       await prepare();
