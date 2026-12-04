@@ -4,6 +4,7 @@ import { recoverContentDrafts } from "./recovery";
 import { prepareContentHistory } from "./prepare-history";
 import databaseModule from "../database";
 import { ClosedCacheRecoveryDiscovery } from "./cache-recovery-discovery";
+import { pendingContentHistorySql } from "@tau/database-replication/main/content-publication";
 
 export type ContentPreparationResult =
   | {
@@ -169,6 +170,7 @@ export async function prepareContentPage(
               WHERE d.state_established=0 AND s.content_id IS NULL
             UNION SELECT s.content_id FROM content_document_states s LEFT JOIN content_document_history_receipts h USING(content_id)
               WHERE h.state_hash IS NOT s.state_hash
+            UNION SELECT d.content_id FROM content_documents d WHERE ${pendingContentHistorySql}
             UNION SELECT d.content_id FROM content_documents d JOIN content_history_versions v USING(document_id)
               WHERE json_extract(v.metadata,'$.kind')='edit' AND json_extract(v.metadata,'$.sealed') IS NOT 1
             ${databaseModule.replicaIncludes(binding.name, "content_history_resources") ? "UNION SELECT d.content_id FROM content_documents d JOIN content_history_versions v USING(document_id) LEFT JOIN content_history_resources r ON r.version_id=v.id WHERE r.version_id IS NULL" : ""}

@@ -71,6 +71,8 @@ export function mainReplicaCaptureTables(
       "content_document_intents",
       "content_document_cache_receipts",
       "content_document_history_receipts",
+      "document_history_entries",
+      "document_history_payloads",
       "task_assistant_content_pin",
     ])
       tables.add(name);

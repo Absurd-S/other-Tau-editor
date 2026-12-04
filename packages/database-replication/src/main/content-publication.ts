@@ -9,6 +9,13 @@ import { NODE_DOCUMENT_MAX_BYTES } from "@tau/collaboration";
 import { collectNodeDocumentResources, isSafeResource } from "@tau/collaboration";
 import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
 
+export const pendingContentHistorySql = `EXISTS(
+  SELECT 1 FROM document_history_entries e WHERE e.document_id=d.document_id
+  AND json_extract(e.metadata,'$.kind')!='baseline'
+  AND NOT EXISTS(SELECT 1 FROM content_history_versions v
+    WHERE v.document_id=d.document_id AND json_extract(v.metadata,'$.operationId')=e.operation_id)
+)`;
+
 /** 正文存储类型的发布前提；业务表沿声明的引用关系自动归入对应范围。 */
 export interface ContentPublicationCheckpoint {
   state: Uint8Array;
@@ -131,11 +138,16 @@ export function createContentPublicationPolicy(read: ReadCheckpoint = readCheckp
           return false;
         if (
           histories &&
-          database
-            .prepare(`SELECT 1 FROM content_history_versions v JOIN content_documents d USING(document_id)
+          (database
+            .prepare(
+              `SELECT 1 FROM content_documents d WHERE d.content_id=? AND ${pendingContentHistorySql}`
+            )
+            .get(contentId) ||
+            database
+              .prepare(`SELECT 1 FROM content_history_versions v JOIN content_documents d USING(document_id)
           WHERE d.content_id=? AND json_extract(v.metadata,'$.kind')='edit'
           AND json_extract(v.metadata,'$.sealed') IS NOT 1 LIMIT 1`)
-            .get(contentId)
+              .get(contentId))
         )
           return false;
         const checkpoint = read(database, contentId);

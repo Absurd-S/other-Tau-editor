@@ -17,23 +17,6 @@ export function prepareContentHistory(
   contentId: number,
   checkpoint: ContentDocumentState
 ): boolean {
-  const receipt = db
-    .prepare("SELECT state_hash FROM content_document_history_receipts WHERE content_id=?")
-    .pluck()
-    .get(contentId);
-  if (
-    receipt === checkpoint.hash &&
-    !db
-      .prepare(`SELECT 1 FROM content_history_versions WHERE document_id=?
-    AND json_extract(metadata,'$.kind')='edit' AND json_extract(metadata,'$.sealed') IS NOT 1 LIMIT 1`)
-      .get(documentId)
-  )
-    return databaseModule.replicaIncludes(
-      session.info.source?.databaseName ?? "",
-      "content_history_resources"
-    )
-      ? new HistoryResourceSets(db).prepare(documentId)
-      : true;
   const current = ContentDocumentStateTable.restore(checkpoint),
     cached = runtime.store.load(session.info.id);
   try {

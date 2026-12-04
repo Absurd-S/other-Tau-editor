@@ -55,7 +55,10 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { readNodeDocument } from "@tau/collaboration";
+import * as Y from "yjs";
+import { NodeTree, readNodeDocument } from "@tau/collaboration";
+import { sqliteDocumentHistory } from "../../main/modules/content-runtime/closed-content-history";
+import { contentPublicationPolicy } from "../../main/modules/database-replication/content-publication";
 import {
   resourceReferenceId,
   canonicalJson,
@@ -609,6 +612,123 @@ it("冷写准备期间另一笔提交或打开编辑器会拒绝旧候选，嵌�
     if (!local) throw new Error("nested file missing");
     expect(["原件", "预览原件"]).toContain(readFileSync(local, "utf8"));
   }
+});
+
+it("已确认检查点之后迟到的主库与缓存历史仍归档，失败保全原分片且空轮次不重复发布", async () => {
+  const path = pathFor("late-history-input");
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const left = await peer(path, "left", provider);
+  const right = await peer(path, "right", provider, left.store.checkpoint());
+  const file = join(left.directory, "resources", "history-original.bin"),
+    bytes = Buffer.from([1, 255, 0, 7]);
+  writeFileSync(file, bytes);
+  const owner = await create(left, file);
+  await prepareAndClose(left, owner.contentId);
+  const originalContent = stored(left, owner.contentId).content;
+  const checkpoint = ContentDocumentStateTable.read(left.db, owner.contentId);
+  if (!checkpoint) throw new Error("正文检查点缺失");
+  const identity = left.db
+    .prepare("SELECT global_key,birth FROM replica_identity WHERE table_name='contents'")
+    .get() as { global_key: string; birth: string };
+  const scope = canonicalJson(["contents", identity.global_key, identity.birth]);
+  const policy = contentPublicationPolicy(left.db, left.store.profile);
+  const ready = () => left.store.driver.db.transaction(() => policy.ready(scope))();
+  expect(ready()).toBe(true);
+  const stage = (
+    history: ReturnType<typeof sqliteDocumentHistory>,
+    documentId: string,
+    operationId: string
+  ) => {
+    const doc = ContentDocumentStateTable.restore(checkpoint),
+      tree = new NodeTree(doc);
+    try {
+      const before = Y.encodeStateAsUpdate(doc),
+        vector = Y.encodeStateVector(doc);
+      const nodeId = String(readNodeDocument(doc).content[1]?.collabId);
+      tree.insertText(nodeId, 0, operationId, "user");
+      const after = Y.encodeStateAsUpdate(doc);
+      history.append(documentId, {
+        operationId,
+        actor: { actorId: "original-author", actorName: "原作者" },
+        previousRevision: hash(before),
+        revision: hash(after),
+        before: () => before,
+        after: () => after,
+        update: Y.encodeStateAsUpdate(doc, vector),
+        mergeable: false,
+      });
+    } finally {
+      tree.dispose();
+      doc.destroy();
+    }
+  };
+  const source = String(left.db.prepare("SELECT source_id FROM library_identity").pluck().get());
+  left.db.transaction(() => stage(sqliteDocumentHistory(left.db), owner.document, "late-main"))();
+  left.runtime.store.db.transaction(() =>
+    stage(left.runtime.store.history, JSON.stringify([source, owner.document]), "late-cache")
+  )();
+  const original = facts(left);
+  expect(ready()).toBe(false);
+  left.db.exec(
+    "CREATE TEMP TRIGGER reject_late_archive BEFORE INSERT ON main.content_history_versions WHEN json_extract(NEW.metadata,'$.operationId')='late-main' BEGIN SELECT RAISE(ABORT,'late-history-commit-failure'); END"
+  );
+  host.directory = left.directory;
+  const failed = await left.runtime.prepareContentPage(
+    { db: left.db, name: left.name },
+    { pendingOnly: true, includeUnprepared: true }
+  );
+  expect(failed.results).toContainEqual(
+    expect.objectContaining({
+      status: "failed",
+      contentId: owner.contentId,
+      error: expect.stringContaining("late-history-commit-failure"),
+    })
+  );
+  expect(facts(left)).toEqual(original);
+  expect(ready()).toBe(false);
+  left.db.exec("DROP TRIGGER reject_late_archive");
+  const prepared = await left.runtime.prepareContentPage(
+    { db: left.db, name: left.name },
+    { pendingOnly: true, includeUnprepared: true }
+  );
+  expect(prepared.results).toContainEqual(
+    expect.objectContaining({ status: "prepared", contentId: owner.contentId, pending: false })
+  );
+  expect(ready()).toBe(true);
+  for (const side of [left, right]) await side.sync.start();
+  const sync = async () => {
+    for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  };
+  await sync();
+  for (const side of [left, right]) {
+    const archive = new LibraryHistory(side.db);
+    for (const operationId of ["late-main", "late-cache"]) {
+      const entry = archive.list(owner.document).find(entry => entry.operationId === operationId);
+      if (!entry) throw new Error("原历史操作未归档");
+      expect(entry.actorId).toBe("original-author");
+      const doc = archive.replay(owner.document, entry.sequence);
+      try {
+        expect(JSON.stringify(readNodeDocument(doc).content)).toContain(operationId);
+        const reference = readNodeDocument(doc).content[0]?.url;
+        if (typeof reference !== "string") throw new Error("历史附件引用缺失");
+        const originalFile = await side.files.resolve(reference);
+        if (!originalFile) throw new Error("历史原件未到齐");
+        expect(readFileSync(originalFile)).toEqual(bytes);
+      } finally {
+        doc.destroy();
+      }
+    }
+    expect(stored(side, localContent(side, owner.document)).content).toEqual(originalContent);
+  }
+  const published = left.store.frames().length + right.store.frames().length;
+  await prepareAndClose(left, owner.contentId);
+  await sync();
+  expect(left.store.frames().length + right.store.frames().length).toBe(published);
+  expect(left.db.prepare("SELECT * FROM document_history_payloads ORDER BY rowid").all()).toEqual(
+    original.document_history_payloads
+  );
 });
 
 it("音视频正式生产者跨端保全原字节、正文拥有者及并发说话人名称，删除条目保留共享正文", async () => {

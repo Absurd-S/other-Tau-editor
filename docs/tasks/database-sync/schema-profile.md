@@ -6,7 +6,7 @@
 
 代码声明已开始落在对应 SQL 旁的 `.replication.ts`，由 schema 构建自动收集。待办／日历首批声明覆盖目录、父子树、正文引用、重复规则、完成槽位、历史分段／例外、日历时间与提醒多态拥有者；系统目录采用可选槽位，未统一的旧周期身份、投影权威及全部生产者保持 pending。表级盘点不等于全库接线完成，实际审计保存在 `output/replica-business/main-policy-readiness.json`，启用门禁拒绝不完整清单。新增未分类表、声明对应表消失与空扫描的行为验证通过，不能把门禁本身当作同步功能已完成。
 
-当前审计为148张表全部已有范围声明或明确阻塞原因，未分类和missing为零，71条pending。历史退役标记采用只追加声明，窗口、弱引用和原件保护已有验证，物理回收与旧日志接管继续pending。音视频来源与笔记已接入规范资源、正文持有、转录原子组及说话人属性合并；导入来源、其余隐式属性与生命周期仍按相邻声明阻塞。漫步足迹／牌堆已声明类型化目标、并发计数、单调时间／屏蔽与完整快照；数据库列表已声明表持有和共享编号域，助理保留引用明确留本机，操作历史仍等待载荷／执行权分型。这里的表名盘点完成不等于字段、生产者及全库产品接管完成。插件隐式引用、学习来源资源与内联富文本、闪卡旧排期起点、正文任务旧来源、规范日程权威、原始活动发布水位、全部拥有者／生产者和旧日志迁移继续有pending；启用门禁保持关闭，不能用pending数下降或表名覆盖率代替真实业务完成。实际逐项依据保存在同一审计输出，不在本文复制第二份阻塞清单。
+当前审计为148张表全部已有范围声明或明确阻塞原因，未分类和missing为零，66条pending。历史退役标记采用只追加声明，窗口、弱引用和原件保护已有验证，物理回收与旧日志接管继续pending。音视频来源与笔记已接入规范资源、正文持有、转录原子组及说话人属性合并；导入来源、其余隐式属性与生命周期仍按相邻声明阻塞。漫步足迹／牌堆已声明类型化目标、并发计数、单调时间／屏蔽与完整快照；数据库列表已声明表持有和共享编号域，助理保留引用明确留本机，操作历史仍等待载荷／执行权分型。这里的表名盘点完成不等于字段、生产者及全库产品接管完成。插件隐式引用、学习来源资源与内联富文本、闪卡旧排期起点、正文任务旧来源、规范日程权威、原始活动发布水位、全部拥有者／生产者和旧日志迁移继续有pending；启用门禁保持关闭，不能用pending数下降或表名覆盖率代替真实业务完成。实际逐项依据保存在同一审计输出，不在本文复制第二份阻塞清单。
 
 ## 范围标记
 
@@ -22,129 +22,129 @@
 
 ## 逐表清单
 
-| 表                                     | 范围 | 复制事实或一次性整理重点                                                                                                               |
-| -------------------------------------- | ---- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `articles`                             | F    | 稳定行身份；正文引用；标签／链接类型；保留软删除语义                                                                                   |
-| `calendar`                             | F    | 正文槽位、分组引用与排序；用户可见／归档／置顶状态保留                                                                                 |
-| `calendar_event`                       | P    | 目标为规范日程事实的读取投影，待办窗口标记只在本机生成；默认主库声明在正式切换前仍 pending                                             |
-| `calendar_group`                       | F    | 父引用与排序；系统组用声明的逻辑键，不能两端各造一组                                                                                   |
-| `cards`                                | F    | 稳定行身份、正文引用、标签和置顶                                                                                                       |
-| `chat_group`                           | F    | 父引用、名称与用户排序                                                                                                                 |
-| `chat_session`                         | M    | 会话身份／标题／分组／归档为事实；消息在外部文件；session_file、cwd 解析成本机定位，message_count 从消息派生                           |
-| `chat_session_records`                 | F    | 原始JSONL、文件头和逐条原字节的内容寻址索引；载荷、附件与同会话历史均声明引用，旧路径附件的快照保留历史字节未验证标记                  |
-| `chat_session_file_archives`           | F    | 已退出执行队列的文件事务原日志及原件资源外键；会话地址仅作历史证据，目录删除不释放原字节                                               |
-| `collaboration_bindings`               | M    | 外部共享文档绑定可保留；正文引用映射；凭据／本机连接不复制，不能创建第二权威                                                           |
-| `compose_boards`                       | F    | 正文／页面引用、用户意图与 dismissed 状态                                                                                              |
-| `content_ai_insights`                  | F    | 保存 AI 产物；源摘要／结果／模型／版本组成一致记录，不按本机缓存丢弃                                                                   |
-| `content_ai_meta`                      | F    | 保存已生成 meta 与模型／摘要对应关系，不能误认为一定可重建                                                                             |
-| `content_contract_definitions`         | M    | 完整协同状态内字典可重建；旧字典可能是唯一材料，基线准备前保留并阻止投影接管，摘要冲突仍拒绝                                           |
-| `content_document_block_counts`        | P    | 从已接纳正文与契约维护计数规则／投影，不按末次写覆盖                                                                                   |
-| `content_document_blocks`              | M    | 已建立权威协同状态后为投影；旧分块可能是唯一当前正文，基线准备前不能直接清理                                                           |
-| `content_document_node_blocks`         | P    | 节点到块索引从同源正文重建                                                                                                             |
-| `content_document_states`              | C    | 两端复用完整Yjs状态、稳定引用／资源codec与发布屏障；未归档输入保留原件并等待共同准备                                                   |
-| `content_documents`                    | M    | document_id／协议／契约身份保留；本机 content_id 重映射；投影 revision 与迁移回执按本机职责整理                                        |
-| `content_entity_relations`             | P    | 从正文规范引用重建，目标使用稳定身份；不单独合并两份关系投影                                                                           |
-| `content_history_versions`             | F    | 既有历史；id 绑定 document_id/version_key，前序及撤销按身份引用，sequence 为本机投影                                                   |
-| `content_history_resources`            | F    | 封口版本的原载荷／回放摘要、规范资源依赖及未知旧路径摘要；父版本删除时释放，完整冷写与移动生命周期仍待接管                             |
-| `content_document_history_receipts`    | L    | 本机历史已覆盖的检查点水位；不作为跨端事实                                                                                             |
-| `content_links`                        | F    | 用户正文关联；补显式 PK，使用全局端点规范化无向边，再转本机端点顺序                                                                    |
-| `content_pending_releases`             | L    | 本机延迟释放工作，不把本机待 GC 变成全球用户删除                                                                                       |
-| `contents`                             | M    | 创建／更新时间与正文归属保留；content、count、ref_count为共同Yjs状态与持有声明的投影                                                   |
-| `daily_notes`                          | F    | 保留现有独立记录身份和正文持有，不按同日擅自去重；遗留用途及完整历史／资源接管仍pending                                                |
-| `data_change_log`                      | L    | 本机订阅游标／通知，接收成功后产生自己的变化记录，不复制来源 seq                                                                       |
-| `data_change_state`                    | L    | 本机通知清理水位与保留配置，不作共享业务事实                                                                                           |
-| `data_table_pending_releases`          | L    | 本机延迟释放；不作为表格全局墓碑                                                                                                       |
-| `data_table_queries`                   | M    | 用户查询定义为事实；本机 revision 重新对齐，解析实际引用而非替换 SQL 字符串数字                                                        |
-| `data_table_views`                     | F    | 表引用、用户视图、配置与排序；配置中的列／行引用需类型化                                                                               |
-| `data_tables`                          | M    | 列／行以共用表格类型合并生命期、单元格和顺序；正文／行详情路径已声明并按稳定身份持有；active_view 留本机、资源／视图及其余目标尚待接管 |
-| `database_item`                        | F    | 共用project编号池及data_table_id持有引用已声明；完整内联描述、查询／视图与全部动态表生命周期仍pending                                  |
-| `diary_entries`                        | M    | 日期自然身份、类型／日期原子组及word_count投影已声明；兼容正文别名不重复持有，遗留未分段正文与天气／心情图片仍pending                  |
-| `diary_segments`                       | F    | 独立片段身份、日记／正文持有及原子引用已声明；空日期保留以接纳离线追加，全部生产者与历史／资源仍pending                                |
-| `diary_tag_settings`                   | F    | 用户标签颜色与排序；自然键重命名按语义迁移                                                                                             |
-| `doc_task_calendar_link`               | M    | 日程自然身份与正文编号／出生时间引用、task／series快照已声明；规范日程权威与完整系列准备仍pending                                      |
-| `doc_task_group_names`                 | F    | 自然名称键和分组／出生复合弱引用已声明；旧孤立目标与全部正文分组token准备仍pending                                                     |
-| `doc_task_settings`                    | F    | 正文／task／kind逻辑槽位、允许退役待办及原子回执已声明；转出实体／原文关联稳定来源去重，旧来源与日历副作用仍pending                    |
-| `document_history_entries`             | M    | 尚未归档的既有冷写历史必须保全，转入稳定历史链后才确认清理；本机 sequence 不是共享身份                                                 |
-| `document_history_payloads`            | M    | 与 entries 配套的真实载荷；完整性确认前不删除，不制造重复历史                                                                          |
-| `document_task_identities`             | M    | 当前读取身份留本机，正文task_id随权威结构传播；旧part／task来源及本机地址须先核验保全，不能先清空重建                                  |
-| `document_task_projection_errors`      | P    | 本机对当前正文的投影诊断，可重算；不成为全球错误状态                                                                                   |
-| `document_task_projection_state`       | L    | 本机扫描水位、ready／epoch；接收后按本机投影进度推进                                                                                   |
-| `entity_identities`                    | M    | 同对象可保留并发名称；local_id 按生命期映射，来源删除退役已观察名称；其余实体目标与旧日志转换仍 pending                                |
-| `entity_lineage`                       | F    | 类型化来源／目标及关系为逻辑键，端点弱引用、删除不级联；完整旧目标出生证据和全部类型接管仍pending                                      |
-| `excerpt`                              | F    | 摘录／备注／锚点／来源和软删除；外部来源键按类型保留                                                                                   |
-| `excerpt_provider`                     | F    | 已保存的来源标签元信息，未知来源仍可读，不以本机是否安装扩展丢弃                                                                       |
-| `flashcard_decks`                      | F    | 牌组配置与排序、meta整值原子边界已声明，meta完整来源引用仍pending                                                                      |
-| `flashcard_references`                 | F    | 闪卡／正文持有引用、类型与标题原子快照已声明，全部拥有者与资源生命周期仍pending                                                        |
-| `flashcard_reviews`                    | F    | 稳定评分身份及当时结果原子保存；版本1参与共享排期，旧评分保留；撤销允许删除当前行，原事件留底，旧起点／全部入口仍pending               |
-| `flashcards`                           | M    | 题型／题面／解析／答案／难度原子组、标签集合、共同排期起点及暂停为事实；排期／摘要由共享FSRS投影，复杂资源及旧起点准备仍pending        |
-| `home_panel_layout`                    | F    | 用户面板顺序与隐藏参与同步，不误当本机布局尺寸                                                                                         |
-| `item_reminder`                        | F    | owner 类型化引用 + offset 的成员键，删除后允许按集合规则重新添加                                                                       |
-| `knowledge_ai_insights`                | F    | AI 生成产物与来源／成员／模型保留；members／parent／project 引用需声明                                                                 |
-| `library_identity`                     | M    | source 与共同基线是共享身份；本机确认进度／恢复分支不能盲目照抄另一设备                                                                |
-| `migration_meta`                       | L    | 本机迁移／分配器信息；只由正常迁移维护，不能远端写入序列状态                                                                           |
-| `operation`                            | F    | 不可变活动事件，稳定事件键；目标类型与全局引用一同保存，接收不产生第二次活动                                                           |
-| `operation_recovery`                   | F    | 原始活动恢复包的引用、可解释时间和统计主体；自动准备及完整包准入已实现，完整主库服务及旧日志转换仍 pending                             |
-| `operation_daily_counts`               | P    | 从保留活动重算；远端旧日期到达须失效旧物化水位，按稳定目标身份聚合                                                                     |
-| `pdf_annotations`                      | F    | PDF拥有者与载荷原子组、稳定恢复键、逐条内联笔记及截图资源已接管；旧行准备见执行台账                                                    |
-| `pdf_bookmarks`                        | F    | PDF 引用和用户书签载荷，保留稳定成员身份                                                                                               |
-| `pdfs`                                 | M    | 元信息、标签、批注归属与阅读进度保留；托管资源规范引用；页数与封面留本机，file_path 的本机解析不作跨端文件地址                         |
-| `plugin_create_receipts`               | M    | 全局请求去重身份与实体引用需迁入；运行中阶段留本机，已完成回执保留但不当作新创建重放                                                   |
-| `plugin_element_resources`             | F    | 库内保存的是节点资源字段声明，按plugin/type自然身份保留；声明与修订整体更新，不作为插件安装或执行授权                                  |
-| `plugin_entities`                      | F    | plugin/kind/key 的逻辑唯一身份；正文槽位与 meta 类型化；未安装插件的实体也保留                                                         |
-| `plugin_entity_kinds`                  | F    | 保留用于解释既有插件实体的元信息；安装状态与执行权限另留本机                                                                           |
-| `plugin_kv`                            | F    | SDK工作区私有值按plugin/key自然身份复制，值与修订整体更新；不猜JSON内编号，密钥由独立宿主密钥服务保存                                  |
-| `plugin_links`                         | F    | 起点／目标是有类型稳定引用，role／data／排序保留；不全局替换数字                                                                       |
-| `plugin_operations`                    | M    | 已完成操作与可恢复用户历史保留；payload 的引用／撤销前提需 codec；运行与恢复执行状态不照抄                                             |
-| `plugin_records`                       | F    | 宿主不透明记录ID，归属／集合／data／创建及修订作为原子快照，orphaned_time留本机；实际questionId等隐式宿主引用仍pending                 |
-| `plugin_ref_grants`                    | L    | 本机授权安全事实，不因收到另一设备数据而授予本机插件额外权限                                                                           |
-| `pomodoro_calendar_mapping`            | F    | 历史会话与规范日程的类型化来源事实；读取端不再次生成，完整生命周期及旧日志迁移仍 pending                                               |
-| `pomodoro_presets`                     | F    | 用户预设、归档与排序                                                                                                                   |
-| `pomodoro_sessions`                    | M    | 已完成会话、暂停与绑定是事实；进行中计时执行权留来源设备，远端不自动启动第二个计时器                                                   |
-| `project`                              | F    | 项目与树／表引用、归档／置顶；最近使用对象与时间作为一致进度组，共用 ID 域保持                                                         |
-| `project_item`                         | F    | children／parents／projects 是有类型关系与排序，不用整串编号 JSON 相互覆盖；正文／白板等引用分型                                       |
-| `publish_history`                      | F    | 新账目按目标摘要／输出路径定位并声明来源弱引用；旧无目标账目原值保留，远端清理仅依据本机目标release状态                                |
-| `publish_selections`                   | F    | 用户发布选择和目标路径规则，content_type/content_id 是类型化引用                                                                       |
-| `resource_sync_blacklist`              | F    | 库内逻辑文件名为用户排除槽位，核验原件后映射resource_id；两端字节管道遵循，未知旧项保留NULL                                            |
-| `resource_blobs`                       | F    | 不可变分片清单和内容身份；字节由文件端口传输，原文件名及本机路径不参与身份                                                             |
-| `resource_local_files`                 | L    | 本机完整校验后的就绪路径，不作为其他端已就绪的依据                                                                                     |
-| `schema_meta`                          | L    | 本机实际结构元信息；通过 app 迁移更新，不由复制包当作 DDL 写入                                                                         |
-| `statistic`                            | F    | 历史日统计快照可能无法由今天的数据恢复，保留记录，不当作可清空缓存                                                                     |
-| `task_assistant_content_pin`           | L    | 同库出生匹配pin计入正文持有，本机保留不传播；远端删除／完整回收与历史保全接管仍pending                                                 |
-| `task_assistant_operation`             | M    | 完整SQLite快照与任务身份、幂等及运行中恢复权须分型，已登记明确pending，不能直接复制整行在对端恢复执行                                  |
-| `todo_calendar_mapping`                | F    | 待办／日程关联及 sync_type 为事实，重复日实例键规范化；副作用不能再创建一次                                                            |
-| `todo_group`                           | F    | 分组、排序、归档与系统组逻辑身份                                                                                                       |
-| `todo_item`                            | F    | 组／父／正文槽位引用；完成与时间原子组；优先级、标签、排序等使用通用类型                                                               |
-| `todo_note_link`                       | F    | 待办／正文关系、标题与排序                                                                                                             |
-| `todo_occurrence_override`             | F    | 稳定待办生命期／series／日期键；state_json 中引用和耦合字段需声明                                                                      |
-| `todo_recurrence`                      | F    | 重复规则原子组、稳定所属待办；不能按字段任意拼接两套规则                                                                               |
-| `todo_recurrence_completion`           | F    | recurrence／日期逻辑成员，完成或跳过的合法状态组                                                                                       |
-| `todo_recurrence_history`              | F    | 稳定 series 与生效日期的规则历史，保留原始规则和所属待办生命期                                                                         |
-| `todo_schedule_occurrence`             | M    | 来源 series／日期与日程的关联；从最终重复规则生成的部分由同源投影处理，不独立双向增生                                                  |
-| `transcriptions`                       | M    | 文本、分段、词级时间、语言和模型为事实；来源资源化并类型化宿主引用；旧API借用ref_count留本机，不相加                                   |
-| `vibe_learning_project`                | F    | 学习项目共用project编号池，最近时间／类型／稳定对象引用原子更新；内联描述、完整编号域／会话与磁盘材料仍pending                         |
-| `vibe_learning_resources`              | M    | 学习项目引用、来源／转录快照原子更新，markdown_path留本机；其余来源JSON与原文件资源化仍pending                                         |
-| `video_note_item`                      | F    | 视频笔记／正文引用与标题，稳定条目身份                                                                                                 |
-| `video_notes`                          | F    | 元信息、说明、转录、摘要、亮点与洞察均为保存资料；AI 产物不是随意丢弃的缓存                                                            |
-| `vl_note`                              | F    | 项目引用、正文持有和笔记类型已声明，完整正文／历史资源和全部生产者仍pending                                                            |
-| `vl_quiz_item`                         | F    | 题集引用、题型／题面／解析／答案／难度原子组、标签集合已声明；富文本与data内资源／实体仍pending                                        |
-| `vl_quiz_record`                       | F    | 结果与answers原子保存，itemId按弱稳定引用保留已删除题目地址；来源允许删记录，userAnswer复杂载荷仍pending                               |
-| `vl_quiz_set`                          | F    | 项目引用、资源列表弱稳定引用与生成提示已声明；资源全部类型和级联删除发布边界仍pending                                                  |
-| `walk_daily_decks`                     | F    | 自然日期键、items内弱稳定实体目标已声明，牌堆／游标／更新时间整体裁决；旧出生证据和完整类型／移动读取仍pending                         |
-| `walk_visits`                          | F    | 多态弱稳定目标、从零首次贡献计数、最大整数浏览时间与屏蔽已声明，旧目标出生证据及全部实体接管仍pending                                  |
-| `web_clip`                             | F    | 正文持有及URL为原子对，标题可独立更新；完整网页拥有者与删除时正文释放仍pending                                                         |
-| `web_link`                             | F    | 用户链接与来源类型                                                                                                                     |
-| `web_note`                             | F    | 项目条目／正文引用与用户笔记                                                                                                           |
-| `web_page`                             | F    | URL 自然身份、原始／自定义标题等保存元信息                                                                                             |
-| `web_view_preference`                  | F    | 用户偏好的正文引用参与同步；与本机窗口尺寸区别处理                                                                                     |
-| `weread_config`                        | L    | 已退役来源的配置原样保留，未知凭据不外传；本任务不借机删表                                                                             |
-| `weread_notebook`                      | F    | 已退役业务的历史用户资料保留并可搬运；不要求恢复后台采集任务                                                                           |
-| `white_board_content_pending_releases` | L    | 本机白板内容释放队列，不等于全局用户删除                                                                                               |
-| `white_board_contents`                 | M    | 权威图形状态迁入／对应现有白板协同文档；data/name/img 等投影与本机缓存分开；ref_count 派生                                             |
-| `white_boards`                         | M    | 用户外层标签等事实保留；title／snapshot／页列表与 Yjs 内权威字段统一，不能两套竞争                                                     |
-| `whiteboard_document_pages`            | P    | 从已接纳白板状态重建页面关系、可见性和顺序，保留稳定 page 身份                                                                         |
-| `whiteboard_documents`                 | C    | 保留共同 baseline／epoch／creation 与 Yjs state／contracts；board_id 本机映射，revision／snapshot 按职责维护                           |
-| `whiteboard_entity_relations`          | P    | 从白板规范实体引用重建，校验目标存在，不猜本机编号                                                                                     |
-| `workspace_preferences`                | F    | 用户工作区偏好同步；现有关闭功能集合与引导状态按各自通用语义处理，不整体视为设备配置                                                   |
+| 表                                     | 范围 | 复制事实或一次性整理重点                                                                                                                 |
+| -------------------------------------- | ---- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `articles`                             | F    | 稳定行身份；正文引用；标签／链接类型；保留软删除语义                                                                                     |
+| `calendar`                             | F    | 正文槽位、分组引用与排序；用户可见／归档／置顶状态保留                                                                                   |
+| `calendar_event`                       | P    | 目标为规范日程事实的读取投影，待办窗口标记只在本机生成；默认主库声明在正式切换前仍 pending                                               |
+| `calendar_group`                       | F    | 父引用与排序；系统组用声明的逻辑键，不能两端各造一组                                                                                     |
+| `cards`                                | F    | 稳定行身份、正文引用、标签和置顶                                                                                                         |
+| `chat_group`                           | F    | 父引用、名称与用户排序                                                                                                                   |
+| `chat_session`                         | M    | 会话身份／标题／分组／归档为事实；消息在外部文件；session_file、cwd 解析成本机定位，message_count 从消息派生                             |
+| `chat_session_records`                 | F    | 原始JSONL、文件头和逐条原字节的内容寻址索引；载荷、附件与同会话历史均声明引用，旧路径附件的快照保留历史字节未验证标记                    |
+| `chat_session_file_archives`           | F    | 已退出执行队列的文件事务原日志及原件资源外键；会话地址仅作历史证据，目录删除不释放原字节                                                 |
+| `collaboration_bindings`               | M    | 外部共享文档绑定可保留；正文引用映射；凭据／本机连接不复制，不能创建第二权威                                                             |
+| `compose_boards`                       | F    | 正文／页面引用、用户意图与 dismissed 状态                                                                                                |
+| `content_ai_insights`                  | F    | 保存 AI 产物；源摘要／结果／模型／版本组成一致记录，不按本机缓存丢弃                                                                     |
+| `content_ai_meta`                      | F    | 保存已生成 meta 与模型／摘要对应关系，不能误认为一定可重建                                                                               |
+| `content_contract_definitions`         | M    | 完整协同状态内字典可重建；旧字典可能是唯一材料，基线准备前保留并阻止投影接管，摘要冲突仍拒绝                                             |
+| `content_document_block_counts`        | P    | 从已接纳正文与契约维护计数规则／投影，不按末次写覆盖                                                                                     |
+| `content_document_blocks`              | M    | 已建立权威协同状态后为投影；旧分块可能是唯一当前正文，基线准备前不能直接清理                                                             |
+| `content_document_node_blocks`         | P    | 节点到块索引从同源正文重建                                                                                                               |
+| `content_document_states`              | C    | 两端复用完整Yjs状态、稳定引用／资源codec与发布屏障；未归档输入保留原件并等待共同准备                                                     |
+| `content_documents`                    | M    | document_id／协议／契约身份保留；本机 content_id 重映射；投影 revision 与迁移回执按本机职责整理                                          |
+| `content_entity_relations`             | P    | 从正文规范引用重建，目标使用稳定身份；不单独合并两份关系投影                                                                             |
+| `content_history_versions`             | F    | 既有历史；id 绑定 document_id/version_key，前序及撤销按身份引用，sequence 为本机投影                                                     |
+| `content_history_resources`            | F    | 封口版本的原载荷／回放摘要、规范资源依赖及未知旧路径摘要；父版本删除时释放；来源、移动归档／预览／恢复沿共同依据核验，复制退役保留原载荷 |
+| `content_document_history_receipts`    | L    | 本机历史已覆盖的检查点水位；不作为跨端事实                                                                                               |
+| `content_links`                        | F    | 用户正文关联；补显式 PK，使用全局端点规范化无向边，再转本机端点顺序                                                                      |
+| `content_pending_releases`             | L    | 本机延迟释放工作，不把本机待 GC 变成全球用户删除                                                                                         |
+| `contents`                             | M    | 创建／更新时间与正文归属保留；content、count、ref_count为共同Yjs状态与持有声明的投影                                                     |
+| `daily_notes`                          | F    | 保留现有独立记录身份和正文持有，不按同日擅自去重；遗留用途及完整历史／资源接管仍pending                                                  |
+| `data_change_log`                      | L    | 本机订阅游标／通知，接收成功后产生自己的变化记录，不复制来源 seq                                                                         |
+| `data_change_state`                    | L    | 本机通知清理水位与保留配置，不作共享业务事实                                                                                             |
+| `data_table_pending_releases`          | L    | 本机延迟释放；不作为表格全局墓碑                                                                                                         |
+| `data_table_queries`                   | M    | 用户查询定义为事实；本机 revision 重新对齐，解析实际引用而非替换 SQL 字符串数字                                                          |
+| `data_table_views`                     | F    | 表引用、用户视图、配置与排序；配置中的列／行引用需类型化                                                                                 |
+| `data_tables`                          | M    | 列／行以共用表格类型合并生命期、单元格和顺序；正文／行详情路径已声明并按稳定身份持有；active_view 留本机、资源／视图及其余目标尚待接管   |
+| `database_item`                        | F    | 共用project编号池及data_table_id持有引用已声明；完整内联描述、查询／视图与全部动态表生命周期仍pending                                    |
+| `diary_entries`                        | M    | 日期自然身份、类型／日期原子组及word_count投影已声明；兼容正文别名不重复持有，遗留未分段正文与天气／心情图片仍pending                    |
+| `diary_segments`                       | F    | 独立片段身份、日记／正文持有及原子引用已声明；空日期保留以接纳离线追加，全部生产者与历史／资源仍pending                                  |
+| `diary_tag_settings`                   | F    | 用户标签颜色与排序；自然键重命名按语义迁移                                                                                               |
+| `doc_task_calendar_link`               | M    | 日程自然身份与正文编号／出生时间引用、task／series快照已声明；规范日程权威与完整系列准备仍pending                                        |
+| `doc_task_group_names`                 | F    | 自然名称键和分组／出生复合弱引用已声明；旧孤立目标与全部正文分组token准备仍pending                                                       |
+| `doc_task_settings`                    | F    | 正文／task／kind逻辑槽位、允许退役待办及原子回执已声明；转出实体／原文关联稳定来源去重，旧来源与日历副作用仍pending                      |
+| `document_history_entries`             | L    | 本机待归档操作原件，统一捕获依赖；沿稳定版本身份归档，未完成时阻止正文发布，保留原行                                                     |
+| `document_history_payloads`            | L    | 与本机entries配套的原分片；稳定归档及资源依据核验前保留，不作为第二套跨端历史                                                            |
+| `document_task_identities`             | M    | 当前读取身份留本机，正文task_id随权威结构传播；旧part／task来源及本机地址须先核验保全，不能先清空重建                                    |
+| `document_task_projection_errors`      | P    | 本机对当前正文的投影诊断，可重算；不成为全球错误状态                                                                                     |
+| `document_task_projection_state`       | L    | 本机扫描水位、ready／epoch；接收后按本机投影进度推进                                                                                     |
+| `entity_identities`                    | M    | 同对象可保留并发名称；local_id 按生命期映射，来源删除退役已观察名称；其余实体目标与旧日志转换仍 pending                                  |
+| `entity_lineage`                       | F    | 类型化来源／目标及关系为逻辑键，端点弱引用、删除不级联；完整旧目标出生证据和全部类型接管仍pending                                        |
+| `excerpt`                              | F    | 摘录／备注／锚点／来源和软删除；外部来源键按类型保留                                                                                     |
+| `excerpt_provider`                     | F    | 已保存的来源标签元信息，未知来源仍可读，不以本机是否安装扩展丢弃                                                                         |
+| `flashcard_decks`                      | F    | 牌组配置与排序、meta整值原子边界已声明，meta完整来源引用仍pending                                                                        |
+| `flashcard_references`                 | F    | 闪卡／正文持有引用、类型与标题原子快照已声明，全部拥有者与资源生命周期仍pending                                                          |
+| `flashcard_reviews`                    | F    | 稳定评分身份及当时结果原子保存；版本1参与共享排期，旧评分保留；撤销允许删除当前行，原事件留底，旧起点／全部入口仍pending                 |
+| `flashcards`                           | M    | 题型／题面／解析／答案／难度原子组、标签集合、共同排期起点及暂停为事实；排期／摘要由共享FSRS投影，复杂资源及旧起点准备仍pending          |
+| `home_panel_layout`                    | F    | 用户面板顺序与隐藏参与同步，不误当本机布局尺寸                                                                                           |
+| `item_reminder`                        | F    | owner 类型化引用 + offset 的成员键，删除后允许按集合规则重新添加                                                                         |
+| `knowledge_ai_insights`                | F    | AI 生成产物与来源／成员／模型保留；members／parent／project 引用需声明                                                                   |
+| `library_identity`                     | M    | source 与共同基线是共享身份；本机确认进度／恢复分支不能盲目照抄另一设备                                                                  |
+| `migration_meta`                       | L    | 本机迁移／分配器信息；只由正常迁移维护，不能远端写入序列状态                                                                             |
+| `operation`                            | F    | 不可变活动事件，稳定事件键；目标类型与全局引用一同保存，接收不产生第二次活动                                                             |
+| `operation_recovery`                   | F    | 原始活动恢复包的引用、可解释时间和统计主体；自动准备及完整包准入已实现，完整主库服务及旧日志转换仍 pending                               |
+| `operation_daily_counts`               | P    | 从保留活动重算；远端旧日期到达须失效旧物化水位，按稳定目标身份聚合                                                                       |
+| `pdf_annotations`                      | F    | PDF拥有者与载荷原子组、稳定恢复键、逐条内联笔记及截图资源已接管；旧行准备见执行台账                                                      |
+| `pdf_bookmarks`                        | F    | PDF 引用和用户书签载荷，保留稳定成员身份                                                                                                 |
+| `pdfs`                                 | M    | 元信息、标签、批注归属与阅读进度保留；托管资源规范引用；页数与封面留本机，file_path 的本机解析不作跨端文件地址                           |
+| `plugin_create_receipts`               | M    | 全局请求去重身份与实体引用需迁入；运行中阶段留本机，已完成回执保留但不当作新创建重放                                                     |
+| `plugin_element_resources`             | F    | 库内保存的是节点资源字段声明，按plugin/type自然身份保留；声明与修订整体更新，不作为插件安装或执行授权                                    |
+| `plugin_entities`                      | F    | plugin/kind/key 的逻辑唯一身份；正文槽位与 meta 类型化；未安装插件的实体也保留                                                           |
+| `plugin_entity_kinds`                  | F    | 保留用于解释既有插件实体的元信息；安装状态与执行权限另留本机                                                                             |
+| `plugin_kv`                            | F    | SDK工作区私有值按plugin/key自然身份复制，值与修订整体更新；不猜JSON内编号，密钥由独立宿主密钥服务保存                                    |
+| `plugin_links`                         | F    | 起点／目标是有类型稳定引用，role／data／排序保留；不全局替换数字                                                                         |
+| `plugin_operations`                    | M    | 已完成操作与可恢复用户历史保留；payload 的引用／撤销前提需 codec；运行与恢复执行状态不照抄                                               |
+| `plugin_records`                       | F    | 宿主不透明记录ID，归属／集合／data／创建及修订作为原子快照，orphaned_time留本机；实际questionId等隐式宿主引用仍pending                   |
+| `plugin_ref_grants`                    | L    | 本机授权安全事实，不因收到另一设备数据而授予本机插件额外权限                                                                             |
+| `pomodoro_calendar_mapping`            | F    | 历史会话与规范日程的类型化来源事实；读取端不再次生成，完整生命周期及旧日志迁移仍 pending                                                 |
+| `pomodoro_presets`                     | F    | 用户预设、归档与排序                                                                                                                     |
+| `pomodoro_sessions`                    | M    | 已完成会话、暂停与绑定是事实；进行中计时执行权留来源设备，远端不自动启动第二个计时器                                                     |
+| `project`                              | F    | 项目与树／表引用、归档／置顶；最近使用对象与时间作为一致进度组，共用 ID 域保持                                                           |
+| `project_item`                         | F    | children／parents／projects 是有类型关系与排序，不用整串编号 JSON 相互覆盖；正文／白板等引用分型                                         |
+| `publish_history`                      | F    | 新账目按目标摘要／输出路径定位并声明来源弱引用；旧无目标账目原值保留，远端清理仅依据本机目标release状态                                  |
+| `publish_selections`                   | F    | 用户发布选择和目标路径规则，content_type/content_id 是类型化引用                                                                         |
+| `resource_sync_blacklist`              | F    | 库内逻辑文件名为用户排除槽位，核验原件后映射resource_id；两端字节管道遵循，未知旧项保留NULL                                              |
+| `resource_blobs`                       | F    | 不可变分片清单和内容身份；字节由文件端口传输，原文件名及本机路径不参与身份                                                               |
+| `resource_local_files`                 | L    | 本机完整校验后的就绪路径，不作为其他端已就绪的依据                                                                                       |
+| `schema_meta`                          | L    | 本机实际结构元信息；通过 app 迁移更新，不由复制包当作 DDL 写入                                                                           |
+| `statistic`                            | F    | 历史日统计快照可能无法由今天的数据恢复，保留记录，不当作可清空缓存                                                                       |
+| `task_assistant_content_pin`           | L    | 同库出生匹配pin计入正文持有，本机保留不传播；远端删除／完整回收与历史保全接管仍pending                                                   |
+| `task_assistant_operation`             | M    | 完整SQLite快照与任务身份、幂等及运行中恢复权须分型，已登记明确pending，不能直接复制整行在对端恢复执行                                    |
+| `todo_calendar_mapping`                | F    | 待办／日程关联及 sync_type 为事实，重复日实例键规范化；副作用不能再创建一次                                                              |
+| `todo_group`                           | F    | 分组、排序、归档与系统组逻辑身份                                                                                                         |
+| `todo_item`                            | F    | 组／父／正文槽位引用；完成与时间原子组；优先级、标签、排序等使用通用类型                                                                 |
+| `todo_note_link`                       | F    | 待办／正文关系、标题与排序                                                                                                               |
+| `todo_occurrence_override`             | F    | 稳定待办生命期／series／日期键；state_json 中引用和耦合字段需声明                                                                        |
+| `todo_recurrence`                      | F    | 重复规则原子组、稳定所属待办；不能按字段任意拼接两套规则                                                                                 |
+| `todo_recurrence_completion`           | F    | recurrence／日期逻辑成员，完成或跳过的合法状态组                                                                                         |
+| `todo_recurrence_history`              | F    | 稳定 series 与生效日期的规则历史，保留原始规则和所属待办生命期                                                                           |
+| `todo_schedule_occurrence`             | M    | 来源 series／日期与日程的关联；从最终重复规则生成的部分由同源投影处理，不独立双向增生                                                    |
+| `transcriptions`                       | M    | 文本、分段、词级时间、语言和模型为事实；来源资源化并类型化宿主引用；旧API借用ref_count留本机，不相加                                     |
+| `vibe_learning_project`                | F    | 学习项目共用project编号池，最近时间／类型／稳定对象引用原子更新；内联描述、完整编号域／会话与磁盘材料仍pending                           |
+| `vibe_learning_resources`              | M    | 学习项目引用、来源／转录快照原子更新，markdown_path留本机；其余来源JSON与原文件资源化仍pending                                           |
+| `video_note_item`                      | F    | 视频笔记／正文引用与标题，稳定条目身份                                                                                                   |
+| `video_notes`                          | F    | 元信息、说明、转录、摘要、亮点与洞察均为保存资料；AI 产物不是随意丢弃的缓存                                                              |
+| `vl_note`                              | F    | 项目引用、正文持有和笔记类型已声明，完整正文／历史资源和全部生产者仍pending                                                              |
+| `vl_quiz_item`                         | F    | 题集引用、题型／题面／解析／答案／难度原子组、标签集合已声明；富文本与data内资源／实体仍pending                                          |
+| `vl_quiz_record`                       | F    | 结果与answers原子保存，itemId按弱稳定引用保留已删除题目地址；来源允许删记录，userAnswer复杂载荷仍pending                                 |
+| `vl_quiz_set`                          | F    | 项目引用、资源列表弱稳定引用与生成提示已声明；资源全部类型和级联删除发布边界仍pending                                                    |
+| `walk_daily_decks`                     | F    | 自然日期键、items内弱稳定实体目标已声明，牌堆／游标／更新时间整体裁决；旧出生证据和完整类型／移动读取仍pending                           |
+| `walk_visits`                          | F    | 多态弱稳定目标、从零首次贡献计数、最大整数浏览时间与屏蔽已声明，旧目标出生证据及全部实体接管仍pending                                    |
+| `web_clip`                             | F    | 正文持有及URL为原子对，标题可独立更新；完整网页拥有者与删除时正文释放仍pending                                                           |
+| `web_link`                             | F    | 用户链接与来源类型                                                                                                                       |
+| `web_note`                             | F    | 项目条目／正文引用与用户笔记                                                                                                             |
+| `web_page`                             | F    | URL 自然身份、原始／自定义标题等保存元信息                                                                                               |
+| `web_view_preference`                  | F    | 用户偏好的正文引用参与同步；与本机窗口尺寸区别处理                                                                                       |
+| `weread_config`                        | L    | 已退役来源的配置原样保留，未知凭据不外传；本任务不借机删表                                                                               |
+| `weread_notebook`                      | F    | 已退役业务的历史用户资料保留并可搬运；不要求恢复后台采集任务                                                                             |
+| `white_board_content_pending_releases` | L    | 本机白板内容释放队列，不等于全局用户删除                                                                                                 |
+| `white_board_contents`                 | M    | 权威图形状态迁入／对应现有白板协同文档；data/name/img 等投影与本机缓存分开；ref_count 派生                                               |
+| `white_boards`                         | M    | 用户外层标签等事实保留；title／snapshot／页列表与 Yjs 内权威字段统一，不能两套竞争                                                       |
+| `whiteboard_document_pages`            | P    | 从已接纳白板状态重建页面关系、可见性和顺序，保留稳定 page 身份                                                                           |
+| `whiteboard_documents`                 | C    | 保留共同 baseline／epoch／creation 与 Yjs state／contracts；board_id 本机映射，revision／snapshot 按职责维护                             |
+| `whiteboard_entity_relations`          | P    | 从白板规范实体引用重建，校验目标存在，不猜本机编号                                                                                       |
+| `workspace_preferences`                | F    | 用户工作区偏好同步；现有关闭功能集合与引导状态按各自通用语义处理，不整体视为设备配置                                                     |
 
 ## 一次性整理的重点
 
