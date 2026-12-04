@@ -199,6 +199,8 @@ project、database_item与vibe_learning_project共用project编号池，内联�
 
 Tau 主库声明与 DDL 相邻，使用 `schema/main/*.replication.ts`；schema 构建自动收集为共用入口 `@tau/db-schema/main-replication`。`auditMainReplicationCatalog` 返回未分类、缺表与未就绪问题，`requireMainReplicationPolicies` 在仍有问题时拒绝启用；普通字段仍由通用编译器处理，提供方没有业务表适配。当前主库的字段语义、完整拥有者与生产者仍未全部就绪，此门禁仍关闭。
 
+资料库来源、基线和创建时间在登记后是只追加事实，本机confirmed_snapshot及库代次不进入该事实组；配对候选与发布重试沿已保存来源和本机代次继续，不以新来源接管缺依据旧队列。实体名称的目标类型来自共同目录；活动名称若仍有目标，created_at必须与目标create_time一致，不能把旧名接给当前同号新对象。已退役名称与缺失弱目标保留历史且不可解析为新对象；删除退役不在接收端生成第二份来源动作。
+
 插件库内键值按plugin/key自然身份复制，值与update_time保持同一原子版本；JSON文本作为SDK整值快照保留。记录的plugin归属、集合、data、声明与创建／修改时间共同更新，防止并发合出另一归属的部分载荷；旧orphaned_time是本机兼容标记。类型外观及资源字段声明分别作为整体快照保存，插件停用或未安装时仍保留解释材料。plugin_ref_grants与凭据属于本机，不授予其他设备读取或执行权。
 
 插件在registerKind／registerCollection的storage中声明版本、引用及资源路径，声明随meta／data写入storage_contract。宿主只执行通用规则，禁止按插件ID、专属类型／集合名或业务字段写分支，也不扫描任意JSON猜测引用。旧业务值由插件提供的migrate解释；宿主按原行指纹与归属核验，在原连接事务中保全原SQL材料并原子接纳整页，失败回滚，缺迁移或来源依据时保留原行。NULL声明表示尚未准备，不能静默转换为空规则。

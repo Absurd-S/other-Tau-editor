@@ -1,9 +1,12 @@
-import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import Database from "better-sqlite3";
 import { afterEach, expect, it } from "vitest";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
-import { entityIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication";
+import {
+  entityIdentityReplicationPolicy,
+  libraryIdentityReplicationPolicy,
+} from "@tau/db-schema/schema/main/11_content_contracts.replication";
 import {
   cardReplicationPolicy,
   audioSourceReplicationPolicy,
@@ -37,14 +40,15 @@ async function peer(
   actor: string,
   checkpoint?: ReplicaCheckpoint,
   filename = ":memory:",
-  fullReplay = false
+  fullReplay = false,
+  initialize?: (db: Database.Database) => void
 ) {
   const raw = new Database(filename);
   raw.exec(MAIN_SQL);
   const policies: Record<string, TablePolicy> = Object.fromEntries(
     readReplicationCatalog(raw).map(table => [table.name, { scope: "local" }])
   );
-  policies.library_identity = { identity: "natural" };
+  policies.library_identity = libraryIdentityReplicationPolicy;
   policies.cards = {
     triggerRoles: cardReplicationPolicy.triggerRoles,
   };
@@ -68,13 +72,14 @@ async function peer(
   };
   if (!checkpoint)
     raw.exec("INSERT OR IGNORE INTO library_identity VALUES(1,'entity-library','baseline',NULL,1)");
+  initialize?.(raw);
   const store = await ReplicaStore.open(
     new ReplicaDriver({}, raw),
     { source: "entity-library", epoch: "epoch", actor },
     policies,
     checkpoint,
     undefined,
-    standardReplicaCodecs,
+    desktopReplicaCodecs,
     { eventWindow: fullReplay ? false : undefined }
   );
   stores.push(store);
@@ -278,7 +283,7 @@ it.each(["card", "audio-note"] as const)(
         { source: "entity-library", epoch: "epoch", actor: "phone" },
         left.policies,
         left.store.checkpoint(),
-        standardReplicaCodecs
+        desktopReplicaCodecs
       );
       const id = create(left.db, "desktop");
       const reference = ContentIdentityTable.reference(left.db, kind, id);
@@ -509,5 +514,50 @@ it("缺来源的旧未确认材料不能被补身份改绑，拒绝后队列原�
     expect(db.prepare("SELECT count(*) FROM entity_identities").pluck().get()).toBe(0);
   } finally {
     db.close();
+  }
+});
+
+it("已登记来源和基线不可改绑，本机确认快照仍可更新且不发布事实", async () => {
+  const left = await peer("immutable-source");
+  const original = ContentIdentityTable.library(left.db);
+  expect(() =>
+    left.db
+      .prepare(
+        "UPDATE library_identity SET source_id='replacement',baseline_id='replacement' WHERE id=1"
+      )
+      .run()
+  ).toThrow();
+  expect(ContentIdentityTable.library(left.db)).toEqual(original);
+  const frames = left.store.frames().length;
+  left.db
+    .prepare("UPDATE library_identity SET confirmed_snapshot='local-confirmation' WHERE id=1")
+    .run();
+  expect(ContentIdentityTable.library(left.db)?.confirmedSnapshot).toBe("local-confirmation");
+  expect(left.store.frames().length).toBe(frames);
+});
+it("旧活动名称的出生与当前同号目标不符时拒绝基线并保留原行", async () => {
+  let raw: Database.Database | undefined;
+  try {
+    await expect(
+      peer("stale-name", undefined, ":memory:", false, db => {
+        raw = db;
+        db.exec(
+          "INSERT INTO cards(id,create_time,update_time,tags)VALUES(1,200,200,'[]');INSERT INTO entity_identities(entity_kind,entity_id,local_id,created_at)VALUES('card','old-name',1,100)"
+        );
+      })
+    ).rejects.toThrow("出生");
+    expect(
+      Number(
+        raw!
+          .prepare("SELECT created_at FROM entity_identities WHERE entity_id='old-name'")
+          .pluck()
+          .get()
+      )
+    ).toBe(100);
+    expect(Number(raw!.prepare("SELECT create_time FROM cards WHERE id=1").pluck().get())).toBe(
+      200
+    );
+  } finally {
+    if (raw?.open) raw.close();
   }
 });

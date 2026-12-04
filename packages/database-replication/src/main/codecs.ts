@@ -8,6 +8,7 @@ import {
 } from "@tau/collaboration/replication";
 import { readTaskRecurrenceRule } from "@tau/shared/task-assistant";
 import { pluginCreateTargets } from "@tau/db-schema/plugin-storage";
+import { CONTENT_ENTITY_TABLES } from "@tau/db-schema/content-identities";
 import { pluginCreateInputCodec } from "./plugin-create-input";
 import { pluginOperationCodec } from "./plugin-operations";
 import {
@@ -79,6 +80,35 @@ const taskScheduleCodec: ReplicaValueCodec = {
 
 export const mainReplicaCodecs: ReplicaCodecs = {
   ...standardReplicaCodecs,
+  "entity-birth@1": {
+    forProfile(profile) {
+      const targets = Object.fromEntries(
+        Object.entries(CONTENT_ENTITY_TABLES).filter(([, table]) =>
+          profile.tables.some(fact => fact.name === table)
+        )
+      );
+      return {
+        ...standardReplicaCodecs["max-integer@1"],
+        rowValidation: {
+          reads: [...new Set(Object.values(targets))],
+          cacheable: true,
+          validate(row, read) {
+            if (!row.retired_at || !["null", "integer"].includes(row.retired_at.kind))
+              throw new Error("实体名称退役状态无效，原资料保留");
+            if (row.retired_at.kind !== "null") return;
+            const kind = row.entity_kind;
+            const table = kind?.kind === "text" && targets[kind.value];
+            if (!table || !row.local_id || row.created_at?.kind !== "integer")
+              throw new Error("实体名称缺少出生证明，原资料保留");
+            const target = read(table, [row.local_id]);
+            if (target && canonicalJson(target.create_time) !== canonicalJson(row.created_at))
+              throw new Error("实体名称出生与当前同号目标不符，原资料保留");
+          },
+        },
+      };
+    },
+    ...standardReplicaCodecs["max-integer@1"],
+  },
   "task-execution-origin@1": {
     ...standardReplicaCodecs["execution-origin@1"],
     restoresSql(before, after) {

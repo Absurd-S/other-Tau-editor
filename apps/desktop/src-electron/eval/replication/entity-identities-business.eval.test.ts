@@ -7,6 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ensureMainSchema } from "../../main/modules/main-schema";
+import { CONTENT_ENTITY_TABLES } from "@tau/db-schema/content-identities";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 
 it.runIf(Boolean(process.env.TAU_REPLICA_IDENTITY_SOURCE))(
@@ -41,9 +42,21 @@ it.runIf(Boolean(process.env.TAU_REPLICA_IDENTITY_SOURCE))(
           return [table, { count, hash: hash.digest("hex") }];
         })
       );
+    const births = (database: Database.Database) =>
+      Object.fromEntries(
+        Object.entries(CONTENT_ENTITY_TABLES).map(([kind, table]) => {
+          const row = database
+            .prepare(
+              `SELECT count(*) AS names,COALESCE(sum(e.retired_at IS NULL),0) AS active,COALESCE(sum(e.retired_at IS NULL AND (t.id IS NULL OR t.create_time IS NOT e.created_at)),0) AS unproved FROM entity_identities e LEFT JOIN "${table}" t ON t.id=e.local_id WHERE e.entity_kind=?`
+            )
+            .get(kind) as { names: number; active: number; unproved: number };
+          return [kind, row];
+        })
+      );
+    let originalBirths: ReturnType<typeof births>;
     let original: ReturnType<typeof fingerprints>;
     try {
-      for (const table of ["entity_identities", "cards", "contents"]) {
+      for (const table of new Set(["entity_identities", ...Object.values(CONTENT_ENTITY_TABLES)])) {
         const fields = source.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
         if (!fields.length) throw new Error(`实际资料表缺失: ${table}`);
         columns.set(
@@ -52,6 +65,8 @@ it.runIf(Boolean(process.env.TAU_REPLICA_IDENTITY_SOURCE))(
         );
       }
       original = fingerprints(source);
+      originalBirths = births(source);
+      expect(Object.values(originalBirths).every(row => row.unproved === 0)).toBe(true);
       expect(original.entity_identities.count).toBeGreaterThan(0);
       expect(original.cards.count).toBeGreaterThan(0);
       expect(original.contents.count).toBeGreaterThan(0);
@@ -69,6 +84,7 @@ it.runIf(Boolean(process.env.TAU_REPLICA_IDENTITY_SOURCE))(
       db.exec("DROP TRIGGER fail_real_entity_alias_upgrade");
       ensureMainSchema(db);
       expect(fingerprints(db)).toEqual(original);
+      expect(births(db)).toEqual(originalBirths);
       expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
       expect(db.pragma("foreign_key_check")).toEqual([]);
       const originalReference = db
@@ -98,12 +114,13 @@ it.runIf(Boolean(process.env.TAU_REPLICA_IDENTITY_SOURCE))(
             source: resolve(sourceFile),
             sourceSha256: beforeHash,
             originalRowsAndBytesPreserved: original,
+            originalBirthsPreserved: originalBirths,
             upgradeFailureRolledBack: true,
             newAliasResolvesToExistingCard: true,
             originalAliasStillResolves: true,
             nativeForeignKeysAndIntegrityValid: true,
             scope:
-              "Actual complete backup migrated with original entity mapping/card/content byte fingerprints; only alias behavior exercised, not full-library replication acceptance.",
+              "Actual complete backup migrated with original entity names and all declared target byte fingerprints; current alias births independently joined to targets. Not full-library replication acceptance.",
             fullGoalComplete: false,
           },
           null,

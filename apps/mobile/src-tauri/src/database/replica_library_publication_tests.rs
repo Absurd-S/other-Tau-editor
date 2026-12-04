@@ -26,6 +26,14 @@ impl Fixture {
         let mut db = replica_library::prepare(&root, &candidate).unwrap();
         db.execute_batch("INSERT INTO library_identity VALUES(1,'source','baseline',NULL,1)")
             .unwrap();
+        if configuration
+            .tables
+            .iter()
+            .any(|table| table == "chat_session")
+        {
+            // PDF对话写入要求真实拥有者，登记捕获前准备夹具原件。
+            db.execute_batch("INSERT INTO pdfs(id,create_time,update_time,is_local,remote_url) VALUES(7,1,1,0,'https://example.invalid/fixture.pdf')").unwrap();
+        }
         capture::configure(&mut db, &configuration).unwrap();
         // 此处只验存储保全；编码与真实首次加入由Worker/Rust集成验收覆盖。
         db.execute("INSERT INTO replica_state VALUES('main','source','epoch',?1,'mobile',1,1,0,x'CAFE',x'BEEF')", [&configuration.profile_hash]).unwrap();

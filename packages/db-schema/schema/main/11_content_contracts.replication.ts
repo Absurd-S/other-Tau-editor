@@ -4,6 +4,7 @@ import { CONTENT_ENTITY_TABLES } from "../../content-identities";
 
 export const libraryIdentityReplicationPolicy = {
   identity: "natural",
+  appendOnly: true,
   columnScopes: { confirmed_snapshot: "local" },
   atomicGroups: [["source_id", "baseline_id", "create_time"]],
 } satisfies TablePolicy;
@@ -45,6 +46,7 @@ export const contentStateReplicationPolicy = {
 
 export const entityIdentityReplicationPolicy = {
   identity: "natural",
+  codecs: { created_at: "entity-birth@1" },
   atomicGroups: [["entity_kind", "local_id", "created_at"]],
   references: [
     {
@@ -61,7 +63,6 @@ export const entityIdentityReplicationPolicy = {
 export default {
   library_identity: {
     policy: libraryIdentityReplicationPolicy,
-    pending: ["旧库来源／基线保全，以及复制／分支资料库时来源与本机代次的分离尚未闭环"],
   },
   content_documents: {
     policy: contentDocumentReplicationPolicy,
@@ -71,7 +72,6 @@ export default {
     policy: contentStateReplicationPolicy,
   },
   entity_identities: {
-    pending: ["实体目录的逐类型目标适配、旧同号名称的出生证明与退役引用转换尚未闭环"],
     policy: entityIdentityReplicationPolicy,
   },
   content_entity_relations: {
