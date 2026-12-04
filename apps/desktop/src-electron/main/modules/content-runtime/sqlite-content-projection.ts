@@ -1,3 +1,4 @@
+import { replicaDatabaseProfile } from "../database-replication/managed";
 import type Database from "better-sqlite3";
 import isEqual from "lodash/isEqual";
 import {
@@ -91,7 +92,10 @@ export class SqliteContentProjection implements ContentProjectionStore {
       ContentDocumentIntents.clear(db, source.contentId);
       if (write.checkpoint)
         ContentDocumentStateTable.commit(db, source.contentId, saved.revision, write.checkpoint);
-      else if (this.owner.mode !== "local")
+      else if (
+        this.owner.mode !== "local" &&
+        !replicaDatabaseProfile(db)?.tables.some(table => table.name === "content_document_states")
+      )
         db.prepare("DELETE FROM content_document_states WHERE content_id=?").run(source.contentId);
       if (changed)
         db.prepare(

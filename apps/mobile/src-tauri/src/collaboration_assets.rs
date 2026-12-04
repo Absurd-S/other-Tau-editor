@@ -49,6 +49,7 @@ pub struct AssetRequest {
     references: Vec<String>,
     #[serde(default)]
     required: bool,
+    resource_scope: Option<crate::library_resources::ResourceScope>,
 }
 
 struct Resource {
@@ -423,9 +424,40 @@ async fn prepare(
     reference: &str,
     required: bool,
     owner: bool,
+    resource_scope: Option<&crate::library_resources::ResourceScope>,
 ) -> Result<String, String> {
     if public_url(reference) || reference.starts_with(ASSET) || reference.starts_with(LOCAL) {
         return Ok(reference.into());
+    }
+    if reference.starts_with("tau-resource:") {
+        let scope = resource_scope.ok_or("资料库附件缺少原库读取上下文，原引用保留")?;
+        let resolved = crate::library_resources::library_resource(
+            app.clone(),
+            crate::library_resources::ResourceRequest {
+                scope: scope.clone(),
+                action: crate::library_resources::ResourceAction::Resolve,
+                reference: reference.into(),
+                chunk: None,
+                bytes: None,
+            },
+        )
+        .await?;
+        let path = PathBuf::from(resolved.as_str().ok_or("资料库附件原件尚未到齐")?);
+        if fs::metadata(&path).map_err(|e| e.to_string())?.len() > MAX_BYTES {
+            return Err("资料库附件超过共享容量，原件保留".into());
+        }
+        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("资料库附件超过共享容量，原件保留".into());
+        }
+        return enqueue_file(
+            app,
+            context,
+            &path,
+            "library-resource",
+            image_mime(&bytes).unwrap_or("application/octet-stream"),
+            None,
+        );
     }
     let path = if let Some(data) = reference.strip_prefix("data:") {
         let (header, data) = data.split_once(',').ok_or("内嵌图片编码无效")?;
@@ -770,8 +802,16 @@ pub async fn collab_resource(
             let owner = session_role(&app, &context)?.as_deref() != Some("editor");
             let mut mapped = serde_json::Map::new();
             for reference in payload.references {
-                let prepared =
-                    prepare(&app, &window, &context, &reference, payload.required, owner).await?;
+                let prepared = prepare(
+                    &app,
+                    &window,
+                    &context,
+                    &reference,
+                    payload.required,
+                    owner,
+                    payload.resource_scope.as_ref(),
+                )
+                .await?;
                 mapped.insert(reference, json!(prepared));
             }
             Ok(Value::Object(mapped))

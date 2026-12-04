@@ -45,7 +45,8 @@ export function readContentDemotion(plan: StagedContentDemotion, id: string) {
     const identity = readDocumentIdentity(doc);
     if (
       identity.version !== NODE_DOCUMENT_VERSION ||
-      identity.documentId !== id ||
+      plan.info.id !== id ||
+      (identity.documentId !== id && identity.documentId !== plan.info.source?.contentDocumentId) ||
       identity.baselineId !== plan.baselineId ||
       identity.epoch !== plan.epoch
     )

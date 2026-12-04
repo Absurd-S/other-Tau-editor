@@ -92,6 +92,35 @@ export const knowledgeInsightReplicationPolicy = {
   ],
 } satisfies TablePolicy;
 
+export const collaborationBindingReplicationPolicy = {
+  identity: "natural",
+  references: [
+    { columns: ["content_id"], targetTable: "contents", targetColumns: ["id"] },
+    {
+      columns: ["source_id"],
+      targetTable: "contents",
+      targetColumns: ["id"],
+      required: false,
+      discriminator: "source_type",
+      variants: {
+        content: "contents",
+        card: "cards",
+        article: "articles",
+        "project-item": "project_item",
+      },
+    },
+  ],
+  codecs: { content_created_at: "content-birth@1" },
+  triggerRoles: {
+    dc_task_source_collaboration_bindings_insert: "notification",
+    dc_task_source_collaboration_bindings_update: "notification",
+    dc_task_source_collaboration_bindings_delete: "notification",
+  },
+  atomicGroups: [
+    ["content_created_at", "server_url", "document_id", "source_type", "source_id", "source_title"],
+  ],
+} satisfies TablePolicy;
+
 export const whiteboardPageReplicationPolicy = {
   slotKey: "page_key",
   columnScopes: {
@@ -334,7 +363,9 @@ export default {
   articles: {
     policy: articleReplicationPolicy,
   },
-  collaboration_bindings: { pending: ["外部共享绑定、出生保护与本机连接职责尚未接线"] },
+  collaboration_bindings: {
+    policy: collaborationBindingReplicationPolicy,
+  },
   pdfs: { policy: pdfReplicationPolicy },
   pdf_annotations: { policy: pdfAnnotationReplicationPolicy },
   pdf_bookmarks: { policy: pdfBookmarkReplicationPolicy },

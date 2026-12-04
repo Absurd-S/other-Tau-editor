@@ -1,3 +1,4 @@
+import { replicaFilePreparation } from "../content-runtime/file-source-input";
 import * as Y from "yjs";
 import { createHash, randomUUID } from "node:crypto";
 import type { IpcMainInvokeEvent } from "electron";
@@ -138,7 +139,12 @@ export async function publishSession(
       previousId,
       created.id,
       readNodeDocument(session.doc),
-      contracts
+      contracts,
+      (reference, maximumBytes) =>
+        replicaFilePreparation(db, () => {
+          if (!db.open || databaseModule.getDatabase(name) !== db || session.info.source !== source)
+            throw new Error("共享准备的原库已变化");
+        }).read(reference, maximumBytes)
     );
     const candidate = await createNodeDocument(
       { documentId: created.id, baselineId, epoch: 0 },

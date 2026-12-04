@@ -16,6 +16,7 @@ import databaseModule from "../database";
 import { contentRevision } from "../collaboration/content-sessions";
 import type { RuntimeSession } from "../collaboration/types";
 import type { ContentSessionRuntime } from "./index";
+import { replicaFilePreparation } from "./file-source-input";
 import { prepareReplicaCandidateResources } from "./resource-preparation";
 
 export async function replaceContentSnapshot(
@@ -82,7 +83,11 @@ export async function replaceContentSnapshot(
             session.info.id,
             session.info.id,
             value,
-            contracts
+            contracts,
+            database
+              ? (reference, maximumBytes) =>
+                  replicaFilePreparation(database, checkRevision).read(reference, maximumBytes)
+              : undefined
           );
     checkRevision();
     applyNodeTreeContent(tree, mapped.content, {});

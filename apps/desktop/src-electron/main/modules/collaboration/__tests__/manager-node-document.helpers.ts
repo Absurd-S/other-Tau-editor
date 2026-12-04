@@ -64,11 +64,15 @@ export type SharedSessions = {
 export async function setup(
   realtime = false,
   paragraphs?: readonly string[],
-  document?: ContentDocumentWrite
+  document?: ContentDocumentWrite,
+  configureDatabase?: (
+    db: Database.Database
+  ) => Promise<{ database: Database.Database; dispose(): void }>
 ) {
   const root = mkdtempSync(join(tmpdir(), "tau-manager-flow-"));
   host.dir = root;
-  const db = new Database(join(root, "library.db"));
+  let db = new Database(join(root, "library.db"));
+  let disposeDatabase: (() => void) | undefined;
   db.exec(schema);
   host.databases.set("library", db);
   db.prepare(
@@ -147,7 +151,7 @@ export async function setup(
   > &
     Pick<
       ContentSessionRuntime,
-      "open" | "removeSession" | "releaseLibrary" | "acceptUpdates" | "agent"
+      "open" | "prepareContent" | "removeSession" | "releaseLibrary" | "acceptUpdates" | "agent"
     >;
   const shared = new CollaborationManager(() => local);
   const assets = new CollaborationAssetService(store, root, async () => owner);
@@ -173,7 +177,8 @@ export async function setup(
     for (const transport of runtime.transports.values()) transport.destroy();
     store.db.close();
     localStore.db.close();
-    db.close();
+    disposeDatabase?.();
+    if (db.open) db.close();
     await server.app.close();
     rmSync(root, { recursive: true, force: true });
   });
@@ -213,6 +218,12 @@ export async function setup(
       count: paragraphs?.reduce((total, text) => total + text.length, 0) ?? 2,
     }
   );
+  if (configureDatabase) {
+    const configured = await configureDatabase(db);
+    db = configured.database;
+    disposeDatabase = configured.dispose;
+    host.databases.set("library", db);
+  }
   const opened = await local.open(event, { contentId: 7 });
   return {
     runtime,

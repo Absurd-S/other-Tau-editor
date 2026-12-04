@@ -685,9 +685,30 @@ export class CollaborationAssetService {
     fromDocumentId: string,
     toDocumentId: string,
     value: SharedContent,
-    contracts: ContentContractDictionary
+    contracts: ContentContractDictionary,
+    readLibraryResource?: (reference: string, maximumBytes: number) => Promise<Uint8Array>
   ): Promise<SharedContent> {
     return mapContractDocumentResources(value, contracts, async (reference, field) => {
+      if (reference.startsWith("tau-resource:")) {
+        if (!readLibraryResource) throw new Error("资料库附件缺少原库读取上下文，原引用保留");
+        const bytes = await readLibraryResource(reference, MAX_BYTES);
+        if (bytes.byteLength > MAX_BYTES) throw new Error("资料库附件超过共享容量，原件保留");
+        const id = await this.cache(
+          toDocumentId,
+          {
+            name: "library-resource",
+            mime: imageMimeFromBytes(bytes) || "application/octet-stream",
+            bytes,
+          },
+          PENDING
+        );
+        const row = this.store.db
+          .prepare("SELECT * FROM resources WHERE id=? AND document_id=?")
+          .get(id, toDocumentId) as ResourceRow | undefined;
+        if (!row) throw new Error("共享资源准备未保存");
+        await this.upload(url, row);
+        return ASSET_PREFIX + id;
+      }
       const local =
         reference.startsWith(ASSET_PREFIX) || isLocalAssetReference(reference)
           ? await this.localizeReference(url, fromDocumentId, reference)

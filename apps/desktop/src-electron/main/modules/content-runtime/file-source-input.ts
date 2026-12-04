@@ -9,7 +9,7 @@ import {
 import { resourceReferenceId } from "@tau/db-schema/replication";
 import { prepareReplicaFileSource } from "../database-replication/resource-source";
 import { localResourcePath } from "../collaboration/local-resource-path";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { RecoveryRowStore } from "../database-replication/recovery-rows";
 import legacyDiarySql from "@tau/db-schema/src/diary/prepare-legacy.sql?raw";
 import { mainReplicaMaterial } from "@tau/database-replication/main/registration";
@@ -53,7 +53,7 @@ export function replicaFilePreparation(
   check: () => void,
   bindExclusions = true
 ): Parameters<typeof prepareReplicaFileSource>[1] & {
-  read(reference: string): Promise<Uint8Array>;
+  read(reference: string, maximumBytes?: number): Promise<Uint8Array>;
 } {
   if (db.inTransaction) throw new Error("文件资源准备不能持有业务写锁");
   const physical = replicaDatabasePhysicalConnection(db);
@@ -91,11 +91,15 @@ export function replicaFilePreparation(
       },
     },
     download: url => net.fetch(url, { signal: AbortSignal.timeout(60_000) }),
-    read: async reference => {
+    read: async (reference, maximumBytes) => {
       const path = await databaseModule.resolveReplicaResource(name, reference, current);
       if (!path) throw new Error("会话原件尚未到齐，原文件保留");
+      if (maximumBytes !== undefined && (await stat(path)).size > maximumBytes)
+        throw new Error("资料库附件超过共享容量，原件保留");
       const bytes = await readFile(path);
       current();
+      if (maximumBytes !== undefined && bytes.byteLength > maximumBytes)
+        throw new Error("资料库附件超过共享容量，原件保留");
       return bytes;
     },
     check: current,

@@ -15,6 +15,7 @@ import {
   setActiveDatabase as switchDatabase,
   articleDelete,
   getContentDetail,
+  collabResource,
 } from "../tauri";
 import {
   setActiveDatabase,
@@ -47,6 +48,35 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.resetAllMocks();
   vi.useRealTimers();
+});
+
+it("共享受管附件携带原库代次，换库后拒绝交付旧资源结果", async () => {
+  setActiveDatabase("resource-library");
+  const native = deferred();
+  let payload: unknown;
+  vi.mocked(invoke).mockImplementation((command, args) => {
+    if (command === "database_generation") return Promise.resolve("resource-generation");
+    payload = args;
+    return native.promise;
+  });
+  const pending = collabResource(
+    { serverUrl: "https://collab.example", documentId: "shared" },
+    "prepare",
+    ["tau-resource:original"]
+  );
+  await flush();
+  expect(payload).toMatchObject({
+    payload: {
+      resourceScope: {
+        expectedDatabaseName: "resource-library",
+        expectedGeneration: "resource-generation",
+      },
+    },
+  });
+  setActiveDatabase("other-library");
+  const rejected = expect(pending).rejects.toThrow("DATABASE_REPLACED");
+  native.resolve({ "tau-resource:original": "tau-collab-asset:prepared" });
+  await rejected;
 });
 
 it.each([prepareOperationPage, prepareOperationBackgroundPage])(

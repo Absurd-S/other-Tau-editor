@@ -519,6 +519,34 @@ export const setReplicaCodec: ReplicaValueCodec = {
 };
 
 export const standardReplicaCodecs: ReplicaCodecs = {
+  "content-birth@1": {
+    ...maxIntegerReplicaCodec,
+    rowValidation: {
+      reads: ["contents"],
+      cacheable: true,
+      validate(row, read) {
+        const id = row.content_id,
+          birth = row.content_created_at,
+          server = row.server_url,
+          document = row.document_id;
+        if (
+          !id ||
+          !birth ||
+          canonicalJson(read("contents", [id])?.create_time) !== canonicalJson(birth)
+        )
+          throw new Error("共享绑定出生证明与正文不符");
+        if (server?.kind !== "text" || document?.kind !== "text" || !document.value)
+          throw new Error("共享绑定缺少逻辑地址");
+        const url = new URL(server.value);
+        if (
+          !["http:", "https:", "ws:", "wss:"].includes(url.protocol) ||
+          url.username ||
+          url.password
+        )
+          throw new Error("共享绑定地址不能携带本机凭据");
+      },
+    },
+  },
   "content-insights@1": insightSnapshotReplicaCodec(setReplicaCodec, {
     generationColumns: [1, 2, 3, 4],
     references: contentInsightSqlReferences,

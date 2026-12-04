@@ -85,7 +85,12 @@ import { logPerf } from "../utils/perf";
 import { invalidateCalendarAfterMutation } from "../features/calendar/cache";
 import { notifyReminderSourceChanged, publishReminderChange } from "../features/reminders/changes";
 import type { ContextEntity, EntityContext, PendingRefBatch } from "../features/context/types";
-import { activeDatabase, libraryRequestsFenced, replaceLocalLibrary } from "./database-runtime";
+import {
+  activeDatabase,
+  databaseReplacementState,
+  libraryRequestsFenced,
+  replaceLocalLibrary,
+} from "./database-runtime";
 import {
   assertContentWriteContext,
   captureContentWriteContext,
@@ -450,9 +455,10 @@ export async function readContentState(
 
 async function prepareCreatedContent(
   content: readonly unknown[],
-  contracts?: ContentContractDictionary
+  contracts?: ContentContractDictionary,
+  writeContext?: ContentWriteContext
 ) {
-  const context = await captureContentWriteContext();
+  const context = writeContext ?? (await captureContentWriteContext());
   const { getMobileContentKit } = await import("./editorKit");
   const catalog = await mobileContentPlugins.prepareEditorContracts(
     getMobileContentKit().extensions
@@ -1418,15 +1424,35 @@ export interface CollaborationResourceContext {
   documentId: string;
 }
 
-export function collabResource<T>(
+export async function collabResource<T>(
   context: CollaborationResourceContext,
   action: "prepare" | "resolve" | "localize" | "flush" | "pending" | "release",
   references: string[] = [],
   required = false
 ): Promise<T> {
-  return trackedInvoke<T>("collab_resource", {
-    payload: { ...context, action, references, required },
+  const writeContext =
+    action === "prepare" && references.some(reference => reference.startsWith("tau-resource:"))
+      ? await captureContentWriteContext()
+      : undefined;
+  if (writeContext) assertContentWriteContext(writeContext);
+  const result = await trackedInvoke<T>("collab_resource", {
+    payload: {
+      ...context,
+      action,
+      references,
+      required,
+      ...(writeContext
+        ? {
+            resourceScope: {
+              expectedDatabaseName: writeContext.database,
+              expectedGeneration: writeContext.generation,
+            },
+          }
+        : {}),
+    },
   });
+  if (writeContext) assertContentWriteContext(writeContext);
+  return result;
 }
 
 export function collabBindContent(params: {
@@ -1691,13 +1717,70 @@ export async function collabProjectContent(params: {
   content: unknown[];
   count: number;
 }) {
+  const plugin = params.plugin && { ...params.plugin };
+  const context = plugin ? undefined : await captureContentWriteContext();
+  const version = plugin ? databaseReplacementState(plugin.database).version : undefined;
+  const check = () => {
+    if (context) assertContentWriteContext(context);
+    if (plugin) {
+      const state = databaseReplacementState(plugin.database);
+      if (state.active || state.version !== version)
+        throw new Error("DATABASE_REPLACED: 共享投影资料库已变化");
+    }
+  };
+  if (!params.contracts && (plugin || params.expectedSourceId))
+    throw new Error("共享投影缺少正文契约，原会话保留");
+  let prepared: {
+    content: readonly unknown[];
+    contracts: ContentContractDictionary;
+    resourceScope?: {
+      expectedDatabaseName: string;
+      expectedGeneration: string;
+      expectedSourceId?: string;
+    };
+  };
+  if (params.contracts) {
+    const { prepareLibraryContentResources } = await import("./library-content-resources");
+    prepared = await prepareLibraryContentResources(
+      params.content as import("@tau/collaboration").ContentNode[],
+      params.contracts,
+      {
+        prepare: (reference, field) =>
+          plugin
+            ? trackedInvoke<string>("plugin_library_resource", {
+                token: plugin.token,
+                database: plugin.database,
+                pluginId: plugin.pluginId,
+                reference,
+              })
+            : prepareLibraryResource(context!, params.expectedSourceId, reference, field),
+        check,
+      }
+    );
+  } else prepared = await prepareCreatedContent(params.content, undefined, context);
+  check();
+  const payload = {
+    ...params,
+    ...prepared,
+    ...(plugin ? { plugin } : {}),
+    ...(context
+      ? {
+          resourceScope: {
+            expectedDatabaseName: context.database,
+            expectedGeneration: context.generation,
+            expectedSourceId: params.expectedSourceId,
+          },
+        }
+      : {}),
+    count: mobileContentMetrics.count(prepared.content),
+  };
   const result = await trackedInvoke<{
     projected: boolean;
     changed?: boolean;
     reason?: string;
     revision?: string;
   }>("collab_project_content", {
-    payload: { ...params, count: mobileContentMetrics.count(params.content) },
+    payload,
   });
   if (result.projected && result.changed) publishReminderChange();
   return result;

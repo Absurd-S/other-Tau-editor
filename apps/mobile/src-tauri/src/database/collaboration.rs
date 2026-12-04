@@ -222,6 +222,7 @@ pub struct PluginProjectionOrigin {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectContentPayload {
+    pub resource_scope: Option<crate::library_resources::ResourceScope>,
     pub plugin: Option<PluginProjectionOrigin>,
     pub expected_source_id: Option<String>,
     pub document_id: String,
@@ -280,6 +281,11 @@ pub(super) fn project_content_snapshot(
 ) -> Result<Value, String> {
     let tx = crate::database::capture::transaction(&conn)
         .map_err(|e| db_err("COLLAB_PROJECT_FAILED", "begin transaction", e))?;
+    crate::library_resources::check_write_scope(
+        &tx,
+        database_name,
+        payload.resource_scope.as_ref(),
+    )?;
     if let Some(expected) = &payload.expected_source_id {
         let source: Option<String> = tx
             .query_row(
@@ -402,6 +408,41 @@ mod tests {
                 "SELECT content_id FROM content_pending_releases ORDER BY content_id"
             )),
             expected["pendingRows"]
+        );
+    }
+
+    #[test]
+    fn shared_projection_rejects_replaced_resource_scope_without_mutating_library() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        let generation = schema::database_generation(&db).unwrap();
+        let mut payload:ProjectContentPayload=serde_json::from_value(json!({
+            "resourceScope":{"expectedDatabaseName":"library","expectedGeneration":"replaced-generation"},
+            "documentId":"shared","contentId":7,"content":[],"count":0
+        })).unwrap();
+        assert!(project_content_snapshot(&mut db, "library", &payload, 1)
+            .unwrap_err()
+            .contains("DATABASE_REPLACED"));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM collaboration_bindings", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM contents", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(schema::database_generation(&db).unwrap(), generation);
+        payload.resource_scope.as_mut().unwrap().expected_generation = generation;
+        assert_eq!(
+            project_content_snapshot(&mut db, "library", &payload, 1).unwrap(),
+            json!({"projected":false,"reason":"unbound"})
         );
     }
 

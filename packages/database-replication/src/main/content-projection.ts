@@ -27,6 +27,7 @@ export function contentReplicaProjection(
   }
 ): ReplicaProjector {
   const referenceCount = retainedReferenceCount(db, profile, "contents");
+  const shared = db.prepare("SELECT 1 FROM collaboration_bindings WHERE content_id=?");
   const entities = entityRetentionProjection(db, profile);
   const localPins = db
     .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_assistant_content_pin'")
@@ -155,6 +156,7 @@ export function contentReplicaProjection(
               .prepare("UPDATE contents SET ref_count=? WHERE id=? AND ref_count IS NOT ?")
               .run(references, contentId, references).changes
           ) || changed;
+        if (shared.get(contentId)) continue;
         const row = read.get(contentId) as
           | {
               document_id: string;

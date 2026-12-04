@@ -31,6 +31,7 @@ import { prepareReplicaResourceReference } from "./resource-preparation";
 import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import { HistoryResourceSets } from "./history-resources";
 import { mapContractDocumentResources } from "@tau/collaboration";
+import { replicaFilePreparation } from "./file-source-input";
 import type { LibraryIpcRegistration } from "../../services/library-storage/ipc-router";
 
 type Commands = Omit<typeof localContentCommands, "openContent">;
@@ -360,6 +361,7 @@ export function registerContentIpc(
         reference =>
           reference.startsWith(ASSET_PREFIX) ||
           reference.startsWith(LOCAL_ASSET_PREFIX) ||
+          reference.startsWith(RESOURCE_REFERENCE_PREFIX) ||
           (!isSafeResource(reference) && !reference.startsWith("data:"))
       );
       candidate.destroy();
@@ -379,6 +381,19 @@ export function registerContentIpc(
             contracts
           )
         : value;
+      const sourceBinding = source?.info.source;
+      const sourceDatabase =
+        sourceBinding && databaseModule.getDatabase(sourceBinding.databaseName);
+      const checkSource = () => {
+        if (
+          context.views.get(viewId) !== view ||
+          context.findSession(target.info.id) !== target ||
+          (source && context.findSession(source.info.id) !== source) ||
+          source?.info.source !== sourceBinding ||
+          target.info.frozen
+        )
+          throw new Error("粘贴来源或目标已变化");
+      };
       const prepared =
         target.info.mode === "local"
           ? await context.assets.prepareLocalDocument(target.info.id, localized, contracts)
@@ -387,7 +402,14 @@ export function registerContentIpc(
               target.info.id,
               target.info.id,
               localized,
-              contracts
+              contracts,
+              sourceDatabase
+                ? (reference, maximumBytes) =>
+                    replicaFilePreparation(sourceDatabase, checkSource).read(
+                      reference,
+                      maximumBytes
+                    )
+                : undefined
             );
       if (
         context.views.get(viewId) !== view ||

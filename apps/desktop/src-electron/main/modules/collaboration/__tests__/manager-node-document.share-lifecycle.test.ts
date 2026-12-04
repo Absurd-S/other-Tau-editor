@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { host, resetAfterEach } from "./manager-node-document.mocks";
+import { host, cleanup, resetAfterEach } from "./manager-node-document.mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { NodeTree, readNodeDocument, type DocumentStateResponse } from "@tau/collaboration";
@@ -10,6 +10,10 @@ import { ContentDocumentTable } from "../../tables/content-document";
 import { contentSession } from "../content-sessions";
 import { restartHandoffRuntime, setup } from "./manager-node-document.helpers";
 import { must } from "../../../test-support";
+import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import { ReplicaResourceFiles } from "../../database-replication/resource-files";
 
 afterEach(resetAfterEach);
 
@@ -506,4 +510,240 @@ it("解绑事务回滚保留绑定，重试同一关闭结果不重复推进发�
   expect(localStore.get(`demoting:${localId}`, null)).toBeNull();
   expect(store.get("generation:library:7", 0)).toBe(1);
   expect(closeRequests.mock.calls.filter(([, path]) => path.endsWith("/close"))).toHaveLength(1);
+});
+
+it("自动同步库结束外部共享后沿原正文基线继续发布，活动共享期间原队列保留", async () => {
+  const { ReplicaStore } = await import("@tau/database-replication/store");
+  const { ReplicaDriver } = await import("../../database-replication/driver");
+  const { managedReplicaDatabase } = await import("../../database-replication/managed");
+  const { noteValidationPolicies } = await import("../../database-replication/content-validation");
+  const { readReplicationCatalog } = await import("@tau/database-replication/catalog");
+  const { mainReplicaStoreOptions } = await import("@tau/database-replication/main/storage");
+  const { contentReplicaProjection } =
+    await import("../../database-replication/content-projection");
+  const { desktopReplicaCodecs } = await import("../../database-replication/codecs");
+  const { ContentDocumentStateTable } = await import("../../tables/content-document-state");
+  const { collaborationBindingReplicationPolicy, whiteboardPageReplicationPolicy } =
+    await import("@tau/db-schema/schema/main/10_core.replication");
+  const { default: projectRules } =
+    await import("@tau/db-schema/schema/main/30_project.replication");
+  let replica: Awaited<ReturnType<typeof ReplicaStore.open>> | undefined;
+  const originalBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOyoAAAAASUVORK5CYII=",
+    "base64"
+  );
+  const objects = new Map<string, Uint8Array>();
+  const provider = {
+    get: async (name: string) => objects.get(name),
+    putImmutable: async (name: string, bytes: Uint8Array) => {
+      objects.set(name, bytes.slice());
+    },
+    list: async (prefix: string) => ({
+      names: [...objects.keys()].filter(name => name.startsWith(prefix)),
+    }),
+  };
+  let replicaPolicies: Record<string, import("@tau/db-schema/replication").TablePolicy> = {};
+  host.replicaTables.add("content_document_states");
+  const original = await setup(false, ["正文"], undefined, async database => {
+    const image = await prepareContentContract("tau.image", {
+      type: "image",
+      dataVersion: 1,
+      kind: "block",
+      isVoid: true,
+      resources: [{ path: "url", kind: "image" }],
+    });
+    const file = join(host.dir, "resources", "shared.png");
+    mkdirSync(join(host.dir, "resources"), { recursive: true });
+    writeFileSync(file, originalBytes);
+    const original = ContentDocumentTable.read(database, 7);
+    if (!original) throw new Error("原正文缺失");
+    ContentDocumentTable.commit(
+      database,
+      7,
+      {
+        ...original,
+        contracts: { ...original.contracts, [image.id]: image.contract },
+        content: [
+          ...original.content,
+          {
+            type: "image",
+            collabId: "shared-image",
+            tauContract: image.id,
+            url: file,
+            children: [{ text: "" }],
+          },
+        ],
+      },
+      { installDocument: true, count: 2, expectedRevision: original.revision }
+    );
+    const policies = noteValidationPolicies(readReplicationCatalog(database), false, true);
+    policies.collaboration_bindings = collaborationBindingReplicationPolicy;
+    policies.project_item = projectRules.project_item.policy;
+    policies.white_board_contents = whiteboardPageReplicationPolicy;
+    replicaPolicies = policies;
+    replica = await ReplicaStore.open(
+      new ReplicaDriver({}, database),
+      { source: "shared-main", epoch: "epoch", actor: "owner" },
+      policies,
+      undefined,
+      undefined,
+      desktopReplicaCodecs,
+      mainReplicaStoreOptions(policies, {
+        content: contentReplicaProjection,
+        readContentCheckpoint: (db, id) => ContentDocumentStateTable.read(db, id),
+      })
+    );
+    replica.reconcile();
+    host.resources.set(
+      "library",
+      new ReplicaResourceFiles(replica, join(host.dir, "replica-resources"), provider)
+    );
+    return { database: managedReplicaDatabase(replica), dispose: () => replica?.close() };
+  });
+  const store = replica;
+  if (!store) throw new Error("复制宿主未启动");
+  vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const response = await original.server.app.inject({
+      method: request.method as "GET" | "POST",
+      url: new URL(request.url).pathname,
+      headers: Object.fromEntries(request.headers),
+      ...(request.method === "GET" ? {} : { payload: Buffer.from(await request.arrayBuffer()) }),
+    });
+    return new Response(new Uint8Array(response.rawPayload), {
+      status: response.statusCode,
+      headers: response.headers as Record<string, string>,
+    });
+  });
+  await original.local.prepareContent({ db: original.db, name: "library" }, 7);
+  const before = ContentDocumentStateTable.read(original.db, 7);
+  if (!before) throw new Error("原正文基线缺失");
+  const baseline = ContentDocumentStateTable.restore(before);
+  let identity;
+  try {
+    identity = baseline.getMap("meta").toJSON();
+  } finally {
+    baseline.destroy();
+  }
+  const { default: Database } = await import("better-sqlite3");
+  const { default: schema } = await import("@tau/db-schema/schema/main.sql?raw");
+  const raw = new Database(":memory:");
+  raw.exec(schema);
+  const receiver = await ReplicaStore.open(
+    new ReplicaDriver({}, raw),
+    { source: "shared-main", epoch: "epoch", actor: "receiver" },
+    replicaPolicies,
+    store.checkpoint(),
+    undefined,
+    desktopReplicaCodecs,
+    mainReplicaStoreOptions(replicaPolicies, { content: contentReplicaProjection })
+  );
+  cleanup.push(() => receiver.close());
+  const frames = store.frames();
+  const shared = await original.runtime.createContent(original.event, 7),
+    session = original.runtime.content.sessions.get(shared.documentId);
+  if (!session) throw new Error("共享会话缺失");
+  const sharedImage = String(readNodeDocument(session.doc).content[1]?.url);
+  expect(sharedImage).toMatch(/^tau-collab-asset:/);
+  const serverImage = await original.server.app.inject({
+    method: "GET",
+    url: `/v1/documents/${shared.documentId}/assets/${sharedImage.slice("tau-collab-asset:".length)}`,
+    headers: { authorization: `Bearer ${original.owner.id}:${original.owner.secret}` },
+  });
+  expect(serverImage.statusCode).toBe(200);
+  expect(serverImage.rawPayload).toEqual(originalBytes);
+  expect(store.frames()).toEqual(frames);
+  expect(original.db.prepare("SELECT count(*) FROM collaboration_bindings").pluck().get()).toBe(1);
+  const originalBinding = original.db.prepare("SELECT * FROM collaboration_bindings").get();
+  const facts = store.logicalRows();
+  expect(() =>
+    original.db
+      .prepare("UPDATE collaboration_bindings SET server_url=?")
+      .run("http://local-user:local-secret@example.invalid")
+  ).toThrow();
+  expect(original.db.prepare("SELECT * FROM collaboration_bindings").get()).toEqual(
+    originalBinding
+  );
+  expect(store.logicalRows()).toEqual(facts);
+
+  const remote = original.server.store.loadDocument(shared.documentId),
+    current = original.server.store.loadDocument(shared.documentId),
+    tree = new NodeTree(remote);
+  try {
+    const vector = Y.encodeStateVector(remote);
+    tree.insertText(String(tree.read()[0].collabId), 0, "共享增量", null);
+    await original.server.store.appendUpdate(
+      shared.documentId,
+      original.owner.id,
+      Y.encodeStateAsUpdate(remote, vector),
+      current
+    );
+  } finally {
+    tree.dispose();
+    remote.destroy();
+    current.destroy();
+  }
+  await original.runtime.prepareLeave(session);
+  expect(JSON.stringify(ContentDocumentTable.read(original.db, 7)?.content)).toContain(
+    "共享增量正文"
+  );
+  expect(ContentDocumentStateTable.read(original.db, 7)?.hash).toBe(before.hash);
+  expect(store.frames()).toEqual(frames);
+  session.info.leaving = true;
+  await original.runtime.finishLeave(session);
+  expect(session.info.error).toBeUndefined();
+  expect(original.db.prepare("SELECT count(*) FROM collaboration_bindings").pluck().get()).toBe(0);
+  const final = ContentDocumentStateTable.read(original.db, 7);
+  if (!final) throw new Error("结束共享丢失正文基线");
+  const doc = ContentDocumentStateTable.restore(final);
+  try {
+    expect(doc.getMap("meta").toJSON()).toEqual(identity);
+    expect(readNodeDocument(doc).content[0]?.children?.[0]?.text).toBe("共享增量正文");
+  } finally {
+    doc.destroy();
+  }
+  expect(store.backlog()).toEqual({
+    waiting: false,
+    conflict: false,
+    invalid: false,
+    incompatible: false,
+  });
+  expect(store.frames().length).toBeGreaterThan(frames.length);
+  for (const frame of store.frames()) {
+    await receiver.receive(frame);
+    await receiver.receive(frame);
+  }
+  receiver.reconcile();
+  expect(receiver.backlog()).toEqual({
+    waiting: false,
+    conflict: false,
+    invalid: false,
+    incompatible: false,
+  });
+  expect(
+    receiver.driver.db.prepare("SELECT count(*) FROM collaboration_bindings").pluck().get()
+  ).toBe(0n);
+  const receivedId = Number(
+    receiver.driver.db
+      .prepare("SELECT content_id FROM content_documents WHERE document_id=?")
+      .pluck()
+      .get(ContentDocumentTable.read(original.db, 7)?.documentId)
+  );
+  expect(
+    JSON.stringify(ContentDocumentTable.read(managedReplicaDatabase(receiver), receivedId)?.content)
+  ).toContain("共享增量正文");
+  await host.resources.get("library")?.sync();
+  const receiverFiles = new ReplicaResourceFiles(
+    receiver,
+    join(host.dir, "receiver-resources"),
+    provider
+  );
+  await receiverFiles.sync();
+  const reference = String(
+    ContentDocumentTable.read(managedReplicaDatabase(receiver), receivedId)?.content[1]?.url
+  );
+  expect(reference).toMatch(/^tau-resource:/);
+  const receivedPath = await receiverFiles.resolve(reference);
+  if (!receivedPath) throw new Error("共享结束后的附件原件缺失");
+  expect(readFileSync(receivedPath)).toEqual(originalBytes);
 });

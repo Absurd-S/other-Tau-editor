@@ -1,3 +1,8 @@
+import { reconcileContentProjection } from "@tau/editor-collab";
+import { canonicalContractJson } from "@tau/db-schema/content-contracts";
+import { replicaDatabaseProfile } from "../database-replication/managed";
+import { prepareReplicaContentInput } from "../content-runtime/resource-input";
+import type { ContentNode } from "@tau/collaboration";
 import * as Y from "yjs";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -134,31 +139,63 @@ export async function demoteSession(manager: CollaborationManager, session: Runt
       readNodeDocument(session.doc),
       contracts
     );
-    const baselineId = randomUUID(),
-      epoch = Number(session.doc.getMap("meta").get("epoch")) + 1;
-    const doc = await createNodeDocument(
-      { documentId: nextId, baselineId, epoch },
-      await manager.assets.prepareLocalDocument(nextId, value, contracts),
-      contracts,
-      { allowLocalResources: true }
+    const replicated = replicaDatabaseProfile(db)?.tables.some(
+      table => table.name === "content_document_states"
     );
+    const canonical = replicated ? ContentDocumentStateTable.read(db, source.contentId) : undefined;
+    if (replicated && !canonical) throw new Error("自动同步正文原基线尚未准备，共享与队列保留");
+    const prepared = replicated
+      ? await prepareReplicaContentInput(db, {
+          content: value.content as import("slate").Descendant[],
+          contracts,
+        })
+      : { content: value.content, contracts };
+    const content = prepared.content as ContentNode[],
+      finalContracts = prepared.contracts ?? contracts;
+    const doc = canonical
+      ? await reconcileContentProjection(canonical, {
+          revision: createHash("sha256")
+            .update(
+              canonicalContractJson([
+                content,
+                finalContracts,
+                session.doc.getText("title").toString(),
+              ])
+            )
+            .digest("hex"),
+          content,
+          contracts: finalContracts,
+          title: session.doc.getText("title").toString(),
+        })
+      : await createNodeDocument(
+          {
+            documentId: nextId,
+            baselineId: randomUUID(),
+            epoch: Number(session.doc.getMap("meta").get("epoch")) + 1,
+          },
+          await manager.assets.prepareLocalDocument(nextId, { ...value, content }, finalContracts),
+          finalContracts,
+          { allowLocalResources: true }
+        );
     try {
       if (!db.open || databaseModule.getDatabase(source.databaseName) !== db)
         throw new Error("资料库已切换，请在原资料库重试");
       db.transaction(() => {
         if (
           !bindingMatches(db, source, previousId, serverUrl) ||
-          ContentIdentityTable.library(db)?.sourceId !== librarySourceId
+          ContentIdentityTable.library(db)?.sourceId !== librarySourceId ||
+          (canonical &&
+            ContentDocumentStateTable.read(db, source.contentId)?.hash !== canonical.hash)
         )
           throw new Error("正文绑定或资料库来源已变化");
         const committed = ContentDocumentTable.commit(
           db,
           source.contentId,
-          { documentId: stored.documentId, contracts, content: value.content },
+          { documentId: stored.documentId, contracts: finalContracts, content },
           {
             installDocument: true,
             expectedRevision,
-            count: getContentLength(value.content as import("slate").Descendant[]),
+            count: getContentLength(content as import("slate").Descendant[]),
           }
         );
         ContentDocumentStateTable.commit(
