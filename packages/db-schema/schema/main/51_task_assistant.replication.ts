@@ -5,9 +5,30 @@ export default {
     policy: { scope: "local" },
   },
   task_assistant_operation: {
-    pending: [
-      "请求／快照／结果含任务出生引用和完整SQLite原行，运行中恢复执行权须留来源；跨端历史材料、幂等与安全撤销尚未分型，不能直接复制整行恢复",
-    ],
+    policy: {
+      identity: "natural",
+      codecs: { execution_origin: "execution-origin@1" },
+      atomicGroups: [
+        [
+          "batch_id",
+          "request_id",
+          "execution_origin",
+          "tool_name",
+          "request_hash",
+          "request_json",
+          "conversation_key",
+          "status",
+          "phase",
+          "before_json",
+          "after_json",
+          "result_json",
+          "error_json",
+          "create_time",
+          "update_time",
+          "undo_until",
+        ],
+      ],
+    },
   },
   doc_task_calendar_link: {
     pending: ["正文任务／系列出生证据、规范日程权威与全部日程生产者尚未统一"],

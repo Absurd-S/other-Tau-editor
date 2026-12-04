@@ -43,6 +43,14 @@ pub(crate) fn prepare_registration(
         );
     }
     tx.execute("INSERT INTO schema_meta(key,value,updated_at) VALUES('replica_registration_generation',?1,0) ON CONFLICT(key) DO NOTHING", [generation]).map_err(|e| e.to_string())?;
+    let assistant_origin_column: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_assistant_operation') WHERE name='execution_origin')", [], |row|row.get(0)).map_err(|e|e.to_string())?;
+    if assistant_origin_column && !replica_material(&tx, &table_names(&tx)?)? {
+        tx.execute(
+            "UPDATE task_assistant_operation SET execution_origin='legacy:'||?1 WHERE execution_origin=''",
+            [generation],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
     observe(db, generation)
 }
@@ -159,6 +167,45 @@ fn catalog(db: &Connection) -> rusqlite::Result<Vec<Value>> {
     Ok(result)
 }
 
+fn table_names(db: &Connection) -> Result<BTreeSet<String>, String> {
+    let mut names = db
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table'")
+        .map_err(|e| e.to_string())?;
+    let tables = names
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()
+        .map_err(|e| e.to_string())?;
+    Ok(tables)
+}
+fn replica_material(db: &Connection, tables: &BTreeSet<String>) -> Result<bool, String> {
+    let mut has_replica_material = false;
+    for name in super::capture_exchange::METADATA.iter().copied().chain([
+        "replica_install_context",
+        "replica_capture_state",
+        "replica_capture_batches",
+        "replica_capture_parts",
+    ]) {
+        if !tables.contains(name) {
+            continue;
+        }
+        let predicate = if name == "replica_install_context" {
+            " WHERE id<>'main' OR active<>0"
+        } else {
+            ""
+        };
+        let occupied: bool = db
+            .query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {}{predicate})", quoted(name)),
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        has_replica_material |= occupied;
+    }
+    Ok(has_replica_material)
+}
+
 /** 普通开库只观察身份、结构与材料占用，不导出用户行或重置旧队列。 */
 pub(crate) fn observe(
     db: &Connection,
@@ -189,14 +236,7 @@ pub(crate) fn observe(
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|value| *value > 0)
         .ok_or("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 主库结构标记须显式升级，原材料保留")?;
-    let mut names = tx
-        .prepare("SELECT name FROM sqlite_schema WHERE type='table'")
-        .map_err(|e| e.to_string())?;
-    let tables = names
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()
-        .map_err(|e| e.to_string())?;
+    let tables = table_names(&tx)?;
     let source_id = if tables.contains("library_identity") {
         tx.query_row(
             "SELECT source_id FROM library_identity WHERE id=1",
@@ -208,30 +248,7 @@ pub(crate) fn observe(
     } else {
         None
     };
-    let mut has_replica_material = false;
-    for name in super::capture_exchange::METADATA.iter().copied().chain([
-        "replica_install_context",
-        "replica_capture_state",
-        "replica_capture_batches",
-        "replica_capture_parts",
-    ]) {
-        if !tables.contains(name) {
-            continue;
-        }
-        let predicate = if name == "replica_install_context" {
-            " WHERE id<>'main' OR active<>0"
-        } else {
-            ""
-        };
-        let occupied: bool = tx
-            .query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM {}{predicate})", quoted(name)),
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        has_replica_material |= occupied;
-    }
+    let has_replica_material = replica_material(&tx, &tables)?;
     let state = if tables.contains("replica_state") {
         tx.query_row("SELECT source_id,epoch,actor_id,profile_hash FROM replica_state WHERE id='main'", [], |row| {
             Ok(json!({"sourceId": row.get::<_, String>(0)?, "epoch": row.get::<_, String>(1)?, "actor": row.get::<_, String>(2)?, "profileHash": row.get::<_, String>(3)?}))
@@ -1184,5 +1201,60 @@ mod tests {
         assert!(assert_legacy_sync(&root, "data.db").is_err());
         drop(db);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn assistant_origin_claim_is_atomic_and_does_not_claim_unconfirmed_legacy_material() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        db.execute_batch("INSERT INTO schema_meta VALUES('local_generation','original-generation',1);INSERT INTO schema_meta VALUES('main_schema_version','40',1);INSERT INTO task_assistant_operation(id,batch_id,request_id,tool_name,request_hash,status,phase,create_time,update_time,undo_until)VALUES('legacy','b','legacy-request','create_todo','hash','pending','prepared',1,1,2);CREATE TEMP TRIGGER reject_assistant_claim BEFORE UPDATE ON task_assistant_operation BEGIN SELECT RAISE(ABORT,'assistant-claim-failure');END;").unwrap();
+        assert!(prepare_registration(&db, "original-generation")
+            .err()
+            .unwrap()
+            .contains("assistant-claim-failure"));
+        assert_eq!(
+            db.query_row(
+                "SELECT execution_origin FROM task_assistant_operation",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            ""
+        );
+        assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key='replica_registration_generation')",[],|row|row.get::<_,bool>(0)).unwrap());
+        db.execute_batch("DROP TRIGGER reject_assistant_claim")
+            .unwrap();
+        prepare_registration(&db, "original-generation").unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT execution_origin FROM task_assistant_operation",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "legacy:original-generation"
+        );
+        db.execute_batch("INSERT INTO replica_inbox VALUES('unconfirmed',x'00FF80',NULL,'received',NULL);INSERT INTO task_assistant_operation(id,batch_id,request_id,tool_name,request_hash,status,phase,create_time,update_time,undo_until)VALUES('unknown-legacy','b','unknown-request','create_todo','hash','pending','prepared',1,1,2)").unwrap();
+        prepare_registration(&db, "original-generation").unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT execution_origin FROM task_assistant_operation WHERE id='unknown-legacy'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            ""
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT payload FROM replica_inbox WHERE encoding_id='unconfirmed'",
+                [],
+                |row| row.get::<_, Vec<u8>>(0)
+            )
+            .unwrap(),
+            vec![0, 255, 128]
+        );
     }
 }

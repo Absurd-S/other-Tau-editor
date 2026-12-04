@@ -1293,3 +1293,40 @@ it("opens a library predating import provenance without rewriting its bodies and
   db.exec("DELETE FROM articles WHERE id=21; DELETE FROM contents WHERE id=17");
   expect(db.prepare("SELECT content_id FROM content_import_origins").all()).toEqual([]);
 });
+
+it("旧助理执行表升级保全原 SQL 字节与未确认队列，失败回滚后可原处重试", () => {
+  db.exec(currentSchema);
+  db.exec(`DROP TABLE task_assistant_operation;
+    CREATE TABLE task_assistant_operation(
+      id TEXT PRIMARY KEY NOT NULL,batch_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE,
+      tool_name TEXT NOT NULL,request_hash TEXT NOT NULL,request_json TEXT,conversation_key TEXT,
+      status TEXT NOT NULL,phase TEXT NOT NULL,before_json TEXT,after_json TEXT,result_json TEXT,error_json TEXT,
+      create_time INTEGER NOT NULL,update_time INTEGER NOT NULL,undo_until INTEGER NOT NULL);
+    INSERT INTO task_assistant_operation VALUES('original','batch','request','create_todo','hash',CAST(x'00FF80' AS TEXT),NULL,'pending','prepared','original-before','original-after','original-result',NULL,9007199254740993,2,3);
+    INSERT INTO replica_inbox VALUES('assistant-queued',x'00FF80',NULL,'received',NULL);
+    CREATE TRIGGER reject_assistant_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'assistant-upgrade-failure');END;`);
+  const sql =
+    "SELECT id,batch_id,request_id,tool_name,request_hash,CAST(request_json AS BLOB) request_json,conversation_key,status,phase,before_json,after_json,result_json,error_json,create_time,update_time,undo_until FROM task_assistant_operation";
+  const original = db.prepare(sql).safeIntegers(true).all(),
+    queue = db.prepare("SELECT * FROM replica_inbox").all();
+  expect(() => ensureMainSchema(db)).toThrow("assistant-upgrade-failure");
+  expect(db.prepare(sql).safeIntegers(true).all()).toEqual(original);
+  expect(
+    (db.pragma("table_info(task_assistant_operation)") as { name: string }[]).some(
+      column => column.name === "execution_origin"
+    )
+  ).toBe(false);
+  expect(db.prepare("SELECT * FROM replica_inbox").all()).toEqual(queue);
+  db.exec("DROP TRIGGER reject_assistant_upgrade");
+  ensureMainSchema(db);
+  expect(db.prepare(sql).safeIntegers(true).all()).toEqual(original);
+  expect(db.prepare("SELECT execution_origin FROM task_assistant_operation").pluck().get()).toBe(
+    ""
+  );
+  expect(db.prepare("SELECT * FROM replica_inbox").all()).toEqual(queue);
+  expect(
+    db.prepare("SELECT name FROM sqlite_schema WHERE name='task_assistant_operation_legacy'").get()
+  ).toBeUndefined();
+  ensureMainSchema(db);
+  expect(db.prepare(sql).safeIntegers(true).all()).toEqual(original);
+});

@@ -1,3 +1,4 @@
+import { prepareAssistantOrigin } from "./ownership";
 import { assertPluginTaskVisible } from "./document-access";
 import { requireCalendar, requireGroup } from "./directory-access";
 import { replayPluginCreate, savePluginCreate } from "./create-receipts";
@@ -111,6 +112,7 @@ interface OperationRow {
   id: string;
   batch_id: string;
   request_id: string;
+  execution_origin: string;
   tool_name: TaskWriteName;
   request_hash: string;
   request_json: string;
@@ -141,7 +143,13 @@ export function taskError(error: unknown) {
 }
 
 export class TaskAssistantEngine {
-  constructor(readonly db: Database.Database) {}
+  readonly origin: string;
+  constructor(
+    readonly db: Database.Database,
+    origin?: string
+  ) {
+    this.origin = prepareAssistantOrigin(db, origin);
+  }
 
   private taskIds(input: TaskInput): number[] {
     if (input.taskRef?.kind !== "todo") return [];
@@ -184,8 +192,8 @@ export class TaskAssistantEngine {
     this.db
       .prepare(
         `INSERT INTO task_assistant_operation
-      (id,batch_id,request_id,tool_name,request_hash,request_json,conversation_key,status,phase,create_time,update_time,undo_until)
-      VALUES (?,?,?,?,?,?,?,'pending','prepared',?,?,?)`
+      (id,batch_id,request_id,tool_name,request_hash,request_json,conversation_key,status,phase,create_time,update_time,undo_until,execution_origin)
+      VALUES (?,?,?,?,?,?,?,'pending','prepared',?,?,?,?)`
       )
       .run(
         operationId,
@@ -199,7 +207,8 @@ export class TaskAssistantEngine {
         conversationKey ?? null,
         now,
         now,
-        now + RETENTION
+        now + RETENTION,
+        this.origin
       );
   }
   private save(
@@ -242,6 +251,7 @@ export class TaskAssistantEngine {
       ...((row.status === "succeeded" ||
         (row.status === "pending" && row.phase === "content-applied")) &&
       row.tool_name !== "undo_task_operation" &&
+      row.execution_origin === this.origin &&
       row.undo_until > Date.now()
         ? { undoableUntil: row.undo_until }
         : {}),
@@ -275,9 +285,17 @@ export class TaskAssistantEngine {
           ? replayPluginCreate(this.db, owner, input.requestId, input.requestHash ?? hash)
           : null;
       if (replay) return replay;
+      if (
+        this.db
+          .prepare(
+            "SELECT 1 FROM task_assistant_operation WHERE (execution_origin='' OR execution_origin LIKE 'legacy:%') AND request_id=?"
+          )
+          .get(owner ? revision([owner, input.requestId]) : input.requestId)
+      )
+        fail("READ_ONLY", "旧操作缺少本机执行归属，原材料保留，请先完成来源迁移");
       const previous = this.db
-        .prepare("SELECT * FROM task_assistant_operation WHERE request_id=?")
-        .get(owner ? revision([owner, input.requestId]) : input.requestId) as
+        .prepare("SELECT * FROM task_assistant_operation WHERE request_id=? AND execution_origin=?")
+        .get(owner ? revision([owner, input.requestId]) : input.requestId, this.origin) as
         | OperationRow
         | undefined;
       if (previous) {
@@ -449,11 +467,14 @@ export class TaskAssistantEngine {
         operationId &&
         !row &&
         !this.db
-          .prepare("SELECT 1 FROM task_assistant_operation WHERE request_id=?")
+          .prepare(
+            "SELECT 1 FROM task_assistant_operation WHERE request_id=? AND execution_origin=?"
+          )
           .get(
             conversationKey?.startsWith("plugin:")
               ? revision([conversationKey.slice(7), input.requestId])
-              : input.requestId
+              : input.requestId,
+            this.origin
           )
       ) {
         const failedId = operationId;
@@ -568,6 +589,8 @@ export class TaskAssistantEngine {
   }
 
   recover(row: OperationRow) {
+    if (row.execution_origin !== this.origin)
+      fail("READ_ONLY", "该操作属于另一设备，仅保留历史，不执行恢复");
     if (row.status !== "pending" || !row.before_json || !row.after_json) return;
     const before = parseState(row.before_json),
       intended = parseState(row.after_json);
@@ -607,6 +630,7 @@ export class TaskAssistantEngine {
     const original = this.byId(targetId);
     if (
       !original ||
+      original.execution_origin !== this.origin ||
       !(
         original.status === "succeeded" ||
         (original.status === "pending" && original.phase === "content-applied")
@@ -669,6 +693,7 @@ export class TaskAssistantEngine {
     const original = this.byId(targetId);
     if (
       !original ||
+      original.execution_origin !== this.origin ||
       !(
         original.status === "succeeded" ||
         (original.status === "pending" && original.phase === "content-applied")
@@ -691,9 +716,9 @@ export class TaskAssistantEngine {
   recoverPending() {
     const rows = this.db
       .prepare(
-        "SELECT * FROM task_assistant_operation WHERE status='pending' ORDER BY update_time,id LIMIT 50"
+        "SELECT * FROM task_assistant_operation WHERE status='pending' AND execution_origin=? ORDER BY update_time,id LIMIT 50"
       )
-      .all() as OperationRow[];
+      .all(this.origin) as OperationRow[];
     for (const row of rows) {
       try {
         this.recover(row);
@@ -723,17 +748,15 @@ export class TaskAssistantEngine {
   prune() {
     const rows = this.db
       .prepare(
-        "SELECT id FROM task_assistant_operation WHERE undo_until<? AND before_json IS NOT NULL AND status<>'pending' LIMIT 50"
+        "SELECT id FROM task_assistant_operation WHERE undo_until<? AND before_json IS NOT NULL AND status<>'pending' AND phase<>'expired' AND execution_origin=? LIMIT 50"
       )
-      .all(Date.now()) as { id: string }[];
+      .all(Date.now(), this.origin) as { id: string }[];
     for (const row of rows)
       this.db.transaction(() => {
         releasePins(this.db, row.id);
         this.db
-          .prepare(
-            "UPDATE task_assistant_operation SET before_json=NULL,after_json=NULL,request_json=NULL WHERE id=?"
-          )
-          .run(row.id);
+          .prepare("UPDATE task_assistant_operation SET phase='expired',update_time=? WHERE id=?")
+          .run(Date.now(), row.id);
       })();
   }
 }

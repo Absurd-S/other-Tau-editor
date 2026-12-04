@@ -639,6 +639,20 @@ fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> R
         }
         super::contract_storage::upgrade(&tx)?;
         crate::history_payload::upgrade(&tx)?;
+        let assistant_columns = tx
+            .prepare("PRAGMA table_info(task_assistant_operation)")
+            .map_err(|e| e.to_string())?
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let assistant_upgrade = !assistant_columns.is_empty()
+            && !assistant_columns
+                .iter()
+                .any(|name| name == "execution_origin");
+        if assistant_upgrade {
+            tx.execute_batch("DROP INDEX IF EXISTS idx_task_assistant_batch;DROP INDEX IF EXISTS idx_task_assistant_status;DROP INDEX IF EXISTS idx_task_assistant_expiry;ALTER TABLE task_assistant_operation RENAME TO task_assistant_operation_legacy").map_err(|e|e.to_string())?;
+        }
         tx.execute_batch("DROP VIEW IF EXISTS document_task_invalid_parts")
             .map_err(|e| e.to_string())?;
         tx.execute_batch(if replica_generation.is_some() {
@@ -647,6 +661,12 @@ fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> R
             MAIN_SCHEMA_SQL
         })
         .map_err(|e| format!("DB_SCHEMA_MIGRATION_FAILED: Failed to apply main schema: {e}"))?;
+        if assistant_upgrade {
+            tx.execute_batch(include_str!(
+                "../../../../../packages/db-schema/src/task-assistant/upgrade.sql"
+            ))
+            .map_err(|e| e.to_string())?;
+        }
         calendar_records::bootstrap(&tx, calendar_bootstrap, now_millis())?;
         tx.execute_batch("UPDATE content_documents SET state_established=1 WHERE state_established=0
             AND EXISTS(SELECT 1 FROM content_document_states s WHERE s.content_id=content_documents.content_id)").map_err(|e|e.to_string())?;

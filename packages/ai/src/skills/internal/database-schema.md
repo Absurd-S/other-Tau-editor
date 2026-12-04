@@ -178,13 +178,14 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `task_assistant_operation`
 
-助理业务操作的执行回执与撤销材料；不要将快照列整列返回模型。
+助理业务操作的执行回执与撤销材料；来源与请求构成唯一身份，恢复和撤销只由来源设备执行。快照保留原始编号作为历史证据，不直接作为另一设备的恢复输入；不要将快照列整列返回模型。
 
 | 字段               | SQLite 定义                                                                |
 | ------------------ | -------------------------------------------------------------------------- |
 | `id`               | `TEXT PRIMARY KEY NOT NULL`                                                |
 | `batch_id`         | `TEXT NOT NULL`                                                            |
-| `request_id`       | `TEXT NOT NULL UNIQUE`                                                     |
+| `request_id`       | `TEXT NOT NULL`                                                            |
+| `execution_origin` | `TEXT NOT NULL DEFAULT ''`                                                 |
 | `tool_name`        | `TEXT NOT NULL`                                                            |
 | `request_hash`     | `TEXT NOT NULL`                                                            |
 | `request_json`     | `TEXT`                                                                     |

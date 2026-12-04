@@ -553,6 +553,22 @@ function prepareChatOwnerSql(values: readonly SqlValue[]): readonly SqlValue[] {
   return [sqlValue(canonicalJson({ scope: scope.value, target: address })), sqlValue(null)];
 }
 export const standardReplicaCodecs: ReplicaCodecs = {
+  "execution-origin@1": {
+    fromSql(values) {
+      if (values.length !== 1 || values[0]?.kind !== "text" || !values[0].value)
+        throw new Error("操作缺少明确执行来源，原材料保留");
+      return { kind: "values", values };
+    },
+    toSql(value) {
+      const sql = one(value);
+      if (sql.kind !== "text" || !sql.value) throw new Error("操作执行来源无效");
+      return [sql];
+    },
+    merge(left, right) {
+      if (canonicalJson(left) !== canonicalJson(right)) throw new Error("操作执行来源不可改绑");
+      return left;
+    },
+  },
   "chat-owner@1": {
     ...chatOwnerRegister,
     fromSql: (values, previous, context) =>

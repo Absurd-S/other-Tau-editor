@@ -555,7 +555,19 @@ describe("助理任务业务命令", () => {
     db.prepare("UPDATE task_assistant_operation SET undo_until=0 WHERE id=?").run(
       result.operationId
     );
+    const raw = db
+      .prepare(
+        "SELECT before_json,after_json,request_json FROM task_assistant_operation WHERE id=?"
+      )
+      .get(result.operationId);
     engine.prune();
+    expect(
+      db
+        .prepare(
+          "SELECT before_json,after_json,request_json FROM task_assistant_operation WHERE id=?"
+        )
+        .get(result.operationId)
+    ).toEqual(raw);
     expect(ContentTable.getContentById(db, contentId)).toBeNull();
     expect(
       db
@@ -946,5 +958,38 @@ describe("助理任务业务命令", () => {
     );
     expect(changed.status).toBe("succeeded");
     expect((changed.result as AssistantTask).groupId).toBe(other.id);
+  });
+  it("旧执行材料只标记历史来源，未知未确认材料保留且不重新执行", () => {
+    db.exec(
+      "INSERT INTO task_assistant_operation(id,batch_id,request_id,tool_name,request_hash,status,phase,create_time,update_time,undo_until)VALUES('legacy','b','legacy-request','create_todo','hash','pending','prepared',1,1,2)"
+    );
+    const source = new TaskAssistantEngine(db);
+    expect(
+      db
+        .prepare("SELECT execution_origin FROM task_assistant_operation WHERE id='legacy'")
+        .pluck()
+        .get()
+    ).toBe(`legacy:${source.origin}`);
+    db.exec(
+      "INSERT INTO replica_inbox VALUES('unconfirmed',x'00FF80',NULL,'received',NULL);INSERT INTO task_assistant_operation(id,batch_id,request_id,tool_name,request_hash,status,phase,create_time,update_time,undo_until)VALUES('unknown-legacy','b','unknown-request','create_todo','hash','pending','prepared',1,1,2)"
+    );
+    expect(
+      source.execute("create_todo", { requestId: "legacy-request", title: "不能接管旧执行" }, "b")
+    ).toMatchObject({ status: "failed", error: { code: "READ_ONLY" } });
+    const queue = db.prepare("SELECT * FROM replica_inbox").all();
+    const resumed = new TaskAssistantEngine(db);
+    expect(
+      db
+        .prepare("SELECT execution_origin FROM task_assistant_operation WHERE id='unknown-legacy'")
+        .pluck()
+        .get()
+    ).toBe("");
+    expect(
+      resumed.execute("create_todo", { requestId: "unknown-request", title: "不得重新执行" }, "b")
+    ).toMatchObject({ status: "failed", error: { code: "READ_ONLY" } });
+    expect(db.prepare("SELECT * FROM replica_inbox").all()).toEqual(queue);
+    expect(
+      db.prepare("SELECT title FROM todo_item WHERE title='不得重新执行'").get()
+    ).toBeUndefined();
   });
 });

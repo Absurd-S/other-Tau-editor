@@ -1829,3 +1829,85 @@ it("助理本机撤销持有进入共同正文投影，其他设备不取得执�
   expect(ContentTable.getContentById(left.db, body.contentId)?.refCount).toBe(0);
   expect(stored(left, body.contentId).content).toEqual(source.content);
 });
+
+it("助理历史跨端保留原快照与独立请求，另一设备不能恢复或撤销来源执行", async () => {
+  const path = pathFor("assistant-operations"),
+    relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const { default: rules } =
+    await import("@tau/db-schema/schema/main/51_task_assistant.replication");
+  const { TaskAssistantEngine } = await import("../../main/modules/task-assistant/engine");
+  const { queryOperations } = await import("../../main/modules/task-assistant/query");
+  const { default: TodoGroupTable } = await import("../../main/modules/tables/todo-group");
+  const policies = { task_assistant_operation: rules.task_assistant_operation.policy };
+  const left = await peer(path, "left", provider, undefined, false, undefined, policies);
+  TodoGroupTable.ensureSystemGroups(left.db);
+  const right = await peer(
+    path,
+    "right",
+    provider,
+    left.store.checkpoint(),
+    false,
+    undefined,
+    policies
+  );
+  for (const side of [left, right]) await side.sync.start();
+  for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  const owner = new TaskAssistantEngine(left.db, "desktop-execution"),
+    other = new TaskAssistantEngine(right.db, "mobile-execution");
+  const l = owner.execute(
+    "create_todo",
+    { requestId: "shared-request", title: "桌面实际创建" },
+    "batch"
+  );
+  const r = other.execute(
+    "create_todo",
+    { requestId: "shared-request", title: "另一端实际创建" },
+    "batch"
+  );
+  expect([l.status, r.status]).toEqual(["succeeded", "succeeded"]);
+  const raw = left.db
+    .prepare("SELECT * FROM task_assistant_operation WHERE id=?")
+    .get(l.operationId);
+  for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  expect(
+    right.db.prepare("SELECT * FROM task_assistant_operation WHERE id=?").get(l.operationId)
+  ).toEqual(raw);
+  const history = queryOperations(right.db, "right", {}, other.origin).items;
+  expect(history.find(item => item.operationId === l.operationId)).toMatchObject({
+    readOnly: true,
+    undoable: false,
+  });
+  expect(history.find(item => item.operationId === r.operationId)).toMatchObject({
+    readOnly: false,
+    undoable: true,
+  });
+  const tasks = right.db.prepare("SELECT id,title,create_time FROM todo_item ORDER BY id").all();
+  const denied = other.execute(
+    "undo_task_operation",
+    { requestId: "foreign-undo", operationId: l.operationId },
+    "batch"
+  );
+  expect(denied).toMatchObject({ status: "failed", error: { code: "NOT_UNDOABLE" } });
+  expect(right.db.prepare("SELECT id,title,create_time FROM todo_item ORDER BY id").all()).toEqual(
+    tasks
+  );
+  left.db
+    .prepare(
+      "UPDATE task_assistant_operation SET status='pending',phase='prepared',before_json='{invalid-original' WHERE id=?"
+    )
+    .run(l.operationId);
+  for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  const foreign = right.db
+    .prepare("SELECT * FROM task_assistant_operation WHERE id=?")
+    .get(l.operationId) as Parameters<InstanceType<typeof TaskAssistantEngine>["recover"]>[0];
+  other.recoverPending();
+  expect(
+    right.db.prepare("SELECT * FROM task_assistant_operation WHERE id=?").get(l.operationId)
+  ).toEqual(foreign);
+  expect(() => other.recover(foreign)).toThrow("属于另一设备");
+  expect(right.db.prepare("SELECT id,title,create_time FROM todo_item ORDER BY id").all()).toEqual(
+    tasks
+  );
+});

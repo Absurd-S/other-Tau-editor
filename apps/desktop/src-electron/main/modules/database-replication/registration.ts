@@ -1,3 +1,4 @@
+import { prepareAssistantOrigin } from "../task-assistant/ownership";
 import type Database from "better-sqlite3";
 import {
   requireCurrentReplicaRegistration,
@@ -48,6 +49,14 @@ export async function requestDesktopReplicaRegistration(input: {
   };
   const observation = observeMainReplicaRegistration(database, input.generation);
   const policies = (input.policies ?? requireMainReplicationPolicies)(observation.catalog);
+  if (
+    input.enrollment.initialization === "create" &&
+    !observation.hasReplicaMaterial &&
+    policies.task_assistant_operation &&
+    (policies.task_assistant_operation.scope ?? "fact") === "fact"
+  )
+    prepareAssistantOrigin(database, input.generation);
+
   if (
     input.enrollment.initialization === "create" &&
     !observation.hasReplicaMaterial &&

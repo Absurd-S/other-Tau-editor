@@ -1,3 +1,4 @@
+import assistantUpgrade from "@tau/db-schema/src/task-assistant/upgrade.sql?raw";
 import { needsReceiptUpgrade, upgradeCreateReceipts } from "./main-plugin-receipts";
 import { needsHistoryPayloadUpgrade, upgradeHistoryPayload } from "./main-history-payload";
 import DocumentTaskIdentitiesTable from "./tables/document-task-identities";
@@ -326,8 +327,24 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
         db.exec(`DROP TRIGGER IF EXISTS ${trigger}`);
       upgradeContentContractStorage(db);
       upgradeHistoryPayload(db);
+      const assistantColumns = db.pragma("table_info(task_assistant_operation)") as {
+        name: string;
+      }[];
+      const assistantUpgradeNeeded =
+        assistantColumns.length > 0 &&
+        !assistantColumns.some(column => column.name === "execution_origin");
+      if (assistantUpgradeNeeded) {
+        for (const name of [
+          "idx_task_assistant_batch",
+          "idx_task_assistant_status",
+          "idx_task_assistant_expiry",
+        ])
+          db.exec(`DROP INDEX IF EXISTS ${name}`);
+        db.exec("ALTER TABLE task_assistant_operation RENAME TO task_assistant_operation_legacy");
+      }
       db.exec("DROP VIEW IF EXISTS document_task_invalid_parts");
       db.exec(replicaGeneration === undefined ? MAIN_SCHEMA_SQL : REPLICA_SCHEMA_SQL);
+      if (assistantUpgradeNeeded) db.exec(assistantUpgrade);
       bootstrapCalendarRecords(db, calendarRecordsBootstrap);
       db.exec(`UPDATE content_documents SET state_established=1 WHERE state_established=0
         AND EXISTS(SELECT 1 FROM content_document_states s WHERE s.content_id=content_documents.content_id)`);

@@ -230,7 +230,12 @@ class TaskAssistantModule {
             args as Parameters<typeof queryEvents>[2],
             indexDb
           );
-        const result = queryOperations(bound.db, bound.databaseName, args);
+        const result = queryOperations(
+          bound.db,
+          bound.databaseName,
+          args,
+          databaseModule.replicaResourceContext(bound.databaseName).locationId
+        );
         if (indexFailure) result.warnings.push("文档索引尚未就绪，操作回执不受影响");
         return result;
       }
@@ -344,13 +349,10 @@ class TaskAssistantModule {
           );
           check();
         }
-        const result = new TaskAssistantEngine(db).execute(
-          name,
-          item,
-          batchId,
-          conversationKey,
-          preparedContent
-        );
+        const result = new TaskAssistantEngine(
+          db,
+          databaseModule.replicaResourceContext(databaseName).locationId
+        ).execute(name, item, batchId, conversationKey, preparedContent);
         if (result.status === "succeeded" || result.status === "pending") {
           const indexDb = databaseModule.getIndexDatabase(databaseName);
           const contentId =
@@ -378,7 +380,10 @@ class TaskAssistantModule {
         if (!db.open || db.inTransaction) continue;
         try {
           const before = (db.prepare("SELECT total_changes() n").get() as { n: number }).n;
-          const engine = new TaskAssistantEngine(db);
+          const engine = new TaskAssistantEngine(
+            db,
+            databaseModule.replicaResourceContext(name).locationId
+          );
           engine.recoverPending();
           engine.prune();
           const day = localDate(Date.now()),

@@ -1139,11 +1139,12 @@ CREATE TABLE IF NOT EXISTS walk_daily_decks (
         update_time INTEGER NOT NULL
       );
 
--- 助理操作回执与撤销材料；请求身份在当前库内唯一。
+-- 助理操作回执与撤销材料；请求身份在来源设备内唯一，原行快照只由来源设备恢复。
 CREATE TABLE IF NOT EXISTS task_assistant_operation (
   id TEXT PRIMARY KEY NOT NULL,
   batch_id TEXT NOT NULL,
-  request_id TEXT NOT NULL UNIQUE,
+  request_id TEXT NOT NULL,
+  execution_origin TEXT NOT NULL DEFAULT '',
   tool_name TEXT NOT NULL,
   request_hash TEXT NOT NULL,
   request_json TEXT,
@@ -1156,7 +1157,8 @@ CREATE TABLE IF NOT EXISTS task_assistant_operation (
   error_json TEXT,
   create_time INTEGER NOT NULL,
   update_time INTEGER NOT NULL,
-  undo_until INTEGER NOT NULL
+  undo_until INTEGER NOT NULL,
+  UNIQUE(execution_origin, request_id)
 );
 CREATE INDEX IF NOT EXISTS idx_task_assistant_batch ON task_assistant_operation(batch_id, create_time);
 CREATE INDEX IF NOT EXISTS idx_task_assistant_status ON task_assistant_operation(status, update_time);

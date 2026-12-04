@@ -2298,3 +2298,48 @@ fn task_validation_view_upgrade_preserves_body_and_rejects_duplicate_ids() {
         .unwrap();
     assert_eq!(errors, 1);
 }
+
+#[test]
+fn assistant_upgrade_preserves_original_bytes_and_unconfirmed_queue_on_failure_and_retry() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
+    db.execute_batch("DROP TABLE task_assistant_operation;CREATE TABLE task_assistant_operation(id TEXT PRIMARY KEY NOT NULL,batch_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE,tool_name TEXT NOT NULL,request_hash TEXT NOT NULL,request_json TEXT,conversation_key TEXT,status TEXT NOT NULL,phase TEXT NOT NULL,before_json TEXT,after_json TEXT,result_json TEXT,error_json TEXT,create_time INTEGER NOT NULL,update_time INTEGER NOT NULL,undo_until INTEGER NOT NULL);INSERT INTO task_assistant_operation VALUES('original','batch','request','create_todo','hash',CAST(x'00FF80' AS TEXT),NULL,'pending','prepared','original-before','original-after','original-result',NULL,9007199254740993,2,3);INSERT INTO replica_inbox VALUES('assistant-queued',x'00FF80',NULL,'received',NULL);CREATE TRIGGER reject_assistant_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'assistant-upgrade-failure');END;").unwrap();
+    let original = || {
+        db.query_row("SELECT CAST(request_json AS BLOB),before_json,after_json,result_json,create_time FROM task_assistant_operation", [], |row|Ok((row.get::<_,Vec<u8>>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?))).unwrap()
+    };
+    let before = original();
+    assert!(ensure_main_schema(&db)
+        .unwrap_err()
+        .contains("assistant-upgrade-failure"));
+    assert_eq!(original(), before);
+    assert!(!db
+        .prepare("PRAGMA table_info(task_assistant_operation)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .any(|name| name.unwrap() == "execution_origin"));
+    db.execute_batch("DROP TRIGGER reject_assistant_upgrade")
+        .unwrap();
+    ensure_main_schema(&db).unwrap();
+    assert_eq!(original(), before);
+    assert_eq!(
+        db.query_row(
+            "SELECT execution_origin FROM task_assistant_operation",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        ""
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT payload FROM replica_inbox WHERE encoding_id='assistant-queued'",
+            [],
+            |row| row.get::<_, Vec<u8>>(0)
+        )
+        .unwrap(),
+        vec![0, 255, 128]
+    );
+    ensure_main_schema(&db).unwrap();
+    assert_eq!(original(), before);
+}

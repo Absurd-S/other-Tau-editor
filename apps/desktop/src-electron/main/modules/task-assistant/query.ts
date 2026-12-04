@@ -1,3 +1,4 @@
+import { readAssistantOrigin } from "./ownership";
 import CalendarEventTable from "../tables/calendar-event";
 import type Database from "better-sqlite3";
 import {
@@ -509,7 +510,8 @@ export function queryOperations(
     batchId?: string;
     pageSize?: number;
     cursor?: string;
-  }
+  },
+  origin = readAssistantOrigin(db)
 ): AssistantQueryResult<Record<string, unknown>> {
   const cursor = cursorOf(query as Record<string, unknown>),
     size = query.pageSize ?? 20;
@@ -529,7 +531,7 @@ export function queryOperations(
   }
   const rows = db
     .prepare(
-      `SELECT id,batch_id,request_id,tool_name,status,phase,create_time,undo_until,result_json,error_json
+      `SELECT id,batch_id,request_id,tool_name,status,phase,create_time,undo_until,result_json,error_json,execution_origin
     FROM task_assistant_operation WHERE ${where.join(" AND ")} ORDER BY create_time DESC,id DESC LIMIT ? OFFSET ?`
     )
     .all(...params, size + 1, cursor.todo) as Row[];
@@ -546,7 +548,10 @@ export function queryOperations(
       phase: row.phase,
       createdAt: row.create_time,
       undoableUntil: row.undo_until,
+      executionOrigin: row.execution_origin,
+      readOnly: row.execution_origin !== origin,
       undoable:
+        row.execution_origin === origin &&
         (row.status === "succeeded" ||
           (row.status === "pending" && row.phase === "content-applied")) &&
         Number(row.undo_until) > Date.now() &&
