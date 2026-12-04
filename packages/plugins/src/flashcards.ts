@@ -23,7 +23,9 @@ export type PluginFlashcardReference =
 export interface PluginFlashcardDraft {
   type: PluginFlashcardType;
   prompt: Descendant[];
+  promptContracts?: ContentContractDictionary;
   detail?: Descendant[];
+  detailContracts?: ContentContractDictionary;
   data: PluginFlashcardData;
   tags?: string[];
   difficulty?: "foundation" | "standard" | "advanced";

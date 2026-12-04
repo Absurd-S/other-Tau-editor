@@ -1,3 +1,4 @@
+import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
 /**
  * 闪卡页数据源：一次拉全量（卡组 + 全部卡片含参考资料），渲染期纯函数派生（model.ts）。
  * 当前快照包含正文与参考资料；大卡库仍需改为摘要查询与详情按需加载。
@@ -19,7 +20,7 @@ import type {
   UpdateFlashcardDeckInput,
   UpdateFlashcardInput,
 } from "@/types";
-import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { on } from "@/electron";
 import useSettingStore from "@/stores/useSettingStore";
 import useDatabaseConnected from "@/hooks/useDatabaseConnected";
@@ -77,16 +78,20 @@ async function fetchSnapshot(
 }
 
 export function useFlashcardSnapshot() {
-  const { database, commands, connectionId } = useFlashcardCommands();
+  const { database, connectionId } = useFlashcardCommands();
   const connected = useDatabaseConnected();
-  const query = useQuery({
-    queryKey: flashcardKeys.snapshot(database, connectionId),
-    queryFn: () => fetchSnapshot(commands, database),
-    enabled: connected,
-    staleTime: 30_000,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: true,
-  });
+  const query = useDatabaseQuery(
+    flashcardCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: flashcardKeys.snapshot(database, connectionId),
+      queryFn: bound => fetchSnapshot(bound, database),
+      enabled: connected,
+      staleTime: 30_000,
+      refetchOnMount: "always",
+      refetchOnWindowFocus: true,
+    }
+  );
   return {
     database,
     connectionId,
@@ -99,15 +104,19 @@ export function useFlashcardSnapshot() {
 
 /** 选择卡组只读取轻量卡组列表，不为选择入口加载全部题面。 */
 export function useFlashcardDecks(enabled = true) {
-  const { database, commands, connectionId } = useFlashcardCommands();
+  const { database, connectionId } = useFlashcardCommands();
   const connected = useDatabaseConnected();
-  const query = useQuery({
-    queryKey: flashcardKeys.decks(database, connectionId),
-    queryFn: () => commands.listFlashcardDecks(),
-    enabled: enabled && connected,
-    staleTime: 30_000,
-    refetchOnWindowFocus: true,
-  });
+  const query = useDatabaseQuery(
+    flashcardCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: flashcardKeys.decks(database, connectionId),
+      queryFn: bound => bound.listFlashcardDecks(),
+      enabled: enabled && connected,
+      staleTime: 30_000,
+      refetchOnWindowFocus: true,
+    }
+  );
   return {
     decks: query.data ?? [],
     loading: query.isPending,
@@ -118,32 +127,41 @@ export function useFlashcardDecks(enabled = true) {
 
 /** 近 7 天（含今天）评分分布 + 未来 7 天到期分桶（主进程 flashcard:review-stats） */
 export function useReviewStats() {
-  const { database, commands, connectionId } = useFlashcardCommands();
+  const { database, connectionId } = useFlashcardCommands();
   const connected = useDatabaseConnected();
-  const query = useQuery({
-    queryKey: flashcardKeys.stats(database, connectionId),
-    queryFn: () => commands.getFlashcardReviewStats({ since: startOfDay(Date.now()) - 6 * DAY_MS }),
-    enabled: connected,
-    staleTime: 60_000,
-  });
+  const query = useDatabaseQuery(
+    flashcardCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: flashcardKeys.stats(database, connectionId),
+      queryFn: bound =>
+        bound.getFlashcardReviewStats({ since: startOfDay(Date.now()) - 6 * DAY_MS }),
+      enabled: connected,
+      staleTime: 60_000,
+    }
+  );
   return query.data ?? null;
 }
 
 /** 复习页打开时由页面队列回写角标；其余场景汇总卡组 dueCount（due_time 已到且未暂停）。 */
 export function useNavDueCount() {
-  const { database, commands, connectionId } = useFlashcardCommands();
+  const { database, connectionId } = useFlashcardCommands();
   const connected = useDatabaseConnected();
-  const query = useQuery({
-    queryKey: flashcardKeys.due(database, connectionId),
-    queryFn: async () =>
-      (await commands.listFlashcardDecks()).reduce(
-        (sum, deck) => sum + (deck.stats?.dueCount ?? 0),
-        0
-      ),
-    enabled: connected,
-    staleTime: 60_000,
-    refetchOnWindowFocus: true,
-  });
+  const query = useDatabaseQuery(
+    flashcardCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: flashcardKeys.due(database, connectionId),
+      queryFn: async bound =>
+        (await bound.listFlashcardDecks()).reduce(
+          (sum, deck) => sum + (deck.stats?.dueCount ?? 0),
+          0
+        ),
+      enabled: connected,
+      staleTime: 60_000,
+      refetchOnWindowFocus: true,
+    }
+  );
   return query.data ?? 0;
 }
 

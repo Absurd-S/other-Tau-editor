@@ -147,13 +147,30 @@ export default {
   },
   flashcard_decks: {
     policy: { atomicGroups: [["meta"]] },
-    pending: ["牌组meta中的完整来源引用及全部生产者尚未核验"],
   },
   flashcards: {
     storage: "flashcards",
     policy: {
       references: [{ columns: ["deck_id"], targetTable: "flashcard_decks", targetColumns: ["id"] }],
-      atomicGroups: [["type", "prompt", "detail", "data", "difficulty"], ["schedule_seed"]],
+      codecGroups: [
+        {
+          columns: [
+            "type",
+            "prompt",
+            "prompt_contracts",
+            "detail",
+            "detail_contracts",
+            "data",
+            "difficulty",
+          ],
+          codec: "flashcard-question@1",
+          references: [
+            { targetTable: "resource_blobs", required: true },
+            { targetTable: "entity_identities", required: false },
+          ],
+        },
+      ],
+      atomicGroups: [["schedule_seed"]],
       codecs: { tags: "set@1" },
       columnScopes: {
         due_time: "projection",
@@ -166,7 +183,6 @@ export default {
       },
       columnDefaults: { due_time: sqlValue(0n) },
     },
-    pending: ["闪卡旧排期共同起点、题面／答案中的资源和实体，以及编辑／复习／撤销写入口尚未闭环"],
   },
   flashcard_reviews: {
     policy: {
@@ -184,7 +200,6 @@ export default {
         ],
       ],
     },
-    pending: ["旧评分与共同排期起点的边界准备、全部复习与撤销入口尚未装配"],
   },
   flashcard_references: {
     policy: {
@@ -194,7 +209,6 @@ export default {
       ],
       atomicGroups: [["content_id", "ref_type", "title"]],
     },
-    pending: ["自定义学习正文的创建／替换／删除持有，以及该正文历史附件准备尚未闭环"],
   },
   vibe_learning_resources: {
     policy: vibeLearningResourceReplicationPolicy,

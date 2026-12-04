@@ -2,8 +2,9 @@ use rusqlite::{params, Transaction};
 use tauri::AppHandle;
 
 use super::flashcard_common::{
-    empty_paragraph_text, format_db_error, now_millis, parse_card_row, query_card_by_id,
-    query_references_by_card_ids, release_references, ReferenceScope, CARD_COLUMNS,
+    empty_paragraph_text, format_db_error, inline_contracts_for_write, now_millis, parse_card_row,
+    query_card_by_id, query_references_by_card_ids, release_references, ReferenceScope,
+    CARD_COLUMNS,
 };
 use super::flashcard_types::{
     CreateFlashcardPayload, DeleteFlashcardPayload, Flashcard, FlashcardReference,
@@ -159,6 +160,11 @@ pub fn flashcard_create_card(
     payload: CreateFlashcardPayload,
 ) -> Result<Flashcard, String> {
     let mut conn = schema::open_active_database(&app)?;
+    crate::library_resources::check_write_scope(
+        &conn,
+        conn.database_name(),
+        payload.resource_scope.as_ref(),
+    )?;
     let card = create_card(&mut conn, payload)?;
     crate::database::common::trigger_reconcile(&app);
     Ok(card)
@@ -174,6 +180,10 @@ pub(super) fn create_card(
     }
     let now = now_millis();
     let detail = payload.detail.clone().unwrap_or_else(empty_paragraph_text);
+    let prompt_contracts =
+        inline_contracts_for_write(conn, &payload.prompt, payload.prompt_contracts.as_ref())?;
+    let detail_contracts =
+        inline_contracts_for_write(conn, &detail, payload.detail_contracts.as_ref())?;
     let tx = crate::database::capture::transaction(conn)
         .map_err(|e| format_db_error("FLASHCARD_SAVE_FAILED", "begin transaction", e))?;
     // deck 存在性前置校验：FK 约束报错对用户不友好，这里给出明确的错误码
@@ -192,8 +202,8 @@ pub(super) fn create_card(
         "INSERT INTO flashcards (\
          deck_id, type, prompt, detail, data, tags, difficulty, \
          due_time, last_review_time, review_count, memory_stability, memory_difficulty, status, \
-         reference_summary, create_time, update_time) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 0, NULL, NULL, 'new', NULL, ?8, ?8)",
+         reference_summary, create_time, update_time, prompt_contracts, detail_contracts) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 0, NULL, NULL, 'new', NULL, ?8, ?8, ?9, ?10)",
         params![
             payload.deck_id,
             payload.card_type,
@@ -211,7 +221,9 @@ pub(super) fn create_card(
                 .difficulty
                 .clone()
                 .unwrap_or_else(|| "standard".into()),
-            now
+            now,
+            prompt_contracts,
+            detail_contracts
         ],
     )
     .map_err(|e| format_db_error("FLASHCARD_SAVE_FAILED", "insert card", e))?;
@@ -238,8 +250,29 @@ pub fn flashcard_update_card(
     payload: UpdateFlashcardPayload,
 ) -> Result<Flashcard, String> {
     let mut conn = schema::open_active_database(&app)?;
-    let existing = query_card_by_id(&conn, payload.id)?
+    crate::library_resources::check_write_scope(
+        &conn,
+        conn.database_name(),
+        payload.resource_scope.as_ref(),
+    )?;
+    let card = update_card(&mut conn, payload)?;
+    crate::database::common::trigger_reconcile(&app);
+    Ok(card)
+}
+
+pub(super) fn update_card(
+    conn: &mut rusqlite::Connection,
+    payload: UpdateFlashcardPayload,
+) -> Result<Flashcard, String> {
+    let tx = crate::database::capture::transaction_with_behavior(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+    )
+    .map_err(|e| format_db_error("FLASHCARD_UPDATE_FAILED", "begin transaction", e))?;
+    let existing = query_card_by_id(&tx, payload.id)?
         .ok_or_else(|| "FLASHCARD_NOT_FOUND: 卡片不存在".to_string())?;
+    let prompt_changed = payload.prompt.is_some() || payload.prompt_contracts.is_some();
+    let detail_changed = payload.detail.is_some() || payload.detail_contracts.is_some();
     let card_type = payload.card_type.unwrap_or(existing.card_type);
     validate_card_type(&card_type)?;
     // 与 create 一致：非数组 prompt/detail 直接拒绝，不静默沿用旧值吞掉编辑
@@ -253,6 +286,40 @@ pub fn flashcard_update_card(
         Some(_) => return Err("FLASHCARD_SAVE_FAILED: 背面补充必须是富文本数组".to_string()),
         None => serialize_value(&existing.detail)?,
     };
+    let prompt_nodes: serde_json::Value =
+        serde_json::from_str(&prompt).map_err(|e| e.to_string())?;
+    let detail_nodes: serde_json::Value =
+        serde_json::from_str(&detail).map_err(|e| e.to_string())?;
+    let prompt_contracts = if prompt_changed {
+        inline_contracts_for_write(
+            &tx,
+            &prompt_nodes,
+            payload.prompt_contracts.as_ref().or_else(|| {
+                existing
+                    .prompt_contracts
+                    .as_object()
+                    .filter(|dictionary| !dictionary.is_empty())
+                    .map(|_| &existing.prompt_contracts)
+            }),
+        )?
+    } else {
+        existing.prompt_contracts.to_string()
+    };
+    let detail_contracts = if detail_changed {
+        inline_contracts_for_write(
+            &tx,
+            &detail_nodes,
+            payload.detail_contracts.as_ref().or_else(|| {
+                existing
+                    .detail_contracts
+                    .as_object()
+                    .filter(|dictionary| !dictionary.is_empty())
+                    .map(|_| &existing.detail_contracts)
+            }),
+        )?
+    } else {
+        existing.detail_contracts.to_string()
+    };
     let data = match payload.data {
         Some(value) => serialize_value(&value)?,
         None => serialize_value(&existing.data)?,
@@ -261,9 +328,6 @@ pub fn flashcard_update_card(
         .map_err(|e| format!("FLASHCARD_SAVE_FAILED: Failed to serialize tags: {e}"))?;
     let next_deck_id = payload.deck_id.unwrap_or(existing.deck_id);
     let now = now_millis();
-    let tx = conn
-        .transaction()
-        .map_err(|e| format_db_error("FLASHCARD_UPDATE_FAILED", "begin transaction", e))?;
     // 换组时校验目标卡组存在（对齐 create 的孤儿卡防护）
     if next_deck_id != existing.deck_id {
         let deck_exists: bool = tx
@@ -283,7 +347,7 @@ pub fn flashcard_update_card(
             // 不触碰调度列（status/due_time/memory_*）：编辑内容不应重置复习进度
             "UPDATE flashcards SET \
              deck_id = ?1, type = ?2, prompt = ?3, detail = ?4, data = ?5, tags = ?6, \
-             difficulty = ?7, update_time = ?8 \
+             difficulty = ?7, update_time = ?8, prompt_contracts=?10, detail_contracts=?11 \
              WHERE id = ?9",
             params![
                 next_deck_id,
@@ -294,7 +358,9 @@ pub fn flashcard_update_card(
                 tags,
                 payload.difficulty.unwrap_or(existing.difficulty),
                 now,
-                payload.id
+                payload.id,
+                prompt_contracts,
+                detail_contracts
             ],
         )
         .map_err(|e| format_db_error("FLASHCARD_UPDATE_FAILED", "update card", e))?;
@@ -303,8 +369,7 @@ pub fn flashcard_update_card(
     }
     tx.commit()
         .map_err(|e| format_db_error("FLASHCARD_UPDATE_FAILED", "commit transaction", e))?;
-    crate::database::common::trigger_reconcile(&app);
-    query_card_by_id(&conn, payload.id)?
+    query_card_by_id(conn, payload.id)?
         .ok_or_else(|| "FLASHCARD_NOT_FOUND: 更新后读取失败".to_string())
 }
 

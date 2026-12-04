@@ -40,6 +40,10 @@ vi.mock("../../main/modules/database", () => ({
 }));
 vi.mock("../../main/utils/PathUtil", () => ({ default: { getAppDir: () => host.directory } }));
 vi.mock("../../main/modules/video-note-index-queue");
+import FlashcardTable from "../../main/modules/tables/flashcard";
+import { executeDatabaseCommand } from "../../main/modules/database-command";
+import learningDeclarations from "@tau/db-schema/schema/main/50_learning.replication";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import Database from "better-sqlite3";
 import * as Y from "yjs";
 import { dirname, join, resolve } from "node:path";
@@ -686,3 +690,144 @@ it.runIf(
   },
   600000
 );
+
+it("普通闪卡写入口保全题面附件和自定义参考正文，失败回滚拥有者且跨端删除只释放自身持有", async () => {
+  const path = resolve("../../output/replica-business/flashcard-resources", randomUUID());
+  mkdirSync(path, { recursive: true });
+  host.directory = path;
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const policies = Object.fromEntries(
+    (["flashcard_decks", "flashcards", "flashcard_reviews", "flashcard_references"] as const).map(
+      name => [name, learningDeclarations[name].policy]
+    )
+  );
+  const left = await peer(path, "left", provider, undefined, false, undefined, policies);
+  const right = await peer(
+    path,
+    "right",
+    provider,
+    left.store.checkpoint(),
+    false,
+    undefined,
+    policies
+  );
+  const file = join(left.directory, "resources", "question.png"),
+    bytes = Buffer.from([0, 255, 128, 42, 7]);
+  writeFileSync(file, bytes);
+  const { card: parent, session } = await create(left, file);
+  await left.runtime.project(session);
+  const paragraph = await prepareContentContract("tau.paragraph", {
+    type: "paragraph",
+    dataVersion: 1,
+    kind: "block",
+  });
+  const image = await prepareContentContract("tau.image", {
+    type: "image",
+    dataVersion: 1,
+    kind: "block",
+    isVoid: true,
+    resources: [{ path: "url", kind: "image", preview: "previewUrl" }],
+  });
+  const prompt = [
+    {
+      type: "image",
+      collabId: "question-image",
+      tauContract: image.id,
+      url: file,
+      children: [{ type: "formatted", text: "" }],
+    },
+    {
+      type: "paragraph",
+      collabId: "question-text",
+      tauContract: paragraph.id,
+      children: [{ type: "formatted", text: "question" }],
+    },
+  ];
+  const deck = executeDatabaseCommand(
+    left.db,
+    FlashcardTable.getListenEvents()["flashcard:create-deck"],
+    left.db,
+    { name: "source" }
+  );
+  const references: import("@/types").FlashcardReferenceInput[] = [
+    {
+      refType: "custom",
+      title: "custom",
+      customContent: [
+        {
+          type: "paragraph",
+          collabId: "independent-notes",
+          tauContract: paragraph.id,
+          children: [{ type: "formatted", text: "independent notes" }],
+        },
+      ] as unknown as import("slate").Descendant[],
+      contracts: { [paragraph.id]: paragraph.contract },
+    },
+    { refType: "content", contentId: parent.contentId, title: "parent" },
+  ];
+  const input = {
+    deckId: deck.id,
+    type: "qa" as const,
+    prompt: prompt as import("slate").Descendant[],
+    promptContracts: { [paragraph.id]: paragraph.contract, [image.id]: image.contract },
+    detail: [],
+    detailContracts: {},
+    data: { answer: "answer" },
+    references,
+  };
+  const handler = FlashcardTable.getListenEvents()["flashcard:create-card"];
+  const before = left.db.prepare("SELECT id,ref_count FROM contents ORDER BY id").all(),
+    frames = left.store.frames();
+  left.store.driver.db.exec(
+    "CREATE TEMP TRIGGER reject_flashcard_reference BEFORE INSERT ON main.flashcard_references WHEN NEW.ref_type='content' BEGIN SELECT RAISE(ABORT,'reference-write-failure');END"
+  );
+  await expect(handler(left.db, input)).rejects.toThrow("reference-write-failure");
+  expect(left.db.prepare("SELECT id,ref_count FROM contents ORDER BY id").all()).toEqual(before);
+  expect(left.db.prepare("SELECT * FROM flashcards").all()).toEqual([]);
+  expect(left.store.frames()).toEqual(frames);
+  left.store.driver.db.exec("DROP TRIGGER reject_flashcard_reference");
+  const created = await handler(left.db, input);
+  const reference = (created.prompt[0] as unknown as { url: string }).url;
+  resourceReferenceId(reference);
+  expect(reference).not.toBe(file);
+  expect(created.references.map(row => row.content?.refCount)).toEqual([1, 2]);
+  const prepared = await left.runtime.preparePendingContent();
+  expect(prepared?.results.filter(row => row.status === "failed")).toEqual([]);
+  expect(prepared?.results.map(row => row.contentId).toSorted()).toEqual(
+    created.references.map(row => row.contentId).toSorted()
+  );
+  await left.sync.start();
+  await right.sync.start();
+  await left.sync.flush();
+  await right.sync.flush();
+  await left.sync.flush();
+  const targetId = Number(right.db.prepare("SELECT id FROM flashcards").pluck().get());
+  const received = FlashcardTable.getFlashcard(right.db, targetId);
+  expect(received?.data).toEqual({ answer: "answer" });
+  expect(received?.references.map(row => row.content?.refCount).toSorted()).toEqual([1, 2]);
+  const resolved = await right.files.resolve(reference);
+  if (!resolved) throw new Error("闪卡附件尚未到齐");
+  expect(readFileSync(resolved)).toEqual(bytes);
+  const custom = created.references.find(row => row.refType === "custom");
+  if (!custom) throw new Error("独立参考正文缺失");
+  executeDatabaseCommand(
+    left.db,
+    FlashcardTable.getListenEvents()["flashcard:delete-card"],
+    left.db,
+    created.id
+  );
+  expect(
+    left.db.prepare("SELECT ref_count FROM contents WHERE id=?").pluck().get(custom.contentId)
+  ).toBe(0);
+  expect(
+    left.db.prepare("SELECT ref_count FROM contents WHERE id=?").pluck().get(parent.contentId)
+  ).toBe(1);
+  await left.sync.flush();
+  await right.sync.flush();
+  await left.sync.flush();
+  expect(right.db.prepare("SELECT * FROM flashcards").all()).toEqual([]);
+  expect(canonicalJson(left.store.logicalRows())).toBe(canonicalJson(right.store.logicalRows()));
+  expect(readFileSync(file)).toEqual(bytes);
+});

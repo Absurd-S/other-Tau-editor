@@ -1,3 +1,6 @@
+import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
+import { asynchronousDatabaseCommand } from "../database-command";
+import { prepareReplicaFlashcardInput } from "../content-runtime/flashcard-input";
 import { readContractDictionaries } from "@tau/database-replication/main/content-contract-store";
 import { basename } from "node:path";
 import Database from "better-sqlite3";
@@ -50,7 +53,9 @@ type CardRow = {
   deck_id: number;
   type: string;
   prompt: string;
+  prompt_contracts: string;
   detail: string;
+  detail_contracts: string;
   data: string;
   tags: string;
   difficulty: string;
@@ -93,8 +98,26 @@ class FlashcardTable {
       "flashcard:delete-deck": this.deleteDeck.bind(this),
       "flashcard:list-cards": this.listFlashcards.bind(this),
       "flashcard:get-card": this.getFlashcard.bind(this),
-      "flashcard:create-card": this.createFlashcard.bind(this),
-      "flashcard:update-card": this.updateFlashcard.bind(this),
+      "flashcard:create-card": asynchronousDatabaseCommand(
+        async (
+          db: Database.Database,
+          input: CreateFlashcardInput,
+          ctx: CommandContext = fallbackCommandContext
+        ) => {
+          const prepared = await prepareReplicaFlashcardInput(db, input);
+          return db.transaction(() => this.createFlashcard(db, prepared, ctx))();
+        }
+      ),
+      "flashcard:update-card": asynchronousDatabaseCommand(
+        async (
+          db: Database.Database,
+          input: UpdateFlashcardInput,
+          ctx: CommandContext = fallbackCommandContext
+        ) => {
+          const prepared = await prepareReplicaFlashcardInput(db, input);
+          return db.transaction(() => this.updateFlashcard(db, prepared, ctx))();
+        }
+      ),
       "flashcard:delete-card": this.deleteFlashcard.bind(this),
       "flashcard:get-review-queue": this.getReviewQueue.bind(this),
       "flashcard:submit-review": this.submitReview.bind(this),
@@ -199,7 +222,9 @@ class FlashcardTable {
       deckId: row.deck_id,
       type: row.type as Flashcard["type"],
       prompt,
+      promptContracts: this.parseJSON<ContentContractDictionary>(row.prompt_contracts, {}),
       detail,
+      detailContracts: this.parseJSON<ContentContractDictionary>(row.detail_contracts, {}),
       data: this.parseJSON(row.data, {
         options: [],
         blanks: [],
@@ -660,11 +685,11 @@ class FlashcardTable {
     const now = Date.now();
     const stmt = db.prepare(`
       INSERT INTO flashcards (
-        deck_id, type, prompt, detail, data, tags, difficulty,
+        deck_id, type, prompt, prompt_contracts, detail, detail_contracts, data, tags, difficulty,
         due_time, last_review_time, review_count, memory_stability, memory_difficulty, status,
         reference_summary, create_time, update_time
       ) VALUES (
-        @deckId, @type, @prompt, @detail, @data, @tags, @difficulty,
+        @deckId, @type, @prompt, @promptContracts, @detail, @detailContracts, @data, @tags, @difficulty,
         @dueTime, @lastReviewTime, @reviewCount, @memoryStability, @memoryDifficulty, @status,
         @referenceSummary, @createTime, @updateTime
       )
@@ -679,7 +704,9 @@ class FlashcardTable {
       deckId: payload.deckId,
       type: payload.type,
       prompt: promptJson,
+      promptContracts: JSON.stringify(payload.promptContracts ?? {}),
       detail: detailJson,
+      detailContracts: JSON.stringify(payload.detailContracts ?? {}),
       data: JSON.stringify(payload.data ?? {}),
       tags: JSON.stringify(payload.tags ?? []),
       difficulty: payload.difficulty ?? "standard",
@@ -720,7 +747,9 @@ class FlashcardTable {
         deck_id = ?,
         type = ?,
         prompt = ?,
+        prompt_contracts = ?,
         detail = ?,
+        detail_contracts = ?,
         data = ?,
         tags = ?,
         difficulty = ?,
@@ -732,7 +761,9 @@ class FlashcardTable {
       payload.deckId ?? existingRow.deck_id,
       payload.type ?? existingRow.type,
       promptJson,
+      JSON.stringify(payload.promptContracts ?? this.parseJSON(existingRow.prompt_contracts, {})),
       detailJson,
+      JSON.stringify(payload.detailContracts ?? this.parseJSON(existingRow.detail_contracts, {})),
       payload.data ? JSON.stringify(payload.data) : existingRow.data,
       payload.tags ? JSON.stringify(payload.tags) : existingRow.tags,
       payload.difficulty ?? existingRow.difficulty,

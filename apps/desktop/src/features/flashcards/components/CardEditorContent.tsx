@@ -57,6 +57,7 @@ export function CardEditorContent({
         <RichTextEditor
           key={`prompt-${revision}-${form.type === "cloze"}`}
           initialValue={form.prompt}
+          contracts={form.promptContracts}
           onChange={value => patch({ prompt: value?.length ? value : textToDescendants("") })}
           allowBlanks={form.type === "cloze"}
           isDark={isDark}
@@ -76,6 +77,7 @@ export function CardEditorContent({
         <RichTextEditor
           key={`detail-${revision}`}
           initialValue={form.detail}
+          contracts={form.detailContracts}
           onChange={value => patch({ detail: value?.length ? value : textToDescendants("") })}
           isDark={isDark}
           placeholder={flashcardsTranslator.t("ui.backgroundOrConstraints")}

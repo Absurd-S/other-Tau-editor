@@ -1,4 +1,7 @@
-import { prepareInlineDocumentMaterial } from "@tau/database-replication/main/inline-documents";
+import {
+  readLegacyInlineDocument,
+  prepareInlineDocumentMaterial,
+} from "@tau/database-replication/main/inline-documents";
 import { mapTableResources, storedFieldModels } from "@tau/database/model";
 import { isSafeResource } from "@tau/collaboration";
 import { invoke } from "@tauri-apps/api/core";
@@ -153,10 +156,13 @@ export async function requestMobileReplicaRegistration(
       "project",
       "database_item",
       "vibe_learning_project",
+      "flashcards",
     ].flatMap<{ table: string; column?: string }>(table =>
       table === "diary_entries"
         ? ["weather", "mood"].map(column => ({ table, column }))
-        : [{ table, column: undefined }]
+        : table === "flashcards"
+          ? ["prompt", "detail"].map(column => ({ table, column }))
+          : [{ table, column: undefined }]
     )) {
       if (!policies[table] || (policies[table].scope ?? "fact") !== "fact") continue;
       let after: string | null = null;
@@ -169,15 +175,20 @@ export async function requestMobileReplicaRegistration(
         if (!page.rows.length) break;
         for (const row of page.rows) {
           const meta = JSON.parse(row.metadata);
-          if (["project", "database_item", "vibe_learning_project"].includes(table)) {
-            const { mobileInlineContractExtensions } = await import("./editor-base-extensions");
+          if (["project", "database_item", "vibe_learning_project", "flashcards"].includes(table)) {
+            const { mobileInlineContractExtensions, mobileFlashcardContractGroups } =
+              await import("./editor-base-extensions");
             const { mobileContentPlugins } = await import("../app/plugins/content");
-            const catalog = await mobileContentPlugins.prepareEditorContracts(
-              mobileInlineContractExtensions
-            );
+            const catalog =
+              table === "flashcards"
+                ? await mobileContentPlugins.prepareElementContracts(mobileFlashcardContractGroups)
+                : await mobileContentPlugins.prepareEditorContracts(mobileInlineContractExtensions);
             check();
             const prepared = await prepareInlineDocumentMaterial(
-              { content: meta.content, contracts: meta.contracts },
+              {
+                content: table === "flashcards" ? readLegacyInlineDocument(meta.raw) : meta.content,
+                contracts: meta.contracts,
+              },
               {
                 check,
                 content: (nodes, contracts) =>
@@ -201,11 +212,13 @@ export async function requestMobileReplicaRegistration(
               contracts: prepared.contracts,
             });
             if (
-              JSON.stringify(prepared.content) !== JSON.stringify(meta.content) ||
+              JSON.stringify(prepared.content) !==
+                (table === "flashcards" ? meta.raw : JSON.stringify(meta.content)) ||
               JSON.stringify(prepared.contracts) !== JSON.stringify(meta.contracts)
             )
               await requestPdf("replica_file_sources", {
                 table,
+                column,
                 after,
                 commit: { id: row.id, source: page.source, fingerprint: row.fingerprint, metadata },
               });

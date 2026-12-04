@@ -1,3 +1,4 @@
+import { mobileFlashcardContractGroups } from "../../services/editor-base-extensions";
 import { invoke } from "@tauri-apps/api/core";
 import {
   PluginPermissionError,
@@ -202,10 +203,28 @@ export function createMobileFlashcards(
     check(context);
     validateMobileFlashcard(input);
     const resolved = await references(context, input.references);
+    const prompt = await data.prepareContent(
+      context,
+      { nodes: input.prompt, contracts: input.promptContracts },
+      mobileFlashcardContractGroups
+    );
+    const detail = await data.prepareContent(
+      context,
+      { nodes: input.detail ?? [], contracts: input.detailContracts },
+      mobileFlashcardContractGroups
+    );
+    check(context);
     if (manualGuard) manualGuard();
     else await writePermission(context);
     check(context);
-    const card = await call<Flashcard>(context, "createCard", { ...input, references: resolved });
+    const card = await call<Flashcard>(context, "createCard", {
+      ...input,
+      prompt: prompt.nodes,
+      promptContracts: prompt.contracts,
+      detail: detail.nodes,
+      detailContracts: detail.contracts,
+      references: resolved,
+    });
     changed();
     const savedReferences: PluginFlashcardReference[] = resolved.map(reference =>
       reference.refType === "custom"
@@ -226,7 +245,9 @@ export function createMobileFlashcards(
       deckId: card.deckId,
       type: card.type,
       prompt: card.prompt as PluginFlashcardDraft["prompt"],
+      promptContracts: card.promptContracts,
       detail: card.detail as PluginFlashcardDraft["detail"],
+      detailContracts: card.detailContracts,
       data: card.data,
       tags: card.tags,
       difficulty: card.difficulty,

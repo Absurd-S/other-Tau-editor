@@ -1,3 +1,5 @@
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import type { CreateFlashcardInput } from "@/types";
 import type Database from "better-sqlite3";
 import declarations from "@tau/db-schema/schema/main/50_learning.replication";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
@@ -23,4 +25,29 @@ export function flashcardProjection(db: Database.Database, profile: ReplicationP
   }).projector;
   if (!create) throw new Error("闪卡存储未装配读取投影");
   return create(db, profile);
+}
+
+export async function prepareFlashcardQuestion(
+  text: string
+): Promise<
+  Pick<CreateFlashcardInput, "prompt" | "promptContracts" | "detail" | "detailContracts">
+> {
+  const paragraph = await prepareContentContract("tau.paragraph", {
+    type: "paragraph",
+    dataVersion: 1,
+    kind: "block",
+  });
+  return {
+    prompt: [
+      {
+        type: "paragraph",
+        collabId: `paragraph-${text}`,
+        tauContract: paragraph.id,
+        children: [{ type: "formatted", text }],
+      },
+    ] as unknown as import("slate").Descendant[],
+    promptContracts: { [paragraph.id]: paragraph.contract },
+    detail: [],
+    detailContracts: {},
+  };
 }

@@ -1,4 +1,8 @@
-import { jsonValueReplicaCodec, standardReplicaCodecs } from "@tau/collaboration/replication";
+import {
+  inlineDocumentFieldsReplicaCodec,
+  jsonValueReplicaCodec,
+  standardReplicaCodecs,
+} from "@tau/collaboration/replication";
 import { readTaskRecurrenceRule } from "@tau/shared/task-assistant";
 import {
   canonicalJson,
@@ -67,6 +71,10 @@ const taskScheduleCodec: ReplicaValueCodec = {
 
 export const mainReplicaCodecs: ReplicaCodecs = {
   ...standardReplicaCodecs,
+  "flashcard-question@1": inlineDocumentFieldsReplicaCodec(7, [
+    [1, 2],
+    [3, 4],
+  ]),
   "task-schedule@1": taskScheduleCodec,
   "pomodoro-history@1": {
     ...standardReplicaCodecs["pomodoro-plan@1"],

@@ -489,12 +489,13 @@ export async function prepareContentMetadataProperties(
 async function prepareCreatedContent(
   content: readonly unknown[],
   contracts?: ContentContractDictionary,
-  writeContext?: ContentWriteContext
+  writeContext?: ContentWriteContext,
+  extensions?: import("@tau/editor").EditorKit["extensions"]
 ) {
   const context = writeContext ?? (await captureContentWriteContext());
   const { getMobileContentKit } = await import("./editorKit");
   const catalog = await mobileContentPlugins.prepareEditorContracts(
-    getMobileContentKit().extensions
+    extensions ?? getMobileContentKit().extensions
   );
   assertContentWriteContext(context);
   const document = await catalog.createDocument(content as import("slate").Descendant[], contracts);
@@ -1903,34 +1904,72 @@ export function flashcardGetCard(id: number) {
   return trackedInvoke<Flashcard | null>("flashcard_get_card", { payload: { id } });
 }
 
-export function flashcardCreateCard(payload: {
+async function prepareFlashcardWrite<
+  T extends {
+    prompt?: unknown[];
+    detail?: unknown[];
+    promptContracts?: ContentContractDictionary;
+    detailContracts?: ContentContractDictionary;
+  },
+>(input: T) {
+  const context = await captureContentWriteContext();
+  const { getMobileFlashcardKit } = await import("./editorKit");
+  const prepared = { ...input };
+  for (const field of ["prompt", "detail"] as const) {
+    const content = input[field];
+    if (content === undefined) continue;
+    const property = field === "prompt" ? "promptContracts" : "detailContracts";
+    const document = await prepareCreatedContent(
+      content,
+      input[property],
+      context,
+      getMobileFlashcardKit().extensions
+    );
+    Object.assign(prepared, { [field]: document.content, [property]: document.contracts });
+  }
+  assertContentWriteContext(context);
+  return {
+    ...prepared,
+    resourceScope: {
+      expectedDatabaseName: context.database,
+      expectedGeneration: context.generation,
+    },
+  };
+}
+
+export async function flashcardCreateCard(payload: {
   deckId: number;
   type: FlashcardType;
   prompt: unknown[];
+  promptContracts?: ContentContractDictionary;
   detail?: unknown[];
+  detailContracts?: ContentContractDictionary;
   data: Record<string, unknown>;
   tags?: string[];
   difficulty?: FlashcardDifficulty;
   /** 从内容创建时携带的参考资料（content 类型指向已有 contents 行） */
   references?: Array<{ refType: "content"; contentId: number; title: string }>;
 }) {
-  return trackedInvoke<Flashcard>("flashcard_create_card", { payload });
+  const prepared = await prepareFlashcardWrite({ ...payload, detail: payload.detail ?? [] });
+  return trackedInvoke<Flashcard>("flashcard_create_card", { payload: prepared });
 }
 
-export function flashcardUpdateCard(
+export async function flashcardUpdateCard(
   id: number,
   payload: {
     deckId?: number;
     type?: FlashcardType;
     prompt?: unknown[];
+    promptContracts?: ContentContractDictionary;
     detail?: unknown[];
+    detailContracts?: ContentContractDictionary;
     data?: Record<string, unknown>;
     tags?: string[];
     difficulty?: FlashcardDifficulty;
   }
 ) {
   return trackedInvoke<Flashcard>("flashcard_update_card", {
-    payload: { id, ...payload },
+    payload: { id, ...(await prepareFlashcardWrite(payload)) },
   });
 }
 

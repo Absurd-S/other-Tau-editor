@@ -131,6 +131,36 @@ mod plugin_tests {
                 .unwrap(),
             1
         );
+        let update = || serde_json::from_value(json!({"id":card["id"],"tags":["edited"]})).unwrap();
+        db.execute_batch("CREATE TEMP TRIGGER fail_edit_capture BEFORE INSERT ON main.replica_capture_parts BEGIN SELECT RAISE(ABORT,'edit capture fault');END").unwrap();
+        assert!(flashcard_cards::update_card(&mut db, update())
+            .unwrap_err()
+            .contains("edit capture fault"));
+        assert_eq!(
+            db.query_row("SELECT tags FROM flashcards", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "[]"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM replica_capture_batches", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        db.execute_batch("DROP TRIGGER fail_edit_capture").unwrap();
+        let edited = flashcard_cards::update_card(&mut db, update()).unwrap();
+        assert_eq!(edited.tags, vec!["edited"]);
+        assert_eq!(edited.review_count, 1);
+        let unprepared = serde_json::from_value(json!({"id":card["id"],"prompt":[]})).unwrap();
+        assert!(flashcard_cards::update_card(&mut db, unprepared)
+            .unwrap_err()
+            .contains("契约"));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM replica_capture_batches", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
     }
     fn deck(conn: &mut rusqlite::Connection) -> i64 {
         plugin_call(conn, "createDeck", json!({"name":"学习"})).unwrap()["id"]

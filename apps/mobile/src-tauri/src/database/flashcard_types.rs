@@ -35,6 +35,7 @@ pub struct FlashcardDeck {
 pub struct FlashcardReferenceContent {
     pub id: i64,
     pub content: Value,
+    pub contracts: Value,
     pub create_time: i64,
     pub update_time: i64,
     pub count: i64,
@@ -62,7 +63,9 @@ pub struct Flashcard {
     #[serde(rename = "type")]
     pub card_type: String, // single-choice | multiple-choice | cloze | qa | boolean
     pub prompt: Value,
+    pub prompt_contracts: Value,
     pub detail: Value,
+    pub detail_contracts: Value,
     pub data: Value,
     pub tags: Vec<String>,
     pub difficulty: String, // foundation | standard | advanced
@@ -139,11 +142,14 @@ pub struct CreateFlashcardPayload {
     #[serde(rename = "type")]
     pub card_type: String,
     pub prompt: Value,
+    pub prompt_contracts: Option<Value>,
     pub detail: Option<Value>,
+    pub detail_contracts: Option<Value>,
     pub data: Option<Value>,
     pub tags: Option<Vec<String>>,
     pub difficulty: Option<String>,
     pub references: Option<Vec<FlashcardReferenceInput>>,
+    pub resource_scope: Option<crate::library_resources::ResourceScope>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -154,10 +160,13 @@ pub struct UpdateFlashcardPayload {
     #[serde(rename = "type")]
     pub card_type: Option<String>,
     pub prompt: Option<Value>,
+    pub prompt_contracts: Option<Value>,
     pub detail: Option<Value>,
+    pub detail_contracts: Option<Value>,
     pub data: Option<Value>,
     pub tags: Option<Vec<String>>,
     pub difficulty: Option<String>,
+    pub resource_scope: Option<crate::library_resources::ResourceScope>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

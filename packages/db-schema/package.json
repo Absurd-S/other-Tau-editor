@@ -15,6 +15,7 @@
     "./recovery": "./recovery.ts",
     "./operation-subject": "./src/operation-subject.ts",
     "./pomodoro": "./pomodoro.ts",
+    "./flashcard-content": "./flashcard-content.ts",
     "./main-replication": "./main-replication.ts",
     "./sync-protocol": "./sync-protocol.ts",
     "./package.json": "./package.json",

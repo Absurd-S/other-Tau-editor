@@ -34,6 +34,7 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         "project" => "project",
         "database_item" => "database_item",
         "vibe_learning_project" => "vibe_learning_project",
+        "flashcards" => "flashcards",
         _ => return Err("媒体来源表无效".into()),
     };
     let column = if table == "diary_entries" {
@@ -41,6 +42,12 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             Some("weather") => "weather",
             Some("mood") => "mood",
             _ => return Err("日记来源字段无效".into()),
+        }
+    } else if table == "flashcards" {
+        match request.column.as_deref() {
+            Some("prompt") => "prompt",
+            Some("detail") => "detail",
+            _ => return Err("闪卡题面字段无效".into()),
         }
     } else {
         ""
@@ -92,15 +99,27 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             "legacy-media-source",
             &format!("{table}:{id}"),
         )?;
-        if ["project", "database_item", "vibe_learning_project"].contains(&table) {
+        if [
+            "project",
+            "database_item",
+            "vibe_learning_project",
+            "flashcards",
+        ]
+        .contains(&table)
+        {
             super::content_contracts::validate_inline(&meta["content"], &meta["contracts"])?;
             crate::library_resources::check_content_references(
                 &tx,
                 &meta["content"],
                 &meta["contracts"],
             )?;
+            let update = if table == "flashcards" {
+                format!("UPDATE flashcards SET {column}=?1,{column}_contracts=?2 WHERE id=?3")
+            } else {
+                format!("UPDATE {table} SET desc=?1,desc_contracts=?2 WHERE id=?3")
+            };
             tx.execute(
-                &format!("UPDATE {table} SET desc=?1,desc_contracts=?2 WHERE id=?3"),
+                &update,
                 rusqlite::params![
                     meta["content"].to_string(),
                     meta["contracts"].to_string(),
@@ -169,7 +188,10 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             .map_err(|e| e.to_string())?;
         let diary_selection =
             format!("id,CAST(COALESCE({column},'{{\"type\":\"absent\"}}') AS BLOB),'{{}}'");
-        let selection = if ["project", "database_item", "vibe_learning_project"].contains(&table) {
+        let flashcard_selection = format!("id,CAST(json_object('type','inline','raw',{column},'contracts',json({column}_contracts)) AS BLOB),'{{}}'");
+        let selection = if table == "flashcards" {
+            flashcard_selection.as_str()
+        } else if ["project", "database_item", "vibe_learning_project"].contains(&table) {
             "id,CAST(json_object('type','inline','content',json(COALESCE(desc,'[]')),'contracts',json(desc_contracts)) AS BLOB),'{}'"
         } else if table == "data_tables" {
             "id,CAST(json_object('type','table','columns',json(columns),'rows',json(rows)) AS BLOB),'{}'"

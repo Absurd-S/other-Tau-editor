@@ -1,3 +1,4 @@
+import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 // 闪卡领域类型：与桌面端 apps/desktop/src/types/flashcard.ts 及 Rust 侧
 // flashcard_types.rs（serde camelCase）保持一致。prompt/detail 为 Slate JSON，
 // 由 RichRenderer 渲染，判分逻辑见 reviewFlow.ts。
@@ -51,6 +52,7 @@ export interface FlashcardDeck {
 export interface FlashcardReferenceContent {
   id: number;
   content: unknown[];
+  contracts?: ContentContractDictionary;
   createTime: number;
   updateTime: number;
   count: number;
@@ -83,7 +85,9 @@ export interface Flashcard {
   deckId: number;
   type: FlashcardType;
   prompt: unknown[];
+  promptContracts?: ContentContractDictionary;
   detail: unknown[];
+  detailContracts?: ContentContractDictionary;
   data: FlashcardData;
   tags: string[];
   difficulty: FlashcardDifficulty;

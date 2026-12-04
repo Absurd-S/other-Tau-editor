@@ -24,7 +24,11 @@ import {
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
 import { nativeResourcePort } from "./native-resource-port";
-import { flashcardPolicies, flashcardProjection } from "./flashcard-fixture";
+import {
+  flashcardPolicies,
+  flashcardProjection,
+  prepareFlashcardQuestion,
+} from "./flashcard-fixture";
 import type {} from "../../../../mobile/validation/replication/business-entry";
 
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -83,12 +87,13 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
       .all() as { content_id: number; document_id: string }[];
     if (documents.length !== 2) throw new Error("two actual documents required");
     for (const document of documents) CardTable.buildCardFromContent(db, document.content_id);
+    const initialQuestion = await prepareFlashcardQuestion("shared question");
     db.transaction(() => {
       const deck = FlashcardTable.createDeck(db, { name: "shared deck" });
       FlashcardTable.createFlashcard(db, {
         deckId: deck.id,
         type: "qa",
-        prompt: [{ type: "paragraph", children: [{ type: "formatted", text: "shared question" }] }],
+        ...initialQuestion,
         data: { answer: "shared answer" },
         references: [
           { refType: "content", contentId: documents[0].content_id, title: "shared actual body" },
@@ -290,17 +295,14 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
           { name: `mobile deck ${round}` },
           "createDeck"
         );
+        const nativeQuestion = await prepareFlashcardQuestion(`mobile question ${round}`);
+        const desktopQuestion = await prepareFlashcardQuestion(`desktop question ${round}`);
         const nativeCard = await nativeCall<{ id: number }>(
           "flashcard",
           {
             deckId: nativeDeck.id,
             type: "qa",
-            prompt: [
-              {
-                type: "paragraph",
-                children: [{ type: "formatted", text: `mobile question ${round}` }],
-              },
-            ],
+            ...nativeQuestion,
             data: { answer: `mobile answer ${round}` },
             references: [
               {
@@ -324,12 +326,7 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
           desktopCard = FlashcardTable.createFlashcard(managed, {
             deckId: deck.id,
             type: "qa",
-            prompt: [
-              {
-                type: "paragraph",
-                children: [{ type: "formatted", text: `desktop question ${round}` }],
-              },
-            ],
+            ...desktopQuestion,
             data: { answer: `desktop answer ${round}` },
             references: [{ refType: "content", contentId: body, title: `desktop body ${round}` }],
           }).id;

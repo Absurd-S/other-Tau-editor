@@ -16,6 +16,7 @@ import {
 import {
   canonicalJson,
   readObject,
+  readSqlValue,
   sqlValue,
   resourceValueReference,
   type FieldValue,
@@ -178,6 +179,83 @@ export function inlineDocumentReplicaCodec(notes: ReplicaValueCodec): ReplicaVal
     normalizeSql(values) {
       const list = json(pack(values)) as { note: unknown; contracts: unknown }[];
       return [sqlValue(canonicalJson(list[0]!.note)), sqlValue(canonicalJson(list[0]!.contracts))];
+    },
+  };
+}
+
+/** 多个内联文档与相邻标量组成同一快照，复用内联笔记的契约／资源验证。 */
+export function inlineDocumentFieldsReplicaCodec(
+  width: number,
+  documents: readonly (readonly [content: number, contracts: number])[]
+): ReplicaValueCodec {
+  const notes = inlineNotesReplicaCodec(jsonValueReplicaCodec());
+  const slots = new Set(documents.flat());
+  if (
+    !Number.isSafeInteger(width) ||
+    width < 2 ||
+    !documents.length ||
+    slots.size !== documents.length * 2 ||
+    [...slots].some(index => !Number.isInteger(index) || index < 0 || index >= width)
+  )
+    throw new Error("内联文档字段组声明无效");
+  const pack = (values: readonly SqlValue[]) => {
+    if (values.length !== width) throw new Error("内联文档字段组宽度无效");
+    return encoded(
+      documents.map(([content, contracts], index) => ({
+        id: `document:${index}`,
+        note: values[content]?.kind === "null" ? [] : json([values[content]!]),
+        contracts: json([values[contracts]!]),
+        ...(index === 0
+          ? { columns: values.map((value, column) => (slots.has(column) ? null : value)) }
+          : {}),
+      }))
+    );
+  };
+  const unpack = (values: readonly SqlValue[]) => {
+    const rows = json(values);
+    if (!Array.isArray(rows) || rows.length !== documents.length)
+      throw new Error("内联文档字段组数量无效");
+    const columns = readObject(rows[0]).columns;
+    if (!Array.isArray(columns) || columns.length !== width)
+      throw new Error("内联文档字段组载荷无效");
+    const result = columns.map((value, index) =>
+      slots.has(index) ? sqlValue(null) : readSqlValue(value)
+    );
+    documents.forEach(([content, contracts], index) => {
+      const row = readObject(rows[index]);
+      if (row.id !== `document:${index}`) throw new Error("内联文档字段组身份无效");
+      result[content] = sqlValue(canonicalJson(row.note));
+      result[contracts] = sqlValue(canonicalJson(row.contracts));
+    });
+    return result;
+  };
+  const unpad = (value: FieldValue): FieldValue => {
+    if (
+      value.kind !== "values" ||
+      value.values.length !== width ||
+      value.values.slice(1).some(item => item.kind !== "null") ||
+      !value.values[0]
+    )
+      throw new Error("内联文档字段组编码无效");
+    return { ...value, values: [value.values[0]] };
+  };
+  const pad = (value: FieldValue): FieldValue => {
+    if (value.kind !== "values" || value.values.length !== 1)
+      throw new Error("内联文档字段组编码无效");
+    return {
+      ...value,
+      values: [...value.values, ...Array.from({ length: width - 1 }, () => sqlValue(null))],
+    };
+  };
+  return {
+    fromSql: (values, previous, context) =>
+      pad(notes.fromSql(pack(values), previous && unpad(previous), context)),
+    toSql: value => unpack(notes.toSql(unpad(value))),
+    merge: (left, right) => pad(notes.merge(unpad(left), unpad(right))),
+    references: value => notes.references?.(unpad(value)) ?? [],
+    normalizeSql(values) {
+      const packed = pack(values);
+      return unpack(notes.normalizeSql?.(packed) ?? packed);
     },
   };
 }

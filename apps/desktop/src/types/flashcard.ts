@@ -104,7 +104,9 @@ export interface Flashcard {
   deckId: number;
   type: FlashcardType;
   prompt: Descendant[];
+  promptContracts?: ContentContractDictionary;
   detail: Descendant[];
+  detailContracts?: ContentContractDictionary;
   data: FlashcardData;
   tags: string[];
   difficulty: FlashcardDifficulty;
@@ -125,7 +127,9 @@ export interface CreateFlashcardInput {
   deckId: number;
   type: FlashcardType;
   prompt: Descendant[];
+  promptContracts?: ContentContractDictionary;
   detail?: Descendant[];
+  detailContracts?: ContentContractDictionary;
   data: FlashcardData;
   tags?: string[];
   difficulty?: FlashcardDifficulty;

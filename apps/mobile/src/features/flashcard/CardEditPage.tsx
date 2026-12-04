@@ -6,6 +6,8 @@ import { flashcardTranslator, flashcardCount, useFlashcardI18n } from "./i18n";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getMobileFlashcardKit } from "../../services/editorKit";
 import { Editor, type EditorRef } from "@tau/editor";
+import { useTransientContentDocument } from "@tau/editor-collab";
+import { mobileContentPlugins } from "../../app/plugins/content";
 import type { Descendant } from "slate";
 import type { Editor as SlateEditor } from "slate";
 import { PageHeader } from "../../components/PageHeader";
@@ -139,6 +141,26 @@ export function CardEditPage({
   // 工具栏控制器绑定「当前聚焦」的编辑器：题干/背面两个编辑器共享一条工具栏
   const activeEditorRef = useRef<EditorRef | null>(null);
   const toolbarController = useMobileEditorToolbarController({ editorRef: activeEditorRef });
+  const promptKit = getMobileFlashcardKit({ blanks: cardType === "cloze" });
+  const detailKit = getMobileFlashcardKit({ blanks: false });
+  const promptContracts = card?.promptContracts ?? initialDraft?.promptContracts;
+  const detailContracts = card?.detailContracts ?? initialDraft?.detailContracts;
+  const promptDocument = useTransientContentDocument(
+    mobileContentPlugins,
+    promptContracts ? promptValue : undefined,
+    promptContracts,
+    promptKit,
+    false,
+    setPromptValue
+  );
+  const detailDocument = useTransientContentDocument(
+    mobileContentPlugins,
+    detailContracts ? detailValue : undefined,
+    detailContracts,
+    detailKit,
+    false,
+    setDetailValue
+  );
 
   useEffect(() => {
     if (cardId === -1) return;
@@ -266,6 +288,11 @@ export function CardEditPage({
   };
 
   const validate = (): string | null => {
+    if (
+      (promptContracts && !promptDocument.document) ||
+      (detailContracts && !detailDocument.document)
+    )
+      return promptDocument.error ?? detailDocument.error ?? flashcardTranslator.t("ui.loading");
     if (isEditorContentEmpty(promptValue)) return flashcardTranslator.t("ui.enterAPrompt");
     switch (cardType) {
       case "single-choice":
@@ -329,7 +356,9 @@ export function CardEditPage({
         type: cardType,
         // 编辑器原生 Slate JSON 直存（新建/编辑同构），杜绝提纯降级转换
         prompt: promptValue,
+        promptContracts,
         detail: detailValue,
+        detailContracts,
         data: buildData(),
         difficulty,
         tags,
@@ -435,31 +464,37 @@ export function CardEditPage({
                 })}
               </div>
             )}
-            <Editor
-              kit={getMobileFlashcardKit({ blanks: cardType === "cloze" })}
-              ref={promptEditorRef}
-              key={`prompt-${cardId}`}
-              initValue={promptValue}
-              // 编辑器 readonly 默认为 true，表单场景必须显式放开
-              readonly={false}
-              placeHolder={
-                cardType === "cloze"
-                  ? flashcardTranslator.t("ui.enterAPromptSelectTextThenChooseMarkAsBlank")
-                  : flashcardTranslator.t("ui.enterAQuestion")
-              }
-              className={editorClass}
-              onFocus={() => {
-                activeEditorRef.current = promptEditorRef.current;
-                toolbarController.handleEditorFocus();
-              }}
-              onBlur={toolbarController.handleEditorBlur}
-              onChange={value => {
-                setPromptValue(value);
-                syncBaselineIfEditorSettling();
-                toolbarController.syncSelection();
-              }}
-              onSelectionChange={toolbarController.syncSelection}
-            />
+            {(!promptContracts || promptDocument.document) && (
+              <Editor
+                kit={promptKit}
+                document={promptDocument.document}
+                ref={promptEditorRef}
+                key={`prompt-${cardId}`}
+                initValue={promptValue}
+                // 编辑器 readonly 默认为 true，表单场景必须显式放开
+                readonly={false}
+                placeHolder={
+                  cardType === "cloze"
+                    ? flashcardTranslator.t("ui.enterAPromptSelectTextThenChooseMarkAsBlank")
+                    : flashcardTranslator.t("ui.enterAQuestion")
+                }
+                className={editorClass}
+                onFocus={() => {
+                  activeEditorRef.current = promptEditorRef.current;
+                  toolbarController.handleEditorFocus();
+                }}
+                onBlur={toolbarController.handleEditorBlur}
+                onChange={value => {
+                  setPromptValue(value);
+                  syncBaselineIfEditorSettling();
+                  toolbarController.syncSelection();
+                }}
+                onSelectionChange={toolbarController.syncSelection}
+              />
+            )}
+            {promptContracts && !promptDocument.document && (
+              <p role="status">{promptDocument.error ?? flashcardTranslator.t("ui.loading")}</p>
+            )}
             {cardType === "cloze" ? (
               <div className="mt-2.5 flex items-center gap-2">
                 <button
@@ -596,26 +631,32 @@ export function CardEditPage({
             <div className="text-ink-2 mb-1 text-[12px] font-extrabold">
               {flashcardTranslator.t("ui.backSideDetailsOptional")}
             </div>
-            <Editor
-              kit={getMobileFlashcardKit({ blanks: false })}
-              ref={detailEditorRef}
-              key={`detail-${cardId}`}
-              initValue={detailValue}
-              readonly={false}
-              placeHolder={flashcardTranslator.t("ui.shownWithTheAnswerAndExplanation")}
-              className={`${editorClass} min-h-[84px] text-[15px] font-semibold`}
-              onFocus={() => {
-                activeEditorRef.current = detailEditorRef.current;
-                toolbarController.handleEditorFocus();
-              }}
-              onBlur={toolbarController.handleEditorBlur}
-              onChange={value => {
-                setDetailValue(value);
-                syncBaselineIfEditorSettling();
-                toolbarController.syncSelection();
-              }}
-              onSelectionChange={toolbarController.syncSelection}
-            />
+            {(!detailContracts || detailDocument.document) && (
+              <Editor
+                kit={detailKit}
+                document={detailDocument.document}
+                ref={detailEditorRef}
+                key={`detail-${cardId}`}
+                initValue={detailValue}
+                readonly={false}
+                placeHolder={flashcardTranslator.t("ui.shownWithTheAnswerAndExplanation")}
+                className={`${editorClass} min-h-[84px] text-[15px] font-semibold`}
+                onFocus={() => {
+                  activeEditorRef.current = detailEditorRef.current;
+                  toolbarController.handleEditorFocus();
+                }}
+                onBlur={toolbarController.handleEditorBlur}
+                onChange={value => {
+                  setDetailValue(value);
+                  syncBaselineIfEditorSettling();
+                  toolbarController.syncSelection();
+                }}
+                onSelectionChange={toolbarController.syncSelection}
+              />
+            )}
+            {detailContracts && !detailDocument.document && (
+              <p role="status">{detailDocument.error ?? flashcardTranslator.t("ui.loading")}</p>
+            )}
           </div>
 
           {/* 解析：轻纸面裸输入 */}

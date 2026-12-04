@@ -48,3 +48,14 @@ export async function prepareInlineDocumentMaterial(
   );
   return { content: mapped.content, contracts: prepared.contracts };
 }
+
+/** 与旧富文本读取一致：数组按原结构保留，其余原文显示为一段文本。 */
+export function readLegacyInlineDocument(raw: string): ContentNode[] {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (Array.isArray(value)) return value as ContentNode[];
+  } catch {
+    /* 非 JSON 的旧题面仍保留为原文。 */
+  }
+  return [{ type: "paragraph", children: [{ type: "formatted", text: raw }] }];
+}

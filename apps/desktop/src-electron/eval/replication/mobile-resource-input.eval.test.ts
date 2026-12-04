@@ -61,6 +61,7 @@ import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { mobilePdfSessionSync } from "../../../../mobile/src/services/replica-session-preparation";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
+import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
 import { CapturedSourcePlanner } from "@tau/database-replication/captured-source";
@@ -94,6 +95,24 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
     db.prepare(
       `INSERT INTO ${table}(id,title,desc,create_time,update_time)VALUES(?,'旧描述',?,9007199254740993,2)`
     ).run(index + 7, descriptionRows);
+
+  const clozeRows = JSON.stringify([
+    {
+      type: "paragraph",
+      children: [
+        { text: "旧填空" },
+        { type: "flashcard-blank", id: "blank-1", children: [{ text: "答案" }] },
+      ],
+    },
+  ]);
+  db.exec("INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(7,'旧牌组',1,2)");
+  for (const [id, type, prompt] of [
+    [71, "qa", descriptionRows],
+    [72, "cloze", clozeRows],
+  ] as const)
+    db.prepare(
+      "INSERT INTO flashcards(id,deck_id,type,prompt,detail,data,due_time,create_time,update_time)VALUES(?,7,?,?,?, '{}',1,9007199254740993,2)"
+    ).run(id, type, prompt, "原始补充说明");
 
   const tableRows = JSON.stringify([
     { id: "row", image: [{ id: "asset", url: capture, alt: "旧表格图" }] },
@@ -248,6 +267,10 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           "data_tables",
           "data_table_views",
           "data_table_queries",
+          "flashcard_decks",
+          "flashcards",
+          "flashcard_reviews",
+          "flashcard_references",
         ])
           policies[name] = audit.policies[name];
         for (const name of ["chat_group", ...Object.values(chatSessionOwnerTables)])
@@ -300,6 +323,33 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
     const prefix = interrupted
       .prepare("SELECT id,material FROM chat_session_records ORDER BY id")
       .all() as { id: string; material: string }[];
+    const flashcards = interrupted
+      .prepare("SELECT prompt,prompt_contracts,detail FROM flashcards ORDER BY id")
+      .all() as { prompt: string; prompt_contracts: string; detail: string }[];
+    expect(JSON.parse(flashcards[0].prompt)[1].url).toMatch(/^tau-resource:/);
+    const cloze = JSON.parse(flashcards[1].prompt)[0].children[1];
+    expect(cloze.children).toEqual([{ text: "答案" }]);
+    expect(JSON.parse(flashcards[1].prompt_contracts)[cloze.tauContract].type).toBe(
+      "flashcard-blank"
+    );
+    expect(JSON.parse(flashcards[0].detail)[0].children[0].text).toBe("原始补充说明");
+    const rawFlashcards = new (
+      await import("@tau/database-replication/recovery-rows")
+    ).RecoveryRowStore(interrupted, "library", new Set(["flashcards"]));
+    const preservedPrompts: string[] = [];
+    for (const row of interrupted
+      .prepare("SELECT id FROM recovery_records WHERE table_name='flashcards'")
+      .all() as { id: string }[]) {
+      const original = rawFlashcards.read(row.id);
+      expect(
+        original.values[original.header.columns.findIndex(column => column.name === "prompt")]
+      ).toMatchObject({ type: "text" });
+      const raw = original.values[
+        original.header.columns.findIndex(column => column.name === "prompt")
+      ] as { type: "text"; bytes: Uint8Array };
+      preservedPrompts.push(Buffer.from(raw.bytes).toString());
+    }
+    expect(preservedPrompts).toEqual(expect.arrayContaining([descriptionRows, clozeRows]));
     interrupted.close();
     expect(prefix.length).toBeGreaterThan(0);
     const prefixLog = readSessionLog(
@@ -471,6 +521,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         { configuration, policies: livePolicies, codecs: desktopReplicaCodecs },
         {
           check: () => undefined,
+          preparation: mainReplicaBootstrapPreparation("library", livePolicies),
           observe: async () => {
             const value = await port.request<
               { status: "ready" } | { status: "snapshot"; stamp: string; image: string }

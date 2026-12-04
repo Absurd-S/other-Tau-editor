@@ -21,7 +21,7 @@ pub(crate) const DECK_COLUMNS: &str =
 
 pub(crate) const CARD_COLUMNS: &str = "id, deck_id, type, prompt, detail, data, tags, difficulty, \
      due_time, last_review_time, review_count, memory_stability, memory_difficulty, status, \
-     reference_summary, create_time, update_time";
+     reference_summary, create_time, update_time, prompt_contracts, detail_contracts";
 
 /// 空白 Slate 段落（桌面端 textToDescendants 同构）
 pub(crate) fn empty_paragraph_text() -> Value {
@@ -74,7 +74,13 @@ pub(crate) fn parse_card_row(
         deck_id: row.get(1)?,
         card_type: row.get(2)?,
         prompt: parse_rich_text_column(row.get(3)?),
+        prompt_contracts: serde_json::from_str(&row.get::<_, String>(17)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(17, rusqlite::types::Type::Text, Box::new(e))
+        })?,
         detail: parse_rich_text_column(row.get(4)?),
+        detail_contracts: serde_json::from_str(&row.get::<_, String>(18)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(18, rusqlite::types::Type::Text, Box::new(e))
+        })?,
         data: row
             .get::<_, Option<String>>(5)?
             .and_then(|text| serde_json::from_str(&text).ok())
@@ -96,6 +102,26 @@ pub(crate) fn parse_card_row(
         create_time: row.get(15)?,
         update_time: row.get(16)?,
     })
+}
+
+pub(crate) fn inline_contracts_for_write(
+    conn: &Connection,
+    content: &Value,
+    contracts: Option<&Value>,
+) -> Result<String, String> {
+    if !content.is_array() {
+        return Err("FLASHCARD_SAVE_FAILED: 题面必须是富文本数组".into());
+    }
+    if let Some(contracts) = contracts {
+        crate::database::content_contracts::validate_inline(content, contracts)?;
+        crate::library_resources::check_content_references(conn, content, contracts)?;
+        return Ok(contracts.to_string());
+    }
+    let captured: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM replica_capture_state s,json_each(s.configuration,'$.tables') t WHERE t.value='flashcards')", [], |r|r.get(0)).map_err(|e|e.to_string())?;
+    if captured {
+        return Err("FLASHCARD_SAVE_FAILED: 闪卡题面尚未通过契约准备入口，原行保留".into());
+    }
+    Ok("{}".into())
 }
 
 pub(crate) fn query_deck_by_id(
@@ -162,6 +188,7 @@ pub(crate) fn query_references_by_card_ids(
                         FlashcardReferenceContent {
                             id,
                             content,
+                            contracts: serde_json::json!({}),
                             create_time: row.get(9).unwrap_or(0),
                             update_time: row.get(10).unwrap_or(0),
                             count: row.get(11).unwrap_or(0),
@@ -184,8 +211,21 @@ pub(crate) fn query_references_by_card_ids(
         })
         .map_err(|e| format_db_error("FLASHCARD_QUERY_FAILED", "query references", e))?;
     for row in rows {
-        let reference =
+        let mut reference =
             row.map_err(|e| format_db_error("FLASHCARD_QUERY_FAILED", "parse reference row", e))?;
+        if let Some(content) = &mut reference.content {
+            let ids: Option<String> = conn
+                .query_row(
+                    "SELECT contract_ids FROM content_documents WHERE content_id=?1",
+                    [content.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(ids) = ids {
+                content.contracts = crate::database::contract_storage::read(conn, &ids)?;
+            }
+        }
         map.entry(reference.card_id).or_default().push(reference);
     }
     Ok(map)
@@ -290,6 +330,7 @@ mod tests {
              CREATE TABLE contents (id INTEGER PRIMARY KEY, content TEXT, create_time INTEGER, \
              update_time INTEGER, count INTEGER, ref_count INTEGER);
              CREATE VIEW content_snapshots AS SELECT * FROM contents;
+             CREATE TABLE content_documents(content_id INTEGER PRIMARY KEY,contract_ids TEXT);
              INSERT INTO flashcard_references VALUES (1, 10, 77, 'content', '标题', 1, 1);
              INSERT INTO contents VALUES (77, '{\"type\":\"paragraph\"}', 5, 6, 3, 2);",
         )
@@ -307,6 +348,7 @@ mod tests {
         assert_eq!(content.update_time, 6);
         assert_eq!(content.count, 3);
         assert_eq!(content.ref_count, 2);
+        assert_eq!(content.contracts, serde_json::json!({}));
     }
 
     fn ref_count_of(conn: &Connection, content_id: i64) -> Option<i64> {

@@ -9,3 +9,5 @@ export type { NodeTreeDocumentOptions } from "./nodeTreeDocument";
 
 export { createSharedTextField } from "./textFieldBinding";
 export { applyRemoteDocumentUpdate, holdRemoteDocumentUpdates } from "./remoteUpdates";
+
+export { useTransientContentDocument } from "./useTransientContentDocument";

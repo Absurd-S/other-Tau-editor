@@ -119,7 +119,9 @@ export function CardEditorDialog({
     const payload = {
       type: form.type,
       prompt: form.prompt,
+      promptContracts: form.promptContracts,
       detail: form.detail,
+      detailContracts: form.detailContracts,
       data,
       difficulty: form.difficulty,
       tags: form.tags,

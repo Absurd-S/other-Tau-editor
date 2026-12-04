@@ -4,14 +4,18 @@ import {
   mainReplicaStoreOptions,
   mainReplicaCaptureTables,
 } from "@tau/database-replication/main/storage";
-import { mainReplicaCodecs } from "@tau/database-replication/main/codecs";
 import learningDeclarations from "@tau/db-schema/schema/main/50_learning.replication.ts";
 import taskDeclarations from "@tau/db-schema/schema/main/51_task_assistant.replication.ts";
 import recoveryDeclarations from "@tau/db-schema/schema/main/57_recovery_records.replication.ts";
 import preparationTables from "@tau/db-schema/schema/main/replica-preparation.json";
 import { dateTime } from "@tau/database-replication/main/task-time";
 // @vitest-environment node
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+vi.mock("electron");
+vi.mock("../../main/modules/video-note-index-queue");
+import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
+import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import Database from "better-sqlite3";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -19,7 +23,6 @@ import { createHash, randomUUID } from "node:crypto";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import {
   canonicalJson,
-  sqlValue,
   compileReplicationProfile,
   decodeReplicaEvent,
   replicaMetadataPolicies,
@@ -639,9 +642,7 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
     db.exec(
       "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(1,'old deck',1,1);INSERT INTO flashcards(id,deck_id,type,prompt,detail,data,due_time,review_count,status,create_time,update_time)VALUES(910,1,'qa','[]','[]','{}',100,9,'review',1,2);INSERT INTO flashcard_reviews(card_id,deck_id,rating,review_time,interval)VALUES(910,1,'easy',10,123)"
     );
-    const policies: Record<string, TablePolicy> = Object.fromEntries(
-      readReplicationCatalog(db).map(table => [table.name, { scope: "local" }])
-    );
+    const policies = noteValidationPolicies(readReplicationCatalog(db), false, true);
     const declarations = {
       ...learningDeclarations,
       ...taskDeclarations,
@@ -664,17 +665,6 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
       "flashcard_references",
     ] as const)
       policies[table] = declarations[table].policy;
-    policies.flashcard_references = {
-      ...policies.flashcard_references,
-      columnScopes: { content_id: "local" },
-      columnDefaults: { content_id: sqlValue(0n) },
-      atomicGroups: policies.flashcard_references.atomicGroups?.map(group =>
-        group.filter(column => column !== "content_id")
-      ),
-      references: policies.flashcard_references.references?.filter(
-        ref => !ref.columns.includes("content_id")
-      ),
-    };
     policies.todo_item = {
       ...policies.todo_item,
       columnScopes: { description_content_id: "local" },
@@ -720,8 +710,8 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
         {
           configuration,
           policies,
-          codecs: mainReplicaCodecs,
-          storeOptions: mainReplicaStoreOptions(policies, {}),
+          codecs: desktopReplicaCodecs,
+          storeOptions: mainReplicaStoreOptions(policies, { content: contentReplicaProjection }),
         },
         {
           check: () => undefined,

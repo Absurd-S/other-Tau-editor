@@ -9,3 +9,5 @@ export {
 export { whiteboardReplicaCodec, whiteboardDocumentReplicaCodec } from "./src/replica-whiteboard";
 export { tableReferenceReplicaCodec, tableModelReplicaCodec } from "./src/replica-table";
 export { createHistoryResourceAdmission } from "./src/replica-history-resources";
+
+export { inlineDocumentFieldsReplicaCodec } from "./src/replica-inline-notes";

@@ -68,7 +68,8 @@ export interface MobileDataAdapter extends DataAdapter {
   ): Promise<void>;
   prepareContent(
     context: PluginContext,
-    input?: PluginContentInput
+    input?: PluginContentInput,
+    groups?: readonly import("@tau/plugins/content").ElementContractGroup[]
   ): Promise<{
     nodes: Descendant[];
     contracts: ContentContractDictionary;
@@ -209,7 +210,8 @@ export function createMobileData(
     context: PluginContext,
     input?: PluginContentInput,
     libraryResources = true,
-    existing?: readonly ContentNode[]
+    existing?: readonly ContentNode[],
+    groups?: readonly import("@tau/plugins/content").ElementContractGroup[]
   ) => {
     input = input && structuredClone(input);
     const observed = existing && structuredClone(existing);
@@ -228,9 +230,9 @@ export function createMobileData(
     } else if (input && "markdown" in input && input.markdown.trim())
       nodes = await mobileImportFromMarkdown(input.markdown);
     check(context);
-    const catalog = await mobileContentPlugins.prepareEditorContracts(
-      getMobileContentKit().extensions
-    );
+    const catalog = groups
+      ? await mobileContentPlugins.prepareElementContracts(groups)
+      : await mobileContentPlugins.prepareEditorContracts(getMobileContentKit().extensions);
     const value = await catalog.createDocument(nodes, contracts);
     if (observed)
       retainEditedIdentities(observed, nodes as ContentNode[], value.content as ContentNode[]);
@@ -448,7 +450,7 @@ export function createMobileData(
       check(context);
       changed();
     },
-    prepareContent: prepare,
+    prepareContent: (context, input, groups) => prepare(context, input, true, undefined, groups),
     dispose: () => {
       closed = true;
       tasks.dispose();

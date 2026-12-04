@@ -1,3 +1,4 @@
+import { flashcardBlankElementDefinition } from "@tau/db-schema/flashcard-content";
 import { standardExtensions } from "@tau/editor/presets/standard";
 import { diagramExtensions } from "@tau/editor/extensions/diagram";
 import codeBlockExtension from "@tau/editor/extensions/code-block";
@@ -19,3 +20,8 @@ export const mobileBaseExtensions = [
 export const mobileInlineContractExtensions = createEditorKit({
   extensions: mobileBaseExtensions,
 }).extensions;
+
+export const mobileFlashcardContractGroups = [
+  ...mobileInlineContractExtensions,
+  { id: "host.flashcard-blank", elements: [flashcardBlankElementDefinition] },
+];

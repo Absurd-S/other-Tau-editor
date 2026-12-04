@@ -1,3 +1,4 @@
+import { prepareLegacyFlashcardText } from "../content-runtime/flashcard-input";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
 import { prepareLegacyTableResources } from "../content-runtime/table-input";
 import { prepareAssistantOrigin } from "../task-assistant/ownership";
@@ -68,6 +69,8 @@ export async function requestDesktopReplicaRegistration(input: {
     observation.sourceId
   ) {
     mainReplicaBootstrapPreparation(observation.sourceId, policies)?.run(database, check);
+    if (policies.flashcards && (policies.flashcards.scope ?? "fact") === "fact")
+      await prepareLegacyFlashcardText(input.database, observation.sourceId, check);
     for (const table of ["project", "database_item", "vibe_learning_project"] as const)
       if (policies[table] && (policies[table].scope ?? "fact") === "fact")
         await prepareLegacyDescriptions(input.database, table, observation.sourceId, check);

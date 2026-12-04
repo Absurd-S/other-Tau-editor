@@ -1,3 +1,4 @@
+import { flashcardBlankElementDefinition } from "@tau/db-schema/flashcard-content";
 import { BUILTIN_CONTENT_RESOURCES } from "@tau/db-schema/content-resources";
 import type { ElementContractDefinition } from "@tau/editor/contracts";
 
@@ -93,6 +94,7 @@ export const projectCardListElementDefinition = {
 
 /** 按扩展 id 分组：id 即契约 owner，须与对应 defineExtension 的 id 一致 */
 export const hostElementGroups = [
+  { id: "host.flashcard-blank", elements: [flashcardBlankElementDefinition] },
   { id: "host.content-link", elements: [contentLinkElementDefinition] },
   { id: "host.chat-ref", elements: [chatRefElementDefinition, chatQuoteElementDefinition] },
   { id: "host.file-attachment", elements: [fileAttachmentElementDefinition] },

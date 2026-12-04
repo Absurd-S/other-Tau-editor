@@ -10,7 +10,11 @@ import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import FlashcardTable from "../../main/modules/tables/flashcard";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
-import { flashcardPolicies, flashcardProjection } from "./flashcard-fixture";
+import {
+  flashcardPolicies,
+  flashcardProjection,
+  prepareFlashcardQuestion as question,
+} from "./flashcard-fixture";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
 
 const owned: ReplicaStore[] = [];
@@ -60,6 +64,7 @@ const current = (store: ReplicaStore) => {
     .get() as { id: number; deck_id: number };
   return { managed, card };
 };
+
 it("两端离线复习全部计入排期和统计，暂停与另一端评分并发后保持暂停且重放顺序不影响结果", async () => {
   vi.useFakeTimers();
   vi.setSystemTime(1700000000000);
@@ -67,12 +72,13 @@ it("两端离线复习全部计入排期和统计，暂停与另一端评分并�
     right = await open("b", left.checkpoint()),
     full = await open("full", left.checkpoint());
   const db = managedReplicaDatabase(left);
+  const material = await question("question");
   db.transaction(() => {
     const deck = FlashcardTable.createDeck(db, { name: "deck" });
     FlashcardTable.createFlashcard(db, {
       deckId: deck.id,
       type: "qa",
-      prompt: [{ type: "paragraph", children: [{ type: "formatted", text: "question" }] }],
+      ...material,
       data: { answer: "answer" },
     });
   })();
@@ -125,12 +131,13 @@ it("撤销只移除本人最近一次评分，另一端评分到达后旧撤销�
   const left = await open("a"),
     right = await open("b", left.checkpoint());
   const db = managedReplicaDatabase(left);
+  const material = await question("question");
   db.transaction(() => {
     const deck = FlashcardTable.createDeck(db, { name: "deck" });
     FlashcardTable.createFlashcard(db, {
       deckId: deck.id,
       type: "qa",
-      prompt: [{ type: "paragraph", children: [{ type: "formatted", text: "q" }] }],
+      ...material,
       data: { answer: "a" },
     });
   })();
@@ -178,7 +185,7 @@ it("撤销只移除本人最近一次评分，另一端评分到达后旧撤销�
 });
 it("旧历史只作为保留材料，首次准备保存原排期而新增评分从共同起点推进", async () => {
   const sql =
-    "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(1,'old deck',1,1);INSERT INTO flashcards(id,deck_id,type,prompt,data,due_time,last_review_time,review_count,memory_stability,memory_difficulty,status,create_time,update_time)VALUES(7,1,'qa','[]','{}',1700100000000,1700000000000,9,5.25,4.5,'review',1,2);INSERT INTO flashcard_reviews(card_id,deck_id,rating,review_time,interval)VALUES(7,1,'easy',1600000000000,123)";
+    "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(1,'old deck',1,1);INSERT INTO flashcards(id,deck_id,type,prompt,detail,data,due_time,last_review_time,review_count,memory_stability,memory_difficulty,status,create_time,update_time)VALUES(7,1,'qa','[]','[]','{}',1700100000000,1700000000000,9,5.25,4.5,'review',1,2);INSERT INTO flashcard_reviews(card_id,deck_id,rating,review_time,interval)VALUES(7,1,'easy',1600000000000,123)";
   const driver = new ReplicaDriver();
   driver.db.exec(schema + sql);
   const preparation = mainReplicaBootstrapPreparation("library", flashcardPolicies(driver.db));
@@ -249,4 +256,72 @@ it("旧卡共同起点失败回滚，带版本评分或未知队列不能被重�
   } finally {
     driver.db.close();
   }
+});
+
+it("并发改题型与题面按完整题目快照竞争，不拼出混合答案且坏契约写入完整回滚", async () => {
+  const left = await open("a"),
+    right = await open("b", left.checkpoint());
+  const initial = await question("original"),
+    a = await question("left"),
+    b = await question("right");
+  const db = managedReplicaDatabase(left);
+  db.transaction(() => {
+    const deck = FlashcardTable.createDeck(db, { name: "snapshot" });
+    FlashcardTable.createFlashcard(db, {
+      deckId: deck.id,
+      type: "qa",
+      ...initial,
+      data: { answer: "original" },
+    });
+  })();
+  await exchange(left, right);
+  const l = current(left),
+    r = current(right);
+  l.managed.transaction(() =>
+    FlashcardTable.updateFlashcard(l.managed, {
+      id: l.card.id,
+      type: "boolean",
+      ...a,
+      data: { booleanAnswer: true },
+    })
+  )();
+  r.managed.transaction(() =>
+    FlashcardTable.updateFlashcard(r.managed, {
+      id: r.card.id,
+      type: "qa",
+      ...b,
+      data: { answer: "right answer" },
+    })
+  )();
+  await exchange(left, right);
+  const view = (store: ReplicaStore) => {
+    const row = store.driver.db.prepare("SELECT type,prompt,data FROM flashcards").get() as {
+      type: string;
+      prompt: string;
+      data: string;
+    };
+    return {
+      type: row.type,
+      text: JSON.parse(row.prompt)[0].children[0].text,
+      data: JSON.parse(row.data),
+    };
+  };
+  expect([
+    { type: "boolean", text: "left", data: { booleanAnswer: true } },
+    { type: "qa", text: "right", data: { answer: "right answer" } },
+  ]).toContainEqual(view(left));
+  expect(view(right)).toEqual(view(left));
+  const before = view(left),
+    frames = left.frames();
+  expect(() =>
+    l.managed.transaction(() =>
+      FlashcardTable.updateFlashcard(l.managed, {
+        id: l.card.id,
+        prompt: [{ type: "paragraph", children: [{ type: "formatted", text: "unprepared" }] }],
+        promptContracts: {},
+      })
+    )()
+  ).toThrow("契约");
+  expect(view(left)).toEqual(before);
+  expect(left.frames()).toEqual(frames);
 });
