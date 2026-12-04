@@ -316,7 +316,7 @@ pub(super) fn prepare(
         return Err(fail("正文标题超过容量限制"));
     }
     let title_projection_unchanged: bool = tx.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM articles WHERE content_id=?1 AND title<>?2 UNION ALL SELECT 1 FROM project_item WHERE content_id=?1 AND title<>?2)",
+        "SELECT NOT EXISTS(SELECT 1 FROM articles WHERE content_id=?1 AND title<>?2 UNION ALL SELECT 1 FROM project_item WHERE content_id=?1 AND title<>?2 UNION ALL SELECT 1 FROM video_note_item WHERE content_id=?1 AND title<>?2 UNION ALL SELECT 1 FROM audio_note_entries WHERE content_id=?1 AND title<>?2)",
         params![context.content_id, value.title], |row| row.get(0),
     ).map_err(|e| fail(&e.to_string()))?;
     let already_committed = observed_hash.is_some()
@@ -417,7 +417,12 @@ pub(super) fn commit(
         super::content_intent_history::commit(tx, content_id, history)?;
     }
     let now = super::common::now_millis();
-    for (table, entity) in [("articles", "article"), ("project_item", "project-item")] {
+    for (table, entity) in [
+        ("articles", "article"),
+        ("project_item", "project-item"),
+        ("video_note_item", "video-note-item"),
+        ("audio_note_entries", "audio-note-item"),
+    ] {
         let mut statement = tx
             .prepare(&format!(
                 "SELECT id FROM {table} WHERE content_id=?1 AND title<>?2"
@@ -1129,7 +1134,11 @@ mod tests {
     fn state_and_all_title_projections_are_atomic_and_retryable() {
         let mut db = database();
         db.execute_batch("INSERT INTO articles(id,title,create_time,update_time,content_id) VALUES(1,'旧标题',1,1,7);
-            INSERT INTO project_item(id,title,content_id,create_time,update_time) VALUES(2,'旧标题',7,1,1);").unwrap();
+            INSERT INTO project_item(id,title,content_id,create_time,update_time) VALUES(2,'旧标题',7,1,1);
+            INSERT INTO video_notes(id,create_time,update_time,meta_info) VALUES(1,1,1,'{}');
+            INSERT INTO audio_note_sources(id,create_time,update_time,meta_info) VALUES(1,1,1,'{}');
+            INSERT INTO video_note_item(id,create_time,update_time,video_note_id,content_id,title) VALUES(3,1,1,1,7,'旧标题');
+            INSERT INTO audio_note_entries(id,create_time,update_time,source_id,content_id,title) VALUES(4,1,1,1,7,'旧标题');").unwrap();
         let mut first = payload(&db, b"first", None);
         let state = first.document_state.as_mut().unwrap();
         state.title = "旧标题".into();
@@ -1144,7 +1153,12 @@ mod tests {
         assert!(write(&mut db, &next)
             .unwrap_err()
             .contains("title-checkpoint-failure"));
-        for table in ["articles", "project_item"] {
+        for table in [
+            "articles",
+            "project_item",
+            "video_note_item",
+            "audio_note_entries",
+        ] {
             assert_eq!(
                 db.query_row(&format!("SELECT title FROM {table}"), [], |row| row
                     .get::<_, String>(0))
@@ -1168,7 +1182,12 @@ mod tests {
         db.execute_batch("DROP TRIGGER reject_title_checkpoint;")
             .unwrap();
         write(&mut db, &next).unwrap();
-        for table in ["articles", "project_item"] {
+        for table in [
+            "articles",
+            "project_item",
+            "video_note_item",
+            "audio_note_entries",
+        ] {
             assert_eq!(
                 db.query_row(&format!("SELECT title FROM {table}"), [], |row| row
                     .get::<_, String>(0))
@@ -1181,7 +1200,18 @@ mod tests {
                 row.get::<_, i64>(0)
             })
             .unwrap();
-        assert_eq!(operations, 2);
+        let subjects = db.prepare("SELECT operation_content_type,operation_id FROM operation ORDER BY operation_content_type").unwrap()
+            .query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?))).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            subjects,
+            vec![
+                ("article".into(), 1),
+                ("audio-note-item".into(), 4),
+                ("project-item".into(), 2),
+                ("video-note-item".into(), 3)
+            ]
+        );
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM content_document_intents", [], |row| {
                 row.get::<_, i64>(0)

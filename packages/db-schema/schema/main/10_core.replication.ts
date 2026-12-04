@@ -157,7 +157,6 @@ export default {
     pending: ["旧非文档页面、页面投影和全部持有者尚未接通"],
   },
   contents: {
-    pending: ["正文权威状态、耐久日志与引用投影尚未装配"],
     policy: {
       columnScopes: { content: "projection", count: "projection", ref_count: "projection" },
       triggerRoles: {
@@ -259,6 +258,12 @@ export default {
   statistic: { pending: ["历史统计快照载荷与唯一性待核验"] },
   video_note_item: {
     policy: {
+      columnScopes: { title: "projection" },
+      columnDefaults: { title: sqlValue("") },
+      triggerRoles: {
+        content_video_title_intent: "projection",
+        content_video_initial_title_intent: "projection",
+      },
       references: [
         { columns: ["video_note_id"], targetTable: "video_notes", targetColumns: ["id"] },
         { columns: ["content_id"], targetTable: "contents", targetColumns: ["id"], retains: true },
@@ -273,6 +278,12 @@ export default {
   },
   audio_note_entries: {
     policy: {
+      columnScopes: { title: "projection" },
+      columnDefaults: { title: sqlValue("") },
+      triggerRoles: {
+        content_audio_title_intent: "projection",
+        content_audio_initial_title_intent: "projection",
+      },
       references: [
         { columns: ["source_id"], targetTable: "audio_note_sources", targetColumns: ["id"] },
         { columns: ["content_id"], targetTable: "contents", targetColumns: ["id"], retains: true },

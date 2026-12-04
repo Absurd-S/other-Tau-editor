@@ -64,12 +64,10 @@ export default {
     pending: ["旧库来源／基线保全，以及复制／分支资料库时来源与本机代次的分离尚未闭环"],
   },
   content_documents: {
-    pending: ["正文创建／替换／删除的协同状态、持有投影与历史附件发布，以及旧正文起点准备尚未闭环"],
     policy: contentDocumentReplicationPolicy,
   },
   content_document_states: {
     storage: "content",
-    pending: ["协同状态内嵌实体／资源的依赖、原位接收投影及旧状态与未归档输入的接纳尚未闭环"],
     policy: contentStateReplicationPolicy,
   },
   entity_identities: {

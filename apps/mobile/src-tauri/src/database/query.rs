@@ -331,7 +331,12 @@ pub(super) fn find_content_title(
     content_id: i64,
 ) -> Result<Option<String>, String> {
     let mut owned = false;
-    for table in ["articles", "project_item"] {
+    for table in [
+        "articles",
+        "project_item",
+        "video_note_item",
+        "audio_note_entries",
+    ] {
         let title: Option<String> = conn
             .query_row(
                 &format!("SELECT title FROM {table} WHERE content_id=?1 ORDER BY id LIMIT 1"),

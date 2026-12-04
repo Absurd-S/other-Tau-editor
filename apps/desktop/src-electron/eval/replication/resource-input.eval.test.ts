@@ -46,6 +46,7 @@ vi.mock("../../main/modules/pdf-index-db", () => ({
 import Database from "better-sqlite3";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentDocumentStateTable } from "../../main/modules/tables/content-document-state";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import {
   prepareLegacyFileSources,
@@ -673,6 +674,7 @@ it("音视频正式生产者跨端保全原字节、正文拥有者及并发说�
     left.db,
     { videoNoteId: video.id, contentId: body.contentId, title: "视频笔记" }
   );
+  await prepareAndClose(left, body.contentId);
   const transcript = await executeDatabaseCommand(
     left.db,
     TranscriptionTable.getListenEvents()["transcription:create"],
@@ -784,6 +786,43 @@ it("音视频正式生产者跨端保全原字节、正文拥有者及并发说�
   expect(stored(right, remoteAudioItem.contentId).content).toEqual(
     stored(left, body.contentId).content
   );
+  // 共享正文标题必须覆盖媒体入口；离线正文编辑不能把改名覆盖回旧值。
+  expect(remoteAudioItem.title).toBe("音频笔记");
+  expect(remoteVideoItem?.title).toBe("音频笔记");
+  await executeDatabaseCommand(
+    left.db,
+    AudioNoteItemTable.getListenEvents()["audio-note-item:update"],
+    left.db,
+    { id: audioItem.id, title: "并发后的共同标题" }
+  );
+  const remoteResource = stored(right, remoteAudioItem.contentId).content[0]?.url;
+  if (typeof remoteResource !== "string") throw new Error("接收正文缺少原附件引用");
+  await write(right, remoteAudioItem.contentId, remoteResource, "-另一端输入");
+  await prepareAndClose(left, body.contentId);
+  await prepareAndClose(right, remoteAudioItem.contentId);
+  await sync();
+  for (const [side, contentId] of [
+    [left, body.contentId],
+    [right, remoteAudioItem.contentId],
+  ] as const) {
+    for (const table of ["audio_note_entries", "video_note_item"])
+      expect(
+        side.db.prepare(`SELECT title FROM ${table} WHERE content_id=?`).pluck().all(contentId)
+      ).toEqual(["并发后的共同标题"]);
+    expect(JSON.stringify(stored(side, contentId).content)).toContain("-另一端输入");
+    const checkpoint = ContentDocumentStateTable.read(side.db, contentId);
+    if (!checkpoint) throw new Error("正文检查点缺失");
+    const document = ContentDocumentStateTable.restore(checkpoint);
+    try {
+      expect(readNodeDocument(document).title).toBe("并发后的共同标题");
+    } finally {
+      document.destroy();
+    }
+    expect(side.db.prepare("SELECT 1 FROM content_document_intents").get()).toBeUndefined();
+  }
+  const published = left.store.frames().length + right.store.frames().length;
+  await sync();
+  expect(left.store.frames().length + right.store.frames().length).toBe(published);
   for (const [side, id, speakers] of [
     [left, audio.id, { a: "甲" }],
     [right, received.id, { b: "乙" }],

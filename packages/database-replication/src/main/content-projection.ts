@@ -33,7 +33,13 @@ export function contentReplicaProjection(
         .safeIntegers(true)
         .pluck()
     : undefined;
-  const hasArticles = profile.tables.some(table => table.name === "articles");
+  const titleTables = profile.tables.filter(
+    table =>
+      table.columnScopes.title === "projection" &&
+      table.fields.some(
+        field => field.reference?.table === "contents" && field.columns.includes("content_id")
+      )
+  );
   const history = historyReplicaProjection(db, profile);
   const diary = diaryContentProjection(db, profile);
   const projectionDatabase = new Proxy(db, {
@@ -79,7 +85,7 @@ export function contentReplicaProjection(
     "content_document_node_blocks",
     "content_document_block_counts",
     "content_entity_relations",
-    ...(hasArticles ? ["articles"] : []),
+    ...titleTables.map(table => table.name),
     ...history.tables,
     ...(diary?.tables ?? []),
   ];
@@ -160,9 +166,12 @@ export function contentReplicaProjection(
             .get(contentId)
         );
         const titlePending =
-          hasArticles &&
           !pending &&
-          Boolean(db.prepare("SELECT 1 FROM articles WHERE content_id=? LIMIT 1").get(contentId));
+          titleTables.some(table =>
+            Boolean(
+              db.prepare(`SELECT 1 FROM "${table.name}" WHERE content_id=? LIMIT 1`).get(contentId)
+            )
+          );
         if (row.state_hash === hash && row.projection_revision === row.revision && !titlePending)
           continue;
         const doc = new Y.Doc({ gc: false });
@@ -176,20 +185,28 @@ export function contentReplicaProjection(
             throw new Error("复制正文的完整结构或稳定身份不匹配，原输入保留");
           const snapshot = readNodeDocument(doc);
           const contracts = doc.getMap("node-tree:contracts").toJSON() as ContentContractDictionary;
-          if (
-            hasArticles &&
-            !pending &&
-            db
-              .prepare("SELECT 1 FROM articles WHERE content_id=? AND title IS NOT ? LIMIT 1")
-              .get(contentId, snapshot.title)
-          )
-            withReplicaInstallScope(db, () => {
-              changed =
+          const titleUpdates = pending
+            ? []
+            : titleTables.filter(table =>
                 Boolean(
                   db
-                    .prepare("UPDATE articles SET title=? WHERE content_id=? AND title IS NOT ?")
-                    .run(snapshot.title, contentId, snapshot.title).changes
-                ) || changed;
+                    .prepare(
+                      `SELECT 1 FROM "${table.name}" WHERE content_id=? AND title IS NOT ? LIMIT 1`
+                    )
+                    .get(contentId, snapshot.title)
+                )
+              );
+          if (titleUpdates.length)
+            withReplicaInstallScope(db, () => {
+              for (const table of titleUpdates)
+                changed =
+                  Boolean(
+                    db
+                      .prepare(
+                        `UPDATE "${table.name}" SET title=? WHERE content_id=? AND title IS NOT ?`
+                      )
+                      .run(snapshot.title, contentId, snapshot.title).changes
+                  ) || changed;
             });
           if (row.state_hash === hash && row.projection_revision === row.revision) continue;
           const saved = access.documents.commit(

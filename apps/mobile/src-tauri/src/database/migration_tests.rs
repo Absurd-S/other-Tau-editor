@@ -1388,6 +1388,7 @@ fn established_state_upgrade_preserves_checkpoints_and_rolls_back_on_failure() {
     conn.execute_batch("DROP TRIGGER content_document_state_established;
       DROP TRIGGER content_initial_intent;
       DROP TRIGGER content_article_title_intent; DROP TRIGGER content_project_title_intent;
+      DROP TRIGGER content_video_title_intent; DROP TRIGGER content_audio_title_intent;
       ALTER TABLE content_documents DROP COLUMN state_established;
       INSERT INTO contents(id,create_time,update_time,content,count,ref_count) VALUES(1,1,2,'[]',0,1),(2,1,2,'[]',0,1);
       INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)
