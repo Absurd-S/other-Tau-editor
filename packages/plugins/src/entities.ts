@@ -10,6 +10,7 @@ import type { PluginEntityRef } from "./app";
 import type { PluginIcon } from "./icons";
 import type { PluginContentInput } from "./content-input";
 import type { PluginIndexes, PluginOrderBy, PluginWhere } from "./query";
+import type { PluginStorageDefinition } from "./storage-contract";
 
 export type PluginOwnEntityMeta = Record<string, JsonValue>;
 
@@ -31,6 +32,8 @@ export interface PluginOwnEntity {
 }
 
 export interface PluginOwnEntityKind {
+  /** meta 中的宿主引用与资源路径；声明随值保留，插件停用后仍可同步。 */
+  storage?: PluginStorageDefinition;
   /** 插件内唯一的类型 ID */
   kind: string;
   /** 在 Tau 中显示的类型名，如「周记」 */

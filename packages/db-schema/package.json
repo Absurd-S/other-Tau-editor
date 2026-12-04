@@ -9,6 +9,7 @@
     "./content-contracts": "./content-contracts.ts",
     "./content-contracts-node": "./content-contracts-node.ts",
     "./content-identities": "./content-identities.ts",
+    "./plugin-storage": "./plugin-storage.ts",
     "./document-history-policy.json": "./document-history-policy.json",
     "./sync": "./sync.ts",
     "./replication": "./replication.ts",

@@ -1,4 +1,13 @@
 import { defineI18n as snapshotI18n } from "@tau/i18n";
+export type {
+  PluginStorageDeclaration,
+  PluginStoredReference,
+} from "@tau/db-schema/plugin-storage";
+export type {
+  PluginStorageDefinition,
+  PluginStoredValue,
+  PluginMigratedValue,
+} from "./storage-contract";
 export {
   defineI18n,
   type I18nDefinition,

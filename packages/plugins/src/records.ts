@@ -6,6 +6,7 @@ import type { Disposable } from "./contract";
 import type { PluginPage, PluginWriteOptions } from "./data";
 import type { JsonValue } from "./json";
 import type { PluginIndexes, PluginOrderBy, PluginWhere } from "./query";
+import type { PluginStorageDefinition } from "./storage-contract";
 
 export type PluginRecordData = Record<string, JsonValue>;
 
@@ -21,6 +22,8 @@ export interface PluginRecord {
 }
 
 export interface PluginRecordCollection {
+  /** data 中的宿主引用与资源路径。未声明的位置按普通 JSON 保留。 */
+  storage?: PluginStorageDefinition;
   /** 插件内唯一的集合名 */
   name: string;
   /** 可用于 query 筛选与排序的 data 字段及类型，最多 16 个 */

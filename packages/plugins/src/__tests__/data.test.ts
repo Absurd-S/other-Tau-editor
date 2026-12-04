@@ -22,6 +22,7 @@ import {
   type TransactionAdapter,
   type EventsAdapter,
   type PermissionsAdapter,
+  type PluginStorageValuesAdapter,
 } from "../host";
 import type { PluginDomainEvent } from "../events";
 import { validatePortablePluginManifest } from "../portable";
@@ -45,6 +46,7 @@ function setup({
   own = false,
   changes = undefined as DataAdapter["readChanges"],
   directoryWrites = undefined as DataAdapter["directoryWrites"],
+  storageValues = undefined as PluginStorageValuesAdapter | undefined,
 } = {}) {
   const calls: unknown[][] = [];
   const permissions: PermissionsAdapter = {
@@ -262,6 +264,7 @@ function setup({
     transaction,
     workspaceId: "work",
     storage: createMemoryStorage(),
+    storageValues,
     permissions,
     data,
     events,
@@ -280,10 +283,88 @@ function setup({
     }),
     permissions: declared,
   });
-  return { host, calls, context: () => context, emit, subscribers, data };
+  return { host, calls, context: () => context, emit, subscribers, data, records };
 }
 
 describe("插件业务数据与权限", () => {
+  it("插件解释自己的旧值，宿主原子接纳整页后才放行普通读取与写入", async () => {
+    const original = [
+      { id: "old-a", raw: '{"legacyOwner":"7","count":7}', version: 0, revision: "a" },
+      { id: "old-b", raw: '{"legacyOwner":"8","count":8}', version: 0, revision: "b" },
+    ];
+    let rows = structuredClone(original),
+      fail = true;
+    const storageValues: PluginStorageValuesAdapter = {
+      pending: async (_context, _scope, version) => rows.filter(row => row.version < version),
+      async commit(_context, _scope, declaration, updates) {
+        const next = structuredClone(rows);
+        for (const update of updates) {
+          const row = next.find(row => row.id === update.original.id);
+          if (!row || row.raw !== update.original.raw || row.revision !== update.original.revision)
+            throw new Error("旧值已变化");
+          row.raw = JSON.stringify(update.migrated.value);
+          row.version = declaration.version!;
+        }
+        if (fail) throw new Error("COMMIT failed");
+        rows = next;
+      },
+    };
+    const fixture = setup({ declared: [], storageValues });
+    await fixture.host.enable("weekly");
+    const storage = {
+      version: 1,
+      references: [{ path: ["customOwner"], kind: "card" as const }],
+      migrate(input: { raw: string }) {
+        const value = JSON.parse(input.raw);
+        return { value: { customOwner: value.legacyOwner, count: value.count } };
+      },
+    };
+    const registration = fixture.context().records.registerCollection({ name: "custom", storage });
+    await expect(fixture.context().records.query("custom")).rejects.toThrow("COMMIT failed");
+    expect(rows).toEqual(original);
+    expect(fixture.calls.filter(call => call[0] === "records.query")).toEqual([]);
+    registration.dispose();
+    fail = false;
+    fixture.context().records.registerCollection({ name: "custom", storage });
+    await fixture.context().records.query("custom");
+    expect(rows.map(row => [row.version, JSON.parse(row.raw)])).toEqual([
+      [1, { customOwner: "7", count: 7 }],
+      [1, { customOwner: "8", count: 8 }],
+    ]);
+    let forwarded: unknown;
+    const insert = fixture.records.insert;
+    fixture.records.insert = async (context, collection, record, indexes) => {
+      forwarded = record.storage;
+      return insert(context, collection, record, indexes);
+    };
+    await fixture.context().records.insert("custom", { customOwner: "9", count: 9 });
+    expect(forwarded).toEqual({
+      version: 1,
+      references: [{ path: ["customOwner"], kind: "card" }],
+      resources: [],
+    });
+    expect(rows.map(row => row.revision)).toEqual(["a", "b"]);
+    await fixture.host.dispose();
+  });
+
+  it("缺少插件迁移说明时保留旧值，不把空声明当作迁移完成", async () => {
+    const original = { id: "old", raw: '{"unknown":7}', version: 0, revision: "original" };
+    const fixture = setup({
+      declared: [],
+      storageValues: {
+        pending: async () => [original],
+        commit: async () => {
+          throw new Error("不应提交未知旧值");
+        },
+      },
+    });
+    await fixture.host.enable("weekly");
+    fixture.context().records.registerCollection({ name: "custom", storage: { version: 1 } });
+    await expect(fixture.context().records.query("custom")).rejects.toThrow("插件未提供旧资料迁移");
+    expect(original).toEqual({ id: "old", raw: '{"unknown":7}', version: 0, revision: "original" });
+    expect(fixture.calls.filter(call => call[0] === "records.query")).toEqual([]);
+    await fixture.host.dispose();
+  });
   it("重复与正文提醒参数在旧宿主明确失败，非法实例补丁不会越过协议边界", async () => {
     const fixture = setup({
       declared: ["todos:read", "todos:write"],

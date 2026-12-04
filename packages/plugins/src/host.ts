@@ -1,4 +1,16 @@
 import {
+  readPluginStorageDefinition,
+  preparePluginStorageValues,
+  waitForPluginStorage,
+  type PluginStorageValuesAdapter,
+  type PluginStorageScope,
+} from "./storage-contract";
+export type { PluginStorageValuesAdapter, PluginStorageScope } from "./storage-contract";
+import {
+  readPluginStorageDeclaration,
+  type PluginStorageDeclaration,
+} from "@tau/db-schema/plugin-storage";
+import {
   bindContributionText,
   bindLiveTextDescriptor,
   readContributionText,
@@ -543,6 +555,7 @@ export interface EntityQueryFilter {
 
 /** 校验后的新建实体参数 */
 export type EntityCreateInput = Required<Omit<PluginOwnEntityInput, "content">> & {
+  storage?: PluginStorageDeclaration;
   meta: PluginOwnEntityMeta;
   content?: PluginContentInput;
 };
@@ -567,7 +580,8 @@ export interface EntitiesAdapter {
     id: string,
     patch: PluginOwnEntityPatch,
     expectedRevision: string,
-    indexes: Record<string, PluginIndexes>
+    indexes: Record<string, PluginIndexes>,
+    storage?: Record<string, PluginStorageDeclaration>
   ): Promise<PluginOwnEntity>;
   /** 删除后由用户在插件详情页恢复，宿主负责记录可恢复的快照 */
   delete(context: PluginContext, id: string, expectedRevision: string): Promise<void>;
@@ -595,7 +609,7 @@ export interface RecordsAdapter {
   insert(
     context: PluginContext,
     collection: string,
-    record: { id: string; data: PluginRecordData },
+    record: { id: string; data: PluginRecordData; storage?: PluginStorageDeclaration },
     indexes: PluginIndexes
   ): Promise<PluginRecord>;
   get(context: PluginContext, collection: string, id: string): Promise<PluginRecord | null>;
@@ -616,7 +630,8 @@ export interface RecordsAdapter {
     id: string,
     data: PluginRecordData,
     expectedRevision: string,
-    indexes: PluginIndexes
+    indexes: PluginIndexes,
+    storage?: PluginStorageDeclaration
   ): Promise<PluginRecord>;
   delete(
     context: PluginContext,
@@ -633,7 +648,13 @@ export interface RecordsAdapter {
 export interface LinksAdapter {
   add(
     context: PluginContext,
-    link: { id: string; from: string; to: PluginEntityRef; role: string; data: PluginLinkData },
+    link: {
+      id: string;
+      from: string;
+      to: PluginEntityRef;
+      role: string;
+      data: PluginLinkData;
+    },
     readable: boolean
   ): Promise<PluginLink>;
   list(context: PluginContext, from: string, role?: string): Promise<PluginLink[]>;
@@ -650,6 +671,7 @@ export type PluginTransactionOp =
       patch: PluginOwnEntityPatch;
       expectedRevision?: string;
       indexes: Record<string, PluginIndexes>;
+      storage?: Record<string, PluginStorageDeclaration>;
     }
   | { op: "entity.delete"; id: string; expectedRevision?: string }
   | {
@@ -657,6 +679,7 @@ export type PluginTransactionOp =
       collection: string;
       id: string;
       data: PluginRecordData;
+      storage?: PluginStorageDeclaration;
       indexes: PluginIndexes;
     }
   | {
@@ -664,6 +687,7 @@ export type PluginTransactionOp =
       collection: string;
       id: string;
       data: PluginRecordData;
+      storage?: PluginStorageDeclaration;
       expectedRevision?: string;
       indexes: PluginIndexes;
     }
@@ -797,6 +821,9 @@ function readEntityKind(value: unknown): PluginOwnEntityKind {
     open: Object.freeze({ page, ...(params ? { params } : {}) }),
     mentionable: definition.mentionable ?? false,
     indexes: readIndexes(definition.indexes, ENTITY_SORT_FIELDS),
+    ...(definition.storage === undefined
+      ? {}
+      : { storage: readPluginStorageDefinition(definition.storage) }),
   });
 }
 
@@ -841,16 +868,24 @@ function readLinkOptions(value: unknown): { role: string; data: PluginLinkData }
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("data 必须是对象");
   const copy = copyJson(data) as PluginLinkData;
   if (JSON.stringify(copy).length > MAX_LINK_DATA) throw new Error("data 超过 4 KB");
-  return { role, data: copy };
+  return {
+    role,
+    data: copy,
+  };
 }
 
-function readRecordCollection(value: unknown): Required<PluginRecordCollection> {
+function readRecordCollection(
+  value: unknown
+): Required<Omit<PluginRecordCollection, "storage">> & Pick<PluginRecordCollection, "storage"> {
   const definition = value as PluginRecordCollection | undefined;
   if (!definition || typeof definition !== "object") throw new Error("集合声明无效");
   assertLocalId(definition.name);
   return Object.freeze({
     name: definition.name,
     indexes: readIndexes(definition.indexes, RECORD_SORT_FIELDS),
+    ...(definition.storage === undefined
+      ? {}
+      : { storage: readPluginStorageDefinition(definition.storage) }),
   });
 }
 const DEFAULT_ENTITY_ORDER: PluginQueryOrder[] = [{ builtin: "createdAt", direction: "desc" }];
@@ -1310,6 +1345,7 @@ interface Activation {
   instance?: PluginInstance;
   onActivated: Array<() => void>;
   beforeActivated: Array<() => void>;
+  storageReady?: () => Promise<void>;
 }
 
 function tally(activation: Activation, kind: PluginContributionKind, delta: number) {
@@ -1391,10 +1427,21 @@ interface ContextDeps {
   dataAdapter(): DataAdapter;
   deliver<T>(value: unknown): T;
   entityKindDefinitions: Map<string, PluginOwnEntityKind>;
-  recordCollections: Map<string, Required<PluginRecordCollection>>;
-  collectionOf(name: unknown): Required<PluginRecordCollection>;
+  recordCollections: Map<
+    string,
+    Required<Omit<PluginRecordCollection, "storage">> & Pick<PluginRecordCollection, "storage">
+  >;
+  collectionOf(
+    name: unknown
+  ): Required<Omit<PluginRecordCollection, "storage">> & Pick<PluginRecordCollection, "storage">;
   kindIndexes(kind: string): PluginIndexes;
   allKindIndexes(): Record<string, PluginIndexes>;
+  storageReady(): Promise<void>;
+  prepareStorage(
+    scope: PluginStorageScope,
+    definition: import("./storage-contract").PluginStorageDefinition | undefined
+  ): void;
+  allKindStorage(): Record<string, PluginStorageDeclaration>;
   readEntityCreate(input: unknown): { input: EntityCreateInput; indexes: PluginIndexes };
   readEntityPatch(patch: unknown): PluginOwnEntityPatch;
   readLinkAdd(
@@ -1486,6 +1533,7 @@ export class PluginHost {
       };
       backend?: (context: PluginContext) => import("./backend").PluginBackendClient;
       storage: StorageAdapter;
+      storageValues?: PluginStorageValuesAdapter;
       secrets?: (scope: StorageScope) => PluginContext["secrets"];
       pages?: PagesAdapter;
       ai?: {
@@ -1772,6 +1820,7 @@ export class PluginHost {
             this.assertActive(entry, activation);
             activation.windows = windows?.api;
             await activation.instance.activate(activation.context);
+            await activation.storageReady?.();
             this.assertActive(entry, activation);
             await windows?.ready();
           },
@@ -1936,8 +1985,31 @@ export class PluginHost {
       if (!this.options.data) throw new Error("当前宿主不支持业务数据");
       return this.options.data;
     };
+    const migrations = new Map<string, Promise<void>>();
+    const storageReady = async () => {
+      await Promise.all(migrations.values());
+      this.assertActive(entry, activation);
+    };
+    activation.storageReady = storageReady;
+    const prepareStorage = (
+      scope: PluginStorageScope,
+      definition: import("./storage-contract").PluginStorageDefinition | undefined
+    ) => {
+      if (!definition) return;
+      const task = preparePluginStorageValues(
+        context,
+        scope,
+        definition,
+        this.options.storageValues
+      );
+      migrations.set(JSON.stringify(scope), task);
+      void task.catch(() => undefined);
+    };
     const entityKindDefinitions = new Map<string, PluginOwnEntityKind>();
-    const recordCollections = new Map<string, Required<PluginRecordCollection>>();
+    const recordCollections = new Map<
+      string,
+      Required<Omit<PluginRecordCollection, "storage">> & Pick<PluginRecordCollection, "storage">
+    >();
     const collectionOf = (name: unknown) => {
       if (typeof name !== "string") throw new Error("集合名无效");
       const collection = recordCollections.get(name);
@@ -1946,6 +2018,12 @@ export class PluginHost {
     };
     const kindIndexes = (kind: string): PluginIndexes =>
       entityKindDefinitions.get(kind)?.indexes ?? {};
+    const allKindStorage = (): Record<string, PluginStorageDeclaration> =>
+      Object.fromEntries(
+        [...entityKindDefinitions].flatMap(([kind, definition]) =>
+          definition.storage ? [[kind, readPluginStorageDeclaration(definition.storage)]] : []
+        )
+      );
     const allKindIndexes = (): Record<string, PluginIndexes> =>
       Object.fromEntries(
         [...entityKindDefinitions].map(([kind, definition]) => [kind, definition.indexes ?? {}])
@@ -1965,6 +2043,13 @@ export class PluginHost {
           key: value.key,
           title: value.title ?? "",
           meta: value.meta ?? {},
+          ...(entityKindDefinitions.get(value.kind)?.storage
+            ? {
+                storage: readPluginStorageDeclaration(
+                  entityKindDefinitions.get(value.kind)?.storage
+                ),
+              }
+            : {}),
           ...(content !== undefined
             ? { content: readContentInput(content, { allowEmpty: true }) }
             : {}),
@@ -2021,6 +2106,9 @@ export class PluginHost {
       collectionOf,
       kindIndexes,
       allKindIndexes,
+      allKindStorage,
+      storageReady,
+      prepareStorage,
       readEntityCreate,
       readEntityPatch,
       readLinkAdd,
@@ -4058,13 +4146,16 @@ export class PluginHost {
       entityKindDefinitions,
       kindIndexes,
       allKindIndexes,
+      allKindStorage,
       readEntityCreate,
       readEntityPatch,
     } = deps;
     const entitiesAdapter = () => {
       this.assertActive(entry, activation);
       if (!this.options.entities) throw new Error("当前宿主不支持插件内容");
-      return this.options.entities;
+      return waitForPluginStorage(this.options.entities, deps.storageReady, () =>
+        this.assertActive(entry, activation)
+      );
     };
     const readEntityFilter = (filter: PluginOwnEntityFilter | undefined): EntityQueryFilter => {
       if (filter !== undefined && (!filter || typeof filter !== "object"))
@@ -4086,6 +4177,7 @@ export class PluginHost {
         if (entityKindDefinitions.has(value.kind)) throw new Error(`类型 ${value.kind} 已声明`);
         const hosted = this.options.entities?.registerKind?.(context, value);
         entityKindDefinitions.set(value.kind, value);
+        deps.prepareStorage({ type: "entity", name: value.kind }, value.storage);
         return register({
           dispose: () => {
             if (entityKindDefinitions.get(value.kind) === value)
@@ -4170,7 +4262,8 @@ export class PluginHost {
             readId(id),
             readEntityPatch(patch),
             readRevision(options),
-            allKindIndexes()
+            allKindIndexes(),
+            allKindStorage()
           )
         ),
     });
@@ -4181,7 +4274,9 @@ export class PluginHost {
     const linksAdapter = () => {
       this.assertActive(entry, activation);
       if (!this.options.links) throw new Error("当前宿主不支持插件关联");
-      return this.options.links;
+      return waitForPluginStorage(this.options.links, deps.storageReady, () =>
+        this.assertActive(entry, activation)
+      );
     };
     return Object.freeze({
       add: async (from: string, to: PluginEntityRef, options?: PluginLinkOptions) => {
@@ -4211,7 +4306,9 @@ export class PluginHost {
     const recordsAdapter = () => {
       this.assertActive(entry, activation);
       if (!this.options.records) throw new Error("当前宿主不支持插件记录");
-      return this.options.records;
+      return waitForPluginStorage(this.options.records, deps.storageReady, () =>
+        this.assertActive(entry, activation)
+      );
     };
     return Object.freeze({
       registerCollection: (definition: PluginRecordCollection) => {
@@ -4219,6 +4316,7 @@ export class PluginHost {
         const value = readRecordCollection(definition);
         if (recordCollections.has(value.name)) throw new Error(`集合 ${value.name} 已声明`);
         recordCollections.set(value.name, value);
+        deps.prepareStorage({ type: "record", name: value.name }, value.storage);
         return register({
           dispose: () => {
             if (recordCollections.get(value.name) === value) recordCollections.delete(value.name);
@@ -4231,7 +4329,11 @@ export class PluginHost {
           await recordsAdapter().insert(
             context,
             collection.name,
-            { id: crypto.randomUUID(), data: readRecordData(data) },
+            {
+              id: crypto.randomUUID(),
+              data: readRecordData(data),
+              storage: readPluginStorageDeclaration(collection.storage),
+            },
             collection.indexes
           )
         );
@@ -4285,7 +4387,8 @@ export class PluginHost {
             readId(id),
             readRecordData(data),
             readRevision(options),
-            collection.indexes
+            collection.indexes,
+            readPluginStorageDeclaration(collection.storage)
           )
         );
       },
@@ -4309,6 +4412,7 @@ export class PluginHost {
       readEntityCreate,
       readEntityPatch,
       allKindIndexes,
+      allKindStorage,
       collectionOf,
       readLinkAdd,
     } = deps;
@@ -4317,6 +4421,7 @@ export class PluginHost {
       if (typeof run !== "function") throw new Error("事务回调必须是函数");
       if (!this.options.transaction) throw new Error("当前宿主不支持原子提交");
       const adapter = this.options.transaction;
+      await deps.storageReady();
       const ops: PluginTransactionOp[] = [];
       const pending = new Set<Promise<unknown>>();
       const failures: unknown[] = [];
@@ -4362,6 +4467,7 @@ export class PluginHost {
                 patch: readEntityPatch(patch),
                 ...(revision === undefined ? {} : { expectedRevision: revision }),
                 indexes: allKindIndexes(),
+                storage: allKindStorage(),
               });
             }),
           delete: (id: string, options?: unknown) =>
@@ -4385,6 +4491,7 @@ export class PluginHost {
                 id,
                 data: readRecordData(data),
                 indexes: collection.indexes,
+                storage: readPluginStorageDeclaration(collection.storage),
               });
               return { id };
             }),
@@ -4399,6 +4506,7 @@ export class PluginHost {
                 data: readRecordData(data),
                 ...(revision === undefined ? {} : { expectedRevision: revision }),
                 indexes: collection.indexes,
+                storage: readPluginStorageDeclaration(collection.storage),
               });
             }),
           delete: (name: string, id: string, options?: unknown) =>
