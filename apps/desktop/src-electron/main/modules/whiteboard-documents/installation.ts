@@ -8,9 +8,12 @@ import {
 } from "@tau/collaboration";
 import { canonicalContractJson } from "@tau/db-schema/content-contracts";
 import { ContentLocalState } from "../collaboration/content-local-state";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { WhiteboardJournal, journalKey, stateHash } from "./journal";
-import { WhiteboardDocumentRepository, type WhiteboardRelationCounter } from "./repository";
+import {
+  WhiteboardDocumentRepository,
+  type WhiteboardRelationCounter,
+} from "@tau/database-replication/main/whiteboard-repository";
 
 type Target = Parameters<WhiteboardDocumentRepository["installBaseline"]>[2];
 interface Installation {

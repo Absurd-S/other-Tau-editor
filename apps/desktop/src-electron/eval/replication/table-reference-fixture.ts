@@ -11,7 +11,7 @@ import DatabaseItemTable from "../../main/modules/tables/database-item";
 import { databaseItemReplicationPolicy } from "@tau/db-schema/schema/main/31_module_split.replication";
 import DataTableTable from "../../main/modules/tables/data-table";
 import { ContentDocumentTable } from "../../main/modules/tables/content-document";
-import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { LocalContentSource } from "../../main/modules/content-runtime/local-content-source";
 import { ContentDocumentStateTable } from "../../main/modules/tables/content-document-state";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";

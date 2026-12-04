@@ -69,21 +69,21 @@
 
 下列是调研时的现状。实现前重新核对消费者和工作区变更，不把现有缺口当作已经具备的能力。
 
-| 位置                                                                                   | 可复用事实与边界                                                                                                                                 |
-| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [博客渲染器](/packages/blog/src/ContentRenderer.tsx)                                   | 已装配只读正文、插件扩展、样式和站内链接；当前插件准备失败会影响正文整体展示，需要按本任务设计局部失败行为。                                     |
-| [博客加载器](/packages/blog/src/load.ts)                                               | 下载 JS/CSS 并校验 SHA-256，检查渲染协议和节点类型，再装配静态正文贡献。                                                                         |
-| [博客宿主模块](/packages/blog/src/plugin-modules.ts)                                   | 为插件提供 React、SDK、UI 及源码和媒体运行时。                                                                                                   |
-| [插件求值](/packages/plugins/src/rendering.ts)                                         | 当前使用 CJS、宿主依赖注入和 `new Function`，不是直接替换成 `import(url)` 就能运行；CSP 必须兼容实际包格式。                                     |
-| [插件发布描述](/packages/plugins/src/render-artifact.ts)                               | 已有渲染协议、原始 manifest、入口、样式和节点归属描述。                                                                                          |
-| [正文发布协议](/packages/plugins/src/publish-data.ts)                                  | 已有正文、资源与插件依赖数据描述，优先复用或在清楚的边界扩展，不复制编辑器内核。                                                                 |
-| [发布插件目录](/apps/desktop/src-electron/main/services/plugin-publish.ts)             | 按正文实际使用的节点收集插件，已有带版本和摘要的资源路径思路。                                                                                   |
-| [博客图片收集](/apps/desktop/src-electron/main/modules/publish-images.ts)              | 已在发布副本中提取声明图片，并按文件字节的 SHA-256 去重。                                                                                        |
-| [已有发布计划](/apps/desktop/src-electron/main/modules/publish-release-state.ts)       | 有当前/前轮依赖、上传和删除计划；博客站点发布与公开单篇分享的状态边界不同，不直接把整站账本当成新服务。                                          |
-| [资料库与实体身份](/apps/desktop/src-electron/main/modules/tables/content-identity.ts) | `library_identity.source_id`、稳定实体 UUID 已存在；[Schema](/packages/db-schema/schema/main/11_content_contracts.sql)还包含正文 document UUID。 |
-| [匿名设备客户端](/apps/desktop/src-electron/main/modules/collaboration/client.ts)      | 已有无账号的设备凭证思路；可参考授权模式，不将公开分享并入协作房间业务。                                                                         |
-| [Cloudflare 协作服务](/apps/collaboration-cloudflare/src/store.ts)                     | 可参考 Worker、R2、匿名身份及事务组织；分享和协作的权限、数据和生命周期应独立。                                                                  |
-| [数据库下载安装](/apps/desktop/src-electron/main/modules/database-download.ts)         | 当前存在整库替换；[宿主分块同步](/docs/architecture/storage-sync.md)记录其边界。分享完整性必须独立于主库是否覆盖。                               |
+| 位置                                                                              | 可复用事实与边界                                                                                                                                 |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [博客渲染器](/packages/blog/src/ContentRenderer.tsx)                              | 已装配只读正文、插件扩展、样式和站内链接；当前插件准备失败会影响正文整体展示，需要按本任务设计局部失败行为。                                     |
+| [博客加载器](/packages/blog/src/load.ts)                                          | 下载 JS/CSS 并校验 SHA-256，检查渲染协议和节点类型，再装配静态正文贡献。                                                                         |
+| [博客宿主模块](/packages/blog/src/plugin-modules.ts)                              | 为插件提供 React、SDK、UI 及源码和媒体运行时。                                                                                                   |
+| [插件求值](/packages/plugins/src/rendering.ts)                                    | 当前使用 CJS、宿主依赖注入和 `new Function`，不是直接替换成 `import(url)` 就能运行；CSP 必须兼容实际包格式。                                     |
+| [插件发布描述](/packages/plugins/src/render-artifact.ts)                          | 已有渲染协议、原始 manifest、入口、样式和节点归属描述。                                                                                          |
+| [正文发布协议](/packages/plugins/src/publish-data.ts)                             | 已有正文、资源与插件依赖数据描述，优先复用或在清楚的边界扩展，不复制编辑器内核。                                                                 |
+| [发布插件目录](/apps/desktop/src-electron/main/services/plugin-publish.ts)        | 按正文实际使用的节点收集插件，已有带版本和摘要的资源路径思路。                                                                                   |
+| [博客图片收集](/apps/desktop/src-electron/main/modules/publish-images.ts)         | 已在发布副本中提取声明图片，并按文件字节的 SHA-256 去重。                                                                                        |
+| [已有发布计划](/apps/desktop/src-electron/main/modules/publish-release-state.ts)  | 有当前/前轮依赖、上传和删除计划；博客站点发布与公开单篇分享的状态边界不同，不直接把整站账本当成新服务。                                          |
+| [资料库与实体身份](/packages/database-replication/src/main/entity-identities.ts)  | `library_identity.source_id`、稳定实体 UUID 已存在；[Schema](/packages/db-schema/schema/main/11_content_contracts.sql)还包含正文 document UUID。 |
+| [匿名设备客户端](/apps/desktop/src-electron/main/modules/collaboration/client.ts) | 已有无账号的设备凭证思路；可参考授权模式，不将公开分享并入协作房间业务。                                                                         |
+| [Cloudflare 协作服务](/apps/collaboration-cloudflare/src/store.ts)                | 可参考 Worker、R2、匿名身份及事务组织；分享和协作的权限、数据和生命周期应独立。                                                                  |
+| [数据库下载安装](/apps/desktop/src-electron/main/modules/database-download.ts)    | 当前存在整库替换；[宿主分块同步](/docs/architecture/storage-sync.md)记录其边界。分享完整性必须独立于主库是否覆盖。                               |
 
 正文同步另有进行中的演进任务。公开分享不以先完成正文合并为前置，也不改写主库同步的业务语义；无论覆盖还是合并，以下分享身份、授权和云端事实源约束均成立。
 

@@ -16,7 +16,7 @@ import type {
   VideoDeleteImpact,
 } from "@/types/video-source";
 import { isLocalVideoMeta, isRemoteVideoMeta, type VideoMetaInfo } from "@/types";
-import { ContentIdentityTable } from "./content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import EntitySearchTable from "./entity-search";
 import VideoNoteTable from "./video-note";
 import Operation from "./operation";

@@ -35,8 +35,8 @@ import type { WhiteboardDocumentEvent } from "@/types/whiteboard-document";
 import { createServer } from "../../../../../collaboration-server/src/server";
 import { CollaborationClient } from "../../../../src-electron/main/modules/collaboration/client";
 import { CollaborationLocalStore } from "../../../../src-electron/main/modules/collaboration/local-store";
-import { ContentIdentityTable } from "../../../../src-electron/main/modules/tables/content-identity";
-import { WhiteboardDocumentRepository } from "../../../../src-electron/main/modules/whiteboard-documents/repository";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
 import { WhiteboardDocumentSessions } from "../../../../src-electron/main/modules/whiteboard-documents/sessions";
 import {
   WhiteboardJournal,

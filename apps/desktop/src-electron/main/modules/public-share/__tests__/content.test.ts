@@ -8,7 +8,7 @@ import { NodeTree } from "@tau/collaboration";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import agentSchema from "@tau/db-schema/schema/content-agent.sql?raw";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { ContentDocumentTable } from "../../tables/content-document";
 import { unregisterContentSession } from "../../collaboration/content-sessions";
 import { CollaborationLocalStore } from "../../collaboration/local-store";

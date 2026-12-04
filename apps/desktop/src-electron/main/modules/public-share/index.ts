@@ -25,7 +25,7 @@ import CardTable from "../tables/card";
 import ArticleTable from "../tables/article";
 import ProjectTable from "../tables/project";
 import PluginElementResourcesTable from "../tables/plugin-element-resources";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import collaboration from "../collaboration";
 import { contentSession } from "../collaboration/content-sessions";
 import { getLocalContentRuntime } from "../content-runtime/composition";

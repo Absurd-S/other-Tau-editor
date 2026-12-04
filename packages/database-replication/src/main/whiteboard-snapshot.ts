@@ -1,6 +1,6 @@
 import * as Y from "yjs";
 import { collectWhiteboardRelations, type WhiteboardModel } from "@tau/collaboration";
-import type { WhiteboardDocumentIdentity } from "@/types/whiteboard-document";
+import type { WhiteboardDocumentIdentity } from "./whiteboard-types";
 
 export function prepareProjection(
   identity: WhiteboardDocumentIdentity,

@@ -1,6 +1,6 @@
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type Database from "better-sqlite3";
 import {
   entityIdentityReplicationPolicy,

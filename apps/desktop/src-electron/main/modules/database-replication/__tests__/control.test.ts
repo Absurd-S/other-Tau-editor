@@ -16,7 +16,7 @@ import {
 } from "@tau/database-replication/registration";
 import { DesktopReplicaHost } from "../host";
 import { readDesktopReplicaControl, setDesktopReplicaControl } from "../control";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { startLocalReplicaRelay, LoopbackReplicaProvider } from "../local-relay";
 
 const closers: (() => Promise<void>)[] = [];

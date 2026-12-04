@@ -6,7 +6,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import type { ShareSummary } from "@tau/share-cloudflare/contracts";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { PublicShareApi } from "../api";
 import { PublicShareService, type PublicShareServiceDeps } from "../service";
 import { PublicShareStore, type SecretCipher } from "../store";

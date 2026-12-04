@@ -1,7 +1,7 @@
 import * as Y from "yjs";
 import { collectWhiteboardRelations, WhiteboardModel } from "@tau/collaboration";
 import type { WhiteboardDocumentIdentity } from "@/types/whiteboard-document";
-import { prepareProjection } from "./projection";
+import { prepareProjection } from "@tau/database-replication/main/whiteboard-snapshot";
 
 export interface AppendInput {
   identity: WhiteboardDocumentIdentity;

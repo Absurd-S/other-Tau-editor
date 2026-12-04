@@ -8,7 +8,7 @@ import { asynchronousDatabaseCommand } from "../database-command";
 import { prepareReplicaMediaInput } from "../content-runtime/file-source-input";
 import { canonicalContractJson } from "@tau/db-schema/content-contracts";
 import AudioNoteItemTable from "./audio-note-item";
-import { ContentIdentityTable } from "./content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import ChatSessionTable from "./chat-session";
 import { audioNoteIndexQueue } from "../video-note-index-queue";
 import { editTranscriptSegment, updateSpeakerAssignments } from "./media-note-transcript";

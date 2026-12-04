@@ -17,10 +17,10 @@ import {
 } from "@tau/db-schema/content-identities";
 import collaborationModule from "../collaboration";
 import databaseModule from "../database";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { CollaborationLocalStore } from "../collaboration/local-store";
 import { stateHash } from "./journal";
-import { WhiteboardDocumentRepository } from "./repository";
+import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
 import { recoverOfflineBoard, readPredecessor } from "./shared-checkpoint";
 import { WhiteboardRealtime } from "./realtime";
 import type {

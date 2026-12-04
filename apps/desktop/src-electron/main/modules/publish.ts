@@ -37,7 +37,7 @@ import CardTable from "./tables/card";
 import ContentLinkTable from "./tables/content-link";
 import ArticleTable from "./tables/article";
 import ProjectTable from "./tables/project";
-import { ContentIdentityTable } from "./tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import PluginElementResourcesTable from "./tables/plugin-element-resources";
 import { readTemplatePackage } from "../services/template-package";
 import { discoverPlugins } from "../services/plugin-discovery";

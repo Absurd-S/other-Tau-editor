@@ -1,11 +1,11 @@
-import { entityRetentionProjection } from "@tau/database-replication/main/retained-references";
+import { entityRetentionProjection } from "./retained-references";
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
 import { WhiteboardModel } from "@tau/collaboration";
-import { validateContentContractsSync } from "@tau/db-schema/content-contracts-node";
+import { validateContentContractsSync } from "./content-contracts";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
-import { WhiteboardDocumentRepository } from "../whiteboard-documents/repository";
-import type { ReplicaProjector } from "@tau/database-replication/projections";
+import { WhiteboardDocumentRepository } from "./whiteboard-repository";
+import type { ReplicaProjector } from "../projections";
 
 export function whiteboardReplicaProjection(
   database: Database.Database,

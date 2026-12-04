@@ -24,7 +24,7 @@ import ArticleTable from "../../tables/article";
 import ProjectTable from "../../tables/project";
 import { ContentDocumentTable } from "../../tables/content-document";
 import { ContentDocumentBlocks } from "../../tables/content-document-blocks";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type { RuntimeSession } from "../types";
 import { unregisterContentSession } from "../content-sessions";
 import { collaborationImageStorage } from "../../../services/collaboration-image-storage";

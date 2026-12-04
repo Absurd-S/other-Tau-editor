@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { ensureMainSchema } from "../../modules/main-schema";
-import { ContentIdentityTable } from "../../modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { isMissingFile, LibraryStorageError } from "./error";
 import { requireRegularFile } from "./files";
 

@@ -2,7 +2,7 @@ import type Database from "better-sqlite3";
 import { indexCacheRecoveryPage } from "@tau/collaboration";
 import target from "@tau/db-schema/schema/collaboration-recovery-target.sql?raw";
 import { SqliteCacheRecovery } from "../collaboration/cache-recovery-store";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type { CollaborationLocalStore } from "../collaboration/local-store";
 
 export class ClosedCacheRecoveryDiscovery {

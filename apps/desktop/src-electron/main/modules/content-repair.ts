@@ -9,7 +9,7 @@ import { migrateWhiteboardEmbedKeys } from "@/entity/whiteboard-refs";
 import PathUtil from "../utils/PathUtil";
 import { contentExecutor } from "../services/content-execution";
 import { ContentDocumentTable } from "./tables/content-document";
-import { ContentIdentityTable } from "./tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { emitContentWritten } from "./content-events";
 import { findCollaborationBinding } from "./collaboration-guard";
 import { isSupportedContentStorageVersion } from "@tau/db-schema";

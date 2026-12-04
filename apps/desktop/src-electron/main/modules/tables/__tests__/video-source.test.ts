@@ -3,7 +3,7 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
-import { ContentIdentityTable } from "../content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { inspectStoredContent } from "@tau/database-replication/main/content-document";
 import ContentTable from "../content";
 import ArticleTable from "../article";

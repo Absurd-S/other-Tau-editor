@@ -32,7 +32,7 @@ import type {
   SharePluginView,
   ShareResourceView,
 } from "@/types/public-share";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { PublicShareApi, ShareApiError, isNetworkError } from "./api";
 import {
   buildShareSnapshot,

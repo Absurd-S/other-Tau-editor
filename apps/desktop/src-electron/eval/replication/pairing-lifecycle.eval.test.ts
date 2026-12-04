@@ -17,7 +17,7 @@ import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import type { TablePolicy } from "@tau/db-schema/replication";
 import { ensureMainSchema, assertCurrentMainSchema } from "../../main/modules/main-schema";
-import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
 import { restoreDesktopReplicaRegistration } from "../../main/modules/database-replication/registration";

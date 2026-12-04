@@ -2,7 +2,7 @@ import type Database from "better-sqlite3";
 import type { CollaborationSession, SourceBinding, SourceType } from "@tau/collaboration";
 import { SOURCE_TYPES } from "@tau/collaboration";
 import { findCollaborationBinding } from "../collaboration-guard";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 
 const parseSourceType = (value: string | undefined | null): SourceType | undefined =>
   SOURCE_TYPES.includes(value as SourceType) ? (value as SourceType) : undefined;

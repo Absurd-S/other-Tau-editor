@@ -2,8 +2,8 @@ import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import * as Y from "yjs";
 import { WhiteboardModel } from "@tau/collaboration";
-import { ContentIdentityTable } from "../tables/content-identity";
-import { WhiteboardDocumentRepository } from "./repository";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
 
 /** 新空白文档直接使用当前模型，不经过旧 JSON 转换与自动迁移。 */
 export function createEmptyWhiteboardDocument(

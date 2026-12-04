@@ -10,7 +10,7 @@ import { asynchronousDatabaseCommand } from "../database-command";
 import { WhiteboardContent } from "@/types";
 import Operation from "./operation";
 import ContentTable from "./content";
-import { ContentIdentityTable } from "./content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type { ContentEntityTarget } from "@tau/db-schema/content-identities";
 import type { SqliteRow } from "../../types/table";
 // import log from "electron-log";

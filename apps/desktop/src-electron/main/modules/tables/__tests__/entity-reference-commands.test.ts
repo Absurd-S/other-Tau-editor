@@ -2,7 +2,7 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import schema from "@tau/db-schema/schema/main.sql?raw";
-import { ContentIdentityTable } from "../content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import DataTableTable from "../data-table";
 import DataTableViewTable from "../data-table-view";
 import WhiteboardContentTable from "../white-board-content";

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import schema from "@tau/db-schema/schema/main.sql?raw";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { ContentLocalState } from "../content-local-state";
 import { ContentRetention } from "../content-retention";
 import { hasDurableEntityHold, registerDurableEntityHolds } from "../../durable-entity-holds";

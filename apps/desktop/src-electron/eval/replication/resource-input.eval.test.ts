@@ -45,7 +45,7 @@ vi.mock("../../main/modules/pdf-index-db", () => ({
 }));
 import Database from "better-sqlite3";
 import { ensureMainSchema } from "../../main/modules/main-schema";
-import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { ContentDocumentStateTable } from "../../main/modules/tables/content-document-state";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import {

@@ -57,7 +57,7 @@ import {
   resourceReferenceId,
 } from "@tau/db-schema/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
-import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { mobilePdfSessionSync } from "../../../../mobile/src/services/replica-session-preparation";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import { ReplicaStore } from "@tau/database-replication/store";

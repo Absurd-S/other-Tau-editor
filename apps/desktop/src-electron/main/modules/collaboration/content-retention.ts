@@ -6,7 +6,7 @@ import {
   type ContentEntityReference,
 } from "@tau/db-schema/content-identities";
 import { whiteboardEmbedPageId } from "@/entity/whiteboard-refs";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { dataFieldModels } from "../tables/field-models";
 import type { ContentLocalState } from "./content-local-state";
 

@@ -13,7 +13,7 @@ import type { Descendant } from "slate";
 import Operation from "./operation";
 import DataTableViewTable from "./data-table-view";
 import ContentTable from "./content";
-import { ContentIdentityTable } from "./content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type { DataTableTarget } from "@tau/shared/database-types";
 import { dataFieldModels } from "./field-models";
 import DataTableQueryTable from "./data-table-query";

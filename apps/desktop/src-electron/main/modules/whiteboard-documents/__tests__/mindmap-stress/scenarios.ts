@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ContentIdentityTable } from "../../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { StressDocument, bodyText, inspect, stats, type PreparedCall } from "./fixture";
 
 const randomOf = (seed: number) => () => {

@@ -11,7 +11,7 @@ import schema from "@tau/db-schema/schema/main.sql?raw";
 import { WhiteboardModel } from "@tau/collaboration";
 import { resolveUsageSlot } from "../main/modules/llm-usage-slot";
 import { createProviderRegistry, resolveV2Providers } from "../main/modules/pi-ai-runtime-core";
-import { ContentIdentityTable } from "../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { WhiteboardJournal } from "../main/modules/whiteboard-documents/journal";
 import { WhiteboardDocumentSessions } from "../main/modules/whiteboard-documents/sessions";
 import { mindmapAgentTools } from "@/services/whiteboard-documents/mindmap-tools";

@@ -7,7 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ensureMainSchema } from "../../main/modules/main-schema";
-import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 
 it.runIf(Boolean(process.env.TAU_REPLICA_IDENTITY_SOURCE))(
   "真实资料的实体别名升级在失败重试后保留全部旧名称、卡片及正文原始字节",

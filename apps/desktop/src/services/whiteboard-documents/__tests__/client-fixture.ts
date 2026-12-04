@@ -5,7 +5,7 @@ import * as Y from "yjs";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { prepareWhiteboardContract } from "@tau/db-schema/content-contracts";
 import { WhiteboardModel } from "@tau/collaboration";
-import { ContentIdentityTable } from "../../../../src-electron/main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { WhiteboardJournal } from "../../../../src-electron/main/modules/whiteboard-documents/journal";
 import { WhiteboardDocumentSessions } from "../../../../src-electron/main/modules/whiteboard-documents/sessions";
 import {

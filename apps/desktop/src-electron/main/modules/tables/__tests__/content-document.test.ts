@@ -5,7 +5,7 @@ import type { Descendant } from "slate";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { validateContentContractsSync } from "@tau/db-schema/content-contracts-node";
-import { ContentIdentityTable } from "../content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { ContentDocumentTable } from "../content-document";
 import { type ContentDocumentWrite } from "@tau/database-replication/main/content-document";
 import ContentTable from "../content";

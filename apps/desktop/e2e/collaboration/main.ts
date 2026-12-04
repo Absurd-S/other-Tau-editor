@@ -4,7 +4,7 @@ import * as Y from "yjs";
 import { captureScopedTextEdit, NodeTree, readNodeDocument } from "@tau/collaboration";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { ContentDocumentTable } from "../../src-electron/main/modules/tables/content-document";
-import { ContentIdentityTable } from "../../src-electron/main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { CollaborationLocalStore } from "../../src-electron/main/modules/collaboration/local-store";
 import { ContentSuggestionStore } from "../../src-electron/main/modules/content-runtime/agent/content-suggestions";
 import { registerAgentEditExecution } from "../../src-electron/main/modules/agent-run-events";

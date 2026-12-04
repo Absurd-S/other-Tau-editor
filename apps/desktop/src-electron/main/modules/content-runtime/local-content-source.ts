@@ -4,7 +4,7 @@ import type { ContentIntentReplay, DocumentHistoryWrite } from "@tau/collaborati
 import { findCollaborationBinding } from "../collaboration-guard";
 import { repairContentForOpen } from "../content-repair";
 import { ContentDocumentTable } from "../tables/content-document";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import {
   ContentDocumentStateTable,
   type ContentDocumentState,

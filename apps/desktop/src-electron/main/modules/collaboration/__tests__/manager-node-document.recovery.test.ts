@@ -17,7 +17,7 @@ import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import recoverySchema from "@tau/db-schema/schema/main/57_recovery_records.sql?raw";
 import { ContentDocumentTable } from "../../tables/content-document";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type { RuntimeSession } from "../types";
 import { unregisterContentSession } from "../content-sessions";
 import { sourceDraftKey } from "../content-local-state";

@@ -12,7 +12,7 @@ import {
   type WhiteboardModelCommand,
   type WhiteboardPageSnapshot,
 } from "@tau/collaboration";
-import { ContentIdentityTable } from "../../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { WhiteboardDocumentSessions } from "../../sessions";
 import { WhiteboardJournal } from "../../journal";
 import { agentContracts } from "../../agent";

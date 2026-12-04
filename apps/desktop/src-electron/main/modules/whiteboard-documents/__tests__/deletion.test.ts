@@ -8,7 +8,7 @@ import { join } from "node:path";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { WhiteboardModel } from "@tau/collaboration";
 import { CollaborationLocalStore } from "../../collaboration/local-store";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { prepareWhiteboardContract } from "@tau/db-schema/content-contracts";
 import { must } from "../../../test-support";
 

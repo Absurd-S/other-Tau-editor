@@ -29,7 +29,7 @@ import FTSTable from "./fts";
 import VecDocumentTable from "./vec-document";
 import ContentTable from "./content";
 import { contentTitle } from "./content-ai-meta";
-import { ContentIdentityTable } from "./content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type { ContentEntityTarget } from "@tau/db-schema/content-identities";
 import {
   prepareCanonicalContentTitle,

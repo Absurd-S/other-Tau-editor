@@ -40,7 +40,7 @@ import {
   prepareLegacyPdfAnnotations,
 } from "../../main/modules/database-replication/prepare-pdf-sources";
 import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
-import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { ContentPluginRegistry } from "@tau/plugins/content";
 import { prepareReplicaFileSource } from "../../main/modules/database-replication/resource-source";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";

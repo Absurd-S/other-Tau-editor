@@ -14,7 +14,7 @@ import schema from "@tau/db-schema/schema/main.sql?raw";
 import { WhiteboardModel, createWhiteboardDocument } from "@tau/collaboration";
 import { CollaborationAssetService } from "../../collaboration/asset-service";
 import { CollaborationLocalStore } from "../../collaboration/local-store";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { must } from "../../../test-support";
 const state = vi.hoisted(() => ({
   dir: "",

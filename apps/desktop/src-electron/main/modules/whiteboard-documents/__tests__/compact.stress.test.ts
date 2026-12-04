@@ -19,7 +19,7 @@ import {
   documents,
 } from "../../../../../../../packages/collaboration/src/whiteboard-test-utils";
 import { seedGeometryHistory } from "../../../../../e2e/whiteboard-frame/prototype/seedGeometryHistory";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { WhiteboardJournal, journalKey, stateHash } from "../journal";
 import {
   WhiteboardDocumentClient,

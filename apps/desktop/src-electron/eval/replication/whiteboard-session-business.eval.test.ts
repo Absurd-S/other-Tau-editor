@@ -12,7 +12,7 @@ import {
   stateHash,
 } from "../../main/modules/whiteboard-documents/journal";
 import { WhiteboardDocumentSessions } from "../../main/modules/whiteboard-documents/sessions";
-import { WhiteboardDocumentRepository } from "../../main/modules/whiteboard-documents/repository";
+import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 
 vi.mock("../../main/modules/whiteboard-documents/append-worker", async importOriginal => {

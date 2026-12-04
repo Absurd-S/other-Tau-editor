@@ -1,11 +1,16 @@
 // @vitest-environment node
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { ReplicaStore as SharedReplicaStore } from "@tau/database-replication/store";
+import { mobileReplicaCodecs } from "../../../../mobile/src/services/replica-codecs";
+import { cleanup } from "./whiteboard-host-fixture";
 import { afterEach, expect, it } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import type { ReplicaStore } from "@tau/database-replication/store";
 import schema from "@tau/db-schema/schema/main.sql?raw";
-import { whiteboardReplicaProjection } from "../../main/modules/database-replication/whiteboard-projection";
+import { whiteboardReplicaProjection } from "@tau/database-replication/main/whiteboard-projection";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { NativeReplicaEndpoint } from "../../main/modules/database-replication/native-endpoint";
 import { namespace, exchange, binding } from "./fixture";
@@ -371,3 +376,55 @@ it.runIf(process.env.TAU_WHITEBOARD_REPLICA_STRESS === "1")(
   },
   120000
 );
+
+it("正式共同装配在移动WASM原位投影白板并保留双端独立编辑与页身份", async () => {
+  const left = await peer("desktop"),
+    wasm = await WasmReplicaRuntime.create(),
+    driver = wasm.open();
+  driver.db.exec(schema);
+  const right = await SharedReplicaStore.open(
+    driver,
+    { ...namespace, actor: "mobile" },
+    left.declaration,
+    left.store.checkpoint(),
+    undefined,
+    mobileReplicaCodecs,
+    mainReplicaStoreOptions(left.declaration, {})
+  );
+  cleanup.push(() => right.close());
+  right.reconcile();
+  const created = await create(left.db);
+  await exchange(left.store, right);
+  const pages = driver.db
+    .prepare("SELECT page_id,content_id FROM whiteboard_document_pages ORDER BY page_id")
+    .all();
+  const a = board(repository(left.db).read("document")?.state),
+    b = board(repository(driver.db).read("document")?.state);
+  a.submit([{ type: "edit_title", edit: { offset: 0, remove: 0, text: "桌面" } }], "desktop");
+  update(left.db, a);
+  b.submit(
+    [
+      {
+        type: "edit_text",
+        id: created.id,
+        field: null,
+        edit: { offset: 4, remove: 0, text: "手机" },
+      },
+    ],
+    "mobile"
+  );
+  right.write(() => update(driver.db, b));
+  await exchange(left.store, right, true);
+  await exchange(right, left.store, true);
+  const current = board(repository(driver.db).read("document")?.state).read();
+  expect(current.title).toBe("桌面");
+  expect(current.pages[0].children[0].body).toBe("真实白板手机");
+  expect(board(repository(left.db).read("document")?.state).read()).toEqual(current);
+  expect(
+    driver.db
+      .prepare("SELECT page_id,content_id FROM whiteboard_document_pages ORDER BY page_id")
+      .all()
+  ).toEqual(pages);
+  expect(driver.db.open).toBe(true);
+  expect(driver.db.pragma("foreign_key_check")).toEqual([]);
+});

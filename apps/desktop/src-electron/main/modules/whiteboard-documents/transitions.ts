@@ -14,7 +14,7 @@ import { mapNodeResources } from "@tau/db-schema/content-resources";
 import type { CollaborationClient } from "../collaboration/client";
 import type { CollaborationLocalStore } from "../collaboration/local-store";
 import { isVideoFile, type CollaborationAssetService } from "../collaboration/asset-service";
-import { WhiteboardDocumentRepository } from "./repository";
+import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
 import { stateHash } from "./journal";
 import { WhiteboardInstallation } from "./installation";
 

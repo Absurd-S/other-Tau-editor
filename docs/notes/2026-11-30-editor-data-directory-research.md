@@ -253,7 +253,7 @@
 
 本需求不必连带支持同名库。建议首版继续保持本机库名唯一和 `<库名>.db` 的物理文件名，只通过本机登记表把库名解析到不同目录；后续是否允许同名与重命名另行设计。位置变化只使该库的连接/路径代次失效，不能改变 `library_identity.source_id` 或插件工作区 UUID。
 
-证据：[命令作用域](/apps/desktop/src/services/command-context.ts)、[连接类型](/apps/desktop/src/types/database-connection.ts)、[正文权限](/apps/desktop/src-electron/main/modules/content-runtime/agent/agent-permissions.ts)、[会话目录](/apps/desktop/src-electron/main/modules/pi-session-paths.ts)、[库身份](/apps/desktop/src-electron/main/modules/tables/content-identity.ts)。
+证据：[命令作用域](/apps/desktop/src/services/command-context.ts)、[连接类型](/apps/desktop/src/types/database-connection.ts)、[正文权限](/apps/desktop/src-electron/main/modules/content-runtime/agent/agent-permissions.ts)、[会话目录](/apps/desktop/src-electron/main/modules/pi-session-paths.ts)、[库身份](/packages/database-replication/src/main/entity-identities.ts)。
 
 ### 10.3 难点在共用资源和混存日志
 

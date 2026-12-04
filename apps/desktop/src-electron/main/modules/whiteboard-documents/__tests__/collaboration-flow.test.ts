@@ -14,7 +14,7 @@ import {
 } from "@tau/collaboration";
 import { CollaborationAssetService } from "../../collaboration/asset-service";
 import { CollaborationLocalStore } from "../../collaboration/local-store";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { seedRoomOrderHistory } from "@tau/collaboration/src/testing/whiteboard-checkpoint";
 import { createServer } from "../../../../../../collaboration-server/src/server";
 import { replaceStoredBaseline } from "../../../../../../collaboration-server/src/testing/replace-baseline";

@@ -54,7 +54,12 @@
     "./main/operation-count-projection": "./src/main/operation-count-projection.ts",
     "./main/registration": "./src/main/registration.ts",
     "./main/library-pairing": "./src/main/library-pairing.ts",
-    "./main/content-publication": "./src/main/content-publication.ts"
+    "./main/content-publication": "./src/main/content-publication.ts",
+    "./main/entity-identities": "./src/main/entity-identities.ts",
+    "./main/whiteboard-repository": "./src/main/whiteboard-repository.ts",
+    "./main/whiteboard-snapshot": "./src/main/whiteboard-snapshot.ts",
+    "./main/whiteboard-projection": "./src/main/whiteboard-projection.ts",
+    "./main/whiteboard-types": "./src/main/whiteboard-types.ts"
   },
   "scripts": {
     "check": "tsc --noEmit"

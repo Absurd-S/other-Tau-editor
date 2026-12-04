@@ -3,7 +3,7 @@ import type {
   ContentEntityReference,
   ContentEntityRelation,
 } from "@tau/db-schema/content-identities";
-import { ContentIdentityTable } from "./content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import DataTableTable from "./data-table";
 import WhiteboardContentTable from "./white-board-content";
 

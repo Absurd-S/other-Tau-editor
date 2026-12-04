@@ -5,7 +5,7 @@ import {
   type AgentPermissionLevel,
   type ContentAgentPermission,
 } from "@/types/content-suggestion";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { broadcastDatabaseChange } from "../../database-notifications";
 
 const LEVELS: readonly AgentPermissionLevel[] = ["readonly", "suggest", "direct"];

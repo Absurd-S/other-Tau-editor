@@ -24,7 +24,7 @@ import {
 } from "../../collaboration/content-sessions";
 import { CollaborationLocalStore } from "../../collaboration/local-store";
 import { ContentDocumentTable } from "../../tables/content-document";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type { RuntimeSession } from "../../collaboration/types";
 import { TaskAssistantEngine, readTask } from "../engine";
 import { readTaskContent, taskNode } from "../../content-task-patches";

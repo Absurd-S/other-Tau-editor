@@ -1,4 +1,5 @@
 import { operationCountProjection } from "./operation-count-projection";
+import { whiteboardReplicaProjection } from "./whiteboard-projection";
 import { mainReplicaStorageTypes, type MainReplicaStorage } from "@tau/db-schema/main-replication";
 import { REPLICA_METADATA, type TablePolicy } from "@tau/db-schema/replication";
 import type { ReplicaProjectorFactory } from "../projections";
@@ -10,7 +11,6 @@ import { chatSessionReplicaProjection } from "./chat-session-projection";
 
 export interface MainReplicaStoragePorts {
   readonly content?: ReplicaProjectorFactory;
-  readonly whiteboard?: ReplicaProjectorFactory;
   readonly readContentCheckpoint?: Parameters<typeof createContentPublicationPolicy>[0];
 }
 
@@ -22,7 +22,7 @@ export function mainReplicaStoreOptions(
   const types = mainReplicaStorageTypes(policies);
   const handlers: Record<MainReplicaStorage, ReplicaProjectorFactory | undefined> = {
     content: ports.content,
-    whiteboard: ports.whiteboard,
+    whiteboard: whiteboardReplicaProjection,
     flashcards: flashcardReplicaProjection,
     "calendar-records": calendarRecordProjection,
     "chat-sessions": chatSessionReplicaProjection,

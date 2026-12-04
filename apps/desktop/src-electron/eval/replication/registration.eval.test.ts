@@ -122,7 +122,7 @@ import { replicaFilePreparation } from "../../main/modules/content-runtime/file-
 import { resourceReferenceId } from "@tau/db-schema/replication";
 import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
-import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { resolveSessionFile } from "../../main/modules/pi-session-paths";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { replicaDatabaseProfile } from "../../main/modules/database-replication/managed";

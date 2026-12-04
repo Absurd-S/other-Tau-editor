@@ -1,3 +1,11 @@
+import type {
+  WhiteboardCheckpoint,
+  JournalDocument,
+} from "@tau/database-replication/main/whiteboard-types";
+export type {
+  WhiteboardCheckpoint,
+  JournalDocument,
+} from "@tau/database-replication/main/whiteboard-types";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
@@ -17,15 +25,6 @@ export const journalKey = (identity: WhiteboardDocumentIdentity) =>
     identity.epoch,
   ]);
 export const stateHash = (state: Uint8Array) => createHash("sha256").update(state).digest("hex");
-export interface WhiteboardCheckpoint extends WhiteboardDocumentIdentity {
-  revision: number;
-  hash: string;
-}
-export interface JournalDocument extends WhiteboardCheckpoint {
-  state: Uint8Array;
-  projectedRevision: number;
-  projectedHash: string;
-}
 
 /** 本机不可替换日志；FULL/WAL 提交成功后才能发送耐久回执或广播。 */
 export class WhiteboardJournal {

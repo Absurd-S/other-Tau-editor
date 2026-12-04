@@ -7,12 +7,12 @@ import { WhiteboardModel } from "@tau/collaboration";
 import { prepareWhiteboardContract } from "@tau/db-schema/content-contracts";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
 import schema from "@tau/db-schema/schema/main.sql?raw";
-import { WhiteboardDocumentRepository } from "../../main/modules/whiteboard-documents/repository";
+import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
 import { stateHash } from "../../main/modules/whiteboard-documents/journal";
-import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { whiteboardValidationPolicies } from "../../main/modules/database-replication/whiteboard-validation";
-import { whiteboardReplicaProjection } from "../../main/modules/database-replication/whiteboard-projection";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
@@ -52,7 +52,7 @@ export async function peer(
       {
         eventWindow: fullReplay ? false : undefined,
         projector(db, profile) {
-          const projection = whiteboardReplicaProjection(db, profile);
+          const projection = mainReplicaStoreOptions(declaration, {}).projector!(db, profile);
           return {
             tables: projection.tables,
             apply(changes) {

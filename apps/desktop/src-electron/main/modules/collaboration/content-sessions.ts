@@ -20,7 +20,7 @@ import type { NodeAttributePatcher, TextPatcher, ParagraphPatcher } from "../con
 export { minimalTextEdit } from "@/entity/text-edits";
 import { minimalTextEdit } from "@/entity/text-edits";
 import { nodeText } from "../content-node-patches";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { findCollaborationBinding } from "../collaboration-guard";
 import { isSupportedContentStorageVersion } from "@tau/db-schema";
 import { ContentDocumentStateTable } from "../tables/content-document-state";

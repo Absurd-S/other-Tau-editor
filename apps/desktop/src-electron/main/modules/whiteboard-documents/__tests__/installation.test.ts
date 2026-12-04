@@ -11,12 +11,12 @@ import {
   createWhiteboardBaseline,
   whiteboardPublicationScope,
 } from "@tau/collaboration";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { ContentLocalState } from "../../collaboration/content-local-state";
 import { CollaborationLocalStore } from "../../collaboration/local-store";
 import { WhiteboardInstallation } from "../installation";
 import { WhiteboardJournal, journalKey } from "../journal";
-import { WhiteboardDocumentRepository } from "../repository";
+import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
 const cleanup: (() => void)[] = [];
 afterEach(() =>
   cleanup

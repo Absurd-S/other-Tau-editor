@@ -5,11 +5,15 @@ import {
   type WhiteboardModel,
   type WhiteboardEntityRelation,
 } from "@tau/collaboration";
-import { ContentIdentityTable } from "../tables/content-identity";
-import type { WhiteboardDocumentIdentity } from "@/types/whiteboard-document";
-import type { JournalDocument, WhiteboardCheckpoint } from "./journal";
-import { stateHash } from "./journal";
-import { prepareProjection, type PreparedProjection } from "./projection";
+import { ContentIdentityTable } from "./entity-identities";
+import type {
+  WhiteboardDocumentIdentity,
+  JournalDocument,
+  WhiteboardCheckpoint,
+} from "./whiteboard-types";
+import { bytesHash as stateHash } from "../transport";
+import { Buffer } from "../bytes";
+import { prepareProjection, type PreparedProjection } from "./whiteboard-snapshot";
 
 export interface StoredWhiteboardDocument extends WhiteboardDocumentIdentity {
   revision: number;

@@ -25,7 +25,7 @@ import type {
   MobileCandidateResult,
 } from "../../../../mobile/validation/replication/candidate-fixture";
 import { ensureMainSchema } from "../../main/modules/main-schema";
-import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 
 it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
   "生产移动首次加入保留原目标、旧队列及失败原件，崩溃重开后原基线与新增修改分别接纳",

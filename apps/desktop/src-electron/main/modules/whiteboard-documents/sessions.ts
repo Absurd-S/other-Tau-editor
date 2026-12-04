@@ -17,15 +17,18 @@ import type {
 import type { AgentBoardRequest } from "../../../../shared/whiteboard-agent";
 import { agentContracts, editAgentCandidate, identifyAgentBatch } from "./agent";
 import { mindError, mindErrorDetails } from "../../../../shared/whiteboard-mindmap";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { WhiteboardJournal, journalKey, stateHash, type JournalDocument } from "./journal";
-import { WhiteboardDocumentRepository, type WhiteboardRelationCounter } from "./repository";
+import {
+  WhiteboardDocumentRepository,
+  type WhiteboardRelationCounter,
+} from "@tau/database-replication/main/whiteboard-repository";
 import { IdleWhiteboardReclaims, reclaimThreshold } from "./idle-reclaim";
 import { repairWhiteboardDocument } from "./repair";
 import { dirname, join } from "node:path";
 import { WhiteboardAppendWorker } from "./append-worker";
 import { prepareAppend, type PreparedAppend, type AppendInput } from "./prepare-append";
-import type { PreparedProjection } from "./projection";
+import type { PreparedProjection } from "@tau/database-replication/main/whiteboard-snapshot";
 import { tmpdir } from "node:os";
 
 /** 修复备份与日志同目录；内存日志（测试）落到系统临时目录 */

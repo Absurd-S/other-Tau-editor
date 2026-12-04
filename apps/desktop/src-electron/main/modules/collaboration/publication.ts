@@ -14,7 +14,7 @@ import {
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import databaseModule from "../database";
 import { ContentDocumentTable } from "../tables/content-document";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { planClosedReshare } from "./content-repository";
 import { findCollaborationBinding } from "../collaboration-guard";
 import { getContentLength } from "@/utils/helper";

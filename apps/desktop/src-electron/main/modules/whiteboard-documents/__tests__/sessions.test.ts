@@ -11,10 +11,10 @@ import { join } from "node:path";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { prepareWhiteboardContract } from "@tau/db-schema/content-contracts";
 import { WhiteboardModel } from "@tau/collaboration";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { WhiteboardJournal, journalKey } from "../journal";
 import { WhiteboardDocumentSessions } from "../sessions";
-import { WhiteboardDocumentRepository } from "../repository";
+import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
 import {
   assertLegacyWhiteboard,
   assertLegacyWhiteboardPage,

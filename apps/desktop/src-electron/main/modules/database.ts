@@ -17,7 +17,7 @@ import { withPerfTrace } from "./perf-record";
 import { isTracedDatabaseCommand, parsePerfTrace } from "../../../shared/perf-diagnostics";
 import { executeDatabaseCommand, executeDatabaseCommandWithReads } from "./database-command";
 import { createContentAgentCommands } from "./content-runtime/agent/commands";
-import { ContentIdentityTable } from "./tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { bindContentWriteConnection } from "./content-events";
 import { setCommandBroadcastSink, type CommandContext } from "@tau/rpc";
 import { Module } from "../types/module";

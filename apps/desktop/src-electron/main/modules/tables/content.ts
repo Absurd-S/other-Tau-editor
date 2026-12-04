@@ -4,7 +4,7 @@ import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { releaseContentDeferred } from "./content-release";
-import { ContentIdentityTable } from "./content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { dfs, getContentLength } from "@/utils/helper.ts";
 import { whiteboardEmbedPageId } from "@/entity/whiteboard-refs";
 import { IContent, ICreateContent, IUpdateContent } from "@/types";

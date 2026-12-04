@@ -18,7 +18,7 @@ import {
   restoreDesktopReplicaRegistration,
 } from "../../main/modules/database-replication/registration";
 import { ReplicaRegistrations } from "@tau/database-replication/registration";
-import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import {
   startLocalReplicaRelay,
   LoopbackReplicaProvider,

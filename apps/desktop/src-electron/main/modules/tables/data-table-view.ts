@@ -9,7 +9,7 @@ import type {
   DataTableViewType,
 } from "@/types";
 import Operation from "./operation";
-import { ContentIdentityTable } from "./content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type { DataTableTarget } from "@tau/shared/database-types";
 import type { SqliteRow } from "../../types/table";
 

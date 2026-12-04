@@ -21,7 +21,7 @@ import type { CollaborationClient } from "../client";
 import type { RuntimeSession } from "../types";
 import { ContentDocumentTable } from "../../tables/content-document";
 import { type ContentDocumentWrite } from "@tau/database-replication/main/content-document";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { unregisterContentSession } from "../content-sessions";
 import type { DocumentDrain, DocumentDrainScope } from "../../durable-document-lifecycle";
 import { cleanup, host } from "./manager-node-document.mocks";

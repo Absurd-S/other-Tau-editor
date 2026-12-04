@@ -13,7 +13,7 @@ import { createLocalContentRuntime } from "../../content-runtime/composition";
 import { CollaborationLocalStore } from "../local-store";
 import { CollaborationAssetService } from "../asset-service";
 import { ContentDocumentTable } from "../../tables/content-document";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { contentExecutor } from "../../../services/content-execution";
 import { unregisterContentSession } from "../content-sessions";
 import { must } from "../../../test-support";

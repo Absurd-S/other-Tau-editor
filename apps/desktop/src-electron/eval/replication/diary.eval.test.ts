@@ -23,7 +23,7 @@ import { contentReplicaProjection } from "../../main/modules/database-replicatio
 import { contentPublicationPolicy } from "../../main/modules/database-replication/content-publication";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { ensureMainSchema } from "../../main/modules/main-schema";
-import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { ContentDocumentStateTable } from "../../main/modules/tables/content-document-state";
 import { LocalContentSource } from "../../main/modules/content-runtime/local-content-source";
 import ContentTable from "../../main/modules/tables/content";

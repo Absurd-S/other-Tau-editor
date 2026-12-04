@@ -12,7 +12,6 @@ import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
-import { whiteboardReplicaProjection } from "../../main/modules/database-replication/whiteboard-projection";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import { ReplicaResourceFiles as ResourceFiles } from "../../main/modules/database-replication/resource-files";
@@ -23,7 +22,7 @@ import {
 import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
 import { CollaborationAssetService } from "../../main/modules/collaboration/asset-service";
 import { createLocalContentRuntime } from "../../main/modules/content-runtime/composition";
-import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import CardTable from "../../main/modules/tables/card";
 import { unregisterContentSession } from "../../main/modules/collaboration/content-sessions";
 import agentSchema from "@tau/db-schema/schema/content-agent.sql?raw";
@@ -80,7 +79,6 @@ export function contentResourceFixture(
       {
         ...mainReplicaStoreOptions(declaration, {
           content: contentReplicaProjection,
-          whiteboard: whiteboardReplicaProjection,
         }),
         eventWindow: fullReplay ? false : undefined,
       }

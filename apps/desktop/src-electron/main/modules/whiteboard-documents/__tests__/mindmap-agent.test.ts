@@ -5,7 +5,7 @@ import Database from "better-sqlite3";
 import * as Y from "yjs";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { WhiteboardModel, WHITEBOARD_LIMITS } from "@tau/collaboration";
-import { ContentIdentityTable } from "../../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { WhiteboardJournal } from "../journal";
 import { WhiteboardDocumentSessions } from "../sessions";
 import {

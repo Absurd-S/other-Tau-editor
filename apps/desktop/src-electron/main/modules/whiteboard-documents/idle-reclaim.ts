@@ -4,7 +4,7 @@ import { alternateWhiteboardDatabaseName } from "@/types/whiteboard-document";
 import { WHITEBOARD_LIMITS, type DocumentProtocol } from "@tau/collaboration";
 import { WhiteboardJournal, journalKey, stateHash, type WhiteboardCheckpoint } from "./journal";
 import type { CompactInput } from "../../workers/whiteboard-compact.worker";
-import { WhiteboardDocumentRepository } from "./repository";
+import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
 
 export const reclaimThreshold = WHITEBOARD_LIMITS.documentBytes / 2;
 

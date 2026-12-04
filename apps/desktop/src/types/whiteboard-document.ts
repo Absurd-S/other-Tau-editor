@@ -1,14 +1,9 @@
+import type { WhiteboardDocumentIdentity } from "@tau/database-replication/main/whiteboard-types";
+export type { WhiteboardDocumentIdentity } from "@tau/database-replication/main/whiteboard-types";
 /** 资料库连接允许使用带或不带 .db 后缀的名称。 */
 export const alternateWhiteboardDatabaseName = (name: string): string =>
   name.endsWith(".db") ? name.slice(0, -3) : name + ".db";
 
-export interface WhiteboardDocumentIdentity {
-  databaseName: string;
-  documentId: string;
-  sourceId: string;
-  baselineId: string;
-  epoch: number;
-}
 export interface WhiteboardDocumentReceipt {
   revision: number;
   projectedRevision: number;

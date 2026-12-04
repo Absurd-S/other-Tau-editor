@@ -6,7 +6,7 @@ import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { getContentLength } from "@/utils/helper";
 import { ContentDocumentTable } from "../content-document";
 import { ContentDocumentBlocks, type ContentBlockWrite } from "../content-document-blocks";
-import { ContentIdentityTable } from "../content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type { ContentNode } from "@tau/collaboration";
 import { must } from "../../../test-support";
 

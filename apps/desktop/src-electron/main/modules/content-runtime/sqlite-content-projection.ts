@@ -11,7 +11,7 @@ import { findCollaborationBinding } from "../collaboration-guard";
 import { bindingMatches } from "../collaboration/content-repository";
 import { ContentDocumentTable } from "../tables/content-document";
 import { ContentDocumentBlocks } from "../tables/content-document-blocks";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { ContentDocumentStateTable } from "../tables/content-document-state";
 import { projectContentTitle } from "../collaboration/content-sessions";
 import { ContentDocumentIntents } from "../tables/content-document-intents";

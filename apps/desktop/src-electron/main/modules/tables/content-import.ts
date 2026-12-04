@@ -12,7 +12,7 @@ import DatabaseItemTable from "./database-item";
 import ContentTable from "./content";
 import { writeContentImportOrigin } from "./content-import-origin";
 import { ContentDocumentTable } from "./content-document";
-import { ContentIdentityTable } from "./content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import {
   openImportTable,
   appendImportRows,

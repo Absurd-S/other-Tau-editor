@@ -20,7 +20,7 @@ import type { ContentContractDictionary } from "@tau/db-schema/content-contracts
 import databaseModule from "../database";
 import { ContentDocumentTable } from "../tables/content-document";
 import { ContentDocumentStateTable } from "../tables/content-document-state";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { bindingMatches } from "./content-repository";
 import { getContentLength } from "@/utils/helper";
 import { unregisterContentSession } from "./content-sessions";

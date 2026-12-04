@@ -47,7 +47,7 @@ import {
 } from "@tau/collaboration";
 import { Awareness } from "y-protocols/awareness";
 import { ContentDocumentTable } from "../tables/content-document";
-import { ContentIdentityTable } from "../tables/content-identity";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import {
   contentRevision,
   registerContentSession,
@@ -64,7 +64,7 @@ import WhiteboardContentTable from "../tables/white-board-content";
 import { PLUGIN_OPERATION_RETENTION_MS } from "../tables/plugin-operations";
 import { executeDatabaseCommand } from "../database-command";
 import whiteboardDocumentsHost, { WhiteboardDocumentsModule } from "../whiteboard-documents";
-import { WhiteboardDocumentRepository } from "../whiteboard-documents/repository";
+import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
 import { must } from "../../test-support";
 
 const scope = { databaseName: ":memory:", pluginId: "weekly" };
