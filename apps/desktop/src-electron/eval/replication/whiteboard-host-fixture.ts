@@ -34,7 +34,7 @@ export async function peer(
   actor: string,
   checkpoint?: ReplicaCheckpoint,
   path = ":memory:",
-  control = { fail: false },
+  control: { fail: boolean; corruptLegacy?: boolean } = { fail: false },
   fullReplay = false
 ) {
   const database = new Database(path);
@@ -58,6 +58,12 @@ export async function peer(
             apply(changes) {
               const tables = projection.apply(changes);
               if (control.fail) throw new Error("board projection interrupted");
+              if (control.corruptLegacy) {
+                db.exec(
+                  "UPDATE white_board_contents SET data='must rollback' WHERE page_key IS NULL"
+                );
+                return [...new Set([...tables, "white_board_contents"])];
+              }
               return tables;
             },
           };

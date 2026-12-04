@@ -5,6 +5,7 @@ import {
   sqlValue,
   type ReplicationProfile,
   type TablePolicy,
+  type ReplicaCodecs,
 } from "@tau/db-schema/replication";
 import type { CapturedRow, ReplicaDriver } from "./driver";
 import { quoteIdentifier } from "./catalog";
@@ -28,7 +29,8 @@ export class ReplicaProjections {
     private readonly driver: ReplicaDriver,
     private readonly profile: ReplicationProfile,
     policies: Readonly<Record<string, TablePolicy>>,
-    create: ReplicaProjectorFactory | undefined
+    create: ReplicaProjectorFactory | undefined,
+    private readonly codecs: ReplicaCodecs = {}
   ) {
     this.#projector = create?.(driver.db, profile);
     this.#pending = Boolean(this.#projector);
@@ -43,7 +45,10 @@ export class ReplicaProjections {
       if (
         typeof table !== "string" ||
         (policies[table]?.scope !== "projection" &&
-          !Object.values(policies[table]?.columnScopes ?? {}).includes("projection"))
+          !Object.values(policies[table]?.columnScopes ?? {}).includes("projection") &&
+          !profile.tables
+            .find(item => item.name === table)
+            ?.fields.some(field => field.codec && codecs[field.codec]?.projectedSql))
       )
         throw new Error("复制派生端口只能更新已声明的投影表或投影列");
       const columns = driver.db.prepare(`PRAGMA table_info(${quoteIdentifier(table)})`).all() as {
@@ -68,8 +73,41 @@ export class ReplicaProjections {
         .inspect(bytes)
         .flatMap(row => {
           const table = this.profile.tables.find(table => table.name === row.table);
+          const dynamic = new Set<string>();
+          const fields =
+            table?.fields.filter(field => field.codec && this.codecs[field.codec]?.projectedSql) ??
+            [];
+          if (table && fields.length) {
+            const key = table.primaryKey.map(column => {
+              const index = table.columns.findIndex(item => item.name === column);
+              return row.newValues[index] ?? row.oldValues[index];
+            });
+            const current = this.driver.db
+              .prepare(
+                `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+              )
+              .get(...key) as Record<string, import("./driver").NativeScalar> | undefined;
+            const complete = (items: CapturedRow["oldValues"]) =>
+              Object.fromEntries(
+                table.columns.map((column, index) => {
+                  const value = items[index] === undefined ? current?.[column.name] : items[index];
+                  return [column.name, value === undefined ? sqlValue(null) : sqlValue(value)];
+                })
+              );
+            const before = complete(row.oldValues),
+              after = complete(row.newValues);
+            for (const field of fields) {
+              const projected = this.codecs[field.codec!]!.projectedSql!;
+              if (
+                (row.operation === "insert" || projected(before)) &&
+                (row.operation === "delete" || projected(after))
+              )
+                for (const column of field.columns) dynamic.add(column);
+            }
+          }
           const ignored = (index: number) =>
-            table?.columnScopes[table.columns[index]?.name ?? ""] === "projection";
+            table?.columnScopes[table.columns[index]?.name ?? ""] === "projection" ||
+            dynamic.has(table?.columns[index]?.name ?? "");
           if (
             row.operation === "update" &&
             !row.newValues.some(

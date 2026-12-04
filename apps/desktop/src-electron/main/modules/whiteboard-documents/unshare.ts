@@ -5,7 +5,10 @@ import {
   createWhiteboardBaseline,
   exportWhiteboardTransfer,
 } from "@tau/collaboration";
-import type { CollaborationAssetService } from "../collaboration/asset-service";
+import type {
+  CollaborationAssetService,
+  ResolveLibraryAsset,
+} from "../collaboration/asset-service";
 import { mapTransferResources } from "./transitions";
 
 /**
@@ -41,7 +44,8 @@ export async function prepareUnshareCandidate(
     serverUrl: string;
     mode: WhiteboardUnshareMode;
   },
-  assets: CollaborationAssetService
+  assets: CollaborationAssetService,
+  resolveResource?: ResolveLibraryAsset
 ): Promise<{ candidate: Uint8Array; missing: string[] }> {
   const doc = new Y.Doc({ gc: false });
   Y.applyUpdate(doc, input.local);
@@ -55,7 +59,11 @@ export async function prepareUnshareCandidate(
     const mappings: Record<string, string> = {},
       missing: string[] = [];
     for (const reference of bundle.resources) {
-      if (!reference.startsWith("tau-collab-")) continue;
+      if (!/^tau-(?:collab-|resource:)/.test(reference)) continue;
+      if (await resolveResource?.(input.documentId, reference)) {
+        mappings[reference] = reference;
+        continue;
+      }
       const hosted = reference.startsWith(ASSET_PREFIX);
       try {
         mappings[reference] = await assets.copyReference(

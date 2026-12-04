@@ -1,3 +1,4 @@
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
 // @vitest-environment node
 import { afterEach, expect, it } from "vitest";
 import Database from "better-sqlite3";
@@ -56,7 +57,7 @@ function fixture(database: Database.Database) {
 function legacy(database: Database.Database) {
   fixture(database);
   database.exec(
-    "INSERT INTO white_board_contents(id,create_time,update_time,name,data,ref_count)VALUES(900,2,3,'未转换旧页','{}',0);DROP INDEX idx_whiteboard_page_key;ALTER TABLE white_board_contents DROP COLUMN page_key;"
+    "INSERT INTO white_board_contents(id,create_time,update_time,name,data,ref_count)VALUES(900,2,3,'未转换旧页','{}',0);DROP INDEX idx_whiteboard_page_key;ALTER TABLE white_board_contents DROP COLUMN page_key;ALTER TABLE whiteboard_documents DROP COLUMN resources;ALTER TABLE white_boards DROP COLUMN document_id;"
   );
 }
 const material = (database: Database.Database) =>
@@ -169,7 +170,9 @@ async function peer(actor: string, checkpoint?: ReplicaCheckpoint) {
     new ReplicaDriver({}, database),
     { ...namespace, actor },
     policies,
-    checkpoint
+    checkpoint,
+    undefined,
+    standardReplicaCodecs
   );
   cleanups.push(() => {
     if (store.driver.db.open) store.close();

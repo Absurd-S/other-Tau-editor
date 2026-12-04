@@ -30,7 +30,10 @@
     "./src/*": "./src/*.ts",
     "./content-metrics": "./content-metrics.ts",
     "./data-versions": "./data-versions.ts",
-    "./content-import": "./content-import.ts"
+    "./content-import": "./content-import.ts",
+    "./src/whiteboard-resources.sql": "./src/whiteboard-resources.sql",
+    "./src/whiteboard-directory.sql": "./src/whiteboard-directory.sql",
+    "./src/whiteboard-directory-bindings.sql": "./src/whiteboard-directory-bindings.sql"
   },
   "dependencies": {
     "proper-lockfile": "^4.1.2",

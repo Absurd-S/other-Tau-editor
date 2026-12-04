@@ -1,8 +1,11 @@
+import { sqlValue, canonicalJson } from "@tau/db-schema/replication";
+import { readResourceAliases, type ResourceAlias } from "@tau/collaboration/replication";
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import * as Y from "yjs";
 import {
   WhiteboardModel,
+  readDocumentIdentity,
   DocumentWriteQueue,
   collectWhiteboardRelations,
   type DocumentProtocol,
@@ -98,7 +101,13 @@ export class WhiteboardDocumentSessions {
     ) => boolean = () => false,
     private readonly repairs = join(journalDirectory(journal), "repairs"),
     private readonly discarded = join(journalDirectory(journal), "discarded"),
-    private readonly replicated: (name: string) => boolean = () => false
+    private readonly replicated: (name: string) => boolean = () => false,
+    private readonly prepareResources: (
+      db: Database.Database,
+      documentId: string,
+      state: Uint8Array
+    ) => Promise<Record<string, ResourceAlias>> = async () => ({}),
+    private readonly external: (name: string, documentId: string) => boolean = () => false
   ) {
     this.reclaims = new IdleWhiteboardReclaims(
       journal,
@@ -199,7 +208,11 @@ export class WhiteboardDocumentSessions {
     }
   }
   private async mergeReplica(session: Session): Promise<boolean> {
-    if (session.shared || !this.replicated(session.value.databaseName)) return false;
+    if (
+      (session.shared && this.external(session.value.databaseName, session.value.documentId)) ||
+      !this.replicated(session.value.databaseName)
+    )
+      return false;
     const repo = this.connection(session),
       observed = repo.read(session.value.documentId),
       previous = session.value;
@@ -229,7 +242,13 @@ export class WhiteboardDocumentSessions {
     let update: Uint8Array;
     try {
       Y.applyUpdate(candidate, prepared.projection.state);
-      if (candidate.share.has("meta")) throw new Error("个人库复制不能接管共享白板");
+      if (
+        candidate.share.has("meta") !== session.model.doc.share.has("meta") ||
+        (candidate.share.has("meta") &&
+          canonicalJson(readDocumentIdentity(candidate)) !==
+            canonicalJson(readDocumentIdentity(session.model.doc)))
+      )
+        throw new Error("白板共享基线已变化，原日志保留");
       update = Y.encodeStateAsUpdate(candidate, Y.encodeStateVector(session.model.doc));
     } finally {
       candidate.destroy();
@@ -256,7 +275,7 @@ export class WhiteboardDocumentSessions {
     for (const [key, session] of this.sessions) {
       if (
         session.value.databaseName.replace(/\.db$/, "") !== databaseName.replace(/\.db$/, "") ||
-        session.shared
+        (session.shared && this.external(session.value.databaseName, session.value.documentId))
       )
         continue;
       try {
@@ -310,7 +329,15 @@ export class WhiteboardDocumentSessions {
     if (keepOriginal || !this.journal.prepareReclaim(previous, hash, epoch))
       this.journal.cancelReclaim(previous);
     return repo.db.transaction(() => {
-      const copy = recovery && repo.create(randomUUID(), recovery, "board");
+      const resources = readResourceAliases([
+        sqlValue(
+          repo.db
+            .prepare("SELECT resources FROM whiteboard_documents WHERE document_id=?")
+            .pluck()
+            .get(previous.documentId) as string
+        ),
+      ]);
+      const copy = recovery && repo.create(randomUUID(), recovery, "board", resources);
       repo.installBaseline(
         confirmed,
         { documentId: previous.documentId, hash: previous.hash, epoch: previous.epoch },
@@ -344,7 +371,13 @@ export class WhiteboardDocumentSessions {
       if ((await model.receive(new Uint8Array(state))).status !== "applied")
         throw new Error("白板基线缺少依赖");
       if (this.repository(databaseName).db !== repo.db) throw new Error("创建期间切换了数据库连接");
-      const created = repo.create(documentId, model, owner);
+      const resources = await this.prepareResources(
+        repo.db,
+        documentId,
+        Y.encodeStateAsUpdate(doc)
+      );
+      if (this.repository(databaseName).db !== repo.db) throw new Error("创建期间切换了数据库连接");
+      const created = repo.create(documentId, model, owner, resources);
       return {
         documentId,
         boardId: created.boardId,
@@ -562,6 +595,7 @@ export class WhiteboardDocumentSessions {
         },
         session
       );
+      await this.prepareResources(session.db, documentId, prepared.projection.state);
       this.connection(session);
       if (
         session.value.revision !== revision ||
@@ -686,6 +720,9 @@ export class WhiteboardDocumentSessions {
             this.require(leaseId, owner, true);
             signal?.throwIfAborted();
             const state = Y.encodeStateAsUpdate(doc);
+            await this.prepareResources(session.db, session.value.documentId, state);
+            this.require(leaseId, owner, true);
+            signal?.throwIfAborted();
             if (state.byteLength > WHITEBOARD_LIMITS.documentBytes) throw new Error("白板文档超限");
             commitAttempted = true;
             this.commitCandidate(

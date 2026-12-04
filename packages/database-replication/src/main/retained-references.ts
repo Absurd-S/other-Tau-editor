@@ -129,7 +129,7 @@ export function entityRetentionProjection(
       table === "white_board_contents"
         ? database
             .prepare(
-              "SELECT count(*) FROM whiteboard_document_pages p JOIN whiteboard_documents d USING(document_id) WHERE p.content_id=? AND d.board_id IS NOT NULL"
+              "SELECT (SELECT count(*) FROM whiteboard_document_pages p JOIN whiteboard_documents d USING(document_id) WHERE p.content_id=? AND d.board_id IS NOT NULL)+(SELECT count(*) FROM white_boards b,json_each(CASE WHEN b.document_id IS NULL THEN b.white_board_content_ids ELSE '[]' END) p WHERE p.value=?)"
             )
             .pluck()
         : undefined;
@@ -144,7 +144,7 @@ export function entityRetentionProjection(
         if (!Number.isSafeInteger(id) || id <= 0 || String(id) !== String(raw))
           throw new Error("实体持有地址超过本机业务范围");
         const count =
-          owners(id) + Number(relations.get(kind, id, kind, id)) + Number(pages?.get(id) ?? 0);
+          owners(id) + Number(relations.get(kind, id, kind, id)) + Number(pages?.get(id, id) ?? 0);
         if (!Number.isSafeInteger(count) || count < 0) throw new Error("实体持有计数无效");
         changed = Boolean(update.run(count, id, count).changes) || changed;
       }

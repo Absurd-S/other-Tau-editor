@@ -182,7 +182,13 @@ export class ReplicaStore {
   ) {
     this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs);
     this.rowStorage = new ReplicaRows(driver.db, profile);
-    this.#projections = new ReplicaProjections(driver, profile, policies, options.projector);
+    this.#projections = new ReplicaProjections(
+      driver,
+      profile,
+      policies,
+      options.projector,
+      codecs
+    );
     this.#cascades = new ReplicaCascades(driver, profile);
     this.#chunkedBlobs = new ChunkedBlobVerifier(driver.db, profile);
     const publicationPolicy = combineChunkedPublicationPolicy(

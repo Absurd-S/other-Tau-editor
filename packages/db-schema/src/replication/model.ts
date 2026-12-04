@@ -38,6 +38,7 @@ export interface VersionedField {
   readonly sources?: readonly string[];
 }
 export interface ReplicaValueCodec {
+  readonly projectedSql?: (row: ReplicaSqlRow) => boolean;
   readonly rowValidation?: {
     readonly reads: readonly string[];
     /** 仅适用于结果完全取决于 row 与 read 的同步纯校验。 */
@@ -59,7 +60,7 @@ export interface ReplicaValueCodec {
   merge(left: FieldValue, right: FieldValue): FieldValue;
   normalizeSql?(values: readonly SqlValue[], row?: ReplicaSqlRow): readonly SqlValue[];
   /** 在引用编码前转换存储表示，复用共同引用处理。 */
-  prepareSql?(values: readonly SqlValue[]): readonly SqlValue[];
+  prepareSql?(values: readonly SqlValue[], row?: ReplicaSqlRow): readonly SqlValue[];
   /** 在引用还原后生成本机SQL表示。 */
   projectSql?(values: readonly SqlValue[]): readonly SqlValue[];
   references?(value: FieldValue): readonly ValueReference[];

@@ -1,3 +1,4 @@
+import type { ResourceAlias } from "@tau/collaboration/replication";
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
 import {
@@ -121,7 +122,8 @@ export class WhiteboardDocumentRepository {
   create(
     documentId: string,
     model: WhiteboardModel,
-    owner: "board" | "standalone"
+    owner: "board" | "standalone",
+    resources: Readonly<Record<string, ResourceAlias>> = {}
   ): StoredWhiteboardDocument {
     const existing = this.read(documentId);
     const state = Y.encodeStateAsUpdate(model.doc),
@@ -145,12 +147,12 @@ export class WhiteboardDocumentRepository {
         boardId = Number(
           this.db
             .prepare(
-              "INSERT INTO white_boards(create_time,update_time,tags,title,description,snapshot,white_board_content_ids) VALUES(?,?,'[]',?,'','','[]')"
+              "INSERT INTO white_boards(create_time,update_time,tags,title,description,snapshot,white_board_content_ids,document_id) VALUES(?,?,'[]',?,'','','[]',?)"
             )
-            .run(now, now, snapshot.title).lastInsertRowid
+            .run(now, now, snapshot.title, documentId).lastInsertRowid
         );
       this.db
-        .prepare("INSERT INTO whiteboard_documents VALUES(?,?,?,?,?,?,0,?,?,?,?,?,?,?)")
+        .prepare("INSERT INTO whiteboard_documents VALUES(?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)")
         .run(
           documentId,
           library.sourceId,
@@ -164,7 +166,8 @@ export class WhiteboardDocumentRepository {
           JSON.stringify(model.contracts.toJSON()),
           JSON.stringify(snapshot),
           now,
-          now
+          now,
+          JSON.stringify(resources)
         );
       const identity = {
         databaseName: this.databaseName,
@@ -183,9 +186,10 @@ export class WhiteboardDocumentRepository {
     this.db.transaction(() => {
       const result = this.db
         .prepare(
-          "UPDATE whiteboard_documents SET epoch=epoch+1, revision_hash=?, state=? WHERE document_id=? AND source_id=? AND baseline_id=? AND epoch=? AND revision=? AND revision_hash=?"
+          "UPDATE whiteboard_documents SET epoch=epoch+1, creation_hash=?, revision_hash=?, state=? WHERE document_id=? AND source_id=? AND baseline_id=? AND epoch=? AND revision=? AND revision_hash=?"
         )
         .run(
+          hash,
           hash,
           Buffer.from(state),
           previous.documentId,
@@ -303,7 +307,8 @@ export class WhiteboardDocumentRepository {
         title?: string;
       }[];
     },
-    revision = 0
+    revision = 0,
+    resources: Readonly<Record<string, ResourceAlias>> = {}
   ): StoredWhiteboardDocument {
     return this.db.transaction(() => {
       const library = ContentIdentityTable.library(this.db);
@@ -321,8 +326,8 @@ export class WhiteboardDocumentRepository {
         )
           throw new Error("待安装白板已变化，原材料已保留");
         this.db
-          .prepare("UPDATE whiteboard_documents SET epoch=? WHERE document_id=?")
-          .run(target.epoch, target.documentId);
+          .prepare("UPDATE whiteboard_documents SET epoch=?,creation_hash=? WHERE document_id=?")
+          .run(target.epoch, hash, target.documentId);
       } else {
         if (current) throw new Error("转换目标已存在");
         const owner = ContentIdentityTable.reference(
@@ -370,7 +375,7 @@ export class WhiteboardDocumentRepository {
         if (target.boardId !== null && !board) throw new Error("白板拥有者已删除");
         const now = Date.now();
         this.db
-          .prepare("INSERT INTO whiteboard_documents VALUES(?,?,?,?,?,?,0,?,?,?,?,?,?,?)")
+          .prepare("INSERT INTO whiteboard_documents VALUES(?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)")
           .run(
             target.documentId,
             library.sourceId,
@@ -384,13 +389,18 @@ export class WhiteboardDocumentRepository {
             JSON.stringify(model.contracts.toJSON()),
             JSON.stringify(model.read()),
             now,
-            now
+            now,
+            JSON.stringify(resources)
           );
         for (const page of target.pages)
           this.db
             .prepare("INSERT INTO whiteboard_document_pages VALUES(?,?,?,?,1,0)")
             .run(target.documentId, page.pageId, page.contentId, page.createdAt);
       }
+      if (target.boardId !== null)
+        this.db
+          .prepare("UPDATE white_boards SET document_id=? WHERE id=?")
+          .run(target.documentId, target.boardId);
       this.writeProjection(
         {
           databaseName: this.databaseName,

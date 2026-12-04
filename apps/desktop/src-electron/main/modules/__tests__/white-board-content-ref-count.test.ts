@@ -145,6 +145,28 @@ describe("白板页延迟回收", () => {
     Boolean(db.prepare("SELECT 1 FROM white_board_contents WHERE id = ?").get(id));
   const DAY = 24 * 60 * 60 * 1000;
 
+  it.each([
+    '{"children":',
+    '{"unknown":"original material"}',
+    '{"documentKind":"whiteboard","documentId":"orphan","pageId":"page","children":[]}',
+  ])("无法确认归属的零引用旧快照在回收后保留原字节及登记：%s", data => {
+    const id = page();
+    db.prepare("UPDATE white_board_contents SET data=?,ref_count=0 WHERE id=?").run(data, id);
+    for (const now of [1000, 1000 + 2 * DAY]) {
+      expect(WhiteboardContentTable.collectPendingReleases(db, { now, graceMs: 0 })).toBe(0);
+      expect(db.prepare("SELECT data FROM white_board_contents WHERE id=?").get(id)).toEqual({
+        data,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT released_at FROM white_board_content_pending_releases WHERE content_id=?"
+          )
+          .get(id)
+      ).toEqual({ released_at: 1000 });
+    }
+  });
+
   it("引用归零只登记，超过宽限期才删除；期间重新引用即撤销登记", () => {
     const released = page();
     const revived = page();

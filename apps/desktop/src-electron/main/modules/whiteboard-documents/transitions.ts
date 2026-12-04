@@ -13,7 +13,11 @@ import {
 import { mapNodeResources } from "@tau/db-schema/content-resources";
 import type { CollaborationClient } from "../collaboration/client";
 import type { CollaborationLocalStore } from "../collaboration/local-store";
-import { isVideoFile, type CollaborationAssetService } from "../collaboration/asset-service";
+import {
+  isVideoFile,
+  type CollaborationAssetService,
+  type ResolveLibraryAsset,
+} from "../collaboration/asset-service";
 import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
 import { stateHash } from "./journal";
 import { WhiteboardInstallation } from "./installation";
@@ -59,7 +63,12 @@ export class WhiteboardTransitions {
     readonly installation: WhiteboardInstallation,
     private readonly store: CollaborationLocalStore,
     private readonly client: CollaborationClient | (() => Promise<CollaborationClient>),
-    private readonly assets: CollaborationAssetService
+    private readonly assets: CollaborationAssetService,
+    private readonly resolveResource?: (
+      db: Database.Database,
+      documentId: string,
+      reference: string
+    ) => ReturnType<ResolveLibraryAsset>
   ) {
     this.publications = new WhiteboardPublications(store);
   }
@@ -68,19 +77,28 @@ export class WhiteboardTransitions {
   }
 
   /** 只读预检不建立发布任务、不冻结视图，也不创建远端房间。 */
-  async preflight(state: Uint8Array, documentId: string, pageIds: string[]) {
+  async preflight(
+    state: Uint8Array,
+    documentId: string,
+    pageIds: string[],
+    db?: Database.Database
+  ) {
     const doc = new Y.Doc();
     const model = new WhiteboardModel(doc);
     try {
       Y.applyUpdate(doc, state);
       const bundle = whiteboardPublicationScope(model, documentId, pageIds);
-      await this.checkResources(bundle, documentId);
+      await this.checkResources(bundle, documentId, db);
     } finally {
       model.dispose();
       doc.destroy();
     }
   }
-  private async checkResources(bundle: WhiteboardTransfer, documentId: string) {
+  private async checkResources(
+    bundle: WhiteboardTransfer,
+    documentId: string,
+    db?: Database.Database
+  ) {
     if (
       Object.values(bundle.contracts).some(contract =>
         ["host.whiteboard.recovery", "tau.recovery"].includes(contract.owner)
@@ -88,8 +106,13 @@ export class WhiteboardTransitions {
     )
       throw new Error("旧不透明恢复元素须先确认资源与公开范围，不能直接发布");
     for (const reference of bundle.resources) {
-      if (!reference.startsWith("tau-collab-")) continue;
-      const file = await this.assets.readTransferFile("", documentId, reference);
+      if (!/^tau-(?:collab-|resource:)/.test(reference)) continue;
+      const file = await this.assets.inspectTransferFile(
+        "",
+        documentId,
+        reference,
+        db && this.resolveResource ? (id, ref) => this.resolveResource!(db, id, ref) : undefined
+      );
       if (isVideoFile(file)) throw new Error("本机视频尚不支持共享发布，请移除视频后重试");
     }
   }
@@ -155,7 +178,7 @@ export class WhiteboardTransitions {
       try {
         const bundle = whiteboardPublicationScope(model, documentId, request.pageIds);
         // 保存屏障可能补入预检后的输入，固定任务前再次核验实际候选。
-        await this.checkResources(bundle, documentId);
+        await this.checkResources(bundle, documentId, db);
         if (repo.read(documentId)?.hash !== source.hash) throw new Error("发布准备期间白板已变化");
         job = {
           operationId: request.operationId,
@@ -189,8 +212,14 @@ export class WhiteboardTransitions {
     }
     if (!job.state) {
       for (const reference of job.bundle.resources) {
-        if (!reference.startsWith("tau-collab-") || job.mappings[reference]) continue;
-        const file = await this.assets.readTransferFile("", documentId, reference);
+        if (!/^tau-(?:collab-|resource:)/.test(reference) || job.mappings[reference]) continue;
+        const file = await this.assets.readTransferFile(
+          "",
+          documentId,
+          reference,
+          25 * 1024 * 1024,
+          this.resolveResource ? (id, ref) => this.resolveResource!(db, id, ref) : undefined
+        );
         if (isVideoFile(file)) throw new Error("本机视频尚不支持共享发布，请调整发布范围");
         job.mappings[reference] = await this.assets.enqueue(job.roomId, file);
         this.save(job);

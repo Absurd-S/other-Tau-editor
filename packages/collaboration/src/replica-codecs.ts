@@ -1,5 +1,7 @@
 import { insightSnapshotReplicaCodec } from "./replica-insights";
 import { keyedTextReplicaCodec } from "./replica-keyed-text";
+import { resourceAliasesReplicaCodec } from "./replica-resource-aliases";
+import { projectedValueReplicaCodec } from "./replica-projected-value";
 import { chatSessionOwnerSqlReferences } from "@tau/db-schema/schema/main/20_content.replication.ts";
 import {
   contentInsightSqlReferences,
@@ -725,6 +727,25 @@ export const standardReplicaCodecs: ReplicaCodecs = {
   "counter-zero@1": zeroCounterReplicaCodec,
   "max-integer@1": maxIntegerReplicaCodec,
   "set@1": setReplicaCodec,
+  "resource-aliases@1": resourceAliasesReplicaCodec,
+  "whiteboard-page-value@1": projectedValueReplicaCodec("page_key"),
+  "whiteboard-directory-value@1": projectedValueReplicaCodec("document_id"),
+  "whiteboard-directory-pages@1": {
+    ...projectedValueReplicaCodec("document_id", [
+      { path: ["*"], targetTable: "white_board_contents", required: true },
+    ]),
+    rowValidation: {
+      reads: ["whiteboard_documents"],
+      cacheable: true,
+      validate(row, read) {
+        if (row.document_id?.kind === "null") return;
+        if (row.document_id?.kind !== "text") throw new Error("白板目录文档地址无效");
+        const document = read("whiteboard_documents", [row.document_id]);
+        if (canonicalJson(document?.board_id) !== canonicalJson(row.id))
+          throw new Error("白板目录与规范拥有者不符");
+      },
+    },
+  },
   "workspace-preference@1": keyedTextReplicaCodec(
     "key",
     workspacePreferenceSetKeys,

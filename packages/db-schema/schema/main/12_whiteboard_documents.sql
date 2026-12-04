@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS whiteboard_documents (
   contracts TEXT NOT NULL,
   snapshot TEXT NOT NULL,
   create_time INTEGER NOT NULL,
-  update_time INTEGER NOT NULL
+  update_time INTEGER NOT NULL,
+  resources TEXT NOT NULL DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS whiteboard_document_pages (
   document_id TEXT NOT NULL REFERENCES whiteboard_documents(document_id) ON DELETE RESTRICT,

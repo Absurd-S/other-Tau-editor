@@ -63,6 +63,7 @@ import {
   resourceReferenceId,
   canonicalJson,
   decodeReplicaEvent,
+  readReplicaPublicationFrame,
   sqlValue,
 } from "@tau/db-schema/replication";
 import { resourceInputFixture } from "./resource-input-fixture";
@@ -2017,4 +2018,180 @@ it("活动与统计快照沿共同装配接收，同日并发只保留完整快�
     count: 2,
     wordsCount: 18,
   });
+});
+
+it("白板原资产与历史拥有文件经共同资源管道跨端保全，接收可解析与导出原字节", async () => {
+  const { WhiteboardModel } = await import("@tau/collaboration");
+  const { prepareWhiteboardContract } = await import("@tau/db-schema/content-contracts");
+  const { WhiteboardDocumentRepository } =
+    await import("@tau/database-replication/main/whiteboard-repository");
+  const { entityIdentityReplicationPolicy } =
+    await import("@tau/db-schema/schema/main/11_content_contracts.replication");
+  const boardDeclarations = (
+    await import("@tau/db-schema/schema/main/12_whiteboard_documents.replication")
+  ).default;
+  const { CollaborationAssetService } =
+    await import("../../main/modules/collaboration/asset-service");
+  const { prepareWhiteboardResources, whiteboardResourceFile } =
+    await import("../../main/modules/whiteboard-documents/resources");
+  const root = pathFor("whiteboard-resource-input"),
+    remote = await startLocalReplicaRelay({ database: join(root, "relay.db") });
+  cleanup.push(() => remote.close());
+  const selected = {
+    white_boards: coreReplication.white_boards.policy,
+    white_board_contents: coreReplication.white_board_contents.policy,
+    whiteboard_documents: boardDeclarations.whiteboard_documents.policy,
+    whiteboard_document_pages: boardDeclarations.whiteboard_document_pages.policy,
+    whiteboard_entity_relations: boardDeclarations.whiteboard_entity_relations.policy,
+    entity_identities: {
+      ...entityIdentityReplicationPolicy,
+      references: [
+        {
+          ...entityIdentityReplicationPolicy.references[0],
+          variants: {
+            content: "contents",
+            card: "cards",
+            article: "articles",
+            whiteboard: "white_boards",
+            "whiteboard-content": "white_board_contents",
+          },
+        },
+      ],
+    },
+  };
+  const provider = new LoopbackReplicaProvider(remote.url, remote.token),
+    left = await peer(root, "left", provider, undefined, false, undefined, selected),
+    right = await peer(
+      root,
+      "right",
+      provider,
+      left.store.checkpoint(),
+      false,
+      undefined,
+      selected
+    );
+  const doc = new Y.Doc({ gc: false }),
+    model = new WhiteboardModel(doc);
+  cleanup.push(() => {
+    model.dispose();
+    doc.destroy();
+  });
+  const page = model.submit([{ type: "create_page", title: "图像页" }], "source").createdIds[0]!;
+  const shape = await prepareWhiteboardContract("test.image", {
+    type: "test.image",
+    dataVersion: 1,
+    structure: {},
+    resources: [{ path: "image", kind: "image" }],
+  });
+  await model.installContracts({ [shape.id]: shape.contract });
+  const repo = new WhiteboardDocumentRepository(left.db, left.name),
+    created = repo.create("resource-board", model, "board");
+  const assets = new CollaborationAssetService(left.cache, left.directory, async () => {
+    throw new Error("no external authority");
+  });
+  const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 255, 128, 7]),
+    older = Buffer.from([0, 1, 255, 3, 0]);
+  const original = join(left.directory, "resources", "original.png"),
+    oldFile = join(left.directory, "resources", "older.bin");
+  writeFileSync(original, bytes);
+  writeFileSync(oldFile, older);
+  const reference = await assets.prepareReference("", "resource-board", original),
+    oldReference = await assets.prepareReference("", "resource-board", oldFile);
+  model.submit(
+    [
+      {
+        type: "create",
+        id: "image",
+        contractId: shape.id,
+        parent: { kind: "page", id: page },
+        data: { image: reference },
+        geometry: { x: 0, y: 0, width: 100, height: 80, rotation: 0 },
+      },
+    ],
+    "source"
+  );
+  const candidate = () => ({
+    ...created,
+    revision: created.revision + 1,
+    hash: hash(Y.encodeStateAsUpdate(doc)),
+    projectedRevision: created.revision,
+    projectedHash: created.hash,
+  });
+  const before = left.store.frames();
+  expect(() => repo.project(candidate(), model)).toThrow("原资源尚未准备");
+  expect(left.store.frames()).toEqual(before);
+  await prepareWhiteboardResources(left.db, "resource-board", Y.encodeStateAsUpdate(doc), assets, {
+    historical: true,
+  });
+  repo.project(candidate(), model);
+  const aliases = JSON.parse(
+    left.db
+      .prepare("SELECT resources FROM whiteboard_documents WHERE document_id='resource-board'")
+      .pluck()
+      .get() as string
+  );
+  expect(Object.keys(aliases).sort()).toEqual([reference, oldReference].sort());
+  for (const side of [left, right]) await side.sync.start();
+  for (let pass = 0; pass < 4; pass++) for (const side of [left, right]) await side.sync.flush();
+  const targetState = right.db
+    .prepare("SELECT state,resources FROM whiteboard_documents WHERE document_id='resource-board'")
+    .get() as { state: Uint8Array; resources: string };
+  expect(JSON.parse(targetState.resources)).toEqual(aliases);
+  expect(
+    right.cache.db
+      .prepare("SELECT count(*) FROM resources WHERE document_id='resource-board'")
+      .pluck()
+      .get()
+  ).toBe(0);
+  const targetAssets = new CollaborationAssetService(right.cache, right.directory, async () => {
+    throw new Error("no external authority");
+  });
+  const resolve = (_id: string, ref: string) =>
+    whiteboardResourceFile(right.db, "resource-board", ref, () => {});
+  for (const [ref, expected] of [
+    [reference, bytes],
+    [oldReference, older],
+  ] as const) {
+    const file = await targetAssets.readTransferFile("", "resource-board", ref, 1024, resolve);
+    expect(Buffer.from(file.bytes)).toEqual(expected);
+  }
+  expect(
+    (await targetAssets.inspectTransferFile("", "resource-board", reference, resolve)).name
+  ).toBe("original.png");
+  const previousFrames = left.store.frames().length,
+    laterPath = join(left.directory, "resources", "later.bin");
+  writeFileSync(laterPath, Buffer.from([3, 2, 1]));
+  const later = await assets.prepareReference("", "resource-board", laterPath);
+  await prepareWhiteboardResources(left.db, "resource-board", Y.encodeStateAsUpdate(doc), assets, {
+    historical: true,
+  });
+  const publishedAliases = left.store
+    .frames()
+    .slice(previousFrames)
+    .flatMap(frame =>
+      (
+        readReplicaPublicationFrame(frame, left.store.profile, left.store.limits)?.event ??
+        decodeReplicaEvent(frame, left.store.profile, left.store.limits)
+      ).mutations.flatMap(mutation => {
+        if (mutation.kind === "delete" || mutation.row.table !== "whiteboard_documents") return [];
+        const field = mutation.fields.resources;
+        return field?.kind === "values" && field.values[0]?.kind === "text"
+          ? [Object.keys(JSON.parse(field.values[0].value))]
+          : [];
+      })
+    );
+  expect(publishedAliases).toEqual([[later]]);
+  const persisted = left.store.frames();
+  expect(() =>
+    left.db
+      .prepare("UPDATE whiteboard_documents SET resources='{}' WHERE document_id='resource-board'")
+      .run()
+  ).toThrow("不能覆盖或移除");
+  expect(left.store.frames()).toEqual(persisted);
+  await prepareWhiteboardResources(left.db, "resource-board", Y.encodeStateAsUpdate(doc), assets, {
+    historical: true,
+  });
+  expect(left.store.frames()).toEqual(persisted);
+  expect(readFileSync(original)).toEqual(bytes);
+  expect(readFileSync(oldFile)).toEqual(older);
 });

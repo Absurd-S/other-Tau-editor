@@ -1,6 +1,7 @@
 import {
   standardReplicaCodecs,
   whiteboardReplicaCodec,
+  whiteboardDocumentReplicaCodec,
   tableReferenceReplicaCodec,
   immutableJsonValueReplicaCodec,
 } from "@tau/collaboration/replication";
@@ -24,6 +25,7 @@ export const desktopReplicaCodecs: ReplicaCodecs = {
     readResourceManifest(value, bytes => createHash("sha256").update(bytes).digest("hex"));
   }),
   "whiteboard-state@1": whiteboardReplicaCodec(validateContentContractsSync),
+  "whiteboard-document@2": whiteboardDocumentReplicaCodec(validateContentContractsSync),
   "data-table@2": tableReferenceReplicaCodec(
     Object.fromEntries(
       dataFieldModels.flatMap(model => {

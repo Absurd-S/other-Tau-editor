@@ -1,3 +1,9 @@
+import { prepareReplicaContentInput } from "../content-runtime/resource-input";
+import {
+  prepareWhiteboardResources,
+  whiteboardResourceFile,
+  whiteboardResourceAlias,
+} from "./resources";
 import { alternateWhiteboardDatabaseName } from "@/types/whiteboard-document";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { randomUUID } from "node:crypto";
@@ -7,6 +13,7 @@ import {
   WhiteboardModel,
   readWhiteboardPresence,
   exportWhiteboardTransfer,
+  mapContractDocumentResources,
   type DocumentSyncSession,
 } from "@tau/collaboration";
 import ContentTable from "../tables/content";
@@ -151,7 +158,8 @@ export function registerWhiteboardDocumentIpc(
       )
         throw new Error("此白板已绑定共享，不能再次创建并行房间");
       const source = module().sessions.snapshot(leaseId, module().leaseOwner(event, leaseId));
-      await module().transitions.preflight(source.state, identity.documentId, request.pageIds);
+      if (!db) throw new Error("白板所属资料库未连接");
+      await module().transitions.preflight(source.state, identity.documentId, request.pageIds, db);
       const context = await transitionContext(event, leaseId, request.operationId);
       try {
         const result = await module().transitions.publish(
@@ -358,7 +366,30 @@ export function registerWhiteboardDocumentIpc(
     const [url, , remoteId] = key
       ? (JSON.parse(key) as string[])
       : [binding?.serverUrl, undefined, binding?.documentId];
-    return { owner, documentId: remoteId ?? local.identity.documentId, url: url ?? "", key };
+    const db = databaseModule.getDatabase(local.identity.databaseName);
+    if (!db) throw new Error("白板资源所属资料库未连接");
+    const check = () => {
+      module().assertOpenAllowed(owner, local.identity.databaseName, local.identity.documentId);
+      const current = module().sessions.snapshot(leaseId, owner);
+      if (
+        databaseModule.getDatabase(local.identity.databaseName) !== db ||
+        current.identity.epoch !== local.identity.epoch ||
+        current.identity.documentId !== local.identity.documentId
+      )
+        throw new Error("白板资源所属会话已变化");
+    };
+    return {
+      owner,
+      documentId: remoteId ?? local.identity.documentId,
+      url: url ?? "",
+      key,
+      db,
+      localDocumentId: local.identity.documentId,
+      state: local.state,
+      check,
+      resolve: (_id: string, reference: string) =>
+        whiteboardResourceFile(db, local.identity.documentId, reference, check),
+    };
   };
   const resourceAccess = async (key?: string) => {
     if (!key) return;
@@ -381,22 +412,26 @@ export function registerWhiteboardDocumentIpc(
         Object.entries(bundle.contracts).filter(([, contract]) => contract.domain === "editor-node")
       );
       const assets = module().assets;
-      for (const reference of bundle.resources.filter(ref => ref.startsWith("tau-collab-")))
-        await assets.resolveReference(context.url, context.documentId, reference);
-      const value = await assets.localizeDocument(
-        context.url,
-        context.documentId,
+      const value = await mapContractDocumentResources(
         { title: "", bannerBg: "", bannerPosition: "center", content: [...node.body] },
-        contracts
+        contracts,
+        async reference =>
+          whiteboardResourceAlias(context.db, context.localDocumentId, reference)?.reference ??
+          (await assets.localizeReference(context.url, context.documentId, reference))
       );
       resourceContext(event, leaseId);
       await resourceAccess(context.key);
       const db = databaseModule.getDatabase(local.identity.databaseName);
       if (!db) throw new Error("原资料库已关闭");
-      return ContentTable.createPendingContent(db, {
-        content: value.content as unknown as import("slate").Descendant[],
-        contracts,
-      });
+      const prepared = await prepareReplicaContentInput(
+        db,
+        {
+          content: value.content as unknown as import("slate").Descendant[],
+          contracts,
+        },
+        context.check
+      );
+      return ContentTable.createPendingContent(db, prepared);
     } finally {
       model.dispose();
       doc.destroy();
@@ -408,7 +443,8 @@ export function registerWhiteboardDocumentIpc(
     const file = await module().assets.inspectTransferFile(
       context.url,
       context.documentId,
-      reference
+      reference,
+      context.resolve
     );
     resourceContext(event, leaseId);
     await resourceAccess(context.key);
@@ -428,7 +464,8 @@ export function registerWhiteboardDocumentIpc(
         context.url,
         context.documentId,
         reference,
-        range
+        range,
+        context.resolve
       );
       resourceContext(event, leaseId);
       await resourceAccess(context.key);
@@ -456,12 +493,18 @@ export function registerWhiteboardDocumentIpc(
         origin.documentId,
         target.url,
         target.documentId,
-        reference
+        reference,
+        origin.resolve
       );
       resourceContext(event, source.leaseId);
       resourceContext(event, leaseId);
       await resourceAccess(origin.key);
       await resourceAccess(target.key);
+      await prepareWhiteboardResources(target.db, target.localDocumentId, target.state, assets, {
+        url: target.url,
+        extraReferences: [copied],
+        check: target.check,
+      });
       return copied;
     }
   );
@@ -469,10 +512,15 @@ export function registerWhiteboardDocumentIpc(
     const context = resourceContext(event, leaseId);
     if (typeof reference !== "string" || !reference) throw new Error("上传未返回资源地址");
     await resourceAccess(context.key);
-    const prepared = await module().assets.prepareReference(
-      context.url,
-      context.documentId,
-      reference
+    const prepared = reference.startsWith("tau-resource:")
+      ? reference
+      : await module().assets.prepareReference(context.url, context.documentId, reference);
+    await prepareWhiteboardResources(
+      context.db,
+      context.localDocumentId,
+      context.state,
+      module().assets,
+      { url: context.url, extraReferences: [prepared], check: context.check }
     );
     const current = resourceContext(event, leaseId);
     if (current.key !== context.key || current.documentId !== context.documentId)
@@ -482,14 +530,13 @@ export function registerWhiteboardDocumentIpc(
   });
   handle("resource-resolve", async (event, leaseId: string, reference: string) => {
     const context = resourceContext(event, leaseId);
-    if (!/^tau-collab-(asset|local):[a-f0-9-]{36}$/.test(reference))
+    if (!/^(?:tau-collab-(?:asset|local):[a-f0-9-]{36}|tau-resource:[a-f0-9]{64})$/.test(reference))
       throw new Error("只允许解析此文档的资源标识");
     await resourceAccess(context.key);
-    const value = await module().assets.resolveReference(
-      context.url,
-      context.documentId,
-      reference
-    );
+    const alias = await context.resolve(context.documentId, reference);
+    const value =
+      alias?.path ??
+      (await module().assets.resolveReference(context.url, context.documentId, reference));
     const current = resourceContext(event, leaseId);
     if (current.key !== context.key || current.documentId !== context.documentId)
       throw new Error("资源所属会话已变化");
@@ -856,6 +903,19 @@ export function registerWhiteboardDocumentIpc(
               throw new Error("原白板的共享绑定已变化");
             module().owner(event, context.name);
             Y.applyUpdate(next.doc, latest.state);
+            if (copy)
+              await prepareWhiteboardResources(
+                context.db,
+                context.documentId,
+                Y.encodeStateAsUpdate(copy.doc),
+                module().assets
+              );
+            await prepareWhiteboardResources(
+              context.db,
+              context.documentId,
+              Y.encodeStateAsUpdate(next.doc),
+              module().assets
+            );
             const restored = module().sessions.installSharedCheckpoint(
               leaseId,
               owner,

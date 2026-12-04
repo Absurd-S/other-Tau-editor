@@ -97,8 +97,10 @@ async function fixture() {
       },
     },
   ];
-  const service = (await import("../index")).default as any;
+  const { default: libraries, WhiteboardDocumentsModule } = await import("../index");
+  const service = new WhiteboardDocumentsModule() as any;
   await service.init();
+  const library = vi.spyOn(libraries, "forLibrary").mockResolvedValue(service);
   const table = (await import("../../tables/whiteboard")).default;
   const pages = (await import("../../tables/white-board-content")).default;
   const doc = new Y.Doc(),
@@ -137,6 +139,7 @@ async function fixture() {
   model.dispose();
   doc.destroy();
   cleanup.push(() => {
+    library.mockRestore();
     service.sessions.dispose();
     service.journal.close();
     db.close();

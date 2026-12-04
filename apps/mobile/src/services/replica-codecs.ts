@@ -2,6 +2,7 @@ import {
   immutableJsonValueReplicaCodec,
   standardReplicaCodecs,
   whiteboardReplicaCodec,
+  whiteboardDocumentReplicaCodec,
 } from "@tau/collaboration/replication";
 import { readResourceManifest, type ReplicaCodecs } from "@tau/db-schema/replication";
 import { bytesHash } from "@tau/database-replication/transport";
@@ -10,6 +11,7 @@ import { validateContentContractsSync } from "@tau/database-replication/main/con
 export const mobileReplicaCodecs: ReplicaCodecs = {
   ...standardReplicaCodecs,
   "whiteboard-state@1": whiteboardReplicaCodec(validateContentContractsSync),
+  "whiteboard-document@2": whiteboardDocumentReplicaCodec(validateContentContractsSync),
   "resource-manifest@1": immutableJsonValueReplicaCodec(value => {
     readResourceManifest(value, bytesHash);
   }),

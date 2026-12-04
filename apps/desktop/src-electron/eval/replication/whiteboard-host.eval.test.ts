@@ -51,6 +51,7 @@ it("原白板仓库的目录、稳定页身份和正文在接收端同事务投�
     "a"
   );
   update(left.db, a);
+  left.db.prepare("UPDATE white_boards SET tags=?").run(JSON.stringify(["desktop"]));
   b.submit(
     [
       { type: "edit_text", id: f.id, field: null, edit: { offset: 4, remove: 0, text: "手机" } },
@@ -59,6 +60,7 @@ it("原白板仓库的目录、稳定页身份和正文在接收端同事务投�
     "b"
   );
   update(right.db, b);
+  right.db.prepare("UPDATE white_boards SET tags=?").run(JSON.stringify(["phone"]));
   await exchange(left.store, right.store, true);
   await exchange(right.store, left.store, true);
   const leftStored = repository(left.db).read("document"),
@@ -84,6 +86,10 @@ it("原白板仓库的目录、稳定页身份和正文在接收端同事务投�
       .pluck()
       .get(f.second)
   ).toBe(0);
+  for (const peer of [left, right])
+    expect(
+      JSON.parse(peer.db.prepare("SELECT tags FROM white_boards").pluck().get() as string)
+    ).toEqual(["desktop", "phone"]);
   expect(left.store.logicalRows()).toEqual(right.store.logicalRows());
   expect(right.db.pragma("foreign_key_check")).toEqual([]);
 });
@@ -427,4 +433,101 @@ it("正式共同装配在移动WASM原位投影白板并保留双端独立编辑
   ).toEqual(pages);
   expect(driver.db.open).toBe(true);
   expect(driver.db.pragma("foreign_key_check")).toEqual([]);
+});
+
+it("显式换代选择完整白板基线，迟到旧编辑和并发换代不拼接不同文档", async () => {
+  const left = await peer("left");
+  await create(left.db);
+  const right = await peer("right", left.store.checkpoint());
+  await exchange(left.store, right.store);
+  const advance = (db: typeof left.db, title: string, page: string) => {
+    const repo = repository(db),
+      before = repo.read("document");
+    if (!before) throw new Error("missing board");
+    const next = board();
+    next.submit(
+      [
+        { type: "edit_title", edit: { offset: 0, remove: 0, text: title } },
+        { type: "create_page", id: page, title },
+      ],
+      title
+    );
+    return repo.installBaseline(
+      next,
+      { documentId: "document", hash: before.hash, epoch: before.epoch },
+      { documentId: "document", epoch: before.epoch + 1, boardId: before.boardId, pages: [] }
+    );
+  };
+  advance(left.db, "新基线甲", "generation-a");
+  advance(right.db, "新基线乙", "generation-b");
+  await exchange(left.store, right.store, true);
+  await exchange(right.store, left.store, true);
+  const a = board(repository(left.db).read("document")?.state).read(),
+    b = board(repository(right.db).read("document")?.state).read();
+  expect(a).toEqual(b);
+  expect(["新基线甲", "新基线乙"]).toContain(a.title);
+  expect(a.pages.map(page => page.id)).toEqual([
+    a.title === "新基线甲" ? "generation-a" : "generation-b",
+  ]);
+  for (const frame of left.store.frames()) await right.store.receive(frame);
+  right.store.reconcile();
+  expect(board(repository(right.db).read("document")?.state).read()).toEqual(a);
+  const before = right.store.frames();
+  expect(() =>
+    right.db.prepare("UPDATE whiteboard_documents SET epoch=0 WHERE document_id='document'").run()
+  ).toThrow("递增代次");
+  expect(right.store.frames()).toEqual(before);
+});
+
+it("未转换旧页按原SQL快照保全，不伪造规范文档或把旧投影当作新正文", async () => {
+  const control = { fail: false, corruptLegacy: false };
+  const left = await peer("legacy", undefined, ":memory:", control),
+    right = await peer("receiver", left.store.checkpoint());
+  const bytes = Buffer.from([0, 255, 128, 3, 0]);
+  left.db
+    .prepare(
+      "INSERT INTO white_board_contents(id,create_time,update_time,name,data,ref_count)VALUES(900,1,2,?,?,0)"
+    )
+    .run(" 旧页原名 ", bytes);
+  left.db
+    .prepare(
+      "INSERT INTO white_boards(create_time,update_time,tags,title,snapshot,white_board_content_ids)VALUES(3,4,'[]',?,?,?)"
+    )
+    .run("旧目录", "opaque snapshot", JSON.stringify([900]));
+  await exchange(left.store, right.store, true);
+  expect(
+    right.db
+      .prepare(
+        "SELECT name,typeof(data) AS type,hex(data) AS bytes,page_key FROM white_board_contents"
+      )
+      .get()
+  ).toEqual({ name: " 旧页原名 ", type: "blob", bytes: "00FF800300", page_key: null });
+  expect(right.db.prepare("SELECT count(*) FROM whiteboard_documents").pluck().get()).toBe(0);
+  const pageId = right.db.prepare("SELECT id FROM white_board_contents").pluck().get();
+  const directory = right.db
+    .prepare("SELECT title,snapshot,white_board_content_ids,document_id FROM white_boards")
+    .get() as {
+    title: string;
+    snapshot: string;
+    white_board_content_ids: string;
+    document_id: null;
+  };
+  expect(directory.title).toBe("旧目录");
+  expect(directory.snapshot).toBe("opaque snapshot");
+  expect(directory.document_id).toBeNull();
+  expect(JSON.parse(directory.white_board_content_ids)).toEqual([pageId]);
+  expect(right.db.prepare("SELECT ref_count FROM white_board_contents").pluck().get()).toBe(1);
+  const captured = left.store.frames();
+  control.corruptLegacy = true;
+  expect(() =>
+    left.db.prepare("UPDATE white_board_contents SET name='failed rename'").run()
+  ).toThrow("派生更新意外修改事实");
+  expect(left.store.frames()).toEqual(captured);
+  expect(left.db.prepare("SELECT name,hex(data) AS bytes FROM white_board_contents").get()).toEqual(
+    { name: " 旧页原名 ", bytes: "00FF800300" }
+  );
+  control.corruptLegacy = false;
+  const before = left.store.frames();
+  left.db.prepare("UPDATE white_board_contents SET data=data,name=name").run();
+  expect(left.store.frames()).toEqual(before);
 });

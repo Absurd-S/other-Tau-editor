@@ -1,3 +1,4 @@
+import type { ResourceAlias } from "@tau/collaboration/replication";
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
 import {
@@ -36,7 +37,12 @@ export class WhiteboardInstallation {
     private readonly currentDatabase: (
       db: Database.Database,
       workspaceId: string
-    ) => boolean = db => db.open
+    ) => boolean = db => db.open,
+    private readonly prepareResources: (
+      db: Database.Database,
+      id: string,
+      state: Uint8Array
+    ) => Promise<Record<string, ResourceAlias>> = async () => ({})
   ) {
     this.state.db
       .prepare(
@@ -216,6 +222,9 @@ export class WhiteboardInstallation {
         )
           throw new Error("首次发布尚未取得匹配的耐久服务端回执");
       }
+      const resources = await this.prepareResources(db, record.plan.documentId, bytes);
+      if (!this.currentDatabase(db, workspaceId))
+        throw new Error("白板资源准备期间连接已变化，原候选保留");
       if (!record.decision) {
         const current = repository.read(record.plan.documentId);
         const installed =
@@ -234,7 +243,9 @@ export class WhiteboardInstallation {
         const installed = repository.installBaseline(
           model,
           installation.expected,
-          installation.target
+          installation.target,
+          0,
+          resources
         );
         return installed;
       })();

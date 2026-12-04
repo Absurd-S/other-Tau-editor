@@ -1,0 +1,1 @@
+ALTER TABLE white_boards ADD COLUMN document_id TEXT REFERENCES whiteboard_documents(document_id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED;

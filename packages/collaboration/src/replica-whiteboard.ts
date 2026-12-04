@@ -11,6 +11,9 @@ import { collectWhiteboardRelations } from "./whiteboard-relations";
 import { WhiteboardModel } from "./whiteboard-model";
 import { assertStableDocumentIdentity } from "./node-document";
 import { readDocumentIdentity } from "./document-version";
+import { collectWhiteboardDocumentResources } from "./whiteboard-document";
+import { isSafeResource } from "./resource-policy";
+import { readResourceAliases } from "./replica-resource-aliases";
 
 const roots = [
   "meta",
@@ -167,6 +170,99 @@ export function whiteboardReplicaCodec(
       } finally {
         close(model);
       }
+    },
+  };
+}
+
+/** 换代使用完整基线，同代次仍合并原Yjs增量。 */
+export function whiteboardDocumentReplicaCodec(
+  verifyContracts: (value: unknown) => ContentContractDictionary
+): ReplicaValueCodec {
+  const state = whiteboardReplicaCodec(verifyContracts);
+  const read = (value: FieldValue) => {
+    if (value.kind !== "values" || value.values.length !== 3) throw new Error("白板代次材料无效");
+    const [bytes, epoch, hash] = value.values;
+    if (
+      !bytes ||
+      epoch?.kind !== "integer" ||
+      BigInt(epoch.value) < 0n ||
+      hash?.kind !== "text" ||
+      !/^[a-f0-9]{64}$/.test(hash.value)
+    )
+      throw new Error("白板代次或出生摘要无效");
+    return { state: { kind: "values", values: [bytes] } as FieldValue, epoch, hash };
+  };
+  const wrap = (
+    field: FieldValue,
+    epoch: ReturnType<typeof read>["epoch"],
+    hash: ReturnType<typeof read>["hash"]
+  ): FieldValue => {
+    if (field.kind !== "values" || field.values.length !== 1) throw new Error("白板状态列数无效");
+    return { kind: "values", values: [field.values[0]!, epoch, hash] };
+  };
+  return {
+    fromSql(values, previous, context) {
+      const next = read({ kind: "values", values }),
+        before = previous && read(previous);
+      if (
+        before &&
+        (BigInt(next.epoch.value) < BigInt(before.epoch.value) ||
+          (next.epoch.value === before.epoch.value && next.hash.value !== before.hash.value))
+      )
+        throw new Error("白板新基线必须递增代次，原状态保留");
+      return wrap(
+        state.fromSql(
+          [values[0]!],
+          before?.epoch.value === next.epoch.value ? before.state : undefined,
+          context
+        ),
+        next.epoch,
+        next.hash
+      );
+    },
+    toSql(value) {
+      const current = read(value);
+      return [...state.toSql(current.state), current.epoch, current.hash];
+    },
+    normalizeSql(values) {
+      const current = read({ kind: "values", values });
+      return [...state.normalizeSql!([values[0]!]), current.epoch, current.hash];
+    },
+    merge(left, right) {
+      const a = read(left),
+        b = read(right),
+        order = BigInt(a.epoch.value) - BigInt(b.epoch.value);
+      if (order !== 0n || a.hash.value !== b.hash.value) {
+        const selected = order > 0n || (order === 0n && a.hash.value > b.hash.value) ? left : right;
+        const current = read(selected);
+        state.toSql(current.state);
+        return selected;
+      }
+      return wrap(state.merge(a.state, b.state), a.epoch, a.hash);
+    },
+    references: value => state.references!(read(value).state),
+    rowValidation: {
+      reads: [],
+      cacheable: true,
+      validate(row) {
+        const bytes = row.state,
+          aliases = readResourceAliases([row.resources!]);
+        if (bytes?.kind !== "blob") throw new Error("白板资源校验缺少状态");
+        const doc = new Y.Doc({ gc: false });
+        try {
+          const raw = nativeValue(bytes);
+          if (!(raw instanceof Uint8Array)) throw new Error("白板资源状态无效");
+          Y.applyUpdate(doc, raw);
+          for (const reference of collectWhiteboardDocumentResources(doc))
+            if (
+              !(/^https?:\/\//i.test(reference) && isSafeResource(reference)) &&
+              !Object.hasOwn(aliases, reference)
+            )
+              throw new Error("白板原资源尚未准备，原材料保留");
+        } finally {
+          doc.destroy();
+        }
+      },
     },
   };
 }

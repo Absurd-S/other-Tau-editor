@@ -16,6 +16,7 @@ export const whiteboardValidationTables = [
   "white_board_contents",
   "white_boards",
   "whiteboard_documents",
+  "resource_blobs",
 ] as const;
 export function whiteboardValidationPolicies(
   catalog: readonly TableDefinition[]

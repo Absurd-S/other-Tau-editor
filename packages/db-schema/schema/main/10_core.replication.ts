@@ -135,9 +135,8 @@ export const collaborationBindingReplicationPolicy = {
 
 export const whiteboardPageReplicationPolicy = {
   slotKey: "page_key",
+  codecs: { name: "whiteboard-page-value@1", data: "whiteboard-page-value@1" },
   columnScopes: {
-    name: "projection",
-    data: "projection",
     ref_count: "projection",
     img_url: "local",
   },
@@ -145,10 +144,26 @@ export const whiteboardPageReplicationPolicy = {
 } satisfies TablePolicy;
 
 export const whiteboardDirectoryReplicationPolicy = {
+  references: [
+    {
+      columns: ["document_id"],
+      targetTable: "whiteboard_documents",
+      targetColumns: ["document_id"],
+      emptyValues: [[sqlValue(null)]],
+    },
+  ],
+  codecs: {
+    tags: "set@1",
+    title: "whiteboard-directory-value@1",
+    snapshot: "whiteboard-directory-value@1",
+    white_board_content_ids: "whiteboard-directory-pages@1",
+  },
+  codecReferences: {
+    white_board_content_ids: [
+      { targetTable: "white_board_contents", required: true, retains: true },
+    ],
+  },
   columnScopes: {
-    title: "projection",
-    snapshot: "projection",
-    white_board_content_ids: "projection",
     active_white_board_content_id: "local",
   },
   triggerRoles: {
@@ -292,7 +307,6 @@ export const diarySegmentReplicationPolicy = {
 export default {
   white_board_contents: {
     policy: whiteboardPageReplicationPolicy,
-    pending: ["旧非文档页面、页面投影和全部持有者尚未接通"],
   },
   contents: {
     policy: {
@@ -364,7 +378,6 @@ export default {
   white_board_content_pending_releases: { policy: { scope: "local" } },
   white_boards: {
     policy: whiteboardDirectoryReplicationPolicy,
-    pending: ["白板目录的页面集合、活动页更换及目录删除时的页面持有尚未闭环"],
   },
   cards: {
     pending: [

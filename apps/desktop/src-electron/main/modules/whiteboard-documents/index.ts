@@ -1,3 +1,4 @@
+import { prepareWhiteboardResources, whiteboardResourceFile } from "./resources";
 import { WHITEBOARD_LIMITS } from "@tau/collaboration";
 import { WhiteboardAgentPresence } from "./agent-presence";
 import { WhiteboardTransitions } from "./transitions";
@@ -317,6 +318,23 @@ export class WhiteboardDocumentsModule {
     documentId: string;
     task: Promise<unknown>;
   }>();
+  prepareResources(
+    db: Database.Database,
+    documentId: string,
+    state: Uint8Array,
+    options: { force?: boolean; historical?: boolean; check?: () => void } = {}
+  ) {
+    const name = [...databaseModule.databases].find(([, connection]) => connection === db)?.[0];
+    if (!name) throw new Error("白板资源所属资料库未连接");
+    const binding = this.store.get<{ serverUrl: string } | null>(
+      `whiteboard-binding:${name}:${documentId}`,
+      null
+    );
+    return prepareWhiteboardResources(db, documentId, state, this.assets, {
+      ...options,
+      url: binding?.serverUrl,
+    });
+  }
   async prepareView<T>(
     owner: number,
     databaseName: string,
@@ -410,7 +428,9 @@ export class WhiteboardDocumentsModule {
             ))),
       undefined,
       undefined,
-      name => databaseModule.replicaIncludes(name, "whiteboard_documents")
+      name => databaseModule.replicaIncludes(name, "whiteboard_documents"),
+      (db, id, state) => this.prepareResources(db, id, state),
+      (name, id) => Boolean(this.store.get(`whiteboard-binding:${name}:${id}`, null))
     );
     const { store, assets } = openWhiteboardState(
       root,
@@ -429,13 +449,18 @@ export class WhiteboardDocumentsModule {
         } else if (delta > 0) WhiteboardContentTable.incrementRefCount(db, id);
         else WhiteboardContentTable.deleteWhiteboard(db, id);
       },
-      (db, name) => db.open && databaseModule.getDatabase(name) === db
+      (db, name) => db.open && databaseModule.getDatabase(name) === db,
+      (db, id, state) => this.prepareResources(db, id, state)
     );
     this.transitions = new WhiteboardTransitions(
       this.installation,
       store,
       () => this.remoteClient(),
-      this.assets
+      this.assets,
+      (db, id, ref) =>
+        whiteboardResourceFile(db, id, ref, () => {
+          if (!db.open || !this.owns(db)) throw new Error("白板资源所属资料库已变化");
+        })
     );
     this.agents = new WhiteboardAgentPresence(scope => {
       const snapshot = this.agents.snapshot(scope);
@@ -646,7 +671,12 @@ export class WhiteboardDocumentsModule {
         serverUrl: job.serverUrl,
         mode,
       },
-      this.assets
+      this.assets,
+      (_id, ref) =>
+        whiteboardResourceFile(context.db, context.documentId, ref, () => {
+          if (!context.db.open || !this.owns(context.db))
+            throw new Error("白板资源所属资料库已变化");
+        })
     );
     const preparedJob = {
       ...job,

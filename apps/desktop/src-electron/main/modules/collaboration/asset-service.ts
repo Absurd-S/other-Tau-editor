@@ -103,9 +103,32 @@ async function mapResources(
   };
 }
 
+export type ResolveLibraryAsset = (
+  documentId: string,
+  reference: string
+) => Promise<{ path: string; name?: string; mime?: string } | undefined>;
+
 export class CollaborationAssetService {
   private downloads = new Map<string, Promise<string>>();
   private ownerImages = new Map<string, Promise<void>>();
+
+  resourceMetadata(
+    documentId: string,
+    reference: string
+  ): { name: string; mime: string } | undefined {
+    return this.store.db
+      .prepare("SELECT name,mime FROM resources WHERE document_id=? AND id=?")
+      .get(documentId, reference.slice(reference.indexOf(":") + 1)) as
+      | { name: string; mime: string }
+      | undefined;
+  }
+  ownedReferences(documentId: string): string[] {
+    return (
+      this.store.db
+        .prepare("SELECT id,uploaded FROM resources WHERE document_id=?")
+        .all(documentId) as { id: string; uploaded: number }[]
+    ).map(row => (row.uploaded === LOCAL_ONLY ? LOCAL_ASSET_PREFIX : ASSET_PREFIX) + row.id);
+  }
 
   constructor(
     private store: CollaborationLocalStore,
@@ -368,9 +391,12 @@ export class CollaborationAssetService {
     sourceDocumentId: string,
     targetUrl: string,
     targetDocumentId: string,
-    reference: string
+    reference: string,
+    resolveLibraryAsset?: ResolveLibraryAsset
   ) {
-    const path = await this.resolveReference(sourceUrl, sourceDocumentId, reference);
+    const alias = await resolveLibraryAsset?.(sourceDocumentId, reference);
+    const path =
+      alias?.path ?? (await this.resolveReference(sourceUrl, sourceDocumentId, reference));
     const saved =
       this.ownerImageReference(sourceDocumentId, reference) ??
       (this.isPersistentReference(path) ? path : await this.persist(path));
@@ -378,8 +404,15 @@ export class CollaborationAssetService {
   }
 
   /** 导出预算由调用方指定，与协作服务器的附件配额分开。 */
-  async readTransferFile(url: string, documentId: string, reference: string, maxBytes?: number) {
-    const path = await this.resolveReference(url, documentId, reference);
+  async readTransferFile(
+    url: string,
+    documentId: string,
+    reference: string,
+    maxBytes?: number,
+    resolveLibraryAsset?: ResolveLibraryAsset
+  ) {
+    const alias = await resolveLibraryAsset?.(documentId, reference);
+    const path = alias?.path ?? (await this.resolveReference(url, documentId, reference));
     const info = await stat(path);
     if (maxBytes !== undefined && info.size > maxBytes) throw new Error("资源超过导出预算");
     const row = this.store.db
@@ -389,17 +422,24 @@ export class CollaborationAssetService {
       | undefined;
     const bytes = new Uint8Array(await readFile(path));
     return {
-      name: row?.name || basename(path),
+      name: alias?.name || row?.name || basename(path),
       mime:
         imageMimeFromBytes(bytes) ||
+        alias?.mime ||
         row?.mime ||
         EXTENSION_MIMES[extname(path).toLowerCase()] ||
         "application/octet-stream",
       bytes,
     };
   }
-  private async transferFileInfo(url: string, documentId: string, reference: string) {
-    const path = await this.resolveReference(url, documentId, reference),
+  private async transferFileInfo(
+    url: string,
+    documentId: string,
+    reference: string,
+    resolveLibraryAsset?: ResolveLibraryAsset
+  ) {
+    const alias = await resolveLibraryAsset?.(documentId, reference);
+    const path = alias?.path ?? (await this.resolveReference(url, documentId, reference)),
       info = await stat(path);
     if (!info.isFile() || info.size > WHITEBOARD_FILE_LIMITS.asset)
       throw new Error("资源超过 1 GiB 导出预算或不是文件");
@@ -411,9 +451,10 @@ export class CollaborationAssetService {
     const header = await readFileSlice(path, 0, Math.min(info.size, 32));
     return {
       path,
-      name: row?.name || basename(path),
+      name: alias?.name || row?.name || basename(path),
       mime:
         imageMimeFromBytes(header) ||
+        alias?.mime ||
         row?.mime ||
         EXTENSION_MIMES[extname(path).toLowerCase()] ||
         "application/octet-stream",
@@ -423,15 +464,26 @@ export class CollaborationAssetService {
         .digest("hex"),
     };
   }
-  async inspectTransferFile(url: string, documentId: string, reference: string) {
-    const { name, mime, size, version } = await this.transferFileInfo(url, documentId, reference);
+  async inspectTransferFile(
+    url: string,
+    documentId: string,
+    reference: string,
+    resolveLibraryAsset?: ResolveLibraryAsset
+  ) {
+    const { name, mime, size, version } = await this.transferFileInfo(
+      url,
+      documentId,
+      reference,
+      resolveLibraryAsset
+    );
     return { name, mime, size, version };
   }
   async readTransferChunk(
     url: string,
     documentId: string,
     reference: string,
-    range: WhiteboardResourceRange
+    range: WhiteboardResourceRange,
+    resolveLibraryAsset?: ResolveLibraryAsset
   ) {
     if (
       !range ||
@@ -443,11 +495,11 @@ export class CollaborationAssetService {
       typeof range.version !== "string"
     )
       throw new Error("资源分块范围无效");
-    const file = await this.transferFileInfo(url, documentId, reference);
+    const file = await this.transferFileInfo(url, documentId, reference, resolveLibraryAsset);
     if (file.version !== range.version || range.offset + range.length > file.size)
       throw new Error("导出期间资源已变化或分块越界");
     const bytes = await readFileSlice(file.path, range.offset, range.length);
-    const after = await this.transferFileInfo(url, documentId, reference);
+    const after = await this.transferFileInfo(url, documentId, reference, resolveLibraryAsset);
     if (after.version !== range.version || bytes.length !== range.length)
       throw new Error("导出期间资源已变化");
     return Uint8Array.from(bytes);

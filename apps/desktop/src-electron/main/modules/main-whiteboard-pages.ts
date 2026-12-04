@@ -1,10 +1,21 @@
+import directory from "@tau/db-schema/src/whiteboard-directory.sql?raw";
+import bindings from "@tau/db-schema/src/whiteboard-directory-bindings.sql?raw";
 import type Database from "better-sqlite3";
+import resources from "@tau/db-schema/src/whiteboard-resources.sql?raw";
 import backfill from "@tau/db-schema/src/whiteboard-page-keys.sql?raw";
 
 export function upgradeWhiteboardPageKeys(db: Database.Database): void {
   const columns = db.pragma("table_info(white_board_contents)") as { name: string }[];
   if (!columns.length) return;
   if (!db.inTransaction) throw new Error("白板页身份升级必须在开库事务中执行");
+  const documents = db.pragma("table_info(whiteboard_documents)") as { name: string }[];
+  if (documents.length && !documents.some(column => column.name === "resources"))
+    db.exec(resources);
+  const boards = db.pragma("table_info(white_boards)") as { name: string }[];
+  if (boards.length && !boards.some(column => column.name === "document_id")) {
+    db.exec(directory);
+    if (documents.some(column => column.name === "board_id")) db.exec(bindings);
+  }
   if (!columns.some(column => column.name === "page_key"))
     db.exec("ALTER TABLE white_board_contents ADD COLUMN page_key TEXT");
   const createIndex = () =>

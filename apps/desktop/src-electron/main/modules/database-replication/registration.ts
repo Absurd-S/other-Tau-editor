@@ -74,6 +74,31 @@ export async function requestDesktopReplicaRegistration(input: {
       if (policies[table] && (policies[table].scope ?? "fact") === "fact")
         await prepareLegacyFileSources(input.database, table, observation.sourceId, check);
     if (
+      policies.whiteboard_documents &&
+      (policies.whiteboard_documents.scope ?? "fact") === "fact" &&
+      policies.resource_blobs &&
+      (policies.resource_blobs.scope ?? "fact") === "fact"
+    ) {
+      const { default: databaseModule } = await import("../database");
+      const name = [...databaseModule.databases].find(
+        ([, connection]) => replicaDatabasePhysicalConnection(connection) === database
+      )?.[0];
+      if (!name) throw new Error("白板旧资源所属资料库未连接");
+      const { default: whiteboards } = await import("../whiteboard-documents");
+      const service = await whiteboards.forLibrary(name);
+      for (const row of database
+        .prepare("SELECT document_id,state FROM whiteboard_documents ORDER BY document_id")
+        .all() as { document_id: string; state: Uint8Array }[]) {
+        await service.prepareResources(input.database, row.document_id, row.state, {
+          force: true,
+          historical: true,
+          check,
+        });
+        await setImmediate();
+        check();
+      }
+    }
+    if (
       policies.pdfs &&
       (policies.pdfs.scope ?? "fact") === "fact" &&
       database.prepare("SELECT 1 FROM pdfs LIMIT 1").get()

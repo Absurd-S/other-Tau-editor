@@ -5,7 +5,11 @@ import { join, resolve } from "node:path";
 import { existsSync, readdirSync, mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import type { WhiteboardModel } from "@tau/collaboration";
+import {
+  createWhiteboardBaseline,
+  exportWhiteboardTransfer,
+  type WhiteboardModel,
+} from "@tau/collaboration";
 import type { WhiteboardDocumentEvent, WhiteboardDocumentOpen } from "@/types/whiteboard-document";
 import { WhiteboardJournal, journalKey } from "../../main/modules/whiteboard-documents/journal";
 import { WhiteboardDocumentSessions } from "../../main/modules/whiteboard-documents/sessions";
@@ -28,7 +32,7 @@ afterEach(() => {
   closeWhiteboardHosts();
 });
 type Peer = Awaited<ReturnType<typeof peer>>;
-function runtime(target: Peer, path = ":memory:") {
+function runtime(target: Peer, path = ":memory:", external = false) {
   const journal = new WhiteboardJournal(path),
     events: WhiteboardDocumentEvent[] = [],
     views = new Map<number, WhiteboardModel>();
@@ -46,7 +50,9 @@ function runtime(target: Peer, path = ":memory:") {
     undefined,
     undefined,
     undefined,
-    () => true
+    () => true,
+    undefined,
+    () => external
   );
   cleanup.push(() => {
     sessions.dispose();
@@ -498,3 +504,53 @@ it.runIf(process.env.TAU_WHITEBOARD_SESSION_STRESS === "1")(
   },
   120000
 );
+
+it("未取得外部绑定的共享缓存沿资料库原位接收，持有本机外部绑定的会话保持原执行边界", async () => {
+  const source = await peer("source");
+  const original = await create(source.db);
+  const sharedDoc = await createWhiteboardBaseline(
+    exportWhiteboardTransfer(original.model, "document"),
+    { documentId: "room", baselineId: "shared", epoch: 0 }
+  );
+  const shared = board(Y.encodeStateAsUpdate(sharedDoc));
+  sharedDoc.destroy();
+  const repo = repository(source.db),
+    before = repo.read("document")!;
+  repo.installBaseline(
+    shared,
+    { documentId: "document", hash: before.hash, epoch: before.epoch },
+    { documentId: "document", epoch: 1, boardId: before.boardId, pages: [] }
+  );
+  const target = await peer("target", source.store.checkpoint());
+  await exchange(source.store, target.store);
+  const unbound = runtime(target),
+    bound = runtime(target, ":memory:", true);
+  const page = Number(
+    target.db
+      .prepare(
+        "SELECT content_id FROM whiteboard_document_pages WHERE visible=1 ORDER BY page_index LIMIT 1"
+      )
+      .pluck()
+      .get()
+  );
+  const a = await unbound.sessions.open("library", page, 7, "cached"),
+    b = await bound.sessions.open("library", page, 8, "external");
+  const view = board(a.state),
+    externalView = board(b.state);
+  unbound.views.set(7, view);
+  bound.views.set(8, externalView);
+  const root = view.doc;
+  shared.submit(
+    [{ type: "edit_title", edit: { offset: 0, remove: 0, text: "实时远端" } }],
+    "source"
+  );
+  update(source.db, shared);
+  await exchange(source.store, target.store);
+  expect(await unbound.sessions.refreshReplica("library")).toEqual([
+    { documentId: "document", status: "merged" },
+  ]);
+  expect(view.doc).toBe(root);
+  expect(view.read().title).toBe("实时远端");
+  expect(await bound.sessions.refreshReplica("library")).toEqual([]);
+  expect(externalView.read().title).toBe("");
+});

@@ -541,17 +541,18 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `white_boards`
 
-| 字段                            | SQLite 定义                                  |
-| ------------------------------- | -------------------------------------------- |
-| `id`                            | `INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL` |
-| `create_time`                   | `INTEGER NOT NULL`                           |
-| `update_time`                   | `INTEGER NOT NULL`                           |
-| `tags`                          | `TEXT`                                       |
-| `title`                         | `TEXT`                                       |
-| `description`                   | `TEXT`                                       |
-| `snapshot`                      | `TEXT`                                       |
-| `white_board_content_ids`       | `TEXT DEFAULT '[]'`                          |
-| `active_white_board_content_id` | `INTEGER DEFAULT NULL`                       |
+| 字段                            | SQLite 定义                                                                                          |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `id`                            | `INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL`                                                         |
+| `create_time`                   | `INTEGER NOT NULL`                                                                                   |
+| `update_time`                   | `INTEGER NOT NULL`                                                                                   |
+| `tags`                          | `TEXT`                                                                                               |
+| `title`                         | `TEXT`                                                                                               |
+| `description`                   | `TEXT`                                                                                               |
+| `snapshot`                      | `TEXT`                                                                                               |
+| `white_board_content_ids`       | `TEXT DEFAULT '[]'`                                                                                  |
+| `active_white_board_content_id` | `INTEGER DEFAULT NULL`                                                                               |
+| `document_id`                   | `TEXT REFERENCES whiteboard_documents(document_id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED` |
 
 ### `cards`
 
@@ -1601,6 +1602,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `snapshot`         | `TEXT NOT NULL`                                                 |
 | `create_time`      | `INTEGER NOT NULL`                                              |
 | `update_time`      | `INTEGER NOT NULL`                                              |
+| `resources`        | `TEXT NOT NULL DEFAULT '{}'`                                    |
 
 ### `whiteboard_document_pages`
 

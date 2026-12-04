@@ -1,0 +1,1 @@
+UPDATE white_boards SET document_id=(SELECT d.document_id FROM whiteboard_documents d WHERE d.board_id=white_boards.id AND d.board_created_at=white_boards.create_time) WHERE document_id IS NULL AND EXISTS(SELECT 1 FROM whiteboard_documents d WHERE d.board_id=white_boards.id AND d.board_created_at=white_boards.create_time);

@@ -117,7 +117,7 @@ export default class WhiteboardTable {
     ).run(options.now);
     const due = db
       .prepare(
-        `SELECT p.content_id AS id, IFNULL(c.ref_count, 0) AS ref_count, c.data
+        `SELECT p.content_id AS id, IFNULL(c.ref_count, 0) AS ref_count, c.data, c.page_key
          FROM white_board_content_pending_releases p
          LEFT JOIN white_board_contents c ON c.id = p.content_id
          WHERE p.released_at <= ?`
@@ -126,22 +126,43 @@ export default class WhiteboardTable {
       id: number;
       ref_count: number;
       data: string | null;
+      page_key: string | null;
     }>;
     let purged = 0;
     for (const page of due) {
       if (isDocumentPage(db, page.id) || hasDurableEntityHold(db, "whiteboard-content", page.id))
         continue;
+      let children: unknown[] = [];
+      if (page.ref_count <= 0 && page.data !== null) {
+        try {
+          const data: unknown = JSON.parse(page.data);
+          if (
+            !data ||
+            typeof data !== "object" ||
+            !("children" in data) ||
+            !Array.isArray(data.children)
+          )
+            continue;
+          if ("documentKind" in data) {
+            if (
+              data.documentKind !== "whiteboard" ||
+              !("documentId" in data) ||
+              !("pageId" in data) ||
+              page.page_key !== JSON.stringify([data.documentId, data.pageId])
+            )
+              continue;
+          } else children = data.children;
+        } catch {
+          // 无法证明归属和嵌入引用的旧快照保留原件。
+          continue;
+        }
+      }
       purged += db.transaction(() => {
         db.prepare("DELETE FROM white_board_content_pending_releases WHERE content_id = ?").run(
           page.id
         );
         if (page.ref_count > 0 || page.data === null) return 0;
-        try {
-          const data = JSON.parse(page.data) as { children?: unknown[] };
-          if (Array.isArray(data?.children)) this.releaseAllContentRefs(db, data.children);
-        } catch {
-          // 页数据损坏时无法确认嵌入的正文，仍删除这一页
-        }
+        this.releaseAllContentRefs(db, children);
         db.prepare("DELETE FROM white_board_contents WHERE id = ?").run(page.id);
         ContentIdentityTable.retire(db, "whiteboard-content", page.id);
         Operation.insertOperation(db, "whiteboard-content", "delete", page.id, Date.now());
