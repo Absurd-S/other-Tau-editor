@@ -20,7 +20,7 @@ import {
   nativePeerRequest,
 } from "../../main/modules/database-replication/native-endpoint";
 import OperationTable from "../../main/modules/tables/operation";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 
 import {
   operationSubjectReplica as replica,

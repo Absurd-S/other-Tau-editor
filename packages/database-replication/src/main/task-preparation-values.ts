@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import { occurrenceRecordReplicaCodec } from "@tau/collaboration/replication";
 import { readTaskRecurrenceRule, type TaskRecurrenceRule } from "@tau/shared/task-assistant";
-import { localDate } from "../task-assistant/common";
+import { localDate } from "./task-time";
 
 export type TaskPreparationRow = Record<string, string | bigint | null>;
 export class TaskPreparationIssue extends Error {}

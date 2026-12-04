@@ -1,6 +1,6 @@
 # 同步主线执行计划与待接管台账
 
-本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。盘点基线为 `7034527ee`，原有91项中已关闭PDF三表、音视频四表、网页／来源五表、发布／转录四表、正文核心四表、历史五表、文章／正文来源三表、日记三表、正文关系／白板组合三表、洞见两表、共享绑定、聊天目录及助理本机pin、助理操作、活动／统计三表、原始活动恢复、工作区偏好及白板五表、多维表格三表及项目四表、正文任务设置与本机身份目录，剩余32项；部分已有局部实现和验证，不能据此视为从零未做。
+本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。盘点基线为 `7034527ee`，原有91项中已关闭PDF三表、音视频四表、网页／来源五表、发布／转录四表、正文核心四表、历史五表、文章／正文来源三表、日记三表、正文关系／白板组合三表、洞见两表、共享绑定、聊天目录及助理本机pin、助理操作、活动／统计三表、原始活动恢复、工作区偏好及白板五表、多维表格三表及项目四表、正文任务设置与本机身份目录及周期规则／完成／历史／例外四表，剩余28项；部分已有局部实现和验证，不能据此视为从零未做。
 
 ## 当前纠偏阶段
 
@@ -47,7 +47,7 @@
 1. **已实现普通产品启停／配对装配；完整生命周期验收仍待闭环。** 两端登记请求与恢复已共用完整门禁；空目标已能随基线取得来源身份，旧登记附加代次发现，结构见证防止省略非空事实表，见[来源配对](b2-results.md#普通配对登记与空目标来源身份)。两端独立候选准备已排除默认用户事实，见[候选准备](b2-results.md#配对新库的独立候选与默认事实边界)；移动候选已通过受限工作线程与连接租约安装基线，7种场景及独立对账见[候选基线](b2-results.md#移动独立候选的原子基线与连接租约)。桌面候选亦已完成共同隔离规划和原子安装，12场景及既有增量保全见[桌面候选基线](b2-results.md#桌面独立候选的完整原子基线)；桌面耐久发布的13项契约及五处真实强杀后恢复也已通过，见[桌面发布](b2-results.md#桌面候选的耐久发布与死亡进程恢复)。
    两端发布均保留候选id为最终本机代次，按耐久归属恢复固定目标，正式标记最后提交，重开不再初始化旧候选。移动已补同卷完整目录落位、普通主库路径解析和旧整库覆盖互锁；4处真实SIGKILL及原生19项契约、独立原字节／捕获对账见[移动发布](b2-results.md#移动候选的耐久发布与统一路径)。两端设置已接共用耐久配对请求、保留／恢复和普通切库接纳，阶段故障及独立对账见[配对流程](b2-results.md#耐久配对请求与普通设置入口)。桌面普通开库入口已支持原连接、既有预编译／绑定语句和事务函数在首次启用时接入捕获，确认失败的原基线恢复及独立对账见[原连接接管](b2-results.md#桌面首次启用的既有连接与语句接管)。桌面普通设置已接启用、暂停／恢复与状态，以及旧整库文件租约互锁，见[桌面启停](b2-results.md#桌面普通启停状态与整库互锁)。移动准入与普通启停／状态已接，原生互锁、暂停离线队列、恢复丢回执及新暂停竞态的定向验证和独立对账见[移动启停](b2-results.md#移动普通启停状态与原生准入互锁)；完整AppShell、移动正向产品配对、实际编辑会话和真机仍未证明。普通LibraryCreation生成新id并在preparing重试分配新暂存目录的语义只适用于普通空库，不用于配对基线。
 
-2. **IN_PROGRESS：批次4待办与周期五表。** doc_task_settings与document_task_identities完成双端实际生产者／读取及旧起点保全，34→32；doc_task_group_names活跃业务代码完成，真实7条旧名缺目标出生，转入数据阻塞并继续保留pending。下一组todo_item／todo_recurrence／todo_recurrence_completion／todo_recurrence_history／todo_occurrence_override，复用已有周期处理器并统一规范权威与发布组。
+2. **IN_PROGRESS：批次4日历四表与todo_item。** 周期规则／完成／历史／例外已闭环32→28，共同处理器接两端正式宿主、普通生产者及首次准备。todo_item的截止／周期日历依赖与calendar_event／calendar_event_records／todo_calendar_mapping／todo_schedule_occurrence一起收口；随后doc_task_calendar_link／pomodoro_sessions／pomodoro_calendar_mapping。doc_task_group_names的7条真实旧名仍为数据阻塞。
 3. 按2a／2b／2c及后续资料组闭环实际生产者和旧材料，逐项取得销项证据；每组同时做必要业务、故障及独立对账，全部齐备后再做正式全库总验收。
 
 共享协作消费者已核对：session_store独立于活动主库，原生project_content_snapshot在事务内校验library_identity来源，不符返回library；不能仅因前台manager是单例就判定跨库写入并销毁会话。共享输入、录音和完整产品验收尚未整体证明，继续保留具体缺口；本次核对不关闭pending。
@@ -63,19 +63,19 @@
 | 2b   | 正文、历史、关系与完整拥有者       |        1 | 仅cards真实旧行缺正文，代码生产者已闭环；原件保留与用户处置选项见统一缺口。                |
 | 2c   | 持久会话、助理、操作历史与本机边界 |        0 | 全部表级代码闭环；旧profile与未确认队列跨版本重编码继续作为独立全局任务。                  |
 | 3    | 白板、表格、项目与动态拥有者       |        0 | 十二表代码闭环；学习资源原材料由批次5接管，完整产品验收仍留全局任务。                      |
-| 4    | 待办、日历、周期与计时             |       13 | 收集设置与本机任务身份已闭环；旧名1项为真实数据阻塞，继续待办周期五表与后续日程。          |
+| 4    | 待办、日历、周期与计时             |        9 | 设置、身份及周期四表已闭环；旧名1项为真实数据阻塞，todo_item随日历四表接续收口。           |
 | 5    | 学习、闪卡、测验与漫步             |       11 | 复用已完成的资源／正文／日程处理器，补各实际写入口、旧排期基线及题面／答案中的引用和原件。 |
 | 6    | 插件持久资料                       |        5 | 复用稳定实体、正文、资源和执行权边界，闭环隐式引用、撤销材料、幂等请求及目标生命期。       |
 
 ## 销项与进度更新
 
-当前PDF三表、批次2a三组13表及2b正文核心四表／历史五表／文章来源三表均已销项，pending为32；分组证据集中在[结果记录](b2-results.md)。不再为PDF开启边界归档、删除撤销或恢复子提交。
+当前PDF三表、批次2a三组13表及2b正文核心四表／历史五表／文章来源三表均已销项，pending为28；分组证据集中在[结果记录](b2-results.md)。不再为PDF开启边界归档、删除撤销或恢复子提交。
 
 后续沿批次3继续按2～5表小组串行销账，每组1～3提交；每组结束记录实际关闭表名、pending前后值、定向验证与仍有的材料／平台缺口。不能以复跑已有底座验证替代活跃业务接线，也不能为了孤立旧材料重新扩建归档体系。
 
 ## 单表核对口径
 
-当前实际catalog为148表、全部已分类，32张表仍保留pending；PDF三表已补policy，不能把增加声明当作业务销项。单表阻塞不再包含普通宿主／真机矩阵、全库总验收或其他业务全部拥有者；这些要求只保留在独立全局门禁和最终验收任务。
+当前实际catalog为148表、全部已分类，28张表仍保留pending；PDF三表已补policy，不能把增加声明当作业务销项。单表阻塞不再包含普通宿主／真机矩阵、全库总验收或其他业务全部拥有者；这些要求只保留在独立全局门禁和最终验收任务。
 
 | 表／最小组                                          | 现有实现可复用                           | 仅在所属批次核对的表内缺口                                                             |
 | --------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------- |
@@ -103,6 +103,8 @@
 | white_board_contents             | 25；documentId／pageId 18e58f65-aabd-4f9e-b183-b7c49fbe41a8                                                                                               | 原库遗留快照无白板文档及页面映射，ref_count为0；原行原字节保留，不新建已删除对象归档或猜归属                                        | 提供可归属原文档恢复；继续原处保留并列为缺口                         |
 | doc_task_group_names             | group_id／group_created_at：1／1757681620910；2／1757681663674；3／1757682214928；5／1757748842871；6／1761311398981；7／1761312300521；13／1765203401734 | 7条旧别名已缺原分组及可核验身份，原行原值保留；不能把现存同号组当原目标，基线拒绝且不删原行，表级pending保持                        | 提供原分组备份补证；保留原记录并保持门禁；另行明确授权后处置孤立记录 |
 | task_assistant_operation         | e2d0a276-4013-4ca3-940f-ca529520091f；8aafb59f-2654-4439-af14-00742a2cc486                                                                                | 旧版本已清理request_json／before_json／after_json（均为NULL），各保留结果回执；未记录设备执行归属，保持历史只读，不伪造快照或执行权 | 提供可归属旧库／备份补回；保留结果回执并接受旧明细不可恢复           |
+
+| todo_recurrence（本机旧投影） | id=1 → todo_item 220 | 真实只读副本有1条旧规则，原待办已不存在；原行保留，普通准备报告缺口，不新增归档／恢复。275条待办的正文引用未见缺失，完成／历史／例外均为0 | 提供原待办备份补证；保留原行并阻止完整准备；另行明确授权后处置孤立规则 |
 
 ## 逐项台账
 
@@ -208,16 +210,16 @@ PDF三表已销项。pdfs的托管资源读写、索引／缩略图就绪、双�
 | [todo_item](/packages/db-schema/schema/main/50_learning.replication.ts#L240)                           | 待复核／闭环                                            |
 | [doc_task_settings](/packages/db-schema/schema/main/50_learning.replication.ts#L288)                   | 已闭环：稳定正文／task槽位、实际排除／转出与事务回滚    |
 | [doc_task_group_names](/packages/db-schema/schema/main/50_learning.replication.ts#L310)                | 代码完成；真实7条旧别名缺原分组出生，数据阻塞，原行保留 |
-| [todo_recurrence](/packages/db-schema/schema/main/50_learning.replication.ts#L324)                     | 待复核／闭环                                            |
-| [todo_recurrence_completion](/packages/db-schema/schema/main/50_learning.replication.ts#L351)          | 待复核／闭环                                            |
+| [todo_recurrence](/packages/db-schema/schema/main/50_learning.replication.ts#L324)                     | 已闭环：由规范历史生成本机当前规则                      |
+| [todo_recurrence_completion](/packages/db-schema/schema/main/50_learning.replication.ts#L351)          | 已闭环：由规范例外生成本机完成缓存                      |
 | [todo_calendar_mapping](/packages/db-schema/schema/main/50_learning.replication.ts#L367)               | 待复核／闭环                                            |
 | [calendar_event](/packages/db-schema/schema/main/50_learning.replication.ts#L422)                      | 待复核／闭环                                            |
 | [pomodoro_sessions](/packages/db-schema/schema/main/50_learning.replication.ts#L465)                   | 待复核／闭环                                            |
 | [pomodoro_calendar_mapping](/packages/db-schema/schema/main/50_learning.replication.ts#L507)           | 待复核／闭环                                            |
 | [doc_task_calendar_link](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L16)         | 待复核／闭环                                            |
 | [todo_schedule_occurrence](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L46)       | 待复核／闭环                                            |
-| [todo_recurrence_history](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L66)        | 待复核／闭环                                            |
-| [todo_occurrence_override](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L80)       | 待复核／闭环                                            |
+| [todo_recurrence_history](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L66)        | 已闭环：出生引用、规则codec、双端实际写入及旧准备       |
+| [todo_occurrence_override](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L80)       | 已闭环：别名准备、完成／跳过／撤销及独立改期            |
 | [document_task_identities](/packages/db-schema/schema/main/53_document_task_changes.replication.ts#L6) | 已闭环：双端任务ID生产者、分批旧投影准备及错误保全      |
 | [calendar_event_records](/packages/db-schema/schema/main/58_calendar_event_records.replication.ts#L33) | 待复核／闭环                                            |
 

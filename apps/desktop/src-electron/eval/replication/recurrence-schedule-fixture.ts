@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import { dateTime } from "../../main/modules/task-assistant/common";
-import { prepareLegacyRecurrences } from "../../main/modules/database-replication/prepare-task-recurrence";
+import { prepareLegacyRecurrences } from "@tau/database-replication/main/prepare-task-recurrence";
 import TodoCalendarMappingTable from "../../main/modules/tables/todo-calendar-mapping";
 
 export const prepareSchedules = (db: Database.Database, after?: bigint, limit = 16) =>

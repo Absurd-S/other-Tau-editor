@@ -203,6 +203,7 @@ pub fn todo_update_recurrence(
         .optional()
         .map_err(|e| format_db_error("TODO_RECURRENCE_UPDATE_FAILED", "query recurrence", e))?
         .ok_or_else(|| "TODO_RECURRENCE_NOT_FOUND: recurrence does not exist".to_string())?;
+    super::super::assistant_tasks::adopt_rule_history(&tx, current.todo_item_id, time_zone)?;
     let now = now_millis();
     let weekdays = payload
         .weekdays

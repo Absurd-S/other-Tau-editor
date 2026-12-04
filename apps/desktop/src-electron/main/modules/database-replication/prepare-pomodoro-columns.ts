@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { RecoveryRowStore } from "./recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { quoteIdentifier } from "@tau/database-replication/catalog";
 
 const retiredColumns = {

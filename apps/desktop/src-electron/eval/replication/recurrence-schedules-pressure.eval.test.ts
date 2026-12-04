@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { dateTime } from "../../main/modules/task-assistant/common";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import TodoRecurrenceCompletionTable from "../../main/modules/tables/todo-recurrence-completion";
 import {
   startLocalReplicaRelay,

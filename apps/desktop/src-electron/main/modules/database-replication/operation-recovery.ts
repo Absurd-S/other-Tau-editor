@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { RECOVERY_PART_BYTES } from "@tau/db-schema/recovery";
 import LEGACY_SQL from "@tau/db-schema/src/operation-subject/legacy.sql?raw";
-import { RecoveryRowStore } from "./recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 
 export function legacyOperationSubject(db: Database.Database, source: string, id: bigint): string {
   const info = db

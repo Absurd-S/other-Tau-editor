@@ -320,49 +320,8 @@ export default {
       ],
     },
   },
-  todo_recurrence: {
-    pending: ["规则变更与历史分段／发生例外的一致提交尚未接入发布策略"],
-    policy: {
-      identity: "keyed",
-      identityKey: ["todo_item_id"],
-      references: [{ columns: ["todo_item_id"], targetTable: "todo_item", targetColumns: ["id"] }],
-      atomicGroups: [
-        [
-          "type",
-          "interval",
-          "weekdays",
-          "month_day",
-          "year_month",
-          "year_day",
-          "exclude_holidays",
-          "start_date",
-          "end_date",
-          "max_occurrences",
-        ],
-      ],
-      triggerRoles: {
-        dc_todo_recurrence_delete: "notification",
-        dc_todo_recurrence_insert: "notification",
-        dc_todo_recurrence_update: "notification",
-      },
-    },
-  },
-  todo_recurrence_completion: {
-    pending: ["完成／跳过与发生例外状态的同源权威尚未统一"],
-    policy: {
-      identity: "keyed",
-      identityKey: ["recurrence_id", "scheduled_date"],
-      references: [
-        { columns: ["recurrence_id"], targetTable: "todo_recurrence", targetColumns: ["id"] },
-      ],
-      atomicGroups: [["completed_at", "skipped"]],
-      triggerRoles: {
-        dc_todo_recurrence_completion_delete: "notification",
-        dc_todo_recurrence_completion_insert: "notification",
-        dc_todo_recurrence_completion_update: "notification",
-      },
-    },
-  },
+  todo_recurrence: { policy: { scope: "projection" } },
+  todo_recurrence_completion: { policy: { scope: "projection" } },
   todo_calendar_mapping: {
     pending: ["同一发生实例的派生日程映射身份与权威尚未统一"],
     policy: {

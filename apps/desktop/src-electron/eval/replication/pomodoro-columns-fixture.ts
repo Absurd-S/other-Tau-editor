@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { quoteIdentifier } from "@tau/database-replication/catalog";
 
 export function restoreRetiredPomodoroRows(

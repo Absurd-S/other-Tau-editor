@@ -291,7 +291,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         .pluck()
         .get(table) as string;
       const archived = new (
-        await import("../../main/modules/database-replication/recovery-rows")
+        await import("@tau/database-replication/recovery-rows")
       ).RecoveryRowStore(interrupted, "library", new Set([table])).read(originalId);
       expect(
         archived.values[archived.header.columns.findIndex(column => column.name === "desc")]
@@ -381,7 +381,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         .pluck()
         .get() as string;
       const archive = new (
-        await import("../../main/modules/database-replication/recovery-rows")
+        await import("@tau/database-replication/recovery-rows")
       ).RecoveryRowStore(current, "library", new Set(["pdf_annotations"])).read(original);
       expect(
         archive.values[archive.header.columns.findIndex(column => column.name === "notes")]
@@ -400,7 +400,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           .pluck()
           .get() as string,
         pdfOriginal = new (
-          await import("../../main/modules/database-replication/recovery-rows")
+          await import("@tau/database-replication/recovery-rows")
         ).RecoveryRowStore(current, "library", new Set(["pdfs"])).read(pdfOriginalId);
       expect(
         pdfOriginal.values[

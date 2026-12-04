@@ -2,7 +2,7 @@ import type Database from "better-sqlite3";
 import schema from "@tau/db-schema/schema/main/14_content_history_versions.sql?raw";
 import upgrade from "@tau/db-schema/src/history-archive/upgrade.sql?raw";
 import recoverySchema from "@tau/db-schema/schema/main/57_recovery_records.sql?raw";
-import { RecoveryRowStore } from "./database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { decodeLegacyHistoryPayload } from "./legacy-history-payload";
 
 /** 先转换历史身份，再执行只允许补全既有主键的通用升级。 */

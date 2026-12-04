@@ -1,3 +1,14 @@
+import {
+  mainReplicaStoreOptions,
+  mainReplicaCaptureTables,
+} from "@tau/database-replication/main/storage";
+import { taskRecurrenceBootstrapPreparation } from "@tau/database-replication/main/prepare-task-recurrence";
+import { taskRecurrenceReplicaCodecs } from "@tau/database-replication/main/task-recurrence-projection";
+import learningDeclarations from "@tau/db-schema/schema/main/50_learning.replication.ts";
+import taskDeclarations from "@tau/db-schema/schema/main/51_task_assistant.replication.ts";
+import recoveryDeclarations from "@tau/db-schema/schema/main/57_recovery_records.replication.ts";
+import preparationTables from "@tau/db-schema/schema/main/replica-preparation.json";
+import { dateTime } from "@tau/database-replication/main/task-time";
 // @vitest-environment node
 import { expect, it } from "vitest";
 import Database from "better-sqlite3";
@@ -598,4 +609,144 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
     }
   },
   180000
+);
+
+it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
+  "普通原生首次基线原子接管旧周期和打卡，提交失败不改原件且重试不重复发布",
+  async () => {
+    const directory = resolve("../../output/replica-business/recurrence-bootstrap", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const file = join(directory, "main.db"),
+      db = new Database(file);
+    db.exec(schema);
+    db.exec(
+      "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1);"
+    );
+    const group = db
+      .prepare("INSERT INTO todo_group(title,create_time,update_time)VALUES('original-group',1,1)")
+      .run().lastInsertRowid;
+    db.prepare(
+      "INSERT INTO todo_item(id,group_id,title,type,create_time,update_time) VALUES(700,?,'original','recurring',100,100)"
+    ).run(group);
+    db.prepare(
+      "INSERT INTO todo_recurrence(id,todo_item_id,type,interval,start_date,create_time,update_time) VALUES(800,700,'daily',1,?,400,500)"
+    ).run(dateTime("2026-01-01") + 123);
+    db.prepare(
+      "INSERT INTO todo_recurrence_completion(recurrence_id,scheduled_date,completed_at,create_time) VALUES(800,?,800,700)"
+    ).run(dateTime("2026-02-01") + 123);
+    const policies: Record<string, TablePolicy> = Object.fromEntries(
+      readReplicationCatalog(db).map(table => [table.name, { scope: "local" }])
+    );
+    const declarations = { ...learningDeclarations, ...taskDeclarations, ...recoveryDeclarations };
+    for (const table of [
+      "todo_group",
+      "todo_item",
+      "todo_recurrence_history",
+      "todo_occurrence_override",
+      "recovery_records",
+      "recovery_record_parts",
+    ] as const)
+      policies[table] = declarations[table].policy;
+    policies.todo_item = {
+      ...policies.todo_item,
+      columnScopes: { description_content_id: "local" },
+      references: policies.todo_item.references?.filter(
+        ref => !ref.columns.includes("description_content_id")
+      ),
+    };
+    for (const table of preparationTables["task-recurrence"])
+      if (policies[table].scope === "local") policies[table] = { scope: "projection" };
+    const profile = await compileReplicationProfile(
+      readReplicationCatalog(db),
+      { ...policies, ...replicaMetadataPolicies },
+      async bytes => createHash("sha256").update(bytes).digest("hex")
+    );
+    const configuration: CapturedSourceConfiguration = {
+      sourceId: "library",
+      generation: "generation",
+      epoch: "recurrence",
+      actor: "native",
+      profileHash: profile.hash,
+      tables: mainReplicaCaptureTables(policies),
+    };
+    const scope = { database: "library", configuration };
+    const port = nativeResourcePort(directory, join(directory, "native.log"), {
+      test: "database::capture::tests::native_capture_ports",
+      environment: { TAU_NATIVE_CAPTURE_DB: file },
+      marker: "TAU_NATIVE_CAPTURE_REPLY:",
+    });
+    let observations = 0;
+    const prepare = () =>
+      prepareReplicaBootstrap(
+        {
+          configuration,
+          policies,
+          codecs: taskRecurrenceReplicaCodecs,
+          storeOptions: mainReplicaStoreOptions(policies, {}),
+        },
+        {
+          check: () => undefined,
+          preparation: taskRecurrenceBootstrapPreparation("library"),
+          async observe() {
+            const value = await port.request<
+              { status: "ready" } | { status: "snapshot"; stamp: string; image: string }
+            >({ action: "bootstrapObserve", scope });
+            observations++;
+            return value.status === "ready"
+              ? value
+              : { ...value, image: Buffer.from(value.image, "base64") };
+          },
+          createDriver: async image => new ReplicaDriver({}, Buffer.from(image)),
+          commit: input =>
+            port.request({
+              action: "bootstrapCommit",
+              scope,
+              ...input,
+              bytes: Buffer.from(input.bytes).toString("base64"),
+            }),
+        }
+      );
+    try {
+      await port.request({
+        action: "unmanaged",
+        sql: "CREATE TEMP TRIGGER reject_initial_rule BEFORE INSERT ON main.replica_capture_state BEGIN SELECT RAISE(ABORT,'recurrence-baseline-failure'); END",
+      });
+      // SQLite changeset 安装将触发器拒绝报告为 SQLITE_ABORT；移除同一触发器后必须完整成功。
+      await expect(prepare()).rejects.toThrow("Native apply refused: 4");
+      for (const table of [
+        "todo_recurrence_history",
+        "todo_occurrence_override",
+        "recovery_records",
+        "replica_state",
+      ])
+        expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
+      expect(db.prepare("SELECT start_date FROM todo_recurrence").pluck().get()).toBe(
+        dateTime("2026-01-01") + 123
+      );
+      await port.request({ action: "unmanaged", sql: "DROP TRIGGER reject_initial_rule" });
+      await prepare();
+      expect(
+        db
+          .prepare(
+            "SELECT series_id,rule_create_time,rule_update_time FROM todo_recurrence_history"
+          )
+          .get()
+      ).toEqual({ series_id: "recurrence:800:400", rule_create_time: 400, rule_update_time: 500 });
+      expect(
+        JSON.parse(
+          db.prepare("SELECT state_json FROM todo_occurrence_override").pluck().get() as string
+        )
+      ).toMatchObject({ completedAt: 800, completionCreatedAt: 700 });
+      const before = db.prepare("SELECT * FROM recovery_records ORDER BY id").all();
+      expect(before.length).toBeGreaterThan(0);
+      await prepare();
+      expect(observations).toBe(3);
+      expect(db.prepare("SELECT * FROM recovery_records ORDER BY id").all()).toEqual(before);
+      expect(db.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(0);
+    } finally {
+      await port.close();
+      db.close();
+    }
+  },
+  120000
 );

@@ -31,7 +31,7 @@ import {
 } from "../../main/modules/content-runtime/library-history";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { openRustReplicaPeer } from "./rust-peer-fixture";
 import { NativeReplicaEndpoint } from "../../main/modules/database-replication/native-endpoint";
 import { binding } from "./fixture";

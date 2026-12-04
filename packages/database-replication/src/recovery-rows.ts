@@ -1,5 +1,6 @@
+import { Buffer } from "./bytes";
 import type Database from "better-sqlite3";
-import { createHash } from "node:crypto";
+import { createHash } from "./crypto";
 import {
   RECOVERY_HEADER_BYTES,
   RECOVERY_PART_BYTES,
@@ -9,7 +10,7 @@ import {
   type RecoveryHeader,
   type RecoveryStorageClass,
 } from "@tau/db-schema/recovery";
-import { quoteIdentifier } from "@tau/database-replication/catalog";
+import { quoteIdentifier } from "./catalog";
 import type { NativeScalar } from "./driver";
 
 export interface RecoveryRowReference {

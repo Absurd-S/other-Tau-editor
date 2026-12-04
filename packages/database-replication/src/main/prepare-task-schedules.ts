@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { dateTime } from "../task-assistant/common";
+import { dateTime } from "./task-time";
 import {
   readPreparationDay as day,
   readPreparationRows,

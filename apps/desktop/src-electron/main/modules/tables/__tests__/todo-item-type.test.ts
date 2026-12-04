@@ -22,7 +22,11 @@ beforeEach(() => {
   db.exec(schema);
   id = TodoItemTable.createItem(db, { groupId: 1, title: "每周复盘" }).id;
 });
-afterEach(() => db.close());
+afterEach(() => {
+  db.close();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
 
 function changeType(type: TodoItemType) {
   const handler = TodoItemTable.getListenEvents()["todo:update-item-type"];
@@ -147,6 +151,8 @@ it("旧库升级补齐 todo_item 的 priority 与 tags 列并保留已有任务"
 });
 
 it("重复独立待办支持多钟点、并发冲突保护、当天完成后取消剩余提醒，切换类型时清空不兼容提醒", () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 10, 28, 0, 0, 0));
   changeType("recurring");
   const rule = must(TodoRecurrenceTable.getRecurrenceByItemId(db, { todoItemId: id }));
   const today = new Date(2026, 10, 28, 0, 0, 0).getTime();
@@ -193,4 +199,27 @@ it("重复独立待办支持多钟点、并发冲突保护、当天完成后取�
   const switched = changeType("deadline");
   expect(switched.remindBefore).toBeNull();
   expect(ItemReminderTable.list(db, "todo", id)).toEqual([]);
+});
+
+it("新周期的历史写入失败时回滚当前规则，重试创建后普通更新保留初始规则", () => {
+  db.exec(
+    "CREATE TEMP TRIGGER reject_history BEFORE INSERT ON todo_recurrence_history BEGIN SELECT RAISE(ABORT,'history-write-failure'); END"
+  );
+  const payload = {
+    todoItemId: id,
+    type: "daily" as const,
+    startDate: new Date(2026, 0, 1).getTime(),
+  };
+  expect(() => TodoRecurrenceTable.createRecurrence(db, payload)).toThrow("history-write-failure");
+  expect(db.prepare("SELECT * FROM todo_recurrence").all()).toEqual([]);
+  expect(db.prepare("SELECT * FROM todo_recurrence_history").all()).toEqual([]);
+  db.exec("DROP TRIGGER reject_history");
+  const current = TodoRecurrenceTable.createRecurrence(db, payload);
+  TodoRecurrenceTable.updateRecurrence(db, { id: current.id, interval: 2 });
+  const history = db
+    .prepare("SELECT effective_date,rule_json FROM todo_recurrence_history ORDER BY effective_date")
+    .all() as { effective_date: string; rule_json: string }[];
+  expect(history[0]?.effective_date).toBe("2026-01-01");
+  expect(JSON.parse(history[0]!.rule_json).interval).toBe(1);
+  expect(JSON.parse(history.at(-1)!.rule_json).interval).toBe(2);
 });

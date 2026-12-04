@@ -1,3 +1,5 @@
+import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import TodoItemTable from "../../main/modules/tables/todo-item";
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
 import "../../../src/test-setup";
@@ -504,4 +506,99 @@ it("尚未转成事实的遗留完成材料明确拒绝接管，来源行不被�
       },
     })
   ).rejects.toThrow("遗留周期完成行尚未完成事实准备");
+});
+
+it("普通新建周期立即形成历史，异地完成后取消按同一规范状态增量返回", async () => {
+  const source = await recurrenceReplica("a", undefined, ":memory:", { count: 0 });
+  const target = await recurrenceReplica("z", source.store.checkpoint());
+  const clock = vi.spyOn(Date, "now").mockReturnValue(dateTime("2026-06-01") + 3600000);
+  try {
+    const group = source.db.prepare("SELECT id FROM todo_group LIMIT 1").pluck().get() as number;
+    const item = TodoItemTable.createItem(source.db, {
+      groupId: group,
+      title: "ordinary-new-rule",
+      type: "recurring",
+    });
+    const rule = TodoRecurrenceTable.createRecurrence(source.db, {
+      todoItemId: item.id,
+      type: "daily",
+      interval: 1,
+      startDate: dateTime("2026-01-01"),
+    });
+    expect(rule.segments?.[0]?.effectiveDate).toBe("2026-01-01");
+    await deliver(source, target, true);
+    const remote = target.db
+      .prepare(
+        "SELECT r.id FROM todo_recurrence r JOIN todo_item t ON t.id=r.todo_item_id WHERE t.title='ordinary-new-rule'"
+      )
+      .pluck()
+      .get() as number;
+    TodoRecurrenceCompletionTable.skipRecurrence(target.db, {
+      recurrenceId: remote,
+      scheduledDate: dateTime("2026-06-01"),
+      originalOccurrence: true,
+    });
+    await deliver(target, source, true);
+    expect(
+      source.db
+        .prepare("SELECT skipped FROM todo_recurrence_completion WHERE recurrence_id=?")
+        .pluck()
+        .get(rule.id)
+    ).toBe(1);
+    TodoRecurrenceCompletionTable.uncompleteRecurrence(source.db, {
+      recurrenceId: rule.id,
+      scheduledDate: dateTime("2026-06-01"),
+      originalOccurrence: true,
+    });
+    await deliver(source, target, true);
+    expect(
+      target.db
+        .prepare("SELECT * FROM todo_recurrence_completion WHERE recurrence_id=?")
+        .all(remote)
+    ).toEqual([]);
+    expect(canonicalJson(source.store.logicalRows())).toBe(
+      canonicalJson(target.store.logicalRows())
+    );
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("自动宿主在跨日轮询刷新当前规则，未修改的历史事实不再次发件", async () => {
+  const context = { day: "2026-06-01" };
+  const source = await recurrenceReplica("a", undefined, ":memory:", { context });
+  writeRule(source, "2026-06-02", { ...initialRule, interval: 2 });
+  const objects = new Map<string, Uint8Array>();
+  const sync = new AutomaticReplicaSync(
+    source.store,
+    {
+      get: async name => objects.get(name),
+      putImmutable: async (name, bytes) => {
+        objects.set(name, Uint8Array.from(bytes));
+      },
+      list: async prefix => ({
+        names: [...objects.keys()].filter(name => name.startsWith(prefix)).sort(),
+      }),
+    },
+    42,
+    60000
+  );
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 5, 1, 12));
+  try {
+    await sync.start();
+    const frames = source.store.frames().map(bytes => Buffer.from(bytes).toString("base64"));
+    const connection = source.store.driver.db;
+    context.day = "2026-06-02";
+    vi.setSystemTime(new Date(2026, 5, 2, 12));
+    await sync.flush();
+    expect(source.db.prepare("SELECT interval FROM todo_recurrence").pluck().get()).toBe(2);
+    expect(source.store.frames().map(bytes => Buffer.from(bytes).toString("base64"))).toEqual(
+      frames
+    );
+    expect(source.store.driver.db).toBe(connection);
+  } finally {
+    await sync.stop();
+    vi.useRealTimers();
+  }
 });

@@ -8,7 +8,8 @@ export type MainReplicaStorage =
   | "whiteboard"
   | "chat-sessions"
   | "operations"
-  | "tables";
+  | "tables"
+  | "task-recurrence";
 
 export interface MainReplicationDeclaration {
   readonly storage?: MainReplicaStorage;

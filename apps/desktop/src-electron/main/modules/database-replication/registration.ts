@@ -1,3 +1,4 @@
+import { prepareLegacyRecurrences } from "@tau/database-replication/main/prepare-task-recurrence";
 import { prepareLegacyTableResources } from "../content-runtime/table-input";
 import { prepareAssistantOrigin } from "../task-assistant/ownership";
 import type Database from "better-sqlite3";
@@ -66,6 +67,23 @@ export async function requestDesktopReplicaRegistration(input: {
     !observation.hasReplicaMaterial &&
     observation.sourceId
   ) {
+    if (
+      policies.todo_recurrence_history &&
+      (policies.todo_recurrence_history.scope ?? "fact") === "fact"
+    ) {
+      let after: bigint | undefined;
+      while (true) {
+        check();
+        const page = prepareLegacyRecurrences(database, { source: observation.sourceId, after });
+        if (page.unresolved.length)
+          throw new Error(
+            `REPLICA_LEGACY_MATERIAL: 周期待办 ${page.unresolved[0]!.todo}: ${page.unresolved[0]!.reason}`
+          );
+        if (!page.hasMore) break;
+        after = page.after;
+        await setImmediate();
+      }
+    }
     for (const table of ["project", "database_item", "vibe_learning_project"] as const)
       if (policies[table] && (policies[table].scope ?? "fact") === "fact")
         await prepareLegacyDescriptions(input.database, table, observation.sourceId, check);

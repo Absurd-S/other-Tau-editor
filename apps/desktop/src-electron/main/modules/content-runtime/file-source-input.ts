@@ -10,7 +10,7 @@ import { resourceReferenceId } from "@tau/db-schema/replication";
 import { prepareReplicaFileSource } from "../database-replication/resource-source";
 import { localResourcePath } from "../collaboration/local-resource-path";
 import { readFile, stat } from "node:fs/promises";
-import { RecoveryRowStore } from "../database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import legacyDiarySql from "@tau/db-schema/src/diary/prepare-legacy.sql?raw";
 import { mainReplicaMaterial } from "@tau/database-replication/main/registration";
 import { mediaSourceLocation, isResourceAppearanceLiteral } from "@tau/collaboration/replication";

@@ -5,7 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { OperationPreparationService } from "../../main/modules/database-replication/operation-preparation-service";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { openRustReplicaPeer } from "./rust-peer-fixture";
 import { nativePeerRequest } from "../../main/modules/database-replication/native-endpoint";
 

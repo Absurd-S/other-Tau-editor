@@ -9,7 +9,7 @@ import databaseModule from "../database";
 import { hasReplicaResources } from "./resource-input-guard";
 import { prepareReplicaFileForDatabase } from "./file-source-input";
 import { isSafeResource } from "@tau/collaboration";
-import { RecoveryRowStore } from "../database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 
 export async function prepareReplicaTableResources(
   db: Database.Database,

@@ -9,7 +9,7 @@ import { prepareReplicaFileForDatabase } from "./file-source-input";
 import { contentExecutor } from "../../services/content-execution";
 import { replicaDatabaseProfile } from "../database-replication/managed";
 import databaseModule from "../database";
-import { RecoveryRowStore } from "../database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 
 export function inlineDocumentPreparation(
   db: Database.Database,

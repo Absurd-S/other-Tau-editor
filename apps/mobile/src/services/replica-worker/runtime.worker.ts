@@ -1,3 +1,5 @@
+import { taskRecurrenceBootstrapPreparation } from "@tau/database-replication/main/prepare-task-recurrence";
+import { mainReplicaStorageTypes } from "@tau/db-schema/main-replication";
 import { mobileReplicaCodecs } from "../replica-codecs";
 import { mobileContentReplicaProjection } from "../replica-content-projection";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
@@ -62,6 +64,10 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
         { ...capturedOptions, configuration: scope.configuration },
         {
           check: () => undefined,
+          ...(options.bootstrap === "create" &&
+          mainReplicaStorageTypes(options.policies).includes("task-recurrence")
+            ? { preparation: taskRecurrenceBootstrapPreparation(scope.configuration.sourceId) }
+            : {}),
           ...(options.bootstrap === "join"
             ? {
                 checkpoint: (profile: import("@tau/db-schema/replication").ReplicationProfile) =>

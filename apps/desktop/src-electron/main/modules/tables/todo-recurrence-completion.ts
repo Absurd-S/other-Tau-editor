@@ -1,3 +1,4 @@
+import { adoptRecurrenceHistory } from "../task-assistant/recurrence";
 import Database from "better-sqlite3";
 import TodoRecurrenceTable from "./todo-recurrence";
 import { TodoRecurrenceCompletion } from "@/types";
@@ -49,6 +50,11 @@ export default class TodoRecurrenceCompletionTable {
   ): number | undefined {
     const day = new Date(params.scheduledDate);
     const date = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
+    const todo = db
+      .prepare("SELECT todo_item_id FROM todo_recurrence WHERE id=?")
+      .pluck()
+      .get(params.recurrenceId) as number | undefined;
+    if (todo !== undefined) adoptRecurrenceHistory(db, todo);
     const owner = db
       .prepare(`SELECT r.todo_item_id,t.create_time AS todo_created_at,h.series_id,
       (SELECT create_time FROM todo_recurrence_completion WHERE recurrence_id=r.id AND scheduled_date=?) AS completion_created_at,

@@ -111,7 +111,7 @@ import {
 } from "@tau/db-schema/main-replication";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 import {
   prepareLegacyMediaSessionLogs,

@@ -1,3 +1,4 @@
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import Database from "better-sqlite3";
 import type { ReplicaCheckpoint, TablePolicy } from "@tau/db-schema/replication";
 import taskDeclarations from "@tau/db-schema/schema/main/50_learning.replication";
@@ -14,10 +15,7 @@ import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
-import {
-  taskRecurrenceProjection,
-  taskRecurrenceReplicaCodecs,
-} from "../../main/modules/database-replication/task-recurrence-projection";
+import { taskRecurrenceReplicaCodecs } from "@tau/database-replication/main/task-recurrence-projection";
 import {
   amendSegments,
   independentSegments,
@@ -147,11 +145,10 @@ export async function recurrenceReplica(
         ? {}
         : {
             projector: (database, profile) => {
-              const projector = taskRecurrenceProjection(
-                database,
-                profile,
-                () => options.context?.day ?? "2026-06-01"
-              );
+              const create = mainReplicaStoreOptions(policies, {
+                taskDay: () => options.context?.day ?? "2026-06-01",
+              }).projector!;
+              const projector = create(database, profile);
               return {
                 tables: projector.tables,
                 apply(changes) {

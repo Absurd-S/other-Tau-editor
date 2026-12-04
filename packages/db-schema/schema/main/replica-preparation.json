@@ -1,0 +1,13 @@
+{
+  "task-recurrence": [
+    "todo_recurrence",
+    "todo_recurrence_completion",
+    "todo_recurrence_history",
+    "todo_occurrence_override",
+    "todo_schedule_occurrence",
+    "todo_calendar_mapping",
+    "todo_recurrence_projection_state",
+    "recovery_records",
+    "recovery_record_parts"
+  ]
+}

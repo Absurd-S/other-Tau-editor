@@ -3,7 +3,7 @@ import { cacheRecoverySourceKey, type CollaborationSession } from "@tau/collabor
 import type { CollaborationLocalStore } from "../collaboration/local-store";
 import { sourceDraftKey } from "../collaboration/content-local-state";
 import { archiveCacheSession } from "../collaboration/cache-recovery";
-import { RecoveryRowStore } from "../database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 
 /** 只保全尚未交接的原稿；活动行和原会话均继续保留。 */
 export function promoteCacheDrafts(

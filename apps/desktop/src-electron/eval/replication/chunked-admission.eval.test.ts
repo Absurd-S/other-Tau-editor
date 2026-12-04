@@ -8,7 +8,7 @@ import {
   copyRecoveryFacts,
 } from "./operation-recovery-fixture";
 import type { ReplicaStore } from "@tau/database-replication/store";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { canonicalJson, readReplicaPublicationFrame } from "@tau/db-schema/replication";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";

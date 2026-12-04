@@ -34,6 +34,7 @@ export interface ReplicaEndpoint {
   knownEncodings(hashes: readonly string[]): readonly string[] | Promise<readonly string[]>;
   receive(bytes: Uint8Array): Promise<"known" | "incompatible" | "invalid">;
   reconcile(): void | Promise<void>;
+  refreshProjections?(): void | Promise<void>;
   backlog(): ReplicaBacklog | Promise<ReplicaBacklog>;
   onCommitted(listener: (change: ReplicaCommitted) => void): () => void;
 }
@@ -57,6 +58,7 @@ export class AutomaticReplicaSync {
   readonly dataRoot: string;
   #status: ReplicationStatus = { phase: "stopped" };
   #running = false;
+  #projectionDay: string | undefined;
   #checkpointUploaded = false;
   #waitingForPreparation = false;
   #backlog: ReplicaBacklog | undefined;
@@ -208,6 +210,12 @@ export class AutomaticReplicaSync {
     this.#checkpointUploaded = false;
   }
   private async once(): Promise<void> {
+    const now = new Date();
+    const day = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}:${now.getTimezoneOffset()}`;
+    if (this.#projectionDay !== day) {
+      await this.endpoint.refreshProjections?.();
+      this.#projectionDay = day;
+    }
     const preparation = await this.endpoint.flushPublications?.();
     this.#waitingForPreparation = Boolean(preparation?.pending);
     const descriptors = await this.names(`${this.libraryRoot}schema/`);

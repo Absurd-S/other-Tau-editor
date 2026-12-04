@@ -73,6 +73,33 @@ pub(crate) fn next_id(conn: &Connection, table: &str) -> Result<i64, String> {
     Ok(id)
 }
 
+pub(crate) fn adopt_rule_history(
+    conn: &Connection,
+    todo: i64,
+    zone: super::calendar_time::CalendarTimeZone,
+) -> Result<(), String> {
+    let adopted = conn.query_row("SELECT EXISTS(SELECT 1 FROM todo_recurrence_history h JOIN todo_item t ON t.id=h.todo_item_id AND t.create_time=h.todo_created_at WHERE t.id=?1)", [todo], |row| row.get::<_,bool>(0)).map_err(|e|e.to_string())?;
+    if adopted {
+        return Ok(());
+    }
+    let row = super::plugin_task_snapshots::row(conn, "todo_item", todo)?
+        .ok_or("周期拥有者不存在，原资料保留")?;
+    let metadata = super::plugin_tasks::metadata_by_id(conn, todo, zone)?;
+    if metadata["segments"]
+        .as_array()
+        .is_some_and(|segments| !segments.is_empty())
+    {
+        super::plugin_task_recurrence::store(
+            conn,
+            &row,
+            &metadata["segments"],
+            &metadata["occurrenceState"],
+            zone,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn sync_completion(
     conn: &Connection,
     recurrence_id: i64,
@@ -82,6 +109,14 @@ pub(crate) fn sync_completion(
     fallback_created: Option<i64>,
     zone: super::calendar_time::CalendarTimeZone,
 ) -> Result<Option<i64>, String> {
+    let todo = conn
+        .query_row(
+            "SELECT todo_item_id FROM todo_recurrence WHERE id=?1",
+            [recurrence_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|e| e.to_string())?;
+    adopt_rule_history(conn, todo, zone)?;
     let day = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()
         + chrono::Duration::days(zone.day(date));
     let date_text = day.format("%Y-%m-%d").to_string();
@@ -161,6 +196,7 @@ pub(crate) fn stop_rule(
     todo_id: i64,
     zone: super::calendar_time::CalendarTimeZone,
 ) -> Result<(), String> {
+    adopt_rule_history(conn, todo_id, zone)?;
     let metadata = recurrence_state(conn, todo_id)?;
     let Some(segments) = metadata["segments"]
         .as_array()
@@ -248,12 +284,13 @@ pub(crate) fn record_rule_change(
     zone: super::calendar_time::CalendarTimeZone,
 ) -> Result<(), String> {
     let metadata = recurrence_state(conn, recurrence.todo_item_id)?;
-    let Some(segments) = metadata["segments"]
+    let segments = metadata["segments"]
         .as_array()
-        .filter(|rows| !rows.is_empty())
-    else {
-        return Ok(());
-    };
+        .ok_or("周期历史无效，原资料保留")?;
+    let initial = segments.is_empty();
+    if initial {
+        return adopt_rule_history(conn, recurrence.todo_item_id, zone);
+    }
     let format = |timestamp| {
         (chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()
             + chrono::Duration::days(zone.day(timestamp)))
@@ -261,7 +298,11 @@ pub(crate) fn record_rule_change(
         .to_string()
     };
     let now = super::common::now_millis();
-    let date = format(now);
+    let date = if initial {
+        format(recurrence.start_date)
+    } else {
+        format(now)
+    };
     if segments.iter().any(|row| {
         row["effectiveDate"]
             .as_str()
@@ -269,12 +310,16 @@ pub(crate) fn record_rule_change(
     }) {
         return Err("VERSION_CONFLICT: 已有未来生效的规则，请明确修改区间".into());
     }
-    let series = segments
-        .iter()
-        .find(|row| row["effectiveDate"].as_str() == Some(date.as_str()))
-        .and_then(|row| row["seriesId"].as_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let series = if initial {
+        format!("recurrence:{}:{}", recurrence.id, recurrence.create_time)
+    } else {
+        segments
+            .iter()
+            .find(|row| row["effectiveDate"].as_str() == Some(date.as_str()))
+            .and_then(|row| row["seriesId"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+    };
     let rule = json!({"type":recurrence.r#type,"interval":recurrence.interval,"startDate":format(recurrence.start_date),"endDate":recurrence.end_date.map(format),"weekdays":recurrence.weekdays,"monthDay":recurrence.month_day,"yearMonth":recurrence.year_month,"yearDay":recurrence.year_day,"maxOccurrences":recurrence.max_occurrences,"excludeHolidays":recurrence.exclude_holidays});
     conn.execute("INSERT INTO todo_recurrence_history(series_id,todo_item_id,todo_created_at,effective_date,rule_json,create_time,rule_create_time,rule_update_time) SELECT ?1,id,create_time,?2,?3,?4,?6,?7 FROM todo_item WHERE id=?5 ON CONFLICT(todo_item_id,todo_created_at,effective_date) DO UPDATE SET rule_json=excluded.rule_json,rule_create_time=excluded.rule_create_time,rule_update_time=excluded.rule_update_time",params![series,date,rule.to_string(),now,recurrence.todo_item_id,recurrence.create_time,recurrence.update_time]).map_err(|e|e.to_string())?;
     Ok(())

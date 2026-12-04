@@ -24,12 +24,18 @@ export interface ReplicaBootstrapAccess {
   commit(input: {
     expected: string;
     bytes: Uint8Array;
+    preparation?: string;
     join?: {
       tables: readonly string[];
       sequences: Readonly<Record<string, string>>;
       profile: string;
     };
   }): Promise<string | null>;
+  readonly preparation?: {
+    readonly kind: string;
+    readonly tables: readonly string[];
+    run(driver: ReplicaDriver): void;
+  };
   check(): void;
 }
 
@@ -67,6 +73,12 @@ export async function prepareReplicaBootstrap(
       driver = await access.createDriver(standaloneImage(observation.image));
       access.check();
       driver.startDelta([...new Set([...configuration.tables, ...REPLICA_METADATA])]);
+      if (access.preparation && !access.checkpoint) {
+        if (access.preparation.tables.some(table => !configuration.tables.includes(table)))
+          throw new Error("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留");
+        access.preparation.run(driver);
+        access.check();
+      }
       let checkpoint: ReplicaCheckpointSource | undefined;
       let profileMaterial: string | undefined;
       if (access.checkpoint) {
@@ -130,7 +142,8 @@ export async function prepareReplicaBootstrap(
           .some(
             row =>
               !metadata.some(name => name === row.table) &&
-              !(join && configuration.tables.includes(row.table))
+              !(join && configuration.tables.includes(row.table)) &&
+              !(!join && access.preparation?.tables.includes(row.table))
           )
       )
         throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线修改越出核验范围或超出预算");
@@ -145,6 +158,7 @@ export async function prepareReplicaBootstrap(
     const committed = await access.commit({
       expected: observation.stamp,
       bytes,
+      ...(!join && access.preparation ? { preparation: access.preparation.kind } : {}),
       ...(join ? { join } : {}),
     });
     access.check();

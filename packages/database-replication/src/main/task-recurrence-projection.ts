@@ -6,9 +6,9 @@ import {
   type TaskRecurrenceRule,
 } from "@tau/shared/task-assistant";
 import type { ReplicaCodecs, ReplicationProfile } from "@tau/db-schema/replication";
-import type { CapturedRow, NativeScalar } from "./driver";
-import type { ReplicaProjector } from "@tau/database-replication/projections";
-import { dateTime, localDate } from "../task-assistant/common";
+import type { CapturedRow, NativeScalar } from "../driver";
+import type { ReplicaProjector } from "../projections";
+import { dateTime, localDate } from "./task-time";
 
 export const taskRecurrenceReplicaCodecs: ReplicaCodecs = {
   ...standardReplicaCodecs,
@@ -130,7 +130,7 @@ export function taskRecurrenceProjection(
       ...row,
       rule: readTaskRecurrenceRule(row.rule_json === null ? null : JSON.parse(row.rule_json)),
     }));
-    const active = segments.findLast(segment => segment.effective_date <= day),
+    const active = [...segments].reverse().find(segment => segment.effective_date <= day),
       current = active?.rule
         ? active
         : segments.find(segment => segment.effective_date > day && segment.rule);
@@ -151,7 +151,9 @@ export function taskRecurrenceProjection(
       state_json: string;
       update_time: bigint;
     }[]) {
-      const segment = segments.findLast(value => value.effective_date <= row.occurrence_date);
+      const segment = [...segments]
+        .reverse()
+        .find(value => value.effective_date <= row.occurrence_date);
       if (!segment?.rule || segment.series_id !== row.series_id) continue;
       const state = JSON.parse(row.state_json) as TaskOccurrenceState;
       if (state.completedAt == null && state.skipped !== true) continue;

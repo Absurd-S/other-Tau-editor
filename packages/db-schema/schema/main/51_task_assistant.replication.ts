@@ -81,12 +81,19 @@ export default {
     },
   },
   todo_recurrence_history: {
-    pending: ["旧规则基线与未决历史引用保全、当前规则投影权威尚未统一"],
+    storage: "task-recurrence",
     policy: {
       identity: "keyed",
       identityKey: ["todo_item_id", "todo_created_at", "effective_date"],
-      references: [{ columns: ["todo_item_id"], targetTable: "todo_item", targetColumns: ["id"] }],
-      atomicGroups: [["rule_json"]],
+      references: [
+        {
+          columns: ["todo_item_id", "todo_created_at"],
+          targetTable: "todo_item",
+          targetColumns: ["id", "create_time"],
+        },
+      ],
+      codecs: { rule_json: "task-recurrence@1" },
+      atomicGroups: [["rule_create_time", "rule_update_time"]],
       triggerRoles: {
         dc_todo_recurrence_history_delete: "notification",
         dc_todo_recurrence_history_insert: "notification",
@@ -95,7 +102,6 @@ export default {
     },
   },
   todo_occurrence_override: {
-    pending: ["legacy series 编号需要同源迁移，发生状态与完成投影权威尚未统一"],
     policy: {
       identity: "natural",
       codecs: { state_json: "task-occurrence@2" },

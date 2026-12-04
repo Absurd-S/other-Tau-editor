@@ -67,6 +67,23 @@ export function independentSegments(
   ];
 }
 
+/** 旧本机编辑先接管现存规则和打卡，后续动作沿用同一规范权威。 */
+export function adoptRecurrenceHistory(db: Database.Database, todoId: number): void {
+  const owner = db.prepare("SELECT create_time FROM todo_item WHERE id=?").get(todoId) as
+    | { create_time: number }
+    | undefined;
+  if (!owner) throw new Error("周期拥有者不存在，原资料保留");
+  const ref = { kind: "todo" as const, todoId, createdAt: owner.create_time };
+  if (
+    !db
+      .prepare("SELECT 1 FROM todo_recurrence_history WHERE todo_item_id=? AND todo_created_at=?")
+      .get(todoId, ref.createdAt)
+  ) {
+    const segments = independentSegments(db, ref);
+    if (segments.length) storeSegments(db, ref, segments);
+  }
+}
+
 export function amendSegments(
   segments: TaskRecurrenceSegment[],
   effectiveDate: string,

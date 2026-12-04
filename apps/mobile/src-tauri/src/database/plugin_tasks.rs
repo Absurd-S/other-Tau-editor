@@ -1713,6 +1713,61 @@ mod tests {
     use super::*;
     const ZONE: CalendarTimeZone = CalendarTimeZone(chrono_tz::Asia::Shanghai);
     #[test]
+    fn ordinary_recurrence_establishes_history_and_preserves_old_completions_before_change() {
+        let db = database();
+        db.execute_batch("INSERT INTO todo_group(id,title,create_time,update_time) VALUES(1,'group',1,1);
+          INSERT INTO todo_item(id,group_id,title,type,create_time,update_time) VALUES(1,1,'task','recurring',7,7);
+          INSERT INTO todo_recurrence(id,todo_item_id,type,interval,start_date,create_time,update_time) VALUES(55,1,'daily',1,0,400,500);
+          INSERT INTO todo_recurrence_completion(recurrence_id,scheduled_date,completed_at,create_time) VALUES(55,0,700,600);
+          CREATE TEMP TRIGGER reject_history BEFORE INSERT ON todo_recurrence_history BEGIN SELECT RAISE(ABORT,'history-write-failure'); END;").unwrap();
+        {
+            let tx = db.unchecked_transaction().unwrap();
+            assert!(assistant_tasks::adopt_rule_history(&tx, 1, ZONE)
+                .unwrap_err()
+                .contains("history-write-failure"));
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM todo_occurrence_override", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+            0
+        );
+        db.execute_batch("DROP TRIGGER reject_history").unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        assistant_tasks::adopt_rule_history(&tx, 1, ZONE).unwrap();
+        let state = metadata_by_id(&tx, 1, ZONE).unwrap();
+        assert_eq!(state["segments"][0]["seriesId"], "recurrence:55:400");
+        assert_eq!(
+            state["occurrenceState"]["recurrence:55:400/1970-01-01"]["completionCreatedAt"],
+            600
+        );
+        let current = super::super::todo::TodoRecurrence {
+            id: 55,
+            todo_item_id: 1,
+            r#type: "daily".into(),
+            interval: 2,
+            weekdays: None,
+            month_day: None,
+            year_month: None,
+            year_day: None,
+            exclude_holidays: false,
+            start_date: 0,
+            end_date: None,
+            max_occurrences: None,
+            create_time: 400,
+            update_time: 900,
+        };
+        assistant_tasks::record_rule_change(&tx, &current, ZONE).unwrap();
+        let state = metadata_by_id(&tx, 1, ZONE).unwrap();
+        assert_eq!(state["segments"][0]["rule"]["interval"], 1);
+        assert_eq!(
+            state["segments"].as_array().unwrap().last().unwrap()["rule"]["interval"],
+            2
+        );
+        tx.commit().unwrap();
+    }
+    #[test]
     fn legacy_completion_writes_keep_record_creation_and_new_lifetimes_get_new_creation() {
         let db = database();
         db.execute_batch("INSERT INTO todo_group(id,title,create_time,update_time) VALUES(1,'group',1,1);

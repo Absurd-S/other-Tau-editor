@@ -1,3 +1,4 @@
+import { dateTime } from "@tau/database-replication/main/task-time";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import {
@@ -36,12 +37,7 @@ export function instanceRevision(
     state,
   });
 }
-export const localDate = (time: number | Date) => {
-  const date = new Date(time);
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-};
-export const dateTime = (value: string) =>
-  new Date(value.length === 10 ? `${value}T00:00:00` : value).getTime();
+export { localDate, dateTime } from "@tau/database-replication/main/task-time";
 export const afterDate = (value: string) => {
   const date = new Date(dateTime(value));
   date.setDate(date.getDate() + 1);

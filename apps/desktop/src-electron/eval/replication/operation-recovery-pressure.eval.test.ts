@@ -12,7 +12,7 @@ import {
   copyRecoveryFacts,
 } from "./operation-recovery-fixture";
 import { prepareLegacyOperations } from "../../main/modules/database-replication/operation-preparation";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import {
   startLocalReplicaRelay,

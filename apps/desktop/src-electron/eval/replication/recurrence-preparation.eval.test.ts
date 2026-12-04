@@ -9,9 +9,9 @@ import { createReadStream, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
-import { prepareLegacyRecurrences } from "../../main/modules/database-replication/prepare-task-recurrence";
+import { prepareLegacyRecurrences } from "@tau/database-replication/main/prepare-task-recurrence";
 import { prepareOrphanRecurrenceCompletions } from "../../main/modules/database-replication/prepare-task-completions";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { dateTime } from "../../main/modules/task-assistant/common";
 import {
   closeRecurrenceReplicas,
@@ -211,7 +211,7 @@ it.each(["birth", "history", "alias", "date", "owner", "document", "mapping"] as
   }
 );
 
-it("保全后插入历史或移除原件失败，整个拥有者回滚，重试不产生半份材料", () => {
+it("保全后插入历史失败整组回滚，缺原拥有者的孤立旧行始终原样保留", () => {
   const db = database();
   legacy(db, 1);
   const before = material(db);
@@ -224,19 +224,10 @@ it("保全后插入历史或移除原件失败，整个拥有者回滚，重试�
   expect(prepare(db).unresolved).toEqual([]);
   legacy(db, 220, true);
   const beforeExit = material(db);
-  db.exec(
-    "CREATE TRIGGER exit_fail BEFORE DELETE ON todo_recurrence BEGIN SELECT RAISE(ABORT,'after-archive-exit-fault'); END"
-  );
-  expect(() => prepare(db, 219n)).toThrow("after-archive-exit-fault");
-  expect(material(db)).toEqual(beforeExit);
-  db.exec("DROP TRIGGER exit_fail");
   const result = prepare(db, 219n);
-  expect(result.unresolved).toEqual([]);
-  expect(db.prepare("SELECT * FROM todo_recurrence WHERE todo_item_id=220").all()).toEqual([]);
-  expect(result.recovered.map(id => packet(db, id).header.table).sort()).toEqual([
-    "todo_recurrence",
-    "todo_recurrence_completion",
-  ]);
+  expect(result.unresolved).toEqual([{ todo: 220n, reason: expect.stringContaining("原行保留") }]);
+  expect(result.recovered).toEqual([]);
+  expect(material(db)).toEqual(beforeExit);
 });
 
 it("分页游标不隐瞒前页问题，孤立周期有日程引用时仍拒绝删除", () => {
@@ -260,7 +251,7 @@ it("分页游标不隐瞒前页问题，孤立周期有日程引用时仍拒绝�
   );
 });
 
-it("首次规范材料和孤立原件通过同一检查点进入另一端，后续完成改期仍是真实增量", async () => {
+it("活跃周期的规范材料跨端接管，孤立旧原行留在来源且不妨碍正常增量", async () => {
   let recovered: readonly string[] = [];
   const left = await recurrenceReplica("left", undefined, ":memory:", {
     recoveryRecords: true,
@@ -278,7 +269,12 @@ it("首次规范材料和孤立原件通过同一检查点进入另一端，后�
       ).run(dateTime("2026-02-01"));
       legacy(db, 220, true);
       const result = prepare(db);
-      expect(result.unresolved).toEqual([]);
+      expect(result.unresolved).toEqual([
+        { todo: 220n, reason: expect.stringContaining("原行保留") },
+      ]);
+      expect(
+        db.prepare("SELECT todo_item_id FROM todo_recurrence WHERE id=220").pluck().get()
+      ).toBe(220);
       recovered = result.recovered;
     },
   });

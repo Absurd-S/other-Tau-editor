@@ -439,6 +439,8 @@ pub struct ReplicaBootstrapRequest {
     pub bytes: String,
     #[serde(default)]
     pub join: Option<super::replica_bootstrap::JoinBootstrap>,
+    #[serde(default)]
+    pub preparation: Option<String>,
 }
 
 #[tauri::command]
@@ -476,13 +478,23 @@ pub async fn replica_bootstrap_commit(
             return Err("DATABASE_REPLACED: 首次登记资料库已切换".into());
         }
         let existed:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM replica_state)",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+        if payload.join.is_some() && payload.preparation.is_some() {
+            return Err("REPLICA_PREPARATION_SCOPE: 加入不能整理旧基线".into());
+        }
+        let prepared_tables = payload.preparation.as_deref().map(super::replica_bootstrap::preparation_tables).transpose()?;
         let committed = match &payload.join {
             Some(join) => super::replica_bootstrap::commit_join(&db, &payload.scope.configuration, &payload.expected, &bytes, join),
-            None => super::replica_bootstrap::commit(&db, &payload.scope.configuration, &payload.expected, &bytes),
+            None => match &payload.preparation {
+                Some(kind) => super::replica_bootstrap::commit_prepared(&db, &payload.scope.configuration, &payload.expected, &bytes, kind),
+                None => super::replica_bootstrap::commit(&db, &payload.scope.configuration, &payload.expected, &bytes),
+            },
         }?;
         if committed.is_some() && !existed {
             if let Some(join) = &payload.join {
                 let _ = app.emit("database:replica-committed", serde_json::json!({"database": payload.scope.database,"generation":payload.scope.configuration.generation,"tables":join.tables}));
+            }
+            else if let Some(tables) = prepared_tables {
+                let _ = app.emit("database:replica-committed", serde_json::json!({"database": payload.scope.database,"generation":payload.scope.configuration.generation,"tables":tables}));
             }
         }
         Ok(committed)

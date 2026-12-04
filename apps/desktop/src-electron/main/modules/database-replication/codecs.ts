@@ -1,3 +1,4 @@
+import { taskRecurrenceReplicaCodecs } from "@tau/database-replication/main/task-recurrence-projection";
 import {
   standardReplicaCodecs,
   whiteboardReplicaCodec,
@@ -17,6 +18,7 @@ import { historyResourceRowValidation } from "../collaboration/history-resource-
 
 export const desktopReplicaCodecs: ReplicaCodecs = {
   ...standardReplicaCodecs,
+  "task-recurrence@1": taskRecurrenceReplicaCodecs["task-recurrence@1"],
   "history-resources@1": {
     ...immutableJsonValueReplicaCodec(validateHistoryResourceSet),
     rowValidation: historyResourceRowValidation,

@@ -9,7 +9,7 @@ import {
   prepareLegacyOperations,
   type OperationPreparationPage,
 } from "../../main/modules/database-replication/operation-preparation";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { openRustReplicaPeer } from "./rust-peer-fixture";
 import { nativePeerRequest } from "../../main/modules/database-replication/native-endpoint";
 import OperationTable from "../../main/modules/tables/operation";

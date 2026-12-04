@@ -435,6 +435,14 @@ fn native_capture_ports() {
                             &join,
                         )?
                     }
+                } else if let Some(kind) = input["preparation"].as_str() {
+                    super::super::replica_bootstrap::commit_prepared(
+                        &db,
+                        &scope.configuration,
+                        expected,
+                        &bytes,
+                        kind,
+                    )?
                 } else {
                     super::super::replica_bootstrap::commit(
                         &db,

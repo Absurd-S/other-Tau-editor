@@ -39,7 +39,7 @@ import {
   prepareLegacyPdfBookmarks,
   prepareLegacyPdfAnnotations,
 } from "../../main/modules/database-replication/prepare-pdf-sources";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { ContentPluginRegistry } from "@tau/plugins/content";
 import { prepareReplicaFileSource } from "../../main/modules/database-replication/resource-source";

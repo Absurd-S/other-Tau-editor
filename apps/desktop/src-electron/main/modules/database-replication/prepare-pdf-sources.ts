@@ -5,7 +5,7 @@ import {
   resourceReferenceId,
   readSqlValue,
 } from "@tau/db-schema/replication";
-import { RecoveryRowStore } from "./recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { prepareReplicaFileSource, prepareReplicaBytes } from "./resource-source";
 import { open, readFile } from "node:fs/promises";
 import { constants, lstatSync, readFileSync, type BigIntStats } from "node:fs";

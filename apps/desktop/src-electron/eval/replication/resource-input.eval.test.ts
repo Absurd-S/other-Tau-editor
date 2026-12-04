@@ -2293,8 +2293,7 @@ it("表格实际编辑入口保全附件原字节，字段换型保留历史资�
 it("旧表格附件准备失败保留原SQL字节，重试保全原行且重复准备无新归档", async () => {
   const { prepareLegacyTableResources } =
     await import("../../main/modules/content-runtime/table-input");
-  const { RecoveryRowStore } =
-    await import("../../main/modules/database-replication/recovery-rows");
+  const { RecoveryRowStore } = await import("@tau/database-replication/recovery-rows");
   const directory = pathFor("table-group-upgrade"),
     db = new Database(join(directory, "main.db"));
   cleanup.push(() => {

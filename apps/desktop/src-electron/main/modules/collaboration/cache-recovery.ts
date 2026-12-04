@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import schema from "@tau/db-schema/schema/main/57_recovery_records.sql?raw";
 import rules from "@tau/db-schema/schema/collaboration-recovery.json";
 import identities from "@tau/db-schema/schema/collaboration-recovery-identities.sql?raw";
-import { RecoveryRowStore } from "../database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { quoteIdentifier } from "@tau/database-replication/catalog";
 import type { NativeScalar } from "../database-replication/driver";
 

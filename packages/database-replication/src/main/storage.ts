@@ -1,3 +1,4 @@
+import { taskRecurrenceProjection } from "./task-recurrence-projection";
 import { tableReplicaProjection } from "./table-projection";
 import { operationCountProjection } from "./operation-count-projection";
 import { whiteboardReplicaProjection } from "./whiteboard-projection";
@@ -11,6 +12,7 @@ import { createContentPublicationPolicy } from "./content-publication";
 import { chatSessionReplicaProjection } from "./chat-session-projection";
 
 export interface MainReplicaStoragePorts {
+  readonly taskDay?: () => string;
   readonly content?: ReplicaProjectorFactory;
   readonly readContentCheckpoint?: Parameters<typeof createContentPublicationPolicy>[0];
 }
@@ -29,6 +31,8 @@ export function mainReplicaStoreOptions(
     "chat-sessions": chatSessionReplicaProjection,
     operations: operationCountProjection,
     tables: tableReplicaProjection,
+    "task-recurrence": (database, profile) =>
+      taskRecurrenceProjection(database, profile, ports.taskDay),
   };
   const factories = types.map(type => {
     const factory = handlers[type];

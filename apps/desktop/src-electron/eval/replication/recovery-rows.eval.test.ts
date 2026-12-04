@@ -9,7 +9,7 @@ import {
   decodeRecoveryRecord,
 } from "@tau/db-schema/recovery";
 import { canonicalJson } from "@tau/db-schema/replication";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import type { ReplicaStore } from "@tau/database-replication/store";
 import { peer, policies, namespace } from "./fixture";
 

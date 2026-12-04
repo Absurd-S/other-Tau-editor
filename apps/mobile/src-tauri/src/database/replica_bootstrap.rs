@@ -144,7 +144,7 @@ pub(crate) fn commit(
     expected: &str,
     bytes: &[u8],
 ) -> Result<Option<String>, String> {
-    commit_with(db, configuration, expected, bytes, None, || Ok(()))
+    commit_with(db, configuration, expected, bytes, None, &[], || Ok(()))
 }
 
 pub(crate) fn commit_join(
@@ -154,7 +154,37 @@ pub(crate) fn commit_join(
     bytes: &[u8],
     join: &JoinBootstrap,
 ) -> Result<Option<String>, String> {
-    commit_with(db, configuration, expected, bytes, Some(join), || Ok(()))
+    commit_with(db, configuration, expected, bytes, Some(join), &[], || {
+        Ok(())
+    })
+}
+
+pub(crate) fn preparation_tables(kind: &str) -> Result<Vec<String>, String> {
+    let declarations: BTreeMap<String, Vec<String>> = serde_json::from_str(include_str!(
+        "../../../../../packages/db-schema/schema/main/replica-preparation.json"
+    ))
+    .map_err(|e| e.to_string())?;
+    declarations
+        .get(kind)
+        .cloned()
+        .ok_or_else(|| "REPLICA_PREPARATION_SCOPE: 未知首次准备类型".into())
+}
+
+pub(crate) fn commit_prepared(
+    db: &Connection,
+    configuration: &CaptureConfiguration,
+    expected: &str,
+    bytes: &[u8],
+    preparation: &str,
+) -> Result<Option<String>, String> {
+    let tables = preparation_tables(preparation)?;
+    if tables
+        .iter()
+        .any(|table| !configuration.tables.contains(table))
+    {
+        return Err("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留".into());
+    }
+    commit_with(db, configuration, expected, bytes, None, &tables, || Ok(()))
 }
 
 #[cfg(test)]
@@ -172,6 +202,7 @@ pub(crate) fn commit_join_for_validation(
         expected,
         bytes,
         Some(join),
+        &[],
         before_commit,
     )
 }
@@ -182,6 +213,7 @@ fn commit_with(
     expected: &str,
     bytes: &[u8],
     join: Option<&JoinBootstrap>,
+    prepared_tables: &[String],
     before_commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<String>, String> {
     if bytes.is_empty()
@@ -202,6 +234,7 @@ fn commit_with(
     if rows.is_empty()
         || rows.iter().any(|row| {
             !BASELINE_METADATA.contains(&row.table())
+                && !prepared_tables.iter().any(|table| table == row.table())
                 && !(join.is_some()
                     && configuration
                         .tables
@@ -344,7 +377,7 @@ mod tests {
         db.execute_batch("DROP TRIGGER rewrite_bootstrap").unwrap();
         let stamp = replica_commit::token(&db).unwrap();
         // 安装核验之后制造延迟外键失败，确保实际到达最终COMMIT。
-        let error = commit_with(&db, &configuration, &stamp, &bytes, None, || {
+        let error = commit_with(&db, &configuration, &stamp, &bytes, None, &[], || {
             db.execute("INSERT INTO commit_guard VALUES(1,999)", [])
                 .map_err(|e| e.to_string())?;
             Ok(())

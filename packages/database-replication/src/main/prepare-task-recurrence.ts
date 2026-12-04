@@ -1,7 +1,9 @@
+import preparationTables from "@tau/db-schema/schema/main/replica-preparation.json";
+import type { ReplicaBootstrapAccess } from "../bootstrap";
 import type Database from "better-sqlite3";
 import { canonicalJson } from "@tau/db-schema/replication";
-import { dateTime, localDate } from "../task-assistant/common";
-import { RecoveryRowStore, type RecoveryRowReference } from "./recovery-rows";
+import { dateTime, localDate } from "./task-time";
+import { RecoveryRowStore, type RecoveryRowReference } from "../recovery-rows";
 import { taskRecurrenceRuleColumns, taskRecurrenceRuleValues } from "./task-recurrence-projection";
 import { planLegacyTaskSchedules } from "./prepare-task-schedules";
 import {
@@ -138,28 +140,7 @@ export function prepareLegacyRecurrences(
             for (const row of mappingRows)
               save({ table: "todo_calendar_mapping", key: [row.id] }, reason);
           };
-          if (!item) {
-            if (
-              schedules.length ||
-              db.prepare("SELECT 1 FROM calendar_event WHERE todo_item_id=? LIMIT 1").get(id) ||
-              db
-                .prepare("SELECT 1 FROM todo_calendar_mapping WHERE todo_item_id=? LIMIT 1")
-                .get(id) ||
-              [...series].some(value =>
-                db
-                  .prepare("SELECT 1 FROM doc_task_calendar_link WHERE series_id=? LIMIT 1")
-                  .get(value)
-              )
-            )
-              refuse("孤立周期仍有日程引用，需要保留关联资料后再转换");
-            preserve("recurrence-missing-owner");
-            for (const row of completions)
-              db.prepare("DELETE FROM todo_recurrence_completion WHERE id=?").run(row.id);
-            db.prepare("DELETE FROM todo_occurrence_override WHERE todo_item_id=?").run(id);
-            db.prepare("DELETE FROM todo_recurrence_history WHERE todo_item_id=?").run(id);
-            db.prepare("DELETE FROM todo_recurrence WHERE todo_item_id=?").run(id);
-            return saved;
-          }
+          if (!item) refuse("孤立旧周期缺少原拥有者，原行保留并等待旧材料处置");
           if ([...history, ...overrides].some(row => row.todo_created_at !== item.create_time))
             refuse("周期历史属于另一个待办生命期，原资料保留");
           const segments = history.map(row => ({
@@ -204,7 +185,7 @@ export function prepareLegacyRecurrences(
                 effective: parsed.startDate,
                 rule: parsed,
               });
-            const active = segments.findLast(segment => segment.effective <= today),
+            const active = [...segments].reverse().find(segment => segment.effective <= today),
               selected = active?.rule
                 ? active
                 : segments.find(segment => segment.effective > today && segment.rule);
@@ -241,7 +222,7 @@ export function prepareLegacyRecurrences(
             )
               refuse("旧周期别名还有正文日程引用，需要证明归属后再转换");
           const seriesAt = (date: string) => {
-            const segment = segments.findLast(value => value.effective <= date);
+            const segment = [...segments].reverse().find(value => value.effective <= date);
             if (!segment?.rule) refuse("发生状态没有可证明的原规则归属，原资料保留");
             return segment.series;
           };
@@ -288,7 +269,7 @@ export function prepareLegacyRecurrences(
           const dates = new Set<string>();
           for (const row of completions) {
             const date = day(row.scheduled_date),
-              segment = segments.findLast(value => value.effective <= date);
+              segment = [...segments].reverse().find(value => value.effective <= date);
             if (dates.has(date)) refuse("同一原发生日期有多份完成记录，原资料保留");
             dates.add(date);
             if (row.skipped !== 0n && row.skipped !== 1n) refuse("旧跳过标记无效，原资料保留");
@@ -403,5 +384,26 @@ export function prepareLegacyRecurrences(
     prepared,
     recovered,
     unresolved,
+  };
+}
+
+export function taskRecurrenceBootstrapPreparation(
+  source: string
+): NonNullable<ReplicaBootstrapAccess["preparation"]> {
+  return {
+    kind: "task-recurrence",
+    tables: preparationTables["task-recurrence"],
+    run(driver) {
+      let after: bigint | undefined;
+      while (true) {
+        const page = prepareLegacyRecurrences(driver.db, { source, after });
+        if (page.unresolved.length)
+          throw new Error(
+            `REPLICA_LEGACY_MATERIAL: 周期待办 ${page.unresolved[0]!.todo}: ${page.unresolved[0]!.reason}`
+          );
+        if (!page.hasMore) break;
+        after = page.after;
+      }
+    },
   };
 }

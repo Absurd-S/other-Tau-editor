@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import FIRST_SQL from "@tau/db-schema/src/operation-subject/pending-first.sql?raw";
 import NEXT_SQL from "@tau/db-schema/src/operation-subject/pending-next.sql?raw";
 import PREPARE_SQL from "@tau/db-schema/src/operation-subject/prepare.sql?raw";
-import { RecoveryRowStore } from "./recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { recoverOperation } from "./operation-recovery";
 
 export interface OperationPreparationPage {

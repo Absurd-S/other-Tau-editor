@@ -1,11 +1,11 @@
 import type Database from "better-sqlite3";
 import { quoteIdentifier } from "@tau/database-replication/catalog";
-import { RecoveryRowStore } from "./recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import {
   TaskPreparationIssue,
   readPreparationRows,
   refuseTaskPreparation as refuse,
-} from "./task-preparation-values";
+} from "@tau/database-replication/main/task-preparation-values";
 
 export interface PomodoroCalendarPreparationOptions {
   readonly source: string;

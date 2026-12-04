@@ -9,9 +9,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
-import { prepareLegacyRecurrences } from "../../main/modules/database-replication/prepare-task-recurrence";
+import { prepareLegacyRecurrences } from "@tau/database-replication/main/prepare-task-recurrence";
 import { prepareOrphanRecurrenceCompletions } from "../../main/modules/database-replication/prepare-task-completions";
-import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { dateTime } from "../../main/modules/task-assistant/common";
 import {
   closeRecurrenceReplicas,
@@ -177,6 +177,7 @@ it.runIf(process.env.TAU_RECURRENCE_PREPARATION_STRESS === "1")(
       )
       .run();
     const originals = new Map<string, unknown[]>();
+    const orphanOriginals = new Set<string>();
     for (let at = 0; at < 60; at++) {
       const orphan = at >= 48,
         id = orphan ? 1000 + at : at + 1;
@@ -229,6 +230,8 @@ it.runIf(process.env.TAU_RECURRENCE_PREPARATION_STRESS === "1")(
                 .map(String)
                 .join("|")
             : String(row.id);
+        if (BigInt(String(row.todo_item_id ?? row.recurrence_id)) >= 1000n)
+          orphanOriginals.add(`${table}:${key}`);
         originals.set(
           `${table}:${key}`,
           Object.values(row).map(value => (typeof value === "bigint" ? String(value) : value))
@@ -268,7 +271,10 @@ it.runIf(process.env.TAU_RECURRENCE_PREPARATION_STRESS === "1")(
           preparationReopens++;
           continue;
         }
-        expect(batch.unresolved).toEqual([]);
+        for (const issue of batch.unresolved) {
+          expect(issue.todo).toBeGreaterThanOrEqual(1000n);
+          expect(issue.reason).toContain("原行保留");
+        }
         cursor = batch.after;
         pages++;
         if (!batch.hasMore) break;
@@ -282,7 +288,10 @@ it.runIf(process.env.TAU_RECURRENCE_PREPARATION_STRESS === "1")(
       cursor = undefined;
       for (;;) {
         const batch = prepare();
-        expect(batch.unresolved).toEqual([]);
+        for (const issue of batch.unresolved) {
+          expect(issue.todo).toBeGreaterThanOrEqual(1000n);
+          expect(issue.reason).toContain("原行保留");
+        }
         cursor = batch.after;
         if (!batch.hasMore) break;
       }
@@ -292,7 +301,21 @@ it.runIf(process.env.TAU_RECURRENCE_PREPARATION_STRESS === "1")(
         .prepare("SELECT id FROM recovery_records ORDER BY id")
         .pluck()
         .all() as string[];
-      expect(ids.length).toBe(originals.size);
+      expect(ids.length).toBe(originals.size - orphanOriginals.size);
+      for (const table of ["todo_recurrence", "todo_recurrence_completion"]) {
+        const owner = table === "todo_recurrence" ? "todo_item_id" : "recurrence_id";
+        for (const row of raw
+          .prepare(`SELECT * FROM ${table} WHERE ${owner}>=1000`)
+          .safeIntegers(true)
+          .all() as Record<string, unknown>[]) {
+          const key = `${table}:${row.id}`;
+          expect(
+            Object.values(row).map(value => (typeof value === "bigint" ? String(value) : value))
+          ).toEqual(originals.get(key));
+          orphanOriginals.delete(key);
+        }
+      }
+      expect([...orphanOriginals]).toEqual([]);
       for (const id of ids) {
         const read = archive.read(id),
           values = read.values.map(value =>
@@ -385,8 +408,13 @@ it.runIf(process.env.TAU_RECURRENCE_PREPARATION_STRESS === "1")(
         .all() as string[])
         archive.verify(id);
       expect(
-        replica.db.prepare("SELECT * FROM todo_recurrence WHERE todo_item_id>=1000").all()
-      ).toEqual([]);
+        replica.db
+          .prepare(
+            "SELECT todo_item_id FROM todo_recurrence WHERE todo_item_id>=1000 ORDER BY todo_item_id"
+          )
+          .pluck()
+          .all()
+      ).toEqual(replica === left ? Array.from({ length: 12 }, (_, at) => 1048 + at) : []);
       expect(replica.db.pragma("integrity_check", { simple: true })).toBe("ok");
       expect(replica.db.pragma("foreign_key_check")).toEqual([]);
     }
