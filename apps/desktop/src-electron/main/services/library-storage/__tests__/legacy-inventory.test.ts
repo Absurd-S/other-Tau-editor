@@ -20,6 +20,7 @@ import {
   prepareWhiteboardContract,
 } from "@tau/db-schema/content-contracts";
 import collaborationSql from "@tau/db-schema/schema/collaboration.sql?raw";
+import historyArchiveSql from "@tau/db-schema/schema/main/14_content_history_versions.sql?raw";
 import type { LibraryLocation } from "@/commands/contracts/library-storage";
 import { libraryDatabaseFiles } from "../database-files";
 import { LibraryRegistry } from "../registry";
@@ -87,7 +88,7 @@ const changeMain = (location: LibraryLocation, value: unknown) => {
 const stateFile = () => path.join(source, "local-content", "content.db");
 
 beforeEach(async () => {
-  root = await fs.mkdtemp(path.join(os.tmpdir(), "tau-library-legacy-"));
+  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tau-library-legacy-")));
   source = path.join(root, "app");
   await fs.mkdir(source);
   registry = new LibraryRegistry({
@@ -104,7 +105,7 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  expect(path.dirname(path.resolve(root))).toBe(path.resolve(os.tmpdir()));
+  expect(path.dirname(path.resolve(root))).toBe(await fs.realpath(os.tmpdir()));
   expect(path.basename(root)).toMatch(/^tau-library-legacy-/);
   await fs.rm(root, { recursive: true, force: true });
 });
@@ -1033,18 +1034,20 @@ describe("旧共享资源的按库引用闭包与保全", () => {
     const db = new Database(":memory:");
     try {
       db.exec(
-        "CREATE TABLE content_history_versions(document_id TEXT,sequence INTEGER,version_key TEXT,previous_key TEXT,checkpoint INTEGER,payload BLOB,payload_codec TEXT,retired INTEGER)"
+        "CREATE TABLE content_documents(document_id TEXT PRIMARY KEY,content_id INTEGER UNIQUE); INSERT INTO content_documents VALUES('doc',1)"
       );
+      db.exec(historyArchiveSql);
       const bytes = Buffer.from(Y.encodeStateAsUpdate(doc));
       const compressed = await compressHistoryPayload(bytes);
-      db.prepare("INSERT INTO content_history_versions VALUES('doc',0,'key',NULL,1,?,?,0)").run(
-        compressed ?? bytes,
-        compressed ? "gzip-v1" : "raw"
-      );
+      db.prepare(
+        `INSERT INTO content_history_versions(id,document_id,sequence,version_key,checkpoint,metadata,state,payload_codec) VALUES(json_array('doc','key'),'doc',0,'key',1,'{"kind":"baseline"}',?,?)`
+      ).run(compressed ?? bytes, compressed ? "gzip-v1" : "raw");
       const references = new LibraryResourceReferences();
       scanSqliteResourceReferences(db, references);
       expect(references.values.has("~/.editor/resources/archived.png")).toBe(true);
-      db.prepare("UPDATE content_history_versions SET payload=x'00',payload_codec='gzip-v1'").run();
+      db.prepare("UPDATE content_history_versions SET state=?,payload_codec='gzip-v1'").run(
+        Buffer.alloc(64)
+      );
       expect(() => scanSqliteResourceReferences(db, new LibraryResourceReferences())).toThrow(
         /HISTORY_PAYLOAD_INVALID/
       );

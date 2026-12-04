@@ -54,7 +54,6 @@ import { deriveSyncHero, readLastSyncTime, type SyncHeroState, type SyncTone } f
 import { PairLibrarySection } from "./PairLibrarySection";
 import { AutomaticSyncSection } from "./AutomaticSyncSection";
 import { useAutomaticSync } from "./useAutomaticSync";
-import { useMobilePlugins } from "../../../app/plugins/context";
 import { LargeFileConfirmSheet, type MobileLargeFileDecision } from "./LargeFileConfirmSheet";
 
 export type SyncCenterProps = {
