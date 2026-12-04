@@ -76,8 +76,9 @@ pub(super) fn write(conn: &mut Connection, plugin: &str, write: &Value) -> Resul
                 .ok_or("创建请求 ID 无效")
         })
         .transpose()?;
-    let tx = crate::database::capture::transaction_with_behavior(&conn, TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    let tx =
+        crate::database::capture::transaction_with_behavior(&conn, TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
     let mut changed = false;
     let result = if create {
         let hash = write["requestHash"]
@@ -89,7 +90,9 @@ pub(super) fn write(conn: &mut Connection, plugin: &str, write: &Value) -> Resul
             .transpose()?
             .flatten()
         {
-            if saved.entity != entity || saved.hash != hash {
+            if saved.entity != entity
+                || !receipts::matches(&saved, write.get("requestValue"), &hash)
+            {
                 return Err("同一创建请求 ID 不能更换参数或类型".into());
             }
             if !receipts::exists(&tx, &saved)? {
@@ -130,6 +133,7 @@ pub(super) fn write(conn: &mut Connection, plugin: &str, write: &Value) -> Resul
                         created,
                         operation: uuid::Uuid::new_v4().to_string(),
                         retired: false,
+                        input: write.get("requestValue").cloned(),
                     },
                 )?;
             }

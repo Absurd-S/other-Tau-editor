@@ -1218,12 +1218,17 @@ INSERT INTO plugin_create_receipts VALUES('p','a','h','todo',7,1,'op-a',0),('p',
 it("旧创建回执约束升级保留全部回执及退役状态，目录删除可永久退役请求", () => {
   db.exec(oldReceiptsSql);
   const before = db.prepare("SELECT * FROM plugin_create_receipts ORDER BY request_id").all();
+  const upgraded = before.map(row => ({
+    ...(row as object),
+    input_value: null,
+    input_contract: null,
+  }));
   ensureMainSchema(db);
   expect(db.prepare("SELECT * FROM plugin_create_receipts ORDER BY request_id").all()).toEqual(
-    before
+    upgraded
   );
   db.exec(
-    "INSERT INTO todo_group(id,title,create_time,update_time) VALUES(7,'目录',1,1);INSERT INTO plugin_create_receipts VALUES('p','c','h','todo-list',7,1,'op-c',0);DELETE FROM todo_group WHERE id=7"
+    "INSERT INTO todo_group(id,title,create_time,update_time) VALUES(7,'目录',1,1);INSERT INTO plugin_create_receipts(plugin_id,request_id,input_hash,entity,entity_id,created_at,operation_id,retired) VALUES('p','c','h','todo-list',7,1,'op-c',0);DELETE FROM todo_group WHERE id=7"
   );
   expect(
     db.prepare("SELECT retired FROM plugin_create_receipts WHERE request_id='c'").get()
@@ -1235,7 +1240,7 @@ it("旧创建回执约束升级保留全部回执及退役状态，目录删除�
         "SELECT * FROM plugin_create_receipts WHERE request_id IN ('a','b') ORDER BY request_id"
       )
       .all()
-  ).toEqual(before);
+  ).toEqual(upgraded);
 });
 it("回执升级后续初始化失败会恢复原约束与原数据", () => {
   db.exec(oldReceiptsSql);

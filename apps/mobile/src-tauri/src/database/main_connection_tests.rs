@@ -124,7 +124,7 @@ fn plugin_flashcard_creation_through_raw_business_helper_captures_or_rolls_back_
     assert!(flashcard::plugin_call(
         &mut db,
         "createCard",
-        json!({"deckId":id,"type":"qa","prompt":[],"detail":[]})
+        json!({"deckId":id,"type":"qa","prompt":[],"promptContracts":{},"detail":[],"detailContracts":{}})
     )
     .unwrap_err()
     .contains("main capture fault"));
@@ -134,7 +134,7 @@ fn plugin_flashcard_creation_through_raw_business_helper_captures_or_rolls_back_
     let card = flashcard::plugin_call(
         &mut db,
         "createCard",
-        json!({"deckId":id,"type":"qa","prompt":[],"detail":[]}),
+        json!({"deckId":id,"type":"qa","prompt":[],"promptContracts":{},"detail":[],"detailContracts":{}}),
     )
     .unwrap();
     assert_eq!(card["deckId"].as_i64(), Some(id));

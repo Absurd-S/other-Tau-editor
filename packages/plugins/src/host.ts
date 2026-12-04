@@ -400,6 +400,7 @@ export type DirectoryWrite =
       input: TodoListInput | CalendarDirectoryInput;
       requestId?: string;
       requestHash?: string;
+      requestValue?: unknown;
     }
   | {
       entity: DirectoryEntity;
@@ -514,7 +515,13 @@ export type DeletableEntity = DataEntity;
 export type CreatableEntity = "card" | "article" | "whiteboard" | "project";
 
 export type TodoWrite =
-  | { action: "create"; input: PluginTodoInput; requestId?: string; requestHash?: string }
+  | {
+      action: "create";
+      input: PluginTodoInput;
+      requestId?: string;
+      requestHash?: string;
+      requestValue?: unknown;
+    }
   | {
       action: "update";
       id: string;
@@ -541,7 +548,13 @@ export type TodoRecurrenceWrite =
 
 export type CalendarWrite =
   | { action: "notes"; id: string; expectedRevision: string }
-  | { action: "create"; input: PluginCalendarInput; requestId?: string; requestHash?: string }
+  | {
+      action: "create";
+      input: PluginCalendarInput;
+      requestId?: string;
+      requestHash?: string;
+      requestValue?: unknown;
+    }
   | { action: "update"; id: string; patch: PluginCalendarPatch; expectedRevision: string }
   | { action: "delete"; id: string; expectedRevision: string };
 
@@ -2344,7 +2357,7 @@ export class PluginHost {
           await spec.write({
             action: "create",
             input: value,
-            ...(requestId === undefined ? {} : { requestId, requestHash }),
+            ...(requestId === undefined ? {} : { requestId, requestHash, requestValue: value }),
           } as W)
         );
       },
@@ -3500,7 +3513,7 @@ export class PluginHost {
               entity,
               action: "create",
               input: value,
-              ...(requestId === undefined ? {} : { requestId, requestHash }),
+              ...(requestId === undefined ? {} : { requestId, requestHash, requestValue: value }),
             })
           );
         },

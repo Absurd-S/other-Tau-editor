@@ -228,6 +228,13 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
       )
         db.exec("ALTER TABLE todo_note_link ADD COLUMN document_task_origin TEXT");
       for (const [table, additions] of [
+        [
+          "plugin_create_receipts",
+          [
+            ["input_value", "TEXT"],
+            ["input_contract", "TEXT"],
+          ],
+        ],
         ["plugin_records", [["storage_contract", "TEXT"]]],
         ["plugin_entities", [["storage_contract", "TEXT"]]],
         [

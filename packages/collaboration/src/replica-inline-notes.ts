@@ -37,7 +37,7 @@ const digest = (value: string) =>
   ).join("");
 
 /** 笔记的节点与契约属于同一版本，引用只按已核验的节点声明解释。 */
-function documentReferences(value: unknown): ValueReference[] {
+export function documentReferences(value: unknown): ValueReference[] {
   const document = readObject(value),
     contracts = validateContentContractsWithDigest(document.contracts, digest),
     references: ValueReference[] = [];

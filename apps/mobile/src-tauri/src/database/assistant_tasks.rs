@@ -3,6 +3,33 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use tauri::AppHandle;
 
+pub(crate) fn execution_origin(conn: &Connection) -> Result<String, String> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='assistant_execution_origin'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    if let Some(origin) = existing {
+        if origin.is_empty()
+            || origin.starts_with("legacy:")
+            || origin.chars().any(char::is_control)
+        {
+            return Err("助理执行来源无效，原材料保留".into());
+        }
+        return Ok(origin);
+    }
+    let origin = uuid::Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO schema_meta(key,value,updated_at) VALUES('assistant_execution_origin',?1,?2)",
+        params![origin, super::common::now_millis()],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(origin)
+}
+
 pub(crate) fn recurrence_state(conn: &Connection, todo_id: i64) -> Result<Value, String> {
     let mut segments = Vec::new();
     let mut statement = conn.prepare("SELECT h.series_id,h.effective_date,h.rule_json FROM todo_recurrence_history h JOIN todo_item t ON t.id=h.todo_item_id AND t.create_time=h.todo_created_at WHERE t.id=?1 ORDER BY h.effective_date").map_err(|e|e.to_string())?;

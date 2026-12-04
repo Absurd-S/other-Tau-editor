@@ -2498,24 +2498,30 @@ CREATE TABLE IF NOT EXISTS plugin_create_receipts (
   created_at INTEGER NOT NULL,
   operation_id TEXT NOT NULL,
   retired INTEGER NOT NULL DEFAULT 0,
+  input_value TEXT,
+  input_contract TEXT,
   PRIMARY KEY(plugin_id, request_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_plugin_create_target ON plugin_create_receipts(entity, entity_id, created_at);
 CREATE TRIGGER IF NOT EXISTS trg_plugin_create_todo_delete
-AFTER DELETE ON todo_item BEGIN
+AFTER DELETE ON todo_item
+WHEN COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0 BEGIN
   UPDATE plugin_create_receipts SET retired=1 WHERE entity='todo' AND entity_id=OLD.id AND created_at=OLD.create_time;
 END;
 CREATE TRIGGER IF NOT EXISTS trg_plugin_create_event_delete
-AFTER DELETE ON calendar_event BEGIN
+AFTER DELETE ON calendar_event_records
+WHEN COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0 BEGIN
   UPDATE plugin_create_receipts SET retired=1 WHERE entity='event' AND entity_id=OLD.id AND created_at=OLD.create_time;
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_plugin_create_todo_list_delete
-AFTER DELETE ON todo_group BEGIN
+AFTER DELETE ON todo_group
+WHEN COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0 BEGIN
   UPDATE plugin_create_receipts SET retired=1 WHERE entity='todo-list' AND entity_id=OLD.id AND created_at=OLD.create_time;
 END;
 CREATE TRIGGER IF NOT EXISTS trg_plugin_create_calendar_delete
-AFTER DELETE ON calendar BEGIN
+AFTER DELETE ON calendar
+WHEN COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0 BEGIN
   UPDATE plugin_create_receipts SET retired=1 WHERE entity='calendar' AND entity_id=OLD.id AND created_at=OLD.create_time;
 END;
 

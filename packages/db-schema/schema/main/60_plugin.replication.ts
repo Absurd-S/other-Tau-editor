@@ -1,5 +1,5 @@
 import type { MainReplicationDeclarations } from "../../main-replication";
-import { PLUGIN_REFERENCE_TABLES } from "../../plugin-storage";
+import { PLUGIN_REFERENCE_TABLES, pluginCreateTargets } from "../../plugin-storage";
 import type { TablePolicy } from "../../replication";
 
 const pluginReferences = [...new Set(Object.values(PLUGIN_REFERENCE_TABLES))].map(targetTable => ({
@@ -52,6 +52,43 @@ export const pluginLinkReplicationPolicy = {
   ],
 } satisfies TablePolicy;
 
+export const pluginCreateReceiptReplicationPolicy = {
+  identity: "natural",
+  references: [
+    {
+      columns: ["entity_id"],
+      targetTable: "todo_item",
+      targetColumns: ["id"],
+      discriminator: "entity",
+      variants: pluginCreateTargets,
+      required: false,
+    },
+  ],
+  atomicGroups: [
+    [
+      "input_hash",
+      "entity",
+      "entity_id",
+      "created_at",
+      "operation_id",
+      "input_value",
+      "input_contract",
+    ],
+  ],
+  codecGroups: [
+    {
+      columns: ["input_value", "input_contract"],
+      codec: "plugin-create-input@1",
+      references: [
+        ...pluginReferences,
+        { targetTable: "entity_identities", required: false },
+        { targetTable: "resource_blobs", required: true },
+      ],
+    },
+  ],
+  codecs: { retired: "plugin-create-retirement@1" },
+} satisfies TablePolicy;
+
 export default {
   plugin_kv: {
     policy: { identity: "natural", atomicGroups: [["value", "update_time"]] },
@@ -73,5 +110,7 @@ export default {
     policy: pluginLinkReplicationPolicy,
   },
   plugin_operations: { pending: ["撤销载荷中的稳定引用与本机执行状态尚未分型"] },
-  plugin_create_receipts: { pending: ["跨端请求身份与目标生命期回执尚未装配"] },
+  plugin_create_receipts: {
+    policy: pluginCreateReceiptReplicationPolicy,
+  },
 } satisfies MainReplicationDeclarations;

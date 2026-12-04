@@ -271,22 +271,16 @@ pub(super) fn replay(
     let Some(saved) = super::plugin_create_receipts::read(conn, plugin, key)? else {
         return Ok(None);
     };
-    let (hash, entity, id, created, retired) = (
-        saved.hash,
-        saved.entity,
-        saved.id,
-        saved.created,
-        saved.retired,
-    );
-    if !matches!(entity.as_str(), "todo" | "event") {
-        return Err("同一创建请求 ID 不能更换类型".into());
-    }
     let digest = write["requestHash"]
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| snapshots::digest(&write["input"]));
-    if hash != digest {
+    if !super::plugin_create_receipts::matches(&saved, write.get("requestValue"), &digest) {
         return Err("同一创建请求 ID 不能更换参数".into());
+    }
+    let (entity, id, created, retired) = (saved.entity, saved.id, saved.created, saved.retired);
+    if !matches!(entity.as_str(), "todo" | "event") {
+        return Err("同一创建请求 ID 不能更换类型".into());
     }
     if retired {
         return Err("原创建结果已删除或撤销，请使用新的创建请求 ID".into());
@@ -343,6 +337,7 @@ pub(super) fn save_receipt(
             created,
             operation: uuid::Uuid::new_v4().to_string(),
             retired: false,
+            input: write.get("requestValue").cloned(),
         },
     )?;
     Ok(())

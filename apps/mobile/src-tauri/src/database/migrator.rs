@@ -200,14 +200,25 @@ fn upgrade_create_receipts(conn: &Connection) -> Result<(), String> {
         body
     ))
     .map_err(|e| e.to_string())?;
-    conn.execute_batch(
-        "INSERT INTO plugin_create_receipts_upgrade SELECT * FROM plugin_create_receipts;
+    let columns = conn
+        .prepare("PRAGMA table_info(plugin_create_receipts)")
+        .map_err(|e| e.to_string())?
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|name| format!("\"{}\"", name.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(",");
+    conn.execute_batch(&format!(
+        "INSERT INTO plugin_create_receipts_upgrade({columns}) SELECT {columns} FROM plugin_create_receipts;
       DROP TRIGGER IF EXISTS trg_plugin_create_todo_delete;
       DROP TRIGGER IF EXISTS trg_plugin_create_event_delete;
       DROP TRIGGER IF EXISTS trg_plugin_create_todo_list_delete;
       DROP TRIGGER IF EXISTS trg_plugin_create_calendar_delete;
       DROP TABLE plugin_create_receipts;
-      ALTER TABLE plugin_create_receipts_upgrade RENAME TO plugin_create_receipts;",
+      ALTER TABLE plugin_create_receipts_upgrade RENAME TO plugin_create_receipts;"),
     )
     .map_err(|e| e.to_string())
 }
@@ -517,6 +528,10 @@ fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> R
                 .map_err(|e| e.to_string())?;
         }
         for (table, additions) in [
+            (
+                "plugin_create_receipts",
+                vec![("input_value", "TEXT"), ("input_contract", "TEXT")],
+            ),
             ("plugin_records", vec![("storage_contract", "TEXT")]),
             ("plugin_entities", vec![("storage_contract", "TEXT")]),
             (

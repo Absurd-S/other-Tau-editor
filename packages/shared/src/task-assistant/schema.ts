@@ -93,6 +93,7 @@ const schedule = object(
   ["start", "end", "allDay"]
 );
 const request = {
+  requestValue: { type: "object", additionalProperties: true },
   requestHash: { type: "string", maxLength: 64 },
   requestId: { ...text, maxLength: 128, description: "本项稳定请求 ID；重试必须复用。" },
 };

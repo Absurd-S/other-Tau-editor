@@ -1,4 +1,5 @@
 import { writePluginDirectory } from "../plugin-directories";
+import { readObject } from "@tau/db-schema/replication";
 import type { DirectoryWrite } from "@tau/plugins/host";
 import { writeAsPlugin } from "../domain-event-origin";
 import {
@@ -333,12 +334,18 @@ class TaskAssistantModule {
             ? conversationKey.slice(7)
             : undefined;
           const replay =
-            owner && (name === "create_calendar_event" || name === "create_todo")
+            owner &&
+            (name === "create_calendar_event" || name === "create_todo") &&
+            !["description", "notes"].some(field => {
+              const body = item.requestValue && readObject(item.requestValue)[field];
+              return body && typeof body === "object" && "nodes" in body;
+            })
               ? replayPluginCreate(
                   db,
                   owner,
                   item.requestId,
-                  item.requestHash ?? revision({ name, input: item })
+                  item.requestHash ?? revision({ name, input: item }),
+                  item.requestValue
                 )
               : null;
           if (replay) return replay;

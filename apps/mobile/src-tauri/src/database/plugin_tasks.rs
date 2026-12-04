@@ -2944,7 +2944,7 @@ mod relation_tests {
     fn create_receipts_survive_operation_cleanup_are_plugin_scoped_and_do_not_revive_deleted_results(
     ) {
         let mut db = database();
-        let write = json!({"action":"create","requestId":"stable","input":{"title":"防重","dueAt":"2026-11-25"}});
+        let write = json!({"action":"create","requestId":"stable","requestHash":"source-hash","requestValue":{"title":"防重","dueAt":"2026-11-25"},"input":{"title":"防重","dueAt":"2026-11-25"}});
         let first = write_todo(&mut db, "one", &write, ZONE, &HolidayDays::new()).unwrap();
         let other = write_todo(&mut db, "two", &write, ZONE, &HolidayDays::new()).unwrap();
         assert_ne!(first["id"], other["id"]);
@@ -2954,8 +2954,15 @@ mod relation_tests {
             first["id"],
             write_todo(&mut db, "one", &write, ZONE, &HolidayDays::new()).unwrap()["id"]
         );
+        let mut reencoded = write.clone();
+        reencoded["requestHash"] = json!("receiver-hash");
+        assert_eq!(
+            first["id"],
+            write_todo(&mut db, "one", &reencoded, ZONE, &HolidayDays::new()).unwrap()["id"]
+        );
         let mut different = write.clone();
         different["input"]["title"] = json!("不同参数");
+        different["requestValue"]["title"] = json!("不同参数");
         assert!(write_todo(&mut db, "one", &different, ZONE, &HolidayDays::new()).is_err());
         write_todo(
             &mut db,

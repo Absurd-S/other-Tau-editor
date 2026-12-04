@@ -10,7 +10,10 @@ export { whiteboardReplicaCodec, whiteboardDocumentReplicaCodec } from "./src/re
 export { tableReferenceReplicaCodec, tableModelReplicaCodec } from "./src/replica-table";
 export { createHistoryResourceAdmission } from "./src/replica-history-resources";
 
-export { inlineDocumentFieldsReplicaCodec } from "./src/replica-inline-notes";
+export {
+  inlineDocumentFieldsReplicaCodec,
+  documentReferences as inlineDocumentReferences,
+} from "./src/replica-inline-notes";
 
 export { createResourceSourceCodec } from "./src/replica-resource-source";
 export { pluginValueReplicaCodec, pluginTargetReplicaCodec } from "./src/replica-plugin-value";

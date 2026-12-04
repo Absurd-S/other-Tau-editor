@@ -11,6 +11,7 @@ import CalendarTable from "./tables/calendar";
 import PluginCreateReceiptTable from "./tables/plugin-create-receipts";
 import { readDirectory } from "./task-assistant/catalog";
 import { revision } from "./task-assistant/common";
+import { matchesPluginCreateInput, pluginCreateInputStorage } from "@tau/db-schema/plugin-storage";
 
 function requireDirectory(db: Database.Database, entity: "todo-list" | "calendar", id: number) {
   const item = readDirectory(db, entity, id);
@@ -41,7 +42,15 @@ export function writePluginDirectory(db: Database.Database, plugin: string, writ
           ? PluginCreateReceiptTable.read(db, plugin, write.requestId)
           : undefined;
         if (receipt) {
-          if (receipt.entity !== write.entity || receipt.input_hash !== hash)
+          if (
+            receipt.entity !== write.entity ||
+            !matchesPluginCreateInput(
+              receipt.input_value,
+              write.requestValue,
+              receipt.input_hash,
+              hash
+            )
+          )
             throw new Error("同一创建请求 ID 不能更换参数或类型");
           if (!PluginCreateReceiptTable.exists(db, receipt))
             throw new Error("原创建结果已删除或撤销，请使用新的创建请求 ID");
@@ -68,6 +77,7 @@ export function writePluginDirectory(db: Database.Database, plugin: string, writ
             entity_id: id,
             created_at: raw.createTime,
             operation_id: randomUUID(),
+            ...pluginCreateInputStorage(write.entity, write.requestValue),
           });
         return requireDirectory(db, write.entity, id);
       }

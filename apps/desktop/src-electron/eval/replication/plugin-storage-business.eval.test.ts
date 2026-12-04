@@ -3,7 +3,10 @@ import { afterEach, expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 import { canonicalJson } from "@tau/db-schema/replication";
-import { readPluginStorageDeclaration } from "@tau/db-schema/plugin-storage";
+import {
+  pluginCreateInputStorage,
+  readPluginStorageDeclaration,
+} from "@tau/db-schema/plugin-storage";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
@@ -22,10 +25,16 @@ import PluginRecordTable from "../../main/modules/tables/plugin-records";
 import PluginLinkTable from "../../main/modules/tables/plugin-links";
 import PluginRefsTable from "../../main/modules/tables/plugin-refs";
 import CardTable from "../../main/modules/tables/card";
+import CalendarTable from "../../main/modules/tables/calendar";
+import CalendarEventTable from "../../main/modules/tables/calendar-event";
+import PluginCreateReceiptTable from "../../main/modules/tables/plugin-create-receipts";
+import { writePluginDirectory } from "../../main/modules/plugin-directories";
+import { replayPluginCreate } from "../../main/modules/task-assistant/create-receipts";
 import { exchange } from "./fixture";
 import {
   peer,
   ordinary,
+  createBody,
   establishCreatedBody,
   closeTableReferencePeers,
   assertHealthy,
@@ -35,6 +44,144 @@ const caches: CollaborationLocalStore[] = [];
 afterEach(async () => {
   for (const cache of caches.splice(0)) cache.db.close();
   await closeTableReferencePeers();
+});
+
+it("跨端创建回执沿目标出生映射，日程投影刷新不退役，真正删除后重试不会重建", async () => {
+  const extra = {
+    plugin_entities: pluginEntityReplicationPolicy,
+    plugin_records: pluginRecordReplicationPolicy,
+    plugin_links: pluginLinkReplicationPolicy,
+  };
+  const left = await peer("receipt-left", undefined, ":memory:", { fail: false }, false, extra);
+  const right = await peer(
+    "receipt-right",
+    left.checkpoint(),
+    ":memory:",
+    { fail: false },
+    false,
+    extra
+  );
+  const a = ordinary(managedReplicaDatabase(left)),
+    b = ordinary(managedReplicaDatabase(right));
+  const plugin = "declared-values",
+    request = {
+      entity: "calendar",
+      action: "create",
+      requestId: "one-calendar",
+      input: { title: "同一个日历", color: "blue" },
+    } as const;
+  writePluginDirectory(b, plugin, {
+    ...request,
+    requestId: "another-calendar",
+    input: { title: "本机已有日历", color: "blue" },
+  });
+  const created = writePluginDirectory(a, plugin, request);
+  const event = CalendarEventTable.createEvent(a, {
+    calendarId: Number(created.id),
+    title: "原日程",
+    detailContentId: 0,
+    startDate: Date.UTC(2026, 11, 4),
+    endDate: Date.UTC(2026, 11, 5),
+    startTime: null,
+    endTime: null,
+    color: null,
+    allDay: true,
+  });
+  CardTable.buildCardFromContent(b, await createBody(right, "接收端既有正文"));
+  const copied = await createBody(left, "复制正文的请求来源");
+  CardTable.buildCardFromContent(a, copied);
+  const cache = new CollaborationLocalStore(
+    resolve("../../output/replica-business/plugin-storage-contract", randomUUID())
+  );
+  caches.push(cache);
+  for (const db of [a, b])
+    for (const row of db
+      .prepare(
+        "SELECT content_id,document_id,state_hash FROM content_documents JOIN content_document_states USING(content_id)"
+      )
+      .all() as { content_id: number; document_id: string; state_hash: string }[]) {
+      captureLibraryHistory(db, cache, row.document_id, false, undefined, {
+        contentId: row.content_id,
+        stateHash: row.state_hash,
+      });
+      expect(new HistoryResourceSets(db).prepare(row.document_id)).toBe(true);
+    }
+  const copiedBorn = (
+    a.prepare("SELECT create_time FROM contents WHERE id=?").get(copied) as { create_time: number }
+  ).create_time;
+  const requestValue = {
+    calendarId: created.id,
+    title: "原日程",
+    start: "2026-12-04",
+    end: "2026-12-05",
+    notes: { copyOf: `${copied}:${copiedBorn}` },
+  };
+  PluginCreateReceiptTable.save(a, plugin, "one-event", {
+    input_hash: "original-input",
+    entity: "event",
+    entity_id: event.id,
+    created_at: event.createTime,
+    operation_id: "source-operation",
+    ...pluginCreateInputStorage("event", requestValue),
+  });
+  left.reconcile();
+  right.reconcile();
+  await exchange(left, right, true);
+  await exchange(right, left, true);
+  expect(right.outcomes().filter(outcome => outcome.status !== "applied")).toEqual([]);
+  const replay = writePluginDirectory(b, plugin, request);
+  expect(replay.id).not.toBe(created.id);
+  expect(replay.title).toBe(created.title);
+  expect(() =>
+    writePluginDirectory(b, plugin, {
+      ...request,
+      input: { ...request.input, title: "另一组参数" },
+    })
+  ).toThrow("不能更换参数");
+  const receipt = PluginCreateReceiptTable.read(b, plugin, "one-event")!;
+  const receiverBody = (
+    b.prepare("SELECT id FROM contents WHERE create_time=?").all(copiedBorn) as { id: number }[]
+  ).find(row => row.id !== copied)?.id;
+  expect(receiverBody).toBeGreaterThan(0);
+  const receiverInput = {
+    ...requestValue,
+    calendarId: replay.id,
+    notes: { copyOf: `${receiverBody}:${copiedBorn}` },
+  };
+  expect(JSON.parse(receipt.input_value!).input).toEqual(receiverInput);
+  expect(
+    replayPluginCreate(b, plugin, "one-event", "different-local-id-hash", receiverInput)?.status
+  ).toBe("succeeded");
+  expect(() =>
+    replayPluginCreate(b, plugin, "one-event", "different-local-id-hash", {
+      ...receiverInput,
+      title: "真的修改参数",
+    })
+  ).toThrow("不能更换参数");
+  expect(PluginCreateReceiptTable.exists(b, receipt)).toBe(true);
+  const frames = right.frames().length;
+  writePluginDirectory(b, plugin, request);
+  right.reconcile();
+  expect(right.frames()).toHaveLength(frames);
+  CalendarEventTable.updateEvent(a, { ...event, title: "修改日程" });
+  left.reconcile();
+  await exchange(left, right, true);
+  const updated = PluginCreateReceiptTable.read(b, plugin, "one-event")!;
+  expect(updated.retired).toBe(0);
+  expect(PluginCreateReceiptTable.exists(b, updated)).toBe(true);
+  expect(CalendarEventTable.getEventById(b, updated.entity_id).title).toBe("修改日程");
+  CalendarEventTable.deleteEvent(a, event.id);
+  left.reconcile();
+  await exchange(left, right, true);
+  expect(PluginCreateReceiptTable.read(b, plugin, "one-event")?.retired).toBe(1);
+  expect(
+    PluginCreateReceiptTable.exists(b, PluginCreateReceiptTable.read(b, plugin, "one-event")!)
+  ).toBe(false);
+  CalendarTable.deleteCalendar(a, Number(created.id));
+  left.reconcile();
+  await exchange(left, right, true);
+  expect(() => writePluginDirectory(b, plugin, request)).toThrow("原创建结果已删除");
+  for (const store of [left, right]) assertHealthy(store);
 });
 
 it("声明资料在同号碰撞、离线整值竞争和重复投递后保留正文、类型化关系与未变事实", async () => {

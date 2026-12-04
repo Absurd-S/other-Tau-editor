@@ -3,6 +3,7 @@ import { sqlValue, type TablePolicy } from "../../replication";
 
 export const calendarEventRecordPolicy: TablePolicy = {
   allocator: "calendar_event",
+  triggerRoles: { trg_plugin_create_event_delete: "fact" },
   references: [
     { columns: ["calendar_id"], targetTable: "calendar", targetColumns: ["id"] },
     { columns: ["todo_item_id"], targetTable: "todo_item", targetColumns: ["id"] },

@@ -552,6 +552,7 @@ export function createDesktopData(databaseName: string): DesktopDataAdapter {
             : {
                 requestId: await createRequestId(context.pluginId, write.requestId),
                 requestHash: write.requestHash,
+                requestValue: write.requestValue,
               }),
           ...(write.input.listId === undefined ? {} : { groupId: requireId(write.input.listId) }),
           ...(write.input.reminders === undefined
@@ -631,6 +632,7 @@ export function createDesktopData(databaseName: string): DesktopDataAdapter {
               : {
                   requestId: await createRequestId(context.pluginId, write.requestId),
                   requestHash: write.requestHash,
+                  requestValue: write.requestValue,
                 }),
             ...(reminders === undefined ? {} : { reminderOffsets: offsets(reminders) }),
             ...(notes === undefined ? {} : { notes: toContentSource(notes) }),

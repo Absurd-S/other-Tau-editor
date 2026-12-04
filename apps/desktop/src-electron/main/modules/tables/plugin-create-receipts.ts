@@ -8,6 +8,8 @@ export interface CreateReceipt {
   created_at: number;
   operation_id: string;
   retired: number;
+  input_value?: string | null;
+  input_contract?: string | null;
 }
 const tables: Record<CreateEntity, string> = {
   todo: "todo_item",
@@ -36,7 +38,7 @@ export default class PluginCreateReceiptTable {
     receipt: Omit<CreateReceipt, "retired">
   ): void {
     db.prepare(
-      "INSERT INTO plugin_create_receipts(plugin_id,request_id,input_hash,entity,entity_id,created_at,operation_id) VALUES(?,?,?,?,?,?,?)"
+      "INSERT INTO plugin_create_receipts(plugin_id,request_id,input_hash,entity,entity_id,created_at,operation_id,input_value,input_contract) VALUES(?,?,?,?,?,?,?,?,?)"
     ).run(
       plugin,
       key,
@@ -44,7 +46,9 @@ export default class PluginCreateReceiptTable {
       receipt.entity,
       receipt.entity_id,
       receipt.created_at,
-      receipt.operation_id
+      receipt.operation_id,
+      receipt.input_value ?? null,
+      receipt.input_contract ?? null
     );
   }
 }

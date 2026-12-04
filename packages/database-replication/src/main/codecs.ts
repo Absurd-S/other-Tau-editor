@@ -7,6 +7,8 @@ import {
   pluginTargetReplicaCodec,
 } from "@tau/collaboration/replication";
 import { readTaskRecurrenceRule } from "@tau/shared/task-assistant";
+import { pluginCreateTargets } from "@tau/db-schema/plugin-storage";
+import { pluginCreateInputCodec } from "./plugin-create-input";
 import {
   canonicalJson,
   resourceReferenceId,
@@ -75,6 +77,35 @@ const taskScheduleCodec: ReplicaValueCodec = {
 
 export const mainReplicaCodecs: ReplicaCodecs = {
   ...standardReplicaCodecs,
+  "plugin-create-input@1": pluginCreateInputCodec,
+  "plugin-create-retirement@1": {
+    ...standardReplicaCodecs["max-integer@1"],
+    rowValidation: {
+      reads: Object.values(pluginCreateTargets),
+      cacheable: true,
+      validate(row, read) {
+        const kind = row.entity,
+          id = row.entity_id,
+          born = row.created_at,
+          retired = row.retired;
+        if (
+          kind?.kind !== "text" ||
+          !Object.hasOwn(pluginCreateTargets, kind.value) ||
+          id?.kind !== "integer" ||
+          born?.kind !== "integer" ||
+          retired?.kind !== "integer" ||
+          !["0", "1"].includes(retired.value)
+        )
+          throw new Error("插件创建回执的目标或退役状态无效");
+        if (retired.value === "1") return;
+        const target = read(pluginCreateTargets[kind.value as keyof typeof pluginCreateTargets], [
+          id,
+        ]);
+        if (!target || canonicalJson(target.create_time) !== canonicalJson(born))
+          throw new Error("插件创建回执缺少原目标出生依据，原记录保留");
+      },
+    },
+  },
   "plugin-record-value@1": pluginValueReplicaCodec(
     ["plugin_id", "collection", "data", "create_time", "update_time", "storage_contract"],
     2,

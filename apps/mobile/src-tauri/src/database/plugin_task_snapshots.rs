@@ -308,7 +308,8 @@ pub(super) fn record_mutation(
     }
     let before_state = json!({"rows":before,"mobileTaskDependencies":task_dependencies});
     let after_state = json!({"rows":after});
-    conn.execute("INSERT INTO task_assistant_operation(id,batch_id,request_id,tool_name,request_hash,request_json,conversation_key,status,phase,before_json,after_json,create_time,update_time,undo_until) VALUES(?1,?1,?1,?2,?3,'{}',?4,'succeeded','completed',?5,?6,?7,?7,?8)",params![operation,tool,digest(before),format!("plugin:{plugin}"),before_state.to_string(),after_state.to_string(),now,now+RETENTION]).map_err(sql_error)?;
+    let origin = super::assistant_tasks::execution_origin(conn)?;
+    conn.execute("INSERT INTO task_assistant_operation(id,batch_id,request_id,tool_name,request_hash,request_json,conversation_key,status,phase,before_json,after_json,create_time,update_time,undo_until,execution_origin) VALUES(?1,?1,?1,?2,?3,'{}',?4,'succeeded','completed',?5,?6,?7,?7,?8,?9)",params![operation,tool,digest(before),format!("plugin:{plugin}"),before_state.to_string(),after_state.to_string(),now,now+RETENTION,origin]).map_err(sql_error)?;
     conn.execute("INSERT INTO plugin_operations(plugin_id,action,entity,entity_id,title,payload,create_time) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![plugin,if tool.starts_with("delete_"){"delete"}else{"update"},entity,identity,title,json!({"operationId":operation}).to_string(),now]).map_err(sql_error)?;
     Ok(())
 }
@@ -341,6 +342,16 @@ pub(super) fn release_pins(conn: &Connection, operation: &str) -> Result<(), Str
     Ok(())
 }
 pub(super) fn restore(conn: &Connection, operation: &str) -> Result<(), String> {
+    let origin: String = conn
+        .query_row(
+            "SELECT execution_origin FROM task_assistant_operation WHERE id=?1",
+            [operation],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if origin != super::assistant_tasks::execution_origin(conn)? {
+        return Err("该操作属于另一设备或缺少来源依据，仅保留历史，不执行恢复".into());
+    }
     let (before,after,status,until):(String,String,String,i64)=conn.query_row("SELECT before_json,after_json,status,undo_until FROM task_assistant_operation WHERE id=?1",[operation],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(sql_error)?;
     if status != "succeeded" || until < common::now_millis() {
         return Err("操作已恢复或超过七天".into());
@@ -604,6 +615,82 @@ pub(super) fn restore(conn: &Connection, operation: &str) -> Result<(), String> 
     common::write_operation(conn, "todo", "update", 0, common::now_millis())?;
     common::write_operation(conn, "calendar_event", "update", 0, common::now_millis())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_plugin_history_keeps_origin_and_foreign_history_cannot_restore_local_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::super::migrator::ensure_main_schema(&conn).unwrap();
+        conn.execute_batch("INSERT INTO todo_group(id,title,create_time,update_time)VALUES(1,'工作',1,1);INSERT INTO todo_item(id,title,group_id,create_time,update_time)VALUES(7,'原待办',1,1,1)").unwrap();
+        let before = capture_todo(&conn, 7).unwrap();
+        conn.execute("DELETE FROM todo_item WHERE id=7", [])
+            .unwrap();
+        let after = known(&conn, &before).unwrap();
+        record(
+            &conn,
+            "example",
+            "todo",
+            "todo:7:1",
+            "原待办",
+            &before,
+            &after,
+        )
+        .unwrap();
+        let (operation, origin, before_raw): (String, String, String) = conn
+            .query_row(
+                "SELECT id,execution_origin,before_json FROM task_assistant_operation",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            origin,
+            super::super::assistant_tasks::execution_origin(&conn).unwrap()
+        );
+        conn.execute(
+            "UPDATE schema_meta SET value='another-device' WHERE key='assistant_execution_origin'",
+            [],
+        )
+        .unwrap();
+        assert!(restore(&conn, &operation)
+            .unwrap_err()
+            .contains("仅保留历史"));
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM todo_item WHERE id=7", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT before_json FROM task_assistant_operation WHERE id=?1",
+                [&operation],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            before_raw
+        );
+        conn.execute(
+            "UPDATE schema_meta SET value=?1 WHERE key='assistant_execution_origin'",
+            [&origin],
+        )
+        .unwrap();
+        restore(&conn, &operation).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT title FROM todo_item WHERE id=7", [], |row| row
+                .get::<_, String>(
+                0
+            ))
+            .unwrap(),
+            "原待办"
+        );
+    }
 }
 pub(super) fn expire(conn: &Connection) -> Result<(), String> {
     let mut statement=conn.prepare("SELECT id FROM task_assistant_operation WHERE conversation_key LIKE 'plugin:%' AND undo_until<?1 AND before_json IS NOT NULL AND status<>'pending' AND phase<>'restore-prepared' LIMIT 50").map_err(sql_error)?;

@@ -1647,16 +1647,18 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 位于插件 schema 分片末尾，按 `(plugin_id, request_id)` 唯一；删除创建结果后保留失效回执，清除插件数据时删除。
 
-| 字段           | SQLite 定义                                                              |
-| -------------- | ------------------------------------------------------------------------ |
-| `plugin_id`    | `TEXT NOT NULL`                                                          |
-| `request_id`   | `TEXT NOT NULL`                                                          |
-| `input_hash`   | `TEXT NOT NULL`                                                          |
-| `entity`       | `TEXT NOT NULL CHECK(entity IN ('todo','event','todo-list','calendar'))` |
-| `entity_id`    | `INTEGER NOT NULL`                                                       |
-| `created_at`   | `INTEGER NOT NULL`                                                       |
-| `operation_id` | `TEXT NOT NULL`                                                          |
-| `retired`      | `INTEGER NOT NULL DEFAULT 0`                                             |
+| 字段             | SQLite 定义                                                              |
+| ---------------- | ------------------------------------------------------------------------ |
+| `plugin_id`      | `TEXT NOT NULL`                                                          |
+| `request_id`     | `TEXT NOT NULL`                                                          |
+| `input_hash`     | `TEXT NOT NULL`                                                          |
+| `entity`         | `TEXT NOT NULL CHECK(entity IN ('todo','event','todo-list','calendar'))` |
+| `entity_id`      | `INTEGER NOT NULL`                                                       |
+| `created_at`     | `INTEGER NOT NULL`                                                       |
+| `operation_id`   | `TEXT NOT NULL`                                                          |
+| `retired`        | `INTEGER NOT NULL DEFAULT 0`                                             |
+| `input_value`    | `TEXT`                                                                   |
+| `input_contract` | `TEXT`                                                                   |
 
 索引 `idx_plugin_create_target(entity, entity_id, created_at)` 用于删除结果时将原请求标记失效。
 

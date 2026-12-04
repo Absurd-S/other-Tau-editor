@@ -16,7 +16,12 @@ export function upgradeCreateReceipts(db: Database.Database, schema: string): vo
     )?.[0];
   if (!create) throw new Error("创建回执 schema 缺失");
   db.exec(create.replace("plugin_create_receipts", "plugin_create_receipts_upgrade"));
-  db.exec("INSERT INTO plugin_create_receipts_upgrade SELECT * FROM plugin_create_receipts");
+  const columns = (db.pragma("table_info(plugin_create_receipts)") as { name: string }[])
+    .map(column => `"${column.name.replaceAll('"', '""')}"`)
+    .join(",");
+  db.exec(
+    `INSERT INTO plugin_create_receipts_upgrade(${columns}) SELECT ${columns} FROM plugin_create_receipts`
+  );
   for (const trigger of [
     "trg_plugin_create_todo_delete",
     "trg_plugin_create_event_delete",

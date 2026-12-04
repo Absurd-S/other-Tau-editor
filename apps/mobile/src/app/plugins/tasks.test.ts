@@ -4,6 +4,7 @@ import { definePlugin, type PluginContext } from "@tau/plugins";
 import { PluginHost, createMemoryStorage } from "@tau/plugins/host";
 import { PluginPermissionBroker } from "@tau/plugins/permission-host";
 import { createMobileData } from "./data";
+import { createMobileTasks } from "./tasks";
 import { request as sharedRequest } from "../../features/collaboration/core/rest";
 import { prepareContentWrite } from "../../services/contentWriteCoordinator";
 import {
@@ -78,6 +79,36 @@ const context = (controller = new AbortController()) =>
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(invoke).mockReset();
+});
+it("带节点正文的创建回执使用准备后的节点与契约，重试沿相同参数比较", async () => {
+  vi.mocked(invoke).mockImplementation(async (_command, args) => {
+    const request = (args as { request: { method: string; write: { requestValue: unknown } } })
+      .request;
+    expect(request.method).toBe("todos");
+    expect(request.write.requestValue).toEqual({
+      title: "保留正文",
+      description: { nodes: [], contracts: {} },
+    });
+    return { id: "todo:1:1", revision: "saved" };
+  });
+  const tasks = createMobileTasks("one.db", "scope", vi.fn(), undefined, async () => ({
+    nodes: [],
+    contracts: {},
+    count: 0,
+  }));
+  const input = { title: "保留正文", description: { nodes: [] } };
+  try {
+    await expect(
+      tasks.writeTodo(context(), {
+        action: "create",
+        input,
+        requestId: "same",
+        requestValue: input,
+      })
+    ).resolves.toMatchObject({ id: "todo:1:1" });
+  } finally {
+    tasks.dispose();
+  }
 });
 it("待办实例查询先授权且保留 view、日期与原始实例 ID", async () => {
   const broker = new PluginPermissionBroker({ read: async () => ({}), write: vi.fn() }, () => true);

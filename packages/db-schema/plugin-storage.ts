@@ -3,7 +3,7 @@ import {
   contentResourceSlots,
   type ContentResourceSpec,
 } from "./content-resources";
-import { mapJsonPath, readObject } from "./replication";
+import { canonicalJson, mapJsonPath, readObject } from "./replication";
 import type { DataJson } from "./content-contracts";
 
 export interface PluginStoredValue {
@@ -52,6 +52,12 @@ export type PluginStoredReferenceKind =
   | keyof typeof PLUGIN_REFERENCE_TABLES
   | "entity"
   | "material";
+export const pluginCreateTargets = {
+  todo: PLUGIN_REFERENCE_TABLES.todo,
+  event: PLUGIN_REFERENCE_TABLES.event,
+  "todo-list": PLUGIN_REFERENCE_TABLES["todo-list"],
+  calendar: PLUGIN_REFERENCE_TABLES.calendar,
+};
 export interface PluginStoredReference {
   /** 相对于 data 或 meta；* 表示数组成员。 */
   readonly path: readonly string[];
@@ -62,6 +68,53 @@ export interface PluginStorageDeclaration {
   readonly version?: number;
   readonly references?: readonly PluginStoredReference[];
   readonly resources?: readonly ContentResourceSpec[];
+}
+
+export function pluginCreateInputStorage(entity: string, input: unknown) {
+  if (!["todo", "event", "todo-list", "calendar"].includes(entity))
+    throw new Error("插件创建类型无效");
+  const references: PluginStoredReference[] =
+    entity === "todo"
+      ? [
+          { path: ["input", "listId"], kind: "todo-list" },
+          { path: ["input", "parentId"], kind: "todo" },
+        ]
+      : entity === "event"
+        ? [{ path: ["input", "calendarId"], kind: "calendar" }]
+        : [];
+  const body = entity === "todo" ? "description" : entity === "event" ? "notes" : undefined;
+  if (body) references.push({ path: ["input", body, "copyOf"], kind: "content" });
+  const declaration = readPluginStorageDeclaration({ version: 1, references });
+  return input === undefined
+    ? { input_value: null, input_contract: null }
+    : {
+        input_value: canonicalJson({ entity, input: readObject(input) }),
+        input_contract: canonicalJson(declaration),
+      };
+}
+
+export function preparedPluginCreateInput(
+  input: unknown,
+  body: "description" | "notes",
+  prepared?: { content: unknown; contracts?: unknown }
+) {
+  if (input === undefined) return;
+  const value = readObject(input),
+    content = value[body];
+  if (!content || typeof content !== "object" || !("nodes" in content)) return input;
+  if (!prepared) throw new Error("插件创建参数的正文尚未准备");
+  return { ...value, [body]: { nodes: prepared.content, contracts: prepared.contracts } };
+}
+
+export function matchesPluginCreateInput(
+  stored: string | null | undefined,
+  input: unknown,
+  originalHash: string,
+  incomingHash: string
+): boolean {
+  if (!stored || input === undefined) return originalHash === incomingHash;
+  const value = readObject(JSON.parse(stored));
+  return canonicalJson(value.input) === canonicalJson(input);
 }
 
 export function readPluginStorageDeclaration(value: unknown): PluginStorageDeclaration {

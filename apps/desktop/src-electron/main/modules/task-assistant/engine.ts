@@ -1,4 +1,5 @@
 import { prepareAssistantOrigin } from "./ownership";
+import { preparedPluginCreateInput } from "@tau/db-schema/plugin-storage";
 import { assertPluginTaskVisible } from "./document-access";
 import { requireCalendar, requireGroup } from "./directory-access";
 import { replayPluginCreate, savePluginCreate } from "./create-receipts";
@@ -66,6 +67,7 @@ export interface TaskInput {
   location?: string | null;
   requestId: string;
   requestHash?: string;
+  requestValue?: unknown;
   taskRef?: TaskRef;
   revision?: string;
   title?: string;
@@ -280,9 +282,22 @@ export class TaskAssistantEngine {
       const owner = conversationKey?.startsWith("plugin:") ? conversationKey.slice(7) : undefined;
       if (owner && input.taskRef) assertPluginTaskVisible(this.db, input.taskRef);
       const creating = name === "create_todo" || name === "create_calendar_event";
+      const requestValue = creating
+        ? preparedPluginCreateInput(
+            input.requestValue,
+            name === "create_todo" ? "description" : "notes",
+            preparedContent
+          )
+        : input.requestValue;
       const replay =
         owner && creating
-          ? replayPluginCreate(this.db, owner, input.requestId, input.requestHash ?? hash)
+          ? replayPluginCreate(
+              this.db,
+              owner,
+              input.requestId,
+              input.requestHash ?? hash,
+              requestValue
+            )
           : null;
       if (replay) return replay;
       if (
@@ -425,7 +440,8 @@ export class TaskAssistantEngine {
               input.requestId,
               input.requestHash ?? hash,
               pendingId,
-              result
+              result,
+              requestValue
             );
         })();
       }

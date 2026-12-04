@@ -10,16 +10,21 @@ import { readIndependentTask } from "./independent";
 import { readCalendarEvent } from "./calendar";
 
 import PluginCreateReceiptTable from "../tables/plugin-create-receipts";
+import { matchesPluginCreateInput, pluginCreateInputStorage } from "@tau/db-schema/plugin-storage";
 
 export function replayPluginCreate(
   db: Database.Database,
   pluginId: string,
   requestId: string,
-  hash: string
+  hash: string,
+  input?: unknown
 ): TaskOperationResult | null {
   const receipt = PluginCreateReceiptTable.read(db, pluginId, requestId);
   if (!receipt) return null;
-  if (receipt.input_hash !== hash || !["todo", "event"].includes(receipt.entity))
+  if (
+    !matchesPluginCreateInput(receipt.input_value, input, receipt.input_hash, hash) ||
+    !["todo", "event"].includes(receipt.entity)
+  )
     fail("IDEMPOTENCY_CONFLICT", "同一创建请求 ID 不能更换参数或类型");
   if (!PluginCreateReceiptTable.exists(db, receipt))
     fail("REQUEST_TARGET_GONE", "原创建结果已删除或撤销，请使用新的创建请求 ID");
@@ -40,7 +45,8 @@ export function savePluginCreate(
   requestId: string,
   hash: string,
   operationId: string,
-  result: unknown
+  result: unknown,
+  input?: unknown
 ): void {
   const created = result as AssistantTask | AssistantCalendarEvent;
   let entity: string;
@@ -63,5 +69,6 @@ export function savePluginCreate(
     entity_id: id,
     created_at: createdAt,
     operation_id: operationId,
+    ...pluginCreateInputStorage(entity, input),
   });
 }

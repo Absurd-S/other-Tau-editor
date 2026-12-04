@@ -1,4 +1,5 @@
 import { parseTaskKey } from "@tau/shared/task-assistant";
+import { preparedPluginCreateInput } from "@tau/db-schema/plugin-storage";
 import { invoke } from "@tauri-apps/api/core";
 import type { DataAdapter, TodoWrite, TodoRecurrenceWrite, CalendarWrite } from "@tau/plugins/host";
 import {
@@ -366,7 +367,7 @@ export function createMobileTasks(
       if (write.action !== "create" && write.id.startsWith("document:")) {
         return writeDocument(context, write);
       }
-      const normalized =
+      let normalized =
         write.action === "create" && write.requestId !== undefined
           ? { ...write, requestId: await createRequestId(context.pluginId, write.requestId) }
           : write;
@@ -380,7 +381,11 @@ export function createMobileTasks(
       let preparedDescription;
       if (description !== undefined) {
         if (!prepareContent) throw new Error("宿主未提供待办描述正文准备");
-        if (normalized.action === "create" && normalized.requestId !== undefined) {
+        if (
+          normalized.action === "create" &&
+          normalized.requestId !== undefined &&
+          !("nodes" in description)
+        ) {
           const replay = await call<PluginTodo | null>(
             "plugin_tasks_read",
             context.pluginId,
@@ -390,6 +395,14 @@ export function createMobileTasks(
           if (replay) return replay;
         }
         preparedDescription = await prepareContent(context, description);
+        if (normalized.action === "create")
+          normalized = {
+            ...normalized,
+            requestValue: preparedPluginCreateInput(normalized.requestValue, "description", {
+              content: preparedDescription.nodes,
+              contracts: preparedDescription.contracts,
+            }),
+          };
       }
       const value = await call<PluginTodo | null>(
         "plugin_tasks_write",
@@ -411,7 +424,7 @@ export function createMobileTasks(
             input: Record<string, unknown>;
           }) = write;
       if (write.action === "create") {
-        if (write.requestId !== undefined) {
+        if (write.requestId !== undefined && !(write.input.notes && "nodes" in write.input.notes)) {
           const retry = {
             ...write,
             requestId: await createRequestId(context.pluginId, write.requestId),
@@ -424,16 +437,23 @@ export function createMobileTasks(
           );
           if (replay) return replay;
         }
+        const notes =
+          write.input.notes === undefined
+            ? undefined
+            : await prepareContent?.(context, write.input.notes);
         normalized = {
           ...write,
+          requestValue: preparedPluginCreateInput(
+            write.requestValue,
+            "notes",
+            notes && { content: notes.nodes, contracts: notes.contracts }
+          ),
           ...(write.requestId === undefined
             ? {}
             : { requestId: await createRequestId(context.pluginId, write.requestId) }),
           input: {
             ...write.input,
-            ...(write.input.notes === undefined
-              ? {}
-              : { notes: await prepareContent?.(context, write.input.notes) }),
+            ...(write.input.notes === undefined ? {} : { notes }),
           },
         };
         if (write.input.notes !== undefined && !prepareContent)

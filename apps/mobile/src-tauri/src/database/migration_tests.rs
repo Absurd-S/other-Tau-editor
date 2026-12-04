@@ -1755,7 +1755,7 @@ fn directory_receipt_upgrade_preserves_old_rows_and_retirement() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(old, vec![("a".into(), false), ("b".into(), true)]);
-    db.execute_batch("INSERT INTO todo_group(id,title,create_time,update_time) VALUES(7,'目录',1,1);INSERT INTO plugin_create_receipts VALUES('p','c','h','todo-list',7,1,'op-c',0);DELETE FROM todo_group WHERE id=7").unwrap();
+    db.execute_batch("INSERT INTO todo_group(id,title,create_time,update_time) VALUES(7,'目录',1,1);INSERT INTO plugin_create_receipts(plugin_id,request_id,input_hash,entity,entity_id,created_at,operation_id,retired) VALUES('p','c','h','todo-list',7,1,'op-c',0);DELETE FROM todo_group WHERE id=7").unwrap();
     assert!(db
         .query_row(
             "SELECT retired FROM plugin_create_receipts WHERE request_id='c'",
