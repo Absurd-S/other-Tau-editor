@@ -2,14 +2,11 @@ import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import declarations from "@tau/db-schema/schema/main/10_core.replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import type { ReplicaCheckpoint, TablePolicy } from "@tau/db-schema/replication";
-import {
-  ReplicaStore,
-  type ReplicaStoreOptions,
-} from "@tau/database-replication/store";
+import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import type { ReplicaDriver as SqlReplicaDriver } from "@tau/database-replication/driver";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { operationCountProjection } from "../../main/modules/database-replication/operation-count-projection";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { binding } from "./fixture";
 
 export const subjectTable =
@@ -52,15 +49,16 @@ export async function operationSubjectReplica(
   const driver = new ReplicaDriver({ nativeBinding: binding }, filename);
   driver.db.exec(MAIN_SQL);
   driver.db.exec(subjectTable);
+  const policies = operationSubjectPolicies(driver);
   try {
     const store = await ReplicaStore.open(
       driver,
       { source: "operation-subject", epoch: "epoch", actor },
-      operationSubjectPolicies(driver),
+      policies,
       checkpoint,
       undefined,
       standardReplicaCodecs,
-      { projector: operationCountProjection, ...options }
+      { ...mainReplicaStoreOptions(policies, {}), ...options }
     );
     stores.push(store);
     return store;

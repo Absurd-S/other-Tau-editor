@@ -13,7 +13,7 @@ import OperationTable from "../../main/modules/tables/operation";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { operationCountPolicies } from "./operation-counts-fixture";
-import { operationCountProjection } from "../../main/modules/database-replication/operation-count-projection";
+import { operationCountProjection } from "@tau/database-replication/main/operation-count-projection";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 
 async function checksum(path: string) {

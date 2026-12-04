@@ -20,7 +20,7 @@ import {
   nativePeerRequest,
 } from "../../main/modules/database-replication/native-endpoint";
 import { operationCountReplica, closeOperationReplicas } from "./operation-counts-fixture";
-import { operationCountProjection } from "../../main/modules/database-replication/operation-count-projection";
+import { operationCountProjection } from "@tau/database-replication/main/operation-count-projection";
 
 const databases: Database.Database[] = [],
   stops: (() => void)[] = [];

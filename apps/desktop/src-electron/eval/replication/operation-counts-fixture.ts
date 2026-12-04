@@ -2,13 +2,10 @@ import type { ReplicaCheckpoint, TablePolicy } from "@tau/db-schema/replication"
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import declarations from "@tau/db-schema/schema/main/10_core.replication";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import {
-  ReplicaStore,
-  type ReplicaStoreOptions,
-} from "@tau/database-replication/store";
+import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
-import { operationCountProjection } from "../../main/modules/database-replication/operation-count-projection";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { binding } from "./fixture";
 
 const stores: ReplicaStore[] = [];
@@ -42,7 +39,7 @@ export async function operationCountReplica(
       checkpoint,
       undefined,
       undefined,
-      { ...options, projector: operationCountProjection }
+      { ...options, ...mainReplicaStoreOptions(policies, {}) }
     );
     stores.push(store);
     store.reconcile();

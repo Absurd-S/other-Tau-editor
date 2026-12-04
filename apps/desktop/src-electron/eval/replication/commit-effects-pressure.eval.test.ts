@@ -15,7 +15,7 @@ import {
   NativeReplicaEndpoint,
   nativePeerRequest,
 } from "../../main/modules/database-replication/native-endpoint";
-import { operationCountProjection } from "../../main/modules/database-replication/operation-count-projection";
+import { operationCountProjection } from "@tau/database-replication/main/operation-count-projection";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import {
   startLocalReplicaRelay,

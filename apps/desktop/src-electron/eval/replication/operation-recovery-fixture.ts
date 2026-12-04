@@ -8,12 +8,9 @@ import type {
   ReplicaCheckpointSource,
   TablePolicy,
 } from "@tau/db-schema/replication";
-import {
-  ReplicaStore,
-  type ReplicaStoreOptions,
-} from "@tau/database-replication/store";
+import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { operationCountProjection } from "../../main/modules/database-replication/operation-count-projection";
+import { operationCountProjection } from "@tau/database-replication/main/operation-count-projection";
 import { operationSubjectPolicies, subjectTable } from "./operation-subject-fixture";
 import { binding } from "./fixture";
 const stores: ReplicaStore[] = [];

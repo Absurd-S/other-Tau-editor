@@ -17,7 +17,7 @@ import {
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { operationCountPolicies } from "./operation-counts-fixture";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { operationCountProjection } from "../../main/modules/database-replication/operation-count-projection";
+import { operationCountProjection } from "@tau/database-replication/main/operation-count-projection";
 import OperationTable from "../../main/modules/tables/operation";
 import { LibraryMemorySources } from "../../main/modules/assistant-memory/sources";
 

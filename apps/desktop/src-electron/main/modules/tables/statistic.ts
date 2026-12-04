@@ -82,7 +82,7 @@ export default class StatisticTable {
     const yesterday = dayjs().subtract(1, "day").format("YYYY-MM-DD");
     // 看昨天的记录是否存在
     const exist = db
-      .prepare(`SELECT * FROM statistic WHERE date = ? AND statistic_type = ?`)
+      .prepare(`SELECT * FROM statistic WHERE date = ? AND statistic_type = ? ORDER BY id`)
       .get(yesterday, type);
     if (exist) {
       return;
@@ -96,25 +96,31 @@ export default class StatisticTable {
   }
 
   static getStatisticByDate(db: Database.Database, date: string) {
-    const stmt = db.prepare(`SELECT * FROM statistic WHERE date = ?`);
-    const row = stmt.get(date) as SqliteRow | undefined;
+    const stmt = db.prepare(
+      `SELECT * FROM statistic WHERE date = ? ORDER BY statistic_type=? DESC,statistic_type`
+    );
+    const row = stmt.get(date, STATISTIC_TYPES[0]) as SqliteRow | undefined;
     return row ? this.parseStatistic(row) : undefined;
   }
 
   static getStatisticByType(db: Database.Database, type: string) {
-    const stmt = db.prepare(`SELECT * FROM statistic WHERE statistic_type = ?`);
+    const stmt = db.prepare(`SELECT * FROM statistic WHERE statistic_type = ? ORDER BY date`);
     const row = stmt.get(type) as SqliteRow | undefined;
     return row ? this.parseStatistic(row) : undefined;
   }
 
   static getStatisticByDateAndType(db: Database.Database, date: string, type: string) {
-    const stmt = db.prepare(`SELECT * FROM statistic WHERE date = ? AND statistic_type = ?`);
+    const stmt = db.prepare(
+      `SELECT * FROM statistic WHERE date = ? AND statistic_type = ? ORDER BY id`
+    );
     const row = stmt.get(date, type) as SqliteRow | undefined;
     return row ? this.parseStatistic(row) : undefined;
   }
 
   static getStatisticByDateRange(db: Database.Database, startDate: string, endDate: string) {
-    const stmt = db.prepare(`SELECT * FROM statistic WHERE date >= ? AND date <= ?`);
+    const stmt = db.prepare(
+      `SELECT * FROM statistic WHERE date >= ? AND date <= ? ORDER BY date,statistic_type`
+    );
     return (stmt.all(startDate, endDate) as SqliteRow[]).map(this.parseStatistic);
   }
 
@@ -125,15 +131,15 @@ export default class StatisticTable {
     type: string
   ) {
     const stmt = db.prepare(
-      `SELECT * FROM statistic WHERE date >= ? AND date <= ? AND statistic_type = ?`
+      `SELECT * FROM statistic WHERE date >= ? AND date <= ? AND statistic_type = ? ORDER BY date`
     );
     return (stmt.all(startDate, endDate, type) as SqliteRow[]).map(this.parseStatistic);
   }
 
   static getAllStatistic(db: Database.Database): StatisticData[] {
-    const archived = (db.prepare(`SELECT * FROM statistic`).all() as SqliteRow[]).map(
-      this.parseStatistic
-    );
+    const archived = (
+      db.prepare(`SELECT * FROM statistic ORDER BY date,statistic_type`).all() as SqliteRow[]
+    ).map(this.parseStatistic);
     // 归档快照仅在凌晨/App 启动时写入，白天 CRUD 不会刷新今天的记录。
     // 这里对今天实时补算 4 类快照并覆盖归档值，使首页趋势图当天可见。
     const today = dayjs().format("YYYY-MM-DD");

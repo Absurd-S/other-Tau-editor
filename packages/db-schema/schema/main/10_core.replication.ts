@@ -92,6 +92,12 @@ export const knowledgeInsightReplicationPolicy = {
   ],
 } satisfies TablePolicy;
 
+export const statisticReplicationPolicy = {
+  identity: "keyed",
+  identityKey: ["date", "statistic_type"],
+  codecs: { content: "json-value@1" },
+} satisfies TablePolicy;
+
 export const collaborationBindingReplicationPolicy = {
   identity: "natural",
   references: [
@@ -382,7 +388,7 @@ export default {
   home_panel_layout: { policy: {} },
   workspace_preferences: { pending: ["不同偏好键的集合／寄存器类型尚未分型"] },
   operation: {
-    pending: ["不可变事件、历史目标引用与出生保护尚未接线"],
+    storage: "operations",
     policy: {
       appendOnly: true,
       codecs: { subject: "operation-subject@2" },
@@ -406,10 +412,9 @@ export default {
     },
   },
   operation_daily_counts: {
-    pending: ["统计触发器与接收后重算的活动计数口径尚需对账"],
     policy: { scope: "projection" },
   },
-  statistic: { pending: ["历史统计快照载荷与唯一性待核验"] },
+  statistic: { policy: statisticReplicationPolicy },
   video_note_item: {
     policy: {
       columnScopes: { title: "projection" },

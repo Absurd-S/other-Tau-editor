@@ -1911,3 +1911,110 @@ it("助理历史跨端保留原快照与独立请求，另一设备不能恢复�
     tasks
   );
 });
+
+it("活动与统计快照沿共同装配接收，同日并发只保留完整快照且日期缓存按实际目标失效", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(2026, 11, 5, 12));
+  cleanup.push(() => {
+    vi.useRealTimers();
+  });
+  const path = pathFor("operation-statistics"),
+    relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const { default: rules, statisticReplicationPolicy } =
+    await import("@tau/db-schema/schema/main/10_core.replication");
+  const { default: StatisticTable } = await import("../../main/modules/tables/statistic");
+  const { default: OperationTable } = await import("../../main/modules/tables/operation");
+  const selected = {
+    operation: rules.operation.policy,
+    operation_daily_counts: rules.operation_daily_counts.policy,
+    statistic: statisticReplicationPolicy,
+  };
+  const left = await peer(path, "left", provider, undefined, false, undefined, selected);
+  const right = await peer(
+    path,
+    "right",
+    provider,
+    left.store.checkpoint(),
+    false,
+    undefined,
+    selected
+  );
+  for (const [side, mark] of [
+    [left, "桌面"],
+    [right, "移动分支"],
+  ] as const) {
+    const file = join(side.directory, "resources", "stat.png");
+    writeFileSync(file, Buffer.from([137, 80, 78, 71, 0, 1]));
+    const card = await create(side, file);
+    await write(side, card.contentId, file, mark);
+    await prepareAndClose(side, card.contentId);
+    OperationTable.createOperation(side.db, {
+      operation_time: new Date(2026, 11, 4, 12).getTime(),
+      operation_id: card.id,
+      operation_content_type: "card",
+      operation_action: "update",
+    });
+    for (const kind of side === left
+      ? ["card", "article", "project-item"]
+      : ["project-item", "article", "card"])
+      StatisticTable.doStatisticByType(side.db, kind);
+  }
+  expect(StatisticTable.getStatisticByDateAndType(left.db, "2026-12-04", "card")?.content).toEqual({
+    count: 1,
+    wordsCount: 8,
+  });
+  expect(StatisticTable.getStatisticByDateAndType(right.db, "2026-12-04", "card")?.content).toEqual(
+    { count: 1, wordsCount: 10 }
+  );
+  expect(
+    OperationTable.getOperationDailyCounts(right.db, 2026).find(day => day.time === "2026-12-04")
+      ?.count
+  ).toBe(1);
+  expect(
+    right.db
+      .prepare("SELECT count FROM operation_daily_counts WHERE date='2026-12-04'")
+      .pluck()
+      .get()
+  ).toBe(1);
+  for (const side of [left, right]) await side.sync.start();
+  for (let pass = 0; pass < 3; pass++) for (const side of [left, right]) await side.sync.flush();
+  const a = StatisticTable.getStatisticByDateAndType(left.db, "2026-12-04", "card")?.content;
+  const b = StatisticTable.getStatisticByDateAndType(right.db, "2026-12-04", "card")?.content;
+  expect(b).toEqual(a);
+  expect(StatisticTable.getStatisticByDate(left.db, "2026-12-04")?.statisticType).toBe(
+    StatisticTable.getStatisticByDate(right.db, "2026-12-04")?.statisticType
+  );
+  expect([
+    { count: 1, wordsCount: 8 },
+    { count: 1, wordsCount: 10 },
+  ]).toContainEqual(a);
+  expect(
+    right.db
+      .prepare("SELECT * FROM statistic WHERE date='2026-12-04' AND statistic_type='card'")
+      .all()
+  ).toHaveLength(1);
+  expect(
+    OperationTable.getOperationDailyCounts(right.db, 2026).find(day => day.time === "2026-12-04")
+      ?.count
+  ).toBe(2);
+  const unchanged = left.store.frames();
+  StatisticTable.doStatisticByType(left.db, "card");
+  expect(left.store.frames()).toEqual(unchanged);
+  vi.setSystemTime(new Date(2026, 11, 6, 12));
+  left.db.exec(
+    "CREATE TEMP TRIGGER reject_statistic BEFORE INSERT ON statistic BEGIN SELECT RAISE(ABORT,'statistic-commit-failure');END"
+  );
+  expect(() => StatisticTable.doStatisticByType(left.db, "card")).toThrow(
+    "statistic-commit-failure"
+  );
+  expect(left.store.frames()).toEqual(unchanged);
+  expect(left.db.prepare("SELECT * FROM statistic WHERE date='2026-12-05'").all()).toEqual([]);
+  left.db.exec("DROP TRIGGER reject_statistic");
+  StatisticTable.doStatisticByType(left.db, "card");
+  expect(StatisticTable.getStatisticByDateAndType(left.db, "2026-12-05", "card")?.content).toEqual({
+    count: 2,
+    wordsCount: 18,
+  });
+});

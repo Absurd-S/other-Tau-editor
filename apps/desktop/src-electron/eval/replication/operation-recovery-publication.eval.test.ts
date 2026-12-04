@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import { canonicalJson } from "@tau/db-schema/replication";
-import { operationCountProjection } from "../../main/modules/database-replication/operation-count-projection";
+import { operationCountProjection } from "@tau/database-replication/main/operation-count-projection";
 import { prepareLegacyOperations } from "../../main/modules/database-replication/operation-preparation";
 import { RecoveryRowStore } from "../../main/modules/database-replication/recovery-rows";
 import { subjectTable } from "./operation-subject-fixture";

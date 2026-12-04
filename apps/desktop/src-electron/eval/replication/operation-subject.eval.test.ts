@@ -4,7 +4,7 @@ import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import { canonicalJson, decodeReplicaEvent, encodeReplicaEvent } from "@tau/db-schema/replication";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { operationCountProjection } from "../../main/modules/database-replication/operation-count-projection";
+import { operationCountProjection } from "@tau/database-replication/main/operation-count-projection";
 import {
   prepareLegacyOperations,
   requirePreparedOperations,

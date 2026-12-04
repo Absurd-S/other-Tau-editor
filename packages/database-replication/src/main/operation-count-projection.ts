@@ -1,7 +1,6 @@
 import type Database from "better-sqlite3";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
-import type { NativeScalar } from "./driver";
-import type { ReplicaProjector } from "@tau/database-replication/projections";
+import type { ReplicaProjector } from "../projections";
 
 /** 来源触发器和接收投影使用同一时间区间，读取缓存不参与活动事实竞争。 */
 export function operationCountProjection(
@@ -39,22 +38,21 @@ export function operationCountProjection(
       const operations = changes.filter(row => sources.has(row.table));
       if (!operations.length) return [];
       let clear = false;
-      const times = new Set<NativeScalar>();
+      const times = new Set<number | bigint>();
       for (const row of operations) {
         const source = sources.get(row.table);
         if (!source) throw new Error("活动统计来源缺失");
         const { timeIndex, idIndex, lookup } = source;
-        const values: Array<NativeScalar | undefined> = [
-          row.oldValues[timeIndex],
-          row.newValues[timeIndex],
-        ].filter(value => value !== undefined);
+        const values: unknown[] = [row.oldValues[timeIndex], row.newValues[timeIndex]].filter(
+          value => value !== undefined
+        );
         if (!values.length) {
           const id = row.newValues[idIndex] ?? row.oldValues[idIndex];
           if (typeof id !== "number" && typeof id !== "bigint" && typeof id !== "string") {
             clear = true;
             break;
           }
-          values.push(lookup.get(id) as NativeScalar | undefined);
+          values.push(lookup.get(id));
         }
         for (const value of values) {
           if (typeof value !== "bigint" && (typeof value !== "number" || !Number.isFinite(value))) {

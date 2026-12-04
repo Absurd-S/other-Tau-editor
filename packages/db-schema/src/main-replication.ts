@@ -6,7 +6,8 @@ export type MainReplicaStorage =
   | "calendar-records"
   | "flashcards"
   | "whiteboard"
-  | "chat-sessions";
+  | "chat-sessions"
+  | "operations";
 
 export interface MainReplicationDeclaration {
   readonly storage?: MainReplicaStorage;

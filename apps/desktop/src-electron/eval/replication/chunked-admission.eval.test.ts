@@ -19,7 +19,7 @@ import {
   nativePeerRequest,
 } from "../../main/modules/database-replication/native-endpoint";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { operationCountProjection } from "../../main/modules/database-replication/operation-count-projection";
+import { operationCountProjection } from "@tau/database-replication/main/operation-count-projection";
 import { binding } from "./fixture";
 import { subjectTable } from "./operation-subject-fixture";
 
