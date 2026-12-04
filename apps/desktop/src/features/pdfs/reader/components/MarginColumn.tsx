@@ -1,10 +1,9 @@
 /**
- * 页边（页面右侧、与页面同一张纸，虚线隔开；颜色取 PDF 纸色，取不到时用主题色）：本页笔记按锚点高度常显，超过 4 行折叠；
- * 点笔记就地弹写笔记卡，点空白处在该高度写页边批注。悬停笔记时给原文标注描边。
- * 排不下的笔记不显示，底部给出条数，点开左侧标注列表。
+ * 页边（承载在 Stage 的 pageChrome 右侧预留带内，与页面同一张纸，虚线隔开；颜色取 PDF 纸色，取不到时用主题色）：
+ * 本页笔记按锚点高度常显富文本，超出上限高度时渐隐截断；点笔记就地弹写笔记卡，点空白处在该高度写页边批注。
+ * 悬停笔记时给原文标注描边。排不下的笔记不显示，底部给出条数，点开左侧标注列表。
  */
 
-import { pdfText, pdfValue, usePdfI18n } from "../../i18n";
 import {
   useCallback,
   useEffect,
@@ -13,15 +12,19 @@ import {
   type CSSProperties,
   type MouseEvent,
 } from "react";
+import type { PageContextValue } from "@embedpdf/react/runtime";
 import { cn } from "@tau/ui";
 import type { PdfAnnotation } from "@/types";
+import { pdfText, pdfValue, usePdfI18n } from "../../i18n";
 import {
   COLOR_SPECS,
   annotationColor,
+  annotationPage,
   annotationRect,
   hasNote,
   isMarginNote,
   layoutMarginNotes,
+  noteContent,
   noteText,
   sortAnnotations,
 } from "../annotationModel";
@@ -29,20 +32,21 @@ import type { PaperPalette } from "../paper";
 import { overlayProps, useReader } from "../readerContext";
 import { useReaderPrefs } from "../readerPrefs";
 import { NoteCard } from "./NoteCard";
+import { NotePreview } from "./NotePreview";
 
 interface MarginColumnProps {
-  pageIndex: number;
-  scale: number;
-  /** 页面显示高度（已缩放，像素） */
-  height: number;
+  page: PageContextValue;
   paper: PaperPalette | null;
-  records: PdfAnnotation[];
 }
 
 /** 未测到高度前按两行估算 */
 const ESTIMATED_NOTE_HEIGHT = 44;
 /** 写笔记卡的大致高度：靠近页底时上移，免得压到下一页 */
 const CARD_HEIGHT = 230;
+/** 页边单条富文本超出上限高度时，底部用透明渐隐提示未显示完 */
+const CLIP_MASK: CSSProperties = {
+  maskImage: "linear-gradient(to bottom, black calc(100% - 20px), transparent)",
+};
 
 /** 页边着色经这组变量：有纸色用纸色推出的颜色，否则回到主题 token */
 function marginVars(paper: PaperPalette | null): CSSProperties {
@@ -55,19 +59,28 @@ function marginVars(paper: PaperPalette | null): CSSProperties {
   } as CSSProperties;
 }
 
-export function MarginColumn({ pageIndex, scale, height, paper, records }: MarginColumnProps) {
+export function MarginColumn({ page, paper }: MarginColumnProps) {
   usePdfI18n();
 
   const reader = useReader();
   const setLeftTab = useReaderPrefs(s => s.setLeftTab);
-  const notes = useMemo(() => sortAnnotations(records.filter(hasNote)), [records]);
+  const pageIndex = page.pageIndex;
+  const height = page.transform.viewHeight;
+  const marginWidth = page.frame.right;
+
+  const pageRecords = useMemo(
+    () => reader.records.filter(record => annotationPage(record) === pageIndex + 1),
+    [reader.records, pageIndex]
+  );
+  const notes = useMemo(() => sortAnnotations(pageRecords.filter(hasNote)), [pageRecords]);
   const [heights, setHeights] = useState<Record<number, number>>({});
+  const [clipped, setClipped] = useState<Record<number, boolean>>({});
   const [hovered, setHovered] = useState<number | null>(null);
   const [ghostY, setGhostY] = useState<number | null>(null);
 
   const observer = useMemo(
     () =>
-      new ResizeObserver(entries =>
+      new ResizeObserver(entries => {
         setHeights(prev => {
           let next = prev;
           for (const entry of entries) {
@@ -78,8 +91,21 @@ export function MarginColumn({ pageIndex, scale, height, paper, records }: Margi
             next[id] = el.offsetHeight;
           }
           return next;
-        })
-      ),
+        });
+        setClipped(prev => {
+          let next = prev;
+          for (const entry of entries) {
+            const el = entry.target as HTMLElement;
+            const id = Number(el.dataset.noteId);
+            const clip = el.querySelector<HTMLElement>("[data-note-clip]");
+            const isClipped = Boolean(clip && clip.scrollHeight > clip.clientHeight + 1);
+            if (Boolean(prev[id]) === isClipped) continue;
+            if (next === prev) next = { ...prev };
+            next[id] = isClipped;
+          }
+          return next;
+        });
+      }),
     []
   );
   useEffect(() => () => observer.disconnect(), [observer]);
@@ -90,13 +116,18 @@ export function MarginColumn({ pageIndex, scale, height, paper, records }: Margi
     [observer]
   );
 
-  const anchorOf = (record: PdfAnnotation) => (annotationRect(record)?.y ?? 0) * scale;
+  const anchorOf = (record: PdfAnnotation) => {
+    const rect = annotationRect(record);
+    return rect ? page.transform.pageToViewRect(rect).y : 0;
+  };
   const { slots, hidden } = layoutMarginNotes(
-    notes.map(record => ({
-      id: record.id,
-      anchor: anchorOf(record),
-      height: heights[record.id] ?? ESTIMATED_NOTE_HEIGHT,
-    })),
+    notes
+      .map(record => ({
+        id: record.id,
+        anchor: anchorOf(record),
+        height: heights[record.id] ?? ESTIMATED_NOTE_HEIGHT,
+      }))
+      .sort((left, right) => left.anchor - right.anchor),
     height
   );
   const topOf = new Map(slots.map(slot => [slot.id, slot.top]));
@@ -109,31 +140,39 @@ export function MarginColumn({ pageIndex, scale, height, paper, records }: Margi
     ? Math.max(
         0,
         Math.min(
-          (targetRecord ? topOf.get(targetRecord.id) : undefined) ?? target.rect.origin.y * scale,
+          (targetRecord ? topOf.get(targetRecord.id) : undefined) ??
+            page.transform.pageToView(target.rect.origin).y,
           height - CARD_HEIGHT
         )
       )
     : 0;
 
   const hoveredRecord = notes.find(r => r.id === hovered && !isMarginNote(r));
-  const hoveredRect = hoveredRecord ? annotationRect(hoveredRecord) : null;
+  const hoveredViewRect = hoveredRecord
+    ? (() => {
+        const rect = annotationRect(hoveredRecord);
+        return rect ? page.transform.pageToViewRect(rect) : null;
+      })()
+    : null;
 
   const onBlank = (e: MouseEvent<HTMLDivElement>) => e.target === e.currentTarget;
 
+  if (marginWidth <= 0) return null;
+
   return (
     <>
-      {hoveredRecord && hoveredRect && (
+      {hoveredRecord && hoveredViewRect && (
         <div
           aria-hidden
           className={cn(
-            "absolute rounded-[3px] ring-2 ring-current",
+            "pointer-events-none absolute rounded-[3px] ring-2 ring-current",
             COLOR_SPECS[annotationColor(hoveredRecord)].text
           )}
           style={{
-            left: hoveredRect.x * scale - 2,
-            top: hoveredRect.y * scale - 2,
-            width: hoveredRect.width * scale + 4,
-            height: hoveredRect.height * scale + 4,
+            left: page.frame.left + hoveredViewRect.x - 2,
+            top: page.frame.top + hoveredViewRect.y - 2,
+            width: hoveredViewRect.width + 4,
+            height: hoveredViewRect.height + 4,
           }}
         />
       )}
@@ -148,15 +187,26 @@ export function MarginColumn({ pageIndex, scale, height, paper, records }: Margi
         onClick={e => {
           // 已有写笔记卡开着时不另起草稿，免得丢掉没保存的内容
           if (!onBlank(e) || reader.noteTarget) return;
-          reader.draftMargin(pageIndex, e.nativeEvent.offsetY / scale);
+          reader.draftMargin(
+            pageIndex,
+            page.transform.viewToPage({ x: page.transform.viewWidth, y: e.nativeEvent.offsetY })
+          );
           setGhostY(null);
         }}
-        className="pointer-events-auto absolute inset-y-0 left-full cursor-text border-l border-dashed border-[var(--margin-line)]"
-        style={{ ...marginVars(paper), width: reader.marginWidth }}
+        className={cn(
+          "shadow-card pointer-events-auto absolute top-0 right-0 bottom-0 cursor-text border-l border-dashed border-[var(--margin-line)]",
+          !paper && "bg-surface"
+        )}
+        style={{
+          ...marginVars(paper),
+          width: marginWidth,
+          backgroundColor: paper?.paper,
+        }}
       >
         {notes.map(record => {
           const top = topOf.get(record.id);
           const margin = isMarginNote(record);
+          const content = noteContent(record);
           return (
             <div
               key={record.id}
@@ -172,7 +222,7 @@ export function MarginColumn({ pageIndex, scale, height, paper, records }: Margi
               onMouseEnter={() => setHovered(record.id)}
               onMouseLeave={() => setHovered(null)}
               className={cn(
-                "rounded-tau-sm text-tau-sm ease-tau-out absolute inset-x-2.5 py-0.5 pl-3 pr-1.5 leading-relaxed text-[var(--margin-ink)] transition-colors duration-[160ms] hover:bg-[var(--margin-hover)] hover:text-[var(--margin-ink-strong)]",
+                "rounded-tau-sm text-tau-sm ease-tau-out absolute inset-x-2.5 cursor-pointer py-0.5 pr-1.5 pl-3 leading-relaxed text-[var(--margin-ink)] transition-colors duration-[160ms] hover:bg-[var(--margin-hover)] hover:text-[var(--margin-ink-strong)]",
                 top === undefined && "invisible",
                 reader.pinned === record.id && "bg-selected text-[var(--margin-ink-strong)]",
                 reader.flashPin === record.id && "ring-accent ring-1"
@@ -182,15 +232,21 @@ export function MarginColumn({ pageIndex, scale, height, paper, records }: Margi
               <span
                 aria-hidden
                 className={cn(
-                  "absolute bottom-1.5 left-1 top-1.5",
+                  "absolute top-1.5 bottom-1.5 left-1",
                   margin
                     ? "border-l-2 border-dotted border-[var(--margin-muted)]"
                     : cn("w-0.5 rounded-full", COLOR_SPECS[annotationColor(record)].swatch)
                 )}
               />
-              <span className="line-clamp-4 break-words whitespace-pre-wrap">
-                {noteText(record)}
-              </span>
+              {content && (
+                <div
+                  data-note-clip=""
+                  className="pointer-events-none max-h-[140px] overflow-hidden [--block-distance:0.65em]"
+                  style={clipped[record.id] ? CLIP_MASK : undefined}
+                >
+                  <NotePreview value={content} themeMode={paper?.mode} />
+                </div>
+              )}
             </div>
           );
         })}

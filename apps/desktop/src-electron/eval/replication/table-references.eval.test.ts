@@ -15,6 +15,7 @@ import {
 } from "@tau/db-schema/replication";
 import { setImmediate } from "node:timers/promises";
 import DataTableTable from "../../main/modules/tables/data-table";
+import ArticleTable from "../../main/modules/tables/article";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import type Database from "better-sqlite3";
 import { NativeReplicaEndpoint } from "../../main/modules/database-replication/native-endpoint";
@@ -35,6 +36,53 @@ import {
   assertHealthy,
 } from "./table-reference-fixture";
 afterEach(closeTableReferencePeers);
+
+it("普通关联内容字段跨端映射同号文章，删除目标后保留引用缓存且未改表格不再发布", async () => {
+  const left = await peer("left"),
+    right = await peer("right", left.checkpoint());
+  const a = await createBody(left, "来源文章正文"),
+    b = await createBody(right, "本机文章正文");
+  const source = left.write(db => ArticleTable.buildArticleFromContent(ordinary(db), a));
+  const local = right.write(db => ArticleTable.buildArticleFromContent(ordinary(db), b));
+  expect(source.id).toBe(local.id);
+  left.write(db =>
+    createOwnedTable(db, {
+      columns: [{ id: "link", title: "关联内容", type: "content-link" }],
+      rows: [{ id: "row", link: [{ kind: "article", id: source.id, title: "来源文章" }] }],
+    })
+  );
+  await exchange(left, right, true);
+  await exchange(right, left, true);
+  expect(right.outcomes().filter(outcome => outcome.status !== "applied")).toEqual([]);
+  const linked = table(right.driver.db).rows[0]!.link[0];
+  expect(linked.id).not.toBe(local.id);
+  expect(
+    bodyText(
+      right.driver.db,
+      ArticleTable.getArticleById(ordinary(right.driver.db), linked.id).contentId
+    )
+  ).toContain("来源文章正文");
+  expect(
+    bodyText(
+      right.driver.db,
+      ArticleTable.getArticleById(ordinary(right.driver.db), local.id).contentId
+    )
+  ).toContain("本机文章正文");
+  const frames = left.frames();
+  left.reconcile();
+  expect(left.frames()).toEqual(frames);
+  left.write(db => ArticleTable.deleteArticleById(ordinary(db), source.id));
+  await exchange(left, right, true);
+  await exchange(right, left, true);
+  expect(table(right.driver.db).rows[0]!.link).toEqual([
+    { kind: "article", id: linked.id, title: "来源文章" },
+  ]);
+  expect(
+    right.driver.db.prepare("SELECT 1 FROM articles WHERE id=?").get(linked.id)
+  ).toBeUndefined();
+  for (const store of [left, right]) assertHealthy(store);
+  expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
+});
 
 it("真实正文与表格在本机同号碰撞后按稳定身份寻址，替换及删行仍保留撤销所需正文", async () => {
   const path = resolve("../../output/replica-business/table-references-basic", randomUUID());

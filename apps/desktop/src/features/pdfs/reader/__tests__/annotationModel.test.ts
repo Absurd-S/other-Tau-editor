@@ -2,13 +2,16 @@ import { createI18nRuntime, createLocaleStore, defineI18n } from "@tau/i18n";
 import { createPdfFormatting } from "../../format";
 import zhCN from "../../locales/zh-CN.json";
 import { describe, expect, it } from "vitest";
-import { PdfActionType, PdfAnnotationSubtype, PdfBlendMode, PdfZoomMode } from "@embedpdf/models";
-import type {
-  PdfAnnotationObject,
-  PdfBookmarkObject,
-  PdfDestinationObject,
-} from "@embedpdf/models";
-import { EHighlightColor, type PdfAnnotation } from "@/types";
+import {
+  EHighlightColor,
+  PDF_ACTION_TYPE,
+  PDF_ANNOTATION_SUBTYPE,
+  PDF_ZOOM_MODE,
+  type PdfAnnotation,
+  type StoredPdfAnnotation,
+  type StoredPdfBookmark,
+  type StoredPdfDestination,
+} from "@/types";
 import {
   COLOR_SPECS,
   annotationColor,
@@ -21,11 +24,8 @@ import {
   joinSelectedLines,
   layoutMarginNotes,
   layoutPins,
-  marginFitClientWidth,
-  markupDefaults,
   markupStyleOf,
   sortAnnotations,
-  toggleStylePatch,
 } from "../annotationModel";
 import { activeOutlineKey, flattenOutline, targetPage } from "../outline";
 
@@ -37,16 +37,15 @@ const formatting = createPdfFormatting(
 );
 const annotationSnippet = formatting.annotationSnippet;
 
-const markup = (patch: Partial<PdfAnnotationObject> = {}): PdfAnnotationObject =>
-  ({
-    id: "a",
-    type: PdfAnnotationSubtype.HIGHLIGHT,
-    pageIndex: 0,
-    rect: { origin: { x: 10, y: 100 }, size: { width: 50, height: 12 } },
-    color: "#fde58b",
-    custom: { text: "  based   solely on attention " },
-    ...patch,
-  }) as PdfAnnotationObject;
+const markup = (patch: Partial<StoredPdfAnnotation> = {}): StoredPdfAnnotation => ({
+  id: "a",
+  type: PDF_ANNOTATION_SUBTYPE.HIGHLIGHT,
+  pageIndex: 0,
+  rect: { origin: { x: 10, y: 100 }, size: { width: 50, height: 12 } },
+  color: "#fde58b",
+  custom: { text: "  based   solely on attention " },
+  ...patch,
+});
 
 const record = (id: number, patch: Partial<PdfAnnotation> = {}): PdfAnnotation => ({
   id,
@@ -97,25 +96,10 @@ describe("颜色", () => {
 });
 
 describe("样式", () => {
-  it("新建只给高亮 / 下划线，高亮带正片叠底", () => {
-    expect(markupDefaults("highlight", EHighlightColor.Red)).toMatchObject({
-      type: PdfAnnotationSubtype.HIGHLIGHT,
-      color: COLOR_SPECS[EHighlightColor.Red].pdfHex,
-      blendMode: PdfBlendMode.Multiply,
-    });
-    expect(markupDefaults("underline", EHighlightColor.Red)).not.toHaveProperty("blendMode");
-  });
-
-  it("切换：高亮 → 下划线，其余（含波浪线 / 删除线）→ 高亮", () => {
-    expect(toggleStylePatch("highlight").type).toBe(PdfAnnotationSubtype.UNDERLINE);
-    expect(toggleStylePatch("underline").type).toBe(PdfAnnotationSubtype.HIGHLIGHT);
-    expect(toggleStylePatch("squiggly").type).toBe(PdfAnnotationSubtype.HIGHLIGHT);
-  });
-
   it("识别旧的波浪线、删除线", () => {
-    expect(markupStyleOf(markup({ type: PdfAnnotationSubtype.SQUIGGLY }))).toBe("squiggly");
-    expect(markupStyleOf(markup({ type: PdfAnnotationSubtype.STRIKEOUT }))).toBe("strikeout");
-    expect(markupStyleOf(markup({ type: PdfAnnotationSubtype.INK }))).toBeNull();
+    expect(markupStyleOf(markup({ type: PDF_ANNOTATION_SUBTYPE.SQUIGGLY }))).toBe("squiggly");
+    expect(markupStyleOf(markup({ type: PDF_ANNOTATION_SUBTYPE.STRIKEOUT }))).toBe("strikeout");
+    expect(markupStyleOf(markup({ type: 15 }))).toBeNull();
   });
 });
 
@@ -211,13 +195,6 @@ describe("页边批注", () => {
     expect(hidden).toBe(2);
   });
 
-  it("适宽折算：页面 + 页边恰好放进视口", () => {
-    const gap = 24;
-    const fitted = marginFitClientWidth(1000, gap, 0.38);
-    const pageWidth = fitted - 2 * gap;
-    expect(pageWidth * 1.38).toBeCloseTo(1000 - 2 * gap);
-  });
-
   it("对话引用标为页边批注", () => {
     const content = applyQuote([{ type: "text", text: "对吗？" }], {
       kind: "margin",
@@ -261,12 +238,12 @@ describe("对话引用", () => {
 });
 
 describe("目录", () => {
-  const destination = (pageIndex: number): PdfDestinationObject => ({
+  const destination = (pageIndex: number): StoredPdfDestination => ({
     pageIndex,
-    zoom: { mode: PdfZoomMode.Unknown },
+    zoom: { mode: PDF_ZOOM_MODE.Unknown },
     view: [],
   });
-  const outline: PdfBookmarkObject[] = [
+  const outline: StoredPdfBookmark[] = [
     {
       title: "1 Introduction",
       target: { type: "destination", destination: destination(0) },
@@ -275,13 +252,13 @@ describe("目录", () => {
           title: "1.1 Background",
           target: {
             type: "action",
-            action: { type: PdfActionType.Goto, destination: destination(2) },
+            action: { type: PDF_ACTION_TYPE.Goto, destination: destination(2) },
           },
         },
       ],
     },
     { title: "", target: { type: "destination", destination: destination(5) } },
-    { title: "外链", target: { type: "action", action: { type: PdfActionType.Unsupported } } },
+    { title: "外链", target: { type: "action", action: { type: 0 } } },
   ];
 
   it("取目标页（从 1 开始）；外链没有页", () => {

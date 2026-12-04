@@ -5,6 +5,15 @@ export type ContentEntityKind = keyof typeof CONTENT_ENTITY_TABLES;
 export const CONTENT_ENTITY_KINDS: readonly ContentEntityKind[] = Object.freeze(
   Object.keys(CONTENT_ENTITY_TABLES) as ContentEntityKind[]
 );
+export const TABLE_CONTENT_LINK_TARGETS = {
+  card: CONTENT_ENTITY_TABLES.card,
+  article: CONTENT_ENTITY_TABLES.article,
+  project_item: CONTENT_ENTITY_TABLES["project-item"],
+  white_board: CONTENT_ENTITY_TABLES.whiteboard,
+  pdf: CONTENT_ENTITY_TABLES.pdf,
+  "diary-moment": CONTENT_ENTITY_TABLES["diary-moment"],
+} as const;
+
 export interface ContentEntityReference {
   sourceId: string;
   kind: ContentEntityKind;

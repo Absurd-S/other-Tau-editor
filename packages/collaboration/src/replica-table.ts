@@ -19,6 +19,7 @@ import {
   type ReplicaValueCodec,
   type SqlValue,
   type ValueReference,
+  type JsonReferenceDefinition,
 } from "@tau/db-schema/replication";
 
 type RecordValue = Record<string, unknown> & { id: string };
@@ -372,7 +373,8 @@ export const tableReplicaCodec = createTableCodec();
 export function tableReferenceReplicaCodec(
   definitions: Readonly<Record<string, readonly (readonly string[])[]>>,
   knownTypes?: readonly string[],
-  resourceDefinitions: ContentResourceDeclarations = {}
+  resourceDefinitions: ContentResourceDeclarations = {},
+  valueDefinitions: Readonly<Record<string, readonly JsonReferenceDefinition[]>> = {}
 ): ReplicaValueCodec {
   const base = createTableCodec(true);
   const contentPaths = Object.fromEntries(
@@ -390,6 +392,24 @@ export function tableReferenceReplicaCodec(
     })
   );
   const supported = knownTypes && new Set(knownTypes);
+  const valueTargets = new Set(
+    Object.values(valueDefinitions).flatMap(definitions =>
+      definitions.flatMap(definition =>
+        definition.variants
+          ? Object.values(definition.variants).filter((target): target is string => target !== null)
+          : [definition.targetTable]
+      )
+    )
+  );
+  const numericTargets = new Set(["contents", "data_tables", ...valueTargets]);
+  for (const definitions of Object.values(valueDefinitions))
+    for (const definition of definitions)
+      if (
+        definition.path[0] !== "value" ||
+        definition.path.length < 2 ||
+        definition.required !== false
+      )
+        throw new Error("表格字段弱引用路径无效");
   const assertType = (type: string) => {
     if (supported && !supported.has(type)) throw new Error(`表格字段类型尚未接管: ${type}`);
   };
@@ -400,7 +420,7 @@ export function tableReferenceReplicaCodec(
     if (
       Object.keys(raw).length !== 2 ||
       raw.$type !== "number" ||
-      !["contents", "data_tables"].includes(target.table)
+      !numericTargets.has(target.table)
     )
       throw new Error("表格正文引用不是可移植数字身份");
     return { target, required: target.table === "contents" };
@@ -410,28 +430,30 @@ export function tableReferenceReplicaCodec(
     for (const [key, value] of doc.getMap<unknown>("references")) {
       const target = readReference(value);
       if (
-        !["contents", "data_tables", "resource_blobs"].includes(target.table) ||
+        (!numericTargets.has(target.table) && target.table !== "resource_blobs") ||
         referenceKey(target) !== key
       )
         throw new Error("表格耐久引用身份无效");
-      result.push({ target, required: target.table !== "data_tables" });
+      result.push({ target, required: ["contents", "resource_blobs"].includes(target.table) });
     }
     return orderedValueReferences(result);
   };
   const currentReferences = (doc: Y.Doc): ValueReference[] => {
     const references: ValueReference[] = [];
-    const collect = (value: unknown) => {
+    const collect = (value: unknown, targetTable: string | null | undefined) => {
       const ref = marker(value);
+      if (ref && ref.target.table !== targetTable) throw new Error("表格单元格引用与类型不一致");
       if (ref) references.push(ref);
       return value;
     };
     for (const id of doc.getMap<boolean>("columns").keys()) {
       const column = schema(part(doc, "columns", id, "record"));
-      if (column.type === "relation") mapJsonPath(column, ["config", "targetTableId"], collect);
+      if (column.type === "relation")
+        mapJsonPath(column, ["config", "targetTableId"], value => collect(value, "data_tables"));
     }
     for (const rowId of doc.getMap<boolean>("rows").keys()) {
       const props = part(doc, "rows", rowId, "properties");
-      if (props.has("detailContentId")) collect(props.get("detailContentId"));
+      if (props.has("detailContentId")) collect(props.get("detailContentId"), "contents");
       for (const [key, value] of part(doc, "rows", rowId, "cells")) {
         const slot = JSON.parse(key) as unknown[];
         if (typeof slot[1] !== "string") throw new Error("表格单元格类型槽位缺失");
@@ -443,7 +465,15 @@ export function tableReferenceReplicaCodec(
           typeof epoch[2] !== "string"
         )
           throw new Error("表格单元格类型槽位无效");
-        for (const path of contentPaths[epoch[2]] ?? []) mapJsonPath({ value }, path, collect);
+        for (const path of contentPaths[epoch[2]] ?? [])
+          mapJsonPath({ value }, path, value => collect(value, "contents"));
+        for (const definition of valueDefinitions[epoch[2]] ?? [])
+          mapJsonPath({ value }, definition.path, (value, parent) => {
+            const target = definition.variants
+              ? definition.variants[String(readObject(parent)[definition.discriminator!])]
+              : definition.targetTable;
+            return collect(value, target);
+          });
         for (const slot of contentResourceSlots({ value }, resourceDefinitions[epoch[2]]))
           for (const reference of contentResourceValues(slot)) {
             if (reference.startsWith("tau-resource:"))
@@ -471,7 +501,11 @@ export function tableReferenceReplicaCodec(
       const value = table(values);
       for (const column of value.columns) {
         assertType(String(column.type));
-        if (column.id === "*" && contentPaths[String(column.type)]?.length)
+        if (
+          column.id === "*" &&
+          (contentPaths[String(column.type)]?.length ||
+            valueDefinitions[String(column.type)]?.length)
+        )
           throw new Error("正文引用列不能使用通配路径身份");
       }
       return [
@@ -504,6 +538,12 @@ export function tableReferenceReplicaCodec(
                 targetTable: "contents",
                 required: true,
                 emptyValues: [0],
+              }))
+            ),
+            ...value.columns.flatMap(column =>
+              (valueDefinitions[String(column.type)] ?? []).map(definition => ({
+                ...definition,
+                path: ["*", column.id, ...definition.path.slice(1)],
               }))
             ),
           ],
@@ -580,6 +620,7 @@ export function tableModelReplicaCodec(
     contentRefs?: unknown;
     contentRefPaths?: readonly (readonly string[])[];
     resources?: ContentResourceDeclarations[string];
+    valueReferences?: readonly JsonReferenceDefinition[];
   }[]
 ): ReplicaValueCodec {
   for (const model of models)
@@ -592,6 +633,9 @@ export function tableModelReplicaCodec(
     models.map(model => model.type),
     Object.fromEntries(
       models.flatMap(model => (model.resources ? [[model.type, model.resources]] : []))
+    ),
+    Object.fromEntries(
+      models.flatMap(model => (model.valueReferences ? [[model.type, model.valueReferences]] : []))
     )
   );
 }

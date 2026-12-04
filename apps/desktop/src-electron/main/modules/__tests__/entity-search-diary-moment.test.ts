@@ -19,11 +19,10 @@ vi.mock("electron");
 
 // 切断 tables → database 模块的循环依赖链
 vi.mock("../video-note-index-queue");
-vi.mock("../local-inference", () => ({
+vi.mock("../embedding-service", () => ({
   default: {
-    embedTexts: async (texts: string[]) => ({
-      embeddings: texts.map(text => (text.includes("河边") ? [1, 0, 0] : [0, 1, 0])),
-    }),
+    embedTexts: async (_target: unknown, texts: string[]) =>
+      texts.map(text => (text.includes("河边") ? [1, 0, 0] : [0, 1, 0])),
   },
 }));
 

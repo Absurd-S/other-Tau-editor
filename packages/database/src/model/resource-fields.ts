@@ -1,3 +1,4 @@
+import { joinText } from "../core/formula/budget";
 import { defineFieldModel } from "./field-model";
 import type { CellValue } from "../types";
 
@@ -9,11 +10,14 @@ const richTextFieldModelItems = (value: CellValue): RichTextPluginValue =>
 /** 富文本字段的纯数据部分：标题文本与正文引用（与 shared 收集口径一致） */
 export const richTextFieldModel = defineFieldModel({
   type: "rich-text",
-  toText: value =>
-    richTextFieldModelItems(value)
-      .map(item => item?.title ?? "")
-      .filter(Boolean)
-      .join("、"),
+  toText: (value, _column, budget) =>
+    joinText(
+      richTextFieldModelItems(value)
+        .map(item => item?.title ?? "")
+        .filter(Boolean),
+      "、",
+      budget
+    ),
   contentRefPaths: [["value", "*", "contentId"]],
 });
 
@@ -37,7 +41,8 @@ const imageItemName = (item: ImagePluginValue[number]): string => {
 export const imageFieldModel = defineFieldModel({
   type: "image",
   resources: [{ path: "value[].url", kind: "image", alt: "alt" }],
-  toText: value => imageFieldModelItems(value).map(imageItemName).filter(Boolean).join("、"),
+  toText: (value, _column, budget) =>
+    joinText(imageFieldModelItems(value).map(imageItemName).filter(Boolean), "、", budget),
 });
 
 type AttachmentPluginValue = { fileName?: string; filePath?: string }[];
@@ -55,8 +60,12 @@ const attachmentItemName = (item: AttachmentPluginValue[number]): string => {
 export const attachmentFieldModel = defineFieldModel({
   type: "attachment",
   resources: [{ path: "value[].filePath", kind: "file" }],
-  toText: value =>
-    attachmentFieldModelItems(value).map(attachmentItemName).filter(Boolean).join("、"),
+  toText: (value, _column, budget) =>
+    joinText(
+      attachmentFieldModelItems(value).map(attachmentItemName).filter(Boolean),
+      "、",
+      budget
+    ),
 });
 
 export const resourceFieldModels = [richTextFieldModel, imageFieldModel, attachmentFieldModel];

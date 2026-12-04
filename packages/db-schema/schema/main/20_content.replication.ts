@@ -1,4 +1,5 @@
 import type { MainReplicationDeclarations } from "../../main-replication";
+import { TABLE_CONTENT_LINK_TARGETS } from "../../content-identities";
 import { sqlValue, type TablePolicy } from "../../replication";
 
 export const chatSessionOwnerTables = {
@@ -47,6 +48,10 @@ export const dataTableReplicationPolicy = {
         { targetTable: "contents", required: true, retains: true },
         { targetTable: "data_tables", required: false },
         { targetTable: "resource_blobs", required: true },
+        ...Object.values(TABLE_CONTENT_LINK_TARGETS).map(targetTable => ({
+          targetTable,
+          required: false,
+        })),
       ],
     },
   ],

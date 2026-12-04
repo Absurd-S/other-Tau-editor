@@ -24,6 +24,7 @@ import { desktopReplicaCodecs } from "../../main/modules/database-replication/co
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { completeProjectReferences } from "./content-resource-fixture";
 const cleanup: (() => void | Promise<void>)[] = [];
 export const namespace = { source: "table-references", epoch: "epoch" };
 export const columns = [
@@ -47,6 +48,7 @@ export function policies(db: Database.Database): Record<string, TablePolicy> {
   result.data_table_views = contentRules.data_table_views.policy;
   result.data_table_queries = contentRules.data_table_queries.policy;
   result.database_item = databaseItemReplicationPolicy;
+  completeProjectReferences(result, readReplicationCatalog(db), ["data_tables"]);
   return result;
 }
 export function createOwnedTable(

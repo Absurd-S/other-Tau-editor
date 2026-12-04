@@ -342,3 +342,72 @@ it("动态引用不能跨出声明列或目标，缺失字段 model 和不可表
     "通配"
   );
 });
+
+it("多态弱引用按实体类型转换同号地址，保留标题缓存且不能伪造另一类型", () => {
+  const linked = tableReferenceReplicaCodec(
+    {},
+    ["content-link"],
+    {},
+    {
+      "content-link": [
+        {
+          path: ["value", "*", "id"],
+          targetTable: "articles",
+          required: false,
+          discriminator: "kind",
+          variants: { article: "articles", card: "cards" },
+        },
+      ],
+    }
+  );
+  const field: ReplicationField = {
+    id: "table",
+    columns: ["columns", "rows"],
+    codec: "table",
+    codecReferences: [
+      { targetTable: "contents", required: true },
+      { targetTable: "articles", required: false },
+      { targetTable: "cards", required: false },
+    ],
+  };
+  const columns = [{ id: "link", type: "content-link" }];
+  const encoded = encodeCodecSqlReferences(
+    field,
+    linked,
+    input(columns, [
+      {
+        id: "row",
+        link: [
+          { kind: "article", id: 7, title: "文章" },
+          { kind: "card", id: 7, title: "卡片" },
+        ],
+      },
+    ]),
+    (id, definition) => ({ table: definition.targetTable, key: String(id), birth: "life" })
+  );
+  const state = linked.fromSql(encoded, undefined, context("source"));
+  expect(linked.references?.(state).map(ref => [ref.target.table, ref.required])).toEqual([
+    ["articles", false],
+    ["cards", false],
+  ]);
+  const decoded = decodeCodecSqlReferences(field, linked, linked.toSql(state), (ref, required) => {
+    expect(required).toBe(false);
+    return sqlValue(ref.table === "articles" ? 91n : 92n);
+  });
+  if (decoded[1]?.kind !== "text") throw new Error("missing rows");
+  expect(JSON.parse(decoded[1].value)).toEqual([
+    {
+      id: "row",
+      link: [
+        { kind: "article", id: 91, title: "文章" },
+        { kind: "card", id: 92, title: "卡片" },
+      ],
+    },
+  ]);
+  if (encoded[1]?.kind !== "text") throw new Error("missing rows");
+  const forged = JSON.parse(encoded[1].value);
+  forged[0].link[0].kind = "card";
+  expect(() =>
+    linked.fromSql([encoded[0]!, sqlValue(JSON.stringify(forged))], undefined, context("bad"))
+  ).toThrow("引用与类型不一致");
+});

@@ -1,12 +1,11 @@
 /**
  * 阅读器数据：标注、书签、AI 索引状态。查询按库分 key；写入后直接改缓存（不整域重拉），
- * 标注数变化时顺带失效列表。同一条标注（按引擎 id）的写入串行执行：引擎的「创建」事件还没落库时
- * 就来了「更新」，并行会写出两条记录。
+ * 标注数变化时顺带失效列表。同一条标注（按引擎 id）的写入串行执行，
+ * 笔记更新与阅读器的标注事务共用这条持久化队列。
  */
 
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PdfZoomMode, type PdfAnnotationObject, type PdfBookmarkObject } from "@embedpdf/models";
 import {
   addPdfAnnotation,
   addPdfBookmark,
@@ -19,14 +18,17 @@ import {
   removePdfBookmark,
   updatePdfAnnotation,
 } from "@/commands";
-import type {
-  AreaAnnotationData,
-  EHighlightColor,
-  Note,
-  Pdf,
-  PdfAnnotation,
-  PdfBookmark,
-  PdfIndexStatus,
+import {
+  PDF_ZOOM_MODE,
+  type AreaAnnotationData,
+  type EHighlightColor,
+  type Note,
+  type Pdf,
+  type PdfAnnotation,
+  type PdfBookmark,
+  type PdfIndexStatus,
+  type StoredPdfAnnotation,
+  type StoredPdfBookmark,
 } from "@/types";
 import { useDatabaseReady } from "../queries";
 import { targetPage } from "./outline";
@@ -50,7 +52,7 @@ const indexKey = (database: string, pdfId: number) =>
   ["pdfs", "index-one", database, pdfId] as const;
 
 /** 主进程按 JSON 存取，日期回来是字符串；引擎要 Date */
-function reviveDates(annotation: PdfAnnotationObject): PdfAnnotationObject {
+function reviveDates(annotation: StoredPdfAnnotation): StoredPdfAnnotation {
   const toDate = (value: unknown) => {
     if (value instanceof Date) return value;
     if (typeof value === "string" || typeof value === "number") {
@@ -73,12 +75,12 @@ const revive = (record: PdfAnnotation): PdfAnnotation => ({
 
 /* ───────── 标注 ───────── */
 
-/** 不进引擎的标注（区域、页边）也存一个引擎对象，只是占位：定位与排序用 */
+/** 不进引擎的标注（区域、页边）也存一个占位对象：定位与排序用 */
 function placeholderObject(
   prefix: string,
   pageIndex: number,
   rect: { x: number; y: number; width: number; height: number }
-): PdfAnnotationObject {
+): StoredPdfAnnotation {
   return {
     id: `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
     type: 0,
@@ -87,7 +89,7 @@ function placeholderObject(
     contents: "",
     created: new Date(),
     modified: new Date(),
-  } as PdfAnnotationObject;
+  };
 }
 
 function useAnnotations(pdfId: number | null) {
@@ -147,8 +149,9 @@ export function useReaderAnnotations(pdfId: number) {
 
   const actions = useMemo(
     () => ({
+      getRecords: read,
       /** 引擎里的标注落库：没有就建，有且内容变了就更新 */
-      upsertObject: (object: PdfAnnotationObject, color?: EHighlightColor) =>
+      upsertObject: (object: StoredPdfAnnotation, color?: EHighlightColor) =>
         serial(object.id, async () => {
           const existing = read().find(r => r.annotation.id === object.id);
           if (!existing) {
@@ -177,22 +180,12 @@ export function useReaderAnnotations(pdfId: number) {
           return updated;
         }),
 
-      /** 引擎删除了某条标注：按引擎 id 删记录 */
-      removeByObjectId: (objectId: string) =>
-        serial(objectId, async () => {
-          const existing = read().find(r => r.annotation.id === objectId);
-          if (!existing) return null;
-          await commands.removePdfAnnotation(existing.id);
-          write(list => list.filter(r => r.id !== existing.id));
+      remove: (record: PdfAnnotation) =>
+        serial(record.annotation.id, async () => {
+          await commands.removePdfAnnotation(record.id);
+          write(list => list.filter(r => r.id !== record.id));
           void touchLibrary();
-          return existing;
         }),
-
-      remove: async (record: PdfAnnotation) => {
-        await commands.removePdfAnnotation(record.id);
-        write(list => list.filter(r => r.id !== record.id));
-        void touchLibrary();
-      },
 
       updateNotes: async (recordId: number, notes: Note[]) => {
         const target = read().find(r => r.id === recordId);
@@ -221,12 +214,12 @@ export function useReaderAnnotations(pdfId: number) {
         return created;
       },
 
-      /** 页边批注：y 为 PDF 坐标里的纵向位置 */
-      createMargin: async (pageIndex: number, y: number, notes: Note[]) => {
+      /** 页边批注保存页面坐标点，旋转页面的纵向锚点也能往返。 */
+      createMargin: async (pageIndex: number, point: { x: number; y: number }, notes: Note[]) => {
         const created = revive(
           await commands.addPdfAnnotation({
             pdfId,
-            annotation: placeholderObject("margin", pageIndex, { x: 0, y, width: 0, height: 0 }),
+            annotation: placeholderObject("margin", pageIndex, { ...point, width: 0, height: 0 }),
             notes,
             type: "margin",
           })
@@ -243,23 +236,26 @@ export function useReaderAnnotations(pdfId: number) {
       },
 
       /** 撤销删除：按原样（含笔记、颜色与原 id）重新落一条记录 */
-      restore: async (record: PdfAnnotation) => {
-        const created = revive(
-          await commands.addPdfAnnotation({
-            id: record.id,
-            annotationKey: record.annotationKey,
-            pdfId,
-            annotation: record.annotation,
-            color: record.color,
-            notes: record.notes,
-            type: record.type,
-            areaData: record.areaData,
-          })
-        );
-        write(list => [...list, created]);
-        void touchLibrary();
-        return created;
-      },
+      restore: (record: PdfAnnotation) =>
+        serial(record.annotation.id, async () => {
+          const existing = read().find(item => item.annotation.id === record.annotation.id);
+          if (existing) return existing;
+          const created = revive(
+            await commands.addPdfAnnotation({
+              id: record.id,
+              annotationKey: record.annotationKey,
+              pdfId,
+              annotation: record.annotation,
+              color: record.color,
+              notes: record.notes,
+              type: record.type,
+              areaData: record.areaData,
+            })
+          );
+          write(list => [...list, created]);
+          void touchLibrary();
+          return created;
+        }),
     }),
     [pdfId, read, write, replace, serial, touchLibrary, commands]
   );
@@ -295,13 +291,13 @@ export function useReaderBookmarks(pdfId: number) {
   const actions = useMemo(
     () => ({
       add: async (pageNumber: number, title: string) => {
-        const object: PdfBookmarkObject = {
+        const object: StoredPdfBookmark = {
           title,
           target: {
             type: "destination",
             destination: {
               pageIndex: pageNumber - 1,
-              zoom: { mode: PdfZoomMode.Unknown },
+              zoom: { mode: PDF_ZOOM_MODE.Unknown },
               view: [],
             },
           },

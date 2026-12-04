@@ -23,6 +23,8 @@ import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
 import useSettingStore from "@/stores/useSettingStore";
 import { toDatabaseView } from "./viewAdapter";
 import { desktopDatabaseExtension } from "./desktopExtension";
+import { ContentLinkHostContext } from "./ContentLinkHostContext";
+import { useDesktopContentLinks } from "./useDesktopContentLinks";
 import { useDesktopRelations } from "./useDesktopRelations";
 import { subscribeRowOpenIntent, takeRowOpenIntent } from "./rowOpenIntent";
 import { sharedDatabaseTranslator } from "./i18n";
@@ -32,6 +34,8 @@ const rowCommands = { patchDataTableRow, getDataTableDetail, getContentById, cre
 
 export interface DesktopDatabaseProps extends DatabaseProps {
   tableId?: number;
+  /** 行打开意图的目标归属键（如 database:<id> / project-table:<itemId>），与内嵌表实例隔离 */
+  rowOpenTarget?: string;
   /** 导出文件名与导入对话框里用的数据库名 */
   exportTitle?: string;
   /** 调用方传入的 extensions 必须引用稳定（模块级常量或 useMemo）：Database 实例生命周期内变更会抛错 */
@@ -42,6 +46,7 @@ export const DesktopDatabase = forwardRef<DatabaseRef, DesktopDatabaseProps>(
   (
     {
       tableId,
+      rowOpenTarget,
       exportTitle,
       extensions,
       onRowCleanup,
@@ -98,17 +103,24 @@ export const DesktopDatabase = forwardRef<DatabaseRef, DesktopDatabaseProps>(
       writes,
       settled
     );
+    const contentLinks = useDesktopContentLinks(
+      props.columns,
+      props.data,
+      databaseName,
+      instance,
+      isCurrent
+    );
     useEffect(() => {
       if (!tableId) return;
       const scope = `${databaseName}:${connectionId ?? ""}`;
       const open = (rowId: string) => {
         if (isCurrent()) instance.current?.openRowDetail(rowId);
       };
-      const pending = takeRowOpenIntent(scope, tableId);
+      const pending = takeRowOpenIntent(scope, tableId, rowOpenTarget);
       // 视图在首帧之后才订阅详情请求
       if (pending) queueMicrotask(() => open(pending));
-      return subscribeRowOpenIntent(scope, tableId, open);
-    }, [tableId, databaseName, connectionId, isCurrent]);
+      return subscribeRowOpenIntent(scope, tableId, open, rowOpenTarget);
+    }, [tableId, rowOpenTarget, databaseName, connectionId, isCurrent]);
     const saveData = useCallback<NonNullable<DatabaseProps["onDataChange"]>>(
       (data, change) => {
         if (!isCurrent()) return;
@@ -317,37 +329,41 @@ export const DesktopDatabase = forwardRef<DatabaseRef, DesktopDatabaseProps>(
       [rowHasBody]
     );
     return (
-      <Database
-        key={connectionId}
-        {...props}
-        views={views.map(toDatabaseView)}
-        onCreateView={onCreateView ? createView : undefined}
-        onRenameView={onRenameView ? renameView : undefined}
-        onUpdateView={onUpdateView ? updateView : undefined}
-        ref={attachRef}
-        extensions={combinedExtensions}
-        dataTransfer={dataTransfer}
-        prepareDuplicateRow={prepareDuplicateRow}
-        hasRowBody={hasRowBody}
-        getRowDeleteImpact={readRowDeleteImpact || tableId ? getRowDeleteImpact : undefined}
-        relations={relations}
-        onDataChange={saveData}
-        onViewConfigChange={saveView}
-        onDetachedRowPatch={async (rowId, patch, previousRow) => {
-          if (!isCurrent()) return false;
-          if (!tableId) return onDetachedRowPatch?.(rowId, patch, previousRow) ?? false;
-          const fields = Object.keys(patch).filter(field => field !== "id");
-          return commands.patchDataTableRow({
-            tableId,
-            rowId,
-            patch: Object.fromEntries(fields.map(field => [field, patch[field]])),
-            expected: Object.fromEntries(fields.map(field => [field, previousRow[field] ?? null])),
-          });
-        }}
-        onRowCleanup={async row => {
-          if (isCurrent()) await onRowCleanup?.(row);
-        }}
-      />
+      <ContentLinkHostContext.Provider value={contentLinks}>
+        <Database
+          key={connectionId}
+          {...props}
+          views={views.map(toDatabaseView)}
+          onCreateView={onCreateView ? createView : undefined}
+          onRenameView={onRenameView ? renameView : undefined}
+          onUpdateView={onUpdateView ? updateView : undefined}
+          ref={attachRef}
+          extensions={combinedExtensions}
+          dataTransfer={dataTransfer}
+          prepareDuplicateRow={prepareDuplicateRow}
+          hasRowBody={hasRowBody}
+          getRowDeleteImpact={readRowDeleteImpact || tableId ? getRowDeleteImpact : undefined}
+          relations={relations}
+          onDataChange={saveData}
+          onViewConfigChange={saveView}
+          onDetachedRowPatch={async (rowId, patch, previousRow) => {
+            if (!isCurrent()) return false;
+            if (!tableId) return onDetachedRowPatch?.(rowId, patch, previousRow) ?? false;
+            const fields = Object.keys(patch).filter(field => field !== "id");
+            return commands.patchDataTableRow({
+              tableId,
+              rowId,
+              patch: Object.fromEntries(fields.map(field => [field, patch[field]])),
+              expected: Object.fromEntries(
+                fields.map(field => [field, previousRow[field] ?? null])
+              ),
+            });
+          }}
+          onRowCleanup={async row => {
+            if (isCurrent()) await onRowCleanup?.(row);
+          }}
+        />
+      </ContentLinkHostContext.Provider>
     );
   }
 );

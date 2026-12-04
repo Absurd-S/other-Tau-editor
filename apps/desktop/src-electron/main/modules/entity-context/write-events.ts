@@ -7,8 +7,10 @@
 
 import { CONTENT_AI_META_CHANGED_EVENT } from "../tables/content-ai-meta";
 import { EXCERPT_WRITE_EVENTS } from "../tables/excerpt";
+import { DATA_TABLE_REPLICA_CHANGED_EVENT } from "../data-table-events";
 
 export const CONTEXT_WRITE_EVENTS: ReadonlySet<string> = new Set([
+  DATA_TABLE_REPLICA_CHANGED_EVENT,
   // 卡片
   "cards:create-scoped",
   "material:create-card",
@@ -97,6 +99,9 @@ export const CONTEXT_WRITE_EVENTS: ReadonlySet<string> = new Set([
   "vl-delete-resource",
   "vibe-learning-project:update",
   "vibe-learning-project:delete",
+  // 数据库条目元信息（改名或删除数据库后刷新脉络中的表名）
+  "database-item:update",
+  "database-item:delete",
 ]);
 
 /** 可能改变白板画布内容的写事件：命中后防抖对账白板引用索引 */
@@ -112,4 +117,17 @@ export const WHITEBOARD_CANVAS_EVENTS: ReadonlySet<string> = new Set([
   "delete-sub-white-board",
   "update-sub-white-board",
   "duplicate-sub-white-board",
+]);
+
+/** 可能改变数据表「关联内容」列引用的写事件：命中后防抖对账数据表实体引用索引 */
+export const DATA_TABLE_REF_EVENTS: ReadonlySet<string> = new Set([
+  DATA_TABLE_REPLICA_CHANGED_EVENT,
+  "data-table:create",
+  "data-table:update",
+  "data-table:patch-row",
+  "data-table:apply-changes",
+  "data-table:delete",
+  "data-table:increment-ref-count",
+  "database-item:create",
+  "database-item:delete",
 ]);

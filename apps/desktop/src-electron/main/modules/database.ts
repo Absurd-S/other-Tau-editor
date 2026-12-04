@@ -19,6 +19,8 @@ import { executeDatabaseCommand, executeDatabaseCommandWithReads } from "./datab
 import { createContentAgentCommands } from "./content-runtime/agent/commands";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { bindContentWriteConnection } from "./content-events";
+import { DATA_TABLE_REPLICA_CHANGED_EVENT } from "./data-table-events";
+import { TABLE_CONTENT_LINK_TARGETS } from "@tau/db-schema/content-identities";
 import { setCommandBroadcastSink, type CommandContext } from "@tau/rpc";
 import { Module } from "../types/module";
 import { Table, SqliteRow } from "../types/table";
@@ -304,6 +306,23 @@ class DatabaseModule implements Module {
   private readonly replicaHost = new DesktopReplicaHost(notice => {
     broadcastDatabaseChange("database:replica-committed", notice.databaseName, { ...notice });
     const database = this.databases.get(notice.databaseName);
+    if (
+      database &&
+      notice.tables.some(table =>
+        [
+          "data_tables",
+          "data_table_views",
+          "data_table_queries",
+          "database_item",
+          "project",
+          "contents",
+          "content_documents",
+          "content_document_states",
+          ...Object.values(TABLE_CONTENT_LINK_TARGETS),
+        ].includes(table)
+      )
+    )
+      this.notifyDatabaseWrite(notice.databaseName, DATA_TABLE_REPLICA_CHANGED_EVENT);
     if (database && notice.tables.some(table => ["pdfs", "resource_local_files"].includes(table)))
       void import("./pdf-index-orchestrator")
         .then(({ default: index }) => {

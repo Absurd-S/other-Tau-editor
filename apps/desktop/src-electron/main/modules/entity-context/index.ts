@@ -14,6 +14,7 @@ import { normalizeEntityRefKind, type EntityRef } from "@/entity/ref";
 import type { ContextRelated, EntityContext } from "@/types/entity-context";
 import type { Module } from "../../types/module";
 import { onContentWritten } from "../content-events";
+import { onDataTableRefChanged } from "../data-table-events";
 import databaseModule from "../database";
 import { broadcastDatabaseChange } from "../database-notifications";
 import { getEntityContext } from "./context-query";
@@ -21,7 +22,12 @@ import { relatedOf } from "./context-related";
 import { ensureRelatedThreshold } from "./related-threshold";
 import { reconcileRefs, reindexContents } from "./ref-indexer";
 import { reconcileWhiteboardRefs } from "./whiteboard-indexer";
-import { CONTEXT_WRITE_EVENTS, WHITEBOARD_CANVAS_EVENTS } from "./write-events";
+import { reconcileDataTableRefs } from "./data-table-indexer";
+import {
+  CONTEXT_WRITE_EVENTS,
+  DATA_TABLE_REF_EVENTS,
+  WHITEBOARD_CANVAS_EVENTS,
+} from "./write-events";
 
 export const ENTITY_CONTEXT_CHANGED = "entity-context:changed";
 const DEBOUNCE_MS = 2_000;
@@ -35,6 +41,7 @@ class EntityContextModule implements Module {
   private pending = new Map<string, Set<number>>();
   private timers = new Map<string, NodeJS.Timeout>();
   private whiteboardTimers = new Map<string, NodeJS.Timeout>();
+  private dataTableTimers = new Map<string, NodeJS.Timeout>();
 
   async init() {
     ipcMain.handle("entity-context:get", (event, ref: unknown) =>
@@ -47,13 +54,16 @@ class EntityContextModule implements Module {
       const generation = ++this.generation;
       this.enqueue(() => this.reconcile(dbName, generation));
       this.enqueue(() => this.reconcileWhiteboards(dbName, generation));
+      this.enqueue(() => this.reconcileDataTables(dbName, generation));
       this.enqueue(() => this.refreshRelatedThreshold(dbName, generation));
     });
     onContentWritten(({ dbName, contentId }) => this.schedule(dbName, contentId));
+    onDataTableRefChanged(({ dbName }) => this.scheduleDataTables(dbName));
     databaseModule.onDatabaseWrite((dbName, eventName) => {
       if (CONTEXT_WRITE_EVENTS.has(eventName))
         broadcastDatabaseChange(ENTITY_CONTEXT_CHANGED, dbName);
       if (WHITEBOARD_CANVAS_EVENTS.has(eventName)) this.scheduleWhiteboards(dbName);
+      if (DATA_TABLE_REF_EVENTS.has(eventName)) this.scheduleDataTables(dbName);
     });
     log.info("[EntityContext] Module initialized");
   }
@@ -122,6 +132,38 @@ class EntityContextModule implements Module {
     );
   }
 
+  private async reconcileDataTables(dbName: string, generation: number) {
+    const dbs = await this.databases(dbName, "data-table-refs:reconcile");
+    if (!dbs || generation !== this.generation) return;
+    const startedAt = Date.now();
+    const result = await reconcileDataTableRefs(
+      dbs.mainDb,
+      dbs.indexDb,
+      () =>
+        generation !== this.generation || databaseModule.getIndexDatabase(dbName) !== dbs.indexDb
+    );
+    if (result.processed > 0) {
+      log.info(
+        `[EntityContext] data-table reconcile db=${dbName} processed=${result.processed} changed=${result.changed} aborted=${result.aborted} elapsedMs=${Date.now() - startedAt}`
+      );
+    }
+    if (result.changed > 0 || result.displayChanged > 0)
+      broadcastDatabaseChange(ENTITY_CONTEXT_CHANGED, dbName);
+  }
+
+  private scheduleDataTables(dbName: string) {
+    clearTimeout(this.dataTableTimers.get(dbName));
+    this.dataTableTimers.set(
+      dbName,
+      setTimeout(() => {
+        this.dataTableTimers.delete(dbName);
+        if (!databaseModule.getIndexDatabase(dbName)) return;
+        const generation = this.generation;
+        this.enqueue(() => this.reconcileDataTables(dbName, generation));
+      }, DEBOUNCE_MS)
+    );
+  }
+
   private schedule(dbName: string, contentId: number) {
     const ids = this.pending.get(dbName) ?? new Set<number>();
     ids.add(contentId);
@@ -145,6 +187,8 @@ class EntityContextModule implements Module {
     if (!dbs) return;
     const { changed } = reindexContents(dbs.mainDb, dbs.indexDb, contentIds);
     if (changed > 0) broadcastDatabaseChange(ENTITY_CONTEXT_CHANGED, dbName);
+    // 无内联引用变化的正文编辑也可能改变无 AI 标题卡片/日记的首段展示标题，广播轻量内容更新供展示订阅刷新
+    broadcastDatabaseChange("content:updated", dbName);
   }
 
   /** 「相关」的相似度阈值：嵌入指纹或向量规模变化后重新抽样 */

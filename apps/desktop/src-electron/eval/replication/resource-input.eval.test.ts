@@ -85,7 +85,7 @@ import {
 } from "../../main/modules/database-replication/local-relay";
 import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
 import PdfTable from "../../main/modules/tables/pdf";
-import { PdfZoomMode } from "@embedpdf/models";
+import { PDF_ZOOM_MODE as PdfZoomMode } from "@/types";
 import {
   audioSourceReplicationPolicy,
   videoSourceReplicationPolicy,
