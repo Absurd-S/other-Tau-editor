@@ -7,6 +7,8 @@ import type { ICreateContent } from "@/types/content";
 import { dataTableReplicationPolicy } from "@tau/db-schema/schema/main/20_content.replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import ContentTable from "../../main/modules/tables/content";
+import DatabaseItemTable from "../../main/modules/tables/database-item";
+import { databaseItemReplicationPolicy } from "@tau/db-schema/schema/main/31_module_split.replication";
 import DataTableTable from "../../main/modules/tables/data-table";
 import { ContentDocumentTable } from "../../main/modules/tables/content-document";
 import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
@@ -40,6 +42,17 @@ export function ordinary(db: Database.Database) {
 export function policies(db: Database.Database): Record<string, TablePolicy> {
   const result = noteValidationPolicies(readReplicationCatalog(db));
   result.data_tables = dataTableReplicationPolicy;
+  result.database_item = databaseItemReplicationPolicy;
+  return result;
+}
+export function createOwnedTable(
+  db: Database.Database,
+  value: Parameters<typeof DataTableTable.create>[1]
+) {
+  const connection = ordinary(db);
+  const owner = DatabaseItemTable.create(connection, { title: "持久列表拥有者" });
+  const result = DataTableTable.update(connection, { ...value, id: owner.dataTableId });
+  if (!result) throw new Error("列表表格创建失败");
   return result;
 }
 export async function peer(

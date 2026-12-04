@@ -8,7 +8,11 @@ import { canonicalJson, sqlValue, type ReplicationProfile } from "@tau/db-schema
 import type { createContentDocumentTable } from "./content-document";
 import type { CapturedRow } from "../driver";
 import type { ReplicaProjector } from "../projections";
-import { retainedReferenceCount, readCodecRetentions } from "./retained-references";
+import {
+  retainedReferenceCount,
+  readCodecRetentions,
+  entityRetentionProjection,
+} from "./retained-references";
 import { withReplicaInstallScope } from "../install-scope";
 import { historyReplicaProjection } from "./history-projection";
 import { diaryContentProjection } from "./diary-content-projection";
@@ -23,6 +27,7 @@ export function contentReplicaProjection(
   }
 ): ReplicaProjector {
   const referenceCount = retainedReferenceCount(db, profile, "contents");
+  const entities = entityRetentionProjection(db, profile);
   const localPins = db
     .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_assistant_content_pin'")
     .get()
@@ -87,6 +92,7 @@ export function contentReplicaProjection(
     "content_entity_relations",
     ...titleTables.map(table => table.name),
     ...history.tables,
+    ...entities.tables,
     ...(diary?.tables ?? []),
   ];
   const sources = (changes: readonly CapturedRow[] | undefined) => {
@@ -235,6 +241,7 @@ export function contentReplicaProjection(
       }
       const historyTables = history.apply(changes);
       if (diary && diaryTargets) changed = diary.apply(diaryTargets.ids) || changed;
+      changed = entities.apply() || changed;
       return changed ? tables : historyTables;
     },
   };

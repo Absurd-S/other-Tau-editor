@@ -345,6 +345,25 @@ export class PhysicalRows {
       if (!definition.notNull) return { kind: "null" };
       throw new Error(`本机非空列没有可用默认值: ${table.name}.${column}`);
     }
+    const unordered = table.unorderedReferences?.find(pair => pair.includes(column));
+    if (unordered) {
+      const endpoints = unordered
+        .map(name => {
+          const field = table.fields.find(field => field.columns[0] === name);
+          const value = field && row.fields[field.id]?.value;
+          if (value?.kind !== "reference" || !field?.reference)
+            throw new Error("无向端点缺少稳定引用");
+          const targetColumn = field.reference.columns[0];
+          if (!targetColumn) throw new Error("无向端点缺少目标列");
+          const local = this.column(value.target, targetColumn, visiting);
+          if (local.kind !== "integer") throw new Error("无向端点本机地址必须为整数");
+          return local;
+        })
+        .sort((a, b) =>
+          BigInt(a.value) < BigInt(b.value) ? -1 : BigInt(a.value) > BigInt(b.value) ? 1 : 0
+        );
+      return endpoints[unordered.indexOf(column)]!;
+    }
     const field = table.fields.find(field => field.columns.includes(column));
     const value = field && row.fields[field.id]?.value;
     if (!field || !value) throw new Error("复制列值缺失");

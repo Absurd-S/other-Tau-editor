@@ -1,9 +1,32 @@
 import type { MainReplicationDeclarations } from "../../main-replication";
+import { sqlValue } from "../../replication";
 
 export default {
-  project: { pending: ["共享分配器、项目关系／最近位置与表引用尚未接线"] },
+  project: {
+    policy: {
+      references: [
+        {
+          columns: ["data_table_id"],
+          targetTable: "data_tables",
+          targetColumns: ["id"],
+          retains: true,
+          emptyValues: [[sqlValue(0n)]],
+        },
+      ],
+    },
+    pending: ["共享分配器、项目关系／最近位置与表引用尚未接线"],
+  },
   project_item: {
     policy: {
+      references: [
+        {
+          columns: ["white_board_content_id"],
+          targetTable: "white_board_contents",
+          targetColumns: ["id"],
+          retains: true,
+          emptyValues: [[sqlValue(null)], [sqlValue(0n)]],
+        },
+      ],
       triggerRoles: {
         content_project_initial_title_intent: "projection",
         content_project_title_intent: "projection",

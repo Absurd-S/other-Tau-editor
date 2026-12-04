@@ -1277,6 +1277,7 @@ it("网页五表正式生产者传送本地原件、正文与URL谱系，偏好�
   const provider = new LoopbackReplicaProvider(relay.url, relay.token);
   const selected = {
     project_item: projectReplication.project_item.policy,
+    white_board_contents: coreReplication.white_board_contents.policy,
     web_page: webPageReplicationPolicy,
     web_link: resourceReplication.web_link.policy,
     web_clip: resourceReplication.web_clip.policy,
@@ -1433,4 +1434,174 @@ it("网页五表正式生产者传送本地原件、正文与URL谱系，偏好�
   expect(stored(right, receivedNote.content_id).content).toEqual(
     stored(left, body.contentId).content
   );
+});
+
+it("正式创作板与内嵌表格跨端保持关系、持有及并发忽略资料，接收端可移除连接", async () => {
+  const path = pathFor("relations-group"),
+    relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const { default: contentRules, dataTableReplicationPolicy } =
+    await import("@tau/db-schema/schema/main/20_content.replication");
+  const { default: whiteboardRules } =
+    await import("@tau/db-schema/schema/main/12_whiteboard_documents.replication");
+  const { entityIdentityReplicationPolicy } =
+    await import("@tau/db-schema/schema/main/11_content_contracts.replication");
+  const { default: ComposeBoardTable } = await import("../../main/modules/tables/compose-board");
+  const { default: ContentLinkTable } = await import("../../main/modules/tables/content-link");
+  const { default: DataTableTable } = await import("../../main/modules/tables/data-table");
+  const selected = {
+    ...Object.fromEntries(
+      (
+        [
+          "compose_boards",
+          "white_board_contents",
+          "white_boards",
+          "diary_entries",
+          "diary_segments",
+        ] as const
+      ).map(name => [name, coreReplication[name].policy])
+    ),
+    ...Object.fromEntries(
+      Object.entries(whiteboardRules).map(([name, value]) => [name, value.policy])
+    ),
+    content_links: contentRules.content_links.policy,
+    data_tables: dataTableReplicationPolicy,
+    project_item: projectReplication.project_item.policy,
+    plugin_entities: {},
+    entity_identities: {
+      ...entityIdentityReplicationPolicy,
+      references: [
+        {
+          ...entityIdentityReplicationPolicy.references[0],
+          variants: {
+            content: "contents",
+            card: "cards",
+            article: "articles",
+            "data-table": "data_tables",
+            "whiteboard-content": "white_board_contents",
+            whiteboard: "white_boards",
+            "project-item": "project_item",
+            "diary-moment": "diary_segments",
+          },
+        },
+      ],
+    },
+  };
+  const left = await peer(path, "left", provider, undefined, false, undefined, selected);
+  const right = await peer(
+    path,
+    "right",
+    provider,
+    left.store.checkpoint(),
+    false,
+    undefined,
+    selected
+  );
+  const pending = DataTableTable.createPending(left.db);
+  const contract = await prepareContentContract("host.database", {
+    type: "database",
+    dataVersion: 1,
+    kind: "block",
+    isVoid: true,
+  });
+  const node = {
+    type: "database" as const,
+    id: "embedded-table",
+    height: 240,
+    collabId: "table-node",
+    entityRef: pending.reference,
+    tauContract: contract.id,
+    children: [{ type: "formatted" as const, text: "" }],
+  };
+  const owner = await executeDatabaseCommand(
+    left.db,
+    CardTable.getListenEvents()["create-card"],
+    left.db,
+    {
+      tags: [],
+      isTop: false,
+      count: 0,
+      contracts: { [contract.id]: contract.contract },
+      content: [node],
+    }
+  );
+  await prepareAndClose(left, owner.contentId);
+  const file = join(left.directory, "resources", "neighbor.bin");
+  writeFileSync(file, Buffer.from([1, 7, 0]));
+  const neighbor = await create(left, file);
+  await prepareAndClose(left, neighbor.contentId);
+  left.db.transaction(() => ComposeBoardTable.ensure(left.db, owner.contentId))();
+  left.db.transaction(() =>
+    ContentLinkTable.addLinkByContentId(left.db, owner.contentId, neighbor.contentId)
+  )();
+  for (const side of [left, right]) await side.sync.start();
+  const sync = async () => {
+    for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  };
+  await sync();
+  const doc = stored(left, owner.contentId).documentId,
+    remoteContent = localContent(right, doc);
+  const remoteBoard = ComposeBoardTable.get(right.db, remoteContent);
+  if (!remoteBoard) throw new Error("创作板未到达");
+  for (const side of [left, right]) {
+    expect(side.db.prepare("SELECT ref_count FROM data_tables").pluck().get()).toBe(1);
+    expect(
+      side.db
+        .prepare("SELECT count(*) FROM content_entity_relations WHERE entity_kind='data-table'")
+        .pluck()
+        .get()
+    ).toBe(1);
+    const localBoard = ComposeBoardTable.get(side.db, localContent(side, doc));
+    if (!localBoard) throw new Error("创作板缺失");
+    expect(
+      side.db
+        .prepare("SELECT ref_count FROM white_board_contents WHERE id=?")
+        .pluck()
+        .get(localBoard.pageId)
+    ).toBe(1);
+    expect(side.db.prepare("SELECT count(*) FROM content_links").pluck().get()).toBe(1);
+  }
+  left.db.transaction(() =>
+    ComposeBoardTable.dismiss(left.db, owner.contentId, [`card:${owner.id}`])
+  )();
+  const remoteNeighbor = right.db
+    .prepare("SELECT id FROM cards WHERE content_id=?")
+    .pluck()
+    .get(localContent(right, neighbor.document));
+  right.db.transaction(() =>
+    ComposeBoardTable.dismiss(right.db, remoteContent, [`card:${remoteNeighbor}`])
+  )();
+  await sync();
+  expect(ComposeBoardTable.get(left.db, owner.contentId)?.dismissed.sort()).toEqual(
+    [`card:${owner.id}`, `card:${neighbor.id}`].sort()
+  );
+  right.db.transaction(() =>
+    ContentLinkTable.removeLinkByContentId(
+      right.db,
+      remoteContent,
+      localContent(right, neighbor.document)
+    )
+  )();
+  await sync();
+  for (const side of [left, right])
+    expect(side.db.prepare("SELECT count(*) FROM content_links").pluck().get()).toBe(0);
+  const current = stored(right, remoteContent);
+  await ContentTable.writeContent(right.db, remoteContent, {
+    content: [],
+    contracts: current.contracts,
+    expectedRevision: current.revision,
+  });
+  await prepareAndClose(right, remoteContent);
+  await sync();
+  for (const side of [left, right]) {
+    expect(side.db.prepare("SELECT ref_count FROM data_tables").pluck().get()).toBe(0);
+    expect(
+      side.db
+        .prepare("SELECT count(*) FROM content_entity_relations WHERE entity_kind='data-table'")
+        .pluck()
+        .get()
+    ).toBe(0);
+    expect(side.db.prepare("SELECT count(*) FROM data_tables").pluck().get()).toBe(1);
+  }
 });

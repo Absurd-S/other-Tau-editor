@@ -46,6 +46,7 @@
     "./main/history-projection": "./src/main/history-projection.ts",
     "./main/retained-references": "./src/main/retained-references.ts",
     "./main/content-document": "./src/main/content-document.ts",
+    "./main/retained-references": "./src/main/retained-references.ts",
     "./main/content-projection": "./src/main/content-projection.ts",
     "./main/content-contracts": "./src/main/content-contracts.ts",
     "./main/pdf-annotations": "./src/main/pdf-annotations.ts",

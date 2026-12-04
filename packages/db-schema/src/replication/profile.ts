@@ -30,6 +30,7 @@ export interface TableDefinition {
 }
 export interface JsonReferenceDefinition {
   readonly path: readonly string[];
+  readonly keyPrefix?: true;
   readonly targetTable: string;
   readonly required?: boolean;
   readonly emptyValues?: readonly (string | number | null)[];
@@ -62,6 +63,7 @@ export interface TablePolicy {
   readonly chunkedBlob?: ChunkedBlobDefinition;
   readonly identity?: "allocated" | "natural" | "keyed";
   readonly identityKey?: readonly string[];
+  readonly unorderedReferences?: readonly (readonly [string, string])[];
   readonly slotKey?: string;
   readonly allocator?: string;
   readonly atomicGroups?: readonly (readonly string[])[];
@@ -121,6 +123,7 @@ export interface ReplicationField {
   readonly codecReferences?: readonly CodecReferenceDefinition[];
 }
 export interface ReplicationTable extends TableDefinition {
+  readonly unorderedReferences?: readonly (readonly [string, string])[];
   readonly appendOnly?: true;
   readonly chunkedBlob?: ChunkedBlobDefinition;
   readonly identity: "allocated" | "natural" | "keyed";
@@ -432,9 +435,12 @@ export async function compileReplicationProfile(
             : [reference.targetTable];
           if (
             reference.path.some(part => typeof part !== "string") ||
+            (reference.keyPrefix !== undefined && reference.keyPrefix !== true) ||
             !targets.length ||
             !targets.includes(reference.targetTable) ||
-            Boolean(reference.variants) !== Boolean(reference.discriminator) ||
+            Boolean(reference.variants) !==
+              Boolean(reference.discriminator || reference.keyPrefix) ||
+            (reference.keyPrefix && Boolean(reference.discriminator)) ||
             targets.some(target => {
               const definition = catalog.find(item => item.name === target);
               return (
@@ -517,8 +523,49 @@ export async function compileReplicationProfile(
         )
       )
         throw new Error(`自然键外键跨越非主键列: ${table.name}`);
+      const unorderedReferences = (policy.unorderedReferences ?? []).map(
+        pair => [...pair] as [string, string]
+      );
+      const unorderedColumns = new Set<string>();
+      for (const pair of unorderedReferences) {
+        const endpoints = pair.map(column =>
+          fields.find(field => field.columns.length === 1 && field.columns[0] === column)
+        );
+        if (
+          identity !== "natural" ||
+          pair.length !== 2 ||
+          new Set(pair).size !== 2 ||
+          pair.some(
+            column =>
+              unorderedColumns.has(column) ||
+              !primaryKey.includes(column) ||
+              !table.columns
+                .find(item => item.name === column)
+                ?.type.toUpperCase()
+                .includes("INT")
+          ) ||
+          endpoints.some(
+            field =>
+              !field?.reference ||
+              field.reference.required === false ||
+              field.reference.variants ||
+              field.reference.columns.length !== 1 ||
+              !catalog
+                .find(target => target.name === field.reference?.table)
+                ?.columns.find(column => column.name === field.reference?.columns[0])
+                ?.type.toUpperCase()
+                .includes("INT")
+          ) ||
+          canonicalJson(endpoints[0]?.reference) !== canonicalJson(endpoints[1]?.reference)
+        )
+          throw new Error(`无向端点必须使用主键中的同类必需引用: ${table.name}`);
+        pair.forEach(column => unorderedColumns.add(column));
+      }
       const grouped = new Set<string>();
       const requested = (policy.atomicGroups ?? []).map(columns => [...columns]);
+      for (const pair of unorderedReferences)
+        if (!requested.some(group => pair.every(column => group.includes(column))))
+          requested.push(pair);
       for (const group of discriminatorGroups)
         if (!requested.some(existing => group.every(column => existing.includes(column))))
           requested.push(group);
@@ -592,6 +639,7 @@ export async function compileReplicationProfile(
         allocator: policy.allocator ?? table.name,
         primaryKey,
         keyFields,
+        ...(unorderedReferences.length ? { unorderedReferences } : {}),
         ...(policy.slotKey ? { slotKey: policy.slotKey } : {}),
         fields: fields.sort((a, b) => compareText(a.id, b.id)),
         groups: groups.sort((a, b) => compareText(canonicalJson(a), canonicalJson(b))),

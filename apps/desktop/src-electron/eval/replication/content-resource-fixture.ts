@@ -11,7 +11,8 @@ import { ReplicaStore } from "@tau/database-replication/store";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
-import { contentPublicationPolicy } from "../../main/modules/database-replication/content-publication";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import { whiteboardReplicaProjection } from "../../main/modules/database-replication/whiteboard-projection";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import { ReplicaResourceFiles as ResourceFiles } from "../../main/modules/database-replication/resource-files";
@@ -65,19 +66,22 @@ export function contentResourceFixture(
     if (!checkpoint && !database.prepare("SELECT 1 FROM replica_state").get())
       ContentIdentityTable.establishBaseline(database);
     seed?.(database);
+    const declaration = {
+      ...noteValidationPolicies(readReplicationCatalog(database), includeHistory, true),
+      ...additionalPolicies,
+    };
     const store = await ReplicaStore.open(
       new ReplicaDriver({}, database),
       { ...namespace, actor },
-      {
-        ...noteValidationPolicies(readReplicationCatalog(database), includeHistory, true),
-        ...additionalPolicies,
-      },
+      declaration,
       checkpoint,
       undefined,
       desktopReplicaCodecs,
       {
-        publicationPolicy: contentPublicationPolicy,
-        projector: contentReplicaProjection,
+        ...mainReplicaStoreOptions(declaration, {
+          content: contentReplicaProjection,
+          whiteboard: whiteboardReplicaProjection,
+        }),
         eventWindow: fullReplay ? false : undefined,
       }
     );

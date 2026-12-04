@@ -37,6 +37,15 @@ export const dataTableReplicationPolicy = {
   triggerRoles: { trg_entity_identity_data_tables_delete: "fact" },
 } satisfies TablePolicy;
 
+export const contentLinkReplicationPolicy = {
+  references: ["content_id", "target_content_id"].map(column => ({
+    columns: [column],
+    targetTable: "contents",
+    targetColumns: ["id"],
+  })),
+  unorderedReferences: [["content_id", "target_content_id"]],
+} satisfies TablePolicy;
+
 export default {
   chat_group: { policy: {} },
   chat_session: {
@@ -68,7 +77,7 @@ export default {
   chat_session_file_archives: {
     policy: { identity: "natural", appendOnly: true },
   },
-  content_links: { pending: ["无向边的全局规范化与本机端点顺序尚未接线"] },
+  content_links: { policy: contentLinkReplicationPolicy },
   data_tables: {
     policy: dataTableReplicationPolicy,
     pending: ["表内富文本／行详情的动态正文持有、字段类型切换及附件投影尚未闭环"],

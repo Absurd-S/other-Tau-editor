@@ -33,11 +33,41 @@ export function compareStamp(left: Stamp, right: Stamp): number {
   );
 }
 
+export function normalizeUnorderedReferences(
+  table: ReplicationTable,
+  fields: Readonly<Record<string, FieldValue>>
+): Record<string, FieldValue> {
+  if (!table.unorderedReferences?.length) return fields;
+  const result = { ...fields };
+  for (const pair of table.unorderedReferences ?? []) {
+    const ids = pair.map(column => table.fields.find(field => field.columns[0] === column)?.id);
+    const values = ids.map(id => id && fields[id]);
+    if (values.some(value => !value || value.kind !== "reference"))
+      throw new Error("无向端点缺少稳定引用");
+    const ordered = (values as FieldValue[]).sort((a, b) =>
+      compareText(canonicalJson(a), canonicalJson(b))
+    );
+    if (canonicalJson(ordered[0]) === canonicalJson(ordered[1]))
+      throw new Error("无向端点不能指向自身");
+    ids.forEach((id, index) => {
+      if (id) result[id] = ordered[index]!;
+    });
+  }
+  return result;
+}
+
 export function naturalRowKey(
   table: ReplicationTable,
   fields: Readonly<Record<string, FieldValue>>
 ): string {
   if (table.identity === "allocated" && !table.slotKey) throw new Error("分配身份不能从数据推断");
+  const normalized = normalizeUnorderedReferences(table, fields);
+  for (const pair of table.unorderedReferences ?? [])
+    for (const column of pair) {
+      const id = table.fields.find(field => field.columns[0] === column)!.id;
+      if (canonicalJson(normalized[id]) !== canonicalJson(fields[id]))
+        throw new Error("无向端点顺序不规范");
+    }
   return canonicalJson(
     table.keyFields.map(id => {
       const value = fields[id];

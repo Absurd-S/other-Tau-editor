@@ -76,6 +76,5 @@ export default {
   },
   content_entity_relations: {
     policy: { scope: "projection" },
-    pending: ["正文协同引用的完整目标持有与接收投影尚未装配"],
   },
 } satisfies MainReplicationDeclarations;

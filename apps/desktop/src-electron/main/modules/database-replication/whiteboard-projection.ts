@@ -1,3 +1,4 @@
+import { entityRetentionProjection } from "@tau/database-replication/main/retained-references";
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
 import { WhiteboardModel } from "@tau/collaboration";
@@ -17,15 +18,16 @@ export function whiteboardReplicaProjection(
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+  const entities = entityRetentionProjection(db, profile);
   const repository = new WhiteboardDocumentRepository(db, ""),
     table = profile.tables.find(table => table.name === "whiteboard_documents");
   const documentIndex = table?.columns.findIndex(column => column.name === "document_id") ?? -1;
   const pages = profile.tables.find(table => table.name === "white_board_contents"),
     pageIndex = pages?.columns.findIndex(column => column.name === "page_key") ?? -1;
   const tables = [
+    ...entities.tables,
     "whiteboard_documents",
     "white_boards",
-    "white_board_contents",
     "whiteboard_document_pages",
     "whiteboard_entity_relations",
   ];
@@ -76,24 +78,7 @@ export function whiteboardReplicaProjection(
           doc.destroy();
         }
       }
-      const counts = db
-        .prepare(`SELECT c.id,
-        (SELECT count(*) FROM whiteboard_document_pages p JOIN whiteboard_documents d USING(document_id) WHERE p.content_id=c.id AND d.board_id IS NOT NULL)+
-        (SELECT count(*) FROM content_entity_relations r JOIN library_identity l ON l.source_id=r.source_id AND l.id=1 JOIN entity_identities e ON e.entity_kind=r.entity_kind AND e.entity_id=r.entity_id
-          WHERE r.entity_kind='whiteboard-content' AND e.local_id=c.id AND e.created_at=c.create_time AND e.retired_at IS NULL)+
-        (SELECT count(*) FROM whiteboard_entity_relations r JOIN library_identity l ON l.source_id=r.source_id AND l.id=1 JOIN entity_identities e ON e.entity_kind=r.entity_kind AND e.entity_id=r.entity_id
-          WHERE r.entity_kind='whiteboard-content' AND e.local_id=c.id AND e.created_at=c.create_time AND e.retired_at IS NULL) AS held
-        FROM white_board_contents c WHERE c.page_key IS NOT NULL`)
-        .all() as { id: number; held: number }[];
-      for (const { id, held } of counts)
-        changed =
-          Boolean(
-            db
-              .prepare(
-                "UPDATE white_board_contents SET ref_count=? WHERE id=? AND ref_count IS NOT ?"
-              )
-              .run(held, id, held).changes
-          ) || changed;
+      changed = entities.apply() || changed;
       return changed ? tables : [];
     },
   };

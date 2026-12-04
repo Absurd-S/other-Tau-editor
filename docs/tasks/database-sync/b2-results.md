@@ -2422,3 +2422,15 @@ daily_notes、diary_entries、diary_segments完成代码闭环，catalog pending
 真实只读一致性副本盘点为244条daily_notes、867条日记、885条片段，所有正文引用有效，未分段旧行0。六个天气及八个心情image值均为应用内建图标名，保留逻辑标识，由应用包提供可重建图标；不是缺失用户附件。盘点保存在output/replica-business/diary-group-real-inventory.json。此盘点不是最终全库压力验收。
 
 定向验证复用resource-input、codecs、既有日记与原生登记测试：正式HTTP双端的图片原字节、元数据清空／更新、同日独立记录及删除持有通过；旧分段幂等、失败重试及队列保全通过。检查结果保存在output/replica-business/diary-group-*，两端类型／生产前端构建、原生Clippy及格式、schema prepare、数据库边界、桌面四生产入口启动与文档检查通过；文档仅有既有超期note警告。完整门禁保持关闭。
+
+## 正文关系连接与创作板的共同接管
+
+content_entity_relations、content_links、compose_boards完成代码闭环，pending为60→57。无向连接在SQL相邻声明unorderedReferences：捕获按稳定引用规范端点，接收按本机整数地址排序，避免两端编号顺序反转后产生两条边或删除失效。端点同组竞争，自环及不规范材料拒绝且事务／队列不变。旧连接列及原行不改格式。
+
+创作板以正文引用作为自然身份，页引用声明持有；dismissed复用set@1及声明式keyPrefix引用，把card／article／project-item／diary-moment／plugin-entity键中的本机编号转换为稳定目标，接收仍还原既有字符串格式。并发忽略资料取集合合并，不扩建存储。现有创建、意图、忽略、正文释放消费者保留；移动端当前没有创作板写界面，接收和存储沿共同规则，白板完整宿主仍随批次3验收。
+
+正文与白板共用实体持有投影：当前正文／白板关系按来源与出生证明归属，普通拥有者按声明计数；正文内嵌表格增删可在接收端按原连接更新持有。项目两处固定拥有者引用本组补入声明，项目完整业务仍pending。没有物理清理、新归档表或恢复器。原表格回归的两处失败来自未建立真实拥有者的夹具，现改为正式DatabaseItemTable.create建立列表拥有者再编辑表格；原有状态、回滚、原生双向编辑与重开断言保留并通过。
+
+真实只读盘点为170条显式连接、2个创作板、48条正文关系；无自环／反序、断链正文或缺页；48条关系均为可按出生证明解析的project-item，旧dismissed为空。原行格式由现有声明直接接管，白板原状态的完整旧资料准备仍受对应白板pending和全局门禁保护。盘点在output/replica-business/relations-group-real-inventory.json，不代表全库总验收。
+
+复用既有文件的定向结果：正式HTTP业务12项、协议引用7项、白板宿主2项、表格与真实Rust端3项、正文宿主7项、schema契约12项及生产方法32项通过；环境门控的5项不计通过。编号反转、并发忽略、接收端移除连接、正文移除表格后的零持有与原表保留，以及失败回滚均有断言。证据集中在output/replica-business/relations-group-*。两端类型与生产前端构建、桌面四入口启动、schema prepare、数据库边界和文档检查通过；仅保留既有超期note警告，完整门禁仍关闭。

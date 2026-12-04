@@ -98,3 +98,61 @@ export function readCodecRetentions(
   }
   return { counts, addresses, tables };
 }
+
+export function entityRetentionProjection(
+  database: Database.Database,
+  profile: ReplicationProfile
+) {
+  const targets = ["data_tables", "white_board_contents"].filter(name =>
+    profile.tables.some(
+      table => table.name === name && table.columnScopes.ref_count === "projection"
+    )
+  );
+  const prepared = targets.map(table => {
+    const kind = table === "data_tables" ? "data-table" : "whiteboard-content";
+    const owners = retainedReferenceCount(database, profile, table);
+    const relations = database
+      .prepare(`SELECT count(*) FROM (
+      SELECT r.document_id,r.node_id,r.slot FROM content_entity_relations r
+      JOIN library_identity l ON l.id=1 AND l.source_id=r.source_id
+      JOIN entity_identities e ON e.entity_kind=r.entity_kind AND e.entity_id=r.entity_id
+      JOIN ${table} t ON t.id=e.local_id AND t.create_time=e.created_at
+      WHERE r.entity_kind=? AND e.retired_at IS NULL AND t.id=?
+      UNION ALL
+      SELECT r.document_id,r.node_id,r.slot FROM whiteboard_entity_relations r
+      JOIN library_identity l ON l.id=1 AND l.source_id=r.source_id
+      JOIN entity_identities e ON e.entity_kind=r.entity_kind AND e.entity_id=r.entity_id
+      JOIN ${table} t ON t.id=e.local_id AND t.create_time=e.created_at
+      WHERE r.entity_kind=? AND e.retired_at IS NULL AND t.id=?)`)
+      .pluck();
+    const pages =
+      table === "white_board_contents"
+        ? database
+            .prepare(
+              "SELECT count(*) FROM whiteboard_document_pages p JOIN whiteboard_documents d USING(document_id) WHERE p.content_id=? AND d.board_id IS NOT NULL"
+            )
+            .pluck()
+        : undefined;
+    const ids = database.prepare(`SELECT id FROM ${table}`).safeIntegers(true).pluck();
+    const update = database.prepare(
+      `UPDATE ${table} SET ref_count=? WHERE id=? AND ref_count IS NOT ?`
+    );
+    return () => {
+      let changed = false;
+      for (const raw of ids.all()) {
+        const id = Number(raw);
+        if (!Number.isSafeInteger(id) || id <= 0 || String(id) !== String(raw))
+          throw new Error("实体持有地址超过本机业务范围");
+        const count =
+          owners(id) + Number(relations.get(kind, id, kind, id)) + Number(pages?.get(id) ?? 0);
+        if (!Number.isSafeInteger(count) || count < 0) throw new Error("实体持有计数无效");
+        changed = Boolean(update.run(count, id, count).changes) || changed;
+      }
+      return changed;
+    };
+  });
+  return {
+    tables: targets,
+    apply: () => prepared.reduce((changed, apply) => apply() || changed, false),
+  };
+}

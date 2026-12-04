@@ -2,6 +2,7 @@ import { Buffer } from "./bytes";
 import { randomUUID } from "./crypto";
 import {
   naturalRowKey,
+  normalizeUnorderedReferences,
   referenceKey,
   replicationTable,
   rowDependencies,
@@ -336,7 +337,7 @@ export function normalizeCapture(
         ),
       };
     }
-    return fields;
+    return normalizeUnorderedReferences(table, fields);
   };
   for (const input of inputs.values()) lookup(input.change.table, input.key);
   const mutations: Mutation[] = [];

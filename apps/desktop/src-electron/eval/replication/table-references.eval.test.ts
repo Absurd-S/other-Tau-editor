@@ -23,6 +23,7 @@ import { binding, exchange } from "./fixture";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import {
   closeTableReferencePeers,
+  createOwnedTable,
   namespace,
   columns,
   ordinary,
@@ -51,7 +52,7 @@ it("真实正文与表格在本机同号碰撞后按稳定身份寻址，替换�
   ];
   expect(a).toBe(other);
   left.write(db =>
-    DataTableTable.create(ordinary(db), {
+    createOwnedTable(db, {
       columns,
       rows: [
         {
@@ -124,7 +125,7 @@ it("引用转换、业务正文持有与事件捕获在来源投影失败后一�
   control.fail = true;
   expect(() =>
     left.write(db =>
-      DataTableTable.create(ordinary(db), {
+      createOwnedTable(db, {
         columns,
         rows: [{ id: "row", detailContentId: id, body: [{ contentId: id, title: "重复引用" }] }],
       })
@@ -135,7 +136,7 @@ it("引用转换、业务正文持有与事件捕获在来源投影失败后一�
   expect(left.frames()).toEqual(frames);
   expect(left.driver.db.prepare("SELECT count(*) FROM data_tables").pluck().get()).toBe(0n);
   left.write(db =>
-    DataTableTable.create(ordinary(db), {
+    createOwnedTable(db, {
       columns,
       rows: [{ id: "row", detailContentId: id, body: [{ contentId: id, title: "重复引用" }] }],
     })
@@ -166,7 +167,7 @@ it("真实 Rust 持久端接收动态正文引用，反向换行详情及退出�
   try {
     phone = await open(left.checkpoint());
     left.write(db =>
-      DataTableTable.create(ordinary(db), {
+      createOwnedTable(db, {
         columns,
         rows: [
           {
@@ -254,7 +255,7 @@ it.runIf(process.env.TAU_TABLE_REFERENCES_STRESS === "1")(
     }
     left.write(db => {
       for (const [at, ids] of original.entries())
-        DataTableTable.create(ordinary(db), {
+        createOwnedTable(db, {
           columns,
           rows: [
             {

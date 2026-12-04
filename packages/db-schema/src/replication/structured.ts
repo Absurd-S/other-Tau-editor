@@ -89,6 +89,29 @@ function transformSql(
   let json: unknown = JSON.parse(value.value);
   for (const definition of definitions)
     json = mapJsonPath(json, definition.path, (value, parent) => {
+      if (definition.keyPrefix) {
+        let kind: string, address: unknown;
+        if (typeof value === "string") {
+          const split = value.lastIndexOf(":");
+          kind = value.slice(0, split);
+          address = value.slice(split + 1);
+          if (split <= 0 || !/^[1-9][0-9]*$/.test(String(address)))
+            throw new Error("实体键地址无效");
+        } else {
+          const key = readObject(value);
+          if (Object.keys(key).length !== 2 || typeof key.$tauKey !== "string")
+            throw new Error("实体键稳定引用无效");
+          kind = key.$tauKey;
+          address = key.value;
+        }
+        const targetTable =
+          definition.variants && Object.hasOwn(definition.variants, kind)
+            ? definition.variants[kind]
+            : undefined;
+        if (!targetTable) throw new Error("实体键类型未声明");
+        const result = transform(address, { ...definition, targetTable });
+        return typeof result === "object" ? { $tauKey: kind, value: result } : `${kind}:${result}`;
+      }
       const reference = selected(definition, value, parent);
       return reference ? transform(value, reference) : value;
     });

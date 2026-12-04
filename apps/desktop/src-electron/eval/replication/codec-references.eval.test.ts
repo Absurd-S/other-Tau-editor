@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { yjsUpdateReplicaCodec } from "@tau/collaboration/replication";
+import { standardReplicaCodecs, yjsUpdateReplicaCodec } from "@tau/collaboration/replication";
 import {
   canonicalJson,
   readReference,
@@ -18,6 +18,8 @@ import {
 } from "@tau/db-schema/replication";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { contentLinkReplicationPolicy } from "@tau/db-schema/schema/main/20_content.replication";
 import { binding, exchange, namespace } from "./fixture";
 import { openRustReplicaPeer } from "./rust-peer-fixture";
 import { NativeReplicaEndpoint } from "../../main/modules/database-replication/native-endpoint";
@@ -493,4 +495,101 @@ it.runIf(process.env.TAU_CODEC_REFERENCE_STRESS === "1")(
     );
   },
   120000
+);
+
+it.each(["native", "wasm"] as const)(
+  "本机端点顺序反转时无向边仍唯一，忽略集合引用重映射并保留并发添加（%s）",
+  async backend => {
+    const wasm = await WasmReplicaRuntime.create();
+    const make = async (actor: string, checkpoint?: ReplicaCheckpoint) => {
+      const driver =
+        backend === "wasm" ? wasm.open() : new ReplicaDriver({ nativeBinding: binding });
+      driver.db
+        .exec(`CREATE TABLE contents(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL);
+      CREATE TABLE content_links(content_id INTEGER NOT NULL,target_content_id INTEGER NOT NULL,create_time INTEGER NOT NULL,PRIMARY KEY(content_id,target_content_id));
+      CREATE TABLE selections(id TEXT PRIMARY KEY NOT NULL,members TEXT NOT NULL);`);
+      const store = await ReplicaStore.open(
+        driver,
+        { ...namespace, actor },
+        {
+          contents: {},
+          content_links: contentLinkReplicationPolicy,
+          selections: {
+            codecs: { members: "set@1" },
+            jsonReferences: {
+              members: [
+                {
+                  path: ["*"],
+                  keyPrefix: true,
+                  targetTable: "contents",
+                  variants: { card: "contents" },
+                  required: false,
+                },
+              ],
+            },
+          },
+        },
+        checkpoint,
+        undefined,
+        standardReplicaCodecs
+      );
+      stores.push(store);
+      store.reconcile();
+      return store;
+    };
+    const left = await make("edge-left"),
+      right = await make("edge-right", left.checkpoint());
+    left.write(db => db.prepare("INSERT INTO contents VALUES(20,'A')").run());
+    await exchange(left, right);
+    left.write(db => db.prepare("INSERT INTO contents VALUES(10,'B')").run());
+    await exchange(left, right);
+    const id = (store: ReplicaStore, title: string) =>
+      Number(store.driver.db.prepare("SELECT id FROM contents WHERE title=?").pluck().get(title));
+    expect(id(left, "A") > id(left, "B")).toBe(true);
+    expect(id(right, "A") < id(right, "B")).toBe(true);
+    left.write(db => db.prepare("INSERT INTO selections VALUES('board','[]')").run());
+    await exchange(left, right);
+    for (const [store, title] of [
+      [left, "A"],
+      [right, "B"],
+    ] as const)
+      store.write(db => {
+        const a = id(store, "A"),
+          b = id(store, "B");
+        db.prepare("INSERT INTO content_links VALUES(?,?,1)").run(Math.min(a, b), Math.max(a, b));
+        db.prepare("UPDATE selections SET members=? WHERE id='board'").run(
+          JSON.stringify([`card:${id(store, title)}`])
+        );
+      });
+    await exchange(left, right, true);
+    await exchange(right, left, true);
+    for (const store of [left, right]) {
+      expect(store.driver.db.prepare("SELECT count(*) FROM content_links").pluck().get()).toBe(1n);
+      const raw = store.driver.db.prepare("SELECT members FROM selections").pluck().get();
+      expect(JSON.parse(String(raw)).sort()).toEqual(
+        [`card:${id(store, "A")}`, `card:${id(store, "B")}`].sort()
+      );
+      expect(store.backlog()).toEqual({
+        waiting: false,
+        conflict: false,
+        invalid: false,
+        incompatible: false,
+      });
+    }
+    const frames = left.frames();
+    expect(() =>
+      left.write(db => db.prepare("INSERT INTO content_links VALUES(10,10,2)").run())
+    ).toThrow("无向端点不能指向自身");
+    expect(() =>
+      left.write(db => db.prepare("UPDATE selections SET members='[\"unknown:10\"]'").run())
+    ).toThrow("实体键类型未声明");
+    expect(left.frames()).toEqual(frames);
+    right.write(db =>
+      db
+        .prepare("DELETE FROM content_links WHERE content_id=? AND target_content_id=?")
+        .run(id(right, "A"), id(right, "B"))
+    );
+    await exchange(right, left);
+    expect(left.driver.db.prepare("SELECT count(*) FROM content_links").pluck().get()).toBe(0n);
+  }
 );

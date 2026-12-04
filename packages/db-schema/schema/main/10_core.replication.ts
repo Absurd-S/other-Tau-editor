@@ -199,7 +199,38 @@ export default {
     },
   },
   content_pending_releases: { policy: { scope: "local" } },
-  compose_boards: { pending: ["拥有者引用与已忽略集合尚未接线"] },
+  compose_boards: {
+    policy: {
+      identity: "natural",
+      references: [
+        { columns: ["content_id"], targetTable: "contents", targetColumns: ["id"] },
+        {
+          columns: ["page_id"],
+          targetTable: "white_board_contents",
+          targetColumns: ["id"],
+          retains: true,
+        },
+      ],
+      codecs: { dismissed: "set@1" },
+      jsonReferences: {
+        dismissed: [
+          {
+            path: ["*"],
+            keyPrefix: true,
+            targetTable: "cards",
+            required: false,
+            variants: {
+              card: "cards",
+              article: "articles",
+              "project-item": "project_item",
+              "diary-moment": "diary_segments",
+              "plugin-entity": "plugin_entities",
+            },
+          },
+        ],
+      },
+    },
+  },
   knowledge_ai_insights: { pending: ["成员／父级／项目引用与生成快照待接线"] },
   white_board_content_pending_releases: { policy: { scope: "local" } },
   white_boards: {
