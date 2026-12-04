@@ -10,7 +10,7 @@ import type {
 } from "@tau/db-schema/replication";
 import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { operationCountProjection } from "@tau/database-replication/main/operation-count-projection";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { operationSubjectPolicies, subjectTable } from "./operation-subject-fixture";
 import { binding } from "./fixture";
 const stores: ReplicaStore[] = [];
@@ -45,7 +45,7 @@ export async function operationRecoveryReplica(
       checkpoint,
       undefined,
       standardReplicaCodecs,
-      { projector: operationCountProjection, ...options }
+      { ...mainReplicaStoreOptions(policies, {}), ...options }
     );
     stores.push(store);
     return { store, policies };

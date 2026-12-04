@@ -21,6 +21,7 @@ import OperationTable from "../../main/modules/tables/operation";
 import {
   operationRecoveryReplica as replica,
   closeOperationRecoveryReplicas,
+  copyRecoveryFacts,
 } from "./operation-recovery-fixture";
 afterEach(closeOperationRecoveryReplicas);
 
@@ -200,6 +201,76 @@ it("两端独立发布同一恢复原件时只保留一份不可变活动，不�
       ).toBe(1n);
     }
     expect(canonicalJson(left.store.logicalRows())).toBe(canonicalJson(right.store.logicalRows()));
+  } finally {
+    artifact.close();
+  }
+});
+
+it("活动恢复索引拒绝错来源和其他业务原件，失败不发布半份材料且可沿原字节重试", async () => {
+  const artifact = new Database(":memory:");
+  artifact.exec(MAIN_SQL);
+  artifact.exec(
+    "DROP TRIGGER trg_operation_subject;INSERT INTO operation(operation_time,operation_id,operation_content_type,operation_action)VALUES(1,42,CAST(x'61FF' AS TEXT),'update')"
+  );
+  prepareLegacyOperations(artifact);
+  const source = await replica("source");
+  const before = canonicalJson(source.store.logicalRows()),
+    frames = source.store.frames();
+  const copy = (wrongSource: boolean) =>
+    source.store.write(db => {
+      for (const table of ["recovery_records", "recovery_record_parts", "operation_recovery"]) {
+        for (const row of artifact
+          .prepare(`SELECT * FROM ${table}`)
+          .safeIntegers(true)
+          .all() as Record<string, null | string | number | bigint | Buffer>[]) {
+          if (wrongSource && table === "operation_recovery")
+            row.subject = JSON.stringify({
+              ...JSON.parse(String(row.subject)),
+              source: "another-library",
+            });
+          const columns = Object.keys(row);
+          db.prepare(
+            `INSERT INTO ${table}(${columns.join(",")})VALUES(${columns.map(() => "?").join(",")})`
+          ).run(...columns.map(column => row[column]));
+        }
+      }
+    });
+  try {
+    expect(() => copy(true)).toThrow("来源原件不符");
+    expect(canonicalJson(source.store.logicalRows())).toBe(before);
+    expect(source.store.frames()).toEqual(frames);
+    for (const table of ["recovery_records", "recovery_record_parts", "operation_recovery"])
+      expect(source.store.driver.db.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
+    copy(false);
+    const id = artifact.prepare("SELECT id FROM recovery_records").pluck().get() as string;
+    expect(
+      new RecoveryRowStore(source.store.driver.db, "read", new Set(["operation"])).read(id).values
+    ).toEqual(new RecoveryRowStore(artifact, "read", new Set(["operation"])).read(id).values);
+    const other = new Database(":memory:");
+    try {
+      other.exec(MAIN_SQL);
+      other.exec(
+        "INSERT INTO chat_group(id,name,create_time,update_time)VALUES(42,'another business record',1,1)"
+      );
+      const original = new RecoveryRowStore(
+        other,
+        "another-origin",
+        new Set(["chat_group"])
+      ).capture({ table: "chat_group", key: [42] }, "legacy", "operation:42");
+      const subject = JSON.parse(
+        String(artifact.prepare("SELECT subject FROM operation_recovery").pluck().get())
+      );
+      other
+        .prepare("INSERT INTO operation_recovery VALUES(?,?,?)")
+        .run(original.id, 1, JSON.stringify({ ...subject, source: "another-origin" }));
+      const unchanged = canonicalJson(source.store.logicalRows()),
+        queued = source.store.frames();
+      expect(() => source.store.write(db => copyRecoveryFacts(other, db))).toThrow("来源原件不符");
+      expect(canonicalJson(source.store.logicalRows())).toBe(unchanged);
+      expect(source.store.frames()).toEqual(queued);
+    } finally {
+      other.close();
+    }
   } finally {
     artifact.close();
   }
