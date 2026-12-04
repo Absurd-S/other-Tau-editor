@@ -1,3 +1,4 @@
+import { prepareReplicaDescription } from "../content-runtime/inline-input";
 import WebNoteTable from "./web-note";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
 import Database from "better-sqlite3";
@@ -108,8 +109,14 @@ const getProjectTargetParentId = ({
 export default class ProjectTable {
   static getListenEvents() {
     return {
-      "create-project": this.createProject.bind(this),
-      "update-project": this.updateProject.bind(this),
+      "create-project": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: CreateProject) =>
+          this.createProject(db, await prepareReplicaDescription(db, "project", input))
+      ),
+      "update-project": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: UpdateProject) =>
+          this.updateProject(db, await prepareReplicaDescription(db, "project", input))
+      ),
       "delete-project": this.deleteProject.bind(this),
       "get-project": this.getProject.bind(this),
       "get-all-projects": this.getAllProjects.bind(this),
@@ -183,6 +190,7 @@ export default class ProjectTable {
       updateTime: project.update_time as number,
       title: project.title as string,
       desc: JSON.parse((project.desc as string) || "[]"),
+      descContracts: JSON.parse((project.desc_contracts as string) || "{}"),
       children: JSON.parse((project.children as string) || "[]"),
       archived: Boolean(project.archived),
       pinned: Boolean(project.pinned),
@@ -241,8 +249,8 @@ export default class ProjectTable {
       const projectId = getNextModuleEntityId(db);
       const stmt = db.prepare(`
         INSERT INTO project
-        (id, create_time, update_time, title, desc, children, archived, pinned)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        (id, create_time, update_time, title, desc, desc_contracts, children, archived, pinned)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       stmt.run(
         projectId,
@@ -250,6 +258,7 @@ export default class ProjectTable {
         now,
         createProjectPayload.title,
         JSON.stringify(createProjectPayload.desc || []),
+        JSON.stringify(createProjectPayload.descContracts ?? {}),
         JSON.stringify(createProjectPayload.children || []),
         Number(createProjectPayload.archived || false),
         Number(createProjectPayload.pinned || false)
@@ -269,6 +278,7 @@ export default class ProjectTable {
         update_time = ?,
         title = ?,
         desc = ?,
+        desc_contracts = COALESCE(?,desc_contracts),
         children = ?,
         archived = ?,
         pinned = ?
@@ -279,6 +289,7 @@ export default class ProjectTable {
       now,
       project.title,
       JSON.stringify(project.desc || []),
+      project.descContracts === undefined ? null : JSON.stringify(project.descContracts),
       JSON.stringify(project.children || []),
       Number(project.archived || false),
       Number(project.pinned || false),

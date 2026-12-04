@@ -1,3 +1,5 @@
+import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
+import { useActiveDatabaseQuery } from "@/hooks/useDatabaseQuery";
 /**
  * Notebook 模块数据源。形态与 features/projects/queries.ts 同构：
  * 列表全量轻表，变更后整域 ["vibe-learning"] 失效重拉。
@@ -25,6 +27,15 @@ import type {
 } from "@/types";
 import type { CockpitMutations } from "@/features/shared/cockpit/types";
 
+const notebookCommands = {
+  getVibeLearningProject,
+  createVibeLearningProject,
+  updateVibeLearningProject,
+  deleteVibeLearningProject,
+  recordVibeLearningProjectOpen,
+};
+const databaseReads = { listVibeLearningProjects, getVibeLearningProject };
+
 /* 空值兜底用模块级常量：?? [] 每次渲染新建引用会击穿下游 useMemo deps 链 */
 const EMPTY_ITEMS: VibeLearningProjectSummary[] = [];
 
@@ -47,9 +58,9 @@ export function useVibeLearningSnapshot(): {
   loading: boolean;
 } {
   useNotebookUpdates();
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(databaseReads, {
     queryKey: ["vibe-learning", "list"],
-    queryFn: listVibeLearningProjects,
+    queryFn: commands => commands.listVibeLearningProjects(),
     staleTime: 60_000,
     refetchOnWindowFocus: true,
   });
@@ -62,27 +73,30 @@ export function useRecordVibeLearningOpen(
   item: VibeLearningOpenedItem | undefined,
   ready: boolean
 ) {
+  const database = useSettingStore(state => state.setting.database.active);
+  const { commands } = useDatabaseCommands(notebookCommands, database);
   const queryClient = useQueryClient();
   const kind = item?.kind;
   const itemId = item?.id;
   useEffect(() => {
     if (!ready) return;
-    recordVibeLearningProjectOpen(
-      id,
-      kind && itemId !== undefined ? { kind, id: itemId } : undefined
-    )
+    commands
+      .recordVibeLearningProjectOpen(
+        id,
+        kind && itemId !== undefined ? { kind, id: itemId } : undefined
+      )
       .then(() => queryClient.invalidateQueries({ queryKey: ["vibe-learning", "list"] }))
       .catch(error => console.error("[vibe-learning] 记录打开失败", error));
-  }, [id, kind, itemId, ready, queryClient]);
+  }, [id, kind, itemId, ready, queryClient, commands]);
 }
 
 export function useVibeLearningDetail(id: number): {
   project: VibeLearningProject | null;
   loading: boolean;
 } {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(databaseReads, {
     queryKey: ["vibe-learning", "detail", id],
-    queryFn: () => getVibeLearningProject(id),
+    queryFn: commands => commands.getVibeLearningProject(id),
     enabled: Number.isFinite(id),
     staleTime: 60_000,
   });
@@ -90,19 +104,21 @@ export function useVibeLearningDetail(id: number): {
 }
 
 export function useVibeLearningMutations(): CockpitMutations {
+  const database = useSettingStore(state => state.setting.database.active);
+  const { commands } = useDatabaseCommands(notebookCommands, database);
   const queryClient = useQueryClient();
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: ["vibe-learning"] });
 
   const patch = async (id: number, changes: Partial<VibeLearningProject>) => {
-    const project = await findProject(queryClient, id);
+    const project = await commands.getVibeLearningProject(id);
     if (!project) return;
-    await updateVibeLearningProject({ ...project, ...changes });
+    await commands.updateVibeLearningProject({ ...project, ...changes });
     invalidate();
   };
 
   return {
     async create({ title, desc }) {
-      const created = await createVibeLearningProject({ title, desc });
+      const created = await commands.createVibeLearningProject({ title, desc });
       invalidate();
       return created;
     },
@@ -123,21 +139,10 @@ export function useVibeLearningMutations(): CockpitMutations {
       await useChatSessionStore
         .getState()
         .releaseBucket({ scope: "vibe-learning-chat", domainRef: String(id) });
-      await deleteVibeLearningProject(id);
+      await commands.deleteVibeLearningProject(id);
       invalidate();
     },
   };
-}
-
-/** 优先取列表缓存中的实例（免一次 IPC）；未命中再单独拉取 */
-async function findProject(
-  queryClient: ReturnType<typeof useQueryClient>,
-  id: number
-): Promise<VibeLearningProject | null> {
-  const cached = queryClient.getQueryData<VibeLearningProjectSummary[]>(["vibe-learning", "list"]);
-  const hit = cached?.find(item => item.id === id);
-  if (hit) return hit;
-  return getVibeLearningProject(id);
 }
 
 const EMPTY_OUTPUTS: PluginEntityRecord[] = [];

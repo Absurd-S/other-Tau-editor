@@ -629,6 +629,7 @@ CREATE TABLE IF NOT EXISTS project (
             update_time INTEGER NOT NULL,
             title TEXT NOT NULL,
             desc TEXT,
+            desc_contracts TEXT NOT NULL DEFAULT '{}',
             children TEXT
         , archived INTEGER DEFAULT 0, pinned INTEGER DEFAULT 0, project_type TEXT DEFAULT 'document-tree', data_table_id INTEGER DEFAULT 0, last_open_time INTEGER, last_open_item_id INTEGER);
 CREATE TABLE IF NOT EXISTS project_item (
@@ -657,6 +658,7 @@ CREATE TABLE IF NOT EXISTS database_item (
         update_time INTEGER NOT NULL,
         title TEXT NOT NULL,
         desc TEXT,
+        desc_contracts TEXT NOT NULL DEFAULT '{}',
         archived INTEGER DEFAULT 0,
         pinned INTEGER DEFAULT 0,
         data_table_id INTEGER NOT NULL DEFAULT 0,
@@ -668,6 +670,7 @@ CREATE TABLE IF NOT EXISTS vibe_learning_project (
         update_time INTEGER NOT NULL,
         title TEXT NOT NULL,
         desc TEXT,
+        desc_contracts TEXT NOT NULL DEFAULT '{}',
         archived INTEGER DEFAULT 0,
         pinned INTEGER DEFAULT 0,
         last_open_time INTEGER,
@@ -2025,11 +2028,11 @@ BEGIN
     CASE NEW.kind WHEN 'snapshot' THEN json_extract(NEW.payload,'$.initial') ELSE
       json_object('sourceId',l.source_id,'documentId',d.document_id,'revision',d.revision,
         'title',COALESCE(NULLIF((SELECT title FROM articles WHERE content_id=NEW.content_id ORDER BY id LIMIT 1),''),
-          NULLIF((SELECT title FROM project_item WHERE content_id=NEW.content_id ORDER BY id LIMIT 1),''),
+          NULLIF((SELECT title FROM project_item WHERE content_id=NEW.content_id AND project_item_type='document' ORDER BY id LIMIT 1),''),
           NULLIF((SELECT title FROM video_note_item WHERE content_id=NEW.content_id ORDER BY id LIMIT 1),''),
           NULLIF((SELECT title FROM audio_note_entries WHERE content_id=NEW.content_id ORDER BY id LIMIT 1),''),
           CASE WHEN EXISTS(SELECT 1 FROM articles WHERE content_id=NEW.content_id UNION ALL
-            SELECT 1 FROM project_item WHERE content_id=NEW.content_id UNION ALL
+            SELECT 1 FROM project_item WHERE content_id=NEW.content_id AND project_item_type='document' UNION ALL
             SELECT 1 FROM video_note_item WHERE content_id=NEW.content_id UNION ALL
             SELECT 1 FROM audio_note_entries WHERE content_id=NEW.content_id) THEN '' ELSE NULL END),
         'content',json(c.content),'contracts',json((SELECT json_group_object(k.value,json(v.definition))
@@ -2060,7 +2063,7 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS content_project_title_intent
 BEFORE UPDATE OF title ON project_item
-WHEN OLD.title IS NOT NEW.title AND OLD.content_id IS NEW.content_id
+WHEN NEW.project_item_type='document' AND OLD.title IS NOT NEW.title AND OLD.content_id IS NEW.content_id
  AND COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0
  AND NOT EXISTS(SELECT 1 FROM collaboration_bindings WHERE content_id=NEW.content_id)
 BEGIN
@@ -2080,7 +2083,7 @@ CREATE TRIGGER IF NOT EXISTS content_article_initial_title_intent
 BEFORE INSERT ON articles
 WHEN EXISTS(SELECT 1 FROM content_document_intents WHERE content_id=NEW.content_id AND kind='initial')
  AND COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0
- AND NOT EXISTS(SELECT 1 FROM articles WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM project_item WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM video_note_item WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM audio_note_entries WHERE content_id=NEW.content_id)
+ AND NOT EXISTS(SELECT 1 FROM articles WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM project_item WHERE content_id=NEW.content_id AND project_item_type='document' UNION ALL SELECT 1 FROM video_note_item WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM audio_note_entries WHERE content_id=NEW.content_id)
  AND NOT EXISTS(SELECT 1 FROM collaboration_bindings WHERE content_id=NEW.content_id)
 BEGIN
   INSERT INTO content_document_intents(intent_id,content_id,base_hash,kind,payload)
@@ -2090,9 +2093,9 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS content_project_initial_title_intent
 BEFORE INSERT ON project_item
-WHEN EXISTS(SELECT 1 FROM content_document_intents WHERE content_id=NEW.content_id AND kind='initial')
+WHEN NEW.project_item_type='document' AND EXISTS(SELECT 1 FROM content_document_intents WHERE content_id=NEW.content_id AND kind='initial')
  AND COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0
- AND NOT EXISTS(SELECT 1 FROM articles WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM project_item WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM video_note_item WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM audio_note_entries WHERE content_id=NEW.content_id)
+ AND NOT EXISTS(SELECT 1 FROM articles WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM project_item WHERE content_id=NEW.content_id AND project_item_type='document' UNION ALL SELECT 1 FROM video_note_item WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM audio_note_entries WHERE content_id=NEW.content_id)
  AND NOT EXISTS(SELECT 1 FROM collaboration_bindings WHERE content_id=NEW.content_id)
 BEGIN
   INSERT INTO content_document_intents(intent_id,content_id,base_hash,kind,payload)
@@ -2123,7 +2126,7 @@ BEFORE INSERT ON video_note_item
 WHEN (EXISTS(SELECT 1 FROM content_document_intents WHERE content_id=NEW.content_id AND kind='initial')
  OR EXISTS(SELECT 1 FROM content_document_states WHERE content_id=NEW.content_id))
  AND COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0
- AND NOT EXISTS(SELECT 1 FROM articles WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM project_item WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM video_note_item WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM audio_note_entries WHERE content_id=NEW.content_id)
+ AND NOT EXISTS(SELECT 1 FROM articles WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM project_item WHERE content_id=NEW.content_id AND project_item_type='document' UNION ALL SELECT 1 FROM video_note_item WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM audio_note_entries WHERE content_id=NEW.content_id)
  AND NOT EXISTS(SELECT 1 FROM collaboration_bindings WHERE content_id=NEW.content_id)
 BEGIN
   INSERT INTO content_document_intents(intent_id,content_id,base_hash,kind,payload)
@@ -2156,7 +2159,7 @@ BEFORE INSERT ON audio_note_entries
 WHEN (EXISTS(SELECT 1 FROM content_document_intents WHERE content_id=NEW.content_id AND kind='initial')
  OR EXISTS(SELECT 1 FROM content_document_states WHERE content_id=NEW.content_id))
  AND COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0
- AND NOT EXISTS(SELECT 1 FROM articles WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM project_item WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM video_note_item WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM audio_note_entries WHERE content_id=NEW.content_id)
+ AND NOT EXISTS(SELECT 1 FROM articles WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM project_item WHERE content_id=NEW.content_id AND project_item_type='document' UNION ALL SELECT 1 FROM video_note_item WHERE content_id=NEW.content_id UNION ALL SELECT 1 FROM audio_note_entries WHERE content_id=NEW.content_id)
  AND NOT EXISTS(SELECT 1 FROM collaboration_bindings WHERE content_id=NEW.content_id)
 BEGIN
   INSERT INTO content_document_intents(intent_id,content_id,base_hash,kind,payload)

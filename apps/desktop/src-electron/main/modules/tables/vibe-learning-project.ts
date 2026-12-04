@@ -1,3 +1,6 @@
+import { replicaDatabaseProfile } from "../database-replication/managed";
+import { asynchronousDatabaseCommand } from "../database-command";
+import { prepareReplicaDescription } from "../content-runtime/inline-input";
 import Database from "better-sqlite3";
 import { basename, dirname, join } from "node:path";
 import { rmSync, existsSync } from "node:fs";
@@ -28,9 +31,15 @@ import type { ContextLineageItem } from "@/types/entity-context";
 export default class VibeLearningProjectTable {
   static getListenEvents() {
     return {
-      "vibe-learning-project:create": this.create.bind(this),
-      "vibe-learning-project:update": this.update.bind(this),
-      "vibe-learning-project:delete": this.remove.bind(this),
+      "vibe-learning-project:create": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: CreateVibeLearningProject) =>
+          this.create(db, await prepareReplicaDescription(db, "vibe_learning_project", input))
+      ),
+      "vibe-learning-project:update": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: UpdateVibeLearningProject) =>
+          this.update(db, await prepareReplicaDescription(db, "vibe_learning_project", input))
+      ),
+      "vibe-learning-project:delete": asynchronousDatabaseCommand(this.remove.bind(this)),
       "vibe-learning-project:get": this.getById.bind(this),
       "vibe-learning-project:list": this.list.bind(this),
       "vibe-learning-project:record-open": this.recordOpen.bind(this),
@@ -45,6 +54,7 @@ export default class VibeLearningProjectTable {
       updateTime: row.update_time as number,
       title: row.title as string,
       desc: JSON.parse((row.desc as string) || "[]"),
+      descContracts: JSON.parse((row.desc_contracts as string) || "{}"),
       archived: Boolean(row.archived),
       pinned: Boolean(row.pinned),
     };
@@ -104,8 +114,8 @@ export default class VibeLearningProjectTable {
       db.prepare(
         `
           INSERT INTO vibe_learning_project
-          (id, create_time, update_time, title, desc, archived, pinned)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
+          (id, create_time, update_time, title, desc, desc_contracts, archived, pinned)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         `
       ).run(
         id,
@@ -113,6 +123,7 @@ export default class VibeLearningProjectTable {
         now,
         item.title,
         JSON.stringify(item.desc || []),
+        JSON.stringify(item.descContracts ?? {}),
         Number(item.archived || false),
         Number(item.pinned || false)
       );
@@ -143,6 +154,7 @@ export default class VibeLearningProjectTable {
           update_time = ?,
           title = ?,
           desc = ?,
+          desc_contracts = COALESCE(?,desc_contracts),
           archived = ?,
           pinned = ?
         WHERE id = ?
@@ -151,6 +163,7 @@ export default class VibeLearningProjectTable {
       now,
       payload.title,
       JSON.stringify(payload.desc ?? existing.desc),
+      payload.descContracts === undefined ? null : JSON.stringify(payload.descContracts),
       Number(payload.archived ?? existing.archived),
       Number(payload.pinned ?? existing.pinned),
       payload.id
@@ -160,19 +173,24 @@ export default class VibeLearningProjectTable {
     return this.getById(db, payload.id);
   }
 
-  static remove(db: Database.Database, id: number): number {
-    const existing = this.getById(db, id);
-    if (!existing) return 0;
-
-    VibeLearningResourceTable.deleteResourcesByProjectId(db, id);
-    // 学习项目的对话（目录行 + 会话文件）随项目一起删
-    ChatSessionTable.removeByDomain(db, "vibe-learning-chat", String(id));
-    VLNoteTable.deleteByProjectId(db, id);
-    VLQuizTable.deleteByProjectId(db, id);
+  static async remove(db: Database.Database, id: number): Promise<number> {
+    if (!this.getById(db, id)) return 0;
+    const changes = await ChatSessionTable.removeDomainWithOwner(
+      db,
+      "vibe-learning-chat",
+      String(id),
+      () => {
+        VibeLearningResourceTable.deleteResourcesByProjectId(db, id);
+        VLNoteTable.deleteByProjectId(db, id);
+        VLQuizTable.deleteByProjectId(db, id);
+        const changes = db
+          .prepare(`DELETE FROM vibe_learning_project WHERE id = ?`)
+          .run(id).changes;
+        Operation.insertOperation(db, "vibe-learning-project", "delete", id, Date.now());
+        return changes;
+      }
+    );
     this.removeDiskArtifacts(db, id);
-
-    const changes = db.prepare(`DELETE FROM vibe_learning_project WHERE id = ?`).run(id).changes;
-    Operation.insertOperation(db, "vibe-learning-project", "delete", id, Date.now());
     return changes;
   }
 
@@ -189,6 +207,7 @@ export default class VibeLearningProjectTable {
     vibeLearningDBManager.deleteDatabase(mainDbName, id);
 
     const dbNameWithoutExt = mainDbName.replace(/\.db$/, "");
+    if (replicaDatabaseProfile(db)) return;
     const markdownDir = join(dirname(db.name), "vibe-learning", dbNameWithoutExt, String(id));
     if (!existsSync(markdownDir)) return;
     try {

@@ -1,3 +1,4 @@
+import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import { Descendant } from "slate";
 
 /**
@@ -11,6 +12,7 @@ export interface VibeLearningProject {
   updateTime: number;
   title: string;
   desc: Descendant[];
+  descContracts?: ContentContractDictionary;
   archived: boolean;
   pinned: boolean;
 }
@@ -30,7 +32,7 @@ export interface VibeLearningOpenedItem {
 }
 
 export type CreateVibeLearningProject = Pick<VibeLearningProject, "title"> &
-  Partial<Pick<VibeLearningProject, "desc" | "archived" | "pinned">>;
+  Partial<Pick<VibeLearningProject, "desc" | "descContracts" | "archived" | "pinned">>;
 
 export type UpdateVibeLearningProject = Pick<VibeLearningProject, "id" | "title"> &
-  Partial<Pick<VibeLearningProject, "desc" | "archived" | "pinned">>;
+  Partial<Pick<VibeLearningProject, "desc" | "descContracts" | "archived" | "pinned">>;

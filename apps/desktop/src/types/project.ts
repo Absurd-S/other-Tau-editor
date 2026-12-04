@@ -8,6 +8,7 @@ export interface Project {
   title: string;
   children: number[];
   desc: Descendant[];
+  descContracts?: ContentContractDictionary;
   archived: boolean;
   pinned: boolean;
 }

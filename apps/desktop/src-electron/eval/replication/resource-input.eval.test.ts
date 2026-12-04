@@ -2351,3 +2351,190 @@ it("旧表格附件准备失败保留原SQL字节，重试保全原行且重复�
     db.prepare("SELECT id FROM recovery_records WHERE table_name='data_tables'").pluck().all()
   ).toEqual([recovered]);
 });
+
+it("项目三模块共享编号隔离，描述原件和树关系在两端并发创建后保持完整", async () => {
+  const { default: Projects } = await import("../../main/modules/tables/project");
+  const { default: Databases } = await import("../../main/modules/tables/database-item");
+  const { default: Learning } = await import("../../main/modules/tables/vibe-learning-project");
+  const { default: modules } =
+    await import("@tau/db-schema/schema/main/31_module_split.replication");
+  const { entityIdentityReplicationPolicy } =
+    await import("@tau/db-schema/schema/main/11_content_contracts.replication");
+  const { readFileSync } = await import("node:fs");
+  const path = pathFor("project-group-business"),
+    relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const selected = {
+    project: projectReplication.project.policy,
+    project_item: projectReplication.project_item.policy,
+    database_item: modules.database_item.policy,
+    vibe_learning_project: modules.vibe_learning_project.policy,
+    entity_identities: {
+      ...entityIdentityReplicationPolicy,
+      references: [
+        {
+          ...entityIdentityReplicationPolicy.references[0],
+          variants: {
+            content: "contents",
+            card: "cards",
+            article: "articles",
+            "project-item": "project_item",
+          },
+        },
+      ],
+    },
+  };
+  const left = await peer(path, "left", provider, undefined, false, undefined, selected),
+    right = await peer(
+      path,
+      "right",
+      provider,
+      left.store.checkpoint(),
+      false,
+      undefined,
+      selected
+    );
+  host.directory = right.directory;
+  const collision = await executeDatabaseCommand(
+    right.db,
+    Databases.getListenEvents()["database-item:create"],
+    right.db,
+    { title: "另一设备列表" }
+  );
+  const filename = join(left.directory, "original.png"),
+    original = Buffer.from([137, 80, 78, 71, 0, 255, 128]);
+  writeFileSync(filename, original);
+  const described = await input(filename);
+  const description = [described.content[1], described.content[0]];
+  const descContracts = described.contracts;
+  host.directory = left.directory;
+  const project = await executeDatabaseCommand(
+    left.db,
+    Projects.getListenEvents()["create-project"],
+    left.db,
+    {
+      title: "并发项目",
+      children: [],
+      desc: description,
+      descContracts,
+      archived: false,
+      pinned: false,
+    }
+  );
+  const database = await executeDatabaseCommand(
+    left.db,
+    Databases.getListenEvents()["database-item:create"],
+    left.db,
+    { title: "项目数据库", desc: description, descContracts }
+  );
+  const learning = await executeDatabaseCommand(
+    left.db,
+    Learning.getListenEvents()["vibe-learning-project:create"],
+    left.db,
+    { title: "学习项目", desc: description, descContracts }
+  );
+  expect(project.id).toBe(collision.id);
+  expect(new Set([project.id, database.id, learning.id]).size).toBe(3);
+  for (const side of [left, right]) await side.sync.start();
+  const settle = async () => {
+    for (let i = 0; i < 2; i++) for (const side of [left, right]) await side.sync.flush();
+  };
+  await settle();
+  const received = Projects.getAllProjects(right.db).find(item => item.title === project.title)!;
+  expect(received.id).not.toBe(collision.id);
+  for (const [table, title] of [
+    ["project", project.title],
+    ["database_item", database.title],
+    ["vibe_learning_project", learning.title],
+  ]) {
+    const row = right.db
+      .prepare(`SELECT desc,desc_contracts FROM ${table} WHERE title=?`)
+      .get(title) as { desc: string; desc_contracts: string };
+    const nodes = JSON.parse(row.desc),
+      reference = nodes[1].url;
+    expect(readFileSync((await right.files.resolve(reference))!)).toEqual(original);
+    expect(Object.keys(JSON.parse(row.desc_contracts)).length).toBeGreaterThan(0);
+  }
+  const add = async (side: Peer, pid: number, text: string, parentId = 0) => {
+    host.directory = side.directory;
+    const paragraph = (await contracts()).paragraph;
+    const prepared = await prepareReplicaContentInput(side.db, {
+      content: [
+        {
+          type: "paragraph",
+          collabId: "body",
+          tauContract: paragraph.id,
+          children: [{ text }],
+        } as unknown as import("slate").Descendant,
+      ] as import("slate").Descendant[],
+      contracts: { [paragraph.id]: paragraph.contract },
+    });
+    const created = executeDatabaseCommand(
+      side.db,
+      Projects.getListenEvents()["project:mutate-document"],
+      side.db,
+      {
+        action: "create",
+        position: { projectId: pid, parentId },
+        item: { title: text, content: prepared.content, contracts: prepared.contracts, count: 1 },
+      }
+    );
+    await prepareAndClose(side, created.contentId);
+    return created;
+  };
+  const first = await add(left, project.id, "初始文档");
+  await settle();
+  const leftRoot = Projects.getProject(left.db, project.id),
+    rightRoot = Projects.getProject(right.db, received.id);
+  expect(rightRoot.children.length).toBe(leftRoot.children.length);
+  await add(left, project.id, "左端追加");
+  await add(right, received.id, "右端追加");
+  await settle();
+  const texts = (side: Peer, pid: number) =>
+    new Set(
+      Projects.getProject(side.db, pid).children.map(id => {
+        const item = Projects.getProjectItem(side.db, id)!;
+        expect(item.projects).toEqual([pid]);
+        expect(item.title).toBe(
+          (item.content[0] as { children: { text: string }[] }).children[0].text
+        );
+        return (item.content[0] as { children: { text: string }[] }).children[0].text;
+      })
+    );
+  expect(texts(left, project.id)).toEqual(new Set(["初始文档", "左端追加", "右端追加"]));
+  expect(texts(right, received.id)).toEqual(texts(left, project.id));
+  const nested = await add(left, project.id, "子文档", first.documentId);
+  await settle();
+  const remoteFirst = Projects.getProjectItem(
+    right.db,
+    Projects.getProject(right.db, received.id).children[0]
+  )!;
+  const remoteNested = Projects.getProjectItem(right.db, remoteFirst.children[0])!;
+  expect(remoteNested.parents).toEqual([remoteFirst.id]);
+  expect(remoteNested.projects).toEqual([received.id]);
+  const alias = Projects.addRootProjectItem(left.db, project.id, {
+    title: "白板挂载自己的名称",
+    count: 0,
+    whiteboardContentId: 0,
+    contentId: first.contentId,
+    content: [],
+    refType: "",
+    refId: 0,
+    projectItemType: (await import("../../../src/types/project")).EProjectItemType.Whiteboard,
+    children: [],
+  })[1]!;
+  left.db.prepare("UPDATE project_item SET title=? WHERE id=?").run("正文已改名", first.documentId);
+  await prepareAndClose(left, first.contentId);
+  await settle();
+  expect(Projects.getProjectItem(left.db, alias.id)?.title).toBe("白板挂载自己的名称");
+  const remoteItems = Projects.getProject(right.db, received.id).children.map(id =>
+    Projects.getProjectItem(right.db, id)!
+  );
+  expect(remoteItems.find(item => item.projectItemType === alias.projectItemType)?.title).toBe(
+    "白板挂载自己的名称"
+  );
+  expect(Projects.getProjectItem(right.db, remoteFirst.id)?.title).toBe("正文已改名");
+  expect(Projects.getProjectItem(left.db, nested.documentId)?.parents).toEqual([first.documentId]);
+  expect(readFileSync(filename)).toEqual(original);
+});

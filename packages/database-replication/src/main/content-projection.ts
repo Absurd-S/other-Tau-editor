@@ -1,3 +1,4 @@
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import type Database from "better-sqlite3";
 import { createHash } from "../crypto";
 import type { Buffer } from "../bytes";
@@ -41,7 +42,14 @@ export function contentReplicaProjection(
     : undefined;
   const titleTables = profile.tables.filter(
     table =>
-      table.columnScopes.title === "projection" &&
+      (table.columnScopes.title === "projection" ||
+        table.fields.some(
+          field =>
+            field.columns.length === 1 &&
+            field.columns[0] === "title" &&
+            field.codec &&
+            standardReplicaCodecs[field.codec]?.projectedSql
+        )) &&
       table.fields.some(
         field => field.reference?.table === "contents" && field.columns.includes("content_id")
       )
@@ -105,12 +113,28 @@ export function contentReplicaProjection(
     for (const change of changes) {
       const indices = watched.get(change.table);
       if (!indices) continue;
+      const table = profile.tables.find(table => table.name === change.table)!;
+      const current = db
+        .prepare(
+          `SELECT * FROM "${table.name}" WHERE ${table.primaryKey.map(column => `"${column}" IS ?`).join(" AND ")}`
+        )
+        .get(
+          ...table.primaryKey.map(column => {
+            const index = table.columns.findIndex(item => item.name === column);
+            return change.newValues[index] ?? change.oldValues[index];
+          })
+        ) as Record<string, import("../driver").NativeScalar> | undefined;
+      const complete = (values: CapturedRow["oldValues"], index: number) =>
+        values[index] === undefined ? current?.[table.columns[index]!.name] : values[index];
       for (const value of indices.flatMap(({ index, field, columns }) =>
         [change.oldValues, change.newValues].flatMap(values => {
           const reference = field?.reference;
           if (reference) {
-            const parts = field.columns.map(
-              column => values[columns.findIndex(item => item.name === column)]
+            const parts = field.columns.map(column =>
+              complete(
+                values,
+                columns.findIndex(item => item.name === column)
+              )
             );
             if (
               parts.every(part => part !== undefined) &&
@@ -121,7 +145,7 @@ export function contentReplicaProjection(
             )
               return [];
           }
-          return [values[index]];
+          return [complete(values, index)];
         })
       ))
         if (typeof value === "number" || typeof value === "bigint") {
@@ -193,29 +217,40 @@ export function contentReplicaProjection(
             throw new Error("复制正文的完整结构或稳定身份不匹配，原输入保留");
           const snapshot = readNodeDocument(doc);
           const contracts = doc.getMap("node-tree:contracts").toJSON() as ContentContractDictionary;
-          const titleUpdates = pending
-            ? []
-            : titleTables.filter(table =>
-                Boolean(
-                  db
-                    .prepare(
-                      `SELECT 1 FROM "${table.name}" WHERE content_id=? AND title IS NOT ? LIMIT 1`
-                    )
-                    .get(contentId, snapshot.title)
-                )
+          if (!pending)
+            for (const table of titleTables) {
+              const field = table.fields.find(
+                field => field.columns.length === 1 && field.columns[0] === "title"
               );
-          if (titleUpdates.length)
-            withReplicaInstallScope(db, () => {
-              for (const table of titleUpdates)
-                changed =
-                  Boolean(
-                    db
-                      .prepare(
-                        `UPDATE "${table.name}" SET title=? WHERE content_id=? AND title IS NOT ?`
-                      )
-                      .run(snapshot.title, contentId, snapshot.title).changes
-                  ) || changed;
-            });
+              const projected = field?.codec && standardReplicaCodecs[field.codec]?.projectedSql;
+              const rows = (
+                db
+                  .prepare(`SELECT * FROM "${table.name}" WHERE content_id=? AND title IS NOT ?`)
+                  .all(contentId, snapshot.title) as Record<
+                  string,
+                  import("../driver").NativeScalar
+                >[]
+              ).filter(
+                row =>
+                  !projected ||
+                  projected(
+                    Object.fromEntries(
+                      Object.entries(row).map(([key, value]) => [key, sqlValue(value)])
+                    )
+                  )
+              );
+              if (!rows.length) continue;
+              const update = db.prepare(
+                `UPDATE "${table.name}" SET title=? WHERE ${table.primaryKey.map(key => `"${key}" IS ?`).join(" AND ")}`
+              );
+              withReplicaInstallScope(db, () => {
+                for (const row of rows)
+                  changed =
+                    Boolean(
+                      update.run(snapshot.title, ...table.primaryKey.map(key => row[key]!)).changes
+                    ) || changed;
+              });
+            }
           if (row.state_hash === hash && row.projection_revision === row.revision) continue;
           const saved = access.documents.commit(
             projectionDatabase,

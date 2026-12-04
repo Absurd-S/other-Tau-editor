@@ -139,9 +139,9 @@ export const useItemUpdateListener = () => {
       data: { databaseName: string; deletedItemId?: number }
     ) => {
       if (data.deletedItemId === undefined || !receivesUpdate(data.databaseName)) return;
-      const detail = { queryKey: ["databases", "detail", data.deletedItemId], exact: true };
+      const detail = { queryKey: ["databases", "detail", data.deletedItemId] };
       void client.cancelQueries(detail);
-      client.setQueryData(detail.queryKey, null);
+      client.setQueriesData(detail, null);
       const lists = { queryKey: ["databases", "list"] };
       void client.cancelQueries(lists);
       void client.invalidateQueries(lists);

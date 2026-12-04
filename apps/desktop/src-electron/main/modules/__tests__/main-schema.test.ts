@@ -1330,3 +1330,44 @@ it("旧助理执行表升级保全原 SQL 字节与未确认队列，失败回�
   ensureMainSchema(db);
   expect(db.prepare(sql).safeIntegers(true).all()).toEqual(original);
 });
+
+it("三类项目描述结构升级失败回滚，旧SQL原字节和未确认队列可在原处重试", () => {
+  db.exec(currentSchema);
+  const tables = ["project", "database_item", "vibe_learning_project"];
+  for (const [index, table] of tables.entries()) {
+    db.exec(`ALTER TABLE ${table} DROP COLUMN desc_contracts`);
+    db.prepare(
+      `INSERT INTO ${table}(id,title,desc,create_time,update_time)VALUES(?,'旧项目',CAST(x'FF0080' AS TEXT),9007199254740993,2)`
+    ).run(index + 7);
+  }
+  db.exec(
+    "INSERT INTO replica_inbox VALUES('description-queued',x'FF0080',NULL,'received',NULL);INSERT INTO schema_meta VALUES('main_schema_version','41',1);CREATE TRIGGER reject_description_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'description upgrade failure');END"
+  );
+  const original = () =>
+    tables.map(table =>
+      db
+        .prepare(`SELECT id,CAST(desc AS BLOB) AS raw,create_time FROM ${table}`)
+        .safeIntegers(true)
+        .all()
+    );
+  const before = original(),
+    queue = db.prepare("SELECT * FROM replica_inbox").all();
+  expect(() => ensureMainSchema(db)).toThrow("description upgrade failure");
+  for (const table of tables)
+    expect(
+      (db.pragma(`table_info(${table})`) as { name: string }[]).some(
+        column => column.name === "desc_contracts"
+      )
+    ).toBe(false);
+  expect(original()).toEqual(before);
+  expect(db.prepare("SELECT * FROM replica_inbox").all()).toEqual(queue);
+  db.exec("DROP TRIGGER reject_description_upgrade");
+  ensureMainSchema(db);
+  ensureMainSchema(db);
+  expect(original()).toEqual(before);
+  expect(db.prepare("SELECT * FROM replica_inbox").all()).toEqual(queue);
+  for (const table of tables)
+    expect(
+      JSON.parse(db.prepare(`SELECT desc_contracts FROM ${table}`).pluck().get() as string)
+    ).toEqual({});
+});

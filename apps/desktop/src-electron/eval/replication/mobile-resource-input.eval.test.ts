@@ -1,3 +1,4 @@
+import { completeProjectReferences } from "./content-resource-fixture";
 // @vitest-environment node
 import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.replication.ts";
 import { expect, it, vi } from "vitest";
@@ -85,6 +86,15 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
     "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1);INSERT INTO pdfs(id,create_time,update_time,is_local)VALUES(7,1,2,1)"
   );
   db.prepare("UPDATE pdfs SET file_path=? WHERE id=7").run(pdfPath);
+  const descriptionRows = JSON.stringify([
+    { type: "paragraph", children: [{ text: "旧项目说明", bold: true }] },
+    { type: "image", url: capture, children: [{ text: "" }] },
+  ]);
+  for (const [index, table] of ["project", "database_item", "vibe_learning_project"].entries())
+    db.prepare(
+      `INSERT INTO ${table}(id,title,desc,create_time,update_time)VALUES(?,'旧描述',?,9007199254740993,2)`
+    ).run(index + 7, descriptionRows);
+
   const tableRows = JSON.stringify([
     { id: "row", image: [{ id: "asset", url: capture, alt: "旧表格图" }] },
   ]);
@@ -243,6 +253,14 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         for (const name of ["chat_group", ...Object.values(chatSessionOwnerTables)])
           if ((policies[name]?.scope ?? "fact") !== "fact")
             policies[name] = { triggerRoles: audit.policies[name].triggerRoles };
+        for (const table of ["project", "project_item", "database_item", "vibe_learning_project"])
+          policies[table] = audit.policies[table];
+        completeProjectReferences(policies, catalog, [
+          "project",
+          "project_item",
+          "database_item",
+          "vibe_learning_project",
+        ]);
         return policies;
       },
     };
@@ -260,6 +278,25 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         .pluck()
         .get()
     ).toBe(1);
+    for (const table of ["project", "database_item", "vibe_learning_project"]) {
+      const migrated = interrupted.prepare(`SELECT desc,desc_contracts FROM ${table}`).get() as {
+        desc: string;
+        desc_contracts: string;
+      };
+      expect(JSON.parse(migrated.desc)[0].children[0]).toEqual({ text: "旧项目说明", bold: true });
+      expect(JSON.parse(migrated.desc)[1].url).toMatch(/^tau-resource:/);
+      expect(Object.keys(JSON.parse(migrated.desc_contracts)).length).toBeGreaterThan(0);
+      const originalId = interrupted
+        .prepare("SELECT id FROM recovery_records WHERE table_name=?")
+        .pluck()
+        .get(table) as string;
+      const archived = new (
+        await import("../../main/modules/database-replication/recovery-rows")
+      ).RecoveryRowStore(interrupted, "library", new Set([table])).read(originalId);
+      expect(
+        archived.values[archived.header.columns.findIndex(column => column.name === "desc")]
+      ).toEqual({ type: "text", bytes: new Uint8Array(Buffer.from(descriptionRows)) });
+    }
     const prefix = interrupted
       .prepare("SELECT id,material FROM chat_session_records ORDER BY id")
       .all() as { id: string; material: string }[];

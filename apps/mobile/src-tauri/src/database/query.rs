@@ -339,7 +339,14 @@ pub(super) fn find_content_title(
     ] {
         let title: Option<String> = conn
             .query_row(
-                &format!("SELECT title FROM {table} WHERE content_id=?1 ORDER BY id LIMIT 1"),
+                &format!(
+                    "SELECT title FROM {table} WHERE content_id=?1{} ORDER BY id LIMIT 1",
+                    if table == "project_item" {
+                        " AND project_item_type='document'"
+                    } else {
+                        ""
+                    }
+                ),
                 [content_id],
                 |row| row.get(0),
             )

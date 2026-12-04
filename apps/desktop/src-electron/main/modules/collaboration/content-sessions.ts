@@ -300,7 +300,9 @@ export function prepareCanonicalContentTitle(
 export function findContentTitle(db: Database.Database, contentId: number) {
   for (const table of ["articles", "project_item", "video_note_item", "audio_note_entries"]) {
     const row = db
-      .prepare(`SELECT title FROM ${table} WHERE content_id=? ORDER BY id LIMIT 1`)
+      .prepare(
+        `SELECT title FROM ${table} WHERE content_id=?${table === "project_item" ? " AND project_item_type='document'" : ""} ORDER BY id LIMIT 1`
+      )
       .get(contentId) as { title: string } | undefined;
     if (row?.title) return row.title;
   }
@@ -317,20 +319,19 @@ export function projectContentTitle(db: Database.Database, contentId: number, ti
       ["audio_note_entries", "audio-note-item", "audioNoteItemId"],
     ]) {
       const rows = db
-        .prepare(`SELECT id FROM ${table} WHERE content_id=? AND title<>?`)
+        .prepare(
+          `SELECT id FROM ${table} WHERE content_id=? AND title<>?${table === "project_item" ? " AND project_item_type='document'" : ""}`
+        )
         .all(contentId, title) as { id: number }[];
       if (!rows.length) continue;
       const now = Date.now();
       db.prepare(
         `INSERT INTO operation(operation_time,operation_id,operation_content_type,operation_action)
-         SELECT ?,id,?,'update' FROM ${table} WHERE content_id=? AND title<>?`
+         SELECT ?,id,?,'update' FROM ${table} WHERE content_id=? AND title<>?${table === "project_item" ? " AND project_item_type='document'" : ""}`
       ).run(now, entity, contentId, title);
-      db.prepare(`UPDATE ${table} SET title=?,update_time=? WHERE content_id=? AND title<>?`).run(
-        title,
-        now,
-        contentId,
-        title
-      );
+      db.prepare(
+        `UPDATE ${table} SET title=?,update_time=? WHERE content_id=? AND title<>?${table === "project_item" ? " AND project_item_type='document'" : ""}`
+      ).run(title, now, contentId, title);
       for (const { id } of rows) {
         changed.push({ channel: `${entity}:updated`, field, id });
       }

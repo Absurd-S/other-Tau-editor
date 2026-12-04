@@ -1,3 +1,4 @@
+import { prepareReplicaDescription } from "../content-runtime/inline-input";
 import Database from "better-sqlite3";
 import { v4 as uuidv4 } from "uuid";
 import { DatabaseItem, DatabaseItemSummary, CreateDatabaseItem, UpdateDatabaseItem } from "@/types";
@@ -56,8 +57,14 @@ function checkInitialData(data: NonNullable<CreateDatabaseItem["initialData"]>) 
 export default class DatabaseItemTable {
   static getListenEvents() {
     return {
-      "database-item:create": this.create.bind(this),
-      "database-item:update": this.update.bind(this),
+      "database-item:create": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: CreateDatabaseItem) =>
+          this.create(db, await prepareReplicaDescription(db, "database_item", input))
+      ),
+      "database-item:update": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: UpdateDatabaseItem) =>
+          this.update(db, await prepareReplicaDescription(db, "database_item", input))
+      ),
       "database-item:delete": asynchronousDatabaseCommand(
         async (db: Database.Database, id: number, ctx?: CommandContext) =>
           this.removeAndNotify(db, id, ctx)
@@ -75,6 +82,7 @@ export default class DatabaseItemTable {
       updateTime: row.update_time as number,
       title: row.title as string,
       desc: JSON.parse((row.desc as string) || "[]"),
+      descContracts: JSON.parse((row.desc_contracts as string) || "{}"),
       archived: Boolean(row.archived),
       pinned: Boolean(row.pinned),
       dataTableId: (row.data_table_id as number | undefined) ?? 0,
@@ -161,8 +169,8 @@ export default class DatabaseItemTable {
       db.prepare(
         `
           INSERT INTO database_item
-          (id, create_time, update_time, title, desc, archived, pinned, data_table_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          (id, create_time, update_time, title, desc, desc_contracts, archived, pinned, data_table_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `
       ).run(
         id,
@@ -170,6 +178,7 @@ export default class DatabaseItemTable {
         now,
         item.title,
         JSON.stringify(item.desc || []),
+        JSON.stringify(item.descContracts ?? {}),
         Number(item.archived || false),
         Number(item.pinned || false),
         dataTable.id
@@ -198,6 +207,7 @@ export default class DatabaseItemTable {
           update_time = ?,
           title = ?,
           desc = ?,
+          desc_contracts = COALESCE(?,desc_contracts),
           archived = ?,
           pinned = ?
         WHERE id = ?
@@ -206,6 +216,7 @@ export default class DatabaseItemTable {
       now,
       payload.title,
       JSON.stringify(payload.desc ?? existing.desc),
+      payload.descContracts === undefined ? null : JSON.stringify(payload.descContracts),
       Number(payload.archived ?? existing.archived),
       Number(payload.pinned ?? existing.pinned),
       payload.id

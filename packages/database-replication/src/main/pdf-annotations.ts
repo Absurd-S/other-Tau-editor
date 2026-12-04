@@ -1,8 +1,7 @@
-import { mapContractDocumentResources, type ContentNode } from "@tau/collaboration";
+import { prepareInlineDocumentMaterial, type InlineDocumentPreparation } from "./inline-documents";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import { readObject, sqlValue } from "@tau/db-schema/replication";
-import { inspectStoredContent } from "./content-document";
 import { validateContentContractsSync } from "./content-contracts";
 
 function normalizeMaterial(codec: string, value: unknown) {
@@ -11,22 +10,10 @@ function normalizeMaterial(codec: string, value: unknown) {
   normalize([sqlValue(JSON.stringify(value))]);
 }
 
-export interface PdfAnnotationPreparation {
-  content(
-    nodes: readonly unknown[],
-    contracts?: ContentContractDictionary
-  ): Promise<{
-    content: readonly unknown[];
-    contracts: ContentContractDictionary;
-  }>;
-  resource(reference: string): Promise<string>;
-  check(): void;
-}
-
 /** 旧资料和实际写入口共用节点契约及资源准备，转换失败不改变原行。 */
 export async function preparePdfAnnotationMaterial(
   input: { notes: unknown; areaData?: unknown },
-  access: PdfAnnotationPreparation
+  access: InlineDocumentPreparation
 ) {
   const value = structuredClone(input);
   if (!Array.isArray(value.notes)) throw new Error("PDF 批注笔记不是列表");
@@ -35,34 +22,11 @@ export async function preparePdfAnnotationMaterial(
     access.check();
     const note = readObject(entry);
     if (!Array.isArray(note.note)) throw new Error("PDF 批注笔记缺少正文");
-    let prepared;
-    try {
-      const contracts = validateContentContractsSync(note.contracts);
-      inspectStoredContent(note.note as ContentNode[], contracts);
-      prepared = { content: note.note, contracts };
-    } catch {
-      prepared = await access.content(
-        note.note,
-        note.contracts as ContentContractDictionary | undefined
-      );
-    }
-    access.check();
-    const mapped = await mapContractDocumentResources(
-      {
-        title: "",
-        bannerBg: "",
-        bannerPosition: "center",
-        content: prepared.content as ContentNode[],
-      },
-      prepared.contracts,
-      async reference => {
-        access.check();
-        const result = await access.resource(reference);
-        access.check();
-        return result;
-      }
+    const prepared = await prepareInlineDocumentMaterial(
+      { content: note.note, contracts: note.contracts as ContentContractDictionary | undefined },
+      access
     );
-    notes.push({ ...note, note: mapped.content, contracts: prepared.contracts });
+    notes.push({ ...note, note: prepared.content, contracts: prepared.contracts });
   }
   normalizeMaterial("inline-notes@1", notes);
   let areaData: Record<string, unknown> | undefined;
@@ -95,7 +59,7 @@ export type PreparedLegacyPdfAnnotation =
 export async function prepareLegacyPdfAnnotation(
   row: LegacyPdfAnnotation,
   source: string,
-  access: PdfAnnotationPreparation
+  access: InlineDocumentPreparation
 ): Promise<PreparedLegacyPdfAnnotation> {
   access.check();
   if (row.orphan) return { reason: "orphan-pdf-annotation" };

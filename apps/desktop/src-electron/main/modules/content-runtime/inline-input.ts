@@ -1,0 +1,132 @@
+import type Database from "better-sqlite3";
+import type { Descendant } from "slate";
+import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
+import {
+  prepareInlineDocumentMaterial,
+  type InlineDocumentPreparation,
+} from "@tau/database-replication/main/inline-documents";
+import { prepareReplicaFileForDatabase } from "./file-source-input";
+import { contentExecutor } from "../../services/content-execution";
+import { replicaDatabaseProfile } from "../database-replication/managed";
+import databaseModule from "../database";
+import { RecoveryRowStore } from "../database-replication/recovery-rows";
+
+export function inlineDocumentPreparation(
+  db: Database.Database,
+  check: () => void
+): InlineDocumentPreparation {
+  return {
+    check,
+    content: async (nodes, contracts) => {
+      check();
+      const value = await contentExecutor.execute<{
+        content: Descendant[];
+        contracts: ContentContractDictionary;
+      }>({
+        operation: "prepare-content",
+        input: { nodes: nodes as Descendant[], contracts },
+      });
+      check();
+      return value;
+    },
+    resource: reference => prepareReplicaFileForDatabase(db, reference, check),
+  };
+}
+
+export type DescriptionTable = "project" | "database_item" | "vibe_learning_project";
+export async function prepareReplicaDescription<
+  T extends { id?: number; desc?: Descendant[]; descContracts?: ContentContractDictionary },
+>(
+  db: Database.Database,
+  table: DescriptionTable,
+  input: T,
+  force = false,
+  checkScope: () => void = () => undefined
+): Promise<T & { descContracts?: ContentContractDictionary }> {
+  if (
+    input.desc === undefined ||
+    (!force &&
+      !replicaDatabaseProfile(db)?.tables.some(
+        item =>
+          item.name === table && item.fields.some(field => field.codec === "inline-document@1")
+      ))
+  )
+    return input;
+  if (db.inTransaction) throw new Error("内联描述准备不能持有业务写锁");
+  const name = [...databaseModule.databases].find(([, connection]) => connection === db)?.[0];
+  if (!name) throw new Error("内联描述所属资料库未连接");
+  const before =
+    input.id === undefined
+      ? undefined
+      : (db
+          .prepare(
+            `SELECT desc,desc_contracts,CAST(create_time AS TEXT) AS create_time FROM ${table} WHERE id=?`
+          )
+          .get(input.id) as { desc_contracts: string } | undefined);
+  const check = () => {
+    checkScope();
+    if (
+      !db.open ||
+      databaseModule.getDatabase(name) !== db ||
+      (input.id !== undefined &&
+        JSON.stringify(
+          db
+            .prepare(
+              `SELECT desc,desc_contracts,CAST(create_time AS TEXT) AS create_time FROM ${table} WHERE id=?`
+            )
+            .get(input.id)
+        ) !== JSON.stringify(before))
+    )
+      throw new Error("内联描述准备期间资料库或原行已变化，请重试");
+  };
+  check();
+  const prepared = await prepareInlineDocumentMaterial(
+    {
+      content: input.desc,
+      contracts: input.descContracts ?? (before ? JSON.parse(before.desc_contracts) : undefined),
+    },
+    inlineDocumentPreparation(db, check)
+  );
+  check();
+  return { ...input, desc: prepared.content as Descendant[], descContracts: prepared.contracts };
+}
+
+export async function prepareLegacyDescriptions(
+  db: Database.Database,
+  table: DescriptionTable,
+  source: string,
+  check: () => void
+) {
+  const archive = new RecoveryRowStore(db, source, new Set([table]));
+  for (const row of db
+    .prepare(`SELECT id,desc,desc_contracts FROM ${table} ORDER BY id`)
+    .safeIntegers(true)
+    .all() as { id: bigint; desc: string | null; desc_contracts: string }[]) {
+    check();
+    if (row.id > BigInt(Number.MAX_SAFE_INTEGER))
+      throw new Error("旧项目编号超出业务安全范围，原行保留");
+    const input = {
+      id: Number(row.id),
+      desc: JSON.parse(row.desc ?? "[]") as Descendant[],
+      descContracts: JSON.parse(row.desc_contracts) as ContentContractDictionary,
+    };
+    const prepared = await prepareReplicaDescription(db, table, input, true, check);
+    const desc = JSON.stringify(prepared.desc),
+      contracts = JSON.stringify(prepared.descContracts ?? {});
+    if (desc === row.desc && contracts === row.desc_contracts) continue;
+    db.transaction(() => {
+      check();
+      const current = db
+        .prepare(`SELECT desc,desc_contracts FROM ${table} WHERE id=?`)
+        .get(row.id) as { desc: string | null; desc_contracts: string } | undefined;
+      if (current?.desc !== row.desc || current.desc_contracts !== row.desc_contracts)
+        throw new Error("旧描述准备期间原行已变化，原件保留");
+      archive.capture({ table, key: [row.id] }, "legacy-inline-description", `${table}:${row.id}`);
+      db.prepare(`UPDATE ${table} SET desc=?,desc_contracts=? WHERE id=?`).run(
+        desc,
+        contracts,
+        row.id
+      );
+    })();
+  }
+}

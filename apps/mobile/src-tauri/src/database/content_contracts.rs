@@ -313,6 +313,12 @@ fn relations(content: &Value, contracts: &Value) -> Result<Vec<Relation>, String
     Ok(result)
 }
 
+pub(super) fn validate_inline(content: &Value, contracts: &Value) -> Result<(), String> {
+    dictionary(contracts)?;
+    relations(content, contracts)?;
+    Ok(())
+}
+
 fn table_contents(tx: &Transaction, id: i64, delta: i64, now: i64) -> Result<(), String> {
     let (columns, rows): (String, String) = tx
         .query_row(

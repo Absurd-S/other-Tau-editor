@@ -1,10 +1,13 @@
+import useSettingStore from "@/stores/useSettingStore";
+import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
+import { useActiveDatabaseQuery } from "@/hooks/useDatabaseQuery";
 /**
  * 数据库模块数据源。形态与 features/projects/queries.ts 同构：
  * 列表全量轻表（数量级小，无分页窗口），变更后整域 ["databases"] 失效重拉。
  */
 
 import { useEffect } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   listDatabaseItems,
   getDatabaseItem,
@@ -16,6 +19,15 @@ import {
 import type { DatabaseItem, DatabaseItemSummary } from "@/types";
 import type { CockpitMutations } from "@/features/shared/cockpit/types";
 
+const itemCommands = {
+  getDatabaseItem,
+  createDatabaseItem,
+  updateDatabaseItem,
+  deleteDatabaseItem,
+  recordDatabaseItemOpen,
+};
+const databaseReads = { listDatabaseItems, getDatabaseItem };
+
 /* 空值兜底用模块级常量：?? [] 每次渲染新建引用会击穿下游 useMemo deps 链 */
 const EMPTY_ITEMS: DatabaseItemSummary[] = [];
 
@@ -23,9 +35,9 @@ export function useDatabasesSnapshot(): {
   items: DatabaseItemSummary[];
   loading: boolean;
 } {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(databaseReads, {
     queryKey: ["databases", "list"],
-    queryFn: listDatabaseItems,
+    queryFn: commands => commands.listDatabaseItems(),
     staleTime: 60_000,
     refetchOnWindowFocus: true,
   });
@@ -34,22 +46,25 @@ export function useDatabasesSnapshot(): {
 
 /** 详情页记录打开：数据库存在时，每次进入记一次 */
 export function useRecordDatabaseOpen(id: number, ready: boolean) {
+  const database = useSettingStore(state => state.setting.database.active);
+  const { commands } = useDatabaseCommands(itemCommands, database);
   const queryClient = useQueryClient();
   useEffect(() => {
     if (!ready) return;
-    recordDatabaseItemOpen(id)
+    commands
+      .recordDatabaseItemOpen(id)
       .then(() => queryClient.invalidateQueries({ queryKey: ["databases", "list"] }))
       .catch(error => console.error("[databases] 记录打开失败", error));
-  }, [id, ready, queryClient]);
+  }, [id, ready, queryClient, commands]);
 }
 
 export function useDatabaseDetail(id: number): {
   item: DatabaseItem | null;
   loading: boolean;
 } {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(databaseReads, {
     queryKey: ["databases", "detail", id],
-    queryFn: () => getDatabaseItem(id),
+    queryFn: commands => commands.getDatabaseItem(id),
     enabled: Number.isFinite(id),
     staleTime: 60_000,
   });
@@ -57,19 +72,21 @@ export function useDatabaseDetail(id: number): {
 }
 
 export function useDatabaseMutations(): CockpitMutations {
+  const database = useSettingStore(state => state.setting.database.active);
+  const { commands } = useDatabaseCommands(itemCommands, database);
   const queryClient = useQueryClient();
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: ["databases"] });
 
   const patch = async (id: number, changes: Partial<DatabaseItem>) => {
-    const item = await findItem(queryClient, id);
+    const item = await commands.getDatabaseItem(id);
     if (!item) return;
-    await updateDatabaseItem({ ...item, ...changes });
+    await commands.updateDatabaseItem({ ...item, ...changes });
     invalidate();
   };
 
   return {
     async create({ title, desc }) {
-      const created = await createDatabaseItem({ title, desc });
+      const created = await commands.createDatabaseItem({ title, desc });
       invalidate();
       return created;
     },
@@ -84,19 +101,8 @@ export function useDatabaseMutations(): CockpitMutations {
       await patch(id, archived ? { archived, pinned: false } : { archived });
     },
     async remove(id) {
-      await deleteDatabaseItem(id);
+      await commands.deleteDatabaseItem(id);
       invalidate();
     },
   };
-}
-
-/** 优先取列表缓存中的实例（免一次 IPC）；未命中再单独拉取 */
-async function findItem(
-  queryClient: ReturnType<typeof useQueryClient>,
-  id: number
-): Promise<DatabaseItem | null> {
-  const cached = queryClient.getQueryData<DatabaseItemSummary[]>(["databases", "list"]);
-  const hit = cached?.find(item => item.id === id);
-  if (hit) return hit;
-  return getDatabaseItem(id);
 }

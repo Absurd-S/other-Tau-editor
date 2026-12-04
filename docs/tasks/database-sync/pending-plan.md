@@ -1,6 +1,6 @@
 # 同步主线执行计划与待接管台账
 
-本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。盘点基线为 `7034527ee`，原有91项中已关闭PDF三表、音视频四表、网页／来源五表、发布／转录四表、正文核心四表、历史五表、文章／正文来源三表、日记三表、正文关系／白板组合三表、洞见两表、共享绑定、聊天目录及助理本机pin、助理操作、活动／统计三表、原始活动恢复、工作区偏好及白板五表、多维表格三表，剩余38项；部分已有局部实现和验证，不能据此视为从零未做。
+本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。盘点基线为 `7034527ee`，原有91项中已关闭PDF三表、音视频四表、网页／来源五表、发布／转录四表、正文核心四表、历史五表、文章／正文来源三表、日记三表、正文关系／白板组合三表、洞见两表、共享绑定、聊天目录及助理本机pin、助理操作、活动／统计三表、原始活动恢复、工作区偏好及白板五表、多维表格三表及项目四表，剩余34项；部分已有局部实现和验证，不能据此视为从零未做。
 
 ## 当前纠偏阶段
 
@@ -8,7 +8,7 @@
 
 第一阶段结束即按2a → 2b → 2c → 3 → 4／5 → 6／1 → 旧资料／队列统一迁移 → 全库总验收的顺序推进。第二阶段冻结宿主、崩溃状态机、文件锁与新磁盘协议扩建；功能提交必须实际减少pending，或完成明确的旧资料／主库外文件／总验收闭环。复用既有精简定向测试，大型多端压力及独立全库回放只在阶段关口执行。每轮报告关闭表名与数量变化、冗余收敛、定向验证及缺口、下一组具体表名。
 
-中断前的PDF实现已从Git stash恢复到当前工作区，stash仍保留备份；PDF三表已完成活跃业务闭环。实际schema已推进到41，148表／153索引；pdfs已销项，普通全库门禁关闭。
+中断前的PDF实现已从Git stash恢复到当前工作区，stash仍保留备份；PDF三表已完成活跃业务闭环。实际schema已推进到42，148表／153索引；pdfs已销项，普通全库门禁关闭。
 
 后续单业务小组（2～5表）控制在1～3个提交内完成声明、实际生产者与核心契约验证，并删除pending。无法证明归属的孤立旧材料只保留原件、登记下方统一缺口，不再为已删除对象新增归档表或恢复器；不以没有产品入口的删除撤销延长业务销账。
 
@@ -47,7 +47,7 @@
 1. **已实现普通产品启停／配对装配；完整生命周期验收仍待闭环。** 两端登记请求与恢复已共用完整门禁；空目标已能随基线取得来源身份，旧登记附加代次发现，结构见证防止省略非空事实表，见[来源配对](b2-results.md#普通配对登记与空目标来源身份)。两端独立候选准备已排除默认用户事实，见[候选准备](b2-results.md#配对新库的独立候选与默认事实边界)；移动候选已通过受限工作线程与连接租约安装基线，7种场景及独立对账见[候选基线](b2-results.md#移动独立候选的原子基线与连接租约)。桌面候选亦已完成共同隔离规划和原子安装，12场景及既有增量保全见[桌面候选基线](b2-results.md#桌面独立候选的完整原子基线)；桌面耐久发布的13项契约及五处真实强杀后恢复也已通过，见[桌面发布](b2-results.md#桌面候选的耐久发布与死亡进程恢复)。
    两端发布均保留候选id为最终本机代次，按耐久归属恢复固定目标，正式标记最后提交，重开不再初始化旧候选。移动已补同卷完整目录落位、普通主库路径解析和旧整库覆盖互锁；4处真实SIGKILL及原生19项契约、独立原字节／捕获对账见[移动发布](b2-results.md#移动候选的耐久发布与统一路径)。两端设置已接共用耐久配对请求、保留／恢复和普通切库接纳，阶段故障及独立对账见[配对流程](b2-results.md#耐久配对请求与普通设置入口)。桌面普通开库入口已支持原连接、既有预编译／绑定语句和事务函数在首次启用时接入捕获，确认失败的原基线恢复及独立对账见[原连接接管](b2-results.md#桌面首次启用的既有连接与语句接管)。桌面普通设置已接启用、暂停／恢复与状态，以及旧整库文件租约互锁，见[桌面启停](b2-results.md#桌面普通启停状态与整库互锁)。移动准入与普通启停／状态已接，原生互锁、暂停离线队列、恢复丢回执及新暂停竞态的定向验证和独立对账见[移动启停](b2-results.md#移动普通启停状态与原生准入互锁)；完整AppShell、移动正向产品配对、实际编辑会话和真机仍未证明。普通LibraryCreation生成新id并在preparing重试分配新暂存目录的语义只适用于普通空库，不用于配对基线。
 
-2. **IN_PROGRESS：批次3项目与动态拥有者四表。** 多维表格三表完成共同字段规则、双端codec、资源准备、旧行保全、关联身份、视图／查询及原位刷新，41→38；下一组为project／project_item／database_item／vibe_learning_project，复用既有正文与资源管道。
+2. **IN_PROGRESS：批次4待办与正文任务。** 项目四表完成共同编号域、树关系、描述资源、标题投影、旧行保全和实际页面刷新，38→34，批次3清零；下一组为todo_item／doc_task_settings／doc_task_group_names／document_task_identities／doc_task_calendar_link，沿已有正文任务与日程底座核对实际生产者及旧起点。
 3. 按2a／2b／2c及后续资料组闭环实际生产者和旧材料，逐项取得销项证据；每组同时做必要业务、故障及独立对账，全部齐备后再做正式全库总验收。
 
 共享协作消费者已核对：session_store独立于活动主库，原生project_content_snapshot在事务内校验library_identity来源，不符返回library；不能仅因前台manager是单例就判定跨库写入并销毁会话。共享输入、录音和完整产品验收尚未整体证明，继续保留具体缺口；本次核对不关闭pending。
@@ -62,20 +62,20 @@
 | 2a   | 资源、外部资料与来源生命周期       |        0 | 指定16表已销项；缺原件及无目标历史材料保留统一缺口，不扩建恢复体系。                         |
 | 2b   | 正文、历史、关系与完整拥有者       |        1 | 仅cards真实旧行缺正文，代码生产者已闭环；原件保留与用户处置选项见统一缺口。                  |
 | 2c   | 持久会话、助理、操作历史与本机边界 |        0 | 全部表级代码闭环；旧profile与未确认队列跨版本重编码继续作为独立全局任务。                    |
-| 3    | 白板、表格、项目与动态拥有者       |        4 | 白板五表及多维表格三表已闭环，继续项目与动态拥有者的实际写入和引用。                         |
+| 3    | 白板、表格、项目与动态拥有者       |        0 | 十二表代码闭环；学习资源原材料由批次5接管，完整产品验收仍留全局任务。                        |
 | 4    | 待办、日历、周期与计时             |       15 | 前述基础接管后，统一规范权威、旧出生证据、周期／发生状态和实际生产者，再做多端混合业务验收。 |
 | 5    | 学习、闪卡、测验与漫步             |       11 | 复用已完成的资源／正文／日程处理器，补各实际写入口、旧排期基线及题面／答案中的引用和原件。   |
 | 6    | 插件持久资料                       |        5 | 复用稳定实体、正文、资源和执行权边界，闭环隐式引用、撤销材料、幂等请求及目标生命期。         |
 
 ## 销项与进度更新
 
-当前PDF三表、批次2a三组13表及2b正文核心四表／历史五表／文章来源三表均已销项，pending为41；分组证据集中在[结果记录](b2-results.md)。不再为PDF开启边界归档、删除撤销或恢复子提交。
+当前PDF三表、批次2a三组13表及2b正文核心四表／历史五表／文章来源三表均已销项，pending为34；分组证据集中在[结果记录](b2-results.md)。不再为PDF开启边界归档、删除撤销或恢复子提交。
 
 后续沿批次3继续按2～5表小组串行销账，每组1～3提交；每组结束记录实际关闭表名、pending前后值、定向验证与仍有的材料／平台缺口。不能以复跑已有底座验证替代活跃业务接线，也不能为了孤立旧材料重新扩建归档体系。
 
 ## 单表核对口径
 
-当前实际catalog为148表、全部已分类，41张表仍保留pending；PDF三表已补policy，不能把增加声明当作业务销项。单表阻塞不再包含普通宿主／真机矩阵、全库总验收或其他业务全部拥有者；这些要求只保留在独立全局门禁和最终验收任务。
+当前实际catalog为148表、全部已分类，34张表仍保留pending；PDF三表已补policy，不能把增加声明当作业务销项。单表阻塞不再包含普通宿主／真机矩阵、全库总验收或其他业务全部拥有者；这些要求只保留在独立全局门禁和最终验收任务。
 
 | 表／最小组                                          | 现有实现可复用                           | 仅在所属批次核对的表内缺口                                                             |
 | --------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------- |
@@ -122,7 +122,7 @@ PDF三表已销项。pdfs的托管资源读写、索引／缩略图就绪、双�
 
 已按以下三组完成，每组1～3个提交：组1为video_note_item、video_notes、audio_note_sources、audio_note_entries（88→84）；组2为web_link、web_clip、web_note、web_view_preference、entity_lineage（84→79）；组3为publish_selections、publish_history、resource_sync_blacklist、transcriptions（79→75）。复用resource-source@1、inline-notes@1、chat_session_records及已有正文／投影能力。
 
-音视频普通删除入口复用共同会话准备；项目删除等同步事务内的旧removeByDomain消费者保留原JSONL供共同捕获读取，不在事务中新增文件恢复流程。vibe-learning-project仍使用旧入口，完整会话／项目生命周期随其业务组接管后再复核退役。
+音视频普通删除入口复用共同会话准备；项目删除等同步事务内的旧removeByDomain消费者保留原JSONL供共同捕获读取，不在事务中新增文件恢复流程。学习项目普通删除已接共同锁外会话准备与事务内目录／拥有者删除；已启用复制时旧Markdown原件保留，随批次5学习资源规范化接管，不以删目录代替资源准备。
 
 | 项目                                                                                       | 完成情况                                                           |
 | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
@@ -185,20 +185,20 @@ PDF三表已销项。pdfs的托管资源读写、索引／缩略图就绪、双�
 
 ### 3 · 白板、表格、项目与动态拥有者
 
-| 项目                                                                                                      | 完成情况     |
-| --------------------------------------------------------------------------------------------------------- | ------------ |
-| [white_board_contents](/packages/db-schema/schema/main/10_core.replication.ts#L116)                       | 已闭环       |
-| [white_boards](/packages/db-schema/schema/main/10_core.replication.ts#L161)                               | 已闭环       |
-| [whiteboard_documents](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L28)        | 已闭环       |
-| [whiteboard_document_pages](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L32)   | 已闭环       |
-| [whiteboard_entity_relations](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L36) | 已闭环       |
-| [data_tables](/packages/db-schema/schema/main/20_content.replication.ts#L43)                              | 已闭环       |
-| [data_table_views](/packages/db-schema/schema/main/20_content.replication.ts#L47)                         | 已闭环       |
-| [data_table_queries](/packages/db-schema/schema/main/20_content.replication.ts#L49)                       | 已闭环       |
-| [project](/packages/db-schema/schema/main/30_project.replication.ts#L4)                                   | 待复核／闭环 |
-| [project_item](/packages/db-schema/schema/main/30_project.replication.ts#L5)                              | 待复核／闭环 |
-| [database_item](/packages/db-schema/schema/main/31_module_split.replication.ts#L35)                       | 待复核／闭环 |
-| [vibe_learning_project](/packages/db-schema/schema/main/31_module_split.replication.ts#L39)               | 待复核／闭环 |
+| 项目                                                                                                      | 完成情况                                                   |
+| --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| [white_board_contents](/packages/db-schema/schema/main/10_core.replication.ts#L116)                       | 已闭环                                                     |
+| [white_boards](/packages/db-schema/schema/main/10_core.replication.ts#L161)                               | 已闭环                                                     |
+| [whiteboard_documents](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L28)        | 已闭环                                                     |
+| [whiteboard_document_pages](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L32)   | 已闭环                                                     |
+| [whiteboard_entity_relations](/packages/db-schema/schema/main/12_whiteboard_documents.replication.ts#L36) | 已闭环                                                     |
+| [data_tables](/packages/db-schema/schema/main/20_content.replication.ts#L43)                              | 已闭环                                                     |
+| [data_table_views](/packages/db-schema/schema/main/20_content.replication.ts#L47)                         | 已闭环                                                     |
+| [data_table_queries](/packages/db-schema/schema/main/20_content.replication.ts#L49)                       | 已闭环                                                     |
+| [project](/packages/db-schema/schema/main/30_project.replication.ts#L4)                                   | 已闭环：共享编号、描述契约／资源、树根顺序与实际生产者     |
+| [project_item](/packages/db-schema/schema/main/30_project.replication.ts#L5)                              | 已闭环：树关系稳定引用、正文持有、动态标题投影与非正文名称 |
+| [database_item](/packages/db-schema/schema/main/31_module_split.replication.ts#L35)                       | 已闭环：共享编号、描述资源、动态表持有及查询／视图生命周期 |
+| [vibe_learning_project](/packages/db-schema/schema/main/31_module_split.replication.ts#L39)               | 已闭环：共享编号、描述资源、原子打开状态与共同会话删除     |
 
 ### 4 · 待办、日历、周期与计时
 

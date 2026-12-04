@@ -2343,3 +2343,78 @@ fn assistant_upgrade_preserves_original_bytes_and_unconfirmed_queue_on_failure_a
     ensure_main_schema(&db).unwrap();
     assert_eq!(original(), before);
 }
+
+#[test]
+fn project_description_upgrade_preserves_raw_sql_and_unconfirmed_queue_on_retry() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
+    let tables = ["project", "database_item", "vibe_learning_project"];
+    for (index, table) in tables.iter().enumerate() {
+        db.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN desc_contracts"))
+            .unwrap();
+        db.execute(&format!("INSERT INTO {table}(id,title,desc,create_time,update_time)VALUES(?1,'旧项目',CAST(x'FF0080' AS TEXT),9007199254740993,2)"),[(index as i64)+7]).unwrap();
+    }
+    db.execute_batch("INSERT INTO replica_inbox VALUES('description-queued',x'FF0080',NULL,'received',NULL);INSERT INTO schema_meta VALUES('main_schema_version','41',1);CREATE TRIGGER reject_description_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'description upgrade failure');END").unwrap();
+    let original = || {
+        tables
+            .iter()
+            .map(|table| {
+                db.query_row(
+                    &format!("SELECT id,CAST(desc AS BLOB),create_time FROM {table}"),
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Vec<u8>>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = original();
+    assert!(ensure_main_schema(&db)
+        .unwrap_err()
+        .contains("description upgrade failure"));
+    for table in tables {
+        assert_eq!(
+            db.query_row(
+                &format!(
+                    "SELECT count(*) FROM pragma_table_info('{table}') WHERE name='desc_contracts'"
+                ),
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+    assert_eq!(original(), before);
+    db.execute_batch("DROP TRIGGER reject_description_upgrade")
+        .unwrap();
+    ensure_main_schema(&db).unwrap();
+    ensure_main_schema(&db).unwrap();
+    assert_eq!(original(), before);
+    assert_eq!(
+        db.query_row(
+            "SELECT payload FROM replica_inbox WHERE encoding_id='description-queued'",
+            [],
+            |r| r.get::<_, Vec<u8>>(0)
+        )
+        .unwrap(),
+        vec![255, 0, 128]
+    );
+    for table in tables {
+        let contracts: String = db
+            .query_row(&format!("SELECT desc_contracts FROM {table}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&contracts).unwrap(),
+            serde_json::json!({})
+        );
+    }
+}

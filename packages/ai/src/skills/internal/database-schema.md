@@ -913,6 +913,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `update_time`    | `INTEGER NOT NULL`                  |
 | `title`          | `TEXT NOT NULL`                     |
 | `desc`           | `TEXT`                              |
+| `desc_contracts` | `TEXT NOT NULL DEFAULT '{}'`        |
 | `archived`       | `INTEGER DEFAULT 0`                 |
 | `pinned`         | `INTEGER DEFAULT 0`                 |
 | `data_table_id`  | `INTEGER NOT NULL DEFAULT 0`        |
@@ -927,6 +928,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `update_time`       | `INTEGER NOT NULL`                  |
 | `title`             | `TEXT NOT NULL`                     |
 | `desc`              | `TEXT`                              |
+| `desc_contracts`    | `TEXT NOT NULL DEFAULT '{}'`        |
 | `children`          | `TEXT`                              |
 | `archived`          | `INTEGER DEFAULT 0`                 |
 | `pinned`            | `INTEGER DEFAULT 0`                 |
@@ -1486,6 +1488,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `update_time`       | `INTEGER NOT NULL`                  |
 | `title`             | `TEXT NOT NULL`                     |
 | `desc`              | `TEXT`                              |
+| `desc_contracts`    | `TEXT NOT NULL DEFAULT '{}'`        |
 | `archived`          | `INTEGER DEFAULT 0`                 |
 | `pinned`            | `INTEGER DEFAULT 0`                 |
 | `last_open_time`    | `INTEGER`                           |

@@ -138,3 +138,44 @@ export function resourceJsonReplicaCodec(specs: readonly ContentResourceSpec[]):
     },
   };
 }
+
+export function inlineDocumentReplicaCodec(notes: ReplicaValueCodec): ReplicaValueCodec {
+  const unpad = (value: FieldValue): FieldValue => {
+    if (
+      value.kind !== "values" ||
+      value.values.length !== 2 ||
+      value.values[1]?.kind !== "null" ||
+      !value.values[0]
+    )
+      throw new Error("内联文档字段数量无效");
+    return { ...value, values: [value.values[0]] };
+  };
+  const pad = (value: FieldValue): FieldValue => {
+    if (value.kind !== "values" || value.values.length !== 1) throw new Error("内联文档载荷无效");
+    return { ...value, values: [...value.values, sqlValue(null)] };
+  };
+  const pack = (values: readonly SqlValue[]) => {
+    if (values.length !== 2) throw new Error("内联文档需要正文和契约");
+    const content = values[0]?.kind === "null" ? [] : json([values[0]!]);
+    const contracts = json([values[1]!]);
+    return encoded([{ id: "document", note: content, contracts }]);
+  };
+  const unpack = (value: FieldValue) => {
+    const rows = json(notes.toSql(unpad(value)));
+    if (!Array.isArray(rows) || rows.length !== 1 || readObject(rows[0]).id !== "document")
+      throw new Error("内联文档身份无效");
+    const row = readObject(rows[0]);
+    return [sqlValue(canonicalJson(row.note)), sqlValue(canonicalJson(row.contracts))];
+  };
+  return {
+    fromSql: (values, previous, context) =>
+      pad(notes.fromSql(pack(values), previous && unpad(previous), context)),
+    toSql: unpack,
+    merge: (left, right) => pad(notes.merge(unpad(left), unpad(right))),
+    references: value => notes.references?.(unpad(value)) ?? [],
+    normalizeSql(values) {
+      const list = json(pack(values)) as { note: unknown; contracts: unknown }[];
+      return [sqlValue(canonicalJson(list[0]!.note)), sqlValue(canonicalJson(list[0]!.contracts))];
+    },
+  };
+}

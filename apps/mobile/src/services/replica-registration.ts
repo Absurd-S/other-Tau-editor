@@ -1,3 +1,4 @@
+import { prepareInlineDocumentMaterial } from "@tau/database-replication/main/inline-documents";
 import { mapTableResources, storedFieldModels } from "@tau/database/model";
 import { isSafeResource } from "@tau/collaboration";
 import { invoke } from "@tauri-apps/api/core";
@@ -149,6 +150,9 @@ export async function requestMobileReplicaRegistration(
       "transcriptions",
       "resource_sync_blacklist",
       "data_tables",
+      "project",
+      "database_item",
+      "vibe_learning_project",
     ].flatMap<{ table: string; column?: string }>(table =>
       table === "diary_entries"
         ? ["weather", "mood"].map(column => ({ table, column }))
@@ -165,6 +169,49 @@ export async function requestMobileReplicaRegistration(
         if (!page.rows.length) break;
         for (const row of page.rows) {
           const meta = JSON.parse(row.metadata);
+          if (["project", "database_item", "vibe_learning_project"].includes(table)) {
+            const { mobileInlineContractExtensions } = await import("./editor-base-extensions");
+            const { mobileContentPlugins } = await import("../app/plugins/content");
+            const catalog = await mobileContentPlugins.prepareEditorContracts(
+              mobileInlineContractExtensions
+            );
+            check();
+            const prepared = await prepareInlineDocumentMaterial(
+              { content: meta.content, contracts: meta.contracts },
+              {
+                check,
+                content: (nodes, contracts) =>
+                  catalog.createDocument(nodes as import("slate").Descendant[], contracts),
+                resource: reference =>
+                  archiveMobileReplicaResource(
+                    {
+                      database: input.context.database,
+                      generation: input.context.generation,
+                      sourceId: page.source,
+                    },
+                    reference,
+                    check,
+                    input.transport
+                  ),
+              }
+            );
+            const metadata = JSON.stringify({
+              ...meta,
+              content: prepared.content,
+              contracts: prepared.contracts,
+            });
+            if (
+              JSON.stringify(prepared.content) !== JSON.stringify(meta.content) ||
+              JSON.stringify(prepared.contracts) !== JSON.stringify(meta.contracts)
+            )
+              await requestPdf("replica_file_sources", {
+                table,
+                after,
+                commit: { id: row.id, source: page.source, fingerprint: row.fingerprint, metadata },
+              });
+            after = row.id;
+            continue;
+          }
           if (table === "data_tables") {
             const rows = await mapTableResources(
               meta.columns,

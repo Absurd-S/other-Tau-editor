@@ -276,7 +276,7 @@ export default class ChatSessionTable {
 
   static async removeDomainWithOwner<T>(
     db: Database.Database,
-    scope: "pdf-chat" | "audio-note-chat" | "video-note-chat",
+    scope: "pdf-chat" | "audio-note-chat" | "video-note-chat" | "vibe-learning-chat",
     domainRef: string,
     removeOwner: () => T
   ): Promise<T> {

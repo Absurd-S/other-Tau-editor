@@ -653,6 +653,22 @@ fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> R
         if assistant_upgrade {
             tx.execute_batch("DROP INDEX IF EXISTS idx_task_assistant_batch;DROP INDEX IF EXISTS idx_task_assistant_status;DROP INDEX IF EXISTS idx_task_assistant_expiry;ALTER TABLE task_assistant_operation RENAME TO task_assistant_operation_legacy").map_err(|e|e.to_string())?;
         }
+        for table in ["project", "database_item", "vibe_learning_project"] {
+            let mut statement = tx
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .map_err(|e| e.to_string())?;
+            let columns = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?;
+            if !columns.is_empty() && !columns.iter().any(|name| name == "desc_contracts") {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN desc_contracts TEXT NOT NULL DEFAULT '{{}}'"
+                ))
+                .map_err(|e| e.to_string())?;
+            }
+        }
         tx.execute_batch("DROP VIEW IF EXISTS document_task_invalid_parts")
             .map_err(|e| e.to_string())?;
         tx.execute_batch(if replica_generation.is_some() {

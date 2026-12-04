@@ -51,6 +51,8 @@ export function getNextModuleEntityId(db: Database.Database): number {
   }
 
   nextId += 1;
+  if (!Number.isSafeInteger(nextId) || nextId <= 0)
+    throw new Error("PROJECT_ID_EXHAUSTED: 项目 ID 超出安全范围");
 
   db.prepare(
     `

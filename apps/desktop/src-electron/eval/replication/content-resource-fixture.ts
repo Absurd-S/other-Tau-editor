@@ -1,10 +1,11 @@
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import type DatabaseType from "better-sqlite3";
 import Database from "better-sqlite3";
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
-import type { ReplicaCheckpoint, TablePolicy } from "@tau/db-schema/replication";
+import type { ReplicaCheckpoint, TablePolicy, TableDefinition } from "@tau/db-schema/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
@@ -33,6 +34,43 @@ export interface ResourceRuntimeHost {
   databases: Map<string, DatabaseType.Database>;
   resources: Map<string, ResourceFiles>;
 }
+export function completeProjectReferences(
+  declaration: Record<string, TablePolicy>,
+  catalog: readonly TableDefinition[],
+  names: readonly string[]
+) {
+  const declared = auditMainReplicationCatalog(catalog).policies;
+  const pending = [...names];
+  const inspected = new Set<string>();
+  while (pending.length) {
+    const name = pending.pop()!;
+    if (inspected.has(name)) continue;
+    inspected.add(name);
+    const policy = declaration[name]!;
+    const targets = [
+      ...(policy.references ?? []).flatMap(reference =>
+        reference.variants
+          ? Object.values(reference.variants).filter((value): value is string => value !== null)
+          : [reference.targetTable]
+      ),
+      ...Object.values(policy.codecReferences ?? {}).flatMap(references =>
+        references.map(reference => reference.targetTable)
+      ),
+      ...(policy.codecGroups ?? []).flatMap(
+        group => group.references?.map(reference => reference.targetTable) ?? []
+      ),
+    ];
+    for (const target of targets) {
+      if ((declaration[target]?.scope ?? "fact") === "local")
+        declaration[target] = declared[target]!;
+      pending.push(target);
+    }
+  }
+  if ((declaration.whiteboard_documents?.scope ?? "fact") === "fact")
+    for (const table of ["whiteboard_document_pages", "whiteboard_entity_relations"])
+      declaration[table] = declared[table]!;
+}
+
 export function contentResourceFixture(
   host: ResourceRuntimeHost,
   cleanup: (() => void | Promise<void>)[],
@@ -69,6 +107,12 @@ export function contentResourceFixture(
       ...noteValidationPolicies(readReplicationCatalog(database), includeHistory, true),
       ...additionalPolicies,
     };
+    if (additionalPolicies.project_item)
+      completeProjectReferences(
+        declaration,
+        readReplicationCatalog(database),
+        Object.keys(additionalPolicies)
+      );
     const store = await ReplicaStore.open(
       new ReplicaDriver({}, database),
       { ...namespace, actor },

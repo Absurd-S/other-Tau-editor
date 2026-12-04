@@ -1,6 +1,7 @@
+import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
 import { useEffect, useMemo } from "react";
 import { useCreation, useMemoizedFn } from "ahooks";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { Project, ProjectItem, ProjectTreeItem } from "@/types";
 import { defaultProjectItemEventBus } from "@/utils";
 import { ProjectTreeData, buildProjectTreeData } from "@/utils/projectTree";
@@ -24,7 +25,7 @@ export const useProjectTreeData = (project: Project | null) => {
   const queryClient = useQueryClient();
   const projectItemEventBus = useCreation(() => defaultProjectItemEventBus.createEditor(), []);
   const database = useSettingStore(state => state.setting.database.active);
-  const { commands, connectionId } = useDatabaseCommands(treeCommands, database);
+  const { connectionId } = useDatabaseCommands(treeCommands, database);
 
   const projectId = project?.id;
   const pending = useMemo(
@@ -43,23 +44,27 @@ export const useProjectTreeData = (project: Project | null) => {
     () => ({ data: undefined as Map<number, ProjectTreeItem> | undefined }),
     [projectId, database, connectionId]
   );
-  const query = useQuery({
-    queryKey: databaseQueryKey([...prefix, childrenKey], connectionId),
-    queryFn: async () => {
-      pending.clear();
-      const items = await commands.getProjectTree(projectId!);
-      const result = new Map(items.map(item => [item.id, projectTreeItem(item)]));
-      for (const [id, incoming] of pending) {
-        const current = result.get(id);
-        if (current && incoming.updateTime >= current.updateTime) result.set(id, incoming);
-      }
-      return result;
-    },
-    enabled: projectId != null,
-    staleTime: Infinity,
-    refetchOnMount: "always",
-    placeholderData: () => lastKnown.data,
-  });
+  const query = useDatabaseQuery(
+    treeCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: databaseQueryKey([...prefix, childrenKey], connectionId),
+      queryFn: async reads => {
+        pending.clear();
+        const items = await reads.getProjectTree(projectId!);
+        const result = new Map(items.map(item => [item.id, projectTreeItem(item)]));
+        for (const [id, incoming] of pending) {
+          const current = result.get(id);
+          if (current && incoming.updateTime >= current.updateTime) result.set(id, incoming);
+        }
+        return result;
+      },
+      enabled: projectId != null,
+      staleTime: Infinity,
+      refetchOnMount: "always",
+      placeholderData: () => lastKnown.data,
+    }
+  );
   if (query.data && !query.isPlaceholderData) lastKnown.data = query.data;
   useEffect(() => {
     if (!query.data || query.isPlaceholderData) return;

@@ -1,3 +1,6 @@
+import useSettingStore from "@/stores/useSettingStore";
+import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
+import { useActiveDatabaseQuery } from "@/hooks/useDatabaseQuery";
 /**
  * 项目页数据源：学习驾驶舱 + 网格 / 列表排布。
  * - 列表：getProjectList 全量轻表（项目数量级小，无分页窗口），合并条目计数与打开记录；
@@ -6,7 +9,7 @@
  */
 
 import { useEffect, useMemo } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import type { Descendant } from "slate";
 import {
   getProjectList,
@@ -18,10 +21,25 @@ import {
   deleteProject,
   recordProjectOpen,
 } from "@/commands/project";
-import { getAllWhiteboards } from "@/commands";
+import { getAllWhiteboards } from "@/commands/white-board";
 import type { Whiteboard } from "@/types";
 import type { Project, ProjectOpenState, UpdateProject } from "@/types/project";
 import type { ProjectPageItem } from "./types";
+
+const projectCommands = {
+  getProjectById,
+  createProject,
+  updateProject,
+  deleteProject,
+  recordProjectOpen,
+};
+const databaseReads = {
+  getProjectList,
+  getProjectItemCounts,
+  getProjectOpenStates,
+  getProjectById,
+  getAllWhiteboards,
+};
 
 /* ---------- 查询 ---------- */
 
@@ -32,9 +50,9 @@ const EMPTY_COUNTS: Record<number, number> = {};
 function useProjectItemCounts(): {
   counts: Record<number, number>;
 } {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(databaseReads, {
     queryKey: ["projects", "item-counts"],
-    queryFn: getProjectItemCounts,
+    queryFn: commands => commands.getProjectItemCounts(),
     staleTime: 60_000,
     refetchOnWindowFocus: true,
   });
@@ -49,9 +67,9 @@ const EMPTY_OPEN_STATES: Record<number, ProjectOpenState> = {};
 function useProjectOpenStates(): {
   openStates: Record<number, ProjectOpenState>;
 } {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(databaseReads, {
     queryKey: projectOpenStatesKey,
-    queryFn: getProjectOpenStates,
+    queryFn: commands => commands.getProjectOpenStates(),
     staleTime: 60_000,
     refetchOnWindowFocus: true,
   });
@@ -64,13 +82,16 @@ export function useRecordProjectOpen(
   itemId: number | undefined,
   ready: boolean
 ) {
+  const database = useSettingStore(state => state.setting.database.active);
+  const { commands } = useDatabaseCommands(projectCommands, database);
   const queryClient = useQueryClient();
   useEffect(() => {
     if (!ready) return;
-    recordProjectOpen(projectId, itemId)
+    commands
+      .recordProjectOpen(projectId, itemId)
       .then(() => queryClient.invalidateQueries({ queryKey: projectOpenStatesKey }))
       .catch(error => console.error("[projects] 记录打开失败", error));
-  }, [projectId, itemId, ready, queryClient]);
+  }, [projectId, itemId, ready, queryClient, commands]);
 }
 
 /** 详情域文档树缓存 key 前缀（完整 key 末位拼接 children 指纹，见 useProjectTreeData） */
@@ -82,9 +103,9 @@ const EMPTY_PROJECTS: Project[] = [];
 export function useProjectsList(): {
   projects: Project[];
 } {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(databaseReads, {
     queryKey: ["projects", "list"],
-    queryFn: getProjectList,
+    queryFn: commands => commands.getProjectList(),
     staleTime: 60_000,
     refetchOnWindowFocus: true,
   });
@@ -96,9 +117,9 @@ export function useProjectsSnapshot(): {
   loading: boolean;
   refresh(): void;
 } {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(databaseReads, {
     queryKey: ["projects", "list"],
-    queryFn: getProjectList,
+    queryFn: commands => commands.getProjectList(),
     staleTime: 60_000,
     refetchOnWindowFocus: true,
   });
@@ -131,9 +152,9 @@ export function useProjectDetail(id: number): {
   project: Project | null;
   loading: boolean;
 } {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(databaseReads, {
     queryKey: ["projects", "detail", id],
-    queryFn: () => getProjectById(id),
+    queryFn: commands => commands.getProjectById(id),
     enabled: Number.isFinite(id),
     staleTime: 60_000,
   });
@@ -147,9 +168,9 @@ const EMPTY_WHITEBOARDS: Whiteboard[] = [];
 export function useProjectRefWhiteboards(): {
   whiteboards: Whiteboard[];
 } {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(databaseReads, {
     queryKey: ["projects", "ref-white-boards"],
-    queryFn: getAllWhiteboards,
+    queryFn: commands => commands.getAllWhiteboards(),
     staleTime: 60_000,
     refetchOnWindowFocus: true,
   });
@@ -176,12 +197,14 @@ export function useProjectMutations(): {
   setArchived(id: number, archived: boolean): Promise<void>;
   remove(id: number): Promise<void>;
 } {
+  const database = useSettingStore(state => state.setting.database.active);
+  const { commands } = useDatabaseCommands(projectCommands, database);
   const queryClient = useQueryClient();
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: ["projects"] });
 
   return {
     async create({ title, desc }) {
-      const project = await createProject({
+      const project = await commands.createProject({
         title,
         desc,
         children: [],
@@ -192,40 +215,29 @@ export function useProjectMutations(): {
       return project;
     },
     async updateInfo(id, title, desc) {
-      const project = await findProject(queryClient, id);
+      const project = await commands.getProjectById(id);
       if (!project) return;
-      await updateProject(toUpdate(project, { title, desc }));
+      await commands.updateProject(toUpdate(project, { title, desc }));
       invalidate();
     },
     async togglePin(id, pinned) {
-      const project = await findProject(queryClient, id);
+      const project = await commands.getProjectById(id);
       if (!project) return;
-      await updateProject(toUpdate(project, { pinned }));
+      await commands.updateProject(toUpdate(project, { pinned }));
       invalidate();
     },
     async setArchived(id, archived) {
-      const project = await findProject(queryClient, id);
+      const project = await commands.getProjectById(id);
       if (!project) return;
       // 归档即退出活跃空间，同时清置顶（hero/置顶段不再捞起）
-      await updateProject(
+      await commands.updateProject(
         toUpdate(project, { archived, pinned: archived ? false : project.pinned })
       );
       invalidate();
     },
     async remove(id) {
-      await deleteProject(id);
+      await commands.deleteProject(id);
       invalidate();
     },
   };
-}
-
-/** 优先取列表缓存中的实例（免一次 IPC）；未命中再单独拉取 */
-async function findProject(
-  queryClient: ReturnType<typeof useQueryClient>,
-  id: number
-): Promise<Project | null> {
-  const cached = queryClient.getQueryData<Project[]>(["projects", "list"]);
-  const hit = cached?.find(p => p.id === id);
-  if (hit) return hit;
-  return getProjectById(id);
 }

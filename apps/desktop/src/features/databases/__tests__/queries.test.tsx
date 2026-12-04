@@ -9,7 +9,27 @@ const transport = vi.hoisted(() => {
   const invoke = vi.fn();
   window.electron = {
     platform: "darwin",
-    invoke,
+    invoke: async (channel: string, ...args: unknown[]) => {
+      const value = await invoke(channel, ...args);
+      const metadata = args.at(-1) as
+        | {
+            databaseReadTracking?: number;
+            toolDatabaseName?: string;
+            toolDatabaseConnection?: string;
+          }
+        | undefined;
+      return metadata?.databaseReadTracking === 1
+        ? {
+            databaseReadTracking: 1,
+            receipt: {
+              databaseName: metadata.toolDatabaseName,
+              connectionId: metadata.toolDatabaseConnection,
+              tables: ["main.database_item", "main.data_tables"],
+            },
+            value,
+          }
+        : value;
+    },
     on: (channel: string, listener: (...args: unknown[]) => void) => {
       const entries = listeners.get(channel) ?? new Set();
       entries.add(listener);
@@ -26,6 +46,7 @@ const transport = vi.hoisted(() => {
 
 import { useDatabaseDetail, useDatabasesSnapshot } from "../queries";
 import useSettingStore from "@/stores/useSettingStore";
+import { refreshDatabaseQueries } from "@/services/database-query";
 import { rememberDatabaseConnection } from "@/services/command-context";
 import { useItemUpdateListener } from "@/hooks/useItemUpdateListener";
 
@@ -56,7 +77,9 @@ function Probe() {
   const { item } = useDatabaseDetail(22);
   const { items } = useDatabasesSnapshot();
   return (
-    <div data-item={item?.id ?? "missing"} data-items={items.map(item => item.id).join(",")} />
+    <div data-item={item?.id ?? "missing"} data-items={items.map(item => item.id).join(",")}>
+      <input aria-label="draft" defaultValue="" />
+    </div>
   );
 }
 
@@ -146,7 +169,7 @@ it("删除通知清除详情并刷新列表，迟到的旧读取不能恢复删�
   await act(async () => complete(item));
   expect(host.firstElementChild?.getAttribute("data-items")).toBe("");
   expect(host.firstElementChild?.getAttribute("data-item")).toBe("missing");
-  expect(client.getQueryData(["databases", "detail", 22])).toBeNull();
+  expect(client.getQueriesData({ queryKey: ["databases", "detail", 22] })[0]?.[1]).toBeNull();
 });
 
 it("其他资料库的同号删除不会清除当前详情", async () => {
@@ -186,5 +209,30 @@ it("列表首次读取尚未完成时删除，迟到的列表不能重新带回�
   deleted = true;
   await notify("review.db");
   await act(async () => complete([item]));
-  expect(client.getQueryData(["databases", "list"])).toEqual([]);
+  expect(client.getQueriesData({ queryKey: ["databases", "list"] })[0]?.[1]).toEqual([]);
+});
+
+it("复制接收按实际读取依赖原位刷新，其他连接不刷新且本机输入保留", async () => {
+  await mount();
+  const input = host.querySelector("input")!;
+  input.value = "尚在编辑的说明";
+  deleted = true;
+  const notice = {
+    databaseName: "review.db",
+    connectionId: "other-connection",
+    tables: ["database_item"],
+    revision: "2",
+  };
+  await act(async () => {
+    await refreshDatabaseQueries(client, notice);
+  });
+  expect(host.firstElementChild?.getAttribute("data-item")).toBe("22");
+  await act(async () => {
+    await refreshDatabaseQueries(client, { ...notice, connectionId: "review-connection" });
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(host.firstElementChild?.getAttribute("data-item")).toBe("missing");
+  expect(host.firstElementChild?.getAttribute("data-items")).toBe("");
+  expect(host.querySelector("input")).toBe(input);
+  expect(input.value).toBe("尚在编辑的说明");
 });

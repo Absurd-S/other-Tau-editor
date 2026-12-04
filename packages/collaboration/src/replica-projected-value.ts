@@ -9,13 +9,16 @@ import {
   type JsonReferenceDefinition,
   type FieldValue,
   type ReplicaValueCodec,
+  type ReplicaSqlRow,
 } from "@tau/db-schema/replication";
 import { jsonValueReplicaCodec } from "./replica-json-value";
 
 /** 已有规范文档时只传投影标记，旧不透明快照保留原SQL值。 */
 export function projectedValueReplicaCodec(
   slotColumn: string,
-  definitions: readonly JsonReferenceDefinition[] = []
+  definitions: readonly JsonReferenceDefinition[] = [],
+  projectedSql: (row: ReplicaSqlRow) => boolean = row => row[slotColumn]?.kind === "text",
+  projectedValue: SqlValue = { kind: "null" }
 ): ReplicaValueCodec {
   const register = jsonValueReplicaCodec();
   const marker: FieldValue = {
@@ -37,7 +40,7 @@ export function projectedValueReplicaCodec(
   });
   const sql = (value: FieldValue): readonly SqlValue[] => {
     const state = read(value);
-    if (state.projected) return [{ kind: "null" }];
+    if (state.projected) return [projectedValue];
     const raw = register.toSql(state.field)[0];
     if (raw?.kind !== "text") throw new Error("旧快照原SQL编码无效");
     return [readSqlValue(JSON.parse(raw.value))];
@@ -54,9 +57,9 @@ export function projectedValueReplicaCodec(
     return [normalizeJsonSql(value)];
   };
   return {
-    projectedSql: row => row[slotColumn]?.kind === "text",
+    projectedSql,
     fromSql(values, previous, context) {
-      const projected = context.row?.[slotColumn]?.kind === "text",
+      const projected = context.row !== undefined && projectedSql(context.row),
         before = previous && read(previous);
       if (before?.projected && !projected) throw new Error("旧快照转换须显式迁移，原材料保留");
       if (projected) return marker;
@@ -75,13 +78,12 @@ export function projectedValueReplicaCodec(
       return a.projected || b.projected ? marker : encode(register.merge(a.field, b.field));
     },
     toSql: sql,
-    prepareSql: (values, row) =>
-      row?.[slotColumn]?.kind === "text" ? [{ kind: "null" }] : normalized(values),
+    prepareSql: (values, row) => (row && projectedSql(row) ? [projectedValue] : normalized(values)),
     sqlReferences: values =>
       definitions.length && values[0]?.kind !== "null" ? [{ column: 0, definitions }] : [],
     references: value =>
       definitions.length ? readJsonValueReferences(sql(value)[0]!, definitions) : [],
     normalizeSql: (values, row) =>
-      row?.[slotColumn]?.kind === "text" ? [{ kind: "null" }] : normalized(values),
+      row && projectedSql(row) ? [projectedValue] : normalized(values),
   };
 }

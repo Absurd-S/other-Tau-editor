@@ -59,7 +59,9 @@ export function nativeResourcePort(
       stdio: ["pipe", "pipe", "pipe"],
     }
   );
-  let current: { resolve: (value: unknown) => void; reject: (error: Error) => void } | undefined,
+  let current:
+      | { action: unknown; resolve: (value: unknown) => void; reject: (error: Error) => void }
+      | undefined,
     closed = false;
   let fragments: Buffer[] = [],
     length = 0;
@@ -90,7 +92,11 @@ export function nativeResourcePort(
         waiting = current;
       current = undefined;
       if (!waiting) throw new Error("unexpected native resource reply");
-      appendFileSync(log, JSON.stringify({ replyBytes: line.length, error: value.error }) + "\n");
+      appendFileSync(
+        log,
+        JSON.stringify({ action: waiting.action, replyBytes: line.length, error: value.error }) +
+          "\n"
+      );
       if (value.error) waiting.reject(new Error(value.error));
       else waiting.resolve(value.ok);
     }
@@ -120,7 +126,16 @@ export function nativeResourcePort(
               reject(failure ?? new Error("native resource peer unavailable"));
               return;
             }
-            current = { resolve: value => resolve(value as T), reject };
+            current = {
+              action: [
+                (input as { action?: unknown }).action,
+                (input as { request?: { request?: { action?: unknown }; action?: unknown } })
+                  .request?.request?.action ??
+                  (input as { request?: { action?: unknown } }).request?.action,
+              ],
+              resolve: value => resolve(value as T),
+              reject,
+            };
             child.stdin.write(JSON.stringify(input) + "\n");
           })
       );

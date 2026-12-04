@@ -31,6 +31,9 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         "transcriptions" => "transcriptions",
         "resource_sync_blacklist" => "resource_sync_blacklist",
         "data_tables" => "data_tables",
+        "project" => "project",
+        "database_item" => "database_item",
+        "vibe_learning_project" => "vibe_learning_project",
         _ => return Err("媒体来源表无效".into()),
     };
     let column = if table == "diary_entries" {
@@ -89,7 +92,23 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             "legacy-media-source",
             &format!("{table}:{id}"),
         )?;
-        if table == "data_tables" {
+        if ["project", "database_item", "vibe_learning_project"].contains(&table) {
+            super::content_contracts::validate_inline(&meta["content"], &meta["contracts"])?;
+            crate::library_resources::check_content_references(
+                &tx,
+                &meta["content"],
+                &meta["contracts"],
+            )?;
+            tx.execute(
+                &format!("UPDATE {table} SET desc=?1,desc_contracts=?2 WHERE id=?3"),
+                rusqlite::params![
+                    meta["content"].to_string(),
+                    meta["contracts"].to_string(),
+                    id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        } else if table == "data_tables" {
             let columns = meta["columns"].as_array().ok_or("表格列定义无效")?;
             let rows = meta["rows"].as_array().ok_or("表格行定义无效")?;
             let original: String = tx
@@ -150,7 +169,9 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             .map_err(|e| e.to_string())?;
         let diary_selection =
             format!("id,CAST(COALESCE({column},'{{\"type\":\"absent\"}}') AS BLOB),'{{}}'");
-        let selection = if table == "data_tables" {
+        let selection = if ["project", "database_item", "vibe_learning_project"].contains(&table) {
+            "id,CAST(json_object('type','inline','content',json(COALESCE(desc,'[]')),'contracts',json(desc_contracts)) AS BLOB),'{}'"
+        } else if table == "data_tables" {
             "id,CAST(json_object('type','table','columns',json(columns),'rows',json(rows)) AS BLOB),'{}'"
         } else if table == "diary_entries" {
             diary_selection.as_str()

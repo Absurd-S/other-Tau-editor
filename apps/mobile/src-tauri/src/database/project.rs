@@ -53,6 +53,9 @@ pub struct ProjectItem {
 pub struct CreateProjectPayload {
     pub title: String,
     pub desc: Option<String>,
+    pub desc_nodes: Option<Value>,
+    pub desc_contracts: Option<Value>,
+    pub resource_scope: Option<crate::library_resources::ResourceScope>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,6 +66,9 @@ pub struct UpdateProjectPayload {
     pub desc: Option<String>,
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
+    pub desc_nodes: Option<Value>,
+    pub desc_contracts: Option<Value>,
+    pub resource_scope: Option<crate::library_resources::ResourceScope>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -156,6 +162,31 @@ fn query_project_by_id(conn: &Connection, id: i64) -> Result<Option<Project>, St
 
 fn description_json(text: String) -> String {
     serde_json::json!([{ "type": "paragraph", "children": [{ "type": "formatted", "text": text }] }]).to_string()
+}
+
+fn description_for_write(
+    conn: &Connection,
+    text: Option<String>,
+    nodes: Option<Value>,
+    contracts: Option<Value>,
+) -> Result<(Option<String>, Option<String>), String> {
+    if let Some(nodes) = nodes {
+        let contracts = contracts.ok_or("项目描述缺少契约，原行保留")?;
+        super::content_contracts::validate_inline(&nodes, &contracts)?;
+        crate::library_resources::check_content_references(conn, &nodes, &contracts)?;
+        return Ok((Some(nodes.to_string()), Some(contracts.to_string())));
+    }
+    if contracts.is_some() {
+        return Err("项目描述缺少正文，原行保留".into());
+    }
+    if let Some(text) = text {
+        let captured: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM replica_capture_state s,json_each(s.configuration,'$.tables') t WHERE t.value='project')", [], |r|r.get(0)).map_err(|e|e.to_string())?;
+        if captured {
+            return Err("项目描述尚未通过契约准备入口，原行保留".into());
+        }
+        return Ok((Some(description_json(text)), Some("{}".into())));
+    }
+    Ok((None, None))
 }
 
 pub(super) fn next_project_id(conn: &Connection) -> Result<i64, String> {
@@ -286,6 +317,53 @@ mod project_model_tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn inline_description_contracts_roundtrip_and_enabled_capture_rejects_unprepared_text() {
+        use sha2::{Digest, Sha256};
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO replica_capture_state VALUES('main',?1,1)",
+            [serde_json::json!({"tables":["project"]}).to_string()],
+        )
+        .unwrap();
+        assert!(
+            description_for_write(&conn, Some("尚未准备".into()), None, None)
+                .unwrap_err()
+                .contains("准备入口")
+        );
+        let contract = serde_json::json!({"format":2,"domain":"editor-node","owner":"host.paragraph","type":"paragraph","dataVersion":1,"kind":"block","isVoid":false,"textFields":[],"structuredFields":[],"resources":[]});
+        let id = format!("{:x}", Sha256::digest(contract.to_string().as_bytes()));
+        let contracts = serde_json::json!({id.clone():contract.clone()});
+        let nodes = serde_json::json!([{"type":"paragraph","collabId":"description-node","tauContract":id,"children":[{"text":"保留完整说明"}]}]);
+        let (body, dictionary) = description_for_write(
+            &conn,
+            Some("旧纯文本参数".into()),
+            Some(nodes.clone()),
+            Some(contracts.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&body.unwrap()).unwrap(),
+            nodes
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&dictionary.unwrap()).unwrap(),
+            contracts
+        );
+        assert!(description_for_write(
+            &conn,
+            None,
+            Some(nodes),
+            Some(serde_json::json!({"wrong":contract}))
+        )
+        .unwrap_err()
+        .contains("CONTENT_CONTRACT_INVALID"));
     }
 
     #[test]
@@ -785,6 +863,17 @@ pub fn project_create(app: AppHandle, payload: CreateProjectPayload) -> Result<P
         return Err("PROJECT_INVALID: title must not be empty".to_string());
     }
     let mut conn = schema::open_active_database(&app)?;
+    crate::library_resources::check_write_scope(
+        &conn,
+        conn.database_name(),
+        payload.resource_scope.as_ref(),
+    )?;
+    let (desc, contracts) = description_for_write(
+        &conn,
+        Some(payload.desc.unwrap_or_default()),
+        payload.desc_nodes,
+        payload.desc_contracts,
+    )?;
     let tx = conn
         .transaction()
         .map_err(|e| db_err("PROJECT_CREATE_FAILED", "begin transaction", e))?;
@@ -792,14 +881,15 @@ pub fn project_create(app: AppHandle, payload: CreateProjectPayload) -> Result<P
     let project_id = next_project_id(&tx)?;
     tx.execute(
         "
-        INSERT INTO project (title, desc, children, archived, pinned, create_time, update_time, id)
-        VALUES (?1, ?2, '[]', 0, 0, ?3, ?3, ?4)
+        INSERT INTO project (title, desc, desc_contracts, children, archived, pinned, create_time, update_time, id)
+        VALUES (?1, ?2, ?5, '[]', 0, 0, ?3, ?3, ?4)
         ",
         params![
             title,
-            description_json(payload.desc.unwrap_or_default()),
+            desc,
             now,
-            project_id
+            project_id,
+            contracts
         ],
     )
     .map_err(|e| db_err("PROJECT_CREATE_FAILED", "insert project", e))?;
@@ -814,28 +904,26 @@ pub fn project_create(app: AppHandle, payload: CreateProjectPayload) -> Result<P
 #[tauri::command]
 pub fn project_update(app: AppHandle, payload: UpdateProjectPayload) -> Result<Project, String> {
     let mut conn = schema::open_active_database(&app)?;
+    crate::library_resources::check_write_scope(
+        &conn,
+        conn.database_name(),
+        payload.resource_scope.as_ref(),
+    )?;
+    let (desc, contracts) = description_for_write(
+        &conn,
+        payload.desc,
+        payload.desc_nodes,
+        payload.desc_contracts,
+    )?;
     let tx = conn
         .transaction()
         .map_err(|e| db_err("PROJECT_UPDATE_FAILED", "begin transaction", e))?;
     let current = query_project_by_id(&tx, payload.id)?
         .ok_or_else(|| "PROJECT_NOT_FOUND: project does not exist".to_string())?;
     let now = now_millis();
-    let desc = match payload.desc {
-        Some(desc) => description_json(desc),
-        None => tx
-            .query_row(
-                "SELECT desc FROM project WHERE id = ?1 LIMIT 1",
-                params![payload.id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .map_err(|e| db_err("PROJECT_UPDATE_FAILED", "query desc", e))?
-            .flatten()
-            .unwrap_or_default(),
-    };
     tx.execute(
         "
-        UPDATE project SET title = ?1, desc = ?2, pinned = ?3, archived = ?4, update_time = ?5
+        UPDATE project SET title = ?1, desc = COALESCE(?2,desc), desc_contracts=COALESCE(?7,desc_contracts), pinned = ?3, archived = ?4, update_time = ?5
         WHERE id = ?6
         ",
         params![
@@ -852,7 +940,8 @@ pub fn project_update(app: AppHandle, payload: UpdateProjectPayload) -> Result<P
                 0
             },
             now,
-            payload.id
+            payload.id,
+            contracts
         ],
     )
     .map_err(|e| db_err("PROJECT_UPDATE_FAILED", "update project", e))?;

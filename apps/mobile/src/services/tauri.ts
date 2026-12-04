@@ -1355,18 +1355,43 @@ export function projectItemList() {
   return trackedInvoke<ProjectItem[]>("project_item_list");
 }
 
-export function projectCreate(params: { title: string; desc?: string }) {
-  return trackedInvoke<Project>("project_create", { payload: params });
+export async function projectCreate(params: { title: string; desc?: string }) {
+  const prepared = await prepareCreatedContent([
+    { type: "paragraph", children: [{ text: params.desc ?? "" }] },
+  ]);
+  return trackedInvoke<Project>("project_create", {
+    payload: {
+      ...params,
+      descNodes: prepared.content,
+      descContracts: prepared.contracts,
+      resourceScope: prepared.resourceScope,
+    },
+  });
 }
 
-export function projectUpdate(params: {
+export async function projectUpdate(params: {
   id: number;
   title?: string;
   desc?: string;
   pinned?: boolean;
   archived?: boolean;
 }) {
-  return trackedInvoke<Project>("project_update", { payload: params });
+  const prepared =
+    params.desc === undefined
+      ? undefined
+      : await prepareCreatedContent([{ type: "paragraph", children: [{ text: params.desc }] }]);
+  return trackedInvoke<Project>("project_update", {
+    payload: {
+      ...params,
+      ...(prepared
+        ? {
+            descNodes: prepared.content,
+            descContracts: prepared.contracts,
+            resourceScope: prepared.resourceScope,
+          }
+        : {}),
+    },
+  });
 }
 
 export function projectDelete(id: number) {

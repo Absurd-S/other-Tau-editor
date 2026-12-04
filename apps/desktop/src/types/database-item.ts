@@ -1,3 +1,4 @@
+import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import { Descendant } from "slate";
 
 /**
@@ -11,6 +12,7 @@ export interface DatabaseItem {
   updateTime: number;
   title: string;
   desc: Descendant[];
+  descContracts?: ContentContractDictionary;
   archived: boolean;
   pinned: boolean;
   dataTableId: number;
@@ -23,7 +25,7 @@ export type DatabaseItemSummary = DatabaseItem & {
 };
 
 export type CreateDatabaseItem = Pick<DatabaseItem, "title"> &
-  Partial<Pick<DatabaseItem, "desc" | "archived" | "pinned">> & {
+  Partial<Pick<DatabaseItem, "desc" | "descContracts" | "archived" | "pinned">> & {
     query?: import("@tau/shared/query-database").QueryDefinition;
     initialTable?: { headers: string[]; rows: string[][]; columnIds?: string[] };
     /** 从文件导入的新数据库：已按类型转换好的列与行 */
@@ -34,4 +36,4 @@ export type CreateDatabaseItem = Pick<DatabaseItem, "title"> &
   };
 
 export type UpdateDatabaseItem = Pick<DatabaseItem, "id" | "title"> &
-  Partial<Pick<DatabaseItem, "desc" | "archived" | "pinned">>;
+  Partial<Pick<DatabaseItem, "desc" | "descContracts" | "archived" | "pinned">>;

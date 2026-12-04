@@ -1,3 +1,4 @@
+import { referenceListReplicaCodec } from "./replica-reference-list";
 import { insightSnapshotReplicaCodec } from "./replica-insights";
 import { keyedTextReplicaCodec } from "./replica-keyed-text";
 import { resourceAliasesReplicaCodec } from "./replica-resource-aliases";
@@ -18,7 +19,11 @@ import {
   resourceSourceReplicaCodec,
   resourceAppearanceReplicaCodec,
 } from "./replica-resource-source";
-import { inlineNotesReplicaCodec, resourceJsonReplicaCodec } from "./replica-inline-notes";
+import {
+  inlineNotesReplicaCodec,
+  inlineDocumentReplicaCodec,
+  resourceJsonReplicaCodec,
+} from "./replica-inline-notes";
 import { sessionRecordReplicaCodec } from "./replica-session-log";
 export {
   resourceSourceReplicaCodec,
@@ -661,6 +666,19 @@ export const standardReplicaCodecs: ReplicaCodecs = {
   "resource-source@1": resourceSourceReplicaCodec,
   "resource-appearance@1": resourceAppearanceReplicaCodec,
   "inline-notes@1": inlineNotesReplicaCodec(recordListReplicaCodec),
+  "inline-document@1": inlineDocumentReplicaCodec(inlineNotesReplicaCodec(recordListReplicaCodec)),
+  "project-item-title@1": projectedValueReplicaCodec(
+    "content_id",
+    [],
+    row =>
+      row.project_item_type?.kind === "text" &&
+      row.project_item_type.value === "document" &&
+      row.content_id?.kind === "integer" &&
+      BigInt(row.content_id.value) > 0n,
+    sqlValue("")
+  ),
+  "project-items@1": referenceListReplicaCodec(recordListReplicaCodec, "project_item"),
+  "project-roots@1": referenceListReplicaCodec(recordListReplicaCodec, "project"),
   "area-capture@1": resourceJsonReplicaCodec([{ path: "captureUrl", kind: "image" }]),
   "history-payload@1": historyPayloadReplicaCodec,
   "history-resources@1": {

@@ -27,7 +27,10 @@ import {
   replicaFilePreparation,
   prepareLegacyFileSources,
 } from "../content-runtime/file-source-input";
-import { pdfAnnotationPreparation } from "../content-runtime/annotation-input";
+import {
+  inlineDocumentPreparation,
+  prepareLegacyDescriptions,
+} from "../content-runtime/inline-input";
 import { setImmediate } from "node:timers/promises";
 
 export async function requestDesktopReplicaRegistration(input: {
@@ -63,6 +66,9 @@ export async function requestDesktopReplicaRegistration(input: {
     !observation.hasReplicaMaterial &&
     observation.sourceId
   ) {
+    for (const table of ["project", "database_item", "vibe_learning_project"] as const)
+      if (policies[table] && (policies[table].scope ?? "fact") === "fact")
+        await prepareLegacyDescriptions(input.database, table, observation.sourceId, check);
     if (
       policies.data_tables &&
       (policies.data_tables.scope ?? "fact") === "fact" &&
@@ -132,7 +138,7 @@ export async function requestDesktopReplicaRegistration(input: {
     if (policies.pdf_annotations && (policies.pdf_annotations.scope ?? "fact") === "fact")
       await prepareLegacyPdfAnnotations(database, {
         source: observation.sourceId,
-        access: pdfAnnotationPreparation(input.database, check),
+        access: inlineDocumentPreparation(input.database, check),
       });
     if (
       policies.chat_session_records &&

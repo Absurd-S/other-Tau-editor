@@ -1,3 +1,4 @@
+import type { InlineDocumentPreparation } from "@tau/database-replication/main/inline-documents";
 import type Database from "better-sqlite3";
 import {
   RESOURCE_REFERENCE_PREFIX,
@@ -25,7 +26,6 @@ import sessionPage from "@tau/db-schema/src/replication/pdf-sessions-page.sql?ra
 import {
   prepareLegacyPdfAnnotation,
   type LegacyPdfAnnotation,
-  type PdfAnnotationPreparation,
 } from "@tau/database-replication/main/pdf-annotations";
 import { setImmediate } from "node:timers/promises";
 import { replicaDatabaseProfile } from "./managed";
@@ -379,7 +379,7 @@ export const readSessionResource = async (
 
 export async function prepareLegacyPdfAnnotations(
   db: Database.Database,
-  input: { readonly source: string; readonly access: PdfAnnotationPreparation }
+  input: { readonly source: string; readonly access: InlineDocumentPreparation }
 ): Promise<{ prepared: number; recovered: number }> {
   if (db.inTransaction) throw new Error("PDF 批注准备不能持有业务写锁");
   const check = preparationCheck(db, input.source, input.access.check);

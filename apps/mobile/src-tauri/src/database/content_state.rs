@@ -316,7 +316,7 @@ pub(super) fn prepare(
         return Err(fail("正文标题超过容量限制"));
     }
     let title_projection_unchanged: bool = tx.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM articles WHERE content_id=?1 AND title<>?2 UNION ALL SELECT 1 FROM project_item WHERE content_id=?1 AND title<>?2 UNION ALL SELECT 1 FROM video_note_item WHERE content_id=?1 AND title<>?2 UNION ALL SELECT 1 FROM audio_note_entries WHERE content_id=?1 AND title<>?2)",
+        "SELECT NOT EXISTS(SELECT 1 FROM articles WHERE content_id=?1 AND title<>?2 UNION ALL SELECT 1 FROM project_item WHERE content_id=?1 AND project_item_type='document' AND title<>?2 UNION ALL SELECT 1 FROM video_note_item WHERE content_id=?1 AND title<>?2 UNION ALL SELECT 1 FROM audio_note_entries WHERE content_id=?1 AND title<>?2)",
         params![context.content_id, value.title], |row| row.get(0),
     ).map_err(|e| fail(&e.to_string()))?;
     let already_committed = observed_hash.is_some()
@@ -425,7 +425,12 @@ pub(super) fn commit(
     ] {
         let mut statement = tx
             .prepare(&format!(
-                "SELECT id FROM {table} WHERE content_id=?1 AND title<>?2"
+                "SELECT id FROM {table} WHERE content_id=?1 AND title<>?2{}",
+                if table == "project_item" {
+                    " AND project_item_type='document'"
+                } else {
+                    ""
+                }
             ))
             .map_err(|e| fail(&e.to_string()))?;
         let ids = statement
@@ -1135,6 +1140,7 @@ mod tests {
         let mut db = database();
         db.execute_batch("INSERT INTO articles(id,title,create_time,update_time,content_id) VALUES(1,'旧标题',1,1,7);
             INSERT INTO project_item(id,title,content_id,create_time,update_time) VALUES(2,'旧标题',7,1,1);
+            INSERT INTO project_item(id,title,content_id,create_time,update_time,project_item_type) VALUES(5,'白板自己的名称',7,1,1,'white-board');
             INSERT INTO video_notes(id,create_time,update_time,meta_info) VALUES(1,1,1,'{}');
             INSERT INTO audio_note_sources(id,create_time,update_time,meta_info) VALUES(1,1,1,'{}');
             INSERT INTO video_note_item(id,create_time,update_time,video_note_id,content_id,title) VALUES(3,1,1,1,7,'旧标题');
@@ -1144,6 +1150,13 @@ mod tests {
         state.title = "旧标题".into();
         state.expected_title = Some("旧标题".into());
         write(&mut db, &first).unwrap();
+        assert_eq!(
+            db.query_row("SELECT title FROM project_item WHERE id=5", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap(),
+            "白板自己的名称"
+        );
         let hash = read(&db, 7).unwrap().unwrap().hash;
         let mut next = payload(&db, b"renamed", Some(&hash));
         let state = next.document_state.as_mut().unwrap();
@@ -1232,6 +1245,13 @@ mod tests {
                 .document_title
                 .as_deref(),
             Some("新标题")
+        );
+        assert_eq!(
+            db.query_row("SELECT title FROM project_item WHERE id=5", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap(),
+            "白板自己的名称"
         );
     }
 

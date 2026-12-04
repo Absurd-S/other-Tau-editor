@@ -119,6 +119,11 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
       if (replicaGeneration !== undefined) assertEmptyReplicaSchema(db);
       const foreignKeys = new Set(foreignKeyErrors().map(row => JSON.stringify(row)));
       migrateRowIds(db, independentRowIdTables);
+      for (const table of ["project", "database_item", "vibe_learning_project"]) {
+        const columns = db.pragma(`table_info(${table})`) as { name: string }[];
+        if (columns.length && !columns.some(column => column.name === "desc_contracts"))
+          db.exec(`ALTER TABLE ${table} ADD COLUMN desc_contracts TEXT NOT NULL DEFAULT '{}'`);
+      }
       upgradeContentHistory(db);
       upgradeWhiteboardPageKeys(db);
       upgradeReplicationKeys(db, MAIN_SCHEMA_SQL);
