@@ -959,6 +959,25 @@ describe("助理任务业务命令", () => {
     expect(changed.status).toBe("succeeded");
     expect((changed.result as AssistantTask).groupId).toBe(other.id);
   });
+  it("共享写入的未确认请求由原执行入口恢复，通用助理恢复不提前确认", () => {
+    const request = JSON.stringify({
+      externalExecution: {
+        operationId: 42,
+        state: "pending-delete",
+        payload: '{"original":"request"}',
+      },
+    });
+    db.prepare(
+      "INSERT INTO task_assistant_operation(id,batch_id,request_id,execution_origin,tool_name,request_hash,request_json,status,phase,create_time,update_time,undo_until) VALUES('external','b','external',?,'delete_todo','hash',?,'pending','prepared',1,1,2)"
+    ).run(engine.origin, request);
+    const previous = db.prepare("SELECT * FROM task_assistant_operation WHERE id='external'").get();
+    engine.recoverPending();
+    engine.prune();
+    expect(db.prepare("SELECT * FROM task_assistant_operation WHERE id='external'").get()).toEqual(
+      previous
+    );
+  });
+
   it("旧执行材料只标记历史来源，未知未确认材料保留且不重新执行", () => {
     db.exec(
       "INSERT INTO task_assistant_operation(id,batch_id,request_id,tool_name,request_hash,status,phase,create_time,update_time,undo_until)VALUES('legacy','b','legacy-request','create_todo','hash','pending','prepared',1,1,2)"

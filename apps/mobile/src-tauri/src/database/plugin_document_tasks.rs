@@ -898,9 +898,10 @@ pub(super) fn stage_shared(
     )?;
     let (id,ledger):(i64,String)=tx.query_row("SELECT id,json_extract(payload,'$.operationId') FROM plugin_operations WHERE plugin_id=?1 ORDER BY id DESC LIMIT 1",[plugin],|row|Ok((row.get(0)?,row.get(1)?))).map_err(sql_error)?;
     let payload = json!({"operationId":ledger,"documentTask":{"contentId":content,"createdAt":created,"before":before["document"],"afterNodes":write["nodes"],"afterContracts":write["contracts"],"binding":before["binding"],"timeZone":zone.0.name(),"remoteOperation":write["remoteOperation"],"remoteRequest":write["remoteRequest"],"afterRevision":write["afterRevision"]}});
+    save_execution(&tx, plugin, id, "pending-delete", &payload)?;
     tx.execute(
-        "UPDATE plugin_operations SET action='pending-delete',payload=?1 WHERE id=?2",
-        params![payload.to_string(), id],
+        "UPDATE plugin_operations SET action='prepared',payload=?1 WHERE id=?2",
+        params![portable_payload(&payload)?.to_string(), id],
     )
     .map_err(sql_error)?;
     attach_document_snapshots(
@@ -918,18 +919,156 @@ pub(super) fn stage_shared(
     tx.commit().map_err(sql_error)?;
     Ok(json!({"id":id}))
 }
+fn portable_payload(payload: &Value) -> Result<Value, String> {
+    let mut portable = payload.clone();
+    let document = portable["documentTask"]
+        .as_object_mut()
+        .ok_or("正文恢复材料损坏")?;
+    for field in [
+        "remoteOperation",
+        "remoteRequest",
+        "afterRevision",
+        "restoreRemote",
+    ] {
+        document.remove(field);
+    }
+    Ok(portable)
+}
+
+fn save_execution(
+    conn: &Connection,
+    plugin: &str,
+    id: i64,
+    state: &str,
+    payload: &Value,
+) -> Result<(), String> {
+    let operation = payload["operationId"].as_str().ok_or("恢复操作缺失")?;
+    let origin = super::assistant_tasks::execution_origin(conn)?;
+    let execution = json!({"operationId":id,"state":state,"payload":payload.to_string()});
+    if conn.execute(
+        "UPDATE task_assistant_operation SET request_json=json_set(COALESCE(request_json,'{}'),'$.externalExecution',json(?1)) WHERE id=?2 AND conversation_key=?3 AND execution_origin=?4 AND (request_json IS NULL OR json_type(request_json)='object')",
+        params![execution.to_string(), operation, format!("plugin:{plugin}"), origin],
+    ).map_err(sql_error)? != 1 {
+        return Err("未完成操作只允许由来源设备执行，原材料保留".into());
+    }
+    Ok(())
+}
+
+fn local_execution(conn: &Connection, plugin: &str, id: i64) -> Result<Option<Value>, String> {
+    let origin = super::assistant_tasks::execution_origin(conn)?;
+    let mut statement = conn.prepare(
+        "SELECT request_json FROM task_assistant_operation WHERE conversation_key=?1 AND execution_origin=?2 AND json_extract(request_json,'$.externalExecution.operationId')=?3 AND json_extract(request_json,'$.externalExecution.state') IN ('pending-delete','pending-restore') LIMIT 2",
+    ).map_err(sql_error)?;
+    let rows = statement
+        .query_map(params![format!("plugin:{plugin}"), origin, id], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(sql_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_error)?;
+    if rows.len() > 1 {
+        return Err("同一恢复操作有多个未确认请求，原材料保留".into());
+    }
+    rows.first()
+        .map(|raw| {
+            let request: Value = serde_json::from_str(raw).map_err(|_| "执行日志损坏")?;
+            let execution = &request["externalExecution"];
+            let payload: Value =
+                serde_json::from_str(execution["payload"].as_str().ok_or("执行原件缺失")?)
+                    .map_err(|_| "执行原件损坏")?;
+            Ok(json!({"payload":payload,"restoring":execution["state"]=="pending-restore"}))
+        })
+        .transpose()
+}
+
+fn migrate_pending(conn: &Connection, plugin: &str) -> Result<(), String> {
+    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM plugin_operations WHERE plugin_id=?1 AND action IN ('pending-delete','pending-restore'))", [plugin], |row| row.get::<_,bool>(0)).map_err(sql_error)? {
+        return Ok(());
+    }
+    let tx = crate::database::capture::transaction(conn).map_err(sql_error)?;
+    let rows = tx.prepare("SELECT id,action,payload FROM plugin_operations WHERE plugin_id=?1 AND action IN ('pending-delete','pending-restore') ORDER BY id LIMIT 100").map_err(sql_error)?
+        .query_map([plugin], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))
+        .map_err(sql_error)?.collect::<Result<Vec<_>,_>>().map_err(sql_error)?;
+    let source = super::content_contracts::ensure_source(&tx, common::now_millis())?
+        .ok_or("旧执行材料来源缺失，原材料保留")?;
+    let originals = super::recovery_rows::RecoveryRowStore::new(
+        &tx,
+        &source,
+        &["plugin_operations", "task_assistant_operation"],
+    )?;
+    for (id, state, raw) in rows {
+        let payload: Value =
+            serde_json::from_str(&raw).map_err(|_| "旧执行原件损坏，原材料保留")?;
+        let operation = payload["operationId"]
+            .as_str()
+            .ok_or("旧执行日志缺失，原材料保留")?;
+        originals.capture(
+            "plugin_operations",
+            &[rusqlite::types::Value::Integer(id)],
+            "plugin-execution-split",
+            "plugin-operations",
+        )?;
+        originals.capture(
+            "task_assistant_operation",
+            &[rusqlite::types::Value::Text(operation.into())],
+            "plugin-execution-split",
+            "plugin-operations",
+        )?;
+        save_execution(&tx, plugin, id, &state, &payload)?;
+        // 请求原文单独保留，迁移不以JSON重排代替原始字节。
+        tx.execute("UPDATE task_assistant_operation SET request_json=json_set(request_json,'$.externalExecution.payload',?1) WHERE id=?2", params![raw, operation]).map_err(sql_error)?;
+        tx.execute(
+            "UPDATE plugin_operations SET action=?1,payload=?2 WHERE id=?3",
+            params![
+                if state == "pending-delete" {
+                    "prepared"
+                } else {
+                    "delete"
+                },
+                portable_payload(&payload)?.to_string(),
+                id
+            ],
+        )
+        .map_err(sql_error)?;
+    }
+    tx.commit().map_err(sql_error)?;
+    Ok(())
+}
+
 pub(super) fn operation(conn: &Connection, plugin: &str, id: i64) -> Result<Value, String> {
-    conn.query_row("SELECT payload,action,restored_time,create_time FROM plugin_operations WHERE id=?1 AND plugin_id=?2",params![id,plugin],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<i64>>(2)?,row.get::<_,i64>(3)?))).optional().map_err(sql_error)?.map(|(payload,action,restored,time)|{
-        let payload:Value=serde_json::from_str(&payload).map_err(|_|"恢复记录损坏")?;if !matches!(action.as_str(),"delete"|"pending-delete"|"pending-restore"){return Ok(Value::Null);}
-        if payload["documentTask"]["binding"].is_null(){return Ok(Value::Null);}
-        if restored.is_some()||time<common::now_millis()-snapshots::RETENTION{return Err("操作已恢复或超过七天".into());}
-        Ok(json!({"id":id,"payload":payload,"pending":action.starts_with("pending-"),"restoring":action=="pending-restore"}))
-    }).unwrap_or(Ok(Value::Null))
+    migrate_pending(conn, plugin)?;
+    let row = conn.query_row("SELECT payload,action,restored_time,create_time FROM plugin_operations WHERE id=?1 AND plugin_id=?2",params![id,plugin],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<i64>>(2)?,row.get::<_,i64>(3)?))).optional().map_err(sql_error)?;
+    let Some((payload, action, restored, time)) = row else {
+        return Ok(Value::Null);
+    };
+    if matches!(action.as_str(), "pending-delete" | "pending-restore") {
+        return Err("旧未确认请求须先保全并迁移来源执行日志，原材料保留".into());
+    }
+    if let Some(execution) = local_execution(conn, plugin, id)? {
+        return Ok(
+            json!({"id":id,"payload":execution["payload"],"pending":true,"restoring":execution["restoring"]}),
+        );
+    }
+    if action != "delete" {
+        return Ok(Value::Null);
+    }
+    let payload: Value = serde_json::from_str(&payload).map_err(|_| "恢复记录损坏")?;
+    if payload["documentTask"]["binding"].is_null() {
+        return Ok(Value::Null);
+    }
+    if restored.is_some() || time < common::now_millis() - snapshots::RETENTION {
+        return Err("操作已恢复或超过七天".into());
+    }
+    Ok(json!({"id":id,"payload":payload,"pending":false,"restoring":false}))
 }
 pub(super) fn pending(conn: &Connection, plugin: &str) -> Result<Value, String> {
-    let mut stmt=conn.prepare("SELECT id FROM plugin_operations WHERE plugin_id=?1 AND action IN ('pending-delete','pending-restore') ORDER BY id LIMIT 100").map_err(sql_error)?;
+    migrate_pending(conn, plugin)?;
+    let origin = super::assistant_tasks::execution_origin(conn)?;
+    let mut stmt=conn.prepare("SELECT json_extract(request_json,'$.externalExecution.operationId') FROM task_assistant_operation WHERE conversation_key=?1 AND execution_origin=?2 AND json_extract(request_json,'$.externalExecution.state') IN ('pending-delete','pending-restore') ORDER BY create_time,id LIMIT 100").map_err(sql_error)?;
     let ids = stmt
-        .query_map(params![plugin], |row| row.get::<_, i64>(0))
+        .query_map(params![format!("plugin:{plugin}"), origin], |row| {
+            row.get::<_, i64>(0)
+        })
         .map_err(sql_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sql_error)?;
@@ -951,6 +1090,9 @@ pub(super) fn finish_shared(
     if stored["pending"] != true {
         return Ok(());
     }
+    if stored["restoring"] == true {
+        return Err("恢复请求不能作为删除确认".into());
+    }
     let payload = &stored["payload"];
     if payload["documentTask"]["binding"] != document_id {
         return Err("共享删除记录不属于此文档".into());
@@ -971,6 +1113,7 @@ pub(super) fn finish_shared(
         [id],
     )
     .map_err(sql_error)?;
+    save_execution(conn, plugin, id, "completed", payload)?;
     Ok(())
 }
 pub(super) fn finish_restore(
@@ -1015,6 +1158,7 @@ pub(super) fn finish_restore(
         params![common::now_millis(), id],
     )
     .map_err(sql_error)?;
+    save_execution(conn, plugin, id, "completed", &stored["payload"])?;
     Ok(())
 }
 
@@ -1040,11 +1184,7 @@ pub(super) fn stage_restore(
         )?;
     }
     tx.execute("UPDATE task_assistant_operation SET undo_until=MAX(undo_until,?1),phase='restore-prepared' WHERE id=?2",params![common::now_millis()+5*60_000,payload["operationId"].as_str()]).map_err(sql_error)?;
-    tx.execute(
-        "UPDATE plugin_operations SET action='pending-restore',payload=?1 WHERE id=?2",
-        params![payload.to_string(), id],
-    )
-    .map_err(sql_error)?;
+    save_execution(&tx, plugin, id, "pending-restore", &payload)?;
     tx.commit().map_err(sql_error)?;
     Ok(json!(true))
 }
@@ -1060,7 +1200,6 @@ pub(super) fn cancel_shared(conn: &mut Connection, plugin: &str, id: i64) -> Res
             [stored["payload"]["operationId"].as_str()],
         )
         .map_err(sql_error)?;
-        tx.execute("UPDATE plugin_operations SET action='delete',payload=json_remove(payload,'$.documentTask.restoreRemote') WHERE id=?1",[id]).map_err(sql_error)?;
     } else {
         let ledger = stored["payload"]["operationId"]
             .as_str()
@@ -1071,9 +1210,13 @@ pub(super) fn cancel_shared(conn: &mut Connection, plugin: &str, id: i64) -> Res
             [ledger],
         )
         .map_err(sql_error)?;
-        tx.execute("UPDATE plugin_operations SET action='cancelled',payload=json_object('operationId',json_extract(payload,'$.operationId')) WHERE id=?1", [id])
-            .map_err(sql_error)?;
+        tx.execute(
+            "UPDATE plugin_operations SET action='cancelled' WHERE id=?1",
+            [id],
+        )
+        .map_err(sql_error)?;
     }
+    save_execution(&tx, plugin, id, "cancelled", &stored["payload"])?;
     tx.commit().map_err(sql_error)?;
     Ok(Value::Null)
 }
@@ -1425,7 +1568,134 @@ mod tests {
             "task-one"
         )
         .is_some());
+        let stored = operation(&conn, "fixture", operation_id).unwrap();
+        let ledger = stored["payload"]["operationId"].as_str().unwrap();
+        let request: String = conn
+            .query_row(
+                "SELECT request_json FROM task_assistant_operation WHERE id=?1",
+                [ledger],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let source = super::super::assistant_tasks::execution_origin(&conn).unwrap();
+        conn.execute(
+            "UPDATE schema_meta SET value='another-device' WHERE key='assistant_execution_origin'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(pending(&conn, "fixture").unwrap(), json!([]));
+        assert!(operation(&conn, "fixture", operation_id).unwrap().is_null());
+        assert_eq!(
+            conn.query_row(
+                "SELECT request_json FROM task_assistant_operation WHERE id=?1",
+                [ledger],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            request
+        );
+        conn.execute(
+            "UPDATE schema_meta SET value=?1 WHERE key='assistant_execution_origin'",
+            [&source],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE plugin_operations SET create_time=0 WHERE id=?1",
+            [operation_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE task_assistant_operation SET undo_until=0 WHERE id=?1",
+            [ledger],
+        )
+        .unwrap();
+        snapshots::expire(&conn).unwrap();
+        assert_eq!(pending(&conn, "fixture").unwrap(), json!([stored]));
         cancel_shared(&mut conn, "fixture", operation_id).unwrap();
         assert!(operation(&conn, "fixture", operation_id).unwrap().is_null());
+        assert_eq!(conn.query_row("SELECT json_extract(request_json,'$.externalExecution.payload') FROM task_assistant_operation WHERE id=?1", [ledger], |row|row.get::<_,String>(0)).unwrap(), serde_json::from_str::<Value>(&request).unwrap()["externalExecution"]["payload"].as_str().unwrap());
+    }
+
+    #[test]
+    fn legacy_pending_request_migration_preserves_raw_material_and_retries_atomically() {
+        let (mut conn, id, current) = fixture();
+        conn.execute("INSERT INTO collaboration_bindings(content_id,content_created_at,server_url,document_id) VALUES(?1,10,'https://example.com','shared')",[id]).unwrap();
+        let mut write = request(&current, "delete");
+        write["nodes"] = json!([]);
+        write["contracts"] = current["document"]["contracts"].clone();
+        write["remoteOperation"] = json!("remote");
+        write["remoteRequest"] = json!({"unknownFutureField":[1,null,"keep"]});
+        write["afterRevision"] = json!("candidate");
+        let staged = stage_shared(&mut conn, "fixture", &write, ZONE, &HolidayDays::new()).unwrap();
+        let id = staged["id"].as_i64().unwrap();
+        let stored = operation(&conn, "fixture", id).unwrap();
+        let ledger = stored["payload"]["operationId"].as_str().unwrap();
+        let raw = serde_json::to_string_pretty(&stored["payload"]).unwrap();
+        conn.execute(
+            "UPDATE plugin_operations SET action='pending-delete',payload=?1 WHERE id=?2",
+            params![raw, id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE task_assistant_operation SET request_json='{}' WHERE id=?1",
+            [ledger],
+        )
+        .unwrap();
+        let source = super::super::assistant_tasks::execution_origin(&conn).unwrap();
+        conn.execute(
+            "UPDATE schema_meta SET value='foreign' WHERE key='assistant_execution_origin'",
+            [],
+        )
+        .unwrap();
+        assert!(pending(&conn, "fixture").unwrap_err().contains("来源设备"));
+        conn.execute(
+            "UPDATE schema_meta SET value=?1 WHERE key='assistant_execution_origin'",
+            [source],
+        )
+        .unwrap();
+        conn.execute_batch("CREATE TEMP TRIGGER fail_journal BEFORE UPDATE OF request_json ON task_assistant_operation BEGIN SELECT RAISE(ABORT,'journal fault'); END").unwrap();
+        assert!(pending(&conn, "fixture")
+            .unwrap_err()
+            .contains("journal fault"));
+        assert_eq!(
+            conn.query_row(
+                "SELECT payload FROM plugin_operations WHERE id=?1",
+                [id],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            raw
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM recovery_records WHERE reason_code='plugin-execution-split'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        conn.execute_batch("DROP TRIGGER fail_journal").unwrap();
+        assert_eq!(pending(&conn, "fixture").unwrap(), json!([stored]));
+        assert_eq!(conn.query_row("SELECT json_extract(request_json,'$.externalExecution.payload') FROM task_assistant_operation WHERE id=?1",[ledger],|row|row.get::<_,String>(0)).unwrap(),raw);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM recovery_records WHERE reason_code='plugin-execution-split'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(pending(&conn, "fixture").unwrap(), json!([stored]));
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM recovery_records WHERE reason_code='plugin-execution-split'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
     }
 }

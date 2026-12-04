@@ -732,7 +732,7 @@ export class TaskAssistantEngine {
   recoverPending() {
     const rows = this.db
       .prepare(
-        "SELECT * FROM task_assistant_operation WHERE status='pending' AND execution_origin=? ORDER BY update_time,id LIMIT 50"
+        "SELECT * FROM task_assistant_operation WHERE status='pending' AND execution_origin=? AND COALESCE(json_type(request_json,'$.externalExecution'),'null')='null' ORDER BY update_time,id LIMIT 50"
       )
       .all(this.origin) as OperationRow[];
     for (const row of rows) {

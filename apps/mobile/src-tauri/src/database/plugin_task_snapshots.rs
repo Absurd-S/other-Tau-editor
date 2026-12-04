@@ -693,9 +693,12 @@ mod tests {
     }
 }
 pub(super) fn expire(conn: &Connection) -> Result<(), String> {
-    let mut statement=conn.prepare("SELECT id FROM task_assistant_operation WHERE conversation_key LIKE 'plugin:%' AND undo_until<?1 AND before_json IS NOT NULL AND status<>'pending' AND phase<>'restore-prepared' LIMIT 50").map_err(sql_error)?;
+    let origin = super::assistant_tasks::execution_origin(conn)?;
+    let mut statement=conn.prepare("SELECT id FROM task_assistant_operation WHERE conversation_key LIKE 'plugin:%' AND execution_origin=?2 AND undo_until<?1 AND before_json IS NOT NULL AND status<>'pending' AND phase<>'restore-prepared' LIMIT 50").map_err(sql_error)?;
     let ids = statement
-        .query_map([common::now_millis()], |row| row.get::<_, String>(0))
+        .query_map(params![common::now_millis(), origin], |row| {
+            row.get::<_, String>(0)
+        })
         .map_err(sql_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sql_error)?;
@@ -707,7 +710,7 @@ pub(super) fn expire(conn: &Connection) -> Result<(), String> {
         )
         .map_err(sql_error)?;
     }
-    conn.execute("UPDATE plugin_operations SET action='expired',payload=json_object('operationId',json_extract(payload,'$.operationId')) WHERE entity IN ('todo','event') AND action IN ('delete','update') AND create_time<?1",[common::now_millis()-RETENTION]).map_err(sql_error)?;
+    conn.execute("UPDATE plugin_operations SET action='expired',payload=json_object('operationId',json_extract(payload,'$.operationId')) WHERE entity IN ('todo','event') AND action IN ('delete','update') AND create_time<?1 AND NOT EXISTS(SELECT 1 FROM task_assistant_operation WHERE id=json_extract(plugin_operations.payload,'$.operationId') AND (status='pending' OR phase='restore-prepared'))",[common::now_millis()-RETENTION]).map_err(sql_error)?;
     Ok(())
 }
 
