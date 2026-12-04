@@ -138,21 +138,26 @@ export async function requestMobileReplicaRegistration(
     !observed.hasReplicaMaterial &&
     observed.sourceId
   ) {
-    for (const table of [
+    for (const { table, column } of [
+      "diary_entries",
       "articles",
       "video_notes",
       "audio_note_sources",
       "web_link",
       "transcriptions",
       "resource_sync_blacklist",
-    ] as const) {
+    ].flatMap<{ table: string; column?: string }>(table =>
+      table === "diary_entries"
+        ? ["weather", "mood"].map(column => ({ table, column }))
+        : [{ table, column: undefined }]
+    )) {
       if (!policies[table] || (policies[table].scope ?? "fact") !== "fact") continue;
       let after: string | null = null;
       while (true) {
         const page: {
           source: string;
           rows: { id: string; metadata: string; speakers: string | null; fingerprint: string }[];
-        } = await requestPdf("replica_file_sources", { table, after });
+        } = await requestPdf("replica_file_sources", { table, column, after });
         if (page.source !== observed.sourceId) throw new Error("媒体来源已变化，原行保留");
         if (!page.rows.length) break;
         for (const row of page.rows) {
@@ -163,7 +168,10 @@ export async function requestMobileReplicaRegistration(
             reference =
               location?.reference &&
               !(table === "articles" && isResourceAppearanceLiteral(location.reference)) &&
-              !(location.field === "url" && /^https?:\/\//i.test(location.reference))
+              !(
+                ["url", "value"].includes(location.field) &&
+                /^https?:\/\//i.test(location.reference)
+              )
                 ? await archiveMobileReplicaResource(
                     {
                       database: input.context.database,
@@ -188,6 +196,7 @@ export async function requestMobileReplicaRegistration(
           )
             await requestPdf("replica_file_sources", {
               table,
+              column,
               commit: {
                 id: row.id,
                 source: page.source,

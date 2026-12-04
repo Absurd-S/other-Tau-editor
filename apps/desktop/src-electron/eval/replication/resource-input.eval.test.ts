@@ -69,6 +69,8 @@ import { resourceInputFixture } from "./resource-input-fixture";
 import { prepareReplicaContentInput } from "../../main/modules/content-runtime/resource-input";
 import CardTable from "../../main/modules/tables/card";
 import ArticleTable from "../../main/modules/tables/article";
+import DiaryTable from "../../main/modules/tables/diary";
+import DailyNoteTable from "../../main/modules/tables/daily-note";
 import ContentImportTable from "../../main/modules/tables/content-import";
 import importReplication from "@tau/db-schema/schema/main/15_content_import_origins.replication";
 import ContentTable from "../../main/modules/tables/content";
@@ -617,6 +619,88 @@ it("冷写准备期间另一笔提交或打开编辑器会拒绝旧候选，嵌�
   }
 });
 
+it("日记图片与内建图标跨端保留，元数据独立更新且旧随记同日记录不合并", async () => {
+  const path = pathFor("diary-source-input");
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const selected = Object.fromEntries(
+    (["daily_notes", "diary_entries", "diary_segments"] as const).map(name => [
+      name,
+      coreReplication[name].policy,
+    ])
+  );
+  const left = await peer(path, "left", provider, undefined, false, undefined, selected);
+  const right = await peer(
+    path,
+    "right",
+    provider,
+    left.store.checkpoint(),
+    false,
+    undefined,
+    selected
+  );
+  const file = join(left.directory, "resources", "weather.bin"),
+    bytes = Buffer.from([9, 0, 255, 71]);
+  writeFileSync(file, bytes);
+  const body = await input(file),
+    command = DiaryTable.getListenEvents();
+  const entry = await executeDatabaseCommand(left.db, command["create-diary-entry"], left.db, {
+    ...body,
+    tags: "[]",
+    type: "daily" as const,
+    date: "2026-12-04",
+    weather: JSON.stringify({ type: "image", value: file }),
+    mood: JSON.stringify({ type: "image", value: "smiling-face" }),
+  });
+  const weather = JSON.parse(entry.weather ?? "null");
+  expect(weather.value).toMatch(/^tau-resource:/);
+  for (const segment of entry.segments) await prepareAndClose(left, segment.contentId);
+  const daily = DailyNoteTable.getListenEvents();
+  const notes = [];
+  for (let index = 0; index < 2; index++) {
+    const note = await executeDatabaseCommand(left.db, daily["create-daily-note"], left.db, {
+      ...body,
+      contentId: 0,
+      date: "2026-12-04",
+    });
+    notes.push(note);
+    await prepareAndClose(left, note.contentId);
+  }
+  for (const side of [left, right]) await side.sync.start();
+  const sync = async () => {
+    for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  };
+  await sync();
+  const received = DiaryTable.getDiaryEntryByDate(right.db, "2026-12-04");
+  if (!received) throw new Error("日记未到达");
+  expect(JSON.parse(received.weather ?? "null")).toEqual(weather);
+  expect(JSON.parse(received.mood ?? "null")).toEqual({ type: "image", value: "smiling-face" });
+  const resolved = await right.files.resolve(weather.value);
+  if (!resolved) throw new Error("天气原件未到齐");
+  expect(readFileSync(resolved)).toEqual(bytes);
+  const documents = (side: Peer) =>
+    DailyNoteTable.getAllDailyNotes(side.db)
+      .map(note => stored(side, note.contentId).documentId)
+      .sort();
+  expect(documents(right)).toEqual(
+    notes.map(note => stored(left, note.contentId).documentId).sort()
+  );
+  await executeDatabaseCommand(right.db, command["update-diary-entry"], right.db, {
+    id: received.id,
+    weather: null,
+    mood: JSON.stringify({ type: "image", value: weather.value }),
+  });
+  await sync();
+  const updated = DiaryTable.getDiaryEntryByDate(left.db, "2026-12-04");
+  expect(updated?.weather).toBeNull();
+  expect(JSON.parse(updated?.mood ?? "null")).toEqual(weather);
+  await executeDatabaseCommand(left.db, daily["delete-daily-note"], left.db, notes[0].id);
+  await sync();
+  expect(documents(right)).toEqual([stored(left, notes[1].contentId).documentId]);
+  expect(readFileSync(resolved)).toEqual(bytes);
+});
+
 it("正式导入与文章封面复用资源管道，来源属性跨端保留且撤销不丢原文件", async () => {
   const path = pathFor("article-owner-input");
   const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
@@ -1128,6 +1212,31 @@ it("旧音视频来源升级保全原行且业务提交失败可原处重试", a
   if (!coverFile) throw new Error("旧封面原件未保全");
   expect(readFileSync(coverFile)).toEqual(bytes);
   expect(cover.create_time).toBe(9007199254740993n);
+  db.exec(
+    "INSERT INTO contents(id,create_time,update_time,content,count,ref_count)VALUES(900,10,20,'[]',0,1)"
+  );
+  db.prepare(
+    "INSERT INTO diary_entries(id,type,date,content_id,weather,mood,tags,word_count,create_time,update_time)VALUES(900,'daily','2020-01-01',900,?,?,'[]',0,10,20)"
+  ).run(
+    JSON.stringify({ type: "image", value: file }),
+    JSON.stringify({ type: "image", value: "100-fill" })
+  );
+  await prepareLegacyFileSources(db, "diary_entries", source, () => undefined);
+  const diary = db
+    .prepare("SELECT weather,mood,content_id FROM diary_entries WHERE id=900")
+    .get() as { weather: string; mood: string; content_id: number };
+  expect(JSON.parse(diary.mood)).toEqual({ type: "image", value: "100-fill" });
+  expect(diary.content_id).toBe(900);
+  expect(
+    db.prepare("SELECT content_id FROM diary_segments WHERE diary_id=900").pluck().all()
+  ).toEqual([900]);
+  const weatherFile = await files.resolve(JSON.parse(diary.weather).value);
+  if (!weatherFile) throw new Error("旧天气原件未保全");
+  expect(readFileSync(weatherFile)).toEqual(bytes);
+  await prepareLegacyFileSources(db, "diary_entries", source, () => undefined);
+  expect(
+    db.prepare("SELECT content_id FROM diary_segments WHERE diary_id=900").pluck().all()
+  ).toEqual([900]);
   db.prepare(
     "INSERT INTO web_link(id,create_time,update_time,title,url,source_type)VALUES(7,9007199254740993,2,'原网页',?,'local')"
   ).run(file);

@@ -130,6 +130,11 @@ export const diaryEntryReplicationPolicy = {
   references: [
     { columns: ["content_id"], targetTable: "contents", targetColumns: ["id"], retains: true },
   ],
+  codecs: { weather: "resource-source@1", mood: "resource-source@1" },
+  codecReferences: {
+    weather: [{ targetTable: "resource_blobs", required: true }],
+    mood: [{ targetTable: "resource_blobs", required: true }],
+  },
   columnScopes: { word_count: "projection" },
   atomicGroups: [["type", "date"]],
   triggerRoles: {
@@ -216,15 +221,12 @@ export default {
   pdf_bookmarks: { policy: pdfBookmarkReplicationPolicy },
   daily_notes: {
     policy: dailyNoteReplicationPolicy,
-    pending: ["旧同日多记录的使用语义、完整正文历史和资源准备尚未接管"],
   },
   diary_entries: {
     policy: diaryEntryReplicationPolicy,
-    pending: ["未分段旧日记正文、天气／心情图片，以及日记删除／恢复的正文持有尚未接管"],
   },
   diary_segments: {
     policy: diarySegmentReplicationPolicy,
-    pending: ["日记片段创建／编辑／删除的正文持有、历史附件准备及旧分段材料尚未闭环"],
   },
   diary_tag_settings: { policy: {} },
   home_panel_layout: { policy: {} },

@@ -511,9 +511,70 @@ mod tests {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
             )
             .unwrap(),
-            (reference, 9007199254740993)
+            (reference.clone(), 9007199254740993)
         );
         assert!(call(commit).unwrap_err().contains("原行或来源已变化"));
+        db.execute_batch("INSERT INTO contents(id,create_time,update_time,content,count,ref_count)VALUES(99,10,20,'[]',0,1)").unwrap();
+        db.execute("INSERT INTO diary_entries(id,type,date,content_id,weather,mood,tags,word_count,create_time,update_time)VALUES(99,'daily','2020-01-01',99,?1,?2,'[]',0,10,20)",rusqlite::params![json!({"type":"image","value":path.to_str().unwrap()}).to_string(),json!({"type":"image","value":"100-fill"}).to_string()]).unwrap();
+        let page = call(json!({"scope":scope,"table":"diary_entries","column":"weather"})).unwrap();
+        let row = &page["rows"][0];
+        let commit = json!({"scope":scope,"table":"diary_entries","column":"weather","commit":{"id":row["id"],"source":page["source"],"fingerprint":row["fingerprint"],"metadata":json!({"type":"image","value":reference}).to_string()}});
+        db.execute_batch("CREATE TEMP TRIGGER fail_diary BEFORE UPDATE OF weather ON diary_entries BEGIN SELECT RAISE(ABORT,'diary commit failure');END").unwrap();
+        assert!(call(commit.clone())
+            .unwrap_err()
+            .contains("diary commit failure"));
+        assert_eq!(
+            db.query_row("SELECT weather FROM diary_entries WHERE id=99", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            row["metadata"].as_str().unwrap()
+        );
+        db.execute_batch("DROP TRIGGER fail_diary").unwrap();
+        call(commit).unwrap();
+        let weather: String = db
+            .query_row("SELECT weather FROM diary_entries WHERE id=99", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&weather).unwrap(),
+            json!({"type":"image","value":reference})
+        );
+        call(json!({"scope":scope,"table":"diary_entries","column":"mood"})).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM diary_segments WHERE diary_id=99 AND content_id=99",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT ref_count FROM contents WHERE id=99", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        db.execute_batch(
+            "INSERT INTO replica_inbox VALUES('diary-old-queue',x'00FF80',NULL,'received',NULL)",
+        )
+        .unwrap();
+        assert!(
+            call(json!({"scope":scope,"table":"diary_entries","column":"weather"}))
+                .unwrap_err()
+                .contains("已有复制会话需显式迁移")
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT hex(payload) FROM replica_inbox WHERE encoding_id='diary-old-queue'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "00FF80"
+        );
         drop(db);
         fs::remove_dir_all(root).unwrap();
     }

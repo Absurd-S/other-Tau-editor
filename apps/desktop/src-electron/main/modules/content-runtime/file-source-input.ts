@@ -11,6 +11,8 @@ import { prepareReplicaFileSource } from "../database-replication/resource-sourc
 import { localResourcePath } from "../collaboration/local-resource-path";
 import { readFile } from "node:fs/promises";
 import { RecoveryRowStore } from "../database-replication/recovery-rows";
+import legacyDiarySql from "@tau/db-schema/src/diary/prepare-legacy.sql?raw";
+import { mainReplicaMaterial } from "@tau/database-replication/main/registration";
 import { mediaSourceLocation, isResourceAppearanceLiteral } from "@tau/collaboration/replication";
 
 export async function prepareReplicaFileInput(
@@ -133,6 +135,7 @@ export async function prepareReplicaMediaInput<T extends { type: string }>(
 export async function prepareLegacyFileSources(
   db: Database.Database,
   table:
+    | "diary_entries"
     | "articles"
     | "video_notes"
     | "audio_note_sources"
@@ -140,23 +143,36 @@ export async function prepareLegacyFileSources(
     | "transcriptions"
     | "resource_sync_blacklist",
   source: string,
-  check: () => void
+  check: () => void,
+  column?: "weather" | "mood"
 ): Promise<void> {
+  if (table === "diary_entries" && !column) {
+    db.transaction(() => {
+      check();
+      if (mainReplicaMaterial(db)) throw new Error("旧日记准备不能改写未确认复制材料，原行保留");
+      db.exec(legacyDiarySql);
+    })();
+    for (const slot of ["weather", "mood"] as const)
+      await prepareLegacyFileSources(db, table, source, check, slot);
+    return;
+  }
   const archive = new RecoveryRowStore(db, source, new Set([table]));
   let after: bigint | null = null;
   while (true) {
     check();
     const page = db.transaction(() => {
       const selection =
-        table === "articles"
-          ? "id,json_object('type','local','filePath',COALESCE(banner_bg,'')) meta_info,'{}' speakers"
-          : table === "web_link"
-            ? "id,json_object('type',source_type,CASE WHEN source_type='local' THEN 'filePath' ELSE 'url' END,url) meta_info,'{}' speakers"
-            : table === "resource_sync_blacklist"
-              ? "id,json_object('type','local','filePath',CASE WHEN resource_id IS NULL THEN '~/.editor/resources/'||file_name ELSE 'tau-resource:'||resource_id END) meta_info,'{}' speakers"
-              : table === "transcriptions"
-                ? "id,json_object('type',CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'remote' ELSE 'local' END,CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'url' ELSE 'filePath' END,source_path) meta_info,CASE WHEN ref_count IS NULL THEN '' ELSE '{}' END speakers"
-                : "id,meta_info,speakers";
+        table === "diary_entries"
+          ? `id,COALESCE(${column},'{"type":"absent"}') meta_info,'{}' speakers`
+          : table === "articles"
+            ? "id,json_object('type','local','filePath',COALESCE(banner_bg,'')) meta_info,'{}' speakers"
+            : table === "web_link"
+              ? "id,json_object('type',source_type,CASE WHEN source_type='local' THEN 'filePath' ELSE 'url' END,url) meta_info,'{}' speakers"
+              : table === "resource_sync_blacklist"
+                ? "id,json_object('type','local','filePath',CASE WHEN resource_id IS NULL THEN '~/.editor/resources/'||file_name ELSE 'tau-resource:'||resource_id END) meta_info,'{}' speakers"
+                : table === "transcriptions"
+                  ? "id,json_object('type',CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'remote' ELSE 'local' END,CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'url' ELSE 'filePath' END,source_path) meta_info,CASE WHEN ref_count IS NULL THEN '' ELSE '{}' END speakers"
+                  : "id,meta_info,speakers";
       const rows = db
         .prepare(`SELECT ${selection} FROM ${table} WHERE (? IS NULL OR id>?) ORDER BY id LIMIT 16`)
         .safeIntegers(true)
@@ -186,7 +202,7 @@ export async function prepareLegacyFileSources(
             isResourceAppearanceLiteral(location.reference) &&
             !replicaFilePreparation(db, current).localPath(location.reference)
           ) &&
-          !(location.field === "url" && /^https?:\/\//i.test(location.reference))
+          !(["url", "value"].includes(location.field) && /^https?:\/\//i.test(location.reference))
             ? await prepareReplicaFileForDatabase(
                 db,
                 location.reference,
@@ -214,6 +230,8 @@ export async function prepareLegacyFileSources(
               resourceReferenceId(reference ?? ""),
               row.id
             );
+          else if (table === "diary_entries")
+            db.prepare(`UPDATE diary_entries SET ${column}=? WHERE id=?`).run(metadata, row.id);
           else if (table === "articles")
             db.prepare("UPDATE articles SET banner_bg=? WHERE id=?").run(reference, row.id);
           else if (table === "web_link")

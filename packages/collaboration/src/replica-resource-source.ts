@@ -23,13 +23,18 @@ export function mediaSourceLocation(
         ? "resourcePath"
         : meta.type === "remote"
           ? "url"
-          : undefined;
+          : meta.type === "image"
+            ? "value"
+            : undefined;
   if (!field) return undefined;
   if (typeof meta[field] !== "string") throw new Error("媒体来源地址无效");
+  if (meta.type === "image" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(meta[field] as string))
+    return undefined;
   return { field, reference: meta[field] as string };
 }
 function mediaResources(values: readonly SqlValue[]): string[] {
   const first = values[0];
+  if (values.length === 1 && first?.kind === "null") return [];
   if (first?.kind !== "text") throw new Error("文件来源尚未保全为资料库资源");
   if (first.value.startsWith("tau-resource:")) {
     resourceReferenceId(first.value);
@@ -47,7 +52,8 @@ function mediaResources(values: readonly SqlValue[]): string[] {
   const location = mediaSourceLocation(readReplicaJson(first.value));
   if (!location) return [];
   if (!location.reference && location.field !== "url") return [];
-  if (location.field === "url" && /^https?:\/\//i.test(location.reference)) return [];
+  if (["url", "value"].includes(location.field) && /^https?:\/\//i.test(location.reference))
+    return [];
   resourceReferenceId(location.reference);
   return [location.reference];
 }

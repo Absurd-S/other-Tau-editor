@@ -423,6 +423,13 @@ pub(super) fn upsert_entry(
     } else {
         Value::Array(vec![])
     };
+    for value in [&payload.weather, &payload.mood].into_iter().flatten() {
+        if value["type"] == "image" {
+            if let Some(reference) = value["value"].as_str() {
+                crate::library_resources::check_managed_reference(conn, reference)?;
+            }
+        }
+    }
     let weather = serialize_optional_json(payload.weather)?;
     let mood = serialize_optional_json(payload.mood)?;
     if payload.word_count < 0 || payload.word_count > 9_007_199_254_740_991 {

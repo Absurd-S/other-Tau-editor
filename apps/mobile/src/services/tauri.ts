@@ -1,3 +1,4 @@
+import { mediaSourceLocation } from "@tau/collaboration/replication";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import type { ContentCacheReceipt } from "./content-history-preparation";
 import type { PomodoroNoteRequest, PomodoroNotePage } from "@tau/db-schema/pomodoro";
@@ -631,9 +632,28 @@ export function diaryListEntries(payload?: DiaryListPayload) {
 }
 
 export async function diaryUpsertEntry(payload: DiaryUpsertPayload) {
+  const context = await captureContentWriteContext();
   const document = await prepareCreatedContent(payload.content, payload.contracts);
+  const prepared = { ...payload };
+  for (const field of ["weather", "mood"] as const) {
+    const value = payload[field];
+    if (
+      value &&
+      typeof value === "object" &&
+      "type" in value &&
+      value.type === "image" &&
+      mediaSourceLocation(value) &&
+      "value" in value &&
+      typeof value.value === "string"
+    )
+      prepared[field] = {
+        ...value,
+        value: await prepareLibraryResource(context, undefined, value.value),
+      };
+  }
+  assertContentWriteContext(context);
   return trackedInvoke<RawDiaryEntry>("diary_upsert_entry", {
-    payload: { ...payload, ...document, wordCount: mobileContentMetrics.count(document.content) },
+    payload: { ...prepared, ...document, wordCount: mobileContentMetrics.count(document.content) },
   }).then(normalizeDiaryEntry);
 }
 

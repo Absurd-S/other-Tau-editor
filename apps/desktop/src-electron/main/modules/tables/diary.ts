@@ -1,3 +1,4 @@
+import { mediaSourceLocation } from "@tau/collaboration/replication";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import { basename } from "node:path";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
@@ -12,7 +13,10 @@ import { getContentLength } from "@/utils/helper.ts";
 import { getMarkdownText, mapContentSnapshots } from "../../services/content-conversion";
 import { reportStoredJsonFailure } from "../../utils/stored-json";
 import log from "electron-log";
-import { prepareReplicaContentInput } from "../content-runtime/resource-input";
+import {
+  prepareReplicaContentInput,
+  prepareReplicaAppearanceInput,
+} from "../content-runtime/resource-input";
 import wordCountSql from "@tau/db-schema/src/diary/word-count.sql?raw";
 
 // weather/mood 反序列化后的结构（与前端 WeatherMood 对齐）
@@ -176,6 +180,23 @@ export default class DiaryTable {
         }
       );
     };
+    const prepareMetadata = async <T extends { weather?: string | null; mood?: string | null }>(
+      db: Database.Database,
+      input: T
+    ): Promise<T> => {
+      const result = { ...input };
+      for (const field of ["weather", "mood"] as const) {
+        const raw = input[field];
+        if (!raw) continue;
+        const value = JSON.parse(raw);
+        if (value?.type === "image" && mediaSourceLocation(value))
+          result[field] = JSON.stringify({
+            ...value,
+            value: await prepareReplicaAppearanceInput(db, value.value),
+          });
+      }
+      return result;
+    };
     const prepareEntry = async (
       db: Database.Database,
       input: CreateDiaryEntryPayload
@@ -189,7 +210,7 @@ export default class DiaryTable {
       for (const segment of segments)
         if (segment.contracts) Object.assign(contracts, segment.contracts);
       return {
-        ...input,
+        ...(await prepareMetadata(db, input)),
         segments: segments.map(item => item.content),
         contracts: segments.some(segment => segment.contracts !== undefined)
           ? contracts
@@ -198,8 +219,11 @@ export default class DiaryTable {
     };
     return {
       "create-diary-entry": preparedWrite(this.createDiaryEntry, prepareEntry),
-      "update-diary-entry": preparedWrite(this.updateDiaryEntry, (db, input) =>
-        input.content === undefined ? Promise.resolve(input) : prepareReplicaContentInput(db, input)
+      "update-diary-entry": preparedWrite(this.updateDiaryEntry, async (db, input) =>
+        prepareMetadata(
+          db,
+          input.content === undefined ? input : await prepareReplicaContentInput(db, input)
+        )
       ),
       "delete-diary-entry": write(this.deleteDiaryEntry),
       "get-diary-entry-by-id": this.getDiaryEntryById.bind(this),

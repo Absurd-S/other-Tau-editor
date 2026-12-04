@@ -8,6 +8,7 @@ use serde_json::{json, Value as Json};
 pub(crate) struct Request {
     pub scope: super::replica_registration::RegistrationScope,
     table: String,
+    column: Option<String>,
     after: Option<String>,
     commit: Option<Commit>,
 }
@@ -22,6 +23,7 @@ struct Commit {
 
 pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String> {
     let table = match request.table.as_str() {
+        "diary_entries" => "diary_entries",
         "articles" => "articles",
         "audio_note_sources" => "audio_note_sources",
         "video_notes" => "video_notes",
@@ -30,9 +32,24 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         "resource_sync_blacklist" => "resource_sync_blacklist",
         _ => return Err("媒体来源表无效".into()),
     };
+    let column = if table == "diary_entries" {
+        match request.column.as_deref() {
+            Some("weather") => "weather",
+            Some("mood") => "mood",
+            _ => return Err("日记来源字段无效".into()),
+        }
+    } else {
+        ""
+    };
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let source = preparation_source(&tx, &request.scope.generation)?;
+    if table == "diary_entries" {
+        tx.execute_batch(include_str!(
+            "../../../../../packages/db-schema/src/diary/prepare-legacy.sql"
+        ))
+        .map_err(|e| e.to_string())?;
+    }
     let tables = [table];
     let archive = RecoveryRowStore::new(&tx, &source, &tables)?;
     let result = if let Some(commit) = &request.commit {
@@ -47,6 +64,7 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             Some("local") => meta["filePath"].as_str(),
             Some("recording") => meta["resourcePath"].as_str(),
             Some("remote") => meta["url"].as_str(),
+            Some("image") => meta["value"].as_str(),
             Some(_) => None,
             None => return Err("媒体来源类型无效".into()),
         };
@@ -58,7 +76,7 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             }
             if !reference.is_empty()
                 && !reference.starts_with("tau-resource:")
-                && !(meta["type"] == "remote"
+                && !((meta["type"] == "remote" || meta["type"] == "image")
                     && (reference.starts_with("https://") || reference.starts_with("http://")))
             {
                 return Err("媒体来源尚未托管，原行保留".into());
@@ -78,6 +96,12 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             tx.execute(
                 "UPDATE resource_sync_blacklist SET resource_id=?1 WHERE id=?2",
                 rusqlite::params![id_value, id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else if table == "diary_entries" {
+            tx.execute(
+                &format!("UPDATE diary_entries SET {column}=?1 WHERE id=?2"),
+                rusqlite::params![commit.metadata, id],
             )
             .map_err(|e| e.to_string())?;
         } else if table == "articles" {
@@ -106,7 +130,11 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             .map(str::parse::<i64>)
             .transpose()
             .map_err(|e| e.to_string())?;
-        let selection = if table == "articles" {
+        let diary_selection =
+            format!("id,CAST(COALESCE({column},'{{\"type\":\"absent\"}}') AS BLOB),'{{}}'");
+        let selection = if table == "diary_entries" {
+            diary_selection.as_str()
+        } else if table == "articles" {
             "id,CAST(json_object('type','local','filePath',COALESCE(banner_bg,'')) AS BLOB),'{}'"
         } else if table == "web_link" {
             "id,CAST(json_object('type',source_type,CASE WHEN source_type='local' THEN 'filePath' ELSE 'url' END,url) AS BLOB),'{}'"
