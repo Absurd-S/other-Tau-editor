@@ -3,11 +3,11 @@
  * 账本窗口早于近期窗口时按起止单独查；「全部」视图才拉全量；最早一条记录单独取（决定往年快捷项与翻页下限）。
  *
  * 刷新：会话结束（本窗口或其他窗口操作、倒计时到点）由 timerStore 的结束结果驱动失效；
- * 本页的变更函数调命令后自行失效。首页「已专注」与统计页的专注数据同批失效。
+ * 查询通过当前连接的读取回执订阅复制提交，变更命令固定原连接；首页与统计数据同批失效。
  */
 
 import { useEffect, useMemo } from "react";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQueryClient } from "@tanstack/react-query";
 import {
   summaryPomodoroByTodo,
   summaryPomodoroTotal,
@@ -27,6 +27,24 @@ import { addDays, type DayWindow } from "./range";
 import { usePomodoroTimer } from "./timerStore";
 import { on } from "@/electron";
 import { queryClient as globalQueryClient } from "@/queryClient";
+import { useActiveDatabaseQuery } from "@/hooks/useDatabaseQuery";
+import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
+import { databaseQueryKey } from "@/services/command-context";
+import useSettingStore from "@/stores/useSettingStore";
+
+const pomodoroCommands = {
+  summaryPomodoroByTodo,
+  summaryPomodoroTotal,
+  listPomodoroPresets,
+  listPomodoroSessions,
+  archivePomodoroPreset,
+  createPomodoroPreset,
+  deletePomodoroPreset,
+  deletePomodoroSession,
+  reorderPomodoroPresets,
+  updatePomodoroPreset,
+  updatePomodoroSession,
+};
 
 /** 会话窗口天数：覆盖账本最长区间，连续天数超过即显示「N+」 */
 export const WINDOW_DAYS = 90;
@@ -42,9 +60,9 @@ on("schedule:changed", () => {
 
 /** 某待办累计投入的专注（绑定该待办或其日程的番茄） */
 export function useTodoFocusSummary(todoId: number) {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(pomodoroCommands, {
     queryKey: [...BY_TODO_KEY, todoId],
-    queryFn: () => summaryPomodoroByTodo(todoId),
+    queryFn: commands => commands.summaryPomodoroByTodo(todoId),
     staleTime: 30_000,
   });
   return query.data;
@@ -52,9 +70,9 @@ export function useTodoFocusSummary(todoId: number) {
 
 /** enabled：辅助窗口在数据库连上之前不查 */
 export function usePomodoroPresets(enabled = true) {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(pomodoroCommands, {
     queryKey: PRESETS_KEY,
-    queryFn: listPomodoroPresets,
+    queryFn: commands => commands.listPomodoroPresets(),
     staleTime: 60_000,
     enabled,
   });
@@ -74,9 +92,9 @@ export function usePomodoroPresets(enabled = true) {
 /** 近 WINDOW_DAYS 天会话（按开始时刻降序）；窗口起点随日期滚动，跨零点自动重拉 */
 export function usePomodoroSessions(now: number) {
   const since = startOfDay(now) - (WINDOW_DAYS - 1) * DAY_MS;
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(pomodoroCommands, {
     queryKey: [...SESSIONS_KEY, since],
-    queryFn: () => listPomodoroSessions({ start: since, limit: 100_000 }),
+    queryFn: commands => commands.listPomodoroSessions({ start: since, limit: 100_000 }),
     staleTime: 60_000,
   });
   return { sessions: query.data, loading: query.isPending, since };
@@ -90,9 +108,9 @@ export function useWindowSessions(
 ) {
   const covered = window.from >= recent.since;
   const end = addDays(window.to, 1);
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(pomodoroCommands, {
     queryKey: [...SESSIONS_KEY, "range", window.from, end],
-    queryFn: () => listPomodoroSessions({ start: window.from, end, limit: 100_000 }),
+    queryFn: commands => commands.listPomodoroSessions({ start: window.from, end, limit: 100_000 }),
     staleTime: 60_000,
     enabled: enabled && !covered,
     placeholderData: keepPreviousData,
@@ -106,9 +124,9 @@ export function useWindowSessions(
 
 /** 全部会话（仅「全部」视图启用） */
 export function useAllSessions(enabled: boolean) {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(pomodoroCommands, {
     queryKey: [...SESSIONS_KEY, "all"],
-    queryFn: () => listPomodoroSessions({ limit: 1_000_000 }),
+    queryFn: commands => commands.listPomodoroSessions({ limit: 1_000_000 }),
     staleTime: 60_000,
     enabled,
   });
@@ -117,12 +135,12 @@ export function useAllSessions(enabled: boolean) {
 
 /** 最早一条记录所在日（无记录为 null）：按总数取最后一条，避免为此拉全量 */
 export function useEarliestDay() {
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(pomodoroCommands, {
     queryKey: [...SESSIONS_KEY, "earliest"],
-    queryFn: async () => {
-      const { count } = await summaryPomodoroTotal();
+    queryFn: async commands => {
+      const { count } = await commands.summaryPomodoroTotal();
       if (!count) return null;
-      const [oldest] = await listPomodoroSessions({ limit: 1, offset: count - 1 });
+      const [oldest] = await commands.listPomodoroSessions({ limit: 1, offset: count - 1 });
       return oldest ? startOfDay(oldest.startTime) : null;
     },
     staleTime: 5 * 60_000,
@@ -154,7 +172,10 @@ export interface PresetDraft extends PomodoroCycleSettings {
 
 export function usePomodoroMutations() {
   const queryClient = useQueryClient();
+  const database = useSettingStore(state => state.setting.database.active);
+  const { commands, connectionId } = useDatabaseCommands(pomodoroCommands, database);
   return useMemo(() => {
+    const presetsKey = databaseQueryKey([...PRESETS_KEY, database], connectionId);
     const refreshPresets = () => queryClient.invalidateQueries({ queryKey: PRESETS_KEY });
     const refreshSessions = () =>
       Promise.all([
@@ -172,47 +193,47 @@ export function usePomodoroMutations() {
     });
     return {
       async createPreset(draft: PresetDraft) {
-        const created = await createPomodoroPreset(toPayload(draft));
+        const created = await commands.createPomodoroPreset(toPayload(draft));
         await refreshPresets();
         return created;
       },
       async updatePreset(id: number, draft: PresetDraft) {
-        await updatePomodoroPreset({ id, ...toPayload(draft) });
+        await commands.updatePomodoroPreset({ id, ...toPayload(draft) });
         await refreshPresets();
       },
       async setArchived(id: number, archived: boolean) {
-        await archivePomodoroPreset(id, archived);
+        await commands.archivePomodoroPreset(id, archived);
         await refreshPresets();
       },
       async deletePreset(id: number) {
-        await deletePomodoroPreset(id);
+        await commands.deletePomodoroPreset(id);
         await refreshPresets();
       },
       /** 乐观重排：先改缓存 sortOrder，再落库 */
       async reorder(orderedActiveIds: number[]) {
-        queryClient.setQueryData<PomodoroPreset[]>(PRESETS_KEY, prev =>
+        queryClient.setQueryData<PomodoroPreset[]>(presetsKey, prev =>
           prev?.map(p => {
             const index = orderedActiveIds.indexOf(p.id);
             return index >= 0 ? { ...p, sortOrder: index } : p;
           })
         );
-        const archivedIds = (queryClient.getQueryData<PomodoroPreset[]>(PRESETS_KEY) ?? [])
+        const archivedIds = (queryClient.getQueryData<PomodoroPreset[]>(presetsKey) ?? [])
           .filter(p => p.archived)
           .map(p => p.id);
-        await reorderPomodoroPresets([...orderedActiveIds, ...archivedIds]);
+        await commands.reorderPomodoroPresets([...orderedActiveIds, ...archivedIds]);
         await refreshPresets();
       },
       async deleteSession(id: number) {
-        await deletePomodoroSession(id);
+        await commands.deletePomodoroSession(id);
         await refreshSessions();
       },
       /** 修改时长重排显示计划，历史日程和备注继续保留。 */
       async updateFocus(id: number, focusMs: number) {
-        await updatePomodoroSession(id, focusMs);
+        await commands.updatePomodoroSession(id, focusMs);
         await refreshSessions();
       },
     };
-  }, [queryClient]);
+  }, [queryClient, commands, database, connectionId]);
 }
 
 export type PomodoroMutations = ReturnType<typeof usePomodoroMutations>;

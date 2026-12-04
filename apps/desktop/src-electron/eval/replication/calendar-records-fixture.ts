@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import type { ReplicaCheckpoint, TablePolicy } from "@tau/db-schema/replication";
 import declarations from "@tau/db-schema/schema/main/50_learning.replication";
 import { calendarEventRecordPolicy } from "@tau/db-schema/schema/main/58_calendar_event_records.replication";
-import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { mainReplicaCodecs } from "@tau/database-replication/main/codecs";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
@@ -85,7 +85,7 @@ export async function calendarRecordReplica(
       policies,
       checkpoint,
       undefined,
-      standardReplicaCodecs,
+      mainReplicaCodecs,
       {
         eventWindow: options.eventWindow,
         projector: (database, profile) => {

@@ -31,9 +31,9 @@ export default {
     },
   },
   doc_task_calendar_link: {
-    pending: ["正文任务／系列出生证据、规范日程权威与全部日程生产者尚未统一"],
     policy: {
       identity: "natural",
+      codecs: { task_id: "document-task-link@1" },
       references: [
         {
           columns: ["calendar_event_id"],

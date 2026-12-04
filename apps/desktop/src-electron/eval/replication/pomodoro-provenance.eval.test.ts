@@ -8,7 +8,11 @@ import { ensureMainSchema } from "../../main/modules/main-schema";
 import { prepareLegacyPomodoroCalendars } from "@tau/database-replication/main/prepare-pomodoro-calendars";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import PomodoroSessionTable from "../../main/modules/tables/pomodoro-session";
-import { calendarRecordReplica, closeCalendarRecordReplicas } from "./calendar-records-fixture";
+import {
+  calendarRecordReplica,
+  closeCalendarRecordReplicas,
+  exchangeCalendarRecords,
+} from "./calendar-records-fixture";
 
 const databases: Database.Database[] = [];
 afterEach(() => {
@@ -180,4 +184,72 @@ it("跨天历史映射写入失败时日程、规范记录、来源和发件一�
     "pomodoro_sessions",
   ])
     expect(replica.db.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
+});
+
+// 桌面结束入口曾先提交会话并吞掉日程错误，导致永久缺失映射。
+it("结束记录与日程失败一起回滚，重试保留循环历史且接收不接纳运行权", async () => {
+  const left = await calendarRecordReplica("a", undefined, ":memory:", {
+    initialize(db) {
+      db.exec(
+        "INSERT INTO calendar(title,color,group_id,system_key,create_time,update_time)SELECT 'pomo','red',id,'pomodoro:calendar',1,1 FROM calendar_group WHERE system_key='calendar:system';INSERT INTO pomodoro_presets(id,name,mode,rounds,break_min,long_break_min,auto_advance,create_time,update_time)VALUES(1,'cycle','countdown',4,5,15,1,1,1)"
+      );
+    },
+  });
+  const right = await calendarRecordReplica("b", left.store.checkpoint());
+  const before = material(left.store.driver.db),
+    frames = left.store.frames();
+  left.store.driver.db.exec(
+    "CREATE TRIGGER fail_finish BEFORE INSERT ON pomodoro_calendar_mapping BEGIN SELECT RAISE(ABORT,'finish-mapping');END"
+  );
+  const finish = () =>
+    PomodoroSessionTable.insertCompletedSession(left.db, {
+      presetId: 1,
+      startTime: 1000000,
+      endTime: 1600000,
+      expectedMs: 600000,
+      focusMs: 600000,
+      pauseTotalMs: 0,
+      pauseCount: 0,
+      pauses: [],
+      status: "completed",
+      cycleId: 999,
+      cycleRound: 2,
+    });
+  expect(() => finish()).toThrow("finish-mapping");
+  expect(material(left.store.driver.db)).toEqual(before);
+  expect(left.store.frames()).toEqual(frames);
+  left.store.driver.db.exec("DROP TRIGGER fail_finish");
+  const saved = finish();
+  expect(PomodoroSessionTable.writeCalendarEvents(left.db, saved.id)).toHaveLength(1);
+  const finishedFrames = left.store.frames();
+  expect(() =>
+    left.db.prepare("UPDATE pomodoro_sessions SET status='running',end_time=NULL").run()
+  ).toThrow("已结束历史");
+  expect(() =>
+    left.db.prepare('UPDATE pomodoro_sessions SET pauses=\'[{"start":2,"end":1}]\'').run()
+  ).toThrow("暂停历史无效");
+  expect(left.store.frames()).toEqual(finishedFrames);
+  await exchangeCalendarRecords(left, right);
+  for (const replica of [left, right]) {
+    expect(
+      replica.db
+        .prepare(
+          "SELECT p.rounds,p.break_min,p.long_break_min,p.auto_advance,s.cycle_id,s.cycle_round,s.status FROM pomodoro_sessions s JOIN pomodoro_presets p ON p.id=s.preset_id"
+        )
+        .all()
+    ).toEqual([
+      {
+        rounds: 4,
+        break_min: 5,
+        long_break_min: 15,
+        auto_advance: 1,
+        cycle_id: 999,
+        cycle_round: 2,
+        status: "completed",
+      },
+    ]);
+    expect(replica.db.prepare("SELECT count(*) AS n FROM pomodoro_calendar_mapping").get()).toEqual(
+      { n: 1 }
+    );
+  }
 });

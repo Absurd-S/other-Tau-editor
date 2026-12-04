@@ -4,10 +4,12 @@ mod database {
     pub(crate) use super::capture;
 }
 
+#[path = "../../../apps/mobile/src-tauri/src/database/main_content_history.rs"]
+mod content_history;
+#[path = "../../../apps/mobile/src-tauri/src/database/legacy_history_payload.rs"]
+mod legacy_history_payload;
 #[path = "../../../apps/mobile/src-tauri/src/database/operation_preparation.rs"]
 mod operation_preparation;
-#[path = "../../../apps/mobile/src-tauri/src/database/pomodoro_columns.rs"]
-mod pomodoro_columns;
 #[path = "../../../apps/mobile/src-tauri/src/database/recovery_rows.rs"]
 mod recovery_rows;
 #[path = "../../../apps/mobile/src-tauri/src/database/replica_commit.rs"]
@@ -16,12 +18,8 @@ mod replica_commit;
 mod replica_native;
 #[path = "../../../apps/mobile/src-tauri/src/database/main_replication_keys.rs"]
 mod replication_keys;
-#[path = "../../../apps/mobile/src-tauri/src/database/main_content_history.rs"]
-mod content_history;
-#[path="../../../apps/mobile/src-tauri/src/database/whiteboard_page_keys.rs"]
+#[path = "../../../apps/mobile/src-tauri/src/database/whiteboard_page_keys.rs"]
 mod whiteboard_page_keys;
-#[path="../../../apps/mobile/src-tauri/src/database/legacy_history_payload.rs"]
-mod legacy_history_payload;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{functions::FunctionFlags, Connection};
@@ -34,15 +32,6 @@ use std::time::Duration;
 
 fn request(connection: &mut Connection, input: &Value) -> Result<Value, String> {
     match input["command"].as_str() {
-        Some("preparePomodoroColumns") => {
-            let page = pomodoro_columns::prepare_page(
-                connection,
-                input["source"].as_str().ok_or("退役列准备来源缺失")?,
-                input["limit"].as_u64().unwrap_or(16) as usize,
-                input["expectedGeneration"].as_str(),
-            )?;
-            serde_json::to_value(page).map_err(|e| e.to_string())
-        }
         Some("prepareOperationsBackground") => {
             let page = operation_preparation::prepare_background_page(
                 connection,

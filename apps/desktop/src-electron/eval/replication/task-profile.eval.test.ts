@@ -1,3 +1,9 @@
+import calendarDeclarations from "@tau/db-schema/schema/main/58_calendar_event_records.replication";
+import { mainReplicaCodecs } from "@tau/database-replication/main/codecs";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import TodoRecurrenceTable from "../../main/modules/tables/todo-recurrence";
+import TodoRecurrenceCompletionTable from "../../main/modules/tables/todo-recurrence-completion";
+import { dateTime } from "@tau/database-replication/main/task-time";
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
 import "../../../src/test-setup";
@@ -11,14 +17,12 @@ import { setImmediate } from "node:timers/promises";
 import taskDeclarations from "@tau/db-schema/schema/main/50_learning.replication";
 import reminderDeclarations from "@tau/db-schema/schema/main/51_task_assistant.replication";
 import recoveryDeclarations from "@tau/db-schema/schema/main/57_recovery_records.replication";
-import { prepareLegacyPomodoroColumns } from "../../main/modules/database-replication/prepare-pomodoro-columns";
 import {
   canonicalJson,
   compileReplicationProfile,
   type ReplicaCheckpoint,
   type TablePolicy,
 } from "@tau/db-schema/replication";
-import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
@@ -43,7 +47,7 @@ const stores: ReplicaStore[] = [];
 afterEach(() => {
   for (const store of stores.splice(0)) if (store.driver.db.open) store.close();
 });
-// 此夹具只验证旧待办／日程权威，不随同文件其他业务声明扩大资料范围。
+// 使用正式规范权威，保持这个夹具只验证任务关系、状态与提醒。
 const taskTables = new Set([
   "todo_group",
   "todo_item",
@@ -54,13 +58,24 @@ const taskTables = new Set([
   "calendar_group",
   "calendar",
   "calendar_event",
+  "calendar_event_records",
+  "calendar_event_origins",
+  "todo_recurrence_history",
+  "todo_occurrence_override",
+  "todo_recurrence_projection_state",
+  "todo_schedule_occurrence",
+  "item_reminder",
   "pomodoro_presets",
 ]);
-const declarations = Object.fromEntries([
-  ...Object.entries(taskDeclarations).filter(([name]) => taskTables.has(name)),
-  ...Object.entries(reminderDeclarations),
-  ...Object.entries(recoveryDeclarations),
-]);
+const declarations = Object.fromEntries(
+  Object.entries({
+    ...taskDeclarations,
+    ...reminderDeclarations,
+    ...calendarDeclarations,
+    ...recoveryDeclarations,
+  }).filter(([name]) => taskTables.has(name) || Object.hasOwn(recoveryDeclarations, name))
+);
+
 async function make(
   actor: string,
   checkpoint?: ReplicaCheckpoint,
@@ -70,11 +85,6 @@ async function make(
 ) {
   const db = new Database(filename);
   ensureMainSchema(db);
-  if (!db.prepare("SELECT 1 FROM replica_state LIMIT 1").get()) {
-    let pages = 0;
-    while (prepareLegacyPomodoroColumns(db, { source: "task-profile" }).hasMore)
-      if (++pages > 10000) throw new Error("任务资料的退役列准备没有推进");
-  }
   if (!checkpoint && !db.prepare("SELECT 1 FROM todo_item LIMIT 1").get()) {
     db.exec(`INSERT INTO todo_group(id,title,create_time,update_time)VALUES(10,'work',1,1);
     INSERT INTO todo_item(id,group_id,title,create_time,update_time)VALUES(20,10,'task',2,2);
@@ -96,12 +106,13 @@ async function make(
     ])
   );
   policies.todo_note_link = { scope: "local" };
+  policies.pomodoro_calendar_mapping = { scope: "projection" };
   for (const table of excluded) policies[table] = { scope: "local" };
   // 这里验证任务关系、状态与提醒；正文权威仍由单独的发布屏障接线，不能假装已覆盖。
   for (const [table, column] of [
     ["todo_item", "description_content_id"],
     ["calendar", "description_content_id"],
-    ["calendar_event", "detail_content_id"],
+    ["calendar_event_records", "detail_content_id"],
   ]) {
     const policy = policies[table];
     if (!policy) throw new Error("任务声明缺失");
@@ -119,7 +130,8 @@ async function make(
       policies,
       checkpoint,
       undefined,
-      standardReplicaCodecs
+      mainReplicaCodecs,
+      mainReplicaStoreOptions(policies, {})
     );
   } catch (error) {
     driver.close();
@@ -169,7 +181,7 @@ it("待办与日历声明连同正文目标可编译，但未完成的全库契�
     expect(
       reminder?.fields.some(
         field =>
-          field.reference?.variants?.event === "calendar_event" &&
+          field.reference?.variants?.event === "calendar_event_records" &&
           field.reference.variants.todo === "todo_item"
       )
     ).toBe(true);
@@ -185,20 +197,25 @@ it("两端首次创建同一任务的重复规则及同次完成槽位，按存�
     right = await make("z", left.store.checkpoint());
   for (const endpoint of [left, right]) {
     const task = id(endpoint.db, "todo_item", "task");
-    endpoint.store.write(db =>
-      db
-        .prepare(
-          "INSERT INTO todo_recurrence(todo_item_id,type,interval,start_date,create_time,update_time)VALUES(?,'daily',?,0,6,6)"
-        )
-        .run(task, endpoint === left ? 1 : 2)
-    );
-    endpoint.store.write(db =>
-      db
-        .prepare(
-          "INSERT INTO todo_recurrence_completion(recurrence_id,scheduled_date,completed_at,skipped,create_time)VALUES((SELECT id FROM todo_recurrence WHERE todo_item_id=?),7,?, ?,8)"
-        )
-        .run(task, endpoint === left ? 9 : null, endpoint === left ? 0 : 1)
-    );
+    const clock = vi.spyOn(Date, "now").mockReturnValue(6);
+    try {
+      const recurrence = TodoRecurrenceTable.createRecurrence(endpoint.db, {
+        todoItemId: task,
+        type: "daily",
+        interval: endpoint === left ? 1 : 2,
+        startDate: dateTime("1970-01-01"),
+      });
+      clock.mockReturnValue(9);
+      const input = {
+        recurrenceId: recurrence.id,
+        scheduledDate: dateTime("1970-01-01"),
+        originalOccurrence: true,
+      };
+      if (endpoint === left) TodoRecurrenceCompletionTable.completeRecurrence(endpoint.db, input);
+      else TodoRecurrenceCompletionTable.skipRecurrence(endpoint.db, input);
+    } finally {
+      clock.mockRestore();
+    }
   }
   await receive(left.store, right.store, true);
   await receive(right.store, left.store);
@@ -212,7 +229,7 @@ it("两端首次创建同一任务的重复规则及同次完成槽位，按存�
       endpoint.db
         .prepare("SELECT scheduled_date,completed_at,skipped FROM todo_recurrence_completion")
         .all()
-    ).toEqual([{ scheduled_date: 7, completed_at: null, skipped: 1 }]);
+    ).toEqual([{ scheduled_date: dateTime("1970-01-01"), completed_at: null, skipped: 1 }]);
     expect(endpoint.db.pragma("foreign_key_check")).toEqual([]);
   }
 });

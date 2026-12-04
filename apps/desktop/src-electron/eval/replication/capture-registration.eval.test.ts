@@ -4,7 +4,7 @@ import {
   mainReplicaStoreOptions,
   mainReplicaCaptureTables,
 } from "@tau/database-replication/main/storage";
-import { taskRecurrenceReplicaCodecs } from "@tau/database-replication/main/task-recurrence-projection";
+import { mainReplicaCodecs } from "@tau/database-replication/main/codecs";
 import learningDeclarations from "@tau/db-schema/schema/main/50_learning.replication.ts";
 import taskDeclarations from "@tau/db-schema/schema/main/51_task_assistant.replication.ts";
 import recoveryDeclarations from "@tau/db-schema/schema/main/57_recovery_records.replication.ts";
@@ -701,7 +701,7 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
         {
           configuration,
           policies,
-          codecs: taskRecurrenceReplicaCodecs,
+          codecs: mainReplicaCodecs,
           storeOptions: mainReplicaStoreOptions(policies, {}),
         },
         {

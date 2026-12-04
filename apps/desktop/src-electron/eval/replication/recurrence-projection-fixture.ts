@@ -16,7 +16,7 @@ import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
-import { taskRecurrenceReplicaCodecs } from "@tau/database-replication/main/task-recurrence-projection";
+import { mainReplicaCodecs } from "@tau/database-replication/main/codecs";
 import {
   amendSegments,
   independentSegments,
@@ -143,8 +143,8 @@ export async function recurrenceReplica(
       checkpoint,
       undefined,
       options.permissive
-        ? { ...taskRecurrenceReplicaCodecs, "task-recurrence@1": jsonValueReplicaCodec() }
-        : taskRecurrenceReplicaCodecs,
+        ? { ...mainReplicaCodecs, "task-recurrence@1": jsonValueReplicaCodec() }
+        : mainReplicaCodecs,
       options.permissive
         ? {}
         : {

@@ -702,7 +702,7 @@ class PomodoroModule {
 
   /**
    * 把一个专注阶段落库：写记录与日历事件。不足 5 分钟不落库返回 null。
-   * 落库失败时抛错并收组，不让循环在缺记录的情况下继续。
+   * 落库失败时保留本机阶段供重试，不在缺记录时进入下一阶段。
    */
   private saveFocusRecord(
     session: PomodoroSession,
@@ -710,10 +710,7 @@ class PomodoroModule {
     options: { notify?: boolean } = {}
   ): PomodoroSession | null {
     const db = this.getDatabase();
-    if (!db) {
-      this.endCycle();
-      throw new Error("Database not connected");
-    }
+    if (!db) throw new Error("Database not connected");
 
     const now = Date.now();
     const pauses = session.pauses.map(p => (p.end === undefined ? { ...p, end: now } : p));
@@ -727,36 +724,22 @@ class PomodoroModule {
     const FIVE_MINUTES_MS = 5 * 60 * 1000;
     if (focusMs < FIVE_MINUTES_MS) return null;
 
-    let savedSession: PomodoroSession;
-    try {
-      const { boundEventId, boundTodoId, boundTitle } = session;
-      savedSession = PomodoroSessionTable.insertCompletedSession(db, {
-        ...PomodoroSessionTable.refreshBinding(db, { boundEventId, boundTodoId, boundTitle }),
-        presetId: session.presetId,
-        startTime: session.startTime,
-        endTime: now,
-        expectedMs: session.expectedMs,
-        focusMs,
-        pauseTotalMs,
-        pauseCount: session.pauseCount,
-        pauses,
-        status,
-        cycleId: session.cycle?.cycleId,
-        cycleRound: session.cycle?.round,
-      });
-    } catch (error) {
-      this.endCycle();
-      throw error;
-    }
-
-    // 创建日历事件
-    try {
-      if (PomodoroSessionTable.writeCalendarEvents(db, savedSession.id).length > 0) {
-        broadcastScheduleChange(basename(db.name));
-      }
-    } catch (e) {
-      console.error("Failed to create calendar event:", e);
-    }
+    const { boundEventId, boundTodoId, boundTitle } = session;
+    const savedSession = PomodoroSessionTable.insertCompletedSession(db, {
+      ...PomodoroSessionTable.refreshBinding(db, { boundEventId, boundTodoId, boundTitle }),
+      presetId: session.presetId,
+      startTime: session.startTime,
+      endTime: now,
+      expectedMs: session.expectedMs,
+      focusMs,
+      pauseTotalMs,
+      pauseCount: session.pauseCount,
+      pauses,
+      status,
+      cycleId: session.cycle?.cycleId,
+      cycleRound: session.cycle?.round,
+    });
+    broadcastScheduleChange(basename(db.name));
 
     if (options.notify === false) return savedSession;
     // 会话结束回报经通知分流；发在模块层而非 tables 层（tables 拉进窗口模块图会成环）

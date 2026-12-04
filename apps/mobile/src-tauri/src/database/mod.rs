@@ -34,15 +34,13 @@ pub(crate) mod legacy_history_payload;
 mod operation_preparation;
 mod pdf_preparation;
 pub(crate) mod pdf_session_preparation;
-mod pomodoro_columns;
+pub(crate) mod recovery_rows;
 pub(crate) mod replica_bootstrap;
 pub(crate) mod replica_library;
 pub(crate) mod replica_library_bootstrap;
 pub(crate) mod replica_library_lock;
 pub(crate) mod replica_library_publication;
 pub(crate) mod replica_registration;
-pub use pomodoro_columns::{PomodoroColumnPreparationPage, PomodoroColumnPreparationPayload};
-pub(crate) mod recovery_rows;
 pub use operation_preparation::{
     OperationPreparationPage, OperationPreparationPayload, OperationPreparationProgress,
 };
@@ -829,24 +827,6 @@ pub fn prepare_operation_background_page(
     operation_preparation::prepare_background_page(
         &mut conn,
         payload.after_id.as_deref(),
-        payload.limit,
-        Some(&payload.expected_generation),
-    )
-}
-
-#[tauri::command]
-pub fn prepare_pomodoro_columns_page(
-    app: AppHandle,
-    payload: PomodoroColumnPreparationPayload,
-) -> Result<PomodoroColumnPreparationPage, String> {
-    let mut conn = schema::open_active_database(&app)?;
-    if conn.database_name() != payload.expected_database_name {
-        return Err("DATABASE_REPLACED: 资料库已切换".into());
-    }
-    schema::database_generation(&conn)?;
-    pomodoro_columns::prepare_page(
-        &mut conn,
-        &payload.source,
         payload.limit,
         Some(&payload.expected_generation),
     )

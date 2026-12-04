@@ -10,12 +10,6 @@ import { join, resolve } from "node:path";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { prepareLegacyPomodoroCalendars } from "@tau/database-replication/main/prepare-pomodoro-calendars";
-import { prepareLegacyPomodoroColumns } from "../../main/modules/database-replication/prepare-pomodoro-columns";
-import { restoreRetiredPomodoroRows } from "./pomodoro-columns-fixture";
-import { openRustReplicaPeer } from "./rust-peer-fixture";
-import { nativePeerRequest } from "../../main/modules/database-replication/native-endpoint";
-import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
-import type { PomodoroColumnPreparation } from "../../main/modules/database-replication/prepare-pomodoro-columns";
 import { quoteIdentifier } from "@tau/database-replication/catalog";
 import PomodoroSessionTable from "../../main/modules/tables/pomodoro-session";
 import CalendarEventTable from "../../main/modules/tables/calendar-event";
@@ -79,23 +73,26 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
       batches = 0,
       historicalCount = 0,
       historicalTitles = 0,
-      withNotes = 0,
-      retiredColumnPages = 0,
-      retiredColumnRecords = 0;
+      withNotes = 0;
     try {
       for (const table of [
         "calendar_event",
         "pomodoro_calendar_mapping",
         "pomodoro_sessions",
+        "pomodoro_presets",
         "contents",
       ])
         originalColumns[table] = (
           raw.prepare(`PRAGMA table_info(${quoteIdentifier(table)})`).all() as { name: string }[]
         ).map(column => column.name);
       original = Object.fromEntries(
-        ["calendar_event", "pomodoro_calendar_mapping", "pomodoro_sessions", "contents"].map(
-          table => [table, bytes(raw, table)]
-        )
+        [
+          "calendar_event",
+          "pomodoro_calendar_mapping",
+          "pomodoro_sessions",
+          "pomodoro_presets",
+          "contents",
+        ].map(table => [table, bytes(raw, table)])
       );
       if (!original.calendar_event.length) throw new Error("实际日程扫描为空");
       ensureMainSchema(raw);
@@ -136,67 +133,6 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
       ).toBe(0);
       for (const [table, originalRows] of Object.entries(original))
         expect(bytes(raw, table, originalColumns[table])).toEqual(originalRows);
-      const presetColumns = (
-        raw.prepare("PRAGMA table_info(pomodoro_presets)").all() as { name: string }[]
-      ).map(column => column.name);
-      const presets = bytes(raw, "pomodoro_presets", presetColumns);
-      const nativeDirectory = join(directory, "native-columns");
-      mkdirSync(nativeDirectory);
-      await raw.backup(join(nativeDirectory, "main.db"));
-      const native = await openRustReplicaPeer(nativeDirectory, MAIN_SQL);
-      let pages = 0;
-      try {
-        for (;;) {
-          const desktop = prepareLegacyPomodoroColumns(raw, { source: sourceChecksum });
-          const phone = (await nativePeerRequest(native.connection, {
-            command: "preparePomodoroColumns",
-            source: sourceChecksum,
-          })) as PomodoroColumnPreparation;
-          expect(phone).toEqual(desktop);
-          if (!desktop.hasMore) break;
-          if (++pages > 10000) throw new Error("退役列准备没有推进");
-        }
-      } finally {
-        await native.close();
-      }
-      const nativeCopy = new Database(join(nativeDirectory, "main.db"), {
-        readonly: true,
-        fileMustExist: true,
-      });
-      try {
-        const originalNative = restoreRetiredPomodoroRows(nativeCopy, sourceChecksum);
-        try {
-          expect(bytes(originalNative, "pomodoro_presets", presetColumns)).toEqual(presets);
-          expect(
-            bytes(originalNative, "pomodoro_sessions", originalColumns.pomodoro_sessions)
-          ).toEqual(original.pomodoro_sessions);
-        } finally {
-          originalNative.close();
-        }
-        const packets =
-          "SELECT p.record_id,p.part_index,hex(p.data) AS data FROM recovery_record_parts p JOIN recovery_records r ON r.id=p.record_id WHERE r.reason_code='retired-pomodoro-columns' ORDER BY p.record_id,p.part_index";
-        expect(nativeCopy.prepare(packets).all()).toEqual(raw.prepare(packets).all());
-        expect(nativeCopy.prepare("SELECT total_changes()").pluck().get()).toBe(0);
-      } finally {
-        nativeCopy.close();
-      }
-      const restored = restoreRetiredPomodoroRows(raw, sourceChecksum);
-      retiredColumnPages = pages + 1;
-      retiredColumnRecords = raw
-        .prepare(
-          "SELECT count(*) FROM recovery_records WHERE reason_code='retired-pomodoro-columns'"
-        )
-        .pluck()
-        .get() as number;
-      expect(retiredColumnRecords).toBe(presets.length + original.pomodoro_sessions.length);
-      try {
-        expect(bytes(restored, "pomodoro_presets", presetColumns)).toEqual(presets);
-        expect(bytes(restored, "pomodoro_sessions", originalColumns.pomodoro_sessions)).toEqual(
-          original.pomodoro_sessions
-        );
-      } finally {
-        restored.close();
-      }
     } finally {
       raw.close();
     }
@@ -212,14 +148,13 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
         }
       );
     expect(historicalView(right)).toEqual(historicalView(left));
-    const receivedOriginals = restoreRetiredPomodoroRows(right.db, sourceChecksum);
-    try {
-      expect(
-        bytes(receivedOriginals, "pomodoro_sessions", originalColumns.pomodoro_sessions)
-      ).toEqual(original.pomodoro_sessions);
-    } finally {
-      receivedOriginals.close();
-    }
+    const cycleView = (replica: CalendarRecordReplica) =>
+      replica.db
+        .prepare(
+          "SELECT p.name,p.mode,p.rounds,p.break_min,p.long_break_min,p.auto_advance,s.start_time,s.end_time,s.cycle_id,s.cycle_round FROM pomodoro_sessions s JOIN pomodoro_presets p ON p.id=s.preset_id ORDER BY s.start_time,s.end_time,p.name"
+        )
+        .all();
+    expect(cycleView(right)).toEqual(cycleView(left));
     const mapped = left.db
       .prepare(
         "SELECT calendar_event_id,pomodoro_session_id FROM pomodoro_calendar_mapping ORDER BY id LIMIT 1"
@@ -349,12 +284,7 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
           originalNotesRetained: true,
           durationEditedNoteSessions: notedSessions.length,
           durationEditsPreserveCanonicalSnapshots: true,
-          retiredColumnPreparation: {
-            desktopAndNativePacketsEqual: true,
-            pages: retiredColumnPages,
-            records: retiredColumnRecords,
-            receivedOriginalRowsRestored: true,
-          },
+          activeCycleFieldsRetained: true,
           scope:
             "Canonical calendar/session provenance and portable raw recovery packets; body references/contents remain local in this explicit profile, not whole-library activation.",
         },

@@ -254,7 +254,6 @@ pub fn run() {
             library_resources::plugin_library_resource,
             database::prepare_operation_page,
             database::prepare_operation_background_page,
-            database::prepare_pomodoro_columns_page,
             database::create_quick_card,
             database::database_generation,
             database::update_content,

@@ -76,6 +76,14 @@ it("正文投影跳过声明为空的日历正文地址，复合出生引用只�
       .prepare("SELECT content_id,content_created_at FROM doc_task_calendar_link")
       .get()
   ).toEqual({ content_id: 991n, content_created_at: -5n });
+  expect(() =>
+    store.write(db => db.exec("UPDATE doc_task_calendar_link SET series_id='series'"))
+  ).toThrow("系列与原发生日期不完整");
+  expect(() =>
+    store.write(db =>
+      db.exec("UPDATE doc_task_calendar_link SET series_id='series',occurrence_date='2026-02-30'")
+    )
+  ).toThrow("原发生日期无效");
 });
 
 const owned: (() => void)[] = [];

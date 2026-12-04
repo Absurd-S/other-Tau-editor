@@ -200,39 +200,44 @@ class PomodoroSessionTable {
       cycleRound?: number;
     } & PomodoroBinding
   ): PomodoroSession {
-    const now = Date.now();
+    return db
+      .transaction(() => {
+        const now = Date.now();
 
-    // 直接插入完成的 session
-    db.prepare(
-      `INSERT INTO pomodoro_sessions (preset_id, start_time, end_time, expected_ms, focus_ms, pause_total_ms, pause_count, pauses, status, create_time, update_time, bound_event_id, bound_todo_id, bound_title, cycle_id, cycle_round)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      session.presetId,
-      session.startTime,
-      session.endTime,
-      session.expectedMs ?? null,
-      session.focusMs,
-      session.pauseTotalMs,
-      session.pauseCount,
-      JSON.stringify(session.pauses),
-      session.status,
-      now,
-      now,
-      session.boundEventId ?? null,
-      session.boundTodoId ?? null,
-      session.boundTitle ?? null,
-      session.cycleId ?? null,
-      session.cycleRound ?? null
-    );
+        // 直接插入完成的 session
+        db.prepare(
+          `INSERT INTO pomodoro_sessions (preset_id, start_time, end_time, expected_ms, focus_ms, pause_total_ms, pause_count, pauses, status, create_time, update_time, bound_event_id, bound_todo_id, bound_title, cycle_id, cycle_round)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          session.presetId,
+          session.startTime,
+          session.endTime,
+          session.expectedMs ?? null,
+          session.focusMs,
+          session.pauseTotalMs,
+          session.pauseCount,
+          JSON.stringify(session.pauses),
+          session.status,
+          now,
+          now,
+          session.boundEventId ?? null,
+          session.boundTodoId ?? null,
+          session.boundTitle ?? null,
+          session.cycleId ?? null,
+          session.cycleRound ?? null
+        );
 
-    const inserted = db.prepare(`SELECT last_insert_rowid() as id`).get() as {
-      id: number | bigint;
-    };
-    const id = Number(inserted.id);
+        const inserted = db.prepare(`SELECT last_insert_rowid() as id`).get() as {
+          id: number | bigint;
+        };
+        const id = Number(inserted.id);
 
-    const res = this.getById(db, id);
-    if (!res) throw new Error("failed to fetch inserted pomodoro session");
-    return res;
+        const res = this.getById(db, id);
+        if (!res) throw new Error("failed to fetch inserted pomodoro session");
+        this.writeCalendarEvents(db, id);
+        return res;
+      })
+      .immediate();
   }
 
   static getById(db: Database.Database, id: number): PomodoroSession | null {

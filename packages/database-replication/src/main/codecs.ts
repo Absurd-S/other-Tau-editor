@@ -1,0 +1,147 @@
+import { jsonValueReplicaCodec, standardReplicaCodecs } from "@tau/collaboration/replication";
+import { readTaskRecurrenceRule } from "@tau/shared/task-assistant";
+import {
+  canonicalJson,
+  sqlValue,
+  type ReplicaValueCodec,
+  type ReplicaCodecs,
+} from "@tau/db-schema/replication";
+
+function validateScheduleDate(value: unknown) {
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
+    !Number.isFinite(Date.parse(value)) ||
+    new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) !== value
+  )
+    throw new Error("日程原发生日期无效");
+}
+const scheduleDateRegister = jsonValueReplicaCodec(validateScheduleDate);
+const documentTaskAddress = jsonValueReplicaCodec(value => {
+  if (typeof value !== "string" || !value || value.includes("\0"))
+    throw new Error("正文任务地址无效");
+});
+const taskScheduleCodec: ReplicaValueCodec = {
+  fromSql(values, previous, context) {
+    if (values.length !== 1 || values[0]?.kind !== "text")
+      throw new Error("日程原发生日期要求文本");
+    return scheduleDateRegister.fromSql(
+      [sqlValue(JSON.stringify(values[0].value))],
+      previous,
+      context
+    );
+  },
+  toSql(value) {
+    const stored = scheduleDateRegister.toSql(value)[0];
+    if (stored?.kind !== "text") throw new Error("日程原发生日期编码无效");
+    return [sqlValue(JSON.parse(stored.value))];
+  },
+  merge: scheduleDateRegister.merge,
+  rowValidation: {
+    reads: ["calendar_event_records", "todo_recurrence_history", "todo_item"],
+    cacheable: true,
+    validate(row, read) {
+      const event =
+        row.calendar_event_id && read("calendar_event_records", [row.calendar_event_id]);
+      const history = row.series_id && read("todo_recurrence_history", [row.series_id]);
+      const owner = history?.todo_item_id && read("todo_item", [history.todo_item_id]);
+      if (
+        !event ||
+        !history ||
+        !owner ||
+        canonicalJson(event.todo_item_id) !== canonicalJson(history.todo_item_id) ||
+        canonicalJson(owner.create_time) !== canonicalJson(history.todo_created_at)
+      )
+        throw new Error("日程发生身份与待办出生不符，原输入保留");
+      if (
+        row.occurrence_date?.kind !== "text" ||
+        history.effective_date?.kind !== "text" ||
+        row.occurrence_date.value < history.effective_date.value ||
+        history.rule_json?.kind !== "text" ||
+        !readTaskRecurrenceRule(JSON.parse(history.rule_json.value))
+      )
+        throw new Error("日程发生身份没有可用的原规则，原输入保留");
+    },
+  },
+};
+
+export const mainReplicaCodecs: ReplicaCodecs = {
+  ...standardReplicaCodecs,
+  "task-schedule@1": taskScheduleCodec,
+  "pomodoro-history@1": {
+    ...standardReplicaCodecs["pomodoro-plan@1"],
+    rowValidation: {
+      reads: [],
+      cacheable: true,
+      validate(row) {
+        const start = row.start_time,
+          end = row.end_time,
+          status = row.status,
+          pauses = row.pauses;
+        if (
+          start?.kind !== "integer" ||
+          end?.kind !== "integer" ||
+          BigInt(end.value) < BigInt(start.value) ||
+          status?.kind !== "text" ||
+          !["completed", "stopped"].includes(status.value) ||
+          pauses?.kind !== "text"
+        )
+          throw new Error("番茄钟同步只接纳已结束历史，本机执行权不进入接收");
+        const spans: unknown = JSON.parse(pauses.value);
+        if (!Array.isArray(spans)) throw new Error("番茄钟暂停历史无效，原输入保留");
+        for (const span of spans) {
+          if (
+            !span ||
+            typeof span !== "object" ||
+            !Number.isSafeInteger(span.start) ||
+            !Number.isSafeInteger(span.end) ||
+            span.end < span.start
+          )
+            throw new Error("番茄钟暂停历史无效，原输入保留");
+        }
+      },
+    },
+  },
+  "document-task-link@1": {
+    fromSql(values, previous, context) {
+      if (values.length !== 1 || values[0]?.kind !== "text")
+        throw new Error("正文任务地址要求文本");
+      return documentTaskAddress.fromSql(
+        [sqlValue(JSON.stringify(values[0].value))],
+        previous,
+        context
+      );
+    },
+    toSql(value) {
+      const stored = documentTaskAddress.toSql(value)[0];
+      if (stored?.kind !== "text") throw new Error("正文任务地址编码无效");
+      return [sqlValue(JSON.parse(stored.value))];
+    },
+    merge: documentTaskAddress.merge,
+    rowValidation: {
+      reads: ["calendar_event_records"],
+      cacheable: true,
+      validate(row, read) {
+        const event =
+          row.calendar_event_id && read("calendar_event_records", [row.calendar_event_id]);
+        if (!event || event.todo_item_id?.kind !== "null")
+          throw new Error("正文任务日程不能串绑独立待办");
+        const series = row.series_id,
+          date = row.occurrence_date;
+        if (
+          (series?.kind === "null") !== (date?.kind === "null") ||
+          (series?.kind !== "null" &&
+            (series?.kind !== "text" ||
+              !series.value ||
+              date?.kind !== "text" ||
+              !/^\d{4}-\d{2}-\d{2}$/.test(date.value)))
+        )
+          throw new Error("正文任务系列与原发生日期不完整，原输入保留");
+        if (date?.kind === "text") validateScheduleDate(date.value);
+      },
+    },
+  },
+  "task-recurrence@1": jsonValueReplicaCodec(value => {
+    readTaskRecurrenceRule(value);
+  }),
+};

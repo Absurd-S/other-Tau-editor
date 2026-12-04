@@ -39,6 +39,7 @@ vi.mock("@/commands/pomodoro", () => ({
   resumePomodoroSession: mocks.resume,
   getActivePomodoroSession: () => Promise.resolve(null),
   summaryPomodoroTotal: () => Promise.resolve({ count: mocks.sessions.length, focusMs: 0 }),
+  summaryPomodoroByTodo: () => Promise.resolve({ count: 0, focusMs: 0 }),
   getBackgroundSound: () => Promise.resolve({ backgroundSound: null, backgroundVolume: 50 }),
   setBackgroundSound: vi.fn(),
   createPomodoroPreset: vi.fn(),

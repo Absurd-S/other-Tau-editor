@@ -360,11 +360,16 @@ export default {
     },
   },
   calendar_event: { policy: { scope: "projection" } },
-  pomodoro_presets: { policy: { atomicGroups: [["mode", "duration_min"]] } },
-  pomodoro_sessions: {
-    pending: ["历史日程快照、运行中执行权、全部生产者及旧引用尚未完成装配"],
+  pomodoro_presets: {
     policy: {
-      codecs: { calendar_plan: "pomodoro-plan@1" },
+      atomicGroups: [
+        ["mode", "duration_min", "rounds", "break_min", "long_break_min", "auto_advance"],
+      ],
+    },
+  },
+  pomodoro_sessions: {
+    policy: {
+      codecs: { calendar_plan: "pomodoro-history@1" },
       jsonReferences: {
         calendar_plan: [
           {
@@ -384,8 +389,14 @@ export default {
           columns: ["bound_event_id"],
           targetTable: "calendar_event_records",
           targetColumns: ["id"],
+          required: false,
         },
-        { columns: ["bound_todo_id"], targetTable: "todo_item", targetColumns: ["id"] },
+        {
+          columns: ["bound_todo_id"],
+          targetTable: "todo_item",
+          targetColumns: ["id"],
+          required: false,
+        },
       ],
       atomicGroups: [
         [
@@ -400,11 +411,11 @@ export default {
           "calendar_plan",
         ],
         ["bound_event_id", "bound_todo_id", "bound_title"],
+        ["cycle_id", "cycle_round"],
       ],
     },
   },
   pomodoro_calendar_mapping: {
-    pending: ["历史日程来源证明、完整生命周期与两端原生写入口尚未统一"],
     policy: {
       unique: [["calendar_event_id"]],
       identity: "keyed",

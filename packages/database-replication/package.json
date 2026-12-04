@@ -60,6 +60,7 @@
     "./main/prepare-pomodoro-calendars": "./src/main/prepare-pomodoro-calendars.ts",
     "./main/prepare-calendar-records": "./src/main/prepare-calendar-records.ts",
     "./main/preparation": "./src/main/preparation.ts",
+    "./main/codecs": "./src/main/codecs.ts",
     "./main/storage": "./src/main/storage.ts",
     "./main/operation-count-projection": "./src/main/operation-count-projection.ts",
     "./main/registration": "./src/main/registration.ts",

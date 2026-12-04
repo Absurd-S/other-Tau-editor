@@ -408,10 +408,9 @@ it.each([false, true])(
     ).toEqual([retained]);
     expect(
       replica.db
-        .prepare("SELECT ref_count FROM contents WHERE id=?")
-        .pluck()
+        .prepare("SELECT content,ref_count FROM contents WHERE id=?")
         .get(hidden ? 501 : 500)
-    ).toBeUndefined();
+    ).toEqual({ content: "[]", ref_count: 0 });
     const session = replica.db
       .prepare("SELECT calendar_plan FROM pomodoro_sessions WHERE id=1")
       .get() as { calendar_plan: string | null };
