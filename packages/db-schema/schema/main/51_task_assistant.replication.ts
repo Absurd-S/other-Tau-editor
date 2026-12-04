@@ -3,9 +3,6 @@ import type { MainReplicationDeclarations } from "../../main-replication";
 export default {
   task_assistant_content_pin: {
     policy: { scope: "local" },
-    pending: [
-      "本机撤销材料保留须纳入完整正文持有投影和回收边界，不能按另一设备的本机pin推断已保全",
-    ],
   },
   task_assistant_operation: {
     pending: [

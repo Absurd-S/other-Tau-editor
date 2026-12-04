@@ -912,3 +912,35 @@ it("对话记录：长按弹出重命名与删除，重命名记 titleDirty", as
     vi.useRealTimers();
   }
 });
+
+it("收到并发分支后可切换回答，草稿和本机模型保持，运行中禁用分支切换", async () => {
+  setting = makeSetting(true);
+  setActiveDatabase("data.db");
+  const branches = [
+    { id: "left", title: "当前回答", active: true },
+    { id: "right", title: "另一端回答", active: false },
+  ];
+  service.sessions.get.mockResolvedValue({
+    ...session("branches", [assistantText("当前回答")]),
+    branches,
+  });
+  mount();
+  await open("aiChat", { sessionId: "branches" });
+  await waitFor(() => !!pressable(workspaceT("chat.branches")));
+  const model = useChatStore.getState().chats.branches.model;
+  type("未发送的输入");
+  await click(pressable(workspaceT("chat.branches")));
+  service.sessions.get.mockResolvedValue({
+    ...session("branches", [assistantText("另一端回答")]),
+    revision: "r2",
+    branches: branches.map(branch => ({ ...branch, active: branch.id === "right" })),
+  });
+  await click(pressable("另一端回答", document.body));
+  await waitFor(() => useChatStore.getState().chats.branches.revision === "r2");
+  expect(text()).toContain("另一端回答");
+  expect(activePage().querySelector("textarea")?.value).toBe("未发送的输入");
+  expect(useChatStore.getState().chats.branches.model).toBe(model);
+  expect(service.runs.start).not.toHaveBeenCalled();
+  act(() => useChatStore.getState().patch("branches", { runId: "active-run" }));
+  expect((pressable(workspaceT("chat.branches")) as HTMLButtonElement).disabled).toBe(true);
+});

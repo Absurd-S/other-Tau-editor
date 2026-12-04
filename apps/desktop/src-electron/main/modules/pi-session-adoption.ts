@@ -3,6 +3,9 @@ import { basename, dirname, resolve, join } from "node:path";
 import { AgentProtocolError } from "@tau/plugins/agent-protocol";
 import type { PiSessionView } from "./pi-session-port";
 import ChatSessionTable from "./tables/chat-session";
+import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.replication";
+
+const appScopes = ["main-chat", ...Object.keys(chatSessionOwnerTables)];
 import { canonicalSessionPath } from "./pi-session-access";
 import { piEntriesToDesktopMessages } from "./pi-session-transcript";
 import { transcriptOf } from "./pi-session-host-core";
@@ -60,16 +63,14 @@ export function describePiSessionCatalog(
   };
 }
 
-function requireMediaCatalog(
-  row: ReturnType<typeof ChatSessionTable.getById>,
-  expectedScope?: string
-) {
+function requireCatalog(row: ReturnType<typeof ChatSessionTable.getById>, expectedScope?: string) {
   if (
     !row ||
-    !["pdf-chat", "audio-note-chat", "video-note-chat"].includes(row.scope) ||
-    (expectedScope && expectedScope !== `${row.scope}:${row.domainRef}`)
+    !appScopes.includes(row.scope) ||
+    (expectedScope &&
+      expectedScope !== (row.domainRef === null ? row.scope : `${row.scope}:${row.domainRef}`))
   )
-    throw new AgentProtocolError("SESSION_CATALOG_CHANGED", "PDF 对话目录已删除或改绑，原输入保留");
+    throw new AgentProtocolError("SESSION_CATALOG_CHANGED", "对话目录已删除或改绑，原输入保留");
   return row;
 }
 
@@ -81,14 +82,9 @@ export function assertPiSessionCatalogWritable(
   const row = session.sessionFile
     ? describePiSessionCatalog(database, session.sessionId, session.sessionFile).catalog
     : ChatSessionTable.getById(database, session.sessionId);
-  if (
-    !["pdf-chat", "audio-note-chat", "video-note-chat"].includes(
-      row?.scope ?? expectedScope?.split(":")[0] ?? ""
-    )
-  )
-    return;
-  const pdf = requireMediaCatalog(row, expectedScope);
-  ChatSessionTable.assertMediaOwner(database, pdf.scope, pdf.domainRef);
+  if (!appScopes.includes(row?.scope ?? expectedScope?.split(":")[0] ?? "")) return;
+  const current = requireCatalog(row, expectedScope);
+  ChatSessionTable.assertMediaOwner(database, current.scope, current.domainRef);
 }
 
 /** Adopt a native file into its owning library without changing any other conversation. */
@@ -115,12 +111,8 @@ export function adoptPiSessionCatalog(
       file,
       header.parentSession
     );
-    if (
-      ["pdf-chat", "audio-note-chat", "video-note-chat"].includes(
-        expectedScope?.split(":")[0] ?? ""
-      )
-    )
-      requireMediaCatalog(descriptor.catalog, expectedScope);
+    if (Object.keys(chatSessionOwnerTables).includes(expectedScope?.split(":")[0] ?? ""))
+      requireCatalog(descriptor.catalog, expectedScope);
     const existing = descriptor.catalog;
     if (existing) {
       if (existing.cwd === cwd && existing.messageCount === messageCount) return existing;

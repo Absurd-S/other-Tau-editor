@@ -82,6 +82,44 @@ const userText = (content: unknown) =>
           .join("")
       : "";
 
+export interface SessionBranchOption {
+  id: string;
+  title: string;
+  active: boolean;
+}
+
+/** 分支由消息后代决定，游标和状态记录不生成虚假的新分支。 */
+export function getSessionBranches(
+  document: Pick<SessionDocument, "entries">
+): SessionBranchOption[] {
+  const byId = new Map(document.entries.map(entry => [entry.id, entry]));
+  const messages = document.entries.filter(
+    entry => entry.type === "message" && entry.message?.role !== "system"
+  );
+  const ancestors = new Set<string>();
+  const visited = new Set<string>();
+  for (const message of messages) {
+    let id = message.parentId;
+    while (id !== null && !visited.has(id)) {
+      visited.add(id);
+      const parent = byId.get(id);
+      if (!parent) throw new AiError("AI_SESSION_INVALID", "会话分支父节点缺失");
+      if (parent.type === "message") ancestors.add(parent.id);
+      id = parent.parentId;
+    }
+  }
+  const active = new Set(getSessionBranch(document).map(entry => entry.id));
+  return messages
+    .filter(entry => !ancestors.has(entry.id))
+    .map(entry => ({
+      id: entry.id,
+      title: userText(entry.type === "message" ? entry.message?.content : "")
+        .trim()
+        .slice(0, 120),
+      active: active.has(entry.id),
+    }));
+}
+
 /** 完整展示路径保留压缩前消息，只应用当前分支的最后一次内容修改。 */
 export function getSessionTranscript(
   document: Pick<SessionDocument, "entries">,

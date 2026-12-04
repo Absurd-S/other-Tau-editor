@@ -36,6 +36,8 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
   beforeEach(() => {
     db = new Database(":memory:");
     db.exec(`
+      CREATE TABLE video_notes(id INTEGER PRIMARY KEY);
+      INSERT INTO video_notes VALUES(42);
       CREATE TABLE pdfs(id INTEGER PRIMARY KEY);
       INSERT INTO pdfs VALUES(7),(8);
       CREATE TABLE chat_session_records(id TEXT PRIMARY KEY,session_id TEXT,material TEXT);
@@ -126,7 +128,7 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
     const original = create(parent.sessionId, {
       sessionFile: basename(parent.sessionFile),
       scope: "video-note-chat",
-      domainRef: "video-target",
+      domainRef: "42",
     });
     const child = native("child-native", parent.sessionManager.getCwd(), parent.sessionFile);
     expect(adoptPiSessionCatalog(db, "target", child).row).toMatchObject({
@@ -173,6 +175,18 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
     expect(ChatSessionTable.getById(db, child.sessionId)).toBeNull();
   });
 
+  it("普通聊天目录被其他设备删除后拒绝活动SDK继续追加，原文件保持", () => {
+    const session = native("main-admission");
+    create(session.sessionId, { sessionFile: basename(session.sessionFile) });
+    expect(() => assertPiSessionCatalogWritable(db, session, "main-chat")).not.toThrow();
+    const bytes = readFileSync(session.sessionFile);
+    db.prepare("DELETE FROM chat_session WHERE id=?").run(session.sessionId);
+    expect(() => assertPiSessionCatalogWritable(db, session, "main-chat")).toThrow(
+      "目录已删除或改绑"
+    );
+    expect(readFileSync(session.sessionFile)).toEqual(bytes);
+  });
+
   it("拥有者或目录删除后拒绝PDF新输入，旧目录接管仍保留元数据", () => {
     const session = native("pdf-admission");
     create(session.sessionId, {
@@ -183,7 +197,9 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
     });
     expect(() => assertPiSessionCatalogWritable(db, session, "pdf-chat:7")).not.toThrow();
     db.prepare("DELETE FROM pdfs WHERE id=7").run();
-    expect(() => assertPiSessionCatalogWritable(db, session, "pdf-chat:7")).toThrow("PDF 已删除");
+    expect(() => assertPiSessionCatalogWritable(db, session, "pdf-chat:7")).toThrow(
+      "拥有者已删除或不存在"
+    );
     expect(adoptPiSessionCatalog(db, "target", session).row.title).toBe("保留标题");
     db.prepare("DELETE FROM chat_session WHERE id=?").run(session.sessionId);
     expect(() => assertPiSessionCatalogWritable(db, session, "pdf-chat:7")).toThrow("目录已删除");

@@ -128,5 +128,6 @@
   "history.questions_one": "{{number}} question",
   "history.questions_other": "{{number}} questions",
   "history.fromNote_one": "From notes · {{number}} question",
-  "history.fromNote_other": "From notes · {{number}} questions"
+  "history.fromNote_other": "From notes · {{number}} questions",
+  "chat.branches": "Conversation branches"
 }

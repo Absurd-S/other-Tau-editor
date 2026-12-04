@@ -519,6 +519,37 @@ it.each(["native", "wasm"] as const)(
     const rootAdded = Object.keys(rootCaptured).filter(id => !Object.hasOwn(rootLog, id));
     expect(rootAdded.map(id => rootCaptured[id].nativeId)).toEqual([rootId]);
     expect(rootCaptured[rootAdded[0]].parent).toBeNull();
+    const body = left.write(
+      db =>
+        db.prepare("INSERT INTO contents(create_time,update_time,content)VALUES(701,1,'[]')").run()
+          .lastInsertRowid
+    );
+    const unrelated = right.write(
+      db =>
+        db.prepare("INSERT INTO contents(create_time,update_time,content)VALUES(702,1,'[]')").run()
+          .lastInsertRowid
+    );
+    expect(body).toBe(unrelated);
+    left.write(db => {
+      db.prepare(
+        "INSERT INTO chat_session(id,scope,domain_ref,session_file,create_time,update_time)VALUES('nearby','content-chat',?,'nearby.jsonl',1,1)"
+      ).run(`content:${body}`);
+      db.exec(
+        "INSERT INTO chat_session(id,scope,session_file,create_time,update_time)VALUES('ordinary','main-chat','ordinary.jsonl',1,1)"
+      );
+    });
+    await exchange(left, right, true);
+    await exchange(right, left, true);
+    const nearby = right.driver.db
+      .prepare(
+        "SELECT s.domain_ref,c.create_time FROM chat_session s JOIN contents c ON s.domain_ref='content:'||CAST(c.id AS TEXT) WHERE s.id='nearby'"
+      )
+      .get() as { domain_ref: string; create_time: bigint };
+    expect(nearby.create_time).toBe(701n);
+    expect(nearby.domain_ref).not.toBe(`content:${unrelated}`);
+    expect(
+      right.driver.db.prepare("SELECT scope,domain_ref FROM chat_session WHERE id='ordinary'").get()
+    ).toEqual({ scope: "main-chat", domain_ref: null });
   }
 );
 it("内联笔记并发新增不互相覆盖，同条笔记的正文与契约共同竞争，附件按声明持有", async () => {

@@ -23,6 +23,7 @@ import {
   createSessionFile,
   parseSessionFile,
   projectSessionMessages,
+  getSessionBranches,
   type SessionEdit,
 } from "@tau/ai/session";
 import { AiToolRegistry, type AiToolRegistrationSpec, type AiToolSnapshot } from "@tau/ai/tools";
@@ -64,6 +65,7 @@ export interface MobileAiSessionSnapshot extends AiStoredSession {
   messages: ReturnType<typeof projectSessionMessages>;
   leafId: string | null;
   formatVersion: number;
+  branches: ReturnType<typeof getSessionBranches>;
 }
 
 export interface MobileAiOptions {
@@ -581,6 +583,7 @@ export class MobileAiService {
       messages: projectSessionMessages(stored.document),
       leafId: stored.document.entries.at(-1)?.id ?? null,
       formatVersion: stored.document.header.version,
+      branches: getSessionBranches(stored.document),
     };
   }
 

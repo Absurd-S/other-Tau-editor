@@ -158,7 +158,7 @@ async function prepareMediaSessionLogs(
         }
         const current = db
           .prepare(
-            "SELECT CAST(session_file AS BLOB) FROM chat_session WHERE id=? AND scope IN ('pdf-chat','audio-note-chat','video-note-chat') AND (? OR ((scope='pdf-chat' AND EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=chat_session.domain_ref)) OR (scope='audio-note-chat' AND EXISTS(SELECT 1 FROM audio_note_sources WHERE CAST(audio_note_sources.id AS TEXT)=chat_session.domain_ref)) OR (scope='video-note-chat' AND EXISTS(SELECT 1 FROM video_notes WHERE CAST(video_notes.id AS TEXT)=chat_session.domain_ref))))"
+            "SELECT CAST(session_file AS BLOB) FROM chat_session WHERE id=? AND scope IN ('pdf-chat','audio-note-chat','video-note-chat','main-chat','vibe-learning-chat','content-chat') AND (? OR ((scope='main-chat' AND chat_session.domain_ref IS NULL) OR (scope='content-chat' AND EXISTS(SELECT 1 FROM contents WHERE 'content:'||CAST(contents.id AS TEXT)=chat_session.domain_ref)) OR (scope='vibe-learning-chat' AND EXISTS(SELECT 1 FROM vibe_learning_project WHERE CAST(vibe_learning_project.id AS TEXT)=chat_session.domain_ref)) OR (scope='pdf-chat' AND EXISTS(SELECT 1 FROM pdfs WHERE CAST(pdfs.id AS TEXT)=chat_session.domain_ref)) OR (scope='audio-note-chat' AND EXISTS(SELECT 1 FROM audio_note_sources WHERE CAST(audio_note_sources.id AS TEXT)=chat_session.domain_ref)) OR (scope='video-note-chat' AND EXISTS(SELECT 1 FROM video_notes WHERE CAST(video_notes.id AS TEXT)=chat_session.domain_ref))))"
           )
           .pluck()
           .get(id, historical ? 1 : 0);
@@ -284,7 +284,7 @@ export async function receiveMediaSessionLogs(
     throw new Error("PDF会话接收需要原持久连接且不能持有业务写锁");
   const rows = db
     .prepare(
-      "SELECT id,session_file,cwd FROM chat_session WHERE scope IN ('pdf-chat','audio-note-chat','video-note-chat') ORDER BY id"
+      "SELECT id,session_file,cwd FROM chat_session WHERE scope IN ('pdf-chat','audio-note-chat','video-note-chat','main-chat','vibe-learning-chat','content-chat') ORDER BY id"
     )
     .all() as {
     id: string;
@@ -331,7 +331,7 @@ export async function receiveMediaSessionLogs(
       scope();
       const current = db
         .prepare(
-          "SELECT session_file,cwd FROM chat_session WHERE id=? AND scope IN ('pdf-chat','audio-note-chat','video-note-chat')"
+          "SELECT session_file,cwd FROM chat_session WHERE id=? AND scope IN ('pdf-chat','audio-note-chat','video-note-chat','main-chat','vibe-learning-chat','content-chat')"
         )
         .get(row.id) as { session_file: string; cwd: string } | undefined;
       if (current?.session_file !== row.session_file || current.cwd !== row.cwd)

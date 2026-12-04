@@ -1793,3 +1793,39 @@ it("正式洞见生产者跨端重映射目标与忽略身份，独立处理合�
     });
   }
 });
+
+it("助理本机撤销持有进入共同正文投影，其他设备不取得执行权且最后释放保全正文历史", async () => {
+  const path = pathFor("assistant-pins"),
+    relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const { pinSnapshot, releasePins } = await import("../../main/modules/task-assistant/snapshots");
+  const left = await peer(path, "left", provider);
+  const file = join(left.directory, "resources", "pin.png");
+  writeFileSync(file, Buffer.from([137, 80, 78, 71, 0, 1]));
+  const body = await create(left, file);
+  await prepareAndClose(left, body.contentId);
+  const right = await peer(path, "right", provider, left.store.checkpoint());
+  const source = stored(left, body.contentId);
+  if (!source) throw new Error("撤销原正文缺失");
+  left.db.transaction(() => {
+    pinSnapshot(left.db, "local-undo", { todo_item: [{ description_content_id: body.contentId }] });
+    left.db.prepare("DELETE FROM cards WHERE id=?").run(body.id);
+  })();
+  left.store.reconcile();
+  expect(ContentTable.getContentById(left.db, body.contentId)?.refCount).toBe(1);
+  for (const side of [left, right]) await side.sync.start();
+  for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  const remoteId = localContent(right, source.documentId);
+  expect(right.db.prepare("SELECT * FROM task_assistant_content_pin").all()).toEqual([]);
+  expect(ContentTable.getContentById(right.db, remoteId)?.refCount).toBe(0);
+  expect(stored(right, remoteId).content).toEqual(source.content);
+  expect(left.store.logicalRows().some(row => row.ref.table === "task_assistant_content_pin")).toBe(
+    false
+  );
+  left.db.transaction(() => releasePins(left.db, "local-undo"))();
+  left.store.reconcile();
+  expect(left.db.prepare("SELECT * FROM task_assistant_content_pin").all()).toEqual([]);
+  expect(ContentTable.getContentById(left.db, body.contentId)?.refCount).toBe(0);
+  expect(stored(left, body.contentId).content).toEqual(source.content);
+});

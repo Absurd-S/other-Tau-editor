@@ -126,5 +126,6 @@
   "thinking.xhigh.description": "长程推演，适合复杂代理任务",
   "thinking.max.label": "极尽推演",
   "thinking.max.short": "极尽",
-  "thinking.max.description": "使用模型允许的最高推理强度"
+  "thinking.max.description": "使用模型允许的最高推理强度",
+  "chat.branches": "对话分支"
 }

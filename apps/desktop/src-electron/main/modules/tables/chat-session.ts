@@ -19,6 +19,7 @@ import type {
 } from "@/types/chat-session";
 import { canonicalJson, sqlValue } from "@tau/db-schema/replication";
 import { prepareReplicaMediaSessionRemoval } from "../content-runtime/file-source-input";
+import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.replication";
 import { asynchronousDatabaseCommand } from "../database-command";
 import type { NativeScalar } from "../database-replication/driver";
 
@@ -135,11 +136,12 @@ export default class ChatSessionTable {
   }
 
   static assertMediaOwner(db: Database.Database, scope: string, domainRef: string | null) {
+    const table = chatSessionOwnerTables[scope as keyof typeof chatSessionOwnerTables];
     if (
-      ["pdf-chat", "audio-note-chat", "video-note-chat"].includes(scope) &&
+      table &&
       !db
         .prepare(
-          `SELECT 1 FROM ${scope === "pdf-chat" ? "pdfs" : scope === "audio-note-chat" ? "audio_note_sources" : "video_notes"} WHERE CAST(id AS TEXT)=?`
+          `SELECT 1 FROM ${table} WHERE ${scope === "content-chat" ? "'content:'||" : ""}CAST(id AS TEXT)=?`
         )
         .get(domainRef)
     )
@@ -244,7 +246,7 @@ export default class ChatSessionTable {
   static async remove(db: Database.Database, id: string): Promise<void> {
     if (db.inTransaction) throw new Error("会话删除准备不能持有业务事务");
     const row = this.getById(db, id);
-    if (row?.scope === "pdf-chat") {
+    if (row && (replicaDatabaseProfile(db) || row.scope === "pdf-chat")) {
       await this.removePreparedMediaRows(
         db,
         () =>
@@ -296,7 +298,14 @@ export default class ChatSessionTable {
     if (
       initial.some(
         row =>
-          !["pdf-chat", "audio-note-chat", "video-note-chat"].includes(String(row.scope)) ||
+          ![
+            "main-chat",
+            "content-chat",
+            "vibe-learning-chat",
+            "pdf-chat",
+            "audio-note-chat",
+            "video-note-chat",
+          ].includes(String(row.scope)) ||
           typeof row.id !== "string" ||
           typeof row.session_file !== "string"
       )

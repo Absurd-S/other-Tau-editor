@@ -7,7 +7,15 @@ import Database from "better-sqlite3";
 import * as Y from "yjs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFileSync, writeFileSync, mkdirSync, renameSync, readdirSync, rmSync } from "node:fs";
+import {
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+  renameSync,
+  readdirSync,
+  rmSync,
+  existsSync,
+} from "node:fs";
 import { parseSessionFile, projectSessionMessages } from "@tau/ai/session";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -40,6 +48,7 @@ import { ReplicaRegistrations } from "@tau/database-replication/registration";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { projectSessionLog } from "@tau/database-replication/main/session-log";
 import { readSessionLog } from "@tau/collaboration/replication";
 import {
   compileReplicationProfile,
@@ -1010,6 +1019,99 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         expect(
           current.prepare("SELECT * FROM replica_capture_parts ORDER BY batch_id,part").all()
         ).toEqual(archiveQueue);
+        const main = await port.request<{ revision: string; row: { sessionFile: string } }>({
+          action: "aiSession",
+          method: "create",
+          input: {
+            id: "ordinary-main",
+            scope: "main-chat",
+            header: {
+              type: "session",
+              version: 3,
+              id: "ordinary-main",
+              cwd: "",
+              timestamp: "2026-12-04T00:00:00Z",
+            },
+          },
+        });
+        await port.request({
+          action: "aiSession",
+          method: "commit",
+          input: {
+            sessionId: "ordinary-main",
+            operationId: "ordinary-input",
+            expectedRevision: main.revision,
+            entries: [
+              {
+                type: "message",
+                id: "ordinary-message",
+                parentId: null,
+                timestamp: "2026-12-04T00:00:01Z",
+                message: { role: "user", content: "普通聊天实际输入" },
+              },
+            ],
+          },
+        });
+        const mainPath = join(directory, "sessions/library", main.row.sessionFile);
+        const mainBytes = readFileSync(mainPath);
+        await liveSync.capture();
+        const materials = current
+          .prepare("SELECT id,material FROM chat_session_records WHERE session_id='ordinary-main'")
+          .all() as { id: string; material: string }[];
+        expect(materials.length).toBeGreaterThan(0);
+        const projected = await projectSessionLog(
+          "ordinary-main",
+          readSessionLog(
+            Object.fromEntries(materials.map(row => [row.id, JSON.parse(row.material)]))
+          ),
+          undefined,
+          "",
+          { read: async reference => read(reference), check: () => undefined }
+        );
+        if (!projected) throw new Error("普通聊天原件未保全");
+        expect(
+          projectSessionMessages(parseSessionFile(Buffer.from(projected).toString())).map(
+            message => message.content
+          )
+        ).toEqual(["普通聊天实际输入"]);
+        const currentMain = await port.request<{ revision: string }>({
+          action: "aiSession",
+          method: "info",
+          id: "ordinary-main",
+        });
+        await port.request({
+          action: "aiSession",
+          method: "remove",
+          id: "ordinary-main",
+          revision: currentMain.revision,
+        });
+        expect(existsSync(mainPath)).toBe(false);
+        const mainArchive = current
+          .prepare(
+            "SELECT backup_blob_id FROM chat_session_file_archives WHERE source_session='ordinary-main'"
+          )
+          .get() as { backup_blob_id: string };
+        expect(read(`tau-resource:${mainArchive.backup_blob_id}`)).toEqual(mainBytes);
+        await convertCaptured();
+        const ordinaryFrames = current
+          .prepare("SELECT payload FROM replica_events ORDER BY lamport,actor,sequence")
+          .pluck()
+          .all() as Buffer[];
+        for (const frame of ordinaryFrames) await peer.receive(frame);
+        peer.reconcile();
+        expect(
+          peerDriver.db
+            .prepare(
+              "SELECT id,material FROM chat_session_records WHERE session_id='ordinary-main' ORDER BY id"
+            )
+            .all()
+        ).toEqual(
+          current
+            .prepare(
+              "SELECT id,material FROM chat_session_records WHERE session_id='ordinary-main' ORDER BY id"
+            )
+            .all()
+        );
       } finally {
         peer.close();
       }

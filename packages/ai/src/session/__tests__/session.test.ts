@@ -15,6 +15,7 @@ import {
   convertSessionMessagesToLlm,
   createSessionFile,
   getSessionBranch,
+  getSessionBranches,
   getSessionTranscript,
   parseSessionFile,
   projectSessionMessages,
@@ -359,4 +360,30 @@ describe("分支与展示投影", () => {
       ])
     );
   });
+});
+
+it("并发回答保留可切换的两条分支，重开的游标不制造第三条分支", () => {
+  const main = add(fresh(), [
+    { type: "message", id: "question", parentId: null, message: message("user", "同一问题") },
+    { type: "message", id: "left-answer", parentId: "question", message: assistant("桌面回答") },
+  ]);
+  const document = appendSessionEntries(
+    main,
+    [{ type: "message", id: "right-answer", message: assistant("移动回答") }],
+    { parentId: "question", now: stamp }
+  );
+  expect(getSessionBranches(document)).toEqual([
+    { id: "left-answer", title: "桌面回答", active: false },
+    { id: "right-answer", title: "移动回答", active: true },
+  ]);
+  const switched = applySessionEdit(document, { kind: "switch", entryId: "left-answer" });
+  const reopened = parseSessionFile(serializeSessionFile(switched));
+  expect(getSessionBranches(reopened)).toEqual([
+    { id: "left-answer", title: "桌面回答", active: true },
+    { id: "right-answer", title: "移动回答", active: false },
+  ]);
+  expect(projectSessionMessages(reopened).map(item => item.content)).toEqual([
+    "同一问题",
+    "桌面回答",
+  ]);
 });

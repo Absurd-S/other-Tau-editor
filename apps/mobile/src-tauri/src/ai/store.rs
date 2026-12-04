@@ -19,17 +19,41 @@ mod file_archive;
 fn failure(error: impl std::fmt::Display) -> String {
     format!("AI_STORAGE_FAILED:{error}")
 }
+fn is_app_session(row: &Value) -> bool {
+    matches!(
+        row["scope"].as_str(),
+        Some(
+            "main-chat"
+                | "content-chat"
+                | "pdf-chat"
+                | "audio-note-chat"
+                | "video-note-chat"
+                | "vibe-learning-chat"
+        )
+    )
+}
 fn assert_pdf_owner(db: &rusqlite::Connection, row: &Value) -> Result<(), String> {
-    if row["scope"] == "pdf-chat"
-        && !db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pdfs WHERE CAST(id AS TEXT)=?1)",
-                [row["domainRef"].as_str()],
-                |r| r.get::<_, bool>(0),
-            )
-            .map_err(failure)?
+    let query = match row["scope"].as_str() {
+        Some("pdf-chat") => "SELECT EXISTS(SELECT 1 FROM pdfs WHERE CAST(id AS TEXT)=?1)",
+        Some("audio-note-chat") => {
+            "SELECT EXISTS(SELECT 1 FROM audio_note_sources WHERE CAST(id AS TEXT)=?1)"
+        }
+        Some("video-note-chat") => {
+            "SELECT EXISTS(SELECT 1 FROM video_notes WHERE CAST(id AS TEXT)=?1)"
+        }
+        Some("vibe-learning-chat") => {
+            "SELECT EXISTS(SELECT 1 FROM vibe_learning_project WHERE CAST(id AS TEXT)=?1)"
+        }
+        Some("content-chat") => {
+            "SELECT EXISTS(SELECT 1 FROM contents WHERE 'content:'||CAST(id AS TEXT)=?1)"
+        }
+        _ => return Ok(()),
+    };
+    if !db
+        .query_row(query, [row["domainRef"].as_str()], |r| r.get::<_, bool>(0))
+        .map_err(failure)?
     {
-        return Err("AI_SESSION_OWNER_MISSING:PDF 已删除或不存在，原会话输入保留".into());
+        return Err("AI_SESSION_OWNER_MISSING:对话拥有者已删除或不存在，原会话输入保留".into());
     }
     Ok(())
 }
@@ -563,15 +587,16 @@ impl Store {
                 return Err("会话旧日志缺少拥有者元数据，原日志和文件保留，需显式迁移".into());
             }
             let db = self.connection()?;
-            let missing_owner = row.is_some_and(|row| row["scope"] == "pdf-chat")
-                && db
-                    .query_row(
-                        "SELECT NOT EXISTS(SELECT 1 FROM pdfs WHERE CAST(id AS TEXT)=?1)",
-                        [row.and_then(|v| v["domainRef"].as_str())],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .map_err(failure)?;
-            let missing_catalog = row.is_some_and(|row| row["scope"] == "pdf-chat")
+            let missing_owner = if let Some(row) = row {
+                match assert_pdf_owner(&db, row) {
+                    Ok(()) => false,
+                    Err(error) if error.starts_with("AI_SESSION_OWNER_MISSING:") => true,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                false
+            };
+            let missing_catalog = row.is_some_and(|row| is_app_session(row))
                 && db
                     .query_row(
                         "SELECT NOT EXISTS(SELECT 1 FROM chat_session WHERE id=?1)",
@@ -662,7 +687,7 @@ impl Store {
             && journal
                 .previous_row
                 .as_ref()
-                .is_some_and(|row| row["scope"] == "pdf-chat")
+                .is_some_and(|row| is_app_session(row))
         {
             let raw = fs::read(&journal_path).map_err(failure)?;
             file_archive::archive(self, &journal_path, &journal, &raw)?;
@@ -828,7 +853,7 @@ impl Store {
         if info.revision != revision {
             return Err("AI_SESSION_REVISION_CONFLICT:会话版本已变化".into());
         }
-        if info.row["scope"] == "pdf-chat" {
+        if is_app_session(&info.row) {
             file_archive::prepare(self)?;
         }
         let filename = info.row["sessionFile"].as_str().unwrap();

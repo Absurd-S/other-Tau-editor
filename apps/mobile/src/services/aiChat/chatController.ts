@@ -11,6 +11,7 @@ import {
   type ThinkingLevel,
 } from "@tau/shared/chat-core";
 import type { AiModelRef } from "@tau/ai/contracts";
+import type { SessionBranchOption } from "@tau/ai/session";
 import type { AiApproval, AiQuestion, AiRunSnapshot, MobileAiService } from "../ai";
 import { registerHostCapabilities } from "./hostTools";
 import { toolSourceOf } from "./tool";
@@ -37,6 +38,7 @@ export interface ChatState {
   title: string;
   revision: string;
   messages: ChatSessionMessage[];
+  branches?: SessionBranchOption[];
   runId: string | null;
   status: AiRunSnapshot["status"] | "idle";
   approvals: AiApproval[];
@@ -177,6 +179,7 @@ async function refreshChatState(service: MobileAiService, before: ChatState, che
     useChatStore.getState().patch(before.sessionId, {
       title: snapshot.row.title,
       revision: snapshot.revision,
+      branches: snapshot.branches,
       messages: snapshot.messages.map(message => {
         const clientId =
           message.piEntryIds?.[0] && clientIds.get(`${message.role}:${message.piEntryIds[0]}`);
@@ -248,6 +251,7 @@ export async function createChat(
     title: snapshot.row.title,
     revision: snapshot.revision,
     messages: snapshot.messages,
+    branches: snapshot.branches,
     runId: null,
     status: "idle",
     approvals: [],
@@ -259,6 +263,20 @@ export async function createChat(
 
 export function setChatModel(sessionId: string, model: AiModelRef) {
   useChatStore.getState().patch(sessionId, { model });
+}
+
+export async function switchChatBranch(sessionId: string, entryId: string) {
+  const state = useChatStore.getState().chats[sessionId];
+  if (!state || state.runId) return false;
+  const { service } = await capabilitiesFor(state.databaseName);
+  if (useChatStore.getState().chats[sessionId] !== state) throw new Error("对话已变化，请重试");
+  await service.sessions.editHistory(
+    { databaseName: state.databaseName, sessionId },
+    state.revision,
+    { kind: "switch", entryId }
+  );
+  await refreshChatState(service, state, () => undefined);
+  return true;
 }
 
 async function follow(service: MobileAiService, state: ChatState, runId: string) {

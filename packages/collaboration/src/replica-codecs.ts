@@ -1,4 +1,5 @@
 import { insightSnapshotReplicaCodec } from "./replica-insights";
+import { chatSessionOwnerSqlReferences } from "@tau/db-schema/schema/main/20_content.replication.ts";
 import {
   contentInsightSqlReferences,
   knowledgeInsightSqlReferences,
@@ -51,6 +52,7 @@ import {
   RESOURCE_REFERENCE_PREFIX,
   validateHistoryResourceSet,
   readResourceManifest,
+  readJsonValueReferences,
 } from "@tau/db-schema/replication";
 import { readPomodoroCalendarPlan } from "@tau/db-schema/pomodoro";
 import { validateOperationSubject } from "@tau/db-schema/src/operation-subject";
@@ -518,7 +520,83 @@ export const setReplicaCodec: ReplicaValueCodec = {
   },
 };
 
+const chatOwnerRegister = jsonValueReplicaCodec();
+function chatOwnerField(value: FieldValue, width: 1 | 2): FieldValue {
+  if (value.kind !== "values" || !value.values[0]) throw new Error("聊天来源寄存器无效");
+  return { kind: "values", values: [value.values[0], ...(width === 2 ? [sqlValue(null)] : [])] };
+}
+function prepareChatOwnerSql(values: readonly SqlValue[]): readonly SqlValue[] {
+  const scope = values[0],
+    target = values[1];
+  if (
+    values.length !== 2 ||
+    scope?.kind !== "text" ||
+    !target ||
+    !["text", "null"].includes(target.kind)
+  )
+    throw new Error("聊天来源字段无效，原会话保留");
+  if (target.kind === "null" && scope.value.startsWith("{")) {
+    const prepared = readObject(JSON.parse(scope.value));
+    if (
+      Object.keys(prepared).length !== 2 ||
+      typeof prepared.scope !== "string" ||
+      !("target" in prepared)
+    )
+      throw new Error("聊天来源编码无效");
+    return values;
+  }
+  let address = target.kind === "text" ? target.value : null;
+  if (scope.value === "content-chat" && address !== null) {
+    if (!/^content:[1-9][0-9]*$/.test(address)) throw new Error("就近对话正文地址无效");
+    address = address.slice("content:".length);
+  }
+  return [sqlValue(canonicalJson({ scope: scope.value, target: address })), sqlValue(null)];
+}
 export const standardReplicaCodecs: ReplicaCodecs = {
+  "chat-owner@1": {
+    ...chatOwnerRegister,
+    fromSql: (values, previous, context) =>
+      chatOwnerField(
+        chatOwnerRegister.fromSql(
+          prepareChatOwnerSql(values).slice(0, 1),
+          previous && chatOwnerField(previous, 1),
+          context
+        ),
+        2
+      ),
+    toSql: value => [...chatOwnerRegister.toSql(chatOwnerField(value, 1)), sqlValue(null)],
+    merge: (left, right) =>
+      chatOwnerField(chatOwnerRegister.merge(chatOwnerField(left, 1), chatOwnerField(right, 1)), 2),
+    normalizeSql: values => [
+      ...chatOwnerRegister.normalizeSql!(prepareChatOwnerSql(values).slice(0, 1)),
+      sqlValue(null),
+    ],
+    prepareSql: prepareChatOwnerSql,
+    projectSql(values) {
+      const value = values[0];
+      if (value?.kind !== "text") throw new Error("聊天来源编码无效");
+      const data = readObject(JSON.parse(value.value));
+      if (
+        typeof data.scope !== "string" ||
+        (data.target !== null && typeof data.target !== "string")
+      )
+        throw new Error("聊天来源未还原");
+      return [
+        sqlValue(data.scope),
+        sqlValue(
+          data.scope === "content-chat" && data.target !== null
+            ? `content:${data.target}`
+            : data.target
+        ),
+      ];
+    },
+    sqlReferences: () => [{ column: 0, definitions: chatSessionOwnerSqlReferences }],
+    references: value => {
+      const json = chatOwnerRegister.toSql(chatOwnerField(value, 1))[0];
+      if (!json) throw new Error("聊天来源编码缺失");
+      return readJsonValueReferences(json, chatSessionOwnerSqlReferences);
+    },
+  },
   "content-birth@1": {
     ...maxIntegerReplicaCodec,
     rowValidation: {

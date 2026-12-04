@@ -4,12 +4,14 @@ import { useWorkspaceI18n } from "./workspace.i18n";
 
 import { useEffect, useState } from "react";
 import type { MentionRef } from "@tau/shared/chat-core";
-import { ChevronDown, CircleAlert, History, SquarePen } from "lucide-react";
+import { ChevronDown, CircleAlert, History, SquarePen, GitBranch } from "lucide-react";
 import { PortalScope } from "@tau/ui";
 import { PageHeader, PageHeaderButton } from "../../components/PageHeader";
 import { useNavigator } from "../../router";
 import { modelLabel } from "../../services/ai-settings";
-import { stopRun } from "../../services/aiChat/chatController";
+import { stopRun, switchChatBranch } from "../../services/aiChat/chatController";
+import { BottomSheet } from "../../components/BottomSheet";
+import { toast } from "../../components/toast";
 import { ModelPickerSheet } from "../settings/ai/AiUi";
 import { ChatComposer } from "./ChatComposer";
 import { ChatEmpty, ChatSetup } from "./ChatEmpty";
@@ -60,6 +62,7 @@ export function ChatPage(props: {
     content ? [mentionOf(content)] : []
   );
   const [picking, setPicking] = useState(false);
+  const [branchPicker, setBranchPicker] = useState(false);
   const actions = useMessageActions(props.sessionId, thinking.level);
 
   // 从首页问答条带着问题进来：自动发出
@@ -105,6 +108,14 @@ export function ChatPage(props: {
             }
             actions={
               <>
+                {(chat?.branches?.length ?? 0) > 1 && (
+                  <PageHeaderButton
+                    icon={<GitBranch size={20} />}
+                    aria-label={t("chat.branches")}
+                    disabled={running}
+                    onClick={() => setBranchPicker(true)}
+                  />
+                )}
                 <PageHeaderButton
                   icon={<History size={20} />}
                   aria-label={t("chat.history")}
@@ -125,6 +136,34 @@ export function ChatPage(props: {
               </>
             }
           />
+          <BottomSheet
+            open={branchPicker}
+            title={t("chat.branches")}
+            onClose={() => setBranchPicker(false)}
+          >
+            <div className="flex flex-col px-5 pb-6">
+              {chat?.branches?.map(branch => (
+                <button
+                  key={branch.id}
+                  type="button"
+                  disabled={running || branch.active}
+                  aria-current={branch.active ? "true" : undefined}
+                  className="text-ink-1 min-h-12 py-3 text-left disabled:opacity-50"
+                  onClick={() =>
+                    void switchChatBranch(props.sessionId, branch.id)
+                      .then(changed => {
+                        if (changed) setBranchPicker(false);
+                      })
+                      .catch(error =>
+                        toast.error(error instanceof Error ? error.message : t("error.load"))
+                      )
+                  }
+                >
+                  {branch.title || t("chat.new")}
+                </button>
+              ))}
+            </div>
+          </BottomSheet>
           {content && (
             <SourceBar contentId={content.contentId} title={content.title} quote={content.quote} />
           )}

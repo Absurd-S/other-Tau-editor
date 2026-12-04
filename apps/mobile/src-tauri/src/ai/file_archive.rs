@@ -137,8 +137,8 @@ pub(super) fn archive(
         .ok_or("会话日志缺少原目录，原材料保留")?;
     if row["id"] != journal.session_id
         || row["sessionFile"] != journal.file_name
-        || row["scope"] != "pdf-chat"
-        || row["domainRef"].as_str().is_none_or(str::is_empty)
+        || !super::is_app_session(row)
+        || (row["scope"] != "main-chat" && row["domainRef"].as_str().is_none_or(str::is_empty))
         || journal.after_hash.is_none()
         || [&journal.expected_hash, &journal.after_hash]
             .into_iter()

@@ -6,20 +6,33 @@ export const chatSessionOwnerTables = {
   "video-note-chat": "video_notes",
   "audio-note-chat": "audio_note_sources",
   "vibe-learning-chat": "vibe_learning_project",
+  "content-chat": "contents",
 } as const;
+
+export const chatSessionOwnerSqlReferences = [
+  {
+    path: ["target"],
+    targetTable: "contents",
+    required: false,
+    discriminator: "scope",
+    variants: { ...chatSessionOwnerTables, "main-chat": null },
+  },
+] as const;
 
 export const chatSessionReplicationPolicy = {
   identity: "natural",
   references: [
-    {
-      columns: ["domain_ref"],
-      targetTable: "pdfs",
-      targetColumns: ["id"],
-      discriminator: "scope",
-      variants: chatSessionOwnerTables,
-      required: false,
-    },
     { columns: ["group_id"], targetTable: "chat_group", targetColumns: ["id"], required: false },
+  ],
+  codecGroups: [
+    {
+      columns: ["scope", "domain_ref"],
+      codec: "chat-owner@1",
+      references: Object.values(chatSessionOwnerTables).map(targetTable => ({
+        targetTable,
+        required: false,
+      })),
+    },
   ],
   columnScopes: { session_file: "projection", cwd: "local", message_count: "projection" },
   columnDefaults: { session_file: sqlValue("") },
@@ -51,7 +64,6 @@ export default {
   chat_session: {
     storage: "chat-sessions",
     policy: chatSessionReplicationPolicy,
-    pending: ["活动SDK会话接收、完整生命周期及非PDF场景JSONL生产者／旧文件接管尚未闭环"],
   },
   chat_session_records: {
     policy: {
