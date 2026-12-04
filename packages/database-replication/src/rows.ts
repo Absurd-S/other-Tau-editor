@@ -137,6 +137,14 @@ export class ReplicaRows {
       .all() as { payload: Buffer }[];
     return values.map(row => this.decode(row.payload));
   }
+  lifetimes(ref: RowReference): LogicalRow[] {
+    const values = this.db
+      .prepare(
+        "SELECT COALESCE(materialized,baseline) AS payload FROM replica_rows WHERE table_name=? AND global_key=? AND COALESCE(materialized,baseline) IS NOT NULL"
+      )
+      .all(ref.table, ref.key) as { payload: Buffer }[];
+    return values.map(row => this.decode(row.payload));
+  }
   binding(table: string, key: readonly SqlValue[]): IdentityBinding | undefined {
     const value = this.db
       .prepare("SELECT global_key,birth FROM replica_identity WHERE table_name=? AND local_key=?")

@@ -122,13 +122,12 @@ export async function writePluginContentEdit(
   )
     throw new Error(`${CONFLICT_PREFIX}转换期间正文已变化，请重新读取后再试`);
 
-  await writeAsPlugin(pluginId, () =>
-    ports.replace(db, contentId, { ...prepared, expectedRevision: revision }, ctx, {
-      onAccepted: () => {
-        markContentOrigin(basename(db.name), contentId, pluginId);
-      },
-    })
-  );
+  await ports.replace(db, contentId, { ...prepared, expectedRevision: revision }, ctx, {
+    withWriteContext: apply => writeAsPlugin(pluginId, apply),
+    onAccepted: () => {
+      markContentOrigin(basename(db.name), contentId, pluginId);
+    },
+  });
   assertDatabase();
   const saved = read();
   if (!saved) throw new Error("正文不存在");

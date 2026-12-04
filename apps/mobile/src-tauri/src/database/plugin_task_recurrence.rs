@@ -264,6 +264,45 @@ pub(super) fn store(
         )
         .map_err(sql_error)?;
     }
+    let current = materialize_rule(conn, id, segments, zone)?;
+    if let Some(rule) = current.as_ref().filter(|value| !value["rule"].is_null()) {
+        let materialized = conn
+            .query_row(
+                "SELECT create_time,update_time FROM todo_recurrence WHERE todo_item_id=?1",
+                [id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map_err(sql_error)?;
+        let series = rule["seriesId"].as_str();
+        let update_time = if series.is_some_and(|value| retained_baselines.contains(value)) {
+            legacy.map(|value| value.1).unwrap_or(materialized.1)
+        } else {
+            materialized.1
+        };
+        if update_time != materialized.1 {
+            conn.execute(
+                "UPDATE todo_recurrence SET update_time=?1 WHERE todo_item_id=?2",
+                params![update_time, id],
+            )
+            .map_err(sql_error)?;
+        }
+        conn.execute("UPDATE todo_recurrence_history SET rule_create_time=?1,rule_update_time=?2 WHERE series_id=?3 AND (rule_create_time IS NOT ?1 OR rule_update_time IS NOT ?2)",params![materialized.0,update_time,series]).map_err(sql_error)?;
+    } else {
+        conn.execute("DELETE FROM todo_recurrence_completion WHERE recurrence_id IN (SELECT id FROM todo_recurrence WHERE todo_item_id=?1)",[id]).map_err(sql_error)?;
+        conn.execute("DELETE FROM todo_recurrence WHERE todo_item_id=?1", [id])
+            .map_err(sql_error)?;
+    }
+    conn.execute("UPDATE todo_item SET type='recurring' WHERE id=?1", [id])
+        .map_err(sql_error)?;
+    Ok(())
+}
+
+fn materialize_rule(
+    conn: &Connection,
+    id: i64,
+    segments: &[Value],
+    zone: CalendarTimeZone,
+) -> Result<Option<Value>, String> {
     let today = dates::day_text(zone.day(common::now_millis()));
     let current = segments.iter().rev().find(|s| {
         s["effectiveDate"]
@@ -301,34 +340,107 @@ pub(super) fn store(
         } else {
             conn.execute("INSERT INTO todo_recurrence(todo_item_id,type,interval,weekdays,month_day,year_month,year_day,exclude_holidays,start_date,end_date,max_occurrences,create_time,update_time) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",params![id,rule["type"].as_str(),rule["interval"].as_i64(),rule.get("weekdays").filter(|v|!v.is_null()).map(Value::to_string),rule["monthDay"].as_i64(),rule["yearMonth"].as_i64(),rule["yearDay"].as_i64(),rule["excludeHolidays"]==true,start,end,rule["maxOccurrences"].as_i64(),common::now_millis()]).map_err(sql_error)?;
         }
-        let materialized = conn
-            .query_row(
-                "SELECT create_time,update_time FROM todo_recurrence WHERE todo_item_id=?1",
-                [id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .map_err(sql_error)?;
-        let series = current.and_then(|value| value["seriesId"].as_str());
-        let update_time = if series.is_some_and(|value| retained_baselines.contains(value)) {
-            legacy.map(|value| value.1).unwrap_or(materialized.1)
-        } else {
-            materialized.1
-        };
-        if update_time != materialized.1 {
-            conn.execute(
-                "UPDATE todo_recurrence SET update_time=?1 WHERE todo_item_id=?2",
-                params![update_time, id],
-            )
-            .map_err(sql_error)?;
-        }
-        conn.execute("UPDATE todo_recurrence_history SET rule_create_time=?1,rule_update_time=?2 WHERE series_id=?3 AND (rule_create_time IS NOT ?1 OR rule_update_time IS NOT ?2)",params![materialized.0,update_time,series]).map_err(sql_error)?;
     } else {
         conn.execute("DELETE FROM todo_recurrence_completion WHERE recurrence_id IN (SELECT id FROM todo_recurrence WHERE todo_item_id=?1)",[id]).map_err(sql_error)?;
         conn.execute("DELETE FROM todo_recurrence WHERE todo_item_id=?1", [id])
             .map_err(sql_error)?;
     }
-    conn.execute("UPDATE todo_item SET type='recurring' WHERE id=?1", [id])
+    Ok(current.cloned())
+}
+
+pub(super) fn project_restored(
+    conn: &Connection,
+    operation: &str,
+    zone: Option<CalendarTimeZone>,
+) -> Result<(), String> {
+    if !conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {
+            row.get::<_, bool>(0)
+        })
+        .map_err(sql_error)?
+    {
+        return Ok(());
+    }
+    let (before, result): (String, String) = conn
+        .query_row(
+            "SELECT before_json,result_json FROM task_assistant_operation WHERE id=?1",
+            [operation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .map_err(sql_error)?;
+    let before: Value = serde_json::from_str(&before).map_err(|_| "恢复历史损坏")?;
+    let result: Value = serde_json::from_str(&result).map_err(|_| "恢复结果损坏")?;
+    let mut owners = std::collections::BTreeSet::new();
+    for (table, column) in [
+        ("todo_item", "id"),
+        ("todo_recurrence_history", "todo_item_id"),
+        ("todo_occurrence_override", "todo_item_id"),
+    ] {
+        for row in before["rows"][table].as_array().into_iter().flatten() {
+            let mut id = row[column].as_i64().ok_or("恢复待办身份无效")?;
+            if let Some(mapped) = result["restoredRows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|change| change["table"] == "todo_item" && change["previousId"] == id)
+            {
+                id = mapped["id"].as_i64().ok_or("恢复待办编号无效")?;
+            }
+            owners.insert(id);
+        }
+    }
+    if owners.is_empty() {
+        return Ok(());
+    }
+    let zone = zone.ok_or("恢复重复任务需要当前设备时区，原资料保留")?;
+    for id in owners {
+        let state = super::assistant_tasks::recurrence_state(conn, id)?;
+        let segments = state["segments"].as_array().ok_or("重复规则损坏")?;
+        if segments.is_empty() {
+            continue;
+        }
+        let current = materialize_rule(conn, id, segments, zone)?;
+        let recurrence: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM todo_recurrence WHERE todo_item_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        if let (Some(recurrence), Some(current)) = (recurrence, current) {
+            let (created,updated):(i64,i64)=conn.query_row("SELECT COALESCE(h.rule_create_time,h.create_time),COALESCE(h.rule_update_time,t.update_time) FROM todo_recurrence_history h JOIN todo_item t ON t.id=h.todo_item_id AND t.create_time=h.todo_created_at WHERE h.series_id=?1",[current["seriesId"].as_str().ok_or("重复分段身份缺失")?],|row|Ok((row.get(0)?,row.get(1)?))).map_err(sql_error)?;
+            conn.execute(
+                "UPDATE todo_recurrence SET create_time=?1,update_time=?2 WHERE id=?3",
+                params![created, updated, recurrence],
+            )
+            .map_err(sql_error)?;
+            conn.execute(
+                "DELETE FROM todo_recurrence_completion WHERE recurrence_id=?1",
+                [recurrence],
+            )
+            .map_err(sql_error)?;
+            for (key, value) in state["occurrenceState"].as_object().ok_or("重复状态损坏")? {
+                if value["completedAt"].is_null() && value["skipped"] != true {
+                    continue;
+                }
+                let (series, day) = key.rsplit_once('/').ok_or("重复实例身份无效")?;
+                let segment = segments.iter().rev().find(|segment| {
+                    segment["effectiveDate"]
+                        .as_str()
+                        .is_some_and(|date| date <= day)
+                });
+                if !segment.is_some_and(|segment| {
+                    segment["seriesId"] == series && !segment["rule"].is_null()
+                }) {
+                    continue;
+                }
+                let fallback:i64=conn.query_row("SELECT update_time FROM todo_occurrence_override WHERE todo_item_id=?1 AND series_id=?2 AND occurrence_date=?3",params![id,series,day],|row|row.get(0)).map_err(sql_error)?;
+                conn.execute("INSERT INTO todo_recurrence_completion(recurrence_id,scheduled_date,completed_at,skipped,create_time) VALUES(?1,?2,?3,?4,?5)",params![recurrence,zone.day_start(dates::day(day)?),value["completedAt"].as_i64(),value["skipped"]==true,value["completionCreatedAt"].as_i64().unwrap_or(fallback)]).map_err(sql_error)?;
+            }
+        }
+        conn.execute("INSERT INTO todo_recurrence_projection_state(todo_item_id,todo_created_at,recurrence_id) SELECT id,create_time,?1 FROM todo_item WHERE id=?2 ON CONFLICT(todo_item_id) DO UPDATE SET todo_created_at=excluded.todo_created_at,recurrence_id=excluded.recurrence_id WHERE todo_created_at IS NOT excluded.todo_created_at OR recurrence_id IS NOT excluded.recurrence_id",params![recurrence,id]).map_err(sql_error)?;
+    }
     Ok(())
 }
 

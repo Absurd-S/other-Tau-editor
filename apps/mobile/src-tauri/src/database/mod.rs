@@ -102,6 +102,7 @@ mod replica_native;
 mod schema;
 mod search;
 mod sql_query;
+mod sql_snapshot;
 mod todo;
 mod todo_calendar_sync;
 

@@ -741,13 +741,17 @@ pub(super) fn write_local(
                 |row| row.get(0),
             )
             .map_err(sql_error)?;
-        let payload = json!({"documentTask":{"contentId":content,"createdAt":created,"before":doc,"afterNodes":write["nodes"],"afterContracts":write["contracts"]},"operationId":tx.query_row("SELECT json_extract(payload,'$.operationId') FROM plugin_operations WHERE id=?1",[operation],|row|row.get::<_,String>(0)).map_err(sql_error)?});
+        let mut payload = json!({"documentTask":{"contentId":content,"createdAt":created,"before":doc,"afterNodes":write["nodes"],"afterContracts":write["contracts"]},"operationId":tx.query_row("SELECT json_extract(payload,'$.operationId') FROM plugin_operations WHERE id=?1",[operation],|row|row.get::<_,String>(0)).map_err(sql_error)?});
         attach_document_snapshots(
             &tx,
             payload["operationId"].as_str().ok_or("恢复操作缺失")?,
             write["id"].as_str().ok_or("待办身份无效")?,
             &doc["content"],
             &write["nodes"],
+        )?;
+        payload["history"] = snapshots::portable_history(
+            &tx,
+            payload["operationId"].as_str().ok_or("恢复操作缺失")?,
         )?;
         tx.execute(
             "UPDATE plugin_operations SET payload=?1 WHERE id=?2",
@@ -791,6 +795,175 @@ pub(super) fn restore(conn: &rusqlite::Transaction<'_>, payload: &Value) -> Resu
     )?;
     snapshots::restore(conn, payload["operationId"].as_str().ok_or("恢复操作缺失")?)?;
     Ok(())
+}
+
+fn siblings_mut<'a>(tree: &'a mut Value, path: &[usize]) -> Result<&'a mut Vec<Value>, String> {
+    let value = at_mut(tree, path)?;
+    if value.is_array() {
+        value.as_array_mut()
+    } else {
+        value.get_mut("children").and_then(Value::as_array_mut)
+    }
+    .ok_or_else(|| "原文恢复容器已变化".into())
+}
+
+fn restore_fragment(current: &Value, before: &Value, after: &Value) -> Result<Value, String> {
+    let task = before["ref"]["taskId"].as_str().ok_or("恢复待办身份缺失")?;
+    let existing = locate(current, task, &mut vec![]);
+    let now = if existing.is_some() {
+        document_snapshot(
+            current,
+            before["ref"]["contentId"]
+                .as_i64()
+                .ok_or("恢复正文身份缺失")?,
+            before["ref"]["createdAt"]
+                .as_i64()
+                .ok_or("恢复正文身份缺失")?,
+            task,
+        )?
+    } else {
+        json!({"node":null})
+    };
+    if now["node"] != after["node"]
+        || (!now["node"].is_null() && now["parentTaskId"] != after["parentTaskId"])
+    {
+        return Err("PLUGIN_CONFLICT: 正文待办已有后续修改，未覆盖".into());
+    }
+    let mut next = current.clone();
+    if let Some(path) = existing {
+        let (index, container) = path.split_last().ok_or("恢复位置无效")?;
+        let siblings = siblings_mut(&mut next, container)?;
+        siblings.remove(*index);
+        if siblings.is_empty() && !container.is_empty() {
+            let (index, parent) = container.split_last().ok_or("恢复位置无效")?;
+            let siblings = siblings_mut(&mut next, parent)?;
+            if siblings[*index]["type"] == "check-list" {
+                siblings.remove(*index);
+            }
+        }
+    }
+    if before["node"].is_null() {
+        return Ok(next);
+    }
+    let sibling = |field: &str| -> Result<Option<Vec<usize>>, String> {
+        before[field]
+            .as_str()
+            .map(|id| {
+                let path = locate(&next, id, &mut vec![]).ok_or("原文相邻待办已删除")?;
+                let snapshot = document_snapshot(&next, 0, 0, id)?;
+                if snapshot["parentTaskId"] != before["parentTaskId"] {
+                    return Err("原文相邻待办已移动".into());
+                }
+                Ok(path)
+            })
+            .transpose()
+    };
+    let previous = sibling("previousTaskId")?;
+    let following = sibling("nextTaskId")?;
+    if let (Some(previous), Some(following)) = (&previous, &following) {
+        if previous[..previous.len() - 1] != following[..following.len() - 1]
+            || previous.last().unwrap() + 1 != *following.last().unwrap()
+        {
+            return Err("原文恢复位置不再唯一".into());
+        }
+    }
+    if let Some(path) = previous.or(following) {
+        let (index, container) = path.split_last().ok_or("恢复位置无效")?;
+        let offset = usize::from(before["previousTaskId"].is_string());
+        siblings_mut(&mut next, container)?.insert(index + offset, before["node"].clone());
+        return Ok(next);
+    }
+    let path = before["containerPath"]
+        .as_array()
+        .ok_or("恢复容器缺失")?
+        .iter()
+        .map(|index| {
+            index
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or("恢复路径无效")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if path.is_empty() && next.as_array().is_some_and(Vec::is_empty) {
+        next.as_array_mut().unwrap().push(before["node"].clone());
+        return Ok(next);
+    }
+    let (index, parent) = path.split_last().ok_or("原文恢复位置已变化")?;
+    let siblings = siblings_mut(&mut next, parent)?;
+    let context = &before["containerContext"];
+    let same_previous = context["previous"]
+        == snapshots::digest(
+            index
+                .checked_sub(1)
+                .and_then(|index| siblings.get(index))
+                .unwrap_or(&Value::Null),
+        );
+    let placeholder = siblings.get(*index).is_some_and(|node| {
+        node["type"] == "paragraph"
+            && node["children"].as_array().is_some_and(|children| {
+                !children.is_empty() && children.iter().all(|node| node["text"] == "")
+            })
+    });
+    let replace = placeholder
+        && context["next"] == snapshots::digest(siblings.get(index + 1).unwrap_or(&Value::Null));
+    if !same_previous
+        || context["attributes"].is_null()
+        || (!replace
+            && context["next"] != snapshots::digest(siblings.get(*index).unwrap_or(&Value::Null)))
+    {
+        return Err("原文恢复位置已变化，不能猜测插入位置".into());
+    }
+    let mut container = context["attributes"].clone();
+    container["children"] = json!([before["node"]]);
+    if replace {
+        siblings[*index] = container;
+    } else {
+        siblings.insert(*index, container);
+    }
+    Ok(next)
+}
+
+pub(super) fn restoration_payload(conn: &Connection, payload: &Value) -> Result<Value, String> {
+    let before = &payload["history"]["before"]["document"];
+    let after = &payload["history"]["after"]["document"];
+    if before.is_null() && after.is_null() {
+        return Ok(payload.clone());
+    }
+    if before["ref"] != after["ref"] {
+        return Err("恢复正文身份不一致".into());
+    }
+    let id = before["ref"]["contentId"]
+        .as_i64()
+        .ok_or("恢复正文身份缺失")?;
+    let current = super::query::query_content_detail(conn, id)?;
+    if before["ref"]["createdAt"] != current.create_time || source(conn, id)?.is_none() {
+        return Err("原正文来源或身份已变化".into());
+    }
+    let content = restore_fragment(&json!(current.content), before, after)
+        .map_err(|error| format!("PLUGIN_CONFLICT: {error}，未覆盖"))?;
+    let mut restored = json!(current);
+    restored["content"] = content;
+    restored["count"] = json!(common::json_content_plain_text(Some(
+        restored["content"].to_string()
+    ))
+    .chars()
+    .count());
+    let mut contracts = current.contracts.clone().unwrap_or_else(|| json!({}));
+    let contracts_map = contracts.as_object_mut().ok_or("正文契约损坏")?;
+    for (id, contract) in before["contracts"].as_object().into_iter().flatten() {
+        if contracts_map
+            .get(id)
+            .is_some_and(|existing| existing != contract)
+        {
+            return Err("恢复正文契约冲突".into());
+        }
+        contracts_map.insert(id.clone(), contract.clone());
+    }
+    restored["contracts"] = json!(contracts);
+    let binding:Option<String>=conn.query_row("SELECT document_id FROM collaboration_bindings WHERE content_id=?1 AND content_created_at=?2",params![id,current.create_time],|row|row.get(0)).optional().map_err(sql_error)?;
+    let mut payload = payload.clone();
+    payload["documentTask"] = json!({"contentId":id,"createdAt":current.create_time,"before":restored,"afterNodes":current.content,"afterContracts":current.contracts,"afterRevision":current.revision,"binding":binding});
+    Ok(payload)
 }
 
 fn document_snapshot(
@@ -912,6 +1085,11 @@ pub(super) fn stage_shared(
         &write["nodes"],
     )?;
     tx.execute(
+        "UPDATE plugin_operations SET payload=json_set(payload,'$.history',json(?1)) WHERE id=?2",
+        params![snapshots::portable_history(&tx, &ledger)?.to_string(), id],
+    )
+    .map_err(sql_error)?;
+    tx.execute(
         "UPDATE task_assistant_operation SET status='pending',phase='prepared' WHERE id=?1",
         [&ledger],
     )
@@ -942,7 +1120,7 @@ fn save_execution(
     state: &str,
     payload: &Value,
 ) -> Result<(), String> {
-    let operation = payload["operationId"].as_str().ok_or("恢复操作缺失")?;
+    let operation = execution_id(payload)?;
     let origin = super::assistant_tasks::execution_origin(conn)?;
     let execution = json!({"operationId":id,"state":state,"payload":payload.to_string()});
     if conn.execute(
@@ -952,6 +1130,14 @@ fn save_execution(
         return Err("未完成操作只允许由来源设备执行，原材料保留".into());
     }
     Ok(())
+}
+
+fn execution_id(payload: &Value) -> Result<&str, String> {
+    payload
+        .get("restoreOperationId")
+        .unwrap_or(&payload["operationId"])
+        .as_str()
+        .ok_or_else(|| "恢复操作缺失".into())
 }
 
 fn local_execution(conn: &Connection, plugin: &str, id: i64) -> Result<Option<Value>, String> {
@@ -1017,6 +1203,8 @@ fn migrate_pending(conn: &Connection, plugin: &str) -> Result<(), String> {
         save_execution(&tx, plugin, id, &state, &payload)?;
         // 请求原文单独保留，迁移不以JSON重排代替原始字节。
         tx.execute("UPDATE task_assistant_operation SET request_json=json_set(request_json,'$.externalExecution.payload',?1) WHERE id=?2", params![raw, operation]).map_err(sql_error)?;
+        let mut portable = portable_payload(&payload)?;
+        portable["history"] = snapshots::portable_history(&tx, operation)?;
         tx.execute(
             "UPDATE plugin_operations SET action=?1,payload=?2 WHERE id=?3",
             params![
@@ -1025,7 +1213,7 @@ fn migrate_pending(conn: &Connection, plugin: &str) -> Result<(), String> {
                 } else {
                     "delete"
                 },
-                portable_payload(&payload)?.to_string(),
+                portable.to_string(),
                 id
             ],
         )
@@ -1053,13 +1241,15 @@ pub(super) fn operation(conn: &Connection, plugin: &str, id: i64) -> Result<Valu
         return Ok(Value::Null);
     }
     let payload: Value = serde_json::from_str(&payload).map_err(|_| "恢复记录损坏")?;
-    if payload["documentTask"]["binding"].is_null() {
+    if payload["documentTask"].is_null() && payload["history"]["before"]["document"].is_null() {
         return Ok(Value::Null);
     }
     if restored.is_some() || time < common::now_millis() - snapshots::RETENTION {
         return Err("操作已恢复或超过七天".into());
     }
-    Ok(json!({"id":id,"payload":payload,"pending":false,"restoring":false}))
+    Ok(
+        json!({"id":id,"payload":restoration_payload(conn,&payload)?,"pending":false,"restoring":false}),
+    )
 }
 pub(super) fn pending(conn: &Connection, plugin: &str) -> Result<Value, String> {
     migrate_pending(conn, plugin)?;
@@ -1109,8 +1299,8 @@ pub(super) fn finish_shared(
     let after_rows = snapshots::known(conn, &before["rows"])?;
     conn.execute("UPDATE task_assistant_operation SET after_json=json_set(after_json,'$.rows',json(?1)),status='succeeded',phase='completed',update_time=?2 WHERE id=?3",params![after_rows.to_string(),common::now_millis(),operation]).map_err(sql_error)?;
     conn.execute(
-        "UPDATE plugin_operations SET action='delete' WHERE id=?1",
-        [id],
+        "UPDATE plugin_operations SET action='delete',payload=json_set(payload,'$.history',json(?1)) WHERE id=?2",
+        params![snapshots::portable_history(conn,operation)?.to_string(),id],
     )
     .map_err(sql_error)?;
     save_execution(conn, plugin, id, "completed", payload)?;
@@ -1134,17 +1324,12 @@ pub(super) fn finish_restore(
             "UPDATE task_assistant_operation SET undo_until=MAX(undo_until,?1) WHERE id=?2",
             params![
                 common::now_millis() + 5 * 60_000,
-                stored["payload"]["operationId"].as_str()
+                execution_id(&stored["payload"])?
             ],
         )
         .map_err(sql_error)?;
     }
-    snapshots::restore(
-        conn,
-        stored["payload"]["operationId"]
-            .as_str()
-            .ok_or("恢复操作缺失")?,
-    )?;
+    snapshots::restore(conn, execution_id(&stored["payload"])?)?;
     if let Some(content) = stored["payload"]["documentTask"]["contentId"].as_i64() {
         let document = super::query::query_content_detail(conn, content)?;
         super::assistant_tasks::reconcile_document_links(
@@ -1153,11 +1338,6 @@ pub(super) fn finish_restore(
             Some(&json!(document.content)),
         )?;
     }
-    conn.execute(
-        "UPDATE plugin_operations SET restored_time=?1 WHERE id=?2",
-        params![common::now_millis(), id],
-    )
-    .map_err(sql_error)?;
     save_execution(conn, plugin, id, "completed", &stored["payload"])?;
     Ok(())
 }
@@ -1175,15 +1355,22 @@ pub(super) fn stage_restore(
     let mut payload = stored["payload"].clone();
     payload["documentTask"]["restoreRemote"] = request["remote"].clone();
     let mut tx = crate::database::capture::transaction(&conn).map_err(sql_error)?;
+    payload["restoreOperationId"] = json!(snapshots::prepare_restore(&tx, plugin, id, &payload)?);
     // 预检关联快照后回滚，网络提交期间不持有数据库事务。
     {
         let probe = tx.savepoint().map_err(sql_error)?;
-        snapshots::restore(
+        snapshots::restore_with_document(
             &probe,
-            payload["operationId"].as_str().ok_or("恢复记录缺失")?,
+            execution_id(&payload)?,
+            Some((
+                payload["documentTask"]["contentId"]
+                    .as_i64()
+                    .ok_or("恢复正文身份缺失")?,
+                &payload["documentTask"]["before"]["content"],
+            )),
         )?;
     }
-    tx.execute("UPDATE task_assistant_operation SET undo_until=MAX(undo_until,?1),phase='restore-prepared' WHERE id=?2",params![common::now_millis()+5*60_000,payload["operationId"].as_str()]).map_err(sql_error)?;
+    tx.execute("UPDATE task_assistant_operation SET undo_until=MAX(undo_until,?1),phase='restore-prepared' WHERE id=?2",params![common::now_millis()+5*60_000,execution_id(&payload)?]).map_err(sql_error)?;
     save_execution(&tx, plugin, id, "pending-restore", &payload)?;
     tx.commit().map_err(sql_error)?;
     Ok(json!(true))
@@ -1197,7 +1384,7 @@ pub(super) fn cancel_shared(conn: &mut Connection, plugin: &str, id: i64) -> Res
     if stored["restoring"] == true {
         tx.execute(
             "UPDATE task_assistant_operation SET phase='completed' WHERE id=?1",
-            [stored["payload"]["operationId"].as_str()],
+            [execution_id(&stored["payload"])?],
         )
         .map_err(sql_error)?;
     } else {
@@ -1391,7 +1578,7 @@ mod tests {
                 row.get::<_, i64>(0)
             })
             .unwrap();
-        super::super::plugin_data::restore(&mut conn, "fixture", operation).unwrap();
+        super::super::plugin_data::restore(&mut conn, "fixture", operation, Some(ZONE)).unwrap();
         let restored = read(
             &conn,
             current["task"]["id"].as_str().unwrap(),
@@ -1408,9 +1595,124 @@ mod tests {
             .unwrap();
         conn.execute("UPDATE contents SET content='[{\"type\":\"paragraph\",\"children\":[{\"text\":\"用户新输入\"}]}]' WHERE id=?1",[id]).unwrap();
         assert!(
-            super::super::plugin_data::restore(&mut conn, "fixture", operation)
+            super::super::plugin_data::restore(&mut conn, "fixture", operation, Some(ZONE))
                 .unwrap_err()
                 .contains("未覆盖")
+        );
+    }
+    #[test]
+    fn foreign_fragment_restore_preserves_new_input_and_source_journal_and_retries_after_transaction_failure(
+    ) {
+        let (mut conn, id, current) = fixture();
+        let mut nodes = current["document"]["content"].clone();
+        let mut sibling = nodes[0]["children"][0].clone();
+        fn renew(node: &mut Value) {
+            if node.get("collabId").is_some() {
+                node["collabId"] = json!(uuid::Uuid::new_v4().to_string());
+            }
+            for child in node
+                .get_mut("children")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                renew(child);
+            }
+        }
+        renew(&mut sibling);
+        sibling["taskId"] = json!("stable-sibling");
+        nodes[0]["children"].as_array_mut().unwrap().push(sibling);
+        conn.execute(
+            "UPDATE contents SET content=?1 WHERE id=?2",
+            params![nodes.to_string(), id],
+        )
+        .unwrap();
+        let current = read(
+            &conn,
+            current["task"]["id"].as_str().unwrap(),
+            ZONE,
+            &HolidayDays::new(),
+        )
+        .unwrap();
+        apply(&mut conn, &request(&current, "delete")).unwrap();
+        let (operation, payload): (i64, String) = conn
+            .query_row(
+                "SELECT id,payload FROM plugin_operations ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let mut payload: Value = serde_json::from_str(&payload).unwrap();
+        let ledger = payload["operationId"].as_str().unwrap().to_owned();
+        payload.as_object_mut().unwrap().remove("documentTask");
+        conn.execute(
+            "UPDATE plugin_operations SET payload=?1 WHERE id=?2",
+            params![payload.to_string(), operation],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE task_assistant_operation SET execution_origin='foreign-device' WHERE id=?1",
+            [&ledger],
+        )
+        .unwrap();
+        let original: (String,String,String,String)=conn.query_row("SELECT before_json,after_json,request_json,execution_origin FROM task_assistant_operation WHERE id=?1",[&ledger],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
+        let mut edited = json!(
+            super::super::query::query_content_detail(&conn, id)
+                .unwrap()
+                .content
+        );
+        edited.as_array_mut().unwrap().push(
+            json!({"type":"paragraph","collabId":uuid::Uuid::new_v4().to_string(),"tauContract":current["document"]["content"][0]["children"][0]["children"][0]["tauContract"],"children":[{"type":"formatted","text":"接收设备的新输入"}]}),
+        );
+        conn.execute(
+            "UPDATE contents SET content=?1 WHERE id=?2",
+            params![edited.to_string(), id],
+        )
+        .unwrap();
+        conn.execute_batch("CREATE TEMP TRIGGER fail_restore BEFORE UPDATE OF restored_time ON plugin_operations BEGIN SELECT RAISE(ABORT,'restore transaction fault');END").unwrap();
+        assert!(
+            super::super::plugin_data::restore(&mut conn, "fixture", operation, Some(ZONE))
+                .is_err()
+        );
+        assert_eq!(
+            json!(
+                super::super::query::query_content_detail(&conn, id)
+                    .unwrap()
+                    .content
+            ),
+            edited
+        );
+        conn.execute_batch("DROP TRIGGER fail_restore").unwrap();
+        super::super::plugin_data::restore(&mut conn, "fixture", operation, Some(ZONE)).unwrap();
+        let restored = json!(
+            super::super::query::query_content_detail(&conn, id)
+                .unwrap()
+                .content
+        );
+        assert_eq!(
+            restored[0]["children"][0],
+            current["document"]["content"][0]["children"][0]
+        );
+        assert_eq!(restored[0]["children"][1]["taskId"], "stable-sibling");
+        assert_eq!(
+            restored.as_array().unwrap().last(),
+            edited.as_array().unwrap().last()
+        );
+        assert_eq!(conn.query_row("SELECT before_json,after_json,request_json,execution_origin FROM task_assistant_operation WHERE id=?1",[&ledger],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?))).unwrap(),original);
+        assert!(snapshots::restore(&conn, &ledger)
+            .unwrap_err()
+            .contains("另一设备"));
+        assert!(
+            super::super::plugin_data::restore(&mut conn, "fixture", operation, Some(ZONE))
+                .is_err()
+        );
+        assert_eq!(
+            json!(
+                super::super::query::query_content_detail(&conn, id)
+                    .unwrap()
+                    .content
+            ),
+            restored
         );
     }
     #[test]

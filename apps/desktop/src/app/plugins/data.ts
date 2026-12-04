@@ -686,18 +686,17 @@ export function createDesktopData(databaseName: string): DesktopDataAdapter {
         { ...dataCommands, taskAssistantRequest },
         { databaseName }
       );
-      if (operation.operationId) {
+      const restored = await commands.restorePluginOperation(databaseName, operation.id);
+      if ("operationId" in restored) {
         const receipt = await runTaskWrite(
           commands.taskAssistantRequest,
           "undo_task_operation",
-          { operationId: operation.operationId },
+          { operationId: restored.operationId },
           "plugin-details"
         );
         if (receipt.status === "failed") throw new Error(receipt.error?.message ?? "恢复失败");
-        await commands.markPluginOperationRestored(databaseName, operation.id);
         return;
       }
-      const restored = await commands.restorePluginOperation(databaseName, operation.id);
       if (restored.entity === "plugin-entity") invalidatePluginEntityAppearance();
       else refreshLists(restored.entity);
     },

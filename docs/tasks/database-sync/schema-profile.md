@@ -96,7 +96,7 @@
 | `plugin_entity_kinds`                  | F    | 保留用于解释既有插件实体的元信息；安装状态与执行权限另留本机                                                                             |
 | `plugin_kv`                            | F    | SDK工作区私有值按plugin/key自然身份复制，值与修订整体更新；不猜JSON内编号，密钥由独立宿主密钥服务保存                                    |
 | `plugin_links`                         | F    | 起点／目标是有类型稳定引用，role／data／排序保留；不全局替换数字                                                                         |
-| `plugin_operations`                    | M    | 已完成操作与可恢复用户历史保留；payload 的引用／撤销前提需 codec；运行与恢复执行状态不照抄                                               |
+| `plugin_operations`                    | M    | 公开快照依SQL声明转换引用／正文／资源；跨端手动恢复使用接收端新凭据，来源执行日志保留且不自动执行                                        |
 | `plugin_records`                       | F    | 宿主不透明记录ID；归属／集合／data／声明及创建／修订整体竞争，orphaned_time留本机；插件声明引用／资源并迁移旧值                          |
 | `plugin_ref_grants`                    | L    | 本机授权安全事实，不因收到另一设备数据而授予本机插件额外权限                                                                             |
 | `pomodoro_calendar_mapping`            | F    | 历史会话与规范日程的类型化来源事实；读取端不再次生成，完整生命周期及旧日志迁移仍 pending                                                 |

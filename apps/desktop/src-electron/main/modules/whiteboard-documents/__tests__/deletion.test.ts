@@ -238,6 +238,7 @@ it("插件原删除入口在同一事务保存操作记录，恢复时重新认�
     broadcastAll: vi.fn(),
     broadcastOthers: vi.fn(),
   } as never);
+  if (!("id" in restored)) throw new Error("白板恢复缺少结果地址");
   expect(f.db.prepare("SELECT board_id FROM whiteboard_documents").get()).toEqual({
     board_id: restored.id,
   });

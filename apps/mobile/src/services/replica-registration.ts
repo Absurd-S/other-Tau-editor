@@ -752,6 +752,7 @@ export async function restoreMobileReplicaRegistration(input: {
       },
       options: {
         policies: inspected.policies,
+        profile: inspected.profile,
         ...(!inspected.initialized
           ? registration.initialization === "join"
             ? { bootstrap: "join" as const, schemaRevision: registration.schemaRevision }

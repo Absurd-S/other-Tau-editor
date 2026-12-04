@@ -601,7 +601,7 @@ export function createMobileData(
       const result = await call<{ document?: ContentDetailResponse }>(
         "plugin_data_operations",
         pluginId,
-        { restoreId: id }
+        { restoreId: id, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
       );
       if (result.document)
         publishContentUpdate({

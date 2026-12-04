@@ -147,11 +147,10 @@ export const recordPluginOperation = (
 export const restorePluginOperation = (
   databaseName: string,
   id: number
-): Promise<{ entity: PluginDataEntity | "plugin-entity"; id: number }> =>
-  invoke("plugin-data:restore", { databaseName, id });
-
-export const markPluginOperationRestored = (databaseName: string, id: number): Promise<void> =>
-  invoke("plugin-data:mark-restored", { databaseName, id });
+): Promise<
+  | { entity: PluginDataEntity | "plugin-entity"; id: number }
+  | { entity: "todo" | "event"; operationId: string }
+> => invoke("plugin-data:restore", { databaseName, id });
 
 export const pluginRefExists = (databaseName: string, kind: string, id: string): Promise<boolean> =>
   invoke("plugin-refs:exists", { databaseName, kind, id });

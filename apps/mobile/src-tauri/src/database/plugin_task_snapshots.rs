@@ -310,8 +310,37 @@ pub(super) fn record_mutation(
     let after_state = json!({"rows":after});
     let origin = super::assistant_tasks::execution_origin(conn)?;
     conn.execute("INSERT INTO task_assistant_operation(id,batch_id,request_id,tool_name,request_hash,request_json,conversation_key,status,phase,before_json,after_json,create_time,update_time,undo_until,execution_origin) VALUES(?1,?1,?1,?2,?3,'{}',?4,'succeeded','completed',?5,?6,?7,?7,?8,?9)",params![operation,tool,digest(before),format!("plugin:{plugin}"),before_state.to_string(),after_state.to_string(),now,now+RETENTION,origin]).map_err(sql_error)?;
-    conn.execute("INSERT INTO plugin_operations(plugin_id,action,entity,entity_id,title,payload,create_time) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![plugin,if tool.starts_with("delete_"){"delete"}else{"update"},entity,identity,title,json!({"operationId":operation}).to_string(),now]).map_err(sql_error)?;
+    conn.execute("INSERT INTO plugin_operations(plugin_id,action,entity,entity_id,title,payload,create_time) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![plugin,if tool.starts_with("delete_"){"delete"}else{"update"},entity,identity,title,json!({"operationId":operation,"history":portable_history(conn,&operation)?}).to_string(),now]).map_err(sql_error)?;
     Ok(())
+}
+pub(super) fn portable_history(conn: &Connection, operation: &str) -> Result<Value, String> {
+    let (before, after): (String, String) = conn
+        .query_row(
+            "SELECT before_json,after_json FROM task_assistant_operation WHERE id=?1",
+            [operation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(sql_error)?;
+    let portable = |raw: &str| -> Result<Value, String> {
+        let mut state: Value = serde_json::from_str(raw).map_err(|_| "恢复材料损坏")?;
+        let rows = state["rows"].as_object_mut().ok_or("恢复行无效")?;
+        for table in [
+            "todo_recurrence",
+            "todo_recurrence_completion",
+            "todo_calendar_mapping",
+        ] {
+            rows.remove(table);
+        }
+        if !state["document"].is_null() {
+            let content = state["document"]["ref"]["contentId"]
+                .as_i64()
+                .ok_or("正文恢复身份无效")?;
+            state["document"]["contracts"] =
+                json!(super::query::query_content_detail(conn, content)?.contracts);
+        }
+        Ok(state)
+    };
+    Ok(json!({"before":portable(&before)?,"after":portable(&after)?}))
 }
 pub(super) fn release_pins(conn: &Connection, operation: &str) -> Result<(), String> {
     let mut stmt=conn.prepare("SELECT content_id,content_created_at FROM task_assistant_content_pin WHERE operation_id=?1").map_err(sql_error)?;
@@ -341,7 +370,73 @@ pub(super) fn release_pins(conn: &Connection, operation: &str) -> Result<(), Str
     .map_err(sql_error)?;
     Ok(())
 }
+pub(super) fn prepare_restore(
+    conn: &Connection,
+    plugin: &str,
+    id: i64,
+    payload: &Value,
+) -> Result<String, String> {
+    let origin = super::assistant_tasks::execution_origin(conn)?;
+    let (entity,created):(String,i64)=conn.query_row("SELECT entity,create_time FROM plugin_operations WHERE id=?1 AND plugin_id=?2 AND action='delete' AND restored_time IS NULL",params![id,plugin],|row|Ok((row.get(0)?,row.get(1)?))).map_err(sql_error)?;
+    let owned = if let Some(original) = payload["operationId"].as_str() {
+        conn.query_row("SELECT before_json,after_json,status FROM task_assistant_operation WHERE id=?1 AND conversation_key=?2 AND execution_origin=?3",params![original,format!("plugin:{plugin}"),origin],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?))).optional().map_err(sql_error)?
+    } else {
+        None
+    };
+    let history = if let Some((before, after, status)) = owned {
+        if status != "succeeded" {
+            return Err("原删除尚未就绪或已撤销".into());
+        }
+        json!({"before":serde_json::from_str::<Value>(&before).map_err(|_|"原恢复材料损坏")?,"after":serde_json::from_str::<Value>(&after).map_err(|_|"原恢复材料损坏")?})
+    } else {
+        payload
+            .get("history")
+            .cloned()
+            .ok_or("旧外来操作缺少已转换材料，原日志保留")?
+    };
+    let before = &history["before"];
+    let after = &history["after"];
+    if !before["rows"].is_object() || !after["rows"].is_object() {
+        return Err("可移植恢复行缺失".into());
+    }
+    let operation = uuid::Uuid::new_v4().to_string();
+    let now = common::now_millis();
+    conn.execute("INSERT INTO task_assistant_operation(id,batch_id,request_id,execution_origin,tool_name,request_hash,request_json,conversation_key,status,phase,before_json,after_json,create_time,update_time,undo_until) VALUES(?1,?1,?1,?2,?3,?4,?5,?6,'succeeded','restore-prepared',?7,?8,?9,?9,?10)",params![operation,origin,if entity=="todo" {"delete_todo"}else{"delete_calendar_event"},digest(&history),json!({"pluginRestore":{"operationId":id}}).to_string(),format!("plugin:{plugin}"),before.to_string(),after.to_string(),now,created+RETENTION]).map_err(sql_error)?;
+    for content in references(&before["rows"]).keys() {
+        let created: i64 = conn
+            .query_row(
+                "SELECT create_time FROM content_snapshots WHERE id=?1",
+                [content],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        conn.execute(
+            "INSERT INTO task_assistant_content_pin VALUES(?1,?2,?3)",
+            params![operation, content, created],
+        )
+        .map_err(sql_error)?;
+        conn.execute(
+            "UPDATE contents SET ref_count=ref_count+1 WHERE id=?1",
+            [content],
+        )
+        .map_err(sql_error)?;
+        conn.execute(
+            "DELETE FROM content_pending_releases WHERE content_id=?1",
+            [content],
+        )
+        .map_err(sql_error)?;
+    }
+    Ok(operation)
+}
 pub(super) fn restore(conn: &Connection, operation: &str) -> Result<(), String> {
+    restore_with_document(conn, operation, None)
+}
+
+pub(super) fn restore_with_document(
+    conn: &Connection,
+    operation: &str,
+    planned: Option<(i64, &Value)>,
+) -> Result<(), String> {
     let origin: String = conn
         .query_row(
             "SELECT execution_origin FROM task_assistant_operation WHERE id=?1",
@@ -458,9 +553,13 @@ pub(super) fn restore(conn: &Connection, operation: &str) -> Result<(), String> 
             .optional()
             .map_err(sql_error)?
             .ok_or("关联正文已删除")?;
-        let body: Value = serde_json::from_str(&current.1).map_err(|_| "关联正文损坏")?;
+        let stored: Value = serde_json::from_str(&current.1).map_err(|_| "关联正文损坏")?;
+        let body = planned
+            .filter(|(id, _)| *id == content)
+            .map(|(_, body)| body)
+            .unwrap_or(&stored);
         if link["content_created_at"] != current.0
-            || super::plugin_document_tasks::find(&body, task).is_none()
+            || super::plugin_document_tasks::find(body, task).is_none()
         {
             return Err("原正文待办已删除或身份变化，无法恢复关联日程".into());
         }
@@ -472,6 +571,14 @@ pub(super) fn restore(conn: &Connection, operation: &str) -> Result<(), String> 
             }
         }
     }
+    let (restored, restored_rows) = super::sql_snapshot::rekey(
+        conn,
+        old,
+        &after["rows"],
+        &[("calendar_event", "calendar_event_records")],
+        &["todo_group", "calendar"],
+    )?;
+    let old = &restored;
     for (table, list) in after["rows"].as_object().ok_or("快照无效")? {
         if table == "calendar" || table == "todo_group" {
             continue;
@@ -607,9 +714,38 @@ pub(super) fn restore(conn: &Connection, operation: &str) -> Result<(), String> 
         }
     }
     release_pins(conn, operation)?;
+    let (request, conversation): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT request_json,conversation_key FROM task_assistant_operation WHERE id=?1",
+            [operation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(sql_error)?;
+    let request: Value =
+        serde_json::from_str(request.as_deref().unwrap_or("{}")).map_err(|_| "恢复执行材料损坏")?;
+    if let Some(id) = request["pluginRestore"]["operationId"].as_i64() {
+        let plugin = conversation
+            .as_deref()
+            .and_then(|value| value.strip_prefix("plugin:"))
+            .ok_or("恢复归属缺失")?;
+        if conn.execute("UPDATE plugin_operations SET restored_time=?1,payload=json_set(payload,'$.restoredRows',json(?2)) WHERE id=?3 AND plugin_id=?4 AND action='delete' AND restored_time IS NULL",params![common::now_millis(),json!(restored_rows).to_string(),id,plugin]).map_err(sql_error)?!=1 {return Err("删除记录已变化，恢复事务回滚".into())}
+        let original: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(payload,'$.operationId') FROM plugin_operations WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if let Some(original) = original {
+            let owned:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM task_assistant_operation WHERE id=?1 AND execution_origin=?2)",params![original,origin],|row|row.get(0)).map_err(sql_error)?;
+            if owned {
+                release_pins(conn, &original)?;
+            }
+        }
+    }
     conn.execute(
-        "UPDATE task_assistant_operation SET status='undone',update_time=?1 WHERE id=?2",
-        params![common::now_millis(), operation],
+        "UPDATE task_assistant_operation SET status='undone',phase='completed',result_json=json_set(COALESCE(result_json,'{}'),'$.restoredRows',json(?1)),update_time=?2 WHERE id=?3",
+        params![json!(restored_rows).to_string(),common::now_millis(), operation],
     )
     .map_err(sql_error)?;
     common::write_operation(conn, "todo", "update", 0, common::now_millis())?;
@@ -710,7 +846,7 @@ pub(super) fn expire(conn: &Connection) -> Result<(), String> {
         )
         .map_err(sql_error)?;
     }
-    conn.execute("UPDATE plugin_operations SET action='expired',payload=json_object('operationId',json_extract(payload,'$.operationId')) WHERE entity IN ('todo','event') AND action IN ('delete','update') AND create_time<?1 AND NOT EXISTS(SELECT 1 FROM task_assistant_operation WHERE id=json_extract(plugin_operations.payload,'$.operationId') AND (status='pending' OR phase='restore-prepared'))",[common::now_millis()-RETENTION]).map_err(sql_error)?;
+    conn.execute("UPDATE plugin_operations SET action='expired',payload=json_object('operationId',json_extract(payload,'$.operationId')) WHERE entity IN ('todo','event') AND action IN ('delete','update') AND create_time<?1 AND NOT EXISTS(SELECT 1 FROM task_assistant_operation WHERE (id=json_extract(plugin_operations.payload,'$.operationId') OR json_extract(request_json,'$.externalExecution.operationId')=plugin_operations.id) AND (status='pending' OR phase='restore-prepared'))",[common::now_millis()-RETENTION]).map_err(sql_error)?;
     Ok(())
 }
 

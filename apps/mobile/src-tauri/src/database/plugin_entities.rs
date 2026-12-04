@@ -498,11 +498,7 @@ pub(super) fn restore(
         [content],
     )
     .map_err(sql_error)?;
-    tx.execute(
-        "UPDATE plugin_operations SET restored_time=?1 WHERE id=?2 AND plugin_id=?3",
-        params![common::now_millis(), operation_id, plugin],
-    )
-    .map_err(sql_error)?;
+    super::plugin_data::mark_restored(tx, operation_id, id)?;
     common::write_operation(tx, "content", "update", content, common::now_millis())?;
     emit(tx, plugin, "created", &require(tx, plugin, id)?)?;
     Ok(json!({"entity":"plugin-entity","id":id.to_string()}))

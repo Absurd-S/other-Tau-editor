@@ -8,6 +8,7 @@ import {
   REPLICA_METADATA,
   type TableDefinition,
   type TablePolicy,
+  type ReplicationProfile,
 } from "@tau/db-schema/replication";
 import { quoteIdentifier, readReplicationCatalog } from "../catalog";
 import { createHash } from "../crypto";
@@ -62,6 +63,7 @@ export interface MainReplicaRegistration {
   readonly registration: ReplicaRegistration;
   readonly library: ReplicaRegistrationLibrary;
   readonly policies: Readonly<Record<string, TablePolicy>>;
+  readonly profile: ReplicationProfile;
   readonly initialized: boolean;
 }
 export interface MainReplicaControlStatus {
@@ -278,6 +280,7 @@ export async function inspectMainReplicaRegistrationObservation(
   return {
     registration,
     policies,
+    profile,
     initialized,
     library: {
       sourceId: registration.sourceId,

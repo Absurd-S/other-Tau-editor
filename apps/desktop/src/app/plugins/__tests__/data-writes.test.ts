@@ -255,12 +255,14 @@ describe("插件写入适配", () => {
     ]);
   });
 
-  it("删除待办后登记撤销凭据，恢复走助理撤销", async () => {
+  it("删除待办后登记撤销凭据，手动恢复先取得本机可执行材料再走助理撤销", async () => {
     electron.invoke.mockImplementation(async (channel: string, ...args: unknown[]) => {
       if (channel === "task-assistant:read") return { items: [task], nextCursor: null };
       if (channel === "task-assistant:preflight") return args[1];
       if (channel === "task-assistant:write")
         return { requestId: "x", status: "succeeded", operationId: "op-1" };
+      if (channel === "plugin-data:restore")
+        return { entity: "todo", operationId: "local-restore" };
       return undefined;
     });
     const data = createDesktopData(DATABASE);
@@ -292,10 +294,13 @@ describe("插件写入适配", () => {
       channel === "task-assistant:write" ? `${channel}:${name}` : channel
     );
     expect(names).toEqual([
+      "plugin-data:restore",
       "task-assistant:preflight",
       "task-assistant:write:undo_task_operation",
-      "plugin-data:mark-restored",
     ]);
+    expect(
+      electron.invoke.mock.calls.find(([channel]) => channel === "task-assistant:write")?.[2]
+    ).toMatchObject({ operationId: "local-restore" });
   });
 
   it("Notebook、材料与对话走只读命令，结果原样交给插件", async () => {

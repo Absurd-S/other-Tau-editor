@@ -2,6 +2,47 @@ use super::{capture, replica_commit};
 use capture::CaptureConfiguration;
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub(crate) fn remember_profile(
+    db: &Connection,
+    configuration: &CaptureConfiguration,
+    profile: &Value,
+) -> Result<(), String> {
+    if db.is_autocommit() {
+        return Err("REPLICA_PROFILE_INVALID: 本机规则准备需要原事务".into());
+    }
+    capture::verify_configuration(db, configuration)?;
+    if profile["version"] != 1
+        || profile["hash"].as_str() != Some(configuration.profile_hash.as_str())
+    {
+        return Err("REPLICA_PROFILE_CONFLICT: 本机规则与当前捕获身份不匹配".into());
+    }
+    let tables = profile["tables"]
+        .as_array()
+        .filter(|tables| !tables.is_empty())
+        .ok_or("REPLICA_PROFILE_INVALID: 复制规则为空")?;
+    let mut names = std::collections::HashSet::new();
+    for table in tables {
+        let name = table["name"]
+            .as_str()
+            .ok_or("REPLICA_PROFILE_INVALID: 表名缺失")?;
+        if !names.insert(name)
+            || !configuration.tables.iter().any(|entry| entry == name)
+            || !db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                    [name],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())?
+        {
+            return Err("REPLICA_PROFILE_INVALID: 规则超出当前捕获范围".into());
+        }
+    }
+    db.execute("INSERT INTO schema_meta(key,value,updated_at) VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at WHERE schema_meta.value IS NOT excluded.value",params![format!("replica:profile:{}",configuration.profile_hash),profile.to_string(),super::common::now_millis()]).map_err(|e|e.to_string())?;
+    Ok(())
+}
 
 #[derive(Debug, Serialize)]
 pub(crate) struct CaptureRegistration {
@@ -140,6 +181,75 @@ mod tests {
             tables: vec!["content_document_history_receipts".into(), "facts".into()],
             ..previous.clone()
         }
+    }
+    #[test]
+    fn local_profile_cache_preserves_unconfirmed_material_and_retries_after_commit_failure() {
+        let (db, configuration) = fixture();
+        let tx = capture::transaction(&db).unwrap();
+        tx.execute("UPDATE facts SET label='pending'", []).unwrap();
+        tx.commit().unwrap();
+        let receipt = receipt(&db);
+        let bytes = capture_exchange::read_batch(&db, &receipt, &configuration).unwrap();
+        let state = db
+            .query_row(
+                "SELECT checkpoint,materialized,next_sequence FROM replica_state",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        let profile = serde_json::json!({"version":1,"hash":configuration.profile_hash,"tables":[{"name":"facts","identity":"allocated","primaryKey":["id"],"fields":[{"id":"label","columns":["label"]}],"keyFields":[]}]});
+        db.execute_batch("CREATE TEMP TRIGGER fail_profile BEFORE INSERT ON schema_meta WHEN NEW.key LIKE 'replica:profile:%' BEGIN SELECT RAISE(ABORT,'profile cache fault');END").unwrap();
+        {
+            let tx = capture::transaction(&db).unwrap();
+            assert!(remember_profile(&tx, &configuration, &profile)
+                .unwrap_err()
+                .contains("profile cache fault"));
+        }
+        db.execute_batch("DROP TRIGGER fail_profile").unwrap();
+        {
+            let tx = capture::transaction(&db).unwrap();
+            let mut wrong = profile.clone();
+            wrong["hash"] = serde_json::json!("b".repeat(64));
+            assert!(remember_profile(&tx, &configuration, &wrong)
+                .unwrap_err()
+                .contains("不匹配"));
+        }
+        for _ in 0..2 {
+            let tx = capture::transaction(&db).unwrap();
+            remember_profile(&tx, &configuration, &profile).unwrap();
+            tx.commit().unwrap();
+        }
+        let raw: String = db
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key=?1",
+                [format!("replica:profile:{}", configuration.profile_hash)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), profile);
+        assert_eq!(
+            capture_exchange::read_batch(&db, &receipt, &configuration).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT checkpoint,materialized,next_sequence FROM replica_state",
+                [],
+                |row| Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, i64>(2)?
+                ))
+            )
+            .unwrap(),
+            state
+        );
     }
     fn receipt(db: &Connection) -> CaptureReceipt {
         db.query_row("SELECT id,transaction_id,payload_hash FROM replica_capture_batches ORDER BY id LIMIT 1",[],|row|Ok(CaptureReceipt { id:row.get::<_,i64>(0)?.to_string(),transaction_id:row.get(1)?,payload_hash:row.get(2)? })).unwrap()

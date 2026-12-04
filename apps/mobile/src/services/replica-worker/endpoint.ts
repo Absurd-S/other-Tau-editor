@@ -192,22 +192,23 @@ async function createWorkerClient(
         )
           throw new Error("REPLICA_REQUEST_INVALID: 基线候选与登记模式不符");
         const payload =
-          data.command === "replica_capture_registration" ||
-          data.command === "replica_bootstrap_observe"
-            ? frozen
-            : data.command === "replica_capture_observe" ||
-                data.command === "replica_capture_snapshot"
-              ? captureScope
-              : data.command === "replica_capture_extend"
-                ? { ...incoming, scope: frozen, previous: captureScope.configuration }
-                : {
-                    ...incoming,
-                    scope:
-                      data.command === "replica_endpoint" ||
-                      data.command === "replica_bootstrap_commit"
-                        ? frozen
-                        : captureScope,
-                  };
+          data.command === "replica_capture_registration"
+            ? { ...frozen, ...(frozenOptions.profile ? { profile: frozenOptions.profile } : {}) }
+            : data.command === "replica_bootstrap_observe"
+              ? frozen
+              : data.command === "replica_capture_observe" ||
+                  data.command === "replica_capture_snapshot"
+                ? captureScope
+                : data.command === "replica_capture_extend"
+                  ? { ...incoming, scope: frozen, previous: captureScope.configuration }
+                  : {
+                      ...incoming,
+                      scope:
+                        data.command === "replica_endpoint" ||
+                        data.command === "replica_bootstrap_commit"
+                          ? frozen
+                          : captureScope,
+                    };
         const value = await trackLibraryRequest(
           transport<unknown>(data.command, { payload }),
           data.command

@@ -18,6 +18,7 @@ vi.mock("../database", () => ({
   default: {
     databases: host.databases,
     getDatabase: (name: string) => host.databases.get(name),
+    replicaIncludes: () => false,
     onDatabaseConnected: vi.fn(),
   },
 }));
@@ -61,7 +62,7 @@ import { getMarkdown } from "@/utils/markdown.ts";
 import PluginDataTable from "../tables/plugin-data";
 import ContentTable from "../tables/content";
 import WhiteboardContentTable from "../tables/white-board-content";
-import { PLUGIN_OPERATION_RETENTION_MS } from "../tables/plugin-operations";
+import { PLUGIN_OPERATION_RETENTION_MS, insertPluginOperation } from "../tables/plugin-operations";
 import { executeDatabaseCommand } from "../database-command";
 import whiteboardDocumentsHost, { WhiteboardDocumentsModule } from "../whiteboard-documents";
 import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
@@ -215,6 +216,36 @@ describe("PluginDataTable 写入", () => {
     );
     expect(PluginDataTable.operations(db, scope)).toEqual([]);
     expect(() => PluginDataTable.restore(db, { ...scope, id: operation.id }, ctx)).toThrow("7 天");
+  });
+
+  it("登记新删除不会清理旧未确认请求，准备中的记录不能被标为已恢复", () => {
+    const insert = db.prepare(
+      "INSERT INTO plugin_operations(id,plugin_id,action,entity,entity_id,title,payload,create_time) VALUES(?,? ,?,'todo','todo:1:1','',?,?)"
+    );
+    insert.run(101, scope.pluginId, "prepared", "{}", 0);
+    insert.run(102, scope.pluginId, "delete", '{"operationId":"waiting"}', 0);
+    insert.run(103, scope.pluginId, "delete", "{}", 0);
+    db.exec(
+      "INSERT INTO task_assistant_operation(id,batch_id,request_id,tool_name,request_hash,status,phase,create_time,update_time,undo_until) VALUES('waiting','b','waiting','delete_todo','hash','pending','prepared',0,0,0)"
+    );
+    const original = db
+      .prepare("SELECT * FROM plugin_operations WHERE id IN(101,102) ORDER BY id")
+      .all();
+    insertPluginOperation(db, {
+      pluginId: scope.pluginId,
+      entity: "project",
+      entityId: "2",
+      title: "new",
+      payload: {},
+    });
+    expect(
+      db.prepare("SELECT * FROM plugin_operations WHERE id IN(101,102) ORDER BY id").all()
+    ).toEqual(original);
+    expect(db.prepare("SELECT id FROM plugin_operations WHERE id=103").get()).toBeUndefined();
+    expect(() => PluginDataTable.restore(db, { ...scope, id: 101 }, ctx)).toThrow("不存在");
+    expect(
+      db.prepare("SELECT * FROM plugin_operations WHERE id IN(101,102) ORDER BY id").all()
+    ).toEqual(original);
   });
 
   it("修改正文：追加保留原内容，替换要求文字唯一，revision 过期时报冲突", async () => {

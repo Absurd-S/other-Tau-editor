@@ -2,14 +2,30 @@
 import { afterEach, expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
-import { canonicalJson } from "@tau/db-schema/replication";
+import { canonicalJson, decodeReplicaEvent } from "@tau/db-schema/replication";
 import {
   pluginCreateInputStorage,
   readPluginStorageDeclaration,
 } from "@tau/db-schema/plugin-storage";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { resolve, join } from "node:path";
+import { mkdirSync } from "node:fs";
+import Database from "better-sqlite3";
+import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import {
+  mainReplicaCaptureTables,
+  mainReplicaStoreOptions,
+} from "@tau/database-replication/main/storage";
+import {
+  CapturedSourcePlanner,
+  type CapturedSourceAccess,
+} from "@tau/database-replication/captured-source";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
+import { nativeResourcePort, nativeCaptureTail } from "./native-resource-port";
+import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
 import { captureLibraryHistory } from "../../main/modules/content-runtime/library-history";
 import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
@@ -21,6 +37,7 @@ import {
 } from "@tau/db-schema/schema/main/60_plugin.replication";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import PluginEntityTable from "../../main/modules/tables/plugin-entity";
+import PluginDataTable from "../../main/modules/tables/plugin-data";
 import PluginRecordTable from "../../main/modules/tables/plugin-records";
 import PluginLinkTable from "../../main/modules/tables/plugin-links";
 import PluginRefsTable from "../../main/modules/tables/plugin-refs";
@@ -30,6 +47,8 @@ import CalendarEventTable from "../../main/modules/tables/calendar-event";
 import PluginCreateReceiptTable from "../../main/modules/tables/plugin-create-receipts";
 import { writePluginDirectory } from "../../main/modules/plugin-directories";
 import { replayPluginCreate } from "../../main/modules/task-assistant/create-receipts";
+import { TaskAssistantEngine, readTask } from "../../main/modules/task-assistant/engine";
+import type { AssistantTask, AssistantCalendarEvent, TaskRef } from "@tau/shared/task-assistant";
 import { exchange } from "./fixture";
 import {
   peer,
@@ -38,6 +57,7 @@ import {
   establishCreatedBody,
   closeTableReferencePeers,
   assertHealthy,
+  policies,
 } from "./table-reference-fixture";
 
 const caches: CollaborationLocalStore[] = [];
@@ -184,6 +204,507 @@ it("跨端创建回执沿目标出生映射，日程投影刷新不退役，真�
   for (const store of [left, right]) assertHealthy(store);
 });
 
+it.each(["todo", "event", "recurring-todo"] as const)(
+  "%s 删除在另一端手动恢复并回传新生命期，原来源日志不被执行或覆写",
+  async kind => {
+    const extra = {
+      plugin_entities: pluginEntityReplicationPolicy,
+      plugin_records: pluginRecordReplicationPolicy,
+      plugin_links: pluginLinkReplicationPolicy,
+    };
+    const left = await peer(
+      "task-snapshot-left",
+      undefined,
+      ":memory:",
+      { fail: false },
+      false,
+      extra
+    );
+    const right = await peer(
+      "task-snapshot-right",
+      left.checkpoint(),
+      ":memory:",
+      { fail: false },
+      false,
+      extra
+    );
+    const a = ordinary(managedReplicaDatabase(left)),
+      b = ordinary(managedReplicaDatabase(right)),
+      plugin = "public-tasks";
+    const directory = (db: typeof a, title: string) =>
+      writePluginDirectory(db, plugin, {
+        entity: "todo-list",
+        action: "create",
+        requestId: title,
+        input: { title },
+      });
+    const local = directory(b, "receiver"),
+      group = directory(a, "source");
+    const engine = new TaskAssistantEngine(a),
+      receiver = new TaskAssistantEngine(b);
+    const create = (service: TaskAssistantEngine, id: string, groupId: number) => {
+      const receipt = service.execute(
+        "create_todo",
+        {
+          requestId: id,
+          title: id,
+          groupId,
+          ...(kind === "recurring-todo"
+            ? { recurrence: { type: "daily" as const, interval: 1, startDate: "2026-12-04" } }
+            : {}),
+        },
+        "batch",
+        `plugin:${plugin}`
+      );
+      expect(receipt.status).toBe("succeeded");
+      return receipt.result as AssistantTask;
+    };
+    create(receiver, "receiver-own", Number(local.id));
+    const task = create(engine, "source-task", Number(group.id));
+    if (task.taskRef.kind !== "todo") throw new Error("需要独立待办");
+    if (kind === "recurring-todo") {
+      const series = task.recurrence?.[0];
+      if (!series) throw new Error("周期待办缺少规则");
+      expect(
+        engine.execute(
+          "update_todo_occurrence",
+          {
+            requestId: "move-occurrence",
+            taskRef: task.taskRef,
+            revision: readTask(a, task.taskRef).revision,
+            occurrence: { seriesId: series.seriesId, occurrenceDate: "2026-12-06" },
+            action: "reschedule",
+            scheduledAt: "2026-12-08",
+          },
+          "batch",
+          `plugin:${plugin}`
+        )
+      ).toMatchObject({ status: "succeeded" });
+    }
+    const target = (() => {
+      if (kind !== "event")
+        return {
+          table: "todo_item",
+          snapshot: "todo_item",
+          directory: "todo_group",
+          column: "group_id",
+          id: task.taskRef.todoId,
+          born: task.taskRef.createdAt,
+          address: `todo:${task.taskRef.todoId}:${task.taskRef.createdAt}`,
+          title: task.title,
+          parent: Number(group.id),
+          remove: () =>
+            engine.execute(
+              "delete_todo",
+              {
+                requestId: "delete-source",
+                taskRef: task.taskRef,
+                revision: readTask(a, task.taskRef).revision,
+              },
+              "batch",
+              `plugin:${plugin}`
+            ),
+        };
+      const calendar = (db: typeof a, title: string) =>
+        writePluginDirectory(db, plugin, {
+          entity: "calendar",
+          action: "create",
+          requestId: title,
+          input: { title, color: "blue" },
+        });
+      const own = calendar(b, "own-events"),
+        source = calendar(a, "source-events");
+      CalendarEventTable.createEvent(b, {
+        calendarId: Number(own.id),
+        title: "own-event",
+        detailContentId: 0,
+        startDate: Date.UTC(2026, 11, 4),
+        endDate: Date.UTC(2026, 11, 5),
+        startTime: null,
+        endTime: null,
+        color: null,
+        allDay: true,
+      });
+      const created = engine.execute(
+        "create_calendar_event",
+        {
+          requestId: "create-event",
+          calendarId: Number(source.id),
+          title: "source-event",
+          start: "2026-12-04",
+          end: "2026-12-05",
+          allDay: true,
+        },
+        "batch",
+        `plugin:${plugin}`
+      );
+      expect(created.status).toBe("succeeded");
+      const event = created.result as AssistantCalendarEvent;
+      return {
+        table: "calendar_event_records",
+        snapshot: "calendar_event",
+        directory: "calendar",
+        column: "calendar_id",
+        id: event.eventId,
+        born: event.createdAt,
+        address: `${event.eventId}:${event.createdAt}`,
+        title: event.title,
+        parent: Number(source.id),
+        remove: () =>
+          engine.execute(
+            "delete_calendar_event",
+            {
+              requestId: "delete-source",
+              eventId: event.eventId,
+              createdAt: event.createdAt,
+              revision: event.revision,
+            },
+            "batch",
+            `plugin:${plugin}`
+          ),
+      };
+    })();
+    await exchange(left, right, true);
+    await exchange(right, left, true);
+    const mapped = b
+      .prepare(`SELECT id,${target.column} AS group_id FROM ${target.table} WHERE title=?`)
+      .get(target.title) as {
+      id: number;
+      group_id: number;
+    };
+    expect(mapped.id).not.toBe(target.id);
+    expect(mapped.group_id).not.toBe(target.parent);
+    const removed = target.remove();
+    expect(removed.status).toBe("succeeded");
+    if (!removed.operationId) throw new Error("删除操作缺少持久凭据");
+    PluginDataTable.recordOperation(a, {
+      databaseName: a.name,
+      pluginId: plugin,
+      entity: kind === "event" ? "event" : "todo",
+      entityId: target.address,
+      title: target.title,
+      operationId: removed.operationId,
+    });
+    const raw = a
+      .prepare(
+        "SELECT before_json,after_json,request_json,execution_origin FROM task_assistant_operation WHERE id=?"
+      )
+      .get(removed.operationId);
+    await exchange(left, right, true);
+    const payload = JSON.parse(
+      b
+        .prepare("SELECT payload FROM plugin_operations WHERE plugin_id=?")
+        .pluck()
+        .get(plugin) as string
+    );
+    expect(payload.history.before.rows[target.snapshot]).toEqual([
+      expect.objectContaining({
+        id: mapped.id,
+        [target.column]: mapped.group_id,
+        title: target.title,
+      }),
+    ]);
+    expect(payload.history.before.rows[target.directory]).toEqual([
+      expect.objectContaining({ id: mapped.group_id }),
+    ]);
+    expect(payload.history.after.rows[target.snapshot]).toEqual([]);
+    if (kind === "recurring-todo")
+      expect(payload.history.before.rows.todo_occurrence_override).toEqual([
+        expect.objectContaining({ todo_item_id: mapped.id, todo_created_at: target.born }),
+      ]);
+    expect(b.prepare(`SELECT id FROM ${target.table} WHERE id=?`).get(mapped.id)).toBeUndefined();
+    expect(
+      b
+        .prepare(
+          "SELECT before_json,after_json,request_json,execution_origin FROM task_assistant_operation WHERE id=?"
+        )
+        .get(removed.operationId)
+    ).toEqual(raw);
+    expect(
+      receiver.execute(
+        "undo_task_operation",
+        { requestId: "foreign-raw-undo", operationId: removed.operationId },
+        "manual"
+      )
+    ).toMatchObject({ status: "failed", error: { code: "NOT_UNDOABLE" } });
+    expect(
+      b
+        .prepare(
+          "SELECT before_json,after_json,request_json,execution_origin FROM task_assistant_operation WHERE id=?"
+        )
+        .get(removed.operationId)
+    ).toEqual(raw);
+    const operation = b
+      .prepare("SELECT id FROM plugin_operations WHERE plugin_id=?")
+      .pluck()
+      .get(plugin) as number;
+    const ready = PluginDataTable.getListenEvents()["plugin-data:restore"](b, {
+      databaseName: b.name,
+      id: operation,
+    });
+    if (!("operationId" in ready)) throw new Error("待办手动恢复没有进入本机操作入口");
+    expect(ready.operationId).not.toBe(removed.operationId);
+    const restoredResult = receiver.execute(
+      "undo_task_operation",
+      { requestId: "manual-portable-undo", operationId: ready.operationId },
+      "manual"
+    );
+    expect(restoredResult, JSON.stringify(restoredResult.error)).toMatchObject({
+      status: "succeeded",
+    });
+    const restored = b
+      .prepare(`SELECT id,${target.column} AS group_id FROM ${target.table} WHERE title=?`)
+      .get(target.title) as { id: number; group_id: number };
+    expect(restored.id).not.toBe(mapped.id);
+    expect(restored.group_id).toBe(mapped.group_id);
+    if (kind === "recurring-todo")
+      expect(
+        readTask(b, { kind: "todo", todoId: restored.id, createdAt: target.born }).recurrence
+      ).toMatchObject([
+        {
+          effectiveDate: "2026-12-04",
+          rule: { type: "daily", interval: 1, startDate: "2026-12-04" },
+        },
+      ]);
+    if (kind === "recurring-todo") {
+      const row = b
+        .prepare(
+          "SELECT o.todo_item_id,o.series_id,o.state_json,h.series_id AS history_id FROM todo_occurrence_override o JOIN todo_recurrence_history h ON h.series_id=o.series_id AND h.todo_item_id=o.todo_item_id AND h.todo_created_at=o.todo_created_at WHERE o.todo_item_id=?"
+        )
+        .get(restored.id) as {
+        todo_item_id: number;
+        series_id: string;
+        history_id: string;
+        state_json: string;
+      };
+      expect(row).toMatchObject({ todo_item_id: restored.id, series_id: row.history_id });
+      expect(row.series_id).not.toBe(
+        payload.history.before.rows.todo_recurrence_history[0].series_id
+      );
+      expect(JSON.parse(row.state_json)).toMatchObject({ scheduledAt: "2026-12-08" });
+    }
+    expect(
+      b.prepare("SELECT restored_time FROM plugin_operations WHERE id=?").pluck().get(operation)
+    ).toEqual(expect.any(Number));
+    expect(
+      b
+        .prepare(
+          "SELECT before_json,after_json,request_json,execution_origin FROM task_assistant_operation WHERE id=?"
+        )
+        .get(removed.operationId)
+    ).toEqual(raw);
+    await exchange(right, left, true);
+    const remote = a.prepare(`SELECT id FROM ${target.table} WHERE title=?`).get(target.title) as {
+      id: number;
+    };
+    expect(remote.id).not.toBe(target.id);
+    const restoreMutation = (
+      b.prepare("SELECT payload FROM replica_events").all() as { payload: Buffer }[]
+    )
+      .map(row => decodeReplicaEvent(row.payload, right.profile, right.limits))
+      .flatMap(event => event.mutations)
+      .find(mutation => mutation.row.table === target.table && mutation.kind === "restore");
+    expect(restoreMutation).toMatchObject({
+      kind: "restore",
+      previous: { table: target.table },
+      deletedBy: expect.any(String),
+    });
+    const activeRows = a.prepare(`SELECT * FROM ${target.table}`).all();
+    expect(
+      engine.execute(
+        "undo_task_operation",
+        { requestId: "source-after-manual-restore", operationId: removed.operationId },
+        "manual",
+        `plugin:${plugin}`
+      ).status
+    ).toBe("failed");
+    expect(a.prepare(`SELECT * FROM ${target.table}`).all()).toEqual(activeRows);
+    expect(
+      a
+        .prepare(
+          "SELECT before_json,after_json,request_json,execution_origin FROM task_assistant_operation WHERE id=?"
+        )
+        .get(removed.operationId)
+    ).toEqual(raw);
+    await exchange(left, right, true);
+    const counts = [left.frames().length, right.frames().length];
+    await exchange(left, right, true);
+    await exchange(right, left, true);
+    expect([left.frames().length, right.frames().length]).toEqual(counts);
+    for (const store of [left, right]) assertHealthy(store);
+  }
+);
+
+it("正文待办可在另一端手动恢复原节点与格式，正文拥有者及接收端已有资料保持", async () => {
+  const extra = {
+    plugin_entities: pluginEntityReplicationPolicy,
+    plugin_records: pluginRecordReplicationPolicy,
+    plugin_links: pluginLinkReplicationPolicy,
+  };
+  const left = await peer(
+    "document-task-left",
+    undefined,
+    ":memory:",
+    { fail: false },
+    false,
+    extra
+  );
+  const right = await peer(
+    "document-task-right",
+    left.checkpoint(),
+    ":memory:",
+    { fail: false },
+    false,
+    extra
+  );
+  const a = ordinary(managedReplicaDatabase(left)),
+    b = ordinary(managedReplicaDatabase(right)),
+    plugin = "document-tasks";
+  const cache = new CollaborationLocalStore(
+    resolve("../../output/replica-business/plugin-storage-contract", randomUUID())
+  );
+  caches.push(cache);
+  const prepareHistory = (db: typeof a) => {
+    for (const row of db
+      .prepare(
+        "SELECT content_id,document_id,state_hash FROM content_documents JOIN content_document_states USING(content_id)"
+      )
+      .all() as { content_id: number; document_id: string; state_hash: string }[]) {
+      captureLibraryHistory(db, cache, row.document_id, false, undefined, {
+        contentId: row.content_id,
+        stateHash: row.state_hash,
+      });
+      expect(new HistoryResourceSets(db).prepare(row.document_id)).toBe(true);
+    }
+  };
+  const own = await createBody(right, "接收端自己的正文");
+  CardTable.buildCardFromContent(b, own);
+  const contracts: Record<string, Awaited<ReturnType<typeof prepareContentContract>>["contract"]> =
+      {},
+    ids = new Map<string, string>();
+  for (const type of ["paragraph", "check-list", "check-list-item"]) {
+    const declaration = await prepareContentContract(`tau.${type}`, {
+      type,
+      dataVersion: 1,
+      kind: "block",
+    });
+    contracts[declaration.id] = declaration.contract;
+    ids.set(type, declaration.id);
+  }
+  const paragraph = (text: string) => ({
+    type: "paragraph" as const,
+    tauContract: ids.get("paragraph"),
+    children: [{ type: "formatted", text, bold: true }],
+  });
+  const content = await createBody(left, {
+    content: [
+      paragraph("保留这段"),
+      {
+        type: "check-list",
+        tauContract: ids.get("check-list"),
+        children: [
+          {
+            type: "check-list-item",
+            tauContract: ids.get("check-list-item"),
+            taskId: "portable-task",
+            checked: false,
+            children: [paragraph("恢复任务")],
+          },
+        ],
+      },
+    ] as never,
+    contracts,
+  });
+  CardTable.buildCardFromContent(a, content);
+  const born = a
+    .prepare("SELECT create_time FROM contents WHERE id=?")
+    .pluck()
+    .get(content) as number;
+  const original = a
+    .prepare("SELECT content FROM contents WHERE id=?")
+    .pluck()
+    .get(content) as string;
+  const document = a
+    .prepare("SELECT document_id FROM content_documents WHERE content_id=?")
+    .pluck()
+    .get(content) as string;
+  const ref: TaskRef = {
+    kind: "document",
+    contentId: content,
+    createdAt: born,
+    taskId: "portable-task",
+  };
+  const engine = new TaskAssistantEngine(a),
+    receiver = new TaskAssistantEngine(b),
+    current = readTask(a, ref);
+  prepareHistory(a);
+  prepareHistory(b);
+  await exchange(left, right, true);
+  await exchange(right, left, true);
+  const mapped = b
+    .prepare("SELECT content_id FROM content_documents WHERE document_id=?")
+    .pluck()
+    .get(document) as number;
+  expect(mapped).not.toBe(content);
+  expect(
+    JSON.parse(b.prepare("SELECT content FROM contents WHERE id=?").pluck().get(mapped) as string)
+  ).toEqual(JSON.parse(original));
+  const removed = engine.execute(
+    "delete_todo",
+    { requestId: "delete-body", taskRef: ref, revision: current.revision },
+    "batch",
+    `plugin:${plugin}`
+  );
+  expect(removed.status).toBe("succeeded");
+  if (!removed.operationId) throw new Error("缺少正文删除凭据");
+  PluginDataTable.recordOperation(a, {
+    databaseName: a.name,
+    pluginId: plugin,
+    entity: "todo",
+    entityId: `document:${content}:${born}:portable-task`,
+    title: current.title,
+    operationId: removed.operationId,
+  });
+  prepareHistory(a);
+  await exchange(left, right, true);
+  const operation = b
+    .prepare("SELECT id FROM plugin_operations WHERE plugin_id=?")
+    .pluck()
+    .get(plugin) as number;
+  const payload = JSON.parse(
+    b.prepare("SELECT payload FROM plugin_operations WHERE id=?").pluck().get(operation) as string
+  );
+  expect(payload.history.before.document.ref).toEqual({ ...ref, contentId: mapped });
+  expect(payload.history.before.document.node.children[0].children).toEqual([
+    { type: "formatted", text: "恢复任务", bold: true },
+  ]);
+  const ready = PluginDataTable.getListenEvents()["plugin-data:restore"](b, {
+    databaseName: b.name,
+    id: operation,
+  });
+  if (!("operationId" in ready)) throw new Error("正文待办缺少本机恢复凭据");
+  const result = receiver.execute(
+    "undo_task_operation",
+    { requestId: "restore-body", operationId: ready.operationId },
+    "manual"
+  );
+  expect(result, JSON.stringify(result.error)).toMatchObject({ status: "succeeded" });
+  expect(readTask(b, { ...ref, contentId: mapped }).title).toBe(current.title);
+  expect(
+    JSON.parse(b.prepare("SELECT content FROM contents WHERE id=?").pluck().get(mapped) as string)
+  ).toEqual(JSON.parse(original));
+  prepareHistory(b);
+  await exchange(right, left, true);
+  expect(readTask(a, ref).title).toBe(current.title);
+  expect(
+    JSON.parse(a.prepare("SELECT content FROM contents WHERE id=?").pluck().get(content) as string)
+  ).toEqual(JSON.parse(original));
+  expect(b.prepare("SELECT content FROM contents WHERE id=?").pluck().get(own)).toContain(
+    "接收端自己的正文"
+  );
+  for (const store of [left, right]) assertHealthy(store);
+});
+
 it("声明资料在同号碰撞、离线整值竞争和重复投递后保留正文、类型化关系与未变事实", async () => {
   const kinds = new Map<string, PluginStorageDefinition>([
     ["note", { references: [{ path: ["category"], kind: "record" }] }],
@@ -298,6 +819,15 @@ it("声明资料在同号碰撞、离线整值竞争和重复投递后保留正�
   const answer = await create(left, leftDb, "reply", "left-answer", {
     parent: String(question.id),
     targets: [{ kind: "plugin-entity", id: String(question.id) }],
+  });
+  PluginLinkTable.add(leftDb, {
+    ...scope,
+    id: "reply-source",
+    from: answer.id,
+    to: { kind: "plugin-entity", id: String(question.id) },
+    role: "source",
+    data: {},
+    readable: true,
   });
   PluginRecordTable.insert(leftDb, {
     ...scope,
@@ -431,5 +961,397 @@ it("声明资料在同号碰撞、离线整值竞争和重复投递后保留正�
   expect(left.frames()).toHaveLength(frames);
   // 两处事实独立查询；不能仅以双方共享的 codec 投影相同作为成功。
   expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
+  const deleting = PluginEntityTable.find(leftDb, { ...scope, kind: "reply", key: "left-answer" })!;
+  PluginEntityTable.remove(leftDb, {
+    ...scope,
+    id: deleting.id,
+    expectedRevision: deleting.revision,
+  });
+  left.reconcile();
+  await exchange(left, right, true);
+  const deletion = (
+    leftDb.prepare("SELECT payload FROM replica_events").all() as { payload: Buffer }[]
+  )
+    .map(row => decodeReplicaEvent(row.payload, left.profile, left.limits))
+    .find(event =>
+      event.mutations.some(
+        mutation => mutation.row.table === "plugin_entities" && mutation.kind === "delete"
+      )
+    )!;
+  expect(
+    PluginEntityTable.find(rightDb, { ...scope, kind: "reply", key: "left-answer" })
+  ).toBeNull();
+  const operation = rightDb
+    .prepare(
+      "SELECT id,payload FROM plugin_operations WHERE plugin_id=? AND entity='plugin-entity' ORDER BY id DESC LIMIT 1"
+    )
+    .get(scope.pluginId) as { id: number; payload: string };
+  expect(JSON.parse(operation.payload).row).toMatchObject({
+    id: localAnswer.id,
+    content_id: localAnswer.contentId,
+  });
+  const restored = PluginDataTable.getListenEvents()["plugin-data:restore"](rightDb, {
+    databaseName: ":memory:",
+    id: operation.id,
+  });
+  expect(restored).toEqual({ entity: "plugin-entity", id: localAnswer.id });
+  const restoration = (
+    rightDb.prepare("SELECT payload FROM replica_events").all() as { payload: Buffer }[]
+  )
+    .map(row => decodeReplicaEvent(row.payload, right.profile, right.limits))
+    .find(event => event.dependencies.includes(deletion.id));
+  expect(
+    restoration?.mutations.filter(mutation => mutation.row.table === "plugin_entities")
+  ).toEqual([
+    expect.objectContaining({ kind: "create", row: expect.objectContaining({ birth: "keyed" }) }),
+  ]);
+  right.reconcile();
+  await exchange(right, left, true);
+  for (const db of [leftDb, rightDb]) {
+    const answer = PluginEntityTable.find(db, { ...scope, kind: "reply", key: "left-answer" })!;
+    const question = PluginEntityTable.find(db, { ...scope, kind: "note", key: "left-own" })!;
+    expect(answer).toMatchObject({
+      title: "左端改标题",
+      meta: { annotation: "右端改元数据", parent: String(question.id) },
+    });
+    expect(PluginLinkTable.list(db, { ...scope, from: answer.id })).toEqual([
+      expect.objectContaining({
+        from: String(answer.id),
+        to: { kind: "plugin-entity", id: String(question.id) },
+        role: "source",
+      }),
+    ]);
+  }
+  expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
+  const deletingCard = PluginDataTable.get(leftDb, { ...scope, entity: "card", id: card.id })!;
+  leftDb.transaction(() =>
+    PluginDataTable.remove(leftDb, {
+      ...scope,
+      entity: "card",
+      id: card.id,
+      expectedRevision: deletingCard.revision,
+    })
+  )();
+  left.reconcile();
+  await exchange(left, right, true);
+  const cardOperation = rightDb
+    .prepare(
+      "SELECT id FROM plugin_operations WHERE plugin_id=? AND entity='card' ORDER BY id DESC LIMIT 1"
+    )
+    .get(scope.pluginId) as { id: number };
+  const beforeRestore = rightDb.prepare("SELECT id,content_id FROM cards ORDER BY id").all(),
+    beforeRestoreFrames = right.frames().length;
+  rightDb.exec(
+    "CREATE TEMP TRIGGER fail_restore_commit BEFORE INSERT ON replica_events BEGIN SELECT RAISE(ABORT,'restore commit fault');END"
+  );
+  expect(() =>
+    PluginDataTable.getListenEvents()["plugin-data:restore"](rightDb, {
+      databaseName: ":memory:",
+      id: cardOperation.id,
+    })
+  ).toThrow("restore commit fault");
+  expect(rightDb.prepare("SELECT id,content_id FROM cards ORDER BY id").all()).toEqual(
+    beforeRestore
+  );
+  expect(
+    rightDb
+      .prepare("SELECT restored_time FROM plugin_operations WHERE id=?")
+      .pluck()
+      .get(cardOperation.id)
+  ).toBeNull();
+  expect(right.frames()).toHaveLength(beforeRestoreFrames);
+  rightDb.exec("DROP TRIGGER fail_restore_commit");
+  const restoredCard = PluginDataTable.getListenEvents()["plugin-data:restore"](rightDb, {
+    databaseName: ":memory:",
+    id: cardOperation.id,
+  });
+  expect(restoredCard.entity).toBe("card");
+  if (!("id" in restoredCard)) throw new Error("卡片恢复缺少结果地址");
+  expect(restoredCard.id).not.toBe(Number(mappedCard));
+  const restores = (
+    rightDb.prepare("SELECT payload FROM replica_events").all() as { payload: Buffer }[]
+  )
+    .flatMap(row => decodeReplicaEvent(row.payload, right.profile, right.limits).mutations)
+    .filter(mutation => mutation.row.table === "cards" && mutation.kind === "restore");
+  expect(restores).toEqual([
+    expect.objectContaining({
+      previous: expect.objectContaining({ table: "cards" }),
+      deletedBy: expect.any(String),
+    }),
+  ]);
+  right.reconcile();
+  await exchange(right, left, true);
+  for (const db of [leftDb, rightDb]) {
+    const question = PluginEntityTable.find(db, { ...scope, kind: "note", key: "left-own" })!;
+    expect(
+      db.prepare("SELECT count(*) FROM cards WHERE content_id=?").pluck().get(question.contentId)
+    ).toBe(1);
+  }
+  expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
+  const settled = [left.frames().length, right.frames().length];
+  await exchange(left, right, true);
+  await exchange(right, left, true);
+  left.reconcile();
+  right.reconcile();
+  expect([left.frames().length, right.frames().length]).toEqual(settled);
   for (const store of [left, right]) assertHealthy(store);
 });
+
+it.runIf(process.env.TAU_PLUGIN_NATIVE_RESTORE === "1")(
+  "真实原生端恢复外来重复任务，缓存、捕获和共同增量回传一致且来源日志不变",
+  async () => {
+    const directory = resolve("../../output/replica-business/plugin-native-restore", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const sourceFile = join(directory, "source.db"),
+      file = join(directory, "main.db");
+    const initial = new Database(sourceFile);
+    ensureMainSchema(initial);
+    ContentIdentityTable.establishBaseline(initial);
+    const source = {
+      source: initial
+        .prepare("SELECT source_id FROM library_identity WHERE id=1")
+        .pluck()
+        .get() as string,
+      epoch: "plugin-native-restore",
+    };
+    initial.close();
+    const extra = {
+      plugin_entities: pluginEntityReplicationPolicy,
+      plugin_records: pluginRecordReplicationPolicy,
+      plugin_links: pluginLinkReplicationPolicy,
+    };
+    const left = await peer(
+      "desktop",
+      undefined,
+      sourceFile,
+      { fail: false },
+      false,
+      extra,
+      source
+    );
+    let right = await peer(
+      "native",
+      left.checkpoint(),
+      file,
+      { fail: false },
+      false,
+      extra,
+      source
+    );
+    const a = ordinary(managedReplicaDatabase(left)),
+      b = ordinary(managedReplicaDatabase(right)),
+      plugin = "capture-business";
+    const group = writePluginDirectory(a, plugin, {
+      entity: "todo-list",
+      action: "create",
+      requestId: "source-list",
+      input: { title: "source-list" },
+    });
+    const own = writePluginDirectory(b, plugin, {
+      entity: "todo-list",
+      action: "create",
+      requestId: "own-list",
+      input: { title: "own-list" },
+    });
+    const engine = new TaskAssistantEngine(a),
+      receiver = new TaskAssistantEngine(b);
+    const create = (service: TaskAssistantEngine, title: string, id: number, recurring = false) => {
+      const receipt = service.execute(
+        "create_todo",
+        {
+          requestId: title,
+          title,
+          groupId: id,
+          ...(recurring
+            ? { recurrence: { type: "daily" as const, interval: 1, startDate: "2026-12-04" } }
+            : {}),
+        },
+        "batch",
+        `plugin:${plugin}`
+      );
+      expect(receipt.status).toBe("succeeded");
+      return receipt.result as AssistantTask;
+    };
+    create(receiver, "native-own", Number(own.id));
+    const task = create(engine, "foreign-series", Number(group.id), true);
+    if (task.taskRef.kind !== "todo" || !task.recurrence?.[0])
+      throw new Error("fixture task missing");
+    expect(
+      engine.execute(
+        "update_todo_occurrence",
+        {
+          requestId: "skip",
+          taskRef: task.taskRef,
+          revision: readTask(a, task.taskRef).revision,
+          occurrence: { seriesId: task.recurrence[0].seriesId, occurrenceDate: "2026-12-06" },
+          action: "skip",
+        },
+        "batch",
+        `plugin:${plugin}`
+      )
+    ).toMatchObject({ status: "succeeded" });
+    await exchange(left, right, true);
+    await exchange(right, left, true);
+    const removed = engine.execute(
+      "delete_todo",
+      { requestId: "delete", taskRef: task.taskRef, revision: readTask(a, task.taskRef).revision },
+      "batch",
+      `plugin:${plugin}`
+    );
+    expect(removed.status).toBe("succeeded");
+    PluginDataTable.recordOperation(a, {
+      databaseName: "source",
+      pluginId: plugin,
+      entity: "todo",
+      entityId: `todo:${task.taskRef.todoId}:${task.taskRef.createdAt}`,
+      title: task.title,
+      operationId: removed.operationId!,
+    });
+    await exchange(left, right, true);
+    const raw = b
+      .prepare(
+        "SELECT before_json,after_json,request_json,execution_origin FROM task_assistant_operation WHERE id=?"
+      )
+      .get(removed.operationId);
+    const id = b
+      .prepare("SELECT id FROM plugin_operations WHERE plugin_id=? AND action='delete'")
+      .pluck()
+      .get(plugin) as number;
+    const currentPolicies = policies(b, extra),
+      profile = right.profile;
+    const configuration = {
+      sourceId: source.source,
+      generation: "generation",
+      epoch: source.epoch,
+      actor: "native",
+      profileHash: profile.hash,
+      tables: mainReplicaCaptureTables(currentPolicies),
+    };
+    // Only a synthetic fixture receives capture registration directly; existing queues are preserved.
+    expect(b.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);
+    b.prepare(
+      "INSERT OR REPLACE INTO schema_meta(key,value,updated_at)VALUES('local_generation','generation',0)"
+    ).run();
+    b.prepare(
+      "INSERT INTO replica_capture_state(id,configuration,schema_cookie)VALUES('main',?,?)"
+    ).run(JSON.stringify(configuration), b.pragma("schema_version", { simple: true }));
+    right.close();
+    const port = nativeResourcePort(directory, join(directory, "native.log"), {
+      test: "database::capture::tests::native_capture_ports",
+      environment: { TAU_NATIVE_CAPTURE_DB: file },
+      marker: "TAU_NATIVE_CAPTURE_REPLY:",
+    });
+    const scope = { database: "library", configuration };
+    let planner: CapturedSourcePlanner | undefined;
+    try {
+      await port.request({ action: "registration", scope, profile });
+      await port.request({ action: "business", kind: "restore", id });
+      const native = new Database(file, { readonly: true });
+      expect(
+        native.prepare("SELECT title FROM todo_item WHERE title='native-own'").pluck().get()
+      ).toBe("native-own");
+      const restored = native
+        .prepare("SELECT id FROM todo_item WHERE title='foreign-series'")
+        .pluck()
+        .get() as number;
+      expect(restored).toBeGreaterThan(2);
+      expect(
+        native
+          .prepare(
+            "SELECT before_json,after_json,request_json,execution_origin FROM task_assistant_operation WHERE id=?"
+          )
+          .get(removed.operationId)
+      ).toEqual(raw);
+      expect(
+        native
+          .prepare(
+            "SELECT c.skipped FROM todo_recurrence_completion c JOIN todo_recurrence r ON r.id=c.recurrence_id WHERE r.todo_item_id=?"
+          )
+          .pluck()
+          .get(restored)
+      ).toBe(1);
+      expect(
+        native
+          .prepare(
+            "SELECT count(*) FROM todo_occurrence_override o JOIN todo_recurrence_history h ON h.todo_item_id=o.todo_item_id AND h.todo_created_at=o.todo_created_at AND h.series_id=o.series_id WHERE o.todo_item_id=?"
+          )
+          .pluck()
+          .get(restored)
+      ).toBe(1);
+      native.close();
+      const access: CapturedSourceAccess = {
+        observe: () => port.request({ action: "observe", scope }),
+        tail: input => nativeCaptureTail(port, configuration, input),
+        async snapshot() {
+          const value = await port.request<{ stamp: string; image: string }>({
+            action: "snapshot",
+          });
+          return { stamp: value.stamp, image: Buffer.from(value.image, "base64") };
+        },
+        async inverse(receipt) {
+          return Buffer.from(
+            await port.request<string>({ action: "inverse", scope, receipt }),
+            "base64"
+          );
+        },
+        commit: input =>
+          port.request({
+            action: "convert",
+            scope,
+            ...input,
+            bytes: Buffer.from(input.bytes).toString("base64"),
+          }),
+        check() {},
+      };
+      planner = new CapturedSourcePlanner(access, {
+        configuration,
+        policies: currentPolicies,
+        codecs: desktopReplicaCodecs,
+        createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
+        storeOptions: mainReplicaStoreOptions(currentPolicies, {
+          content: contentReplicaProjection,
+        }),
+      });
+      let converted = 0;
+      for (let round = 0; round < 10; round++) {
+        const result = await planner.convert();
+        if (result.status === "idle") break;
+        expect(result.status).toBe("committed");
+        if (result.status === "committed") converted += result.converted;
+      }
+      expect(converted).toBeGreaterThan(0);
+      await planner.close();
+      planner = undefined;
+      right = await peer("native", undefined, file, { fail: false }, false, extra, source);
+      await exchange(right, left, true);
+      expect(
+        a.prepare("SELECT title FROM todo_item WHERE title='foreign-series'").pluck().get()
+      ).toBe("foreign-series");
+      expect(
+        a
+          .prepare(
+            "SELECT count(*) FROM todo_occurrence_override o JOIN todo_item t ON t.id=o.todo_item_id AND t.create_time=o.todo_created_at WHERE t.title='foreign-series'"
+          )
+          .pluck()
+          .get()
+      ).toBe(1);
+      const restore = (
+        ordinary(right.driver.db).prepare("SELECT payload FROM replica_events").all() as {
+          payload: Buffer;
+        }[]
+      )
+        .flatMap(row => decodeReplicaEvent(row.payload, right.profile, right.limits).mutations)
+        .find(mutation => mutation.row.table === "todo_item" && mutation.kind === "restore");
+      expect(restore).toMatchObject({ kind: "restore", deletedBy: expect.any(String) });
+      const counts = [left.frames().length, right.frames().length];
+      await exchange(left, right, true);
+      await exchange(right, left, true);
+      expect([left.frames().length, right.frames().length]).toEqual(counts);
+      for (const store of [left, right]) assertHealthy(store);
+    } finally {
+      await planner?.close();
+      await port.close();
+    }
+  },
+  120000
+);

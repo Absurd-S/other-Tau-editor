@@ -38,6 +38,7 @@ export interface CapturedEvent {
 export interface CaptureLookup {
   binding(table: string, key: readonly SqlValue[]): IdentityBinding | undefined;
   current(ref: RowReference): LogicalRow | undefined;
+  lifetimes?(ref: RowReference): readonly LogicalRow[];
   referrers?(ref: RowReference): readonly LogicalRow[];
 }
 type CapturedInput = {
@@ -137,13 +138,57 @@ export function normalizeCapture(
     bindings.push(binding);
     return binding;
   };
+  const restoring = new Map<string, LogicalRow>();
+  for (const input of inputs.values()) {
+    const table = replicationTable(profile, input.change.table);
+    const after = Object.fromEntries(
+      table.columns.map((column, index) => [column.name, sqlValue(input.values[index]!)])
+    );
+    const before = Object.fromEntries(
+      table.columns.map((column, index) => [
+        column.name,
+        sqlValue(
+          input.change.operation === "insert"
+            ? null
+            : input.change.oldValues[index] === undefined
+              ? input.values[index]!
+              : input.change.oldValues[index]!
+        ),
+      ])
+    );
+    for (const field of table.fields)
+      for (const intent of (field.codec && codecs[field.codec]?.restoresSql?.(before, after)) ||
+        []) {
+        const local = localKey(intent.table, intent.key),
+          target = inputs.get(local);
+        if (target?.change.operation !== "insert") continue;
+        const binding = knownBinding(intent.table, intent.previousKey ?? intent.key),
+          previous = binding && knownRow(binding.ref);
+        if (!previous) continue;
+        if (!previous.deleted || restoring.has(local))
+          throw new Error("手动恢复缺少唯一的已观察删除");
+        const lifetimes = lookupStored?.lifetimes?.(previous.ref) ?? materialized;
+        for (const row of lifetimes) {
+          if (row.ref.table !== previous.ref.table || row.ref.key !== previous.ref.key) continue;
+          rows.set(referenceKey(row.ref), row);
+          if (!row.deleted && row.ref.birth !== previous.ref.birth)
+            throw new Error("该对象已在另一操作中恢复，原日志保留");
+        }
+        restoring.set(local, previous);
+      }
+  }
   for (const input of inputs.values()) {
     const table = replicationTable(profile, input.change.table);
     const slot = table.slotKey
       ? input.values[table.columns.findIndex(column => column.name === table.slotKey)]
       : null;
-    if (input.change.operation === "insert" && table.identity === "allocated" && slot === null)
-      add({ ref: { table: table.name, key: randomUUID(), birth: header.id }, local: input.key });
+    if (input.change.operation === "insert" && table.identity === "allocated" && slot === null) {
+      const previous = restoring.get(localKey(table.name, input.key));
+      add({
+        ref: { table: table.name, key: previous?.ref.key ?? randomUUID(), birth: header.id },
+        local: input.key,
+      });
+    }
   }
   const resolving = new Set<string>();
   const dependencies = new Set<string>();
@@ -398,10 +443,18 @@ export function normalizeCapture(
       if (!Object.keys(fields).length) continue;
       if (table.appendOnly) throw new Error(`只追加记录不能修改: ${table.name}`);
     }
+    const previous =
+      table.identity === "allocated" && binding.ref.birth !== "keyed"
+        ? restoring.get(localKey(table.name, key))
+        : undefined;
+    if (previous)
+      for (const event of rowDependencies(previous))
+        if (event !== checkpointId) dependencies.add(event);
     mutations.push({
-      kind: change.operation === "insert" ? "create" : "update",
+      kind: previous ? "restore" : change.operation === "insert" ? "create" : "update",
       row: binding.ref,
       fields,
+      ...(previous ? { previous: previous.ref, deletedBy: previous.lifecycleEvent } : {}),
     });
   }
   dependencies.delete(header.id);

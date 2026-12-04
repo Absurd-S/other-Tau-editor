@@ -41,6 +41,7 @@ export interface JsonReferenceDefinition {
 }
 export interface CodecReferenceDefinition {
   readonly targetTable: string;
+  readonly targetCatalog?: "single-key-facts";
   readonly required: boolean;
   readonly retains?: true;
 }
@@ -158,6 +159,20 @@ export async function compileReplicationProfile(
   const included = catalog.filter(table => (policies[table.name]?.scope ?? "fact") === "fact");
   if (!included.length) throw new Error("复制事实表为空");
   const factNames = new Set(included.map(table => table.name));
+  const expandCodecReferences = (references: readonly CodecReferenceDefinition[]) =>
+    references.flatMap(reference => {
+      const { targetCatalog, ...definition } = reference;
+      if (!targetCatalog) return [reference];
+      if (
+        targetCatalog !== "single-key-facts" ||
+        reference.retains ||
+        !factNames.has(reference.targetTable)
+      )
+        throw new Error("存储类型目标清单无效");
+      return included
+        .filter(target => target.columns.filter(column => column.primaryKey > 0).length === 1)
+        .map(target => ({ ...definition, targetTable: target.name }));
+    });
   const tables = included
     .map(table => {
       const policy = policies[table.name] ?? {};
@@ -346,6 +361,7 @@ export async function compileReplicationProfile(
         )
           fields.push({ id: column.name, columns: [column.name] });
       for (const group of policy.codecGroups ?? []) {
+        const references = group.references && expandCodecReferences(group.references);
         if (
           group.columns.length < 2 ||
           new Set(group.columns).size !== group.columns.length ||
@@ -373,25 +389,25 @@ export async function compileReplicationProfile(
         );
         for (const index of indices.reverse()) fields.splice(index, 1);
         if (
-          group.references &&
-          (!group.references.length ||
-            group.references.some(
+          references &&
+          (!references.length ||
+            references.some(
               reference =>
                 !factNames.has(reference.targetTable) ||
                 typeof reference.required !== "boolean" ||
                 !validCodecRetention(reference, catalog)
             ) ||
-            new Set(group.references.map(reference => canonicalJson(reference))).size !==
-              group.references.length)
+            new Set(references.map(reference => canonicalJson(reference))).size !==
+              references.length)
         )
           throw new Error(`复合存储类型引用目标或约束无效: ${table.name}`);
         fields.push({
           id: `$codec:${canonicalJson(group.columns)}`,
           columns: [...group.columns],
           codec: group.codec,
-          ...(group.references
+          ...(references
             ? {
-                codecReferences: [...group.references].sort((a, b) =>
+                codecReferences: [...references].sort((a, b) =>
                   compareText(canonicalJson(a), canonicalJson(b))
                 ),
               }
@@ -464,7 +480,8 @@ export async function compileReplicationProfile(
           }
         fields[index] = { ...field, jsonReferences: references };
       }
-      for (const [column, references] of Object.entries(policy.codecReferences ?? {})) {
+      for (const [column, declared] of Object.entries(policy.codecReferences ?? {})) {
+        const references = expandCodecReferences(declared);
         const index = fields.findIndex(
           field => field.columns.length === 1 && field.columns[0] === column
         );

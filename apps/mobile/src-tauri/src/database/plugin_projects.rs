@@ -703,7 +703,7 @@ mod tests {
         .unwrap()
     }
     fn restore(db: &mut Connection, operation: i64) -> Result<Value, String> {
-        super::super::plugin_data::restore(db, "fixture", operation)
+        super::super::plugin_data::restore(db, "fixture", operation, None)
     }
 
     #[test]

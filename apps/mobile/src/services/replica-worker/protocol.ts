@@ -15,8 +15,7 @@ export type WorkerReplicaOptions = Pick<
   CapturedSourceOptions,
   "policies" | "maxBatches" | "maxBytes"
 > &
-  Pick<ReplicaStoreOptions, "eventWindow"> &
-  (
+  Pick<ReplicaStoreOptions, "eventWindow"> & { readonly profile?: ReplicationProfile } & (
     | { readonly bootstrap?: "create" }
     | { readonly bootstrap: "join"; readonly schemaRevision: number }
   );

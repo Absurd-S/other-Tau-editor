@@ -1,6 +1,14 @@
 import type Database from "better-sqlite3";
+import { randomUUID } from "node:crypto";
 import ContentTable from "../tables/content";
 import { canonical, fail, type Row } from "./common";
+import { replicaDatabaseProfile } from "../database-replication/managed";
+import { desktopReplicaCodecs } from "../database-replication/codecs";
+import { quoteIdentifier } from "@tau/database-replication/catalog";
+import {
+  rekeySqlSnapshotRows,
+  type SqlRowRestoration,
+} from "@tau/database-replication/sql-snapshots";
 
 const KEYS: Record<string, string[]> = {
   todo_item: ["id"],
@@ -203,8 +211,9 @@ export function restoreSnapshot(
   db: Database.Database,
   before: Snapshot,
   after: Snapshot,
-  validateOnly = false
-) {
+  validateOnly = false,
+  rekeyed = false
+): SqlRowRestoration[] {
   const reminderOwners = new Map<string, { owner: string; id: number }>();
   for (const [table, owner] of [
     ["todo_item", "todo"],
@@ -288,7 +297,41 @@ export function restoreSnapshot(
         fail("UNDO_CONFLICT", "待办新增了安排，不能撤销创建");
     }
   }
-  if (validateOnly) return;
+  if (validateOnly) return [];
+  const profile = replicaDatabaseProfile(db);
+  if (profile && !rekeyed) {
+    const prepared = rekeySqlSnapshotRows(
+      profile,
+      desktopReplicaCodecs,
+      before,
+      after,
+      (table, source, previousId) => {
+        if (typeof previousId === "string") return randomUUID();
+        const shape = profile.tables.find(item => item.name === table)!;
+        const id = Number(
+          db
+            .prepare(
+              `SELECT MAX(COALESCE((SELECT MAX(${quoteIdentifier(shape.primaryKey[0]!)}) FROM ${quoteIdentifier(source)}),0),COALESCE((SELECT seq FROM sqlite_sequence WHERE name=?),0),COALESCE((SELECT seq FROM sqlite_sequence WHERE name=?),0))+1`
+            )
+            .pluck()
+            .get(source, table)
+        );
+        for (const name of new Set([source, table])) {
+          db.prepare("UPDATE sqlite_sequence SET seq=? WHERE name=?").run(id, name);
+          db.prepare(
+            "INSERT INTO sqlite_sequence(name,seq) SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name=?)"
+          ).run(name, id, name);
+        }
+        return id;
+      },
+      { calendar_event: "calendar_event_records" },
+      [...dependencies]
+    );
+    if (prepared.restored.length) {
+      restoreSnapshot(db, prepared.before as Snapshot, prepared.after as Snapshot, false, true);
+      return prepared.restored;
+    }
+  }
   for (const { table, before: previous, after: next } of changes) {
     if (!previous) {
       if (!next) continue;
@@ -300,10 +343,10 @@ export function restoreSnapshot(
       const fields = Object.keys(previous);
       const updates = fields
         .filter(field => !KEYS[table].includes(field))
-        .map(field => `${field}=excluded.${field}`)
+        .map(field => `${quoteIdentifier(field)}=excluded.${quoteIdentifier(field)}`)
         .join(",");
       db.prepare(
-        `INSERT INTO ${table} (${fields.join(",")}) VALUES (${fields.map(() => "?").join(",")}) ON CONFLICT (${KEYS[table].join(",")}) ${updates ? `DO UPDATE SET ${updates}` : "DO NOTHING"}`
+        `INSERT INTO ${table} (${fields.map(quoteIdentifier).join(",")}) VALUES (${fields.map(() => "?").join(",")}) ON CONFLICT (${KEYS[table].join(",")}) ${updates ? `DO UPDATE SET ${updates}` : "DO NOTHING"}`
       ).run(...fields.map(field => previous[field]));
     }
   }
@@ -327,4 +370,5 @@ export function restoreSnapshot(
       else ContentTable.deleteContent(db, id);
     }
   }
+  return [];
 }

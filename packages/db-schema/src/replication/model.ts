@@ -1,5 +1,5 @@
 import type { FieldValue, RowReference, SqlValue, ValueReference } from "./value";
-import type { JsonReferenceDefinition } from "./profile";
+import type { JsonReferenceDefinition, ReplicationProfile } from "./profile";
 
 export interface Stamp {
   readonly clock: string;
@@ -38,6 +38,15 @@ export interface VersionedField {
   readonly sources?: readonly string[];
 }
 export interface ReplicaValueCodec {
+  forProfile?(profile: ReplicationProfile, codecs: ReplicaCodecs): ReplicaValueCodec;
+  restoresSql?(
+    before: ReplicaSqlRow,
+    after: ReplicaSqlRow
+  ): readonly {
+    readonly table: string;
+    readonly key: readonly SqlValue[];
+    readonly previousKey?: readonly SqlValue[];
+  }[];
   readonly projectedSql?: (row: ReplicaSqlRow) => boolean;
   readonly rowValidation?: {
     readonly reads: readonly string[];

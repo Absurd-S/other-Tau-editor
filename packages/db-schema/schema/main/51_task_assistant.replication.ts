@@ -7,7 +7,7 @@ export default {
   task_assistant_operation: {
     policy: {
       identity: "natural",
-      codecs: { execution_origin: "execution-origin@1" },
+      codecs: { execution_origin: "task-execution-origin@1" },
       atomicGroups: [
         [
           "batch_id",

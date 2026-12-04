@@ -6,10 +6,14 @@ import { join } from "node:path";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import {
   canonicalJson,
+  decodeReplicaEvent,
+  sqlValue,
+  withCodecValueReferences,
   type ReplicaCheckpoint,
   type TablePolicy,
 } from "@tau/db-schema/replication";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { sqlSnapshotReplicaCodec } from "@tau/database-replication/sql-snapshots";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { binding, exchange, namespace, visible } from "./fixture";
 import { openRustReplicaPeer } from "./rust-peer-fixture";
@@ -22,6 +26,118 @@ import metadata from "@tau/db-schema/schema/main/54_replication.sql?raw";
 const stores: ReplicaStore[] = [];
 afterEach(() => {
   for (const store of stores.splice(0)) if (store.driver.db.open) store.close();
+});
+
+it("新业务表的删除快照从SQL声明自动映射，缺少字段的损坏材料不能绕过引用转换", async () => {
+  const open = async (actor: string, checkpoint?: ReplicaCheckpoint) => {
+    const driver = new ReplicaDriver({ nativeBinding: binding });
+    driver.db.exec(
+      "CREATE TABLE future_feature(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,opaque_json TEXT NOT NULL);CREATE TABLE archives(id INTEGER PRIMARY KEY AUTOINCREMENT,payload TEXT NOT NULL,label TEXT NOT NULL)"
+    );
+    const store = await ReplicaStore.open(
+      driver,
+      { ...namespace, actor },
+      {
+        archives: {
+          codecGroups: [
+            {
+              columns: ["payload", "label"],
+              codec: "sql-snapshot@1",
+              references: [
+                {
+                  targetTable: "future_feature",
+                  targetCatalog: "single-key-facts",
+                  required: false,
+                },
+              ],
+            },
+          ],
+        },
+      },
+      checkpoint,
+      undefined,
+      {
+        ...standardReplicaCodecs,
+        "sql-snapshot@1": sqlSnapshotReplicaCodec(["payload", "label"], 0, () => [
+          { path: ["row"], table: "future_feature" },
+        ]),
+      }
+    );
+    stores.push(store);
+    return store;
+  };
+  const left = await open("snapshot-left"),
+    right = await open("snapshot-right", left.checkpoint());
+  left.write(db =>
+    db
+      .prepare("INSERT INTO future_feature(title,opaque_json)VALUES(?,?)")
+      .run("source", '{"unclaimedId":1}')
+  );
+  right.write(db =>
+    db
+      .prepare("INSERT INTO future_feature(title,opaque_json)VALUES(?,?)")
+      .run("receiver-own", '{"unclaimedId":1}')
+  );
+  await exchange(left, right);
+  const mapped = right.driver.db
+    .prepare("SELECT id FROM future_feature WHERE title='source'")
+    .pluck()
+    .get();
+  expect(mapped).not.toBe(1n);
+  const row = left.driver.db
+    .prepare("SELECT * FROM future_feature WHERE title='source'")
+    .safeIntegers(false)
+    .get();
+  left.write(db => {
+    db.prepare("DELETE FROM future_feature WHERE title='source'").run();
+    db.prepare("INSERT INTO archives(payload,label)VALUES(?,?)").run(
+      JSON.stringify({ row }),
+      "deleted"
+    );
+  });
+  await exchange(left, right, true);
+  const stored = right.driver.db.prepare("SELECT payload FROM archives").pluck().get() as string;
+  expect(JSON.parse(stored)).toEqual({
+    row: { id: Number(mapped), title: "source", opaque_json: '{"unclaimedId":1}' },
+  });
+  expect(right.driver.db.prepare("SELECT title FROM future_feature").all()).toEqual([
+    { title: "receiver-own" },
+  ]);
+  const mutation = left
+    .frames()
+    .map(frame => decodeReplicaEvent(frame, left.profile, left.limits))
+    .flatMap(event => event.mutations)
+    .find(mutation => mutation.row.table === "archives");
+  if (!mutation || mutation.kind === "delete") throw new Error("缺少快照事件");
+  const table = left.profile.tables.find(table => table.name === "archives")!,
+    field = table.fields.find(field => field.codec)!;
+  const codec = left.codecs[field.codec!]!,
+    prepared = codec.toSql(mutation.fields[field.id]!);
+  if (prepared[0]?.kind !== "text") throw new Error("缺少已编码快照");
+  const broken = JSON.parse(prepared[0].value);
+  broken.rows[0].fields = [];
+  const malformed = codec.fromSql([sqlValue(JSON.stringify(broken)), sqlValue(null)], undefined, {
+    actor: "bad",
+    event: "bad#1",
+    clock: "1",
+    sequence: "1",
+  });
+  expect(() => withCodecValueReferences(field, malformed, left.codecs)).toThrow(
+    "SQL快照字段不完整"
+  );
+  const extra = JSON.parse(prepared[0].value);
+  extra.addresses.push(structuredClone(extra.addresses[0]));
+  const unclaimed = codec.fromSql([sqlValue(JSON.stringify(extra)), sqlValue(null)], undefined, {
+    actor: "bad",
+    event: "bad#2",
+    clock: "2",
+    sequence: "2",
+  });
+  expect(() => withCodecValueReferences(field, unclaimed, left.codecs)).toThrow(
+    "SQL快照含有未声明材料或引用"
+  );
+  await exchange(right, left, true);
+  expect(visible(left)).toEqual(visible(right));
 });
 
 async function replica(

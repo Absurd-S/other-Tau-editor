@@ -109,7 +109,34 @@ export default {
   plugin_links: {
     policy: pluginLinkReplicationPolicy,
   },
-  plugin_operations: { pending: ["撤销载荷中的稳定引用与本机执行状态尚未分型"] },
+  plugin_operations: {
+    policy: {
+      codecGroups: [
+        {
+          columns: ["entity", "entity_id", "payload"],
+          codec: "plugin-operation-snapshot@1",
+          references: [
+            { targetTable: "contents", required: false, targetCatalog: "single-key-facts" },
+            { targetTable: "entity_identities", required: false },
+            { targetTable: "contents", required: true, retains: true },
+            { targetTable: "resource_blobs", required: true },
+          ],
+        },
+      ],
+      atomicGroups: [
+        [
+          "plugin_id",
+          "action",
+          "entity",
+          "entity_id",
+          "title",
+          "payload",
+          "create_time",
+          "restored_time",
+        ],
+      ],
+    },
+  },
   plugin_create_receipts: {
     policy: pluginCreateReceiptReplicationPolicy,
   },

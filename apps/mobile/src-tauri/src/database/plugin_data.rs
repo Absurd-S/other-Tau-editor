@@ -208,7 +208,11 @@ fn todo_description_writable(conn: &Connection, id: i64) -> Result<bool, String>
     }
     Ok(true)
 }
-pub(super) fn read_content(conn: &Connection, reference: &str, plugin_id: &str) -> Result<Value, String> {
+pub(super) fn read_content(
+    conn: &Connection,
+    reference: &str,
+    plugin_id: &str,
+) -> Result<Value, String> {
     let (id, created) = content_ref(reference)?;
     if !conn
         .query_row(
@@ -608,7 +612,12 @@ pub fn plugin_data_write(
     super::reconcile::trigger_reconcile(&app, &database);
     Ok(result)
 }
-pub(crate) fn write_plugin_data_in(conn: &mut Connection, token: &str, plugin_id: &str, request: &Value) -> Result<Value, String> {
+pub(crate) fn write_plugin_data_in(
+    conn: &mut Connection,
+    token: &str,
+    plugin_id: &str,
+    request: &Value,
+) -> Result<Value, String> {
     let before = last_operation(conn)?;
     let result = if request["method"] == "content" {
         edit_content(conn, plugin_id, request)
@@ -623,9 +632,14 @@ fn operations(conn: &Connection, plugin_id: &str) -> Result<Value, String> {
     let items=statement.query_map(params![plugin_id,common::now_millis()-7*24*60*60*1000],|row|Ok(json!({"id":row.get::<_,i64>(0)?,"entity":row.get::<_,String>(1)?,"entityId":row.get::<_,String>(2)?,"title":row.get::<_,String>(3)?,"createdAt":row.get::<_,i64>(4)?,"restoredAt":row.get::<_,Option<i64>>(5)?,"pending":row.get::<_,String>(6)?.starts_with("pending-")}))).map_err(sql_error)?.collect::<Result<Vec<_>,_>>().map_err(sql_error)?;
     Ok(json!(items))
 }
-pub(super) fn restore(conn: &mut Connection, plugin_id: &str, id: i64) -> Result<Value, String> {
+pub(super) fn restore(
+    conn: &mut Connection,
+    plugin_id: &str,
+    id: i64,
+    zone: Option<super::calendar_time::CalendarTimeZone>,
+) -> Result<Value, String> {
     let tx = crate::database::capture::transaction(&conn).map_err(sql_error)?;
-    let (entity,payload,created,restored):(String,String,i64,Option<i64>)=tx.query_row("SELECT entity,payload,create_time,restored_time FROM plugin_operations WHERE id=?1 AND plugin_id=?2",params![id,plugin_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(sql_error)?;
+    let (entity,payload,created,restored):(String,String,i64,Option<i64>)=tx.query_row("SELECT entity,payload,create_time,restored_time FROM plugin_operations WHERE id=?1 AND plugin_id=?2 AND action='delete'",params![id,plugin_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(sql_error)?;
     if restored.is_some() || created < common::now_millis() - 7 * 24 * 60 * 60 * 1000 {
         return Err("操作已恢复或超过七天保留期".into());
     }
@@ -634,8 +648,12 @@ pub(super) fn restore(conn: &mut Connection, plugin_id: &str, id: i64) -> Result
         tx.commit().map_err(sql_error)?;
         return Ok(result);
     }
-    let payload: Value = serde_json::from_str(&payload).map_err(|_| "恢复快照损坏")?;
+    let mut payload: Value = serde_json::from_str(&payload).map_err(|_| "恢复快照损坏")?;
     if matches!(entity.as_str(), "todo" | "event") {
+        payload = super::plugin_document_tasks::restoration_payload(&tx, &payload)?;
+        let execution =
+            super::plugin_task_snapshots::prepare_restore(&tx, plugin_id, id, &payload)?;
+        payload["operationId"] = json!(execution);
         if payload.get("documentTask").is_some() {
             super::plugin_document_tasks::restore(&tx, &payload)?;
         } else {
@@ -644,11 +662,11 @@ pub(super) fn restore(conn: &mut Connection, plugin_id: &str, id: i64) -> Result
                 payload["operationId"].as_str().ok_or("恢复操作缺失")?,
             )?;
         }
-        tx.execute(
-            "UPDATE plugin_operations SET restored_time=?1 WHERE id=?2",
-            params![common::now_millis(), id],
-        )
-        .map_err(sql_error)?;
+        super::plugin_task_recurrence::project_restored(
+            &tx,
+            payload["operationId"].as_str().ok_or("恢复操作缺失")?,
+            zone,
+        )?;
         let document = if let Some(id) = payload["documentTask"]["contentId"].as_i64() {
             Some(query::query_content_detail(&tx, id)?)
         } else {
@@ -660,15 +678,10 @@ pub(super) fn restore(conn: &mut Connection, plugin_id: &str, id: i64) -> Result
     let table = table(&entity)?;
     if matches!(entity.as_str(), "project" | "document") {
         let row_id = super::plugin_projects::restore(&tx, &entity, &payload)?;
-        tx.execute(
-            "UPDATE plugin_operations SET restored_time=?1 WHERE id=?2",
-            params![common::now_millis(), id],
-        )
-        .map_err(sql_error)?;
+        mark_restored(&tx, id, row_id)?;
         tx.commit().map_err(sql_error)?;
         return Ok(json!({"entity":entity,"id":row_id.to_string()}));
     }
-    let row_id = integer(&payload["row"], "id")?;
     let content_id = integer(&payload["row"], "content_id")?;
     let content_created = integer(&payload, "contentCreatedAt")?;
     if !tx
@@ -681,7 +694,7 @@ pub(super) fn restore(conn: &mut Connection, plugin_id: &str, id: i64) -> Result
     {
         return Err("原正文已清理，无法恢复".into());
     }
-    insert_snapshot(&tx, table, &payload["row"])?;
+    let row_id = insert_snapshot(&tx, table, &payload["row"])?;
     tx.execute(
         "UPDATE contents SET ref_count=ref_count+1 WHERE id=?1",
         [content_id],
@@ -693,15 +706,15 @@ pub(super) fn restore(conn: &mut Connection, plugin_id: &str, id: i64) -> Result
     )
     .map_err(sql_error)?;
     let now = common::now_millis();
-    tx.execute(
-        "UPDATE plugin_operations SET restored_time=?1 WHERE id=?2",
-        params![now, id],
-    )
-    .map_err(sql_error)?;
+    mark_restored(&tx, id, row_id)?;
     common::write_operation(&tx, &entity, "insert", row_id, now)?;
     common::write_operation(&tx, "content", "update", content_id, now)?;
     tx.commit().map_err(sql_error)?;
     Ok(json!({"entity":entity,"id":row_id.to_string()}))
+}
+pub(super) fn mark_restored(conn: &Connection, id: i64, restored: i64) -> Result<(), String> {
+    conn.execute("UPDATE plugin_operations SET restored_time=?1,payload=json_set(payload,'$.restoredRow',json_object('id',?2)) WHERE id=?3",params![common::now_millis(),restored,id]).map_err(sql_error)?;
+    Ok(())
 }
 #[tauri::command]
 pub fn plugin_data_operations(
@@ -711,6 +724,7 @@ pub fn plugin_data_operations(
     database: String,
     plugin_id: String,
     restore_id: Option<i64>,
+    time_zone: Option<super::calendar_time::CalendarTimeZone>,
 ) -> Result<Value, String> {
     crate::plugin_transport::window_allowed(&window)?;
     crate::provider_settings::validate_plugin_id(&plugin_id)?;
@@ -725,7 +739,7 @@ pub fn plugin_data_operations(
             tx.commit().map_err(sql_error)?;
         }
         match restore_id {
-            Some(id) => restore(&mut conn, &plugin_id, id),
+            Some(id) => restore(&mut conn, &plugin_id, id, time_zone),
             None => operations(&conn, &plugin_id),
         }
     })?;
@@ -838,10 +852,10 @@ mod tests {
         assert!(get(&db, "card", 1).unwrap().is_none());
         let ops = operations(&db, "fixture").unwrap();
         let id = ops[0]["id"].as_i64().unwrap();
-        assert!(restore(&mut db, "other", id).is_err());
-        restore(&mut db, "fixture", id).unwrap();
+        assert!(restore(&mut db, "other", id, None).is_err());
+        restore(&mut db, "fixture", id, None).unwrap();
         assert!(get(&db, "card", 1).unwrap().is_some());
-        assert!(restore(&mut db, "fixture", id).is_err());
+        assert!(restore(&mut db, "fixture", id, None).is_err());
         assert_eq!(
             db.query_row("SELECT ref_count FROM contents WHERE id=1", [], |row| row
                 .get::<_, i64>(
@@ -849,6 +863,61 @@ mod tests {
             ))
             .unwrap(),
             1
+        );
+    }
+    #[test]
+    fn registered_restore_uses_a_new_id_and_keeps_unconfirmed_material_unchanged() {
+        let mut db = fixture();
+        change(
+            &mut db,
+            "fixture",
+            &json!({"method":"delete","entity":"card","id":"1","expectedRevision":"1"}),
+        )
+        .unwrap();
+        let operation = operations(&db, "fixture").unwrap()[0]["id"]
+            .as_i64()
+            .unwrap();
+        db.execute("INSERT INTO replica_state(id,source_id,epoch,profile_hash,actor_id,next_sequence,lamport,revision,checkpoint,materialized) VALUES('main','source','epoch','old-profile','actor',7,11,13,X'00ff',X'0102')",[]).unwrap();
+        let before: (Vec<u8>, Vec<u8>, i64) = db
+            .query_row(
+                "SELECT checkpoint,materialized,next_sequence FROM replica_state",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let original_count = db
+            .query_row("SELECT count(*) FROM cards", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        db.execute_batch("CREATE TEMP TRIGGER fail_restore BEFORE UPDATE OF restored_time ON plugin_operations BEGIN SELECT RAISE(ABORT,'restore fault');END").unwrap();
+        assert!(restore(&mut db, "fixture", operation, None)
+            .unwrap_err()
+            .contains("restore fault"));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM cards", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            original_count
+        );
+        assert!(operations(&db, "fixture").unwrap()[0]["restoredAt"].is_null());
+        db.execute_batch("DROP TRIGGER fail_restore").unwrap();
+        let result = restore(&mut db, "fixture", operation, None).unwrap();
+        let restored = result["id"].as_str().unwrap().parse::<i64>().unwrap();
+        assert_ne!(restored, 1);
+        assert!(get(&db, "card", 1).unwrap().is_none());
+        assert!(get(&db, "card", restored).unwrap().is_some());
+        assert_eq!(db.query_row("SELECT json_extract(payload,'$.restoredRow.id') FROM plugin_operations WHERE id=?1",[operation],|row|row.get::<_,i64>(0)).unwrap(),restored);
+        assert!(restore(&mut db, "fixture", operation, None).is_err());
+        assert_eq!(
+            db.query_row(
+                "SELECT checkpoint,materialized,next_sequence FROM replica_state",
+                [],
+                |row| Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, i64>(2)?
+                ))
+            )
+            .unwrap(),
+            before
         );
     }
     #[test]
@@ -864,7 +933,7 @@ mod tests {
         let id = operations(&db, "fixture").unwrap()[0]["id"]
             .as_i64()
             .unwrap();
-        assert!(restore(&mut db, "fixture", id).is_err());
+        assert!(restore(&mut db, "fixture", id, None).is_err());
         assert!(operations(&db, "fixture").unwrap()[0]["restoredAt"].is_null());
         assert_eq!(get(&db, "card", 1).unwrap().unwrap()["createdAt"], 99);
     }
@@ -1101,18 +1170,36 @@ pub(super) fn insert_snapshot(
     table: &str,
     value: &Value,
 ) -> Result<i64, String> {
-    let row = value.as_object().ok_or("恢复快照损坏")?;
+    let mut row = value.as_object().ok_or("恢复快照损坏")?.clone();
     let row_id = integer(value, "id")?;
-    if conn
-        .query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),
-            [row_id],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(sql_error)?
+    let has_replica:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state')",[],|row|row.get(0)).map_err(sql_error)?;
+    let synchronized = has_replica
+        && conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_error)?;
+    if !synchronized
+        && conn
+            .query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),
+                [row_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_error)?
     {
         return Err("原编号已被占用，未覆盖现有内容".into());
     }
+    if synchronized {
+        if table == "project" {
+            row.insert("id".into(), json!(super::project::next_project_id(conn)?));
+        } else {
+            row.remove("id");
+        }
+    }
+    let assigned = row.get("id").and_then(Value::as_i64);
     let mut statement = conn
         .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(sql_error)?;
@@ -1147,7 +1234,7 @@ pub(super) fn insert_snapshot(
         params_from_iter(values),
     )
     .map_err(sql_error)?;
-    Ok(row_id)
+    Ok(assigned.unwrap_or_else(|| conn.last_insert_rowid()))
 }
 
 #[cfg(test)]
@@ -1217,9 +1304,9 @@ mod share_of_tests {
             .unwrap(),
             0
         );
-        restore(&mut conn, "alpha", operation).unwrap();
+        restore(&mut conn, "alpha", operation, None).unwrap();
         assert_eq!(count(&conn, &entity), 3);
-        assert!(restore(&mut conn, "alpha", operation).is_err());
+        assert!(restore(&mut conn, "alpha", operation, None).is_err());
         assert_eq!(count(&conn, &entity), 3);
     }
 

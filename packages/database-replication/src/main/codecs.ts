@@ -9,8 +9,10 @@ import {
 import { readTaskRecurrenceRule } from "@tau/shared/task-assistant";
 import { pluginCreateTargets } from "@tau/db-schema/plugin-storage";
 import { pluginCreateInputCodec } from "./plugin-create-input";
+import { pluginOperationCodec } from "./plugin-operations";
 import {
   canonicalJson,
+  readObject,
   resourceReferenceId,
   sqlValue,
   type ReplicaValueCodec,
@@ -77,6 +79,42 @@ const taskScheduleCodec: ReplicaValueCodec = {
 
 export const mainReplicaCodecs: ReplicaCodecs = {
   ...standardReplicaCodecs,
+  "task-execution-origin@1": {
+    ...standardReplicaCodecs["execution-origin@1"],
+    restoresSql(before, after) {
+      if (
+        after.result_json?.kind !== "text" ||
+        (before.result_json?.kind === "text" &&
+          before.result_json.value === after.result_json.value) ||
+        after.status?.kind !== "text" ||
+        !["succeeded", "undone"].includes(after.status.value)
+      )
+        return [];
+      const rows = readObject(JSON.parse(after.result_json.value)).restoredRows;
+      if (rows === undefined) return [];
+      if (!Array.isArray(rows)) throw new Error("恢复结果引用无效");
+      return rows.flatMap(value => {
+        const row = readObject(value);
+        if (row.identity === "keyed") return [];
+        if (
+          typeof row.table !== "string" ||
+          typeof row.id !== "number" ||
+          !Number.isSafeInteger(row.id) ||
+          typeof row.previousId !== "number" ||
+          !Number.isSafeInteger(row.previousId)
+        )
+          throw new Error("恢复结果编号无效");
+        return [
+          {
+            table: row.table,
+            key: [sqlValue(BigInt(row.id))],
+            previousKey: [sqlValue(BigInt(row.previousId))],
+          },
+        ];
+      });
+    },
+  },
+  "plugin-operation-snapshot@1": pluginOperationCodec,
   "plugin-create-input@1": pluginCreateInputCodec,
   "plugin-create-retirement@1": {
     ...standardReplicaCodecs["max-integer@1"],

@@ -464,6 +464,17 @@ fn native_capture_ports() {
                         "DATABASE_REPLACED: capture registration fixture scope changed".into(),
                     );
                 }
+                if let Some(profile) = input.get("profile") {
+                    let tx =
+                        rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Immediate)
+                            .map_err(|error| error.to_string())?;
+                    super::super::capture_registration::remember_profile(
+                        &tx,
+                        &scope.configuration,
+                        profile,
+                    )?;
+                    tx.commit().map_err(|error| error.to_string())?;
+                }
                 let tx = rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Deferred)
                     .map_err(|e| e.to_string())?;
                 serde_json::to_value(super::super::capture_registration::inspect(
@@ -591,6 +602,12 @@ fn native_capture_ports() {
             "business" => {
                 let zone = super::super::calendar_time::CalendarTimeZone(chrono_tz::UTC);
                 let result = match input["kind"].as_str().ok_or("business kind missing")? {
+                    "restore" => super::super::plugin_data::restore(
+                        &mut db,
+                        "capture-business",
+                        input["id"].as_i64().ok_or("restore id missing")?,
+                        Some(zone),
+                    ),
                     "directory" => super::super::plugin_directories::write(
                         &mut db,
                         "capture-business",

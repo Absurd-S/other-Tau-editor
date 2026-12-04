@@ -46,7 +46,13 @@ import {
   writePluginContentEdit,
   type PluginContentEditRequest,
 } from "./plugin-content-write";
-import { PLUGIN_OPERATION_RETENTION_MS, insertPluginOperation } from "./plugin-operations";
+import {
+  PLUGIN_OPERATION_RETENTION_MS,
+  insertPluginOperation,
+  pluginTaskHistory,
+} from "./plugin-operations";
+import { getNextModuleEntityId } from "./module-entity-id";
+import { preparePluginTaskRestore } from "../task-assistant/plugin-restore";
 
 /** 项目目录最多展开的节点数；IN 列表每批的条目数 */
 const MAX_TREE_NODES = 5000;
@@ -192,7 +198,6 @@ export default class PluginDataTable {
       "plugin-data:operations": this.operations.bind(this),
       "plugin-data:record-operation": this.recordOperation.bind(this),
       "plugin-data:restore": this.restore.bind(this),
-      "plugin-data:mark-restored": this.markRestored.bind(this),
     };
   }
 
@@ -876,7 +881,13 @@ export default class PluginDataTable {
   ) {
     this.assertDatabase(db, request);
     if (request.entity !== "todo" && request.entity !== "event") throw new Error("类型无效");
-    insertPluginOperation(db, { ...request, payload: { operationId: request.operationId } });
+    insertPluginOperation(db, {
+      ...request,
+      payload: {
+        operationId: request.operationId,
+        history: pluginTaskHistory(db, request.pluginId, request.operationId),
+      },
+    });
   }
 
   static operations(
@@ -888,7 +899,7 @@ export default class PluginDataTable {
     const rows = db
       .prepare(
         `SELECT id, action, entity, entity_id, title, payload, create_time, restored_time
-         FROM plugin_operations WHERE plugin_id = ? AND create_time >= ?
+         FROM plugin_operations WHERE plugin_id = ? AND action='delete' AND create_time >= ?
          ORDER BY create_time DESC, id DESC LIMIT 100`
       )
       .all(request.pluginId, since) as Array<{
@@ -921,7 +932,7 @@ export default class PluginDataTable {
   private static claimOperation(db: Database.Database, id: number) {
     const row = db
       .prepare(
-        "SELECT entity, payload, create_time, restored_time FROM plugin_operations WHERE id = ?"
+        "SELECT entity, payload, create_time, restored_time FROM plugin_operations WHERE id = ? AND action='delete'"
       )
       .get(id) as
       | { entity: string; payload: string; create_time: number; restored_time: number | null }
@@ -933,65 +944,70 @@ export default class PluginDataTable {
     return row;
   }
 
-  static markRestored(db: Database.Database, request: PluginDataScope & { id: number }) {
-    this.assertDatabase(db, request);
-    this.claimOperation(db, request.id);
-    db.prepare("UPDATE plugin_operations SET restored_time = ? WHERE id = ?").run(
-      Date.now(),
-      request.id
-    );
+  private static finishRestore(db: Database.Database, operationId: number, restoredId: number) {
+    db.prepare(
+      "UPDATE plugin_operations SET restored_time=?,payload=json_set(payload,'$.restoredRow',json(?)) WHERE id=?"
+    ).run(Date.now(), JSON.stringify({ id: restoredId }), operationId);
   }
 
-  /** 恢复插件删除的卡片、文章或插件内容：原 ID 未被占用时沿用，正文重新引用；返回恢复后的 ID */
+  /** 恢复普通对象并返回本机结果；待办先准备本机撤销凭据。 */
   static restore(
     db: Database.Database,
     request: PluginDataScope & { id: number },
     ctx: CommandContext = fallbackCommandContext
-  ): { entity: PluginDataEntity | "plugin-entity"; id: number } {
+  ):
+    | { entity: PluginDataEntity | "plugin-entity"; id: number }
+    | { entity: "todo" | "event"; operationId: string } {
     this.assertDatabase(db, request);
-    const operation = this.claimOperation(db, request.id);
-    if (operation.entity === "plugin-entity") {
-      const id = PluginEntityTable.restoreDeleted(db, JSON.parse(operation.payload));
-      db.prepare("UPDATE plugin_operations SET restored_time = ? WHERE id = ?").run(
-        Date.now(),
-        request.id
-      );
-      return { entity: "plugin-entity", id };
-    }
-    if (!ENTITIES.has(operation.entity as PluginDataEntity))
-      throw new Error("该操作需要通过待办撤销恢复");
-    const entity = operation.entity as PluginDataEntity;
-    const payload = JSON.parse(operation.payload) as {
-      row: Record<string, unknown>;
-      contentCreatedAt?: number | null;
-      placements?: DocumentPlacement[];
-    };
-    const id =
-      entity === "whiteboard"
-        ? this.restoreWhiteboard(db, payload.row)
-        : entity === "project"
-          ? this.reinsertRow(db, "project", payload.row)
-          : entity === "document"
-            ? this.restoreDocument(
-                db,
-                payload.row,
-                payload.contentCreatedAt ?? null,
-                payload.placements ?? []
-              )
-            : this.restoreContentEntity(db, entity, payload.row, payload.contentCreatedAt ?? null);
-    db.prepare("UPDATE plugin_operations SET restored_time = ? WHERE id = ?").run(
-      Date.now(),
-      request.id
-    );
-    // 让全文、引用、文档待办等派生索引重新收录这份正文
-    const contentId = Number(payload.row.content_id) || null;
-    if (contentId) emitContentWritten(db, contentId, "update");
-    if (entity === "card" || entity === "article")
-      ctx.broadcastAll(entity === "card" ? "card:updated" : "article:updated", {
-        databaseName: basename(db.name),
-        [entity === "card" ? "cardId" : "articleId"]: id,
-      });
-    return { entity, id };
+    return db.transaction(() => {
+      const operation = this.claimOperation(db, request.id);
+      if (operation.entity === "todo" || operation.entity === "event")
+        return {
+          entity: operation.entity,
+          operationId: preparePluginTaskRestore(db, request.id),
+        } as const;
+      if (operation.entity === "plugin-entity") {
+        const id = PluginEntityTable.restoreDeleted(db, JSON.parse(operation.payload));
+        this.finishRestore(db, request.id, id);
+        return { entity: "plugin-entity" as const, id };
+      }
+      if (!ENTITIES.has(operation.entity as PluginDataEntity))
+        throw new Error("该操作需要通过待办撤销恢复");
+      const entity = operation.entity as PluginDataEntity;
+      const payload = JSON.parse(operation.payload) as {
+        row: Record<string, unknown>;
+        contentCreatedAt?: number | null;
+        placements?: DocumentPlacement[];
+      };
+      const id =
+        entity === "whiteboard"
+          ? this.restoreWhiteboard(db, payload.row)
+          : entity === "project"
+            ? this.reinsertRow(db, "project", payload.row)
+            : entity === "document"
+              ? this.restoreDocument(
+                  db,
+                  payload.row,
+                  payload.contentCreatedAt ?? null,
+                  payload.placements ?? []
+                )
+              : this.restoreContentEntity(
+                  db,
+                  entity,
+                  payload.row,
+                  payload.contentCreatedAt ?? null
+                );
+      this.finishRestore(db, request.id, id);
+      // 让全文、引用、文档待办等派生索引重新收录这份正文
+      const contentId = Number(payload.row.content_id) || null;
+      if (contentId) emitContentWritten(db, contentId, "update");
+      if (entity === "card" || entity === "article")
+        ctx.broadcastAll(entity === "card" ? "card:updated" : "article:updated", {
+          databaseName: basename(db.name),
+          [entity === "card" ? "cardId" : "articleId"]: id,
+        });
+      return { entity, id };
+    })();
   }
 
   /** 正文须仍在（未过宽限期被回收、编号未被复用），恢复时重新持有 */
@@ -1016,7 +1032,14 @@ export default class PluginDataTable {
     const values = Object.fromEntries(
       Object.entries(row).filter(([key]) => columns.has(key))
     ) as Record<string, unknown>;
-    if (db.prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(values.id)) delete values.id;
+    const synchronized = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state'").get() &&
+      db.prepare("SELECT 1 FROM replica_state WHERE id='main'").get()
+    );
+    if (synchronized || db.prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(values.id)) {
+      if (table === "project") values.id = getNextModuleEntityId(db);
+      else delete values.id;
+    }
     const keys = Object.keys(values);
     return Number(
       db

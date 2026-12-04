@@ -1,4 +1,5 @@
 import { prepareAssistantOrigin } from "./ownership";
+import { finishPluginTaskRestore } from "./plugin-restore";
 import { preparedPluginCreateInput } from "@tau/db-schema/plugin-storage";
 import { assertPluginTaskVisible } from "./document-access";
 import { requireCalendar, requireGroup } from "./directory-access";
@@ -720,12 +721,20 @@ export class TaskAssistantEngine {
       after = parseState(original.after_json);
     if (original.status === "pending") after.rows = before.rows;
     this.db.transaction(() => {
-      restoreSnapshot(this.db, before.rows, after.rows);
+      const restoredRows = restoreSnapshot(this.db, before.rows, after.rows);
+      finishPluginTaskRestore(this.db, original.request_json, restoredRows);
       this.db
-        .prepare("UPDATE task_assistant_operation SET status='undone',update_time=? WHERE id=?")
+        .prepare(
+          "UPDATE task_assistant_operation SET status='undone',phase='completed',update_time=? WHERE id=?"
+        )
         .run(Date.now(), original.id);
       releasePins(this.db, original.id);
-      this.save(row.id, { rows: {} }, { rows: {} }, { undoneOperationId: original.id });
+      this.save(
+        row.id,
+        { rows: {} },
+        { rows: {} },
+        { undoneOperationId: original.id, restoredRows }
+      );
     })();
   }
 

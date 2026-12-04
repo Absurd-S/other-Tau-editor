@@ -19,6 +19,7 @@ import { assertReplicaContentResources } from "../content-runtime/resource-input
 interface ContentReplacementOptions {
   check?: () => void;
   onAccepted?: () => void;
+  withWriteContext?: <T>(apply: () => T) => T;
 }
 
 function writeColdContent(
@@ -74,6 +75,8 @@ export function bindContentReplacement(
   ctx: CommandContext,
   options?: ContentReplacementOptions
 ) {
+  const write = <T>(apply: () => T): T =>
+    options?.withWriteContext ? options.withWriteContext(apply) : apply();
   return new ContentReplacement({
     openContent: contentId => {
       const session = contentSession(db, contentId);
@@ -101,15 +104,16 @@ export function bindContentReplacement(
           : undefined,
       };
     },
-    transaction: apply => db.transaction(apply)(),
+    transaction: apply => write(() => db.transaction(apply)()),
     writeCold: (contentId, value) => {
       options?.check?.();
       writeColdContent(db, contentId, value);
     },
-    notifyColdWrite: contentId => {
-      ctx.broadcastOthers("content:updated", { databaseName: basename(db.name), contentId });
-      emitContentWritten(db, contentId, "update");
-    },
+    notifyColdWrite: contentId =>
+      write(() => {
+        ctx.broadcastOthers("content:updated", { databaseName: basename(db.name), contentId });
+        emitContentWritten(db, contentId, "update");
+      }),
   });
 }
 

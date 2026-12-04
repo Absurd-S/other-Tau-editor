@@ -1681,6 +1681,7 @@ pub async fn plugin_tasks_write(
                 &mut conn,
                 &plugin_id,
                 request["id"].as_i64().ok_or("恢复身份无效")?,
+                Some(time_zone),
             )
         } else if request["method"] == "document-stage" {
             super::plugin_document_tasks::stage_shared(
@@ -2197,7 +2198,7 @@ mod tests {
                 row.get::<_, i64>(0)
             })
             .unwrap();
-        super::super::plugin_data::restore(&mut conn, "fixture", operation).unwrap();
+        super::super::plugin_data::restore(&mut conn, "fixture", operation, Some(ZONE)).unwrap();
         assert_eq!(
             query_tasks(&conn, &json!({"source":"todo"}), ZONE, &HolidayDays::new()).unwrap()
                 ["items"][0]["title"],
@@ -2425,7 +2426,7 @@ mod tests {
                 row.get::<_, i64>(0)
             })
             .unwrap();
-        super::super::plugin_data::restore(&mut conn, "fixture", operation).unwrap();
+        super::super::plugin_data::restore(&mut conn, "fixture", operation, Some(ZONE)).unwrap();
         assert_eq!(
             query_tasks(&conn, &query, ZONE, &HolidayDays::new()).unwrap()["items"]
                 .as_array()
@@ -2784,7 +2785,7 @@ mod relation_tests {
                 row.get::<_, i64>(0)
             })
             .unwrap();
-        super::super::plugin_data::restore(&mut db, "fixture", operation).unwrap();
+        super::super::plugin_data::restore(&mut db, "fixture", operation, Some(ZONE)).unwrap();
         for event in events {
             assert_eq!(
                 snapshots::row(&db, "calendar_event", event)
@@ -2821,7 +2822,9 @@ mod relation_tests {
             [],
         )
         .unwrap();
-        assert!(super::super::plugin_data::restore(&mut db, "fixture", operation).is_err());
+        assert!(
+            super::super::plugin_data::restore(&mut db, "fixture", operation, Some(ZONE)).is_err()
+        );
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM calendar_event", [], |row| row
                 .get::<_, i64>(0))

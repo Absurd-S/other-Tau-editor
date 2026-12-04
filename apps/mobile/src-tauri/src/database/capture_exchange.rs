@@ -32,6 +32,13 @@ pub struct CaptureScope {
     pub database: String,
     pub configuration: CaptureConfiguration,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaptureRegistrationRequest {
+    pub database: String,
+    pub configuration: CaptureConfiguration,
+    pub profile: Option<serde_json::Value>,
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CaptureReceipt {
@@ -507,13 +514,21 @@ pub async fn replica_bootstrap_commit(
 pub async fn replica_capture_registration(
     app: AppHandle,
     window: WebviewWindow,
-    payload: CaptureScope,
+    payload: CaptureRegistrationRequest,
 ) -> Result<super::capture_registration::CaptureRegistration, String> {
     crate::plugin_transport::window_allowed(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         let db = super::open_active_database(&app)?;
         if db.database_name() != payload.database {
             return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
+        }
+        if let Some(profile) = payload.profile {
+            let tx =
+                rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| e.to_string())?;
+            let current = super::capture_registration::inspect(&tx, &payload.configuration)?;
+            super::capture_registration::remember_profile(&tx, &current.configuration, &profile)?;
+            tx.commit().map_err(|e| e.to_string())?;
         }
         let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)
             .map_err(|e| e.to_string())?;

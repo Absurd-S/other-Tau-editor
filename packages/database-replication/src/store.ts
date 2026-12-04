@@ -243,6 +243,13 @@ export class ReplicaStore {
       declaredPolicies,
       digest
     );
+    const declaredCodecs = codecs;
+    codecs = Object.fromEntries(
+      Object.entries(declaredCodecs).map(([name, codec]) => [
+        name,
+        codec.forProfile?.(profile, declaredCodecs) ?? codec,
+      ])
+    );
     for (const table of profile.tables)
       for (const field of table.fields)
         if (
