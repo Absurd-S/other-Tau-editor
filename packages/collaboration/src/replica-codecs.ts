@@ -1,3 +1,8 @@
+import { insightSnapshotReplicaCodec } from "./replica-insights";
+import {
+  contentInsightSqlReferences,
+  knowledgeInsightSqlReferences,
+} from "@tau/db-schema/schema/main/10_core.replication.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import * as Y from "yjs";
@@ -514,6 +519,15 @@ export const setReplicaCodec: ReplicaValueCodec = {
 };
 
 export const standardReplicaCodecs: ReplicaCodecs = {
+  "content-insights@1": insightSnapshotReplicaCodec(setReplicaCodec, {
+    generationColumns: [1, 2, 3, 4],
+    references: contentInsightSqlReferences,
+  }),
+  "knowledge-insights@1": insightSnapshotReplicaCodec(setReplicaCodec, {
+    knowledge: true,
+    generationColumns: [1, 5, 6, 7],
+    references: knowledgeInsightSqlReferences,
+  }),
   "resource-manifest@1": immutableJsonValueReplicaCodec(value => {
     readResourceManifest(value, bytes => bytesToHex(sha256(bytes)));
   }),

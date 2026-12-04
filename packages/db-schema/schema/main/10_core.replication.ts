@@ -1,5 +1,96 @@
 import type { MainReplicationDeclarations } from "../../main-replication";
-import { sqlValue, type TablePolicy } from "../../replication";
+import { sqlValue, type TablePolicy, type JsonReferenceDefinition } from "../../replication";
+
+export const insightEntityTables = {
+  card: "cards",
+  article: "articles",
+  "project-item": "project_item",
+  project_item: "project_item",
+  "diary-moment": "diary_segments",
+  "plugin-entity": "plugin_entities",
+} as const;
+const endpointReferences = (path: readonly string[]): JsonReferenceDefinition[] => [
+  { path: [...path, "contentId"], targetTable: "contents", required: false },
+  {
+    path: [...path, "ref", "id"],
+    targetTable: "cards",
+    required: false,
+    discriminator: "kind",
+    variants: insightEntityTables,
+  },
+];
+export const contentInsightSqlReferences = [
+  { column: 0, definitions: endpointReferences(["marks", "*", "target"]) },
+];
+export const knowledgeInsightSqlReferences = [
+  {
+    column: 0,
+    definitions: [
+      ...endpointReferences(["marks", "*", "ends", "*"]),
+      ...endpointReferences(["refs", "*"]),
+      { path: ["home", "projectId"], targetTable: "project", required: false },
+      { path: ["marks", "*", "under"], targetTable: "project_item", required: false },
+      {
+        path: ["marks", "*", "prompts", "*", "sessionId"],
+        targetTable: "chat_session",
+        required: false,
+      },
+      { path: ["dismissed", "*", "under"], targetTable: "project_item", required: false },
+      { path: ["dismissed", "*", "contents", "*"], targetTable: "contents", required: false },
+    ],
+  },
+  { column: 2, definitions: [{ path: ["*", "0"], targetTable: "contents", required: false }] },
+] satisfies { column: number; definitions: JsonReferenceDefinition[] }[];
+const insightTargets = (groups: readonly { definitions: readonly JsonReferenceDefinition[] }[]) =>
+  [
+    ...new Set(
+      groups.flatMap(group =>
+        group.definitions.flatMap(definition =>
+          definition.variants
+            ? Object.values(definition.variants).filter((table): table is string => table !== null)
+            : [definition.targetTable]
+        )
+      )
+    ),
+  ].map(targetTable => ({ targetTable, required: false }));
+export const contentInsightReplicationPolicy = {
+  identity: "natural",
+  references: [{ columns: ["content_id"], targetTable: "contents", targetColumns: ["id"] }],
+  codecGroups: [
+    {
+      columns: ["result", "schema_ver", "text_digest", "model", "update_time"],
+      codec: "content-insights@1",
+      references: insightTargets(contentInsightSqlReferences),
+    },
+  ],
+} satisfies TablePolicy;
+export const knowledgeInsightReplicationPolicy = {
+  references: [
+    {
+      columns: ["parent_id"],
+      targetTable: "knowledge_ai_insights",
+      targetColumns: ["id"],
+      required: false,
+    },
+    { columns: ["project_id"], targetTable: "project", targetColumns: ["id"], required: false },
+  ],
+  codecGroups: [
+    {
+      columns: [
+        "result",
+        "overview",
+        "members",
+        "label",
+        "increments",
+        "model",
+        "update_time",
+        "scope",
+      ],
+      codec: "knowledge-insights@1",
+      references: insightTargets(knowledgeInsightSqlReferences),
+    },
+  ],
+} satisfies TablePolicy;
 
 export const whiteboardPageReplicationPolicy = {
   slotKey: "page_key",
@@ -191,12 +282,7 @@ export default {
     },
   },
   content_ai_insights: {
-    pending: ["洞见状态与载荷内引用的合并规则待核验"],
-    policy: {
-      identity: "natural",
-      references: [{ columns: ["content_id"], targetTable: "contents", targetColumns: ["id"] }],
-      atomicGroups: [["schema_ver", "text_digest", "result", "model"]],
-    },
+    policy: contentInsightReplicationPolicy,
   },
   content_pending_releases: { policy: { scope: "local" } },
   compose_boards: {
@@ -231,7 +317,9 @@ export default {
       },
     },
   },
-  knowledge_ai_insights: { pending: ["成员／父级／项目引用与生成快照待接线"] },
+  knowledge_ai_insights: {
+    policy: knowledgeInsightReplicationPolicy,
+  },
   white_board_content_pending_releases: { policy: { scope: "local" } },
   white_boards: {
     policy: whiteboardDirectoryReplicationPolicy,

@@ -278,6 +278,7 @@ export function normalizeCapture(
         if (field.codec) {
           const codec = codecs[field.codec];
           if (!codec) throw new Error(`复制合并类型未装配: ${field.codec}`);
+          if (codec.prepareSql) sql = [...codec.prepareSql(sql)];
           if (codec.sqlReferences)
             sql = [...encodeCodecSqlReferences(field, codec, sql, resolveJsonReference)];
           const known = knownBinding(table.name, input.key);

@@ -200,13 +200,20 @@ export function withJsonValueReferences(
   if (value.kind !== "values") throw new Error("JSON 字段不能是整列引用");
   const sql = field.codec ? codecs[field.codec]?.toSql(value) : value.values;
   if (!sql || sql.length !== 1 || !sql[0]) throw new Error("JSON 引用列数无效");
+  return { ...value, references: readJsonValueReferences(sql[0], field.jsonReferences) };
+}
+
+export function readJsonValueReferences(
+  sql: SqlValue,
+  definitions: readonly JsonReferenceDefinition[]
+): readonly ValueReference[] {
   const references: ValueReference[] = [];
-  transformSql(sql[0], field.jsonReferences, (input, definition) => {
+  transformSql(sql, definitions, (input, definition) => {
     const { ref } = marker(input, definition);
     references.push({ target: ref, required: definition.required !== false });
     return input;
   });
-  return { ...value, references: orderedValueReferences(references) };
+  return orderedValueReferences(references);
 }
 
 export function normalizeJsonSql(value: SqlValue): SqlValue {
@@ -235,16 +242,25 @@ function codecSqlDefinitions(
       throw new Error("存储类型的 SQL 引用列无效");
     seen.add(group.column);
     for (const definition of group.definitions) {
+      const targets = definition.variants
+        ? Object.values(definition.variants).filter((name): name is string => name !== null)
+        : [definition.targetTable];
       if (
         definition.path.some(part => typeof part !== "string") ||
-        definition.variants ||
-        definition.discriminator ||
+        !targets.includes(definition.targetTable) ||
+        Boolean(definition.variants) !==
+          Boolean(definition.discriminator || definition.keyPrefix) ||
+        (definition.keyPrefix !== undefined && definition.keyPrefix !== true) ||
+        (definition.keyPrefix && Boolean(definition.discriminator)) ||
         definition.targetCatalog ||
         definition.relation ||
-        !field.codecReferences.some(
-          reference =>
-            reference.targetTable === definition.targetTable &&
-            reference.required === (definition.required !== false)
+        targets.some(
+          target =>
+            !field.codecReferences!.some(
+              reference =>
+                reference.targetTable === target &&
+                reference.required === (definition.required !== false)
+            )
         )
       )
         throw new Error("存储类型的 SQL 引用超出字段声明");

@@ -88,6 +88,8 @@ const policy: TablePolicy = {
 
 对于`card:42`这类实体键，路径可声明`keyPrefix: true`及`variants`，以前缀选择目标表；不能同时使用父级discriminator。传输保留前缀并转换尾部正整数地址，接收还原原字符串格式，可与set@1组合；未声明的前缀拒绝，不按字符串猜引用。
 
+复合存储类型可提供prepareSql／projectSql：前者在共同引用编码前展开本机表示，后者在引用还原后恢复SQL表示。二者只转换字节与值，不读写数据库或网络。sqlReferences支持与jsonReferences相同的多态目标选择，所有实际目标及required约束均须进入该字段的codecReferences声明。
+
 JSON 引用先转换为可移植值，再交给合并类型；接收按本机映射还原。载荷携带引用清单供依赖调度，物化时重新读取实际 JSON。不能把所有数字字段当对象编号，也不能把动态单元格类型的声明省略为任意路径。
 
 ## 合并类型

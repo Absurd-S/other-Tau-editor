@@ -1605,3 +1605,191 @@ it("正式创作板与内嵌表格跨端保持关系、持有及并发忽略资�
     expect(side.db.prepare("SELECT count(*) FROM data_tables").pluck().get()).toBe(1);
   }
 });
+
+it("正式洞见生产者跨端重映射目标与忽略身份，独立处理合并且失败不改原结果和队列", async () => {
+  const path = pathFor("insights-group"),
+    relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const { contentInsightReplicationPolicy, knowledgeInsightReplicationPolicy } =
+    await import("@tau/db-schema/schema/main/10_core.replication");
+  const { dataTableReplicationPolicy, chatSessionReplicationPolicy } =
+    await import("@tau/db-schema/schema/main/20_content.replication");
+  const { default: ContentAiInsightsTable } =
+    await import("../../main/modules/tables/content-ai-insights");
+  const { default: KnowledgeAiInsightsTable, markKey } =
+    await import("../../main/modules/tables/knowledge-ai-insights");
+  const selected = {
+    content_ai_insights: contentInsightReplicationPolicy,
+    knowledge_ai_insights: knowledgeInsightReplicationPolicy,
+    project: projectReplication.project.policy,
+    project_item: projectReplication.project_item.policy,
+    data_tables: dataTableReplicationPolicy,
+    white_board_contents: coreReplication.white_board_contents.policy,
+    diary_entries: coreReplication.diary_entries.policy,
+    diary_segments: coreReplication.diary_segments.policy,
+    plugin_entities: {},
+    chat_session: { ...chatSessionReplicationPolicy, references: [] },
+    chat_group: {},
+  };
+  const left = await peer(path, "left", provider, undefined, false, undefined, selected),
+    right = await peer(
+      path,
+      "right",
+      provider,
+      left.store.checkpoint(),
+      false,
+      undefined,
+      selected
+    );
+  const file = join(left.directory, "resources", "source.bin");
+  writeFileSync(file, Buffer.from([42, 0, 5]));
+  const other = join(right.directory, "resources", "other.bin");
+  writeFileSync(other, Buffer.from([42, 0, 6]));
+  const own = await create(right, other);
+  await prepareAndClose(right, own.contentId);
+  const a = await create(left, file),
+    b = await create(left, file);
+  for (const item of [a, b]) await prepareAndClose(left, item.contentId);
+  const target = (item: typeof a) => ({
+    ref: { kind: "card" as const, id: item.id },
+    contentId: item.contentId,
+    title: "资料",
+    heading: "",
+    block: 0,
+    excerpt: "原文",
+  });
+  const bodyResult = (lead: string) => ({
+    lead,
+    marks: [1, 2].map(index => ({
+      id: `${lead}-${index}`,
+      kind: "link" as const,
+      block: 0,
+      anchor: `${lead}-${index}`,
+      text: "关联",
+      why: "共同上下文",
+      target: target(b),
+      status: "open" as const,
+    })),
+    asks: [],
+    candidates: 2,
+  });
+  const endpoint = (item: typeof a) => ({ ...target(item), topic: "主题" });
+  const knowledgeResult = (lead: string) => ({
+    lead,
+    marks: [1, 2].map(index => ({
+      id: `${lead}-${index}`,
+      kind: "bridge" as const,
+      why: "共同上下文",
+      ends: [endpoint(a), endpoint(b)],
+      status: "open" as const,
+    })),
+    asks: [],
+    growth: [],
+    candidates: 2,
+    dismissed: [] as string[],
+  });
+  ContentAiInsightsTable.save(
+    left.db,
+    {
+      contentId: a.contentId,
+      textDigest: "old-digest",
+      model: "old-model",
+      result: bodyResult("old"),
+    },
+    10
+  );
+  const knowledge = KnowledgeAiInsightsTable.save(
+    left.db,
+    {
+      scope: "topic",
+      parentId: null,
+      projectId: null,
+      label: "验收主题",
+      members: [
+        [a.contentId, "a"],
+        [b.contentId, "b"],
+      ],
+      overview: { overview: "旧概述", shift: "" },
+      result: knowledgeResult("old"),
+      increments: 0,
+      model: "old-model",
+    },
+    null,
+    10
+  );
+  for (const side of [left, right]) await side.sync.start();
+  const sync = async () => {
+    for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  };
+  await sync();
+  const remoteA = localContent(right, a.document),
+    remoteB = localContent(right, b.document);
+  const remoteKnowledge = KnowledgeAiInsightsTable.list(right.db).find(
+    row => row.label === "验收主题"
+  );
+  if (!remoteKnowledge) throw new Error("知识洞见未到达");
+  expect(remoteA).not.toBe(a.contentId);
+  expect(ContentAiInsightsTable.get(right.db, remoteA)?.result.marks[0]?.target?.contentId).toBe(
+    remoteB
+  );
+  const remoteCard = right.db
+    .prepare("SELECT id FROM cards WHERE content_id=?")
+    .pluck()
+    .get(remoteB);
+  expect(ContentAiInsightsTable.get(right.db, remoteA)?.result.marks[0]?.target?.ref.id).toBe(
+    remoteCard
+  );
+  expect(remoteKnowledge.members.map(([id]) => id)).toEqual([remoteA, remoteB]);
+  expect(ContentAiInsightsTable.setStatus(left.db, a.contentId, "old-1", "linked")).toBe(true);
+  expect(ContentAiInsightsTable.setStatus(right.db, remoteA, "old-2", "dismissed")).toBe(true);
+  KnowledgeAiInsightsTable.setStatus(left.db, knowledge.id, "old-1", "linked");
+  KnowledgeAiInsightsTable.setStatus(right.db, remoteKnowledge.id, "old-2", "dismissed");
+  await sync();
+  expect(
+    ContentAiInsightsTable.get(left.db, a.contentId)?.result.marks.map(mark => mark.status)
+  ).toEqual(["linked", "dismissed"]);
+  const merged = KnowledgeAiInsightsTable.get(left.db, knowledge.id);
+  if (!merged) throw new Error("知识洞见丢失");
+  expect(merged.result.marks.map(mark => mark.status)).toEqual(["linked", "dismissed"]);
+  expect(merged.result.dismissed).toContain(markKey(merged.result.marks[1]!));
+  const before = ContentAiInsightsTable.get(left.db, a.contentId),
+    frames = left.store.frames();
+  left.db.exec(
+    "CREATE TEMP TRIGGER fail_insight BEFORE UPDATE ON content_ai_insights BEGIN SELECT RAISE(ABORT,'insight-write-failed');END"
+  );
+  expect(() =>
+    ContentAiInsightsTable.setStatus(left.db, a.contentId, "old-1", "dismissed")
+  ).toThrow("insight-write-failed");
+  expect(ContentAiInsightsTable.get(left.db, a.contentId)).toEqual(before);
+  expect(left.store.frames()).toEqual(frames);
+  left.db.exec("DROP TRIGGER fail_insight");
+  ContentAiInsightsTable.save(
+    left.db,
+    {
+      contentId: a.contentId,
+      textDigest: "new-digest",
+      model: "new-model",
+      result: bodyResult("new"),
+    },
+    20
+  );
+  ContentAiInsightsTable.setStatus(right.db, remoteA, "old-1", "dismissed");
+  await sync();
+  for (const [side, id] of [
+    [left, a.contentId],
+    [right, remoteA],
+  ] as const) {
+    expect(ContentAiInsightsTable.get(side.db, id)).toMatchObject({
+      textDigest: "new-digest",
+      model: "new-model",
+      result: { lead: "new" },
+    });
+    expect(side.store.backlog()).toEqual({
+      waiting: false,
+      conflict: false,
+      invalid: false,
+      incompatible: false,
+    });
+  }
+});

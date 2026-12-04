@@ -57,6 +57,10 @@ export interface ReplicaValueCodec {
   toSql(value: FieldValue): readonly SqlValue[];
   merge(left: FieldValue, right: FieldValue): FieldValue;
   normalizeSql?(values: readonly SqlValue[]): readonly SqlValue[];
+  /** 在引用编码前转换存储表示，复用共同引用处理。 */
+  prepareSql?(values: readonly SqlValue[]): readonly SqlValue[];
+  /** 在引用还原后生成本机SQL表示。 */
+  projectSql?(values: readonly SqlValue[]): readonly SqlValue[];
   references?(value: FieldValue): readonly ValueReference[];
   sqlReferences?(values: readonly SqlValue[]): readonly {
     readonly column: number;

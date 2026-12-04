@@ -1284,3 +1284,65 @@ it("资源外观在空值、颜色、HTTP与托管资源间往返，未准备路
   ])
     expect(() => codec.fromSql([sqlValue(value)], undefined, context)).toThrow();
 });
+
+it.each([false, true])(
+  "独立洞见处理合并，旧结果的迟到处理不覆盖新分析快照或误标已读（knowledge=%s）",
+  knowledge => {
+    const codec = standardReplicaCodecs[knowledge ? "knowledge-insights@1" : "content-insights@1"];
+    if (!codec) throw new Error("洞见类型未装配");
+    const context = (actor: string, clock: string) => ({
+      actor,
+      event: `${actor}-${clock}`,
+      clock,
+      sequence: clock,
+    });
+    const result = (lead: string) => ({
+      lead,
+      marks: [
+        { id: `${lead}-a`, kind: "gap", text: "问题甲", status: "open" },
+        { id: `${lead}-b`, kind: "gap", text: "问题乙", status: "open" },
+      ],
+      asks: [],
+      candidates: 2,
+      ...(knowledge ? { growth: [], dismissed: [] } : {}),
+    });
+    const values = (value: unknown, model = "old-model", time = 10) => [
+      sqlValue(canonicalJson(value)),
+      ...(knowledge
+        ? [
+            sqlValue('{"overview":"概述","shift":""}'),
+            sqlValue("[]"),
+            sqlValue("主题"),
+            sqlValue(0),
+            sqlValue(model),
+            sqlValue(time),
+            sqlValue("topic"),
+          ]
+        : [sqlValue(1), sqlValue(model + "-digest"), sqlValue(model), sqlValue(time)]),
+    ];
+    const original = result("old"),
+      seed = codec.fromSql(values(original), undefined, context("seed", "1"));
+    const a = structuredClone(original);
+    a.marks[0]!.status = "linked";
+    const b = structuredClone(original);
+    b.marks[1]!.status = "dismissed";
+    const left = codec.fromSql(values(a), seed, context("left", "2")),
+      right = codec.fromSql(values(b), seed, context("right", "9"));
+    const merged = codec.merge(left, right),
+      reverse = codec.merge(right, left);
+    expect(codec.toSql(merged)).toEqual(codec.toSql(reverse));
+    const state = JSON.parse(String(nativeValue(codec.toSql(merged)[0]!)));
+    expect(state.marks.map((mark: { status: string }) => mark.status)).toEqual([
+      "linked",
+      "dismissed",
+    ]);
+    const fresh = codec.fromSql(values(result("new"), "new-model", 20), left, context("left", "3"));
+    const seen = codec.fromSql(values({ ...b, seenAt: 90 }), right, context("right", "10"));
+    const final = codec.toSql(codec.merge(fresh, seen));
+    const current = JSON.parse(String(nativeValue(final[0]!)));
+    expect(current.lead).toBe("new");
+    expect(current.seenAt).toBeUndefined();
+    expect(nativeValue(final[knowledge ? 5 : 3]!)).toBe("new-model");
+    expect(codec.toSql(seed)).toEqual(codec.normalizeSql?.(values(original)));
+  }
+);

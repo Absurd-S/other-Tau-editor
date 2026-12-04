@@ -406,6 +406,7 @@ export class PhysicalRows {
         sql = sql.map(value =>
           decodeJsonReferences(value, field.jsonReferences ?? [], resolveJsonReference)
         );
+      if (codec?.projectSql) sql = codec.projectSql(sql);
       const result = sql[index];
       if (!result) throw new Error("复制列值数量不匹配");
       const fields = this.decodedFields.get(row) ?? new Map<string, readonly SqlValue[]>();
