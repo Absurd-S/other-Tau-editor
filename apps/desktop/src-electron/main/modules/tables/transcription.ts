@@ -1,3 +1,5 @@
+import { asynchronousDatabaseCommand } from "../database-command";
+import { prepareReplicaFileInput } from "../content-runtime/file-source-input";
 import Database from "better-sqlite3";
 import Operation from "./operation";
 import type { SqliteRow } from "../../types/table";
@@ -49,7 +51,14 @@ export interface IUpdateTranscription {
 export default class TranscriptionTable {
   static getListenEvents() {
     return {
-      "transcription:create": this.createTranscription.bind(this),
+      "transcription:create": asynchronousDatabaseCommand(
+        async (db: Database.Database, data: ICreateTranscription) => {
+          const sourcePath = /^https?:\/\//i.test(data.sourcePath)
+            ? data.sourcePath
+            : await prepareReplicaFileInput(db, "transcriptions", data.sourcePath);
+          return db.transaction(() => this.createTranscription(db, { ...data, sourcePath }))();
+        }
+      ),
       "transcription:get-by-id": this.getTranscriptionById.bind(this),
       "transcription:get-by-source": this.getTranscriptionBySource.bind(this),
       "transcription:update": this.updateTranscription.bind(this),

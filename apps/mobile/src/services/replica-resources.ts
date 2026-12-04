@@ -148,6 +148,20 @@ export class MobileReplicaResources {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32)
       throw new Error("RESOURCE_INVALID: 资源同步分页超过预算");
     this.check();
+    const excluded = new Set<string>();
+    if (this.scope.configuration.tables.includes("resource_sync_blacklist"))
+      for (const row of await this.endpoint.rows(
+        "SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL"
+      )) {
+        if (typeof row.resource_id !== "string")
+          throw new Error("RESOURCE_INVALID: 排除资源身份无效");
+        excluded.add(resourceReferenceId(`tau-resource:${row.resource_id}`));
+      }
+    this.check();
+    for (const id of excluded) {
+      this.completed.delete(id);
+      this.failures.delete(id);
+    }
     const read = () =>
       this.endpoint.rows(
         `SELECT id FROM resource_blobs WHERE id>'${this.after}' ORDER BY id LIMIT ${limit}`
@@ -162,6 +176,10 @@ export class MobileReplicaResources {
     for (const row of rows) {
       if (typeof row.id !== "string") throw new Error("RESOURCE_INVALID: 资源分页身份无效");
       const id = resourceReferenceId(`tau-resource:${row.id}`);
+      if (excluded.has(id)) {
+        this.after = id;
+        continue;
+      }
       try {
         const raw = (
           await this.endpoint.rows(`SELECT manifest FROM resource_blobs WHERE id='${id}'`)
@@ -180,8 +198,12 @@ export class MobileReplicaResources {
       }
       this.after = id;
     }
-    const total = (await this.endpoint.rows("SELECT count(*) AS total FROM resource_blobs"))[0]
-      ?.total;
+    const exclusionWhere = this.scope.configuration.tables.includes("resource_sync_blacklist")
+      ? " WHERE id NOT IN (SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL)"
+      : "";
+    const total = (
+      await this.endpoint.rows(`SELECT count(*) AS total FROM resource_blobs${exclusionWhere}`)
+    )[0]?.total;
     this.check();
     const count = Number(total);
     if (

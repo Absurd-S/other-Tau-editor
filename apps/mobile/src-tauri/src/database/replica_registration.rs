@@ -268,10 +268,10 @@ pub(crate) fn observe(
 }
 
 #[tauri::command]
-pub async fn replica_media_sources(
+pub async fn replica_file_sources(
     app: AppHandle,
     window: WebviewWindow,
-    payload: super::media_preparation::Request,
+    payload: super::file_source_preparation::Request,
 ) -> Result<Value, String> {
     crate::plugin_transport::window_allowed(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -279,7 +279,7 @@ pub async fn replica_media_sources(
         if db.database_name() != payload.scope.database {
             return Err("DATABASE_REPLACED: 媒体所属资料库已切换".into());
         }
-        super::media_preparation::prepare(&db, &payload)
+        super::file_source_preparation::prepare(&db, &payload)
     })
     .await
     .map_err(|_| "媒体准备中断，原资料保留".to_string())?
@@ -420,7 +420,7 @@ mod tests {
         for table in ["audio_note_sources", "video_notes"] {
             db.execute(&format!("INSERT INTO {table}(id,create_time,update_time,meta_info,speakers)VALUES(7,9007199254740993,2,?1,'')"), [r#"{"type":"online","ref":{"id":"retained"}}"#]).unwrap();
             let call = |data: Value| {
-                super::super::media_preparation::prepare(
+                super::super::file_source_preparation::prepare(
                     &db,
                     &serde_json::from_value(data).unwrap(),
                 )
@@ -785,7 +785,10 @@ mod tests {
         );
         db.execute("INSERT INTO web_link(id,create_time,update_time,title,url,source_type)VALUES(7,9007199254740993,2,'旧网页',?1,'local')", [path.to_str().unwrap()]).unwrap();
         let media = |value: Value| {
-            super::super::media_preparation::prepare(&db, &serde_json::from_value(value).unwrap())
+            super::super::file_source_preparation::prepare(
+                &db,
+                &serde_json::from_value(value).unwrap(),
+            )
         };
         let page = media(json!({"scope":scope,"table":"web_link"})).unwrap();
         let row = &page["rows"][0];
@@ -804,6 +807,35 @@ mod tests {
             9007199254740993
         );
         assert!(media(commit).unwrap_err().contains("原行或来源已变化"));
+        db.execute("INSERT INTO transcriptions(id,source_type,source_path,create_time,update_time,text,language,language_probability,duration,processing_time,model_size,segments,ref_count)VALUES(7,'video',?1,9007199254740993,2,'原始转录','zh',1,1,1,'small','[]',NULL)",[path.to_str().unwrap()]).unwrap();
+        db.execute(
+            "INSERT INTO resource_sync_blacklist(file_name,create_time,update_time)VALUES(?1,1,2)",
+            [path.file_name().unwrap().to_str().unwrap()],
+        )
+        .unwrap();
+        for table in ["transcriptions", "resource_sync_blacklist"] {
+            let page = media(json!({"scope":scope,"table":table})).unwrap();
+            let row = &page["rows"][0];
+            media(json!({"scope":scope,"table":table,"commit":{"id":row["id"],"source":page["source"],"fingerprint":row["fingerprint"],"metadata":json!({"type":"local","filePath":reference}).to_string()}})).unwrap();
+        }
+        assert_eq!(
+            db.query_row("SELECT source_path FROM transcriptions", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            reference
+        );
+        assert_eq!(
+            db.query_row("SELECT ref_count FROM transcriptions", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT resource_id FROM resource_sync_blacklist", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            manifest.root_hash
+        );
         db.execute_batch("CREATE TABLE replica_unknown_queue(payload BLOB);INSERT INTO replica_unknown_queue VALUES(x'00FF80')").unwrap();
         assert!(
             super::super::pdf_preparation::sources(&db, &request(json!({"scope":scope})))

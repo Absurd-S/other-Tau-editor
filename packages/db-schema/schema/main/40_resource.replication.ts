@@ -118,13 +118,58 @@ export default {
       ],
       atomicGroups: [["parent_path", "selected", "update_time"]],
     },
-    pending: ["完整发布来源及目标配置边界尚未装配，接收选择不执行发布"],
   },
-  publish_history: { pending: ["发布账目尚未绑定目标命名空间，跨端不能据其清理另一发布目标"] },
+  publish_history: {
+    policy: {
+      identity: "keyed",
+      identityKey: ["file_path"],
+      references: [
+        {
+          columns: ["source_id"],
+          targetTable: "cards",
+          targetColumns: ["id"],
+          discriminator: "source_type",
+          variants: { card: "cards", article: "articles", project: "project" },
+          required: false,
+        },
+      ],
+      atomicGroups: [["content_hash", "source_type", "source_id", "publish_time"]],
+    },
+  },
   resource_sync_blacklist: {
-    pending: ["排除项仍以旧本机文件名寻址，目标归属及规范资源键尚未转换"],
+    policy: {
+      identity: "keyed",
+      identityKey: ["file_name"],
+      references: [
+        {
+          columns: ["resource_id"],
+          targetTable: "resource_blobs",
+          targetColumns: ["id"],
+          required: false,
+        },
+      ],
+      atomicGroups: [["file_name", "resource_id"]],
+    },
   },
   transcriptions: {
-    pending: ["源地址／宿主目标引用、规范资源、字节与正文拥有者及保留计数尚未装配"],
+    policy: {
+      codecs: { source_path: "resource-source@1" },
+      columnScopes: { ref_count: "local" },
+      codecReferences: { source_path: [{ targetTable: "resource_blobs", required: true }] },
+      references: [
+        {
+          columns: ["source_id"],
+          targetTable: "audio_note_sources",
+          targetColumns: ["id"],
+          discriminator: "source_type",
+          variants: { audio: "audio_note_sources", video: "video_notes" },
+          required: false,
+        },
+      ],
+      atomicGroups: [
+        ["source_type", "source_id", "source_path"],
+        ["text", "segments", "word_segments"],
+      ],
+    },
   },
 } satisfies MainReplicationDeclarations;

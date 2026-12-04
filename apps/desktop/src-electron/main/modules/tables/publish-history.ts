@@ -1,6 +1,32 @@
+import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { IPublishHistory, PublishContentType } from "@/types/publish";
 
+const historyKey = (filePath: string, destination?: string) =>
+  destination
+    ? JSON.stringify([
+        "tau-publish@1",
+        createHash("sha256").update(destination).digest("hex"),
+        filePath,
+      ])
+    : filePath;
+const historyPath = (value: string): { filePath: string; target?: string } => {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 3 &&
+      parsed[0] === "tau-publish@1" &&
+      typeof parsed[1] === "string" &&
+      /^[a-f0-9]{64}$/.test(parsed[1]) &&
+      typeof parsed[2] === "string"
+    )
+      return { filePath: parsed[2], target: parsed[1] };
+  } catch {
+    return { filePath: value };
+  }
+  return { filePath: value };
+};
 export default class PublishHistoryTable {
   static getListenEvents() {
     return {
@@ -16,10 +42,10 @@ export default class PublishHistoryTable {
   static parseRow(row: Record<string, unknown>): IPublishHistory {
     return {
       id: row.id as number,
-      filePath: row.file_path as string,
+      ...historyPath(row.file_path as string),
       contentHash: row.content_hash as string,
       sourceType: row.source_type as PublishContentType,
-      // 迁移把无映射的历史来源置空（保留行供远端旧文件清理），不可再当作有效 ID 使用
+      // 无映射的历史来源保留为空，不按当前同号对象改绑
       sourceId: (row.source_id ?? null) as number | null,
       publishTime: row.publish_time as number,
     };
@@ -34,12 +60,16 @@ export default class PublishHistoryTable {
     return rows.map(row => this.parseRow(row));
   }
 
-  static getByPath(db: Database.Database, filePath: string): IPublishHistory | null {
+  static getByPath(
+    db: Database.Database,
+    filePath: string,
+    destination?: string
+  ): IPublishHistory | null {
     const stmt = db.prepare(`
       SELECT * FROM publish_history 
       WHERE file_path = ?
     `);
-    const row = stmt.get(filePath) as Record<string, unknown> | undefined;
+    const row = stmt.get(historyKey(filePath, destination)) as Record<string, unknown> | undefined;
     if (!row) return null;
     return this.parseRow(row);
   }
@@ -51,6 +81,7 @@ export default class PublishHistoryTable {
       contentHash: string;
       sourceType?: PublishContentType;
       sourceId?: number;
+      destination?: string;
     }
   ): IPublishHistory {
     const { filePath, contentHash, sourceType, sourceId } = data;
@@ -65,13 +96,19 @@ export default class PublishHistoryTable {
         source_id = excluded.source_id,
         publish_time = excluded.publish_time
     `);
-    stmt.run(filePath, contentHash, sourceType || null, sourceId || null, now);
+    stmt.run(
+      historyKey(filePath, data.destination),
+      contentHash,
+      sourceType || null,
+      sourceId || null,
+      now
+    );
 
     const selectStmt = db.prepare(`
       SELECT * FROM publish_history 
       WHERE file_path = ?
     `);
-    const row = selectStmt.get(filePath) as Record<string, unknown>;
+    const row = selectStmt.get(historyKey(filePath, data.destination)) as Record<string, unknown>;
     return this.parseRow(row);
   }
 
@@ -82,6 +119,7 @@ export default class PublishHistoryTable {
       contentHash: string;
       sourceType?: PublishContentType;
       sourceId?: number;
+      destination?: string;
     }>
   ): void {
     const now = Date.now();
@@ -98,23 +136,29 @@ export default class PublishHistoryTable {
     const transaction = db.transaction(() => {
       for (const item of items) {
         const { filePath, contentHash, sourceType, sourceId } = item;
-        stmt.run(filePath, contentHash, sourceType || null, sourceId || null, now);
+        stmt.run(
+          historyKey(filePath, item.destination),
+          contentHash,
+          sourceType || null,
+          sourceId || null,
+          now
+        );
       }
     });
 
     transaction();
   }
 
-  static delete(db: Database.Database, filePath: string): boolean {
+  static delete(db: Database.Database, filePath: string, destination?: string): boolean {
     const stmt = db.prepare(`
       DELETE FROM publish_history 
       WHERE file_path = ?
     `);
-    const result = stmt.run(filePath);
+    const result = stmt.run(historyKey(filePath, destination));
     return result.changes > 0;
   }
 
-  static deleteByPaths(db: Database.Database, filePaths: string[]): number {
+  static deleteByPaths(db: Database.Database, filePaths: string[], destination?: string): number {
     if (filePaths.length === 0) return 0;
 
     const placeholders = filePaths.map(() => "?").join(",");
@@ -122,7 +166,7 @@ export default class PublishHistoryTable {
       DELETE FROM publish_history 
       WHERE file_path IN (${placeholders})
     `);
-    const result = stmt.run(...filePaths);
+    const result = stmt.run(...filePaths.map(file => historyKey(file, destination)));
     return result.changes;
   }
 

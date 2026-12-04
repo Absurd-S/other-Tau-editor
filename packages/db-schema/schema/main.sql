@@ -717,6 +717,7 @@ CREATE TABLE IF NOT EXISTS entity_lineage (
 CREATE TABLE IF NOT EXISTS resource_sync_blacklist (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         file_name TEXT NOT NULL UNIQUE,
+        resource_id TEXT CHECK(resource_id IS NULL OR (length(resource_id)=64 AND resource_id NOT GLOB '*[^0-9a-f]*')),
         create_time INTEGER NOT NULL,
         update_time INTEGER NOT NULL
       );

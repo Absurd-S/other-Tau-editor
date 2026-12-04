@@ -299,8 +299,10 @@ pub(crate) fn managed_source(root: &Path, reference: &str) -> Result<PathBuf, St
 }
 
 fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Result<Value, String> {
-    if matches!(request.action, ResourceAction::Prepare)
-        && request.scope.expected_source_id.is_none()
+    if matches!(
+        request.action,
+        ResourceAction::Prepare | ResourceAction::Archive
+    ) && request.scope.expected_source_id.is_none()
     {
         guard_plugin(token, &request.scope.expected_database_name, || {
             let mut db = crate::database::open_active_database(app)?;
@@ -325,7 +327,10 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
         }
         Ok(())
     };
-    if matches!(request.action, ResourceAction::Prepare) {
+    if matches!(
+        request.action,
+        ResourceAction::Prepare | ResourceAction::Archive
+    ) {
         if request.reference.starts_with("tau-resource:") {
             if with_active(app, &request.scope, &source, token, |db| {
                 read_manifest(db, &request.reference)
@@ -340,13 +345,23 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
         let manifest = files::import(&root, &path, &check)?;
         check()?;
         with_active(app, &request.scope, &source, token, |db| {
-            remember(
+            remember_checked(
                 db,
                 &request.scope,
                 &source,
                 &manifest,
                 &files::file_path(&root, &manifest),
                 true,
+                |tx| {
+                    if matches!(request.action, ResourceAction::Prepare)
+                        && path.parent() == Some(app_root.join("resources").as_path())
+                    {
+                        if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
+                            tx.execute("UPDATE resource_sync_blacklist SET resource_id=?1 WHERE file_name=?2 AND resource_id IS NOT ?1",params![manifest.root_hash,name]).map_err(|e|e.to_string())?;
+                        }
+                    }
+                    Ok(())
+                },
             )
         })?;
         return Ok(json!(format!("tau-resource:{}", manifest.root_hash)));
@@ -494,7 +509,6 @@ pub async fn library_resource(
             payload.reference = input.path.to_string_lossy().into_owned();
             temporary = Some(input);
         }
-        payload.action = ResourceAction::Prepare;
     }
     let result = tauri::async_runtime::spawn_blocking(move || run(&app, &payload, None))
         .await

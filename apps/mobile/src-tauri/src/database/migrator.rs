@@ -335,6 +335,18 @@ fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> R
             tx.execute_batch("ALTER TABLE pdf_annotations ADD COLUMN annotation_key TEXT")
                 .map_err(|e| e.to_string())?;
         }
+        let exclusion_columns = tx
+            .prepare("PRAGMA table_info(resource_sync_blacklist)")
+            .map_err(|e| e.to_string())?
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        if !exclusion_columns.is_empty()
+            && !exclusion_columns.iter().any(|name| name == "resource_id")
+        {
+            tx.execute_batch("ALTER TABLE resource_sync_blacklist ADD COLUMN resource_id TEXT CHECK(resource_id IS NULL OR (length(resource_id)=64 AND resource_id NOT GLOB '*[^0-9a-f]*'))").map_err(|e|e.to_string())?;
+        }
         let operation_columns = tx
             .prepare("PRAGMA table_info(operation)")
             .map_err(|e| e.to_string())?

@@ -23,7 +23,7 @@ import {
 } from "./prepare-pdf-sources";
 import {
   replicaFilePreparation,
-  prepareLegacyMediaSources,
+  prepareLegacyFileSources,
 } from "../content-runtime/file-source-input";
 import { pdfAnnotationPreparation } from "../content-runtime/annotation-input";
 import { setImmediate } from "node:timers/promises";
@@ -53,9 +53,15 @@ export async function requestDesktopReplicaRegistration(input: {
     !observation.hasReplicaMaterial &&
     observation.sourceId
   ) {
-    for (const table of ["video_notes", "audio_note_sources", "web_link"] as const)
+    for (const table of [
+      "video_notes",
+      "audio_note_sources",
+      "web_link",
+      "transcriptions",
+      "resource_sync_blacklist",
+    ] as const)
       if (policies[table] && (policies[table].scope ?? "fact") === "fact")
-        await prepareLegacyMediaSources(input.database, table, observation.sourceId, check);
+        await prepareLegacyFileSources(input.database, table, observation.sourceId, check);
     if (
       policies.pdfs &&
       (policies.pdfs.scope ?? "fact") === "fact" &&

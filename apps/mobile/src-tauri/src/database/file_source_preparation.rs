@@ -25,6 +25,8 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         "audio_note_sources" => "audio_note_sources",
         "video_notes" => "video_notes",
         "web_link" => "web_link",
+        "transcriptions" => "transcriptions",
+        "resource_sync_blacklist" => "resource_sync_blacklist",
         _ => return Err("媒体来源表无效".into()),
     };
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
@@ -67,13 +69,25 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             "legacy-media-source",
             &format!("{table}:{id}"),
         )?;
-        if table == "web_link" {
+        if table == "resource_sync_blacklist" {
+            let reference = location.ok_or("排除资源身份缺失")?;
+            let id_value = reference
+                .strip_prefix("tau-resource:")
+                .ok_or("排除资源尚未规范化")?;
+            tx.execute(
+                "UPDATE resource_sync_blacklist SET resource_id=?1 WHERE id=?2",
+                rusqlite::params![id_value, id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else if table == "web_link" {
             let reference = location.ok_or("网页来源地址缺失")?;
             tx.execute(
                 "UPDATE web_link SET url=?1 WHERE id=?2",
                 rusqlite::params![reference, id],
             )
             .map_err(|e| e.to_string())?;
+        } else if table == "transcriptions" {
+            tx.execute("UPDATE transcriptions SET source_path=?1,ref_count=COALESCE(ref_count,1) WHERE id=?2", rusqlite::params![location.ok_or("转录来源地址缺失")?,id]).map_err(|e|e.to_string())?;
         } else {
             tx.execute(&format!("UPDATE {table} SET meta_info=?1,speakers=CASE WHEN speakers IS NULL OR speakers='' THEN '{{}}' ELSE speakers END WHERE id=?2"), rusqlite::params![commit.metadata,id]).map_err(|e|e.to_string())?;
         }
@@ -87,6 +101,10 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             .map_err(|e| e.to_string())?;
         let selection = if table == "web_link" {
             "id,CAST(json_object('type',source_type,CASE WHEN source_type='local' THEN 'filePath' ELSE 'url' END,url) AS BLOB),'{}'"
+        } else if table == "resource_sync_blacklist" {
+            "id,CAST(json_object('type','local','filePath',CASE WHEN resource_id IS NULL THEN '~/.editor/resources/'||file_name ELSE 'tau-resource:'||resource_id END) AS BLOB),'{}'"
+        } else if table == "transcriptions" {
+            "id,CAST(json_object('type',CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'remote' ELSE 'local' END,CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'url' ELSE 'filePath' END,source_path) AS BLOB),CASE WHEN ref_count IS NULL THEN '' ELSE '{}' END"
         } else {
             "id,CAST(meta_info AS BLOB),speakers"
         };

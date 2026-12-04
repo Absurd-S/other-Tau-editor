@@ -226,7 +226,7 @@ pub fn run() {
             database::replica_registration::replica_registration_prepare,
             database::replica_registration::replica_pdf_annotations,
             database::replica_registration::replica_pdf_sources,
-            database::replica_registration::replica_media_sources,
+            database::replica_registration::replica_file_sources,
             database::replica_registration::replica_pdf_sessions,
             database::replica_library::replica_library_prepare,
             database::replica_library::replica_library_observe,

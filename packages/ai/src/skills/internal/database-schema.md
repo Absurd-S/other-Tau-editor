@@ -1015,12 +1015,15 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `resource_sync_blacklist`
 
-| 字段          | SQLite 定义                         |
-| ------------- | ----------------------------------- |
-| `id`          | `INTEGER PRIMARY KEY AUTOINCREMENT` |
-| `file_name`   | `TEXT NOT NULL UNIQUE`              |
-| `create_time` | `INTEGER NOT NULL`                  |
-| `update_time` | `INTEGER NOT NULL`                  |
+库内逻辑文件名保存排除意图，resource_id保存核验原件的规范资源根身份；无法确认时保留NULL，不猜同名文件。
+
+| 字段          | SQLite 定义                                                                                          |
+| ------------- | ---------------------------------------------------------------------------------------------------- |
+| `id`          | `INTEGER PRIMARY KEY AUTOINCREMENT`                                                                  |
+| `file_name`   | `TEXT NOT NULL UNIQUE`                                                                               |
+| `resource_id` | `TEXT CHECK(resource_id IS NULL OR (length(resource_id)=64 AND resource_id NOT GLOB '*[^0-9a-f]*'))` |
+| `create_time` | `INTEGER NOT NULL`                                                                                   |
+| `update_time` | `INTEGER NOT NULL`                                                                                   |
 
 ### `publish_selections`
 

@@ -47,7 +47,7 @@ import Database from "better-sqlite3";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
-import { prepareLegacyMediaSources } from "../../main/modules/content-runtime/file-source-input";
+import { prepareLegacyFileSources } from "../../main/modules/content-runtime/file-source-input";
 import { dirname, join, resolve } from "node:path";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -98,6 +98,10 @@ import resourceReplication, {
 
 import projectReplication from "@tau/db-schema/schema/main/30_project.replication";
 import { webPageReplicationPolicy } from "@tau/db-schema/schema/main/50_learning.replication";
+import PublishHistoryTable from "../../main/modules/tables/publish-history";
+import PublishSelectionTable from "../../main/modules/tables/publish-selection";
+import ResourceSyncBlacklistTable from "../../main/modules/tables/resource-sync-blacklist";
+import TranscriptionTable from "../../main/modules/tables/transcription";
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
@@ -609,6 +613,11 @@ it("音视频正式生产者跨端保全原字节、正文拥有者及并发说�
   cleanup.push(() => relay.close());
   const provider = new LoopbackReplicaProvider(relay.url, relay.token);
   const selected = {
+    project: {},
+    publish_history: resourceReplication.publish_history.policy,
+    publish_selections: resourceReplication.publish_selections.policy,
+    resource_sync_blacklist: resourceReplication.resource_sync_blacklist.policy,
+    transcriptions: resourceReplication.transcriptions.policy,
     audio_note_sources: audioSourceReplicationPolicy,
     video_notes: videoSourceReplicationPolicy,
     audio_note_entries: coreReplication.audio_note_entries.policy,
@@ -661,11 +670,85 @@ it("音视频正式生产者跨端保全原字节、正文拥有者及并发说�
     left.db,
     { videoNoteId: video.id, contentId: body.contentId, title: "视频笔记" }
   );
+  const transcript = await executeDatabaseCommand(
+    left.db,
+    TranscriptionTable.getListenEvents()["transcription:create"],
+    left.db,
+    {
+      sourceType: "audio",
+      sourceId: audio.id,
+      sourcePath: file,
+      text: "保存的转录",
+      language: "zh",
+      languageProbability: 1,
+      duration: 2,
+      processingTime: 1,
+      modelSize: "small",
+      segments: [{ text: "保存的转录", start: 0, end: 2000 }],
+    }
+  );
+  PublishSelectionTable.upsert(left.db, {
+    contentType: "card",
+    contentId: body.id,
+    parentPath: "notes",
+  });
+  PublishHistoryTable.upsert(left.db, {
+    filePath: "same.html",
+    contentHash: "target-a",
+    sourceType: "card",
+    sourceId: body.id,
+    destination: "destination-a",
+  });
+  PublishHistoryTable.upsert(left.db, {
+    filePath: "same.html",
+    contentHash: "target-b",
+    sourceType: "card",
+    sourceId: body.id,
+    destination: "destination-b",
+  });
+  const excludedFile = join(left.directory, "resources", "excluded.bin"),
+    excludedBytes = Buffer.from([89, 0, 1, 255, 7]);
+  writeFileSync(excludedFile, excludedBytes);
+  const exclusion = await executeDatabaseCommand(
+    left.db,
+    ResourceSyncBlacklistTable.getListenEvents()["resource-sync-blacklist:add"],
+    left.db,
+    ["excluded.bin"]
+  );
   const sync = async () => {
     for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
   };
   for (const side of [left, right]) await side.sync.start();
   await sync();
+  const historyA = PublishHistoryTable.getByPath(right.db, "same.html", "destination-a");
+  const historyB = PublishHistoryTable.getByPath(right.db, "same.html", "destination-b");
+  expect(historyA?.contentHash).toBe("target-a");
+  expect(historyB?.contentHash).toBe("target-b");
+  expect(historyA?.target).not.toBe(historyB?.target);
+  PublishHistoryTable.delete(right.db, "same.html", "destination-a");
+  expect(PublishHistoryTable.getByPath(right.db, "same.html", "destination-b")?.contentHash).toBe(
+    "target-b"
+  );
+  const remoteTranscript = TranscriptionTable.getAllTranscriptions(right.db)[0];
+  expect(remoteTranscript.text).toBe("保存的转录");
+  expect(remoteTranscript.segments).toEqual([{ text: "保存的转录", start: 0, end: 2000 }]);
+  expect(PublishSelectionTable.getAll(right.db)[0]?.contentId).toBe(historyB?.sourceId);
+  const excludedId = left.db
+    .prepare("SELECT resource_id FROM resource_sync_blacklist WHERE file_name='excluded.bin'")
+    .pluck()
+    .get() as string;
+  expect(excludedId).toMatch(/^[a-f0-9]{64}$/);
+  expect(await right.files.resolve(`tau-resource:${excludedId}`)).toBeUndefined();
+  await executeDatabaseCommand(
+    left.db,
+    ResourceSyncBlacklistTable.getListenEvents()["resource-sync-blacklist:remove"],
+    left.db,
+    { ids: exclusion.map(item => item.id) }
+  );
+  await sync();
+  const restored = await right.files.resolve(`tau-resource:${excludedId}`);
+  if (!restored) throw new Error("恢复资源同步后原件未到齐");
+  expect(readFileSync(restored)).toEqual(excludedBytes);
   const received = right.db.prepare("SELECT id,meta_info FROM audio_note_sources").get() as {
     id: number;
     meta_info: string;
@@ -675,6 +758,7 @@ it("音视频正式生产者跨端保全原字节、正文拥有者及并发说�
     meta_info: string;
   };
   expect(received.id).not.toBe(audio.id);
+  expect(remoteTranscript.sourceId).toBe(received.id);
   for (const reference of [
     JSON.parse(received.meta_info).resourcePath,
     JSON.parse(receivedVideo.meta_info).filePath,
@@ -699,7 +783,15 @@ it("音视频正式生产者跨端保全原字节、正文拥有者及并发说�
       side.db,
       { id, expectedSegments: [], expectedSpeakers: {}, speakerIds: [], speakers }
     );
+  const remoteTranscriptionId = remoteTranscript.id;
+  const beforeBorrowEvents = left.store.frames().length;
+  TranscriptionTable.incrementRefCount(left.db, transcript.id);
+  expect(left.store.frames().length).toBe(beforeBorrowEvents);
+  TranscriptionTable.incrementRefCount(right.db, remoteTranscriptionId);
   await sync();
+  expect(TranscriptionTable.getTranscriptionById(right.db, remoteTranscriptionId)?.refCount).toBe(
+    2
+  );
   expect(AudioNoteTable.getById(right.db, received.id).speakers).toEqual({ a: "甲", b: "乙" });
   await executeDatabaseCommand(
     left.db,
@@ -739,12 +831,12 @@ it("旧音视频来源升级保全原行且业务提交失败可原处重试", a
     db.exec(
       `CREATE TEMP TRIGGER fail_media BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(ABORT,'media commit failure');END`
     );
-    await expect(prepareLegacyMediaSources(db, table, source, () => undefined)).rejects.toThrow(
+    await expect(prepareLegacyFileSources(db, table, source, () => undefined)).rejects.toThrow(
       "media commit failure"
     );
     expect(db.prepare(`SELECT meta_info FROM ${table}`).pluck().get()).toBe(metadata);
     db.exec("DROP TRIGGER fail_media");
-    await prepareLegacyMediaSources(db, table, source, () => undefined);
+    await prepareLegacyFileSources(db, table, source, () => undefined);
     const row = db
       .prepare(`SELECT meta_info,speakers,create_time FROM ${table}`)
       .safeIntegers(true)
@@ -755,13 +847,13 @@ it("旧音视频来源升级保全原行且业务提交失败可原处重试", a
     expect(row.speakers).toBe("{}");
     expect(row.create_time).toBe(9007199254740993n);
     const recovered = db.prepare("SELECT count(*) FROM recovery_records").pluck().get();
-    await prepareLegacyMediaSources(db, table, source, () => undefined);
+    await prepareLegacyFileSources(db, table, source, () => undefined);
     expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(recovered);
   }
   db.prepare(
     "INSERT INTO web_link(id,create_time,update_time,title,url,source_type)VALUES(7,9007199254740993,2,'原网页',?,'local')"
   ).run(file);
-  await prepareLegacyMediaSources(db, "web_link", source, () => undefined);
+  await prepareLegacyFileSources(db, "web_link", source, () => undefined);
   const web = db.prepare("SELECT url,create_time FROM web_link").safeIntegers(true).get() as {
     url: string;
     create_time: bigint;
@@ -770,6 +862,25 @@ it("旧音视频来源升级保全原行且业务提交失败可原处重试", a
   if (!resolved) throw new Error("升级后网页原件缺失");
   expect(readFileSync(resolved)).toEqual(bytes);
   expect(web.create_time).toBe(9007199254740993n);
+  mkdirSync(join(directory, "resources"), { recursive: true });
+  writeFileSync(join(directory, "resources", "excluded-old.wav"), bytes);
+  ResourceSyncBlacklistTable.add(db, ["excluded-old.wav", "missing-original.wav"]);
+  await prepareLegacyFileSources(db, "resource_sync_blacklist", source, () => undefined);
+  const excluded = db
+    .prepare("SELECT resource_id FROM resource_sync_blacklist WHERE file_name='excluded-old.wav'")
+    .pluck()
+    .get() as string;
+  const excludedPath = await files.resolve(`tau-resource:${excluded}`);
+  if (!excludedPath) throw new Error("排除意图的原资源映射缺失");
+  expect(readFileSync(excludedPath)).toEqual(bytes);
+  expect(
+    db
+      .prepare(
+        "SELECT resource_id FROM resource_sync_blacklist WHERE file_name='missing-original.wav'"
+      )
+      .pluck()
+      .get()
+  ).toBeNull();
 });
 
 it("网页五表正式生产者传送本地原件、正文与URL谱系，偏好只接受所属笔记且删除后释放", async () => {

@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import { net } from "electron";
-import { join } from "node:path";
+import { join, dirname, basename, resolve } from "node:path";
 import databaseModule from "../database";
 import {
   replicaDatabaseProfile,
@@ -34,9 +34,10 @@ export async function prepareReplicaFileInput(
 export async function prepareReplicaFileForDatabase(
   db: Database.Database,
   reference: string,
-  check: () => void
+  check: () => void,
+  bindExclusions = true
 ): Promise<string> {
-  const preparation = replicaFilePreparation(db, check);
+  const preparation = replicaFilePreparation(db, check, bindExclusions);
   if (
     reference.startsWith("tau-resource:") &&
     !db.prepare("SELECT 1 FROM resource_blobs WHERE id=?").get(resourceReferenceId(reference))
@@ -47,7 +48,8 @@ export async function prepareReplicaFileForDatabase(
 
 export function replicaFilePreparation(
   db: Database.Database,
-  check: () => void
+  check: () => void,
+  bindExclusions = true
 ): Parameters<typeof prepareReplicaFileSource>[1] & {
   read(reference: string): Promise<Uint8Array>;
 } {
@@ -76,8 +78,15 @@ export function replicaFilePreparation(
     directory: join(context.directory, "resources"),
     localPath: value => localResourcePath(value, context),
     files: {
-      importFile: (path, check) =>
-        databaseModule.importReplicaResource(name, path, check ?? current),
+      importFile: async (path, check) => {
+        const reference = await databaseModule.importReplicaResource(name, path, check ?? current);
+        current();
+        if (bindExclusions && resolve(dirname(path)) === resolve(context.directory, "resources"))
+          db.prepare(
+            "UPDATE resource_sync_blacklist SET resource_id=? WHERE file_name=? AND resource_id IS NOT ?"
+          ).run(resourceReferenceId(reference), basename(path), resourceReferenceId(reference));
+        return reference;
+      },
     },
     download: url => net.fetch(url, { signal: AbortSignal.timeout(60_000) }),
     read: async reference => {
@@ -121,9 +130,14 @@ export async function prepareReplicaMediaInput<T extends { type: string }>(
   return { ...metadata, [location.field]: reference };
 }
 
-export async function prepareLegacyMediaSources(
+export async function prepareLegacyFileSources(
   db: Database.Database,
-  table: "video_notes" | "audio_note_sources" | "web_link",
+  table:
+    | "video_notes"
+    | "audio_note_sources"
+    | "web_link"
+    | "transcriptions"
+    | "resource_sync_blacklist",
   source: string,
   check: () => void
 ): Promise<void> {
@@ -135,7 +149,11 @@ export async function prepareLegacyMediaSources(
       const selection =
         table === "web_link"
           ? "id,json_object('type',source_type,CASE WHEN source_type='local' THEN 'filePath' ELSE 'url' END,url) meta_info,'{}' speakers"
-          : "id,meta_info,speakers";
+          : table === "resource_sync_blacklist"
+            ? "id,json_object('type','local','filePath',CASE WHEN resource_id IS NULL THEN '~/.editor/resources/'||file_name ELSE 'tau-resource:'||resource_id END) meta_info,'{}' speakers"
+            : table === "transcriptions"
+              ? "id,json_object('type',CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'remote' ELSE 'local' END,CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'url' ELSE 'filePath' END,source_path) meta_info,CASE WHEN ref_count IS NULL THEN '' ELSE '{}' END speakers"
+              : "id,meta_info,speakers";
       const rows = db
         .prepare(`SELECT ${selection} FROM ${table} WHERE (? IS NULL OR id>?) ORDER BY id LIMIT 16`)
         .safeIntegers(true)
@@ -156,11 +174,24 @@ export async function prepareLegacyMediaSources(
       };
       const meta: unknown = JSON.parse(row.meta_info);
       const location = mediaSourceLocation(meta);
-      const reference =
-        location?.reference &&
-        !(location.field === "url" && /^https?:\/\//i.test(location.reference))
-          ? await prepareReplicaFileForDatabase(db, location.reference, current)
-          : location?.reference;
+      let reference: string | undefined;
+      try {
+        reference =
+          location?.reference &&
+          !(location.field === "url" && /^https?:\/\//i.test(location.reference))
+            ? await prepareReplicaFileForDatabase(
+                db,
+                location.reference,
+                current,
+                table !== "resource_sync_blacklist"
+              )
+            : location?.reference;
+      } catch (error) {
+        current();
+        if (table !== "resource_sync_blacklist") throw error;
+        after = row.id;
+        continue;
+      }
       const metadata =
         location && reference !== location.reference
           ? JSON.stringify({ ...(meta as object), [location.field]: reference })
@@ -170,8 +201,17 @@ export async function prepareLegacyMediaSources(
         db.transaction(() => {
           current();
           archive.capture(ref, "legacy-media-source", `${table}:${row.id}`);
-          if (table === "web_link")
+          if (table === "resource_sync_blacklist")
+            db.prepare("UPDATE resource_sync_blacklist SET resource_id=? WHERE id=?").run(
+              resourceReferenceId(reference ?? ""),
+              row.id
+            );
+          else if (table === "web_link")
             db.prepare("UPDATE web_link SET url=? WHERE id=?").run(reference, row.id);
+          else if (table === "transcriptions")
+            db.prepare(
+              "UPDATE transcriptions SET source_path=?,ref_count=COALESCE(ref_count,1) WHERE id=?"
+            ).run(reference, row.id);
           else
             db.prepare(`UPDATE ${table} SET meta_info=?, speakers=? WHERE id=?`).run(
               metadata,
@@ -182,5 +222,22 @@ export async function prepareLegacyMediaSources(
       after = row.id;
     }
     await new Promise<void>(resolve => setImmediate(resolve));
+  }
+}
+
+export async function prepareReplicaExclusion(
+  db: Database.Database,
+  name: string
+): Promise<string | null> {
+  if (name.startsWith("tau-resource:")) return resourceReferenceId(name);
+  if (!replicaDatabaseProfile(db)?.tables.some(table => table.name === "resource_sync_blacklist"))
+    return null;
+  try {
+    return resourceReferenceId(
+      await prepareReplicaFileForDatabase(db, `~/.editor/resources/${name}`, () => undefined)
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
 }

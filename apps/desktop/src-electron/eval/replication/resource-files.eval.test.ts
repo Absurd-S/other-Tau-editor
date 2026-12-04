@@ -45,6 +45,7 @@ import { ContentPluginRegistry } from "@tau/plugins/content";
 import { prepareReplicaFileSource } from "../../main/modules/database-replication/resource-source";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 
+import { MobileReplicaResources } from "../../../../mobile/src/services/replica-resources";
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
@@ -1051,3 +1052,135 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
   },
   90000
 );
+
+it.runIf(!!process.env.TAU_REAL_SYNC_SOURCE)(
+  "真实隔离副本升级保留发布账目、选择和资源排除意图",
+  async () => {
+    const source = process.env.TAU_REAL_SYNC_SOURCE;
+    if (!source) throw new Error("缺少授权隔离副本");
+    const original = new Database(source, { readonly: true, fileMustExist: true });
+    const fingerprint = (db: Database.Database, table: string, columns: readonly string[]) => {
+      const checksum = createHash("sha256");
+      const projection = columns
+        .map(column => `typeof(${column})||':'||hex(CAST(${column} AS BLOB))`)
+        .join(",");
+      for (const row of db
+        .prepare(`SELECT ${projection} FROM ${table} ORDER BY id`)
+        .raw()
+        .iterate())
+        checksum.update(JSON.stringify(row));
+      return checksum.digest("hex");
+    };
+    const columns = {
+      publish_history: ["file_path", "content_hash", "publish_time"],
+      publish_selections: ["parent_path", "selected", "update_time"],
+      resource_sync_blacklist: ["file_name", "create_time", "update_time"],
+      transcriptions: [
+        "source_type",
+        "source_path",
+        "text",
+        "segments",
+        "create_time",
+        "update_time",
+      ],
+    };
+    const before = Object.fromEntries(
+      Object.entries(columns).map(([table, fields]) => [
+        table,
+        {
+          count: original.prepare(`SELECT count(*) FROM ${table}`).pluck().get(),
+          digest: fingerprint(original, table, fields),
+        },
+      ])
+    );
+    const sourceHash = hash(readFileSync(source)),
+      root = directory("actual-publishing-upgrade"),
+      file = join(root, "main.db");
+    await original.backup(file);
+    original.close();
+    const copy = new Database(file);
+    cleanup.push(() => {
+      copy.close();
+    });
+    ensureMainSchema(copy);
+    const after = Object.fromEntries(
+      Object.entries(columns).map(([table, fields]) => [
+        table,
+        {
+          count: copy.prepare(`SELECT count(*) FROM ${table}`).pluck().get(),
+          digest: fingerprint(copy, table, fields),
+        },
+      ])
+    );
+    expect(after).toEqual(before);
+    expect(
+      copy
+        .prepare("PRAGMA table_info(resource_sync_blacklist)")
+        .all()
+        .some(
+          (row: unknown) =>
+            typeof row === "object" && row !== null && "name" in row && row.name === "resource_id"
+        )
+    ).toBe(true);
+    expect(hash(readFileSync(source))).toBe(sourceHash);
+    writeFileSync(
+      join(root, "verification.json"),
+      JSON.stringify(
+        {
+          before,
+          after,
+          originalUnchanged: true,
+          scope:
+            "saved output paths, hashes, selection intent, exclusion intent and transcription payload; logical source identity replay remains global acceptance",
+        },
+        null,
+        2
+      )
+    );
+  }
+);
+
+it("移动资源调度按规范排除身份跳过字节，恢复后重新进入真实SQL候选", async () => {
+  const path = directory("mobile-resource-exclusion"),
+    db = new Database(join(path, "main.db"));
+  cleanup.push(() => {
+    db.close();
+  });
+  ensureMainSchema(db);
+  const files = new ReplicaResourceFiles(
+    { driver: { db }, write: body => db.transaction(() => body(db))() },
+    join(path, "files")
+  );
+  const file = join(path, "original.bin");
+  writeFileSync(file, Buffer.from([0, 255, 128, 9]));
+  const reference = await files.importFile(file),
+    id = resourceReferenceId(reference);
+  db.prepare(
+    "INSERT INTO resource_sync_blacklist(file_name,resource_id,create_time,update_time)VALUES('original.bin',?,1,1)"
+  ).run(id);
+  const unavailable = async () => {
+    throw new Error("native transport unavailable");
+  };
+  const mobile = new MobileReplicaResources(
+    {
+      database: "main.db",
+      configuration: {
+        sourceId: "source",
+        generation: "generation",
+        epoch: "epoch",
+        actor: "actor",
+        profileHash: "profile",
+        tables: ["resource_blobs", "resource_local_files", "resource_sync_blacklist"],
+      },
+    },
+    { rows: async sql => db.prepare(sql).all() as Record<string, unknown>[] },
+    { get: unavailable, putImmutable: unavailable, list: unavailable },
+    () => undefined,
+    unavailable
+  );
+  expect(await mobile.sync()).toMatchObject({ pending: 0, failed: [] });
+  db.prepare("DELETE FROM resource_sync_blacklist").run();
+  const progress = await mobile.sync();
+  expect(progress.pending).toBe(1);
+  expect(progress.failed).toEqual([{ id, error: "native transport unavailable" }]);
+});

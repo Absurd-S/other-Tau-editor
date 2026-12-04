@@ -5,7 +5,10 @@
  * 移入资源目录并写回音频笔记；ffmpeg 不可用时保留原文件。下次打开时可恢复未结束的录音。
  */
 
-import { prepareReplicaMediaInput } from "./content-runtime/file-source-input";
+import {
+  prepareReplicaMediaInput,
+  prepareReplicaFileForDatabase,
+} from "./content-runtime/file-source-input";
 import { ipcMain, systemPreferences } from "electron";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -97,15 +100,34 @@ async function commit(sessionId: string, durationMs?: number) {
   const existing = AudioNoteTable.getById(db, info.audioNoteId);
   if (
     existing.metaInfo.type === "recording" &&
-    existing.metaInfo.resourcePath === resourcePath &&
+    typeof existing.metaInfo.resourcePath === "string" &&
+    (existing.metaInfo.resourcePath === resourcePath ||
+      existing.metaInfo.resourcePath.startsWith("tau-resource:")) &&
     (await fs.stat(output).then(
       () => true,
       () => false
     ))
   ) {
+    const reference = existing.metaInfo.resourcePath;
+    const current = () => {
+      const note = AudioNoteTable.getById(db, info.audioNoteId);
+      if (
+        databaseModule.getDatabase(info.database) !== db ||
+        note.metaInfo.type !== "recording" ||
+        note.metaInfo.resourcePath !== reference
+      )
+        throw new Error("录音收尾期间来源已变化，原录音保留");
+      return note;
+    };
+    if (
+      reference.startsWith("tau-resource:") &&
+      (await prepareReplicaFileForDatabase(db, resourcePath, current)) !== reference
+    )
+      throw new Error("录音原件与已保存来源不一致，原录音保留");
+    const saved = current();
     await fs.rm(infoOf(sessionId), { force: true });
     await fs.rm(part, { force: true });
-    return existing;
+    return saved;
   }
   try {
     await remux(await FfmpegService.ensureBinary(), part, output);

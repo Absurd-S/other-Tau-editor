@@ -41,6 +41,7 @@ function resources(values: readonly SqlValue[]): string[] {
     /^https?:\/\//i.test(first.value)
   )
     return [];
+  if (values.length === 1 && /^https?:\/\//i.test(first.value)) return [];
   if (values.length !== 1) throw new Error("文件来源尚未保全为资料库资源");
   const location = mediaSourceLocation(readReplicaJson(first.value));
   if (!location) return [];

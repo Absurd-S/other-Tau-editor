@@ -117,7 +117,7 @@ export async function requestMobileReplicaRegistration(
       | "replica_pdf_sources"
       | "replica_pdf_annotations"
       | "replica_pdf_sessions"
-      | "replica_media_sources",
+      | "replica_file_sources",
     data: object
   ) => {
     check();
@@ -138,39 +138,53 @@ export async function requestMobileReplicaRegistration(
     !observed.hasReplicaMaterial &&
     observed.sourceId
   ) {
-    for (const table of ["video_notes", "audio_note_sources", "web_link"] as const) {
+    for (const table of [
+      "video_notes",
+      "audio_note_sources",
+      "web_link",
+      "transcriptions",
+      "resource_sync_blacklist",
+    ] as const) {
       if (!policies[table] || (policies[table].scope ?? "fact") !== "fact") continue;
       let after: string | null = null;
       while (true) {
         const page: {
           source: string;
           rows: { id: string; metadata: string; speakers: string | null; fingerprint: string }[];
-        } = await requestPdf("replica_media_sources", { table, after });
+        } = await requestPdf("replica_file_sources", { table, after });
         if (page.source !== observed.sourceId) throw new Error("媒体来源已变化，原行保留");
         if (!page.rows.length) break;
         for (const row of page.rows) {
           const meta = JSON.parse(row.metadata);
           const location = mediaSourceLocation(meta);
-          const reference =
-            location?.reference &&
-            !(location.field === "url" && /^https?:\/\//i.test(location.reference))
-              ? await archiveMobileReplicaResource(
-                  {
-                    database: input.context.database,
-                    generation: input.context.generation,
-                    sourceId: page.source,
-                  },
-                  location.reference,
-                  check,
-                  input.transport
-                )
-              : location?.reference;
+          let reference: string | undefined;
+          try {
+            reference =
+              location?.reference &&
+              !(location.field === "url" && /^https?:\/\//i.test(location.reference))
+                ? await archiveMobileReplicaResource(
+                    {
+                      database: input.context.database,
+                      generation: input.context.generation,
+                      sourceId: page.source,
+                    },
+                    location.reference,
+                    check,
+                    input.transport
+                  )
+                : location?.reference;
+          } catch (error) {
+            check();
+            if (table !== "resource_sync_blacklist") throw error;
+            after = row.id;
+            continue;
+          }
           if (
             (location && reference !== location.reference) ||
             row.speakers === "" ||
             row.speakers === null
           )
-            await requestPdf("replica_media_sources", {
+            await requestPdf("replica_file_sources", {
               table,
               commit: {
                 id: row.id,

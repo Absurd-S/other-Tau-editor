@@ -407,7 +407,8 @@ fn historical_resource_upgrade_rolls_back_without_changing_archive_or_pending_ev
 fn resource_catalog_upgrade_preserves_original_rows_and_pending_replica_bytes() {
     let conn = Connection::open_in_memory().unwrap();
     ensure_main_schema(&conn).unwrap();
-    conn.execute_batch("DROP TABLE resource_local_files;DROP TABLE resource_blobs;
+    conn.execute_batch("DROP TABLE resource_local_files;DROP TABLE resource_blobs;ALTER TABLE resource_sync_blacklist DROP COLUMN resource_id;
+      INSERT INTO resource_sync_blacklist(file_name,create_time,update_time)VALUES('excluded-original.bin',9007199254740993,2);
       DELETE FROM schema_meta WHERE key='main_schema_hash';
       INSERT INTO contents(id,create_time,update_time,content,count,ref_count)VALUES(998,1,2,'original resource owner',3,1);
       INSERT INTO replica_state VALUES('main','source','epoch','old-profile','actor',1,1,1,x'CAFE',x'BEEF');
@@ -418,6 +419,9 @@ fn resource_catalog_upgrade_preserves_original_rows_and_pending_replica_bytes() 
         .unwrap_err()
         .contains("resource-upgrade-interrupted"));
     assert!(conn.prepare("SELECT * FROM resource_blobs").is_err());
+    assert!(conn
+        .prepare("SELECT resource_id FROM resource_sync_blacklist")
+        .is_err());
     conn.execute_batch("DROP TRIGGER fail_resource_upgrade")
         .unwrap();
     ensure_main_schema(&conn).unwrap();
@@ -460,6 +464,25 @@ fn resource_catalog_upgrade_preserves_original_rows_and_pending_replica_bytes() 
         ))
         .unwrap(),
         0
+    );
+    assert_eq!(
+        conn.query_row("SELECT file_name FROM resource_sync_blacklist", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        "excluded-original.bin"
+    );
+    assert_eq!(
+        conn.query_row("SELECT create_time FROM resource_sync_blacklist", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        9007199254740993
+    );
+    assert_eq!(
+        conn.query_row("SELECT resource_id FROM resource_sync_blacklist", [], |r| r
+            .get::<_, Option<String>>(0))
+            .unwrap(),
+        None
     );
 }
 

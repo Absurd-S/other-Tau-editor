@@ -123,6 +123,16 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
       upgradeReplicationKeys(db, MAIN_SCHEMA_SQL);
       upgradeEntityIdentities(db, MAIN_SCHEMA_SQL);
       upgradeCreateReceipts(db, MAIN_SCHEMA_SQL);
+      const exclusionColumns = db.pragma("table_info(resource_sync_blacklist)") as {
+        name: string;
+      }[];
+      if (
+        exclusionColumns.length &&
+        !exclusionColumns.some(column => column.name === "resource_id")
+      )
+        db.exec(
+          "ALTER TABLE resource_sync_blacklist ADD COLUMN resource_id TEXT CHECK(resource_id IS NULL OR (length(resource_id)=64 AND resource_id NOT GLOB '*[^0-9a-f]*'))"
+        );
       const annotationColumns = db.pragma("table_info(pdf_annotations)") as { name: string }[];
       if (
         annotationColumns.length &&

@@ -48,11 +48,12 @@ export interface IPublishSelection {
  * 发布历史记录
  */
 export interface IPublishHistory {
+  target?: string;
   id: number;
   filePath: string;
   contentHash: string;
   sourceType: PublishContentType;
-  /** 迁移时无映射的历史来源会置空，仅保留行本身供远端旧文件清理 */
+  /** 缺失历史来源保留空值，不授权远端清理 */
   sourceId: number | null;
   publishTime: number;
 }

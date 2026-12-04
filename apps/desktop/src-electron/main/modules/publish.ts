@@ -491,11 +491,12 @@ class PublishModule implements Module {
         for (const file of plan.toUpload)
           PublishHistoryTable.upsert(db, {
             filePath: file.path,
+            destination: site.destination,
             contentHash: file.hash,
             sourceType: file.sourceType,
             sourceId: file.sourceId,
           });
-        for (const path of plan.toDelete) PublishHistoryTable.delete(db, path);
+        for (const path of plan.toDelete) PublishHistoryTable.delete(db, path, site.destination);
         if (plan.releaseState) delete plan.releaseState.pending;
         await this.saveRelease(site, plan.releaseState);
         this.emitProgress({ phase: "finishing", current: total, total });
@@ -551,6 +552,7 @@ class PublishModule implements Module {
         result.uploaded.push(file.path);
         PublishHistoryTable.upsert(db, {
           filePath: file.path,
+          destination: site.destination,
           contentHash: file.hash,
           sourceType: file.sourceType,
           sourceId: file.sourceId,
@@ -598,7 +600,7 @@ class PublishModule implements Module {
       try {
         await provider.deleteFile(path);
         result.deleted.push(path);
-        PublishHistoryTable.delete(db, path);
+        PublishHistoryTable.delete(db, path, site.destination);
         if (plan.releaseState?.pending) delete plan.releaseState.pending[path];
       } catch (error) {
         result.failed.push({ path, error: String(error) });

@@ -25,6 +25,7 @@ type Check = () => void;
 type ResourceStore = Pick<ReplicaStore, "write"> & {
   readonly driver: Pick<ReplicaStore["driver"], "db">;
   readonly configuration?: ReplicaStore["configuration"];
+  readonly profile?: ReplicaStore["profile"];
 };
 export interface ReplicaResourceProgress {
   readonly examined: number;
@@ -315,6 +316,20 @@ export class ReplicaResourceFiles {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32)
       throw new Error("资源同步分页超过预算");
     this.checked(check);
+    const excluded = new Set<string>(
+      this.store.profile?.tables.some(table => table.name === "resource_sync_blacklist")
+        ? (this.db
+            .prepare(
+              "SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL"
+            )
+            .pluck()
+            .all() as string[])
+        : []
+    );
+    for (const id of excluded) {
+      this.completed.delete(id);
+      this.failures.delete(id);
+    }
     let rows = this.db
       .prepare("SELECT id FROM resource_blobs WHERE id>? ORDER BY id LIMIT ?")
       .pluck()
@@ -327,6 +342,10 @@ export class ReplicaResourceFiles {
         .all(limit) as string[];
     }
     for (const id of rows) {
+      if (excluded.has(id)) {
+        this.after = id;
+        continue;
+      }
       try {
         if (await this.transfer(RESOURCE_REFERENCE_PREFIX + id, check)) this.completed.add(id);
         else this.completed.delete(id);
@@ -338,7 +357,18 @@ export class ReplicaResourceFiles {
       }
       this.after = id;
     }
-    const total = Number(this.db.prepare("SELECT count(*) FROM resource_blobs").pluck().get());
+    const total =
+      Number(this.db.prepare("SELECT count(*) FROM resource_blobs").pluck().get()) -
+      (excluded.size
+        ? Number(
+            this.db
+              .prepare(
+                "SELECT count(DISTINCT x.resource_id) FROM resource_sync_blacklist x JOIN resource_blobs b ON b.id=x.resource_id"
+              )
+              .pluck()
+              .get()
+          )
+        : 0);
     return {
       examined: rows.length,
       pending: Math.max(0, total - this.completed.size),

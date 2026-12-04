@@ -1,3 +1,6 @@
+import { asynchronousDatabaseCommand } from "../database-command";
+import { prepareReplicaExclusion } from "../content-runtime/file-source-input";
+import { assertFileName } from "@tau/db-schema/sync-protocol";
 import Database from "better-sqlite3";
 
 export interface ResourceSyncBlacklistRow {
@@ -25,7 +28,24 @@ export default class ResourceSyncBlacklistTable {
   static getListenEvents() {
     return {
       "resource-sync-blacklist:list": this.list.bind(this),
-      "resource-sync-blacklist:add": this.add.bind(this),
+      "resource-sync-blacklist:add": asynchronousDatabaseCommand(
+        async (db: Database.Database, names: string[] = []) => {
+          const keys = new Map<string, string | null>();
+          for (const name of names) {
+            assertFileName(name.trim());
+            keys.set(name.trim(), await prepareReplicaExclusion(db, name.trim()));
+          }
+          return db.transaction(() => {
+            const result = this.add(db, names);
+            for (const [name, id] of keys)
+              if (id)
+                db.prepare(
+                  "UPDATE resource_sync_blacklist SET resource_id=? WHERE file_name=?"
+                ).run(id, name);
+            return result;
+          })();
+        }
+      ),
       "resource-sync-blacklist:remove": this.remove.bind(this),
       "resource-sync-blacklist:clear": this.clear.bind(this),
     };
@@ -45,6 +65,7 @@ export default class ResourceSyncBlacklistTable {
       return this.list(db);
     }
 
+    for (const name of normalized) assertFileName(name);
     const now = Date.now();
     const stmt = db.prepare(`
       INSERT INTO resource_sync_blacklist (file_name, create_time, update_time)
