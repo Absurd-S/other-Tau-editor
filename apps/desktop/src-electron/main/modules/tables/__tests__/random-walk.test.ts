@@ -394,18 +394,27 @@ describe("RandomWalkTable 今日牌堆", () => {
     expect(deck.cursor).toBe(2);
   });
 
-  it("已读项删除后仍从原来的未读牌继续，落库只保留引用", () => {
+  it("失效条目原样保留，翻牌游标映射回原牌堆且重新读取不写入", () => {
     seedPool(10);
     const first = RandomWalkTable.dailyDeck(db, { date: TODAY });
     RandomWalkTable.dailyAdvance(db, { date: TODAY, cursor: 2 });
     db.prepare("DELETE FROM cards WHERE id=?").run(first.items[0].ref.id);
+    const before = db.prepare("SELECT * FROM walk_daily_decks WHERE date=?").get(TODAY);
+    const changes = db.prepare("SELECT total_changes()").pluck().get();
     const current = RandomWalkTable.dailyDeck(db, { date: TODAY });
     expect(current.items[current.cursor].ref).toEqual(first.items[2].ref);
+    expect(db.prepare("SELECT * FROM walk_daily_decks WHERE date=?").get(TODAY)).toEqual(before);
+    expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
     const raw = db.prepare("SELECT items FROM walk_daily_decks WHERE date=?").get(TODAY) as {
       items: string;
     };
-    expect(JSON.parse(raw.items)).toEqual(
-      current.items.map(({ ref, reason }) => ({ ref, reason }))
+    expect(JSON.parse(raw.items)).toEqual(first.items.map(({ ref, reason }) => ({ ref, reason })));
+    RandomWalkTable.dailyAdvance(db, { date: TODAY, cursor: current.cursor + 1 });
+    expect(RandomWalkTable.dailyDeck(db, { date: TODAY }).items[current.cursor + 1].ref).toEqual(
+      first.items[3].ref
+    );
+    expect(db.prepare("SELECT cursor FROM walk_daily_decks WHERE date=?").pluck().get(TODAY)).toBe(
+      3
     );
     const selected = current.items[current.cursor];
     db.prepare("UPDATE cards SET tags='[\"新标签\"]' WHERE id=?").run(selected.ref.id);

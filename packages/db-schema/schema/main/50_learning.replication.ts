@@ -135,11 +135,15 @@ export const walkDailyDeckReplicationPolicy = {
 export default {
   walk_visits: {
     policy: walkVisitsReplicationPolicy,
-    pending: ["旧足迹目标出生证据和全部实体类型接管仍未完成，不能以当前同号对象推断历史目标"],
+    pending: [
+      "代码已接管；真实旧足迹115条未保存原目标出生（含4条缺目标），保留原行并待统一材料裁决",
+    ],
   },
   walk_daily_decks: {
     policy: walkDailyDeckReplicationPolicy,
-    pending: ["旧牌堆目标出生证据、全部类型及移动读取入口尚未接管"],
+    pending: [
+      "代码已接管；真实42份旧牌堆未保存目标出生（含11个缺目标条目），原JSON保留并待统一材料裁决",
+    ],
   },
   flashcard_decks: {
     policy: { atomicGroups: [["meta"]] },

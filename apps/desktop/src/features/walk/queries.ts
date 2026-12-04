@@ -4,12 +4,15 @@
  * 避免漫步每走一步都重查。
  */
 
-import { useQuery } from "@tanstack/react-query";
+import { useActiveDatabaseQuery } from "@/hooks/useDatabaseQuery";
 import { getEntityContext, getEntityRelated } from "@/commands/entity-context";
 import { getRandomWalkSameTag } from "@/commands/random-walk";
 import type { EntityRef } from "@/entity/ref";
 import type { WalkItem, WalkNeighbor, WalkRef } from "@/types";
 import { mergeWalkNeighbors } from "./neighbors";
+
+const neighborCommands = { getEntityContext, getEntityRelated, getRandomWalkSameTag };
+type NeighborCommands = typeof neighborCommands;
 
 const NEIGHBOR_STALE_MS = 5 * 60_000;
 
@@ -23,8 +26,11 @@ const walkable = (kind: string) =>
   kind === "card" || kind === "article" || kind === "project-item" || kind === "diary-moment";
 
 /** 双链：脉络「连接」（显式连接 ∪ 内联引用）+「反链」来源 */
-async function fetchLinkNeighbors(ref: EntityRef): Promise<WalkNeighbor[]> {
-  const context = await getEntityContext(ref);
+async function fetchLinkNeighbors(
+  commands: NeighborCommands,
+  ref: EntityRef
+): Promise<WalkNeighbor[]> {
+  const context = await commands.getEntityContext(ref);
   if (!context) return [];
   const entities = [
     ...context.links.map(link => link.entity),
@@ -36,8 +42,11 @@ async function fetchLinkNeighbors(ref: EntityRef): Promise<WalkNeighbor[]> {
 }
 
 /** 语义相近：脉络「相关」 */
-async function fetchSemanticNeighbors(ref: EntityRef): Promise<WalkNeighbor[]> {
-  const related = await getEntityRelated(ref);
+async function fetchSemanticNeighbors(
+  commands: NeighborCommands,
+  ref: EntityRef
+): Promise<WalkNeighbor[]> {
+  const related = await commands.getEntityRelated(ref);
   return related
     .filter(item => walkable(item.entity.ref.kind))
     .map(item => ({
@@ -48,9 +57,12 @@ async function fetchSemanticNeighbors(ref: EntityRef): Promise<WalkNeighbor[]> {
     }));
 }
 
-async function fetchTagNeighbors(item: WalkItem): Promise<WalkNeighbor[]> {
+async function fetchTagNeighbors(
+  commands: NeighborCommands,
+  item: WalkItem
+): Promise<WalkNeighbor[]> {
   if (item.tags.length === 0) return [];
-  return getRandomWalkSameTag({ ref: item.ref, tags: item.tags });
+  return commands.getRandomWalkSameTag({ ref: item.ref, tags: item.tags });
 }
 
 /** 岔路邻居：PDF 批注不在 EntityRef 体系内，entity-context 两路跳过、只走同标签 */
@@ -62,26 +74,25 @@ export function useWalkNeighbors(
   loading: boolean;
 } {
   const ref = item?.ref ?? null;
-  const query = useQuery({
+  const query = useActiveDatabaseQuery(neighborCommands, {
     queryKey: ["walk", "neighbors", ref?.kind, ref?.id],
     enabled: ref != null,
     staleTime: NEIGHBOR_STALE_MS,
-    queryFn: async (): Promise<NeighborSources> => {
+    queryFn: async (commands): Promise<NeighborSources> => {
       if (!item || !ref) return { links: [], semantic: [], tags: [] };
       const entityRef: EntityRef | null =
         ref.kind === "pdf-annotation" ? null : { kind: ref.kind, id: ref.id };
       const [links, semantic, tags] = await Promise.all([
-        entityRef ? fetchLinkNeighbors(entityRef).catch(() => []) : [],
-        entityRef ? fetchSemanticNeighbors(entityRef).catch(() => []) : [],
-        fetchTagNeighbors(item).catch(() => []),
+        entityRef ? fetchLinkNeighbors(commands, entityRef).catch(() => []) : [],
+        entityRef ? fetchSemanticNeighbors(commands, entityRef).catch(() => []) : [],
+        fetchTagNeighbors(commands, item).catch(() => []),
       ]);
       return { links, semantic, tags };
     },
-    select: (sources: NeighborSources): WalkNeighbor[] =>
-      ref == null ? [] : mergeWalkNeighbors({ self: ref, ...sources, exclude: trail }),
   });
   return {
-    neighbors: query.data ?? [],
+    neighbors:
+      ref && query.data ? mergeWalkNeighbors({ self: ref, ...query.data, exclude: trail }) : [],
     loading: query.isPending,
   };
 }

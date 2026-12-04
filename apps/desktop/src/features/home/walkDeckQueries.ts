@@ -4,27 +4,45 @@
  * 乐观写回本缓存（setQueryData），落库走 daily-advance / daily-reroll。
  */
 
-import { useQuery } from "@tanstack/react-query";
-import { getRandomWalkDailyDeck } from "@/commands/random-walk";
+import useSettingStore from "@/stores/useSettingStore";
+import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
+import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
+import { databaseQueryKey } from "@/services/command-context";
+import {
+  getRandomWalkDailyDeck,
+  advanceRandomWalkDailyDeck,
+  markRandomWalkSeen,
+  muteRandomWalk,
+  rerollRandomWalkDailyDeck,
+} from "@/commands/random-walk";
+const walkCommands = {
+  getRandomWalkDailyDeck,
+  advanceRandomWalkDailyDeck,
+  markRandomWalkSeen,
+  muteRandomWalk,
+  rerollRandomWalkDailyDeck,
+};
 import { dateStr } from "@/utils/statistic";
-import type { WalkDailyDeck } from "@/types";
 
 /** 牌堆缓存键（含本地日期 YYYY-MM-DD，供组件侧 setQueryData 定位同一份缓存） */
 export function walkDeckKey(date: string) {
   return ["home", "walk-deck", date] as const;
 }
 
-export function useTodayWalkDeck(): {
-  date: string;
-  deck: WalkDailyDeck | null;
-  loading: boolean;
-} {
+export function useTodayWalkDeck() {
+  const databaseName = useSettingStore(state => state.setting.database.active);
+  const { commands, connectionId } = useDatabaseCommands(walkCommands, databaseName);
   // 每次 render 重算当天日期：跨零点后 key 变化，自然切到新一天的牌
   const date = dateStr(Date.now());
-  const query = useQuery({
-    queryKey: walkDeckKey(date),
-    queryFn: () => getRandomWalkDailyDeck({ date }),
-    refetchOnWindowFocus: true,
-  });
-  return { date, deck: query.data ?? null, loading: query.isPending };
+  const key = databaseQueryKey([...walkDeckKey(date), databaseName], connectionId);
+  const query = useDatabaseQuery(
+    walkCommands,
+    { databaseName, connectionId },
+    {
+      queryKey: key,
+      queryFn: bound => bound.getRandomWalkDailyDeck({ date }),
+      refetchOnWindowFocus: true,
+    }
+  );
+  return { date, key, commands, deck: query.data ?? null, loading: query.isPending };
 }

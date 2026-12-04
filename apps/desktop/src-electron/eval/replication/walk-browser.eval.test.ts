@@ -444,3 +444,117 @@ it.runIf(process.env.TAU_WALK_BROWSER === "1")(
   },
   900000
 );
+
+it("五类漫步目标跨端重映射与并发计数收敛，读取不发布未变事实", async () => {
+  const drivers = [new ReplicaDriver(), new ReplicaDriver()];
+  const stores: ReplicaStore[] = [];
+  try {
+    for (const driver of drivers) driver.db.exec(schema);
+    const targets = ["cards", "articles", "project_item", "diary_segments", "pdf_annotations"];
+    const kinds = ["card", "article", "project-item", "diary-moment", "pdf-annotation"];
+    const { readReplicationCatalog } = await import("@tau/database-replication/catalog");
+    const policies = Object.fromEntries(
+      readReplicationCatalog(drivers[0].db).map(table => [table.name, { scope: "local" }])
+    ) as Record<string, import("@tau/db-schema/replication").TablePolicy>;
+    const { walkVisitsReplicationPolicy, walkDailyDeckReplicationPolicy } =
+      await import("@tau/db-schema/schema/main/50_learning.replication");
+    policies.walk_visits = walkVisitsReplicationPolicy;
+    policies.walk_daily_decks = walkDailyDeckReplicationPolicy;
+    // 此用例只核验漫步地址；目标各自的正文／资源由对应业务契约验收负责。
+    const { auditMainReplicationCatalog } = await import("@tau/db-schema/main-replication");
+    const declared = auditMainReplicationCatalog(readReplicationCatalog(drivers[0].db)).policies;
+    for (const table of [...targets, "contents", "diary_entries"])
+      policies[table] = { triggerRoles: declared[table].triggerRoles };
+    drivers[0].db
+      .exec(`INSERT INTO contents(id,create_time,update_time,content,count,ref_count)VALUES(1,1,1,'[]',0,1);
+      INSERT INTO cards(id,create_time,update_time,tags,content_id)VALUES(1,1,1,'[]',NULL);
+      INSERT INTO articles(id,title,create_time,update_time)VALUES(1,'article',1,1);
+      INSERT INTO project_item(id,title,create_time,update_time)VALUES(1,'project',1,1);
+      INSERT INTO diary_entries(id,type,date,create_time,update_time)VALUES(1,'daily','2026-12-04',1,1);
+      INSERT INTO diary_segments(id,diary_id,content_id,create_time,update_time)VALUES(1,1,1,1,1);
+      INSERT INTO pdf_annotations(id,pdf_id,page_num,annotation_payload,notes,create_time,update_time)VALUES(1,1,1,'{}','[]',1,1)`);
+    const left = await ReplicaStore.open(
+      drivers[0],
+      { source: "walk-types", epoch: "epoch", actor: "a" },
+      policies,
+      undefined,
+      undefined,
+      desktopReplicaCodecs
+    );
+    stores.push(left);
+    const right = await ReplicaStore.open(
+      drivers[1],
+      { source: "walk-types", epoch: "epoch", actor: "b" },
+      policies,
+      left.checkpoint(),
+      undefined,
+      desktopReplicaCodecs
+    );
+    stores.push(right);
+    const peers = stores.map(store => managedReplicaDatabase(store));
+    for (const db of peers) {
+      const refs = targets.map((table, index) => ({
+        kind: kinds[index],
+        id: Number(db.prepare(`SELECT id FROM ${table}`).pluck().get()),
+      }));
+      db.transaction(() => {
+        for (const ref of refs) RandomWalkTable.markSeen(db, ref);
+        db.prepare("INSERT INTO walk_daily_decks VALUES('2026-12-04',?,2,1,1)").run(
+          JSON.stringify(refs.map(ref => ({ ref, reason: { type: "random" } })))
+        );
+      })();
+    }
+    for (const frame of left.frames()) await right.receive(frame);
+    right.reconcile();
+    for (const frame of right.frames()) await left.receive(frame);
+    left.reconcile();
+    for (const db of peers) {
+      expect(db.prepare("SELECT kind,seen_count FROM walk_visits ORDER BY kind").all()).toEqual(
+        kinds.toSorted().map(kind => ({ kind, seen_count: 2 }))
+      );
+      const deck = JSON.parse(
+        db.prepare("SELECT items FROM walk_daily_decks").pluck().get() as string
+      );
+      for (const [index, item] of deck.entries())
+        expect(db.prepare(`SELECT 1 FROM ${targets[index]} WHERE id=?`).get(item.ref.id)).toEqual({
+          "1": 1,
+        });
+    }
+    for (const [index, db] of peers.entries()) {
+      db.transaction(() => {
+        db.prepare(
+          "INSERT INTO cards(id,create_time,update_time,content_id)VALUES(77,?,?,NULL)"
+        ).run(10 + index, 10 + index);
+        RandomWalkTable.markSeen(db, { kind: "card", id: 77 });
+      })();
+    }
+    for (const frame of left.frames().toReversed()) {
+      await right.receive(frame);
+      await right.receive(frame);
+    }
+    right.reconcile();
+    for (const frame of right.frames().toReversed()) {
+      await left.receive(frame);
+      await left.receive(frame);
+    }
+    left.reconcile();
+    for (const db of peers)
+      expect(
+        db
+          .prepare(
+            "SELECT c.create_time,w.seen_count FROM walk_visits w JOIN cards c ON c.id=w.entity_id WHERE w.kind='card' ORDER BY c.create_time"
+          )
+          .all()
+      ).toEqual([
+        { create_time: 1, seen_count: 2 },
+        { create_time: 10, seen_count: 1 },
+        { create_time: 11, seen_count: 1 },
+      ]);
+    const published = stores.map(store => store.frames());
+    stores.forEach(store => store.refreshProjections());
+    expect(stores.map(store => store.frames())).toEqual(published);
+  } finally {
+    for (const store of stores) store.close();
+    for (const driver of drivers) if (driver.db.open) driver.db.close();
+  }
+});

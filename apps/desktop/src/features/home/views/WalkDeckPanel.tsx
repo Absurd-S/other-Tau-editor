@@ -22,16 +22,11 @@ import {
 } from "@tau/ui";
 import ContentEditor from "@/components/ContentEditor";
 import { usePage } from "@/page/PageProvider";
-import {
-  advanceRandomWalkDailyDeck,
-  markRandomWalkSeen,
-  muteRandomWalk,
-  rerollRandomWalkDailyDeck,
-} from "@/commands/random-walk";
+
 import { openWalkItem } from "@/features/walk/open";
 import { walkKindMeta, formatWalkWhy } from "@/features/walk/model";
 import type { WalkDailyDeck, WalkItem } from "@/types";
-import { useTodayWalkDeck, walkDeckKey } from "../walkDeckQueries";
+import { useTodayWalkDeck } from "../walkDeckQueries";
 
 /** 翻牌时长：飞出、前移、补位共用一条过渡，结束时才推进 cursor（飞走的牌不被截断） */
 const FLIP_MS = 320;
@@ -71,14 +66,13 @@ export function WalkDeckPanel() {
   const number = new Intl.NumberFormat(locale);
   const { navigator } = usePage();
   const queryClient = useQueryClient();
-  const { date, deck, loading } = useTodayWalkDeck();
+  const { date, deck, loading, key, commands } = useTodayWalkDeck();
   const [advancing, setAdvancing] = useState(false);
   const [rerolling, setRerolling] = useState(false);
   const [mutedKeys, setMutedKeys] = useState<ReadonlySet<string>>(new Set());
   // 每张牌只记一次 seen（reroll 换新牌不与旧 key 重叠，保留可防同日重复记录）
   const seenKeysRef = useRef(new Set<string>());
 
-  const key = walkDeckKey(date);
   const items = deck?.items ?? [];
   const n = items.length;
   const cursor = Math.min(deck?.cursor ?? 0, n);
@@ -92,13 +86,13 @@ export function WalkDeckPanel() {
     const itemKey = deckItemKey(item);
     if (seenKeysRef.current.has(itemKey)) return;
     seenKeysRef.current.add(itemKey);
-    void markRandomWalkSeen(item.ref).catch(() => undefined);
-  }, [deck, cursor]);
+    void commands.markRandomWalkSeen(item.ref).catch(() => undefined);
+  }, [deck, cursor, commands]);
 
   const commitAdvance = (next: number) => {
     setAdvancing(false);
     queryClient.setQueryData<WalkDailyDeck>(key, old => (old ? { ...old, cursor: next } : old));
-    void advanceRandomWalkDailyDeck({ date, cursor: next }).catch(() => undefined);
+    void commands.advanceRandomWalkDailyDeck({ date, cursor: next }).catch(() => undefined);
   };
 
   const goNext = () => {
@@ -117,7 +111,7 @@ export function WalkDeckPanel() {
     const item = items[cursor];
     if (!item || advancing) return;
     try {
-      await muteRandomWalk(item.ref);
+      await commands.muteRandomWalk(item.ref);
     } catch {
       toast.error(t("walk.muteFailed"));
       return;
@@ -131,7 +125,7 @@ export function WalkDeckPanel() {
     if (rerolling) return;
     setRerolling(true);
     try {
-      const next = await rerollRandomWalkDailyDeck({ date });
+      const next = await commands.rerollRandomWalkDailyDeck({ date });
       queryClient.setQueryData(key, next);
       setMutedKeys(new Set());
     } catch {

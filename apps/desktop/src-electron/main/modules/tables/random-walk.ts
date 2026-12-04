@@ -33,7 +33,12 @@ import {
 } from "../random-walk-sampling";
 import { contentTitles } from "./content-ai-meta";
 import ContentTable from "./content";
-import { parseStoredWalkEntries, storedWalkEntry } from "../random-walk-storage";
+import {
+  parseStoredWalkEntries,
+  storedWalkEntry,
+  type StoredWalkEntry,
+} from "../random-walk-storage";
+import { walkTargetTables } from "@tau/db-schema/schema/main/50_learning.replication";
 
 /** 牌堆张数；池不足时有多少取多少 */
 const DECK_SIZE = 5;
@@ -258,40 +263,11 @@ export default class RandomWalkTable {
         const items: WalkItem[] = [];
         let cursor = 0;
         for (const [index, entry] of entries.entries()) {
-          const tables = {
-            card: "cards",
-            article: "articles",
-            "project-item": "project_item",
-            "diary-moment": "diary_segments",
-            "pdf-annotation": "pdf_annotations",
-            "plugin-entity": "plugin_entities",
-          };
-          const times = db
-            .prepare(
-              "SELECT create_time,update_time FROM " + tables[entry.ref.kind] + " WHERE id=?"
-            )
-            .get(entry.ref.id) as { create_time: number; update_time: number } | undefined;
-          if (!times) continue;
-          const item = this.resolveItem(db, {
-            candidate: {
-              ...entry.ref,
-              createTime: times.create_time,
-              updateTime: times.update_time,
-              lastSeenTime: null,
-              dateKey: "",
-            },
-            reason: entry.reason,
-          });
+          const item = this.resolveStoredEntry(db, entry);
           if (!item) continue;
           if (index < row.cursor) cursor++;
           items.push(item);
         }
-        if (items.length !== entries.length)
-          db.prepare("UPDATE walk_daily_decks SET items=?,cursor=? WHERE date=?").run(
-            JSON.stringify(items.map(storedWalkEntry)),
-            cursor,
-            date
-          );
         return { date, items, cursor };
       }
       const deck = this.buildDeck(db, date, []);
@@ -302,16 +278,49 @@ export default class RandomWalkTable {
     })();
   }
 
+  private static resolveStoredEntry(
+    db: Database.Database,
+    entry: StoredWalkEntry
+  ): WalkItem | null {
+    const table = walkTargetTables[entry.ref.kind as keyof typeof walkTargetTables];
+    if (!table) return null;
+    const times = db
+      .prepare("SELECT create_time,update_time FROM " + table + " WHERE id=?")
+      .get(entry.ref.id) as { create_time: number; update_time: number } | undefined;
+    if (!times) return null;
+    return this.resolveItem(db, {
+      candidate: {
+        ...entry.ref,
+        createTime: times.create_time,
+        updateTime: times.update_time,
+        lastSeenTime: null,
+        dateKey: "",
+      },
+      reason: entry.reason,
+    });
+  }
+
   static dailyAdvance(db: Database.Database, rawParams: unknown): void {
     const params = rawParams as Partial<RandomWalkDailyAdvanceParams> | null;
     const date = parseDate(params?.date);
     const cursor = Number(params?.cursor);
     if (!date || !Number.isSafeInteger(cursor) || cursor < 0) throw new Error("漫步游标无效");
-    db.prepare(`UPDATE walk_daily_decks SET cursor = ?, update_time = ? WHERE date = ?`).run(
-      cursor,
-      Date.now(),
-      date
-    );
+    db.transaction(() => {
+      const row = db.prepare("SELECT items FROM walk_daily_decks WHERE date=?").get(date) as
+        | { items: string }
+        | undefined;
+      if (!row) return;
+      const entries = parseStoredWalkEntries(row.items);
+      const visible = entries.flatMap((entry, index) =>
+        this.resolveStoredEntry(db, entry) ? [index] : []
+      );
+      const storedCursor = visible[cursor] ?? entries.length;
+      db.prepare(`UPDATE walk_daily_decks SET cursor = ?, update_time = ? WHERE date = ?`).run(
+        storedCursor,
+        Date.now(),
+        date
+      );
+    })();
   }
 
   /** 重新抽一叠：排除当天已出现过的，游标归零 */

@@ -292,7 +292,9 @@ it("切换语言保留当前站、前进足迹和已打开偏好，不重抽或�
       expect(button(walkTranslator.t("kind.pdf-annotation"))).toBe(removedKind);
       expect(removedKind.getAttribute("aria-pressed")).toBe("false");
       expect(localStorage.getItem("walk:prefs")).toBe(stored);
-      expect(queryClient.getQueryData(["walk", "start", "random"])).toEqual(ITEM_A);
+      expect(
+        queryClient.getQueriesData({ queryKey: ["walk", "start"] }).map(([, value]) => value)
+      ).toEqual([ITEM_A]);
       expect(
         queryClient
           .getQueryCache()

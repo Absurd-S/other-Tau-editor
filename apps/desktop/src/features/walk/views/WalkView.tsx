@@ -19,6 +19,9 @@ import {
   muteRandomWalk,
   pickRandomWalk,
 } from "@/commands/random-walk";
+import useSettingStore from "@/stores/useSettingStore";
+import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
+import { databaseQueryKey } from "@/services/command-context";
 import useFlashcardCreation from "@/features/flashcards/hooks/useFlashcardCreation";
 import { useFeatureEnabled } from "@/app/featureQueries";
 import { flashcardCreationRequests } from "@/services/flashcard-creation";
@@ -41,6 +44,8 @@ import {
   type WalkVia,
 } from "../trail";
 
+const walkCommands = { getRandomWalkItem, markRandomWalkSeen, muteRandomWalk, pickRandomWalk };
+
 const PAGE_KEY = "walk";
 /** 随机跳时排除足迹中最近走过的条数 */
 const JUMP_EXCLUDE_MAX = 20;
@@ -58,6 +63,8 @@ export function WalkView() {
   const { t } = useWalkI18n();
   const { navigator } = usePage();
   const params = usePageParams<{ from?: string }>();
+  const database = useSettingStore(state => state.setting.database.active);
+  const { commands, connectionId } = useDatabaseCommands(walkCommands, database);
 
   const [prefs, setPrefs] = useState<WalkPrefs>(readWalkPrefs);
   const [trail, setTrail] = useState<WalkTrail | null>(null);
@@ -76,16 +83,19 @@ export function WalkView() {
   /* 起点查询：有 from 走 get（null 回退 pick）；staleTime Infinity，偏好变化不重查起点 */
   const startFrom = params.from ?? "random";
   const startQuery = useQuery({
-    queryKey: ["walk", "start", startFrom],
+    queryKey: databaseQueryKey(["walk", "start", startFrom, database], connectionId),
     staleTime: Infinity,
     refetchOnWindowFocus: false,
     queryFn: async (): Promise<WalkItem | null> => {
       const from = parseFromRef(params.from);
       if (from) {
-        const item = await getRandomWalkItem(from).catch(() => null);
+        const item = await commands.getRandomWalkItem(from).catch(() => null);
         if (item) return item;
       }
-      return pickRandomWalk({ bias: prefsRef.current.bias, kinds: prefsRef.current.kinds });
+      return commands.pickRandomWalk({
+        bias: prefsRef.current.bias,
+        kinds: prefsRef.current.kinds,
+      });
     },
   });
 
@@ -97,8 +107,8 @@ export function WalkView() {
     if (trail && startedFromRef.current === startFrom) return;
     startedFromRef.current = startFrom;
     setTrail(startTrail(item));
-    void markRandomWalkSeen(item.ref).catch(() => undefined);
-  }, [startQuery.data, startFrom, trail]);
+    void commands.markRandomWalkSeen(item.ref).catch(() => undefined);
+  }, [startQuery.data, startFrom, trail, commands]);
 
   const current = trail ? trail.steps[trail.index] : null;
   const currentItem = current?.item ?? null;
@@ -108,7 +118,7 @@ export function WalkView() {
 
   const advance = (item: WalkItem, via: WalkVia) => {
     setTrail(state => (state ? advanceTrail(state, { item, via }) : state));
-    void markRandomWalkSeen(item.ref).catch(() => undefined);
+    void commands.markRandomWalkSeen(item.ref).catch(() => undefined);
   };
 
   const jump = async () => {
@@ -116,7 +126,7 @@ export function WalkView() {
     setJumping(true);
     try {
       const exclude = trail.steps.slice(-JUMP_EXCLUDE_MAX).map(step => step.item.ref);
-      const item = await pickRandomWalk({
+      const item = await commands.pickRandomWalk({
         bias: prefsRef.current.bias,
         kinds: prefsRef.current.kinds,
         exclude,
@@ -136,7 +146,7 @@ export function WalkView() {
   const goNeighbor = async (neighbor: WalkNeighbor) => {
     if (!currentItem) return;
     try {
-      const item = await getRandomWalkItem(neighbor.ref);
+      const item = await commands.getRandomWalkItem(neighbor.ref);
       if (!item) {
         toast.info(walkTranslator.t("feedback.missing"));
         return;
@@ -155,7 +165,7 @@ export function WalkView() {
   const muteCurrent = async () => {
     if (!currentItem) return;
     try {
-      await muteRandomWalk(currentItem.ref);
+      await commands.muteRandomWalk(currentItem.ref);
     } catch {
       toast.error(walkTranslator.t("feedback.muteFailed"));
       return;

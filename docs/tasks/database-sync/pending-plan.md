@@ -47,7 +47,7 @@
 1. **已实现普通产品启停／配对装配；完整生命周期验收仍待闭环。** 两端登记请求与恢复已共用完整门禁；空目标已能随基线取得来源身份，旧登记附加代次发现，结构见证防止省略非空事实表，见[来源配对](b2-results.md#普通配对登记与空目标来源身份)。两端独立候选准备已排除默认用户事实，见[候选准备](b2-results.md#配对新库的独立候选与默认事实边界)；移动候选已通过受限工作线程与连接租约安装基线，7种场景及独立对账见[候选基线](b2-results.md#移动独立候选的原子基线与连接租约)。桌面候选亦已完成共同隔离规划和原子安装，12场景及既有增量保全见[桌面候选基线](b2-results.md#桌面独立候选的完整原子基线)；桌面耐久发布的13项契约及五处真实强杀后恢复也已通过，见[桌面发布](b2-results.md#桌面候选的耐久发布与死亡进程恢复)。
    两端发布均保留候选id为最终本机代次，按耐久归属恢复固定目标，正式标记最后提交，重开不再初始化旧候选。移动已补同卷完整目录落位、普通主库路径解析和旧整库覆盖互锁；4处真实SIGKILL及原生19项契约、独立原字节／捕获对账见[移动发布](b2-results.md#移动候选的耐久发布与统一路径)。两端设置已接共用耐久配对请求、保留／恢复和普通切库接纳，阶段故障及独立对账见[配对流程](b2-results.md#耐久配对请求与普通设置入口)。桌面普通开库入口已支持原连接、既有预编译／绑定语句和事务函数在首次启用时接入捕获，确认失败的原基线恢复及独立对账见[原连接接管](b2-results.md#桌面首次启用的既有连接与语句接管)。桌面普通设置已接启用、暂停／恢复与状态，以及旧整库文件租约互锁，见[桌面启停](b2-results.md#桌面普通启停状态与整库互锁)。移动准入与普通启停／状态已接，原生互锁、暂停离线队列、恢复丢回执及新暂停竞态的定向验证和独立对账见[移动启停](b2-results.md#移动普通启停状态与原生准入互锁)；完整AppShell、移动正向产品配对、实际编辑会话和真机仍未证明。普通LibraryCreation生成新id并在preparing重试分配新暂存目录的语义只适用于普通空库，不用于配对基线。
 
-2. **IN_PROGRESS：批次5漫步与闪卡六表。** 批次4的活跃业务代码已闭环，正文任务日程／番茄钟三表23→20；旧名1项仍为真实数据阻塞。下一组先核对walk_visits／walk_daily_decks，再推进闪卡四表的共同FSRS起点、复习与撤销入口；全部完成后接学习资源与测验五表。
+2. **IN_PROGRESS：批次5闪卡四表。** 漫步两表活跃业务已完成核验，115条旧足迹及42份旧牌堆缺历史目标出生，保留数据pending并进入统一缺口表；不新建归档或猜绑同号目标。下一组flashcard_decks／flashcards／flashcard_reviews／flashcard_references，补共同FSRS起点、复习与撤销入口，随后推进学习资源／测验五表。
 3. 按2a／2b／2c及后续资料组闭环实际生产者和旧材料，逐项取得销项证据；每组同时做必要业务、故障及独立对账，全部齐备后再做正式全库总验收。
 
 共享协作消费者已核对：session_store独立于活动主库，原生project_content_snapshot在事务内校验library_identity来源，不符返回library；不能仅因前台manager是单例就判定跨库写入并销毁会话。共享输入、录音和完整产品验收尚未整体证明，继续保留具体缺口；本次核对不关闭pending。
@@ -56,16 +56,16 @@
 
 批次表示执行先后及依赖，不是日历交付承诺；2a／2b／2c属于共用能力和完整旧资料接管阶段。
 
-| 批次 | 范围                               | 待闭环项 | 处理时间与依赖                                                                             |
-| ---- | ---------------------------------- | -------: | ------------------------------------------------------------------------------------------ |
-| 1    | 正式宿主与稳定身份                 |        2 | 普通登记、配对、启停装配已有定向证据；完整产品、多库、旧材料与平台验收仍未完成。           |
-| 2a   | 资源、外部资料与来源生命周期       |        0 | 指定16表已销项；缺原件及无目标历史材料保留统一缺口，不扩建恢复体系。                       |
-| 2b   | 正文、历史、关系与完整拥有者       |        1 | 仅cards真实旧行缺正文，代码生产者已闭环；原件保留与用户处置选项见统一缺口。                |
-| 2c   | 持久会话、助理、操作历史与本机边界 |        0 | 全部表级代码闭环；旧profile与未确认队列跨版本重编码继续作为独立全局任务。                  |
-| 3    | 白板、表格、项目与动态拥有者       |        0 | 十二表代码闭环；学习资源原材料由批次5接管，完整产品验收仍留全局任务。                      |
-| 4    | 待办、日历、周期与计时             |        1 | 活跃业务代码闭环；旧名1项保持真实数据阻塞。                                                |
-| 5    | 学习、闪卡、测验与漫步             |       11 | 复用已完成的资源／正文／日程处理器，补各实际写入口、旧排期基线及题面／答案中的引用和原件。 |
-| 6    | 插件持久资料                       |        5 | 复用稳定实体、正文、资源和执行权边界，闭环隐式引用、撤销材料、幂等请求及目标生命期。       |
+| 批次 | 范围                               | 待闭环项 | 处理时间与依赖                                                                       |
+| ---- | ---------------------------------- | -------: | ------------------------------------------------------------------------------------ |
+| 1    | 正式宿主与稳定身份                 |        2 | 普通登记、配对、启停装配已有定向证据；完整产品、多库、旧材料与平台验收仍未完成。     |
+| 2a   | 资源、外部资料与来源生命周期       |        0 | 指定16表已销项；缺原件及无目标历史材料保留统一缺口，不扩建恢复体系。                 |
+| 2b   | 正文、历史、关系与完整拥有者       |        1 | 仅cards真实旧行缺正文，代码生产者已闭环；原件保留与用户处置选项见统一缺口。          |
+| 2c   | 持久会话、助理、操作历史与本机边界 |        0 | 全部表级代码闭环；旧profile与未确认队列跨版本重编码继续作为独立全局任务。            |
+| 3    | 白板、表格、项目与动态拥有者       |        0 | 十二表代码闭环；学习资源原材料由批次5接管，完整产品验收仍留全局任务。                |
+| 4    | 待办、日历、周期与计时             |        1 | 活跃业务代码闭环；旧名1项保持真实数据阻塞。                                          |
+| 5    | 学习、闪卡、测验与漫步             |       11 | 漫步2项仅保留旧材料阻塞；继续闪卡4表和学习／测验5表的实际写入口、旧排期与资源。      |
+| 6    | 插件持久资料                       |        5 | 复用稳定实体、正文、资源和执行权边界，闭环隐式引用、撤销材料、幂等请求及目标生命期。 |
 
 ## 销项与进度更新
 
@@ -105,6 +105,9 @@
 | task_assistant_operation         | e2d0a276-4013-4ca3-940f-ca529520091f；8aafb59f-2654-4439-af14-00742a2cc486                                                                                | 旧版本已清理request_json／before_json／after_json（均为NULL），各保留结果回执；未记录设备执行归属，保持历史只读，不伪造快照或执行权 | 提供可归属旧库／备份补回；保留结果回执并接受旧明细不可恢复           |
 
 | todo_recurrence（本机旧投影） | id=1 → todo_item 220 | 真实只读副本有1条旧规则，原待办已不存在；原行保留，普通准备报告缺口，不新增归档／恢复。275条待办的正文引用未见缺失，完成／历史／例外均为0 | 提供原待办备份补证；保留原行并阻止完整准备；另行明确授权后处置孤立规则 |
+
+| walk_visits | 真实115条旧行均无目标出生；其中project-item 47、63、188、70的原目标已缺失 | 其余当前同号目标不能独立证明历史归属；原行及计数全部保留，两表只保留材料pending，读取不删除 | 提供原目标身份／备份补证；保留旧记录只读并保持门禁；另行明确授权后处置无法核验旧记录 |
+| walk_daily_decks | 42份旧牌堆共210项；缺目标条目：2026-10-14→project-item 60、772；10-15→60；10-23→748；10-24→37；10-27→106；10-28→108；10-31→41；11-02→190、164；11-04→32（均2026年） | 原JSON未保存目标出生，不能将现存同号对象当原目标；11个缺目标条目及全部原牌堆保留，读取只过滤显示 | 提供可归属目标备份；保留原牌堆只读并保持门禁；另行明确授权后处置无法核验旧记录 |
 
 ## 逐项台账
 
@@ -225,19 +228,19 @@ PDF三表已销项。pdfs的托管资源读写、索引／缩略图就绪、双�
 
 ### 5 · 学习、闪卡、测验与漫步
 
-| 项目                                                                                       | 完成情况     |
-| ------------------------------------------------------------------------------------------ | ------------ |
-| [walk_visits](/packages/db-schema/schema/main/50_learning.replication.ts#L138)             | 待复核／闭环 |
-| [walk_daily_decks](/packages/db-schema/schema/main/50_learning.replication.ts#L142)        | 待复核／闭环 |
-| [flashcard_decks](/packages/db-schema/schema/main/50_learning.replication.ts#L146)         | 待复核／闭环 |
-| [flashcards](/packages/db-schema/schema/main/50_learning.replication.ts#L165)              | 待复核／闭环 |
-| [flashcard_reviews](/packages/db-schema/schema/main/50_learning.replication.ts#L183)       | 待复核／闭环 |
-| [flashcard_references](/packages/db-schema/schema/main/50_learning.replication.ts#L193)    | 待复核／闭环 |
-| [vibe_learning_resources](/packages/db-schema/schema/main/50_learning.replication.ts#L197) | 待复核／闭环 |
-| [vl_note](/packages/db-schema/schema/main/50_learning.replication.ts#L201)                 | 待复核／闭环 |
-| [vl_quiz_set](/packages/db-schema/schema/main/50_learning.replication.ts#L205)             | 待复核／闭环 |
-| [vl_quiz_item](/packages/db-schema/schema/main/50_learning.replication.ts#L209)            | 待复核／闭环 |
-| [vl_quiz_record](/packages/db-schema/schema/main/50_learning.replication.ts#L213)          | 待复核／闭环 |
+| 项目                                                                                       | 完成情况                                      |
+| ------------------------------------------------------------------------------------------ | --------------------------------------------- |
+| [walk_visits](/packages/db-schema/schema/main/50_learning.replication.ts#L138)             | 活跃代码完成；旧目标出生缺失，数据pending保留 |
+| [walk_daily_decks](/packages/db-schema/schema/main/50_learning.replication.ts#L142)        | 活跃代码完成；旧目标出生缺失，数据pending保留 |
+| [flashcard_decks](/packages/db-schema/schema/main/50_learning.replication.ts#L146)         | 待复核／闭环                                  |
+| [flashcards](/packages/db-schema/schema/main/50_learning.replication.ts#L165)              | 待复核／闭环                                  |
+| [flashcard_reviews](/packages/db-schema/schema/main/50_learning.replication.ts#L183)       | 待复核／闭环                                  |
+| [flashcard_references](/packages/db-schema/schema/main/50_learning.replication.ts#L193)    | 待复核／闭环                                  |
+| [vibe_learning_resources](/packages/db-schema/schema/main/50_learning.replication.ts#L197) | 待复核／闭环                                  |
+| [vl_note](/packages/db-schema/schema/main/50_learning.replication.ts#L201)                 | 待复核／闭环                                  |
+| [vl_quiz_set](/packages/db-schema/schema/main/50_learning.replication.ts#L205)             | 待复核／闭环                                  |
+| [vl_quiz_item](/packages/db-schema/schema/main/50_learning.replication.ts#L209)            | 待复核／闭环                                  |
+| [vl_quiz_record](/packages/db-schema/schema/main/50_learning.replication.ts#L213)          | 待复核／闭环                                  |
 
 ### 6 · 插件持久资料
 
