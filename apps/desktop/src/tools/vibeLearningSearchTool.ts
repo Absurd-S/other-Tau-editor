@@ -10,6 +10,7 @@ import {
 } from "@/commands";
 
 import type { VLResource, VLSearchResult } from "@/types/vibe-learning";
+import { buildVLCitationDirective, citationTargetFromResult } from "@/utils/vlCitation";
 
 const stringifyResult = (payload: unknown) => ({
   content: JSON.stringify(payload),
@@ -41,29 +42,71 @@ type BatchReadSearchHitInput = {
 };
 
 const normalizeSearchResults = (results: SearchToolResult[]) =>
-  results.map(r => ({
-    resourceId: r.resourceId,
-    resourceName: r.resourceName,
-    chunkLevel: r.chunkLevel || "passage",
-    chunkIndex: r.chunkIndex,
-    chunkStartLine: r.chunkStartLine,
-    chunkEndLine: r.chunkEndLine,
-    startOffset: r.startOffset,
-    endOffset: r.endOffset,
-    charCount: r.charCount,
-    content: r.content.slice(0, 3000),
-    displayContent: (r.displayContent || r.content).slice(0, 3000),
-    searchContent: (r.searchContent || r.content).slice(0, 3000),
-    relevanceScore: r.score,
-    evidenceScore: r.evidenceScore ?? r.score,
-    whyMatched: r.whyMatched || "命中正文内容，可继续补读上下文。",
-    rrfScore: r.rrfScore,
-  }));
+  results.map(r => {
+    const displayContent = (r.displayContent || r.content).slice(0, 3000);
+    return {
+      resourceId: r.resourceId,
+      resourceName: r.resourceName,
+      chunkLevel: r.chunkLevel || "passage",
+      chunkIndex: r.chunkIndex,
+      chunkStartLine: r.chunkStartLine,
+      chunkEndLine: r.chunkEndLine,
+      startOffset: r.startOffset,
+      endOffset: r.endOffset,
+      charCount: r.charCount,
+      content: r.content.slice(0, 3000),
+      displayContent,
+      searchContent: (r.searchContent || r.content).slice(0, 3000),
+      relevanceScore: r.score,
+      evidenceScore: r.evidenceScore ?? r.score,
+      whyMatched: r.whyMatched || "命中正文内容，可继续补读上下文。",
+      rrfScore: r.rrfScore,
+      citation: buildVLCitationDirective({
+        resourceId: r.resourceId,
+        resourceName: r.resourceName,
+        startLine: r.chunkStartLine,
+        endLine: r.chunkEndLine,
+        startOffset: r.startOffset,
+        endOffset: r.endOffset,
+        snippet: displayContent,
+      }),
+    };
+  });
+
+export interface VibeLearningToolOptions {
+  /** 限定工具仅可访问指定资料集合（用于生成任务的资料硬隔离） */
+  allowedResourceIds?: number[];
+}
+
+const normalizeIds = (ids: unknown): number[] | undefined => {
+  if (!Array.isArray(ids)) return undefined;
+  return Array.from(
+    new Set(
+      ids.filter((id): id is number => typeof id === "number" && Number.isInteger(id) && id > 0)
+    )
+  );
+};
+
+const resolveScopedResourceIds = (
+  allowedResourceIds?: number[],
+  requestedResourceIds?: unknown
+): number[] | undefined => {
+  const allowed = allowedResourceIds ? normalizeIds(allowedResourceIds) : undefined;
+  const requested = normalizeIds(requestedResourceIds);
+  if (allowed && requested) {
+    const allowedSet = new Set(allowed);
+    return requested.filter(id => allowedSet.has(id));
+  }
+  return requested ?? allowed;
+};
 
 /**
  * 创建列出项目资源工具
  */
-export const createListResourcesTool = (projectId: number): ToolDefinition => ({
+export const createListResourcesTool = (
+  projectId: number,
+  options?: VibeLearningToolOptions
+): ToolDefinition => ({
   name: "list_project_resources",
   description:
     "列出当前 Vibe Learning 项目的所有上传资源。返回资源 ID、名称、类型、是否已有 Markdown 等信息。后续读取应优先使用 resourceId，资源重命名后仍稳定。",
@@ -73,14 +116,20 @@ export const createListResourcesTool = (projectId: number): ToolDefinition => ({
   },
   executor: async (_args, context) => {
     try {
-      const resources: VLResource[] = await bindDatabaseCommands(
+      const allResources: VLResource[] = await bindDatabaseCommands(
         { getVLResourcesByProjectId },
         context
       ).getVLResourcesByProjectId(projectId);
+      const allowedSet =
+        options?.allowedResourceIds !== undefined ? new Set(options.allowedResourceIds) : null;
+      const resources = allowedSet
+        ? allResources.filter(resource => allowedSet.has(resource.id))
+        : allResources;
 
       if (!resources || resources.length === 0) {
         return stringifyResult({
           success: true,
+          projectId,
           message: "当前项目暂无上传资源",
           resources: [],
         });
@@ -97,6 +146,7 @@ export const createListResourcesTool = (projectId: number): ToolDefinition => ({
 
       return stringifyResult({
         success: true,
+        projectId,
         message: `共有 ${resources.length} 个资源`,
         resources: formattedResources,
       });
@@ -116,27 +166,42 @@ export const createListResourcesTool = (projectId: number): ToolDefinition => ({
  */
 export const createReadResourceContentTool = (
   projectId: number,
-  mainDbName: string
+  mainDbName: string,
+  options?: VibeLearningToolOptions
 ): ToolDefinition => ({
   name: "read_resource_content",
   description:
-    "读取指定资源的 Markdown 内容。长文档会被默认截断；需要精确上下文时，先用 search_resource_content 或 grep_resource_content 定位，再用 read_resource_lines/read_resource_range 补读。",
+    "读取指定资源的 Markdown 内容。优先传入 resourceId，也兼容 resourceName。长文档会被默认截断；需要精确上下文时，先用 search_resource_content 或 grep_resource_content 定位，再用 read_resource_lines/read_resource_range 补读。",
   parameters: {
     type: "object",
     properties: {
+      resourceId: {
+        type: "number",
+        description: "资源 ID，优先使用 search/grep/list 返回的 resourceId",
+      },
       resourceName: {
         type: "string",
         description: "资源名称，可通过 list_project_resources 获取",
       },
     },
-    required: ["resourceName"],
   },
   execution: LONG_RUNNING_TOOL_EXECUTION,
   executor: async args => {
-    const { resourceName } = args as { resourceName: string };
+    const { resourceId, resourceName } = args as { resourceId?: number; resourceName?: string };
+    if (typeof resourceId !== "number" && (!resourceName || !resourceName.trim())) {
+      return stringifyResult({
+        success: false,
+        error: "需要提供 resourceId 或 resourceName",
+      });
+    }
 
     try {
-      const result = await readVLResourceContent(projectId, resourceName, mainDbName);
+      const result = await readVLResourceContent(projectId, resourceName, mainDbName, {
+        ...(typeof resourceId === "number" ? { resourceId } : {}),
+        ...(options?.allowedResourceIds !== undefined
+          ? { allowedResourceIds: options.allowedResourceIds }
+          : {}),
+      });
 
       if (!result.success) {
         return stringifyResult({
@@ -147,6 +212,7 @@ export const createReadResourceContentTool = (
 
       return stringifyResult({
         success: true,
+        ...(result.resourceId !== undefined ? { resourceId: result.resourceId } : {}),
         resourceName: result.resourceName,
         totalLines: result.totalLines,
         contentType: "markdown",
@@ -164,7 +230,8 @@ export const createReadResourceContentTool = (
 
 export const createReadResourceLinesTool = (
   projectId: number,
-  mainDbName: string
+  mainDbName: string,
+  options?: VibeLearningToolOptions
 ): ToolDefinition => ({
   name: "read_resource_lines",
   description:
@@ -208,6 +275,9 @@ export const createReadResourceLinesTool = (
         mainDbName,
         startLine,
         endLine,
+        ...(options?.allowedResourceIds !== undefined
+          ? { allowedResourceIds: options.allowedResourceIds }
+          : {}),
       });
 
       if (!result.success) {
@@ -219,6 +289,7 @@ export const createReadResourceLinesTool = (
 
       return stringifyResult({
         success: true,
+        projectId,
         resourceId: result.resourceId,
         resourceName: result.resourceName,
         startLine: result.startLine,
@@ -226,6 +297,17 @@ export const createReadResourceLinesTool = (
         totalLines: result.totalLines,
         truncated: result.truncated || false,
         content: result.content,
+        ...(typeof result.resourceId === "number"
+          ? {
+              citation: buildVLCitationDirective({
+                resourceId: result.resourceId,
+                resourceName: result.resourceName,
+                startLine: result.startLine,
+                endLine: result.endLine,
+                snippet: result.content,
+              }),
+            }
+          : {}),
       });
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
@@ -239,7 +321,8 @@ export const createReadResourceLinesTool = (
 
 export const createReadResourceRangeTool = (
   projectId: number,
-  mainDbName: string
+  mainDbName: string,
+  options?: VibeLearningToolOptions
 ): ToolDefinition => ({
   name: "read_resource_range",
   description:
@@ -283,6 +366,9 @@ export const createReadResourceRangeTool = (
         mainDbName,
         startOffset,
         endOffset,
+        ...(options?.allowedResourceIds !== undefined
+          ? { allowedResourceIds: options.allowedResourceIds }
+          : {}),
       });
 
       if (!result.success) {
@@ -294,6 +380,7 @@ export const createReadResourceRangeTool = (
 
       return stringifyResult({
         success: true,
+        projectId,
         resourceId: result.resourceId,
         resourceName: result.resourceName,
         startOffset: result.startOffset,
@@ -301,6 +388,17 @@ export const createReadResourceRangeTool = (
         totalChars: result.totalChars,
         truncated: result.truncated || false,
         content: result.content,
+        ...(typeof result.resourceId === "number"
+          ? {
+              citation: buildVLCitationDirective({
+                resourceId: result.resourceId,
+                resourceName: result.resourceName,
+                startOffset: result.startOffset,
+                endOffset: result.endOffset,
+                snippet: result.content,
+              }),
+            }
+          : {}),
       });
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
@@ -317,7 +415,8 @@ export const createReadResourceRangeTool = (
  */
 export const createVibeLearningSearchTool = (
   projectId: number,
-  mainDbName: string
+  mainDbName: string,
+  options?: VibeLearningToolOptions
 ): ToolDefinition => ({
   name: "search_resource_content",
   description:
@@ -333,12 +432,22 @@ export const createVibeLearningSearchTool = (
         type: "number",
         description: "返回结果数量，默认 5，最大 10",
       },
+      resourceIds: {
+        type: "array",
+        items: { type: "number" },
+        description: "可选，限定只搜索指定的 resourceId 列表",
+      },
     },
     required: ["query"],
   },
   execution: LONG_RUNNING_TOOL_EXECUTION,
   executor: async args => {
-    const { query, limit = 5 } = args as { query: string; limit?: number };
+    const {
+      query,
+      limit = 5,
+      resourceIds,
+    } = args as { query: string; limit?: number; resourceIds?: number[] };
+    const scopedResourceIds = resolveScopedResourceIds(options?.allowedResourceIds, resourceIds);
 
     try {
       const results = (await searchVLContent({
@@ -346,6 +455,7 @@ export const createVibeLearningSearchTool = (
         mainDbName,
         query,
         limit: Math.min(limit, 10),
+        ...(scopedResourceIds !== undefined ? { resourceIds: scopedResourceIds } : {}),
       })) as SearchToolResult[];
 
       if (!results || results.length === 0) {
@@ -361,6 +471,7 @@ export const createVibeLearningSearchTool = (
 
       return stringifyResult({
         success: true,
+        projectId,
         query,
         message: `找到 ${results.length} 条相关内容`,
         results: formattedResults,
@@ -378,7 +489,8 @@ export const createVibeLearningSearchTool = (
 
 export const createGrepResourceContentTool = (
   projectId: number,
-  mainDbName: string
+  mainDbName: string,
+  options?: VibeLearningToolOptions
 ): ToolDefinition => ({
   name: "grep_resource_content",
   description:
@@ -402,6 +514,11 @@ export const createGrepResourceContentTool = (
         type: "number",
         description: "返回结果数量，默认 20，最大 100",
       },
+      resourceIds: {
+        type: "array",
+        items: { type: "number" },
+        description: "可选，限定只搜索指定的 resourceId 列表",
+      },
     },
     required: ["query"],
   },
@@ -412,12 +529,15 @@ export const createGrepResourceContentTool = (
       isRegex = false,
       ignoreCase = false,
       limit = 20,
+      resourceIds,
     } = args as {
       query: string;
       isRegex?: boolean;
       ignoreCase?: boolean;
       limit?: number;
+      resourceIds?: number[];
     };
+    const scopedResourceIds = resolveScopedResourceIds(options?.allowedResourceIds, resourceIds);
 
     try {
       const result = await grepVLResourceContent({
@@ -427,8 +547,24 @@ export const createGrepResourceContentTool = (
         isRegex,
         ignoreCase,
         limit,
+        ...(scopedResourceIds !== undefined ? { resourceIds: scopedResourceIds } : {}),
       });
-      return stringifyResult(result);
+      return stringifyResult({
+        ...result,
+        projectId,
+        results: (result.results ?? []).map(item => ({
+          ...item,
+          citation: buildVLCitationDirective({
+            resourceId: item.resourceId,
+            resourceName: item.resourceName,
+            startLine: item.lineNumber,
+            endLine: item.lineNumber,
+            startOffset: item.startOffset,
+            endOffset: item.endOffset,
+            snippet: item.preview || item.matchedText,
+          }),
+        })),
+      });
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       return stringifyResult({
@@ -442,7 +578,8 @@ export const createGrepResourceContentTool = (
 
 export const createBatchSearchProjectKnowledgeTool = (
   projectId: number,
-  mainDbName: string
+  mainDbName: string,
+  options?: VibeLearningToolOptions
 ): ToolDefinition => ({
   name: "batch_search_project_knowledge",
   description: "对多个查询角度批量搜索当前项目知识库。适合在复杂问题中并行比较不同搜索表达。",
@@ -472,15 +609,26 @@ export const createBatchSearchProjectKnowledgeTool = (
         type: "number",
         description: "每个查询返回数量，默认 5，最大 10",
       },
+      resourceIds: {
+        type: "array",
+        items: { type: "number" },
+        description: "可选，限定只搜索指定的 resourceId 列表",
+      },
     },
     required: ["queries"],
   },
   execution: LONG_RUNNING_TOOL_EXECUTION,
   executor: async args => {
-    const { queries, limitPerQuery = 5 } = args as {
+    const {
+      queries,
+      limitPerQuery = 5,
+      resourceIds,
+    } = args as {
       queries: BatchSearchQueryInput[];
       limitPerQuery?: number;
+      resourceIds?: number[];
     };
+    const scopedResourceIds = resolveScopedResourceIds(options?.allowedResourceIds, resourceIds);
     const safeQueries = Array.isArray(queries)
       ? (queries
           .map(item => {
@@ -506,22 +654,33 @@ export const createBatchSearchProjectKnowledgeTool = (
 
     const searches = await Promise.all(
       safeQueries.map(async ({ label, query }) => {
-        const results = (await searchVLContent({
-          projectId,
-          mainDbName,
-          query,
-          limit: Math.min(limitPerQuery, 10),
-        })) as SearchToolResult[];
-        return {
-          label,
-          query,
-          results: normalizeSearchResults(results || []),
-        };
+        try {
+          const results = (await searchVLContent({
+            projectId,
+            mainDbName,
+            query,
+            limit: Math.min(limitPerQuery, 10),
+            ...(scopedResourceIds !== undefined ? { resourceIds: scopedResourceIds } : {}),
+          })) as SearchToolResult[];
+          return {
+            label,
+            query,
+            results: normalizeSearchResults(results || []),
+          };
+        } catch (error) {
+          return {
+            label,
+            query,
+            results: [],
+            error: `搜索失败: ${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
       })
     );
 
     return stringifyResult({
       success: true,
+      projectId,
       searches,
     });
   },
@@ -529,7 +688,8 @@ export const createBatchSearchProjectKnowledgeTool = (
 
 export const createBatchReadSearchHitsTool = (
   projectId: number,
-  mainDbName: string
+  mainDbName: string,
+  options?: VibeLearningToolOptions
 ): ToolDefinition => ({
   name: "batch_read_search_hits",
   description:
@@ -554,50 +714,66 @@ export const createBatchReadSearchHitsTool = (
       hits: BatchReadSearchHitInput[];
     };
     const safeHits = Array.isArray(hits) ? hits : [];
+    const allowedOption =
+      options?.allowedResourceIds !== undefined
+        ? { allowedResourceIds: options.allowedResourceIds }
+        : {};
     const contexts = await Promise.all(
       safeHits.map(async hit => {
-        const contextChars = Math.max(0, Math.floor(hit.contextChars ?? 500));
-        if (typeof hit.startOffset === "number" && typeof hit.endOffset === "number") {
-          return readVLResourceRange({
-            projectId,
+        try {
+          const contextChars = Math.max(0, Math.floor(hit.contextChars ?? 500));
+          if (typeof hit.startOffset === "number" && typeof hit.endOffset === "number") {
+            return await readVLResourceRange({
+              projectId,
+              resourceId: hit.resourceId,
+              resourceName: hit.resourceName,
+              mainDbName,
+              startOffset: Math.max(0, Math.floor(hit.startOffset - contextChars)),
+              endOffset: Math.max(
+                Math.floor(hit.startOffset),
+                Math.floor(hit.endOffset + contextChars)
+              ),
+              ...allowedOption,
+            });
+          }
+
+          const contextLines = Math.max(0, Math.floor(hit.contextLines ?? 3));
+          const startLine =
+            typeof hit.chunkStartLine === "number" ? hit.chunkStartLine : hit.lineNumber;
+          const endLine = typeof hit.chunkEndLine === "number" ? hit.chunkEndLine : startLine;
+
+          if (typeof startLine === "number" && typeof endLine === "number") {
+            return await readVLResourceLines({
+              projectId,
+              resourceId: hit.resourceId,
+              resourceName: hit.resourceName,
+              mainDbName,
+              startLine: Math.max(1, Math.floor(startLine - contextLines)),
+              endLine: Math.max(Math.floor(startLine), Math.floor(endLine + contextLines)),
+              ...allowedOption,
+            });
+          }
+
+          return {
+            success: false,
             resourceId: hit.resourceId,
             resourceName: hit.resourceName,
-            mainDbName,
-            startOffset: Math.max(0, Math.floor(hit.startOffset - contextChars)),
-            endOffset: Math.max(
-              Math.floor(hit.startOffset),
-              Math.floor(hit.endOffset + contextChars)
-            ),
-          });
-        }
-
-        const contextLines = Math.max(0, Math.floor(hit.contextLines ?? 3));
-        const startLine =
-          typeof hit.chunkStartLine === "number" ? hit.chunkStartLine : hit.lineNumber;
-        const endLine = typeof hit.chunkEndLine === "number" ? hit.chunkEndLine : startLine;
-
-        if (typeof startLine === "number" && typeof endLine === "number") {
-          return readVLResourceLines({
-            projectId,
+            error: "缺少可补读的字符范围或行范围",
+          };
+        } catch (error) {
+          return {
+            success: false,
             resourceId: hit.resourceId,
             resourceName: hit.resourceName,
-            mainDbName,
-            startLine: Math.max(1, Math.floor(startLine - contextLines)),
-            endLine: Math.max(Math.floor(startLine), Math.floor(endLine + contextLines)),
-          });
+            error: `读取失败: ${error instanceof Error ? error.message : String(error)}`,
+          };
         }
-
-        return {
-          success: false,
-          resourceId: hit.resourceId,
-          resourceName: hit.resourceName,
-          error: "缺少可补读的字符范围或行范围",
-        };
       })
     );
 
     return stringifyResult({
       success: true,
+      projectId,
       contexts,
     });
   },
@@ -608,17 +784,18 @@ export default createVibeLearningSearchTool;
 /** 将项目资料的列出、搜索、定位和补读收敛为一个按 operation 分派的工具。 */
 export const createUnifiedVibeLearningTool = (
   projectId: number,
-  mainDbName: string
+  mainDbName: string,
+  options?: VibeLearningToolOptions
 ): ToolDefinition => {
   const operations = {
-    list: createListResourcesTool(projectId),
-    read: createReadResourceContentTool(projectId, mainDbName),
-    read_lines: createReadResourceLinesTool(projectId, mainDbName),
-    read_range: createReadResourceRangeTool(projectId, mainDbName),
-    search: createVibeLearningSearchTool(projectId, mainDbName),
-    grep: createGrepResourceContentTool(projectId, mainDbName),
-    batch_search: createBatchSearchProjectKnowledgeTool(projectId, mainDbName),
-    batch_read: createBatchReadSearchHitsTool(projectId, mainDbName),
+    list: createListResourcesTool(projectId, options),
+    read: createReadResourceContentTool(projectId, mainDbName, options),
+    read_lines: createReadResourceLinesTool(projectId, mainDbName, options),
+    read_range: createReadResourceRangeTool(projectId, mainDbName, options),
+    search: createVibeLearningSearchTool(projectId, mainDbName, options),
+    grep: createGrepResourceContentTool(projectId, mainDbName, options),
+    batch_search: createBatchSearchProjectKnowledgeTool(projectId, mainDbName, options),
+    batch_read: createBatchReadSearchHitsTool(projectId, mainDbName, options),
   } as const;
 
   return {
@@ -627,12 +804,12 @@ export const createUnifiedVibeLearningTool = (
     description:
       "统一查询当前 Vibe Learning 项目资料；先搜索定位，再按命中范围补读原文。operation 及对应 input 参数：" +
       "list=列出全部资源（无需参数）；" +
-      "search=语义搜索 { query, limit? }；" +
-      "grep=ripgrep 精确文本/正则搜索 { query, isRegex?, ignoreCase?, limit? }；" +
-      "read=读取资源全文 { resourceName }；" +
+      "search=语义搜索 { query, limit?, resourceIds? }；" +
+      "grep=ripgrep 精确文本/正则搜索 { query, isRegex?, ignoreCase?, limit?, resourceIds? }；" +
+      "read=读取资源全文 { resourceId 或 resourceName }；" +
       "read_lines=按行号补读 { resourceId 或 resourceName, startLine, endLine }；" +
       "read_range=按字符范围补读 { resourceId 或 resourceName, startOffset, endOffset }；" +
-      "batch_search=批量语义搜索 { queries: [{ label?, query }], limitPerQuery? }；" +
+      "batch_search=批量语义搜索 { queries: [{ label?, query }], limitPerQuery?, resourceIds? }；" +
       "batch_read=批量补读命中上下文 { hits: [{ resourceId 或 resourceName, startOffset/endOffset 或 chunkStartLine/chunkEndLine/lineNumber, contextChars?/contextLines? }] }。",
     parameters: {
       type: "object",
@@ -681,7 +858,52 @@ export const createUnifiedVibeLearningTool = (
           }),
         };
       }
-      return selected.executor(input, context);
+      const result = await selected.executor(input, {
+        toolCallId: "",
+        toolName: "vibe_learning_query",
+        source: "vibe-learning",
+        ...context,
+        databaseName: mainDbName,
+      });
+      if (!result || typeof result !== "object") return result;
+      const origin = { projectId, databaseName: mainDbName };
+      const enrich = (value: unknown): unknown => {
+        if (Array.isArray(value)) return value.map(enrich);
+        if (!value || typeof value !== "object") return value;
+        const item = value as Record<string, unknown>;
+        const enriched = { ...item };
+        for (const key of ["results", "searches", "contexts"]) {
+          if (Array.isArray(item[key])) enriched[key] = item[key].map(enrich);
+        }
+        const target = citationTargetFromResult(item, origin);
+        if (target) {
+          enriched.timeMs = target.timeMs;
+          enriched.citation = buildVLCitationDirective({ ...target, snippet: target.previewText });
+        }
+        return enriched;
+      };
+      const payload = JSON.parse(result.content) as Record<string, unknown>;
+      const failed =
+        payload.success === false ||
+        (Array.isArray(payload.contexts) &&
+          payload.contexts.some(
+            (item: unknown) =>
+              item !== null &&
+              typeof item === "object" &&
+              (item as Record<string, unknown>).success === false
+          )) ||
+        (Array.isArray(payload.searches) &&
+          payload.searches.some(
+            (item: unknown) =>
+              item !== null &&
+              typeof item === "object" &&
+              Boolean((item as Record<string, unknown>).error)
+          ));
+      return {
+        ...result,
+        ...(failed ? { metadata: { ...result.metadata, isError: true } } : {}),
+        content: JSON.stringify({ ...(enrich(payload) as Record<string, unknown>), ...origin }),
+      };
     },
   };
 };

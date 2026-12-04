@@ -6,6 +6,7 @@ import type { StageCapability } from "@embedpdf/react/stage";
 import type { EHighlightColor, Note, PdfAnnotation, PdfOriginRect } from "@/types";
 
 export const THUMBS_STAGE_TOKEN = createCapabilityToken<StageCapability>("stage-thumbs");
+export const SPLIT_STAGE_TOKEN = createCapabilityToken<StageCapability>("stage-split");
 
 export type ReaderOverlay =
   /** 点中已有区域标注 */
@@ -35,6 +36,8 @@ export interface ReaderContextValue {
   flashPin: number | null;
   /** 引用跳转闪烁 */
   flash: PageHighlight | null;
+  /** 内链跳转落地行指示（PDF 点坐标 y） */
+  landingFlash: { pageIndex: number; y: number } | null;
   snapshot: { pageIndex: number; rect: PdfOriginRect } | null;
   canAsk: boolean;
   newStyle: "highlight" | "underline";
