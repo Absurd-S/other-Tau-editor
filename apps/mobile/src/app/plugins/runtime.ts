@@ -154,6 +154,10 @@ export class MobilePluginRuntime {
         generate: (...args) => this.flashcardAdapter().generate(...args),
         generateAndSave: (...args) => this.flashcardAdapter().generateAndSave(...args),
       },
+      storageValues: {
+        pending: (...args) => this.ownAdapter().storageValues.pending(...args),
+        commit: (...args) => this.ownAdapter().storageValues.commit(...args),
+      },
       entities: {
         create: (...args) => this.ownAdapter().entities.create(...args),
         get: (...args) => this.ownAdapter().entities.get(...args),

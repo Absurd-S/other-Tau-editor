@@ -4,6 +4,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import PluginKvTable from "../tables/plugin-kv";
 import MAIN_SCHEMA_SQL from "../../../../../../packages/db-schema/schema/main.sql?raw";
 import PluginRecordTable from "../tables/plugin-records";
+import {
+  readPluginStorageValues,
+  commitPluginStorageValues,
+} from "@tau/database-replication/main/plugin-storage-values";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 
 const scope = { databaseName: ":memory:", pluginId: "tau.questions", collection: "groups" };
 const indexes = { sortIndex: "number", isDefault: "boolean" } as const;
@@ -20,6 +25,87 @@ describe("PluginRecordTable", () => {
     db.exec(MAIN_SCHEMA_SQL);
   });
   afterEach(() => db.close());
+
+  it.each(["UTF-8", "UTF-16le", "UTF-16be"])(
+    "声明迁移按原行见证整页回滚，重试保留原文本与未知列且不能跨插件接纳：%s",
+    encoding => {
+      db.close();
+      db = new Database(":memory:");
+      db.pragma(`encoding='${encoding}'`);
+      db.exec(MAIN_SCHEMA_SQL);
+      db.exec("ALTER TABLE plugin_records ADD COLUMN vendor_old BLOB");
+      const a = insert({ oldOwner: "7" }),
+        b = insert({ oldOwner: "8" });
+      db.prepare("UPDATE plugin_records SET vendor_old=? WHERE id=?").run(
+        Buffer.from([0, 255, 128]),
+        a.id
+      );
+      const storageScope = { type: "record" as const, name: scope.collection };
+      const before = db.prepare("SELECT * FROM plugin_records ORDER BY id").all();
+      const candidates = readPluginStorageValues(db, "library", scope.pluginId, storageScope, 1);
+      const updates = candidates.map(original => ({
+        original,
+        migrated: { value: { customOwner: JSON.parse(original.raw).oldOwner } },
+      }));
+      const declaration = {
+        version: 1,
+        references: [{ path: ["customOwner"], kind: "card" as const }],
+      };
+      db.exec(
+        `CREATE TEMP TRIGGER fail_plugin_migration BEFORE UPDATE ON plugin_records WHEN NEW.id='${b.id}' BEGIN SELECT RAISE(ABORT,'migration failed'); END`
+      );
+      expect(() =>
+        commitPluginStorageValues(db, "library", scope.pluginId, storageScope, declaration, updates)
+      ).toThrow("migration failed");
+      expect(db.prepare("SELECT * FROM plugin_records ORDER BY id").all()).toEqual(before);
+      expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(0);
+      db.exec("DROP TRIGGER fail_plugin_migration");
+      expect(() =>
+        commitPluginStorageValues(db, "library", "other", storageScope, declaration, updates)
+      ).toThrow("不属于当前范围");
+      db.prepare("UPDATE plugin_records SET update_time=update_time+1 WHERE id=?").run(a.id);
+      expect(() =>
+        commitPluginStorageValues(db, "library", scope.pluginId, storageScope, declaration, updates)
+      ).toThrow("旧值已变化");
+      const fresh = readPluginStorageValues(db, "library", scope.pluginId, storageScope, 1);
+      commitPluginStorageValues(
+        db,
+        "library",
+        scope.pluginId,
+        storageScope,
+        declaration,
+        fresh.map(original => ({
+          original,
+          migrated: { value: { customOwner: JSON.parse(original.raw).oldOwner } },
+        }))
+      );
+      expect(readPluginStorageValues(db, "library", scope.pluginId, storageScope, 1)).toEqual([]);
+      expect(
+        db
+          .prepare("SELECT json_extract(data,'$.customOwner') FROM plugin_records ORDER BY id")
+          .pluck()
+          .all()
+      ).toEqual(["7", "8"]);
+      expect(
+        db.prepare("SELECT vendor_old FROM plugin_records WHERE id=?").pluck().get(a.id)
+      ).toEqual(Buffer.from([0, 255, 128]));
+      const originals = new RecoveryRowStore(db, "library", new Set(["plugin_records"]));
+      const packets = db.prepare("SELECT id FROM recovery_records").pluck().all() as string[];
+      expect(
+        packets
+          .map(id => {
+            const packet = originals.read(id),
+              value =
+                packet.values[packet.header.columns.findIndex(column => column.name === "data")];
+            if (value?.type !== "text") throw new Error("原行缺少文本");
+            return new TextDecoder(packet.header.encoding.toLowerCase(), { fatal: true }).decode(
+              value.bytes
+            );
+          })
+          .sort()
+      ).toEqual(fresh.map(row => row.raw).sort());
+    }
+  );
 
   it("按插件与集合隔离；修改与删除校验 revision", () => {
     const record = insert({ title: "默认", sortIndex: 1, isDefault: true });
@@ -44,7 +130,21 @@ describe("PluginRecordTable", () => {
     expect(() =>
       PluginRecordTable.remove(db, { ...scope, id: record.id, expectedRevision: record.revision })
     ).toThrow("PLUGIN_CONFLICT:");
-    PluginRecordTable.remove(db, { ...scope, id: record.id, expectedRevision: updated.revision });
+    db.prepare("UPDATE plugin_records SET data=? WHERE id=?").run('{"sortIndex":3}', record.id);
+    expect(() =>
+      PluginRecordTable.update(db, {
+        ...scope,
+        id: record.id,
+        data: { sortIndex: 4 },
+        expectedRevision: updated.revision,
+        indexes,
+      })
+    ).toThrow("PLUGIN_CONFLICT:");
+    expect(() =>
+      PluginRecordTable.remove(db, { ...scope, id: record.id, expectedRevision: updated.revision })
+    ).toThrow("PLUGIN_CONFLICT:");
+    const received = PluginRecordTable.get(db, { ...scope, id: record.id })!;
+    PluginRecordTable.remove(db, { ...scope, id: record.id, expectedRevision: received.revision });
     expect(PluginRecordTable.get(db, { ...scope, id: record.id })).toBeNull();
     // 不进「最近删除」
     expect(db.prepare("SELECT COUNT(*) AS n FROM plugin_operations").get()).toEqual({ n: 0 });

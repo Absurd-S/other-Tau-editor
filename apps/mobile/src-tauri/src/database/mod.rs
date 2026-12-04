@@ -76,6 +76,7 @@ mod plugin_links;
 pub(crate) mod plugin_own_data;
 mod plugin_own_query;
 mod plugin_records;
+mod plugin_storage;
 pub use plugin_own_data::*;
 mod plugin_create_receipts;
 mod plugin_directories;

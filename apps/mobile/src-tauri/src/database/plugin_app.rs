@@ -636,12 +636,13 @@ fn handle_refs(
         Some("describe") => {
             let kinds = readable(request)?;
             let values = read_refs(&request["refs"])?;
-            values
+            let tx = conn.transaction().map_err(|error| error.to_string())?;
+            let result = values
                 .iter()
                 .map(|reference| {
                     Ok(
                         match access(
-                            conn,
+                            &tx,
                             plugin,
                             reference,
                             kinds.contains(&reference.kind),
@@ -651,13 +652,26 @@ fn handle_refs(
                             RefAccess::Denied => json!({"status":"denied"}),
                             RefAccess::Missing => json!({"status":"missing"}),
                             RefAccess::Allowed(located) => {
-                                json!({"status":"ok","title":located.title})
+                                let mut item = json!({"status":"ok","title":located.title});
+                                let tables: std::collections::BTreeMap<String, String> = serde_json::from_str(include_str!("../../../../../packages/db-schema/content-entity-tables.json")).map_err(|error| error.to_string())?;
+                                let kind = match reference.kind.as_str() {
+                                    "document" => "project-item", "diary" => "diary-moment", kind => kind,
+                                };
+                                if tables.contains_key(kind) {
+                                    if let Some(id) = numeric_id(&reference.id) {
+                                        if let Some(target) = super::content_contracts::entity_reference(&tx, kind, id, located.created_at)? {
+                                            item["identity"] = json!(format!("tau-object:{}", json!([target["sourceId"],target["kind"],target["entityId"]])));
+                                        }
+                                    }
+                                }
+                                item
                             }
                         },
                     )
                 })
-                .collect::<Result<Vec<_>, String>>()
-                .map(|values| json!(values))
+                .collect::<Result<Vec<_>, String>>()?;
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(json!(result))
         }
         Some("resolve") => {
             let reference: EntityRef =
@@ -961,7 +975,7 @@ mod tests {
         );
         assert_eq!(
             describe(&mut conn, "alpha", refs.clone(), json!([]))[0],
-            json!({"status":"ok","title":"私有日记"})
+            stored_description(&conn, "diary-moment", 1, "私有日记")
         );
         assert_eq!(
             describe(&mut conn, "beta", refs.clone(), json!([]))[0]["status"],
@@ -1046,6 +1060,11 @@ mod tests {
         .unwrap()
     }
 
+    fn stored_description(conn: &Connection, kind: &str, id: i64, title: &str) -> Value {
+        let (source, entity): (String,String) = conn.query_row("SELECT l.source_id,e.entity_id FROM library_identity l JOIN entity_identities e WHERE l.id=1 AND e.entity_kind=?1 AND e.local_id=?2 AND e.retired_at IS NULL",params![kind,id],|row|Ok((row.get(0)?,row.get(1)?))).unwrap();
+        json!({"status":"ok","title":title,"identity":format!("tau-object:{}",json!([source,kind,entity]))})
+    }
+
     #[test]
     fn descriptions_are_scoped_and_do_not_reveal_unselected_missing_content() {
         let mut conn = database();
@@ -1063,10 +1082,14 @@ mod tests {
             &HolidayDays::new(),
         )
         .unwrap();
+        let first = describe(&mut conn, "alpha", refs.clone(), json!([]));
         assert_eq!(
-            describe(&mut conn, "alpha", refs.clone(), json!([])),
-            json!([{"status":"ok","title":"卡片1"},{"status":"denied"}])
+            first,
+            json!([stored_description(&conn,"card",1,"卡片1"),{"status":"denied"}])
         );
+        let changes = conn.total_changes();
+        assert_eq!(describe(&mut conn, "alpha", refs.clone(), json!([])), first);
+        assert_eq!(conn.total_changes(), changes);
         assert_eq!(
             describe(&mut conn, "beta", refs.clone(), json!([]))[0]["status"],
             "denied"
@@ -1395,7 +1418,7 @@ mod tests {
         assert_eq!(
             results,
             json!([
-                {"status":"ok","title":"卡片1"},
+                stored_description(&conn,"card",1,"卡片1"),
                 {"status":"missing"},
                 {"status":"missing"},
                 {"status":"missing"}

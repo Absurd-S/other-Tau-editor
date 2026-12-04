@@ -1,5 +1,31 @@
-import { assertContentResourceSpecs, type ContentResourceSpec } from "./content-resources";
-import { readObject } from "./replication";
+import {
+  assertContentResourceSpecs,
+  contentResourceSlots,
+  type ContentResourceSpec,
+} from "./content-resources";
+import { mapJsonPath, readObject } from "./replication";
+import type { DataJson } from "./content-contracts";
+
+export interface PluginStoredValue {
+  /** 不透明的迁移项标识；当前值与已有恢复快照共用回调。 */
+  readonly id: string;
+  readonly key?: string;
+  readonly raw: string;
+  readonly version: number;
+  readonly revision: string;
+}
+export interface PluginMigratedValue {
+  readonly value: Readonly<Record<string, DataJson>>;
+  readonly key?: string;
+}
+export interface PluginStorageScope {
+  readonly type: "entity" | "record";
+  readonly name: string;
+}
+export interface PluginStorageUpdate {
+  readonly original: PluginStoredValue;
+  readonly migrated: PluginMigratedValue;
+}
 
 export const PLUGIN_REFERENCE_TABLES = Object.freeze({
   card: "cards",
@@ -14,7 +40,7 @@ export const PLUGIN_REFERENCE_TABLES = Object.freeze({
   record: "plugin_records",
   content: "contents",
   todo: "todo_item",
-  event: "calendar_event",
+  event: "calendar_event_records",
   "todo-list": "todo_group",
   calendar: "calendar",
   excerpt: "excerpt",
@@ -189,4 +215,47 @@ export function projectPluginStoredAddress(address: PluginStoredAddress, id: unk
   if (typeof id !== "string" && typeof id !== "number") throw new Error("插件持久引用尚未物化");
   const value = address.number ? Number(id) : `${address.prefix}${id}${address.suffix}`;
   return address.kind ? { ...address.extra, kind: address.kind, id: value } : value;
+}
+
+export function validatePluginStorageValue(
+  value: unknown,
+  input: PluginStorageDeclaration | undefined
+): void {
+  const declaration = readPluginStorageDeclaration(input);
+  for (const rule of declaration.references ?? [])
+    mapJsonPath(value, rule.path, reference => {
+      parsePluginStoredAddress(reference, rule.kind);
+      return reference;
+    });
+  for (const slot of contentResourceSlots(value, declaration.resources))
+    for (const field of [slot.field, ...(slot.spec.preview ? [slot.spec.preview] : [])]) {
+      const reference = slot.owner[field];
+      if (reference !== undefined && reference !== null && typeof reference !== "string")
+        throw new Error("插件声明资源必须是地址文本");
+    }
+}
+
+export async function preparePluginStorageValue<T>(
+  value: T,
+  input: PluginStorageDeclaration | undefined,
+  prepare: (reference: string) => Promise<string>
+): Promise<T> {
+  const declaration = readPluginStorageDeclaration(input),
+    result = structuredClone(value);
+  validatePluginStorageValue(result, declaration);
+  const mapped = new Map<string, string>();
+  for (const slot of contentResourceSlots(result, declaration.resources)) {
+    for (const field of [slot.field, ...(slot.spec.preview ? [slot.spec.preview] : [])]) {
+      const reference = slot.owner[field];
+      if (reference === undefined || reference === null || reference === "") continue;
+      if (typeof reference !== "string") throw new Error("插件声明资源必须是地址文本");
+      let next = mapped.get(reference);
+      if (next === undefined) {
+        next = await prepare(reference);
+        mapped.set(reference, next);
+      }
+      slot.owner[field] = next;
+    }
+  }
+  return result;
 }

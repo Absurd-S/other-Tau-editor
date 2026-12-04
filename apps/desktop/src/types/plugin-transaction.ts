@@ -2,6 +2,7 @@
 import type { PluginEntityRef, PluginRecordData } from "@tau/plugins";
 import type { PluginIndexes } from "@tau/plugins/query";
 import type { PluginEntityCreate, PluginEntityPatch } from "./plugin-entities";
+import type { PluginStorageDeclaration } from "@tau/db-schema/plugin-storage";
 
 export type PluginTransactionCommitOp =
   | { op: "entity.create"; id: number; input: PluginEntityCreate }
@@ -11,6 +12,7 @@ export type PluginTransactionCommitOp =
       patch: PluginEntityPatch;
       expectedRevision?: string;
       indexes: Record<string, PluginIndexes>;
+      storage?: Record<string, PluginStorageDeclaration>;
     }
   | { op: "entity.delete"; id: number; expectedRevision?: string }
   | {
@@ -18,6 +20,7 @@ export type PluginTransactionCommitOp =
       collection: string;
       id: string;
       data: PluginRecordData;
+      storage?: PluginStorageDeclaration;
       indexes: PluginIndexes;
     }
   | {
@@ -25,6 +28,7 @@ export type PluginTransactionCommitOp =
       collection: string;
       id: string;
       data: PluginRecordData;
+      storage?: PluginStorageDeclaration;
       expectedRevision?: string;
       indexes: PluginIndexes;
     }

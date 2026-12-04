@@ -1,6 +1,7 @@
 /** 插件记录（context.records）的 IPC 契约，主进程与渲染端共用。 */
 import type { PluginIndexes, PluginQueryCondition, PluginQueryOrder } from "@tau/plugins/query";
 import type { PluginEntityScope } from "./plugin-entities";
+import type { PluginStorageDeclaration } from "@tau/db-schema/plugin-storage";
 
 export interface PluginRecordScope extends PluginEntityScope {
   collection: string;
@@ -16,6 +17,7 @@ export interface PluginRecordRow {
 }
 
 export interface PluginRecordInsert extends PluginRecordScope {
+  storage?: PluginStorageDeclaration;
   /** PluginHost 生成的 ID */
   id: string;
   data: Record<string, unknown>;

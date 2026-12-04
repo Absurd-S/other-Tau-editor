@@ -1,3 +1,4 @@
+import type { PluginStorageDeclaration } from "@tau/db-schema/plugin-storage";
 import type { PluginIndexes, PluginQueryCondition } from "@tau/plugins/query";
 import { invoke } from "@/electron";
 import type { PluginRecordPage, PluginRecordQuery, PluginRecordRow } from "@/types/plugin-records";
@@ -9,9 +10,18 @@ export const insertPluginRecord = (
   collection: string,
   id: string,
   data: Record<string, unknown>,
-  indexes: PluginIndexes
+  indexes: PluginIndexes,
+  storage?: PluginStorageDeclaration
 ): Promise<PluginRecordRow> =>
-  invoke("plugin-records:insert", { databaseName, pluginId, collection, id, data, indexes });
+  invoke("plugin-records:insert", {
+    databaseName,
+    pluginId,
+    collection,
+    id,
+    data,
+    indexes,
+    storage,
+  });
 
 export const getPluginRecord = (
   databaseName: string,
@@ -43,7 +53,8 @@ export const updatePluginRecord = (
   id: string,
   data: Record<string, unknown>,
   expectedRevision: string,
-  indexes: PluginIndexes
+  indexes: PluginIndexes,
+  storage?: PluginStorageDeclaration
 ): Promise<PluginRecordRow> =>
   invoke("plugin-records:update", {
     databaseName,
@@ -53,6 +64,7 @@ export const updatePluginRecord = (
     data,
     expectedRevision,
     indexes,
+    storage,
   });
 
 export const deletePluginRecord = (

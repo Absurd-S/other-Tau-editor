@@ -1,3 +1,4 @@
+import { readPluginStorageDeclaration } from "@tau/db-schema/plugin-storage";
 import type { PluginContext, PluginOwnEntity } from "@tau/plugins";
 import type { EntitiesAdapter } from "@tau/plugins/host";
 import {
@@ -70,6 +71,7 @@ export function createDesktopEntities(databaseName: string): EntitiesAdapter {
     async create(context, { content, ...input }, indexes) {
       const request = {
         ...input,
+        ...(input.storage ? { storage: readPluginStorageDeclaration(input.storage) } : {}),
         indexes,
         ...(content ? { content: toContentSource(content) } : {}),
       };
@@ -128,7 +130,7 @@ export function createDesktopEntities(databaseName: string): EntitiesAdapter {
         })),
       }));
     },
-    async update(context, id, patch, expectedRevision, indexes) {
+    async update(context, id, patch, expectedRevision, indexes, storage) {
       const numeric = numericId(id);
       if (!numeric) throw new Error("内容不存在");
       return toEntity(
@@ -139,7 +141,8 @@ export function createDesktopEntities(databaseName: string): EntitiesAdapter {
             numeric,
             patch,
             expectedRevision,
-            indexes
+            indexes,
+            storage
           )
         )
       );

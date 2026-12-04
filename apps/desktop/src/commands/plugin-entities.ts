@@ -1,3 +1,4 @@
+import type { PluginStorageDeclaration } from "@tau/db-schema/plugin-storage";
 import type { PluginIndexes } from "@tau/plugins/query";
 import { invoke } from "@/electron";
 import type {
@@ -52,7 +53,8 @@ export const updatePluginEntity = (
   id: number,
   patch: PluginEntityPatch,
   expectedRevision: string,
-  indexes: Record<string, PluginIndexes>
+  indexes: Record<string, PluginIndexes>,
+  storage?: Record<string, PluginStorageDeclaration>
 ): Promise<PluginEntityRecord> =>
   invoke("plugin-entities:update", {
     databaseName,
@@ -61,6 +63,7 @@ export const updatePluginEntity = (
     patch,
     expectedRevision,
     indexes,
+    storage,
   });
 
 /** 宿主按 ID 读取任意插件的实体（检索结果打开、通用只读页） */

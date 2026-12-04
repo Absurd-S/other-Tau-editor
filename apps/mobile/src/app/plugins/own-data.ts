@@ -1,3 +1,9 @@
+import {
+  readPluginStorageDeclaration,
+  preparePluginStorageValue,
+  type PluginStorageDeclaration,
+} from "@tau/db-schema/plugin-storage";
+import type { PluginStorageValuesAdapter } from "@tau/plugins/host";
 import { invoke } from "@tauri-apps/api/core";
 import { createElement } from "react";
 import {
@@ -113,6 +119,47 @@ export function createMobileOwnData(
     if (write) changed();
     return result;
   };
+  const prepareValue = <T>(
+    context: PluginContext,
+    value: T,
+    storage: PluginStorageDeclaration | undefined
+  ) =>
+    preparePluginStorageValue(value, storage, async reference => {
+      check(context);
+      const result = await invoke<string>("plugin_library_resource", {
+        database,
+        token,
+        pluginId: context.pluginId,
+        reference,
+      });
+      check(context);
+      return result;
+    });
+  const storageValues: PluginStorageValuesAdapter = {
+    async pending(context, scope, version) {
+      await ready(context);
+      return raw(context, "plugin_own_read", { method: "storage.pending", scope, version });
+    },
+    async commit(context, scope, declaration, updates) {
+      await ready(context);
+      const prepared = [];
+      for (const update of updates)
+        prepared.push({
+          ...update,
+          migrated: {
+            ...update.migrated,
+            value: await prepareValue(context, update.migrated.value, declaration),
+          },
+        });
+      await raw(context, "plugin_own_write", {
+        method: "storage.commit",
+        scope,
+        declaration,
+        updates: prepared,
+      });
+      changed();
+    },
+  };
   const withReadable = async (
     context: PluginContext,
     op: Extract<PluginTransactionOp, { op: "link.add" }>
@@ -125,9 +172,21 @@ export function createMobileOwnData(
     async create(context, input, indexes) {
       const id = await reserve(context);
       const content = await data.prepareContent(context, input.content);
+      const meta = await prepareValue(context, input.meta, input.storage);
       return call(
         context,
-        { method: "entity.create", id, input: { ...input, content: undefined }, indexes, content },
+        {
+          method: "entity.create",
+          id,
+          input: {
+            ...input,
+            storage: input.storage && readPluginStorageDeclaration(input.storage),
+            meta,
+            content: undefined,
+          },
+          indexes,
+          content,
+        },
         true
       );
     },
@@ -136,8 +195,35 @@ export function createMobileOwnData(
     query: (context, query) => call(context, { method: "entity.query", query }),
     count: (context, filter) => call(context, { method: "entity.count", filter }),
     backlinks: (context, id) => call(context, { method: "entity.backlinks", id }),
-    update: (context, id, patch, expectedRevision, indexes) =>
-      call(context, { method: "entity.update", id, patch, expectedRevision, indexes }, true),
+    async update(context, id, patch, expectedRevision, indexes, storage) {
+      if (patch.meta === undefined)
+        return call(
+          context,
+          { method: "entity.update", id, patch, expectedRevision, indexes, storage },
+          true
+        );
+      const current = await call<import("@tau/plugins").PluginOwnEntity | null>(context, {
+        method: "entity.get",
+        id,
+      });
+      if (!current) throw new Error("内容不存在");
+      const meta =
+        patch.meta === undefined
+          ? undefined
+          : await prepareValue(context, patch.meta, storage?.[current.kind]);
+      return call(
+        context,
+        {
+          method: "entity.update",
+          id,
+          patch: { ...patch, ...(meta === undefined ? {} : { meta }) },
+          expectedRevision,
+          indexes,
+          storage,
+        },
+        true
+      );
+    },
     delete: async (context, id, expectedRevision) => {
       await call(context, { method: "entity.delete", id, expectedRevision }, true);
     },
@@ -172,19 +258,34 @@ export function createMobileOwnData(
     },
   };
   const records: RecordsAdapter = {
-    insert: (context, collection, record, indexes) =>
-      call(context, { method: "record.insert", collection, ...record, indexes }, true),
+    async insert(context, collection, record, indexes) {
+      const data = await prepareValue(context, record.data, record.storage);
+      return call(
+        context,
+        {
+          method: "record.insert",
+          collection,
+          ...record,
+          data,
+          storage: record.storage && readPluginStorageDeclaration(record.storage),
+          indexes,
+        },
+        true
+      );
+    },
     get: (context, collection, id) => call(context, { method: "record.get", collection, id }),
     query: (context, collection, query) =>
       call(context, { method: "record.query", collection, query }),
     count: (context, collection, where) =>
       call(context, { method: "record.count", collection, where }),
-    update: (context, collection, id, record, expectedRevision, indexes) =>
-      call(
+    async update(context, collection, id, record, expectedRevision, indexes, storage) {
+      const data = await prepareValue(context, record, storage);
+      return call(
         context,
-        { method: "record.update", collection, id, data: record, expectedRevision, indexes },
+        { method: "record.update", collection, id, data, expectedRevision, indexes, storage },
         true
-      ),
+      );
+    },
     delete: async (context, collection, id, expectedRevision) => {
       await call(context, { method: "record.delete", collection, id, expectedRevision }, true);
     },
@@ -214,11 +315,45 @@ export function createMobileOwnData(
     async commit(context, ops) {
       await ready(context);
       const prepared = [];
+      const createdKinds = new Map(
+        ops.flatMap(op => (op.op === "entity.create" ? [[op.id, op.input.kind] as const] : []))
+      );
       for (const op of ops) {
         check(context);
         if (op.op === "entity.create") {
           const content = await data.prepareContent(context, op.input.content);
-          prepared.push({ ...op, input: { ...op.input, content: undefined }, content });
+          const meta = await prepareValue(context, op.input.meta, op.input.storage);
+          prepared.push({
+            ...op,
+            input: {
+              ...op.input,
+              storage: op.input.storage && readPluginStorageDeclaration(op.input.storage),
+              meta,
+              content: undefined,
+            },
+            content,
+          });
+        } else if (op.op === "entity.update" && op.patch.meta !== undefined) {
+          const kind =
+            createdKinds.get(op.id) ??
+            (
+              await call<import("@tau/plugins").PluginOwnEntity | null>(context, {
+                method: "entity.get",
+                id: op.id,
+              })
+            )?.kind;
+          if (!kind) throw new Error("事务修改的插件内容不存在");
+          const meta = await prepareValue(context, op.patch.meta, op.storage?.[kind]);
+          prepared.push({ ...op, patch: { ...op.patch, meta } });
+        } else if (op.op === "record.insert" || op.op === "record.update") {
+          const data = await prepareValue(context, op.data, op.storage);
+          prepared.push({
+            ...op,
+            data,
+            ...(op.op === "record.insert" && op.storage
+              ? { storage: readPluginStorageDeclaration(op.storage) }
+              : {}),
+          });
         } else prepared.push(op);
       }
       const authorized = [];
@@ -231,6 +366,7 @@ export function createMobileOwnData(
   };
   return {
     entities,
+    storageValues,
     records,
     links,
     transaction,

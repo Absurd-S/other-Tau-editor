@@ -234,3 +234,63 @@ export function pluginValueReplicaCodec(
     },
   };
 }
+
+/** SDK 固定的 {kind,id,出生} 目标与插件 JSON 槽复用同一引用转换。 */
+export function pluginTargetReplicaCodec(
+  columns: readonly [string, string, string]
+): ReplicaValueCodec {
+  const codec = pluginValueReplicaCodec(["target", "storage", "birth"], 0, 1);
+  const rules = canonicalJson(
+    readPluginStorageDeclaration({ references: [{ path: ["target"], kind: "entity" }] })
+  );
+  const wrap = (values: readonly SqlValue[]) => {
+    if (values.length !== 3) throw new Error("插件目标列数无效");
+    if (values[1]?.kind === "null" && values[2]?.kind === "null") return values;
+    const [kind, id, birth] = values;
+    if (kind?.kind !== "text" || id?.kind !== "text" || birth?.kind !== "integer")
+      throw new Error("插件目标及出生必须完整");
+    const target = { kind: kind.value, id: id.value },
+      address = parsePluginStoredAddress(target, "entity");
+    if (
+      !address ||
+      (address.createdAt !== undefined && BigInt(address.createdAt) !== BigInt(birth.value))
+    )
+      throw new Error("插件目标地址与出生不符");
+    return [sqlValue(canonicalJson({ target })), sqlValue(rules), birth];
+  };
+  return {
+    ...codec,
+    prepareSql: values => codec.prepareSql!(wrap(values)),
+    normalizeSql: values => codec.normalizeSql!(wrap(values)),
+    projectSql(values) {
+      const [payload, , birth] = codec.projectSql!(values);
+      if (payload?.kind !== "text" || birth?.kind !== "integer")
+        throw new Error("插件目标投影无效");
+      const target = readObject(readObject(readReplicaJson(payload.value)).target);
+      if (typeof target.kind !== "string" || typeof target.id !== "string")
+        throw new Error("插件目标投影地址无效");
+      return [sqlValue(target.kind), sqlValue(target.id), birth];
+    },
+    rowValidation: {
+      reads: [...new Set(Object.values(PLUGIN_REFERENCE_TABLES))],
+      cacheable: true,
+      validate(row, read) {
+        const values = columns.map(column => row[column]);
+        wrap(values);
+        const [kind, id, birth] = values;
+        if (kind?.kind !== "text" || id?.kind !== "text") throw new Error("插件目标校验地址缺失");
+        const address = parsePluginStoredAddress({ kind: kind.value, id: id.value }, "entity")!;
+        const key = [
+          sqlValue(
+            ["chat_session", "plugin_records"].includes(address.table)
+              ? address.id
+              : BigInt(address.id)
+          ),
+        ];
+        const target = read(address.table, key);
+        if (target && canonicalJson(target.create_time) !== canonicalJson(birth))
+          throw new Error("插件目标出生证明与目标不符");
+      },
+    },
+  };
+}

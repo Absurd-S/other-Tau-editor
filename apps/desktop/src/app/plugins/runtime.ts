@@ -59,6 +59,7 @@ import {
   type AppAdapter,
   type EntitiesAdapter,
   type RecordsAdapter,
+  type PluginStorageValuesAdapter,
   type LinksAdapter,
   type TransactionAdapter,
   type EventsAdapter,
@@ -233,6 +234,7 @@ export class DesktopPluginRuntime {
       app?: AppAdapter;
       entities?: EntitiesAdapter;
       records?: RecordsAdapter;
+      storageValues?: PluginStorageValuesAdapter;
       links?: LinksAdapter;
       transaction?: TransactionAdapter;
       /** 用户对某个对象运行插件动作时，把它登记为插件选择过的引用（同 pick） */
@@ -309,6 +311,7 @@ export class DesktopPluginRuntime {
         registerKind: (context, definition) => this.registerEntityKind(context, definition),
       },
       records: options.records,
+      storageValues: options.storageValues,
       links: options.links,
       transaction: options.transaction,
       chat: desktopPluginChat,

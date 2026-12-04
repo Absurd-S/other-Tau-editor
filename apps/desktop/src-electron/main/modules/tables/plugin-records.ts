@@ -1,3 +1,11 @@
+import { canonicalJson } from "@tau/db-schema/replication";
+import { readPluginStorageDeclaration } from "@tau/db-schema/plugin-storage";
+import {
+  assertPluginStorageVersion,
+  pluginStorageRevision,
+} from "@tau/database-replication/main/plugin-storage-values";
+import { asynchronousDatabaseCommand } from "../database-command";
+import { preparePluginStoragePayload } from "./plugin-storage";
 import Database from "better-sqlite3";
 import { basename } from "node:path";
 import { assertIndexedValues } from "@tau/plugins/query";
@@ -21,7 +29,7 @@ const CONFLICT_PREFIX = "PLUGIN_CONFLICT:";
 /** 旧版本可能留下孤儿标记的插件表 */
 const ORPHAN_TABLES = ["plugin_entities", "plugin_records"] as const;
 
-const COLUMNS = "r.id, r.collection, r.data, r.create_time, r.update_time";
+const COLUMNS = "r.id, r.collection, r.data, r.create_time, r.update_time, r.storage_contract";
 const FROM = "plugin_records r";
 const QUERY_SOURCE: QuerySource = {
   json: "r.data",
@@ -35,6 +43,7 @@ interface Row {
   data: string;
   create_time: number;
   update_time: number;
+  storage_contract: string | null;
 }
 
 function toRecord(row: Row): PluginRecordRow {
@@ -51,7 +60,7 @@ function toRecord(row: Row): PluginRecordRow {
     data,
     createdAt: row.create_time,
     updatedAt: row.update_time,
-    revision: String(row.update_time),
+    revision: pluginStorageRevision(String(row.update_time), canonicalJson(data)),
   };
 }
 
@@ -70,11 +79,21 @@ export function adoptPluginData(db: Database.Database, pluginId: string) {
 export default class PluginRecordTable {
   static getListenEvents() {
     return {
-      "plugin-records:insert": this.insert.bind(this),
+      "plugin-records:insert": asynchronousDatabaseCommand(
+        async (db: Database.Database, request: PluginRecordInsert) => {
+          const data = await preparePluginStoragePayload(db, request.data, request.storage);
+          return this.insert(db, { ...request, data });
+        }
+      ),
       "plugin-records:get": this.get.bind(this),
       "plugin-records:query": this.query.bind(this),
       "plugin-records:count": this.count.bind(this),
-      "plugin-records:update": this.update.bind(this),
+      "plugin-records:update": asynchronousDatabaseCommand(
+        async (db: Database.Database, request: PluginRecordUpdate) => {
+          const data = await preparePluginStoragePayload(db, request.data, request.storage);
+          return this.update(db, { ...request, data });
+        }
+      ),
       "plugin-records:delete": this.remove.bind(this),
     };
   }
@@ -125,10 +144,20 @@ export default class PluginRecordTable {
     writeAsPlugin(request.pluginId, () =>
       db
         .prepare(
-          `INSERT INTO plugin_records (id, plugin_id, collection, data, create_time, update_time)
-           VALUES (?, ?, ?, ?, ?, ?)`
+          `INSERT INTO plugin_records (id, plugin_id, collection, data, create_time, update_time, storage_contract)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
         )
-        .run(request.id, request.pluginId, request.collection, data, now, now)
+        .run(
+          request.id,
+          request.pluginId,
+          request.collection,
+          data,
+          now,
+          now,
+          request.storage === undefined
+            ? null
+            : canonicalJson(readPluginStorageDeclaration(request.storage))
+        )
     );
     return toRecord(this.row(db, request, request.id) as Row);
   }
@@ -179,14 +208,20 @@ export default class PluginRecordTable {
         if (!current) throw new Error("记录不存在");
         if (
           request.expectedRevision !== undefined &&
-          String(current.update_time) !== request.expectedRevision
+          toRecord(current).revision !== request.expectedRevision
         )
           throw new Error(`${CONFLICT_PREFIX}数据已被修改，请重新读取后再试`);
+        assertPluginStorageVersion(current.storage_contract, request.storage);
         // 同一毫秒内连续修改也要换出新的 revision
         const now = Math.max(Date.now(), current.update_time + 1);
-        db.prepare("UPDATE plugin_records SET data = ?, update_time = ? WHERE id = ?").run(
+        db.prepare(
+          "UPDATE plugin_records SET data = ?, update_time = ?, storage_contract = COALESCE(?,storage_contract) WHERE id = ?"
+        ).run(
           data,
           now,
+          request.storage === undefined
+            ? null
+            : canonicalJson(readPluginStorageDeclaration(request.storage)),
           request.id
         );
         return toRecord(this.row(db, request, request.id) as Row);
@@ -205,7 +240,7 @@ export default class PluginRecordTable {
         if (!current) throw new Error("记录不存在");
         if (
           request.expectedRevision !== undefined &&
-          String(current.update_time) !== request.expectedRevision
+          toRecord(current).revision !== request.expectedRevision
         )
           throw new Error(`${CONFLICT_PREFIX}数据已被修改，请重新读取后再试`);
         db.prepare("DELETE FROM plugin_records WHERE id = ?").run(request.id);

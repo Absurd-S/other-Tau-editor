@@ -81,7 +81,7 @@ fn record(row: &Row<'_>) -> rusqlite::Result<Value> {
         "data":data,
         "createdAt":row.get::<_,i64>(3)?,
         "updatedAt":updated,
-        "revision":updated.to_string()
+        "revision":super::plugin_storage::revision(&[&updated.to_string(),&super::recovery_rows::canonical_json(&data)])
     }))
 }
 
@@ -216,7 +216,11 @@ pub(super) fn write(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Resu
                 return Err("PLUGIN_CONFLICT: 记录 ID 已存在".into());
             }
             let now = now_millis();
-            tx.execute("INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time) VALUES(?1,?2,?3,?4,?5,?5)", params![id,plugin,collection,data,now]).map_err(|error| error.to_string())?;
+            let storage = request
+                .get("storage")
+                .map(super::plugin_storage::declaration)
+                .transpose()?;
+            tx.execute("INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time,storage_contract) VALUES(?1,?2,?3,?4,?5,?5,?6)", params![id,plugin,collection,data,now,storage]).map_err(|error| error.to_string())?;
             super::plugin_own_data::event(tx, plugin, "record", "created", id, collection)?;
             get(tx, plugin, collection, id)?.ok_or_else(|| "记录创建失败".into())
         }
@@ -225,12 +229,24 @@ pub(super) fn write(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Resu
             let data = serialize_object(&request["data"], &indexes, 64 * 1024)?;
             let current = get(tx, plugin, collection, id)?.ok_or("记录不存在")?;
             revision(&current, request)?;
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT storage_contract FROM plugin_records WHERE id=?1 AND plugin_id=?2",
+                    params![id, plugin],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            super::plugin_storage::assert_version(stored.as_deref(), request.get("storage"))?;
+            let storage = request
+                .get("storage")
+                .map(super::plugin_storage::declaration)
+                .transpose()?;
             let previous = current["updatedAt"].as_i64().ok_or("记录版本无效")?;
             let now = previous
                 .checked_add(1)
                 .ok_or("记录版本溢出")?
                 .max(now_millis());
-            tx.execute("UPDATE plugin_records SET data=?1,update_time=?2 WHERE id=?3 AND plugin_id=?4 AND collection=?5", params![data,now,id,plugin,collection]).map_err(|error| error.to_string())?;
+            tx.execute("UPDATE plugin_records SET data=?1,update_time=?2,storage_contract=COALESCE(?6,storage_contract) WHERE id=?3 AND plugin_id=?4 AND collection=?5", params![data,now,id,plugin,collection,storage]).map_err(|error| error.to_string())?;
             super::plugin_own_data::event(tx, plugin, "record", "updated", id, collection)?;
             get(tx, plugin, collection, id)?.ok_or_else(|| "记录更新失败".into())
         }
@@ -556,6 +572,21 @@ mod tests {
     fn reads_do_not_adopt_orphans_and_corrupted_json_is_not_silently_replaced() {
         let mut db = database();
         insert(&mut db, "owner", "items", "a", json!({"name":"保留"}));
+        let request = json!({"method":"record.get","collection":"items","id":"a"});
+        let original = read(&db, "owner", &request, "scope").unwrap();
+        db.execute(
+            "UPDATE plugin_records SET data=?1 WHERE id='a'",
+            [json!({"name":"并发接收"}).to_string()],
+        )
+        .unwrap();
+        assert_ne!(
+            read(&db, "owner", &request, "scope").unwrap()["revision"],
+            original["revision"]
+        );
+        for method in ["record.update", "record.delete"] {
+            let tx = db.transaction().unwrap();
+            assert!(write(&tx,"owner",&json!({"method":method,"collection":"items","id":"a","data":{"name":"旧覆盖"},"expectedRevision":original["revision"]})).unwrap_err().contains("PLUGIN_CONFLICT"));
+        }
         db.execute(
             "UPDATE plugin_records SET orphaned_time=123 WHERE id='a'",
             [],

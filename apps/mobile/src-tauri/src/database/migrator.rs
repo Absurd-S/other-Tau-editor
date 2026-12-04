@@ -517,6 +517,8 @@ fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> R
                 .map_err(|e| e.to_string())?;
         }
         for (table, additions) in [
+            ("plugin_records", vec![("storage_contract", "TEXT")]),
+            ("plugin_entities", vec![("storage_contract", "TEXT")]),
             (
                 "flashcards",
                 vec![

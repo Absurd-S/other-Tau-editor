@@ -134,7 +134,7 @@ export interface PluginRefInput {
 }
 
 export type PluginRefDescription =
-  | { status: "ok"; title: string }
+  | { status: "ok"; title: string; identity?: string }
   | { status: "missing" }
   | { status: "denied" };
 

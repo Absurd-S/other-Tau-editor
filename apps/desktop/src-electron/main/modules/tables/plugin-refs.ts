@@ -9,6 +9,9 @@ import { readDocumentTask } from "../task-assistant/documents";
 import EntitySearchTable from "./entity-search";
 import MaterialTable from "./material";
 import { MATERIAL_SQL, NON_ENTITY_REF_PROJECT_ITEM_SQL, NUMERIC_KINDS } from "./plugin-ref-kinds";
+import { CONTENT_ENTITY_TABLES, type ContentEntityKind } from "@tau/db-schema/content-identities";
+import { PLUGIN_REFERENCE_TABLES } from "@tau/db-schema/plugin-storage";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 
 const MAX_REFS = 200;
 
@@ -223,12 +226,23 @@ export default class PluginRefsTable {
   ): PluginRefDescription[] {
     this.assertDatabase(db, request);
     const readable = new Set(Array.isArray(request.readable) ? request.readable : []);
-    return this.readRefs(request.refs).map((ref): PluginRefDescription => {
-      const access = accessPluginRef(db, request.pluginId, ref, readable.has(ref.kind));
-      return access.status === "ok"
-        ? { status: "ok", title: access.located.title() }
-        : { status: access.status };
-    });
+    return db.transaction(() =>
+      this.readRefs(request.refs).map((ref): PluginRefDescription => {
+        const access = accessPluginRef(db, request.pluginId, ref, readable.has(ref.kind));
+        if (access.status !== "ok") return { status: access.status };
+        const table = PLUGIN_REFERENCE_TABLES[ref.kind as keyof typeof PLUGIN_REFERENCE_TABLES];
+        const kind = (Object.keys(CONTENT_ENTITY_TABLES) as ContentEntityKind[]).find(
+          kind => CONTENT_ENTITY_TABLES[kind] === table
+        );
+        let identity: string | undefined;
+        if (kind && /^[1-9][0-9]*$/.test(ref.id) && Number.isSafeInteger(Number(ref.id))) {
+          ContentIdentityTable.establishBaseline(db);
+          const target = ContentIdentityTable.reference(db, kind, Number(ref.id));
+          identity = `tau-object:${JSON.stringify([target.sourceId, target.kind, target.entityId])}`;
+        }
+        return { status: "ok", title: access.located.title(), ...(identity ? { identity } : {}) };
+      })
+    )();
   }
 
   /**

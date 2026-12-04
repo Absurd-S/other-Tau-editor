@@ -1,3 +1,4 @@
+import { readPluginStorageDeclaration } from "@tau/db-schema/plugin-storage";
 import type { PluginContext } from "@tau/plugins";
 import type { PluginTransactionOp, TransactionAdapter } from "@tau/plugins/host";
 import { commitPluginTransaction, reservePluginEntityId } from "@/commands/plugin-transaction";
@@ -21,6 +22,7 @@ function toCommitOp(op: PluginTransactionOp): PluginTransactionCommitOp {
         id: entityId(op.id),
         input: {
           ...input,
+          ...(input.storage ? { storage: readPluginStorageDeclaration(input.storage) } : {}),
           indexes: op.indexes,
           ...(content ? { content: toContentSource(content) } : {}),
         },
@@ -29,6 +31,11 @@ function toCommitOp(op: PluginTransactionOp): PluginTransactionCommitOp {
     case "entity.update":
     case "entity.delete":
       return { ...op, id: entityId(op.id) };
+    case "record.insert":
+      return {
+        ...op,
+        ...(op.storage ? { storage: readPluginStorageDeclaration(op.storage) } : {}),
+      };
     case "link.add":
     case "link.reorder":
       return { ...op, from: entityId(op.from) };

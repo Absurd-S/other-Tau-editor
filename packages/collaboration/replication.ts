@@ -13,4 +13,4 @@ export { createHistoryResourceAdmission } from "./src/replica-history-resources"
 export { inlineDocumentFieldsReplicaCodec } from "./src/replica-inline-notes";
 
 export { createResourceSourceCodec } from "./src/replica-resource-source";
-export { pluginValueReplicaCodec } from "./src/replica-plugin-value";
+export { pluginValueReplicaCodec, pluginTargetReplicaCodec } from "./src/replica-plugin-value";

@@ -199,9 +199,11 @@ project、database_item与vibe_learning_project共用project编号池，内联�
 
 Tau 主库声明与 DDL 相邻，使用 `schema/main/*.replication.ts`；schema 构建自动收集为共用入口 `@tau/db-schema/main-replication`。`auditMainReplicationCatalog` 返回未分类、缺表与未就绪问题，`requireMainReplicationPolicies` 在仍有问题时拒绝启用；普通字段仍由通用编译器处理，提供方没有业务表适配。当前主库的字段语义、完整拥有者与生产者仍未全部就绪，此门禁仍关闭。
 
-插件库内键值按plugin/key自然身份复制，值与update_time保持同一原子版本；JSON文本作为SDK整值快照保留，不把任意数字或字符串猜作引用。内部记录采用宿主不透明ID，plugin归属、集合、data与创建／修改时间共同更新，防止并发合出另一归属的部分载荷；旧orphaned_time是本机兼容标记，不参与事件。类型外观的label/icon/修订和资源字段声明/修订各自为原子快照，插件停用或未安装时仍保留解释材料，不因此启用插件。plugin_ref_grants是本机用户授权，接收不复制它。
+插件库内键值按plugin/key自然身份复制，值与update_time保持同一原子版本；JSON文本作为SDK整值快照保留。记录的plugin归属、集合、data、声明与创建／修改时间共同更新，防止并发合出另一归属的部分载荷；旧orphaned_time是本机兼容标记。类型外观及资源字段声明分别作为整体快照保存，插件停用或未安装时仍保留解释材料。plugin_ref_grants与凭据属于本机，不授予其他设备读取或执行权。
 
-上述规则不解释插件任意JSON中的宿主地址。现有问题插件把实体ID保存在记录questionId等字段，跨设备仍需SDK引用声明、稳定身份转换与旧载荷保全；plugin_records因此继续带pending。插件实体的正文持有、关联的判别目标／出生保护、撤销载荷和跨端创建回执也未解除门禁。凭据使用既有独立密钥服务，库内键值不被当作其他设备的权限或执行配置。
+插件在registerKind／registerCollection的storage中声明版本、引用及资源路径，声明随meta／data写入storage_contract。宿主只执行通用规则，禁止按插件ID、专属类型／集合名或业务字段写分支，也不扫描任意JSON猜测引用。旧业务值由插件提供的migrate解释；宿主按原行指纹与归属核验，在原连接事务中保全原SQL材料并原子接纳整页，失败回滚，缺迁移或来源依据时保留原行。NULL声明表示尚未准备，不能静默转换为空规则。
+
+声明引用经共用codec映射稳定身份，只变换指定位置并验证出生；普通数字与未声明JSON保持原义。资源经共同文件准备管道转为规范清单，网络／文件IO不进入业务写锁。实体以plugin／kind／key作逻辑身份并持有正文，标题与完整meta分别竞争，meta与声明共同变化；版本摘要覆盖实际值，避免并发合并在时间戳相同时误放行旧写入。关联来源引用插件实体，目标类型、公开地址与出生时间共同保存，弱目标删除不复活对象。由宿主对象派生的插件逻辑键使用公开描述返回的稳定identity，不依赖本机数字ID；身份信息不改变本机授权边界。作者接口见[插件内容与记录](/plugins/tau-plugin-template/docs/plugin-content.md#声明持久资料)。
 
 新设备采用同一共同检查点并生成自己的 actor。资料库来源、分支与结构指纹必须匹配；同名独立库不自动相认。逻辑事件身份与编码对象身份分离。
 

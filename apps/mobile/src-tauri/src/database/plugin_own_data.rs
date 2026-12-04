@@ -261,6 +261,13 @@ pub fn plugin_own_read(
             "record.get" | "record.query" | "record.count" => {
                 plugin_records::read(&conn, &plugin_id, &request, &scope)
             }
+            "storage.pending" => super::plugin_storage::pending(
+                &conn,
+                &super::plugin_storage::source(&conn)?,
+                &plugin_id,
+                &request["scope"],
+                request["version"].as_u64().ok_or("插件存储版本无效")?,
+            ),
             "link.list" => plugin_links::read(&conn, &plugin_id, &request, &scope),
             _ => Err("不支持的插件读取操作".into()),
         }
@@ -317,6 +324,24 @@ pub async fn plugin_own_write(
                 }
             }
         });
+    }
+    if method(&request)? == "storage.commit" {
+        let result = crate::plugin_transport::with_database(&token, &database, || {
+            assert_lease(&format!("{token}:{lease}"), &plugin_id)?;
+            let mut conn = schema::open_active_database(&app)?;
+            if conn.database_name() != database {
+                return Err("插件工作区已失效".into());
+            }
+            let source = super::plugin_storage::source(&conn)?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(plugin_data::sql_error)?;
+            let result = super::plugin_storage::commit(&tx, &source, &plugin_id, &request)?;
+            tx.commit().map_err(plugin_data::sql_error)?;
+            Ok(result)
+        })?;
+        super::reconcile::trigger_reconcile(&app, &database);
+        return Ok(result);
     }
     let ops = writes(&request)?;
     let ranges = crate::plugin_transport::with_database(&token, &database, || {

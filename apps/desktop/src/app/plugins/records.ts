@@ -1,3 +1,4 @@
+import { readPluginStorageDeclaration } from "@tau/db-schema/plugin-storage";
 import type { PluginContext, PluginRecord } from "@tau/plugins";
 import type { RecordsAdapter } from "@tau/plugins/host";
 import {
@@ -29,7 +30,7 @@ export function createDesktopRecords(databaseName: string): RecordsAdapter {
       { databaseName, signal: context.signal }
     );
   return {
-    async insert(context, collection, { id, data }, indexes) {
+    async insert(context, collection, { id, data, storage }, indexes) {
       return toRecord(
         await mapConflict(() =>
           bound(context).insertPluginRecord(
@@ -38,7 +39,8 @@ export function createDesktopRecords(databaseName: string): RecordsAdapter {
             collection,
             id,
             data,
-            indexes
+            indexes,
+            storage && readPluginStorageDeclaration(storage)
           )
         )
       );
@@ -66,7 +68,7 @@ export function createDesktopRecords(databaseName: string): RecordsAdapter {
     },
     count: (context, collection, where) =>
       bound(context).countPluginRecords(databaseName, context.pluginId, collection, where),
-    async update(context, collection, id, data, expectedRevision, indexes) {
+    async update(context, collection, id, data, expectedRevision, indexes, storage) {
       return toRecord(
         await mapConflict(() =>
           bound(context).updatePluginRecord(
@@ -76,7 +78,8 @@ export function createDesktopRecords(databaseName: string): RecordsAdapter {
             id,
             data,
             expectedRevision,
-            indexes
+            indexes,
+            storage
           )
         )
       );

@@ -19,6 +19,51 @@ import { canonicalContractJson, prepareContentContract } from "@tau/db-schema/co
 import { readContractDictionary } from "@tau/database-replication/main/content-contract-store";
 import OperationTable from "../tables/operation";
 
+it("插件声明的加列升级失败保留旧原字节和未确认输入，重试只增加空版本列", () => {
+  db.exec(currentSchema);
+  db.exec(`ALTER TABLE plugin_entities DROP COLUMN storage_contract;
+    ALTER TABLE plugin_records DROP COLUMN storage_contract;
+    INSERT INTO plugin_entities(id,plugin_id,kind,key,content_id,meta,create_time,update_time) VALUES(7,'legacy','note','old',0,CAST(x'00FF80' AS TEXT),9007199254740993,2);
+    INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time) VALUES('old','legacy','notes',CAST(x'7B0020' AS TEXT),9007199254740993,2);
+    INSERT INTO replica_inbox VALUES('plugin-queued',x'00FF80',NULL,'received',NULL);
+    INSERT INTO schema_meta VALUES('main_schema_version','44',1)`);
+  const rows = () => [
+    db
+      .prepare(
+        "SELECT id,plugin_id,kind,key,content_id,CAST(meta AS BLOB) AS bytes,create_time,update_time FROM plugin_entities"
+      )
+      .safeIntegers(true)
+      .all(),
+    db
+      .prepare(
+        "SELECT id,plugin_id,collection,CAST(data AS BLOB) AS bytes,create_time,update_time FROM plugin_records"
+      )
+      .safeIntegers(true)
+      .all(),
+    db.prepare("SELECT * FROM replica_inbox").all(),
+  ];
+  const original = rows();
+  db.exec(
+    "CREATE TRIGGER reject_plugin_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'plugin-upgrade-failure');END"
+  );
+  expect(() => ensureMainSchema(db)).toThrow("plugin-upgrade-failure");
+  expect(rows()).toEqual(original);
+  for (const table of ["plugin_entities", "plugin_records"])
+    expect(
+      (db.pragma(`table_info(${table})`) as { name: string }[]).some(
+        column => column.name === "storage_contract"
+      )
+    ).toBe(false);
+  db.exec("DROP TRIGGER reject_plugin_upgrade");
+  ensureMainSchema(db);
+  expect(rows()).toEqual(original);
+  for (const table of ["plugin_entities", "plugin_records"])
+    expect(db.prepare(`SELECT storage_contract FROM ${table}`).pluck().get()).toBeNull();
+  const changes = db.prepare("SELECT total_changes()").pluck().get();
+  ensureMainSchema(db);
+  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
+});
+
 it("旧 PDF 批注升级保留原 SQL 字节与未确认队列，失败回滚，成功不伪造旧批注身份", () => {
   db.exec(currentSchema);
   db.exec(

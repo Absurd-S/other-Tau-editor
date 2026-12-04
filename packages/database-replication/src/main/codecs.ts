@@ -3,6 +3,8 @@ import {
   createResourceSourceCodec,
   jsonValueReplicaCodec,
   standardReplicaCodecs,
+  pluginValueReplicaCodec,
+  pluginTargetReplicaCodec,
 } from "@tau/collaboration/replication";
 import { readTaskRecurrenceRule } from "@tau/shared/task-assistant";
 import {
@@ -73,6 +75,13 @@ const taskScheduleCodec: ReplicaValueCodec = {
 
 export const mainReplicaCodecs: ReplicaCodecs = {
   ...standardReplicaCodecs,
+  "plugin-record-value@1": pluginValueReplicaCodec(
+    ["plugin_id", "collection", "data", "create_time", "update_time", "storage_contract"],
+    2,
+    5
+  ),
+  "plugin-entity-meta@1": pluginValueReplicaCodec(["meta", "storage_contract"], 0, 1),
+  "plugin-link-target@1": pluginTargetReplicaCodec(["to_kind", "to_id", "to_created_at"]),
   "learning-source@1": {
     ...createResourceSourceCodec(values => {
       const [path, type] = values;

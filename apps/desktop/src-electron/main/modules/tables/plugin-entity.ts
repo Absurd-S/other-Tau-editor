@@ -1,3 +1,13 @@
+import { canonicalJson } from "@tau/db-schema/replication";
+import {
+  readPluginStorageDeclaration,
+  type PluginStorageDeclaration,
+} from "@tau/db-schema/plugin-storage";
+import {
+  assertPluginStorageVersion,
+  pluginStorageRevision,
+} from "@tau/database-replication/main/plugin-storage-values";
+import { preparePluginStoragePayload } from "./plugin-storage";
 import Database from "better-sqlite3";
 import { basename } from "node:path";
 import type { Descendant } from "slate";
@@ -42,7 +52,7 @@ const EMPTY_CONTENT = [{ type: "paragraph", children: [{ text: "" }] }] as Desce
 
 const UPDATED_SQL = "MAX(e.update_time, IFNULL(ct.update_time, 0))";
 const BASE_COLUMNS = `e.id, e.plugin_id, e.kind, e.key, e.title, e.meta, e.create_time,
-    e.update_time, e.content_id, ct.create_time AS content_created, ${UPDATED_SQL} AS updated`;
+    e.update_time, e.content_id, e.storage_contract, ct.create_time AS content_created, ${UPDATED_SQL} AS updated`;
 const BASE_FROM = "plugin_entities e JOIN content_snapshots ct ON ct.id = e.content_id";
 const BASE_SQL = `SELECT ${BASE_COLUMNS} FROM ${BASE_FROM}`;
 
@@ -64,6 +74,7 @@ interface Row {
   key: string;
   title: string;
   meta: string;
+  storage_contract: string | null;
   create_time: number;
   update_time: number;
   content_id: number;
@@ -111,7 +122,11 @@ function toRecord(row: Row): PluginEntityRecord {
     meta: parseMeta(row.meta),
     createdAt: row.create_time,
     updatedAt: row.updated,
-    revision: String(row.update_time),
+    revision: pluginStorageRevision(
+      String(row.update_time),
+      row.title,
+      canonicalJson(parseMeta(row.meta))
+    ),
   };
 }
 
@@ -128,7 +143,21 @@ export default class PluginEntityTable {
       "plugin-entities:find": this.find.bind(this),
       "plugin-entities:query": this.query.bind(this),
       "plugin-entities:count": this.count.bind(this),
-      "plugin-entities:update": this.update.bind(this),
+      "plugin-entities:update": asynchronousDatabaseCommand(
+        async (db: Database.Database, request: Parameters<typeof PluginEntityTable.update>[1]) => {
+          const current = this.get(db, request);
+          if (!current) throw new Error("内容不存在");
+          const storage = request.storage?.[current.kind];
+          const meta =
+            request.patch.meta === undefined
+              ? undefined
+              : await preparePluginStoragePayload(db, request.patch.meta, storage);
+          return this.update(db, {
+            ...request,
+            patch: { ...request.patch, ...(meta === undefined ? {} : { meta }) },
+          });
+        }
+      ),
       "plugin-entities:delete": this.remove.bind(this),
       "plugin-entities:locate": this.locate.bind(this),
       "plugin-entities:notebook-outputs": this.notebookOutputs.bind(this),
@@ -263,6 +292,8 @@ export default class PluginEntityTable {
   ): Promise<PluginEntityRecord> {
     this.assertScope(db, request);
     const content = await this.resolveContent(db, request.input);
+    const meta = await preparePluginStoragePayload(db, request.input.meta, request.input.storage);
+    request = { ...request, input: { ...request.input, meta } };
     // Markdown 转换期间可能已切库或关库
     this.assertDatabase(db, request.databaseName);
     if (!db.open) throw new Error("数据库连接已失效");
@@ -305,9 +336,22 @@ export default class PluginEntityTable {
     const now = Date.now();
     db.prepare(
       `INSERT INTO plugin_entities
-         (id, plugin_id, kind, key, title, content_id, meta, create_time, update_time)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, pluginId, kind, key, title, contentId, JSON.stringify(meta), now, now);
+         (id, plugin_id, kind, key, title, content_id, meta, create_time, update_time, storage_contract)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      pluginId,
+      kind,
+      key,
+      title,
+      contentId,
+      JSON.stringify(meta),
+      now,
+      now,
+      input.storage === undefined
+        ? null
+        : canonicalJson(readPluginStorageDeclaration(input.storage))
+    );
     return toRecord(this.row(db, pluginId, id) as Row);
   }
 
@@ -409,6 +453,7 @@ export default class PluginEntityTable {
       expectedRevision?: string;
       /** 各类型声明的索引字段，按本项的类型核对 meta */
       indexes?: Record<string, PluginIndexes>;
+      storage?: Record<string, PluginStorageDeclaration>;
     }
   ): PluginEntityRecord {
     this.assertScope(db, request);
@@ -420,18 +465,21 @@ export default class PluginEntityTable {
           assertIndexedValues(request.patch.meta as never, request.indexes?.[current.kind] ?? {});
         if (
           request.expectedRevision !== undefined &&
-          String(current.update_time) !== request.expectedRevision
+          toRecord(current).revision !== request.expectedRevision
         )
           throw new Error(`${CONFLICT_PREFIX}数据已被修改，请重新读取后再试`);
+        const storage = request.storage?.[current.kind];
+        assertPluginStorageVersion(current.storage_contract, storage);
         const { title, meta } = request.patch;
         // 同一毫秒内连续修改也要换出新的 revision
         const now = Math.max(Date.now(), current.update_time + 1);
         db.prepare(
-          "UPDATE plugin_entities SET title = ?, meta = ?, update_time = ? WHERE id = ?"
+          "UPDATE plugin_entities SET title = ?, meta = ?, update_time = ?, storage_contract=COALESCE(?,storage_contract) WHERE id = ?"
         ).run(
           title ?? current.title,
           meta === undefined ? current.meta : JSON.stringify(meta),
           now,
+          storage === undefined ? null : canonicalJson(readPluginStorageDeclaration(storage)),
           request.id
         );
         return toRecord(this.row(db, request.pluginId, request.id) as Row);
@@ -451,7 +499,7 @@ export default class PluginEntityTable {
         if (!current) throw new Error("内容不存在");
         if (
           request.expectedRevision !== undefined &&
-          String(current.update_time) !== request.expectedRevision
+          toRecord(current).revision !== request.expectedRevision
         )
           throw new Error(`${CONFLICT_PREFIX}数据已被修改，请重新读取后再试`);
         const row = db.prepare("SELECT * FROM plugin_entities WHERE id = ?").get(request.id);
@@ -496,8 +544,8 @@ export default class PluginEntityTable {
       ContentTable.retain(db, contentId);
       db.prepare(
         `INSERT INTO plugin_entities
-           (id, plugin_id, kind, key, title, content_id, meta, create_time, update_time)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (id, plugin_id, kind, key, title, content_id, meta, create_time, update_time, storage_contract)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         id,
         row.plugin_id,
@@ -507,7 +555,8 @@ export default class PluginEntityTable {
         contentId,
         row.meta,
         row.create_time,
-        row.update_time
+        row.update_time,
+        row.storage_contract ?? null
       );
       PluginLinkRows.restore(db, snapshot.links);
     })();

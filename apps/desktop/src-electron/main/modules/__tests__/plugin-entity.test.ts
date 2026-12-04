@@ -26,6 +26,11 @@ import ContentTable from "../tables/content";
 import { searchResultDetails } from "../search-details";
 import { listContentIndexCandidates } from "../index-candidates";
 import { must } from "../../test-support";
+import {
+  commitPluginStorageValues,
+  readPluginStorageValues,
+} from "@tau/database-replication/main/plugin-storage-values";
+import { pluginStorageSource } from "../tables/plugin-storage";
 
 const scope = { databaseName: ":memory:", pluginId: "tau.weekly-review" };
 const NEWEST = [{ builtin: "createdAt", direction: "desc" as const }];
@@ -143,7 +148,7 @@ describe("PluginEntityTable", () => {
     expect(article).toMatchObject({
       contentId: answer.contentId,
       title: "B+ 树",
-      tags: ["数据库"],
+      tags: ["答案", "数据库"],
     });
     await expect(create("article", { title: "再来" })).rejects.toThrow("这份正文已经是文章");
     const project = await PluginDataTable.create(
@@ -376,6 +381,45 @@ describe("PluginEntityTable", () => {
       title: "周记 2026-W43",
       kind: "note",
     });
+    db.prepare(
+      "UPDATE plugin_operations SET payload=json_set(payload,'$.untouched',json('9007199254740993')) WHERE id=?"
+    ).run(operation.id);
+    const storageScope = { type: "entity", name: "note" } as const,
+      source = pluginStorageSource(db);
+    const pending = readPluginStorageValues(db, source, scope.pluginId, storageScope, 1);
+    const updates = pending.map(original => ({
+      original,
+      migrated: { value: { ...JSON.parse(original.raw), migrated: true } },
+    }));
+    const originalPayload = db
+      .prepare("SELECT CAST(payload AS BLOB) FROM plugin_operations WHERE id=?")
+      .pluck()
+      .get(operation.id);
+    db.exec(
+      "CREATE TEMP TRIGGER reject_saved_migration BEFORE UPDATE ON plugin_operations BEGIN SELECT RAISE(ABORT,'saved-migration-failure');END"
+    );
+    expect(() =>
+      commitPluginStorageValues(db, source, scope.pluginId, storageScope, { version: 1 }, updates)
+    ).toThrow("saved-migration-failure");
+    expect(
+      db.prepare("SELECT storage_contract FROM plugin_entities WHERE id=?").pluck().get(next.id)
+    ).toBeNull();
+    expect(
+      db
+        .prepare("SELECT CAST(payload AS BLOB) FROM plugin_operations WHERE id=?")
+        .pluck()
+        .get(operation.id)
+    ).toEqual(originalPayload);
+    db.exec("DROP TRIGGER reject_saved_migration");
+    commitPluginStorageValues(db, source, scope.pluginId, storageScope, { version: 1 }, updates);
+    expect(readPluginStorageValues(db, source, scope.pluginId, storageScope, 1)).toEqual([]);
+    expect(
+      db
+        .prepare("SELECT json_extract(payload,'$.untouched') FROM plugin_operations WHERE id=?")
+        .safeIntegers(true)
+        .pluck()
+        .get(operation.id)
+    ).toBe(9007199254740993n);
     expect(PluginDataTable.restore(db, { databaseName: ":memory:", id: operation.id })).toEqual({
       entity: "plugin-entity",
       id: created.id,
@@ -383,8 +427,16 @@ describe("PluginEntityTable", () => {
     expect(PluginEntityTable.byId(db, created.id)).toMatchObject({
       key: "2026-W43",
       contentId: created.contentId,
-      meta: { week: "2026-W43" },
+      meta: { week: "2026-W43", migrated: true },
     });
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(storage_contract,'$.version') FROM plugin_entities WHERE id=?"
+        )
+        .pluck()
+        .get(created.id)
+    ).toBe(1);
     expect(refCount(created.contentId)).toBe(1);
     expect(() =>
       PluginDataTable.restore(db, { databaseName: ":memory:", id: operation.id })

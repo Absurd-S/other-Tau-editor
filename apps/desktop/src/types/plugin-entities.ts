@@ -3,6 +3,7 @@
  */
 import type { PluginIndexes, PluginQueryCondition, PluginQueryOrder } from "@tau/plugins/query";
 import type { PluginContentSource, PluginDataScope } from "./plugin-data";
+import type { PluginStorageDeclaration } from "@tau/db-schema/plugin-storage";
 
 export interface PluginEntityRecord {
   id: number;
@@ -43,6 +44,7 @@ export interface PluginEntityPage {
 }
 
 export interface PluginEntityCreate {
+  storage?: PluginStorageDeclaration;
   kind: string;
   key: string;
   title: string;

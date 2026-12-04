@@ -91,6 +91,7 @@ import PluginDataTable from "./tables/plugin-data";
 import PluginEntityTable from "./tables/plugin-entity";
 import PluginKvTable from "./tables/plugin-kv";
 import PluginRecordTable from "./tables/plugin-records";
+import PluginStorageTable from "./tables/plugin-storage";
 import PluginLinkTable from "./tables/plugin-links";
 import PluginTransactionTable from "./tables/plugin-transaction";
 import PluginElementResourcesTable from "./tables/plugin-element-resources";
@@ -691,6 +692,7 @@ class DatabaseModule implements Module {
       PluginEntityTable,
       PluginKvTable,
       PluginRecordTable,
+      PluginStorageTable,
       PluginLinkTable,
       PluginTransactionTable,
       PluginElementResourcesTable,

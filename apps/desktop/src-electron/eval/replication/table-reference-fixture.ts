@@ -8,7 +8,7 @@ import type { ICreateContent } from "@/types/content";
 import contentRules, {
   dataTableReplicationPolicy,
 } from "@tau/db-schema/schema/main/20_content.replication";
-import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
 import ContentTable from "../../main/modules/tables/content";
 import DatabaseItemTable from "../../main/modules/tables/database-item";
 import { databaseItemReplicationPolicy } from "@tau/db-schema/schema/main/31_module_split.replication";
@@ -25,6 +25,7 @@ import { managedReplicaDatabase } from "../../main/modules/database-replication/
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { completeProjectReferences } from "./content-resource-fixture";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 const cleanup: (() => void | Promise<void>)[] = [];
 export const namespace = { source: "table-references", epoch: "epoch" };
 export const columns = [
@@ -42,13 +43,22 @@ export function ordinary(db: Database.Database) {
     },
   });
 }
-export function policies(db: Database.Database): Record<string, TablePolicy> {
-  const result = noteValidationPolicies(readReplicationCatalog(db));
+export function policies(
+  db: Database.Database,
+  extra: Record<string, TablePolicy> = {}
+): Record<string, TablePolicy> {
+  const result = Object.keys(extra).length
+    ? { ...auditMainReplicationCatalog(readReplicationCatalog(db)).policies }
+    : noteValidationPolicies(readReplicationCatalog(db));
   result.data_tables = dataTableReplicationPolicy;
   result.data_table_views = contentRules.data_table_views.policy;
   result.data_table_queries = contentRules.data_table_queries.policy;
   result.database_item = databaseItemReplicationPolicy;
-  completeProjectReferences(result, readReplicationCatalog(db), ["data_tables"]);
+  Object.assign(result, extra);
+  completeProjectReferences(result, readReplicationCatalog(db), [
+    "data_tables",
+    ...Object.keys(extra),
+  ]);
   return result;
 }
 export function createOwnedTable(
@@ -71,22 +81,29 @@ export async function peer(
   checkpoint?: ReplicaCheckpoint,
   filename = ":memory:",
   control = { fail: false },
-  fullReplay = false
+  fullReplay = false,
+  extra: Record<string, TablePolicy> = {}
 ) {
   const db = new Database(filename);
-  ensureMainSchema(db);
+  if (
+    checkpoint &&
+    Object.keys(extra).length &&
+    !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' LIMIT 1").get()
+  )
+    initializeReplicaMainSchema(db, `fixture-${actor}`);
+  else ensureMainSchema(db);
   if (!checkpoint && !db.prepare("SELECT 1 FROM replica_state").get())
     ContentIdentityTable.establishBaseline(db);
   const store = await ReplicaStore.open(
     new ReplicaDriver({}, db),
     { ...namespace, actor },
-    policies(db),
+    policies(db, extra),
     checkpoint,
     undefined,
     desktopReplicaCodecs,
     {
       eventWindow: fullReplay ? false : undefined,
-      ...mainReplicaStoreOptions(policies(db), {
+      ...mainReplicaStoreOptions(policies(db, extra), {
         content(database, profile) {
           const projection = contentReplicaProjection(database, profile);
           return {
@@ -132,6 +149,12 @@ export async function createBody(
         }
       : text
   );
+  await establishCreatedBody(store, id);
+  return id;
+}
+
+export async function establishCreatedBody(store: ReplicaStore, id: number) {
+  const db = ordinary(managedReplicaDatabase(store));
   const repository = new LocalContentSource(db, "library", id);
   // 只为本次新建且未建立检查点的正文确认空缓存，存量材料沿正式保全入口处理。
   expect(
@@ -157,7 +180,6 @@ export async function createBody(
   } finally {
     doc.destroy();
   }
-  return id;
 }
 export function table(db: Database.Database, marker = "row") {
   const id = Number(

@@ -14,6 +14,7 @@ import { createDesktopEvents } from "./events";
 import { createDesktopApp } from "./app";
 import { createDesktopEntities } from "./entities";
 import { createDesktopRecords } from "./records";
+import { createDesktopStorageValues } from "./storage-values";
 import { createDesktopLinks } from "./links";
 import { createDesktopTransaction } from "./transaction";
 import { createDatabaseStorage } from "./kv-storage";
@@ -163,6 +164,7 @@ export function DesktopPluginProvider({ children }: { children: ReactNode }) {
           app: createDesktopApp(workspaceId),
           entities: createDesktopEntities(workspaceId),
           records: createDesktopRecords(workspaceId),
+          storageValues: createDesktopStorageValues(workspaceId),
           links: createDesktopLinks(workspaceId),
           transaction: createDesktopTransaction(workspaceId),
           ...(isElectron

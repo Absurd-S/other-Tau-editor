@@ -1,3 +1,4 @@
+import { preparePluginStoragePayload } from "./plugin-storage";
 import Database from "better-sqlite3";
 import { basename } from "node:path";
 import type { PluginEntityScope } from "@/types/plugin-entities";
@@ -32,7 +33,7 @@ export default class PluginTransactionTable {
   ): Promise<void> {
     this.assertDatabase(db, request.databaseName);
     if (typeof request.pluginId !== "string" || !request.pluginId) throw new Error("插件 ID 无效");
-    const { ops } = request;
+    let ops = request.ops;
     if (!Array.isArray(ops) || !ops.length || ops.length > MAX_OPS)
       throw new Error(`一个事务需要 1–${MAX_OPS} 条写入`);
     const creates = ops.filter(op => op.op === "entity.create");
@@ -44,6 +45,23 @@ export default class PluginTransactionTable {
         )
       )
     );
+    const preparedOps: PluginTransactionCommitOp[] = [];
+    for (const op of ops) {
+      if (op.op === "entity.create") {
+        const meta = await preparePluginStoragePayload(db, op.input.meta, op.input.storage);
+        preparedOps.push({ ...op, input: { ...op.input, meta } });
+      } else if (op.op === "entity.update" && op.patch.meta !== undefined) {
+        const current = PluginEntityTable.get(db, { ...request, id: op.id });
+        const kind = creates.find(create => create.id === op.id)?.input.kind ?? current?.kind;
+        if (!kind) throw new Error("事务修改的插件内容不存在");
+        const meta = await preparePluginStoragePayload(db, op.patch.meta, op.storage?.[kind]);
+        preparedOps.push({ ...op, patch: { ...op.patch, meta } });
+      } else if (op.op === "record.insert" || op.op === "record.update") {
+        const data = await preparePluginStoragePayload(db, op.data, op.storage);
+        preparedOps.push({ ...op, data });
+      } else preparedOps.push(op);
+    }
+    ops = preparedOps;
     // 正文转换期间可能已切库或关库
     this.assertDatabase(db, request.databaseName);
     if (!db.open) throw new Error("数据库连接已失效");
@@ -75,6 +93,7 @@ export default class PluginTransactionTable {
           patch: op.patch,
           expectedRevision: op.expectedRevision,
           indexes: op.indexes,
+          storage: op.storage,
         });
         return;
       case "entity.delete":

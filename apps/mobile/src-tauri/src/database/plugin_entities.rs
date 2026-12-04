@@ -40,8 +40,8 @@ fn text<'a>(value: &'a Value, name: &str, maximum: usize, empty: bool) -> Result
 }
 
 fn record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    let meta: String = row.get("meta")?;
-    let meta = serde_json::from_str::<serde_json::Map<String, Value>>(&meta)
+    let raw: String = row.get("meta")?;
+    let meta = serde_json::from_str::<serde_json::Map<String, Value>>(&raw)
         .map(Value::Object)
         .map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
@@ -50,6 +50,11 @@ fn record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
                 Box::new(error),
             )
         })?;
+    let revision = super::plugin_storage::revision(&[
+        &row.get::<_, i64>("update_time")?.to_string(),
+        &row.get::<_, String>("title")?,
+        &super::recovery_rows::canonical_json(&meta),
+    ]);
     Ok(json!({
         "id":row.get::<_,i64>("id")?.to_string(),
         "kind":row.get::<_,String>("kind")?,
@@ -59,7 +64,7 @@ fn record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "contentRef":format!("{}:{}",row.get::<_,i64>("content_id")?,row.get::<_,i64>("content_created")?),
         "createdAt":row.get::<_,i64>("create_time")?,
         "updatedAt":row.get::<_,i64>("updated")?,
-        "revision":row.get::<_,i64>("update_time")?.to_string()
+        "revision":revision
     }))
 }
 
@@ -294,7 +299,11 @@ fn create(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Result<Value, 
         count,
         now,
     )?;
-    tx.execute("INSERT INTO plugin_entities(id,plugin_id,kind,key,title,content_id,meta,create_time,update_time) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",params![id,plugin,kind,key,title,content_id,meta,now]).map_err(sql_error)?;
+    let storage = input
+        .get("storage")
+        .map(super::plugin_storage::declaration)
+        .transpose()?;
+    tx.execute("INSERT INTO plugin_entities(id,plugin_id,kind,key,title,content_id,meta,create_time,update_time,storage_contract) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9)",params![id,plugin,kind,key,title,content_id,meta,now,storage]).map_err(sql_error)?;
     let result = require(tx, plugin, id)?;
     emit(tx, plugin, "created", &result)?;
     Ok(result)
@@ -328,7 +337,19 @@ fn update(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Result<Value, 
     } else {
         current["meta"].to_string()
     };
-    tx.execute("UPDATE plugin_entities SET title=?1,meta=?2,update_time=MAX(update_time+1,?3) WHERE id=?4 AND plugin_id=?5",params![title,meta,common::now_millis(),id,plugin]).map_err(sql_error)?;
+    let stored: Option<String> = tx
+        .query_row(
+            "SELECT storage_contract FROM plugin_entities WHERE id=?1 AND plugin_id=?2",
+            params![id, plugin],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    let incoming = request["storage"].get(current["kind"].as_str().ok_or("类型无效")?);
+    super::plugin_storage::assert_version(stored.as_deref(), incoming)?;
+    let storage = incoming
+        .map(super::plugin_storage::declaration)
+        .transpose()?;
+    tx.execute("UPDATE plugin_entities SET title=?1,meta=?2,update_time=MAX(update_time+1,?3),storage_contract=COALESCE(?6,storage_contract) WHERE id=?4 AND plugin_id=?5",params![title,meta,common::now_millis(),id,plugin,storage]).map_err(sql_error)?;
     let result = require(tx, plugin, id)?;
     emit(tx, plugin, "updated", &result)?;
     Ok(result)
@@ -465,7 +486,7 @@ pub(super) fn restore(
     )?;
     let create_time = row["create_time"].as_i64().ok_or("实体创建时间无效")?;
     let update_time = row["update_time"].as_i64().ok_or("实体版本无效")?;
-    tx.execute("INSERT INTO plugin_entities(id,plugin_id,kind,key,title,content_id,meta,create_time,update_time) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![id,plugin,kind,key,title,content,meta,create_time,update_time]).map_err(sql_error)?;
+    tx.execute("INSERT INTO plugin_entities(id,plugin_id,kind,key,title,content_id,meta,create_time,update_time,storage_contract) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,plugin,kind,key,title,content,meta,create_time,update_time,row["storage_contract"].as_str()]).map_err(sql_error)?;
     super::plugin_links::restore(tx, plugin, id, &payload["links"])?;
     tx.execute(
         "UPDATE contents SET ref_count=ref_count+1 WHERE id=?1",
@@ -594,6 +615,10 @@ mod tests {
         let update=execute(&mut conn,"alpha",json!({"method":"entity.update","id":original["id"],"patch":{"title":"新标题"},"expectedRevision":original["revision"]})).unwrap();
         assert_ne!(update["revision"], original["revision"]);
         assert!(execute(&mut conn,"alpha",json!({"method":"entity.update","id":original["id"],"patch":{"title":"覆盖"},"expectedRevision":original["revision"]})).unwrap_err().contains("PLUGIN_CONFLICT"));
+        conn.execute("UPDATE plugin_entities SET meta='{}' WHERE id=?1", [id])
+            .unwrap();
+        assert!(execute(&mut conn,"alpha",json!({"method":"entity.update","id":original["id"],"patch":{"title":"覆盖接收"},"expectedRevision":update["revision"]})).unwrap_err().contains("PLUGIN_CONFLICT"));
+        assert!(execute(&mut conn,"alpha",json!({"method":"entity.delete","id":original["id"],"expectedRevision":update["revision"]})).unwrap_err().contains("PLUGIN_CONFLICT"));
         assert!(execute(
             &mut conn,
             "beta",
@@ -711,7 +736,84 @@ mod tests {
             0
         );
         assert!(restore_operation(&mut conn, "beta", operation).is_err());
+        let live = create_entity(&mut conn, "alpha", "still-live", json!({"rank":2}));
+        conn.execute("UPDATE plugin_operations SET payload=json_set(payload,'$.untouched',json('9007199254740993')) WHERE id=?1",[operation]).unwrap();
+        let scope = json!({"type":"entity","name":"note"});
+        let source = super::super::plugin_storage::source(&conn).unwrap();
+        let page =
+            super::super::plugin_storage::pending(&conn, &source, "alpha", &scope, 1).unwrap();
+        let updates: Vec<_> = page
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|original| {
+                let mut value: Value =
+                    serde_json::from_str(original["raw"].as_str().unwrap()).unwrap();
+                value["migrated"] = json!(true);
+                json!({"original":original,"migrated":{"value":value}})
+            })
+            .collect();
+        let migration = json!({"scope":scope,"declaration":{"version":1},"updates":updates});
+        let original_payload: Vec<u8> = conn
+            .query_row(
+                "SELECT CAST(payload AS BLOB) FROM plugin_operations WHERE id=?1",
+                [operation],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute_batch("CREATE TEMP TRIGGER reject_saved_migration BEFORE UPDATE ON plugin_operations BEGIN SELECT RAISE(ABORT,'saved-migration-failure');END").unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            assert!(
+                super::super::plugin_storage::commit(&tx, &source, "alpha", &migration)
+                    .unwrap_err()
+                    .contains("saved-migration-failure")
+            );
+        }
+        assert_eq!(
+            conn.query_row(
+                "SELECT storage_contract FROM plugin_entities WHERE id=?1",
+                [identifier(&live["id"]).unwrap()],
+                |row| row.get::<_, Option<String>>(0)
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT CAST(payload AS BLOB) FROM plugin_operations WHERE id=?1",
+                [operation],
+                |row| row.get::<_, Vec<u8>>(0)
+            )
+            .unwrap(),
+            original_payload
+        );
+        conn.execute_batch("DROP TRIGGER reject_saved_migration")
+            .unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            super::super::plugin_storage::commit(&tx, &source, "alpha", &migration).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            super::super::plugin_storage::pending(&conn, &source, "alpha", &scope, 1).unwrap(),
+            json!([])
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT json_extract(payload,'$.untouched') FROM plugin_operations WHERE id=?1",
+                [operation],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            9_007_199_254_740_993
+        );
         restore_operation(&mut conn, "alpha", operation).unwrap();
+        assert_eq!(
+            get(&conn, "alpha", id).unwrap().unwrap()["meta"]["migrated"],
+            json!(true)
+        );
+        assert_eq!(conn.query_row("SELECT json_extract(storage_contract,'$.version') FROM plugin_entities WHERE id=?1",[id],|row|row.get::<_,i64>(0)).unwrap(),1);
         assert_eq!(
             get(&conn, "alpha", id).unwrap().unwrap()["contentRef"],
             original["contentRef"]

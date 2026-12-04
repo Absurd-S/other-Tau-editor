@@ -1,29 +1,21 @@
 import {
   readPluginStorageDeclaration,
   type PluginStorageDeclaration,
+  type PluginStoredValue,
+  type PluginMigratedValue,
+  type PluginStorageScope,
+  type PluginStorageUpdate,
 } from "@tau/db-schema/plugin-storage";
 import type { PluginContext } from "./contract";
-import type { JsonValue } from "./json";
 import { copyJson } from "./values";
-
-export interface PluginStoredValue {
-  readonly id: string;
-  readonly key?: string;
-  readonly raw: string;
-  readonly version: number;
-  readonly revision: string;
-}
-export interface PluginMigratedValue {
-  readonly value: Record<string, JsonValue>;
-  readonly key?: string;
-}
+export type {
+  PluginStoredValue,
+  PluginMigratedValue,
+  PluginStorageScope,
+} from "@tau/db-schema/plugin-storage";
 export interface PluginStorageDefinition extends PluginStorageDeclaration {
   /** 旧格式的解释由插件实现；失败时保留原行，允许修复后重试。 */
   migrate?(input: PluginStoredValue): PluginMigratedValue | Promise<PluginMigratedValue>;
-}
-export interface PluginStorageScope {
-  readonly type: "entity" | "record";
-  readonly name: string;
 }
 export interface PluginStorageValuesAdapter {
   pending(
@@ -35,7 +27,7 @@ export interface PluginStorageValuesAdapter {
     context: PluginContext,
     scope: PluginStorageScope,
     declaration: PluginStorageDeclaration,
-    updates: readonly { original: PluginStoredValue; migrated: PluginMigratedValue }[]
+    updates: readonly PluginStorageUpdate[]
   ): Promise<void>;
 }
 

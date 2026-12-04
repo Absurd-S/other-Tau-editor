@@ -50,7 +50,7 @@ export class ReplicaProjections {
             .find(item => item.name === table)
             ?.fields.some(field => field.codec && codecs[field.codec]?.projectedSql))
       )
-        throw new Error("复制派生端口只能更新已声明的投影表或投影列");
+        throw new Error(`复制派生端口只能更新已声明的投影表或投影列: ${table}`);
       const columns = driver.db.prepare(`PRAGMA table_info(${quoteIdentifier(table)})`).all() as {
         pk: bigint;
       }[];

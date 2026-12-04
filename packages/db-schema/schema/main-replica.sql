@@ -2409,7 +2409,8 @@ CREATE TABLE IF NOT EXISTS plugin_entities (
   meta TEXT NOT NULL DEFAULT '{}',
   create_time INTEGER NOT NULL,
   update_time INTEGER NOT NULL,
-  orphaned_time INTEGER
+  orphaned_time INTEGER,
+  storage_contract TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_plugin_entities_key ON plugin_entities(plugin_id, kind, key);
 CREATE INDEX IF NOT EXISTS idx_plugin_entities_content ON plugin_entities(content_id);
@@ -2452,7 +2453,8 @@ CREATE TABLE IF NOT EXISTS plugin_records (
   data TEXT NOT NULL DEFAULT '{}',
   create_time INTEGER NOT NULL,
   update_time INTEGER NOT NULL,
-  orphaned_time INTEGER
+  orphaned_time INTEGER,
+  storage_contract TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_plugin_records_created ON plugin_records(plugin_id, collection, create_time, id);
 

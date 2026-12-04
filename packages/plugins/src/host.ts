@@ -743,7 +743,13 @@ export interface AppAdapter {
     context: PluginContext,
     refs: readonly PluginEntityRef[],
     readable: readonly PluginEntityKind[]
-  ): Promise<Array<{ status: "ok"; title: string } | { status: "missing" } | { status: "denied" }>>;
+  ): Promise<
+    Array<
+      | { status: "ok"; title: string; identity?: string }
+      | { status: "missing" }
+      | { status: "denied" }
+    >
+  >;
 }
 
 const MAX_DESCRIBE = 200;
@@ -2020,9 +2026,9 @@ export class PluginHost {
       entityKindDefinitions.get(kind)?.indexes ?? {};
     const allKindStorage = (): Record<string, PluginStorageDeclaration> =>
       Object.fromEntries(
-        [...entityKindDefinitions].flatMap(([kind, definition]) =>
-          definition.storage ? [[kind, readPluginStorageDeclaration(definition.storage)]] : []
-        )
+        [...entityKindDefinitions]
+          .filter(([, definition]) => definition.storage)
+          .map(([kind, definition]) => [kind, readPluginStorageDeclaration(definition.storage)])
       );
     const allKindIndexes = (): Record<string, PluginIndexes> =>
       Object.fromEntries(
@@ -4117,7 +4123,13 @@ export class PluginHost {
         if (results.length !== values.length) throw new Error("宿主返回的描述数量不一致");
         return values.map((ref, index): PluginEntityDescription => {
           const result = results[index];
-          if (result.status === "ok") return { ref, status: "ok", title: result.title };
+          if (result.status === "ok")
+            return {
+              ref,
+              status: "ok",
+              title: result.title,
+              ...(result.identity ? { identity: result.identity } : {}),
+            };
           if (result.status === "missing") return { ref, status: "missing" };
           return { ref, status: "denied", permission: PLUGIN_ENTITY_READ_PERMISSIONS[ref.kind] };
         });
@@ -4332,7 +4344,9 @@ export class PluginHost {
             {
               id: crypto.randomUUID(),
               data: readRecordData(data),
-              storage: readPluginStorageDeclaration(collection.storage),
+              ...(collection.storage
+                ? { storage: readPluginStorageDeclaration(collection.storage) }
+                : {}),
             },
             collection.indexes
           )
@@ -4388,7 +4402,7 @@ export class PluginHost {
             readRecordData(data),
             readRevision(options),
             collection.indexes,
-            readPluginStorageDeclaration(collection.storage)
+            collection.storage && readPluginStorageDeclaration(collection.storage)
           )
         );
       },
@@ -4491,7 +4505,9 @@ export class PluginHost {
                 id,
                 data: readRecordData(data),
                 indexes: collection.indexes,
-                storage: readPluginStorageDeclaration(collection.storage),
+                ...(collection.storage
+                  ? { storage: readPluginStorageDeclaration(collection.storage) }
+                  : {}),
               });
               return { id };
             }),
@@ -4506,7 +4522,9 @@ export class PluginHost {
                 data: readRecordData(data),
                 ...(revision === undefined ? {} : { expectedRevision: revision }),
                 indexes: collection.indexes,
-                storage: readPluginStorageDeclaration(collection.storage),
+                ...(collection.storage
+                  ? { storage: readPluginStorageDeclaration(collection.storage) }
+                  : {}),
               });
             }),
           delete: (name: string, id: string, options?: unknown) =>

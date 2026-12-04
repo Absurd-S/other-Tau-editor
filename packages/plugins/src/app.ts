@@ -75,7 +75,12 @@ export interface PluginPickedEntity {
  * 也没有授予 permission（为 null 时这类内容只能经用户选择获得）。
  */
 export type PluginEntityDescription =
-  | { ref: PluginEntityRef; status: "ok"; title: string }
+  | {
+      ref: PluginEntityRef;
+      status: "ok";
+      title: string;
+      /** 可作为逻辑键；相同对象跨设备保持一致，不授予执行或读取权限。 */ identity?: string;
+    }
   | { ref: PluginEntityRef; status: "missing" }
   | { ref: PluginEntityRef; status: "denied"; permission: PluginPermission | null };
 
