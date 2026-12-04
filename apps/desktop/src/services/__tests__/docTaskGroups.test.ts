@@ -1,11 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({
   database: "a",
+  replica: undefined as ((event: unknown, notice: unknown) => void) | undefined,
   settingListener: undefined as ((next: any, previous: any) => void) | undefined,
   list: vi.fn(async () => [] as any[]),
   metadata: vi.fn(async () => [] as any[]),
   create: vi.fn(async () => ({ id: 1, title: "新项目", createTime: 1 })),
   emit: vi.fn(),
+}));
+vi.mock("@/electron", () => ({
+  on: (_channel: string, handler: typeof state.replica) => {
+    state.replica = handler;
+  },
 }));
 vi.mock("@/commands/todo", () => ({ listTodoGroups: state.list, createTodoGroup: state.create }));
 vi.mock("@/commands/doc-tasks", () => ({ getDocTaskGroups: state.metadata }));
@@ -35,6 +41,7 @@ beforeEach(() => {
   vi.resetModules();
   vi.clearAllMocks();
   state.database = "a";
+  state.replica = undefined;
   state.settingListener = undefined;
   state.metadata.mockResolvedValue([]);
 });
@@ -81,4 +88,28 @@ describe("编辑器项目缓存的库隔离", () => {
     await Promise.resolve();
     expect(service.list()[0]?.title).toBe("新 A");
   });
+});
+
+it("分组复制通知只刷新当前连接的缓存，并保留共同稳定身份", async () => {
+  const { rememberDatabaseConnection } = await import("@/services/command-context");
+  rememberDatabaseConnection({ databaseName: "a", connectionId: "connection-a" });
+  const reference = { sourceId: "library", kind: "todo-group", entityId: "group" };
+  let title = "原名";
+  state.list.mockImplementation(async () => [{ id: 1, title, createTime: 1 }]);
+  state.metadata.mockResolvedValue([{ id: 1, title, createdAt: 1, reference }]);
+  const service = (await import("../docTaskGroups")).desktopDocTaskGroups;
+  service.list();
+  await vi.waitFor(() => expect(service.list()[0]?.title).toBe("原名"));
+  expect(service.list()[0]?.reference).toEqual(reference);
+  title = "已改名";
+  state.replica?.(null, { databaseName: "a", connectionId: "other", tables: ["todo_group"] });
+  await Promise.resolve();
+  expect(service.list()[0]?.title).toBe("原名");
+  state.replica?.(null, {
+    databaseName: "a",
+    connectionId: "connection-a",
+    tables: ["todo_group"],
+  });
+  await vi.waitFor(() => expect(service.list()[0]?.title).toBe("已改名"));
+  expect(service.list()[0]?.reference).toEqual(reference);
 });

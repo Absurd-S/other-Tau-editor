@@ -104,3 +104,48 @@ it("同名插件节点不认领宿主实体槽，旧数字地址不能冒充稳�
     }
   }
 });
+
+it("正文任务的弱分组身份在删除节点后仍随原Yjs状态传播", async () => {
+  const contract = await prepareContentContract("tau.check-list-item", {
+    type: "check-list-item",
+    dataVersion: 1,
+    kind: "block",
+  });
+  const reference = {
+    sourceId: "library",
+    kind: "todo-group" as const,
+    entityId: "original-group",
+  };
+  const doc = await createNodeDocument(
+    { documentId: "tasks", baselineId: "base", epoch: 0 },
+    {
+      title: "",
+      bannerBg: "",
+      bannerPosition: "center",
+      content: [
+        {
+          type: "check-list-item",
+          collabId: "task",
+          tauContract: contract.id,
+          taskId: "one",
+          taskGroup: { id: 7, token: "#工作", createdAt: 1, reference },
+          children: [{ text: "处理 #工作" }],
+        },
+      ],
+    },
+    { [contract.id]: contract.contract }
+  );
+  const tree = new NodeTree(doc);
+  try {
+    const bytes = Y.encodeStateAsUpdate(doc);
+    expect(collectNodeDocumentEntityReferences(doc)).toEqual([reference]);
+    const field = { kind: "values" as const, values: [sqlValue(bytes)] };
+    expect(nodeDocumentReferenceReplicaCodec.references?.(field)?.[0]?.required).toBe(false);
+    expect(nativeValue(nodeDocumentReferenceReplicaCodec.toSql(field)[0])).toEqual(bytes);
+    tree.removeNodes(["task"], "local");
+    expect(collectNodeDocumentEntityReferences(doc)).toEqual([reference]);
+  } finally {
+    tree.dispose();
+    doc.destroy();
+  }
+});

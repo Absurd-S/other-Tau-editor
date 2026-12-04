@@ -453,6 +453,39 @@ export async function readContentState(
   return normalized;
 }
 
+export async function prepareContentMetadataProperties(
+  properties: Record<string, unknown>,
+  owner: string,
+  type: string,
+  context: ContentWriteContext,
+  sourceId?: string
+): Promise<Record<string, unknown> | null> {
+  const { CONTENT_ENTITY_METADATA_SLOTS, isContentEntityReference } =
+    await import("@tau/db-schema/content-identities");
+  const slot = CONTENT_ENTITY_METADATA_SLOTS[type];
+  if (!slot || slot.owner !== owner) return null;
+  const binding = properties.taskGroup as Record<string, unknown> | undefined;
+  if (!binding || binding.unresolved === true || isContentEntityReference(binding.reference))
+    return null;
+  if (!Number.isSafeInteger(binding.id) || !Number.isSafeInteger(binding.createdAt))
+    return { taskGroup: { ...binding, reference: null, unresolved: true } };
+  assertContentWriteContext(context);
+  const reference = await trackedInvoke<
+    import("@tau/db-schema/content-identities").ContentEntityReference | null
+  >("prepare_content_entity_reference", {
+    payload: {
+      expectedDatabaseName: context.database,
+      expectedGeneration: context.generation,
+      expectedSourceId: sourceId,
+      kind: slot.kind,
+      id: binding.id,
+      createdAt: binding.createdAt,
+    },
+  });
+  assertContentWriteContext(context);
+  return { taskGroup: { ...binding, reference, ...(!reference ? { unresolved: true } : {}) } };
+}
+
 async function prepareCreatedContent(
   content: readonly unknown[],
   contracts?: ContentContractDictionary,
@@ -465,6 +498,24 @@ async function prepareCreatedContent(
   );
   assertContentWriteContext(context);
   const document = await catalog.createDocument(content as import("slate").Descendant[], contracts);
+  const prepareMetadata = async (nodes: readonly unknown[]): Promise<void> => {
+    for (const raw of nodes) {
+      if (!raw || typeof raw !== "object") continue;
+      const node = raw as Record<string, unknown>;
+      const contract = typeof node.tauContract === "string" && document.contracts[node.tauContract];
+      if (contract) {
+        const patch = await prepareContentMetadataProperties(
+          node,
+          contract.owner,
+          contract.type,
+          context
+        );
+        if (patch) Object.assign(node, patch);
+      }
+      if (Array.isArray(node.children)) await prepareMetadata(node.children);
+    }
+  };
+  await prepareMetadata(document.content);
   const { prepareLibraryContentResources } = await import("./library-content-resources");
   const prepared = await prepareLibraryContentResources(document.content, document.contracts, {
     prepare: (reference, field) => prepareLibraryResource(context, undefined, reference, field),

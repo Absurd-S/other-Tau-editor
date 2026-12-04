@@ -173,7 +173,9 @@ export function restore(runtime: ContentSessionRuntime, info: CollaborationSessi
         nodeEvents?.some(
           event =>
             event instanceof Y.YMapEvent &&
-            (event.keysChanged.has("type") || event.keysChanged.has("taskId"))
+            (event.keysChanged.has("type") ||
+              event.keysChanged.has("taskId") ||
+              event.keysChanged.has("taskGroup"))
         );
       if (changes.content && needsTaskIds && source && db?.open) {
         if (contentSession(db, source.contentId) === session)

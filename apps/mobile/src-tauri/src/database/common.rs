@@ -128,7 +128,8 @@ pub(crate) fn insert_content_record(
     count: i64,
     now: i64,
 ) -> Result<i64, String> {
-    let (content, contracts) = super::content_contracts::prepare_new(content, contracts)?;
+    let (mut content, contracts) = super::content_contracts::prepare_new(content, contracts)?;
+    super::document_task_header::prepare_bindings(tx, &mut content, &contracts)?;
     let serialized = serde_json::to_string(&content)
         .map_err(|e| db_err("CONTENT_INVALID", "serialize content", e))?;
     tx.execute(

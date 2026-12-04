@@ -104,6 +104,7 @@ it("两端离线转出同一正文任务只产生一份待办树和原文关联�
   };
   const content = [{ type: "check-list", children: [root] }];
   source.db.prepare("INSERT INTO contents VALUES(41,1,1,?,0,1)").run(JSON.stringify(content));
+  source.db.exec("INSERT INTO library_identity VALUES(1,'library','base',NULL,1)");
   source.db.exec(
     "INSERT INTO todo_group(id,title,create_time,update_time)VALUES(7,'group',1,1);INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)VALUES(41,'shared-document',4,'[]','original')"
   );
@@ -112,6 +113,7 @@ it("两端离线转出同一正文任务只产生一份待办树和原文关联�
     if (
       ![
         "contents",
+        "library_identity",
         "todo_group",
         "todo_item",
         "todo_note_link",
@@ -192,4 +194,29 @@ it("两端离线转出同一正文任务只产生一份待办树和原文关联�
   expect(
     left.driver.db.prepare("SELECT count(*) FROM todo_item WHERE title='root task'").pluck().get()
   ).toBe(3n);
+});
+
+it("旧分组别名没有出生目标时拒绝基线且保留原行，不绑定现存同号分组", async () => {
+  const driver = new ReplicaDriver();
+  driver.db.exec(mainSchema);
+  driver.db.exec(
+    "INSERT INTO todo_group(id,title,create_time,update_time)VALUES(7,'当前分组',2,2);INSERT INTO doc_task_group_names VALUES(7,1,'原旧名')"
+  );
+  const before = driver.db.prepare("SELECT * FROM doc_task_group_names").get();
+  try {
+    await expect(
+      ReplicaStore.open(
+        driver,
+        { source: "library", epoch: "legacy-alias", actor: "actor" },
+        documentTaskPolicies(driver.db),
+        undefined,
+        undefined,
+        desktopReplicaCodecs
+      )
+    ).rejects.toThrow("缺失的历史目标只能按主键引用");
+    expect(driver.db.prepare("SELECT * FROM doc_task_group_names").get()).toEqual(before);
+    expect(driver.db.prepare("SELECT count(*) FROM replica_state").pluck().get()).toBe(0n);
+  } finally {
+    if (driver.db.open) driver.close();
+  }
 });

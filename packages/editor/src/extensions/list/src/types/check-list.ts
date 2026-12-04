@@ -9,7 +9,13 @@ export interface CheckListItemElement extends DocumentTaskAttributes {
   /** 相对日期首次解析的正文元信息，随正文同步并参与索引重建。 */
   taskDateAnchor?: { hint: string; at: number; date: string } | null;
   /** 项目词的归属提示，解决项目改名后旧名被其它项目复用的歧义。 */
-  taskGroup?: { id: number; token: string; createdAt?: number } | null;
+  taskGroup?: {
+    id: number;
+    token: string;
+    createdAt?: number;
+    reference?: import("@tau/db-schema/content-identities").ContentEntityReference | null;
+    unresolved?: boolean;
+  } | null;
   children: [ParagraphElement] | [ParagraphElement, CheckListElement];
 }
 

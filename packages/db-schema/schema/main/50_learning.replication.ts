@@ -226,6 +226,7 @@ export default {
       slotKey: "system_type",
       atomicGroups: [["is_system", "system_type"]],
       triggerRoles: {
+        trg_entity_identity_todo_group_delete: "fact",
         dc_task_group_delete: "notification",
         dc_task_group_insert: "notification",
         dc_task_group_update: "notification",
@@ -285,7 +286,6 @@ export default {
     },
   },
   doc_task_settings: {
-    pending: ["全部正文任务出生证据、旧转出来源准备与日历副作用发布边界尚未接管"],
     policy: {
       identity: "keyed",
       identityKey: ["content_id", "task_id", "kind"],
@@ -307,7 +307,7 @@ export default {
     },
   },
   doc_task_group_names: {
-    pending: ["旧名称缺失目标的出生证据、全部正文分组token和自动改名生命周期尚未接管"],
+    pending: ["真实旧分组别名缺少可核验出生目标，原行保留并等待旧材料处置"],
     policy: {
       identity: "natural",
       references: [

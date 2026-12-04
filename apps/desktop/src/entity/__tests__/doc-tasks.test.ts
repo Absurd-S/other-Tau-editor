@@ -165,3 +165,14 @@ describe("extractDocTasks", () => {
     expect(extractDocTasks(null, GROUPS, NOW)).toEqual({ tasks: [], missingIds: 0 });
   });
 });
+
+it("稳定分组绑定在本机换号后指向原分组，失去身份时不绑定同名同号的新组", () => {
+  const reference = { sourceId: "library", kind: "todo-group" as const, entityId: "original" };
+  const groups = [
+    { id: 7, title: "工作", createdAt: 1, reference: { ...reference, entityId: "new" } },
+    { id: 42, title: "原工作改名", createdAt: 1, reference },
+  ];
+  const binding = { id: 7, token: "#工作", createdAt: 1, reference };
+  expect(parseDocTaskText("处理 #工作", groups, NOW, binding).groupId).toBe(42);
+  expect(parseDocTaskText("处理 #工作", groups.slice(0, 1), NOW, binding).groupId).toBeNull();
+});

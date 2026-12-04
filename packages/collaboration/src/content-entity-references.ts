@@ -1,6 +1,7 @@
 import * as Y from "yjs";
 import {
   CONTENT_ENTITY_NODE_CONTRACTS,
+  contentMetadataReference,
   isContentEntityReference,
   type ContentEntityReference,
 } from "@tau/db-schema/content-identities";
@@ -14,16 +15,23 @@ export function collectNodeDocumentEntityReferences(doc: Y.Doc): ContentEntityRe
     for (const [id] of tree.nodes) {
       const contract = tree.contract(id),
         entity = contract && CONTENT_ENTITY_NODE_CONTRACTS[contract.type];
-      if (!entity || contract?.domain !== "editor-node" || contract.owner !== entity.owner)
-        continue;
-      const value = tree.properties(id).get("entityRef");
-      const reference = value instanceof Y.AbstractType ? value.toJSON() : value;
-      if (!isContentEntityReference(reference) || reference.kind !== entity.kind)
-        throw new Error("正文实体槽缺少稳定身份");
-      references.set(
-        JSON.stringify([reference.sourceId, reference.kind, reference.entityId]),
-        reference
-      );
+      if (contract?.domain !== "editor-node") continue;
+      const properties = tree.properties(id).toJSON();
+      if (entity && contract.owner === entity.owner) {
+        const reference = properties.entityRef;
+        if (!isContentEntityReference(reference) || reference.kind !== entity.kind)
+          throw new Error("正文实体槽缺少稳定身份");
+        references.set(
+          JSON.stringify([reference.sourceId, reference.kind, reference.entityId]),
+          reference
+        );
+      }
+      const metadata = contentMetadataReference(properties, contract.owner, contract.type);
+      if (metadata)
+        references.set(
+          JSON.stringify([metadata.sourceId, metadata.kind, metadata.entityId]),
+          metadata
+        );
     }
     return [...references.values()];
   } finally {

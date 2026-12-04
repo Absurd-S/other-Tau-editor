@@ -1,3 +1,4 @@
+import type { ContentEntityReference } from "@tau/db-schema/content-identities";
 /**
  * 从 Slate 正文（contents.content 的 JSON）抽取文档待办：每个 check-list-item 一条。
  *
@@ -14,11 +15,15 @@ export interface DocTaskGroup {
   title: string;
   aliases?: string[];
   createdAt?: number;
+  reference?: ContentEntityReference | null;
+  unresolved?: boolean;
 }
 export interface DocTaskGroupBinding {
   id: number;
   token: string;
   createdAt?: number;
+  reference?: ContentEntityReference | null;
+  unresolved?: boolean;
 }
 
 function groupsForBinding(
@@ -33,16 +38,21 @@ function groupsForBinding(
     !/^[#＃].+/.test(binding.token)
   )
     return groups;
+  if (binding.unresolved && text.includes(binding.token)) return [];
   const bound =
     binding &&
-    groups.find(
-      group =>
-        group.id === binding.id &&
-        (binding.createdAt == null ||
-          group.createdAt == null ||
-          group.createdAt === binding.createdAt)
+    groups.find(group =>
+      binding.reference
+        ? group.reference?.sourceId === binding.reference.sourceId &&
+          group.reference.kind === binding.reference.kind &&
+          group.reference.entityId === binding.reference.entityId
+        : group.id === binding.id &&
+          (binding.createdAt == null ||
+            group.createdAt == null ||
+            group.createdAt === binding.createdAt)
     );
-  if (!bound || !binding || !text.includes(binding.token)) return groups;
+  if (!text.includes(binding.token)) return groups;
+  if (!bound) return binding.reference ? [] : groups;
   const title = binding.token.slice(1);
   return [{ ...bound, title, aliases: [] }, ...groups.filter(group => group.title !== title)];
 }

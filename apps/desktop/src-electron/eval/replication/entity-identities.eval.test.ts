@@ -1,3 +1,5 @@
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import Database from "better-sqlite3";
 import { afterEach, expect, it } from "vitest";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
@@ -47,6 +49,9 @@ async function peer(
     triggerRoles: cardReplicationPolicy.triggerRoles,
   };
   policies.audio_note_sources = audioSourceReplicationPolicy;
+  policies.resource_blobs = auditMainReplicationCatalog(
+    readReplicationCatalog(raw)
+  ).policies.resource_blobs;
   policies.entity_identities = {
     ...entityIdentityReplicationPolicy,
     references: [
@@ -69,7 +74,7 @@ async function peer(
     policies,
     checkpoint,
     undefined,
-    {},
+    standardReplicaCodecs,
     { eventWindow: fullReplay ? false : undefined }
   );
   stores.push(store);
@@ -98,8 +103,16 @@ const card = (db: Database.Database, title: string) =>
 const createAudio = (db: Database.Database, name: string) =>
   Number(
     db
-      .prepare("INSERT INTO audio_note_sources(create_time,update_time,meta_info)VALUES(100,100,?)")
-      .run(JSON.stringify({ name })).lastInsertRowid
+      .prepare(
+        "INSERT INTO audio_note_sources(create_time,update_time,meta_info,speakers)VALUES(100,100,?,'{}')"
+      )
+      .run(
+        JSON.stringify({
+          name,
+          type: "remote",
+          url: `https://example.invalid/audio/${encodeURIComponent(name)}`,
+        })
+      ).lastInsertRowid
   );
 const audio = (db: Database.Database, name: string) =>
   Number(
@@ -140,7 +153,7 @@ it("音频实体的稳定名称在离线同号、删除竞态、重开和迟到�
     );
   }
   right.db
-    .prepare("UPDATE audio_note_sources SET speakers='late speaker edit' WHERE id=?")
+    .prepare(`UPDATE audio_note_sources SET speakers='{"speaker":"late speaker edit"}' WHERE id=?`)
     .run(ContentIdentityTable.resolve(right.db, first));
   left.db.prepare("DELETE FROM audio_note_sources WHERE id=?").run(firstId);
   const replacement = ContentIdentityTable.reference(
@@ -264,7 +277,8 @@ it.each(["card", "audio-note"] as const)(
         { nativeBinding: binding },
         { source: "entity-library", epoch: "epoch", actor: "phone" },
         left.policies,
-        left.store.checkpoint()
+        left.store.checkpoint(),
+        standardReplicaCodecs
       );
       const id = create(left.db, "desktop");
       const reference = ContentIdentityTable.reference(left.db, kind, id);
@@ -390,7 +404,9 @@ it.runIf(process.env.TAU_REPLICA_ENTITY_STRESS === "1")(
       left.db.prepare("DELETE FROM cards WHERE tags=?").run(JSON.stringify([title]));
     for (const title of sharedAudio.slice(0, 8)) {
       right.db
-        .prepare("UPDATE audio_note_sources SET speakers='late offline speaker' WHERE id=?")
+        .prepare(
+          `UPDATE audio_note_sources SET speakers='{"speaker":"late offline speaker"}' WHERE id=?`
+        )
         .run(audio(right.db, title));
       left.db.prepare("DELETE FROM audio_note_sources WHERE id=?").run(audio(left.db, title));
     }
@@ -477,3 +493,21 @@ it.runIf(process.env.TAU_REPLICA_ENTITY_STRESS === "1")(
   },
   180000
 );
+
+it("缺来源的旧未确认材料不能被补身份改绑，拒绝后队列原字节保留", () => {
+  const db = new Database(":memory:");
+  db.exec(MAIN_SQL);
+  db.exec("INSERT INTO replica_inbox(encoding_id,payload,status)VALUES('old',x'00FF','received')");
+  try {
+    expect(() => ContentIdentityTable.establishBaseline(db)).toThrow(
+      "REPLICA_SOURCE_RECOVERY_REQUIRED"
+    );
+    expect(
+      db.prepare("SELECT hex(payload) FROM replica_inbox WHERE encoding_id='old'").pluck().get()
+    ).toBe("00FF");
+    expect(db.prepare("SELECT count(*) FROM library_identity").pluck().get()).toBe(0);
+    expect(db.prepare("SELECT count(*) FROM entity_identities").pluck().get()).toBe(0);
+  } finally {
+    db.close();
+  }
+});

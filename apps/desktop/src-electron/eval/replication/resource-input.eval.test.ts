@@ -1483,6 +1483,7 @@ it("正式创作板与内嵌表格跨端保持关系、持有及并发忽略资�
             "whiteboard-content": "white_board_contents",
             whiteboard: "white_boards",
             "project-item": "project_item",
+            "todo-group": "todo_group",
             "diary-moment": "diary_segments",
           },
         },
@@ -2380,6 +2381,7 @@ it("项目三模块共享编号隔离，描述原件和树关系在两端并发�
             card: "cards",
             article: "articles",
             "project-item": "project_item",
+            "todo-group": "todo_group",
           },
         },
       ],
@@ -2537,4 +2539,134 @@ it("项目三模块共享编号隔离，描述原件和树关系在两端并发�
   expect(Projects.getProjectItem(right.db, remoteFirst.id)?.title).toBe("正文已改名");
   expect(Projects.getProjectItem(left.db, nested.documentId)?.parents).toEqual([first.documentId]);
   expect(readFileSync(filename)).toEqual(original);
+});
+
+it("正文任务分组在同名同号同出生冲突后仍绑定原身份，排除设置同步且删除分组不误绑", async () => {
+  const { default: Groups } = await import("../../main/modules/tables/todo-group");
+  const { listTaskGroups } = await import("../../main/modules/doc-tasks/group-names");
+  const { setContentExcluded } = await import("../../main/modules/doc-tasks/settings");
+  const { extractDocTasks } = await import("../../../src/entity/doc-tasks");
+  const { default: declaration } =
+    await import("@tau/db-schema/schema/main/50_learning.replication");
+  const { prepareContentContract } = await import("@tau/db-schema/content-contracts");
+  const root = pathFor("document-task-group-business"),
+    relay = await startLocalReplicaRelay({ database: join(root, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const policies = {
+    doc_task_settings: declaration.doc_task_settings.policy,
+    doc_task_group_names: declaration.doc_task_group_names.policy,
+  };
+  const left = await peer(root, "left", provider, undefined, false, undefined, policies);
+  const right = await peer(
+    root,
+    "right",
+    provider,
+    left.store.checkpoint(),
+    false,
+    undefined,
+    policies
+  );
+  const now = vi.spyOn(Date, "now").mockReturnValue(100);
+  const group = Groups.createGroup(left.db, { title: "工作" });
+  const collision = Groups.createGroup(right.db, { title: "工作" });
+  if (!group || !collision) throw new Error("actual group producer returned no group");
+  expect(group.id).toBe(collision.id);
+  const binding = listTaskGroups(left.db).find(item => item.id === group.id)!;
+  listTaskGroups(right.db);
+  now.mockRestore();
+  const item = await prepareContentContract("tau.check-list-item", {
+    type: "check-list-item",
+    dataVersion: 1,
+    kind: "block",
+  });
+  const list = await prepareContentContract("tau.check-list", {
+    type: "check-list",
+    dataVersion: 1,
+    kind: "block",
+  });
+  const paragraph = (await contracts()).paragraph;
+  host.directory = left.directory;
+  const card = await executeDatabaseCommand(
+    left.db,
+    CardTable.getListenEvents()["create-card"],
+    left.db,
+    {
+      content: [
+        {
+          type: "check-list",
+          collabId: "list",
+          tauContract: list.id,
+          children: [
+            {
+              type: "check-list-item",
+              collabId: "task",
+              taskId: "todo",
+              tauContract: item.id,
+              taskGroup: { id: group.id, createdAt: group.createTime, token: "#工作" },
+              children: [
+                {
+                  type: "paragraph",
+                  collabId: "body",
+                  tauContract: paragraph.id,
+                  children: [{ text: "处理 #工作" }],
+                },
+              ],
+            },
+          ],
+        },
+      ] as unknown as import("slate").Descendant[],
+      contracts: {
+        [list.id]: list.contract,
+        [item.id]: item.contract,
+        [paragraph.id]: paragraph.contract,
+      },
+      tags: [],
+      isTop: false,
+      count: 2,
+    }
+  );
+  await prepareAndClose(left, card.contentId);
+  for (const side of [left, right]) await side.sync.start();
+  const settle = async () => {
+    for (let n = 0; n < 2; n++) for (const side of [left, right]) await side.sync.flush();
+  };
+  await settle();
+  const id = Number(right.db.prepare("SELECT content_id FROM cards").pluck().get());
+  const receivedGroup = listTaskGroups(right.db).find(
+    item => item.reference?.entityId === binding.reference?.entityId
+  )!;
+  expect(receivedGroup.id).not.toBe(collision.id);
+  const tasks = () =>
+    extractDocTasks(ContentTable.getContentById(right.db, id)!.content, listTaskGroups(right.db))
+      .tasks;
+  expect(tasks()[0].groupId).toBe(receivedGroup.id);
+  // 无法证明旧目标出生时拒绝新写入，不把现存同号分组当成原目标。
+  expect(() =>
+    left.db
+      .prepare(
+        "INSERT INTO doc_task_group_names(group_id,group_created_at,title)VALUES(?,1,'旧孤立别名')"
+      )
+      .run(group.id)
+  ).toThrow("缺失的历史目标只能按主键引用");
+  expect(
+    left.db
+      .prepare("SELECT count(*) FROM doc_task_group_names WHERE title='旧孤立别名'")
+      .pluck()
+      .get()
+  ).toBe(0);
+  setContentExcluded(left.db, card.contentId, true);
+  await settle();
+  expect(
+    right.db.prepare("SELECT kind FROM doc_task_settings WHERE content_id=?").pluck().get(id)
+  ).toBe("excluded");
+  setContentExcluded(left.db, card.contentId, false);
+  Groups.deleteGroup(left.db, { id: group.id });
+  await settle();
+  expect(
+    right.db.prepare("SELECT count(*) FROM doc_task_settings WHERE content_id=?").pluck().get(id)
+  ).toBe(0);
+  expect(tasks()[0].groupId).toBeNull();
+  expect(tasks()[0].text).toContain("#工作");
+  expect(Groups.listGroups(right.db).some(group => group.id === collision.id)).toBe(true);
 });

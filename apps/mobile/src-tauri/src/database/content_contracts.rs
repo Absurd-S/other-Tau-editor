@@ -14,7 +14,11 @@ pub(super) fn prepare_new(
     let contracts = supplied.ok_or_else(|| fail("新建正文缺少契约"))?.clone();
     dictionary(&contracts)?;
     let mut content = content.clone();
-    fn assign_identities(value: &mut Value, depth: usize) -> Result<(), String> {
+    fn assign_identities(
+        value: &mut Value,
+        depth: usize,
+        tasks: &mut HashSet<String>,
+    ) -> Result<(), String> {
         if depth > 64 {
             return Err(fail("正文层级过深"));
         }
@@ -26,15 +30,34 @@ pub(super) fn prepare_new(
                 continue;
             }
             node["collabId"] = Value::String(uuid::Uuid::new_v4().to_string());
+            if node["type"] == "check-list-item" {
+                let original = node["taskId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                if !original.as_ref().is_some_and(|id| tasks.insert(id.clone())) {
+                    let id = format!("task-{}", node["collabId"].as_str().unwrap());
+                    tasks.insert(id.clone());
+                    node["taskId"] = Value::String(id);
+                    if original.is_some()
+                        && (node.get("taskOccurrenceState").is_some()
+                            || node.get("taskCompletedAt").is_some())
+                    {
+                        node["taskOccurrenceState"] = serde_json::json!({});
+                        node["taskCompletedAt"] = Value::Null;
+                    }
+                }
+            }
             assign_identities(
                 node.get_mut("children")
                     .ok_or_else(|| fail("节点缺少子节点"))?,
                 depth + 1,
+                tasks,
             )?;
         }
         Ok(())
     }
-    assign_identities(&mut content, 0)?;
+    assign_identities(&mut content, 0, &mut HashSet::new())?;
     Ok((content, contracts))
 }
 fn token(value: &Value) -> Result<&str, String> {
@@ -367,6 +390,44 @@ fn table_contents(tx: &Transaction, id: i64, delta: i64, now: i64) -> Result<(),
     Ok(())
 }
 
+pub(super) fn entity_reference(
+    tx: &rusqlite::Connection,
+    kind: &str,
+    id: i64,
+    created_at: i64,
+) -> Result<Option<Value>, String> {
+    let tables: BTreeMap<String, String> = serde_json::from_str(include_str!(
+        "../../../../../packages/db-schema/content-entity-tables.json"
+    ))
+    .map_err(|e| fail(&e.to_string()))?;
+    let table = tables.get(kind).ok_or_else(|| fail("实体类型无效"))?;
+    let actual: Option<i64> = tx
+        .query_row(
+            &format!("SELECT create_time FROM {table} WHERE id=?1"),
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| fail(&e.to_string()))?;
+    if actual != Some(created_at) {
+        return Ok(None);
+    }
+    let now = super::common::now_millis();
+    let source = ensure_source(tx, now)?.ok_or_else(|| fail("资料库来源缺失"))?;
+    let existing: Option<String> = tx.query_row("SELECT entity_id FROM entity_identities WHERE entity_kind=?1 AND local_id=?2 AND created_at=?3 AND retired_at IS NULL ORDER BY entity_id LIMIT 1", params![kind,id,created_at], |r| r.get(0)).optional().map_err(|e| fail(&e.to_string()))?;
+    let entity = if let Some(entity) = existing {
+        entity
+    } else {
+        tx.execute("UPDATE entity_identities SET retired_at=?1 WHERE entity_kind=?2 AND local_id=?3 AND retired_at IS NULL",params![now,kind,id]).map_err(|e|fail(&e.to_string()))?;
+        let entity = uuid::Uuid::new_v4().to_string();
+        tx.execute("INSERT INTO entity_identities(entity_kind,entity_id,local_id,created_at)VALUES(?1,?2,?3,?4)", params![kind,entity,id,created_at]).map_err(|e|fail(&e.to_string()))?;
+        entity
+    };
+    Ok(Some(
+        serde_json::json!({"sourceId":source,"kind":kind,"entityId":entity}),
+    ))
+}
+
 pub(super) fn ensure_source(tx: &rusqlite::Connection, now: i64) -> Result<Option<String>, String> {
     let mut source: Option<String> = tx
         .query_row(
@@ -377,6 +438,12 @@ pub(super) fn ensure_source(tx: &rusqlite::Connection, now: i64) -> Result<Optio
         .optional()
         .map_err(|e| fail(&e.to_string()))?;
     if source.is_none() {
+        if super::replica_registration::has_replica_material(tx)? {
+            return Err(
+                "REPLICA_SOURCE_RECOVERY_REQUIRED: 原复制材料缺少来源身份，队列保留等待显式恢复"
+                    .into(),
+            );
+        }
         let id = uuid::Uuid::new_v4().to_string();
         tx.execute("INSERT INTO library_identity(id,source_id,baseline_id,create_time) VALUES (1,?1,?2,?3)", params![id, uuid::Uuid::new_v4().to_string(), now]).map_err(|e| fail(&e.to_string()))?;
         let targets: BTreeMap<String, String> = serde_json::from_str(include_str!(
@@ -679,6 +746,125 @@ mod tests {
             )
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn entity_alias_preparation_is_atomic_repeatable_and_rejects_reused_birth() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        db.execute(
+            "INSERT INTO todo_group(id,title,create_time,update_time)VALUES(7,'工作',1,1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO replica_inbox(encoding_id,payload,status)VALUES('old',x'00FF','received')",
+            [],
+        )
+        .unwrap();
+        assert!(entity_reference(&db, "todo-group", 7, 1)
+            .unwrap_err()
+            .contains("REPLICA_SOURCE_RECOVERY_REQUIRED"));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM library_identity", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT hex(payload) FROM replica_inbox WHERE encoding_id='old'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "00FF"
+        );
+        db.execute("DELETE FROM replica_inbox WHERE encoding_id='old'", [])
+            .unwrap();
+        let first;
+        {
+            let tx = db.transaction().unwrap();
+            first = entity_reference(&tx, "todo-group", 7, 1).unwrap().unwrap();
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM entity_identities", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let reference = entity_reference(&db, "todo-group", 7, 1).unwrap().unwrap();
+        assert_ne!(first, reference);
+        assert_eq!(
+            entity_reference(&db, "todo-group", 7, 1).unwrap(),
+            Some(reference.clone())
+        );
+        assert_eq!(entity_reference(&db, "todo-group", 7, 2).unwrap(), None);
+        db.execute("DELETE FROM todo_group WHERE id=7", []).unwrap();
+        db.execute(
+            "INSERT INTO todo_group(id,title,create_time,update_time)VALUES(7,'工作',1,1)",
+            [],
+        )
+        .unwrap();
+        let replacement = entity_reference(&db, "todo-group", 7, 1).unwrap().unwrap();
+        assert_ne!(replacement["entityId"], reference["entityId"]);
+        assert!(db.query_row("SELECT retired_at FROM entity_identities WHERE entity_kind='todo-group' AND entity_id=?1",[reference["entityId"].as_str().unwrap()],|r|r.get::<_,Option<i64>>(0)).unwrap().is_some());
+    }
+
+    #[test]
+    fn new_checklist_content_has_unique_task_origins_before_projection() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        let contract = json!({"format":2,"domain":"editor-node","owner":"tau.check-list-item","type":"check-list-item","dataVersion":1,"kind":"block","isVoid":false,"textFields":[],"structuredFields":[],"resources":[]});
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(serialized(&contract).unwrap().as_bytes())
+        );
+        let contracts = json!({hash.clone():contract});
+        let original = json!([
+          {"type":"check-list-item","tauContract":hash,"taskId":"kept","children":[{"text":"一"}]},
+          {"type":"check-list-item","tauContract":hash,"taskId":"kept","taskOccurrenceState":{"old":true},"taskCompletedAt":1,"children":[{"text":"二"}]},
+          {"type":"check-list-item","tauContract":hash,"children":[{"text":"三"}]}
+        ]);
+        let tx = db.transaction().unwrap();
+        let id =
+            super::super::common::insert_content_record(&tx, &original, Some(&contracts), 3, 1)
+                .unwrap();
+        let raw: String = tx
+            .query_row(
+                "SELECT content FROM content_snapshots WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stored: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(stored[0]["taskId"], "kept");
+        let tasks: HashSet<_> = stored
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["taskId"].as_str().unwrap())
+            .collect();
+        assert_eq!(tasks.len(), original.as_array().unwrap().len());
+        assert_eq!(stored[1]["taskOccurrenceState"], json!({}));
+        assert_eq!(stored[1]["taskCompletedAt"], Value::Null);
+        assert_eq!(original[1]["taskOccurrenceState"], json!({"old":true}));
+        assert_eq!(
+            tx.query_row(
+                "SELECT count(*) FROM document_task_invalid_parts",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        tx.commit().unwrap();
     }
 
     fn fixture() -> (Connection, Value, Value) {

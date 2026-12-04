@@ -221,6 +221,7 @@ pub fn run() {
             database::get_card_detail,
             database::get_content_detail,
             database::read_content_state,
+            database::prepare_content_entity_reference,
             database::read_content_preparation_page,
             database::replica_registration::replica_registration_observe,
             database::replica_registration::replica_registration_prepare,

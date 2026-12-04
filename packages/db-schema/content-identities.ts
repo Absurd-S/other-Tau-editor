@@ -57,3 +57,28 @@ export const CONTENT_ENTITY_OPTIONAL_SLOTS: Readonly<
 
 /** 视频引用的关系槽名：回收闭包不沿它追溯依赖 */
 export const VIDEO_SOURCE_RELATION_SLOT = "videoSource";
+
+/** 正文属性中的弱身份只参与依赖发现，不持有业务对象。 */
+export const CONTENT_ENTITY_METADATA_SLOTS: Readonly<
+  Record<string, { owner: string; path: readonly string[]; kind: ContentEntityKind }>
+> = Object.freeze({
+  "check-list-item": {
+    owner: "tau.check-list-item",
+    path: ["taskGroup", "reference"],
+    kind: "todo-group",
+  },
+});
+export function contentMetadataReference(
+  node: unknown,
+  owner: string,
+  type: string
+): ContentEntityReference | undefined {
+  const slot = CONTENT_ENTITY_METADATA_SLOTS[type];
+  if (!slot || slot.owner !== owner) return;
+  const value = slot.path.reduce<unknown>(
+    (value, key) =>
+      value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined,
+    node
+  );
+  return isContentEntityReference(value) && value.kind === slot.kind ? value : undefined;
+}

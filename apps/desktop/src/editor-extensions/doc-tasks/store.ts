@@ -122,6 +122,7 @@ export async function selectTagPickerItem(item: TagPickerItem) {
               {
                 taskGroup: {
                   id: groupId,
+                  ...(group?.reference ? { reference: group.reference } : {}),
                   token: `${expected[0]}${title}`,
                   ...(group?.createdAt != null ? { createdAt: group.createdAt } : {}),
                 },

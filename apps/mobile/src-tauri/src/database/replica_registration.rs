@@ -11,6 +11,10 @@ pub struct RegistrationScope {
     pub generation: String,
 }
 
+pub(super) fn has_replica_material(db: &Connection) -> Result<bool, String> {
+    replica_material(db, &table_names(db)?)
+}
+
 pub(crate) fn prepare_registration(
     db: &Connection,
     generation: &str,

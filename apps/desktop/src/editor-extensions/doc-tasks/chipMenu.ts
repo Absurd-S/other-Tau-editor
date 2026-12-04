@@ -119,7 +119,14 @@ export const setChipGroup = (title: string, groupId?: number) =>
       if (item && group)
         Transforms.setNodes(
           editor,
-          { taskGroup: { id: group.id, token: `#${title}`, createdAt: group.createdAt } },
+          {
+            taskGroup: {
+              id: group.id,
+              token: `#${title}`,
+              createdAt: group.createdAt,
+              reference: group.reference,
+            },
+          },
           { at: item[1] }
         );
     });

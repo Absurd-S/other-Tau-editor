@@ -67,3 +67,38 @@ export async function prepareNodeResourceUpdate(
     doc.destroy();
   }
 }
+
+/** 宿主只补元数据中的可证明身份，保留正文及全部既有Yjs结构。 */
+export async function prepareNodeMetadataUpdate(
+  state: Uint8Array,
+  prepare: (
+    properties: Record<string, unknown>,
+    owner: string,
+    type: string
+  ) => Promise<Record<string, unknown> | null>,
+  check: () => void
+): Promise<Uint8Array | null> {
+  const doc = new Y.Doc({ gc: false });
+  let tree: NodeTree | undefined;
+  try {
+    Y.applyUpdate(doc, state);
+    tree = new NodeTree(doc);
+    const vector = Y.encodeStateVector(doc);
+    let changed = false;
+    for (const id of tree.nodes.keys()) {
+      const contract = tree.contract(id);
+      if (!contract) throw new Error("元数据准备缺少节点契约");
+      check();
+      const patch = await prepare(tree.properties(id).toJSON(), contract.owner, contract.type);
+      check();
+      if (patch) {
+        tree.setProperties(id, patch, "metadata-preparation");
+        changed = true;
+      }
+    }
+    return changed ? Y.encodeStateAsUpdate(doc, vector) : null;
+  } finally {
+    tree?.dispose();
+    doc.destroy();
+  }
+}

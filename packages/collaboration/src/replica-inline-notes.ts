@@ -10,6 +10,7 @@ import {
 } from "@tau/db-schema/content-resources";
 import {
   CONTENT_ENTITY_NODE_CONTRACTS,
+  contentMetadataReference,
   isContentEntityReference,
 } from "@tau/db-schema/content-identities";
 import {
@@ -54,9 +55,10 @@ function documentReferences(value: unknown): ValueReference[] {
       for (const reference of contentResourceValues(slot))
         references.push(resourceValueReference(reference));
     const entity = CONTENT_ENTITY_NODE_CONTRACTS[contract.type];
-    if (entity && entity.owner === contract.owner) {
-      const target = node.entityRef;
-      if (!isContentEntityReference(target) || target.kind !== entity.kind)
+    const metadata = contentMetadataReference(node, contract.owner, contract.type);
+    if ((entity && entity.owner === contract.owner) || metadata) {
+      const target = metadata ?? node.entityRef;
+      if (!isContentEntityReference(target) || target.kind !== (metadata?.kind ?? entity?.kind))
         throw new Error("内联笔记实体槽缺少稳定身份");
       references.push({
         required: false,

@@ -84,3 +84,11 @@ WHEN OLD.start_utc_ms IS NOT NULL AND NEW.start_utc_ms IS OLD.start_utc_ms AND N
 BEGIN
   SELECT RAISE(ABORT,'该日程包含时区，请升级 Tau 后再修改时间。');
 END;
+
+CREATE TRIGGER IF NOT EXISTS trg_entity_identity_todo_group_delete
+AFTER DELETE ON todo_group
+WHEN COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0
+BEGIN
+  UPDATE entity_identities SET retired_at = CAST(strftime('%s','now') AS INTEGER) * 1000
+  WHERE entity_kind = 'todo-group' AND local_id = OLD.id AND retired_at IS NULL;
+END;

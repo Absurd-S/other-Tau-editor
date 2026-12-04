@@ -1,5 +1,5 @@
 export * from "./protocol";
-export { prepareNodeResourceUpdate } from "./node-resource-update";
+export { prepareNodeResourceUpdate, prepareNodeMetadataUpdate } from "./node-resource-update";
 export { replaceText } from "./shared-values";
 export {
   applyContentTitleIntents,

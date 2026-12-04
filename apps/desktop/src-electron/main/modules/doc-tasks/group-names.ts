@@ -1,3 +1,4 @@
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type Database from "better-sqlite3";
 import {
   extractDocTasks,
@@ -33,8 +34,10 @@ export function listTaskGroups(db: Database.Database): DocTaskGroup[] {
     list.push(name.title);
     aliases.set(name.group_id, list);
   }
+  ContentIdentityTable.establishBaseline(db);
   return groups.map(group => ({
     ...group,
+    reference: ContentIdentityTable.reference(db, "todo-group", group.id),
     ...(aliases.has(group.id) ? { aliases: aliases.get(group.id) } : {}),
   }));
 }

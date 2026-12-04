@@ -1,9 +1,11 @@
+import { CONTENT_ENTITY_METADATA_SLOTS } from "@tau/db-schema/content-identities";
 import * as Y from "yjs";
 import {
   base64ToBytes,
   bytesToBase64,
   contentProjectionsEqual,
   createInitialNodeDocument,
+  prepareNodeMetadataUpdate,
   readDocumentIdentity,
   readNodeDocument,
   validateNodeDocument,
@@ -203,6 +205,23 @@ export async function loadLocalContent(options: {
           );
         }
       }
+      const metadataUpdate = await prepareNodeMetadataUpdate(
+        Y.encodeStateAsUpdate(doc),
+        (properties, owner, type) => {
+          const slot = CONTENT_ENTITY_METADATA_SLOTS[type];
+          return slot?.owner === owner && properties[slot.path[0]] != null
+            ? tauri.prepareContentMetadataProperties(
+                properties,
+                owner,
+                type,
+                options.context,
+                source.librarySourceId ?? undefined
+              )
+            : Promise.resolve(null);
+        },
+        options.check
+      );
+      if (metadataUpdate) Y.applyUpdate(doc, metadataUpdate, "metadata-preparation");
       const identity = readDocumentIdentity(doc);
       const metadata: tauri.CachedContentSession = cached
         ? structuredClone(cached.metadata)

@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { REPLICA_METADATA } from "@tau/db-schema/replication";
 import { randomUUID } from "../crypto";
 import {
   CONTENT_ENTITY_TABLES as tables,
@@ -64,6 +65,17 @@ export class ContentIdentityTable {
     return db.transaction(() => {
       const existing = this.library(db);
       if (existing) return existing;
+      for (const table of REPLICA_METADATA) {
+        const predicate =
+          table === "replica_install_context" ? " WHERE id<>'main' OR active<>0" : "";
+        if (
+          db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) &&
+          db.prepare(`SELECT 1 FROM ${table}${predicate} LIMIT 1`).get()
+        )
+          throw new Error(
+            "REPLICA_SOURCE_RECOVERY_REQUIRED: 原复制材料缺少来源身份，队列保留等待显式恢复"
+          );
+      }
       const identity = {
         sourceId: randomUUID(),
         baselineId: randomUUID(),

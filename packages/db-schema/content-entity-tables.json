@@ -9,5 +9,6 @@
   "content": "contents",
   "video-note": "video_notes",
   "audio-note": "audio_note_sources",
-  "pdf": "pdfs"
+  "pdf": "pdfs",
+  "todo-group": "todo_group"
 }

@@ -67,7 +67,12 @@ export function noteValidationPolicies(
     references: [
       {
         ...entityIdentityReplicationPolicy.references[0],
-        variants: { content: "contents", card: "cards", article: "articles" },
+        variants: {
+          content: "contents",
+          card: "cards",
+          article: "articles",
+          "todo-group": "todo_group",
+        },
       },
     ],
   };
@@ -91,7 +96,7 @@ export function validateNoteConnection(database: Database.Database, joining: boo
   if (
     database
       .prepare(
-        "SELECT 1 FROM entity_identities WHERE entity_kind NOT IN('card','content','article') LIMIT 1"
+        "SELECT 1 FROM entity_identities WHERE entity_kind NOT IN('card','content','article','todo-group') LIMIT 1"
       )
       .get()
   )

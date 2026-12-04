@@ -1,3 +1,4 @@
+import { documentTaskGroupPatch } from "@tau/database-replication/main/document-task-origin";
 import { asynchronousDatabaseCommand } from "../database-command";
 import { hasDurableEntityHold } from "../durable-entity-holds";
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
@@ -72,7 +73,17 @@ export default class ContentTable {
       return 0;
     if (session && session.doc.getMap("meta").get("version") !== 2) return 0;
     if (session && session.info.mode !== "local" && session.info.role !== "owner") return 0;
-    return this.patchNodes(db, contentId, createTaskIdPatcher(), { silent: !session });
+    const taskIds = createTaskIdPatcher();
+    return this.patchNodes(
+      db,
+      contentId,
+      (node, context) => {
+        const identity = taskIds(node, context),
+          group = documentTaskGroupPatch(db, node);
+        return identity || group ? { ...identity, ...group } : null;
+      },
+      { silent: !session }
+    );
   }
   static getListenEvents() {
     return {
@@ -261,6 +272,16 @@ export default class ContentTable {
   ): number {
     assertReplicaContentResources(db, { content, contracts });
     ensureNewContentTaskIds(content);
+    const prepareGroups = (nodes: readonly unknown[]) => {
+      for (const raw of nodes) {
+        if (!raw || typeof raw !== "object") continue;
+        const node = raw as Record<string, unknown>,
+          patch = documentTaskGroupPatch(db, node, contracts);
+        if (patch) Object.assign(node, patch);
+        if (Array.isArray(node.children)) prepareGroups(node.children);
+      }
+    };
+    prepareGroups(content);
     const count = getContentLength(content);
     const now = Date.now();
     const id = getNextTaskEntityId(db, "contents");

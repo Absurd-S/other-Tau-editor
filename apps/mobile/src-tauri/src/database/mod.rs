@@ -721,6 +721,48 @@ pub fn update_content(
     query::query_content_detail(&conn, payload.content_id)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentEntityReferencePayload {
+    expected_database_name: String,
+    expected_generation: String,
+    expected_source_id: Option<String>,
+    kind: String,
+    id: i64,
+    created_at: i64,
+}
+#[tauri::command]
+pub fn prepare_content_entity_reference(
+    app: AppHandle,
+    payload: ContentEntityReferencePayload,
+) -> Result<Option<Value>, String> {
+    let mut conn = schema::open_active_database(&app)?;
+    if conn.database_name() != payload.expected_database_name {
+        return Err("DATABASE_REPLACED: 资料库已切换".into());
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let source: Option<String> = tx
+        .query_row(
+            "SELECT source_id FROM library_identity WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if schema::database_generation(&tx)? != payload.expected_generation
+        || payload
+            .expected_source_id
+            .as_ref()
+            .is_some_and(|expected| Some(expected) != source.as_ref())
+    {
+        return Err("DATABASE_REPLACED: 实体身份准备上下文已失效".into());
+    }
+    let result =
+        content_contracts::entity_reference(&tx, &payload.kind, payload.id, payload.created_at)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
 #[tauri::command]
 pub fn read_content_state(
     app: AppHandle,

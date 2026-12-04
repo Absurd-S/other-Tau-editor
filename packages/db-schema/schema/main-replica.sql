@@ -2724,6 +2724,14 @@ BEGIN
   SELECT RAISE(ABORT,'该日程包含时区，请升级 Tau 后再修改时间。');
 END;
 
+CREATE TRIGGER IF NOT EXISTS trg_entity_identity_todo_group_delete
+AFTER DELETE ON todo_group
+WHEN COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0
+BEGIN
+  UPDATE entity_identities SET retired_at = CAST(strftime('%s','now') AS INTEGER) * 1000
+  WHERE entity_kind = 'todo-group' AND local_id = OLD.id AND retired_at IS NULL;
+END;
+
 -- 依赖表与触发器就绪后，合并旧标签并安装同一正文、同一白板的持续同步规则。
 CREATE TEMP TABLE IF NOT EXISTS tau_linked_tag_merge (
   kind TEXT NOT NULL, entity_id INTEGER NOT NULL, tags TEXT NOT NULL,
