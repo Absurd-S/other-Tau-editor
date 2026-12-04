@@ -357,7 +357,7 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
                         && path.parent() == Some(app_root.join("resources").as_path())
                     {
                         if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
-                            tx.execute("UPDATE resource_sync_blacklist SET resource_id=?1 WHERE file_name=?2 AND resource_id IS NOT ?1",params![manifest.root_hash,name]).map_err(|e|e.to_string())?;
+                            tx.execute("UPDATE resource_sync_blacklist SET resource_id=?1 WHERE file_name=?2 AND resource_id IS NULL",params![manifest.root_hash,name]).map_err(|e|e.to_string())?;
                         }
                     }
                     Ok(())

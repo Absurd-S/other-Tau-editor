@@ -47,7 +47,10 @@ import Database from "better-sqlite3";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "../../main/modules/tables/content-identity";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
-import { prepareLegacyFileSources } from "../../main/modules/content-runtime/file-source-input";
+import {
+  prepareLegacyFileSources,
+  prepareReplicaFileForDatabase,
+} from "../../main/modules/content-runtime/file-source-input";
 import { dirname, join, resolve } from "node:path";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -738,6 +741,14 @@ it("音视频正式生产者跨端保全原字节、正文拥有者及并发说�
     .pluck()
     .get() as string;
   expect(excludedId).toMatch(/^[a-f0-9]{64}$/);
+  writeFileSync(excludedFile, Buffer.from([8, 8]));
+  await prepareReplicaFileForDatabase(left.db, excludedFile, () => undefined);
+  expect(
+    left.db
+      .prepare("SELECT resource_id FROM resource_sync_blacklist WHERE file_name='excluded.bin'")
+      .pluck()
+      .get()
+  ).toBe(excludedId);
   expect(await right.files.resolve(`tau-resource:${excludedId}`)).toBeUndefined();
   await executeDatabaseCommand(
     left.db,

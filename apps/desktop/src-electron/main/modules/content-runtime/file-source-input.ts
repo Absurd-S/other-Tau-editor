@@ -83,8 +83,8 @@ export function replicaFilePreparation(
         current();
         if (bindExclusions && resolve(dirname(path)) === resolve(context.directory, "resources"))
           db.prepare(
-            "UPDATE resource_sync_blacklist SET resource_id=? WHERE file_name=? AND resource_id IS NOT ?"
-          ).run(resourceReferenceId(reference), basename(path), resourceReferenceId(reference));
+            "UPDATE resource_sync_blacklist SET resource_id=? WHERE file_name=? AND resource_id IS NULL"
+          ).run(resourceReferenceId(reference), basename(path));
         return reference;
       },
     },
