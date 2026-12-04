@@ -19,7 +19,8 @@ vi.mock("@/electron", () => ({
   },
 }));
 vi.mock("@/commands/plugin-entities", () => ({ listNotebookPluginOutputs: mocks.outputs }));
-vi.mock("@/commands/vibe-learning-project", () => ({
+vi.mock("@/commands/vibe-learning-project", async importOriginal => ({
+  ...(await importOriginal<typeof import("@/commands/vibe-learning-project")>()),
   getVibeLearningProject: async () => ({ id: 7, title: "分布式" }),
   recordVibeLearningProjectOpen: async () => undefined,
 }));
@@ -185,7 +186,7 @@ it("列表刷新尚未拿到产物时仍能查看任务，取消删除产物后�
     resourceNames: [],
   } satisfies VLTask);
   await mount();
-  expect(container.textContent).toContain("running");
+  await waitFor(() => expect(container.textContent).toContain("running"));
   await act(async () => {
     complete([]);
     useVLTaskStore.getState().patch("task", { status: "cancelled" });

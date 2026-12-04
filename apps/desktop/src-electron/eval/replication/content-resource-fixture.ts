@@ -59,6 +59,13 @@ export function completeProjectReferences(
       ...(policy.codecGroups ?? []).flatMap(
         group => group.references?.map(reference => reference.targetTable) ?? []
       ),
+      ...Object.values(policy.jsonReferences ?? {}).flatMap(references =>
+        references.flatMap(reference =>
+          reference.variants
+            ? Object.values(reference.variants).filter((value): value is string => value !== null)
+            : [reference.targetTable]
+        )
+      ),
     ];
     for (const target of targets) {
       if ((declaration[target]?.scope ?? "fact") === "local")
@@ -107,7 +114,7 @@ export function contentResourceFixture(
       ...noteValidationPolicies(readReplicationCatalog(database), includeHistory, true),
       ...additionalPolicies,
     };
-    if (additionalPolicies.project_item)
+    if (Object.keys(additionalPolicies).length)
       completeProjectReferences(
         declaration,
         readReplicationCatalog(database),

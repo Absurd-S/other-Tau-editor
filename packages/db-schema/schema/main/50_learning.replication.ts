@@ -1,10 +1,65 @@
 import type { MainReplicationDeclarations } from "../../main-replication";
 import { sqlValue, type TablePolicy } from "../../replication";
 
+const learningNoteTargets: Readonly<Record<string, string | null>> = {
+  card: "cards",
+  article: "articles",
+  "project-item": "project_item",
+  "diary-entry": "diary_entries",
+  "diary-moment": "diary_segments",
+  note: "vl_note",
+  outline: "vl_note",
+  highlights: "vl_note",
+  mindmap: "vl_note",
+  ppt: "vl_note",
+  report: "vl_note",
+};
+const learningMaterialTargets: Readonly<Record<string, string | null>> = {
+  excerpt: "excerpt",
+  "pdf-annotation": "pdf_annotations",
+  "web-clip": "web_clip",
+};
+
 export const vibeLearningResourceReplicationPolicy = {
   references: [
     { columns: ["project_id"], targetTable: "vibe_learning_project", targetColumns: ["id"] },
+    {
+      columns: ["source_content_id"],
+      targetTable: "contents",
+      targetColumns: ["id"],
+      retains: true,
+    },
   ],
+  codecGroups: [
+    {
+      columns: ["original_path", "source_type"],
+      codec: "learning-source@1",
+      references: [{ targetTable: "resource_blobs", required: true }],
+    },
+  ],
+  codecs: { markdown_resource: "resource-source@1", thumbnail_resource: "resource-source@1" },
+  codecReferences: {
+    markdown_resource: [{ targetTable: "resource_blobs", required: true }],
+    thumbnail_resource: [{ targetTable: "resource_blobs", required: true }],
+  },
+  jsonReferences: {
+    source_meta_info: [
+      {
+        path: ["originalId"],
+        targetTable: "cards",
+        discriminator: "type",
+        variants: learningNoteTargets,
+        required: false,
+      },
+      {
+        path: ["refs", "*", "id"],
+        targetTable: "excerpt",
+        discriminator: "kind",
+        variants: learningMaterialTargets,
+        required: false,
+      },
+    ],
+  },
   atomicGroups: [
     [
       "original_path",
@@ -14,6 +69,8 @@ export const vibeLearningResourceReplicationPolicy = {
       "source_type",
       "source_meta_info",
       "transcript_segments",
+      "source_content_id",
+      "thumbnail_resource",
     ],
   ],
   columnScopes: { markdown_path: "local" },
@@ -38,7 +95,24 @@ export const vibeLearningQuizSetReplicationPolicy = {
 
 export const vibeLearningQuizItemReplicationPolicy = {
   references: [{ columns: ["quiz_set_id"], targetTable: "vl_quiz_set", targetColumns: ["id"] }],
-  atomicGroups: [["type", "prompt", "detail", "data", "difficulty"]],
+  codecGroups: [
+    {
+      columns: [
+        "type",
+        "prompt",
+        "prompt_contracts",
+        "detail",
+        "detail_contracts",
+        "data",
+        "difficulty",
+      ],
+      codec: "flashcard-question@1",
+      references: [
+        { targetTable: "resource_blobs", required: true },
+        { targetTable: "entity_identities", required: false },
+      ],
+    },
+  ],
   codecs: { tags: "set@1" },
 } satisfies TablePolicy;
 
@@ -212,23 +286,18 @@ export default {
   },
   vibe_learning_resources: {
     policy: vibeLearningResourceReplicationPolicy,
-    pending: ["来源多态快照中的宿主引用、本机原文件和转换材料尚未规范资源化"],
   },
   vl_note: {
     policy: vibeLearningNoteReplicationPolicy,
-    pending: ["学习笔记的全部正文生产者、持有与完整历史资源生命周期尚未接管"],
   },
   vl_quiz_set: {
     policy: vibeLearningQuizSetReplicationPolicy,
-    pending: ["学习资料各source_type的资源／转换材料，以及学习项目删除的级联发布边界尚未闭环"],
   },
   vl_quiz_item: {
     policy: vibeLearningQuizItemReplicationPolicy,
-    pending: ["内联题面／解析／答案中的资源及内嵌实体引用尚未类型化"],
   },
   vl_quiz_record: {
     policy: vibeLearningQuizRecordReplicationPolicy,
-    pending: ["全部题型userAnswer中的资源与实体语义尚未核验，当前结果允许来源删除"],
   },
   excerpt: {
     policy: excerptReplicationPolicy,

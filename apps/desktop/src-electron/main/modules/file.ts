@@ -14,6 +14,7 @@ import { Module } from "../types/module";
 import { libraryRequestHandler } from "../services/library-storage/request";
 import { libraryExecution } from "../services/library-storage/host";
 import PathUtil from "../utils/PathUtil";
+import databaseModule from "./database";
 import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
 
 interface FileWatcherRegistration {
@@ -130,7 +131,7 @@ class File implements Module {
   }
 
   async readBinaryFile(filePath: string): Promise<Uint8Array> {
-    return await readFile(this.resolveFilePath(filePath));
+    return await readFile(await this.readablePath(filePath));
   }
 
   async writeBinaryFile(filePath: string, contents: Uint8Array): Promise<void> {
@@ -138,7 +139,19 @@ class File implements Module {
   }
 
   async readTextFile(filePath: string): Promise<string> {
-    return await readFile(this.resolveFilePath(filePath), { encoding: "utf-8" });
+    return await readFile(await this.readablePath(filePath), { encoding: "utf-8" });
+  }
+
+  private async readablePath(reference: string) {
+    if (!reference.startsWith("tau-resource:")) return this.resolveFilePath(reference);
+    const name = libraryExecution.paths().location.name;
+    const db = databaseModule.getDatabase(name);
+    const path = await databaseModule.resolveReplicaResource(name, reference, () => {
+      if (!db?.open || databaseModule.getDatabase(name) !== db)
+        throw new Error("文件所属资料库已变化");
+    });
+    if (!path) throw new Error("资料库文件尚未到齐");
+    return path;
   }
 
   async writeTextFile(filePath: string, contents: string): Promise<void> {

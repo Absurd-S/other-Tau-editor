@@ -1499,7 +1499,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `vibe_learning_resources`
 
-`source_type`：`local` / `remote` / `note`（已有笔记，`source_meta_info.contentId`）/ `material`（外部材料快照，`source_meta_info.refs` 为摘录 / PDF 标注 / 剪藏）；其他值为在线视频提供方插件 ID（如 `bilibili`、`youtube`），`source_meta_info` 是该插件的视频引用加 `title` / `thumbnail`。
+`source_type`：`local` / `remote` / `note`（`source_content_id` 持有原正文）/ `material`（`source_meta_info.refs` 为摘录 / PDF 标注 / 剪藏）；其他值为在线视频提供方插件 ID。`source_meta_info.originalId` 为类型化来源引用；`thumbnail_resource` 与 `markdown_resource` 分别保留来源缩略图和转换原件，`markdown_path` 仅为本机路径。
 
 | 字段                  | SQLite 定义                         |
 | --------------------- | ----------------------------------- |
@@ -1511,6 +1511,9 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `name`                | `TEXT NOT NULL`                     |
 | `original_path`       | `TEXT NOT NULL`                     |
 | `markdown_path`       | `TEXT`                              |
+| `markdown_resource`   | `TEXT`                              |
+| `source_content_id`   | `INTEGER`                           |
+| `thumbnail_resource`  | `TEXT`                              |
 | `resource_type`       | `TEXT NOT NULL`                     |
 | `file_size`           | `INTEGER`                           |
 | `duration`            | `INTEGER`                           |
@@ -1546,19 +1549,21 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `vl_quiz_item`
 
-| 字段          | SQLite 定义                         |
-| ------------- | ----------------------------------- |
-| `id`          | `INTEGER PRIMARY KEY AUTOINCREMENT` |
-| `quiz_set_id` | `INTEGER NOT NULL`                  |
-| `type`        | `TEXT NOT NULL`                     |
-| `prompt`      | `TEXT NOT NULL`                     |
-| `detail`      | `TEXT DEFAULT '[]'`                 |
-| `data`        | `TEXT NOT NULL`                     |
-| `tags`        | `TEXT DEFAULT '[]'`                 |
-| `difficulty`  | `TEXT DEFAULT 'standard'`           |
-| `sort_order`  | `INTEGER DEFAULT 0`                 |
-| `create_time` | `INTEGER NOT NULL`                  |
-| `update_time` | `INTEGER NOT NULL`                  |
+| 字段               | SQLite 定义                         |
+| ------------------ | ----------------------------------- |
+| `id`               | `INTEGER PRIMARY KEY AUTOINCREMENT` |
+| `quiz_set_id`      | `INTEGER NOT NULL`                  |
+| `type`             | `TEXT NOT NULL`                     |
+| `prompt`           | `TEXT NOT NULL`                     |
+| `prompt_contracts` | `TEXT NOT NULL DEFAULT '{}'`        |
+| `detail`           | `TEXT DEFAULT '[]'`                 |
+| `detail_contracts` | `TEXT NOT NULL DEFAULT '{}'`        |
+| `data`             | `TEXT NOT NULL`                     |
+| `tags`             | `TEXT DEFAULT '[]'`                 |
+| `difficulty`       | `TEXT DEFAULT 'standard'`           |
+| `sort_order`       | `INTEGER DEFAULT 0`                 |
+| `create_time`      | `INTEGER NOT NULL`                  |
+| `update_time`      | `INTEGER NOT NULL`                  |
 
 ### `vl_quiz_record`
 

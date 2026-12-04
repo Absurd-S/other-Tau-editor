@@ -1,3 +1,4 @@
+import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import type { Descendant } from "slate";
 import type { FlashcardType, FlashcardData, FlashcardDifficulty } from "./flashcard";
 
@@ -67,8 +68,10 @@ export interface VLQuizItem {
   quizSetId: number;
   type: QuizItemType;
   /** 题干（富文本） */
+  promptContracts?: ContentContractDictionary;
   prompt: Descendant[];
   /** 详细说明（富文本） */
+  detailContracts?: ContentContractDictionary;
   detail: Descendant[];
   /** 类型相关数据（选项、答案等） */
   data: QuizItemData;
@@ -88,7 +91,9 @@ export interface VLQuizItem {
 export interface CreateVLQuizItemInput {
   quizSetId: number;
   type: QuizItemType;
+  promptContracts?: ContentContractDictionary;
   prompt: Descendant[];
+  detailContracts?: ContentContractDictionary;
   detail?: Descendant[];
   data: QuizItemData;
   tags?: string[];
@@ -102,7 +107,9 @@ export interface CreateVLQuizItemInput {
 export interface UpdateVLQuizItemInput {
   id: number;
   type?: QuizItemType;
+  promptContracts?: ContentContractDictionary;
   prompt?: Descendant[];
+  detailContracts?: ContentContractDictionary;
   detail?: Descendant[];
   data?: QuizItemData;
   tags?: string[];

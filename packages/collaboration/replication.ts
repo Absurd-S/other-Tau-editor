@@ -11,3 +11,5 @@ export { tableReferenceReplicaCodec, tableModelReplicaCodec } from "./src/replic
 export { createHistoryResourceAdmission } from "./src/replica-history-resources";
 
 export { inlineDocumentFieldsReplicaCodec } from "./src/replica-inline-notes";
+
+export { createResourceSourceCodec } from "./src/replica-resource-source";

@@ -717,6 +717,7 @@ const QuizTestModal = memo((props: QuizTestModalProps) => {
                 <RichTextRenderer
                   key={`prompt-${currentItem.id}`}
                   content={currentItem.prompt}
+                  contracts={currentItem.promptContracts}
                   className="text-ink-1 text-[17px] leading-normal font-medium"
                 />
               )}

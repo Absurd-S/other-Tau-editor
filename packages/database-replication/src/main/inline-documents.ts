@@ -50,7 +50,8 @@ export async function prepareInlineDocumentMaterial(
 }
 
 /** 与旧富文本读取一致：数组按原结构保留，其余原文显示为一段文本。 */
-export function readLegacyInlineDocument(raw: string): ContentNode[] {
+export function readLegacyInlineDocument(raw: string | null): ContentNode[] {
+  if (raw === null) return [];
   try {
     const value: unknown = JSON.parse(raw);
     if (Array.isArray(value)) return value as ContentNode[];

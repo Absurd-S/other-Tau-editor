@@ -43,6 +43,13 @@ vi.mock("../../main/modules/video-note-index-queue");
 import FlashcardTable from "../../main/modules/tables/flashcard";
 import { executeDatabaseCommand } from "../../main/modules/database-command";
 import learningDeclarations from "@tau/db-schema/schema/main/50_learning.replication";
+import { vibeLearningProjectReplicationPolicy } from "@tau/db-schema/schema/main/31_module_split.replication";
+import { prepareFlashcardQuestion } from "./flashcard-fixture";
+import VibeLearningResourceTable from "../../main/modules/tables/vibe-learning-resource";
+import VibeLearningProjectTable from "../../main/modules/tables/vibe-learning-project";
+import VLQuizTable from "../../main/modules/tables/vl-quiz";
+import VLNoteTable from "../../main/modules/tables/vl-note";
+import ContentTable from "../../main/modules/tables/content";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import Database from "better-sqlite3";
 import * as Y from "yjs";
@@ -830,4 +837,196 @@ it("普通闪卡写入口保全题面附件和自定义参考正文，失败回�
   expect(right.db.prepare("SELECT * FROM flashcards").all()).toEqual([]);
   expect(canonicalJson(left.store.logicalRows())).toBe(canonicalJson(right.store.logicalRows()));
   expect(readFileSync(file)).toEqual(bytes);
+});
+
+it("学习普通写入口原子保全原件、转换文件和题面，来源重映射后释放持有且五种答案原样往返", async () => {
+  const path = resolve("../../output/replica-business/learning-resources", randomUUID());
+  mkdirSync(path, { recursive: true });
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const policies = Object.fromEntries(
+    ["vibe_learning_resources", "vl_note", "vl_quiz_set", "vl_quiz_item", "vl_quiz_record"].map(
+      name => [name, learningDeclarations[name as keyof typeof learningDeclarations].policy]
+    )
+  );
+  const extra = { ...policies, vibe_learning_project: vibeLearningProjectReplicationPolicy };
+  const left = await peer(path, "left", provider, undefined, false, undefined, extra);
+  const right = await peer(
+    path,
+    "right",
+    provider,
+    left.store.checkpoint(),
+    false,
+    undefined,
+    extra
+  );
+  const file = join(left.directory, "resources", "original.txt");
+  const bytes = Buffer.from("original\0🙂\r\n");
+  writeFileSync(file, bytes);
+  const otherFile = join(right.directory, "resources", "independent.txt");
+  writeFileSync(otherFile, "另一份独立正文");
+  const other = await create(right, otherFile);
+  await right.runtime.project(other.session);
+  const { card: parent, session } = await create(left, file);
+  await left.runtime.project(session);
+  const question = await prepareFlashcardQuestion("学习题面");
+  const project = VibeLearningProjectTable.create(left.db, { title: "学习原件" });
+  const handler = VibeLearningResourceTable.getListenEvents()["vl-create-resource"];
+  const before = left.store.frames();
+  left.store.driver.db.exec(
+    "CREATE TEMP TRIGGER fail_learning_write BEFORE INSERT ON main.vibe_learning_resources BEGIN SELECT RAISE(ABORT,'learning write fault');END"
+  );
+  await expect(
+    handler(left.db, {
+      projectId: project.id,
+      name: "original.txt",
+      originalPath: file,
+      resourceType: "txt",
+      sourceType: "local",
+    })
+  ).rejects.toThrow("learning write fault");
+  expect(left.db.prepare("SELECT * FROM vibe_learning_resources").all()).toEqual([]);
+  expect(left.store.frames()).toEqual(before);
+  left.store.driver.db.exec("DROP TRIGGER fail_learning_write");
+  const resource = await handler(left.db, {
+    projectId: project.id,
+    name: "original.txt",
+    originalPath: file,
+    resourceType: "txt",
+    sourceType: "local",
+  });
+  const markdown = join(left.directory, "resources", "converted.md"),
+    markdownBytes = Buffer.from("# 原转换\r\n保留原字节🙂\r\n");
+  writeFileSync(markdown, markdownBytes);
+  await VibeLearningResourceTable.getListenEvents()["vl-update-markdown-path"](
+    left.db,
+    resource.id,
+    "resources/converted.md"
+  );
+  const note = left.db.transaction(() => {
+    const id = ContentTable.createContent(left.db, {
+      content: question.prompt,
+      contracts: question.promptContracts,
+      count: 1,
+      refCount: 1,
+    });
+    return VLNoteTable.create(left.db, {
+      projectId: project.id,
+      contentId: id,
+      title: "独立学习笔记",
+    });
+  })();
+  const source = await handler(left.db, {
+    projectId: project.id,
+    name: "笔记来源",
+    originalPath: `note://${note.contentId}`,
+    resourceType: "md",
+    sourceType: "note",
+    sourceMetaInfo: JSON.stringify({
+      contentId: note.contentId,
+      type: "note",
+      originalId: note.id,
+      title: "来源",
+    }),
+  });
+  expect(
+    left.db.prepare("SELECT ref_count FROM contents WHERE id=?").pluck().get(note.contentId)
+  ).toBe(2);
+  const set = VLQuizTable.createQuizSet(left.db, {
+    projectId: project.id,
+    name: "五种答案",
+    resourceIds: [resource.id, source.id],
+  });
+  const kinds = ["single-choice", "multiple-choice", "cloze", "qa", "boolean"];
+  const inputs = kinds.map(type => ({
+    quizSetId: set.id,
+    type,
+    ...question,
+    data: { answer: "答案" },
+  }));
+  const items = await VLQuizTable.getListenEvents()["vl-quiz:create-items-batch"](left.db, inputs);
+  const answers = [
+    "option",
+    ["one", "two"],
+    { blank: "文字" },
+    "tau-resource:这是用户填写的文本",
+    true,
+  ];
+  const record = VLQuizTable.createQuizRecord(left.db, {
+    quizSetId: set.id,
+    projectId: project.id,
+    score: 80,
+    correctCount: 4,
+    totalCount: 5,
+    duration: 11,
+    answers: items.map((item, index) => ({
+      itemId: item.id,
+      userAnswer: answers[index],
+      isCorrect: index !== 3,
+      score: index === 3 ? 0 : 1,
+      duration: 2,
+    })),
+  });
+  expect(record.answers.map(answer => answer.userAnswer)).toEqual(answers);
+  const prepared = await left.runtime.preparePendingContent();
+  expect(prepared?.results.filter(result => result.status === "failed")).toEqual([]);
+  await left.sync.start();
+  await right.sync.start();
+  await left.sync.flush();
+  await right.sync.flush();
+  await left.sync.flush();
+  const received = VibeLearningResourceTable.getAllResources(right.db);
+  const receivedFile = received.find(row => row.name === "original.txt")!;
+  expect(readFileSync((await right.files.resolve(receivedFile.originalPath))!)).toEqual(bytes);
+  expect(readFileSync((await right.files.resolve(receivedFile.markdownPath!))!)).toEqual(
+    markdownBytes
+  );
+  const receivedSource = received.find(row => row.name === "笔记来源")!;
+  const receivedNote = VLNoteTable.listByProjectId(right.db, receivedSource.projectId)[0];
+  expect(JSON.parse(receivedSource.sourceMetaInfo!).contentId).toBe(receivedNote.contentId);
+  expect(receivedNote.contentId).not.toBe(note.contentId);
+  expect(JSON.parse(receivedSource.sourceMetaInfo!).originalId).toBe(receivedNote.id);
+  expect(
+    right.db
+      .prepare("SELECT ref_count FROM contents WHERE id=?")
+      .pluck()
+      .get(receivedNote.contentId)
+  ).toBe(2);
+  expect(
+    VLQuizTable.listQuizRecords(right.db, { projectId: receivedSource.projectId })[0].answers.map(
+      answer => answer.userAnswer
+    )
+  ).toEqual(answers);
+  const frames = left.store.frames();
+  VibeLearningResourceTable.getAllResources(left.db);
+  VLQuizTable.listQuizItems(left.db, set.id);
+  expect(left.store.frames()).toEqual(frames);
+  executeDatabaseCommand(
+    left.db,
+    VLNoteTable.getListenEvents()["vl-note:delete"],
+    left.db,
+    note.id
+  );
+  expect(
+    left.db.prepare("SELECT ref_count FROM contents WHERE id=?").pluck().get(note.contentId)
+  ).toBe(1);
+  executeDatabaseCommand(
+    left.db,
+    VibeLearningResourceTable.getListenEvents()["vl-delete-resource"],
+    left.db,
+    source.id
+  );
+  expect(
+    left.db.prepare("SELECT ref_count FROM contents WHERE id=?").pluck().get(note.contentId)
+  ).toBe(0);
+  await left.sync.flush();
+  await right.sync.flush();
+  await left.sync.flush();
+  expect(canonicalJson(left.store.logicalRows())).toBe(canonicalJson(right.store.logicalRows()));
+  expect(readFileSync(file)).toEqual(bytes);
+  expect(readFileSync(markdown)).toEqual(markdownBytes);
+  expect(
+    left.db.prepare("SELECT ref_count FROM contents WHERE id=?").pluck().get(parent.contentId)
+  ).toBe(1);
 });

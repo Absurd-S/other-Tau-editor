@@ -81,7 +81,7 @@ function appearanceResources(values: readonly SqlValue[]): string[] {
   throw new Error("资源外观尚未保全为资料库资源");
 }
 
-function createResourceSourceCodec(
+export function createResourceSourceCodec(
   resources: (values: readonly SqlValue[]) => string[]
 ): ReplicaValueCodec {
   function source(value: unknown): readonly SqlValue[] {

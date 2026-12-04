@@ -35,6 +35,8 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         "database_item" => "database_item",
         "vibe_learning_project" => "vibe_learning_project",
         "flashcards" => "flashcards",
+        "vl_quiz_item" => "vl_quiz_item",
+        "vibe_learning_resources" => "vibe_learning_resources",
         _ => return Err("媒体来源表无效".into()),
     };
     let column = if table == "diary_entries" {
@@ -43,7 +45,7 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             Some("mood") => "mood",
             _ => return Err("日记来源字段无效".into()),
         }
-    } else if table == "flashcards" {
+    } else if ["flashcards", "vl_quiz_item"].contains(&table) {
         match request.column.as_deref() {
             Some("prompt") => "prompt",
             Some("detail") => "detail",
@@ -99,11 +101,99 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             "legacy-media-source",
             &format!("{table}:{id}"),
         )?;
-        if [
+        if table == "vibe_learning_resources" {
+            let kind: Option<String> = tx
+                .query_row(
+                    "SELECT source_type FROM vibe_learning_resources WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if kind.as_deref() != meta["sourceType"].as_str() {
+                return Err("学习来源类型已变化，原行保留".into());
+            }
+            let original = meta["originalPath"].as_str().ok_or("学习来源地址无效")?;
+            let source_type = kind.as_deref().unwrap_or("local");
+            if match source_type {
+                "note" => !original.starts_with("note://"),
+                "material" => !original.starts_with("material://"),
+                "local" => !original.starts_with("tau-resource:"),
+                _ => {
+                    !original.starts_with("tau-resource:")
+                        && !original.starts_with("https://")
+                        && !original.starts_with("http://")
+                }
+            } {
+                return Err("学习来源原件尚未托管，原行保留".into());
+            }
+            if !meta["sourceMetaInfo"].is_null() {
+                let metadata: Json = serde_json::from_str(
+                    meta["sourceMetaInfo"]
+                        .as_str()
+                        .ok_or("学习来源元数据无效")?,
+                )
+                .map_err(|e| e.to_string())?;
+                if !metadata.is_object() {
+                    return Err("学习来源元数据无效".into());
+                }
+            }
+            for key in ["originalPath", "thumbnailResource", "markdownResource"] {
+                if !meta[key].is_null() && !meta[key].is_string() {
+                    return Err("学习原件地址无效".into());
+                }
+                if let Some(reference) = meta[key].as_str() {
+                    if reference.starts_with("tau-resource:") {
+                        crate::library_resources::check_managed_reference(&tx, reference)?;
+                    } else if key != "originalPath"
+                        && !reference.starts_with("https://")
+                        && !reference.starts_with("http://")
+                    {
+                        return Err("学习原件尚未托管".into());
+                    }
+                }
+            }
+            let content_id = meta["sourceContentId"].as_i64();
+            let old: Option<i64> = tx
+                .query_row(
+                    "SELECT source_content_id FROM vibe_learning_resources WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if let Some(content) = content_id {
+                if meta["sourceType"] != "note" {
+                    return Err("学习来源正文类型不一致".into());
+                }
+                if old.is_none() {
+                    if tx
+                        .execute(
+                            "UPDATE contents SET ref_count=ref_count+1 WHERE id=?1",
+                            [content],
+                        )
+                        .map_err(|e| e.to_string())?
+                        != 1
+                    {
+                        return Err("学习来源原正文缺失".into());
+                    }
+                    tx.execute(
+                        "DELETE FROM content_pending_releases WHERE content_id=?1",
+                        [content],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            } else if meta["sourceType"] == "note" {
+                return Err("学习来源原正文缺失".into());
+            }
+            if old.is_some() && old != content_id {
+                return Err("旧学习来源正文已变化".into());
+            }
+            tx.execute("UPDATE vibe_learning_resources SET original_path=?1,source_meta_info=?2,source_content_id=?3,thumbnail_resource=?4,markdown_resource=?5 WHERE id=?6",rusqlite::params![meta["originalPath"].as_str().ok_or("学习来源地址无效")?,meta["sourceMetaInfo"].as_str(),content_id,meta["thumbnailResource"].as_str(),meta["markdownResource"].as_str(),id]).map_err(|e|e.to_string())?;
+        } else if [
             "project",
             "database_item",
             "vibe_learning_project",
             "flashcards",
+            "vl_quiz_item",
         ]
         .contains(&table)
         {
@@ -113,8 +203,8 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
                 &meta["content"],
                 &meta["contracts"],
             )?;
-            let update = if table == "flashcards" {
-                format!("UPDATE flashcards SET {column}=?1,{column}_contracts=?2 WHERE id=?3")
+            let update = if ["flashcards", "vl_quiz_item"].contains(&table) {
+                format!("UPDATE {table} SET {column}=?1,{column}_contracts=?2 WHERE id=?3")
             } else {
                 format!("UPDATE {table} SET desc=?1,desc_contracts=?2 WHERE id=?3")
             };
@@ -189,10 +279,12 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         let diary_selection =
             format!("id,CAST(COALESCE({column},'{{\"type\":\"absent\"}}') AS BLOB),'{{}}'");
         let flashcard_selection = format!("id,CAST(json_object('type','inline','raw',{column},'contracts',json({column}_contracts)) AS BLOB),'{{}}'");
-        let selection = if table == "flashcards" {
+        let selection = if ["flashcards", "vl_quiz_item"].contains(&table) {
             flashcard_selection.as_str()
         } else if ["project", "database_item", "vibe_learning_project"].contains(&table) {
             "id,CAST(json_object('type','inline','content',json(COALESCE(desc,'[]')),'contracts',json(desc_contracts)) AS BLOB),'{}'"
+        } else if table == "vibe_learning_resources" {
+            "id,CAST(json_object('type','learning','originalPath',original_path,'sourceType',source_type,'sourceMetaInfo',source_meta_info,'sourceContentId',source_content_id,'thumbnailResource',thumbnail_resource,'markdownResource',markdown_resource,'markdownPath',markdown_path) AS BLOB),'{}'"
         } else if table == "data_tables" {
             "id,CAST(json_object('type','table','columns',json(columns),'rows',json(rows)) AS BLOB),'{}'"
         } else if table == "diary_entries" {

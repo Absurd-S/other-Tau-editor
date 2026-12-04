@@ -156,6 +156,20 @@ it("闪卡排期升级保留原进度与旧评分，失败回滚且不会从旧�
   db.exec(
     "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(3,'old deck',1,2);INSERT INTO flashcards(id,deck_id,type,prompt,data,due_time,last_review_time,review_count,memory_stability,memory_difficulty,status,create_time,update_time)VALUES(7,3,'qa','[]','{}',1700100000000,1700000000000,9,5.25,4.5,'suspended',3,4);INSERT INTO flashcard_reviews(id,card_id,deck_id,rating,review_time,interval)VALUES(8,7,3,'easy',1600000000000,123);INSERT INTO schema_meta VALUES('main_schema_version','34',1);INSERT INTO replica_inbox VALUES('flashcard-queued',x'00FF80',NULL,'received',NULL)"
   );
+  db.exec(
+    "ALTER TABLE vibe_learning_resources DROP COLUMN markdown_resource;ALTER TABLE vibe_learning_resources DROP COLUMN source_content_id;ALTER TABLE vibe_learning_resources DROP COLUMN thumbnail_resource;INSERT INTO vibe_learning_project(id,title,create_time,update_time)VALUES(9,'retained',1,2);INSERT INTO vibe_learning_resources(id,project_id,create_time,update_time,name,original_path,resource_type,markdown_path)VALUES(71,9,9007199254740993,2,'raw','original.bin','txt','original.md');INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time)VALUES(81,9,'retained',1,2);INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,detail,data,create_time,update_time)VALUES(91,81,'qa',CAST(x'FF0080' AS TEXT),'retained question detail','{}',9007199254740993,2)"
+  );
+  const learning = () => ({
+    quiz: db
+      .prepare("SELECT CAST(prompt AS BLOB) prompt,detail,data,create_time FROM vl_quiz_item")
+      .safeIntegers(true)
+      .all(),
+    resource: db
+      .prepare("SELECT original_path,markdown_path,create_time FROM vibe_learning_resources")
+      .safeIntegers(true)
+      .all(),
+  });
+  const learningBefore = learning();
   const before = db.prepare("SELECT * FROM flashcards").get();
   const history = db.prepare("SELECT * FROM flashcard_reviews").get();
   db.exec(
@@ -164,8 +178,21 @@ it("闪卡排期升级保留原进度与旧评分，失败回滚且不会从旧�
   expect(() => ensureMainSchema(db)).toThrow("flashcard-upgrade-failure");
   expect(db.prepare("SELECT * FROM flashcards").get()).toEqual(before);
   expect(db.prepare("SELECT * FROM flashcard_reviews").get()).toEqual(history);
+  expect(learning()).toEqual(learningBefore);
   db.exec("DROP TRIGGER reject_flashcard_upgrade");
   ensureMainSchema(db);
+  expect(learning()).toEqual(learningBefore);
+  expect(db.prepare("SELECT prompt_contracts,detail_contracts FROM vl_quiz_item").get()).toEqual({
+    prompt_contracts: "{}",
+    detail_contracts: "{}",
+  });
+  expect(
+    db
+      .prepare(
+        "SELECT markdown_resource,source_content_id,thumbnail_resource FROM vibe_learning_resources"
+      )
+      .get()
+  ).toEqual({ markdown_resource: null, source_content_id: null, thumbnail_resource: null });
   const card = db.prepare("SELECT * FROM flashcards").get() as Record<string, unknown>,
     review = db.prepare("SELECT * FROM flashcard_reviews").get() as Record<string, unknown>;
   expect(card.schedule_seed).toBeNull();

@@ -761,9 +761,10 @@ fn native_capture_ports() {
                         }
                         return Ok(json!(request.reference));
                     }
-                    let file = library_resources::managed_source(
+                    let file = library_resources::managed_source_for_library(
                         path.parent().ok_or("fixture root missing")?,
                         &request.reference,
+                        &request.scope.expected_database_name,
                     )?;
                     let manifest = crate::replica_resource_files::import(&root, &file, &|| Ok(()))?;
                     library_resources::remember(

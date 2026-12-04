@@ -1,3 +1,4 @@
+import { completeProjectReferences } from "./content-resource-fixture";
 import type Database from "better-sqlite3";
 import declarations from "@tau/db-schema/schema/main/50_learning.replication";
 import { vibeLearningProjectReplicationPolicy } from "@tau/db-schema/schema/main/31_module_split.replication";
@@ -15,5 +16,13 @@ export function learningPolicies(db: Database.Database) {
     "vl_quiz_record",
   ] as const)
     policies[name] = declarations[name].policy;
+  completeProjectReferences(policies, readReplicationCatalog(db), [
+    "vibe_learning_project",
+    "vibe_learning_resources",
+    "vl_note",
+    "vl_quiz_set",
+    "vl_quiz_item",
+    "vl_quiz_record",
+  ]);
   return policies;
 }

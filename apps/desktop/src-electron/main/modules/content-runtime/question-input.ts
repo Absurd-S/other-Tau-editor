@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import type { Descendant } from "slate";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
-import type { CreateFlashcardInput, UpdateFlashcardInput } from "@/types";
+import type { FlashcardReferenceInput } from "@/types";
 import {
   readLegacyInlineDocument,
   prepareInlineDocumentMaterial,
@@ -15,17 +15,26 @@ import {
 } from "../database-replication/managed";
 import databaseModule from "../database";
 
-type Input = CreateFlashcardInput | UpdateFlashcardInput;
+type QuestionTable = "flashcards" | "vl_quiz_item";
+type Input = {
+  id?: number;
+  prompt?: Descendant[];
+  promptContracts?: ContentContractDictionary;
+  detail?: Descendant[];
+  detailContracts?: ContentContractDictionary;
+  references?: FlashcardReferenceInput[];
+};
 const fields = ["prompt", "detail"] as const;
-const witness = (db: Database.Database, id: number) =>
+const witness = (db: Database.Database, table: QuestionTable, id: number) =>
   db
     .prepare(
-      "SELECT prompt,prompt_contracts,detail,detail_contracts,CAST(create_time AS TEXT) AS birth FROM flashcards WHERE id=?"
+      `SELECT prompt,prompt_contracts,detail,detail_contracts,CAST(create_time AS TEXT) AS birth FROM ${table} WHERE id=?`
     )
     .get(id) as { prompt_contracts: string; detail_contracts: string } | undefined;
 
-export async function prepareReplicaFlashcardInput<T extends Input>(
+export async function prepareReplicaQuestionInput<T extends Input>(
   db: Database.Database,
+  table: QuestionTable,
   input: T,
   force = false,
   checkScope: () => void = () => undefined
@@ -33,18 +42,18 @@ export async function prepareReplicaFlashcardInput<T extends Input>(
   if (
     !force &&
     !replicaDatabaseProfile(db)
-      ?.tables.find(table => table.name === "flashcards")
+      ?.tables.find(item => item.name === table)
       ?.fields.some(field => field.codec === "flashcard-question@1")
   )
     return input;
-  if (db.inTransaction) throw new Error("闪卡内联正文准备不能持有业务写锁");
+  if (db.inTransaction) throw new Error("题目内联正文准备不能持有业务写锁");
   const physical = replicaDatabasePhysicalConnection(db);
   const name = [...databaseModule.databases].find(
     ([, connection]) => replicaDatabasePhysicalConnection(connection) === physical
   )?.[0];
-  if (!name) throw new Error("闪卡所属资料库未连接");
+  if (!name) throw new Error("题目所属资料库未连接");
   const id = "id" in input ? input.id : undefined;
-  const before = id === undefined ? undefined : witness(db, id);
+  const before = id === undefined ? undefined : witness(db, table, id);
   const check = () => {
     checkScope();
     const current = databaseModule.getDatabase(name);
@@ -52,9 +61,9 @@ export async function prepareReplicaFlashcardInput<T extends Input>(
       !db.open ||
       !current ||
       replicaDatabasePhysicalConnection(current) !== physical ||
-      (id !== undefined && JSON.stringify(witness(db, id)) !== JSON.stringify(before))
+      (id !== undefined && JSON.stringify(witness(db, table, id)) !== JSON.stringify(before))
     )
-      throw new Error("闪卡准备期间原行或资料库已变化，请重试");
+      throw new Error("题目准备期间原行或资料库已变化，请重试");
   };
   check();
   const result = structuredClone(input);
@@ -93,33 +102,40 @@ export async function prepareReplicaFlashcardInput<T extends Input>(
   return result;
 }
 
-export async function prepareLegacyFlashcardText(
+export async function prepareLegacyQuestionText(
   db: Database.Database,
+  table: QuestionTable,
   source: string,
   check: () => void
 ) {
-  const archive = new RecoveryRowStore(db, source, new Set(["flashcards"]));
+  const archive = new RecoveryRowStore(db, source, new Set([table]));
   let after = 0n;
   while (true) {
     const rows = db
       .prepare(
-        "SELECT id,prompt,prompt_contracts,detail,detail_contracts FROM flashcards WHERE id>? ORDER BY id LIMIT 64"
+        `SELECT id,prompt,prompt_contracts,detail,detail_contracts,CAST(prompt AS BLOB) prompt_bytes,CAST(detail AS BLOB) detail_bytes FROM ${table} WHERE id>? ORDER BY id LIMIT 64`
       )
       .safeIntegers(true)
       .all(after) as {
       id: bigint;
       prompt: string;
       prompt_contracts: string;
-      detail: string;
+      detail: string | null;
+      prompt_bytes: Uint8Array;
+      detail_bytes: Uint8Array | null;
       detail_contracts: string;
     }[];
     if (!rows.length) return;
     for (const row of rows) {
       check();
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      decoder.decode(row.prompt_bytes);
+      if (row.detail_bytes !== null) decoder.decode(row.detail_bytes);
       if (row.id > BigInt(Number.MAX_SAFE_INTEGER))
-        throw new Error("闪卡编号超过业务安全范围，原件保留");
-      const prepared = await prepareReplicaFlashcardInput(
+        throw new Error("题目编号超过业务安全范围，原件保留");
+      const prepared = await prepareReplicaQuestionInput(
         db,
+        table,
         {
           id: Number(row.id),
           prompt: readLegacyInlineDocument(row.prompt) as Descendant[],
@@ -149,7 +165,7 @@ export async function prepareLegacyFlashcardText(
         check();
         const current = db
           .prepare(
-            "SELECT prompt,prompt_contracts,detail,detail_contracts FROM flashcards WHERE id=?"
+            `SELECT prompt,prompt_contracts,detail,detail_contracts FROM ${table} WHERE id=?`
           )
           .get(row.id);
         if (
@@ -161,14 +177,10 @@ export async function prepareLegacyFlashcardText(
             detail_contracts: row.detail_contracts,
           })
         )
-          throw new Error("旧闪卡准备期间原行已变化，原件保留");
-        archive.capture(
-          { table: "flashcards", key: [row.id] },
-          "legacy-inline-flashcard",
-          `flashcards:${row.id}`
-        );
+          throw new Error("旧题目准备期间原行已变化，原件保留");
+        archive.capture({ table, key: [row.id] }, "legacy-inline-question", `${table}:${row.id}`);
         db.prepare(
-          "UPDATE flashcards SET prompt=?,prompt_contracts=?,detail=?,detail_contracts=? WHERE id=?"
+          `UPDATE ${table} SET prompt=?,prompt_contracts=?,detail=?,detail_contracts=? WHERE id=?`
         ).run(...values, row.id);
       })();
       after = row.id;

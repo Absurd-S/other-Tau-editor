@@ -1,3 +1,4 @@
+import { prepareFlashcardQuestion } from "./flashcard-fixture";
 // @vitest-environment node
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
@@ -29,6 +30,7 @@ import { nativeResourcePort } from "./native-resource-port";
 import { learningPolicies } from "./learning-fixture";
 import type {} from "../../../../mobile/validation/replication/business-entry";
 
+const sqlText = (value: unknown) => JSON.stringify(value).replaceAll("'", "''");
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const logical = (db: Database.Database) =>
   db.prepare("SELECT row_key,baseline,materialized FROM replica_rows ORDER BY row_key").all();
@@ -258,11 +260,13 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
             .pluck()
             .get(desktopDocument.document_id)
         );
+        const mobileQuestion = await prepareFlashcardQuestion(`mobile-question-${round}`);
+        const desktopQuestion = await prepareFlashcardQuestion(`desktop-question-${round}`);
         const nativeSql = `INSERT INTO vibe_learning_project(create_time,update_time,title,desc)VALUES(${1000 + round},${1000 + round},'mobile-project-${round}','[]');
           INSERT INTO vibe_learning_resources(project_id,create_time,update_time,name,original_path,resource_type,source_type,markdown_path)VALUES(last_insert_rowid(),${1000 + round},${1000 + round},'mobile-resource-${round}','https://example.com/mobile/${round}','txt','remote','mobile-cache-${round}');
           INSERT INTO vl_quiz_set(project_id,name,resource_ids,create_time,update_time)SELECT project_id,'mobile-set-${round}',json_array(id),${1000 + round},${1000 + round} FROM vibe_learning_resources WHERE name='mobile-resource-${round}';
-          INSERT INTO vl_quiz_item(quiz_set_id,type,prompt,data,create_time,update_time)VALUES(last_insert_rowid(),'short-answer','mobile-question-${round}','{}',${1000 + round},${1000 + round});
-          INSERT INTO vl_quiz_record(quiz_set_id,project_id,score,correct_count,total_count,answers,duration,create_time)SELECT i.quiz_set_id,s.project_id,1,1,1,json_array(json_object('itemId',i.id,'userAnswer','mobile-answer-${round}','isCorrect',json('true'),'score',1,'duration',3)),3,${1000 + round} FROM vl_quiz_item i JOIN vl_quiz_set s ON s.id=i.quiz_set_id WHERE i.prompt='mobile-question-${round}';
+          INSERT INTO vl_quiz_item(quiz_set_id,type,prompt,prompt_contracts,detail,detail_contracts,data,create_time,update_time)VALUES(last_insert_rowid(),'short-answer','${sqlText(mobileQuestion.prompt)}','${sqlText(mobileQuestion.promptContracts)}','[]','{}','{}',${1000 + round},${1000 + round});
+          INSERT INTO vl_quiz_record(quiz_set_id,project_id,score,correct_count,total_count,answers,duration,create_time)SELECT i.quiz_set_id,s.project_id,1,1,1,json_array(json_object('itemId',i.id,'userAnswer','mobile-answer-${round}','isCorrect',json('true'),'score',1,'duration',3)),3,${1000 + round} FROM vl_quiz_item i JOIN vl_quiz_set s ON s.id=i.quiz_set_id WHERE json_extract(i.prompt,'$[0].children[0].text')='mobile-question-${round}';
           INSERT INTO vl_note(create_time,update_time,project_id,content_id,title)SELECT ${1000 + round},${1000 + round},id,${mobileDocument.content_id},'mobile-note-${round}' FROM vibe_learning_project WHERE title='mobile-project-${round}';
           UPDATE contents SET ref_count=ref_count+1 WHERE id=${mobileDocument.content_id};
           UPDATE vibe_learning_project SET last_open_time=${1000 + round},last_open_kind='resource',last_open_item_id=(SELECT id FROM vibe_learning_resources WHERE name='mobile-resource-${round}') WHERE title='mobile-project-${round}';`;
@@ -297,12 +301,7 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
           const item = QuizTable.createQuizItem(managed, {
             quizSetId: set.id,
             type: "short-answer",
-            prompt: [
-              {
-                type: "paragraph",
-                children: [{ type: "formatted", text: `desktop-question-${round}` }],
-              },
-            ],
+            ...desktopQuestion,
             data: { answer: `desktop-answer-${round}` },
           });
           itemId = item.id;
@@ -387,7 +386,7 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
         if (round % 3 === 0) {
           const resource = nativeId("vibe_learning_resources", "name", `mobile-resource-${round}`);
           await business(
-            `DELETE FROM vibe_learning_resources WHERE id=${resource};DELETE FROM vl_quiz_item WHERE prompt='mobile-question-${round}'`
+            `DELETE FROM vibe_learning_resources WHERE id=${resource};DELETE FROM vl_quiz_item WHERE json_extract(prompt,'$[0].children[0].text')='mobile-question-${round}'`
           );
           await flush();
           expect(
@@ -463,8 +462,9 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
         await flush();
       }
       const deletedSet = "mobile-set-11";
+      const offlineDetail = await prepareFlashcardQuestion("offline input before set deletion");
       await business(
-        "UPDATE vl_quiz_item SET detail='offline input before set deletion' WHERE prompt='mobile-question-11'"
+        `UPDATE vl_quiz_item SET detail='${sqlText(offlineDetail.prompt)}',detail_contracts='${sqlText(offlineDetail.promptContracts)}' WHERE json_extract(prompt,'$[0].children[0].text')='mobile-question-11'`
       );
       managed.transaction(() => {
         const id = Number(

@@ -1,3 +1,9 @@
+import { asynchronousDatabaseCommand } from "../database-command";
+import {
+  prepareReplicaLearningResource,
+  prepareLearningMarkdownPath,
+} from "../content-runtime/learning-resource-input";
+import ContentTable from "./content";
 import Database from "better-sqlite3";
 import {
   VLResource,
@@ -19,6 +25,9 @@ interface VLResourceRecord {
   name: string;
   original_path: string;
   markdown_path: string | null;
+  markdown_resource: string | null;
+  source_content_id: number | null;
+  thumbnail_resource: string | null;
   resource_type: string;
   file_size: number | null;
   duration: number | null;
@@ -34,10 +43,29 @@ const RESOURCE_LIST_ORDER_SQL = "ORDER BY sort_index ASC, create_time DESC, id D
 export default class VibeLearningResourceTable {
   static getListenEvents() {
     return {
-      "vl-create-resource": this.createResource.bind(this),
+      "vl-create-resource": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: CreateVLResource) => {
+          const prepared = await prepareReplicaLearningResource(db, input);
+          return db.transaction(() => this.createResource(db, prepared))();
+        }
+      ),
       "vl-ensure-note-resource": this.ensureNoteResource.bind(this),
-      "vl-update-resource": this.updateResource.bind(this),
-      "vl-update-markdown-path": this.updateMarkdownPath.bind(this),
+      "vl-update-resource": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: UpdateVLResource) => {
+          const existing = this.getResourceById(db, input.id);
+          if (!existing) return null;
+          const prepared = await prepareReplicaLearningResource(db, { ...existing, ...input });
+          return db.transaction(() =>
+            this.updateResource(db, { ...input, originalPath: prepared.originalPath })
+          )();
+        }
+      ),
+      "vl-update-markdown-path": asynchronousDatabaseCommand(
+        async (db: Database.Database, id: number, path: string) => {
+          const resource = await prepareLearningMarkdownPath(db, id, path);
+          return db.transaction(() => this.updateMarkdownPath(db, id, path, resource))();
+        }
+      ),
       "vl-delete-resource": this.deleteResource.bind(this),
       "vl-get-resource": this.getResourceById.bind(this),
       "vl-get-resources-by-project": this.getResourcesByProjectId.bind(this),
@@ -48,6 +76,15 @@ export default class VibeLearningResourceTable {
   }
 
   static parseResource(record: VLResourceRecord): VLResource {
+    const metadata = record.source_meta_info ? JSON.parse(record.source_meta_info) : null;
+    const meta =
+      metadata && typeof metadata === "object"
+        ? {
+            ...metadata,
+            ...(record.source_content_id ? { contentId: record.source_content_id } : {}),
+            ...(record.thumbnail_resource ? { thumbnail: record.thumbnail_resource } : {}),
+          }
+        : metadata;
     return {
       id: record.id,
       projectId: record.project_id,
@@ -56,12 +93,14 @@ export default class VibeLearningResourceTable {
       updateTime: record.update_time,
       name: record.name,
       originalPath: record.original_path,
-      markdownPath: record.markdown_path || null,
+      markdownPath: record.markdown_resource || record.markdown_path || null,
+      sourceContentId: record.source_content_id,
+      thumbnailResource: record.thumbnail_resource,
       resourceType: record.resource_type as VLResourceType,
       fileSize: record.file_size || null,
       duration: record.duration || null,
       sourceType: (record.source_type as VLResourceSourceType) || null,
-      sourceMetaInfo: record.source_meta_info || null,
+      sourceMetaInfo: meta ? JSON.stringify(meta) : null,
       transcriptSegments: record.transcript_segments
         ? JSON.parse(record.transcript_segments)
         : null,
@@ -150,10 +189,23 @@ export default class VibeLearningResourceTable {
   static createResource(db: Database.Database, params: CreateVLResource): VLResource {
     const now = Date.now();
     const sortIndex = this.getCreateSortIndex(db, params.projectId);
+    const metadata = params.sourceMetaInfo ? JSON.parse(params.sourceMetaInfo) : null;
+    const sourceContentId =
+      params.sourceType === "note" ? (params.sourceContentId ?? metadata?.contentId) : null;
+    const thumbnail = params.thumbnailResource ?? metadata?.thumbnail ?? null;
+    if (
+      sourceContentId !== null &&
+      (!Number.isSafeInteger(sourceContentId) ||
+        sourceContentId <= 0 ||
+        !db.prepare("SELECT 1 FROM contents WHERE id=?").get(sourceContentId))
+    )
+      throw new Error("学习来源原正文缺失");
+    if (metadata && params.sourceType === "note") delete metadata.contentId;
+    if (metadata) delete metadata.thumbnail;
     const stmt = db.prepare(`
       INSERT INTO vibe_learning_resources
-      (project_id, sort_index, create_time, update_time, name, original_path, markdown_path, resource_type, file_size, duration, source_type, source_meta_info)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (project_id, sort_index, create_time, update_time, name, original_path, markdown_path, resource_type, file_size, duration, source_type, source_meta_info, source_content_id, thumbnail_resource)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const res = stmt.run(
@@ -168,10 +220,13 @@ export default class VibeLearningResourceTable {
       params.fileSize || null,
       params.duration || null,
       params.sourceType || null,
-      params.sourceMetaInfo || null
+      metadata ? JSON.stringify(metadata) : null,
+      sourceContentId,
+      thumbnail
     );
 
     const resourceId = Number(res.lastInsertRowid);
+    if (sourceContentId !== null) ContentTable.retain(db, sourceContentId);
     Operation.insertOperation(db, "vibe-learning-resource", "insert", resourceId, now);
 
     log.info(
@@ -196,12 +251,12 @@ export default class VibeLearningResourceTable {
         FROM vibe_learning_resources
         WHERE project_id = ?
           AND source_type = 'note'
-          AND original_path = ?
+          AND COALESCE(source_content_id,json_extract(source_meta_info,'$.contentId')) = ?
         ORDER BY create_time DESC
         LIMIT 1
       `
     );
-    const record = stmt.get(projectId, `note://${contentId}`) as VLResourceRecord | undefined;
+    const record = stmt.get(projectId, contentId) as VLResourceRecord | undefined;
 
     if (!record) {
       return null;
@@ -282,16 +337,22 @@ export default class VibeLearningResourceTable {
     return this.getResourceById(db, params.id);
   }
 
-  static updateMarkdownPath(db: Database.Database, id: number, markdownPath: string): boolean {
+  static updateMarkdownPath(
+    db: Database.Database,
+    id: number,
+    markdownPath: string,
+    markdownResource?: string | null
+  ): boolean {
     const now = Date.now();
     const stmt = db.prepare(`
       UPDATE vibe_learning_resources SET
         update_time = ?,
-        markdown_path = ?
+        markdown_path = ?,
+        markdown_resource = COALESCE(?,markdown_resource)
       WHERE id = ?
     `);
 
-    const res = stmt.run(now, markdownPath, id);
+    const res = stmt.run(now, markdownPath, markdownResource ?? null, id);
 
     if (res.changes > 0) {
       Operation.insertOperation(db, "vibe-learning-resource", "update", id, now);
@@ -328,10 +389,12 @@ export default class VibeLearningResourceTable {
   }
 
   static deleteResource(db: Database.Database, id: number): boolean {
+    const existing = this.getResourceById(db, id);
     const stmt = db.prepare("DELETE FROM vibe_learning_resources WHERE id = ?");
     const res = stmt.run(id);
 
     if (res.changes > 0) {
+      if (existing?.sourceContentId) ContentTable.deleteContent(db, existing.sourceContentId);
       Operation.insertOperation(db, "vibe-learning-resource", "delete", id, Date.now());
       log.info(`[VibeLearningResource] Deleted resource: ${id}`);
       return true;

@@ -303,6 +303,37 @@ pub(crate) fn managed_source(root: &Path, reference: &str) -> Result<PathBuf, St
     Ok(source)
 }
 
+pub(crate) fn managed_source_for_library(
+    root: &Path,
+    reference: &str,
+    database: &str,
+) -> Result<PathBuf, String> {
+    if let Ok(path) = managed_source(root, reference) {
+        return Ok(path);
+    }
+    if database.contains('/')
+        || database.contains('\\')
+        || ["", ".", "..", ".db"].contains(&database)
+    {
+        return Err("RESOURCE_INVALID: 资料库名称无效".into());
+    }
+    let source = crate::collaboration_assets::local_path_in(root, reference)?;
+    let directory = root
+        .join("vibe-learning")
+        .join(database.trim_end_matches(".db"))
+        .canonicalize()
+        .map_err(|_| "RESOURCE_INVALID: 学习资料目录不存在")?;
+    if !directory.starts_with(
+        root.canonicalize()
+            .map_err(|_| "RESOURCE_INVALID: 资料库目录不存在")?,
+    ) || !source.starts_with(&directory)
+        || source == directory
+    {
+        return Err("RESOURCE_INVALID: 来源不属于当前学习资料库".into());
+    }
+    Ok(source)
+}
+
 fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Result<Value, String> {
     if matches!(
         request.action,
@@ -346,7 +377,11 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
             }
             return Ok(json!(request.reference));
         }
-        let path = managed_source(&app_root, &request.reference)?;
+        let path = managed_source_for_library(
+            &app_root,
+            &request.reference,
+            &request.scope.expected_database_name,
+        )?;
         let manifest = files::import(&root, &path, &check)?;
         check()?;
         with_active(app, &request.scope, &source, token, |db| {

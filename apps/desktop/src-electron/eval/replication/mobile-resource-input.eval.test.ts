@@ -114,6 +114,20 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       "INSERT INTO flashcards(id,deck_id,type,prompt,detail,data,due_time,create_time,update_time)VALUES(?,7,?,?,?, '{}',1,9007199254740993,2)"
     ).run(id, type, prompt, "原始补充说明");
 
+  const convertedPath = "vibe-learning/library/9/original.md";
+  mkdirSync(join(directory, "vibe-learning/library/9"), { recursive: true });
+  const convertedBytes = Buffer.from("# 旧转换\r\n中文🙂\r\n");
+  writeFileSync(join(directory, convertedPath), convertedBytes);
+  db.prepare(
+    "INSERT INTO vibe_learning_resources(id,project_id,create_time,update_time,name,original_path,resource_type,source_type,source_meta_info,markdown_path)VALUES(71,9,9007199254740993,2,'旧学习原件',?,'image','local',?,?)"
+  ).run(capture, JSON.stringify({ thumbnail: capture }), convertedPath);
+  db.exec(
+    "INSERT INTO vl_quiz_set(id,project_id,name,resource_ids,create_time,update_time)VALUES(81,9,'旧测验','[71]',1,2)"
+  );
+  db.prepare(
+    "INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,detail,data,create_time,update_time)VALUES(91,81,'qa',?,'旧题补充','{}',9007199254740993,2)"
+  ).run(descriptionRows);
+
   const tableRows = JSON.stringify([
     { id: "row", image: [{ id: "asset", url: capture, alt: "旧表格图" }] },
   ]);
@@ -271,6 +285,11 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
           "flashcards",
           "flashcard_reviews",
           "flashcard_references",
+          "vibe_learning_resources",
+          "vl_note",
+          "vl_quiz_set",
+          "vl_quiz_item",
+          "vl_quiz_record",
         ])
           policies[name] = audit.policies[name];
         for (const name of ["chat_group", ...Object.values(chatSessionOwnerTables)])
@@ -320,6 +339,41 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         archived.values[archived.header.columns.findIndex(column => column.name === "desc")]
       ).toEqual({ type: "text", bytes: new Uint8Array(Buffer.from(descriptionRows)) });
     }
+    const learning = interrupted
+      .prepare(
+        "SELECT original_path,thumbnail_resource,markdown_resource FROM vibe_learning_resources WHERE id=71"
+      )
+      .get() as { original_path: string; thumbnail_resource: string; markdown_resource: string };
+    expect(learning.original_path).toMatch(/^tau-resource:/);
+    expect(learning.thumbnail_resource).toBe(learning.original_path);
+    const convertedFile = interrupted
+      .prepare("SELECT file_path FROM resource_local_files WHERE blob_id=?")
+      .pluck()
+      .get(resourceReferenceId(learning.markdown_resource)) as string;
+    expect(readFileSync(convertedFile)).toEqual(convertedBytes);
+    const quiz = interrupted
+      .prepare("SELECT prompt,prompt_contracts,detail FROM vl_quiz_item WHERE id=91")
+      .get() as { prompt: string; prompt_contracts: string; detail: string };
+    expect(JSON.parse(quiz.prompt)[1].url).toBe(learning.original_path);
+    expect(JSON.parse(quiz.detail)[0].children[0].text).toBe("旧题补充");
+    const oldQuiz = new (await import("@tau/database-replication/recovery-rows")).RecoveryRowStore(
+      interrupted,
+      "library",
+      new Set(["vl_quiz_item"])
+    );
+    const originals = (
+      interrupted
+        .prepare("SELECT id FROM recovery_records WHERE table_name='vl_quiz_item'")
+        .all() as { id: string }[]
+    ).map(row => oldQuiz.read(row.id));
+    expect(
+      originals.map(original => {
+        const value = original.values[
+          original.header.columns.findIndex(column => column.name === "prompt")
+        ] as { type: "text"; bytes: Uint8Array };
+        return Buffer.from(value.bytes).toString();
+      })
+    ).toContain(descriptionRows);
     const prefix = interrupted
       .prepare("SELECT id,material FROM chat_session_records ORDER BY id")
       .all() as { id: string; material: string }[];

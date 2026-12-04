@@ -357,7 +357,7 @@ export async function processQueue(manager: VibeLearningIndexQueue): Promise<voi
  * 处理单个任务
  */
 export async function processTask(manager: VibeLearningIndexQueue, task: IndexTask): Promise<void> {
-  const { resourceId, projectId, mainDbName, originalPath, resourceName, type } = task;
+  const { resourceId, projectId, mainDbName, resourceName, type } = task;
   const startedAt = Date.now();
 
   try {
@@ -372,6 +372,14 @@ export async function processTask(manager: VibeLearningIndexQueue, task: IndexTa
     const resource = db ? VibeLearningResourceTable.getResourceById(db, resourceId) : null;
     const sourceType = resource?.sourceType;
     const sourceMetaInfo = resource?.sourceMetaInfo;
+    const originalPath = resource?.originalPath ?? task.originalPath;
+    const sourceState = () =>
+      db
+        ?.prepare(
+          "SELECT original_path,source_type,source_meta_info,CAST(create_time AS TEXT) birth FROM vibe_learning_resources WHERE id=?"
+        )
+        .get(resourceId);
+    const originalSource = JSON.stringify(sourceState());
 
     // 转换阶段
     if (type === "full" || type === "convert_only") {
@@ -408,6 +416,12 @@ export async function processTask(manager: VibeLearningIndexQueue, task: IndexTa
           localFilePath = await downloadRemoteFile(originalPath);
           needCleanup = true;
           log.info(`[VibeLearningIndexQueue] Downloaded to: ${localFilePath}`);
+        } else if (originalPath.startsWith("tau-resource:")) {
+          const file = await databaseModule.resolveReplicaResource(mainDbName, originalPath, () =>
+            manager.throwIfTaskStale(task, "source_resource")
+          );
+          if (!file) throw new Error("学习资料原件尚未到齐");
+          localFilePath = file;
         } else {
           localFilePath = resolveLibraryResourcePath(
             localFilePath,
@@ -417,7 +431,12 @@ export async function processTask(manager: VibeLearningIndexQueue, task: IndexTa
 
         try {
           // 检查是否为媒体文件（视频/音频），走统一媒体处理管线
-          if (isMediaFile(localFilePath)) {
+          if (
+            resource?.resourceType === "audio" ||
+            resource?.resourceType === "video" ||
+            isMediaFile(localFilePath) ||
+            isMediaFile(resourceName)
+          ) {
             const sourceStableId = await buildSourceStableId(originalPath, localFilePath);
             markdownContent = await manager.processMediaResource(
               localFilePath,
@@ -435,7 +454,9 @@ export async function processTask(manager: VibeLearningIndexQueue, task: IndexTa
 
             const result = await markitdownModule.convertFile({
               filePath: localFilePath,
-              fileName: originalPath.split("/").pop() || "file",
+              fileName: originalPath.startsWith("tau-resource:")
+                ? `${resourceName}.${resource?.resourceType ?? "bin"}`
+                : originalPath.split("/").pop() || resourceName,
               imageLlm: imageDescConfig,
             });
 
@@ -474,7 +495,11 @@ export async function processTask(manager: VibeLearningIndexQueue, task: IndexTa
 
       manager.throwIfTaskStale(task, "before_markdown_commit");
       // 更新数据库中的 markdown_path
-      await updateResourceMarkdownPath(mainDbName, resourceId, markdownPath);
+      await updateResourceMarkdownPath(mainDbName, resourceId, markdownPath, () => {
+        manager.throwIfTaskStale(task, "markdown_commit");
+        if (JSON.stringify(sourceState()) !== originalSource)
+          throw new Error("学习资料来源已变化，转换材料已保留，请重试");
+      });
       log.info(
         `[VibeLearningIndexQueue] Updated markdown path in database for resource ${resourceId}`
       );

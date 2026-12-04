@@ -110,6 +110,8 @@ export interface VLResource {
   createTime: number;
   updateTime: number;
   name: string;
+  sourceContentId?: number | null;
+  thumbnailResource?: string | null;
   originalPath: string; // 原始资源路径（云端 URL）
   markdownPath: string | null; // 转换后 Markdown 文件相对路径
   resourceType: VLResourceType;
@@ -133,6 +135,8 @@ export interface CreateVLResource {
   duration?: number;
   sourceType?: VLResourceSourceType;
   sourceMetaInfo?: string;
+  sourceContentId?: number | null;
+  thumbnailResource?: string | null;
 }
 
 export interface UpdateVLResource {

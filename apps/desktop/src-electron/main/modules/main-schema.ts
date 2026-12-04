@@ -238,6 +238,21 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
           ],
         ],
         ["flashcard_reviews", [["schedule_version", "INTEGER"]]],
+        [
+          "vl_quiz_item",
+          [
+            ["prompt_contracts", "TEXT NOT NULL DEFAULT '{}'"],
+            ["detail_contracts", "TEXT NOT NULL DEFAULT '{}'"],
+          ],
+        ],
+        [
+          "vibe_learning_resources",
+          [
+            ["markdown_resource", "TEXT"],
+            ["source_content_id", "INTEGER"],
+            ["thumbnail_resource", "TEXT"],
+          ],
+        ],
       ] as const) {
         const columns = db.pragma(`table_info(${table})`) as { name: string }[];
         if (columns.length)

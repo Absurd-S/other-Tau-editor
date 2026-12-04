@@ -530,6 +530,21 @@ fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> R
                 ],
             ),
             ("flashcard_reviews", vec![("schedule_version", "INTEGER")]),
+            (
+                "vl_quiz_item",
+                vec![
+                    ("prompt_contracts", "TEXT NOT NULL DEFAULT '{}'"),
+                    ("detail_contracts", "TEXT NOT NULL DEFAULT '{}'"),
+                ],
+            ),
+            (
+                "vibe_learning_resources",
+                vec![
+                    ("markdown_resource", "TEXT"),
+                    ("source_content_id", "INTEGER"),
+                    ("thumbnail_resource", "TEXT"),
+                ],
+            ),
         ] {
             let columns: Vec<String> = tx
                 .prepare(&format!("PRAGMA table_info({table})"))

@@ -1,6 +1,7 @@
+import { useDatabaseQuery } from "@/hooks/useDatabaseQuery";
 import { NotebookUiError } from "./i18n";
 import { useMemo } from "react";
-import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import * as quizCommands from "@/commands/vl-quiz";
 import useSettingStore from "@/stores/useSettingStore";
 import useDatabaseConnected from "@/hooks/useDatabaseConnected";
@@ -50,60 +51,76 @@ const EMPTY_RECORDS: VLQuizRecord[] = [];
 const EMPTY_SCORES: Record<number, number> = {};
 
 export function useQuizSets(projectId: number) {
-  const { database, commands, connectionId } = useQuizCommands();
+  const { database, connectionId } = useQuizCommands();
   const connected = useDatabaseConnected();
-  const query = useQuery({
-    queryKey: quizKeys.sets(database, projectId, connectionId),
-    queryFn: () => commands.listVLQuizSets(projectId),
-    enabled: connected && projectId > 0,
-    staleTime: 30_000,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: true,
-  });
+  const query = useDatabaseQuery(
+    quizCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: quizKeys.sets(database, projectId, connectionId),
+      queryFn: commands => commands.listVLQuizSets(projectId),
+      enabled: connected && projectId > 0,
+      staleTime: 30_000,
+      refetchOnMount: "always",
+      refetchOnWindowFocus: true,
+    }
+  );
   return { ...query, sets: query.data ?? EMPTY_SETS };
 }
 
 export function useQuizItems(quizSetId: number | undefined, enabled = true) {
-  const { database, commands, connectionId } = useQuizCommands();
+  const { database, connectionId } = useQuizCommands();
   const connected = useDatabaseConnected();
-  const query = useQuery({
-    queryKey: quizKeys.items(database, quizSetId, connectionId),
-    queryFn: () => {
-      if (quizSetId == null) throw new NotebookUiError("quiz.missingId", "缺少测验 ID");
-      return commands.listVLQuizItems(quizSetId);
-    },
-    enabled: enabled && connected && quizSetId != null,
-    staleTime: 0,
-    refetchOnWindowFocus: true,
-  });
+  const query = useDatabaseQuery(
+    quizCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: quizKeys.items(database, quizSetId, connectionId),
+      queryFn: commands => {
+        if (quizSetId == null) throw new NotebookUiError("quiz.missingId", "缺少测验 ID");
+        return commands.listVLQuizItems(quizSetId);
+      },
+      enabled: enabled && connected && quizSetId != null,
+      staleTime: 0,
+      refetchOnWindowFocus: true,
+    }
+  );
   return { ...query, items: query.data ?? EMPTY_ITEMS };
 }
 
 export function useQuizRecords(quizSetId: number | undefined, enabled = true) {
-  const { database, commands, connectionId } = useQuizCommands();
+  const { database, connectionId } = useQuizCommands();
   const connected = useDatabaseConnected();
-  const query = useQuery({
-    queryKey: quizKeys.records(database, quizSetId, connectionId),
-    queryFn: () => {
-      if (quizSetId == null) throw new NotebookUiError("quiz.missingId", "缺少测验 ID");
-      return commands.listVLQuizRecords({ quizSetId });
-    },
-    enabled: enabled && connected && quizSetId != null,
-    staleTime: 0,
-  });
+  const query = useDatabaseQuery(
+    quizCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: quizKeys.records(database, quizSetId, connectionId),
+      queryFn: commands => {
+        if (quizSetId == null) throw new NotebookUiError("quiz.missingId", "缺少测验 ID");
+        return commands.listVLQuizRecords({ quizSetId });
+      },
+      enabled: enabled && connected && quizSetId != null,
+      staleTime: 0,
+    }
+  );
   return { ...query, records: query.data ?? EMPTY_RECORDS };
 }
 
 export function useQuizBestScores(projectId: number) {
-  const { database, commands, connectionId } = useQuizCommands();
+  const { database, connectionId } = useQuizCommands();
   const connected = useDatabaseConnected();
-  const query = useQuery({
-    queryKey: quizKeys.scores(database, projectId, connectionId),
-    queryFn: () => commands.getVLQuizBestScores(projectId),
-    enabled: connected && projectId > 0,
-    staleTime: 30_000,
-    refetchOnWindowFocus: true,
-  });
+  const query = useDatabaseQuery(
+    quizCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: quizKeys.scores(database, projectId, connectionId),
+      queryFn: commands => commands.getVLQuizBestScores(projectId),
+      enabled: connected && projectId > 0,
+      staleTime: 30_000,
+      refetchOnWindowFocus: true,
+    }
+  );
   return { ...query, scores: query.data ?? EMPTY_SCORES };
 }
 

@@ -1,3 +1,5 @@
+import { prepareQuestionText } from "@/services/question-input";
+import { bindDatabaseCommands, currentCommandScope } from "@/services/command-context";
 import { invoke } from "@/electron";
 import type {
   VLQuizSet,
@@ -44,16 +46,24 @@ export function getVLQuizItem(id: number): Promise<VLQuizItem | null> {
   return invoke("vl-quiz:get-item", id);
 }
 
-export function createVLQuizItem(payload: CreateVLQuizItemInput): Promise<VLQuizItem> {
-  return invoke("vl-quiz:create-item", payload);
+export async function createVLQuizItem(payload: CreateVLQuizItemInput): Promise<VLQuizItem> {
+  const command = bindDatabaseCommands({ invoke }, currentCommandScope());
+  return command.invoke("vl-quiz:create-item", await prepareQuestionText(payload));
 }
 
-export function createVLQuizItemsBatch(items: CreateVLQuizItemInput[]): Promise<VLQuizItem[]> {
-  return invoke("vl-quiz:create-items-batch", items);
+export async function createVLQuizItemsBatch(
+  items: CreateVLQuizItemInput[]
+): Promise<VLQuizItem[]> {
+  const command = bindDatabaseCommands({ invoke }, currentCommandScope());
+  return command.invoke(
+    "vl-quiz:create-items-batch",
+    await Promise.all(items.map(prepareQuestionText))
+  );
 }
 
-export function updateVLQuizItem(payload: UpdateVLQuizItemInput): Promise<VLQuizItem | null> {
-  return invoke("vl-quiz:update-item", payload);
+export async function updateVLQuizItem(payload: UpdateVLQuizItemInput): Promise<VLQuizItem | null> {
+  const command = bindDatabaseCommands({ invoke }, currentCommandScope());
+  return command.invoke("vl-quiz:update-item", await prepareQuestionText(payload));
 }
 
 export function deleteVLQuizItem(id: number): Promise<boolean> {

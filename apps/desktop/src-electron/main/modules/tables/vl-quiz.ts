@@ -1,3 +1,6 @@
+import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
+import { asynchronousDatabaseCommand } from "../database-command";
+import { prepareReplicaQuestionInput } from "../content-runtime/question-input";
 import Database from "better-sqlite3";
 import log from "electron-log";
 import type { Descendant } from "slate";
@@ -38,7 +41,9 @@ interface VLQuizItem {
   id: number;
   quizSetId: number;
   type: string;
+  promptContracts?: ContentContractDictionary;
   prompt: Descendant[];
+  detailContracts?: ContentContractDictionary;
   detail: Descendant[];
   data: Record<string, unknown>;
   tags: string[];
@@ -51,7 +56,9 @@ interface VLQuizItem {
 interface CreateVLQuizItemInput {
   quizSetId: number;
   type: string;
+  promptContracts?: ContentContractDictionary;
   prompt: Descendant[];
+  detailContracts?: ContentContractDictionary;
   detail?: Descendant[];
   data: Record<string, unknown>;
   tags?: string[];
@@ -62,7 +69,9 @@ interface CreateVLQuizItemInput {
 interface UpdateVLQuizItemInput {
   id: number;
   type?: string;
+  promptContracts?: ContentContractDictionary;
   prompt?: Descendant[];
+  detailContracts?: ContentContractDictionary;
   detail?: Descendant[];
   data?: Record<string, unknown>;
   tags?: string[];
@@ -118,7 +127,9 @@ type QuizItemRow = {
   quiz_set_id: number;
   type: string;
   prompt: string;
+  prompt_contracts: string;
   detail: string;
+  detail_contracts: string;
   data: string;
   tags: string;
   difficulty: string;
@@ -152,9 +163,26 @@ class VLQuizTable {
       "vl-quiz:delete-set": this.deleteQuizSet.bind(this),
       "vl-quiz:list-items": this.listQuizItems.bind(this),
       "vl-quiz:get-item": this.getQuizItem.bind(this),
-      "vl-quiz:create-item": this.createQuizItem.bind(this),
-      "vl-quiz:create-items-batch": this.createQuizItemsBatch.bind(this),
-      "vl-quiz:update-item": this.updateQuizItem.bind(this),
+      "vl-quiz:create-item": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: CreateVLQuizItemInput) => {
+          const prepared = await prepareReplicaQuestionInput(db, "vl_quiz_item", input);
+          return db.transaction(() => this.createQuizItem(db, prepared))();
+        }
+      ),
+      "vl-quiz:create-items-batch": asynchronousDatabaseCommand(
+        async (db: Database.Database, inputs: CreateVLQuizItemInput[]) => {
+          const prepared: CreateVLQuizItemInput[] = [];
+          for (const input of inputs)
+            prepared.push(await prepareReplicaQuestionInput(db, "vl_quiz_item", input));
+          return db.transaction(() => this.createQuizItemsBatch(db, prepared))();
+        }
+      ),
+      "vl-quiz:update-item": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: UpdateVLQuizItemInput) => {
+          const prepared = await prepareReplicaQuestionInput(db, "vl_quiz_item", input);
+          return db.transaction(() => this.updateQuizItem(db, prepared))();
+        }
+      ),
       "vl-quiz:delete-item": this.deleteQuizItem.bind(this),
       "vl-quiz:list-records": this.listQuizRecords.bind(this),
       "vl-quiz:get-record": this.getQuizRecord.bind(this),
@@ -242,7 +270,9 @@ class VLQuizTable {
       quizSetId: row.quiz_set_id,
       type: row.type,
       prompt,
+      promptContracts: this.parseJSON(row.prompt_contracts, {}),
       detail,
+      detailContracts: this.parseJSON(row.detail_contracts, {}),
       data: this.parseJSON(row.data, {}),
       tags: this.parseJSON<string[]>(row.tags, []),
       difficulty: row.difficulty || "standard",
@@ -380,8 +410,8 @@ class VLQuizTable {
     if (!this.getQuizSet(db, payload.quizSetId)) throw new Error("测验集已不存在");
     const now = Date.now();
     const stmt = db.prepare(`
-      INSERT INTO vl_quiz_item (quiz_set_id, type, prompt, detail, data, tags, difficulty, sort_order, create_time, update_time)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO vl_quiz_item (quiz_set_id, type, prompt, detail, data, tags, difficulty, sort_order, create_time, update_time, prompt_contracts, detail_contracts)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const promptJson = JSON.stringify(payload.prompt);
@@ -399,7 +429,9 @@ class VLQuizTable {
       payload.difficulty ?? "standard",
       payload.sortOrder ?? 0,
       now,
-      now
+      now,
+      JSON.stringify(payload.promptContracts ?? {}),
+      JSON.stringify(payload.detailContracts ?? {})
     );
 
     return this.getQuizItem(db, Number(res.lastInsertRowid)) as VLQuizItem;
@@ -411,8 +443,8 @@ class VLQuizTable {
     }
     const now = Date.now();
     const stmt = db.prepare(`
-      INSERT INTO vl_quiz_item (quiz_set_id, type, prompt, detail, data, tags, difficulty, sort_order, create_time, update_time)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO vl_quiz_item (quiz_set_id, type, prompt, detail, data, tags, difficulty, sort_order, create_time, update_time, prompt_contracts, detail_contracts)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const createdIds: number[] = [];
@@ -434,7 +466,9 @@ class VLQuizTable {
         payload.difficulty ?? "standard",
         payload.sortOrder ?? i,
         now,
-        now
+        now,
+        JSON.stringify(payload.promptContracts ?? {}),
+        JSON.stringify(payload.detailContracts ?? {})
       );
 
       createdIds.push(Number(res.lastInsertRowid));
@@ -465,7 +499,9 @@ class VLQuizTable {
         tags = ?,
         difficulty = ?,
         sort_order = ?,
-        update_time = ?
+        update_time = ?,
+        prompt_contracts = ?,
+        detail_contracts = ?
        WHERE id = ?`
     ).run(
       payload.type ?? existingRow.type,
@@ -476,6 +512,8 @@ class VLQuizTable {
       payload.difficulty ?? existingRow.difficulty,
       payload.sortOrder ?? existingRow.sort_order,
       now,
+      JSON.stringify(payload.promptContracts ?? this.parseJSON(existingRow.prompt_contracts, {})),
+      JSON.stringify(payload.detailContracts ?? this.parseJSON(existingRow.detail_contracts, {})),
       payload.id
     );
 

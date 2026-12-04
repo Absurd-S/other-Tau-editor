@@ -270,6 +270,28 @@ fn manifest_and_receipt_commit_together_and_stale_context_cannot_claim_cached_by
     .unwrap_err()
     .contains("DATABASE_REPLACED"));
     assert!(library_resources::managed_source(&dir.0, "~/.editor/resources/file").is_ok());
+    let learning = dir.0.join("vibe-learning/library/1");
+    fs::create_dir_all(&learning).unwrap();
+    fs::write(learning.join("notes.md"), b"original conversion").unwrap();
+    assert!(library_resources::managed_source_for_library(
+        &dir.0,
+        "~/.editor/vibe-learning/library/1/notes.md",
+        "library.db"
+    )
+    .is_ok());
+    assert!(library_resources::managed_source_for_library(
+        &dir.0,
+        "~/.editor/vibe-learning/library/1/notes.md",
+        "other.db"
+    )
+    .is_err());
+    assert!(library_resources::managed_source_for_library(
+        &dir.0,
+        "~/.editor/vibe-learning/library/1/notes.md",
+        ".db"
+    )
+    .is_err());
+
     fs::write(dir.0.join("private.db"), b"private bytes").unwrap();
     assert!(
         library_resources::managed_source(&dir.0, &dir.0.join("private.db").to_string_lossy())

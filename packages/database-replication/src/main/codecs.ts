@@ -1,11 +1,13 @@
 import {
   inlineDocumentFieldsReplicaCodec,
+  createResourceSourceCodec,
   jsonValueReplicaCodec,
   standardReplicaCodecs,
 } from "@tau/collaboration/replication";
 import { readTaskRecurrenceRule } from "@tau/shared/task-assistant";
 import {
   canonicalJson,
+  resourceReferenceId,
   sqlValue,
   type ReplicaValueCodec,
   type ReplicaCodecs,
@@ -71,6 +73,37 @@ const taskScheduleCodec: ReplicaValueCodec = {
 
 export const mainReplicaCodecs: ReplicaCodecs = {
   ...standardReplicaCodecs,
+  "learning-source@1": {
+    ...createResourceSourceCodec(values => {
+      const [path, type] = values;
+      if (
+        values.length !== 2 ||
+        path?.kind !== "text" ||
+        !type ||
+        !["text", "null"].includes(type.kind)
+      )
+        throw new Error("学习来源字段无效");
+      const source = type.kind === "text" ? type.value : "local";
+      if (source === "note" || source === "material") {
+        if (!path.value.startsWith(`${source}://`)) throw new Error("学习来源标签无效");
+        return [];
+      }
+      if (source !== "local" && /^https?:\/\//i.test(path.value)) return [];
+      resourceReferenceId(path.value);
+      return [path.value];
+    }),
+    rowValidation: {
+      reads: [],
+      cacheable: true,
+      validate(row) {
+        if (
+          (row.source_type?.kind === "text" && row.source_type.value === "note") !==
+          (row.source_content_id?.kind === "integer")
+        )
+          throw new Error("学习来源正文持有与类型不一致");
+      },
+    },
+  },
   "flashcard-question@1": inlineDocumentFieldsReplicaCodec(7, [
     [1, 2],
     [3, 4],

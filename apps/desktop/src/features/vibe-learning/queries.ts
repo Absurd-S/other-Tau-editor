@@ -1,3 +1,4 @@
+import { getVLNotesByProjectId, getVLResourcesByProjectId } from "@/commands/vibe-learning";
 import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
 import { useActiveDatabaseQuery } from "@/hooks/useDatabaseQuery";
 /**
@@ -101,6 +102,31 @@ export function useVibeLearningDetail(id: number): {
     staleTime: 60_000,
   });
   return { project: query.data ?? null, loading: query.isPending };
+}
+
+const materialReads = { getVibeLearningProject, getVLNotesByProjectId, getVLResourcesByProjectId };
+const emptyResources: import("@/types/vibe-learning").VLResource[] = [];
+const emptyNotes: import("@/types/vibe-learning").VLNote[] = [];
+export function useNotebookMaterials(projectId: number) {
+  const query = useActiveDatabaseQuery(materialReads, {
+    queryKey: ["vibe-learning", "materials", projectId],
+    queryFn: async commands => {
+      const [project, resources, notes] = await Promise.all([
+        commands.getVibeLearningProject(projectId),
+        commands.getVLResourcesByProjectId(projectId),
+        commands.getVLNotesByProjectId(projectId),
+      ]);
+      return { project, resources, notes };
+    },
+    enabled: Number.isSafeInteger(projectId) && projectId > 0,
+  });
+  return {
+    ...query,
+    project: query.data?.project ?? null,
+    resources: query.data?.resources ?? emptyResources,
+    notes: query.data?.notes ?? emptyNotes,
+    loading: query.isPending,
+  };
 }
 
 export function useVibeLearningMutations(): CockpitMutations {

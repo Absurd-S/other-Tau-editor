@@ -1,9 +1,10 @@
 import { promises as fs } from "fs";
 import { join, dirname } from "node:path";
-import { libraryRegistry } from "../../services/library-storage/host";
 import databaseModule from "../database";
 import VibeLearningResourceTable from "../tables/vibe-learning-resource";
 import { vibeLearningMarkdownDir } from "../vibe-learning-resource-read-utils";
+import { resourceReferenceId } from "@tau/db-schema/replication";
+import { prepareLearningMarkdownPath } from "../content-runtime/learning-resource-input";
 
 export async function saveMarkdown(
   mainDbName: string,
@@ -41,14 +42,24 @@ export function sanitizeFileName(fileName: string): string {
 }
 
 export function getAbsoluteMarkdownPath(relativePath: string, mainDbName: string): string {
-  const appDir = libraryRegistry.location(mainDbName).root;
+  if (relativePath.startsWith("tau-resource:")) {
+    const db = databaseModule.getDatabase(mainDbName);
+    const file = db
+      ?.prepare("SELECT file_path FROM resource_local_files WHERE blob_id=?")
+      .pluck()
+      .get(resourceReferenceId(relativePath));
+    if (typeof file !== "string") throw new Error("学习资料原件尚未到齐");
+    return file;
+  }
+  const appDir = databaseModule.replicaResourceContext(mainDbName).directory;
   return join(appDir, relativePath);
 }
 
 export async function updateResourceMarkdownPath(
   mainDbName: string,
   resourceId: number,
-  markdownPath: string
+  markdownPath: string,
+  check: () => void = () => undefined
 ): Promise<void> {
   const db = databaseModule.getDatabase(mainDbName);
 
@@ -56,7 +67,12 @@ export async function updateResourceMarkdownPath(
     throw new Error("Database not found");
   }
 
-  VibeLearningResourceTable.updateMarkdownPath(db, resourceId, markdownPath);
+  check();
+  const resource = await prepareLearningMarkdownPath(db, resourceId, markdownPath, check);
+  db.transaction(() => {
+    check();
+    return VibeLearningResourceTable.updateMarkdownPath(db, resourceId, markdownPath, resource);
+  })();
 }
 
 export async function checkMarkdownExists(

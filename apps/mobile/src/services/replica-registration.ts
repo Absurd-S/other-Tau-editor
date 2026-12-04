@@ -1,3 +1,4 @@
+import { prepareLearningResourceSource } from "@tau/database-replication/main/learning-resources";
 import {
   readLegacyInlineDocument,
   prepareInlineDocumentMaterial,
@@ -157,10 +158,12 @@ export async function requestMobileReplicaRegistration(
       "database_item",
       "vibe_learning_project",
       "flashcards",
+      "vl_quiz_item",
+      "vibe_learning_resources",
     ].flatMap<{ table: string; column?: string }>(table =>
       table === "diary_entries"
         ? ["weather", "mood"].map(column => ({ table, column }))
-        : table === "flashcards"
+        : ["flashcards", "vl_quiz_item"].includes(table)
           ? ["prompt", "detail"].map(column => ({ table, column }))
           : [{ table, column: undefined }]
     )) {
@@ -175,18 +178,61 @@ export async function requestMobileReplicaRegistration(
         if (!page.rows.length) break;
         for (const row of page.rows) {
           const meta = JSON.parse(row.metadata);
-          if (["project", "database_item", "vibe_learning_project", "flashcards"].includes(table)) {
+          if (table === "vibe_learning_resources") {
+            const archive = (reference: string) =>
+              archiveMobileReplicaResource(
+                {
+                  database: input.context.database,
+                  generation: input.context.generation,
+                  sourceId: page.source,
+                },
+                reference,
+                check,
+                input.transport
+              );
+            const prepared = await prepareLearningResourceSource(meta, archive);
+            if (!prepared.markdownResource && prepared.markdownPath)
+              prepared.markdownResource = await archive(
+                prepared.markdownPath.startsWith("tau-resource:")
+                  ? prepared.markdownPath
+                  : `~/.editor/${prepared.markdownPath}`
+              );
+            check();
+            if (JSON.stringify(prepared) !== JSON.stringify(meta))
+              await requestPdf("replica_file_sources", {
+                table,
+                after,
+                commit: {
+                  id: row.id,
+                  source: page.source,
+                  fingerprint: row.fingerprint,
+                  metadata: JSON.stringify(prepared),
+                },
+              });
+            after = row.id;
+            continue;
+          }
+          if (
+            [
+              "project",
+              "database_item",
+              "vibe_learning_project",
+              "flashcards",
+              "vl_quiz_item",
+            ].includes(table)
+          ) {
             const { mobileInlineContractExtensions, mobileFlashcardContractGroups } =
               await import("./editor-base-extensions");
             const { mobileContentPlugins } = await import("../app/plugins/content");
-            const catalog =
-              table === "flashcards"
-                ? await mobileContentPlugins.prepareElementContracts(mobileFlashcardContractGroups)
-                : await mobileContentPlugins.prepareEditorContracts(mobileInlineContractExtensions);
+            const catalog = ["flashcards", "vl_quiz_item"].includes(table)
+              ? await mobileContentPlugins.prepareElementContracts(mobileFlashcardContractGroups)
+              : await mobileContentPlugins.prepareEditorContracts(mobileInlineContractExtensions);
             check();
             const prepared = await prepareInlineDocumentMaterial(
               {
-                content: table === "flashcards" ? readLegacyInlineDocument(meta.raw) : meta.content,
+                content: ["flashcards", "vl_quiz_item"].includes(table)
+                  ? readLegacyInlineDocument(meta.raw)
+                  : meta.content,
                 contracts: meta.contracts,
               },
               {
@@ -213,7 +259,9 @@ export async function requestMobileReplicaRegistration(
             });
             if (
               JSON.stringify(prepared.content) !==
-                (table === "flashcards" ? meta.raw : JSON.stringify(meta.content)) ||
+                (["flashcards", "vl_quiz_item"].includes(table)
+                  ? meta.raw
+                  : JSON.stringify(meta.content)) ||
               JSON.stringify(prepared.contracts) !== JSON.stringify(meta.contracts)
             )
               await requestPdf("replica_file_sources", {

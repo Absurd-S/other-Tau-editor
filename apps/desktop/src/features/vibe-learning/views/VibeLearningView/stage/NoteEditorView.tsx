@@ -1,3 +1,4 @@
+import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
 import { notebookTranslator, notebookCount, useNotebookI18n } from "@/features/vibe-learning/i18n";
 import { isElectron } from "@/electron";
 import { useHtmlPreviewUrl } from "@/utils/html-preview";
@@ -87,6 +88,19 @@ interface NoteEditorViewProps {
   onShowTrace?: () => void;
 }
 
+const noteCommands = {
+  createContent,
+  getContentById,
+  createVLNote,
+  updateVLNote,
+  deleteVLNote,
+  ensureVLNoteResource,
+  buildCardFromContent,
+  buildArticleFromContent,
+  isContentIsCard,
+  isContentIsArticle,
+};
+
 const NoteEditorView = memo((props: NoteEditorViewProps) => {
   useNotebookI18n();
   const {
@@ -106,6 +120,9 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
   const { navigator } = usePage();
 
   const editorRef = useRef<EditorRef>(null);
+  const { commands: scoped } = useDatabaseCommands(noteCommands, mainDbName);
+  const noteSource = useRef(note);
+  noteSource.current = note;
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [title, setTitle] = useState(note?.title || "");
@@ -136,13 +153,13 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
 
   useEffect(() => {
     if (currentNote?.contentId) {
-      isContentIsCard(currentNote.contentId).then(setIsCard);
-      isContentIsArticle(currentNote.contentId).then(setIsArticle);
+      scoped.isContentIsCard(currentNote.contentId).then(setIsCard);
+      scoped.isContentIsArticle(currentNote.contentId).then(setIsArticle);
     } else {
       setIsCard(false);
       setIsArticle(false);
     }
-  }, [currentNote?.contentId]);
+  }, [currentNote?.contentId, scoped]);
 
   // 思维导图的 Markdown 内容
   const mindMapMarkdown = useMemo(() => {
@@ -187,16 +204,19 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    const sourceNote = noteSource.current;
+    titleChangedRef.current = false;
     const loadContent = async () => {
       setLoading(true);
       try {
-        if (note) {
+        if (sourceNote) {
           // 编辑现有笔记
-          setTitle(note.title);
-          setCurrentNote(note);
-          setContentId(note.contentId);
-          const contentData = await getContentById(note.contentId);
-          if (contentData) {
+          setTitle(sourceNote.title);
+          setCurrentNote(sourceNote);
+          setContentId(sourceNote.contentId);
+          const contentData = await scoped.getContentById(sourceNote.contentId);
+          if (!cancelled && contentData) {
             setContent(contentData.content);
           }
         } else {
@@ -208,13 +228,23 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
         }
       } catch (error) {
         console.error("Failed to load note content:", error);
-        toast.error(t("note.loadFailed"));
+        if (!cancelled) toast.error(t("note.loadFailed"));
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
     loadContent();
-  }, [note]);
+    return () => {
+      cancelled = true;
+    };
+    // 同一出生的更新由正文会话接收，列表刷新不能重置草稿。
+  }, [mainDbName, note?.id, note?.contentId, note?.createTime, scoped]);
+  useEffect(() => {
+    if (note && note.id === currentNote?.id) {
+      setCurrentNote(note);
+      if (!titleChangedRef.current && !isEditingTitle) setTitle(note.title);
+    }
+  }, [note, currentNote?.id, isEditingTitle]);
 
   // 仅处理 VLNote 的 title 更新和新建笔记
   const saveNote = useMemoizedFn(async () => {
@@ -228,7 +258,7 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
       if (currentNote && contentId) {
         let latestNote = currentNote;
         if (title !== currentNote.title) {
-          const updated = await updateVLNote({
+          const updated = await scoped.updateVLNote({
             id: currentNote.id,
             title: autoTitle,
           });
@@ -241,13 +271,13 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
         titleChangedRef.current = false;
         return latestNote;
       } else {
-        const newContentId = await createContent(content, count);
+        const newContentId = await scoped.createContent(content, count);
         if (!newContentId) {
           throw new Error("Failed to create content");
         }
         setContentId(newContentId);
 
-        const newNote = await createVLNote({
+        const newNote = await scoped.createVLNote({
           projectId,
           contentId: newContentId,
           title: autoTitle,
@@ -301,7 +331,7 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
     }
 
     try {
-      const card = await buildCardFromContent(savedNote.contentId);
+      const card = await scoped.buildCardFromContent(savedNote.contentId);
       setIsCard(true);
       toast.success(t("note.cardCreated"));
       navigator.push("card-detail", { id: card.id });
@@ -320,7 +350,7 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
     }
 
     try {
-      const article = await buildArticleFromContent(savedNote.contentId);
+      const article = await scoped.buildArticleFromContent(savedNote.contentId);
       setIsArticle(true);
       toast.success(t("note.articleCreated"));
       navigator.push("article-detail", { id: article.id });
@@ -348,7 +378,7 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
     }
 
     try {
-      const result = await ensureVLNoteResource({
+      const result = await scoped.ensureVLNoteResource({
         projectId,
         mainDbName,
         contentId: savedNote.contentId,
@@ -950,7 +980,7 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
           if (!currentNote) return;
           setDeleteConfirmOpen(false);
           try {
-            await deleteVLNote(currentNote.id);
+            await scoped.deleteVLNote(currentNote.id);
             toast.success(t("note.deleted"));
             onBack();
           } catch (error) {

@@ -1,6 +1,6 @@
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import { asynchronousDatabaseCommand } from "../database-command";
-import { prepareReplicaFlashcardInput } from "../content-runtime/flashcard-input";
+import { prepareReplicaQuestionInput } from "../content-runtime/question-input";
 import { readContractDictionaries } from "@tau/database-replication/main/content-contract-store";
 import { basename } from "node:path";
 import Database from "better-sqlite3";
@@ -104,7 +104,7 @@ class FlashcardTable {
           input: CreateFlashcardInput,
           ctx: CommandContext = fallbackCommandContext
         ) => {
-          const prepared = await prepareReplicaFlashcardInput(db, input);
+          const prepared = await prepareReplicaQuestionInput(db, "flashcards", input);
           return db.transaction(() => this.createFlashcard(db, prepared, ctx))();
         }
       ),
@@ -114,7 +114,7 @@ class FlashcardTable {
           input: UpdateFlashcardInput,
           ctx: CommandContext = fallbackCommandContext
         ) => {
-          const prepared = await prepareReplicaFlashcardInput(db, input);
+          const prepared = await prepareReplicaQuestionInput(db, "flashcards", input);
           return db.transaction(() => this.updateFlashcard(db, prepared, ctx))();
         }
       ),

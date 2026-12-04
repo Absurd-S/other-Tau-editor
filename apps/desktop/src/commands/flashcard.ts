@@ -1,3 +1,4 @@
+import { prepareQuestionText } from "@/services/question-input";
 import { bindDatabaseCommands, currentCommandScope } from "@/services/command-context";
 import { invoke } from "@/electron";
 import {
@@ -63,28 +64,10 @@ async function prepareReferences(references: FlashcardReferenceInput[] | undefin
   );
 }
 
-async function prepareCardText<T extends Partial<CreateFlashcardInput>>(payload: T): Promise<T> {
-  if (payload.prompt === undefined && payload.detail === undefined) return payload;
-  const [{ getFlashcardKit }, { desktopContentPlugins }] = await Promise.all([
-    import("@/services/editorKit"),
-    import("../../shared/content-plugins"),
-  ]);
-  const catalog = await desktopContentPlugins.prepareEditorContracts(getFlashcardKit().extensions);
-  const result = { ...payload };
-  for (const field of ["prompt", "detail"] as const) {
-    const contracts = field === "prompt" ? "promptContracts" : "detailContracts";
-    const content = payload[field];
-    if (content === undefined) continue;
-    const prepared = await catalog.createDocument(content, payload[contracts]);
-    Object.assign(result, { [field]: prepared.content, [contracts]: prepared.contracts });
-  }
-  return result;
-}
-
 export async function createFlashcard(payload: CreateFlashcardInput): Promise<Flashcard> {
   const command = bindDatabaseCommands({ invoke }, currentCommandScope());
   return command.invoke("flashcard:create-card", {
-    ...(await prepareCardText(payload)),
+    ...(await prepareQuestionText(payload)),
     references: await prepareReferences(payload.references),
   });
 }
@@ -92,7 +75,7 @@ export async function createFlashcard(payload: CreateFlashcardInput): Promise<Fl
 export async function updateFlashcard(payload: UpdateFlashcardInput): Promise<Flashcard | null> {
   const command = bindDatabaseCommands({ invoke }, currentCommandScope());
   return command.invoke("flashcard:update-card", {
-    ...(await prepareCardText(payload)),
+    ...(await prepareQuestionText(payload)),
     references: await prepareReferences(payload.references),
   });
 }

@@ -12,18 +12,15 @@ import { useLocalStorageState, useMemoizedFn } from "ahooks";
 import { DOCK_CHAT_MIN, clampDockChatWidth, useDockResize } from "@/hooks/useDockResize";
 import { cn, toast } from "@tau/ui";
 import useSettingStore from "@/stores/useSettingStore";
-import { getVibeLearningProject } from "@/commands/vibe-learning-project";
-import { getVLNotesByProjectId, getVLResourcesByProjectId } from "@/commands/vibe-learning";
-import { useDatabaseChangeEffect } from "@/hooks/useDatabaseChangeEffect";
 import { ResizableAndHideableSidebar as ResizeableAndHideableSidebar } from "@tau/ui";
 import { FadeScroll } from "@tau/ui";
 import { useVibeLearningPanelStore } from "../../panelStore";
 import {
   useNotebookPluginOutputs,
+  useNotebookMaterials,
   useNotebookUpdates,
   useRecordVibeLearningOpen,
 } from "../../queries";
-import type { VibeLearningProject } from "@/types";
 import type { VLNote, VLResource, VLResourceStatus } from "@/types/vibe-learning";
 
 import ChatPanel from "./ChatPanel";
@@ -65,10 +62,8 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
   const mainDbName = useSettingStore(state => state.setting.database.active);
   const treeCollapsed = useVibeLearningPanelStore(s => s.collapsed);
 
-  const [project, setProject] = useState<VibeLearningProject | null>(null);
-  const [resources, setResources] = useState<VLResource[]>([]);
-  const [notes, setNotes] = useState<VLNote[]>([]);
-  const [loading, setLoading] = useState(true);
+  const materialQuery = useNotebookMaterials(projectId);
+  const { project, resources, notes, loading } = materialQuery;
   const [addTab, setAddTab] = useState<AddResourceTab | null>(null);
   /** 新建笔记保存后拿到的实体（列表刷新前也能继续编辑同一篇） */
   const [draftNote, setDraftNote] = useState<VLNote | null>(null);
@@ -112,48 +107,16 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
   const startDockResize = useDockResize(dockWidth, setChatWidth);
 
   const refreshResources = useMemoizedFn(async () => {
-    try {
-      setResources(await getVLResourcesByProjectId(projectId));
-    } catch (error) {
-      console.error("Failed to refresh resources:", error);
-    }
+    await materialQuery.refetch();
   });
+  const refreshNotes = refreshResources;
   useNotebookUpdates(projectId, refreshResources);
-
-  const refreshNotes = useMemoizedFn(async () => {
-    try {
-      setNotes(await getVLNotesByProjectId(projectId));
-    } catch (error) {
-      console.error("Failed to load notes:", error);
-    }
-  });
-
-  const loadData = useMemoizedFn(async () => {
-    if (!projectId || isNaN(projectId)) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    try {
-      const [projectData, resourcesData, notesData] = await Promise.all([
-        getVibeLearningProject(projectId),
-        getVLResourcesByProjectId(projectId),
-        getVLNotesByProjectId(projectId),
-      ]);
-      setProject(projectData);
-      setResources(resourcesData);
-      setNotes(notesData);
-    } catch (error) {
-      console.error("Failed to load VibeLearning data:", error);
+  useEffect(() => {
+    if (materialQuery.error) {
+      console.error("Failed to load VibeLearning data:", materialQuery.error);
       toast.error(t("nav.loadFailed"));
-    } finally {
-      setLoading(false);
     }
-  });
-
-  useDatabaseChangeEffect(() => {
-    loadData();
-  }, [projectId]);
+  }, [materialQuery.error]);
 
   // 打开中的条目解析为实体；已被删掉的条目视为未打开
   const openedResource = useMemo(

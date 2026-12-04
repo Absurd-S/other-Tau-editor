@@ -8,6 +8,7 @@ const mockContext = vi.hoisted(() => {
 
 vi.mock("@/electron", () => ({
   invoke: mockContext.invoke,
+  on: vi.fn(),
 }));
 
 import { ensureVLNoteResource, reorderVLResources } from "../vibe-learning";
@@ -49,17 +50,13 @@ describe("ensureVLNoteResource", () => {
     });
 
     expect(result.created).toBe(true);
-    expect(mockContext.invoke).toHaveBeenNthCalledWith(
-      1,
-      "vl-ensure-note-resource",
-      {
-        projectId: 7,
-        contentId: 9001,
-        title: "学习大纲",
-        noteType: "outline",
-        originalId: 11,
-      },
-    );
+    expect(mockContext.invoke).toHaveBeenNthCalledWith(1, "vl-ensure-note-resource", {
+      projectId: 7,
+      contentId: 9001,
+      title: "学习大纲",
+      noteType: "outline",
+      originalId: 11,
+    });
     expect(mockContext.invoke).toHaveBeenNthCalledWith(2, "vl-add-index-task", {
       resourceId: 88,
       projectId: 7,

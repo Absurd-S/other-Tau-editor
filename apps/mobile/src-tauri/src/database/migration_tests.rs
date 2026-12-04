@@ -2424,6 +2424,37 @@ fn flashcard_inline_upgrade_preserves_original_bytes_and_unconfirmed_queue() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
     db.execute_batch("ALTER TABLE flashcards DROP COLUMN prompt_contracts;ALTER TABLE flashcards DROP COLUMN detail_contracts;INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(1,'old',1,1);INSERT INTO flashcards(id,deck_id,type,prompt,detail,data,due_time,review_count,status,create_time,update_time)VALUES(7,1,'qa',CAST(x'FF0080' AS TEXT),'retained detail','{}',100,3,'review',9007199254740993,2);INSERT INTO replica_inbox VALUES('flashcard-queued',x'00FF80',NULL,'received',NULL);CREATE TRIGGER fail_flashcard_inline_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'flashcard-inline-failure');END").unwrap();
+    db.execute_batch("ALTER TABLE vl_quiz_item DROP COLUMN prompt_contracts;ALTER TABLE vl_quiz_item DROP COLUMN detail_contracts;ALTER TABLE vibe_learning_resources DROP COLUMN markdown_resource;ALTER TABLE vibe_learning_resources DROP COLUMN source_content_id;ALTER TABLE vibe_learning_resources DROP COLUMN thumbnail_resource;INSERT INTO vibe_learning_project(id,title,create_time,update_time)VALUES(9,'retained',1,2);INSERT INTO vibe_learning_resources(id,project_id,create_time,update_time,name,original_path,resource_type,markdown_path)VALUES(71,9,9007199254740993,2,'raw','original.bin','txt','original.md');INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time)VALUES(81,9,'retained',1,2);INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,detail,data,create_time,update_time)VALUES(91,81,'qa',CAST(x'FF0080' AS TEXT),'retained detail','{}',9007199254740993,2)").unwrap();
+    let learning = || {
+        let quiz = db
+            .query_row(
+                "SELECT CAST(prompt AS BLOB),detail,create_time FROM vl_quiz_item",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        let resource = db
+            .query_row(
+                "SELECT original_path,markdown_path,create_time FROM vibe_learning_resources",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        (quiz, resource)
+    };
+    let learning_before = learning();
     let original = || {
         db.query_row(
             "SELECT CAST(prompt AS BLOB),detail,create_time,due_time,review_count FROM flashcards",
@@ -2445,12 +2476,24 @@ fn flashcard_inline_upgrade_preserves_original_bytes_and_unconfirmed_queue() {
         .unwrap_err()
         .contains("flashcard-inline-failure"));
     assert_eq!(original(), before);
+    assert_eq!(learning(), learning_before);
     assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('flashcards') WHERE name IN ('prompt_contracts','detail_contracts')", [], |r|r.get::<_,i64>(0)).unwrap(),0);
     db.execute_batch("DROP TRIGGER fail_flashcard_inline_upgrade")
         .unwrap();
     ensure_main_schema(&db).unwrap();
     ensure_main_schema(&db).unwrap();
     assert_eq!(original(), before);
+    assert_eq!(learning(), learning_before);
+    assert_eq!(
+        db.query_row(
+            "SELECT prompt_contracts,detail_contracts FROM vl_quiz_item",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        )
+        .unwrap(),
+        ("{}".into(), "{}".into())
+    );
+    assert_eq!(db.query_row("SELECT markdown_resource,source_content_id,thumbnail_resource FROM vibe_learning_resources",[],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<String>>(2)?))).unwrap(),(None,None,None));
     assert_eq!(
         db.query_row(
             "SELECT prompt_contracts,detail_contracts FROM flashcards",
