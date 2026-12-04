@@ -27,7 +27,10 @@ import VecDocumentTable from "./vec-document";
 import ContentTable from "./content";
 import ProjectTable from "./project";
 import { ArticleContentOwnership } from "../content-ownership/article-content";
-import { prepareReplicaContentInput } from "../content-runtime/resource-input";
+import {
+  prepareReplicaContentInput,
+  prepareReplicaAppearanceInput,
+} from "../content-runtime/resource-input";
 import type { SqliteRow } from "../../types/table";
 import { countTags, removeTagFromList, renameTagInList, sameTags } from "@/utils/tags";
 
@@ -64,7 +67,14 @@ export default class ArticleTable {
       "create-article-from-project-item": this.createArticleFromProjectItem.bind(this),
       "update-article": asynchronousDatabaseCommand(
         async (db: Database.Database, article: IUpdateArticle, ctx?: CommandContext) =>
-          this.updateArticle(db, article, ctx)
+          this.updateArticle(
+            db,
+            {
+              ...article,
+              bannerBg: await prepareReplicaAppearanceInput(db, article.bannerBg),
+            },
+            ctx
+          )
       ),
       "delete-article": (db: Database.Database, articleId: number) =>
         this.deleteArticleById(db, articleId),
@@ -75,7 +85,20 @@ export default class ArticleTable {
       "articles:remove-tag-scoped": this.removeScopedTag.bind(this),
       "get-article-by-id": this.getArticleById.bind(this),
       "update-article-is-top": this.updateArticleIsTop.bind(this),
-      "update-article-banner-bg": this.updateArticleBannerBg.bind(this),
+      "update-article-banner-bg": asynchronousDatabaseCommand(
+        async (
+          db: Database.Database,
+          id: number,
+          reference: string,
+          ctx: CommandContext = fallbackCommandContext
+        ) =>
+          this.updateArticleBannerBg(
+            db,
+            id,
+            await prepareReplicaAppearanceInput(db, reference),
+            ctx
+          )
+      ),
       "update-article-banner-position": this.updateArticleBannerPosition.bind(this),
       "get-articles-by-dates": this.getArticlesByDates.bind(this),
       "get-articles-by-date-range": this.getArticlesByDateRange.bind(this),

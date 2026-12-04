@@ -11,7 +11,7 @@ import { prepareReplicaFileSource } from "../database-replication/resource-sourc
 import { localResourcePath } from "../collaboration/local-resource-path";
 import { readFile } from "node:fs/promises";
 import { RecoveryRowStore } from "../database-replication/recovery-rows";
-import { mediaSourceLocation } from "@tau/collaboration/replication";
+import { mediaSourceLocation, isResourceAppearanceLiteral } from "@tau/collaboration/replication";
 
 export async function prepareReplicaFileInput(
   db: Database.Database,
@@ -133,6 +133,7 @@ export async function prepareReplicaMediaInput<T extends { type: string }>(
 export async function prepareLegacyFileSources(
   db: Database.Database,
   table:
+    | "articles"
     | "video_notes"
     | "audio_note_sources"
     | "web_link"
@@ -147,13 +148,15 @@ export async function prepareLegacyFileSources(
     check();
     const page = db.transaction(() => {
       const selection =
-        table === "web_link"
-          ? "id,json_object('type',source_type,CASE WHEN source_type='local' THEN 'filePath' ELSE 'url' END,url) meta_info,'{}' speakers"
-          : table === "resource_sync_blacklist"
-            ? "id,json_object('type','local','filePath',CASE WHEN resource_id IS NULL THEN '~/.editor/resources/'||file_name ELSE 'tau-resource:'||resource_id END) meta_info,'{}' speakers"
-            : table === "transcriptions"
-              ? "id,json_object('type',CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'remote' ELSE 'local' END,CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'url' ELSE 'filePath' END,source_path) meta_info,CASE WHEN ref_count IS NULL THEN '' ELSE '{}' END speakers"
-              : "id,meta_info,speakers";
+        table === "articles"
+          ? "id,json_object('type','local','filePath',COALESCE(banner_bg,'')) meta_info,'{}' speakers"
+          : table === "web_link"
+            ? "id,json_object('type',source_type,CASE WHEN source_type='local' THEN 'filePath' ELSE 'url' END,url) meta_info,'{}' speakers"
+            : table === "resource_sync_blacklist"
+              ? "id,json_object('type','local','filePath',CASE WHEN resource_id IS NULL THEN '~/.editor/resources/'||file_name ELSE 'tau-resource:'||resource_id END) meta_info,'{}' speakers"
+              : table === "transcriptions"
+                ? "id,json_object('type',CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'remote' ELSE 'local' END,CASE WHEN lower(source_path) LIKE 'http://%' OR lower(source_path) LIKE 'https://%' THEN 'url' ELSE 'filePath' END,source_path) meta_info,CASE WHEN ref_count IS NULL THEN '' ELSE '{}' END speakers"
+                : "id,meta_info,speakers";
       const rows = db
         .prepare(`SELECT ${selection} FROM ${table} WHERE (? IS NULL OR id>?) ORDER BY id LIMIT 16`)
         .safeIntegers(true)
@@ -178,6 +181,11 @@ export async function prepareLegacyFileSources(
       try {
         reference =
           location?.reference &&
+          !(
+            table === "articles" &&
+            isResourceAppearanceLiteral(location.reference) &&
+            !replicaFilePreparation(db, current).localPath(location.reference)
+          ) &&
           !(location.field === "url" && /^https?:\/\//i.test(location.reference))
             ? await prepareReplicaFileForDatabase(
                 db,
@@ -206,6 +214,8 @@ export async function prepareLegacyFileSources(
               resourceReferenceId(reference ?? ""),
               row.id
             );
+          else if (table === "articles")
+            db.prepare("UPDATE articles SET banner_bg=? WHERE id=?").run(reference, row.id);
           else if (table === "web_link")
             db.prepare("UPDATE web_link SET url=? WHERE id=?").run(reference, row.id);
           else if (table === "transcriptions")

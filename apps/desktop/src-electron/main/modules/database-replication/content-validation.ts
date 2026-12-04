@@ -50,8 +50,8 @@ export function noteValidationPolicies(
       !["content_history_versions", "content_history_retirements"].includes(name)
     )
       policies[name] = audit.policies[name] ?? {};
+  policies.resource_blobs = audit.policies.resource_blobs;
   if (includeResources) {
-    policies.resource_blobs = audit.policies.resource_blobs;
     if (includeHistory)
       policies.content_history_resources = audit.policies.content_history_resources;
   } else

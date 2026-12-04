@@ -54,6 +54,7 @@ export async function requestDesktopReplicaRegistration(input: {
     observation.sourceId
   ) {
     for (const table of [
+      "articles",
       "video_notes",
       "audio_note_sources",
       "web_link",

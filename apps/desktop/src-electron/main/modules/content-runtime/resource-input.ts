@@ -11,7 +11,7 @@ import { hasReplicaResources } from "./resource-input-guard";
 import { prepareLibraryResourceReference } from "./resource-reference";
 
 export async function prepareReplicaContentInput<
-  T extends { content?: Descendant[]; contracts?: ContentContractDictionary },
+  T extends { content?: Descendant[]; contracts?: ContentContractDictionary; bannerBg?: string },
 >(db: Database.Database, input: T, checkScope: () => void = () => undefined): Promise<T> {
   if (!hasReplicaResources(db)) return input;
   if (db.inTransaction) throw new Error("正文资源准备不能持有业务写锁");
@@ -42,7 +42,7 @@ export async function prepareReplicaContentInput<
   const mapped = await mapContractDocumentResources(
     {
       title: "",
-      bannerBg: "",
+      bannerBg: value.bannerBg ?? "",
       bannerPosition: "center",
       content: prepared.content as ContentNode[],
     },
@@ -57,5 +57,22 @@ export async function prepareReplicaContentInput<
       )
   );
   check();
-  return { ...value, content: mapped.content as Descendant[], contracts: prepared.contracts };
+  return {
+    ...value,
+    content: mapped.content as Descendant[],
+    contracts: prepared.contracts,
+    ...(value.bannerBg !== undefined ? { bannerBg: mapped.bannerBg } : {}),
+  };
+}
+
+export async function prepareReplicaAppearanceInput(
+  db: Database.Database,
+  reference: string
+): Promise<string> {
+  const prepared = await prepareReplicaContentInput(db, {
+    content: [],
+    contracts: {},
+    bannerBg: reference,
+  });
+  return prepared.bannerBg;
 }

@@ -68,6 +68,9 @@ import {
 import { resourceInputFixture } from "./resource-input-fixture";
 import { prepareReplicaContentInput } from "../../main/modules/content-runtime/resource-input";
 import CardTable from "../../main/modules/tables/card";
+import ArticleTable from "../../main/modules/tables/article";
+import ContentImportTable from "../../main/modules/tables/content-import";
+import importReplication from "@tau/db-schema/schema/main/15_content_import_origins.replication";
 import ContentTable from "../../main/modules/tables/content";
 import { executeDatabaseCommand } from "../../main/modules/database-command";
 import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
@@ -614,6 +617,91 @@ it("冷写准备期间另一笔提交或打开编辑器会拒绝旧候选，嵌�
   }
 });
 
+it("正式导入与文章封面复用资源管道，来源属性跨端保留且撤销不丢原文件", async () => {
+  const path = pathFor("article-owner-input");
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const selected = { content_import_origins: importReplication.content_import_origins.policy };
+  const left = await peer(path, "left", provider, undefined, false, undefined, selected);
+  const right = await peer(
+    path,
+    "right",
+    provider,
+    left.store.checkpoint(),
+    false,
+    db => {
+      db.prepare("INSERT INTO sqlite_sequence(name,seq)VALUES('articles',1000)").run();
+    },
+    selected
+  );
+  const file = join(left.directory, "resources", "original-cover.bin"),
+    bytes = Buffer.from([255, 0, 7, 91]);
+  writeFileSync(file, bytes);
+  const command = ContentImportTable.getListenEvents(),
+    runId = "owner-import";
+  executeDatabaseCommand(left.db, command["content-import:history-begin"], left.db, runId);
+  const origin = {
+    importerId: "tau:keep",
+    sourceId: "original.json",
+    createdAt: 123,
+    properties: { color: "BLUE", attachments: [{ path: "original.png" }] },
+  };
+  const receipt = await executeDatabaseCommand(left.db, command["content-import:create"], left.db, {
+    ...(await input(file)),
+    target: "article",
+    title: "导入文章",
+    runId,
+    origin,
+  });
+  const articleCommand = ArticleTable.getListenEvents();
+  const article = await executeDatabaseCommand(
+    left.db,
+    articleCommand["update-article-banner-bg"],
+    left.db,
+    receipt.id,
+    file
+  );
+  expect(article.bannerBg).toMatch(/^tau-resource:/);
+  await prepareAndClose(left, receipt.contentId);
+  for (const side of [left, right]) await side.sync.start();
+  const sync = async () => {
+    for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  };
+  await sync();
+  const received = ArticleTable.getAllArticles(right.db).find(item => item.title === "导入文章");
+  if (!received) throw new Error("导入文章未到达");
+  expect(received.id).not.toBe(receipt.id);
+  expect(received.bannerBg).toBe(article.bannerBg);
+  expect(ContentTable.getContentById(right.db, received.contentId)?.importOrigin).toEqual(origin);
+  const resolved = await right.files.resolve(received.bannerBg);
+  if (!resolved) throw new Error("文章封面原件未到齐");
+  expect(readFileSync(resolved)).toEqual(bytes);
+  expect(() =>
+    left.db.prepare("UPDATE articles SET banner_bg=? WHERE id=?").run(file, receipt.id)
+  ).toThrow("资源外观");
+  expect(ArticleTable.getArticleById(left.db, receipt.id).bannerBg).toBe(article.bannerBg);
+  const entries = executeDatabaseCommand(
+    left.db,
+    command["content-import:history-page"],
+    left.db,
+    runId,
+    0
+  );
+  const entry = entries.find(item => item.receipt.id === receipt.id);
+  if (!entry) throw new Error("导入撤销凭据缺失");
+  await executeDatabaseCommand(
+    left.db,
+    command["content-import:history-undo"],
+    left.db,
+    runId,
+    entry
+  );
+  await sync();
+  expect(ArticleTable.getAllArticles(right.db).some(item => item.id === received.id)).toBe(false);
+  expect(readFileSync(resolved)).toEqual(bytes);
+});
+
 it("已确认检查点之后迟到的主库与缓存历史仍归档，失败保全原分片且空轮次不重复发布", async () => {
   const path = pathFor("late-history-input");
   const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
@@ -1020,6 +1108,26 @@ it("旧音视频来源升级保全原行且业务提交失败可原处重试", a
     await prepareLegacyFileSources(db, table, source, () => undefined);
     expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(recovered);
   }
+  db.prepare(
+    "INSERT INTO articles(id,title,create_time,update_time,tags,banner_bg)VALUES(7,'旧封面',9007199254740993,2,'[]',?)"
+  ).run(file);
+  db.exec(
+    "CREATE TEMP TRIGGER fail_cover BEFORE UPDATE OF banner_bg ON articles BEGIN SELECT RAISE(ABORT,'cover commit failure');END"
+  );
+  await expect(prepareLegacyFileSources(db, "articles", source, () => undefined)).rejects.toThrow(
+    "cover commit failure"
+  );
+  expect(db.prepare("SELECT banner_bg FROM articles WHERE id=7").pluck().get()).toBe(file);
+  db.exec("DROP TRIGGER fail_cover");
+  await prepareLegacyFileSources(db, "articles", source, () => undefined);
+  const cover = db
+    .prepare("SELECT banner_bg,create_time FROM articles WHERE id=7")
+    .safeIntegers(true)
+    .get() as { banner_bg: string; create_time: bigint };
+  const coverFile = await files.resolve(cover.banner_bg);
+  if (!coverFile) throw new Error("旧封面原件未保全");
+  expect(readFileSync(coverFile)).toEqual(bytes);
+  expect(cover.create_time).toBe(9007199254740993n);
   db.prepare(
     "INSERT INTO web_link(id,create_time,update_time,title,url,source_type)VALUES(7,9007199254740993,2,'原网页',?,'local')"
   ).run(file);

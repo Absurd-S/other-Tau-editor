@@ -1284,7 +1284,7 @@ export async function articleCreate(params: {
   });
 }
 
-export function articleUpdate(params: {
+export async function articleUpdate(params: {
   id: number;
   title?: string;
   author?: string;
@@ -1293,7 +1293,22 @@ export function articleUpdate(params: {
   bannerPosition?: string;
   isTop?: boolean;
 }) {
-  return trackedInvoke<ArticleDetail>("article_update", { payload: params });
+  const context = await captureContentWriteContext();
+  const bannerBg =
+    params.bannerBg === undefined
+      ? undefined
+      : await prepareLibraryResource(context, undefined, params.bannerBg, "bannerBg");
+  assertContentWriteContext(context);
+  return trackedInvoke<ArticleDetail>("article_update", {
+    payload: {
+      ...params,
+      resourceScope: {
+        expectedDatabaseName: context.database,
+        expectedGeneration: context.generation,
+      },
+      ...(bannerBg !== undefined ? { bannerBg } : {}),
+    },
+  });
 }
 
 export function articleDelete(id: number) {

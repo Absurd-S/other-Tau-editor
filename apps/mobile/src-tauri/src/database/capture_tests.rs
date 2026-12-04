@@ -296,6 +296,11 @@ fn native_capture_ports() {
                 )?)
                 .map_err(|e| e.to_string())
             }
+            "fileSources" => {
+                let request: super::super::file_source_preparation::Request =
+                    serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?;
+                super::super::file_source_preparation::prepare(&db, &request)
+            }
             "pdfSources" => {
                 let request: super::super::pdf_preparation::SourceRequest =
                     serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?;

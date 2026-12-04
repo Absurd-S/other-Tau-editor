@@ -57,7 +57,8 @@ export const articleReplicationPolicy = {
       emptyValues: [[sqlValue(null)]],
     },
   ],
-  codecs: { tags: "set@1" },
+  codecs: { tags: "set@1", banner_bg: "resource-appearance@1" },
+  codecReferences: { banner_bg: [{ targetTable: "resource_blobs", required: true }] },
   columnScopes: { title: "projection" },
   columnDefaults: { title: sqlValue("") },
   triggerRoles: {
@@ -201,11 +202,12 @@ export default {
     pending: ["白板目录的页面集合、活动页更换及目录删除时的页面持有尚未闭环"],
   },
   cards: {
-    pending: ["卡片正文／封面资源、删除／恢复持有及旧卡片记录的生产者对账尚未闭环"],
+    pending: [
+      "真实隔离副本683张旧卡片中2张引用已缺失的正文，且没有对应正文元数据或分块；保留原行，等待可归属旧缓存／备份核验，不补造空正文",
+    ],
     policy: cardReplicationPolicy,
   },
   articles: {
-    pending: ["文章正文／链接／封面资源、创建／删除持有和旧文章记录准备尚未闭环"],
     policy: articleReplicationPolicy,
   },
   collaboration_bindings: { pending: ["外部共享绑定、出生保护与本机连接职责尚未接线"] },

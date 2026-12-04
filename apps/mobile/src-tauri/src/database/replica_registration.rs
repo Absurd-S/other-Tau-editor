@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn media_source_upgrade_is_atomic_retryable_and_preserves_original_rows() {
-        let (root, db) = registration_fixture();
+        let (root, mut db) = registration_fixture();
         db.execute_batch("INSERT INTO library_identity VALUES(1,'media-source','base',NULL,1)")
             .unwrap();
         for table in ["audio_note_sources", "video_notes"] {
@@ -461,6 +461,59 @@ mod tests {
             );
             assert!(call(commit).unwrap_err().contains("原行或来源已变化"));
         }
+        let path = root.join("old-cover.bin");
+        fs::write(&path, b"original cover bytes").unwrap();
+        let directory = root.join("resource-cache");
+        let manifest =
+            crate::replica_resource_files::import(&directory, &path, &|| Ok(())).unwrap();
+        let resource_scope = crate::library_resources::ResourceScope {
+            expected_database_name: "original.db".into(),
+            expected_generation: "original-generation".into(),
+            expected_source_id: Some("media-source".into()),
+        };
+        crate::library_resources::remember(
+            &mut db,
+            &resource_scope,
+            "media-source",
+            &manifest,
+            &crate::replica_resource_files::file_path(&directory, &manifest),
+            true,
+        )
+        .unwrap();
+        let reference = format!("tau-resource:{}", manifest.root_hash);
+        db.execute("INSERT INTO articles(id,title,create_time,update_time,tags,banner_bg)VALUES(7,'旧封面',9007199254740993,2,'[]',?1)", [path.to_str().unwrap()]).unwrap();
+        let call = |data: Value| {
+            super::super::file_source_preparation::prepare(
+                &db,
+                &serde_json::from_value(data).unwrap(),
+            )
+        };
+        let scope = json!({"database":"data.db","generation":"original-generation"});
+        let page = call(json!({"scope":scope,"table":"articles"})).unwrap();
+        let row = &page["rows"][0];
+        let commit = json!({"scope":scope,"table":"articles","commit":{"id":row["id"],"source":page["source"],"fingerprint":row["fingerprint"],"metadata":json!({"type":"local","filePath":reference}).to_string()}});
+        db.execute_batch("CREATE TEMP TRIGGER fail_cover BEFORE UPDATE OF banner_bg ON articles BEGIN SELECT RAISE(ABORT,'cover commit failure'); END").unwrap();
+        assert!(call(commit.clone())
+            .unwrap_err()
+            .contains("cover commit failure"));
+        assert_eq!(
+            db.query_row("SELECT banner_bg FROM articles WHERE id=7", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            path.to_str().unwrap()
+        );
+        db.execute_batch("DROP TRIGGER fail_cover").unwrap();
+        call(commit.clone()).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT banner_bg,create_time FROM articles WHERE id=7",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            )
+            .unwrap(),
+            (reference, 9007199254740993)
+        );
+        assert!(call(commit).unwrap_err().contains("原行或来源已变化"));
         drop(db);
         fs::remove_dir_all(root).unwrap();
     }

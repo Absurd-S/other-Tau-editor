@@ -22,6 +22,7 @@ struct Commit {
 
 pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String> {
     let table = match request.table.as_str() {
+        "articles" => "articles",
         "audio_note_sources" => "audio_note_sources",
         "video_notes" => "video_notes",
         "web_link" => "web_link",
@@ -79,6 +80,12 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
                 rusqlite::params![id_value, id],
             )
             .map_err(|e| e.to_string())?;
+        } else if table == "articles" {
+            tx.execute(
+                "UPDATE articles SET banner_bg=?1 WHERE id=?2",
+                rusqlite::params![location.ok_or("文章封面地址缺失")?, id],
+            )
+            .map_err(|e| e.to_string())?;
         } else if table == "web_link" {
             let reference = location.ok_or("网页来源地址缺失")?;
             tx.execute(
@@ -99,7 +106,9 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
             .map(str::parse::<i64>)
             .transpose()
             .map_err(|e| e.to_string())?;
-        let selection = if table == "web_link" {
+        let selection = if table == "articles" {
+            "id,CAST(json_object('type','local','filePath',COALESCE(banner_bg,'')) AS BLOB),'{}'"
+        } else if table == "web_link" {
             "id,CAST(json_object('type',source_type,CASE WHEN source_type='local' THEN 'filePath' ELSE 'url' END,url) AS BLOB),'{}'"
         } else if table == "resource_sync_blacklist" {
             "id,CAST(json_object('type','local','filePath',CASE WHEN resource_id IS NULL THEN '~/.editor/resources/'||file_name ELSE 'tau-resource:'||resource_id END) AS BLOB),'{}'"

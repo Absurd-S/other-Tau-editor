@@ -1261,3 +1261,26 @@ it("媒体来源元数据整体往返，仅托管原件形成资源持有，未�
   ])
     expect(() => codec.fromSql([sqlValue(JSON.stringify(meta))], undefined, context)).toThrow();
 });
+
+it("资源外观在空值、颜色、HTTP与托管资源间往返，未准备路径和本机CSS地址被拒绝", () => {
+  const codec = standardReplicaCodecs["resource-appearance@1"];
+  const context = { actor: "appearance", event: "appearance#1", clock: "1", sequence: "1" };
+  for (const input of [
+    null,
+    "",
+    "#fff",
+    "linear-gradient(120deg, #fff, #000)",
+    "https://example.test/cover.png",
+    `tau-resource:${"a".repeat(64)}`,
+  ]) {
+    const values = [sqlValue(input)];
+    expect(codec.toSql(codec.fromSql(values, undefined, context))).toEqual(values);
+  }
+  for (const value of [
+    "/private/cover.png",
+    "file:///private/cover.png",
+    "url(file:///private/cover.png)",
+    "javascript:alert(1)",
+  ])
+    expect(() => codec.fromSql([sqlValue(value)], undefined, context)).toThrow();
+});

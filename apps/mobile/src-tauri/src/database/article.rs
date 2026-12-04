@@ -65,6 +65,7 @@ pub struct CreateArticlePayload {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateArticlePayload {
+    pub resource_scope: Option<crate::library_resources::ResourceScope>,
     pub id: i64,
     pub title: Option<String>,
     pub author: Option<String>,
@@ -247,6 +248,14 @@ pub fn article_update(
     payload: UpdateArticlePayload,
 ) -> Result<ArticleDetail, String> {
     let mut conn = schema::open_active_database(&app)?;
+    crate::library_resources::check_write_scope(
+        &conn,
+        conn.database_name(),
+        payload.resource_scope.as_ref(),
+    )?;
+    if let Some(reference) = payload.banner_bg.as_deref() {
+        crate::library_resources::check_managed_reference(&conn, reference)?;
+    }
     let tx = conn
         .transaction()
         .map_err(|e| db_err("ARTICLE_UPDATE_FAILED", "begin transaction", e))?;

@@ -597,6 +597,10 @@ it("正文存储声明自动装配发布和接收投影，普通登记无需手�
       schemaRevision: 1,
       join,
       provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
+      resourceDirectory: resolve(
+        "../../output/replica-business/content-owner-host",
+        actor + "-" + randomUUID()
+      ),
       policies: noteValidationPolicies,
       validateConnection: db => validateNoteConnection(db, join),
     });

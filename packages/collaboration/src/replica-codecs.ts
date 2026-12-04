@@ -1,11 +1,21 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import * as Y from "yjs";
 import { historyPayloadReplicaCodec } from "./replica-history-payload";
 import { createHistoryResourceAdmission } from "./replica-history-resources";
 import { tableReplicaCodec } from "./replica-table";
-import { resourceSourceReplicaCodec } from "./replica-resource-source";
+import {
+  resourceSourceReplicaCodec,
+  resourceAppearanceReplicaCodec,
+} from "./replica-resource-source";
 import { inlineNotesReplicaCodec, resourceJsonReplicaCodec } from "./replica-inline-notes";
 import { sessionRecordReplicaCodec } from "./replica-session-log";
-export { resourceSourceReplicaCodec, mediaSourceLocation } from "./replica-resource-source";
+export {
+  resourceSourceReplicaCodec,
+  resourceAppearanceReplicaCodec,
+  mediaSourceLocation,
+  isResourceAppearanceLiteral,
+} from "./replica-resource-source";
 export { tableReplicaCodec } from "./replica-table";
 import diff from "fast-diff";
 import {
@@ -35,6 +45,7 @@ import {
   resourceValueReference,
   RESOURCE_REFERENCE_PREFIX,
   validateHistoryResourceSet,
+  readResourceManifest,
 } from "@tau/db-schema/replication";
 import { readPomodoroCalendarPlan } from "@tau/db-schema/pomodoro";
 import { validateOperationSubject } from "@tau/db-schema/src/operation-subject";
@@ -503,8 +514,12 @@ export const setReplicaCodec: ReplicaValueCodec = {
 };
 
 export const standardReplicaCodecs: ReplicaCodecs = {
+  "resource-manifest@1": immutableJsonValueReplicaCodec(value => {
+    readResourceManifest(value, bytes => bytesToHex(sha256(bytes)));
+  }),
   "session-record@1": sessionRecordReplicaCodec,
   "resource-source@1": resourceSourceReplicaCodec,
+  "resource-appearance@1": resourceAppearanceReplicaCodec,
   "inline-notes@1": inlineNotesReplicaCodec(recordListReplicaCodec),
   "area-capture@1": resourceJsonReplicaCodec([{ path: "captureUrl", kind: "image" }]),
   "history-payload@1": historyPayloadReplicaCodec,

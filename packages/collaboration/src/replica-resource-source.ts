@@ -9,6 +9,7 @@ import {
   type SqlValue,
 } from "@tau/db-schema/replication";
 import { jsonValueReplicaCodec, readReplicaJson } from "./replica-json-value";
+import { isSafeResource } from "./resource-policy";
 
 export function mediaSourceLocation(
   value: unknown
@@ -27,7 +28,7 @@ export function mediaSourceLocation(
   if (typeof meta[field] !== "string") throw new Error("媒体来源地址无效");
   return { field, reference: meta[field] as string };
 }
-function resources(values: readonly SqlValue[]): string[] {
+function mediaResources(values: readonly SqlValue[]): string[] {
   const first = values[0];
   if (first?.kind !== "text") throw new Error("文件来源尚未保全为资料库资源");
   if (first.value.startsWith("tau-resource:")) {
@@ -50,66 +51,97 @@ function resources(values: readonly SqlValue[]): string[] {
   resourceReferenceId(location.reference);
   return [location.reference];
 }
-function source(value: unknown): readonly SqlValue[] {
-  if (!Array.isArray(value) || !value.length) throw new Error("文件来源字段缺少资源");
-  const values = value.map(readSqlValue);
-  resources(values);
-  return values;
+export function isResourceAppearanceLiteral(value: string): boolean {
+  return (
+    !value ||
+    (/^https?:\/\//i.test(value) && isSafeResource(value)) ||
+    (/^(?:#|[a-z-]+$|(?:rgb|hsl)a?\(|(?:repeating-)?(?:linear|radial|conic)-gradient\(|var\(|url\()/i.test(
+      value
+    ) &&
+      isSafeResource(value, "bannerBg"))
+  );
 }
 
-const register = jsonValueReplicaCodec(value => {
-  source(value);
-});
-function inner(value: FieldValue): FieldValue {
-  if (
-    value.kind !== "values" ||
-    !value.values.length ||
-    value.values.slice(1).some(item => item.kind !== "null")
-  )
-    throw new Error("文件来源寄存器列数无效");
-  return { kind: "values", values: [value.values[0]] };
+function appearanceResources(values: readonly SqlValue[]): string[] {
+  if (values.length !== 1) throw new Error("资源外观字段列数无效");
+  const first = values[0];
+  if (first?.kind === "null") return [];
+  if (first?.kind !== "text") throw new Error("资源外观字段无效");
+  if (first.value.startsWith("tau-resource:")) {
+    resourceReferenceId(first.value);
+    return [first.value];
+  }
+  if (isResourceAppearanceLiteral(first.value)) return [];
+  throw new Error("资源外观尚未保全为资料库资源");
 }
-function packed(value: FieldValue, width: number): FieldValue {
-  if (value.kind !== "values" || value.values.length !== 1)
-    throw new Error("文件来源寄存器格式无效");
+
+function createResourceSourceCodec(
+  resources: (values: readonly SqlValue[]) => string[]
+): ReplicaValueCodec {
+  function source(value: unknown): readonly SqlValue[] {
+    if (!Array.isArray(value) || !value.length) throw new Error("文件来源字段缺少资源");
+    const values = value.map(readSqlValue);
+    resources(values);
+    return values;
+  }
+
+  const register = jsonValueReplicaCodec(value => {
+    source(value);
+  });
+  function inner(value: FieldValue): FieldValue {
+    if (
+      value.kind !== "values" ||
+      !value.values.length ||
+      value.values.slice(1).some(item => item.kind !== "null")
+    )
+      throw new Error("文件来源寄存器列数无效");
+    return { kind: "values", values: [value.values[0]] };
+  }
+  function packed(value: FieldValue, width: number): FieldValue {
+    if (value.kind !== "values" || value.values.length !== 1)
+      throw new Error("文件来源寄存器格式无效");
+    return {
+      kind: "values",
+      values: [
+        value.values[0],
+        ...Array.from({ length: width - 1 }, () => ({ kind: "null" as const })),
+      ],
+    };
+  }
+  function decode(value: FieldValue): readonly SqlValue[] {
+    const sql = register.toSql(inner(value))[0];
+    if (sql?.kind !== "text") throw new Error("文件来源寄存器格式无效");
+    const values = source(readReplicaJson(sql.value));
+    if (value.kind !== "values" || values.length !== value.values.length)
+      throw new Error("文件来源寄存器列数无效");
+    return values;
+  }
+
+  /** 资源地址及来源属性（或媒体元数据）整体竞争，引用只从规范资源地址提取。 */
   return {
-    kind: "values",
-    values: [
-      value.values[0],
-      ...Array.from({ length: width - 1 }, () => ({ kind: "null" as const })),
-    ],
+    fromSql(values, previous, context) {
+      return packed(
+        register.fromSql(
+          [{ kind: "text", value: canonicalJson(source(values)) }],
+          previous && inner(previous),
+          context
+        ),
+        values.length
+      );
+    },
+    toSql: decode,
+    merge(left, right) {
+      const before = decode(left),
+        after = decode(right);
+      if (before.length !== after.length) throw new Error("文件来源寄存器列数无效");
+      return packed(register.merge(inner(left), inner(right)), before.length);
+    },
+    normalizeSql: source,
+    references(value) {
+      return resources(decode(value)).map(resourceValueReference);
+    },
   };
 }
-function decode(value: FieldValue): readonly SqlValue[] {
-  const sql = register.toSql(inner(value))[0];
-  if (sql?.kind !== "text") throw new Error("文件来源寄存器格式无效");
-  const values = source(readReplicaJson(sql.value));
-  if (value.kind !== "values" || values.length !== value.values.length)
-    throw new Error("文件来源寄存器列数无效");
-  return values;
-}
 
-/** 资源地址及来源属性（或媒体元数据）整体竞争，引用只从规范资源地址提取。 */
-export const resourceSourceReplicaCodec: ReplicaValueCodec = {
-  fromSql(values, previous, context) {
-    return packed(
-      register.fromSql(
-        [{ kind: "text", value: canonicalJson(source(values)) }],
-        previous && inner(previous),
-        context
-      ),
-      values.length
-    );
-  },
-  toSql: decode,
-  merge(left, right) {
-    const before = decode(left),
-      after = decode(right);
-    if (before.length !== after.length) throw new Error("文件来源寄存器列数无效");
-    return packed(register.merge(inner(left), inner(right)), before.length);
-  },
-  normalizeSql: source,
-  references(value) {
-    return resources(decode(value)).map(resourceValueReference);
-  },
-};
+export const resourceSourceReplicaCodec = createResourceSourceCodec(mediaResources);
+export const resourceAppearanceReplicaCodec = createResourceSourceCodec(appearanceResources);

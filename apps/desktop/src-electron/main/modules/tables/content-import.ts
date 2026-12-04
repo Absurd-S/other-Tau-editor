@@ -21,6 +21,7 @@ import {
 } from "../../services/import-table-stage";
 import { asynchronousDatabaseCommand } from "../database-command";
 import { importHistory } from "../../services/import-history";
+import { prepareReplicaContentInput } from "../content-runtime/resource-input";
 
 const entityTables = {
   article: "articles",
@@ -39,8 +40,10 @@ export default class ContentImportTable {
           const runId = input.runId;
           if (!runId) throw new Error("缺少导入运行身份");
           importHistory(db).assert(runId, this.identity(db));
+          const prepared = await prepareReplicaContentInput(db, input);
           return db.transaction(() => {
-            const receipt = this.create(db, input);
+            importHistory(db).assert(runId, this.identity(db));
+            const receipt = this.create(db, prepared);
             importHistory(db).add(runId, receipt);
             return receipt;
           })();

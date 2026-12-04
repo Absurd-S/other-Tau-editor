@@ -101,16 +101,21 @@ pub(crate) fn read_manifest(db: &Connection, reference: &str) -> Result<Option<M
     raw.map(|raw| files::manifest(&raw, id)).transpose()
 }
 
+pub(crate) fn check_managed_reference(db: &Connection, reference: &str) -> Result<(), String> {
+    if reference.starts_with("tau-resource:") && read_manifest(db, reference)?.is_none() {
+        return Err("RESOURCE_PENDING: 资料库资源缺少原始清单".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn check_content_references(
     db: &Connection,
     content: &Value,
     contracts: &Value,
 ) -> Result<(), String> {
     fn reference(db: &Connection, value: &Value) -> Result<(), String> {
-        if let Some(value) = value.as_str().filter(|v| v.starts_with("tau-resource:")) {
-            if read_manifest(db, value)?.is_none() {
-                return Err("RESOURCE_PENDING: 正文资源缺少原始清单".into());
-            }
+        if let Some(value) = value.as_str() {
+            check_managed_reference(db, value)?;
         }
         Ok(())
     }

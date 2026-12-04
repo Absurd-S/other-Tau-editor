@@ -174,6 +174,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       replica_registration_prepare: "registrationPrepare",
       replica_pdf_annotations: "pdfAnnotations",
       replica_pdf_sources: "pdfSources",
+      replica_file_sources: "fileSources",
       replica_pdf_sessions: "pdfSessions",
       library_resource: "libraryResource",
     };

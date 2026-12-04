@@ -35,7 +35,7 @@ import {
   prepareLegacyPdfAnnotation,
   type LegacyPdfAnnotation,
 } from "@tau/database-replication/main/pdf-annotations";
-import { mediaSourceLocation } from "@tau/collaboration/replication";
+import { mediaSourceLocation, isResourceAppearanceLiteral } from "@tau/collaboration/replication";
 import { prepareMobilePdfSessions } from "./replica-session-preparation";
 
 type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservation, "catalog"> & {
@@ -139,6 +139,7 @@ export async function requestMobileReplicaRegistration(
     observed.sourceId
   ) {
     for (const table of [
+      "articles",
       "video_notes",
       "audio_note_sources",
       "web_link",
@@ -161,6 +162,7 @@ export async function requestMobileReplicaRegistration(
           try {
             reference =
               location?.reference &&
+              !(table === "articles" && isResourceAppearanceLiteral(location.reference)) &&
               !(location.field === "url" && /^https?:\/\//i.test(location.reference))
                 ? await archiveMobileReplicaResource(
                     {
