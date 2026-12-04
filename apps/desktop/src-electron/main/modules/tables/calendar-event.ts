@@ -287,6 +287,34 @@ export default class CalendarEventTable {
       | SqliteRow
       | undefined;
     if (!previous) throw new Error("日程已删除");
+    if (data.changedFields) {
+      const fields = new Set(data.changedFields);
+      if (
+        [...fields].some(
+          field => !["title", "calendarId", "time", "color", "location", "detail"].includes(field)
+        )
+      )
+        throw new Error("CALENDAR_EVENT_INVALID: 日程修改字段无效");
+      const current = this.parseCalendarEvent(previous);
+      data = {
+        ...data,
+        ...(!fields.has("title") ? { title: current.title } : {}),
+        ...(!fields.has("calendarId") ? { calendarId: current.calendarId } : {}),
+        ...(!fields.has("color") ? { color: current.color } : {}),
+        ...(!fields.has("location") ? { location: current.location } : {}),
+        ...(!fields.has("detail") ? { detailContentId: current.detailContentId } : {}),
+        ...(!fields.has("time")
+          ? {
+              startDate: current.startDate,
+              endDate: current.endDate,
+              startTime: current.startTime,
+              endTime: current.endTime,
+              allDay: current.allDay,
+            }
+          : {}),
+      };
+    }
+
     if (
       data.expectedTodoItemId !== undefined &&
       data.expectedTodoItemId !== (previous.todo_item_id ?? null)

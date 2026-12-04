@@ -5,7 +5,7 @@ vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 import Database from "better-sqlite3";
 import { ensureMainSchema } from "../../main/modules/main-schema";
-import { prepareLegacyPomodoroCalendars } from "../../main/modules/database-replication/prepare-pomodoro-calendars";
+import { prepareLegacyPomodoroCalendars } from "@tau/database-replication/main/prepare-pomodoro-calendars";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import PomodoroSessionTable from "../../main/modules/tables/pomodoro-session";
 import { calendarRecordReplica, closeCalendarRecordReplicas } from "./calendar-records-fixture";

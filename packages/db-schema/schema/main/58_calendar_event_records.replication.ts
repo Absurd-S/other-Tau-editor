@@ -9,6 +9,7 @@ export const calendarEventRecordPolicy: TablePolicy = {
     {
       columns: ["detail_content_id"],
       targetTable: "contents",
+      retains: true,
       targetColumns: ["id"],
       emptyValues: [[sqlValue(0n)]],
     },
@@ -30,8 +31,7 @@ export const calendarEventRecordPolicy: TablePolicy = {
 export default {
   calendar_event_records: {
     storage: "calendar-records",
-    pending: ["用户日程规范权威、旧来源证明、正文持有与正式生产者尚未完成切换"],
-    policy: { ...calendarEventRecordPolicy, scope: "local" },
+    policy: calendarEventRecordPolicy,
   },
   calendar_event_origins: { policy: { scope: "projection" } },
 } satisfies MainReplicationDeclarations;

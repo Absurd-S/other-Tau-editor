@@ -197,7 +197,7 @@ it("检查点及后续完成改期增量在异地重映射日程、待办和系�
     writeState(left, { scheduledAt: "2026-02-12" });
     left.db
       .prepare(
-        "UPDATE calendar_event SET start_date=?,end_date=?,update_time=1600 WHERE title='replica-auto-0'"
+        "UPDATE calendar_event SET start_date=?,end_date=?,update_time=1600 WHERE title IN('replica-auto-0','replica-manual-0')"
       )
       .run(dateTime("2026-02-12"), dateTime("2026-02-12"));
   });
@@ -219,11 +219,17 @@ it("检查点及后续完成改期增量在异地重映射日程、待办和系�
   await deliver(right, left);
   expect(scheduleRows(left.db)).toEqual(scheduleRows(right.db));
   expect(scheduleStates(left.db)).toEqual(scheduleStates(right.db));
+  expect(
+    right.db.prepare("SELECT * FROM calendar_event WHERE title='replica-auto-0'").all()
+  ).toEqual([]);
+  expect(
+    left.db.prepare("SELECT title FROM calendar_event WHERE title='replica-auto-0'").pluck().get()
+  ).toBe("replica-auto-0");
   expect(scheduleStates(right.db)).toContainEqual({
-    title: "replica-auto-0",
+    title: "replica-manual-0",
     syncType: "recurring",
-    date: dateTime("2026-02-01"),
-    completed: true,
+    date: dateTime("2026-02-02"),
+    completed: false,
   });
   expect(seen).toEqual([
     {
@@ -275,4 +281,44 @@ it("并发改安排时系列和原日期保持同一原子身份，不拼出双�
     { effective_date: "2026-03-01", occurrence_date: "2026-03-02" },
   ]).toContainEqual(read(right.db));
   expect(canonicalJson(left.store.logicalRows())).toBe(canonicalJson(right.store.logicalRows()));
+});
+
+it("日程发生身份拒绝串到另一待办或规则起点之前，保留原安排且普通标题更新继续", async () => {
+  const source = await recurrenceReplica("a", undefined, ":memory:", {
+    schedules: true,
+    initialize: db => {
+      seedLegacySchedules(db);
+      expect(prepareSchedules(db).unresolved).toEqual([]);
+    },
+  });
+  const before = scheduleRows(source.db);
+  const group = source.db.prepare("SELECT group_id FROM todo_item LIMIT 1").pluck().get() as number;
+  const other = source.db
+    .prepare(
+      "INSERT INTO todo_item(group_id,title,type,create_time,update_time) VALUES(?,'other-owner','normal',2,2)"
+    )
+    .run(group).lastInsertRowid;
+  expect(() =>
+    source.store.write(db =>
+      db
+        .prepare("UPDATE calendar_event SET todo_item_id=? WHERE title='replica-manual-0'")
+        .run(other)
+    )
+  ).toThrow("日程发生身份与待办出生不符");
+  expect(scheduleRows(source.db)).toEqual(before);
+  expect(() =>
+    source.store.write(db =>
+      db.exec("UPDATE todo_schedule_occurrence SET occurrence_date='2025-12-31'")
+    )
+  ).toThrow("原规则");
+  expect(scheduleRows(source.db)).toEqual(before);
+  source.store.write(db =>
+    db.exec("UPDATE calendar_event SET location='room' WHERE title='replica-manual-0'")
+  );
+  expect(
+    source.db
+      .prepare("SELECT location FROM calendar_event_records WHERE title='replica-manual-0'")
+      .pluck()
+      .get()
+  ).toBe("room");
 });

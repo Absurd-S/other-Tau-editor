@@ -543,6 +543,41 @@ struct StoredTimes {
     end_zone: Option<String>,
 }
 
+fn preserve_calendar_fields(
+    conn: &rusqlite::Connection,
+    payload: &mut UpdateCalendarEventPayload,
+) -> Result<(), String> {
+    let Some(fields) = &payload.changed_fields else {
+        return Ok(());
+    };
+    if fields.len() > 6
+        || fields.iter().any(|field| {
+            !["title", "calendarId", "time", "color", "location", "detail"]
+                .contains(&field.as_str())
+        })
+    {
+        return Err("CALENDAR_EVENT_INVALID: 日程修改字段无效".into());
+    }
+    let changed = |name: &str| fields.iter().any(|field| field == name);
+    conn.query_row("SELECT calendar_id,title,start_date,end_date,start_time,end_time,all_day,color FROM calendar_event WHERE id=?1",[payload.id],|row| {
+        if !changed("calendarId") { payload.calendar_id=row.get(0)?; }
+        if !changed("title") { payload.title=row.get(1)?; }
+        if !changed("time") { payload.start_date=row.get(2)?; payload.end_date=row.get(3)?; payload.start_time=row.get(4)?; payload.end_time=row.get(5)?; payload.all_day=row.get(6)?; }
+        if !changed("color") { payload.color=row.get(7)?; }
+        Ok(())
+    }).map_err(|e|db_err("CALENDAR_EVENT_UPDATE_FAILED","read current fields",e))?;
+    if !changed("location") {
+        payload.location = None;
+    }
+    if !changed("detail") {
+        payload.detail_content_id = None;
+        payload.detail_content = None;
+        payload.contracts = None;
+        payload.detail_content_count = None;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn calendar_event_update(
     app: AppHandle,
@@ -558,6 +593,8 @@ pub fn calendar_event_update(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| db_err("CALENDAR_EVENT_UPDATE_FAILED", "begin transaction", e))?;
+    let mut payload = payload;
+    preserve_calendar_fields(&tx, &mut payload)?;
     let (calendar_id,old_content_id,independent,existing) = tx.query_row(
         "SELECT calendar_id,COALESCE(detail_content_id,0),todo_item_id IS NULL
          AND NOT EXISTS(SELECT 1 FROM doc_task_calendar_link WHERE calendar_event_id=?1)
@@ -702,6 +739,35 @@ pub(crate) fn delete_event_in_tx(tx: &Transaction<'_>, event_id: i64) -> Result<
 mod time_zone_tests {
     use super::*;
     use chrono_tz::{America::New_York, Asia::Tokyo};
+
+    #[test]
+    fn calendar_edit_preserves_concurrent_fields_and_rejects_unknown_masks() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::database::migrator::ensure_main_schema(&db).unwrap();
+        db.execute_batch("INSERT INTO calendar(id,title,color,create_time,update_time)VALUES(1,'first','red',1,1),(2,'remote','blue',1,1);INSERT INTO calendar_event(id,calendar_id,title,start_date,end_date,start_time,end_time,color,all_day,location,create_time,update_time)VALUES(10,2,'remote-title',100,200,60,90,'blue',0,'remote-room',1,2)").unwrap();
+        let mut payload: UpdateCalendarEventPayload = serde_json::from_value(serde_json::json!({"id":10,"calendarId":1,"title":"local-title","startDate":0,"allDay":true,"color":"red","location":"stale-room","detailContentId":99,"changedFields":["title"]})).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        preserve_calendar_fields(&tx, &mut payload).unwrap();
+        assert_eq!(payload.title, "local-title");
+        assert_eq!(payload.calendar_id, 2);
+        assert_eq!(
+            (
+                payload.start_date,
+                payload.end_date,
+                payload.start_time,
+                payload.end_time,
+                payload.all_day
+            ),
+            (100, Some(200), Some(60), Some(90), false)
+        );
+        assert_eq!(payload.color.as_deref(), Some("blue"));
+        assert_eq!(payload.location, None);
+        assert_eq!(payload.detail_content_id, None);
+        payload.changed_fields = Some(vec!["unknown".into()]);
+        assert!(preserve_calendar_fields(&tx, &mut payload)
+            .unwrap_err()
+            .contains("修改字段无效"));
+    }
 
     #[test]
     fn retained_pomodoro_note_is_readable_after_its_timeline_segment_is_hidden() {

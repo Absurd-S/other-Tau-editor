@@ -1,3 +1,4 @@
+import type { CalendarEventEditField } from "@tau/shared/calendar-utils";
 /**
  * 日程表单（EventDialog 新建 / EventDrawer 查看编辑共用）：表单状态、保存换算与字段 JSX。
  *
@@ -205,8 +206,7 @@ export function useEventForm(
   const keepDraft =
     dirty &&
     loadedForm.current?.id === editingEvent?.id &&
-    loadedForm.current?.reload === reloadToken &&
-    draftZone.current !== Intl.DateTimeFormat().resolvedOptions().timeZone;
+    loadedForm.current?.reload === reloadToken;
 
   const eventCalendar = editingEvent
     ? calendars.find(c => c.id === editingEvent.calendarId)
@@ -368,7 +368,7 @@ export function useEventForm(
       assertCurrentDatabase();
       const hasContent = JSON.stringify(description) !== JSON.stringify(DEFAULT_CONTENT);
       let detailContentId = editingEvent?.detailContentId || 0;
-      if (hasContent) {
+      if (hasContent && (isNew || descriptionEdited.current)) {
         if (detailContentId) {
           await commands.updateContent(detailContentId, description);
         } else {
@@ -390,11 +390,46 @@ export function useEventForm(
         color,
         location: location.trim() || null,
       };
+      let changes: Partial<CalendarEvent> = fields;
+      const initial = initialForm.current;
+      if (editingEvent && editingEvent.id !== 0 && initial) {
+        const baseline = initial.values;
+        changes = {};
+        if (title !== baseline.title) changes.title = fields.title;
+        if (calendarId !== baseline.calendarId) changes.calendarId = calendarId;
+        if (color !== baseline.color) changes.color = color;
+        if (location !== baseline.location) changes.location = fields.location;
+        if (descriptionEdited.current) changes.detailContentId = detailContentId;
+        if (
+          startDate !== baseline.startDate ||
+          endDate !== baseline.endDate ||
+          startTime !== baseline.startTime ||
+          endTime !== baseline.endTime ||
+          allDay !== baseline.allDay
+        )
+          Object.assign(changes, {
+            startDate: startDateTs,
+            endDate: endDateTs,
+            startTime: startTimeMinutes,
+            endTime: endTimeMinutes,
+            allDay,
+          });
+      }
+      const changedFields: CalendarEventEditField[] = [];
+      for (const name of ["title", "calendarId", "color", "location"] as const)
+        if (Object.hasOwn(changes, name)) changedFields.push(name);
+      if (Object.hasOwn(changes, "startDate")) changedFields.push("time");
+      if (Object.hasOwn(changes, "detailContentId")) changedFields.push("detail");
       const saved =
         editingEvent && editingEvent.id !== 0
-          ? await updateEvent({ ...editingEvent, ...fields } satisfies UpdateCalendarEvent)
+          ? await updateEvent({
+              ...editingEvent,
+              ...changes,
+              changedFields,
+            } satisfies UpdateCalendarEvent)
           : await createEvent(fields satisfies CreateCalendarEvent);
-      if (remindable && saved) await setEventReminders(saved.id, reminders);
+      if (remindable && saved && (isNew || remindersEdited.current))
+        await setEventReminders(saved.id, reminders);
       setBaseline(snapshot);
       onDone();
     } catch (error) {
@@ -792,7 +827,8 @@ export function useEventForm(
   const canSave =
     !!title.trim() &&
     !!calendarId &&
-    initialForm.current?.event === editingEvent &&
+    initialForm.current?.event.id === editingEvent?.id &&
+    initialForm.current?.event.createTime === editingEvent?.createTime &&
     (!singleDayOnly || singleDay) &&
     (!remindable ||
       isNew ||

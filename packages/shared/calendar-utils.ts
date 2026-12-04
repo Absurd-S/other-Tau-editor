@@ -6,3 +6,11 @@ export {
   normalizeEventLocation,
   truncateEventLocation,
 } from "./src/utils/eventLocation";
+
+export type CalendarEventEditField =
+  | "title"
+  | "calendarId"
+  | "time"
+  | "color"
+  | "location"
+  | "detail";

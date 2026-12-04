@@ -9,7 +9,7 @@ import { createReadStream, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { ensureMainSchema } from "../../main/modules/main-schema";
-import { prepareLegacyPomodoroCalendars } from "../../main/modules/database-replication/prepare-pomodoro-calendars";
+import { prepareLegacyPomodoroCalendars } from "@tau/database-replication/main/prepare-pomodoro-calendars";
 import { prepareLegacyPomodoroColumns } from "../../main/modules/database-replication/prepare-pomodoro-columns";
 import { restoreRetiredPomodoroRows } from "./pomodoro-columns-fixture";
 import { openRustReplicaPeer } from "./rust-peer-fixture";

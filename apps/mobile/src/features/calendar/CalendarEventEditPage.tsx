@@ -112,6 +112,7 @@ export function CalendarEventEditPage({
     // 新建日程套用设置里的默认提醒（编辑态加载后被服务端数据覆盖）
     reminders: readReminderSettings().event,
   }));
+  const initialDraft = useRef<EventDraft | null>(null);
   const [loaded, setLoaded] = useState(!isEdit);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -148,7 +149,7 @@ export function CalendarEventEditPage({
         initialDetail.current = JSON.stringify(detailContent);
         originalTimes.current = event;
         draftZone.current = Intl.DateTimeFormat().resolvedOptions().timeZone;
-        setDraft({
+        const draft: EventDraft = {
           title: event.title,
           calendarId: event.calendarId,
           allDay: event.allDay,
@@ -161,7 +162,9 @@ export function CalendarEventEditPage({
           detailContentId: event.detailContentId,
           detailContent,
           reminders,
-        });
+        };
+        initialDraft.current = draft;
+        setDraft(draft);
         setLoaded(true);
       })
       .catch(error => {
@@ -256,10 +259,31 @@ export function CalendarEventEditPage({
         allDay: draft.allDay,
         location: draft.location.trim() || null,
       };
+      const initial = initialDraft.current;
+      const changedFields: NonNullable<
+        Parameters<typeof tauri.calendarEventUpdate>[0]["changedFields"]
+      >[number][] = [];
+      if (initial) {
+        for (const key of ["title", "calendarId", "color", "location"] as const)
+          if (draft[key] !== initial[key]) changedFields.push(key);
+        if (
+          ["startDate", "endDate", "startTime", "endTime", "allDay"].some(
+            key => draft[key as keyof EventDraft] !== initial[key as keyof EventDraft]
+          )
+        )
+          changedFields.push("time");
+        if (JSON.stringify(draft.detailContent) !== initialDetail.current)
+          changedFields.push("detail");
+      }
       const saved = isEdit
-        ? await tauri.calendarEventUpdate({ id: eventId, ...payload })
+        ? await tauri.calendarEventUpdate({
+            id: eventId,
+            ...payload,
+            ...(initial ? { changedFields } : {}),
+          })
         : await tauri.calendarEventCreate(payload);
-      await tauri.reminderSet("event", saved.id, draft.reminders);
+      if (!initial || JSON.stringify(draft.reminders) !== JSON.stringify(initial.reminders))
+        await tauri.reminderSet("event", saved.id, draft.reminders);
       invalidateCalendarQueries();
       onSaved();
     } catch (error) {

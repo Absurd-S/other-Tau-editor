@@ -1,3 +1,4 @@
+import { scheduleText } from "../i18n";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
@@ -303,4 +304,39 @@ it("切换语言保留草稿焦点和全天日期，进行中的保存只提交�
   } finally {
     await act(async () => desktopLocaleSource.setLocale(original));
   }
+});
+
+it("同一日程的后台更新保留本机未保存标题和输入节点，显式重载才接纳远端值", async () => {
+  activeEvent = { ...event, detailContent: description };
+  await mount();
+  await act(async () => changeTitle("local draft"));
+  const input = host.querySelector<HTMLInputElement>(
+    `input[placeholder="${scheduleText("event.titlePlaceholder")}"]`
+  );
+  if (!input) throw new Error("标题字段未挂载");
+  input.focus();
+  input.setSelectionRange(1, 3);
+  activeEvent = { ...activeEvent, title: "remote title", location: "remote room", updateTime: 10 };
+  await act(async () =>
+    root!.render(
+      <QueryClientProvider client={client}>
+        <Probe />
+      </QueryClientProvider>
+    )
+  );
+  expect(host.querySelector(`input[placeholder="${scheduleText("event.titlePlaceholder")}"]`)).toBe(
+    input
+  );
+  expect(input.value).toBe("local draft");
+  expect(document.activeElement).toBe(input);
+  expect([input.selectionStart, input.selectionEnd]).toEqual([1, 3]);
+  expect(form.canSave).toBe(true);
+  updateEvent.mockResolvedValue({ ...activeEvent, title: "local draft" });
+  await act(async () => form.save());
+  expect(updateEvent).toHaveBeenCalledWith(
+    expect.objectContaining({ title: "local draft", location: "remote room" })
+  );
+  expect(updateContent).not.toHaveBeenCalled();
+  await act(async () => form.reset());
+  expect(input.value).toBe("remote title");
 });

@@ -100,13 +100,13 @@ export function scheduleRows(db: Database.Database) {
     LEFT JOIN todo_schedule_occurrence s ON s.calendar_event_id=e.id
     LEFT JOIN todo_recurrence_history h ON h.series_id=s.series_id
     LEFT JOIN todo_item i ON i.id=coalesce(e.todo_item_id,m.todo_item_id)
-    WHERE e.title LIKE 'replica-auto-%' OR e.title LIKE 'replica-manual-%' ORDER BY e.title`)
+    WHERE e.title LIKE 'replica-manual-%' ORDER BY e.title`)
     .all();
 }
 export function scheduleStates(db: Database.Database) {
   const events = db
     .prepare(
-      "SELECT id,title FROM calendar_event WHERE title LIKE 'replica-auto-%' OR title LIKE 'replica-manual-%' ORDER BY title"
+      "SELECT id,title FROM calendar_event WHERE title LIKE 'replica-manual-%' ORDER BY title"
     )
     .all() as { id: number; title: string }[];
   const states = TodoCalendarMappingTable.getEventSources(db, {

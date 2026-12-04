@@ -220,17 +220,21 @@ export function useCalendarEvents() {
 
 export function useCalendarEventDetail(id: number | undefined) {
   const timeZone = useSystemTimeZone();
-  const { database, commands, connectionId } = useScheduleCommands();
+  const { database, connectionId } = useScheduleCommands();
   const connected = useDatabaseConnected();
-  return useQuery({
-    queryKey: [...scheduleKeys.detail(database, id, connectionId), timeZone],
-    queryFn: () => {
-      if (id == null) throw new ScheduleError("EVENT_ID_MISSING", "缺少日程 ID");
-      return commands.getCalendarEventById(id);
-    },
-    enabled: connected && id != null,
-    staleTime: 0,
-  });
+  return useDatabaseQuery(
+    scheduleCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: [...scheduleKeys.detail(database, id, connectionId), timeZone],
+      queryFn: commands => {
+        if (id == null) throw new ScheduleError("EVENT_ID_MISSING", "缺少日程 ID");
+        return commands.getCalendarEventById(id);
+      },
+      enabled: connected && id != null,
+      staleTime: 0,
+    }
+  );
 }
 
 export function useEventContent(id: number, enabled: boolean) {
@@ -246,40 +250,52 @@ export function useEventContent(id: number, enabled: boolean) {
 
 /** 日程的提醒（开始前毫秒数）；新建日程 id 为 0 时不查询 */
 export function useEventReminders(id: number, enabled = true) {
-  const { database, commands, connectionId } = useScheduleCommands();
+  const { database, connectionId } = useScheduleCommands();
   const connected = useDatabaseConnected();
-  return useQuery({
-    queryKey: scheduleKeys.reminders(database, id, connectionId),
-    queryFn: () => commands.getCalendarEventReminders(id),
-    enabled: connected && enabled && id > 0,
-    staleTime: 0,
-  });
+  return useDatabaseQuery(
+    scheduleCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: scheduleKeys.reminders(database, id, connectionId),
+      queryFn: commands => commands.getCalendarEventReminders(id),
+      enabled: connected && enabled && id > 0,
+      staleTime: 0,
+    }
+  );
 }
 
 /** 地点输入框的「最近用过」：随日程写入一起失效。 */
 export function useRecentEventLocations(enabled: boolean) {
-  const { database, commands, connectionId } = useScheduleCommands();
+  const { database, connectionId } = useScheduleCommands();
   const connected = useDatabaseConnected();
-  return useQuery({
-    queryKey: databaseQueryKey(
-      [...scheduleKeys.root(database), "locations"] as const,
-      connectionId
-    ),
-    queryFn: () => commands.getRecentEventLocations(),
-    enabled: connected && enabled,
-  });
+  return useDatabaseQuery(
+    scheduleCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: databaseQueryKey(
+        [...scheduleKeys.root(database), "locations"] as const,
+        connectionId
+      ),
+      queryFn: commands => commands.getRecentEventLocations(),
+      enabled: connected && enabled,
+    }
+  );
 }
 
 export function useEventConversionBlock(id: number, enabled: boolean) {
-  const { database, commands, connectionId } = useScheduleCommands();
+  const { database, connectionId } = useScheduleCommands();
   const connected = useDatabaseConnected();
   const zone = useSystemTimeZone();
-  return useQuery({
-    queryKey: [...scheduleKeys.detail(database, id, connectionId), "conversion", zone],
-    queryFn: () => commands.getEventConversionBlock(id),
-    enabled: connected && enabled && id > 0,
-    staleTime: 0,
-  });
+  return useDatabaseQuery(
+    scheduleCommands,
+    { databaseName: database, connectionId },
+    {
+      queryKey: [...scheduleKeys.detail(database, id, connectionId), "conversion", zone],
+      queryFn: commands => commands.getEventConversionBlock(id),
+      enabled: connected && enabled && id > 0,
+      staleTime: 0,
+    }
+  );
 }
 
 export function useScheduleMutations() {

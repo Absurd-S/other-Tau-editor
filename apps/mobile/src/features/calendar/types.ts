@@ -1,3 +1,4 @@
+import type { CalendarEventEditField } from "@tau/shared/calendar-utils";
 // 日历领域类型：与桌面端 apps/desktop/src/types/calendar.ts 及 Rust 侧
 // calendar_types.rs（serde camelCase）保持一致。日期字段为本地 00:00 时间戳，
 // 时刻字段为当天分钟数 0-1439（与桌面共享同一套数据语义）。
@@ -64,4 +65,5 @@ export interface CreateCalendarEventInput {
 
 export interface UpdateCalendarEventInput extends CreateCalendarEventInput {
   id: number;
+  changedFields?: readonly CalendarEventEditField[];
 }

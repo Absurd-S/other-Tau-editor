@@ -1,3 +1,4 @@
+import calendarDeclarations from "@tau/db-schema/schema/main/58_calendar_event_records.replication";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import Database from "better-sqlite3";
 import type { ReplicaCheckpoint, TablePolicy } from "@tau/db-schema/replication";
@@ -27,7 +28,7 @@ const stores: ReplicaStore[] = [];
 export function closeRecurrenceReplicas() {
   for (const store of stores.splice(0)) if (store.driver.db.open) store.close();
 }
-const declarations = { ...taskDeclarations, ...recurrenceDeclarations };
+const declarations = { ...taskDeclarations, ...recurrenceDeclarations, ...calendarDeclarations };
 export const initialRule: TaskRecurrenceRule = {
   type: "daily",
   interval: 1,
@@ -97,6 +98,8 @@ export async function recurrenceReplica(
     for (const name of [
       "calendar_group",
       "calendar",
+      "calendar_event_records",
+      "calendar_event_origins",
       "calendar_event",
       "todo_calendar_mapping",
       "todo_schedule_occurrence",
@@ -104,7 +107,7 @@ export async function recurrenceReplica(
       policies[name] = declarations[name].policy;
     for (const [table, column] of [
       ["calendar", "description_content_id"],
-      ["calendar_event", "detail_content_id"],
+      ["calendar_event_records", "detail_content_id"],
     ]) {
       const policy = policies[table];
       policies[table] = {
@@ -114,6 +117,7 @@ export async function recurrenceReplica(
       };
     }
   }
+  if (options.schedules) policies.pomodoro_calendar_mapping = { scope: "projection" };
   policies.todo_item = {
     ...policies.todo_item,
     columnScopes: { description_content_id: "local" },

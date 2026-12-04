@@ -116,6 +116,7 @@ pub struct CreateCalendarEventPayload {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCalendarEventPayload {
+    pub changed_fields: Option<Vec<String>>,
     pub resource_scope: Option<crate::library_resources::ResourceScope>,
     pub id: i64,
     pub calendar_id: i64,

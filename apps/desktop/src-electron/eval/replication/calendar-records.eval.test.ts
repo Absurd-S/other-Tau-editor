@@ -1,3 +1,10 @@
+import contentDeclarations from "@tau/db-schema/schema/main/10_core.replication";
+import { retainedReferenceCount } from "@tau/database-replication/main/retained-references";
+import { compileReplicationProfile } from "@tau/db-schema/replication";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { calendarEventRecordPolicy } from "@tau/db-schema/schema/main/58_calendar_event_records.replication";
+import { bytesHash } from "@tau/database-replication/transport";
+import { prepareLegacyCalendarRecords } from "@tau/database-replication/main/prepare-calendar-records";
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
 import "../../../src/test-setup";
@@ -14,6 +21,7 @@ import PomodoroSessionTable from "../../main/modules/tables/pomodoro-session";
 import { onOperationRecorded } from "../../main/modules/operation-events";
 import {
   calendarRecordReplica,
+  calendarRecordPolicies,
   closeCalendarRecordReplicas,
   manualEvent,
   marker,
@@ -429,4 +437,101 @@ it("旧库的规范副本升级保留全部存储值及坏 UTF8，失败回滚�
   } finally {
     db.close();
   }
+});
+
+it("旧自动标记只按明确映射接管，故障保留原行且孤立来源不被删除", () => {
+  const db = new Database(":memory:");
+  try {
+    ensureMainSchema(db);
+    db.exec(
+      "INSERT INTO todo_group(id,title,create_time,update_time)VALUES(1,'group',1,1);INSERT INTO todo_item(id,group_id,title,type,create_time,update_time)VALUES(1,1,'task','deadline',1,1);INSERT INTO calendar(id,title,color,system_key,create_time,update_time)VALUES(1,'cache','red','todo:deadline',1,1);INSERT INTO calendar_event(id,calendar_id,title,start_date,create_time,update_time)VALUES(10,1,'cache',1,1,1),(11,1,'unproven',1,1,1);UPDATE calendar_event_origins SET kind='legacy';INSERT INTO todo_calendar_mapping(todo_item_id,calendar_event_id,sync_type,create_time)VALUES(1,10,'deadline',1);"
+    );
+    const original = db.prepare("SELECT * FROM calendar_event ORDER BY id").all();
+    const records = db.prepare("SELECT * FROM calendar_event_records ORDER BY id").all();
+    const prepare = () => prepareLegacyCalendarRecords(db, { source: "legacy-source" });
+    db.exec(
+      "CREATE TEMP TRIGGER reject_calendar_prepare BEFORE DELETE ON calendar_event_records BEGIN SELECT RAISE(ABORT,'calendar-prepare-failure');END"
+    );
+    expect(prepare).toThrow("calendar-prepare-failure");
+    expect(db.prepare("SELECT * FROM calendar_event ORDER BY id").all()).toEqual(original);
+    expect(db.prepare("SELECT * FROM calendar_event_records ORDER BY id").all()).toEqual(records);
+    expect(db.prepare("SELECT * FROM recovery_records").all()).toEqual([]);
+    db.exec("DROP TRIGGER reject_calendar_prepare");
+    expect(prepare().unresolved).toEqual([
+      { event: 11n, reason: expect.stringContaining("原行保留") },
+    ]);
+    expect(db.prepare("SELECT * FROM calendar_event ORDER BY id").all()).toEqual(original);
+    expect(db.prepare("SELECT id FROM calendar_event_records ORDER BY id").pluck().all()).toEqual([
+      11,
+    ]);
+    expect(
+      db.prepare("SELECT kind FROM calendar_event_origins WHERE calendar_event_id=10").pluck().get()
+    ).toBe("todo");
+    const archived = db.prepare("SELECT * FROM recovery_records ORDER BY id").all();
+    expect(archived).toHaveLength(4);
+    expect(prepare().unresolved).toEqual([
+      { event: 11n, reason: expect.stringContaining("原行保留") },
+    ]);
+    expect(db.prepare("SELECT * FROM recovery_records ORDER BY id").all()).toEqual(archived);
+  } finally {
+    db.close();
+  }
+});
+
+it("规范日程单独持有备注，撤下本机读取行不释放正文，删除规范拥有者才归零", async () => {
+  const db = new Database(":memory:");
+  try {
+    ensureMainSchema(db);
+    db.exec(
+      "INSERT INTO calendar(id,title,color,create_time,update_time)VALUES(1,'calendar','blue',1,1);INSERT INTO contents(id,content,ref_count,create_time,update_time)VALUES(99,'[]',1,1,1);INSERT INTO calendar_event(id,calendar_id,title,detail_content_id,start_date,create_time,update_time)VALUES(10,1,'retained-note',99,1,1,1)"
+    );
+    const policies = calendarRecordPolicies(db);
+    policies.contents = contentDeclarations.contents.policy;
+    policies.calendar_event_records = calendarEventRecordPolicy;
+    const profile = await compileReplicationProfile(
+      readReplicationCatalog(db),
+      policies,
+      async bytes => bytesHash(bytes)
+    );
+    const count = retainedReferenceCount(db, profile, "contents");
+    expect(count(99)).toBe(1);
+    db.exec(
+      "UPDATE replica_install_context SET active=1 WHERE id='main';DELETE FROM calendar_event WHERE id=10;UPDATE replica_install_context SET active=0 WHERE id='main'"
+    );
+    expect(count(99)).toBe(1);
+    db.exec("DELETE FROM calendar_event_records WHERE id=10");
+    expect(count(99)).toBe(0);
+  } finally {
+    db.close();
+  }
+});
+
+it("普通日程提交在原事务保留其余并发字段，旧整行调用仍可完整修改", async () => {
+  const replica = await calendarRecordReplica("a"),
+    original = manualEvent(replica);
+  replica.store.write(db =>
+    db
+      .prepare("UPDATE calendar_event SET location='remote-room',color='green' WHERE id=?")
+      .run(original.id)
+  );
+  CalendarEventTable.updateEvent(replica.db, {
+    ...original,
+    title: "local-title",
+    changedFields: ["title"],
+  });
+  expect(
+    replica.db
+      .prepare("SELECT title,location,color FROM calendar_event_records WHERE id=?")
+      .get(original.id)
+  ).toEqual({ title: "local-title", location: "remote-room", color: "green" });
+  CalendarEventTable.updateEvent(replica.db, {
+    ...original,
+    title: "full-update",
+    location: "explicit-room",
+  });
+  expect(
+    replica.db
+      .prepare("SELECT title,location,color FROM calendar_event_records WHERE id=?")
+      .get(original.id)
+  ).toEqual({ title: "full-update", location: "explicit-room", color: original.color });
 });

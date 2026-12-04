@@ -9,5 +9,29 @@
     "todo_recurrence_projection_state",
     "recovery_records",
     "recovery_record_parts"
+  ],
+  "calendar-records": [
+    "calendar_event",
+    "calendar_event_records",
+    "calendar_event_origins",
+    "todo_calendar_mapping",
+    "pomodoro_calendar_mapping",
+    "recovery_records",
+    "recovery_record_parts"
+  ],
+  "main": [
+    "calendar_event",
+    "calendar_event_origins",
+    "calendar_event_records",
+    "pomodoro_calendar_mapping",
+    "recovery_record_parts",
+    "recovery_records",
+    "todo_calendar_mapping",
+    "todo_occurrence_override",
+    "todo_recurrence",
+    "todo_recurrence_completion",
+    "todo_recurrence_history",
+    "todo_recurrence_projection_state",
+    "todo_schedule_occurrence"
   ]
 }

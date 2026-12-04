@@ -35,7 +35,11 @@ export default {
     policy: {
       identity: "natural",
       references: [
-        { columns: ["calendar_event_id"], targetTable: "calendar_event", targetColumns: ["id"] },
+        {
+          columns: ["calendar_event_id"],
+          targetTable: "calendar_event_records",
+          targetColumns: ["id"],
+        },
         {
           columns: ["content_id", "content_created_at"],
           targetTable: "contents",
@@ -61,11 +65,15 @@ export default {
   },
   todo_recurrence_projection_state: { policy: { scope: "projection" } },
   todo_schedule_occurrence: {
-    pending: ["事件所属待办、系列生命期校验及全部安排生产者尚未统一"],
     policy: {
       identity: "natural",
+      codecs: { occurrence_date: "task-schedule@1" },
       references: [
-        { columns: ["calendar_event_id"], targetTable: "calendar_event", targetColumns: ["id"] },
+        {
+          columns: ["calendar_event_id"],
+          targetTable: "calendar_event_records",
+          targetColumns: ["id"],
+        },
         {
           columns: ["series_id"],
           targetTable: "todo_recurrence_history",
@@ -128,7 +136,7 @@ export default {
           targetTable: "todo_item",
           targetColumns: ["id"],
           discriminator: "owner_type",
-          variants: { todo: "todo_item", event: "calendar_event" },
+          variants: { todo: "todo_item", event: "calendar_event_records" },
         },
       ],
       triggerRoles: {

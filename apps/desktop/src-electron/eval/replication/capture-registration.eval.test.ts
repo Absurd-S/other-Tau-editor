@@ -1,8 +1,9 @@
+import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
+import calendarDeclarations from "@tau/db-schema/schema/main/58_calendar_event_records.replication.ts";
 import {
   mainReplicaStoreOptions,
   mainReplicaCaptureTables,
 } from "@tau/database-replication/main/storage";
-import { taskRecurrenceBootstrapPreparation } from "@tau/database-replication/main/prepare-task-recurrence";
 import { taskRecurrenceReplicaCodecs } from "@tau/database-replication/main/task-recurrence-projection";
 import learningDeclarations from "@tau/db-schema/schema/main/50_learning.replication.ts";
 import taskDeclarations from "@tau/db-schema/schema/main/51_task_assistant.replication.ts";
@@ -637,10 +638,18 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
     const policies: Record<string, TablePolicy> = Object.fromEntries(
       readReplicationCatalog(db).map(table => [table.name, { scope: "local" }])
     );
-    const declarations = { ...learningDeclarations, ...taskDeclarations, ...recoveryDeclarations };
+    const declarations = {
+      ...learningDeclarations,
+      ...taskDeclarations,
+      ...recoveryDeclarations,
+      ...calendarDeclarations,
+    };
     for (const table of [
       "todo_group",
       "todo_item",
+      "calendar_group",
+      "calendar",
+      "calendar_event_records",
       "todo_recurrence_history",
       "todo_occurrence_override",
       "recovery_records",
@@ -654,7 +663,18 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
         ref => !ref.columns.includes("description_content_id")
       ),
     };
-    for (const table of preparationTables["task-recurrence"])
+    for (const table of ["calendar", "calendar_event_records"]) {
+      const column = table === "calendar" ? "description_content_id" : "detail_content_id";
+      policies[table] = {
+        ...policies[table],
+        columnScopes: { [column]: "local" },
+        references: policies[table].references?.filter(ref => !ref.columns.includes(column)),
+      };
+    }
+    db.exec(
+      "INSERT INTO calendar_group(id,name,create_time,update_time)VALUES(1,'calendar-group',1,1);INSERT INTO calendar(id,title,color,group_id,create_time,update_time)VALUES(1,'calendar','blue',1,1,1);INSERT INTO calendar_event(id,calendar_id,title,start_date,create_time,update_time)VALUES(900,1,'original-arrangement',1,1,1)"
+    );
+    for (const table of preparationTables["main"])
       if (policies[table].scope === "local") policies[table] = { scope: "projection" };
     const profile = await compileReplicationProfile(
       readReplicationCatalog(db),
@@ -686,7 +706,7 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
         },
         {
           check: () => undefined,
-          preparation: taskRecurrenceBootstrapPreparation("library"),
+          preparation: mainReplicaBootstrapPreparation("library", policies),
           async observe() {
             const value = await port.request<
               { status: "ready" } | { status: "snapshot"; stamp: string; image: string }
@@ -741,6 +761,12 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
       expect(before.length).toBeGreaterThan(0);
       await prepare();
       expect(observations).toBe(3);
+      expect(
+        db.prepare("SELECT title FROM calendar_event_records WHERE id=900").pluck().get()
+      ).toBe("original-arrangement");
+      expect(db.prepare("SELECT title FROM calendar_event WHERE id=900").pluck().get()).toBe(
+        "original-arrangement"
+      );
       expect(db.prepare("SELECT * FROM recovery_records ORDER BY id").all()).toEqual(before);
       expect(db.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(0);
     } finally {

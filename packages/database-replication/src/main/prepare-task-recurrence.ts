@@ -393,10 +393,11 @@ export function taskRecurrenceBootstrapPreparation(
   return {
     kind: "task-recurrence",
     tables: preparationTables["task-recurrence"],
-    run(driver) {
+    run(database, check) {
       let after: bigint | undefined;
       while (true) {
-        const page = prepareLegacyRecurrences(driver.db, { source, after });
+        check();
+        const page = prepareLegacyRecurrences(database, { source, after });
         if (page.unresolved.length)
           throw new Error(
             `REPLICA_LEGACY_MATERIAL: 周期待办 ${page.unresolved[0]!.todo}: ${page.unresolved[0]!.reason}`

@@ -1,3 +1,4 @@
+import type { CalendarEventEditField } from "@tau/shared/calendar-utils";
 import { Descendant } from "slate";
 import { ProjectColorName } from "@/constants/project-colors";
 
@@ -67,6 +68,7 @@ export interface CalendarEvent {
 
 export type CreateCalendarEvent = Omit<CalendarEvent, "id" | "createTime" | "updateTime">;
 export type UpdateCalendarEvent = Omit<CalendarEvent, "createTime" | "updateTime"> & {
+  changedFields?: readonly CalendarEventEditField[];
   /** 整行写入的关联前置条件；todoItemId 本身仍不是可写字段。 */
   expectedTodoItemId?: number | null;
 };

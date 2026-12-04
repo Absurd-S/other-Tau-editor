@@ -5,13 +5,73 @@ import {
   type TaskOccurrenceState,
   type TaskRecurrenceRule,
 } from "@tau/shared/task-assistant";
-import type { ReplicaCodecs, ReplicationProfile } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  sqlValue,
+  type ReplicaValueCodec,
+  type ReplicaCodecs,
+  type ReplicationProfile,
+} from "@tau/db-schema/replication";
 import type { CapturedRow, NativeScalar } from "../driver";
 import type { ReplicaProjector } from "../projections";
 import { dateTime, localDate } from "./task-time";
 
+const scheduleDateRegister = jsonValueReplicaCodec(value => {
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
+    !Number.isFinite(Date.parse(value)) ||
+    new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) !== value
+  )
+    throw new Error("日程原发生日期无效");
+});
+const taskScheduleCodec: ReplicaValueCodec = {
+  fromSql(values, previous, context) {
+    if (values.length !== 1 || values[0]?.kind !== "text")
+      throw new Error("日程原发生日期要求文本");
+    return scheduleDateRegister.fromSql(
+      [sqlValue(JSON.stringify(values[0].value))],
+      previous,
+      context
+    );
+  },
+  toSql(value) {
+    const stored = scheduleDateRegister.toSql(value)[0];
+    if (stored?.kind !== "text") throw new Error("日程原发生日期编码无效");
+    return [sqlValue(JSON.parse(stored.value))];
+  },
+  merge: scheduleDateRegister.merge,
+  rowValidation: {
+    reads: ["calendar_event_records", "todo_recurrence_history", "todo_item"],
+    cacheable: true,
+    validate(row, read) {
+      const event =
+        row.calendar_event_id && read("calendar_event_records", [row.calendar_event_id]);
+      const history = row.series_id && read("todo_recurrence_history", [row.series_id]);
+      const owner = history?.todo_item_id && read("todo_item", [history.todo_item_id]);
+      if (
+        !event ||
+        !history ||
+        !owner ||
+        canonicalJson(event.todo_item_id) !== canonicalJson(history.todo_item_id) ||
+        canonicalJson(owner.create_time) !== canonicalJson(history.todo_created_at)
+      )
+        throw new Error("日程发生身份与待办出生不符，原输入保留");
+      if (
+        row.occurrence_date?.kind !== "text" ||
+        history.effective_date?.kind !== "text" ||
+        row.occurrence_date.value < history.effective_date.value ||
+        history.rule_json?.kind !== "text" ||
+        !readTaskRecurrenceRule(JSON.parse(history.rule_json.value))
+      )
+        throw new Error("日程发生身份没有可用的原规则，原输入保留");
+    },
+  },
+};
+
 export const taskRecurrenceReplicaCodecs: ReplicaCodecs = {
   ...standardReplicaCodecs,
+  "task-schedule@1": taskScheduleCodec,
   "task-recurrence@1": jsonValueReplicaCodec(value => {
     readTaskRecurrenceRule(value);
   }),

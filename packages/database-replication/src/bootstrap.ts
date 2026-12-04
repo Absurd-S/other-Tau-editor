@@ -1,3 +1,4 @@
+import type Database from "better-sqlite3";
 import {
   canonicalJson,
   compileReplicationProfile,
@@ -34,7 +35,7 @@ export interface ReplicaBootstrapAccess {
   readonly preparation?: {
     readonly kind: string;
     readonly tables: readonly string[];
-    run(driver: ReplicaDriver): void;
+    run(database: Database.Database, check: () => void): void;
   };
   check(): void;
 }
@@ -76,7 +77,7 @@ export async function prepareReplicaBootstrap(
       if (access.preparation && !access.checkpoint) {
         if (access.preparation.tables.some(table => !configuration.tables.includes(table)))
           throw new Error("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留");
-        access.preparation.run(driver);
+        access.preparation.run(driver.db, access.check);
         access.check();
       }
       let checkpoint: ReplicaCheckpointSource | undefined;

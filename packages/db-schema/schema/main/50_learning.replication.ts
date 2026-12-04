@@ -238,7 +238,6 @@ export default {
     },
   },
   todo_item: {
-    pending: ["截止／周期任务的日历权威与全部写入口尚未装配"],
     policy: {
       slotKey: "document_task_origin",
       references: [
@@ -322,25 +321,7 @@ export default {
   },
   todo_recurrence: { policy: { scope: "projection" } },
   todo_recurrence_completion: { policy: { scope: "projection" } },
-  todo_calendar_mapping: {
-    pending: ["同一发生实例的派生日程映射身份与权威尚未统一"],
-    policy: {
-      references: [
-        { columns: ["todo_item_id"], targetTable: "todo_item", targetColumns: ["id"] },
-        { columns: ["calendar_event_id"], targetTable: "calendar_event", targetColumns: ["id"] },
-      ],
-      atomicGroups: [["sync_type", "recurrence_date"]],
-      triggerRoles: {
-        dc_todo_calendar_mapping_delete: "notification",
-        dc_todo_calendar_mapping_insert: "notification",
-        dc_todo_calendar_mapping_update: "notification",
-        trg_calendar_todo_record_guard: "guard",
-        trg_calendar_todo_record_update_guard: "guard",
-        trg_calendar_todo_record_source: "fact",
-        trg_calendar_todo_record_update: "fact",
-      },
-    },
-  },
+  todo_calendar_mapping: { policy: { scope: "projection" } },
   calendar_group: {
     policy: {
       slotKey: "system_key",
@@ -364,6 +345,7 @@ export default {
         {
           columns: ["description_content_id"],
           targetTable: "contents",
+          retains: true,
           targetColumns: ["id"],
           emptyValues: [[sqlValue(0n)]],
         },
@@ -377,48 +359,7 @@ export default {
       },
     },
   },
-  calendar_event: {
-    pending: ["周期实例与派生日程的权威、时间一致性及全部写入口尚未装配"],
-    policy: {
-      references: [
-        { columns: ["calendar_id"], targetTable: "calendar", targetColumns: ["id"] },
-        { columns: ["todo_item_id"], targetTable: "todo_item", targetColumns: ["id"] },
-        {
-          columns: ["detail_content_id"],
-          targetTable: "contents",
-          targetColumns: ["id"],
-          emptyValues: [[sqlValue(0n)]],
-        },
-      ],
-      atomicGroups: [
-        [
-          "start_date",
-          "end_date",
-          "start_time",
-          "end_time",
-          "all_day",
-          "start_utc_ms",
-          "end_utc_ms",
-          "start_time_zone",
-          "end_time_zone",
-        ],
-      ],
-      triggerRoles: {
-        calendar_time_legacy_edit: "guard",
-        dc_calendar_event_delete: "notification",
-        dc_calendar_event_insert: "notification",
-        dc_calendar_event_update: "notification",
-        dc_calendar_event_zone_update: "notification",
-        trg_item_reminder_event_delete: "fact",
-        trg_plugin_create_event_delete: "projection",
-        trg_calendar_records_insert: "fact",
-        trg_calendar_records_update: "fact",
-        trg_calendar_records_plan_metadata: "fact",
-        trg_calendar_records_plan_time_guard: "guard",
-        trg_calendar_records_delete: "fact",
-      },
-    },
-  },
+  calendar_event: { policy: { scope: "projection" } },
   pomodoro_presets: { policy: { atomicGroups: [["mode", "duration_min"]] } },
   pomodoro_sessions: {
     pending: ["历史日程快照、运行中执行权、全部生产者及旧引用尚未完成装配"],

@@ -78,9 +78,10 @@ function skipManual(
 function rescheduleAuto(replica: Awaited<ReturnType<typeof recurrenceReplica>>, at: number) {
   replica.store.write(() => {
     writeState(replica, { scheduledAt: "2026-02-12" }, at);
-    replica.db
-      .prepare("UPDATE calendar_event SET start_date=?,end_date=?,update_time=? WHERE title=?")
-      .run(dateTime("2026-02-12"), dateTime("2026-02-12"), 1600 + at, `replica-auto-${at}`);
+    for (const kind of ["auto", "manual"])
+      replica.db
+        .prepare("UPDATE calendar_event SET start_date=?,end_date=?,update_time=? WHERE title=?")
+        .run(dateTime("2026-02-12"), dateTime("2026-02-12"), 1600 + at, `replica-${kind}-${at}`);
   });
 }
 function integrity(db: Database.Database) {
@@ -206,7 +207,7 @@ it.runIf(process.env.TAU_RECURRENCE_SCHEDULE_STRESS === "1")(
       third.store.onCommitted(change => {
         if (change.origin === "remote") {
           notices++;
-          expect(scheduleRows(third.db).length).toBe(96);
+          expect(scheduleRows(third.db).length).toBe(48);
         }
       });
     let stop = observe();
@@ -323,7 +324,7 @@ it.runIf(process.env.TAU_RECURRENCE_SCHEDULE_STRESS === "1")(
           rawPacketsVerified: true,
           integrity: true,
           scope:
-            "three desktop SQLite replicas with real HTTP and shifted addresses; automatic marker authority and actual phones remain pending",
+            "three desktop SQLite replicas with real HTTP and shifted addresses; automatic markers remain local projections; actual phones remain pending",
         },
         null,
         2

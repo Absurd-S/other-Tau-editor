@@ -2,7 +2,6 @@ import { taskRecurrenceReplicaCodecs } from "@tau/database-replication/main/task
 import { storedFieldModels } from "@tau/database/model";
 import {
   immutableJsonValueReplicaCodec,
-  standardReplicaCodecs,
   tableModelReplicaCodec,
   whiteboardReplicaCodec,
   whiteboardDocumentReplicaCodec,
@@ -12,8 +11,7 @@ import { bytesHash } from "@tau/database-replication/transport";
 import { validateContentContractsSync } from "@tau/database-replication/main/content-contracts";
 
 export const mobileReplicaCodecs: ReplicaCodecs = {
-  ...standardReplicaCodecs,
-  "task-recurrence@1": taskRecurrenceReplicaCodecs["task-recurrence@1"],
+  ...taskRecurrenceReplicaCodecs,
   "data-table@2": tableModelReplicaCodec(storedFieldModels),
   "whiteboard-state@1": whiteboardReplicaCodec(validateContentContractsSync),
   "whiteboard-document@2": whiteboardDocumentReplicaCodec(validateContentContractsSync),

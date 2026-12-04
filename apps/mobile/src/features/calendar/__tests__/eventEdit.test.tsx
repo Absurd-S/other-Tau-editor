@@ -104,7 +104,7 @@ describe("日程详情编辑", () => {
     expect(host.querySelector("[data-editor]")?.textContent).toContain("原有详情");
     await click("保存修改");
     expect(mocks.update).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 7, detailContentId: 9 })
+      expect.objectContaining({ id: 7, detailContentId: 9, changedFields: [] })
     );
     expect(mocks.update.mock.calls[0][0]).not.toHaveProperty("detailContent");
     expect(onSaved).toHaveBeenCalled();
@@ -122,7 +122,11 @@ describe("日程详情编辑", () => {
     expect(host.textContent).toContain("当前改动尚未保存");
     await click("保存修改");
     expect(mocks.update).toHaveBeenCalledWith(
-      expect.objectContaining({ detailContent: content("修改后的详情"), detailContentCount: 6 })
+      expect.objectContaining({
+        detailContent: content("修改后的详情"),
+        detailContentCount: 6,
+        changedFields: ["detail"],
+      })
     );
   });
 });
