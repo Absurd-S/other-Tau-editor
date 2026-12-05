@@ -15,6 +15,7 @@ import { taskRecurrenceBootstrapPreparation } from "./prepare-task-recurrence";
 import { prepareLegacyPomodoroCalendars } from "./prepare-pomodoro-calendars";
 import { prepareLegacyFlashcardSchedules } from "./flashcard-projection";
 import { prepareLegacyCalendarRecords } from "./prepare-calendar-records";
+import { prepareLegacyContentHeaders } from "./prepare-content-headers";
 
 export function mainReplicaBootstrapPreparation(
   source: string,
@@ -60,6 +61,11 @@ export function mainReplicaBootstrapPreparation(
           async bytes => createHash("sha256").update(bytes).digest("hex")
         );
         check();
+        if (types.includes("content")) {
+          const result = prepareLegacyContentHeaders(database, { source, check });
+          if (result.unresolved.length)
+            throw new Error(`REPLICA_LEGACY_CONTENT: ${result.unresolved[0]!.code}`);
+        }
         prepareLegacyReferences(driver, {
           source,
           profile,

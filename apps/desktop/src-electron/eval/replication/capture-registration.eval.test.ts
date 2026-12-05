@@ -5,6 +5,9 @@ import {
 } from "@tau/database-replication/main/storage";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { dateTime } from "@tau/database-replication/main/task-time";
+import * as Y from "yjs";
+import { readNodeDocument } from "@tau/collaboration";
+import { createTestDocument } from "@tau/collaboration/src/testing/node-document";
 // @vitest-environment node
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
@@ -654,6 +657,48 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
       },
     ]);
     db.prepare("INSERT INTO walk_daily_decks VALUES('2026-01-01',?,2,1,1)").run(oldDeck);
+    const legacyDoc = await createTestDocument(
+      {
+        title: "",
+        bannerBg: "",
+        bannerPosition: "center",
+        content: [
+          { type: "paragraph", collabId: "restored", children: [{ text: "preserved body" }] },
+        ],
+      },
+      { documentId: "legacy-state", baselineId: "base", epoch: 0 }
+    );
+    const legacyBody = readNodeDocument(legacyDoc).content,
+      legacyContracts = legacyDoc.getMap("node-tree:contracts").toJSON(),
+      legacyState = Y.encodeStateAsUpdate(legacyDoc);
+    legacyDoc.destroy();
+    for (const [hash, contract] of Object.entries(legacyContracts))
+      db.prepare("INSERT INTO content_contract_definitions VALUES(?,?)").run(
+        hash,
+        JSON.stringify(contract)
+      );
+    const legacyRevision = createHash("sha256")
+      .update(JSON.stringify(legacyBody))
+      .update("\n")
+      .update(JSON.stringify(legacyContracts))
+      .digest("hex");
+    db.pragma("foreign_keys=OFF");
+    db.prepare(
+      "INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)VALUES(42,'legacy-state',4,?,?)"
+    ).run(JSON.stringify(Object.keys(legacyContracts)), legacyRevision);
+    db.prepare("INSERT INTO content_document_states VALUES(42,?,?,?)").run(
+      legacyRevision,
+      createHash("sha256").update(legacyState).digest("hex"),
+      legacyState
+    );
+    // 此样本只有初始检查点，没有编辑历史；主行丢失前的空历史核验回执仍在。
+    db.prepare("INSERT INTO content_document_history_receipts VALUES(42,?)").run(
+      createHash("sha256").update(legacyState).digest("hex")
+    );
+    db.exec(
+      "INSERT INTO entity_identities VALUES('content','legacy-content',42,100,NULL);INSERT INTO cards(id,create_time,update_time,tags,content_id)VALUES(922,100,100,'[]',42)"
+    );
+    db.pragma("foreign_keys=ON");
     const policies = { ...auditMainReplicationCatalog(readReplicationCatalog(db)).policies };
     db.exec(
       "INSERT INTO calendar_group(id,name,create_time,update_time)VALUES(1,'calendar-group',1,1);INSERT INTO calendar(id,title,color,group_id,create_time,update_time)VALUES(1,'calendar','blue',1,1,1);INSERT INTO calendar_event(id,calendar_id,title,start_date,create_time,update_time)VALUES(900,1,'original-arrangement',1,1,1)"
@@ -728,14 +773,23 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
       expect(
         db.prepare("SELECT schedule_seed,review_count,due_time FROM flashcards").get()
       ).toEqual({ schedule_seed: null, review_count: 9, due_time: 100 });
-      expect(db.prepare("SELECT id FROM cards ORDER BY id").pluck().all()).toEqual([920, 921]);
+      expect(db.prepare("SELECT id FROM cards ORDER BY id").pluck().all()).toEqual([920, 921, 922]);
+      expect(db.prepare("SELECT id FROM contents").all()).toEqual([]);
       expect(db.prepare("SELECT items FROM walk_daily_decks").pluck().get()).toBe(oldDeck);
       expect(
         db.prepare("SELECT group_created_at FROM doc_task_group_names ORDER BY 1").pluck().all()
       ).toEqual([1, 99]);
       await port.request({ action: "unmanaged", sql: "DROP TRIGGER reject_initial_rule" });
       await prepare();
-      expect(db.prepare("SELECT id FROM cards").pluck().all()).toEqual([921]);
+      expect(db.prepare("SELECT id FROM cards ORDER BY id").pluck().all()).toEqual([921, 922]);
+      expect(
+        JSON.parse(
+          db.prepare("SELECT content FROM content_snapshots WHERE id=42").pluck().get() as string
+        )
+      ).toEqual(legacyBody);
+      expect(
+        db.prepare("SELECT state FROM content_document_states WHERE content_id=42").pluck().get()
+      ).toEqual(Buffer.from(legacyState));
       expect(db.prepare("SELECT entity_id,seen_count FROM walk_visits").all()).toEqual([
         { entity_id: 921, seen_count: 7 },
       ]);
@@ -754,7 +808,12 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
         ).map(bytes => JSON.parse(bytes.toString("utf8"))),
         profile
       );
-      const target = logical.find(row => row.ref.table === "cards")!.ref;
+      const identity = db
+        .prepare(
+          "SELECT global_key,birth FROM replica_identity WHERE table_name='cards' AND json_extract(local_key,'$[0].value')='921'"
+        )
+        .get() as { global_key: string; birth: string };
+      const target = { table: "cards", key: identity.global_key, birth: identity.birth };
       const visit = logical.find(row => row.ref.table === "walk_visits")!;
       expect(
         Object.values(visit.fields)
