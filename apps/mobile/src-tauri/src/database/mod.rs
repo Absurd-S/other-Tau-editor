@@ -616,11 +616,18 @@ pub fn create_quick_card(
     payload: CreateQuickCardPayload,
 ) -> Result<CardDetailResponse, String> {
     let mut conn = schema::open_active_database(&app)?;
-    crate::library_resources::check_write_scope(
-        &conn,
-        conn.database_name(),
-        payload.resource_scope.as_ref(),
-    )?;
+    let database = conn.database_name().to_owned();
+    let card = create_quick_card_in(&mut conn, payload, &database)?;
+    reconcile::trigger_reconcile(&app, &database);
+    Ok(card)
+}
+
+pub(crate) fn create_quick_card_in(
+    conn: &mut rusqlite::Connection,
+    payload: CreateQuickCardPayload,
+    database: &str,
+) -> Result<CardDetailResponse, String> {
+    crate::library_resources::check_write_scope(conn, database, payload.resource_scope.as_ref())?;
     let normalized_content = if payload.content.is_array() {
         payload.content
     } else {
@@ -636,8 +643,7 @@ pub fn create_quick_card(
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0);
 
-    let tx = conn
-        .transaction()
+    let tx = capture::transaction(conn)
         .map_err(|e| format!("CARD_CREATE_FAILED: Failed to begin transaction: {e}"))?;
 
     tx.execute(
@@ -698,11 +704,7 @@ pub fn create_quick_card(
     tx.commit()
         .map_err(|e| format!("CARD_CREATE_FAILED: Failed to commit transaction: {e}"))?;
 
-    let setting = load_or_init_setting(&app)?;
-    let db_name = get_active_database_name(&setting);
-    reconcile::trigger_reconcile(&app, &db_name);
-
-    query::query_card_detail(&conn, card_id)
+    query::query_card_detail(conn, card_id)
 }
 
 #[tauri::command]

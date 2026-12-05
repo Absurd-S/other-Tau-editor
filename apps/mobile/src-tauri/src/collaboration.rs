@@ -39,6 +39,22 @@ pub(crate) fn read_cache_recovery(
     cache_adoption::read(connection, payload)
 }
 
+#[cfg(test)]
+pub(crate) fn read_local_preparation(
+    main: &rusqlite::Connection,
+    cache: &rusqlite::Connection,
+    payload: LocalCachePreparationPayload,
+    source: &str,
+    recovery: bool,
+) -> Result<Value, String> {
+    let page = if recovery {
+        local_preparation::recovery_page(cache, main, &payload)
+    } else {
+        local_preparation::read_page(cache, &payload, source)
+    }?;
+    serde_json::to_value(page).map_err(|error| error.to_string())
+}
+
 const IDENTITY_FILE: &str = "collaboration/identity.json";
 const DEFAULT_NICKNAME: &str = "Tau 用户";
 const NICKNAME_MAX_CHARS: usize = 40;

@@ -48,7 +48,7 @@ pub fn collab_local_cache_preparation_page(
     read_page(&session_store(&app)?, &payload, &source)
 }
 
-fn read_page(
+pub(super) fn read_page(
     conn: &Connection,
     payload: &LocalCachePreparationPayload,
     source: &str,

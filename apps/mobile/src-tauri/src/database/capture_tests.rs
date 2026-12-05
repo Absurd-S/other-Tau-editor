@@ -622,6 +622,13 @@ fn native_capture_ports() {
             "business" => {
                 let zone = super::super::calendar_time::CalendarTimeZone(chrono_tz::UTC);
                 let result = match input["kind"].as_str().ok_or("business kind missing")? {
+                    "quickCard" => super::super::create_quick_card_in(
+                        &mut db,
+                        serde_json::from_value(input["request"].clone())
+                            .map_err(|error| error.to_string())?,
+                        "library",
+                    )
+                    .and_then(|card| serde_json::to_value(card).map_err(|error| error.to_string())),
                     "restore" => super::super::plugin_data::restore(
                         &mut db,
                         "capture-business",
@@ -892,7 +899,11 @@ fn native_capture_ports() {
                 serde_json::to_value(super::super::content_preparation::read_page(&db, &payload)?)
                     .map_err(|e| e.to_string())
             }
-            "prepareHistory" | "readHistoryCache" | "writeHistoryCache" | "readCacheRecovery" => {
+            "prepareHistory"
+            | "readHistoryCache"
+            | "writeHistoryCache"
+            | "readCacheRecovery"
+            | "readLocalPreparation" => {
                 let cache = path
                     .parent()
                     .ok_or("fixture root missing")?
@@ -904,6 +915,25 @@ fn native_capture_ports() {
                     ))
                     .map_err(|e| e.to_string())?;
                 crate::content_history::prepare(&connection).map_err(|e| e.to_string())?;
+                if input["action"] == "readLocalPreparation" {
+                    let payload: crate::collaboration::LocalCachePreparationPayload =
+                        serde_json::from_value(input["payload"].clone())
+                            .map_err(|error| error.to_string())?;
+                    if payload.expected_database_name != "library" {
+                        return Err("DATABASE_REPLACED: preparation fixture scope changed".into());
+                    }
+                    let source = super::super::content_preparation::scope(
+                        &db,
+                        &payload.expected_generation,
+                    )?;
+                    return crate::collaboration::read_local_preparation(
+                        &db,
+                        &connection,
+                        payload,
+                        &source,
+                        input["recovery"] == true,
+                    );
+                }
                 if input["action"] == "readCacheRecovery" {
                     return crate::collaboration::read_cache_recovery(
                         &connection,

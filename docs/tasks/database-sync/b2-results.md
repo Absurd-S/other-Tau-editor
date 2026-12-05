@@ -2964,3 +2964,15 @@ master新增的来源去重原先读取data.sourceQuizItemId。同一真实业�
 桌面四入口烟雾通过，普通主窗口夹具完整启动1681毫秒。额外的--application实际整机复验因本机正在运行的Tau占用127.0.0.1:24678而在启动前拒绝；只读lsof确认进程为Tau，没有终止或接管用户实例。该次实际普通入口保留未验收，待用户方便正常退出Tau后补跑，不能以四入口夹具代替。合并前的两端首次正文／资源证据仍按其固定快照保留，不冒充新平台或原生安装包。schema47、148表／154索引、pending4及关闭的全库门禁不变；继续共库混合、普通移动AppShell、真实全库与最终当前快照原生构建。
 
 证据为initial-body-master-*日志；两子模块工作区无用户文件改动，原用户数据库和资源仍未改写。SDK包、插件ZIP及其他构建／验收产物均在忽略目录，不进入Git。
+
+## 移动未打开新正文的后台准备与实际快速收集
+
+普通AppShell沿LocalDatabaseBackground调用LocalContentPreparation，原生候选页此前仅发现持久意图及已有状态的历史缺口，遗漏带契约却尚无检查点／意图的新正文。真实原生create_content生产者在受控捕获配置下稳定复现，失败证据为mobile-controlled-closed-content-regression-2.log。候选现从原捕获配置核对当前来源、代次及正文状态表范围，在该范围内补入state_established=0且确无检查点的非共享正文；普通未登记库、外部共享及既有状态丢失不进入首次准备。复用原正文／缓存／历史服务，没有新增队列、归档表或恢复器。
+
+复用完整mobile-resource-browser验收：通过真实前端createQuickCard准备输入，调用生产create_quick_card_in核心，在同一原生捕获事务创建正文、卡片及两种活动。正式Tauri命令也复用该核心，并按实际连接的原资料库发送刷新，避免提交后重新读取活动库。AppHandle／WebView传输边界仍由隔离桥提供，未声称完整AppShell或真机通过。后台候选、缓存／旧材料分页、检查点与历史准备均调用实际Rust与前端共同服务，没有mock空页或mock正文转换。验证页明确采用移动正常构建的AI开启编译常量。
+
+宿主暂停时先注入真实捕获提交失败，卡片行回滚；解除故障后相同输入只创建一张卡片。该卡片从未打开编辑器，未准备时报告waiting且桌面没有收到半份卡片。再次暂停后，普通后台准备服务发现并保存正文；恢复沿原登记及队列继续发送。保留24轮资源、坏片缺片、上传丢确认、原生退出重开、空文件、分片边界与在途取消的原断言，119.077秒通过。原生候选6项、移动准备／度量29项通过、1项环境门控，两端类型检查通过；Rust标准格式／Clippy／lib检查通过，672项通过、18项环境门控。
+
+独立只读核验mobile-resource-browser/fcce1f32-e072-4651-8f24-27c45ca3ebde：三份库各46条逻辑事实、28个事件／32次变更一致，14条未变基线事实没有再发布。逐份解码3份Yjs并核对当前正文、拥有者和ref_count；按文档身份独立回查6条已接受创建活动及其卡片／正文目标，提交失败没有留下额外活动。发布准备组与原生捕获批次均排空，完整性／外键通过。原生及桌面各26份文件、176568517字节逐块长度／SHA256及整份原字节一致，4份冻结真实输入摘要保持。这里的历史是实际创建活动；3份正文都未进行用户编辑，历史版本为0，不把它算作编辑历史回放新增证据。
+
+证据为mobile-controlled-unopened-content-browser.log、mobile-controlled-closed-content-native.log、mobile-unopened-content-services.log及上述目录的summary.json、native.log、independent-unopened-bodies-resources.json。schema47、148表／154索引、pending4和关闭的总门禁保持；真实全库、普通移动完整AppShell／WebView、平台真机及当前原生安装包继续作为全局缺口。

@@ -137,6 +137,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
     const site = join(directory, "site");
     await build({
       configFile: false,
+      define: { __TAU_MOBILE_AI_ENABLED__: "true" },
       root: resolve("../mobile"),
       logLevel: "error",
       build: {
@@ -311,6 +312,52 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
             bodies,
             "initial card body must survive enrollment and baseline reception"
           ).toContain(text);
+      }
+      if (fullLibrary) {
+        const text = "启用后未打开的移动快速收集正文";
+        await page.evaluate(() => window.resourceBrowser.pause());
+        const before = db.prepare("SELECT count(*) FROM cards").pluck().get();
+        await port.request({ action: "fail" });
+        await expect(
+          page.evaluate(text => window.resourceBrowser.createClosedCard(text), text)
+        ).rejects.toThrow("native capture fault");
+        await port.request({ action: "resume" });
+        expect(db.prepare("SELECT count(*) FROM cards").pluck().get()).toBe(before);
+        const card = await page.evaluate(
+          text => window.resourceBrowser.createClosedCard(text),
+          text
+        );
+        baselineBodies.push(text);
+        expect(
+          db.prepare("SELECT 1 FROM content_document_states WHERE content_id=?").get(card.contentId)
+        ).toBeUndefined();
+        expect(
+          db
+            .prepare("SELECT 1 FROM content_document_intents WHERE content_id=?")
+            .get(card.contentId)
+        ).toBeUndefined();
+        const waiting = await page.evaluate(() => window.resourceBrowser.flush());
+        expect(waiting.status?.phase).toBe("waiting");
+        await sync.flush();
+        expect(desktop.driver.db.prepare("SELECT count(*) FROM cards").pluck().get()).toBe(
+          BigInt(baselineBodies.length - 1)
+        );
+        await page.evaluate(() => window.resourceBrowser.pause());
+        const prepared = await page.evaluate(() => window.resourceBrowser.prepareClosedContents());
+        expect(prepared).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              contentId: card.contentId,
+              status: "prepared",
+              pending: false,
+            }),
+          ])
+        );
+        await page.evaluate(() => window.resourceBrowser.flush());
+        await sync.flush();
+        expect(desktop.driver.db.prepare("SELECT count(*) FROM cards").pluck().get()).toBe(
+          BigInt(baselineBodies.length)
+        );
       }
       await page.evaluate(() => window.resourceBrowser.pause());
       for (let round = 0; round < 24; round++) {
@@ -519,6 +566,12 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       for (const connection of [db, desktop.driver.db, full.driver.db]) {
         expect(connection.pragma("integrity_check", { simple: true })).toBe("ok");
         expect(connection.pragma("foreign_key_check")).toEqual([]);
+        const bodies = connection
+          .prepare("SELECT content FROM content_snapshots ORDER BY id")
+          .pluck()
+          .all()
+          .join("\n");
+        for (const text of baselineBodies) expect(bodies).toContain(text);
       }
       expect(errors).toEqual([]);
       const diagnostics = await page.evaluate(() => window.resourceBrowser.diagnostics());
@@ -550,6 +603,9 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         fullDeclarations: fullLibrary,
         initialBodiesPreserved: fullLibrary,
         unpreparedBaselineRefused: fullLibrary,
+        unopenedNativeCardPreparedAfterEnrollment: fullLibrary,
+        unopenedNativeCardCommitFailureRecovered: fullLibrary,
+        unopenedNativeCardPreparedWhilePaused: fullLibrary,
         factTables: profile.tables.map(table => table.name),
         missingAndBadPartsRecovered: true,
         committedPartsAndReceiptsSurviveCrash: true,

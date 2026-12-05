@@ -15,6 +15,9 @@ let registrations: ReplicaRegistrations | undefined;
 let generation = "";
 let ordinaryRegistrationRestored = false;
 let ordinaryRegistrationEnrolled = false;
+let contentPreparation:
+  | import("../../src/services/content-preparation").LocalContentPreparation
+  | undefined;
 let mode: "normal" | "missing" | "corrupt" | "offline" | "lost-upload" = "normal";
 let crash: { action: "installChunk" | "resolve"; reference?: string } | undefined;
 let closed = false;
@@ -143,6 +146,22 @@ const transport: ReplicaInvoke = async <T>(
 Object.assign(window, {
   __TAURI_INTERNALS__: {
     async invoke(command: string, args: Record<string, unknown>) {
+      if (command === "database_generation") {
+        if (args.name !== "library") throw new Error("resource browser database changed");
+        return (await native<{ generation: string }>({ action: "registrationObserve", generation }))
+          .generation;
+      }
+      if (command === "create_quick_card")
+        return native({ action: "business", kind: "quickCard", request: args.payload });
+      if (
+        command === "collab_local_cache_preparation_page" ||
+        command === "collab_local_recovery_preparation_page"
+      )
+        return native({
+          action: "readLocalPreparation",
+          payload: args.payload,
+          recovery: command === "collab_local_recovery_preparation_page",
+        });
       if (command === "get_content_detail")
         return (await native<{ detail: unknown }>({ action: "readContent", id: args.contentId }))
           .detail;
@@ -183,6 +202,27 @@ Object.assign(window, {
 });
 
 const resourceBrowser = {
+  async createClosedCard(text: string) {
+    const tauri = await import("../../src/services/tauri");
+    return tauri.createQuickCard({
+      content: [{ type: "paragraph", children: [{ type: "formatted", text }] }],
+      count: text.length,
+    });
+  },
+  async prepareClosedContents() {
+    const { LocalContentPreparation } = await import("../../src/services/content-preparation");
+    contentPreparation ??= new LocalContentPreparation();
+    return contentPreparation.flush(
+      {
+        database: "library",
+        generation,
+        version: databaseReplacementState("library").version,
+      },
+      () => {
+        if (closed) throw new Error("resource browser scope closed");
+      }
+    );
+  },
   async enroll(input: { scope: MobileCaptureScope; options: WorkerReplicaOptions }) {
     setActiveDatabase(input.scope.database);
     generation = input.scope.configuration.generation;

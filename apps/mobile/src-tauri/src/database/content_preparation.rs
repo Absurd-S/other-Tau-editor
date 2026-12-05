@@ -119,6 +119,13 @@ pub(super) fn read_page(
     let sql = if payload.pending_only {
         "SELECT content_id FROM (SELECT DISTINCT i.content_id FROM content_document_intents i
          WHERE i.content_id>?1 AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=i.content_id)
+         UNION SELECT d.content_id FROM content_documents d LEFT JOIN content_document_states s USING(content_id)
+         WHERE d.content_id>?1 AND d.state_established=0 AND s.content_id IS NULL
+         AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=d.content_id)
+         AND EXISTS(SELECT 1 FROM replica_capture_state r, json_each(r.configuration,'$.tables') t
+           WHERE r.id='main' AND t.value='content_document_states'
+           AND json_extract(r.configuration,'$.sourceId')=(SELECT source_id FROM library_identity WHERE id=1)
+           AND json_extract(r.configuration,'$.generation')=(SELECT value FROM schema_meta WHERE key='local_generation'))
          UNION SELECT d.content_id FROM content_documents d JOIN content_document_states s USING(content_id) LEFT JOIN content_document_history_receipts h USING(content_id)
          WHERE d.content_id>?1 AND s.projection_revision=d.revision AND h.state_hash IS NOT s.state_hash
          AND NOT EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=d.content_id)
@@ -179,6 +186,62 @@ mod tests {
             limit: 1,
             pending_only: true,
         }
+    }
+
+    #[test]
+    fn newly_created_closed_content_is_discovered_without_an_edit_intent() {
+        let mut db = database();
+        let id = super::super::todo::create_content_in(
+            &mut db,
+            serde_json::from_value(serde_json::json!({
+                "content": [], "contracts": {}, "count": 0
+            }))
+            .unwrap(),
+            "library",
+        )
+        .unwrap();
+        assert!(!db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM content_document_states WHERE content_id=?1) OR EXISTS(SELECT 1 FROM content_document_intents WHERE content_id=?1)",
+            [id], |row| row.get::<_,bool>(0),
+        ).unwrap());
+        let mut request = payload(&db);
+        request.limit = 64;
+        assert!(!read_page(&db, &request).unwrap().content_ids.contains(&id));
+        super::super::capture::configure(
+            &mut db,
+            &super::super::capture::CaptureConfiguration {
+                source_id: "source".into(),
+                generation: request.expected_generation.clone(),
+                epoch: "background".into(),
+                actor: "mobile".into(),
+                profile_hash: "a".repeat(64),
+                tables: vec![
+                    "content_document_states".into(),
+                    "content_documents".into(),
+                    "contents".into(),
+                ],
+            },
+        )
+        .unwrap();
+        let page = read_page(&db, &request).unwrap();
+        assert!(
+            page.content_ids.contains(&id),
+            "closed native producer was omitted from background preparation"
+        );
+
+        db.execute("INSERT INTO collaboration_bindings(content_id,content_created_at,server_url,document_id) SELECT id,create_time,'http://shared','room' FROM contents WHERE id=?1", [id]).unwrap();
+        assert!(!read_page(&db, &request).unwrap().content_ids.contains(&id));
+        db.execute(
+            "DELETE FROM collaboration_bindings WHERE content_id=?1",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE content_documents SET state_established=1 WHERE content_id=?1",
+            [id],
+        )
+        .unwrap();
+        assert!(!read_page(&db, &request).unwrap().content_ids.contains(&id));
     }
 
     #[test]
