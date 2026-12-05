@@ -3266,3 +3266,17 @@ Node／WASM的未知类型基线及增量、同号无关对象、伪造事件／
 分页路径进一步确认schema48的真实旧库与全新库指纹不同：articles、cards、project_item、vl_note残留当前SQL没有的列；calendar、calendar_event_records、todo_group、todo_item有触发器差异，vibe_learning_resources有索引差异，前四表另有索引等差异。完整接收仍未通过，未强改指纹或换用缩减规则。证据为stage1-retired-origin-{final-contract,store-schema,structured,old-queue,full-baseline,paged-baseline-retry,paged-target-resume,profile-diff}.log及原准备目录baseline-verification.json；冻结源SHA不变。
 
 本块收口退役来源兼容，pending仍为0、门禁关闭，阶段1未完成。下一项普查这些旧物理结构差异，复用原行保全与当前SQL声明完成通用规范化；移动活动编辑会话、缺出生材料和插件独占资料范围继续保留，阶段2—5未开始。
+
+## 旧物理结构的通用准备与完整规则基线接收
+
+首次创建登记在冻结profile前，按当前SQL与同源事实范围准备物理结构。两端复用既有RecoveryRowStore，先同事务保全退役列所在的完整原行，再退役列并刷新命名索引／触发器；同名触发器换表按全局对象名处理。共享处理器和原生适配均不含插件ID、旧业务字段名或样本记录特判，未选择的表保留。普通开库不执行这项准备；已有复制材料继续走显式升级，未完成当前结构升级先拒绝准备；取消、语句或COMMIT失败回滚原行、原结构及留底。原列运行时消费者已用rg复核为零，仅有旧mockup说明。
+
+Node／WASM契约覆盖坏UTF8、BLOB、宽整数、跨表触发器替换、COMMIT失败、幂等、空主键拒绝及未知旧队列保全。实际Chrome移动宿主通过正式登记调用原生准备，退役夹具列并核对原字节留底；原24轮资源、正文／历史、丢确认、坏片缺片及两次退出重开全部保留并通过，136.46秒，报告mobile-resource-browser/f07d4005-39e4-4705-8cd3-b3ca32d8b6e5含legacySchemaNormalizedBeforeBaseline。它不代替当前iPhone实机。桌面完整声明普通登记及旧队列宿主升级通过；相关数据／接纳／保全三套63项通过，两端类型通过，原生fmt／标准clippy及707项通过（18项原有环境门控未在该命令运行）。
+
+同一93MB冻结源的新一致性副本沿普通准备保全cards 683行、articles 79行、project_item 349行，原vl_note为空表；9表差异全部消除，两端规则指纹一致。独立Python读取恢复格式并回查冻结原库，1111行的11377个原SQLite单元格类型与原字节完整一致。4292份正文准备后，来源建立632372条事实；分页暂存接收时又发现直接SQL安装没有进入统一安装作用域，业务触发器重放被副作用校验拒绝。既有中断恢复用例先稳定重现同一红测，复用withReplicaInstallScope后通过；后续本机写入仍触发业务行为，独立意外远端事实副作用仍被拒绝，没有放松校验。
+
+保留原暂存队列后完整接收续跑124.19秒通过；来源准备与基线已完成，该值不是从原库开始的总耗时。再次双端数据库关闭后重开5.89秒通过。独立只读SQL对比全部632372条逻辑事实原载荷、稳定身份映射和全部102张事实表的物理行数（包含空表），完整性／外键通过；另逐份核验3487个现存原件及分片，合计528059184字节。3份缺原件及20份缺来源描述均未伪造文件或就绪回执，冻结源SHA未变。该核验只检查来源资源原件，不冒充全库远端资源传输或全部实际用户操作的历史回放。
+
+材料位于output/replica-business/full-library-baseline/71430094-888a-4947-8ccf-00c49b86c501，含baseline-verification.json、independent-schema-originals.json和independent-full-baseline.json；日志为stage1-canonical-schema-{full-library-retry,paged-install,cold-baseline,independent-full}.log及stage1-legacy-schema-{original-audit,mobile-browser,final-data-contracts,native-all}.log。原先旧结构失败副本继续保留。冷重开报告的Node验收进程峰值4811136KiB不代表移动产品内存；含复制元数据的副本为2069737472字节，baseline载荷SQL合计982655058字节，正式bootstrap仍有256MiB观察／64MiB单份差量预算，实际正式宿主全库引导的容量与规划路径仍须核验，不能以本批ReplicaStore安装通过代替。
+
+本块收口旧结构和分页安装，pending仍为0、普通全库门禁关闭。下一项转向正式宿主真实全库引导／捕获容量；移动活动会话的旧资源准备、缺出生材料和插件独占资料范围仍在阶段1，阶段2—5未开始。

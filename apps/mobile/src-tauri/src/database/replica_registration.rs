@@ -11,6 +11,8 @@ pub struct RegistrationScope {
     pub generation: String,
     #[serde(default)]
     pub local_read_only_plugins: Option<Vec<String>>,
+    #[serde(default)]
+    pub schema_tables: Option<Vec<String>>,
 }
 
 pub(super) fn has_replica_material(db: &Connection) -> Result<bool, String> {
@@ -22,13 +24,14 @@ pub(crate) fn prepare_registration(
     db: &Connection,
     generation: &str,
 ) -> Result<RegistrationObservation, String> {
-    prepare_registration_with_plugins(db, generation, None)
+    prepare_registration_with_plugins(db, generation, None, None)
 }
 
-fn prepare_registration_with_plugins(
+pub(super) fn prepare_registration_with_plugins(
     db: &Connection,
     generation: &str,
     plugins: Option<&[String]>,
+    schema_tables: Option<&[String]>,
 ) -> Result<RegistrationObservation, String> {
     super::pdf_preparation::prepare_bookmarks(db, generation)?;
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
@@ -61,6 +64,37 @@ fn prepare_registration_with_plugins(
         );
     }
     super::content_contracts::ensure_source(&tx, super::common::now_millis())?;
+    if let Some(tables) = schema_tables {
+        if !has_replica_material(&tx)? {
+            let revision: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key='main_schema_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if revision
+                .as_deref()
+                .is_some_and(|value| value != super::migrator::main_schema_version().to_string())
+            {
+                return Err("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 首次准备前须完成当前结构升级，原材料保留".into());
+            }
+            let source = tx
+                .query_row(
+                    "SELECT source_id FROM library_identity WHERE id=1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|e| e.to_string())?;
+            super::legacy_sync_schema::prepare(
+                &tx,
+                &source,
+                include_str!("../../../../../packages/db-schema/schema/main-replica.sql"),
+                tables,
+            )?;
+        }
+    }
     tx.execute("INSERT INTO schema_meta(key,value,updated_at) VALUES('replica_registration_generation',?1,0) ON CONFLICT(key) DO NOTHING", [generation]).map_err(|e| e.to_string())?;
     let assistant_origin_column: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_assistant_operation') WHERE name='execution_origin')", [], |row|row.get(0)).map_err(|e|e.to_string())?;
     if assistant_origin_column && !replica_material(&tx, &table_names(&tx)?)? {
@@ -404,6 +438,7 @@ pub async fn replica_registration_prepare(
             &db,
             &payload.generation,
             payload.local_read_only_plugins.as_deref(),
+            payload.schema_tables.as_deref(),
         )
     })
     .await
@@ -448,6 +483,125 @@ mod tests {
         )
         .unwrap();
         (root, db)
+    }
+
+    #[test]
+    fn first_registration_retires_old_columns_atomically_and_preserves_original_bytes() {
+        let (root, db) = registration_fixture();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        db.execute_batch("INSERT INTO library_identity VALUES(1,'schema-source','base',NULL,1);ALTER TABLE home_panel_layout ADD COLUMN retired_text TEXT;ALTER TABLE home_panel_layout ADD COLUMN retired_blob BLOB;UPDATE home_panel_layout SET retired_text=CAST(x'61FF0062' AS TEXT),retired_blob=x'00FF80';CREATE INDEX idx_old_layout ON home_panel_layout(retired_text);CREATE TABLE commit_guard(panel_id TEXT REFERENCES home_panel_layout(panel_id) DEFERRABLE INITIALLY DEFERRED);CREATE TRIGGER fail_archive AFTER INSERT ON recovery_records BEGIN INSERT INTO commit_guard VALUES('missing');END;").unwrap();
+        db.execute_batch("DROP TRIGGER trg_plugin_create_event_delete;CREATE TRIGGER trg_plugin_create_event_delete AFTER DELETE ON calendar_event BEGIN SELECT 1;END;").unwrap();
+        let tables = vec![
+            "home_panel_layout".to_string(),
+            "calendar_event_records".to_string(),
+        ];
+        let before = fs::read(root.join("data.db")).unwrap();
+        assert!(
+            prepare_registration_with_plugins(&db, "original-generation", None, Some(&tables))
+                .err()
+                .unwrap()
+                .contains("FOREIGN KEY")
+        );
+        assert_eq!(fs::read(root.join("data.db")).unwrap(), before);
+        assert_eq!(
+            db.query_row(
+                "SELECT hex(retired_blob) FROM home_panel_layout",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "00FF80"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM recovery_records", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        db.execute_batch("DROP TRIGGER fail_archive").unwrap();
+        prepare_registration_with_plugins(&db, "original-generation", None, Some(&tables)).unwrap();
+        assert_eq!(db.query_row("SELECT tbl_name FROM sqlite_schema WHERE type='trigger' AND name='trg_plugin_create_event_delete'", [], |row|row.get::<_,String>(0)).unwrap(), "calendar_event_records");
+        assert_eq!(
+            db.query_row(
+                "SELECT sort FROM home_panel_layout WHERE panel_id='original'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            9007199254740993
+        );
+        assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('home_panel_layout') WHERE name IN ('retired_text','retired_blob')", [], |row|row.get::<_,i64>(0)).unwrap(), 0);
+        let id = db
+            .query_row(
+                "SELECT id FROM recovery_records WHERE reason_code='legacy-schema-columns'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        super::super::recovery_rows::RecoveryRowStore::new(
+            &db,
+            "schema-source",
+            &["home_panel_layout"],
+        )
+        .unwrap()
+        .verify(&id)
+        .unwrap();
+        assert_eq!(db.query_row("SELECT substr(data,-7) FROM recovery_record_parts WHERE record_id=?1 ORDER BY part_index DESC LIMIT 1", [&id], |row|row.get::<_,Vec<u8>>(0)).unwrap(), vec![97,255,0,98,0,255,128]);
+        prepare_registration_with_plugins(&db, "original-generation", None, Some(&tables)).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM recovery_records WHERE reason_code='legacy-schema-columns'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        db.execute_batch("ALTER TABLE home_panel_layout ADD COLUMN future BLOB")
+            .unwrap();
+        db.execute(
+            "UPDATE schema_meta SET value=?1 WHERE key='main_schema_version'",
+            [(super::super::migrator::main_schema_version() + 1).to_string()],
+        )
+        .unwrap();
+        let future = fs::read(root.join("data.db")).unwrap();
+        assert!(
+            prepare_registration_with_plugins(&db, "original-generation", None, Some(&tables))
+                .err()
+                .unwrap()
+                .contains("首次准备前须完成当前结构升级")
+        );
+        assert_eq!(fs::read(root.join("data.db")).unwrap(), future);
+        db.execute(
+            "UPDATE schema_meta SET value=?1 WHERE key='main_schema_version'",
+            [super::super::migrator::main_schema_version().to_string()],
+        )
+        .unwrap();
+        db.execute_batch("CREATE TABLE replica_old_queue(id INTEGER PRIMARY KEY,bytes BLOB);INSERT INTO replica_old_queue VALUES(1,x'00FF80')").unwrap();
+        assert!(
+            prepare_registration_with_plugins(&db, "original-generation", None, Some(&tables))
+                .unwrap()
+                .has_replica_material
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM pragma_table_info('home_panel_layout') WHERE name='future'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT hex(bytes) FROM replica_old_queue", [], |row| row
+                .get::<_, String>(
+                0
+            ))
+            .unwrap(),
+            "00FF80"
+        );
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

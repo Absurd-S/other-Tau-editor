@@ -61,6 +61,7 @@ export type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservat
 };
 interface ObservationInput {
   readonly localReadOnlyPlugins?: readonly string[];
+  readonly schemaTables?: readonly string[];
   readonly context: ContentWriteContext;
   readonly check: () => void;
   readonly transport?: ReplicaInvoke;
@@ -98,6 +99,9 @@ export async function observeMobileReplicaRegistration(
         generation: input.context.generation,
         ...(command === "replica_registration_prepare" && input.localReadOnlyPlugins !== undefined
           ? { localReadOnlyPlugins: input.localReadOnlyPlugins }
+          : {}),
+        ...(command === "replica_registration_prepare" && input.schemaTables
+          ? { schemaTables: input.schemaTables }
           : {}),
       },
     }),
@@ -579,7 +583,13 @@ export async function requestMobileReplicaRegistration(
         ),
     });
   }
-  if (input.enrollment.initialization === "create") await prepareMobileReplicaRegistration(input);
+  if (input.enrollment.initialization === "create")
+    await prepareMobileReplicaRegistration({
+      ...input,
+      schemaTables: Object.entries(policies)
+        .filter(([, policy]) => (policy.scope ?? "fact") === "fact")
+        .map(([name]) => name),
+    });
   if (
     input.enrollment.initialization === "create" &&
     !observed.hasReplicaMaterial &&

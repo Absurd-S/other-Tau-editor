@@ -12,6 +12,7 @@ import {
 import { canonicalJson, compileReplicationProfile } from "@tau/db-schema/replication";
 import { prepareLegacyReferences } from "@tau/database-replication/legacy-references";
 import { prepareLegacyCollections } from "@tau/database-replication/legacy-collections";
+import { prepareLegacySchema } from "@tau/database-replication/main/legacy-schema";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { ReplicaStore } from "@tau/database-replication/store";
@@ -36,6 +37,82 @@ function database(encoding = "UTF-8") {
 }
 const archive = (db: Database.Database) =>
   new RecoveryRowStore(db, "library-origin", new Set(["old_values"]));
+
+it.each(["node", "wasm"] as const)(
+  "%s首次同步按当前SQL退役旧列并刷新索引触发器，COMMIT失败回滚且旧字节完整留底",
+  async kind => {
+    const runtime = kind === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const driver = runtime?.open() ?? new ReplicaDriver({ nativeBinding: binding });
+    const db = driver.db;
+    try {
+      const current =
+        "CREATE TABLE owners(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL);CREATE TABLE observed(id INTEGER PRIMARY KEY,updates INTEGER);CREATE INDEX idx_owner ON owners(label);CREATE TRIGGER update_owner AFTER UPDATE ON owners BEGIN UPDATE observed SET updates=updates+10;END;";
+      db.exec(
+        recoverySql +
+          "CREATE TABLE owners(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL,retired_blob BLOB,retired_text TEXT,retired_wide INTEGER);CREATE TABLE observed(id INTEGER PRIMARY KEY,updates INTEGER);INSERT INTO observed VALUES(1,0);CREATE TABLE untouched(id INTEGER PRIMARY KEY,opaque BLOB);INSERT INTO untouched VALUES(1,x'00FF80');CREATE INDEX idx_retired ON owners(retired_wide);CREATE TRIGGER update_owner AFTER UPDATE ON untouched BEGIN UPDATE observed SET updates=updates+1;END;INSERT INTO owners VALUES(7,'kept',x'00FF80',CAST(x'61FF0062' AS TEXT),9007199254740993);CREATE TABLE commit_guard(id INTEGER REFERENCES owners(id) DEFERRABLE INITIALLY DEFERRED);CREATE TRIGGER fail_archive AFTER INSERT ON recovery_records BEGIN INSERT INTO commit_guard VALUES(999);END;"
+      );
+      const prepare = () =>
+        prepareLegacySchema(driver, {
+          source: "schema-source",
+          schema: current,
+          tables: ["owners", "observed"],
+          check: () => {},
+        });
+      const before = db.serialize();
+      expect(prepare).toThrow("FOREIGN KEY");
+      expect(db.serialize()).toEqual(before);
+      db.exec("DROP TRIGGER fail_archive");
+      expect(prepare()).toEqual({ owners: 1 });
+      const id = db
+        .prepare("SELECT id FROM recovery_records WHERE reason_code='legacy-schema-columns'")
+        .pluck()
+        .get() as string;
+      const saved = new RecoveryRowStore(db, "schema-source", new Set(["owners"])).read(id);
+      expect(saved.header.sql).toContain("retired_blob");
+      expect(saved.values).toEqual([
+        { type: "integer", value: "7" },
+        { type: "text", bytes: new Uint8Array(Buffer.from("kept")) },
+        { type: "blob", bytes: new Uint8Array([0, 255, 128]) },
+        { type: "text", bytes: new Uint8Array([97, 255, 0, 98]) },
+        { type: "integer", value: "9007199254740993" },
+      ]);
+      expect(db.prepare("SELECT * FROM owners").all()).toEqual([{ id: 7n, label: "kept" }]);
+      expect(db.prepare("SELECT hex(opaque) FROM untouched").pluck().get()).toBe("00FF80");
+      db.exec("UPDATE owners SET label='edited' WHERE id=7");
+      expect(db.prepare("SELECT updates FROM observed").pluck().get()).toBe(10n);
+      const changes = db.prepare("SELECT total_changes()").pluck().get();
+      expect(prepare()).toEqual({});
+      expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
+      db.exec(
+        "CREATE TABLE replica_legacy_queue(id INTEGER PRIMARY KEY,bytes BLOB);INSERT INTO replica_legacy_queue VALUES(1,x'00FF');ALTER TABLE owners ADD COLUMN future TEXT;"
+      );
+      const queued = db.serialize();
+      expect(prepare).toThrow("已有复制材料");
+      expect(db.serialize()).toEqual(queued);
+      const incomplete = runtime?.open() ?? new ReplicaDriver({ nativeBinding: binding });
+      try {
+        incomplete.db.exec(
+          recoverySql +
+            "CREATE TABLE nullable_keys(tenant TEXT,id INTEGER,retired BLOB,PRIMARY KEY(tenant,id));INSERT INTO nullable_keys VALUES(NULL,1,x'00FF80');"
+        );
+        const original = incomplete.db.serialize();
+        expect(() =>
+          prepareLegacySchema(incomplete, {
+            source: "nullable-source",
+            schema: "CREATE TABLE nullable_keys(tenant TEXT,id INTEGER,PRIMARY KEY(tenant,id))",
+            tables: ["nullable_keys"],
+            check: () => {},
+          })
+        ).toThrow("主键为空");
+        expect(incomplete.db.serialize()).toEqual(original);
+      } finally {
+        incomplete.close();
+      }
+    } finally {
+      driver.close();
+    }
+  }
+);
 
 it("活动原行指纹流式区分坏文本原字节和未知列尾部，不创建恢复副本", () => {
   const db = database();

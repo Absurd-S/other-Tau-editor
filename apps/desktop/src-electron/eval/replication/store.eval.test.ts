@@ -758,6 +758,14 @@ it("原始 BLOB 与大整数跨设备保真，失败的写入不留下发件记�
 });
 
 it("初次检查点中断后保留分页并恢复，引用重映射和二进制值完整，未就绪库不能误作新库", async () => {
+  const installTrigger = (db: Database.Database) =>
+    db.exec(
+      "CREATE TRIGGER IF NOT EXISTS local_note_effect AFTER INSERT ON notes WHEN COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0 BEGIN INSERT INTO opaque(bits,wide)VALUES(x'FF',7);END;"
+    );
+  const declared = {
+    ...policies,
+    notes: { ...policies.notes, triggerRoles: { local_note_effect: "fact" as const } },
+  };
   const source = await peer(undefined, ":memory:", undefined, {
     initialize: db => {
       db.prepare("INSERT INTO folders(id,title)VALUES(42,'基线分组')").run();
@@ -767,7 +775,9 @@ it("初次检查点中断后保留分页并恢复，引用重映射和二进制�
         Buffer.from([0, 255]),
         9223372036854775806n
       );
+      installTrigger(db);
     },
+    policies: declared,
   });
   owned.push(source);
   const directory = mkdtempSync(join(tmpdir(), "tau-replica-bootstrap-")),
@@ -784,7 +794,8 @@ it("初次检查点中断后保留分页并恢复，引用重映射和二进制�
       }
     })(),
   };
-  await expect(peer(interrupted, filename, actor)).rejects.toThrow("模拟传输中断");
+  const targetOptions = { initialize: installTrigger, policies: declared };
+  await expect(peer(interrupted, filename, actor, targetOptions)).rejects.toThrow("模拟传输中断");
   const inspect = new Database(filename, { nativeBinding: binding });
   try {
     expect(inspect.prepare("SELECT count(*) FROM replica_rows").pluck().get()).toBe(1);
@@ -793,8 +804,8 @@ it("初次检查点中断后保留分页并恢复，引用重映射和二进制�
   } finally {
     inspect.close();
   }
-  await expect(peer(undefined, filename, actor)).rejects.toThrow("初始化尚未完成");
-  const target = await peer(source.checkpointSource(), filename, actor);
+  await expect(peer(undefined, filename, actor, targetOptions)).rejects.toThrow("初始化尚未完成");
+  const target = await peer(source.checkpointSource(), filename, actor, targetOptions);
   owned.push(target);
   expect(visible(target)).toEqual(visible(source));
   expect(
@@ -809,6 +820,12 @@ it("初次检查点中断后保留分页并恢复，引用重映射和二进制�
     bits: Buffer.from([0, 255]),
     wide: 9223372036854775806n,
   });
+  target.write(db =>
+    db.prepare("INSERT INTO notes(title,body)VALUES('local-after-join','kept')").run()
+  );
+  expect(target.driver.db.prepare("SELECT hex(bits) FROM opaque WHERE wide=7").pluck().get()).toBe(
+    "FF"
+  );
 });
 
 it("旧表声明隐式引用后同号对象不会串联，空引用保留，缺失目标使本机事务回滚", async () => {

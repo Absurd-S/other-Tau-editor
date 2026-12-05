@@ -31,6 +31,7 @@ mod content_intents;
 mod content_preparation;
 mod file_source_preparation;
 pub(crate) mod legacy_history_payload;
+mod legacy_sync_schema;
 mod operation_preparation;
 mod pdf_preparation;
 pub(crate) mod pdf_session_preparation;

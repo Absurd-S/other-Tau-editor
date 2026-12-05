@@ -280,12 +280,46 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         } finally {
           unprepared.close();
         }
+        db.exec(
+          "ALTER TABLE home_panel_layout ADD COLUMN legacy_payload BLOB;INSERT INTO home_panel_layout(panel_id,sort,hidden,update_time,legacy_payload)VALUES('legacy-schema',9007199254740993,0,1,x'00FF80');"
+        );
         const page = await startBrowser();
         const saved = await page.evaluate(input => window.resourceBrowser.enroll(input), {
           scope,
           options: { policies },
         });
         expect(saved.profileHash).toBe(profile.hash);
+        expect(
+          db
+            .prepare(
+              "SELECT 1 FROM pragma_table_info('home_panel_layout') WHERE name='legacy_payload'"
+            )
+            .get()
+        ).toBeUndefined();
+        const schemaOriginals = db
+          .prepare(
+            "SELECT id FROM recovery_records WHERE table_name='home_panel_layout' AND reason_code='legacy-schema-columns'"
+          )
+          .pluck()
+          .all() as string[];
+        const schemaArchive = new RecoveryRowStore(db, "library", new Set(["home_panel_layout"]));
+        expect(
+          schemaOriginals
+            .map(id => schemaArchive.read(id))
+            .some(row => {
+              const cell = row.values.at(-1);
+              return (
+                cell?.type === "blob" && Buffer.from(cell.bytes).equals(Buffer.from([0, 255, 128]))
+              );
+            })
+        ).toBe(true);
+        expect(
+          db
+            .prepare("SELECT sort FROM home_panel_layout WHERE panel_id='legacy-schema'")
+            .safeIntegers(true)
+            .pluck()
+            .get()
+        ).toBe(9007199254740993n);
         const missing = db
           .prepare(
             "SELECT id,manifest FROM resource_blobs WHERE json_extract(manifest,'$.format')='tau-resource-unavailable' ORDER BY id"
@@ -715,6 +749,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         fullDeclarations: fullLibrary,
         initialBodiesPreserved: fullLibrary,
         unpreparedBaselineRefused: fullLibrary,
+        legacySchemaNormalizedBeforeBaseline: fullLibrary,
         unopenedNativeCardPreparedAfterEnrollment: fullLibrary,
         unopenedNativeCardCommitFailureRecovered: fullLibrary,
         unopenedNativeCardPreparedWhilePaused: fullLibrary,

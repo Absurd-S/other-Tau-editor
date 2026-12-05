@@ -3300,8 +3300,17 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
           preparedDatabaseSha256: string;
           phase?: string;
           sourceBaselineValidated?: boolean;
+          ordinaryPreparationComplete?: boolean;
         })
       : undefined;
+    const ordinaryPreparationComplete = Boolean(
+      prepared &&
+      (prepared.ordinaryPreparationComplete ||
+        prepared.sourceBaselineValidated ||
+        ["source-baseline", "receiver-baseline", "independent-sql-audit"].includes(
+          prepared.phase ?? ""
+        ))
+    );
     const root = prepared
       ? resolve(prepared.preparedRoot)
       : resolve("../../output/replica-business/full-library-baseline", randomUUID());
@@ -3357,6 +3366,7 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       fullLibrary: true,
       passed: false,
       preparationReused: Boolean(prepared),
+      ordinaryPreparationComplete,
       sourceBaselineValidated:
         prepared?.sourceBaselineValidated === true ||
         prepared?.phase === "receiver-baseline" ||
@@ -3398,7 +3408,7 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       const sourceBaselinePresent = Boolean(
         db.prepare("SELECT 1 FROM replica_state WHERE id='main'").get()
       );
-      if (prepared && !sourceBaselinePresent) {
+      if (ordinaryPreparationComplete && !sourceBaselinePresent) {
         const driver = new ReplicaDriver({}, db);
         try {
           await mainReplicaBootstrapPreparation(source, policies.policies)?.run(
@@ -3524,7 +3534,7 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       };
       phase = "ordinary-preparation";
       save();
-      const registration = prepared
+      const registration = ordinaryPreparationComplete
         ? await secrets.registrations.readGeneration("isolated-full-source")
         : await requestDesktopReplicaRegistration({
             database: db,
@@ -3540,6 +3550,7 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
         registration.initialization !== "create"
       )
         throw new Error("原普通登记意图缺失或不匹配，未分配新身份");
+      report.ordinaryPreparationComplete = true;
       phase = "source-baseline";
       save();
       store = await ReplicaStore.open(
@@ -3670,6 +3681,7 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       expect(target.pragma("foreign_key_check")).toEqual([]);
       report.passed = true;
       report.factTables = store.profile.tables.length;
+      report.factTableNames = store.profile.tables.map(table => table.name);
       report.oldRows = Object.fromEntries(names.map(table => [table, originalRows[table].length]));
     } catch (error) {
       report.failure = String(error);

@@ -41,6 +41,7 @@ import type {
 import { normalizeCapture, bootstrapRows } from "./capture";
 import { quoteIdentifier, readReplicationCatalog } from "./catalog";
 import { ReplicaDriver, type CapturedRow } from "./driver";
+import { withReplicaInstallScope } from "./install-scope";
 import { ReplicaRows, ROW_STORAGE_FORMAT } from "./rows";
 import { ReplicaProfileHistory } from "./profile-history";
 import { validateReplicaHierarchies } from "./hierarchy";
@@ -558,20 +559,27 @@ export class ReplicaStore {
           this.driver.runVerified(
             expected,
             this.profile.tables.map(table => table.name),
-            () => {
-              for (const { table, values } of insertions) {
-                let statement = statements.get(table.name);
-                if (!statement) {
-                  statement = this.driver.db.prepare(
-                    `INSERT INTO ${quoteIdentifier(table.name)}(${table.columns.map(column => quoteIdentifier(column.name)).join(",")}) VALUES(${table.columns.map(() => "?").join(",")})`
-                  );
-                  statements.set(table.name, statement);
-                }
-                statement.run(
-                  ...values.map(value => (value instanceof Uint8Array ? Buffer.from(value) : value))
-                );
-              }
-            }
+            () =>
+              withReplicaInstallScope(
+                this.driver.db,
+                () => {
+                  for (const { table, values } of insertions) {
+                    let statement = statements.get(table.name);
+                    if (!statement) {
+                      statement = this.driver.db.prepare(
+                        `INSERT INTO ${quoteIdentifier(table.name)}(${table.columns.map(column => quoteIdentifier(column.name)).join(",")}) VALUES(${table.columns.map(() => "?").join(",")})`
+                      );
+                      statements.set(table.name, statement);
+                    }
+                    statement.run(
+                      ...values.map(value =>
+                        value instanceof Uint8Array ? Buffer.from(value) : value
+                      )
+                    );
+                  }
+                },
+                { required: true }
+              )
           );
         }
         const autonomous = this.profile.tables.filter(

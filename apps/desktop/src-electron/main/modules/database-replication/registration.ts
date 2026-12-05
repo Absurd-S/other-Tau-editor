@@ -59,6 +59,8 @@ import {
 } from "../content-runtime/inline-input";
 import { setImmediate } from "node:timers/promises";
 import { withLegacyResourcePreparation } from "../content-runtime/legacy-resources";
+import { prepareLegacySchema } from "@tau/database-replication/main/legacy-schema";
+import replicaSchema from "@tau/db-schema/schema/main-replica.sql?raw";
 
 export async function requestDesktopReplicaRegistration(input: {
   readonly database: Database.Database;
@@ -72,6 +74,32 @@ export async function requestDesktopReplicaRegistration(input: {
 }): Promise<ReplicaRegistration> {
   const database = replicaDatabasePhysicalConnection(input.database);
   input.check();
+  const initial = observeMainReplicaRegistration(database, input.generation);
+  if (
+    input.enrollment.initialization === "create" &&
+    !initial.hasReplicaMaterial &&
+    initial.sourceId
+  ) {
+    if (initial.schemaRevision !== undefined && initial.schemaRevision !== SCHEMA_REVISION)
+      throw new Error(
+        "REPLICA_REGISTRATION_MIGRATION_REQUIRED: 首次准备前须完成当前结构升级，原材料保留"
+      );
+    const policies = (input.policies ?? requireMainReplicationPolicies)(initial.catalog);
+    const driver = new ReplicaDriver({}, database);
+    try {
+      prepareLegacySchema(driver, {
+        source: initial.sourceId,
+        schema: replicaSchema,
+        tables: Object.entries(policies)
+          .filter(([, policy]) => (policy.scope ?? "fact") === "fact")
+          .map(([name]) => name),
+        check: input.check,
+      });
+    } finally {
+      driver.stop();
+      database.defaultSafeIntegers(false);
+    }
+  }
   const schemaVersion = database.prepare("PRAGMA main.schema_version").safeIntegers(true).pluck();
   const cookie = schemaVersion.get();
   const check = () => {

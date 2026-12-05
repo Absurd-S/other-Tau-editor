@@ -376,12 +376,16 @@ fn native_capture_ports() {
                     .and_then(|value| value.to_str())
                     .ok_or("registration fixture filename missing")?;
                 let _ownership = super::super::replica_library_lock::acquire(root, name)?;
-                serde_json::to_value(super::super::replica_registration::prepare_registration(
-                    &db,
-                    input["request"]["generation"]
-                        .as_str()
-                        .ok_or("generation missing")?,
-                )?)
+                let request: super::super::replica_registration::RegistrationScope =
+                    serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?;
+                serde_json::to_value(
+                    super::super::replica_registration::prepare_registration_with_plugins(
+                        &db,
+                        &request.generation,
+                        request.local_read_only_plugins.as_deref(),
+                        request.schema_tables.as_deref(),
+                    )?,
+                )
                 .map_err(|e| e.to_string())
             }
             "bootstrapObserve" => {
