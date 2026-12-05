@@ -14,9 +14,13 @@ import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
-import type { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaStore } from "@tau/database-replication/store";
 import { ReplicaProviderCursorExpired } from "@tau/database-replication/transport";
-import { canonicalJson } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  decodeReplicaEvent,
+  wrapReplicaPublicationFrame,
+} from "@tau/db-schema/replication";
 import { peer, visible, binding, policies } from "./fixture";
 import { referencedPublicationScopes } from "@tau/database-replication/publication-queue";
 import metadata from "@tau/db-schema/schema/main/54_replication.sql?raw";
@@ -375,11 +379,31 @@ it("发现较新的数据库代次时要求升级，保留离线发件和本机�
     database: join(mkdtempSync(join(tmpdir(), "tau-schema-gate-")), "objects.db"),
   });
   relays.push(relay);
+  const initial = new AutomaticReplicaSync(
+    newer,
+    new LoopbackReplicaProvider(relay.url, relay.token),
+    1,
+    60000
+  );
+  syncs.push(initial);
+  await initial.start();
+  await initial.stop();
+  const forgotten = new AutomaticReplicaSync(
+    newer,
+    new LoopbackReplicaProvider(relay.url, relay.token),
+    2,
+    60000
+  );
+  syncs.push(forgotten);
+  await expect(forgotten.start()).rejects.toThrow("REPLICA_DATA_SCOPE_MIGRATION_REQUIRED");
+  await forgotten.stop();
   const current = new AutomaticReplicaSync(
     newer,
     new LoopbackReplicaProvider(relay.url, relay.token),
     2,
-    100
+    100,
+    undefined,
+    initial.dataScope
   );
   syncs.push(current);
   await current.start();
@@ -393,6 +417,215 @@ it("发现较新的数据库代次时要求升级，保留离线发件和本机�
   await expect(incompatible.start()).rejects.toThrow("升级");
   expect(old.frames().map(bytes => new TextDecoder().decode(bytes))).toEqual(before);
   expect(old.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("不能清除");
+});
+
+it("跨版本HTTP同步沿原命名空间保留旧字节，补接旧收件与离线发件，丢确认和重开不再上传旧事实", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tau-profile-network-"));
+  directories.push(directory);
+  const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
+  relays.push(relay);
+  const base = new LoopbackReplicaProvider(relay.url, relay.token);
+  const puts: string[] = [];
+  let loseConfirmation = false;
+  const provider = {
+    get: base.get.bind(base),
+    list: base.list.bind(base),
+    changes: base.changes.bind(base),
+    async putImmutable(name: string, bytes: Uint8Array) {
+      puts.push(name);
+      await base.putImmutable(name, bytes);
+      if (loseConfirmation && name.includes("/events/")) {
+        loseConfirmation = false;
+        throw new Error("lost-upgrade-confirmation");
+      }
+    },
+  };
+  const oldA = await peer(undefined, join(directory, "a.db"), "upgrade-a", {
+    initialize: db =>
+      db.exec(
+        "INSERT INTO notes(title,body)VALUES('original','baseline');INSERT INTO opaque(bits,wide)VALUES(X'000102FF',9223372036854775807)"
+      ),
+  });
+  const oldProfile = oldA.profile;
+  const oldB = await peer(oldA.checkpoint(), join(directory, "b.db"), "upgrade-b");
+  stores.push(oldA, oldB);
+  const oldSender = new AutomaticReplicaSync(oldA, provider, 1, 60000);
+  const oldReceiver = new AutomaticReplicaSync(oldB, provider, 1, 60000);
+  syncs.push(oldSender, oldReceiver);
+  await oldSender.start();
+  await oldReceiver.start();
+  oldA.write(db => db.exec("UPDATE notes SET body='before-upgrade'"));
+  await oldSender.flush();
+  await oldReceiver.flush();
+  await oldSender.stop();
+  await oldReceiver.stop();
+  const inventory = () => relay.objects() as { name: string; hash: string; bytes: number }[];
+  const original = inventory();
+  const names = new Set(original.map(object => object.name));
+  const before = puts.length;
+  const origin = { schemaRevision: 1, profile: oldProfile.hash };
+  const migrate = async (old: ReplicaStore) => {
+    old.close({ keepDatabase: true });
+    old.driver.db.exec("ALTER TABLE notes ADD COLUMN extra TEXT NOT NULL DEFAULT 'legacy'");
+    const current = await ReplicaStore.open(
+      old.driver,
+      old.configuration,
+      policies,
+      undefined,
+      undefined,
+      undefined,
+      { initialization: "resume", previousProfiles: [oldProfile] }
+    );
+    stores.push(current);
+    return current;
+  };
+  let a = await migrate(oldA);
+  a.write(db => db.exec("UPDATE notes SET body='after-upgrade',extra='upgraded'"));
+  for (let index = 0; index < 70; index++)
+    a.write(db =>
+      db.prepare("UPDATE notes SET extra=?").run(index === 69 ? "upgraded" : `queued-${index}`)
+    );
+  const rawA = a.frames().map(bytes => Buffer.from(bytes));
+  const queueA = a.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all();
+  const missingScope = new AutomaticReplicaSync(a, provider, 2, 60000);
+  syncs.push(missingScope);
+  await expect(missingScope.start()).rejects.toThrow("REPLICA_DATA_SCOPE_MIGRATION_REQUIRED");
+  await missingScope.stop();
+  expect(inventory()).toEqual(original);
+  const sender = new AutomaticReplicaSync(a, provider, 2, 60000, undefined, origin);
+  syncs.push(sender);
+  loseConfirmation = true;
+  await expect(sender.start()).rejects.toThrow("lost-upgrade-confirmation");
+  await sender.flush();
+  expect(a.frames().map(bytes => Buffer.from(bytes))).toEqual(rawA);
+  expect(a.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all()).toEqual(queueA);
+  oldB.write(db =>
+    db.exec(
+      "UPDATE notes SET title='offline-name';INSERT INTO folders(title)VALUES('offline-folder')"
+    )
+  );
+  const pendingB = oldB.frames().map(bytes => Buffer.from(bytes));
+  const newerFrames = rawA.filter(bytes => JSON.parse(bytes.toString()).profile === a.profile.hash);
+  const newer = newerFrames[0];
+  if (!newer) throw new Error("缺少真实新版事件");
+  for (const bytes of [...newerFrames].reverse())
+    expect(await oldB.receive(bytes)).toBe("incompatible");
+  const wrapped = wrapReplicaPublicationFrame(
+    newer,
+    canonicalJson({
+      id: "upgrade-captured",
+      events: [decodeReplicaEvent(newer, a.profile, a.limits).id],
+    })
+  );
+  expect(await oldB.receive(wrapped)).toBe("incompatible");
+  const damaged = Buffer.from(
+    canonicalJson({ ...JSON.parse(newer.toString()), sequence: "broken" })
+  );
+  expect(await oldB.receive(damaged)).toBe("incompatible");
+  await expect(oldReceiver.start()).rejects.toThrow("升级");
+  await oldReceiver.stop();
+  expect(oldB.frames().map(bytes => Buffer.from(bytes))).toEqual(pendingB);
+  let b = await migrate(oldB);
+  const receiver = new AutomaticReplicaSync(b, provider, 2, 60000, undefined, origin);
+  syncs.push(receiver);
+  await expect(receiver.start()).rejects.toThrow("同步输入已保留");
+  await sender.flush();
+  await expect(receiver.flush()).rejects.toThrow("同步输入已保留");
+  for (const store of [a, b]) {
+    expect(store.driver.db.prepare("SELECT title,body,extra FROM notes").get()).toEqual({
+      title: "offline-name",
+      body: "after-upgrade",
+      extra: "upgraded",
+    });
+    expect(store.driver.db.prepare("SELECT title FROM folders").pluck().all()).toEqual([
+      "offline-folder",
+    ]);
+    expect(store.driver.db.prepare("SELECT bits,wide FROM opaque").get()).toEqual({
+      bits: Buffer.from([0, 1, 2, 255]),
+      wide: 9223372036854775807n,
+    });
+    expect(store.backlog()).toEqual({
+      waiting: false,
+      invalid: store === b,
+      incompatible: false,
+      conflict: false,
+    });
+  }
+  expect(
+    b.driver.db
+      .prepare("SELECT payload,status FROM replica_inbox WHERE encoding_id=?")
+      .get(bytesHash(newer))
+  ).toEqual({ payload: newer, status: "known" });
+  expect(
+    b.driver.db
+      .prepare("SELECT payload,status FROM replica_inbox WHERE encoding_id=?")
+      .get(bytesHash(wrapped))
+  ).toEqual({ payload: Buffer.from(wrapped), status: "known" });
+  expect(
+    b.driver.db
+      .prepare("SELECT payload,status FROM replica_inbox WHERE encoding_id=?")
+      .get(bytesHash(damaged))
+  ).toEqual({ payload: damaged, status: "invalid" });
+  expect(puts.slice(before).filter(name => names.has(name))).toEqual([]);
+  const expected = [
+    ...new Set(
+      [...rawA, ...pendingB, wrapped]
+        .map(bytes => `${oldSender.dataRoot}events/${bytesHash(bytes)}.bin`)
+        .filter(name => !names.has(name))
+    ),
+  ].sort();
+  expect(
+    puts
+      .slice(before)
+      .filter(name => name.includes("/events/"))
+      .sort()
+  ).toEqual(expected);
+  for (const object of original)
+    expect(inventory().find(item => item.name === object.name)).toEqual(object);
+  expect(
+    inventory()
+      .filter(object => object.name.includes("/data/"))
+      .every(object => object.name.startsWith(oldSender.dataRoot))
+  ).toBe(true);
+  expect(sender.dataRoot).toBe(oldSender.dataRoot);
+  expect(receiver.dataRoot).toBe(oldSender.dataRoot);
+  await sender.stop();
+  await receiver.stop();
+  a.close();
+  b.close();
+  a = await peer(undefined, join(directory, "a.db"), "upgrade-a", {
+    storeOptions: { initialization: "resume", previousProfiles: [oldProfile] },
+  });
+  b = await peer(undefined, join(directory, "b.db"), "upgrade-b", {
+    storeOptions: { initialization: "resume", previousProfiles: [oldProfile] },
+  });
+  stores.push(a, b);
+  const cold = puts.length;
+  for (const store of [a, b]) {
+    const sync = new AutomaticReplicaSync(store, provider, 2, 60000, undefined, origin);
+    syncs.push(sync);
+    if (store === b) await expect(sync.start()).rejects.toThrow("同步输入已保留");
+    else await sync.start();
+    await sync.stop();
+  }
+  expect(puts.slice(cold)).toEqual([]);
+  const forgotten = new AutomaticReplicaSync(a, provider, 3, 60000);
+  syncs.push(forgotten);
+  await expect(forgotten.start()).rejects.toThrow("REPLICA_DATA_SCOPE_MIGRATION_REQUIRED");
+  await forgotten.stop();
+  const next = new AutomaticReplicaSync(a, provider, 3, 60000, undefined, origin);
+  syncs.push(next);
+  await next.start();
+  await next.stop();
+  const unchanged = inventory();
+  const wrong = new AutomaticReplicaSync(a, provider, 3, 60000, undefined, {
+    ...origin,
+    schemaRevision: 2,
+  });
+  syncs.push(wrong);
+  await expect(wrong.start()).rejects.toThrow("REPLICA_DATA_SCOPE_CONFLICT");
+  await wrong.stop();
+  expect(inventory()).toEqual(unchanged);
 });
 
 it("离线唯一约束冲突持续报告并保留输入，后续独立事务仍通过增量游标接收", async () => {

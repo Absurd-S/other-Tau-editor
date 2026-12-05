@@ -1,6 +1,6 @@
-import { Buffer } from "./bytes";
+import { Buffer, decodeUtf8 } from "./bytes";
 import { createHash } from "./crypto";
-import { canonicalJson } from "@tau/db-schema/replication";
+import { canonicalJson, readObject } from "@tau/db-schema/replication";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
 import { publishReplicaCheckpoint } from "./checkpoint-transfer";
 import { replicaObjectExists } from "./objects";
@@ -28,15 +28,32 @@ export interface ReplicaEndpoint {
   readonly configuration: ReplicaConfiguration;
   readonly profile: ReplicationProfile;
   checkpointSource(): ReplicaCheckpointSource | Promise<ReplicaCheckpointSource>;
+  publicationCheckpointSource?(): ReplicaCheckpointSource | Promise<ReplicaCheckpointSource>;
   frames(): readonly Uint8Array[] | Promise<readonly Uint8Array[]>;
   framesPage?(after?: string): Promise<ReplicaFramePage>;
   flushPublications?(): PublicationFlushResult | Promise<PublicationFlushResult>;
+  retryIncompatibleInputs?(): number | Promise<number>;
   knownEncodings(hashes: readonly string[]): readonly string[] | Promise<readonly string[]>;
   receive(bytes: Uint8Array): Promise<"known" | "incompatible" | "invalid">;
   reconcile(): void | Promise<void>;
   refreshProjections?(): void | Promise<void>;
   backlog(): ReplicaBacklog | Promise<ReplicaBacklog>;
   onCommitted(listener: (change: ReplicaCommitted) => void): () => void;
+}
+export interface ReplicaDataScope {
+  readonly schemaRevision: number;
+  readonly profile: string;
+}
+function readDataScope(input: unknown): ReplicaDataScope {
+  const value = readObject(input);
+  if (
+    !Number.isSafeInteger(value.schemaRevision) ||
+    Number(value.schemaRevision) < 1 ||
+    typeof value.profile !== "string" ||
+    !/^[0-9a-f]{64}$/.test(value.profile)
+  )
+    throw new Error("REPLICA_DATA_SCOPE_INVALID: 原数据命名空间无效，原材料保留");
+  return { schemaRevision: Number(value.schemaRevision), profile: value.profile };
 }
 export type ReplicationStatus = {
   readonly phase: "stopped" | "idle" | "syncing" | "waiting" | "error";
@@ -56,6 +73,7 @@ export function libraryObjectRoot(source: string, epoch: string): string {
 export class AutomaticReplicaSync {
   readonly libraryRoot: string;
   readonly dataRoot: string;
+  readonly dataScope: ReplicaDataScope;
   #status: ReplicationStatus = { phase: "stopped" };
   #running = false;
   #projectionDay: string | undefined;
@@ -79,7 +97,8 @@ export class AutomaticReplicaSync {
     readonly pollMilliseconds = 1000,
     private readonly syncResources?: (
       check: () => void
-    ) => Promise<NonNullable<ReplicationStatus["resources"]>>
+    ) => Promise<NonNullable<ReplicationStatus["resources"]>>,
+    dataScope?: ReplicaDataScope
   ) {
     if (!Number.isSafeInteger(schemaRevision) || schemaRevision < 1)
       throw new Error("复制 schema 代次无效");
@@ -87,7 +106,14 @@ export class AutomaticReplicaSync {
       endpoint.configuration.source,
       endpoint.configuration.epoch
     );
-    this.dataRoot = `${this.libraryRoot}data/${schemaRevision}/${endpoint.profile.hash}/`;
+    this.dataScope = readDataScope(dataScope ?? { schemaRevision, profile: endpoint.profile.hash });
+    if (
+      this.dataScope.schemaRevision > schemaRevision ||
+      (this.dataScope.schemaRevision === schemaRevision &&
+        this.dataScope.profile !== endpoint.profile.hash)
+    )
+      throw new Error("REPLICA_DATA_SCOPE_INVALID: 原数据命名空间不能超出当前结构代次");
+    this.dataRoot = `${this.libraryRoot}data/${this.dataScope.schemaRevision}/${this.dataScope.profile}/`;
   }
   get status(): ReplicationStatus {
     return this.#status;
@@ -220,31 +246,65 @@ export class AutomaticReplicaSync {
     this.#waitingForPreparation = Boolean(preparation?.pending);
     const descriptors = await this.names(`${this.libraryRoot}schema/`);
     for (const name of descriptors) {
-      const suffix = name.slice(`${this.libraryRoot}schema/`.length).split("/");
-      const revision = Number(suffix[0]),
-        hash = suffix[1]?.replace(/\.json$/, "");
+      if (!name.startsWith(`${this.libraryRoot}schema/`))
+        throw new Error("同步schema描述越出资料库范围");
+      const suffix = /^([1-9][0-9]*)\/([0-9a-f]{64})\.json$/.exec(
+        name.slice(`${this.libraryRoot}schema/`.length)
+      );
+      const revision = Number(suffix?.[1]),
+        hash = suffix?.[2];
       if (!Number.isSafeInteger(revision) || !hash) throw new Error("同步 schema 描述无效");
       if (revision > this.schemaRevision) throw new Error("其他设备使用更新的数据库，请先升级软件");
       if (revision === this.schemaRevision && hash !== this.endpoint.profile.hash)
         throw new Error("数据库结构指纹不同，原修改已保留，请升级到兼容软件");
+      if (
+        revision < this.schemaRevision &&
+        hash === this.endpoint.profile.hash &&
+        this.dataScope.schemaRevision === this.schemaRevision
+      )
+        throw new Error(
+          "REPLICA_DATA_SCOPE_MIGRATION_REQUIRED: 已有原数据命名空间，必须沿原登记续接"
+        );
     }
+    const checkpoint = !this.#checkpointUploaded
+      ? await (this.endpoint.publicationCheckpointSource?.() ?? this.endpoint.checkpointSource())
+      : undefined;
+    if (
+      checkpoint &&
+      (checkpoint.header.source !== this.endpoint.configuration.source ||
+        checkpoint.header.epoch !== this.endpoint.configuration.epoch ||
+        checkpoint.header.profile !== this.dataScope.profile)
+    )
+      throw new Error(
+        "REPLICA_DATA_SCOPE_MIGRATION_REQUIRED: 检查点与原数据命名空间不符，原队列保留"
+      );
     const descriptor = Buffer.from(
       canonicalJson({
         protocol: 1,
         schemaRevision: this.schemaRevision,
         profile: this.endpoint.profile.hash,
+        ...(this.dataScope.schemaRevision !== this.schemaRevision ||
+        this.dataScope.profile !== this.endpoint.profile.hash
+          ? { dataScope: this.dataScope }
+          : {}),
       })
     );
-    await this.provider.putImmutable(
-      `${this.libraryRoot}schema/${this.schemaRevision}/${this.endpoint.profile.hash}.json`,
-      descriptor
-    );
+    const name = `${this.libraryRoot}schema/${this.schemaRevision}/${this.endpoint.profile.hash}.json`;
+    if (!descriptors.includes(name)) await this.provider.putImmutable(name, descriptor);
+    const saved = await this.provider.get(name);
+    if (!saved || saved.length > 64 * 1024) throw new Error("同步schema描述缺失或超过读取预算");
+    const material = readObject(JSON.parse(decodeUtf8(saved)));
+    if (
+      material.protocol !== 1 ||
+      material.schemaRevision !== this.schemaRevision ||
+      material.profile !== this.endpoint.profile.hash ||
+      canonicalJson(readDataScope(material.dataScope ?? material)) !== canonicalJson(this.dataScope)
+    )
+      throw new Error("REPLICA_DATA_SCOPE_CONFLICT: 远端原数据命名空间不同，原队列保留");
+    const recovered = await this.endpoint.retryIncompatibleInputs?.();
     if (!this.#checkpointUploaded) {
-      await publishReplicaCheckpoint(
-        this.provider,
-        this.dataRoot,
-        await this.endpoint.checkpointSource()
-      );
+      if (!checkpoint) throw new Error("检查点发布依据缺失");
+      await publishReplicaCheckpoint(this.provider, this.dataRoot, checkpoint);
       this.#checkpointUploaded = true;
     }
     const eventsRoot = `${this.dataRoot}events/`;
@@ -255,10 +315,17 @@ export class AutomaticReplicaSync {
         : { frames: await this.endpoint.frames(), cursor: "fallback", hasMore: false };
       if (page.hasMore && (!page.frames.length || page.cursor === this.#frameCursor))
         throw new Error("复制发件分页没有前进");
-      for (let offset = 0; offset < page.frames.length; offset += 4) {
-        const results = await Promise.allSettled(
-          page.frames.slice(offset, offset + 4).map(async frame => {
+      const frames = [
+        ...new Map(
+          page.frames.map(frame => {
             const name = `${eventsRoot}${bytesHash(frame)}.bin`;
+            return [name, { name, frame }] as const;
+          })
+        ).values(),
+      ];
+      for (let offset = 0; offset < frames.length; offset += 4) {
+        const results = await Promise.allSettled(
+          frames.slice(offset, offset + 4).map(async ({ name, frame }) => {
             if (!this.#published.has(name)) {
               if (!(await replicaObjectExists(this.provider, name)))
                 await this.provider.putImmutable(name, frame);
@@ -301,6 +368,10 @@ export class AutomaticReplicaSync {
       });
     }
     this.#backlog = await this.endpoint.backlog();
+    if (this.#backlog.incompatible && !this.#backlog.invalid && recovered) {
+      this.#dirty = true;
+      return;
+    }
     if (this.#backlog.invalid || this.#backlog.incompatible)
       throw new Error("同步输入已保留但不能应用，请检查损坏数据或升级到兼容软件");
     if (this.#backlog.conflict)

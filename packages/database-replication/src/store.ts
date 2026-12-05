@@ -176,6 +176,7 @@ export class ReplicaStore {
   readonly #history: ReplicaProfileHistory;
   #materializedProfile: string;
   #baselineIdentity: { profile: string; id: string } | undefined;
+  #incompatibleAfter = "0";
   private constructor(
     readonly driver: ReplicaDriver,
     readonly profile: ReplicationProfile,
@@ -600,6 +601,19 @@ export class ReplicaStore {
   checkpointSource(): ReplicaCheckpointSource {
     const header = this.#history.checkpoint(this.state().checkpoint),
       rows = this.rowStorage;
+    return {
+      header,
+      rowCount: rows.baselineCount(),
+      pages: (async function* () {
+        yield* rows.baselinePages();
+      })(),
+    };
+  }
+  publicationCheckpointSource(): ReplicaCheckpointSource {
+    const bytes = this.state().checkpoint;
+    const profile = this.#history.frameProfile(bytes);
+    const header = decodeReplicaCheckpoint(bytes, profile);
+    const rows = new ReplicaRows(this.driver.db, profile);
     return {
       header,
       rowCount: rows.baselineCount(),
@@ -1036,6 +1050,12 @@ export class ReplicaStore {
           )
           .run(encoding, payload, event?.id ?? null, status, detail);
         if (status !== "known" || !event) {
+          if (status !== "known")
+            this.driver.db
+              .prepare(
+                "UPDATE replica_inbox SET status=?,detail=? WHERE encoding_id=? AND status IN('invalid','incompatible') AND (status IS NOT ? OR detail IS NOT ?)"
+              )
+              .run(status, detail, encoding, status, detail);
           if (owned) verifiedStamp = this.driver.stamp();
           return;
         }
@@ -1060,7 +1080,7 @@ export class ReplicaStore {
         }
         this.driver.db
           .prepare(
-            "UPDATE replica_inbox SET event_id=?,status=CASE WHEN status='invalid' THEN 'known' ELSE status END,detail=NULL WHERE encoding_id=? AND (event_id IS NOT ? OR status='invalid' OR detail IS NOT NULL)"
+            "UPDATE replica_inbox SET event_id=?,status=CASE WHEN status IN('invalid','incompatible') THEN 'known' ELSE status END,detail=NULL WHERE encoding_id=? AND (event_id IS NOT ? OR status IN('invalid','incompatible') OR detail IS NOT NULL)"
           )
           .run(event.id, encoding, event.id);
         const previous = this.driver.db
@@ -1099,6 +1119,38 @@ export class ReplicaStore {
       .immediate();
     if (verifiedStamp) this.#verifiedFactsStamp = verifiedStamp;
     return status;
+  }
+  async retryIncompatibleInputs(): Promise<number> {
+    if (this.driver.db.inTransaction) throw new Error("旧收件接纳不能嵌套业务事务");
+    const headers = this.driver.db
+      .prepare(
+        "SELECT CAST(rowid AS TEXT) AS position,length(payload) AS bytes FROM replica_inbox WHERE status='incompatible' AND rowid>? ORDER BY rowid LIMIT 64"
+      )
+      .all(BigInt(this.#incompatibleAfter)) as { position: string; bytes: bigint }[];
+    if (!headers.length) {
+      this.#incompatibleAfter = "0";
+      return 0;
+    }
+    let consumed = 0,
+      recovered = 0;
+    for (const header of headers) {
+      const length = Number(header.bytes);
+      if (length <= this.limits.maxBytes) {
+        if (consumed && consumed + length > this.limits.maxBytes) return recovered;
+        const bytes = this.driver.db
+          .prepare(
+            "SELECT payload FROM replica_inbox WHERE rowid=? AND status='incompatible' AND length(payload)<=?"
+          )
+          .pluck()
+          .get(BigInt(header.position), this.limits.maxBytes) as Buffer | undefined;
+        if (bytes) {
+          if ((await this.receive(bytes)) === "known") recovered++;
+          consumed += bytes.length;
+        }
+      }
+      this.#incompatibleAfter = header.position;
+    }
+    return recovered;
   }
   prepare(): PreparedReplicaPlan {
     try {
