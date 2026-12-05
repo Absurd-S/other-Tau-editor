@@ -145,6 +145,8 @@ import { adoptPiSessionCatalog } from "../../main/modules/pi-session-adoption";
 import PdfTable from "../../main/modules/tables/pdf";
 import TodoGroupTable from "../../main/modules/tables/todo-group";
 import TodoItemTable from "../../main/modules/tables/todo-item";
+import FlashcardTable from "../../main/modules/tables/flashcard";
+import { prepareFlashcardQuestion } from "./flashcard-fixture";
 import pdfIndexDBManager from "../../main/modules/pdf-index-db";
 import { projectSessionLog } from "@tau/database-replication/main/session-log";
 import type { DatabaseReplicaNotice } from "../../../shared/database-reads";
@@ -1462,8 +1464,26 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       if (!group) throw new Error("group creation failed");
       return TodoItemTable.createItem(managed, { groupId: group.id, title: "组合任务" });
     })();
+    const deck = managed.transaction(() =>
+      FlashcardTable.createDeck(managed, { name: "组合测验" })
+    )();
+    await FlashcardTable.getListenEvents()["flashcard:import-quiz"](managed, {
+      targetDeck: { kind: "existing", deckId: deck.id },
+      cards: [
+        {
+          type: "qa",
+          ...(await prepareFlashcardQuestion("实际导入题干")),
+          data: { sourceQuizItemId: 7001, answer: "实际答案" },
+        },
+      ],
+    });
     await left.start("complete-source.db");
     await right.start("complete-target.db");
+    const receivedDeck = FlashcardTable.listDecks(received).find(item => item.name === "组合测验");
+    if (!receivedDeck) throw new Error("imported deck absent");
+    const imported = FlashcardTable.listFlashcards(received, { deckId: receivedDeck.id });
+    expect(imported.map(card => card.data.answer)).toEqual(["实际答案"]);
+    expect(JSON.stringify(imported[0].prompt)).toContain("实际导入题干");
     const remote = received
       .prepare("SELECT id FROM todo_item WHERE title=?")
       .pluck()

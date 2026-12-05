@@ -8,6 +8,7 @@
 import { useContext, useEffect, useRef } from "react";
 import { create } from "zustand";
 import { PageViewportContext } from "@/page/viewport";
+import { queryClient } from "@/queryClient";
 import { getChatDatabase } from "./chatDatabase";
 import {
   bindDatabaseCommands,
@@ -80,6 +81,8 @@ export interface ActivePageChatContext {
   } | null;
   /** 当前文档内精准跳转（命中同 PDF 时页内跳页闪烁，返回 true 表示已消费） */
   onNavigatePdfCitation?: (target: PdfCitationTarget) => boolean;
+  /** 当前文档内按标注 ID 精准跳转闪烁（白板摘录卡回跳左侧 PDF 时使用） */
+  onNavigatePdfAnnotation?: (annotationId: number) => boolean;
   /** 音视频内精准跳转 */
   onSeekMediaTime?: (seconds: number) => boolean;
 }
@@ -287,7 +290,7 @@ export function preparePageChatSubmission(
     if (pending) clearPendingChatQuote(state.pendingQuoteSeq);
   };
   let accepted = false;
-  return {
+  const submission: ChatSubmission = {
     content: pending ? applyPendingChatQuote(content, pending) : content,
     restoreContent: content,
     turnContext: source?.buildTurnContext(options) ?? null,
@@ -312,11 +315,24 @@ export function preparePageChatSubmission(
           dst: { kind: "chat-session", id: chat.id },
           relation: "discussed_in",
         })
-        .then(() =>
+        .then(() => {
+          if (source.lineageNode.kind === "pdf") {
+            void queryClient.invalidateQueries({
+              queryKey: ["pdf-related", source.databaseName, source.lineageNode.id],
+            });
+          }
           useActivePageChatContextStore.setState(current => ({
             lineageRevision: current.lineageRevision + 1,
-          }))
-        );
+          }));
+        });
     },
   };
+  submission.edit = editedContent => ({
+    ...submission,
+    content: editedContent,
+    restoreContent: editedContent,
+    // 引用已经在可编辑内容里，失败时随草稿恢复，不能再挂回外部引用。
+    onRejected: undefined,
+  });
+  return submission;
 }

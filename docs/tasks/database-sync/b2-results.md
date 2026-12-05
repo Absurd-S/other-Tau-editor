@@ -2882,3 +2882,11 @@ iOS模拟器Release与真机App Store分发Release均完成本地归档。真机
 两份授权schema24样本均以mode=ro／immutable只读独立盘点：116张非sqlite内部表，分别622013与622094行，integrity_check均为ok、foreign_key_check均为空，前后完整文件SHA256保持。结构完整不代表业务引用完整，四项已知坏材料仍保留。另冻结完整样本目录中除source.db外872份文件、1305044626字节的逐文件摘要作为后续目标原字节对账基准；其中包含样本清单材料，不能把该文件数称为已同步资源数。尚未完成目标对比。
 
 证据在忽略目录output/replica-business/final-native-_、final-mobile-_、final-complete-host-_及final-real-library-_.json。schema46／148表／153索引、pending4与关闭的总门禁保持；完整普通入口的真实全库混合／历史／引用／资源对账、真实旧复制队列样本与真机平台仍未完成。
+
+## 原生构建后整合master新增业务入口
+
+在原生构建检查点3230191b9后，固定整合本地master 0f364e30b（83b4f2b8c／68f0726b3／0f364e30b三个提交）。六处冲突保留PDF托管读取与批注准备、统一AssistDock的上下文／队列草稿语义及卸载保护，新增阅读摘录与白板消费者随主线接纳；未触碰主仓库工作区。新增flashcard:import-quiz沿共同题目准备逐项处理，保持锁外资源准备及原整批immediate事务／提交后通知，不绕过已有内联正文与捕获约束。完整声明宿主用已具契约的题面调用真实批量入口并跨端读取题干与答案，Node验收不冒充Electron隐藏窗口对未准备题面的实际转换。新增来源去重标记sourceQuizItemId仍需独立核验两端本地编号不同的场景，不预先声称其跨端幂等已完成。
+
+冲突相关与新增消费者行为共78项通过，登记／升级／配对14项通过、4项既有门控未启动；两端类型、两端Vite生产构建、桌面四入口与网站文档检查通过。官方使用文档资源沿合并后的源文件重生成。原生APK／IPA与签名Mac应用对应3230191b9之前本批打包代码的快照；本次没有重做整套原生发行，不能把合并后Vite验证称作该新HEAD的原生安装包验收。
+
+Mac常规双架构公证曾因Apple的S3上传abortedUpload而两轮失败，严格门禁没有生成新DMG／ZIP／更新清单。保留既有签名应用，用Apple CLI的no-s3-acceleration选项直接提交：arm64已Accepted、staple与validate通过；x64首轮工具以SIGBUS异常退出，复用相同压缩字节重试尚在进行，不重复编译。完整原生运行检查已通过，公证／发行材料仍与完整业务验收分开记账。证据为final-next-master-*与final-notary-direct；pending4及关闭的总门禁保持。

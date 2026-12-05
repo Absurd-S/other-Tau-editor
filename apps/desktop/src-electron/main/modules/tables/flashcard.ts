@@ -25,6 +25,8 @@ import {
   FlashcardQueueRequest,
   FlashcardReviewRating,
   FlashcardReviewStats,
+  ImportQuizFlashcardsInput,
+  ImportQuizFlashcardsResult,
 } from "@/types";
 import ContentTable from "./content";
 import {
@@ -116,6 +118,18 @@ class FlashcardTable {
         ) => {
           const prepared = await prepareReplicaQuestionInput(db, "flashcards", input);
           return db.transaction(() => this.updateFlashcard(db, prepared, ctx))();
+        }
+      ),
+      "flashcard:import-quiz": asynchronousDatabaseCommand(
+        async (
+          db: Database.Database,
+          input: ImportQuizFlashcardsInput,
+          ctx: CommandContext = fallbackCommandContext
+        ) => {
+          const cards: ImportQuizFlashcardsInput["cards"] = [];
+          for (const card of input.cards)
+            cards.push(await prepareReplicaQuestionInput(db, "flashcards", card));
+          return this.importQuizFlashcards(db, { ...input, cards }, ctx);
         }
       ),
       "flashcard:delete-card": this.deleteFlashcard.bind(this),
@@ -666,6 +680,69 @@ class FlashcardTable {
       rows.map(row => row.id)
     );
     return rows.map(row => this.mapCardRow(row, referenceMap[row.id] ?? []));
+  }
+
+  static importQuizFlashcards(
+    db: Database.Database,
+    payload: ImportQuizFlashcardsInput,
+    ctx: CommandContext = fallbackCommandContext
+  ): ImportQuizFlashcardsResult {
+    const result = db
+      .transaction(() => {
+        if (payload.cards.length === 0) throw new Error("没有可导入的测验题");
+        // 批量操作提交后再广播，回滚不能留下虚假的成功通知。
+        const quiet: CommandContext = {
+          broadcastOthers: () => undefined,
+          broadcastAll: () => undefined,
+        };
+        let deck: FlashcardDeck | null;
+        let createdDeck = false;
+        if (payload.targetDeck.kind === "existing") {
+          deck = this.getDeck(db, payload.targetDeck.deckId);
+        } else {
+          const name = payload.targetDeck.name.trim();
+          if (!name) throw new Error("牌组名称不能为空");
+          const matched = this.listDecks(db).find(
+            d => d.name.trim().toLowerCase() === name.toLowerCase()
+          );
+          deck = matched ?? this.createDeck(db, { name }, quiet);
+          createdDeck = !matched;
+        }
+        if (!deck) throw new Error("目标牌组不存在，请重新选择");
+
+        const rows = db.prepare("SELECT data FROM flashcards WHERE deck_id = ?").all(deck.id) as {
+          data: string;
+        }[];
+        const imported = new Set(
+          rows.flatMap(row => {
+            const data = this.parseJSON<Flashcard["data"]>(row.data, {});
+            return typeof data.sourceQuizItemId === "number" ? [data.sourceQuizItemId] : [];
+          })
+        );
+        const importedIds: number[] = [];
+        let skippedCount = 0;
+        for (const card of payload.cards) {
+          const id = card.data?.sourceQuizItemId;
+          if (!Number.isSafeInteger(id) || id === undefined || id <= 0) {
+            throw new Error("测验题来源 ID 无效");
+          }
+          if (imported.has(id)) {
+            skippedCount += 1;
+            continue;
+          }
+          this.createFlashcard(db, { ...card, deckId: deck.id, references: [] }, quiet);
+          imported.add(id);
+          importedIds.push(id);
+        }
+        const updatedDeck = this.getDeck(db, deck.id);
+        if (!updatedDeck) throw new Error("目标牌组不存在，请重新选择");
+        return { deck: updatedDeck, createdDeck, importedIds, skippedCount };
+      })
+      .immediate();
+    if (result.createdDeck || result.importedIds.length > 0) {
+      ctx.broadcastAll("flashcards:changed", { databaseName: basename(db.name) });
+    }
+    return result;
   }
 
   static getFlashcard(db: Database.Database, cardId: number): Flashcard | null {
