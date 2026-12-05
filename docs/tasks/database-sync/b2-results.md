@@ -3048,3 +3048,11 @@ master新增的来源去重原先读取data.sourceQuizItemId。同一真实业�
 移动现有资源／个人历史9项通过，新增事故契约锁定原件不变及错误摘要／身份／换绑拒绝。桌面资源／准入9项通过，含真实Rust安装前隔离与事务失败重试。首轮两处失败为既有夹具与当前已确认规则漂移：旧路径案例在首次基线前预置未准备正文，现从正常空基线及已准备正文起步，再按原管道加入旧日志；零持有案例仍期待清空历史，现核验原历史原字节不变、卡片不复活与持有归零，晚加入端同样保全。原未知附件预览／禁止恢复、分页／重开／发布等待、退役标记、故障与原件断言保留；未降低验收范围。
 
 共同包及两端类型、两端Vite生产编译、桌面四入口启动通过；本轮没有Rust／schema改动，不重复发行签名。生产计算探针初版将SQLite INTEGER当作普通JS数传给严格SQL端口，被拒绝；修正为真实整数读取后220份全部通过，生产整数校验没有放宽。证据在output/replica-business/schema47-appshell的independent-all-original-history-replay.json、original-history-production-compat.json，以及shared-producer的real-history-*／legacy-history-*日志。原历史没有托管资源持有；HTTP类逻辑引用保留，不能据此宣称缺失历史附件原字节已补证，也不等同真实全库正向同步或全部历史版本／策略材料验收。pending4与关闭的总门禁保持。
+
+## 最终关口整合本地master九项变更
+
+最终工程关口先完成dfc219ab9的schema build／check／prepare及仓库标准check:rust：148表／154索引，675项原生通过、18项既有环境门控未运行，格式和Clippy按仓库口径通过。随后fetch确认origin/master无缺失；另核对本地master发现九项新提交，固定d6a9d1542在当前worktree整合，无冲突，主checkout不动。保留master的搜索筛选、移动插件详情／错误页及旧WebView AbortSignal.any兼容、Mermaid卸载处理、损坏插件启用配置保全，以及结束共享后的正确页面退场；同步捕获、插件声明边界、旧历史兼容及关闭的门禁保持。
+
+移动共享／旧WebView／会话／IPC61项、桌面插件宿主8项、插件本机状态9项和Mermaid预览3项共81项通过；两端、编辑器及插件类型和两端Vite编译通过，桌面四入口复验结果随最终检查归档。本次master没有Rust或schema变更，不为界面合并机械重跑已通过675项原生矩阵。结果在output/replica-business/final-master-d6a9d1542；最终交付构建继续以整合后的代码为准。
+
+此前Android构建失败于Opus CMake未取得ANDROID_NDK_HOME、误用macOS参数。已有构建手册明确要求NDK_HOME／ANDROID_NDK_HOME／ANDROID_NDK_ROOT同指NDK，后续按该配置重试，不改业务或放宽检查，失败产物不算通过。既有arm64公证任务1639b91d-06b8-44fc-a14f-b4bb6a39fabc只读查询仍为In Progress，未重新提交；本机快速包继续跳过正式公证。真实全库与统一外部缺口、pending4及总门禁保持。
