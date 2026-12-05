@@ -253,32 +253,48 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
         { type: "paragraph", children: [{ type: "formatted", text }] },
       ],
     });
-    const cold = await invoke<import("@/types/content").IContent>(
+    let cold = await invoke<import("@/types/content").IContent>(
       a.page,
       "content:get-by-id",
       cardA.contentId
     );
-    if (!cold.revision) throw new Error("冷写正文缺少修订");
-    const coldContent = structuredClone(cold.content),
-      coldImage = coldContent.find(node => node.type === "image"),
-      coldParagraph = coldContent.find(node => node.type === "paragraph");
-    if (
-      !coldImage ||
-      coldImage.type !== "image" ||
-      !coldParagraph ||
-      coldParagraph.type !== "paragraph"
-    )
-      throw new Error("冷写正文节点缺失");
     writeFileSync(file, Buffer.concat([png, Buffer.from("cold-file-overwrite")]));
-    coldImage.url = file;
-    const coldLeaf = coldParagraph.children[0];
-    if (!coldLeaf || !("text" in coldLeaf)) throw new Error("冷写段落缺失");
-    coldLeaf.text += "[关闭正文写入]";
-    await invoke(a.page, "content:update", cardA.contentId, {
-      content: coldContent,
-      contracts: cold.contracts,
-      expectedRevision: cold.revision,
-    });
+    let coldWriteRetries = 0;
+    for (;;) {
+      if (!cold.revision) throw new Error("冷写正文缺少修订");
+      const coldContent = structuredClone(cold.content),
+        coldImage = coldContent.find(node => node.type === "image"),
+        coldParagraph = coldContent.find(node => node.type === "paragraph");
+      if (
+        !coldImage ||
+        coldImage.type !== "image" ||
+        !coldParagraph ||
+        coldParagraph.type !== "paragraph"
+      )
+        throw new Error("冷写正文节点缺失");
+      coldImage.url = file;
+      const coldLeaf = coldParagraph.children[0];
+      if (!coldLeaf || !("text" in coldLeaf)) throw new Error("冷写段落缺失");
+      coldLeaf.text += "[关闭正文写入]";
+      try {
+        await invoke(a.page, "content:update", cardA.contentId, {
+          content: coldContent,
+          contracts: cold.contracts,
+          expectedRevision: cold.revision,
+        });
+        break;
+      } catch (error) {
+        if (!String(error).includes("CONTENT_VERSION_CONFLICT") || coldWriteRetries >= 2)
+          throw error;
+        cold = await invoke<import("@/types/content").IContent>(
+          a.page,
+          "content:get-by-id",
+          cardA.contentId
+        );
+        expect(JSON.stringify(cold.content)).not.toContain("[关闭正文写入]");
+        coldWriteRetries++;
+      }
+    }
     const aEditor = await openCard(a.page, text),
       bEditor = await openCard(b.page, text);
     await expect(bEditor).toContainText("[关闭正文写入]", { timeout: 30000 });
@@ -312,7 +328,7 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
       reference = collectNodeDocumentResources(doc)[0] ?? "";
       expect(reference).toMatch(/^tau-resource:/);
       const image = readNodeDocument(doc).content.find(node => node.type === "image");
-      if (!image?.collabId) throw new Error("图片节点缺失");
+      if (typeof image?.collabId !== "string") throw new Error("图片节点缺失");
       const second = join(folders[0], "home/.editor/resources/第二图.png");
       writeFileSync(second, Buffer.concat([png, Buffer.from("second-resource")]));
       const vector = Y.encodeStateVector(doc);
@@ -443,10 +459,82 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
           node === document.querySelector('[data-slate-editor="true"][contenteditable="true"]')
       )
     ).toBe(true);
+    let mixedBusiness:
+      | { taskTitle: string; boardTitle: string; localInput: string; receiverConnection: string }
+      | undefined;
+    if (process.env.TAU_REPLICA_FULL_APPLICATION === "1") {
+      const taskTitle = `正文共库待办-${randomUUID()}`;
+      const boardTitle = `正文共库白板-${randomUUID()}`;
+      const localInput = "-跨业务本机输入";
+      const connection = await invoke<{ connectionId: string }>(
+        b.page,
+        "create-or-connect-database",
+        "data.db",
+        false,
+        "normal"
+      );
+      await bEditor.click();
+      await b.page.keyboard.press(documentEnd);
+      await b.page.keyboard.insertText(localInput);
+      const selection = await b.page.evaluate(() => ({
+        anchor: window.getSelection()?.anchorOffset,
+        focus: window.getSelection()?.focusOffset,
+      }));
+      await invoke(a.page, "todo:create-group", { title: `${taskTitle}-分组` });
+      await openTodos(a.page);
+      const form = a.page.getByPlaceholder(/^(添加任务|新增待辦|Add a task)/);
+      await form.fill(taskTitle);
+      await form.press("Enter");
+      await expect
+        .poll(async () =>
+          (
+            await invoke<{ title: string }[]>(b.page, "todo:list-items-by-type", { type: "all" })
+          ).some(task => task.title === taskTitle)
+        )
+        .toBe(true);
+      await a.page.getByRole("button", { name: "白板", exact: true }).first().click();
+      await a.page.getByRole("button", { name: "新建白板", exact: true }).first().click();
+      const dialog = a.page.getByRole("dialog", { name: "新建白板", exact: true });
+      await dialog.getByRole("textbox", { name: "标题", exact: true }).fill(boardTitle);
+      await dialog.getByRole("button", { name: "创建并打开", exact: true }).click();
+      await expect(dialog).toHaveAttribute("data-state", "closed", { timeout: 30000 });
+      await expect
+        .poll(async () =>
+          (await invoke<{ title: string }[]>(b.page, "get-all-white-boards")).some(
+            board => board.title === boardTitle
+          )
+        )
+        .toBe(true);
+      await expect(bEditor).toContainText(localInput);
+      expect(
+        await original?.evaluate(
+          element =>
+            element ===
+              document.querySelector('[data-slate-editor="true"][contenteditable="true"]') &&
+            element.contains(document.activeElement)
+        )
+      ).toBe(true);
+      expect(
+        await b.page.evaluate(() => ({
+          anchor: window.getSelection()?.anchorOffset,
+          focus: window.getSelection()?.focusOffset,
+        }))
+      ).toEqual(selection);
+      expect(
+        await invoke(b.page, "create-or-connect-database", "data.db", false, "normal")
+      ).toMatchObject({ connectionId: connection.connectionId });
+      mixedBusiness = {
+        taskTitle,
+        boardTitle,
+        localInput,
+        receiverConnection: connection.connectionId,
+      };
+    }
     await b.application.close();
     applications.splice(applications.indexOf(b.application), 1);
     const reopened = await launch(folders[1], relay.url, false, tables),
       editor = await openCard(reopened.page, text);
+    if (mixedBusiness) await expect(editor).toContainText(mixedBusiness.localInput);
     await expect(editor).toContainText("-恢复后继续输入");
     await expect
       .poll(
@@ -471,12 +559,14 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
           historicalImageReadable: true,
           historicalRestore: true,
           coldWriteBeforeOpen: true,
+          coldWriteRetries,
           noUnresolvedNewHistory: true,
           automaticResourcePreparation: true,
           editorPreserved: true,
           resourceReplacementReplicated: true,
           reopened: true,
           reference: finalReference,
+          mixedBusiness,
           scope: a.validationTables,
           fullObjectiveComplete: false,
         },
