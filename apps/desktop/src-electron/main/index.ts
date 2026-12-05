@@ -562,11 +562,6 @@ function getWindowTypeFromArgs(args: string[]): string | null {
 
 // 根据窗口类型打开相应的窗口
 function handleWindowType(windowType: string) {
-  if (!windowsReady) {
-    log.warn("窗口模块未初始化");
-    return;
-  }
-
   switch (windowType) {
     case "main":
       log.info("打开主窗口");

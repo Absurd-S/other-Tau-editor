@@ -19,7 +19,8 @@
 3. 对初始化顺序故障，完整执行上一步三次，每次启动独立进程；保留日志与耗时。不要以失败后重开一次成功代替三次记录。
 4. 修改检查程序时执行 `node apps/desktop/scripts/verify-renderer-startup.mjs --fail-database`，必须报告数据库初始化失败并非零退出。正常检查不得携带此参数。
 5. 生成本地目录包后，执行 `node apps/desktop/scripts/verify-renderer-startup.mjs --app-root "<包内 app.asar 的绝对路径>"`，确认打包后的三个入口与 preload 通过。也可传入包含 `dist`、`dist-electron` 的独立产物目录。核对用于检查的工作区 Electron 版本与包内版本相同。
-6. 分别记录生产渲染检查、真实主进程与原生运行时、用户工作区及视觉验收的结果。ASAR 渲染检查不能代替后三项；目录包检查不上传更新源、不覆盖安装。
+6. 需要核验当前工作区的普通应用入口时，确认本机 24678 端口空闲，再执行 `node apps/desktop/scripts/verify-renderer-startup.mjs --application`。它先执行上述渲染检查，再启动实际主进程与 preload，使用独立 Tau 目录、Electron 配置及新建 SQLite 核验主窗口、普通数据库连接和工作区保存；不读取现有用户资料或模型凭据。不能与 `--app-root` 同用。
+7. 分别记录生产渲染检查、真实主进程与原生运行时、用户工作区及视觉验收的结果。隔离新库入口检查不能代替用户工作区与多端同步验收；ASAR 渲染检查不能代替实际主进程验证。目录包检查不上传更新源、不覆盖安装。
 
 ## 桌面 macOS
 
