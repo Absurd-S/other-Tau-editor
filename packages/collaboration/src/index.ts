@@ -53,6 +53,7 @@ export {
   isManagedResource,
   isVideoResource,
   imageMimeFromBytes,
+  resourceMimeFromBytes,
   collaborationAssetMime,
 } from "./resource-policy";
 

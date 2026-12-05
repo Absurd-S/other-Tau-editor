@@ -178,6 +178,31 @@ describe("localMedia", () => {
     }
   });
 
+  it("无扩展名托管缓存按M4A原文件头提供音频MIME并保全字节", async () => {
+    // 真机回归：同步已保全原M4A，WebView却无法播放没有MIME的.bin缓存Blob。
+    const bytes = Uint8Array.from([
+      0, 0, 0, 28, 102, 116, 121, 112, 77, 52, 65, 32, 0, 0, 2, 0, 77, 52, 65, 32, 105, 115, 111,
+      109, 105, 115, 111, 50, 0, 0, 0, 8,
+    ]);
+    const createObjectUrl = vi.fn<(blob: Blob) => string>(() => "blob:received-m4a");
+    Object.defineProperty(URL, "createObjectURL", { value: createObjectUrl, configurable: true });
+    mockReadResourceBytes.mockResolvedValueOnce(btoa(String.fromCharCode(...bytes)));
+    try {
+      await resolveLocalMediaSource("/app/data/.editor/replica-resources/m4a-original.bin");
+      const blob = createObjectUrl.mock.calls[0][0];
+      expect(blob.type).toBe("audio/mp4");
+      const content = await new Promise<ArrayBuffer>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as ArrayBuffer);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsArrayBuffer(blob);
+      });
+      expect(new Uint8Array(content)).toEqual(bytes);
+    } finally {
+      delete (URL as { createObjectURL?: unknown }).createObjectURL;
+    }
+  });
+
   it("绝对路径与裸相对路径应走 convertFileSrc", async () => {
     await expect(resolveLocalMediaSource("/storage/emulated/0/a.jpg")).resolves.toBe(
       "asset:///storage/emulated/0/a.jpg"

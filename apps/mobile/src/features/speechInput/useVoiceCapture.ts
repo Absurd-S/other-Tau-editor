@@ -63,6 +63,7 @@ export function useVoiceCapture(options: VoiceCaptureOptions) {
 
   const session = useDictationSession({
     service,
+    onSettled: () => setPreview(""),
     onPreview: setPreview,
     onCommit: text => {
       setPreview("");

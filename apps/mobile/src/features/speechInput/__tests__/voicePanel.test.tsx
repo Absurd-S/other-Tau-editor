@@ -26,6 +26,7 @@ vi.mock("../../../services/ai", () => ({
 
 import { VoicePanel } from "../VoicePanel";
 import { QUIET_STOP_MS, useVoiceDictation } from "../useVoiceDictation";
+import { getDictationPreview } from "../dictationPreview";
 import { HOLD_DELAY_MS } from "../useHoldGesture";
 import { setMobileSettingSnapshot } from "../../../services/mobileSettingsBridge";
 import type { SettingCompat } from "../../../types";
@@ -141,6 +142,25 @@ afterEach(() => {
 });
 
 describe("语音面板", () => {
+  it("系统取消识别后移除临时预览、保留原正文，下一段可以正常提交", async () => {
+    // 真机切后台会取消系统识别，曾只结束会话却留下无法确认或取消的灰字。
+    tap(mic());
+    await flush();
+    act(() => session.preview("同步测试"));
+    const preview = getDictationPreview(editor);
+    expect(`${preview?.stable}${preview?.tail}`).toBe("同步测试");
+    await act(async () => session.reject(new ASRError("cancelled", "系统识别已取消")));
+    expect(dictation.phase).toBe("idle");
+    expect(getDictationPreview(editor)).toBeNull();
+    expect(text()).toBe("下一步：");
+    tap(mic());
+    await flush();
+    tap(mic());
+    await flush();
+    expect(text()).toBe("下一步：拆成三个问答");
+    expect(getDictationPreview(editor)).toBeNull();
+  });
+
   it("按模型分配润色，失败可重试，切换原文后仍能整段撤回", async () => {
     vi.useRealTimers();
     enableRefinement();

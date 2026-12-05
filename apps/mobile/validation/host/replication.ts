@@ -22,6 +22,7 @@ import { pendingRecordings, recordingDocumentKey } from "@/services/recording";
 
 declare const __TAU_REPLICA_APPLICATION_URL__: string;
 declare const __TAU_REPLICA_APPLICATION_RECORDING__: boolean;
+declare const __TAU_REPLICA_APPLICATION_CAPTURE__: boolean;
 const phaseKey = "tau-replica-application-phase";
 const marker = "普通移动应用自动同步正文";
 const peerMarker = "普通移动应用配对回传正文与搜索更新";
@@ -55,6 +56,118 @@ function fill(element: HTMLInputElement | HTMLTextAreaElement, value: string) {
   if (!setter) throw new Error("输入框不支持原生赋值");
   setter.call(element, value);
   element.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+async function validateNativeInputs(
+  cardId: number,
+  report: (status: string, extra?: object) => Promise<unknown>
+) {
+  const { getRecordingState, finishEditorRecording } =
+    await import("@/features/cards/recording/recordingSession");
+  const press = async (selector: string) =>
+    (
+      await until(() => [...document.querySelectorAll<HTMLButtonElement>(selector)].find(visible))
+    ).click();
+  let hidden = false;
+  const visibility = () => {
+    if (document.visibilityState === "hidden") hidden = true;
+  };
+  document.addEventListener("visibilitychange", visibility);
+  try {
+    await click("编辑");
+    const before = await getCardDetail(cardId);
+    const recordingKey = "tau-replica-native-capture";
+    if (!localStorage.getItem(recordingKey)) {
+      const documentKey = recordingDocumentKey(await getContentDetail(before.contentId));
+      if (!documentKey || (await pendingRecordings(documentKey)).length)
+        throw new Error("真实录音前存在未确认材料，保留原件等待原找回流程");
+      await press('button[aria-label="插入"]');
+      await press('button[data-insert-kind="record"]');
+      await until(() => getRecordingState()?.phase === "recording");
+      hidden = false;
+      await report("native-recording-live", { recordingId: getRecordingState()?.id });
+      await until(
+        () =>
+          hidden &&
+          document.visibilityState === "visible" &&
+          (getRecordingState()?.elapsedMs ?? 0) >= 5000
+      );
+      await finishEditorRecording();
+      const saved = await getCardDetail(cardId);
+      const prior = new Set(before.content.filter(n => n.type === "audio").map(n => n.src));
+      const added = saved.content.find(n => n.type === "audio" && !prior.has(n.src));
+      if (added?.type !== "audio" || !added.src.startsWith("tau-resource:"))
+        throw new Error("真实麦克风录音没有经普通正文保存为托管资源");
+      localStorage.setItem(recordingKey, added.src);
+    }
+    const expectedAudio = (await getCardDetail(cardId)).content.filter(
+      n => n.type === "audio"
+    ).length;
+    const audio = await until(() => {
+      const elements = [...document.querySelectorAll<HTMLAudioElement>("audio")];
+      return elements.length >= expectedAudio && elements.every(a => a.readyState >= 1)
+        ? elements
+        : false;
+    });
+    const playback: Array<{ sha256: string; bytes: number; seconds: number; mime: string | null }> =
+      [];
+    for (const element of audio) {
+      const response = await fetch(element.currentSrc);
+      if (!response.ok) throw new Error("真实WebView无法回读录音播放字节");
+      const bytes = await response.arrayBuffer();
+      const size = bytes.byteLength;
+      const sha256 = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
+        .map(value => value.toString(16).padStart(2, "0"))
+        .join("");
+      const decoded = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(bytes);
+      if (!decoded.length || !(decoded.duration > 0)) throw new Error("真实WebView录音解码失败");
+      playback.push({
+        sha256,
+        bytes: size,
+        seconds: decoded.duration,
+        mime: response.headers.get("content-type"),
+      });
+    }
+    await report("native-recording-decoded", {
+      reference: localStorage.getItem(recordingKey),
+      playback,
+    });
+
+    if (!localStorage.getItem("tau-replica-native-dictation-cancel")) {
+      await press('button[aria-label="语音输入"]');
+      const mic = await until(() =>
+        document.querySelector<HTMLButtonElement>("[data-voice-panel] button[aria-pressed]")
+      );
+      mic.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1 }));
+      window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1 }));
+      const { speechWorkspaceT } = await import("@/features/speechInput/workspace.binding");
+      await until(
+        () =>
+          mic.getAttribute("aria-pressed") === "true" &&
+          !document
+            .querySelector("[data-voice-panel]")
+            ?.textContent?.includes(speechWorkspaceT("voice.connecting"))
+      );
+      await report("native-dictation-listening");
+      await until(() => document.querySelector("[data-dictation-preview]")?.textContent?.trim());
+      hidden = false;
+      const original = JSON.stringify((await getCardDetail(cardId)).content);
+      await report("native-dictation-preview");
+      await until(
+        () =>
+          hidden &&
+          document.visibilityState === "visible" &&
+          !document.querySelector("[data-dictation-preview]") &&
+          mic.getAttribute("aria-pressed") === "false"
+      );
+      if (JSON.stringify((await getCardDetail(cardId)).content) !== original)
+        throw new Error("后台取消的识别预览被误写入正文");
+      localStorage.setItem("tau-replica-native-dictation-cancel", "confirmed");
+    }
+    await report("native-inputs-passed");
+  } finally {
+    document.removeEventListener("visibilitychange", visibility);
+  }
 }
 
 /** 专用原生应用与健康新库；仅替换发布许可，保留全部声明和数据保护。 */
@@ -115,6 +228,18 @@ export async function validateReplicaApplication(
       navigator.push("contentDetail", { cardId: card.id });
       await until(() => document.body.textContent?.includes(marker) || false);
       checks.push("配对切库后普通后台自动恢复、实际正文页面");
+      const displayed = await getCardDetail(card.id);
+      const audioCount = displayed.content.filter(node => node.type === "audio").length;
+      if (audioCount) {
+        await until(() => {
+          const elements = [...document.querySelectorAll<HTMLAudioElement>("audio")];
+          return (
+            elements.length >= audioCount &&
+            elements.every(element => element.readyState >= 1 && Number.isFinite(element.duration))
+          );
+        });
+        checks.push("实际WebView播放器取得已同步音频的元数据");
+      }
       if (__TAU_REPLICA_APPLICATION_RECORDING__) {
         const detail = await getCardDetail(card.id);
         const documentKey = recordingDocumentKey(await getContentDetail(detail.contentId));
@@ -146,6 +271,7 @@ export async function validateReplicaApplication(
         sourceCardId: card.id,
         peerCardId: Number(localStorage.getItem(peerKey)),
       });
+      if (__TAU_REPLICA_APPLICATION_CAPTURE__) await validateNativeInputs(card.id, report);
       return;
     }
     if (role === "source") {

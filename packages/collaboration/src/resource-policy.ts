@@ -23,6 +23,12 @@ export function imageMimeFromBytes(bytes: Uint8Array): string | undefined {
   return undefined;
 }
 
+/** 托管缓存没有扩展名，展示时从原文件头补齐内容类型。 */
+export function resourceMimeFromBytes(bytes: Uint8Array): string | undefined {
+  if (String.fromCharCode(...bytes.subarray(4, 12)) === "ftypM4A ") return "audio/mp4";
+  return imageMimeFromBytes(bytes);
+}
+
 export function collaborationAssetMime(declared: string, header: Uint8Array): string {
   const mime = declared
     .split(";")[0]

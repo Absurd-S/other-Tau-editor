@@ -141,6 +141,12 @@ export function useVoiceDictation(options: VoiceDictationOptions) {
   const session = useDictationSession({
     service,
     refine,
+    onSettled: () => {
+      clearQuietTimers();
+      releaseTarget();
+      cancelArmedRef.current = false;
+      setCancelArmedState(false);
+    },
     onPreview: text => {
       previewTextRef.current = text;
       renderPreview();

@@ -18,6 +18,7 @@ import {
   articleDelete,
   getContentDetail,
   collabResource,
+  remoteResourceToLocal,
 } from "../tauri";
 import {
   setActiveDatabase,
@@ -50,6 +51,51 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.resetAllMocks();
   vi.useRealTimers();
+});
+
+it("通用媒体入口按原库解析同步资源，切库后不交付迟到路径，普通链接仍沿HTTP缓存", async () => {
+  // 真机回归：已完整接收的音频曾被通用编辑器资源入口送进只支持HTTP的下载器。
+  setActiveDatabase("media-library");
+  const reference = `tau-resource:${"a".repeat(64)}`;
+  const native = deferred();
+  const requests: unknown[] = [];
+  let delayed = false;
+  vi.mocked(invoke).mockImplementation((command, args) => {
+    if (command === "database_generation") return Promise.resolve("media-generation");
+    if (command === "library_resource") {
+      requests.push(args);
+      return delayed ? native.promise : Promise.resolve("/media/received.bin");
+    }
+    if (command === "remote_resource_to_local") {
+      if ((args as { url: string }).url.startsWith("tau-resource:"))
+        return Promise.reject(new Error("REMOTE_RESOURCE_UNSUPPORTED_SCHEME"));
+      return Promise.resolve("/media/http-cache.m4a");
+    }
+    throw new Error(`unexpected media boundary: ${command}`);
+  });
+  await expect(remoteResourceToLocal(reference)).resolves.toBe("/media/received.bin");
+  expect(requests).toEqual([
+    {
+      payload: {
+        scope: {
+          expectedDatabaseName: "media-library",
+          expectedGeneration: "media-generation",
+        },
+        action: "resolve",
+        reference,
+      },
+    },
+  ]);
+  await expect(remoteResourceToLocal("https://example.com/audio.m4a")).resolves.toBe(
+    "/media/http-cache.m4a"
+  );
+  delayed = true;
+  const pending = remoteResourceToLocal(reference);
+  await flush();
+  setActiveDatabase("other-library");
+  const rejected = expect(pending).rejects.toThrow("DATABASE_REPLACED");
+  native.resolve("/media/old-library.bin");
+  await rejected;
 });
 
 it("录音找回携带原资料库与正文身份，切库排空后不交付旧结果", async () => {

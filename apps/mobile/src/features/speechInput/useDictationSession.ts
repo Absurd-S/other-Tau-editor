@@ -26,6 +26,8 @@ export interface DictationSessionOptions {
   onCommit(text: string, willPolish: boolean): void;
   onPolished?(text: string, status: "refined" | "fallback"): void;
   onError(error: unknown): void;
+  /** 运行结束后释放临时预览与插入点；迟到的旧会话不触发。 */
+  onSettled?(): void;
 }
 
 export interface DictationSession {
@@ -74,6 +76,7 @@ export function useDictationSession(options: DictationSessionOptions): Dictation
     runRef.current = null;
     setPhase(next);
     setStartedAt(null);
+    optionsRef.current.onSettled?.();
   }, []);
 
   const fail = useCallback(

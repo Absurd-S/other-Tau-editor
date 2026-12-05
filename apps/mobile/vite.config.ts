@@ -29,6 +29,8 @@ export default defineConfig(async ({ mode }) => {
       ),
       __TAU_REPLICA_APPLICATION_RECORDING__:
         replicaApplication && process.env.TAU_REPLICA_APPLICATION_RECORDING === "1",
+      __TAU_REPLICA_APPLICATION_CAPTURE__:
+        replicaApplication && process.env.TAU_REPLICA_APPLICATION_CAPTURE === "1",
       __TAU_PLUGIN_VALIDATION_SUITE__: JSON.stringify(
         mode === "plugin-validation" ? (process.env.TAU_PLUGIN_VALIDATION_SUITE ?? "basic") : ""
       ),

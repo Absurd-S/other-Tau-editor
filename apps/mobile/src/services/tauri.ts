@@ -1346,6 +1346,7 @@ export function readResourceThumb(path: string) {
 }
 
 export function remoteResourceToLocal(url: string, fileName?: string) {
+  if (url.startsWith("tau-resource:")) return resolveLibraryResource(url);
   return trackedInvoke<string>("remote_resource_to_local", {
     url,
     fileName,

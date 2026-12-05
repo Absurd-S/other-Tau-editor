@@ -3,7 +3,7 @@ import { appDataDir } from "@tauri-apps/api/path";
 import * as tauri from "../../services/tauri";
 import { base64ToUint8Array } from "../../utils/base64";
 import { logPerf } from "../../utils/perf";
-import { isCollaborationResource } from "@tau/collaboration";
+import { isCollaborationResource, resourceMimeFromBytes } from "@tau/collaboration";
 import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 
 const KNOWN_DIRECT_SOURCE_PATTERN = /^(data:|blob:|asset:|tauri:|file:|http:\/\/asset\.localhost)/i;
@@ -113,8 +113,11 @@ async function readMediaObjectUrl(
     const base64 = await scheduleMediaRead(() =>
       options.thumbnail ? tauri.readResourceThumb(localPath) : tauri.readResourceBytes(localPath)
     );
-    const blob = new Blob([base64ToUint8Array(base64)], {
-      type: options.thumbnail ? "image/webp" : mimeFromPath(localPath),
+    const bytes = base64ToUint8Array(base64);
+    const blob = new Blob([bytes], {
+      type: options.thumbnail
+        ? "image/webp"
+        : (mimeFromPath(localPath) ?? resourceMimeFromBytes(bytes)),
     });
     const objectUrl = URL.createObjectURL(blob);
     objectUrlCache.set(cacheKey, objectUrl);
