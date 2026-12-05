@@ -1878,6 +1878,7 @@ export async function collabProjectContent(params: {
   }>("collab_project_content", {
     payload,
   });
+  check();
   if (result.projected && result.changed) publishReminderChange();
   return result;
 }

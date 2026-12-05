@@ -165,6 +165,49 @@ it.each([prepareOperationPage, prepareOperationBackgroundPage])(
   }
 );
 
+it("切库后不交付迟到的共享投影结果，也不为新库触发提醒", async () => {
+  setActiveDatabase("shared-source");
+  const native = deferred();
+  let requested: unknown;
+  let changes = 0;
+  const unsubscribe = onReminderSourceChanged(() => changes++);
+  vi.mocked(invoke).mockImplementation((command, args) => {
+    if (command === "database_generation") return Promise.resolve("shared-generation");
+    if (command !== "collab_project_content") throw new Error(`unexpected boundary: ${command}`);
+    requested = args;
+    return native.promise;
+  });
+  try {
+    const pending = collabProjectContent({
+      contentId: 1,
+      documentId: "shared",
+      expectedSourceId: "original-source",
+      content: [],
+      contracts: {},
+      count: 0,
+    });
+    await vi.waitFor(() =>
+      expect(requested).toMatchObject({
+        payload: {
+          resourceScope: {
+            expectedDatabaseName: "shared-source",
+            expectedGeneration: "shared-generation",
+            expectedSourceId: "original-source",
+          },
+        },
+      })
+    );
+    setActiveDatabase("other-library");
+    const rejected = expect(pending).rejects.toThrow("DATABASE_REPLACED");
+    native.resolve({ projected: true, changed: true, revision: "committed-original" });
+    await rejected;
+    expect(changes).toBe(0);
+    await expect(settleLibraryRequests()).resolves.toBeUndefined();
+  } finally {
+    unsubscribe();
+  }
+});
+
 it("协作投影提交了正文变更后才触发提醒重排", async () => {
   let changes = 0;
   const unsubscribe = onReminderSourceChanged(() => changes++);

@@ -19,7 +19,9 @@ import {
   collectNodeDocumentResources,
   type DocumentHistoryEntry,
   type DocumentHistoryPreview,
+  type CollaborationState,
 } from "@tau/collaboration";
+import { startCollaborationServer } from "./collaboration/server";
 import { prepareBuiltinWhiteboardTypes } from "@tau/whiteboard/contracts";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import type { WhiteboardDocumentOpen } from "@/types/whiteboard-document";
@@ -50,7 +52,8 @@ async function launch(
   directory: string,
   relayUrl: string,
   offline = false,
-  validationTables: readonly string[] = ["home_panel_layout", "todo_group", "todo_item"]
+  validationTables: readonly string[] = ["home_panel_layout", "todo_group", "todo_item"],
+  collaborationUrl?: string
 ): Promise<{ application: ElectronApplication; page: Page; validationTables: readonly string[] }> {
   const file = join(directory, "home/.editor/replica-validation.json");
   const configuration = JSON.parse(readFileSync(file, "utf8"));
@@ -137,6 +140,7 @@ async function launch(
       TAU_CONTENT_PRODUCTION_FOREGROUND_TIMING: "1",
       TAU_REPLICA_VALIDATION: "1",
       TAU_REPLICA_RELAY_URL: relayUrl,
+      ...(collaborationUrl ? { TAU_COLLAB_DEV_SERVER_URL: collaborationUrl } : {}),
     },
     timeout: 60000,
   });
@@ -191,6 +195,7 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
     epoch = randomUUID();
   const tables = [...resourceNoteValidationTables].sort();
   const folders = [join(directory, "a"), join(directory, "b")];
+  let collaboration: Awaited<ReturnType<typeof startCollaborationServer>> | undefined;
   for (const [index, folder] of folders.entries()) {
     const root = join(folder, "home/.editor");
     mkdirSync(join(root, "resources"), { recursive: true });
@@ -241,8 +246,14 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
     return editor;
   };
   try {
-    const a = await launch(folders[0], relay.url, false, tables),
-      b = await launch(folders[1], relay.url, false, tables),
+    if (process.env.TAU_REPLICA_FULL_APPLICATION === "1")
+      collaboration = await startCollaborationServer(
+        desktop,
+        join(directory, "collaboration-build"),
+        join(directory, "collaboration-service")
+      );
+    const a = await launch(folders[0], relay.url, false, tables, collaboration?.url),
+      b = await launch(folders[1], relay.url, false, tables, collaboration?.url),
       text = `附件正文-${randomUUID()}`;
     const cardA = await invoke<{ id: number; contentId: number }>(a.page, "create-card", {
       tags: [],
@@ -532,9 +543,90 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
     }
     await b.application.close();
     applications.splice(applications.indexOf(b.application), 1);
-    const reopened = await launch(folders[1], relay.url, false, tables),
+    let sharedBusiness:
+      | {
+          room: string;
+          input: string;
+          localDocumentId: string;
+          historyOperationId: string;
+          historySequence: number;
+        }
+      | undefined;
+    if (collaboration) {
+      const owner = await invoke<CollaborationState>(
+        a.page,
+        "collaboration:set-nickname",
+        "共库验收作者"
+      );
+      expect(owner.serverUrl).toBe(collaboration.url);
+      const published = await invoke<{ documentId: string; code: string }>(
+        a.page,
+        "collaboration:create-content",
+        cardA.contentId,
+        "card",
+        cardA.id
+      );
+      const sharedEditor = await openCard(a.page, text);
+      const input = "-共享期间实际输入";
+      await sharedEditor.click();
+      await a.page.keyboard.press(documentEnd);
+      await a.page.keyboard.insertText(input);
+      await expect(sharedEditor).toContainText(input);
+      await expect
+        .poll(async () =>
+          (await invoke<CollaborationState>(a.page, "collaboration:state")).sessions.find(
+            session => session.id === published.documentId
+          )
+        )
+        .toMatchObject({ connection: "connected", pending: false });
+      let sharedHistory: DocumentHistoryEntry | undefined;
+      await expect
+        .poll(async () => {
+          const entry = (
+            await invoke<DocumentHistoryEntry[]>(
+              a.page,
+              "collaboration:history-list",
+              published.documentId
+            )
+          ).find(item => item.kind === "edit");
+          if (!entry) return false;
+          const preview = await invoke<DocumentHistoryPreview>(
+            a.page,
+            "collaboration:history-preview",
+            published.documentId,
+            entry.sequence
+          );
+          if (!JSON.stringify(preview.value.content).includes(input)) return false;
+          expect(entry.actorId).toBe(owner.deviceId);
+          sharedHistory = entry;
+          return true;
+        })
+        .toBe(true);
+      if (!sharedHistory) throw new Error("实际共享编辑的历史版本缺失");
+      await collaboration.server.store.db.backup(join(directory, "shared-before-close.db"));
+      await invoke(a.page, "collaboration:leave", published.documentId);
+      // 结束共享按现有产品语义清理服务端历史，最终正文沿原本机身份接回。
+      expect(
+        collaboration.server.store.db
+          .prepare("SELECT count(*) FROM document_history_entries WHERE document_id=?")
+          .pluck()
+          .get(published.documentId)
+      ).toBe(0);
+      const local = await openContent(a.page, cardA);
+      expect(local.mode).toBe("local");
+      expect(local.documentId).toBe(openedA.documentId);
+      sharedBusiness = {
+        room: published.documentId,
+        input,
+        localDocumentId: local.documentId,
+        historyOperationId: sharedHistory.operationId,
+        historySequence: sharedHistory.sequence,
+      };
+    }
+    const reopened = await launch(folders[1], relay.url, false, tables, collaboration?.url),
       editor = await openCard(reopened.page, text);
     if (mixedBusiness) await expect(editor).toContainText(mixedBusiness.localInput);
+    if (sharedBusiness) await expect(editor).toContainText(sharedBusiness.input);
     await expect(editor).toContainText("-恢复后继续输入");
     await expect
       .poll(
@@ -567,6 +659,7 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
           reopened: true,
           reference: finalReference,
           mixedBusiness,
+          sharedBusiness,
           scope: a.validationTables,
           fullObjectiveComplete: false,
         },
@@ -587,6 +680,7 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
       await app.close().catch(() => undefined);
     }
     await relay.close();
+    await collaboration?.server.app.close();
   }
 });
 
