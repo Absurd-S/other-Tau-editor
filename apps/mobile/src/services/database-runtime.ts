@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { settleLibraryRequests } from "./ipc-requests";
+import { settleLibraryRequests, trackLibraryRequest } from "./ipc-requests";
 
 let activeName = "";
 const idle = { version: 0, active: false };
@@ -33,6 +33,17 @@ export const databaseReplacementState = (name = activeName) => {
   return busy;
 };
 export const libraryRequestsFenced = () => fenced;
+
+export function runLibraryRequest<T>(
+  command: string,
+  request: () => Promise<T>,
+  options: { replacementControl?: boolean; independent?: boolean } = {}
+): Promise<T> {
+  if (fenced && !options.replacementControl && !options.independent)
+    return Promise.reject(new Error("DATABASE_REPLACED: 当前库正在恢复"));
+  const task = request();
+  return options.independent ? task : trackLibraryRequest(task, command);
+}
 
 function register<T>(entries: Map<string, Set<T>>, name: string, value: T) {
   const set = entries.get(name) ?? new Set<T>();

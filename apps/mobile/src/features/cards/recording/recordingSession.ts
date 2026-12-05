@@ -11,6 +11,7 @@ import { ReactEditor } from "slate-react";
 import { toast } from "../../../components/toast";
 import * as recording from "../../../services/recording";
 import { persistRecording, type RecordingPersistence } from "./recordingPersistence";
+import { activeDatabase, prepareLibraryReplacement } from "../../../services/database-runtime";
 import {
   captureRecordingAnchor,
   captureReplaceDestination,
@@ -61,6 +62,7 @@ type Session = {
   warned: boolean;
   /** 自动完成只触发一次 */
   finishing: Promise<void> | null;
+  releaseScope?: () => void;
 };
 
 let session: Session | null = null;
@@ -119,7 +121,7 @@ function permissionDenied(error: unknown) {
 
 export type StartRecordingOptions = {
   editor: SlateEditor;
-  /** 所属文档 key，如 `content:12`；找回按它匹配 */
+  /** 所属资料库来源与稳定正文身份；找回按它匹配 */
   document: string;
   documentTitle: string;
   persistence: RecordingPersistence;
@@ -164,6 +166,9 @@ export async function startEditorRecording(options: StartRecordingOptions): Prom
   emit();
   notifyRecordingMarker(options.editor);
   const current = session;
+  current.releaseScope = prepareLibraryReplacement(activeDatabase(), async () => {
+    if (session === current) throw new Error("DATABASE_BUSY: 请先完成当前录音，再切换资料库");
+  });
   try {
     const afterText = destination.kind === "insert" ? destination.anchor.afterText : undefined;
     const started = await recording.startRecording(
@@ -234,6 +239,7 @@ export async function toggleRecordingPause(): Promise<void> {
 function clear(owner: Session) {
   if (session !== owner) return;
   disposeDestination(owner.destination);
+  owner.releaseScope?.();
   session = null;
   emit();
   notifyRecordingMarker(owner.editor);

@@ -58,6 +58,7 @@ import { useMobileEditorToolbarController } from "./editorToolbar/useMobileEdito
 import { RecordingRecoveryBanner } from "./recording/RecordingRecoveryBanner";
 import { useRecordingLeaveGuard } from "./recording/useRecordingLeaveGuard";
 import type { RecordingPersistence } from "./recording/recordingPersistence";
+import { recordingDocumentKey } from "../../services/recording";
 import ContextBadge from "../context/ContextBadge";
 import TagChips from "./TagChips";
 import TagInlineEditor from "./TagInlineEditor";
@@ -266,7 +267,10 @@ export function ContentDetailPage(props: ContentDetailPageProps) {
     },
   });
   // 录音只在本机文档里开放：协作文档的附件归属规则不同，首版不接
-  const recordingDocument = editMode === "local" ? `content:${props.contentId}` : null;
+  const recordingDocument =
+    editMode === "local" && detail?.contentId === props.contentId
+      ? recordingDocumentKey(detail)
+      : null;
   const recordingDocumentRef = useRef(recordingDocument);
   recordingDocumentRef.current = recordingDocument;
   const recordingTitleRef = useRef("");

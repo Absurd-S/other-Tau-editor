@@ -88,7 +88,7 @@ import type { ContextEntity, EntityContext, PendingRefBatch } from "../features/
 import {
   activeDatabase,
   databaseReplacementState,
-  libraryRequestsFenced,
+  runLibraryRequest,
   replaceLocalLibrary,
 } from "./database-runtime";
 import {
@@ -96,7 +96,6 @@ import {
   captureContentWriteContext,
   type ContentWriteContext,
 } from "./content-write-context";
-import { trackLibraryRequest } from "./ipc-requests";
 
 // 云端元数据和共享资源账本不持有主库连接，不参与数据库替换前的排空。
 const LIBRARY_INDEPENDENT_COMMANDS = new Set(["sync_check_versions", "resource_sync_refresh"]);
@@ -107,19 +106,21 @@ function trackedInvoke<T>(
   args?: Record<string, unknown>,
   replacementControl = false
 ): Promise<T> {
-  if (libraryRequestsFenced() && !replacementControl && !LIBRARY_INDEPENDENT_COMMANDS.has(cmd))
-    return Promise.reject(new Error("DATABASE_REPLACED: 当前库正在恢复"));
   const start = performance.now();
-  const task = invoke<T>(cmd, args)
-    .then(result => {
-      invalidateCalendarAfterMutation(cmd);
-      notifyReminderSourceChanged(cmd);
-      return result;
-    })
-    .finally(() => {
-      logPerf("ipc", cmd, performance.now() - start);
-    });
-  return LIBRARY_INDEPENDENT_COMMANDS.has(cmd) ? task : trackLibraryRequest(task, cmd);
+  return runLibraryRequest(
+    cmd,
+    () =>
+      invoke<T>(cmd, args)
+        .then(result => {
+          invalidateCalendarAfterMutation(cmd);
+          notifyReminderSourceChanged(cmd);
+          return result;
+        })
+        .finally(() => {
+          logPerf("ipc", cmd, performance.now() - start);
+        }),
+    { replacementControl, independent: LIBRARY_INDEPENDENT_COMMANDS.has(cmd) }
+  );
 }
 
 // 传递时区身份，Rust 按目标日期解析偏移，覆盖历史和未来的夏令时。

@@ -9,6 +9,7 @@ import {
   startEditorRecording,
 } from "../recordingSession";
 import { persistRecording } from "../recordingPersistence";
+import { replaceLocalLibrary, setActiveDatabase } from "../../../../services/database-runtime";
 
 const native = vi.hoisted(() => ({
   startRecording: vi.fn<(...args: unknown[]) => Promise<{ id: string }>>(async () => ({
@@ -34,12 +35,69 @@ vi.mock("../../../../components/toast", () => ({ toast }));
 
 afterEach(async () => {
   await cancelEditorRecording();
+  setActiveDatabase("");
   mobileLocaleSource.setLocale("zh-CN");
   vi.clearAllMocks();
 });
 
-const paragraph = (text: string) => ({ type: "paragraph", children: [{ text }] });
+const paragraph = (text: string) => ({
+  type: "paragraph" as const,
+  children: [{ type: "formatted" as const, text }],
+});
 const reference = "tau-collab-local:00000000-0000-0000-0000-000000000000";
+
+it("录音开始与正文收尾期间拒绝切库，原录音保存完成后允许重试", async () => {
+  setActiveDatabase("recording-library");
+  let start!: (value: { id: string }) => void;
+  native.startRecording.mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        start = resolve;
+      })
+  );
+  let finish!: () => void;
+  let enterFlush!: () => void;
+  const savingEntered = new Promise<void>(resolve => {
+    enterFlush = resolve;
+  });
+  const editor = createEditor();
+  editor.children = [paragraph("原文")];
+  const starting = startEditorRecording({
+    editor,
+    document: "original-document",
+    documentTitle: "原文",
+    onPermissionDenied: vi.fn(),
+    persistence: {
+      prepareResource: async () => reference,
+      flush: () =>
+        new Promise<void>(resolve => {
+          finish = resolve;
+          enterFlush();
+        }),
+    },
+  });
+  let replaced = false;
+  const replace = () =>
+    replaceLocalLibrary("recording-library", async () => {
+      replaced = true;
+    });
+  await expect(replace()).rejects.toThrow("先完成当前录音");
+  expect(replaced).toBe(false);
+  expect(getRecordingState()?.phase).toBe("starting");
+  start({ id: "original-recording" });
+  await starting;
+  await expect(replace()).rejects.toThrow("先完成当前录音");
+  const saving = finishEditorRecording();
+  await savingEntered;
+  expect(getRecordingState()?.phase).toBe("saving");
+  await expect(replace()).rejects.toThrow("先完成当前录音");
+  expect(replaced).toBe(false);
+  finish();
+  await saving;
+  await replace();
+  expect(replaced).toBe(true);
+  expect(getRecordingState()).toBeNull();
+});
 
 it.each([false, true])(
   "录音写入映射后的引用，保存完成前不删除找回旁注（替换：%s）",

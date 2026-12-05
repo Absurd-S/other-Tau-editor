@@ -185,7 +185,7 @@ it("恢复录音在换语时保留同一保存任务与原标题，耐久保存�
     expect(insert?.disabled).toBe(true);
     expect(native.pendingRecordings).toHaveBeenCalledTimes(1);
     expect(native.recoverRecording).toHaveBeenCalledTimes(1);
-    expect(native.recoverRecording).toHaveBeenCalledWith(pending.id);
+    expect(native.recoverRecording).toHaveBeenCalledWith(pending.id, pending.target.document);
     expect(persistence.flush).toHaveBeenCalledTimes(1);
     expect(native.discardRecording).not.toHaveBeenCalled();
     expect(editor.children.find(node => node.type === "audio")).toBe(block);

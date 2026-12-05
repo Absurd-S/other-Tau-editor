@@ -47,7 +47,7 @@ export function RecordingRecoveryBanner(props: {
     setBusy(true);
     try {
       const persistence = props.persistence();
-      const stored = await recoverRecording(pending.id);
+      const stored = await recoverRecording(pending.id, document);
       await persistRecording(persistence, pending.id, stored.src, src => {
         const [existing] = SlateEditor.nodes(editor, {
           at: [],

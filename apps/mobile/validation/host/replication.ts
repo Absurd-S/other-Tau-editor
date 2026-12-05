@@ -6,14 +6,22 @@ import {
   setMobilePluginEnabled,
   type PluginInstallSource,
 } from "@/services/plugins";
-import { createQuickCard, getCardDetail, getCardsOverview } from "@/services/tauri";
+import {
+  createQuickCard,
+  getCardDetail,
+  getCardsOverview,
+  getContentDetail,
+  resolveLibraryResource,
+} from "@/services/tauri";
 import { mobileMarkdown } from "@/services/editorMarkdown";
 import { captureContentWriteContext } from "@/services/content-write-context";
 import { readMobileReplicaControl } from "@/services/replica-control";
 import { describeMobileReplicaLibrary } from "@/services/replica-registration";
 import { getIdentifier } from "@tauri-apps/api/app";
+import { pendingRecordings, recordingDocumentKey } from "@/services/recording";
 
 declare const __TAU_REPLICA_APPLICATION_URL__: string;
+declare const __TAU_REPLICA_APPLICATION_RECORDING__: boolean;
 const phaseKey = "tau-replica-application-phase";
 const marker = "普通移动应用自动同步正文";
 const peerMarker = "普通移动应用配对回传正文与搜索更新";
@@ -107,6 +115,24 @@ export async function validateReplicaApplication(
       navigator.push("contentDetail", { cardId: card.id });
       await until(() => document.body.textContent?.includes(marker) || false);
       checks.push("配对切库后普通后台自动恢复、实际正文页面");
+      if (__TAU_REPLICA_APPLICATION_RECORDING__) {
+        const detail = await getCardDetail(card.id);
+        const documentKey = recordingDocumentKey(await getContentDetail(detail.contentId));
+        if (!documentKey) throw new Error("录音原正文身份缺失");
+        if (!localStorage.getItem("tau-replica-application-recording")) {
+          const pending = await pendingRecordings(documentKey);
+          if (pending.length !== 1 || pending[0].title !== "录音同步验收")
+            throw new Error("没有找到原作用域的录音，或错误匹配了其他材料");
+          await click("插入到原位置");
+          await until(async () => !(await pendingRecordings(documentKey)).length);
+          const saved = await getCardDetail(card.id);
+          const audio = saved.content.find(node => node.type === "audio");
+          if (audio?.type !== "audio" || !audio.src.startsWith("tau-resource:"))
+            throw new Error("录音未通过共同资源准备写入正文");
+          localStorage.setItem("tau-replica-application-recording", audio.src);
+        }
+        checks.push("普通录音找回、原正文保存确认与托管资源接管");
+      }
       const peerKey = `tau-replica-application-peer-card:${peerMarker}`;
       if (!localStorage.getItem(peerKey)) {
         const created = await createQuickCard({
@@ -149,6 +175,29 @@ export async function validateReplicaApplication(
       const detail = await getCardDetail(peer.id);
       if (!JSON.stringify(detail.content).includes(peerMarker)) throw new Error("回传正文不一致");
       checks.push("另一设备普通快速收集增量回传，正文可读取");
+      if (__TAU_REPLICA_APPLICATION_RECORDING__) {
+        const original = await until(() => find(marker));
+        const source = await getContentDetail(original.contentId);
+        if (!source.librarySourceId) throw new Error("录音接收库来源缺失");
+        const sourceId = source.librarySourceId;
+        const reference = await until(async () => {
+          const saved = await getCardDetail(original.id);
+          const audio = saved.content.find(node => node.type === "audio");
+          return audio?.type === "audio" && audio.src.startsWith("tau-resource:")
+            ? audio.src
+            : false;
+        });
+        await until(async () => {
+          const context = await captureContentWriteContext(database);
+          try {
+            return (await resolveLibraryResource(reference, { context, sourceId })) || false;
+          } catch (error) {
+            if (String(error).includes("RESOURCE_PENDING")) return false;
+            throw error;
+          }
+        });
+        checks.push("来源设备普通接收录音节点及原资源字节");
+      }
       await click("暂停自动同步");
       await until(async () => !(await control()).registration?.enabled);
       await click("恢复自动同步");

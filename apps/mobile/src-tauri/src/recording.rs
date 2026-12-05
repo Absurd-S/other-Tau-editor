@@ -17,8 +17,6 @@ use tauri_plugin_native_record::NativeRecordExt;
 use crate::plugin_transport::window_allowed;
 use crate::setting::resolve_app_dir;
 
-/// 未处理的找回录音保留期限
-const PENDING_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const RECORDING_MIME: &str = "audio/mp4";
 const MAX_PREPARED_FILES: usize = 4;
 const MIN_DURATION_MS: u64 = 1000;
@@ -45,6 +43,8 @@ struct Sidecar {
     src: Option<String>,
     #[serde(default)]
     duration_ms: Option<u64>,
+    #[serde(default)]
+    scope: Option<crate::library_resources::ResourceScope>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,13 +93,52 @@ struct Paths {
 }
 
 fn paths(app: &AppHandle, id: &str) -> Result<Paths, String> {
+    paths_in(&recordings_dir(app)?, id)
+}
+
+fn paths_in(dir: &Path, id: &str) -> Result<Paths, String> {
     valid_id(id)?;
-    let dir = recordings_dir(app)?;
     Ok(Paths {
         raw: dir.join(format!("{id}.aac")),
         m4a: dir.join(format!("{id}.m4a")),
         sidecar: dir.join(format!("{id}.json")),
     })
+}
+
+fn check_scope(
+    db: &rusqlite::Connection,
+    database: &str,
+    document: &str,
+    scope: &crate::library_resources::ResourceScope,
+) -> Result<(), String> {
+    crate::library_resources::check_write_scope(db, database, Some(scope))?;
+    let source = crate::library_resources::scope(db, scope)?;
+    let key: [String; 3] = serde_json::from_str(document).map_err(|_| {
+        "RECORDING_SOURCE_RECOVERY_REQUIRED: 旧录音缺少原正文身份，原件保留".to_owned()
+    })?;
+    if key[0] != "content" || key[1] != source || key[2].is_empty() {
+        return Err("CONTENT_SOURCE_CONFLICT: 录音不属于当前正文来源，原件保留".into());
+    }
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM content_documents WHERE document_id=?1)",
+            [&key[2]],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !exists {
+        return Err("CONTENT_SOURCE_CONFLICT: 录音原正文已不在当前资料库，原件保留".into());
+    }
+    Ok(())
+}
+
+fn check_active_scope(
+    app: &AppHandle,
+    document: &str,
+    scope: &crate::library_resources::ResourceScope,
+) -> Result<(), String> {
+    let db = crate::database::open_active_database(app)?;
+    check_scope(&db, db.database_name(), document, scope)
 }
 
 fn read_sidecar(path: &Path) -> Result<Sidecar, String> {
@@ -141,8 +180,10 @@ pub async fn recording_start(
     target: RecordingTarget,
     title: String,
     on_event: Channel<Value>,
+    scope: crate::library_resources::ResourceScope,
 ) -> Result<Value, String> {
     window_allowed(&window)?;
+    check_active_scope(&app, &target.document, &scope)?;
     let id = uuid::Uuid::new_v4().to_string();
     {
         let mut current = active().lock().map_err(|_| "录音状态不可用")?;
@@ -162,6 +203,7 @@ pub async fn recording_start(
                 started_at: now_ms(),
                 src: None,
                 duration_ms: None,
+                scope: Some(scope),
             },
         )?;
         let reply = app
@@ -220,19 +262,29 @@ async fn store(
     collaboration: Option<crate::collaboration_assets::AssetContext>,
     duration_ms: u64,
     size_bytes: u64,
+    scope: &crate::library_resources::ResourceScope,
 ) -> Result<StoredRecording, String> {
     let mut sidecar = read_sidecar(&paths.sidecar)?;
+    check_active_scope(app, &sidecar.target.document, scope)?;
+    if database
+        .as_ref()
+        .is_some_and(|name| name != &scope.expected_database_name)
+    {
+        return Err("DATABASE_REPLACED: 录音所属资料库已变化，原件保留".into());
+    }
     let src = crate::resource_upload::store_owned_file(
         app,
         &paths.m4a,
         &file_name_for(&sidecar.title),
         RECORDING_MIME,
-        database,
+        Some(scope.expected_database_name.clone()),
         collaboration,
     )
     .await?;
+    check_active_scope(app, &sidecar.target.document, scope)?;
     sidecar.src = Some(src.clone());
     sidecar.duration_ms = Some(duration_ms);
+    sidecar.scope = Some(scope.clone());
     write_sidecar(&paths.sidecar, &sidecar)?;
     let _ = fs::remove_file(&paths.raw);
     let _ = fs::remove_file(&paths.m4a);
@@ -272,6 +324,9 @@ pub async fn recording_stop(
         remove_files(&paths);
         return Err("RECORDING_TOO_SHORT:录音太短".into());
     }
+    let scope = read_sidecar(&paths.sidecar)?
+        .scope
+        .ok_or("RECORDING_SOURCE_RECOVERY_REQUIRED: 录音缺少原资料库依据，原件保留")?;
     store(
         &app,
         &paths,
@@ -279,6 +334,7 @@ pub async fn recording_stop(
         collaboration,
         finished.duration_ms,
         finished.size_bytes,
+        &scope,
     )
     .await
 }
@@ -317,35 +373,46 @@ pub fn recording_discard(app: AppHandle, window: WebviewWindow, id: String) -> R
     Ok(())
 }
 
-/// 该文档未插入的录音；顺带清理超期记录
+/// 只返回原正文所属录音；未确认的输入和无法识别的旧旁注保持原样。
 #[tauri::command]
 pub fn recording_pending(
     app: AppHandle,
     window: WebviewWindow,
     document: String,
+    scope: crate::library_resources::ResourceScope,
 ) -> Result<Vec<PendingRecording>, String> {
     window_allowed(&window)?;
+    check_active_scope(&app, &document, &scope)?;
     let current = active().lock().map_err(|_| "录音状态不可用")?.clone();
+    let pending = pending_in(&recordings_dir(&app)?, &document, current.as_deref())?;
+    check_active_scope(&app, &document, &scope)?;
+    Ok(pending)
+}
+
+fn pending_in(
+    directory: &Path,
+    document: &str,
+    current: Option<&str>,
+) -> Result<Vec<PendingRecording>, String> {
     let mut pending = Vec::new();
-    let entries = fs::read_dir(recordings_dir(&app)?).map_err(|e| e.to_string())?;
+    let entries = fs::read_dir(directory).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|v| v.to_str()) != Some("json") {
             continue;
         }
         let Ok(sidecar) = read_sidecar(&path) else {
-            let _ = fs::remove_file(&path);
+            crate::logger::warn(format!("录音旁注无法读取，原件保留: {}", path.display()));
             continue;
         };
-        if current.as_deref() == Some(sidecar.id.as_str()) {
+        if current == Some(sidecar.id.as_str()) {
             continue;
         }
-        let Ok(files) = paths(&app, &sidecar.id) else {
+        let Ok(files) = paths_in(directory, &sidecar.id) else {
             continue;
         };
         let has_audio = sidecar.src.is_some() || files.raw.exists() || files.m4a.exists();
-        if !has_audio || now_ms() - sidecar.started_at > PENDING_TTL_MS {
-            remove_files(&files);
+        if !has_audio {
             continue;
         }
         if sidecar.target.document == document {
@@ -368,6 +435,8 @@ pub async fn recording_recover(
     app: AppHandle,
     window: WebviewWindow,
     id: String,
+    document: String,
+    scope: crate::library_resources::ResourceScope,
     database: Option<String>,
     collaboration: Option<crate::collaboration_assets::AssetContext>,
 ) -> Result<StoredRecording, String> {
@@ -376,8 +445,14 @@ pub async fn recording_recover(
         return Err("录音仍在进行".into());
     }
     let paths = paths(&app, &id)?;
-    let sidecar = read_sidecar(&paths.sidecar)?;
-    if let Some(src) = sidecar.src {
+    let mut sidecar = read_sidecar(&paths.sidecar)?;
+    if sidecar.target.document != document {
+        return Err("CONTENT_SOURCE_CONFLICT: 录音原正文不匹配，原件保留".into());
+    }
+    check_active_scope(&app, &document, &scope)?;
+    if let Some(src) = sidecar.src.clone() {
+        sidecar.scope = Some(scope);
+        write_sidecar(&paths.sidecar, &sidecar)?;
         return Ok(StoredRecording {
             src,
             duration_ms: sidecar.duration_ms.unwrap_or(0),
@@ -401,6 +476,7 @@ pub async fn recording_recover(
         collaboration,
         finished.duration_ms,
         finished.size_bytes,
+        &scope,
     )
     .await
 }
@@ -607,4 +683,105 @@ pub fn transcript_audio_release(window: WebviewWindow, id: String) -> Result<(),
     window_allowed(&window)?;
     release_prepared(&id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(source: &str) -> String {
+        serde_json::json!(["content", source, "original-document"]).to_string()
+    }
+
+    fn scope() -> crate::library_resources::ResourceScope {
+        crate::library_resources::ResourceScope {
+            expected_database_name: "library.db".into(),
+            expected_generation: "generation".into(),
+            expected_source_id: Some("source".into()),
+        }
+    }
+
+    #[test]
+    fn recording_requires_the_original_library_generation_and_document() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!(
+            "../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        db.execute_batch("INSERT INTO schema_meta VALUES('local_generation','generation',1);INSERT INTO library_identity VALUES(1,'source','baseline',NULL,1);INSERT INTO contents(id,create_time,update_time,content)VALUES(7,1,1,'[]');INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)VALUES(7,'original-document',4,'[]','original')").unwrap();
+        let original = scope();
+        check_scope(&db, "library.db", &document("source"), &original).unwrap();
+        assert!(check_scope(&db, "other.db", &document("source"), &original)
+            .unwrap_err()
+            .contains("DATABASE_REPLACED"));
+        assert!(
+            check_scope(&db, "library.db", &document("foreign"), &original)
+                .unwrap_err()
+                .contains("CONTENT_SOURCE_CONFLICT")
+        );
+        let mut replaced = scope();
+        replaced.expected_generation = "replacement".into();
+        assert!(
+            check_scope(&db, "library.db", &document("source"), &replaced)
+                .unwrap_err()
+                .contains("DATABASE_REPLACED")
+        );
+        assert!(check_scope(&db, "library.db", "content:7", &original)
+            .unwrap_err()
+            .contains("RECORDING_SOURCE_RECOVERY_REQUIRED"));
+        db.execute("DELETE FROM content_documents", []).unwrap();
+        assert!(
+            check_scope(&db, "library.db", &document("source"), &original)
+                .unwrap_err()
+                .contains("CONTENT_SOURCE_CONFLICT")
+        );
+    }
+
+    #[test]
+    fn pending_recordings_keep_old_and_unreadable_inputs_without_cross_library_matching() {
+        let root = std::env::temp_dir().join(format!("tau-recording-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let mut originals = Vec::new();
+        let mut correct = String::new();
+        for target in [document("source"), document("foreign"), "content:7".into()] {
+            let id = uuid::Uuid::new_v4().to_string();
+            if target == document("source") {
+                correct = id.clone();
+            }
+            let paths = paths_in(&root, &id).unwrap();
+            let sidecar = Sidecar {
+                id,
+                target: RecordingTarget {
+                    document: target,
+                    after_text: None,
+                },
+                title: "未确认录音".into(),
+                started_at: 0,
+                src: None,
+                duration_ms: Some(2000),
+                scope: Some(scope()),
+            };
+            write_sidecar(&paths.sidecar, &sidecar).unwrap();
+            fs::write(&paths.raw, [0, 255, 128, 7]).unwrap();
+            originals.push((paths.sidecar.clone(), fs::read(&paths.sidecar).unwrap()));
+            originals.push((paths.raw.clone(), fs::read(&paths.raw).unwrap()));
+        }
+        let unknown = paths_in(&root, &uuid::Uuid::new_v4().to_string()).unwrap();
+        fs::write(&unknown.sidecar, b"{incomplete-original").unwrap();
+        fs::write(&unknown.raw, [9, 0, 255]).unwrap();
+        originals.push((unknown.sidecar.clone(), fs::read(&unknown.sidecar).unwrap()));
+        originals.push((unknown.raw.clone(), fs::read(&unknown.raw).unwrap()));
+        let pending = pending_in(&root, &document("source"), None).unwrap();
+        assert_eq!(
+            pending.iter().map(|row| &row.id).collect::<Vec<_>>(),
+            vec![&correct]
+        );
+        assert!(pending_in(&root, &document("source"), Some(&correct))
+            .unwrap()
+            .is_empty());
+        for (path, bytes) in originals {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }

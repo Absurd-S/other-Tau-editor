@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { createMobileReplicaWorker } from "../replica-worker/endpoint";
 import { contentStateReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import { settleLibraryRequests } from "../ipc-requests";
+import { recordingDocumentKey, recoverRecording } from "../recording";
 import { onReminderSourceChanged } from "../../features/reminders/changes";
 import * as replicaUpgrade from "../replica-upgrade";
 import {
@@ -49,6 +50,49 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.resetAllMocks();
   vi.useRealTimers();
+});
+
+it("录音找回携带原资料库与正文身份，切库排空后不交付旧结果", async () => {
+  setActiveDatabase("recording-source");
+  const native = deferred();
+  let requested: unknown;
+  let replaced = false;
+  vi.mocked(invoke).mockImplementation((command, args) => {
+    if (command === "database_generation") return Promise.resolve("recording-generation");
+    if (command === "recording_recover") {
+      requested = args;
+      return native.promise;
+    }
+    if (command === "set_active_database") {
+      replaced = true;
+      return Promise.resolve({ activeDatabase: "recording-target", created: false });
+    }
+    throw new Error(`unexpected recording boundary: ${command}`);
+  });
+  const document = recordingDocumentKey({ librarySourceId: "source", documentId: "body" });
+  if (!document) throw new Error("recording identity absent");
+  const recovery = recoverRecording("recording-id", document);
+  await flush();
+  expect(requested).toMatchObject({
+    id: "recording-id",
+    document,
+    scope: {
+      expectedDatabaseName: "recording-source",
+      expectedGeneration: "recording-generation",
+      expectedSourceId: "source",
+    },
+  });
+  const failure = expect(recovery).rejects.toThrow("DATABASE_REPLACED");
+  const switching = switchDatabase("recording-target", value =>
+    setActiveDatabase(value.activeDatabase)
+  );
+  await flush();
+  expect(replaced).toBe(false);
+  native.resolve({ src: "original.m4a", durationMs: 2000, sizeBytes: 10 });
+  await failure;
+  await switching;
+  expect(replaced).toBe(true);
+  expect(activeDatabase()).toBe("recording-target");
 });
 
 it("共享受管附件携带原库代次，换库后拒绝交付旧资源结果", async () => {
