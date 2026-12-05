@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
@@ -222,10 +223,10 @@ it("保留 UTF16 文本原字节，超过查看预算可流式验证而不丢弃
 });
 
 it.each(["node", "wasm"] as const)(
-  "%s未声明的本机行与必需引用者保留原位，迁移后按新事实一起接入且禁止退回本机",
+  "%s未声明的本机行与强弱引用者保留原位，迁移后按新事实一起接入且禁止退回本机",
   async kind => {
     const runtime = kind === "wasm" ? await WasmReplicaRuntime.create() : undefined;
-    const source = `CREATE TABLE private_values(id INTEGER PRIMARY KEY AUTOINCREMENT,raw TEXT,storage_contract TEXT); CREATE TABLE private_links(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER NOT NULL REFERENCES private_values(id),label TEXT);`;
+    const source = `CREATE TABLE private_values(id INTEGER PRIMARY KEY AUTOINCREMENT,entity_key TEXT NOT NULL UNIQUE,raw TEXT,storage_contract TEXT); CREATE TABLE private_links(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER NOT NULL REFERENCES private_values(id),label TEXT); CREATE TABLE private_optional_links(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER,label TEXT);`;
     const { jsonValueReplicaCodec } = await import("@tau/collaboration/replication");
     const codecs = {
       "declared-value@1": {
@@ -236,7 +237,21 @@ it.each(["node", "wasm"] as const)(
     };
     const declared = {
       ...policies,
-      private_values: { codecs: { storage_contract: "declared-value@1" } },
+      private_values: {
+        identity: "keyed" as const,
+        identityKey: ["entity_key"],
+        codecs: { storage_contract: "declared-value@1" },
+      },
+      private_optional_links: {
+        references: [
+          {
+            columns: ["owner_id"],
+            targetTable: "private_values",
+            targetColumns: ["id"],
+            required: false,
+          },
+        ],
+      },
     };
     const pc = await peer(undefined, ":memory:", "local-source", {
       driver: runtime?.open(),
@@ -245,7 +260,7 @@ it.each(["node", "wasm"] as const)(
       initialize(db) {
         db.exec(
           source +
-            `INSERT INTO private_values VALUES(1,' {"legacy":"readable"} ',NULL); INSERT INTO private_links VALUES(1,1,'unchanged child');`
+            `INSERT INTO private_values VALUES(1,'original-key',' {"legacy":"readable"} ',NULL); INSERT INTO private_links VALUES(1,1,'unchanged child'); INSERT INTO private_optional_links VALUES(1,1,'unchanged weak relation');`
         );
       },
     });
@@ -282,6 +297,13 @@ it.each(["node", "wasm"] as const)(
       .prepare("SELECT c.label,p.raw FROM private_links c JOIN private_values p ON p.id=c.owner_id")
       .get();
     expect(joined).toEqual({ label: "unchanged child", raw: ' {"legacy":"readable"} ' });
+    expect(
+      target.driver.db
+        .prepare(
+          "SELECT c.label,p.entity_key FROM private_optional_links c JOIN private_values p ON p.id=c.owner_id"
+        )
+        .get()
+    ).toEqual({ label: "unchanged weak relation", entity_key: "original-key" });
     expect(() =>
       pc.write(db => db.exec("UPDATE private_values SET storage_contract=NULL WHERE id=1"))
     ).toThrow("REPLICA_LOCAL_SCOPE");

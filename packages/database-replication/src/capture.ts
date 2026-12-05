@@ -226,7 +226,7 @@ export function normalizeCapture(
               kind: "values" as const,
               values: field.columns.map(column => {
                 const value = key[table.primaryKey.indexOf(column)];
-                if (!value) throw new Error("历史自然键列缺失");
+                if (!value) throw new Error(`历史自然键列缺失: ${table.name}.${column}`);
                 return value;
               }),
             },

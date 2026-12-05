@@ -15,7 +15,7 @@ import type { ReplicaDriver } from "./driver";
 
 type SqlRow = Readonly<Record<string, NativeScalar>>;
 
-/** 存储类型决定本机原材料边界，必需引用者沿共同目录继承该边界。 */
+/** 存储类型决定本机原材料边界，引用者不能暴露尚未发布的目标身份。 */
 export class LocalRows {
   readonly tables = new Set<string>();
   readonly #local = new Set<string>();
@@ -35,7 +35,6 @@ export class LocalRows {
         if (
           table.fields.some(
             field =>
-              field.reference?.required !== false &&
               field.reference &&
               [field.reference.table, ...Object.values(field.reference.variants ?? {})].some(
                 target => target !== null && this.tables.has(target)
@@ -82,7 +81,7 @@ export class LocalRows {
         return true;
       }
       const reference = field.reference;
-      if (!reference || reference.required === false) continue;
+      if (!reference) continue;
       const columns = field.columns.map(column => values[column]!);
       if (isEmptyReplicationReference(field, columns)) continue;
       let targetName: string | null = reference.table;

@@ -118,6 +118,7 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, join, resolve, relative, isAbsolute } from "node:path";
 import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
+import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
 import { fileURLToPath } from "node:url";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import { tmpdir } from "node:os";
@@ -253,10 +254,12 @@ const request = { providerId: "test.storage", initialization: "create" as const 
 function fixture(persistent?: string) {
   const directory = persistent ?? mkdtempSync(join(tmpdir(), "tau-registration-")),
     file = join(directory, "local.sqlite"),
-    key = randomBytes(32);
+    keyFile = join(directory, "fixture-key.bin"),
+    key = persistent && existsSync(keyFile) ? readFileSync(keyFile) : randomBytes(32);
+  if (key.length !== 32) throw new Error("原验收密钥材料损坏，原登记保留");
   if (persistent) {
     mkdirSync(directory, { recursive: true });
-    writeFileSync(join(directory, "fixture-key.bin"), key, { mode: 0o600 });
+    if (!existsSync(keyFile)) writeFileSync(keyFile, key, { mode: 0o600, flag: "wx" });
   } else directories.push(directory);
   let unavailable = false;
   const cipher = () => {
@@ -3289,7 +3292,19 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
   async () => {
     const sample = process.env.TAU_REPLICA_FULL_LIBRARY;
     if (!sample) throw new Error("缺少授权一致性隔离副本");
-    const root = resolve("../../output/replica-business/full-library-baseline", randomUUID());
+    const prepared = process.env.TAU_REPLICA_PREPARED_LIBRARY
+      ? (JSON.parse(readFileSync(process.env.TAU_REPLICA_PREPARED_LIBRARY, "utf8")) as {
+          preparedRoot: string;
+          frozenSourceSha256: string;
+          preparedDatabaseSha256: string;
+        })
+      : undefined;
+    const root = prepared
+      ? resolve(prepared.preparedRoot)
+      : resolve("../../output/replica-business/full-library-baseline", randomUUID());
+    const within = relative(resolve("../../output/replica-business/full-library-baseline"), root);
+    if (!within || within === ".." || within.startsWith("../") || isAbsolute(within))
+      throw new Error("续接材料不在独立验收目录");
     mkdirSync(root, { recursive: true });
     const witness = JSON.parse(readFileSync(join(sample, "snapshot.json"), "utf8"));
     if (typeof witness.summary?.source !== "string") throw new Error("隔离副本缺少原资源目录见证");
@@ -3297,22 +3312,29 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       file = join(root, "full-source.db");
     const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
     const originalHash = digest(readFileSync(originalFile));
+    if (
+      prepared &&
+      (prepared.frozenSourceSha256 !== originalHash ||
+        prepared.preparedDatabaseSha256 !== digest(readFileSync(file)))
+    )
+      throw new Error("准备材料或授权源已变化，拒绝续接旧验收");
     const original = new Database(originalFile, { readonly: true, fileMustExist: true });
     try {
-      await original.backup(file);
+      if (!prepared) await original.backup(file);
     } finally {
       original.close();
     }
-    cpSync(join(sample, "resources"), join(root, "resources"), {
-      recursive: true,
-      mode: constants.COPYFILE_FICLONE,
-    });
+    if (!prepared)
+      cpSync(join(sample, "resources"), join(root, "resources"), {
+        recursive: true,
+        mode: constants.COPYFILE_FICLONE,
+      });
     const sessionSource = join(
       sample,
       "sessions",
       basename(witness.summary.source, extname(witness.summary.source))
     );
-    if (existsSync(sessionSource))
+    if (!prepared && existsSync(sessionSource))
       cpSync(sessionSource, join(root, "sessions", "full-source"), {
         recursive: true,
         mode: constants.COPYFILE_FICLONE,
@@ -3326,11 +3348,18 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     let server: Awaited<ReturnType<typeof createServer>> | undefined;
     let restoreContentExecution: (() => void) | undefined;
-    const report: Record<string, unknown> = { root, fullLibrary: true, passed: false };
+    const report: Record<string, unknown> = {
+      root,
+      preparedRoot: root,
+      fullLibrary: true,
+      passed: false,
+      preparationReused: Boolean(prepared),
+      frozenSourceSha256: originalHash,
+    };
     const started = performance.now();
     const save = () =>
       writeFileSync(
-        join(root, "verification.json"),
+        join(root, prepared ? "baseline-verification.json" : "verification.json"),
         JSON.stringify(
           {
             ...report,
@@ -3359,6 +3388,19 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       );
       const policies = auditMainReplicationCatalog(readReplicationCatalog(db));
       expect(policies.issues).toEqual([]);
+      if (prepared) {
+        const driver = new ReplicaDriver({}, db);
+        try {
+          await mainReplicaBootstrapPreparation(source, policies.policies)?.run(
+            db,
+            () => undefined,
+            driver
+          );
+        } finally {
+          driver.stop();
+          db.defaultSafeIntegers(false);
+        }
+      }
       const names = ["publish_history", "resource_sync_blacklist"];
       const rawRows = (
         connection: Database.Database,
@@ -3451,14 +3493,22 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       };
       phase = "ordinary-preparation";
       save();
-      const registration = await requestDesktopReplicaRegistration({
-        database: db,
-        generation: "isolated-full-source",
-        enrollment: { initialization: "create", providerId: "test.storage" },
-        registrations: secrets.registrations,
-        check: () => undefined,
-        policies: () => policies.policies,
-      });
+      const registration = prepared
+        ? await secrets.registrations.readGeneration("isolated-full-source")
+        : await requestDesktopReplicaRegistration({
+            database: db,
+            generation: "isolated-full-source",
+            enrollment: { initialization: "create", providerId: "test.storage" },
+            registrations: secrets.registrations,
+            check: () => undefined,
+            policies: () => policies.policies,
+          });
+      if (
+        !registration ||
+        registration.sourceId !== source ||
+        registration.initialization !== "create"
+      )
+        throw new Error("原普通登记意图缺失或不匹配，未分配新身份");
       phase = "source-baseline";
       save();
       store = await ReplicaStore.open(
@@ -3540,6 +3590,7 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       if (store) store.close();
       else if (db.open) db.close();
       report.sourceUnchanged = digest(readFileSync(originalFile)) === originalHash;
+      report.preparedDatabaseSha256 = digest(readFileSync(file));
       save();
       expect(report.sourceUnchanged).toBe(true);
     }
