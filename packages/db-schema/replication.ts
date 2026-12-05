@@ -2,6 +2,7 @@
 export * from "./src/replication/value";
 export * from "./src/replication/model";
 export * from "./src/replication/profile";
+export * from "./src/replication/profile-upgrade";
 export * from "./src/replication/codec";
 export * from "./src/replication/merge";
 export * from "./src/replication/structured";

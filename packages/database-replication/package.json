@@ -25,6 +25,7 @@
     "./install-scope": "./src/install-scope.ts",
     "./physical": "./src/physical.ts",
     "./projections": "./src/projections.ts",
+    "./profile-upgrade": "./src/profile-upgrade.ts",
     "./publication-queue": "./src/publication-queue.ts",
     "./plugin-provider": "./src/plugin-provider.ts",
     "./provider-session": "./src/provider-session.ts",
