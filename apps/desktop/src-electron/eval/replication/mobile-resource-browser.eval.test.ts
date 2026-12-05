@@ -48,7 +48,13 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
     const schemaRevision = fullLibrary ? SCHEMA_REVISION : 1;
     const originals = (
       JSON.parse(
-        readFileSync(resolve("../../output/replica-business/capture-resources-latest.json"), "utf8")
+        readFileSync(
+          resolve(
+            process.env.TAU_REPLICA_RESOURCE_ORIGINALS ??
+              "../../output/replica-business/capture-resources-latest.json"
+          ),
+          "utf8"
+        )
       ) as { originals: { file: string; hash: string }[] }
     ).originals;
     if (originals.length !== 4) throw new Error("four actual read-only resources required");
