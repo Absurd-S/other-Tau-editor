@@ -9,13 +9,20 @@
  */
 
 import { pdfText, pdfValue, usePdfI18n } from "../../i18n";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
+  ArrowUpRight,
   Check,
+  ChevronDown,
   Copy,
+  FileText,
   Highlighter,
   Image as ImageIcon,
+  Languages,
+  Layers,
+  List,
   MessageSquarePlus,
+  Sigma,
   Sparkles,
   BoxSelect,
   Strikethrough,
@@ -24,9 +31,12 @@ import {
   Waves,
   SquareArrowOutUpRight,
 } from "lucide-react";
-import { cn } from "@tau/ui";
+import { Menu, cn } from "@tau/ui";
+import { useOverlayDismiss } from "@/page/PageProvider";
 import type { EHighlightColor } from "@/types";
 import { COLOR_SPECS, PICKABLE_COLORS, type MarkupStyle } from "../annotationModel";
+import { AREA_QUICK_AI_ACTIONS, TEXT_QUICK_AI_ACTIONS, type QuickAiAction } from "../pdfQuickAi";
+import { overlayProps } from "../readerContext";
 
 export type FloatToolbarMode = "selection" | "annotation" | "area-new" | "area";
 
@@ -39,9 +49,11 @@ interface FloatToolbarProps {
   hasNote?: boolean;
   canAsk: boolean;
   onColor?: (color: EHighlightColor) => void;
-  onToggleStyle?: () => void;
+  onSelectStyle?: (style: MarkupStyle) => void;
   onNote?: () => void;
+  onToCard?: () => void;
   onAsk?: () => void;
+  onQuickAsk?: (action: QuickAiAction) => void;
   onCopy?: () => void;
   onDelete?: () => void;
   onSaveArea?: () => void;
@@ -54,6 +66,8 @@ interface FloatToolbarProps {
   className?: string;
 }
 
+const MARKUP_STYLES: readonly MarkupStyle[] = ["highlight", "underline", "squiggly", "strikeout"];
+
 const STYLE_ICON = {
   highlight: Highlighter,
   underline: Underline,
@@ -62,6 +76,73 @@ const STYLE_ICON = {
 } as const;
 
 const ICON = { size: 15, strokeWidth: 1.75 } as const;
+
+/**
+ * 4 档划线样式二级菜单（高亮 / 下划线 / 波浪线 / 删除线）：
+ * 指针按下阻止默认与冒泡，确保在选区浮条上展开选样式时不抢焦点、不清空 PDF 文本选区。
+ */
+export function MarkupStyleMenu({
+  value,
+  onChange,
+  placement = "bottom",
+  showLabel = false,
+}: {
+  value: MarkupStyle;
+  onChange: (style: MarkupStyle) => void;
+  placement?: "top" | "bottom";
+  showLabel?: boolean;
+}) {
+  usePdfI18n();
+
+  const [open, setOpen] = useState(false);
+  useOverlayDismiss(() => setOpen(false), open);
+
+  const ActiveIcon = STYLE_ICON[value];
+  const currentLabel = pdfText(`markup.${value}`);
+
+  return (
+    <div {...overlayProps} className="inline-flex">
+      <Menu
+        open={open}
+        onOpenChange={setOpen}
+        preserveFocus
+        side={placement}
+        trigger={
+          <button
+            type="button"
+            title={pdfText("markup.styleMenuHint", { style: pdfValue(currentLabel) })}
+            className={cn(
+              "ease-tau-out inline-flex shrink-0 items-center gap-1 transition-[background,color] duration-[160ms]",
+              showLabel
+                ? "border-line-1 bg-canvas text-tau-meta text-ink-1 hover:bg-hover h-6 rounded-full border pr-2 pl-2.5"
+                : "rounded-tau-sm text-ink-2 hover:bg-hover hover:text-ink-1 h-7 px-1.5",
+              (open || (!showLabel && value !== "highlight")) && "bg-selected text-accent-text"
+            )}
+          >
+            <ActiveIcon size={showLabel ? 13 : 15} strokeWidth={1.75} />
+            {showLabel && <span>{currentLabel}</span>}
+            <ChevronDown size={11} strokeWidth={2} className="opacity-70" />
+          </button>
+        }
+      >
+        <Menu.RadioGroup
+          value={value}
+          closeOnSelect
+          onValueChange={style => onChange(style as MarkupStyle)}
+        >
+          {MARKUP_STYLES.map(style => {
+            const Icon = STYLE_ICON[style];
+            return (
+              <Menu.RadioItem key={style} value={style} icon={<Icon size={14} />}>
+                {pdfText(`markup.${style}`)}
+              </Menu.RadioItem>
+            );
+          })}
+        </Menu.RadioGroup>
+      </Menu>
+    </div>
+  );
+}
 
 function Divider() {
   usePdfI18n();
@@ -116,6 +197,90 @@ function ToolButton({
   );
 }
 
+const QUICK_AI_ICON: Record<QuickAiAction, typeof Sparkles> = {
+  translate: Languages,
+  explain: Sparkles,
+  summarize: List,
+  "explain-area": Sparkles,
+  "extract-latex": Sigma,
+  "extract-table": FileText,
+};
+
+function AskAiMenu({
+  isArea,
+  canAskChat,
+  onQuickAsk,
+  onAskChat,
+}: {
+  isArea: boolean;
+  canAskChat: boolean;
+  onQuickAsk?: (action: QuickAiAction) => void;
+  onAskChat?: () => void;
+}) {
+  usePdfI18n();
+
+  const [open, setOpen] = useState(false);
+  useOverlayDismiss(() => setOpen(false), open);
+
+  if (!onQuickAsk && !canAskChat) return null;
+  if (!onQuickAsk && canAskChat) {
+    return (
+      <ToolButton
+        label={pdfText("chat.ask")}
+        icon={<Sparkles {...ICON} />}
+        onClick={onAskChat}
+        accent
+      >
+        {pdfText("chat.ask")}
+      </ToolButton>
+    );
+  }
+
+  const actions: readonly QuickAiAction[] = isArea ? AREA_QUICK_AI_ACTIONS : TEXT_QUICK_AI_ACTIONS;
+
+  return (
+    <div {...overlayProps} className="inline-flex">
+      <Menu
+        open={open}
+        onOpenChange={setOpen}
+        preserveFocus
+        align="end"
+        trigger={
+          <button
+            type="button"
+            title={pdfText("chat.ask")}
+            className={cn(
+              "rounded-tau-sm text-tau-sm ease-tau-out text-accent-text hover:bg-accent-soft inline-flex h-7 shrink-0 items-center gap-1 px-2 whitespace-nowrap transition-[background,color] duration-[160ms]",
+              open && "bg-selected"
+            )}
+          >
+            <Sparkles {...ICON} />
+            <span>{pdfText("chat.ask")}</span>
+            <ChevronDown size={11} strokeWidth={2} className="opacity-75" />
+          </button>
+        }
+      >
+        {actions.map(action => {
+          const Icon = QUICK_AI_ICON[action];
+          return (
+            <Menu.Item key={action} icon={<Icon size={14} />} onSelect={() => onQuickAsk?.(action)}>
+              {pdfText(`quickAi.menu.${action}`)}
+            </Menu.Item>
+          );
+        })}
+        {canAskChat && onAskChat && (
+          <>
+            <Menu.Separator />
+            <Menu.Item icon={<ArrowUpRight size={14} />} onSelect={onAskChat}>
+              {pdfText("quickAi.askInChat")}
+            </Menu.Item>
+          </>
+        )}
+      </Menu>
+    </div>
+  );
+}
+
 export function FloatToolbar({
   mode,
   color,
@@ -123,9 +288,11 @@ export function FloatToolbar({
   hasNote,
   canAsk,
   onColor,
-  onToggleStyle,
+  onSelectStyle,
   onNote,
+  onToCard,
   onAsk,
+  onQuickAsk,
   onCopy,
   onDelete,
   onSaveArea,
@@ -138,7 +305,6 @@ export function FloatToolbar({
 
   const showColors = mode !== "area-new";
   const markChecked = mode === "annotation" || mode === "area";
-  const StyleIcon = STYLE_ICON[markupStyle];
 
   return (
     <div
@@ -189,15 +355,8 @@ export function FloatToolbar({
           );
         })}
 
-      {(mode === "selection" || mode === "annotation") && (
-        <ToolButton
-          label={pdfText("markup.toggleHint", {
-            style: pdfValue(pdfText(`markup.${markupStyle}`)),
-          })}
-          icon={<StyleIcon {...ICON} />}
-          onClick={onToggleStyle}
-          active={markupStyle === "underline"}
-        />
+      {(mode === "selection" || mode === "annotation") && onSelectStyle && (
+        <MarkupStyleMenu value={markupStyle} onChange={onSelectStyle} placement="bottom" />
       )}
 
       {mode === "area-new" && (
@@ -213,12 +372,19 @@ export function FloatToolbar({
       {showColors && <Divider />}
       {mode !== "area-new" && (
         <ToolButton
-          label={pdfText("field.note")}
+          label={mode === "selection" ? pdfText("note.writeShortcut") : pdfText("field.note")}
           icon={<MessageSquarePlus {...ICON} />}
           onClick={onNote}
         >
           {mode === "selection" || !hasNote ? pdfText("note.write") : pdfText("field.note")}
         </ToolButton>
+      )}
+      {onToCard && (
+        <ToolButton
+          label={mode === "selection" ? pdfText("card.convertShortcut") : pdfText("card.convert")}
+          icon={<Layers {...ICON} />}
+          onClick={onToCard}
+        />
       )}
       {onSendToBoard && (
         <span
@@ -237,15 +403,13 @@ export function FloatToolbar({
           </ToolButton>
         </span>
       )}
-      {canAsk && (
-        <ToolButton
-          label={pdfText("chat.ask")}
-          icon={<Sparkles {...ICON} />}
-          onClick={onAsk}
-          accent
-        >
-          {pdfText("chat.ask")}
-        </ToolButton>
+      {(canAsk || onQuickAsk) && (
+        <AskAiMenu
+          isArea={mode === "area" || mode === "area-new"}
+          canAskChat={canAsk}
+          onQuickAsk={onQuickAsk}
+          onAskChat={onAsk}
+        />
       )}
       {mode === "area-new" || mode === "area" ? (
         <ToolButton label={pdfText("copy.image")} icon={<ImageIcon {...ICON} />} onClick={onCopy}>

@@ -55,7 +55,20 @@ interface PdfAnnotationRow {
   annotation_payload: string;
   notes: string | null;
   type: string | null;
+  area_data: string | null;
   file_name: string;
+}
+
+function parseAreaCaptureUrl(raw: string | null): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as { captureUrl?: unknown };
+    return typeof parsed.captureUrl === "string" && parsed.captureUrl.trim()
+      ? parsed.captureUrl.trim()
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function pdfAnnotationInfo(row: PdfAnnotationRow): MaterialInfo {
@@ -64,12 +77,14 @@ function pdfAnnotationInfo(row: PdfAnnotationRow): MaterialInfo {
   const page = row.page_num + 1;
   // 页边批注没有原文，标题即批注
   const margin = row.type === "margin";
+  const imageUrl = row.type === "area" ? parseAreaCaptureUrl(row.area_data) : undefined;
   return {
     ref: { kind: "pdf-annotation", id: row.id },
     title: clip(quote || note) || `${margin ? "页边批注" : "区域截图"} · 第 ${page} 页`,
     meta: `PDF · ${row.file_name} · 第 ${page} 页${margin ? " · 页边" : ""}`,
     quote,
     note,
+    ...(imageUrl ? { imageUrl } : {}),
     deleted: false,
     open: { page: "pdf-detail", pdfId: row.pdf_id, annotationId: row.id },
   };
@@ -141,7 +156,7 @@ export default class MaterialTable {
     if (annotationIds.length) {
       const rows = db
         .prepare(
-          `SELECT a.id, a.pdf_id, a.page_num, a.annotation_payload, a.notes, a.type, p.file_name
+          `SELECT a.id, a.pdf_id, a.page_num, a.annotation_payload, a.notes, a.type, a.area_data, p.file_name
            FROM pdf_annotations a JOIN pdfs p ON p.id = a.pdf_id
            WHERE a.id IN (${annotationIds.map(() => "?").join(",")})`
         )

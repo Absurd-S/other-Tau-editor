@@ -11,6 +11,8 @@ import type {
   VLNoteType,
   VLResourceTaskStatus,
   VLResourceProcessingStatus,
+  VLResourceCardSummary,
+  VLResourceOutlineItem,
 } from "@/types/vibe-learning";
 
 export type VLAddTaskResult =
@@ -171,6 +173,7 @@ export const searchVLContent = async (params: {
     startOffset?: number;
     endOffset?: number;
     charCount?: number;
+    headingPath?: string;
     whyMatched?: string;
     rrfScore?: number;
   }>
@@ -204,6 +207,16 @@ export const readVLResourceContent = async (
   success: boolean;
   content?: string;
   totalLines?: number;
+  totalChars?: number;
+  truncated?: boolean;
+  outline?: {
+    totalLines: number;
+    totalChars: number;
+    mode: "headings" | "transcript" | "segments";
+    sections: VLResourceOutlineItem["sections"];
+    truncated?: boolean;
+    nextSection?: number;
+  };
   resourceId?: number;
   resourceName?: string;
   error?: string;
@@ -230,6 +243,7 @@ export const readVLResourceLines = async (params: {
   startLine: number;
   endLine: number;
   allowedResourceIds?: number[];
+  maxChars?: number;
 }): Promise<{
   success: boolean;
   content?: string;
@@ -239,6 +253,11 @@ export const readVLResourceLines = async (params: {
   totalLines?: number;
   resourceName?: string;
   truncated?: boolean;
+  startOffset?: number;
+  endOffset?: number;
+  partialLine?: boolean;
+  nextLine?: number;
+  nextOffset?: number;
   error?: string;
 }> => {
   return await invoke("vl-read-resource-lines", params);
@@ -252,6 +271,7 @@ export const readVLResourceRange = async (params: {
   startOffset: number;
   endOffset: number;
   allowedResourceIds?: number[];
+  maxChars?: number;
 }): Promise<{
   success: boolean;
   content?: string;
@@ -264,6 +284,37 @@ export const readVLResourceRange = async (params: {
   error?: string;
 }> => {
   return await invoke("vl-read-resource-range", params);
+};
+
+export const getVLResourceOutlines = async (params: {
+  projectId: number;
+  mainDbName: string;
+  resourceIds?: number[];
+  allowedResourceIds?: number[];
+  maxDepth?: number;
+  maxSections?: number;
+  startSection?: number;
+}): Promise<{
+  success: boolean;
+  totalChars: number;
+  statsComplete?: boolean;
+  resources: VLResourceOutlineItem[];
+  error?: string;
+}> => {
+  return await invoke("vl-get-resource-outlines", params);
+};
+
+export const getVLResourceCards = async (params: {
+  projectId: number;
+  mainDbName: string;
+  resourceIds?: number[];
+  allowedResourceIds?: number[];
+}): Promise<{
+  success: boolean;
+  cards: VLResourceCardSummary[];
+  error?: string;
+}> => {
+  return await invoke("vl-get-resource-cards", params);
 };
 
 export const grepVLResourceContent = async (params: {

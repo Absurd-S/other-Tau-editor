@@ -52,7 +52,10 @@ import {
   reembeddingAllResources,
 } from "./recovery";
 import { checkMarkdownExists } from "./markdown-store";
+import { initializeResourceCardQueue } from "./resource-card";
 import {
+  getResourceCards,
+  getResourceOutlines,
   readMarkdownContent,
   readMarkdownRange,
   readResourceLines,
@@ -127,6 +130,7 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
   }
 
   async init() {
+    initializeResourceCardQueue();
     // 注册 IPC 处理器
     ipcMain.handle("vl-add-index-task", async (_event, params) => {
       return this.addTask(params);
@@ -243,6 +247,7 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
           startLine: number;
           endLine: number;
           allowedResourceIds?: number[];
+          maxChars?: number;
         }
       ) => {
         return this.readResourceLines(params);
@@ -261,9 +266,43 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
           startOffset: number;
           endOffset: number;
           allowedResourceIds?: number[];
+          maxChars?: number;
         }
       ) => {
         return this.readResourceRange(params);
+      }
+    );
+
+    ipcMain.handle(
+      "vl-get-resource-outlines",
+      async (
+        _event,
+        params: {
+          projectId: number;
+          mainDbName: string;
+          resourceIds?: number[];
+          allowedResourceIds?: number[];
+          maxDepth?: number;
+          maxSections?: number;
+          startSection?: number;
+        }
+      ) => {
+        return this.getResourceOutlines(params);
+      }
+    );
+
+    ipcMain.handle(
+      "vl-get-resource-cards",
+      async (
+        _event,
+        params: {
+          projectId: number;
+          mainDbName: string;
+          resourceIds?: number[];
+          allowedResourceIds?: number[];
+        }
+      ) => {
+        return this.getResourceCards(params);
       }
     );
 
@@ -532,7 +571,7 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
     task?: Pick<
       IndexTask,
       "resourceId" | "generation" | "superseded" | "mainDbName" | "connectionId"
-    >
+    > & { resourceName?: string }
   ): Promise<void> {
     return createIndex(this, mainDbName, projectId, resourceId, content, task);
   }
@@ -541,13 +580,12 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
     mainDbName: string,
     projectId: number,
     resourceId: number,
-    content: string,
     task?: Pick<
       IndexTask,
       "resourceId" | "generation" | "superseded" | "mainDbName" | "connectionId"
-    >
+    > & { resourceName?: string }
   ): Promise<void> {
-    return createEmbeddingOnly(this, mainDbName, projectId, resourceId, content, task);
+    return createEmbeddingOnly(this, mainDbName, projectId, resourceId, task);
   }
 
   checkMarkdownExists(relativePath: string, mainDbName: string): Promise<boolean> {
@@ -569,15 +607,29 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
     resourceName?: string;
     mainDbName: string;
     allowedResourceIds?: number[];
-  }): Promise<{
-    success: boolean;
-    content?: string;
-    totalLines?: number;
-    resourceId?: number;
-    resourceName?: string;
-    error?: string;
-  }> {
+  }) {
     return readMarkdownContent(params);
+  }
+
+  getResourceOutlines(params: {
+    projectId: number;
+    mainDbName: string;
+    resourceIds?: number[];
+    allowedResourceIds?: number[];
+    maxDepth?: number;
+    maxSections?: number;
+    startSection?: number;
+  }) {
+    return getResourceOutlines(params);
+  }
+
+  getResourceCards(params: {
+    projectId: number;
+    mainDbName: string;
+    resourceIds?: number[];
+    allowedResourceIds?: number[];
+  }) {
+    return getResourceCards(params);
   }
 
   readMarkdownRange(params: {
@@ -598,47 +650,15 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
     return readMarkdownRange(params);
   }
 
-  readResourceLines(params: {
-    projectId: number;
-    resourceId?: number;
-    resourceName?: string;
-    mainDbName: string;
-    startLine: number;
-    endLine: number;
-    allowedResourceIds?: number[];
-  }): Promise<{
-    success: boolean;
-    content?: string;
-    resourceId?: number;
-    resourceName?: string;
-    startLine?: number;
-    endLine?: number;
-    totalLines?: number;
-    truncated?: boolean;
-    error?: string;
-  }> {
+  readResourceLines(
+    params: Parameters<typeof readResourceLines>[0]
+  ): ReturnType<typeof readResourceLines> {
     return readResourceLines(params);
   }
 
-  readResourceRange(params: {
-    projectId: number;
-    resourceId?: number;
-    resourceName?: string;
-    mainDbName: string;
-    startOffset: number;
-    endOffset: number;
-    allowedResourceIds?: number[];
-  }): Promise<{
-    success: boolean;
-    content?: string;
-    resourceId?: number;
-    resourceName?: string;
-    startOffset?: number;
-    endOffset?: number;
-    totalChars?: number;
-    truncated?: boolean;
-    error?: string;
-  }> {
+  readResourceRange(
+    params: Parameters<typeof readResourceRange>[0]
+  ): ReturnType<typeof readResourceRange> {
     return readResourceRange(params);
   }
 

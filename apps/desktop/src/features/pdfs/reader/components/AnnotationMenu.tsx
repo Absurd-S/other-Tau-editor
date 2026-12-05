@@ -50,9 +50,11 @@ export function AnnotationMenu({ recordForAnnotation }: AnnotationMenuProps) {
           hasNote={hasNote(record)}
           canAsk={reader.canAsk}
           onColor={color => reader.recolor(record, color)}
-          onToggleStyle={() => reader.toggleStyle(record)}
+          onSelectStyle={style => reader.setStyle(record, style)}
           onNote={() => reader.openNote(record)}
+          onToCard={() => reader.toCard(record)}
           onAsk={() => reader.ask(record)}
+          onQuickAsk={action => reader.quickAskRecord(record, action)}
           onSendToBoard={reader.canSendToBoard ? () => reader.sendToBoard(record) : undefined}
           onSendDragStart={
             reader.dragToBoard ? event => reader.dragToBoard?.(record, event) : undefined

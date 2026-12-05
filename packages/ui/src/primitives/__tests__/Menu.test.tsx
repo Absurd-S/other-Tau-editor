@@ -83,6 +83,101 @@ describe("Menu（方案 B）", () => {
     vi.restoreAllMocks();
   });
 
+  it("指针打开和选择命令时保持宿主焦点，键盘打开仍进入菜单", () => {
+    const input = document.createElement("textarea");
+    document.body.append(input);
+    const selected = vi.fn();
+    const h = render(
+      <Menu preserveFocus trigger={<button>actions</button>}>
+        <Menu.Item onSelect={selected}>apply</Menu.Item>
+      </Menu>
+    );
+    cleanups.push(() => {
+      h.cleanup();
+      input.remove();
+    });
+    input.focus();
+    act(() => h.trigger.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 })));
+    expect(document.activeElement).toBe(input);
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    act(() => items(h.menu)[0].dispatchEvent(down));
+    expect(down.defaultPrevented).toBe(true);
+    click(items(h.menu)[0]);
+    expect(selected).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(input);
+    h.trigger.focus();
+    key(h.trigger, "ArrowDown");
+    expect(document.activeElement).toBe(h.menu);
+    const composing = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      isComposing: true,
+    });
+    act(() => h.menu.dispatchEvent(composing));
+    expect(h.menu.dataset.open).toBe("true");
+    key(h.menu, "Escape");
+    expect(h.menu.dataset.open).toBe("false");
+    expect(document.activeElement).toBe(h.trigger);
+  });
+
+  it.each(["pointer", "keyboard"] as const)(
+    "单选命令通过 %s 选择后关闭，键盘还焦且指针保留宿主焦点",
+    input => {
+      const editor = document.createElement("textarea");
+      document.body.append(editor);
+      const changed = vi.fn();
+      function RadioMenu() {
+        const [open, setOpen] = useState(false);
+        return (
+          <Menu preserveFocus open={open} onOpenChange={setOpen} trigger={<button>styles</button>}>
+            <Menu.RadioGroup value="first" onValueChange={changed} closeOnSelect>
+              <Menu.RadioItem value="second">second</Menu.RadioItem>
+            </Menu.RadioGroup>
+          </Menu>
+        );
+      }
+      const h = render(<RadioMenu />);
+      cleanups.push(() => {
+        h.cleanup();
+        editor.remove();
+      });
+      if (input === "pointer") {
+        editor.focus();
+        act(() => h.trigger.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 })));
+        click(items(h.menu)[0]);
+      } else {
+        h.trigger.focus();
+        key(h.trigger, "ArrowDown");
+        expect(document.activeElement).toBe(h.menu);
+        key(h.menu, "Enter");
+      }
+      expect(changed).toHaveBeenCalledExactlyOnceWith("second");
+      expect(h.menu.dataset.open).toBe("false");
+      expect(document.activeElement).toBe(input === "keyboard" ? h.trigger : editor);
+    }
+  );
+
+  it("键盘打开另一个菜单时只保留新菜单，旧菜单不抢回焦点", () => {
+    const h = render(
+      <>
+        <Menu trigger={<button>first</button>}>
+          <Menu.Item>one</Menu.Item>
+        </Menu>
+        <Menu trigger={<button>second</button>}>
+          <Menu.Item>two</Menu.Item>
+        </Menu>
+      </>
+    );
+    cleanups.push(h.cleanup);
+    const triggers = h.container.querySelectorAll("button");
+    key(triggers[0], "ArrowDown");
+    triggers[1].focus();
+    key(triggers[1], "ArrowDown");
+    const open = menusInDoc().filter(menu => menu.getAttribute("data-open") === "true");
+    expect(open).toHaveLength(1);
+    expect(document.activeElement).toBe(open[0]);
+  });
+
   it.each([
     ["dropdown", "click"],
     ["dropdown", "keyboard"],
