@@ -1,4 +1,6 @@
 import * as Y from "yjs";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   canonicalJson,
   RESOURCE_REFERENCE_PREFIX,
@@ -123,13 +125,31 @@ export function replayHistoryResourceChain(
 ): Y.Doc {
   const doc = new Y.Doc({ gc: false });
   try {
-    for (const part of chain) Y.applyUpdate(doc, part.state as Uint8Array);
-    if (
-      doc.store.pendingStructs ||
-      doc.store.pendingDs ||
-      readDocumentIdentity(doc).documentId !== target.document_id
-    )
-      throw new Error("历史准入的正文身份或先行结构不匹配");
+    let identity: ReturnType<typeof readDocumentIdentity> | undefined;
+    for (const part of chain) {
+      Y.applyUpdate(doc, part.state as Uint8Array);
+      if (doc.store.pendingStructs || doc.store.pendingDs) throw new Error("历史准入缺少先行结构");
+      const current = readDocumentIdentity(doc);
+      if (!identity) {
+        // 早期本机归档以原始基线摘要绑定，载荷内的会话身份保持原样。
+        const legacy =
+          /^local:[a-f0-9]{64}$/.test(current.documentId) &&
+          part.checkpoint === 1 &&
+          JSON.parse(part.metadata).kind === "baseline" &&
+          part.state &&
+          part.version_key === `base:${bytesToHex(sha256(part.state))}`;
+        if (current.documentId !== target.document_id && !legacy)
+          throw new Error("历史准入的正文身份不匹配");
+        identity = current;
+      } else if (
+        current.documentId !== identity.documentId ||
+        current.baselineId !== identity.baselineId ||
+        current.epoch !== identity.epoch ||
+        current.version !== identity.version
+      )
+        throw new Error("历史准入不能更换原文档身份");
+    }
+    if (!identity) throw new Error("历史准入缺少原始检查点");
     return doc;
   } catch (error) {
     doc.destroy();

@@ -12,7 +12,7 @@ import {
 import { prepareContentHistoryWithAccess } from "../content-history-preparation";
 
 const digest = (value: Uint8Array | string) => createHash("sha256").update(value).digest("hex");
-async function sample() {
+async function sample(documentId = "doc") {
   const image = await prepareContentContract("test.image", {
       type: "image",
       dataVersion: 1,
@@ -23,7 +23,7 @@ async function sample() {
     stable = "a".repeat(64),
     legacy = "~/.editor/resources/旧图😀.png";
   const doc = await createNodeDocument(
-    { documentId: "doc", baselineId: "baseline", epoch: 0 },
+    { documentId, baselineId: "baseline", epoch: 0 },
     {
       title: "title",
       bannerBg: "#fff",
@@ -88,6 +88,60 @@ async function sample() {
     after,
   };
 }
+
+it("旧本机会话历史仅凭可核验的原始基线接纳，归档原件不改写且拒绝换绑", async () => {
+  // 真实schema24历史以稳定正文索引，Yjs原件仍使用旧本机会话身份。
+  const f = await sample(`local:${"a".repeat(64)}`);
+  const baseline = f.candidate.chain[0];
+  const edit = f.candidate.chain[1];
+  if (!baseline || !edit) throw new Error("fixture chain missing");
+  baseline.version_key = `base:${digest(f.state)}`;
+  baseline.id = JSON.stringify([baseline.document_id, baseline.version_key]);
+  edit.previous_id = baseline.id;
+  const original = JSON.stringify(f.candidate);
+  const result = await calculateHistoryResourceCandidate(f.candidate, () => undefined);
+  expect(result.value.stateHash).toBe(digest(f.after));
+  expect(result.value.resources).toEqual([f.stable]);
+  expect(result.value.unresolved).toEqual([digest(f.legacy)]);
+  expect(JSON.stringify(f.candidate)).toBe(original);
+
+  const unverified = structuredClone(f.candidate);
+  const unverifiedBase = unverified.chain[0];
+  if (!unverifiedBase) throw new Error("fixture baseline missing");
+  unverifiedBase.version_key = `base:${"0".repeat(64)}`;
+  unverifiedBase.id = JSON.stringify([unverifiedBase.document_id, unverifiedBase.version_key]);
+  const unverifiedEdit = unverified.chain[1];
+  if (!unverifiedEdit) throw new Error("fixture edit missing");
+  unverifiedEdit.previous_id = unverifiedBase.id;
+  await expect(calculateHistoryResourceCandidate(unverified, () => undefined)).rejects.toThrow(
+    "回放无效"
+  );
+  const foreign = await sample("other-document");
+  const foreignBase = foreign.candidate.chain[0];
+  if (!foreignBase) throw new Error("fixture baseline missing");
+  foreignBase.version_key = `base:${digest(foreign.state)}`;
+  foreignBase.id = JSON.stringify([foreignBase.document_id, foreignBase.version_key]);
+  const foreignEdit = foreign.candidate.chain[1];
+  if (!foreignEdit) throw new Error("fixture edit missing");
+  foreignEdit.previous_id = foreignBase.id;
+  await expect(
+    calculateHistoryResourceCandidate(foreign.candidate, () => undefined)
+  ).rejects.toThrow("回放无效");
+  const rebound = structuredClone(f.candidate),
+    doc = new Y.Doc({ gc: false });
+  try {
+    Y.applyUpdate(doc, f.after);
+    doc.getMap("meta").set("documentId", `local:${"b".repeat(64)}`);
+    const reboundEdit = rebound.chain[1];
+    if (!reboundEdit) throw new Error("fixture edit missing");
+    reboundEdit.state = bytesToBase64(Y.encodeStateAsUpdate(doc));
+    await expect(calculateHistoryResourceCandidate(rebound, () => undefined)).rejects.toThrow(
+      "回放无效"
+    );
+  } finally {
+    doc.destroy();
+  }
+});
 
 it("浏览器历史回放包含删除节点的资源，旧路径仅记录摘要并保持归档原字节", async () => {
   const f = await sample(),

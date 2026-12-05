@@ -76,7 +76,7 @@ afterEach(async () => {
   host.resources.clear();
   vi.restoreAllMocks();
 });
-const { peer, create, documentId, localContent, hash, contracts } = contentResourceFixture(
+const { peer, create, documentId, localContent, hash } = contentResourceFixture(
   host,
   cleanup,
   true
@@ -378,45 +378,14 @@ it("旧历史本机路径不借用今天的文件，预览保留文字并拒绝�
   const file = join(path, "legacy", "resources", "旧同路径.bin");
   mkdirSync(join(path, "legacy", "resources"), { recursive: true });
   writeFileSync(file, "今天的文件不属于旧版本");
-  const { image, paragraph } = await contracts();
-  let card: ReturnType<typeof CardTable.createCard> | undefined;
-  const left = await peer(path, "legacy", provider, undefined, false, db => {
-    const nodes = [
-      {
-        type: "image",
-        collabId: "image",
-        tauContract: image.id,
-        url: file,
-        children: [{ type: "formatted", text: "" }],
-      },
-      {
-        type: "paragraph",
-        collabId: "paragraph",
-        tauContract: paragraph.id,
-        children: [{ type: "formatted", text: "共同正文" }],
-      },
-    ];
-    card = CardTable.createCard(db, {
-      tags: [],
-      isTop: false,
-      count: 0,
-      content: nodes as import("slate").Descendant[],
-      contracts: { [image.id]: image.contract, [paragraph.id]: paragraph.contract },
-    });
-  });
-  if (!card) throw new Error("legacy card missing");
-  host.directory = left.directory;
-  const opened = await left.runtime.open(
-      { db: left.db, name: left.name },
-      { contentId: card.contentId }
-    ),
-    session = left.runtime.requireSession(opened.documentId),
+  const left = await peer(path, "legacy", provider),
+    { card, session } = await create(left, "https://example.com/initial.png"),
     api = history(left, session);
   // 旧日志在规范资源协议接管前已经提交；不能从当前同路径文件倒推当时的字节。
   host.databases.delete(left.name);
   await left.runtime.acceptUpdates(
     session,
-    candidate(session, undefined, "[旧历史文字]"),
+    candidate(session, file, "[旧历史文字]"),
     () => undefined
   );
   host.databases.set(left.name, left.db);
@@ -636,7 +605,16 @@ it("历史资源清单按持久缺口分页，重开后继续且最后一页前�
   for (const target of [side, right, oracle]) {
     for (const frame of oldFrames) await target.store.receive(frame);
     target.store.reconcile();
-    expect(target.db.prepare("SELECT id FROM content_history_versions").all()).toEqual([]);
+    expect(archiveBytes(target)).toEqual(original);
+    expect(target.db.prepare("SELECT id FROM cards").all()).toEqual([]);
+    expect(
+      Number(
+        target.db
+          .prepare("SELECT ref_count FROM contents WHERE id=?")
+          .pluck()
+          .get(localContent(target, doc))
+      )
+    ).toBe(0);
     expect(
       target.db.prepare("SELECT * FROM content_history_retirements ORDER BY version_id").all()
     ).toEqual(markers);
@@ -645,7 +623,8 @@ it("历史资源清单按持久缺口分页，重开后继续且最后一页前�
   const late = await peer(path, "late", provider, side.store.checkpoint());
   await late.sync.start();
   await late.sync.flush();
-  expect(late.db.prepare("SELECT id FROM content_history_versions").all()).toEqual([]);
+  expect(archiveBytes(late)).toEqual(original);
+  expect(late.db.prepare("SELECT id FROM cards").all()).toEqual([]);
   expect(
     late.db.prepare("SELECT * FROM content_history_retirements ORDER BY version_id").all()
   ).toEqual(markers);
