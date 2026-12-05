@@ -3056,3 +3056,13 @@ master新增的来源去重原先读取data.sourceQuizItemId。同一真实业�
 移动共享／旧WebView／会话／IPC61项、桌面插件宿主8项、插件本机状态9项和Mermaid预览3项共81项通过；两端、编辑器及插件类型和两端Vite编译通过，桌面四入口复验结果随最终检查归档。本次master没有Rust或schema变更，不为界面合并机械重跑已通过675项原生矩阵。结果在output/replica-business/final-master-d6a9d1542；最终交付构建继续以整合后的代码为准。
 
 此前Android构建失败于Opus CMake未取得ANDROID_NDK_HOME、误用macOS参数。已有构建手册明确要求NDK_HOME／ANDROID_NDK_HOME／ANDROID_NDK_ROOT同指NDK，后续按该配置重试，不改业务或放宽检查，失败产物不算通过。既有arm64公证任务1639b91d-06b8-44fc-a14f-b4bb6a39fabc只读查询仍为In Progress，未重新提交；本机快速包继续跳过正式公证。真实全库与统一外部缺口、pending4及总门禁保持。
+
+## 整合后移动产物与本机快速Mac包
+
+代码提交6bdea92df已分别生成Android 0.9.3／9003的arm64正式APK和iOS 0.9.3／7的arm64设备IPA，耗时141.31秒及165.99秒；文件均另存至output/replica-business/final-master-d6a9d1542，不上传、不覆盖安装。APK为55675856字节，SHA-256 f8b8232e8267c3cc665fc3c0aad331ede6939e089b288bed13ff97b159ebb837；原正式证书不变，apksigner、包名／版本、ZIP与ELF的16KB对齐、DEX及原生JNI入口均已核验。Tauri通用identifier继续为com.txiong.tau-mobile，Android实际应用ID以Manifest／aapt2为准，仍为com.txiong.tau_mobile。
+
+iOS IPA为23363768字节，SHA-256 525d3845863c7fb126e903f69fa48bbb26c3e5e9a357f21fd7eacc3b7e114381；严格签名、arm64与IOS设备平台、原App Store描述文件及团队、非调试执行权、iPhone／iPad主图标均核验。该包前端489份JS和WASM检查通过，未包含验收驱动；Tauri将前端嵌入原生文件，不能按IPA／APK是否另列JS文件判断是否漏打包。正式IPA未安装或上传，不能代替真机验收。
+
+同一代码执行pnpm build:mac:arm，66.31秒完成0.73.0本机arm64目录包；严格校验确认ad-hoc签名、无Developer ID／公证、未生成DMG／ZIP或更新清单。源码构建、随包原生运行时及ASAR四入口通过，ASAR内无验收标记；ASAR SHA-256为b946925df44c79c373fb1e85b10e03b0cde4199c9dbb022258f4a18a1a1292d3。产物为apps/desktop/release/local-mac-arm/mac-arm64/Tau.app，仅在原构建目录生成，不覆盖用户安装。三个平台的构建／独立核验JSON与日志统一保存在上述目录；此前其他提交的正式Mac发行快照不冒充本轮代码。
+
+最终平台盘点发现iPhone可通过局域网连接，已有通配开发描述文件覆盖设备，用户愿意实际操作，继续使用独立com.txiong.tau-replica-acceptance验收应用与健康隔离库，不触碰现有Tau或原资料。iPad因近期未解锁暂不可连接，adb没有已接入Android设备；用户Tau仍占用24678，额外桌面整机检查继续保留缺口。本轮独立应用准备不等于真机通过，后续结果另记；真实全库材料、pending4及关闭的总门禁保持。
