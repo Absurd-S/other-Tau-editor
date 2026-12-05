@@ -8,6 +8,11 @@ import { join, resolve } from "node:path";
 import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
 import schema from "@tau/db-schema/schema/main.sql?raw";
+import replicaSchema from "@tau/db-schema/schema/main-replica.sql?raw";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
+import { ReplicaRegistrations } from "@tau/database-replication/registration";
 import declarations from "@tau/db-schema/schema/main/40_resource.replication";
 import {
   compileReplicationProfile,
@@ -20,6 +25,8 @@ import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
+import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
+import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import {
   LoopbackReplicaProvider,
@@ -32,6 +39,8 @@ const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("h
 it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
   "实际移动自动宿主分页传输真实附件，坏片缺片及提交后退出重开仍逐字节收敛",
   async () => {
+    const fullLibrary = process.env.TAU_MOBILE_FULL_LIBRARY === "1";
+    const schemaRevision = fullLibrary ? SCHEMA_REVISION : 1;
     const originals = (
       JSON.parse(
         readFileSync(resolve("../../output/replica-business/capture-resources-latest.json"), "utf8")
@@ -47,17 +56,23 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
     const file = join(directory, "main.db"),
       db = new Database(file);
     db.exec(schema);
+    if (fullLibrary) ensureMainSchema(db);
     db.pragma("foreign_keys=ON");
     db.exec(
       "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1)"
     );
-    const catalog = readReplicationCatalog(db),
-      policies: Record<string, TablePolicy> = Object.fromEntries(
+    const catalog = readReplicationCatalog(db);
+    const audit = fullLibrary ? auditMainReplicationCatalog(catalog) : undefined;
+    if (audit) expect(audit.issues.filter(issue => issue.code !== "pending")).toEqual([]);
+    const policies: Record<string, TablePolicy> =
+      audit?.policies ??
+      Object.fromEntries(
         catalog.map(table => [
           table.name,
           table.name === "resource_blobs" ? declarations.resource_blobs.policy : { scope: "local" },
         ])
       );
+    const storeOptions = fullLibrary ? desktopMainReplicaStoreOptions(policies) : {};
     const profile = await compileReplicationProfile(
       catalog,
       { ...policies, ...replicaMetadataPolicies },
@@ -69,8 +84,38 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       epoch: "mobile-resource-browser",
       actor: "mobile-resources",
       profileHash: profile.hash,
-      tables: ["resource_blobs", "resource_local_files"],
+      tables: fullLibrary
+        ? [...mainReplicaCaptureTables(policies)]
+        : ["resource_blobs", "resource_local_files"],
     };
+    let registrationRecords: [string, string][] | undefined;
+    if (fullLibrary) {
+      const values = new Map<string, string>();
+      const registrations = new ReplicaRegistrations({
+        read: async key => values.get(key),
+        async compare(key, expected, value) {
+          if (values.get(key) !== expected) return false;
+          values.set(key, value);
+          return true;
+        },
+      });
+      const saved = await registrations.request(
+        {
+          sourceId: configuration.sourceId,
+          generation: configuration.generation,
+          profileHash: configuration.profileHash,
+          schemaRevision,
+          hasReplicaMaterial: false,
+        },
+        {
+          initialization: "create",
+          providerId: "resource-browser.http",
+          epoch: configuration.epoch,
+        }
+      );
+      configuration.actor = saved.actor;
+      registrationRecords = [...values];
+    }
     const scope = { database: "library", configuration };
     const resourceScope = {
       expectedDatabaseName: "library",
@@ -156,13 +201,14 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         policies,
         undefined,
         undefined,
-        desktopReplicaCodecs
+        desktopReplicaCodecs,
+        storeOptions
       );
       const checkpoint = baseline.checkpoint();
       baseline.close();
       const create = async (actor: string) => {
         const driver = new ReplicaDriver({}, join(directory, `${actor}.db`));
-        driver.db.exec(schema);
+        driver.db.exec(fullLibrary ? replicaSchema : schema);
         return ReplicaStore.open(
           driver,
           { source: "library", epoch: configuration.epoch, actor },
@@ -170,7 +216,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
           checkpoint,
           undefined,
           desktopReplicaCodecs,
-          { eventWindow: actor === "full" ? false : undefined }
+          { ...storeOptions, eventWindow: actor === "full" ? false : undefined }
         );
       };
       desktop = await create("desktop");
@@ -180,7 +226,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         join(directory, "desktop-files"),
         provider
       );
-      sync = new AutomaticReplicaSync(desktop, provider, 1, 60000, check =>
+      sync = new AutomaticReplicaSync(desktop, provider, schemaRevision, 60000, check =>
         sourceFiles.sync(check)
       );
       await sync.start();
@@ -201,6 +247,8 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         scope,
         options: { policies, maxBatches: 16 },
         relayToken: relay.token,
+        schemaRevision,
+        registrationRecords,
       });
       await page.evaluate(() => window.resourceBrowser.pause());
       for (let round = 0; round < 24; round++) {
@@ -412,6 +460,14 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       }
       expect(errors).toEqual([]);
       const diagnostics = await page.evaluate(() => window.resourceBrowser.diagnostics());
+      if (fullLibrary) {
+        expect(diagnostics.ordinaryRegistrationRestored).toBe(true);
+        expect(diagnostics.registration).toMatchObject({
+          actor: configuration.actor,
+          phase: "active",
+          enabled: true,
+        });
+      }
       expect(diagnostics.missingParts).toBeGreaterThan(0);
       expect(diagnostics.corruptParts).toBeGreaterThan(0);
       expect(diagnostics.lostUploads).toBe(1);
@@ -428,6 +484,8 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         diagnostics,
         productionBrowser: true,
         automaticMobileResourceHost: true,
+        fullDeclarations: fullLibrary,
+        factTables: profile.tables.map(table => table.name),
         missingAndBadPartsRecovered: true,
         committedPartsAndReceiptsSurviveCrash: true,
         canceledNativeRequestDrained: true,

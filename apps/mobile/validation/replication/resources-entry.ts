@@ -1,10 +1,16 @@
-import { MobileReplicaHost } from "../../src/services/replica-host";
+import { MobileReplicaHost, type MobileReplicaRegistration } from "../../src/services/replica-host";
+import { restoreMobileReplicaRegistration } from "../../src/services/replica-registration";
+import { setActiveDatabase, databaseReplacementState } from "../../src/services/database-runtime";
+import { ReplicaRegistrations } from "@tau/database-replication/registration";
 import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
 import type { MobileCaptureScope, ReplicaInvoke } from "../../src/services/replica-capture";
 import type { WorkerReplicaOptions } from "../../src/services/replica-worker/protocol";
 import { settleLibraryRequests } from "../../src/services/ipc-requests";
 
 let host: MobileReplicaHost | undefined;
+let registrations: ReplicaRegistrations | undefined;
+let generation = "";
+let ordinaryRegistrationRestored = false;
 let mode: "normal" | "missing" | "corrupt" | "offline" | "lost-upload" = "normal";
 let crash: { action: "installChunk" | "resolve"; reference?: string } | undefined;
 let closed = false;
@@ -36,6 +42,13 @@ const transport: ReplicaInvoke = async <T>(
   args: { payload: unknown }
 ): Promise<T> => {
   nativeCalls++;
+  if (command === "replica_registration_observe")
+    return native<T>({
+      action: "registrationObserve",
+      generation: (args.payload as { generation: string }).generation,
+    });
+  if (command === "replica_pdf_sessions")
+    return native<T>({ action: "pdfSessions", request: args.payload });
   if (command === "library_resource") {
     const request = args.payload as { action: string; reference: string };
     const exiting =
@@ -96,73 +109,113 @@ const resourceBrowser = {
     scope: MobileCaptureScope;
     options: WorkerReplicaOptions;
     relayToken: string;
+    schemaRevision?: number;
+    registrationRecords?: [string, string][];
   }) {
-    host = new MobileReplicaHost(
-      {
-        scope: input.scope,
-        options: input.options,
-        schemaRevision: 1,
-        pollMilliseconds: 60000,
-        provider: async signal => {
-          const actual = new HttpReplicaProvider(location.origin, input.relayToken);
-          const check = () => {
-            if (signal.aborted) throw new Error("resource provider closed");
-            if (mode === "offline") throw new Error("resource provider offline");
-          };
-          return {
-            get: async name => {
-              check();
-              const resource = name.includes("/resources/chunks/");
-              if (resource && mode === "missing") {
+    const registration: MobileReplicaRegistration = {
+      scope: input.scope,
+      options: input.options,
+      schemaRevision: input.schemaRevision ?? 1,
+      pollMilliseconds: 60000,
+      provider: async signal => {
+        const actual = new HttpReplicaProvider(location.origin, input.relayToken);
+        const check = () => {
+          if (signal.aborted) throw new Error("resource provider closed");
+          if (mode === "offline") throw new Error("resource provider offline");
+        };
+        return {
+          get: async name => {
+            check();
+            const resource = name.includes("/resources/chunks/");
+            if (resource && mode === "missing") {
+              faults++;
+              missingParts++;
+              return;
+            }
+            const value = await actual.get(name);
+            check();
+            if (value && resource) {
+              reads++;
+              downloadedBytes += value.length;
+              if (mode === "corrupt") {
+                const bytes = Uint8Array.from(value);
+                bytes[0] = (bytes[0] ?? 0) ^ 255;
                 faults++;
-                missingParts++;
-                return;
+                corruptParts++;
+                return bytes;
               }
-              const value = await actual.get(name);
-              check();
-              if (value && resource) {
-                reads++;
-                downloadedBytes += value.length;
-                if (mode === "corrupt") {
-                  const bytes = Uint8Array.from(value);
-                  bytes[0] = (bytes[0] ?? 0) ^ 255;
-                  faults++;
-                  corruptParts++;
-                  return bytes;
-                }
+            }
+            return value;
+          },
+          putImmutable: async (name, bytes) => {
+            check();
+            await actual.putImmutable(name, bytes);
+            check();
+            if (name.includes("/resources/chunks/")) {
+              uploadedBytes += bytes.length;
+              if (mode === "lost-upload") {
+                mode = "normal";
+                faults++;
+                lostUploads++;
+                throw new Error("resource upload acknowledgement lost");
               }
-              return value;
-            },
-            putImmutable: async (name, bytes) => {
-              check();
-              await actual.putImmutable(name, bytes);
-              check();
-              if (name.includes("/resources/chunks/")) {
-                uploadedBytes += bytes.length;
-                if (mode === "lost-upload") {
-                  mode = "normal";
-                  faults++;
-                  lostUploads++;
-                  throw new Error("resource upload acknowledgement lost");
-                }
-              }
-            },
-            list: async (prefix, after) => {
-              check();
-              return actual.list(prefix, after);
-            },
-            changes: async (prefix, cursor) => {
-              check();
-              return actual.changes(prefix, cursor);
-            },
-          };
+            }
+          },
+          list: async (prefix, after) => {
+            check();
+            return actual.list(prefix, after);
+          },
+          changes: async (prefix, cursor) => {
+            check();
+            return actual.changes(prefix, cursor);
+          },
+        };
+      },
+    };
+    const check = () => {
+      if (closed) throw new Error("resource browser scope closed");
+    };
+    if (input.registrationRecords) {
+      setActiveDatabase(input.scope.database);
+      generation = input.scope.configuration.generation;
+      for (const [key, value] of input.registrationRecords)
+        if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
+      registrations = new ReplicaRegistrations({
+        read: async key => localStorage.getItem(key) ?? undefined,
+        async compare(key, expected, value) {
+          if ((localStorage.getItem(key) ?? undefined) !== expected) return false;
+          localStorage.setItem(key, value);
+          return true;
         },
-      },
-      () => {
-        if (closed) throw new Error("resource browser scope closed");
-      },
-      transport
-    );
+      });
+      const restore = (policies?: () => typeof input.options.policies) =>
+        restoreMobileReplicaRegistration({
+          context: {
+            database: input.scope.database,
+            generation,
+            version: databaseReplacementState(input.scope.database).version,
+          },
+          registrations: registrations!,
+          provider: (_saved, signal) => registration.provider(signal),
+          check,
+          transport,
+          policies,
+        });
+      const before = await native<{ stamp: string }>({ action: "snapshot" });
+      let refused = false;
+      try {
+        await restore();
+      } catch (error) {
+        if (!(error instanceof Error) || error.name !== "MainReplicationNotReady") throw error;
+        refused = true;
+      }
+      if (!refused) throw new Error("ordinary full-library gate did not reject enrollment");
+      if ((await native<{ stamp: string }>({ action: "snapshot" })).stamp !== before.stamp)
+        throw new Error("ordinary full-library gate changed the original database");
+      host = await restore(() => input.options.policies);
+      if (!host) throw new Error("ordinary mobile registration absent");
+      ordinaryRegistrationRestored = true;
+    } else host = new MobileReplicaHost(registration, check, transport);
     await host.resume();
   },
   setMode(value: typeof mode) {
@@ -209,7 +262,7 @@ const resourceBrowser = {
     await Promise.all([pause, drain]);
     if (host?.status.phase !== "stopped") throw new Error("canceled resource host remained active");
   },
-  diagnostics() {
+  async diagnostics() {
     return {
       reads,
       uploadedBytes,
@@ -221,6 +274,8 @@ const resourceBrowser = {
       nativeChunkReads,
       nativeCalls,
       status: host?.status,
+      ordinaryRegistrationRestored,
+      registration: await registrations?.readGeneration(generation),
     };
   },
   async close() {
