@@ -1,6 +1,7 @@
 import { prepareLegacyLearningResources } from "../content-runtime/learning-resource-input";
 import { prepareLegacyQuestionText } from "../content-runtime/question-input";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
+import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import { prepareLegacyTableResources } from "../content-runtime/table-input";
 import { prepareAssistantOrigin } from "../task-assistant/ownership";
 import type Database from "better-sqlite3";
@@ -203,6 +204,7 @@ export async function restoreDesktopReplicaRegistration(input: {
   );
   if (!inspected) return false;
   input.assertCurrentSchema();
+  rememberMainReplicaProfile(database, inspected.profile);
   let registration = inspected.registration;
   const current = async () => {
     const saved = await requireCurrentReplicaRegistration(input.registrations, registration);

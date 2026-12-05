@@ -76,6 +76,13 @@ import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import { readReplicationCatalog, quoteIdentifier } from "@tau/database-replication/catalog";
 import { bytesHash } from "@tau/database-replication/transport";
 import {
+  rememberMainReplicaProfile,
+  recoverMainReplicaProfile,
+} from "@tau/database-replication/main/profile-material";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+
+import {
   inspectMainReplicaRegistration,
   mainReplicaLibraryRequest,
 } from "@tau/database-replication/main/registration";
@@ -1385,6 +1392,9 @@ it("空桌面目标沿普通配对登记原子取得来源身份，原基线与�
     });
   try {
     await restore(db, "pair-left", "source.db", host);
+    expect((await recoverMainReplicaProfile(db, sourceIntent.profileHash)).hash).toBe(
+      sourceIntent.profileHash
+    );
     await host.open("source.db", db, { databaseName: "source.db", connectionId: "pair-source" });
     await host.start("source.db");
     const active = await secrets.registrations.read(sourceIntent);
@@ -2200,3 +2210,83 @@ it.runIf(process.env.TAU_REPLICA_CANDIDATE_STRESS === "1")(
   },
   180000
 );
+
+it("结构变化后仍可核验并重建原profile，原事件和未确认队列不变，损坏材料不被覆盖", async () => {
+  const db = new Database(":memory:");
+  db.exec(MAIN_SQL);
+  db.exec("INSERT INTO home_panel_layout VALUES('seed',1,0,1)");
+  const policies = Object.fromEntries(
+    readReplicationCatalog(db).map(table => [
+      table.name,
+      table.name === "home_panel_layout" ? {} : { scope: "local" },
+    ])
+  ) as Record<string, TablePolicy>;
+  const store = await ReplicaStore.open(
+    new ReplicaDriver({}, db),
+    { source: "profile-material", epoch: "epoch", actor: "original" },
+    policies
+  );
+  try {
+    const original = store.profile;
+    rememberMainReplicaProfile(db, original);
+    store.write(() =>
+      db.prepare("UPDATE home_panel_layout SET sort=2 WHERE panel_id='seed'").run()
+    );
+    const queue = () =>
+      Object.fromEntries(
+        [
+          "replica_state",
+          "replica_identity",
+          "replica_events",
+          "replica_inbox",
+          "replica_outbox",
+          "replica_rows",
+          "replica_applications",
+        ].map(table => [table, db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()])
+      );
+    const raw = queue();
+    expect((raw.replica_events as unknown[]).length).toBeGreaterThan(0);
+    expect((raw.replica_outbox as unknown[]).length).toBeGreaterThan(0);
+    store.close({ keepDatabase: true });
+    db.exec("ALTER TABLE home_panel_layout ADD COLUMN upgrade_note TEXT NOT NULL DEFAULT ''");
+    const next = await compileReplicationProfile(
+      readReplicationCatalog(db),
+      { ...policies, ...replicaMetadataPolicies },
+      async bytes => bytesHash(bytes)
+    );
+    expect(next.hash).not.toBe(original.hash);
+    rememberMainReplicaProfile(db, next);
+    const recovered = await recoverMainReplicaProfile(db, original.hash);
+    expect(recovered.tables).toEqual(original.tables);
+    expect(recovered.definition).toEqual(original.definition);
+    expect(queue()).toEqual(raw);
+    const key = `replica:definition:${original.hash}`;
+    const bytes = Number(
+      db.prepare("SELECT length(CAST(value AS BLOB)) FROM schema_meta WHERE key=?").pluck().get(key)
+    );
+    expect((await recoverMainReplicaProfile(db, original.hash, bytes)).hash).toBe(original.hash);
+    await expect(recoverMainReplicaProfile(db, original.hash, bytes - 1)).rejects.toThrow(
+      "REPLICA_PROFILE_MATERIAL_CAPACITY"
+    );
+    db.prepare(
+      "UPDATE schema_meta SET value=json_set(value,'$.policies.home_panel_layout.scope','local') WHERE key=?"
+    ).run(key);
+    const corrupt = db.prepare("SELECT value FROM schema_meta WHERE key=?").pluck().get(key);
+    await expect(recoverMainReplicaProfile(db, original.hash)).rejects.toThrow(
+      "REPLICA_PROFILE_MATERIAL_DAMAGED"
+    );
+    rememberMainReplicaProfile(db, original);
+    expect(db.prepare("SELECT value FROM schema_meta WHERE key=?").pluck().get(key)).toEqual(
+      corrupt
+    );
+    await expect(recoverMainReplicaProfile(db, "f".repeat(64))).rejects.toThrow(
+      "REPLICA_PROFILE_MATERIAL_MISSING"
+    );
+    expect(queue()).toEqual(raw);
+  } finally {
+    if (db.open) {
+      store.close({ keepDatabase: true });
+      db.close();
+    }
+  }
+});

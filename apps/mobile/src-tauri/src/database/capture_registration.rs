@@ -40,7 +40,27 @@ pub(crate) fn remember_profile(
             return Err("REPLICA_PROFILE_INVALID: 规则超出当前捕获范围".into());
         }
     }
-    db.execute("INSERT INTO schema_meta(key,value,updated_at) VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at WHERE schema_meta.value IS NOT excluded.value",params![format!("replica:profile:{}",configuration.profile_hash),profile.to_string(),super::common::now_millis()]).map_err(|e|e.to_string())?;
+    let mut compiled = profile.clone();
+    compiled
+        .as_object_mut()
+        .ok_or("REPLICA_PROFILE_INVALID: 复制规则无效")?
+        .remove("definition");
+    if let Some(definition) = profile.get("definition") {
+        if definition["version"] != 1
+            || !definition["catalog"].is_array()
+            || !definition["policies"].is_object()
+        {
+            return Err("REPLICA_PROFILE_INVALID: 结构与声明见证无效".into());
+        }
+        let material = definition.to_string();
+        if material.len() > 64 * 1024 * 1024 {
+            return Err(
+                "REPLICA_PROFILE_MATERIAL_CAPACITY: 结构见证超过保存预算，原队列保留".into(),
+            );
+        }
+        db.execute("INSERT INTO schema_meta(key,value,updated_at) VALUES(?1,?2,?3) ON CONFLICT(key) DO NOTHING",params![format!("replica:definition:{}",configuration.profile_hash),material,super::common::now_millis()]).map_err(|e|e.to_string())?;
+    }
+    db.execute("INSERT INTO schema_meta(key,value,updated_at) VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at WHERE schema_meta.value IS NOT excluded.value",params![format!("replica:profile:{}",configuration.profile_hash),compiled.to_string(),super::common::now_millis()]).map_err(|e|e.to_string())?;
     Ok(())
 }
 
@@ -183,7 +203,7 @@ mod tests {
         }
     }
     #[test]
-    fn local_profile_cache_preserves_unconfirmed_material_and_retries_after_commit_failure() {
+    fn local_profile_cache_preserves_unconfirmed_material_and_retries_after_write_failure() {
         let (db, configuration) = fixture();
         let tx = capture::transaction(&db).unwrap();
         tx.execute("UPDATE facts SET label='pending'", []).unwrap();
@@ -203,7 +223,9 @@ mod tests {
                 },
             )
             .unwrap();
-        let profile = serde_json::json!({"version":1,"hash":configuration.profile_hash,"tables":[{"name":"facts","identity":"allocated","primaryKey":["id"],"fields":[{"id":"label","columns":["label"]}],"keyFields":[]}]});
+        let mut profile = serde_json::json!({"version":1,"hash":configuration.profile_hash,"tables":[{"name":"facts","identity":"allocated","primaryKey":["id"],"fields":[{"id":"label","columns":["label"]}],"keyFields":[]}]});
+        let definition = serde_json::json!({"version":1,"catalog":[],"policies":{}});
+        profile["definition"] = definition.clone();
         db.execute_batch("CREATE TEMP TRIGGER fail_profile BEFORE INSERT ON schema_meta WHEN NEW.key LIKE 'replica:profile:%' BEGIN SELECT RAISE(ABORT,'profile cache fault');END").unwrap();
         {
             let tx = capture::transaction(&db).unwrap();
@@ -211,6 +233,13 @@ mod tests {
                 .unwrap_err()
                 .contains("profile cache fault"));
         }
+        assert!(!db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key=?1)",
+                [format!("replica:definition:{}", configuration.profile_hash)],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap());
         db.execute_batch("DROP TRIGGER fail_profile").unwrap();
         {
             let tx = capture::transaction(&db).unwrap();
@@ -232,7 +261,27 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), profile);
+        let mut compiled = profile.clone();
+        compiled.as_object_mut().unwrap().remove("definition");
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), compiled);
+        {
+            let tx = capture::transaction(&db).unwrap();
+            let mut changed = profile.clone();
+            changed["definition"]["policies"] = serde_json::json!({"facts":{"scope":"local"}});
+            remember_profile(&tx, &configuration, &changed).unwrap();
+            tx.commit().unwrap();
+        }
+        let retained: String = db
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key=?1",
+                [format!("replica:definition:{}", configuration.profile_hash)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&retained).unwrap(),
+            definition
+        );
         assert_eq!(
             capture_exchange::read_batch(&db, &receipt, &configuration).unwrap(),
             bytes

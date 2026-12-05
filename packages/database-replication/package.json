@@ -67,6 +67,7 @@
     "./main/storage": "./src/main/storage.ts",
     "./main/operation-count-projection": "./src/main/operation-count-projection.ts",
     "./main/registration": "./src/main/registration.ts",
+    "./main/profile-material": "./src/main/profile-material.ts",
     "./main/library-pairing": "./src/main/library-pairing.ts",
     "./main/content-publication": "./src/main/content-publication.ts",
     "./main/entity-identities": "./src/main/entity-identities.ts",

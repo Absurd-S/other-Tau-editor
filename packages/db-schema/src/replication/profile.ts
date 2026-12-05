@@ -144,6 +144,11 @@ export interface ReplicationProfile {
   readonly version: 1;
   readonly hash: string;
   readonly tables: readonly ReplicationTable[];
+  readonly definition?: {
+    readonly version: 1;
+    readonly catalog: readonly TableDefinition[];
+    readonly policies: Readonly<Record<string, TablePolicy>>;
+  };
 }
 
 export async function compileReplicationProfile(
@@ -151,6 +156,11 @@ export async function compileReplicationProfile(
   policies: Readonly<Record<string, TablePolicy>>,
   digest: Digest
 ): Promise<ReplicationProfile> {
+  const definition: NonNullable<ReplicationProfile["definition"]> = JSON.parse(
+    JSON.stringify({ version: 1, catalog, policies })
+  );
+  catalog = definition.catalog;
+  policies = definition.policies;
   if (!catalog.length) throw new Error("复制 schema 扫描为空");
   const names = new Set(catalog.map(table => table.name));
   if (names.size !== catalog.length) throw new Error("复制 schema 表名重复");
@@ -773,7 +783,11 @@ export async function compileReplicationProfile(
     )
   );
   if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error("复制 schema 指纹无效");
-  return { ...description, hash };
+  return {
+    ...description,
+    hash,
+    definition,
+  };
 }
 
 export function isEmptyReplicationReference(

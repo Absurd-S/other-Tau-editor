@@ -25,6 +25,7 @@ import {
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { nativeResourcePort, nativeCaptureTail } from "./native-resource-port";
+import { recoverMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
 import { captureLibraryHistory } from "../../main/modules/content-runtime/library-history";
@@ -1247,6 +1248,9 @@ it.runIf(process.env.TAU_PLUGIN_NATIVE_RESTORE === "1")(
       await port.request({ action: "registration", scope, profile });
       await port.request({ action: "business", kind: "restore", id });
       const native = new Database(file, { readonly: true });
+      expect((await recoverMainReplicaProfile(native, profile.hash)).tables).toEqual(
+        profile.tables
+      );
       expect(
         native.prepare("SELECT title FROM todo_item WHERE title='native-own'").pluck().get()
       ).toBe("native-own");

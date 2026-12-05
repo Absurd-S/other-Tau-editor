@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { expect, it } from "vitest";
-import { compileReplicationProfile } from "@tau/db-schema/replication";
+import { compileReplicationProfile, type TablePolicy } from "@tau/db-schema/replication";
 import {
   auditMainReplicationCatalog,
   requireMainReplicationPolicies,
@@ -237,5 +237,30 @@ it("catalog 使用普通数字或大整数读取时得到相同约束，依附�
     ).rejects.toThrow("复制分配器未声明: independent");
   } finally {
     database.close();
+  }
+});
+
+it("异步摘要期间调用方修改声明不会改写已编译profile的原定义", async () => {
+  const db = new Database(":memory:");
+  db.exec(fresh);
+  try {
+    const policies: Record<string, TablePolicy> = { records: {} };
+    const profile = await compileReplicationProfile(
+      readReplicationCatalog(db),
+      policies,
+      async bytes => {
+        policies.records = { scope: "local" };
+        return digest(bytes);
+      }
+    );
+    if (!profile.definition) throw new Error("编译缺少原定义");
+    const recovered = await compileReplicationProfile(
+      profile.definition.catalog,
+      profile.definition.policies,
+      digest
+    );
+    expect(recovered.hash).toBe(profile.hash);
+  } finally {
+    db.close();
   }
 });
