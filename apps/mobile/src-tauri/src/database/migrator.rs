@@ -553,6 +553,10 @@ fn prepare_main_schema(
                 "flashcards",
                 vec![
                     ("schedule_seed", "TEXT"),
+                    (
+                        "source_quiz_item_id",
+                        "INTEGER REFERENCES vl_quiz_item(id) ON DELETE SET NULL",
+                    ),
                     ("prompt_contracts", "TEXT NOT NULL DEFAULT '{}'"),
                     ("detail_contracts", "TEXT NOT NULL DEFAULT '{}'"),
                     (

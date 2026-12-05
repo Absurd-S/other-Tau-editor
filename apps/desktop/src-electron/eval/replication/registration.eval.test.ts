@@ -1420,6 +1420,15 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
   source.exec(MAIN_SQL);
   initializeReplicaMainSchema(target, "complete-target");
   source.exec("INSERT INTO library_identity VALUES(1,'complete-source','complete-base',NULL,1)");
+  const question = await prepareFlashcardQuestion("实际导入题干");
+  source.exec(
+    "INSERT INTO vibe_learning_project(id,create_time,update_time,title,desc) VALUES(81,1,1,'来源项目','[]');INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time) VALUES(82,81,'来源测验',1,1)"
+  );
+  source
+    .prepare(
+      "INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,prompt_contracts,detail,detail_contracts,data,create_time,update_time) VALUES(7001,82,'qa',?,?,'[]','{}','{}',1,1)"
+    )
+    .run(JSON.stringify(question.prompt), JSON.stringify(question.promptContracts));
   const relay = await startLocalReplicaRelay({ database: join(f.directory, "complete-relay.db") });
   relays.push(relay);
   const registration = (actor: string, joinBaseline: boolean) => ({
@@ -1439,7 +1448,7 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       })
     ).rejects.toBeInstanceOf(MainReplicationNotReady);
     expect(source.serialize().equals(untouched)).toBe(true);
-    // 空测试库没有历史坏材料；显式注入原声明只用于核验组合，不开放产品门禁。
+    // 合成测试库没有历史坏材料；显式注入原声明只用于核验组合，不开放产品门禁。
     const policies = (catalog: readonly TableDefinition[]) => {
       const audit = auditMainReplicationCatalog(catalog);
       expect(audit.issues.filter(issue => issue.code !== "pending")).toEqual([]);
@@ -1472,8 +1481,9 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       cards: [
         {
           type: "qa",
-          ...(await prepareFlashcardQuestion("实际导入题干")),
-          data: { sourceQuizItemId: 7001, answer: "实际答案" },
+          ...question,
+          sourceQuizItemId: 7001,
+          data: { answer: "实际答案" },
         },
       ],
     });
@@ -1484,6 +1494,71 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     const imported = FlashcardTable.listFlashcards(received, { deckId: receivedDeck.id });
     expect(imported.map(card => card.data.answer)).toEqual(["实际答案"]);
     expect(JSON.stringify(imported[0].prompt)).toContain("实际导入题干");
+    const remoteQuestion = received.prepare("SELECT id FROM vl_quiz_item").pluck().get() as number;
+    expect(remoteQuestion).not.toBe(7001);
+    expect(imported[0].sourceQuizItemId).toBe(remoteQuestion);
+    const repeated = await FlashcardTable.getListenEvents()["flashcard:import-quiz"](received, {
+      targetDeck: { kind: "existing", deckId: receivedDeck.id },
+      cards: [
+        { ...question, type: "qa", sourceQuizItemId: remoteQuestion, data: { answer: "实际答案" } },
+      ],
+    });
+    expect(repeated.importedIds).toEqual([]);
+    expect(repeated.skippedCount).toBe(1);
+    managed.transaction(() =>
+      source
+        .prepare(
+          "INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,prompt_contracts,detail,detail_contracts,data,create_time,update_time) VALUES(7002,82,'qa',?,?,'[]','{}','{}',2,2)"
+        )
+        .run(JSON.stringify(question.prompt), JSON.stringify(question.promptContracts))
+    )();
+    await left.start("complete-source.db");
+    await right.start("complete-target.db");
+    const concurrentQuestion = received
+      .prepare("SELECT id FROM vl_quiz_item WHERE create_time=2")
+      .pluck()
+      .get() as number;
+    await left.pause("complete-source.db");
+    await right.pause("complete-target.db");
+    const originalInputs: { id: string; payload: Buffer }[] = [];
+    for (const [db, deckId, sourceQuizItemId, answer] of [
+      [managed, deck.id, 7002, "并发答案A"],
+      [received, receivedDeck.id, concurrentQuestion, "并发答案B"],
+    ] as const) {
+      const previous = new Set(db.prepare("SELECT id FROM replica_events").pluck().all());
+      await FlashcardTable.getListenEvents()["flashcard:import-quiz"](db, {
+        targetDeck: { kind: "existing", deckId },
+        cards: [{ ...question, sourceQuizItemId, type: "qa", data: { answer } }],
+      });
+      const added = (
+        db.prepare("SELECT id,payload FROM replica_events").all() as {
+          id: string;
+          payload: Buffer;
+        }[]
+      ).filter(row => !previous.has(row.id));
+      expect(added.length).toBeGreaterThan(0);
+      originalInputs.push(...added);
+    }
+    await left.start("complete-source.db");
+    await expect(right.start("complete-target.db")).rejects.toThrow("部分同步修改存在冲突");
+    await expect(left.start("complete-source.db")).rejects.toThrow("部分同步修改存在冲突");
+    for (const db of [managed, received])
+      for (const event of originalInputs) {
+        const raw = db
+          .prepare("SELECT payload FROM replica_events WHERE id=?")
+          .pluck()
+          .get(event.id) as Buffer;
+        expect(raw.equals(event.payload)).toBe(true);
+      }
+    const answers = [managed, received].map(db =>
+      FlashcardTable.listFlashcards(db, {
+        deckId: db === managed ? deck.id : receivedDeck.id,
+      })
+        .filter(card => card.data.answer?.startsWith("并发答案"))
+        .map(card => card.data.answer)
+    );
+    expect(answers[0]).toHaveLength(1);
+    expect(answers[1]).toEqual(answers[0]);
     const remote = received
       .prepare("SELECT id FROM todo_item WHERE title=?")
       .pluck()
@@ -1492,11 +1567,16 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     received.transaction(() =>
       TodoItemTable.toggleCompleteCascade(received, { id: remote, isCompleted: true })
     )();
-    await right.start("complete-target.db");
-    await left.start("complete-source.db");
+    received.transaction(() =>
+      received.prepare("DELETE FROM vl_quiz_item WHERE id=?").run(remoteQuestion)
+    )();
+    await expect(right.start("complete-target.db")).rejects.toThrow("部分同步修改存在冲突");
+    await expect(left.start("complete-source.db")).rejects.toThrow("部分同步修改存在冲突");
     expect(
       managed.prepare("SELECT is_completed FROM todo_item WHERE id=?").pluck().get(item.id)
     ).toBe(1);
+    const retained = FlashcardTable.listFlashcards(managed, { deckId: deck.id });
+    expect(retained.find(card => card.data.answer === "实际答案")?.sourceQuizItemId).toBeNull();
     for (const db of [managed, received]) {
       expect(
         db

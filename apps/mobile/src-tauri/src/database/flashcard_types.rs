@@ -60,6 +60,7 @@ pub struct FlashcardReference {
 pub struct Flashcard {
     pub id: i64,
     pub deck_id: i64,
+    pub source_quiz_item_id: Option<i64>,
     #[serde(rename = "type")]
     pub card_type: String, // single-choice | multiple-choice | cloze | qa | boolean
     pub prompt: Value,

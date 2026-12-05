@@ -7,6 +7,7 @@ import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
+import { completeProjectReferences } from "./content-resource-fixture";
 
 export function flashcardPolicies(db: Database.Database) {
   const policies = noteValidationPolicies(readReplicationCatalog(db), false, true);
@@ -17,6 +18,7 @@ export function flashcardPolicies(db: Database.Database) {
     "flashcard_references",
   ] as const)
     policies[name] = declarations[name].policy;
+  completeProjectReferences(policies, readReplicationCatalog(db), ["flashcards"]);
   return policies;
 }
 export function flashcardProjection(db: Database.Database, profile: ReplicationProfile) {

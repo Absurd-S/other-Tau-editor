@@ -564,8 +564,8 @@ const QuizTestModal = memo((props: QuizTestModalProps) => {
         if (cancelled || version !== (deckWriteVersions.current.get(key) ?? 0)) return;
         const ids = new Set<number>();
         for (const card of cards) {
-          if (typeof card.data?.sourceQuizItemId === "number") {
-            ids.add(card.data.sourceQuizItemId);
+          if (typeof card.sourceQuizItemId === "number") {
+            ids.add(card.sourceQuizItemId);
           }
         }
         setImportedIdsByDeck(prev => ({ ...prev, [key]: ids }));

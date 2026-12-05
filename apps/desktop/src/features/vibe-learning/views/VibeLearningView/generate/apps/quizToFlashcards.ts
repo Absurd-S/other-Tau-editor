@@ -34,13 +34,13 @@ export function buildFlashcardInputFromQuizItem(
   }));
 
   return {
+    sourceQuizItemId: item.id,
     type: item.type,
     prompt: item.prompt,
     detail: item.detail,
     data: {
       ...item.data,
       ...(citations ? { citations } : {}),
-      sourceQuizItemId: item.id,
     },
     tags: item.tags,
     difficulty: item.difficulty,

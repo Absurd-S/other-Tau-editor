@@ -12,14 +12,18 @@ import FlashcardTable from "../tables/flashcard";
 let db: Database.Database;
 const ctx: CommandContext = { broadcastAll: vi.fn(), broadcastOthers: vi.fn() };
 const card = (id: number): ImportQuizFlashcardsInput["cards"][number] => ({
+  sourceQuizItemId: id,
   type: "qa",
   prompt: [{ type: "paragraph", children: [{ type: "formatted", text: `Question ${id}` }] }],
-  data: { sourceQuizItemId: id, answer: `Answer ${id}` },
+  data: { answer: `Answer ${id}` },
 });
 
 beforeEach(() => {
   db = new Database(":memory:");
   db.exec(MAIN_SCHEMA_SQL);
+  db.exec(
+    "INSERT INTO vibe_learning_project(id,title,create_time,update_time) VALUES(1,'source',1,1);INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time)VALUES(1,1,'source',1,1);INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,data,create_time,update_time)VALUES(101,1,'qa','[]','{}',1,1),(102,1,'qa','[]','{}',1,1)"
+  );
   vi.clearAllMocks();
 });
 afterEach(() => db.close());
@@ -38,7 +42,7 @@ it("并发请求共用默认牌组，同牌组源题只导入一次且允许导�
   expect(results.flatMap(result => result.importedIds).sort()).toEqual([101, 102]);
   expect(
     FlashcardTable.listFlashcards(db, { deckId: results[0].deck.id })
-      .map(c => c.data.sourceQuizItemId)
+      .map(c => c.sourceQuizItemId)
       .sort()
   ).toEqual([101, 102]);
 
@@ -55,8 +59,8 @@ it("并发请求共用默认牌组，同牌组源题只导入一次且允许导�
 });
 
 it("任意卡片写入失败会回滚整批卡片和新牌组，提交前不发送变更通知", () => {
-  db.exec(`CREATE TRIGGER reject_second_quiz_card BEFORE INSERT ON flashcards
-    WHEN json_extract(NEW.data, '$.sourceQuizItemId') = 102
+  db.exec(`CREATE TRIGGER reject_second_quiz_card BEFORE UPDATE OF source_quiz_item_id ON flashcards
+    WHEN NEW.source_quiz_item_id = 102
     BEGIN SELECT RAISE(ABORT, 'quiz import failed'); END;`);
   const input: ImportQuizFlashcardsInput = {
     targetDeck: { kind: "create", name: "Notebook" },

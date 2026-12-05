@@ -1482,3 +1482,36 @@ it("结构标记仍有效但血缘表缺失时补齐表和索引，保留既有�
       .run()
   ).toThrow();
 });
+
+it("旧闪卡来源快照不被猜成新引用，升级回滚和重试保全原行与未确认队列", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec(currentSchema);
+    db.exec(`DROP INDEX idx_flashcards_quiz_source;ALTER TABLE flashcards DROP COLUMN source_quiz_item_id;
+      INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(3,'old',1,1);
+      INSERT INTO flashcards(id,deck_id,type,prompt,data,due_time,create_time,update_time)
+      VALUES(7,3,'qa','[]',' { "sourceQuizItemId" : 91, "legacy" : true } ',1,1,1);
+      INSERT INTO vibe_learning_project(id,title,create_time,update_time)VALUES(1,'source',1,1);
+      INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time)VALUES(1,1,'source',1,1);
+      INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,data,create_time,update_time)VALUES(91,1,'qa','[]','{}',99,99);
+      INSERT INTO replica_inbox VALUES('origin-queued',x'00FF80',NULL,'received',NULL);
+      CREATE TRIGGER reject_origin_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash'
+      BEGIN SELECT RAISE(ABORT,'origin upgrade failed');END;`);
+    const before = db.prepare("SELECT * FROM flashcards").get();
+    const queued = db.prepare("SELECT * FROM replica_inbox").get();
+    expect(() => ensureMainSchema(db)).toThrow("origin upgrade failed");
+    expect(db.prepare("SELECT * FROM flashcards").get()).toEqual(before);
+    expect(db.prepare("SELECT * FROM replica_inbox").get()).toEqual(queued);
+    db.exec("DROP TRIGGER reject_origin_upgrade");
+    ensureMainSchema(db);
+    ensureMainSchema(db);
+    expect(db.prepare("SELECT * FROM flashcards").get()).toMatchObject({
+      ...(before as object),
+      source_quiz_item_id: null,
+    });
+    expect(db.prepare("SELECT * FROM replica_inbox").get()).toEqual(queued);
+    expect(db.pragma("foreign_key_check")).toEqual([]);
+  } finally {
+    db.close();
+  }
+});

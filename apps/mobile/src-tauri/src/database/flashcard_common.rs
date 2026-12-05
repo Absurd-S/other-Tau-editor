@@ -21,7 +21,7 @@ pub(crate) const DECK_COLUMNS: &str =
 
 pub(crate) const CARD_COLUMNS: &str = "id, deck_id, type, prompt, detail, data, tags, difficulty, \
      due_time, last_review_time, review_count, memory_stability, memory_difficulty, status, \
-     reference_summary, create_time, update_time, prompt_contracts, detail_contracts";
+     reference_summary, create_time, update_time, prompt_contracts, detail_contracts, source_quiz_item_id";
 
 /// 空白 Slate 段落（桌面端 textToDescendants 同构）
 pub(crate) fn empty_paragraph_text() -> Value {
@@ -72,6 +72,7 @@ pub(crate) fn parse_card_row(
     Ok(Flashcard {
         id: row.get(0)?,
         deck_id: row.get(1)?,
+        source_quiz_item_id: row.get(19)?,
         card_type: row.get(2)?,
         prompt: parse_rich_text_column(row.get(3)?),
         prompt_contracts: serde_json::from_str(&row.get::<_, String>(17)?).map_err(|e| {

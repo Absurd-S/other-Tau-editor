@@ -225,7 +225,10 @@ export default {
   flashcards: {
     storage: "flashcards",
     policy: {
-      references: [{ columns: ["deck_id"], targetTable: "flashcard_decks", targetColumns: ["id"] }],
+      references: [
+        { columns: ["deck_id"], targetTable: "flashcard_decks", targetColumns: ["id"] },
+        { columns: ["source_quiz_item_id"], targetTable: "vl_quiz_item", targetColumns: ["id"] },
+      ],
       codecGroups: [
         {
           columns: [

@@ -50,12 +50,12 @@ describe("quizToFlashcards", () => {
     });
 
     expect(payload).toMatchObject({
+      sourceQuizItemId: 101,
       type: "single-choice",
       tags: ["raft"],
       difficulty: "standard",
       data: {
         explanation: "Explanation 101",
-        sourceQuizItemId: 101,
         citations: [
           {
             databaseName: "main",
@@ -102,9 +102,7 @@ describe("quizToFlashcards", () => {
       "flashcard:import-quiz",
       expect.objectContaining({
         targetDeck: { kind: "create", name: "Notebook" },
-        cards: [
-          expect.objectContaining({ data: expect.objectContaining({ sourceQuizItemId: 101 }) }),
-        ],
+        cards: [expect.objectContaining({ sourceQuizItemId: 101 })],
       })
     );
   });

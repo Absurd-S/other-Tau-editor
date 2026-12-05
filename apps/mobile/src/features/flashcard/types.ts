@@ -83,6 +83,7 @@ export interface FlashcardReviewDayStats {
 export interface Flashcard {
   id: number;
   deckId: number;
+  sourceQuizItemId?: number | null;
   type: FlashcardType;
   prompt: unknown[];
   promptContracts?: ContentContractDictionary;

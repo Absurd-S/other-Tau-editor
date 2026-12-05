@@ -53,6 +53,7 @@ type DeckRow = {
 type CardRow = {
   id: number;
   deck_id: number;
+  source_quiz_item_id: number | null;
   type: string;
   prompt: string;
   prompt_contracts: string;
@@ -253,6 +254,7 @@ class FlashcardTable {
       memoryDifficulty: row.memory_difficulty ?? null,
       status: (row.status || "new") as Flashcard["status"],
       referenceSummary: row.reference_summary ?? null,
+      sourceQuizItemId: row.source_quiz_item_id ?? null,
       references,
       createTime: row.create_time,
       updateTime: row.update_time,
@@ -710,27 +712,34 @@ class FlashcardTable {
         }
         if (!deck) throw new Error("目标牌组不存在，请重新选择");
 
-        const rows = db.prepare("SELECT data FROM flashcards WHERE deck_id = ?").all(deck.id) as {
-          data: string;
-        }[];
         const imported = new Set(
-          rows.flatMap(row => {
-            const data = this.parseJSON<Flashcard["data"]>(row.data, {});
-            return typeof data.sourceQuizItemId === "number" ? [data.sourceQuizItemId] : [];
-          })
+          db
+            .prepare(
+              "SELECT source_quiz_item_id FROM flashcards WHERE deck_id = ? AND source_quiz_item_id IS NOT NULL"
+            )
+            .safeIntegers(false)
+            .pluck()
+            .all(deck.id) as number[]
         );
         const importedIds: number[] = [];
         let skippedCount = 0;
         for (const card of payload.cards) {
-          const id = card.data?.sourceQuizItemId;
+          const id = card.sourceQuizItemId;
           if (!Number.isSafeInteger(id) || id === undefined || id <= 0) {
             throw new Error("测验题来源 ID 无效");
           }
+          if (!db.prepare("SELECT 1 FROM vl_quiz_item WHERE id=?").get(id))
+            throw new Error("来源测验题已不存在，请重新读取后重试");
           if (imported.has(id)) {
             skippedCount += 1;
             continue;
           }
-          this.createFlashcard(db, { ...card, deckId: deck.id, references: [] }, quiet);
+          const created = this.createFlashcard(
+            db,
+            { ...card, deckId: deck.id, references: [] },
+            quiet
+          );
+          db.prepare("UPDATE flashcards SET source_quiz_item_id=? WHERE id=?").run(id, created.id);
           imported.add(id);
           importedIds.push(id);
         }

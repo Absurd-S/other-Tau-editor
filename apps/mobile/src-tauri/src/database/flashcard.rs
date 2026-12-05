@@ -179,6 +179,19 @@ mod plugin_tests {
         )
         .unwrap();
         assert_eq!(card["deckId"], id);
+        first.execute_batch("INSERT INTO vibe_learning_project(id,title,create_time,update_time)VALUES(1,'source',1,1);INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time)VALUES(1,1,'source',1,1);INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,data,create_time,update_time)VALUES(91,1,'qa','[]','{}',1,1)").unwrap();
+        let card_id = card["id"].as_i64().unwrap();
+        first
+            .execute(
+                "UPDATE flashcards SET source_quiz_item_id=91 WHERE id=?1",
+                [card_id],
+            )
+            .unwrap();
+        let linked = flashcard_common::query_card_by_id(&first, card_id).unwrap();
+        assert_eq!(
+            serde_json::to_value(linked).unwrap()["sourceQuizItemId"],
+            91
+        );
         assert_eq!(
             plugin_call(&mut second, "listDecks", json!({})).unwrap(),
             json!([])

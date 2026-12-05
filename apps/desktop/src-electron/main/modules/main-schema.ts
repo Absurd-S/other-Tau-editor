@@ -244,6 +244,7 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
           "flashcards",
           [
             ["schedule_seed", "TEXT"],
+            ["source_quiz_item_id", "INTEGER REFERENCES vl_quiz_item(id) ON DELETE SET NULL"],
             ["prompt_contracts", "TEXT NOT NULL DEFAULT '{}'"],
             ["detail_contracts", "TEXT NOT NULL DEFAULT '{}'"],
             ["suspended", "INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1))"],

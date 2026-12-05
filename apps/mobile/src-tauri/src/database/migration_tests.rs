@@ -2519,3 +2519,87 @@ fn flashcard_inline_upgrade_preserves_original_bytes_and_unconfirmed_queue() {
         "00FF80"
     );
 }
+
+#[test]
+fn flashcard_origin_upgrade_preserves_legacy_material_and_queue() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
+    db.execute_batch(r#"DROP INDEX idx_flashcards_quiz_source;ALTER TABLE flashcards DROP COLUMN source_quiz_item_id;
+      INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(3,'old',1,1);
+      INSERT INTO flashcards(id,deck_id,type,prompt,data,due_time,create_time,update_time)
+      VALUES(7,3,'qa','[]',' { "sourceQuizItemId" : 91, "legacy" : true } ',1,1,1);
+      INSERT INTO vibe_learning_project(id,title,create_time,update_time)VALUES(1,'source',1,1);
+      INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time)VALUES(1,1,'source',1,1);
+      INSERT INTO vl_quiz_item(id,quiz_set_id,type,prompt,data,create_time,update_time)VALUES(91,1,'qa','[]','{}',99,99);
+      INSERT INTO replica_inbox VALUES('origin-queued',x'00FF80',NULL,'received',NULL);
+      CREATE TRIGGER reject_origin_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash'
+      BEGIN SELECT RAISE(ABORT,'origin upgrade failed');END;"#).unwrap();
+    let original = || {
+        db.query_row(
+            "SELECT CAST(data AS BLOB) FROM flashcards WHERE id=7",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .unwrap()
+    };
+    let before = original();
+    assert!(ensure_main_schema(&db)
+        .unwrap_err()
+        .contains("origin upgrade failed"));
+    assert_eq!(original(), before);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM pragma_table_info('flashcards') WHERE name='source_quiz_item_id'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER reject_origin_upgrade")
+        .unwrap();
+    ensure_main_schema(&db).unwrap();
+    ensure_main_schema(&db).unwrap();
+    assert_eq!(original(), before);
+    assert_eq!(
+        db.query_row(
+            "SELECT payload FROM replica_inbox WHERE encoding_id='origin-queued'",
+            [],
+            |r| r.get::<_, Vec<u8>>(0)
+        )
+        .unwrap(),
+        vec![0, 255, 128]
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT source_quiz_item_id FROM flashcards WHERE id=7",
+            [],
+            |r| r.get::<_, Option<i64>>(0)
+        )
+        .unwrap(),
+        None
+    );
+    db.execute_batch("UPDATE flashcards SET source_quiz_item_id=91 WHERE id=7")
+        .unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT source_quiz_item_id FROM flashcards WHERE id=7",
+            [],
+            |r| r.get::<_, Option<i64>>(0)
+        )
+        .unwrap(),
+        Some(91)
+    );
+    db.execute_batch("DELETE FROM vl_quiz_item WHERE id=91")
+        .unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT source_quiz_item_id FROM flashcards WHERE id=7",
+            [],
+            |r| r.get::<_, Option<i64>>(0)
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(original(), before);
+}

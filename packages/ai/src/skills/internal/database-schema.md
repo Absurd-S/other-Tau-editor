@@ -1404,29 +1404,32 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `flashcards`
 
-| 字段                | SQLite 定义                                            |
-| ------------------- | ------------------------------------------------------ |
-| `id`                | `INTEGER PRIMARY KEY AUTOINCREMENT`                    |
-| `deck_id`           | `INTEGER NOT NULL`                                     |
-| `type`              | `TEXT NOT NULL`                                        |
-| `prompt`            | `TEXT NOT NULL`                                        |
-| `prompt_contracts`  | `TEXT NOT NULL DEFAULT '{}'`                           |
-| `detail`            | `TEXT DEFAULT ''`                                      |
-| `detail_contracts`  | `TEXT NOT NULL DEFAULT '{}'`                           |
-| `data`              | `TEXT NOT NULL`                                        |
-| `tags`              | `TEXT DEFAULT '[]'`                                    |
-| `difficulty`        | `TEXT DEFAULT 'standard'`                              |
-| `due_time`          | `INTEGER NOT NULL`                                     |
-| `last_review_time`  | `INTEGER`                                              |
-| `review_count`      | `INTEGER DEFAULT 0`                                    |
-| `memory_stability`  | `REAL`                                                 |
-| `memory_difficulty` | `REAL`                                                 |
-| `status`            | `TEXT DEFAULT 'new'`                                   |
-| `reference_summary` | `TEXT`                                                 |
-| `create_time`       | `INTEGER NOT NULL`                                     |
-| `update_time`       | `INTEGER NOT NULL`                                     |
-| `schedule_seed`     | `TEXT`                                                 |
-| `suspended`         | `INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1))` |
+| 字段                  | SQLite 定义                                              |
+| --------------------- | -------------------------------------------------------- |
+| `id`                  | `INTEGER PRIMARY KEY AUTOINCREMENT`                      |
+| `deck_id`             | `INTEGER NOT NULL`                                       |
+| `type`                | `TEXT NOT NULL`                                          |
+| `prompt`              | `TEXT NOT NULL`                                          |
+| `prompt_contracts`    | `TEXT NOT NULL DEFAULT '{}'`                             |
+| `detail`              | `TEXT DEFAULT ''`                                        |
+| `detail_contracts`    | `TEXT NOT NULL DEFAULT '{}'`                             |
+| `data`                | `TEXT NOT NULL`                                          |
+| `tags`                | `TEXT DEFAULT '[]'`                                      |
+| `difficulty`          | `TEXT DEFAULT 'standard'`                                |
+| `due_time`            | `INTEGER NOT NULL`                                       |
+| `last_review_time`    | `INTEGER`                                                |
+| `review_count`        | `INTEGER DEFAULT 0`                                      |
+| `memory_stability`    | `REAL`                                                   |
+| `memory_difficulty`   | `REAL`                                                   |
+| `status`              | `TEXT DEFAULT 'new'`                                     |
+| `reference_summary`   | `TEXT`                                                   |
+| `create_time`         | `INTEGER NOT NULL`                                       |
+| `update_time`         | `INTEGER NOT NULL`                                       |
+| `schedule_seed`       | `TEXT`                                                   |
+| `suspended`           | `INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1))`   |
+| `source_quiz_item_id` | `INTEGER REFERENCES vl_quiz_item(id) ON DELETE SET NULL` |
+
+同牌组的非空来源题目引用唯一；删除来源题目只清空引用，保留闪卡。
 
 ### `flashcard_reviews`
 

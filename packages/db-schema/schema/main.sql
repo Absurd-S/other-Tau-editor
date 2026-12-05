@@ -1050,8 +1050,10 @@ CREATE TABLE IF NOT EXISTS flashcards (
         update_time INTEGER NOT NULL,
         schedule_seed TEXT,
         suspended INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1)),
+        source_quiz_item_id INTEGER REFERENCES vl_quiz_item(id) ON DELETE SET NULL,
         FOREIGN KEY(deck_id) REFERENCES flashcard_decks(id)
       );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_flashcards_quiz_source ON flashcards(deck_id, source_quiz_item_id);
 CREATE TABLE IF NOT EXISTS flashcard_reviews (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         card_id INTEGER NOT NULL,
