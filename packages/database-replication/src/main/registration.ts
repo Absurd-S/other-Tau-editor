@@ -1,16 +1,17 @@
 import type Database from "better-sqlite3";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { replicaMaterialExists as mainReplicaMaterial } from "../replica-material";
+export { replicaMaterialExists as mainReplicaMaterial } from "../replica-material";
 import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
 import {
   compileReplicationProfile,
   canonicalJson,
   replicaMetadataPolicies,
-  REPLICA_METADATA,
   type TableDefinition,
   type TablePolicy,
   type ReplicationProfile,
 } from "@tau/db-schema/replication";
-import { quoteIdentifier, readReplicationCatalog } from "../catalog";
+import { readReplicationCatalog } from "../catalog";
 import { createHash } from "../crypto";
 import {
   readPluginStorageReadiness,
@@ -30,31 +31,6 @@ import {
 
 const migration = () =>
   new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 实际库与本机登记不匹配，原材料保留");
-export function mainReplicaMaterial(database: Database.Database): boolean {
-  const tables = new Set(
-    (
-      database.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as {
-        name: string;
-      }[]
-    ).map(row => row.name)
-  );
-  return [
-    ...REPLICA_METADATA,
-    "replica_capture_state",
-    "replica_capture_batches",
-    "replica_capture_parts",
-  ].some(
-    name =>
-      tables.has(name) &&
-      Boolean(
-        database
-          .prepare(
-            `SELECT 1 FROM ${quoteIdentifier(name)}${name === "replica_install_context" ? " WHERE id<>'main' OR active<>0" : ""} LIMIT 1`
-          )
-          .get()
-      )
-  );
-}
 export function mainReplicaSource(database: Database.Database): string | undefined {
   if (
     !database

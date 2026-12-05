@@ -150,6 +150,73 @@ const facts = (side: Peer) =>
     ].map(table => [table, side.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()])
   );
 
+it("缺目标的旧发布账目和缺原件的排除意图原样进入首次基线，新目标发布不改写旧账", async () => {
+  const directory = pathFor("legacy-publishing-baseline");
+  const selected = {
+    publish_history: resourceReplication.publish_history.policy,
+    resource_sync_blacklist: resourceReplication.resource_sync_blacklist.policy,
+  };
+  const left = await peer(
+    directory,
+    "legacy",
+    noNetwork,
+    undefined,
+    false,
+    database => {
+      database
+        .prepare(
+          "INSERT INTO publish_history(file_path,content_hash,source_type,source_id,publish_time)VALUES('old.html','original-hash',NULL,NULL,?)"
+        )
+        .run(9007199254740993n);
+      database.exec(
+        "INSERT INTO resource_sync_blacklist(file_name,create_time,update_time)VALUES('missing-original.bin',1,2)"
+      );
+    },
+    selected
+  );
+  const right = await peer(
+    directory,
+    "receiver",
+    noNetwork,
+    left.store.checkpoint(),
+    false,
+    undefined,
+    selected
+  );
+  const raw = (side: Peer) => ({
+    history: side.db
+      .prepare(
+        "SELECT file_path,content_hash,source_type,source_id,publish_time FROM publish_history"
+      )
+      .safeIntegers(true)
+      .all(),
+    exclusions: side.db
+      .prepare("SELECT file_name,resource_id,create_time,update_time FROM resource_sync_blacklist")
+      .safeIntegers(true)
+      .all(),
+  });
+  const original = raw(left);
+  expect(raw(right)).toEqual(original);
+  const [legacy] = PublishHistoryTable.getAll(right.db);
+  if (!legacy) throw new Error("旧发布账目未进入基线");
+  expect({
+    target: legacy.target,
+    sourceType: legacy.sourceType,
+    sourceId: legacy.sourceId,
+  }).toEqual({ target: undefined, sourceType: null, sourceId: null });
+  PublishHistoryTable.upsert(right.db, {
+    filePath: "old.html",
+    contentHash: "new-target-hash",
+    destination: "current-target",
+  });
+  expect(PublishHistoryTable.getByPath(right.db, "old.html")?.contentHash).toBe("original-hash");
+  expect(PublishHistoryTable.getByPath(right.db, "old.html", "current-target")?.contentHash).toBe(
+    "new-target-hash"
+  );
+  expect(raw(left)).toEqual(original);
+  expect(right.db.prepare("SELECT * FROM resource_blobs").all()).toEqual([]);
+});
+
 it("旧远程PDF缺少历史原件时保留原行并跨端建立缺件基线，不下载今天的文件充当原件", async () => {
   const directory = pathFor("legacy-remote-original"),
     db = new Database(join(directory, "legacy.db"));

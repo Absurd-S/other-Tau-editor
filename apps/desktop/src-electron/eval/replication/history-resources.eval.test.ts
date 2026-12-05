@@ -370,11 +370,9 @@ it("同路径附件覆盖后各历史版本仍读到当时字节，迟到文件�
 it("旧历史本机路径不借用今天的文件，预览保留文字并拒绝把未证明附件恢复进正文", async () => {
   const path = resolve("../../output/replica-business/history-resource-legacy", randomUUID());
   mkdirSync(path, { recursive: true });
-  const provider: ReplicaObjectProvider = {
-    get: async () => undefined,
-    putImmutable: async () => undefined,
-    list: async () => ({ names: [] }),
-  };
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
   const file = join(path, "legacy", "resources", "旧同路径.bin");
   mkdirSync(join(path, "legacy", "resources"), { recursive: true });
   writeFileSync(file, "今天的文件不属于旧版本");
@@ -419,6 +417,28 @@ it("旧历史本机路径不借用今天的文件，预览保留文字并拒绝�
     expect(current.state).toEqual((row as { state: Buffer }).state);
   }
   await prepared(left, card.contentId);
+  await left.sync.start();
+  await left.sync.flush();
+  const right = await peer(path, "readonly-receiver", provider, left.store.checkpoint());
+  await right.sync.start();
+  await vi.waitFor(async () => {
+    await left.sync.flush();
+    await right.sync.flush();
+    expect(archiveBytes(right)).toEqual(archiveBytes(left));
+  });
+  const opened = await right.runtime.open(
+    { db: right.db, name: right.name },
+    { contentId: localContent(right, documentId(left, card.contentId)) }
+  );
+  const remote = history(right, right.runtime.requireSession(opened.documentId));
+  const remoteEntry = (await remote.list()).find(row => row.versionKey === entry.versionKey);
+  if (!remoteEntry) throw new Error("缺件历史未随完整基线保留");
+  const remotePreview = await remote.preview(remoteEntry.sequence);
+  expect(remotePreview.unavailableResourceCount).toBe(preview.unavailableResourceCount);
+  expect(remotePreview.canRestore).toBe(false);
+  expect(remotePreview.canUndo).toBe(false);
+  expect(remotePreview.value.content[0]?.url).toBe("");
+  expect(JSON.stringify(remotePreview.value.content)).toContain("[旧历史文字]");
 });
 
 it("附件导入、日志和清单事务失败不确认输入，换连接取消后重试不会污染历史原件", async () => {

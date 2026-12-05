@@ -52,7 +52,7 @@ export interface IPublishHistory {
   id: number;
   filePath: string;
   contentHash: string;
-  sourceType: PublishContentType;
+  sourceType: PublishContentType | null;
   /** 缺失历史来源保留空值，不授权远端清理 */
   sourceId: number | null;
   publishTime: number;

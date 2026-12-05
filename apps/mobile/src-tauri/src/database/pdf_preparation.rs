@@ -21,32 +21,8 @@ pub(super) fn preparation_source(db: &Connection, generation: &str) -> Result<St
             |r| r.get(0),
         )
         .map_err(|_| "旧 PDF 缺少原来源身份，原材料保留")?;
-    let tables = db
-        .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'replica_*'")
-        .map_err(|e| e.to_string())?
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?;
-    for table in tables {
-        let predicate = if table == "replica_install_context" {
-            " WHERE id<>'main' OR active<>0"
-        } else {
-            ""
-        };
-        let occupied: bool = db
-            .query_row(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM \"{}\"{predicate})",
-                    table.replace('"', "\"\"")
-                ),
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if occupied {
-            return Err("已有复制会话需显式迁移，原 PDF 和队列保留".into());
-        }
+    if super::replica_registration::has_replica_material(db)? {
+        return Err("已有复制会话需显式迁移，原 PDF 和队列保留".into());
     }
     Ok(source)
 }

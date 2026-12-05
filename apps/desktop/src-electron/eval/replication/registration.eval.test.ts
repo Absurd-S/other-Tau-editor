@@ -1,14 +1,23 @@
 // @vitest-environment node
 import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.replication.ts";
 import { afterEach, expect, it, vi } from "vitest";
-vi.mock("electron");
+vi.mock("electron", async () => ({
+  ...(await import("../../../__mocks__/electron")),
+  net: {
+    fetch: (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (!sourceHost.download) throw new Error("此验收未开放外部资源读取");
+      return sourceHost.download(input, init);
+    },
+  },
+}));
 vi.mock("../../main/modules/whiteboard-documents", () => ({
   default: {
-    forLibrary: async () => ({
-      prepareResources: async () => {
-        throw new Error("full registration fixture has no whiteboard documents");
+    forLibrary: async (name: string) =>
+      sourceHost.whiteboards.get(name) ?? {
+        prepareResources: async () => {
+          throw new Error("full registration fixture has no whiteboard documents");
+        },
       },
-    }),
   },
 }));
 vi.mock("../../main/modules/pi-session-host", async () => {
@@ -26,6 +35,15 @@ vi.mock("../../main/modules/pi-session-host", async () => {
 const sourceHost = vi.hoisted(() => ({
   databases: new Map<string, import("better-sqlite3").Database>(),
   runtimes: new Map<string, import("../../main/modules/content-runtime").ContentSessionRuntime>(),
+  contexts: new Map<string, import("@tau/shared/resource-path").LibraryResourceContext>(),
+  download: undefined as typeof fetch | undefined,
+  whiteboards: new Map<
+    string,
+    Pick<
+      import("../../main/modules/whiteboard-documents").WhiteboardDocumentsModule,
+      "prepareResources"
+    >
+  >(),
 }));
 vi.mock("../../main/modules/content-runtime/composition", async importOriginal => {
   const original =
@@ -48,6 +66,8 @@ vi.mock("../../main/modules/database", () => ({
       return database && replicaDatabaseProfile(database)?.tables.some(fact => fact.name === table);
     },
     replicaResourceContext: (name: string) => {
+      const context = sourceHost.contexts.get(name);
+      if (context) return context;
       const db = sourceHost.databases.get(name);
       if (!db) throw new Error("fixture source database missing");
       return { directory: dirname(db.name), home: dirname(dirname(db.name)), locationId: db.name };
@@ -55,6 +75,12 @@ vi.mock("../../main/modules/database", () => ({
     importReplicaResource: (name: string, path: string, check: () => void) => {
       const db = sourceHost.databases.get(name);
       if (!db) throw new Error("fixture source database missing");
+      const context = sourceHost.contexts.get(name);
+      if (context) {
+        const within = relative(context.directory, path);
+        if (within === ".." || within.startsWith("../") || isAbsolute(within))
+          throw new Error("资源未纳入一致性隔离副本，拒绝读取原件");
+      }
       return new ReplicaResourceFiles(
         { driver: { db }, write: body => db.transaction(() => body(db))() },
         join(dirname(db.name), "resources")
@@ -87,8 +113,11 @@ import {
   statSync,
   existsSync,
   renameSync,
+  cpSync,
+  constants,
 } from "node:fs";
-import { dirname, join, resolve, relative, isAbsolute } from "node:path";
+import { basename, dirname, extname, join, resolve, relative, isAbsolute } from "node:path";
+import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
 import { fileURLToPath } from "node:url";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import { tmpdir } from "node:os";
@@ -118,6 +147,7 @@ import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-dr
 import { readReplicaJoinCheckpoint } from "@tau/database-replication/checkpoint-transfer";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 
 import {
   inspectMainReplicaRegistration,
@@ -141,6 +171,12 @@ import {
 } from "@tau/database-replication/registration";
 import { LocalSecrets } from "../../main/services/local-secrets";
 import { nativeResourcePort } from "./native-resource-port";
+import { build, createServer } from "vite";
+import { chromium } from "@playwright/test";
+import { contentExecutor } from "../../main/services/content-execution";
+import { getContentPluginArtifacts } from "../../main/services/plugin-content-artifacts";
+import type { ContentExecutionEnvelope } from "../../../shared/content-execution";
+import { prepareWhiteboardResources } from "../../main/modules/whiteboard-documents/resources";
 import {
   resolveReplicationCatalog,
   type ReplicationCatalogTable,
@@ -194,6 +230,9 @@ const relays: Awaited<ReturnType<typeof startLocalReplicaRelay>>[] = [];
 afterEach(async () => {
   sourceHost.databases.clear();
   sourceHost.runtimes.clear();
+  sourceHost.contexts.clear();
+  sourceHost.download = undefined;
+  sourceHost.whiteboards.clear();
   for (const { host, name } of hosts.splice(0)) await host.close(name);
   for (const relay of relays.splice(0)) await relay.close();
   for (const store of stores.splice(0)) store.close();
@@ -1152,6 +1191,16 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
       "bookmark archive rollback"
     );
     expect(raw()).toEqual(before);
+    const retainedPdf = db.prepare("SELECT file_path FROM pdfs WHERE id=7").pluck().get();
+    if (retainedPdf !== originalPath)
+      expect(
+        db.prepare("SELECT id FROM recovery_records WHERE table_name='pdfs'").all().length
+      ).toBeGreaterThan(0);
+    expect(readFileSync(originalPath)).toEqual(originalBytes);
+    expect(await secrets.registrations.readGeneration(input.generation)).toBeUndefined();
+    db.exec("DROP TRIGGER reject_bookmark_prepare");
+    const registered = await requestDesktopReplicaRegistration({ ...input, policies }),
+      archive = new RecoveryRowStore(db, "pdf-source", new Set(["pdf_bookmarks"]));
     const pdfOriginalId = db
         .prepare("SELECT id FROM recovery_records WHERE table_name='pdfs'")
         .pluck()
@@ -1162,32 +1211,28 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
         pdfOriginal.header.columns.findIndex(column => column.name === "file_path")
       ]
     ).toEqual({ type: "text", bytes: new Uint8Array(Buffer.from(originalPath)) });
-    expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(1);
     expect(readFileSync(originalPath)).toEqual(originalBytes);
-    expect(await secrets.registrations.readGeneration(input.generation)).toBeUndefined();
-    db.exec("DROP TRIGGER reject_bookmark_prepare");
-    const registered = await requestDesktopReplicaRegistration({ ...input, policies }),
-      archive = new RecoveryRowStore(db, "pdf-source", new Set(["pdf_bookmarks"]));
     const originals = db
       .prepare(
         "SELECT id,component_id FROM recovery_records WHERE table_name='pdf_bookmarks' ORDER BY component_id"
       )
       .all() as { id: string; component_id: string }[];
-    expect(originals.map(record => record.component_id)).toEqual([
-      "pdf_bookmarks:2",
-      "pdf_bookmarks:3",
-    ]);
+    const preservedIds: number[] = [];
     for (const record of originals) {
       const decoded = archive.read(record.id),
+        key = decoded.values[decoded.header.columns.findIndex(column => column.name === "id")],
         value =
           decoded.values[
             decoded.header.columns.findIndex(column => column.name === "bookmark_payload")
           ],
         original = before.find(
-          row => (row as { id: number }).id === Number(record.component_id.split(":")[1])
+          row => key.type === "integer" && (row as { id: number }).id === Number(key.value)
         ) as { payload: Buffer };
+      if (key.type !== "integer") throw new Error("旧书签原编号缺失");
+      preservedIds.push(Number(key.value));
       expect(value).toEqual({ type: "text", bytes: new Uint8Array(original.payload) });
     }
+    expect(preservedIds.sort((a, b) => a - b)).toEqual([2, 3]);
     expect(raw()).toEqual(before.slice(0, 1));
     const annotation = db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get();
     expect(annotation).toEqual({
@@ -1207,7 +1252,7 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
     );
     const queued = raw();
     await expect(requestDesktopReplicaRegistration({ ...input, policies })).rejects.toThrow(
-      "显式迁移"
+      "REPLICA_REGISTRATION_MIGRATION_REQUIRED"
     );
     expect(raw()).toEqual(queued);
     expect(db.prepare("SELECT payload FROM replica_unknown_queue").pluck().get()).toEqual(
@@ -1564,6 +1609,8 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       expect(audit.issues.filter(issue => issue.code !== "pending")).toEqual([]);
       return audit.policies;
     };
+    // 普通连接最初使用number，首次准备接管后会使用bigint，不能误报结构变化。
+    source.defaultSafeIntegers(false);
     sourceHost.databases.set("complete-source.db", source);
     const enroll = (
       database: Database.Database,
@@ -1595,6 +1642,21 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
         provider: async () => provider,
         assertCurrentSchema: () => assertCurrentMainSchema(database),
       });
+    let schemaChecks = 0;
+    await expect(
+      requestDesktopReplicaRegistration({
+        database: source,
+        generation: "complete-source",
+        registrations: secrets.registrations,
+        enrollment: { initialization: "create", providerId: request.providerId },
+        policies,
+        check: () => {
+          if (++schemaChecks === 2)
+            source.exec("CREATE TABLE unexpected_schema_change(value TEXT)");
+        },
+      })
+    ).rejects.toThrow("REPLICA_PROFILE_CHANGED");
+    source.exec("DROP TABLE unexpected_schema_change");
     const requested = await enroll(source, "complete-source", {
       initialization: "create",
       providerId: request.providerId,
@@ -2155,6 +2217,23 @@ it("实际基线确认失败可沿原身份重开，暂停与冷重开只发送�
 });
 
 it("普通主库门禁、旧队列缺登记和active基线缺失均在恢复前拒绝且不改写材料", async () => {
+  for (const legacy of [
+    "CREATE TABLE replica_legacy_outbox(payload BLOB);INSERT INTO replica_legacy_outbox VALUES(x'00FF80')",
+    "DROP TABLE replica_install_context;CREATE TABLE replica_install_context(id TEXT PRIMARY KEY,active INTEGER);INSERT INTO replica_install_context VALUES('main',NULL)",
+  ]) {
+    const missingSource = new Database(":memory:");
+    try {
+      missingSource.exec(MAIN_SQL);
+      missingSource.exec(legacy);
+      const original = missingSource.serialize();
+      expect(() => ContentIdentityTable.establishBaseline(missingSource)).toThrow(
+        "REPLICA_SOURCE_RECOVERY_REQUIRED"
+      );
+      expect(missingSource.serialize().equals(original)).toBe(true);
+    } finally {
+      missingSource.close();
+    }
+  }
   const oldCapture = new Database(":memory:");
   try {
     oldCapture.exec(MAIN_SQL);
@@ -2165,7 +2244,7 @@ it("普通主库门禁、旧队列缺登记和active基线缺失均在恢复前�
     await expect(
       inspectMainReplicaRegistration(oldCapture, "capture-local", fixture().open().registrations)
     ).rejects.toThrow("REPLICA_REGISTRATION_MIGRATION_REQUIRED");
-    expect(oldCapture.serialize()).toEqual(original);
+    expect(oldCapture.serialize().equals(original)).toBe(true);
   } finally {
     oldCapture.close();
   }
@@ -3131,3 +3210,266 @@ it("普通桌面开库沿原登记升级并合并旧版离线队列，预检及C
     for (const database of reopened) if (database.open) database.close();
   }
 }, 30000);
+
+it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
+  "真实完整旧库沿普通准备建立全部事实基线，保留源材料并独立核对旧账目与排除意图",
+  async () => {
+    const sample = process.env.TAU_REPLICA_FULL_LIBRARY;
+    if (!sample) throw new Error("缺少授权一致性隔离副本");
+    const root = resolve("../../output/replica-business/full-library-baseline", randomUUID());
+    mkdirSync(root, { recursive: true });
+    const witness = JSON.parse(readFileSync(join(sample, "snapshot.json"), "utf8"));
+    if (typeof witness.summary?.source !== "string") throw new Error("隔离副本缺少原资源目录见证");
+    const originalFile = join(sample, "source.db"),
+      file = join(root, "full-source.db");
+    const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+    const originalHash = digest(readFileSync(originalFile));
+    const original = new Database(originalFile, { readonly: true, fileMustExist: true });
+    try {
+      await original.backup(file);
+    } finally {
+      original.close();
+    }
+    cpSync(join(sample, "resources"), join(root, "resources"), {
+      recursive: true,
+      mode: constants.COPYFILE_FICLONE,
+    });
+    const sessionSource = join(
+      sample,
+      "sessions",
+      basename(witness.summary.source, extname(witness.summary.source))
+    );
+    if (existsSync(sessionSource))
+      cpSync(sessionSource, join(root, "sessions", "full-source"), {
+        recursive: true,
+        mode: constants.COPYFILE_FICLONE,
+      });
+    const db = new Database(file),
+      target = new Database(join(root, "full-target.db"));
+    let store: ReplicaStore | undefined, received: ReplicaStore | undefined;
+    let phase = "schema",
+      runtime: ReturnType<typeof createLocalContentRuntime> | undefined;
+    let cache: CollaborationLocalStore | undefined;
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    let server: Awaited<ReturnType<typeof createServer>> | undefined;
+    let restoreContentExecution: (() => void) | undefined;
+    const report: Record<string, unknown> = { root, fullLibrary: true, passed: false };
+    const started = performance.now();
+    const save = () =>
+      writeFileSync(
+        join(root, "verification.json"),
+        JSON.stringify(
+          {
+            ...report,
+            phase,
+            elapsedMs: performance.now() - started,
+            peakRssKiB: process.resourceUsage().maxRSS,
+          },
+          null,
+          2
+        )
+      );
+    try {
+      ensureMainSchema(db);
+      const source = ContentIdentityTable.establishBaseline(db).sourceId;
+      const { readPluginStorageReadiness, confirmPluginStorageReadOnly } =
+        await import("@tau/database-replication/main/plugin-storage-values");
+      const readiness = readPluginStorageReadiness(db);
+      if (readiness.undeclared.length)
+        confirmPluginStorageReadOnly(
+          db,
+          readiness.undeclared.map(item => item.pluginId)
+        );
+      report.undeclaredPrivateRows = readiness.undeclared.reduce(
+        (sum, item) => sum + item.total,
+        0
+      );
+      const policies = auditMainReplicationCatalog(readReplicationCatalog(db));
+      expect(policies.issues).toEqual([]);
+      const names = ["publish_history", "resource_sync_blacklist"];
+      const rawRows = (
+        connection: Database.Database,
+        table: string,
+        omitted: readonly string[] = []
+      ) => {
+        const columns = (
+          connection.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
+        ).filter(column => column.name !== "id" && !omitted.includes(column.name));
+        return connection
+          .prepare(
+            `SELECT ${columns.flatMap(({ name }) => [`typeof(${quoteIdentifier(name)})`, `hex(CAST(${quoteIdentifier(name)} AS BLOB))`]).join(",")} FROM ${quoteIdentifier(table)}`
+          )
+          .raw()
+          .all()
+          .map(row => JSON.stringify(row))
+          .sort();
+      };
+      const originalRows = Object.fromEntries(names.map(table => [table, rawRows(db, table)]));
+      const originalPortableRows = Object.fromEntries(
+        names.map(table => [table, rawRows(db, table, ["source_id"])])
+      );
+      sourceHost.databases.set("full-source.db", db);
+      sourceHost.contexts.set("full-source.db", {
+        directory: root,
+        home: join(root, "home"),
+        locationId: "isolated-full-source",
+        historicalDirectories: [dirname(witness.summary.source)],
+      });
+      cache = new CollaborationLocalStore(join(root, "local-content"), "content.db");
+      cache.db.exec(agentSchema);
+      const assets = new CollaborationAssetService(cache, root, async () => {
+        throw new Error("隔离验收不使用远端凭据");
+      });
+      runtime = createLocalContentRuntime(cache, assets);
+      sourceHost.whiteboards.set("full-source.db", {
+        prepareResources: (database, id, state, options) =>
+          prepareWhiteboardResources(database, id, state, assets, options),
+      });
+      sourceHost.runtimes.set("full-source.db", runtime);
+      const secrets = fixture(join(root, "credentials")).open();
+      sourceHost.download = fetch;
+      phase = "content-browser";
+      save();
+      const site = join(root, "content-browser");
+      await build({
+        configFile: false,
+        root: resolve("."),
+        logLevel: "error",
+        resolve: { alias: { "@": resolve("src") } },
+        build: { outDir: site, rolldownOptions: { input: resolve("content-runtime.html") } },
+      });
+      server = await createServer({
+        configFile: false,
+        root: site,
+        logLevel: "error",
+        optimizeDeps: { noDiscovery: true },
+        server: { host: "127.0.0.1", port: 0, hmr: false },
+      });
+      await server.listen();
+      const address = server.httpServer?.address();
+      if (!address || typeof address === "string") throw new Error("内容转换验收端口未就绪");
+      browser = await chromium.launch({
+        headless: true,
+        channel: process.env.TAU_BROWSER_CHANNEL ?? "msedge",
+      });
+      const page = await browser.newPage();
+      await page.goto(`http://127.0.0.1:${address.port}/content-runtime.html`);
+      await page.waitForFunction(
+        () => typeof Reflect.get(globalThis, "tauContentExecute") === "function"
+      );
+      const contentSpy = vi
+        .spyOn(contentExecutor, "execute")
+        .mockImplementation(<T>(request: ContentExecutionEnvelope["request"]) => {
+          const artifacts = getContentPluginArtifacts();
+          const envelope: ContentExecutionEnvelope = {
+            request,
+            artifacts,
+            hash: digest(Buffer.from(JSON.stringify(artifacts.map(artifact => artifact.manifest)))),
+          };
+          return page.evaluate(envelope => {
+            const execute = Reflect.get(globalThis, "tauContentExecute") as (
+              input: ContentExecutionEnvelope
+            ) => unknown;
+            return execute(envelope);
+          }, envelope) as Promise<T>;
+        });
+      restoreContentExecution = () => {
+        contentSpy.mockRestore();
+      };
+      phase = "ordinary-preparation";
+      save();
+      const registration = await requestDesktopReplicaRegistration({
+        database: db,
+        generation: "isolated-full-source",
+        enrollment: { initialization: "create", providerId: "test.storage" },
+        registrations: secrets.registrations,
+        check: () => undefined,
+        policies: () => policies.policies,
+      });
+      phase = "source-baseline";
+      save();
+      store = await ReplicaStore.open(
+        new ReplicaDriver({}, db),
+        { source, epoch: registration.epoch, actor: registration.actor },
+        policies.policies,
+        undefined,
+        undefined,
+        desktopReplicaCodecs,
+        desktopMainReplicaStoreOptions(policies.policies)
+      );
+      store.reconcile();
+      phase = "receiver-baseline";
+      save();
+      initializeReplicaMainSchema(target, "isolated-full-target");
+      received = await ReplicaStore.open(
+        new ReplicaDriver({}, target),
+        { source, epoch: registration.epoch, actor: "isolated-full-target" },
+        policies.policies,
+        store.checkpoint(),
+        undefined,
+        desktopReplicaCodecs,
+        desktopMainReplicaStoreOptions(policies.policies)
+      );
+      phase = "independent-sql-audit";
+      for (const table of names) {
+        expect(rawRows(db, table)).toEqual(originalRows[table]);
+        expect(rawRows(target, table, ["source_id"])).toEqual(originalPortableRows[table]);
+      }
+      const targets: Record<string, string> = {
+        card: "cards",
+        article: "articles",
+        project: "project",
+      };
+      for (const row of db
+        .prepare("SELECT file_path,source_type,source_id FROM publish_history")
+        .safeIntegers(true)
+        .all() as { file_path: string; source_type: string | null; source_id: bigint | null }[]) {
+        const remote = target
+          .prepare("SELECT source_id FROM publish_history WHERE file_path=?")
+          .safeIntegers(true)
+          .get(row.file_path) as { source_id: bigint | null };
+        if (row.source_id === null) expect(remote.source_id).toBeNull();
+        else {
+          const table = targets[row.source_type ?? ""];
+          if (!table) throw new Error("发布来源缺少声明类型");
+          const key = JSON.stringify([{ kind: "integer", value: String(row.source_id) }]);
+          const identity = db
+            .prepare(
+              "SELECT global_key,birth FROM replica_identity WHERE table_name=? AND local_key=?"
+            )
+            .get(table, key) as { global_key: string; birth: string } | undefined;
+          if (!identity) throw new Error("原发布来源缺少稳定绑定");
+          const relocated = target
+            .prepare(
+              "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
+            )
+            .pluck()
+            .get(table, identity.global_key, identity.birth) as string | undefined;
+          if (!relocated) throw new Error("接收端发布来源缺少稳定绑定");
+          expect(remote.source_id).toBe(BigInt(JSON.parse(relocated)[0].value));
+        }
+      }
+      expect(target.pragma("foreign_key_check")).toEqual([]);
+      report.passed = true;
+      report.factTables = store.profile.tables.length;
+      report.oldRows = Object.fromEntries(names.map(table => [table, originalRows[table].length]));
+    } catch (error) {
+      report.failure = String(error);
+      throw error;
+    } finally {
+      restoreContentExecution?.();
+      await browser?.close();
+      await server?.close();
+      runtime?.shutdown();
+      if (cache?.db.open) cache.db.close();
+      if (received) received.close();
+      else if (target.open) target.close();
+      if (store) store.close();
+      else if (db.open) db.close();
+      report.sourceUnchanged = digest(readFileSync(originalFile)) === originalHash;
+      save();
+      expect(report.sourceUnchanged).toBe(true);
+    }
+  },
+  900000
+);

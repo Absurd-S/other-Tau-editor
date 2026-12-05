@@ -285,7 +285,7 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
         await Promise.all([opening, pause, drain]);
         await uninitialized();
         badManifest = true;
-        await failure(() => activeHost.resume(), "检查点不属于当前资料库");
+        await failure(() => activeHost.resume(), "REPLICA_SCHEMA_HISTORY_INVALID");
         badManifest = false;
         await uninitialized();
         badPart = true;

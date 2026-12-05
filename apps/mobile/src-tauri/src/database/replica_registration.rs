@@ -202,17 +202,9 @@ fn table_names(db: &Connection) -> Result<BTreeSet<String>, String> {
 }
 fn replica_material(db: &Connection, tables: &BTreeSet<String>) -> Result<bool, String> {
     let mut has_replica_material = false;
-    for name in super::capture_exchange::METADATA.iter().copied().chain([
-        "replica_install_context",
-        "replica_capture_state",
-        "replica_capture_batches",
-        "replica_capture_parts",
-    ]) {
-        if !tables.contains(name) {
-            continue;
-        }
+    for name in tables.iter().filter(|name| name.starts_with("replica_")) {
         let predicate = if name == "replica_install_context" {
-            " WHERE id<>'main' OR active<>0"
+            " WHERE id IS NOT 'main' OR active IS NOT 0"
         } else {
             ""
         };
@@ -838,33 +830,40 @@ mod tests {
 
     #[test]
     fn registration_preserves_old_queue_when_its_source_identity_is_missing() {
-        let (root, db) = registration_fixture();
-        db.execute_batch(
-            "INSERT INTO replica_inbox VALUES('old-source-queue',x'00FF80',NULL,'received',NULL)",
-        )
-        .unwrap();
-        assert!(prepare_registration(&db, "original-generation")
-            .err()
-            .expect("旧队列缺少来源身份时必须拒绝登记")
-            .contains("REPLICA_SOURCE_RECOVERY_REQUIRED"));
-        assert_eq!(
-            db.query_row(
-                "SELECT hex(payload) FROM replica_inbox WHERE encoding_id='old-source-queue'",
-                [],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
-            "00FF80"
-        );
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM library_identity", [], |r| r
-                .get::<_, i64>(0))
+        for table in ["replica_inbox", "replica_legacy_outbox"] {
+            let (root, db) = registration_fixture();
+            if table == "replica_inbox" {
+                db.execute_batch("INSERT INTO replica_inbox VALUES('old-source-queue',x'00FF80',NULL,'received',NULL)").unwrap();
+            } else {
+                db.execute_batch("CREATE TABLE replica_legacy_outbox(payload BLOB);INSERT INTO replica_legacy_outbox VALUES(x'00FF80')").unwrap();
+            }
+            assert!(
+                observe(&db, "original-generation")
+                    .unwrap()
+                    .has_replica_material
+            );
+            assert!(prepare_registration(&db, "original-generation")
+                .err()
+                .expect("旧队列缺少来源身份时必须拒绝登记")
+                .contains("REPLICA_SOURCE_RECOVERY_REQUIRED"));
+            assert_eq!(
+                db.query_row(&format!("SELECT hex(payload) FROM {table}"), [], |r| r
+                    .get::<_, String>(
+                    0
+                ))
                 .unwrap(),
-            0
-        );
-        assert!(assert_legacy_sync(&root, "data.db").is_err());
-        drop(db);
-        fs::remove_dir_all(root).unwrap();
+                "00FF80"
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM library_identity", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            assert!(assert_legacy_sync(&root, "data.db").is_err());
+            drop(db);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
@@ -1256,6 +1255,7 @@ mod tests {
         assert!(!root.join("missing.db").exists());
         let db = Connection::open(root.join("data.db")).unwrap();
         db.execute_batch("CREATE TABLE replica_install_context(id TEXT PRIMARY KEY,active INTEGER);INSERT INTO replica_install_context VALUES('main',0);CREATE TABLE replica_inbox(payload BLOB)").unwrap();
+        assert!(!has_replica_material(&db).unwrap());
         assert_legacy_sync(&root, "data.db").unwrap();
         db.execute("INSERT INTO replica_inbox VALUES(x'00FF')", [])
             .unwrap();
@@ -1273,6 +1273,7 @@ mod tests {
         )
         .unwrap();
         assert!(assert_legacy_sync(&root, "data.db").is_err());
+        assert!(has_replica_material(&db).unwrap());
         drop(db);
         fs::remove_dir_all(root).unwrap();
     }

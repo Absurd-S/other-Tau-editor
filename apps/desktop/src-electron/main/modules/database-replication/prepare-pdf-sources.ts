@@ -18,7 +18,7 @@ import {
 import { parseSessionFile, projectSessionMessages } from "@tau/ai/session";
 import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
 import { canonicalJson } from "@tau/db-schema/replication";
-import { quoteIdentifier } from "@tau/database-replication/catalog";
+import { mainReplicaMaterial } from "@tau/database-replication/main/registration";
 import pendingBookmarks from "@tau/db-schema/src/replication/pdf-bookmarks-pending.sql?raw";
 import annotationPage from "@tau/db-schema/src/replication/pdf-annotations-page.sql?raw";
 import sourcePage from "@tau/db-schema/src/replication/pdf-sources-page.sql?raw";
@@ -34,20 +34,7 @@ function preparationCheck(db: Database.Database, source: string, scope: () => vo
   return () => {
     scope();
     if (!db.open) throw new Error("PDF 资源所属资料库已关闭");
-    const material = db
-      .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'replica_*'")
-      .pluck()
-      .all() as string[];
-    if (
-      material.some(table =>
-        db
-          .prepare(
-            `SELECT 1 FROM ${quoteIdentifier(table)}${table === "replica_install_context" ? " WHERE id<>'main' OR active<>0" : ""} LIMIT 1`
-          )
-          .get()
-      )
-    )
-      throw new Error("已有复制会话需显式迁移，原 PDF 和队列保留");
+    if (mainReplicaMaterial(db)) throw new Error("已有复制会话需显式迁移，原 PDF 和队列保留");
     if (db.prepare("SELECT source_id FROM library_identity WHERE id=1").pluck().get() !== source)
       throw new Error("PDF 资源来源已变化，原资料保留");
   };

@@ -572,7 +572,7 @@ export async function requestMobileReplicaRegistration(
         ),
     });
   }
-  await prepareMobileReplicaRegistration(input);
+  if (input.enrollment.initialization === "create") await prepareMobileReplicaRegistration(input);
   if (
     input.enrollment.initialization === "create" &&
     !observed.hasReplicaMaterial &&

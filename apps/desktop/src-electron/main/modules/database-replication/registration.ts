@@ -71,10 +71,11 @@ export async function requestDesktopReplicaRegistration(input: {
 }): Promise<ReplicaRegistration> {
   const database = replicaDatabasePhysicalConnection(input.database);
   input.check();
-  const cookie = database.pragma("schema_version", { simple: true });
+  const schemaVersion = database.prepare("PRAGMA main.schema_version").safeIntegers(true).pluck();
+  const cookie = schemaVersion.get();
   const check = () => {
     input.check();
-    if (database.pragma("schema_version", { simple: true }) !== cookie)
+    if (schemaVersion.get() !== cookie)
       throw new Error("REPLICA_PROFILE_CHANGED: 登记期间资料库结构已变化，原材料保留");
   };
   const observation = observeMainReplicaRegistration(database, input.generation);

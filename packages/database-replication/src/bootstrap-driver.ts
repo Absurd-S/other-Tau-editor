@@ -13,6 +13,7 @@ import type { CapturedSourceOptions } from "./captured-source";
 import { readReplicationCatalog, quoteIdentifier } from "./catalog";
 import { applyAllocatorSequences } from "./allocator-sequences";
 import { createHash } from "./crypto";
+import { replicaMaterialExists } from "./replica-material";
 import type { ReplicaDriver } from "./driver";
 
 const baseline = ["replica_state", "replica_identity", "replica_rows", "replica_capture_state"];
@@ -74,11 +75,8 @@ export async function prepareDriverReplicaJoin(
         throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 原基线或捕获与登记不符");
       return true;
     }
-    for (const table of REPLICA_METADATA) {
-      const where = table === "replica_install_context" ? " WHERE id<>'main' OR active<>0" : "";
-      if (driver.db.prepare(`SELECT 1 FROM ${quoteIdentifier(table)}${where} LIMIT 1`).get())
-        throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 旧复制或捕获材料须显式接管");
-    }
+    if (replicaMaterialExists(driver.db))
+      throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 旧复制或捕获材料须显式接管");
     return false;
   };
   await prepareReplicaBootstrap(
