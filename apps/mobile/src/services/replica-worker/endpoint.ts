@@ -281,12 +281,33 @@ export async function createMobileReplicaWorker(
   const { request, close, active, listeners } = client;
   try {
     const opened = await request("open", { scope: client.scope, options: client.options });
+    const checkpointSource = async (
+      kind: WorkerReplicaCalls["checkpointOpen"]["input"]
+    ): Promise<ReplicaCheckpointSource> => {
+      const source = await request("checkpointOpen", kind);
+      return {
+        header: source.header,
+        rowCount: source.rowCount,
+        pages: (async function* () {
+          try {
+            for (;;) {
+              const next = await request("checkpointNext", source.stream);
+              if (next.done) return;
+              yield next.value;
+            }
+          } finally {
+            if (!client.closed) await request("checkpointClose", source.stream);
+          }
+        })(),
+      };
+    };
     const endpoint: ReplicaEndpoint & {
       rows(sql: string): Promise<Record<string, unknown>[]>;
       refreshProjections(): Promise<void>;
     } = {
       ...opened,
       receive: bytes => request("receive", bytes),
+      retryIncompatibleInputs: () => request("retryIncompatibleInputs", undefined),
       reconcile: () => request("reconcile", undefined),
       frames: () => request("frames", undefined),
       framesPage: after => request("framesPage", after),
@@ -302,23 +323,8 @@ export async function createMobileReplicaWorker(
           listeners.delete(listener);
         };
       },
-      async checkpointSource(): Promise<ReplicaCheckpointSource> {
-        const source = await request("checkpointOpen", undefined);
-        return {
-          ...source,
-          pages: (async function* () {
-            try {
-              for (;;) {
-                const next = await request("checkpointNext", source.stream);
-                if (next.done) return;
-                yield next.value;
-              }
-            } finally {
-              if (!client.closed) await request("checkpointClose", source.stream);
-            }
-          })(),
-        };
-      },
+      checkpointSource: () => checkpointSource("current"),
+      publicationCheckpointSource: () => checkpointSource("publication"),
     };
     return {
       endpoint,

@@ -55,6 +55,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       codecs: mobileReplicaCodecs,
       storeOptions: {
         eventWindow: options.eventWindow,
+        previousProfiles: options.previousProfiles,
         ...mainReplicaStoreOptions(options.policies, { content: mobileContentReplicaProjection }),
       },
     };
@@ -131,6 +132,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
   switch (request.method) {
     case "receive":
       return value.receive(request.input);
+    case "retryIncompatibleInputs":
+      return value.retryIncompatibleInputs();
     case "reconcile":
       return value.reconcile();
     case "frames":
@@ -151,7 +154,9 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.rows(request.input);
     case "checkpointOpen": {
       if (streams.size >= 4) throw new Error("REPLICA_CAPACITY: 检查点读取超过预算");
-      const source = await value.checkpointSource(),
+      const source = await (request.input === "publication"
+          ? value.publicationCheckpointSource()
+          : value.checkpointSource()),
         stream = ++streamId;
       streams.set(stream, source.pages[Symbol.asyncIterator]());
       return { stream, header: source.header, rowCount: source.rowCount };

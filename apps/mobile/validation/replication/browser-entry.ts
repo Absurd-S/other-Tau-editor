@@ -482,6 +482,20 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       checkpointRows === source.rowCount && checkpointPages > 1,
       "worker checkpoint did not stream the complete baseline"
     );
+    const publication = await mobile.endpoint.publicationCheckpointSource?.();
+    if (!publication) throw new Error("worker publication checkpoint unavailable");
+    assert(
+      canonicalJson(publication.header) === canonicalJson(source.header) &&
+        publication.rowCount === source.rowCount,
+      "worker publication baseline changed without an upgrade"
+    );
+    let publishedRows = 0;
+    for await (const page of publication.pages) publishedRows += page.length;
+    assert(publishedRows === checkpointRows, "worker publication stream lost baseline rows");
+    assert(
+      (await mobile.endpoint.retryIncompatibleInputs?.()) === 0,
+      "worker reported recovery without a rejected input"
+    );
     let staleCommits = 0;
     const receiveRoundStart = performance.now();
     for (let round = 0; round < 32; round++) {

@@ -30,6 +30,7 @@ import {
   bytesHash,
   libraryObjectRoot,
   type ReplicaObjectProvider,
+  type ReplicaDataScope,
 } from "@tau/database-replication/transport";
 import { readReplicaCheckpoint } from "@tau/database-replication/checkpoint-transfer";
 import { connectReplicaQueryNotifications } from "./live";
@@ -39,6 +40,7 @@ import { ReplicaProviderSession } from "@tau/database-replication/provider-sessi
 export interface DesktopReplicaRegistration {
   readonly configuration: ReplicaConfiguration;
   readonly schemaRevision: number;
+  readonly dataScope?: ReplicaDataScope;
   readonly join: boolean;
   readonly provider: (
     signal: AbortSignal
@@ -86,6 +88,7 @@ export class DesktopReplicaHost {
     this.registrations.set(key(name), {
       ...registration,
       configuration: structuredClone(registration.configuration),
+      dataScope: registration.dataScope && structuredClone(registration.dataScope),
       validationTables: registration.validationTables && [...registration.validationTables],
     });
   }
@@ -242,7 +245,8 @@ export class DesktopReplicaHost {
               });
             }
             return progress;
-          })
+          }),
+        registration.dataScope
       );
       const session: Session = {
         store,

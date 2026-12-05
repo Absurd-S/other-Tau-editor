@@ -44,6 +44,7 @@ export async function subscribeReplicaNotices(
     dirty = false,
     chatsDirty = true;
   let task: Promise<void> | undefined;
+  let chatsTask: Promise<void> | undefined;
   const active = () => {
     if (closed) return false;
     try {
@@ -53,6 +54,24 @@ export async function subscribeReplicaNotices(
       return false;
     }
   };
+  const refreshChats = () => {
+    if (chatsTask || !chatsDirty || !MOBILE_AI_ENABLED || !active()) return;
+    chatsDirty = false;
+    chatsTask = import("./aiChat/chatController")
+      .then(async ({ refreshChatLibrary }) => {
+        if (active())
+          await refreshChatLibrary(context.database, () => {
+            if (!active()) throw new Error("DATABASE_REPLACED: 对话接收作用域已失效");
+          });
+      })
+      .catch(error => {
+        if (active()) console.warn("[replica] 增量已提交，对话刷新暂未完成", error);
+      })
+      .finally(() => {
+        chatsTask = undefined;
+        refreshChats();
+      });
+  };
   const refresh = () => {
     if (!active()) return;
     dirty = true;
@@ -60,16 +79,8 @@ export async function subscribeReplicaNotices(
       .then(async () => {
         while (dirty && active()) {
           dirty = false;
-          const chats = chatsDirty;
-          chatsDirty = false;
           await client.invalidateQueries({ refetchType: "active" }, { cancelRefetch: false });
-          if (chats && MOBILE_AI_ENABLED && active()) {
-            const { refreshChatLibrary } = await import("./aiChat/chatController");
-            if (active())
-              await refreshChatLibrary(context.database, () => {
-                if (!active()) throw new Error("DATABASE_REPLACED: 对话接收作用域已失效");
-              });
-          }
+          refreshChats();
           if (active()) publishReminderChange();
         }
       })
@@ -90,6 +101,7 @@ export async function subscribeReplicaNotices(
   return () => {
     closed = true;
     dirty = false;
+    chatsDirty = false;
     stop();
   };
 }

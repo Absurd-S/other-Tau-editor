@@ -33,6 +33,7 @@ import { readReplicaBacklog, replicaBacklogSql, type ReplicaBacklog } from "./ba
 import { allocatorSequences, applyAllocatorSequences } from "./allocator-sequences";
 import type { CapturedSourceCommit } from "./captured-source";
 import { replicaRowsPageSql } from "./rows";
+import { ReplicaProfileHistory } from "./profile-history";
 
 export interface PlannedReplicaEffects {
   publish(): void;
@@ -65,6 +66,7 @@ export class PlannedReplicaEndpoint {
   #listeners = new Set<(change: ReplicaCommitted) => void>();
   profile!: ReplicationProfile;
   #checkpoint!: ReplicaCheckpoint;
+  #history!: ReplicaProfileHistory;
   #cache: NativePlanningCache | undefined;
   #snapshots = 0;
   #deltaBytes = 0;
@@ -80,7 +82,13 @@ export class PlannedReplicaEndpoint {
   async initialize(checkpoint?: ReplicaCheckpoint): Promise<void> {
     await this.mutate(async store => {
       this.profile = store.profile;
-      this.#checkpoint = store.checkpointSource().header;
+      this.#checkpoint = store.publicationCheckpointSource().header;
+      this.#history = new ReplicaProfileHistory(
+        store.driver,
+        store.profile,
+        this.storeOptions.previousProfiles ?? [],
+        this.codecs
+      );
     }, checkpoint);
   }
   private exclusive<T>(operation: () => Promise<T>): Promise<T> {
@@ -304,16 +312,25 @@ export class PlannedReplicaEndpoint {
       this.discardCache();
     });
   }
-  async checkpointSource(): Promise<ReplicaCheckpointSource> {
+  checkpointSource(): Promise<ReplicaCheckpointSource> {
+    return this.readCheckpointSource(false);
+  }
+  publicationCheckpointSource(): Promise<ReplicaCheckpointSource> {
+    return this.readCheckpointSource(true);
+  }
+  private async readCheckpointSource(publication: boolean): Promise<ReplicaCheckpointSource> {
     const count = (
       await this.rows("SELECT count(*) AS total FROM replica_rows WHERE baseline IS NOT NULL")
     )[0]?.total;
     const rowCount = Number(count);
     if (!Number.isSafeInteger(rowCount) || rowCount < 0) throw new Error("手机基线行数无效");
     const queryRows = this.rows.bind(this),
-      profile = this.profile;
+      history = this.#history,
+      bytes = encodeReplicaCheckpoint(this.#checkpoint),
+      profile = history.frameProfile(bytes),
+      original = decodeReplicaCheckpoint(bytes, profile);
     return {
-      header: decodeReplicaCheckpoint(encodeReplicaCheckpoint(this.#checkpoint), this.profile),
+      header: publication ? original : history.checkpoint(bytes),
       rowCount,
       pages: (async function* () {
         let after: string | undefined;
@@ -323,13 +340,13 @@ export class PlannedReplicaEndpoint {
           const last = values.at(-1)?.row_key;
           if (typeof last !== "string") throw new Error("手机基线分页游标无效");
           after = last;
-          yield readLogicalRows(
-            values.map(value => {
-              if (!(value.payload instanceof Uint8Array)) throw new Error("手机基线分页损坏");
-              return JSON.parse(decodeUtf8(value.payload));
-            }),
-            profile
-          );
+          const input = values.map(value => {
+            if (!(value.payload instanceof Uint8Array)) throw new Error("手机基线分页损坏");
+            return JSON.parse(decodeUtf8(value.payload));
+          });
+          yield publication
+            ? readLogicalRows(input, profile)
+            : history.rows(input, profile.hash, original.id);
         }
       })(),
     };
@@ -343,6 +360,9 @@ export class PlannedReplicaEndpoint {
   }
   receive(bytes: Uint8Array): Promise<"known" | "incompatible" | "invalid"> {
     return this.mutate(store => store.receive(bytes));
+  }
+  retryIncompatibleInputs(): Promise<number> {
+    return this.mutate(store => store.retryIncompatibleInputs());
   }
   reconcile(): Promise<void> {
     return this.mutate(store => store.reconcile());

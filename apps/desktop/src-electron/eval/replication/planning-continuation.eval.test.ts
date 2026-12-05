@@ -6,6 +6,7 @@ import {
   sqlValue,
   REPLICA_METADATA,
   type ReplicaCheckpoint,
+  type ReplicaCheckpointSource,
 } from "@tau/db-schema/replication";
 import {
   CapturedSourcePlanner,
@@ -13,7 +14,7 @@ import {
   type CapturedSourceReceipt,
 } from "@tau/database-replication/captured-source";
 import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
-import { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 
 const schema =
@@ -29,9 +30,10 @@ afterEach(async () => {
   for (const close of owned.splice(0).reverse()) await close();
 });
 
-async function fixture(maxBatches = 64) {
+async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => void) {
   const native = new ReplicaDriver();
   native.db.exec(schema);
+  initialize?.(native);
   const baseline = await ReplicaStore.open(native, configuration);
   owned.push(() => baseline.close());
   const checkpoint = baseline.checkpoint();
@@ -149,79 +151,88 @@ async function fixture(maxBatches = 64) {
     },
   });
   owned.push(() => planner.close());
-  const endpoint = new PlannedReplicaEndpoint(
-    {
-      check() {
-        if (!native.db.open) throw new Error("native closed");
-      },
-      allocators: ["facts"],
-      createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
-      async prepare(advance) {
-        for (let page = 0; page < 8; page++) {
-          const result = await planner.convert();
-          if (result.status === "committed" && result.continuation) advance(result.continuation);
-          if (result.status === "idle" || (result.status === "committed" && !result.pending))
-            return;
-        }
-        throw new Error("pending captures");
-      },
-      async committed(input) {
-        await planner.advance(input);
-      },
-      async request(input) {
-        if (input.command === "query") {
-          const pause = pausedRead;
-          pausedRead = undefined;
-          if (pause) {
-            pause.entered();
-            await pause.wait;
+  const openEndpoint = async (storeOptions: ReplicaStoreOptions = {}) => {
+    const endpoint = new PlannedReplicaEndpoint(
+      {
+        check() {
+          if (!native.db.open) throw new Error("native closed");
+        },
+        allocators: ["facts"],
+        createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
+        async prepare(advance) {
+          for (let page = 0; page < 8; page++) {
+            const result = await planner.convert();
+            if (result.status === "committed" && result.continuation) advance(result.continuation);
+            if (result.status === "idle" || (result.status === "committed" && !result.pending))
+              return;
           }
-          return {
-            rows: (
-              native.db.prepare(String(input.sql)).all() as Record<
-                string,
-                null | bigint | number | string | Buffer
-              >[]
-            ).map(row =>
-              Object.fromEntries(
-                Object.entries(row).map(([name, value]) => [name, sqlValue(value)])
-              )
-            ),
-          };
-        }
-        if (input.command === "stamp") return { token: native.stamp() };
-        if (input.command === "snapshot")
-          return { token: native.stamp(), image: native.db.serialize().toString("base64") };
-        if (input.command !== "commit") throw new Error("unexpected command");
-        if (race) {
-          const sql = race;
-          race = undefined;
-          write(sql);
-        }
-        if (input.expected !== native.stamp()) return { applied: false };
-        native.db.transaction(() => {
-          native.db.pragma("defer_foreign_keys=ON");
-          native.applyVerified(Buffer.from(String(input.bytes), "base64"), ["facts", ...metadata]);
-          for (const [table, sequence] of Object.entries(
-            input.sequences as Record<string, string>
-          )) {
-            native.db
-              .prepare("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name=?")
-              .run(BigInt(sequence), table);
+          throw new Error("pending captures");
+        },
+        async committed(input) {
+          await planner.advance(input);
+        },
+        async request(input) {
+          if (input.command === "query") {
+            const pause = pausedRead;
+            pausedRead = undefined;
+            if (pause) {
+              pause.entered();
+              await pause.wait;
+            }
+            return {
+              rows: (
+                native.db.prepare(String(input.sql)).all() as Record<
+                  string,
+                  null | bigint | number | string | Buffer
+                >[]
+              ).map(row =>
+                Object.fromEntries(
+                  Object.entries(row).map(([name, value]) => [name, sqlValue(value)])
+                )
+              ),
+            };
           }
-        })();
-        if (lostAcknowledgement) {
-          lostAcknowledgement = false;
-          throw new Error("lost native acknowledgement");
-        }
-        return { applied: true, token: native.stamp() };
+          if (input.command === "stamp") return { token: native.stamp() };
+          if (input.command === "snapshot")
+            return { token: native.stamp(), image: native.db.serialize().toString("base64") };
+          if (input.command !== "commit") throw new Error("unexpected command");
+          if (race) {
+            const sql = race;
+            race = undefined;
+            write(sql);
+          }
+          if (input.expected !== native.stamp()) return { applied: false };
+          native.db.transaction(() => {
+            native.db.pragma("defer_foreign_keys=ON");
+            native.applyVerified(Buffer.from(String(input.bytes), "base64"), [
+              "facts",
+              ...metadata,
+            ]);
+            for (const [table, sequence] of Object.entries(
+              input.sequences as Record<string, string>
+            )) {
+              native.db
+                .prepare("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name=?")
+                .run(BigInt(sequence), table);
+            }
+          })();
+          if (lostAcknowledgement) {
+            lostAcknowledgement = false;
+            throw new Error("lost native acknowledgement");
+          }
+          return { applied: true, token: native.stamp() };
+        },
       },
-    },
-    configuration,
-    {}
-  );
-  owned.push(() => endpoint.close());
-  await endpoint.initialize();
+      configuration,
+      {},
+      {},
+      storeOptions
+    );
+    owned.push(() => endpoint.close());
+    await endpoint.initialize();
+    return endpoint;
+  };
+  const endpoint = await openEndpoint();
   const peer = async (actor: string, seed: ReplicaCheckpoint = checkpoint) => {
     const driver = new ReplicaDriver();
     driver.db.exec(schema);
@@ -258,6 +269,7 @@ async function fixture(maxBatches = 64) {
     native,
     planner,
     endpoint,
+    openEndpoint,
     peer,
     write,
     replay,
@@ -287,6 +299,100 @@ async function fixture(maxBatches = 64) {
     },
   };
 }
+
+it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件重试保留离线修改", async () => {
+  const f = await fixture(64, driver => driver.db.exec("INSERT INTO facts VALUES(1,'baseline',0)"));
+  const previous = f.endpoint.profile;
+  const collect = async (input: Promise<ReplicaCheckpointSource>) => {
+    const source = await input;
+    const rows = [];
+    for await (const page of source.pages) rows.push(...page);
+    expect(rows.length).toBe(source.rowCount);
+    return { ...source.header, rows };
+  };
+  const original = await collect(f.endpoint.checkpointSource());
+  const baselineBytes = () => ({
+    checkpoint: f.native.db.prepare("SELECT checkpoint FROM replica_state").pluck().get(),
+    rows: f.native.db
+      .prepare(
+        "SELECT row_key,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key"
+      )
+      .all(),
+  });
+  const frozenBaseline = baselineBytes();
+  const remote = await f.peer("remote");
+  remote.close({ keepDatabase: true });
+  const ddl = "ALTER TABLE facts ADD COLUMN extra TEXT NOT NULL DEFAULT 'legacy'";
+  remote.driver.db.exec(ddl);
+  const options = { initialization: "resume", previousProfiles: [previous] } as const;
+  const upgradedRemote = await ReplicaStore.open(
+    remote.driver,
+    remote.configuration,
+    {},
+    undefined,
+    undefined,
+    {},
+    options
+  );
+  owned.push(() => upgradedRemote.close());
+  upgradedRemote.write(db => db.exec("UPDATE facts SET title='remote',extra='new value'"));
+  const newer = upgradedRemote.frames();
+  for (const bytes of newer) expect(await f.endpoint.receive(bytes)).toBe("incompatible");
+  await f.endpoint.write(db => db.exec("UPDATE facts SET score=7"));
+  const frozenQueue = f.native.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all();
+  const frozenEvents = f.native.db
+    .prepare("SELECT id,payload FROM replica_events ORDER BY id")
+    .all();
+  await f.endpoint.close();
+  f.native.db.exec(ddl);
+  f.loseAcknowledgement();
+  await expect(f.openEndpoint(options)).rejects.toThrow("lost native acknowledgement");
+  expect(baselineBytes()).toEqual(frozenBaseline);
+  expect(f.native.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all()).toEqual(
+    frozenQueue
+  );
+  expect(f.native.db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+    frozenEvents
+  );
+  let endpoint = await f.openEndpoint(options);
+  expect(await collect(endpoint.publicationCheckpointSource())).toEqual(original);
+  const derived = await collect(endpoint.checkpointSource());
+  expect(derived).toEqual(upgradedRemote.checkpoint());
+  expect(derived.profile).toBe(upgradedRemote.profile.hash);
+  expect(derived.rows).not.toEqual(original.rows);
+  f.loseAcknowledgement();
+  await expect(endpoint.retryIncompatibleInputs()).rejects.toThrow("lost native acknowledgement");
+  await endpoint.retryIncompatibleInputs();
+  await endpoint.reconcile();
+  expect(await endpoint.rows("SELECT title,score,extra FROM facts")).toEqual([
+    { title: "remote", score: 7n, extra: "new value" },
+  ]);
+  expect(await endpoint.backlog()).toEqual({
+    waiting: false,
+    invalid: false,
+    incompatible: false,
+    conflict: false,
+  });
+  for (const bytes of newer)
+    expect(
+      f.native.db
+        .prepare("SELECT payload,status FROM replica_inbox WHERE encoding_id=?")
+        .get(digest(bytes))
+    ).toEqual({ payload: Buffer.from(bytes), status: "known" });
+  for (const frame of await endpoint.frames()) await upgradedRemote.receive(frame);
+  upgradedRemote.reconcile();
+  expect(upgradedRemote.driver.db.prepare("SELECT title,score,extra FROM facts").all()).toEqual(
+    f.native.db.prepare("SELECT title,score,extra FROM facts").all()
+  );
+  await endpoint.close();
+  endpoint = await f.openEndpoint(options);
+  expect(await collect(endpoint.publicationCheckpointSource())).toEqual(original);
+  expect(await collect(endpoint.checkpointSource())).toEqual(derived);
+  expect(baselineBytes()).toEqual(frozenBaseline);
+  expect(f.native.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all()).toEqual(
+    frozenQueue
+  );
+});
 
 it("原生确认的远端增量能推进空闲来源观察，随后本地写入按准确尾段继续且与完整重放一致", async () => {
   const f = await fixture();

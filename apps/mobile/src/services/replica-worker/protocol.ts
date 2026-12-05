@@ -15,7 +15,9 @@ export type WorkerReplicaOptions = Pick<
   CapturedSourceOptions,
   "policies" | "maxBatches" | "maxBytes"
 > &
-  Pick<ReplicaStoreOptions, "eventWindow"> & { readonly profile?: ReplicationProfile } & (
+  Pick<ReplicaStoreOptions, "eventWindow" | "previousProfiles"> & {
+    readonly profile?: ReplicationProfile;
+  } & (
     | { readonly bootstrap?: "create" }
     | { readonly bootstrap: "join"; readonly schemaRevision: number }
   );
@@ -35,6 +37,7 @@ export interface WorkerReplicaCalls {
     output: { configuration: ReplicaConfiguration; profile: ReplicationProfile };
   };
   receive: { input: Uint8Array; output: "known" | "incompatible" | "invalid" };
+  retryIncompatibleInputs: { input: undefined; output: number };
   reconcile: { input: undefined; output: void };
   frames: { input: undefined; output: readonly Uint8Array[] };
   framesPage: { input: string | undefined; output: ReplicaFramePage };
@@ -43,7 +46,7 @@ export interface WorkerReplicaCalls {
   flushPublications: { input: undefined; output: PublicationFlushResult };
   refreshProjections: { input: undefined; output: void };
   checkpointOpen: {
-    input: undefined;
+    input: "current" | "publication";
     output: { stream: number; header: ReplicaCheckpoint; rowCount: number };
   };
   checkpointNext: { input: number; output: IteratorResult<readonly LogicalRow[], undefined> };

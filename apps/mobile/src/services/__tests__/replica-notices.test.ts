@@ -4,6 +4,10 @@ const events = vi.hoisted(() => ({
   deliver: undefined as ((event: { payload: unknown }) => void) | undefined,
   stop: vi.fn(),
 }));
+const chats = vi.hoisted(() => ({
+  refresh: vi.fn<(database: string, check: () => void) => Promise<void>>(async () => undefined),
+}));
+vi.mock("../aiChat/chatController", () => ({ refreshChatLibrary: chats.refresh }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async (_: string, callback: typeof events.deliver) => {
     events.deliver = callback;
@@ -16,7 +20,56 @@ import { setActiveDatabase } from "../database-runtime";
 afterEach(() => {
   events.deliver = undefined;
   events.stop.mockClear();
+  chats.refresh.mockReset();
   setActiveDatabase("");
+});
+
+it("对话读取尚未完成时后续提交仍能刷新当前查询，结束订阅后不交付迟到对话", async () => {
+  setActiveDatabase("library");
+  let release: () => void = () => undefined,
+    entered: () => void = () => undefined,
+    durable = 0;
+  const waiting = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const reading = new Promise<void>(resolve => {
+    entered = resolve;
+  });
+  let lateAccepted = false;
+  chats.refresh.mockImplementationOnce(async (_database, check) => {
+    entered();
+    await waiting;
+    check();
+    lateAccepted = true;
+  });
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  const observer = new QueryObserver(client, {
+    queryKey: ["facts"],
+    initialData: 0,
+    queryFn: async () => durable,
+  });
+  const unsubscribe = observer.subscribe(() => undefined);
+  const context = { database: "library", generation: "generation", version: 0 };
+  const stop = await subscribeReplicaNotices(context, client);
+  try {
+    await reading;
+    durable = 9;
+    events.deliver?.({ payload: { ...context, tables: ["facts"] } });
+    await vi.waitFor(() => expect(client.getQueryData(["facts"])).toBe(9));
+    stop();
+    release();
+    await vi.waitFor(() =>
+      expect(chats.refresh.mock.results[0]?.value).rejects.toThrow("DATABASE_REPLACED")
+    );
+    expect(lateAccepted).toBe(false);
+  } finally {
+    stop();
+    release();
+    unsubscribe();
+    client.clear();
+  }
 });
 
 it("原查询保持旧数据，接收期间的新提交在进行中的读取完成后继续追上，失效作用域不再刷新", async () => {

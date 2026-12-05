@@ -2,6 +2,7 @@ import {
   AutomaticReplicaSync,
   type ReplicaObjectProvider,
   type ReplicationStatus,
+  type ReplicaDataScope,
 } from "@tau/database-replication/transport";
 import { createMobileReplicaWorker } from "./replica-worker/endpoint";
 import type { WorkerReplicaOptions } from "./replica-worker/protocol";
@@ -15,6 +16,7 @@ export interface MobileReplicaRegistration {
   readonly scope: MobileCaptureScope;
   readonly options: WorkerReplicaOptions;
   readonly schemaRevision: number;
+  readonly dataScope?: ReplicaDataScope;
   readonly pollMilliseconds?: number;
   readonly provider: (signal: AbortSignal) => Promise<MobileReplicaProvider>;
   readonly enabled?: () => Promise<boolean>;
@@ -48,6 +50,7 @@ export class MobileReplicaHost {
       ...registration,
       scope: structuredClone(registration.scope),
       options: structuredClone(registration.options),
+      dataScope: registration.dataScope && structuredClone(registration.dataScope),
     };
     if (!Number.isSafeInteger(registration.schemaRevision) || registration.schemaRevision < 1)
       throw new Error("复制schema代次无效");
@@ -166,7 +169,8 @@ export class MobileReplicaHost {
               await sessions?.capture();
               await sessions?.receive();
               return progress;
-            })
+            }),
+          this.registration.dataScope
         );
         const unsubscribe = sync.onStatus(status => {
           if (!controller.signal.aborted && this.wanted && generation === this.generation)
