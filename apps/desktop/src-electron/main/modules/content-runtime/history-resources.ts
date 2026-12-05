@@ -4,8 +4,11 @@ import {
   readHistoryResourceSet,
   type HistoryResourceSet,
   sqlValue,
+  readResourceMaterial,
+  isUnavailableResource,
 } from "@tau/db-schema/replication";
 import type { HistoryResourceVersion } from "@tau/collaboration";
+import { createHash } from "node:crypto";
 import { decodeHistoryPayload } from "../history-payload";
 import {
   expectedHistoryResourceValue,
@@ -19,6 +22,23 @@ interface Version extends HistoryResourceVersion {
 /** 清单绑定封口后的原载荷，不从后来同路径的文件推断历史内容。 */
 export class HistoryResourceSets {
   constructor(private readonly db: Database.Database) {}
+  unavailableCount(value: HistoryResourceSet): number {
+    const read = this.db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck();
+    return (
+      value.unresolved.length +
+      value.resources.filter(id => {
+        const raw = read.get(id);
+        return (
+          typeof raw === "string" &&
+          isUnavailableResource(
+            readResourceMaterial(JSON.parse(raw), bytes =>
+              createHash("sha256").update(bytes).digest("hex")
+            )
+          )
+        );
+      }).length
+    );
+  }
   private read(id: string): Version | undefined {
     const row = this.db
       .prepare(

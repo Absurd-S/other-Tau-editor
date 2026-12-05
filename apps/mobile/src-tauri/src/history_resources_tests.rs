@@ -415,6 +415,25 @@ fn history_action_basis_and_cache_commit_reject_races_and_rollback_without_adopt
     )
     .unwrap_err()
     .contains("HISTORY_RESOURCE_UNAVAILABLE"));
+    let missing = crate::replica_resource_files::unavailable_material(
+        "library",
+        "~/.editor/resources/missing.png",
+    );
+    let id = missing["rootHash"].as_str().unwrap();
+    main.execute(
+        "INSERT INTO resource_blobs(id,manifest)VALUES(?1,?2)",
+        params![id, missing.to_string()],
+    )
+    .unwrap();
+    let mut missing_proof = proof.clone();
+    missing_proof.value.resources = vec![id.to_string()];
+    assert!(crate::collaboration::write_cache_history_update(
+        &mut main,
+        &mut cache,
+        payload(json!([missing_proof]))
+    )
+    .unwrap_err()
+    .contains("HISTORY_RESOURCE_UNAVAILABLE"));
     main.execute(
         "UPDATE content_history_versions SET metadata=metadata||' ' WHERE sequence=0",
         [],

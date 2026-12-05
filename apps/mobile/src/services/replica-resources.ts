@@ -6,7 +6,11 @@ import {
   type ReplicaObjectProvider,
   type ReplicationStatus,
 } from "@tau/database-replication/transport";
-import { readResourceManifest, resourceReferenceId } from "@tau/db-schema/replication";
+import {
+  readResourceMaterial,
+  isUnavailableResource,
+  resourceReferenceId,
+} from "@tau/db-schema/replication";
 import type { ChunkManifest } from "@tau/db-schema/sync-protocol";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { trackLibraryRequest } from "./ipc-requests";
@@ -22,7 +26,8 @@ export async function archiveMobileReplicaResource(
   scope: { readonly database: string; readonly generation: string; readonly sourceId: string },
   reference: string,
   check: () => void,
-  transport: ReplicaInvoke = invoke
+  transport: ReplicaInvoke = invoke,
+  legacyOriginalMissing = false
 ): Promise<string> {
   check();
   const result = await trackLibraryRequest(
@@ -33,7 +38,7 @@ export async function archiveMobileReplicaResource(
           expectedGeneration: scope.generation,
           expectedSourceId: scope.sourceId,
         },
-        action: "archive",
+        action: legacyOriginalMissing ? "archiveLegacy" : "archive",
         reference,
       },
     }),
@@ -194,9 +199,10 @@ export class MobileReplicaResources {
         )[0]?.manifest;
         this.check();
         if (typeof raw !== "string") throw new Error("RESOURCE_INVALID: 资源清单不是文本");
-        const manifest = readResourceManifest(JSON.parse(raw), bytesHash);
+        const manifest = readResourceMaterial(JSON.parse(raw), bytesHash);
         if (manifest.rootHash !== id) throw new Error("RESOURCE_INVALID: 资源身份与清单不同");
-        if (await this.transfer(id, manifest)) this.completed.add(id);
+        if (isUnavailableResource(manifest) || (await this.transfer(id, manifest)))
+          this.completed.add(id);
         else this.completed.delete(id);
         this.failures.delete(id);
       } catch (error) {

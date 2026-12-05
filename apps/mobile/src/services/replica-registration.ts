@@ -286,7 +286,8 @@ export async function requestMobileReplicaRegistration(
                 },
                 reference,
                 check,
-                input.transport
+                input.transport,
+                true
               );
             const prepared = await prepareLearningResourceSource(meta, archive);
             if (!prepared.markdownResource && prepared.markdownPath)
@@ -346,7 +347,8 @@ export async function requestMobileReplicaRegistration(
                     },
                     reference,
                     check,
-                    input.transport
+                    input.transport,
+                    true
                   ),
               }
             );
@@ -393,7 +395,8 @@ export async function requestMobileReplicaRegistration(
                   },
                   reference,
                   check,
-                  input.transport ?? invoke
+                  input.transport ?? invoke,
+                  true
                 );
               }
             );
@@ -430,7 +433,8 @@ export async function requestMobileReplicaRegistration(
                     },
                     location.reference,
                     check,
-                    input.transport
+                    input.transport,
+                    true
                   )
                 : location?.reference;
           } catch (error) {
@@ -491,7 +495,8 @@ export async function requestMobileReplicaRegistration(
             },
             row.reference,
             check,
-            input.transport
+            input.transport,
+            true
           );
           await requestPdf("replica_pdf_sources", {
             commit: { id: row.id, source: page.source, fingerprint: row.fingerprint, reference },
@@ -536,7 +541,8 @@ export async function requestMobileReplicaRegistration(
               },
               reference,
               check,
-              input.transport
+              input.transport,
+              true
             ),
         });
         await requestPdf("replica_pdf_annotations", {
@@ -568,7 +574,8 @@ export async function requestMobileReplicaRegistration(
           },
           reference,
           check,
-          input.transport
+          input.transport,
+          true
         ),
     });
   }
@@ -594,7 +601,7 @@ export async function requestMobileReplicaRegistration(
       );
       check();
       for (const id of page.contentIds) {
-        const result = await prepareLocalContent(id, input.context, check);
+        const result = await prepareLocalContent(id, input.context, check, undefined, true);
         check();
         if (
           result.status === "failed" ||

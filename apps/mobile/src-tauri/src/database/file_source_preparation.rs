@@ -83,7 +83,7 @@ pub(super) fn prepare(db: &Connection, request: &Request) -> Result<Json, String
         };
         if let Some(reference) = location {
             if reference.starts_with("tau-resource:")
-                && crate::library_resources::read_manifest(&tx, reference)?.is_none()
+                && !crate::library_resources::has_material(&tx, reference)?
             {
                 return Err("媒体原件清单未准备，原行保留".into());
             }

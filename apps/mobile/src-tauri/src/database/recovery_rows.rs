@@ -5,6 +5,65 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub(super) const PART_BYTES: usize = 16 * 1024;
+
+pub(super) fn preserve_content_resource_originals(
+    conn: &Connection,
+    content: i64,
+) -> Result<(), String> {
+    let source: String = conn
+        .query_row(
+            "SELECT source_id FROM library_identity WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let tables = [
+        "contents",
+        "content_documents",
+        "content_document_states",
+        "content_document_blocks",
+        "content_document_node_blocks",
+        "content_document_block_counts",
+    ];
+    let archive = RecoveryRowStore::new(conn, &source, &tables)?;
+    for table in tables {
+        let extra = match table {
+            "content_document_blocks" => ",block_id",
+            "content_document_node_blocks" => ",node_id",
+            _ => "",
+        };
+        let column = if table == "contents" {
+            "id"
+        } else {
+            "content_id"
+        };
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT {column}{extra} FROM {table} WHERE {column}=?1"
+            ))
+            .map_err(|e| e.to_string())?;
+        let keys = statement
+            .query_map([content], |row| {
+                let mut key = vec![row.get::<_, Value>(0)?];
+                if !extra.is_empty() {
+                    key.push(row.get(1)?);
+                }
+                Ok(key)
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        for key in keys {
+            archive.capture(
+                table,
+                &key,
+                "legacy-resource-original-missing",
+                &format!("content:{content}"),
+            )?;
+        }
+    }
+    Ok(())
+}
 const HEADER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Serialize)]

@@ -52,6 +52,7 @@ export async function loadLocalContent(options: {
   context: ContentWriteContext;
   cacheId: string;
   cacheMode?: "read-only";
+  legacyOriginalMissing?: boolean;
   paths?: Map<string, string>;
   recoveryOrigin?: unknown;
   check(): void;
@@ -306,7 +307,8 @@ export async function loadLocalContent(options: {
               options.context,
               head.librarySourceId ?? undefined,
               currentPaths.get(reference) ?? reference,
-              field
+              field,
+              options.legacyOriginalMissing
             ),
         });
         options.check();

@@ -5,6 +5,8 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   canonicalJson,
   readResourceManifest,
+  readResourceMaterial,
+  isUnavailableResource,
   resourceReferenceId,
   RESOURCE_REFERENCE_PREFIX,
 } from "@tau/db-schema/replication";
@@ -120,7 +122,7 @@ export class ReplicaResourceFiles {
     const value = this.db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(id);
     if (value === undefined) return;
     if (typeof value !== "string") throw new Error("资源清单不是文本");
-    const manifest = readResourceManifest(JSON.parse(value), digest);
+    const manifest = readResourceMaterial(JSON.parse(value), digest);
     if (manifest.rootHash !== id) throw new Error("资源身份与清单不一致");
     return manifest;
   }
@@ -264,6 +266,8 @@ export class ReplicaResourceFiles {
     const id = resourceReferenceId(reference),
       manifest = this.manifest(id);
     if (!manifest) return;
+    if (isUnavailableResource(manifest))
+      throw new Error("RESOURCE_ORIGINAL_UNAVAILABLE: 历史资源原件暂不可用，旧引用已保留");
     await this.directories(check);
     if (!(await this.verifyFile(manifest, check))) {
       this.forget(id, check);
@@ -273,11 +277,12 @@ export class ReplicaResourceFiles {
     return this.filePath(id);
   }
   async transfer(reference: string, check: Check = () => undefined): Promise<boolean> {
-    const provider = this.provider;
-    if (!provider || !this.root) throw new Error("资源尚未登记同步来源，原文件保留");
     const id = resourceReferenceId(reference),
       manifest = this.manifest(id);
     if (!manifest) return false;
+    if (isUnavailableResource(manifest)) return true;
+    const provider = this.provider;
+    if (!provider || !this.root) throw new Error("资源尚未登记同步来源，原文件保留");
     await this.directories(check);
     const ready = await this.resolve(reference, check);
     let offset = 0;

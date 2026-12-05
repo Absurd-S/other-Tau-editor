@@ -797,13 +797,31 @@ fn native_capture_ports() {
                     .join("resource-cache");
                 if matches!(
                     request.action,
-                    ResourceAction::Prepare | ResourceAction::Archive
+                    ResourceAction::Prepare
+                        | ResourceAction::Archive
+                        | ResourceAction::ArchiveLegacy
                 ) {
                     if request.reference.starts_with("tau-resource:") {
-                        if library_resources::read_manifest(&db, &request.reference)?.is_none() {
+                        if !library_resources::has_material(&db, &request.reference)? {
                             return Err("RESOURCE_PENDING: fixture manifest absent".into());
                         }
                         return Ok(json!(request.reference));
+                    }
+                    if matches!(request.action, ResourceAction::ArchiveLegacy)
+                        && (request.reference.starts_with("tau-collab-local:")
+                            || request.reference.starts_with("tau-collab-asset:")
+                            || library_resources::legacy_missing_source(
+                                path.parent().ok_or("fixture root missing")?,
+                                &request.reference,
+                                &request.scope.expected_database_name,
+                            )?)
+                    {
+                        return library_resources::remember_unavailable(
+                            &db,
+                            &request.scope,
+                            &request.reference,
+                        )
+                        .map(serde_json::Value::String);
                     }
                     let file = library_resources::managed_source_for_library(
                         path.parent().ok_or("fixture root missing")?,
@@ -872,7 +890,9 @@ fn native_capture_ports() {
                         }
                         Ok(json!(true))
                     }
-                    ResourceAction::Prepare | ResourceAction::Archive => {
+                    ResourceAction::Prepare
+                    | ResourceAction::Archive
+                    | ResourceAction::ArchiveLegacy => {
                         Err("fixture imports use managed resource preparation".into())
                     }
                 }

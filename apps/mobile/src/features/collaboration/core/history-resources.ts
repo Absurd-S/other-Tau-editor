@@ -33,20 +33,39 @@ export async function localizeHistoryPreview(
   check: () => void
 ) {
   let pending = 0;
+  const unavailable = new Set<string>(),
+    inspected = new Map<string, "ready" | "pending" | "unavailable">();
+  const inspect = async (id: string, proof: ScopedHistoryResourceCommit) => {
+    const reference = `${RESOURCE_REFERENCE_PREFIX}${id}`;
+    check();
+    try {
+      await resolve(reference, proof);
+      check();
+      return "ready" as const;
+    } catch (error) {
+      check();
+      if (String(error).includes("RESOURCE_ORIGINAL_UNAVAILABLE")) return "unavailable" as const;
+      if (String(error).includes("RESOURCE_PENDING")) return "pending" as const;
+      throw error;
+    }
+  };
+  for (const id of target.value.resources) {
+    const status = await inspect(id, target);
+    inspected.set(`${RESOURCE_REFERENCE_PREFIX}${id}`, status);
+    if (status === "unavailable") unavailable.add(id);
+  }
+  let previousUnavailable = Boolean(previous?.value.unresolved.length);
+  if (previous)
+    for (const id of previous.value.resources)
+      if ((await inspect(id, previous)) === "unavailable") previousUnavailable = true;
   preview.value = await mapContractDocumentResources(
     preview.value,
     preview.contracts,
     async (reference, field) => {
       check();
       if (reference.startsWith(RESOURCE_REFERENCE_PREFIX)) {
-        try {
-          await resolve(reference, target);
-          check();
-        } catch (error) {
-          check();
-          if (!String(error).includes("RESOURCE_PENDING")) throw error;
-          pending++;
-        }
+        if (inspected.get(reference) === "unavailable") return "";
+        if (inspected.get(reference) === "pending") pending++;
         return reference;
       }
       return !reference.startsWith("tau-collab") && isSafeResource(reference, field)
@@ -55,12 +74,12 @@ export async function localizeHistoryPreview(
     }
   );
   check();
-  preview.unavailableResourceCount = target.value.unresolved.length;
+  preview.unavailableResourceCount = target.value.unresolved.length + unavailable.size;
   preview.pendingResourceCount = pending;
-  if (target.value.unresolved.length) {
+  if (preview.unavailableResourceCount) {
     preview.canRestore = false;
     preview.canUndo = false;
   }
-  if (previous?.value.unresolved.length) preview.canUndo = false;
+  if (previousUnavailable) preview.canUndo = false;
   return preview;
 }

@@ -10,6 +10,9 @@ import { CHUNK_BYTES } from "@tau/db-schema/sync-protocol";
 import {
   canonicalJson,
   resourceReferenceId,
+  createUnavailableResource,
+  readResourceMaterial,
+  readResourceManifest,
   type ReplicaCheckpoint,
   type TablePolicy,
   type TableDefinition,
@@ -46,6 +49,7 @@ import { prepareReplicaFileSource } from "../../main/modules/database-replicatio
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 
 import { MobileReplicaResources } from "../../../../mobile/src/services/replica-resources";
+import { rememberUnavailableResource } from "@tau/database-replication/main/unavailable-resources";
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
@@ -102,6 +106,84 @@ function directory(kind: string) {
   mkdirSync(path, { recursive: true });
   return path;
 }
+
+it("旧缺件描述跨端保留且不冒充空文件或就绪回执，篡改与未知队列拒绝原处覆盖", async () => {
+  const path = directory("legacy-unavailable-resource"),
+    db = new Database(join(path, "old.db"));
+  cleanup.push(() => {
+    if (db.open) db.close();
+  });
+  db.exec(schema);
+  db.exec("INSERT INTO library_identity VALUES(1,'resources','base',NULL,1)");
+  const original = "~/.editor/resources/历史缺失.png";
+  const reference = rememberUnavailableResource(db, original, () => undefined),
+    id = resourceReferenceId(reference);
+  const raw = db
+    .prepare("SELECT manifest FROM resource_blobs WHERE id=?")
+    .pluck()
+    .get(id) as string;
+  expect(JSON.parse(raw)).toEqual(createUnavailableResource("resources", original, hash));
+  expect(() => readResourceManifest(JSON.parse(raw), hash)).toThrow();
+  expect(() => readResourceMaterial({ ...JSON.parse(raw), size: 0, chunks: [] }, hash)).toThrow(
+    "RESOURCE_INVALID"
+  );
+  expect(() =>
+    readResourceMaterial({ ...JSON.parse(raw), sourceId: "another-library" }, hash)
+  ).toThrow("RESOURCE_INVALID");
+  expect(rememberUnavailableResource(db, original, () => undefined)).toBe(reference);
+  db.exec(
+    "CREATE TABLE replica_legacy_queue(payload BLOB);INSERT INTO replica_legacy_queue VALUES(x'00FF80')"
+  );
+  const untouched = db.serialize();
+  expect(() =>
+    rememberUnavailableResource(db, "~/.editor/resources/another.png", () => undefined)
+  ).toThrow("RESOURCE_MIGRATION_REQUIRED");
+  expect(db.serialize().equals(untouched)).toBe(true);
+  db.exec("DROP TABLE replica_legacy_queue");
+  const store = await ReplicaStore.open(
+    new ReplicaDriver({}, db),
+    { ...config, actor: "left" },
+    catalogPolicies(readReplicationCatalog(db)),
+    undefined,
+    undefined,
+    desktopReplicaCodecs
+  );
+  cleanup.push(() => store.close());
+  const remote = memoryProvider(),
+    files = new ReplicaResourceFiles(store, join(path, "left"), remote.provider);
+  expect(await files.transfer(reference)).toBe(true);
+  await expect(files.resolve(reference)).rejects.toThrow("RESOURCE_ORIGINAL_UNAVAILABLE");
+  expect(remote.reads).toEqual([]);
+  expect(remote.writes).toEqual([]);
+  const target = await peer(join(path, "target.db"), "right", store.checkpoint());
+  expect(
+    target.driver.db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(id)
+  ).toBe(raw);
+  const nativeCalls: string[] = [];
+  const mobile = new MobileReplicaResources(
+    {
+      database: "library",
+      configuration: {
+        sourceId: config.source,
+        generation: "generation",
+        epoch: config.epoch,
+        actor: "mobile",
+        profileHash: target.profile.hash,
+        tables: [...target.profile.tables.map(table => table.name), "resource_local_files"],
+      },
+    },
+    { rows: async sql => target.driver.db.prepare(sql).all() as Record<string, unknown>[] },
+    remote.provider,
+    () => undefined,
+    async command => {
+      nativeCalls.push(command);
+      throw new Error("缺件描述不能请求原生原字节");
+    }
+  );
+  expect((await mobile.sync()).pending).toBe(0);
+  expect(nativeCalls).toEqual([]);
+  expect(target.driver.db.prepare("SELECT 1 FROM resource_local_files").get()).toBeUndefined();
+});
 function memoryProvider() {
   const objects = new Map<string, Uint8Array>(),
     reads: string[] = [],

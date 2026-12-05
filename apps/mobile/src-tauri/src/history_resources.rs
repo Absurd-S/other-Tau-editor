@@ -220,6 +220,21 @@ pub(crate) fn verify_basis(db: &Connection, request: &HistoryResourceCommit) -> 
         }
     }
     for id in &request.value.resources {
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT manifest FROM resource_blobs WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(raw) = raw {
+            if crate::replica_resource_files::unavailable(&raw, id)? {
+                return Err(
+                    "HISTORY_RESOURCE_UNAVAILABLE: 部分附件没有可验证的历史副本，原正文保留".into(),
+                );
+            }
+        }
         if !db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM resource_blobs WHERE id=?1)",

@@ -92,6 +92,111 @@ fn db() -> (Connection, ResourceScope) {
 }
 
 #[test]
+fn unavailable_legacy_material_keeps_identity_without_claiming_original_bytes_or_receipts() {
+    let (db, scope) = db();
+    let reference = "~/.editor/resources/历史缺失.png";
+    db.execute_batch("CREATE TEMP TRIGGER reject_unavailable BEFORE INSERT ON resource_blobs BEGIN SELECT RAISE(ABORT,'material fault');END").unwrap();
+    assert!(
+        library_resources::remember_unavailable(&db, &scope, reference)
+            .unwrap_err()
+            .contains("material fault")
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM resource_blobs", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER reject_unavailable").unwrap();
+    let managed = library_resources::remember_unavailable(&db, &scope, reference).unwrap();
+    // UTF-8原引用与规范JSON的独立协议向量，同时供JS端核对。
+    assert_eq!(
+        managed,
+        "tau-resource:562034720a29f42e7bc995109c0fe7be4a9b90b1edea81046d5a8036f5e2e126"
+    );
+    assert_eq!(
+        library_resources::remember_unavailable(&db, &scope, reference).unwrap(),
+        managed
+    );
+    assert!(library_resources::has_material(&db, &managed).unwrap());
+    assert!(library_resources::read_manifest(&db, &managed)
+        .unwrap_err()
+        .contains("RESOURCE_ORIGINAL_UNAVAILABLE"));
+    library_resources::check_managed_reference(&db, &managed).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM resource_local_files", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let content = json!([{"tauContract":"image","url":managed,"children":[]}]);
+    let contracts = json!({"image":{"resources":[{"path":"url"}]}});
+    assert!(library_resources::check_content_references(&db, &content, &contracts).unwrap());
+    let raw: String = db
+        .query_row("SELECT manifest FROM resource_blobs", [], |r| r.get(0))
+        .unwrap();
+    let mut forged: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    forged["size"] = json!(0);
+    forged["chunks"] = json!([]);
+    assert!(unavailable(&forged.to_string(), id(&managed).unwrap()).is_err());
+    forged = serde_json::from_str(&raw).unwrap();
+    forged["sourceId"] = json!("other");
+    assert!(unavailable(&forged.to_string(), id(&managed).unwrap()).is_err());
+    db.execute_batch("CREATE TABLE replica_old_queue(payload BLOB);INSERT INTO replica_old_queue VALUES(x'00FF80')").unwrap();
+    assert!(
+        library_resources::remember_unavailable(&db, &scope, "~/.editor/resources/other.png")
+            .unwrap_err()
+            .contains("RESOURCE_MIGRATION_REQUIRED")
+    );
+    assert_eq!(
+        db.query_row("SELECT hex(payload) FROM replica_old_queue", [], |r| r
+            .get::<_, String>(
+            0
+        ))
+        .unwrap(),
+        "00FF80"
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM resource_blobs", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn missing_legacy_source_does_not_downgrade_existing_private_or_escaping_files() {
+    let dir = Directory::new();
+    let missing = "~/.editor/resources/deep/missing.png";
+    assert!(library_resources::legacy_missing_source(&dir.0, missing, "library").unwrap());
+    for reference in [
+        "~/.editor/resources/../setting.json",
+        "~/.editor/setting.json",
+        "/unrelated/missing.png",
+    ] {
+        assert!(!library_resources::legacy_missing_source(&dir.0, reference, "library").unwrap());
+    }
+    fs::create_dir_all(dir.0.join("resources/deep")).unwrap();
+    fs::write(
+        dir.0.join("resources/deep/missing.png"),
+        b"existing original",
+    )
+    .unwrap();
+    assert!(!library_resources::legacy_missing_source(&dir.0, missing, "library").unwrap());
+    #[cfg(unix)]
+    {
+        let outside = Directory::new();
+        std::os::unix::fs::symlink(&outside.0, dir.0.join("resources/escape")).unwrap();
+        assert!(!library_resources::legacy_missing_source(
+            &dir.0,
+            "~/.editor/resources/escape/missing.png",
+            "library"
+        )
+        .unwrap());
+    }
+}
+
+#[test]
 fn range_import_preserves_exact_bytes_and_refuses_invalid_or_changed_sources() {
     let dir = Directory::new();
     let root = dir.0.join("cache");

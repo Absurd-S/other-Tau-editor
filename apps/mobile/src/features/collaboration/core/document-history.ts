@@ -232,6 +232,20 @@ export function localHistoryApi(
           action.kind === "undo" ? entries.resourceProofs : entries.resourceProofs.slice(0, 1);
         if (proofs.some(proof => proof.value.unresolved.length))
           throw new Error("HISTORY_RESOURCE_UNAVAILABLE: 部分附件没有可验证的历史副本，原正文保留");
+        for (const proof of proofs)
+          for (const id of proof.value.resources) {
+            try {
+              await resolveResource(`tau-resource:${id}`, proof);
+            } catch (error) {
+              check();
+              if (String(error).includes("RESOURCE_ORIGINAL_UNAVAILABLE"))
+                throw new Error(
+                  "HISTORY_RESOURCE_UNAVAILABLE: 部分附件没有可验证的历史副本，原正文保留"
+                );
+              if (String(error).includes("RESOURCE_PENDING")) continue;
+              throw error;
+            }
+          }
         const state = Y.encodeStateAsUpdate(doc);
         const observed = await revision(state);
         const update = await buildDocumentHistoryUpdate(

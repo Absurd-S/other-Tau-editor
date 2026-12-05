@@ -166,6 +166,10 @@ pub(crate) fn ensure_resource_source(conn: &mut rusqlite::Connection) -> Result<
     tx.commit().map_err(|e| e.to_string())
 }
 
+pub(crate) fn has_replica_material(conn: &rusqlite::Connection) -> Result<bool, String> {
+    replica_registration::has_replica_material(conn)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCardTagsPayload {

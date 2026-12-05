@@ -58,6 +58,7 @@ import {
   prepareLegacyDescriptions,
 } from "../content-runtime/inline-input";
 import { setImmediate } from "node:timers/promises";
+import { withLegacyResourcePreparation } from "../content-runtime/legacy-resources";
 
 export async function requestDesktopReplicaRegistration(input: {
   readonly database: Database.Database;
@@ -79,6 +80,7 @@ export async function requestDesktopReplicaRegistration(input: {
       throw new Error("REPLICA_PROFILE_CHANGED: 登记期间资料库结构已变化，原材料保留");
   };
   const observation = observeMainReplicaRegistration(database, input.generation);
+  const sourceId = observation.sourceId;
   const policies = (input.policies ?? requireMainReplicationPolicies)(observation.catalog);
   if (
     input.enrollment.initialization === "create" &&
@@ -88,159 +90,156 @@ export async function requestDesktopReplicaRegistration(input: {
   )
     prepareAssistantOrigin(database, input.generation);
 
-  if (
-    input.enrollment.initialization === "create" &&
-    !observation.hasReplicaMaterial &&
-    observation.sourceId
-  ) {
-    const preparation = mainReplicaBootstrapPreparation(observation.sourceId, policies);
-    if (preparation) {
-      const driver = new ReplicaDriver({}, database);
-      try {
-        await preparation.run(database, check, driver);
-      } finally {
-        driver.stop();
-        database.defaultSafeIntegers(false);
+  if (input.enrollment.initialization === "create" && !observation.hasReplicaMaterial && sourceId)
+    await withLegacyResourcePreparation(database, async () => {
+      const preparation = mainReplicaBootstrapPreparation(sourceId, policies);
+      if (preparation) {
+        const driver = new ReplicaDriver({}, database);
+        try {
+          await preparation.run(database, check, driver);
+        } finally {
+          driver.stop();
+          database.defaultSafeIntegers(false);
+        }
       }
-    }
-    if (
-      policies.vibe_learning_resources &&
-      (policies.vibe_learning_resources.scope ?? "fact") === "fact"
-    )
-      await prepareLegacyLearningResources(input.database, observation.sourceId, check);
-    for (const table of ["flashcards", "vl_quiz_item"] as const)
-      if (policies[table] && (policies[table].scope ?? "fact") === "fact")
-        await prepareLegacyQuestionText(input.database, table, observation.sourceId, check);
-    for (const table of ["project", "database_item", "vibe_learning_project"] as const)
-      if (policies[table] && (policies[table].scope ?? "fact") === "fact")
-        await prepareLegacyDescriptions(input.database, table, observation.sourceId, check);
-    if (
-      policies.data_tables &&
-      (policies.data_tables.scope ?? "fact") === "fact" &&
-      policies.resource_blobs
-    )
-      await prepareLegacyTableResources(input.database, observation.sourceId, check);
-    for (const table of [
-      "diary_entries",
-      "articles",
-      "video_notes",
-      "audio_note_sources",
-      "web_link",
-      "transcriptions",
-      "resource_sync_blacklist",
-    ] as const)
-      if (policies[table] && (policies[table].scope ?? "fact") === "fact")
-        await prepareLegacyFileSources(input.database, table, observation.sourceId, check);
-    if (
-      policies.whiteboard_documents &&
-      (policies.whiteboard_documents.scope ?? "fact") === "fact" &&
-      policies.resource_blobs &&
-      (policies.resource_blobs.scope ?? "fact") === "fact"
-    ) {
-      const { default: databaseModule } = await import("../database");
-      const name = [...databaseModule.databases].find(
-        ([, connection]) => replicaDatabasePhysicalConnection(connection) === database
-      )?.[0];
-      if (!name) throw new Error("白板旧资源所属资料库未连接");
-      const { default: whiteboards } = await import("../whiteboard-documents");
-      const service = await whiteboards.forLibrary(name);
-      for (const row of database
-        .prepare("SELECT document_id,state FROM whiteboard_documents ORDER BY document_id")
-        .all() as { document_id: string; state: Uint8Array }[]) {
-        await service.prepareResources(input.database, row.document_id, row.state, {
-          force: true,
-          historical: true,
-          check,
-        });
-        await setImmediate();
-        check();
-      }
-    }
-    if (
-      policies.pdfs &&
-      (policies.pdfs.scope ?? "fact") === "fact" &&
-      database.prepare("SELECT 1 FROM pdfs LIMIT 1").get()
-    ) {
-      const preparation = replicaFilePreparation(input.database, check);
-      let after: string | undefined;
-      while (true) {
-        const page = await prepareLegacyPdfSources(database, {
-          ...preparation,
-          source: observation.sourceId,
-          after,
-        });
-        if (!page.hasMore) break;
-        after = page.after;
-        await setImmediate();
-      }
-    }
-    if (policies.pdf_bookmarks && (policies.pdf_bookmarks.scope ?? "fact") === "fact") {
-      while (prepareLegacyPdfBookmarks(database, { source: observation.sourceId, check }).hasMore) {
-        await setImmediate();
-        check();
-      }
-    }
-    if (policies.pdf_annotations && (policies.pdf_annotations.scope ?? "fact") === "fact")
-      await prepareLegacyPdfAnnotations(database, {
-        source: observation.sourceId,
-        access: inlineDocumentPreparation(input.database, check),
-      });
-    if (
-      policies.chat_session_records &&
-      policies.chat_session &&
-      (policies.chat_session_records.scope ?? "fact") === "fact" &&
-      (policies.chat_session.scope ?? "fact") === "fact" &&
-      database
-        .prepare(
-          "SELECT 1 FROM chat_session WHERE scope IN ('pdf-chat','audio-note-chat','video-note-chat','main-chat','vibe-learning-chat','content-chat') LIMIT 1"
-        )
-        .get()
-    )
-      await prepareLegacyMediaSessionLogs(database, {
-        ...replicaFilePreparation(input.database, check),
-        source: observation.sourceId,
-      });
-    if (
-      mainReplicaStorageTypes(policies).includes("content") &&
-      database.prepare("SELECT 1 FROM contents LIMIT 1").get()
-    ) {
-      const { default: databaseModule } = await import("../database");
-      const name = [...databaseModule.databases].find(
-        ([, connection]) => replicaDatabasePhysicalConnection(connection) === database
-      )?.[0];
-      if (!name) throw new Error("正文准备所属资料库未连接，原材料保留");
-      const { getLocalContentRuntime } = await import("../content-runtime/composition");
-      const runtime = getLocalContentRuntime(name);
-      let after = 0;
-      while (true) {
-        const page = await runtime.prepareContentPage(
-          { db: input.database, name },
-          {
-            after,
-            limit: 16,
+      if (
+        policies.vibe_learning_resources &&
+        (policies.vibe_learning_resources.scope ?? "fact") === "fact"
+      )
+        await prepareLegacyLearningResources(input.database, sourceId, check);
+      for (const table of ["flashcards", "vl_quiz_item"] as const)
+        if (policies[table] && (policies[table].scope ?? "fact") === "fact")
+          await prepareLegacyQuestionText(input.database, table, sourceId, check);
+      for (const table of ["project", "database_item", "vibe_learning_project"] as const)
+        if (policies[table] && (policies[table].scope ?? "fact") === "fact")
+          await prepareLegacyDescriptions(input.database, table, sourceId, check);
+      if (
+        policies.data_tables &&
+        (policies.data_tables.scope ?? "fact") === "fact" &&
+        policies.resource_blobs
+      )
+        await prepareLegacyTableResources(input.database, sourceId, check);
+      for (const table of [
+        "diary_entries",
+        "articles",
+        "video_notes",
+        "audio_note_sources",
+        "web_link",
+        "transcriptions",
+        "resource_sync_blacklist",
+      ] as const)
+        if (policies[table] && (policies[table].scope ?? "fact") === "fact")
+          await prepareLegacyFileSources(input.database, table, sourceId, check);
+      if (
+        policies.whiteboard_documents &&
+        (policies.whiteboard_documents.scope ?? "fact") === "fact" &&
+        policies.resource_blobs &&
+        (policies.resource_blobs.scope ?? "fact") === "fact"
+      ) {
+        const { default: databaseModule } = await import("../database");
+        const name = [...databaseModule.databases].find(
+          ([, connection]) => replicaDatabasePhysicalConnection(connection) === database
+        )?.[0];
+        if (!name) throw new Error("白板旧资源所属资料库未连接");
+        const { default: whiteboards } = await import("../whiteboard-documents");
+        const service = await whiteboards.forLibrary(name);
+        for (const row of database
+          .prepare("SELECT document_id,state FROM whiteboard_documents ORDER BY document_id")
+          .all() as { document_id: string; state: Uint8Array }[]) {
+          await service.prepareResources(input.database, row.document_id, row.state, {
+            force: true,
+            historical: true,
             check,
-            prepareResources: Boolean(
-              policies.resource_blobs && (policies.resource_blobs.scope ?? "fact") === "fact"
-            ),
-          }
-        );
-        check();
-        const unresolved = page.results.find(
-          result =>
-            result.status === "failed" ||
-            result.status === "pending" ||
-            (result.status === "prepared" && result.pending)
-        );
-        if (unresolved)
-          throw new Error(
-            `REPLICA_BASELINE_NOT_READY: 正文 ${unresolved.contentId} 尚未完成准备，原材料保留${unresolved.status === "failed" ? `：${unresolved.error}` : ""}`
-          );
-        if (!page.hasMore) break;
-        after = page.after;
-        await setImmediate();
+          });
+          await setImmediate();
+          check();
+        }
       }
-    }
-  }
+      if (
+        policies.pdfs &&
+        (policies.pdfs.scope ?? "fact") === "fact" &&
+        database.prepare("SELECT 1 FROM pdfs LIMIT 1").get()
+      ) {
+        const preparation = replicaFilePreparation(input.database, check);
+        let after: string | undefined;
+        while (true) {
+          const page = await prepareLegacyPdfSources(database, {
+            ...preparation,
+            source: sourceId,
+            after,
+          });
+          if (!page.hasMore) break;
+          after = page.after;
+          await setImmediate();
+        }
+      }
+      if (policies.pdf_bookmarks && (policies.pdf_bookmarks.scope ?? "fact") === "fact") {
+        while (prepareLegacyPdfBookmarks(database, { source: sourceId, check }).hasMore) {
+          await setImmediate();
+          check();
+        }
+      }
+      if (policies.pdf_annotations && (policies.pdf_annotations.scope ?? "fact") === "fact")
+        await prepareLegacyPdfAnnotations(database, {
+          source: sourceId,
+          access: inlineDocumentPreparation(input.database, check),
+        });
+      if (
+        policies.chat_session_records &&
+        policies.chat_session &&
+        (policies.chat_session_records.scope ?? "fact") === "fact" &&
+        (policies.chat_session.scope ?? "fact") === "fact" &&
+        database
+          .prepare(
+            "SELECT 1 FROM chat_session WHERE scope IN ('pdf-chat','audio-note-chat','video-note-chat','main-chat','vibe-learning-chat','content-chat') LIMIT 1"
+          )
+          .get()
+      )
+        await prepareLegacyMediaSessionLogs(database, {
+          ...replicaFilePreparation(input.database, check),
+          source: sourceId,
+        });
+      if (
+        mainReplicaStorageTypes(policies).includes("content") &&
+        database.prepare("SELECT 1 FROM contents LIMIT 1").get()
+      ) {
+        const { default: databaseModule } = await import("../database");
+        const name = [...databaseModule.databases].find(
+          ([, connection]) => replicaDatabasePhysicalConnection(connection) === database
+        )?.[0];
+        if (!name) throw new Error("正文准备所属资料库未连接，原材料保留");
+        const { getLocalContentRuntime } = await import("../content-runtime/composition");
+        const runtime = getLocalContentRuntime(name);
+        let after = 0;
+        while (true) {
+          const page = await runtime.prepareContentPage(
+            { db: input.database, name },
+            {
+              after,
+              limit: 16,
+              check,
+              prepareResources: Boolean(
+                policies.resource_blobs && (policies.resource_blobs.scope ?? "fact") === "fact"
+              ),
+            }
+          );
+          check();
+          const unresolved = page.results.find(
+            result =>
+              result.status === "failed" ||
+              result.status === "pending" ||
+              (result.status === "prepared" && result.pending)
+          );
+          if (unresolved)
+            throw new Error(
+              `REPLICA_BASELINE_NOT_READY: 正文 ${unresolved.contentId} 尚未完成准备，原材料保留${unresolved.status === "failed" ? `：${unresolved.error}` : ""}`
+            );
+          if (!page.hasMore) break;
+          after = page.after;
+          await setImmediate();
+        }
+      }
+    });
   const registration = await requestMainReplicaRegistrationObservation(
     observeMainReplicaRegistration(database, input.generation),
     input.registrations,
@@ -259,9 +258,10 @@ async function upgradeDesktopReplicaRegistration(
   if (!input.migrateSchema) return;
   const database = replicaDatabasePhysicalConnection(input.database);
   const observation = observeMainReplicaRegistration(database, input.generation);
-  const registration = observation.sourceId
+  const sourceId = observation.sourceId;
+  const registration = sourceId
     ? await input.registrations.read({
-        sourceId: observation.sourceId,
+        sourceId: sourceId,
         generation: input.generation,
       })
     : await input.registrations.readGeneration(input.generation);
@@ -273,7 +273,7 @@ async function upgradeDesktopReplicaRegistration(
   }
   const path = readMainReplicaProfilePath(database, registration);
   if (
-    observation.sourceId !== registration.sourceId ||
+    sourceId !== registration.sourceId ||
     state.sourceId !== registration.sourceId ||
     state.actor !== registration.actor ||
     state.epoch !== registration.epoch ||

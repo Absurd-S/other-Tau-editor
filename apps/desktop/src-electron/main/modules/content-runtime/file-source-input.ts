@@ -14,6 +14,7 @@ import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import legacyDiarySql from "@tau/db-schema/src/diary/prepare-legacy.sql?raw";
 import { mainReplicaMaterial } from "@tau/database-replication/main/registration";
 import { mediaSourceLocation, isResourceAppearanceLiteral } from "@tau/collaboration/replication";
+import { isLegacyResourcePreparation, preserveUnavailableResource } from "./legacy-resources";
 
 export async function prepareReplicaFileInput(
   db: Database.Database,
@@ -103,6 +104,9 @@ export function replicaFilePreparation(
       return bytes;
     },
     check: current,
+    ...(isLegacyResourcePreparation(db)
+      ? { unavailable: (reference: string) => preserveUnavailableResource(db, reference, current) }
+      : {}),
   };
 }
 

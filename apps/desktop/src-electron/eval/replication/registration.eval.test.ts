@@ -199,6 +199,7 @@ import {
   captureMediaSessionLogs,
 } from "../../main/modules/database-replication/prepare-pdf-sources";
 import { replicaFilePreparation } from "../../main/modules/content-runtime/file-source-input";
+import { prepareLibraryResourceReference } from "../../main/modules/content-runtime/resource-reference";
 import { resourceReferenceId } from "@tau/db-schema/replication";
 import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
 import {
@@ -1516,6 +1517,7 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
   const coldText = "首次启用前未打开正文";
   const coldResource = join(dirname(sourceFile), "resources", "cold-source.bin");
   const coldBytes = Buffer.from("ordinary enrollment original resource bytes");
+  const missingResource = join(dirname(coldResource), "legacy-missing.png");
   mkdirSync(dirname(coldResource), { recursive: true });
   writeFileSync(coldResource, coldBytes);
   const image = await prepareContentContract("tau.image", {
@@ -1537,6 +1539,18 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       tauContract: paragraph.id,
       children: [{ type: "formatted" as const, text: coldText }],
     },
+    {
+      type: "image" as const,
+      tauContract: image.id,
+      url: missingResource,
+      children: [{ type: "formatted" as const, text: "" }],
+    },
+    {
+      type: "image" as const,
+      tauContract: image.id,
+      url: "tau-collab-local:21e151dd-0916-4a31-bd7b-2d1b36da6e0f",
+      children: [{ type: "formatted" as const, text: "" }],
+    },
   ];
   CardTable.createCard(source, {
     content,
@@ -1546,6 +1560,12 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     count: 4,
   });
   expect(source.prepare("SELECT 1 FROM content_document_states").get()).toBeUndefined();
+  const originalBodyBytes = source
+    .prepare(
+      "SELECT content FROM contents WHERE content IS NOT NULL UNION ALL SELECT content FROM content_document_blocks"
+    )
+    .pluck()
+    .all() as string[];
   const cache = new CollaborationLocalStore(join(f.directory, "cold-local-content"), "content.db");
   cache.db.exec(agentSchema);
   const assets = new CollaborationAssetService(cache, dirname(sourceFile), async () => {
@@ -1612,6 +1632,15 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     // 普通连接最初使用number，首次准备接管后会使用bigint，不能误报结构变化。
     source.defaultSafeIntegers(false);
     sourceHost.databases.set("complete-source.db", source);
+    await expect(
+      prepareLibraryResourceReference(
+        { db: source, name: "complete-source.db" },
+        missingResource,
+        value => value,
+        () => undefined
+      )
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect(source.prepare("SELECT 1 FROM resource_blobs").get()).toBeUndefined();
     const enroll = (
       database: Database.Database,
       generation: string,
@@ -1666,6 +1695,37 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     });
     expect(readFileSync(coldResource).equals(coldBytes)).toBe(true);
     expect(source.prepare("SELECT 1 FROM resource_blobs LIMIT 1").get()).toBeDefined();
+    const missing = source
+      .prepare(
+        "SELECT id,manifest FROM resource_blobs WHERE json_extract(manifest,'$.reason')='legacy-original-missing'"
+      )
+      .get() as { id: string; manifest: string };
+    expect(JSON.parse(missing.manifest)).toMatchObject({
+      sourceId: "complete-source",
+      referenceHash: bytesHash(new TextEncoder().encode(missingResource)),
+      reason: "legacy-original-missing",
+    });
+    const preservedBody = (
+      source
+        .prepare(
+          "SELECT id FROM recovery_records WHERE reason_code='legacy-resource-original-missing' AND table_name IN('contents','content_document_blocks')"
+        )
+        .pluck()
+        .all() as string[]
+    )
+      .map(id =>
+        new RecoveryRowStore(
+          source,
+          "complete-source",
+          new Set(["contents", "content_document_blocks"])
+        ).read(id)
+      )
+      .map(record => record.values[record.header.columns.findIndex(c => c.name === "content")]);
+    for (const raw of originalBodyBytes)
+      expect(preservedBody).toContainEqual({
+        type: "text",
+        bytes: new Uint8Array(Buffer.from(raw)),
+      });
     await restore("complete-source.db", source, "complete-source", left);
     const managed = await left.open("complete-source.db", source, {
       databaseName: "complete-source.db",
@@ -1694,7 +1754,20 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
         .all()
         .join("\n");
       expect(bodies).toContain(coldText);
+      expect(bodies).toContain(`tau-resource:${missing.id}`);
+      expect(
+        connection.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(missing.id)
+      ).toBe(missing.manifest);
+      expect(
+        connection.prepare("SELECT 1 FROM resource_local_files WHERE blob_id=?").get(missing.id)
+      ).toBeUndefined();
     }
+    await expect(
+      new ReplicaResourceFiles(
+        { driver: { db: received }, write: body => received.transaction(() => body(received))() },
+        join(dirname(targetFile), "resources")
+      ).resolve(`tau-resource:${missing.id}`)
+    ).rejects.toThrow("RESOURCE_ORIGINAL_UNAVAILABLE");
     const item = managed.transaction(() => {
       const group = TodoGroupTable.createGroup(managed, { title: "组合分组" });
       if (!group) throw new Error("group creation failed");

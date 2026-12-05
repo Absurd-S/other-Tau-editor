@@ -172,8 +172,9 @@ export function registerContentIpc(
         const previous = archive.previousVersion(documentId, sequence);
         libraryHistory(session, previous.sequence);
         previousUnavailable =
-          sets.prepareVersion(JSON.stringify([documentId, previous.versionKey])).unresolved.length >
-          0;
+          sets.unavailableCount(
+            sets.prepareVersion(JSON.stringify([documentId, previous.versionKey]))
+          ) > 0;
       }
       let pending = 0;
       const check = () => {
@@ -189,11 +190,18 @@ export function registerContentIpc(
         async (reference, field) => {
           check();
           if (reference.startsWith(RESOURCE_REFERENCE_PREFIX)) {
-            const local = await databaseModule.resolveReplicaResource(
-              source.databaseName,
-              reference,
-              check
-            );
+            let local: string | undefined;
+            try {
+              local = await databaseModule.resolveReplicaResource(
+                source.databaseName,
+                reference,
+                check
+              );
+            } catch (error) {
+              check();
+              if (!String(error).includes("RESOURCE_ORIGINAL_UNAVAILABLE")) throw error;
+              return "";
+            }
             if (!local) {
               pending++;
               return "";
@@ -205,9 +213,9 @@ export function registerContentIpc(
           return "";
         }
       );
-      preview.unavailableResourceCount = resources.unresolved.length;
+      preview.unavailableResourceCount = sets.unavailableCount(resources);
       preview.pendingResourceCount = pending;
-      if (resources.unresolved.length) {
+      if (preview.unavailableResourceCount) {
         preview.canRestore = false;
         preview.canUndo = false;
       }
@@ -301,14 +309,15 @@ export function registerContentIpc(
                 historyId,
                 latest.archive.versionKey(historyId, action.sequence),
               ]);
-            if (sets.prepareVersion(version).unresolved.length)
+            if (sets.unavailableCount(sets.prepareVersion(version)))
               throw new Error("该版本的部分附件没有可验证的历史副本，原正文保留");
             if (action.kind === "undo") {
               const previous = latest.archive.previousVersion(historyId, action.sequence);
               libraryHistory(session, previous.sequence);
               if (
-                sets.prepareVersion(JSON.stringify([historyId, previous.versionKey])).unresolved
-                  .length
+                sets.unavailableCount(
+                  sets.prepareVersion(JSON.stringify([historyId, previous.versionKey]))
+                )
               )
                 throw new Error("前一版本的部分附件没有可验证的历史副本，原正文保留");
             }

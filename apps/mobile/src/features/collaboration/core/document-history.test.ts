@@ -182,6 +182,17 @@ it("移动历史旧路径不读取同名现文件，稳定附件迟到时文字�
     io.resolve.mockResolvedValue("/verified/immutable.bin");
     expect((await api.preview(1)).pendingResourceCount).toBe(0);
     expect(await api.resolveResource?.(f.reference)).toBe("/verified/immutable.bin");
+    io.resolve.mockRejectedValue(new Error("RESOURCE_ORIGINAL_UNAVAILABLE: preserved old source"));
+    const unavailable = await api.preview(1);
+    expect(unavailable.unavailableResourceCount).toBe(1);
+    expect(unavailable.pendingResourceCount).toBe(0);
+    expect(unavailable.value.content[0]?.url).toBe("");
+    expect(unavailable.canRestore).toBe(false);
+    await expect(
+      api.apply({ kind: "restore", operationId: "missing-original", sequence: 1 })
+    ).rejects.toThrow("HISTORY_RESOURCE_UNAVAILABLE");
+    expect(commit).not.toHaveBeenCalled();
+    expect(hash(Y.encodeStateAsUpdate(f.doc))).toBe(hash(before));
     const wrong = f.version(1);
     wrong.resourceInventory = {
       payloadHash: "b".repeat(64),

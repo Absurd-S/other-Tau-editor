@@ -53,6 +53,7 @@
     "./main/content-contracts": "./src/main/content-contracts.ts",
     "./main/inline-documents": "./src/main/inline-documents.ts",
     "./main/learning-resources": "./src/main/learning-resources.ts",
+    "./main/unavailable-resources": "./src/main/unavailable-resources.ts",
     "./main/plugin-storage-values": "./src/main/plugin-storage-values.ts",
     "./main/pdf-annotations": "./src/main/pdf-annotations.ts",
     "./main/session-log": "./src/main/session-log.ts",

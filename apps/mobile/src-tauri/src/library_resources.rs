@@ -19,6 +19,7 @@ pub struct ResourceScope {
 pub enum ResourceAction {
     Prepare,
     Archive,
+    ArchiveLegacy,
     Resolve,
     ReadChunk,
     InstallChunk,
@@ -101,8 +102,68 @@ pub(crate) fn read_manifest(db: &Connection, reference: &str) -> Result<Option<M
     raw.map(|raw| files::manifest(&raw, id)).transpose()
 }
 
+pub(crate) fn has_material(db: &Connection, reference: &str) -> Result<bool, String> {
+    let id = files::id(reference)?;
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT manifest FROM resource_blobs WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    if !files::unavailable(&raw, id)? {
+        files::manifest(&raw, id)?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn remember_unavailable(
+    db: &Connection,
+    scope_value: &ResourceScope,
+    reference: &str,
+) -> Result<String, String> {
+    if reference.is_empty() {
+        return Err("RESOURCE_INVALID: 历史缺件引用为空".into());
+    }
+    let tx =
+        crate::database::capture::transaction_with_behavior(db, TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+    let source = scope(&tx, scope_value)?;
+    if crate::database::has_replica_material(&tx)? {
+        return Err("RESOURCE_MIGRATION_REQUIRED: 原复制材料尚未接管，旧引用保留".into());
+    }
+    let material = files::unavailable_material(&source, reference);
+    let id = material["rootHash"]
+        .as_str()
+        .ok_or("RESOURCE_INVALID: 缺件身份无效")?;
+    let raw = material.to_string();
+    files::unavailable(&raw, id)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO resource_blobs(id,manifest)VALUES(?1,?2)",
+        params![id, raw],
+    )
+    .map_err(|e| e.to_string())?;
+    let known: String = tx
+        .query_row(
+            "SELECT manifest FROM resource_blobs WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if known != raw {
+        return Err("RESOURCE_CONFLICT: 原缺件描述不一致，未覆盖原材料".into());
+    }
+    let result = format!("tau-resource:{id}");
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
 pub(crate) fn check_managed_reference(db: &Connection, reference: &str) -> Result<(), String> {
-    if reference.starts_with("tau-resource:") && read_manifest(db, reference)?.is_none() {
+    if reference.starts_with("tau-resource:") && !has_material(db, reference)? {
         return Err("RESOURCE_PENDING: 资料库资源缺少原始清单".into());
     }
     Ok(())
@@ -112,52 +173,64 @@ pub(crate) fn check_content_references(
     db: &Connection,
     content: &Value,
     contracts: &Value,
-) -> Result<(), String> {
-    fn reference(db: &Connection, value: &Value) -> Result<(), String> {
+) -> Result<bool, String> {
+    fn reference(db: &Connection, value: &Value) -> Result<bool, String> {
         if let Some(value) = value.as_str() {
             check_managed_reference(db, value)?;
+            if value.starts_with("tau-resource:") {
+                let raw: String = db
+                    .query_row(
+                        "SELECT manifest FROM resource_blobs WHERE id=?1",
+                        [files::id(value)?],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                return files::unavailable(&raw, files::id(value)?);
+            }
         }
-        Ok(())
+        Ok(false)
     }
     fn resource(
         db: &Connection,
         node: &Value,
         parts: &[&str],
         preview: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Some((part, rest)) = parts.split_first() else {
-            return Ok(());
+            return Ok(false);
         };
+        let mut unavailable = false;
         if rest.is_empty() {
-            reference(db, &node[*part])?;
+            unavailable |= reference(db, &node[*part])?;
             if let Some(preview) = preview {
-                reference(db, &node[preview])?;
+                unavailable |= reference(db, &node[preview])?;
             }
-            return Ok(());
+            return Ok(unavailable);
         }
         if let Some(key) = part.strip_suffix("[]") {
             if let Some(values) = node[key].as_array() {
                 for value in values {
-                    resource(db, value, rest, preview)?;
+                    unavailable |= resource(db, value, rest, preview)?;
                 }
             }
         } else {
-            resource(db, &node[*part], rest, preview)?;
+            unavailable |= resource(db, &node[*part], rest, preview)?;
         }
-        Ok(())
+        Ok(unavailable)
     }
     fn visit(
         db: &Connection,
         nodes: &Value,
         contracts: &Value,
         depth: usize,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if depth > 64 {
             return Err("CONTENT_CONTRACT_INVALID: 正文资源层级过深".into());
         }
         let Some(nodes) = nodes.as_array() else {
-            return Ok(());
+            return Ok(false);
         };
+        let mut unavailable = false;
         for node in nodes {
             if !node["children"].is_array() {
                 continue;
@@ -170,7 +243,7 @@ pub(crate) fn check_content_references(
                     let path = spec["path"]
                         .as_str()
                         .ok_or("CONTENT_CONTRACT_INVALID: 资源声明无路径")?;
-                    resource(
+                    unavailable |= resource(
                         db,
                         node,
                         &path.split('.').collect::<Vec<_>>(),
@@ -178,9 +251,9 @@ pub(crate) fn check_content_references(
                     )?;
                 }
             }
-            visit(db, &node["children"], contracts, depth + 1)?;
+            unavailable |= visit(db, &node["children"], contracts, depth + 1)?;
         }
-        Ok(())
+        Ok(unavailable)
     }
     visit(db, content, contracts, 0)
 }
@@ -334,10 +407,66 @@ pub(crate) fn managed_source_for_library(
     Ok(source)
 }
 
+pub(crate) fn legacy_missing_source(
+    root: &Path,
+    reference: &str,
+    database: &str,
+) -> Result<bool, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let reference = reference.replace('\\', "/");
+    let path = if let Some(relative) = reference
+        .strip_prefix("~/.editor/")
+        .or_else(|| reference.strip_prefix("~.editor/"))
+    {
+        root.join(relative)
+    } else if reference.starts_with("file:") {
+        url::Url::parse(&reference)
+            .map_err(|e| e.to_string())?
+            .to_file_path()
+            .map_err(|_| "RESOURCE_INVALID: 本地资源地址无效")?
+    } else {
+        PathBuf::from(reference)
+    };
+    let Ok(relative) = path.strip_prefix(&root) else {
+        return Ok(false);
+    };
+    if relative
+        .components()
+        .any(|v| !matches!(v, std::path::Component::Normal(_)))
+    {
+        return Ok(false);
+    }
+    let owned_learning = !database.is_empty()
+        && !database.contains(['/', '\\'])
+        && relative.starts_with(Path::new("vibe-learning").join(database.trim_end_matches(".db")));
+    if !(relative.starts_with("resources") || owned_learning) {
+        return Ok(false);
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let mut parent = path.parent();
+    while let Some(path) = parent {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Ok(path
+                    .canonicalize()
+                    .map_err(|e| e.to_string())?
+                    .starts_with(&root))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => parent = path.parent(),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(false)
+}
+
 fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Result<Value, String> {
     if matches!(
         request.action,
-        ResourceAction::Prepare | ResourceAction::Archive
+        ResourceAction::Prepare | ResourceAction::Archive | ResourceAction::ArchiveLegacy
     ) && request.scope.expected_source_id.is_none()
     {
         guard_plugin(token, &request.scope.expected_database_name, || {
@@ -365,17 +494,30 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
     };
     if matches!(
         request.action,
-        ResourceAction::Prepare | ResourceAction::Archive
+        ResourceAction::Prepare | ResourceAction::Archive | ResourceAction::ArchiveLegacy
     ) {
         if request.reference.starts_with("tau-resource:") {
-            if with_active(app, &request.scope, &source, token, |db| {
-                read_manifest(db, &request.reference)
-            })?
-            .is_none()
-            {
+            if !with_active(app, &request.scope, &source, token, |db| {
+                has_material(db, &request.reference)
+            })? {
                 return Err("RESOURCE_PENDING: 资源清单尚未接收".into());
             }
             return Ok(json!(request.reference));
+        }
+        if matches!(request.action, ResourceAction::ArchiveLegacy)
+            && token.is_none()
+            && (request.reference.starts_with("tau-collab-local:")
+                || request.reference.starts_with("tau-collab-asset:")
+                || legacy_missing_source(
+                    &app_root,
+                    &request.reference,
+                    &request.scope.expected_database_name,
+                )?)
+        {
+            check()?;
+            return with_active(app, &request.scope, &source, token, |db| {
+                remember_unavailable(db, &request.scope, &request.reference).map(Value::String)
+            });
         }
         let path = managed_source_for_library(
             &app_root,
@@ -463,7 +605,9 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
                 }
             }
         }
-        ResourceAction::Prepare | ResourceAction::Archive => unreachable!(),
+        ResourceAction::Prepare | ResourceAction::Archive | ResourceAction::ArchiveLegacy => {
+            unreachable!()
+        }
     }
 }
 
@@ -529,7 +673,10 @@ pub async fn library_resource(
     mut payload: ResourceRequest,
 ) -> Result<Value, String> {
     let mut temporary = None;
-    if matches!(payload.action, ResourceAction::Archive) {
+    if matches!(
+        payload.action,
+        ResourceAction::Archive | ResourceAction::ArchiveLegacy
+    ) {
         let source = active_source(&app, &payload.scope, None)?;
         let check = || -> Result<(), String> {
             if active_source(&app, &payload.scope, None)? != source {

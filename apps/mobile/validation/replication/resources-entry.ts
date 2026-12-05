@@ -79,6 +79,8 @@ const transport: ReplicaInvoke = async <T>(
     });
   if (command === "replica_pdf_sessions")
     return native<T>({ action: "pdfSessions", request: args.payload });
+  if (command === "read_content_preparation_page")
+    return native<T>({ action: "preparationPage", payload: args.payload });
   const preparation: Record<string, string> = {
     replica_registration_prepare: "registrationPrepare",
     replica_file_sources: "fileSources",
@@ -128,7 +130,7 @@ const transport: ReplicaInvoke = async <T>(
   };
   const action = names[command],
     value = args.payload as Record<string, unknown>;
-  if (!action) throw new Error("unexpected resource native command");
+  if (!action) throw new Error(`unexpected resource native command: ${command}`);
   return native<T>(
     action === "tail"
       ? { action, request: value }

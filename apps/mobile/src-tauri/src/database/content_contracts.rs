@@ -557,7 +557,11 @@ pub(super) fn write(
     }
     data(content, 0, &mut 0)?;
     let next = relations(content, contracts)?;
-    crate::library_resources::check_content_references(tx, content, contracts)?;
+    if crate::library_resources::check_content_references(tx, content, contracts)?
+        && !super::replica_registration::has_replica_material(tx)?
+    {
+        super::recovery_rows::preserve_content_resource_originals(tx, content_id)?;
+    }
     let document_id = previous
         .as_ref()
         .map(|value| value.0.clone())

@@ -55,7 +55,7 @@ pub(super) fn sources(db: &Connection, request: &SourceRequest) -> Result<Json, 
         {
             return Err("PDF 资源准备期间原行或来源已变化，请重新读取后重试".into());
         }
-        if crate::library_resources::read_manifest(&tx, &commit.reference)?.is_none() {
+        if !crate::library_resources::has_material(&tx, &commit.reference)? {
             return Err("PDF 原件清单尚未准备，原来源保留".into());
         }
         let unchanged: bool = tx
@@ -112,7 +112,7 @@ pub(super) fn sources(db: &Connection, request: &SourceRequest) -> Result<Json, 
             let reference =
                 String::from_utf8(bytes).map_err(|_| "旧 PDF 来源文本损坏，原行和文件保留")?;
             if reference.starts_with("tau-resource:")
-                && crate::library_resources::read_manifest(&tx, &reference)?.is_none()
+                && !crate::library_resources::has_material(&tx, &reference)?
             {
                 return Err("PDF 资源清单缺失，原引用保留".into());
             }
@@ -192,7 +192,7 @@ pub(super) fn annotations(db: &Connection, request: &AnnotationRequest) -> Resul
                     .and_then(Json::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    if crate::library_resources::read_manifest(&tx, reference)?.is_none() {
+                    if !crate::library_resources::has_material(&tx, reference)? {
                         return Err("PDF 截图清单尚未准备".into());
                     }
                 }

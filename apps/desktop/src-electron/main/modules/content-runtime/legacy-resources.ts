@@ -1,0 +1,103 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type Database from "better-sqlite3";
+import * as Y from "yjs";
+import {
+  collectNodeDocumentResources,
+  isLocalAssetReference,
+  ASSET_PREFIX,
+} from "@tau/collaboration";
+import {
+  isUnavailableResource,
+  readResourceMaterial,
+  resourceReferenceId,
+} from "@tau/db-schema/replication";
+import { createHash } from "node:crypto";
+import { rememberUnavailableResource } from "@tau/database-replication/main/unavailable-resources";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
+import { replicaDatabasePhysicalConnection } from "../database-replication/managed";
+
+const preparation = new AsyncLocalStorage<Database.Database>();
+export const withLegacyResourcePreparation = <T>(db: Database.Database, body: () => T): T =>
+  preparation.run(replicaDatabasePhysicalConnection(db), body);
+export const isLegacyResourcePreparation = (db: Database.Database) =>
+  preparation.getStore() === replicaDatabasePhysicalConnection(db);
+
+export function preserveUnavailableResource(
+  db: Database.Database,
+  reference: string,
+  check: () => void
+) {
+  if (!isLegacyResourcePreparation(db))
+    throw new Error("RESOURCE_ORIGINAL_UNAVAILABLE: 历史资源原件暂不可用，原引用已保留");
+  return rememberUnavailableResource(
+    db,
+    reference,
+    check,
+    isLocalAssetReference(reference) || reference.startsWith(ASSET_PREFIX)
+      ? "legacy-source-unresolved"
+      : "legacy-original-missing"
+  );
+}
+
+/** 正文投影写入前同事务保全原行；后台准备的异步权限不会传给其他本机编辑。 */
+export function preserveUnavailableContentRows(
+  db: Database.Database,
+  contentId: number,
+  state: Uint8Array
+) {
+  if (!isLegacyResourcePreparation(db)) return;
+  const doc = new Y.Doc({ gc: false });
+  let unavailable = false;
+  try {
+    Y.applyUpdate(doc, state);
+    for (const reference of collectNodeDocumentResources(doc)) {
+      if (!reference.startsWith("tau-resource:")) continue;
+      const raw = db
+        .prepare("SELECT manifest FROM resource_blobs WHERE id=?")
+        .pluck()
+        .get(resourceReferenceId(reference));
+      if (
+        typeof raw === "string" &&
+        isUnavailableResource(
+          readResourceMaterial(JSON.parse(raw), bytes =>
+            createHash("sha256").update(bytes).digest("hex")
+          )
+        )
+      ) {
+        unavailable = true;
+        break;
+      }
+    }
+  } finally {
+    doc.destroy();
+  }
+  if (!unavailable) return;
+  if (!db.inTransaction) throw new Error("历史缺件正文保全必须与投影同事务");
+  const source = db.prepare("SELECT source_id FROM library_identity WHERE id=1").pluck().get();
+  if (typeof source !== "string") throw new Error("历史正文来源身份缺失");
+  const tables = [
+    "contents",
+    "content_documents",
+    "content_document_states",
+    "content_document_blocks",
+    "content_document_node_blocks",
+    "content_document_block_counts",
+  ];
+  const archive = new RecoveryRowStore(db, source, new Set(tables));
+  for (const table of tables) {
+    const key =
+      table === "content_document_blocks"
+        ? ",block_id"
+        : table === "content_document_node_blocks"
+          ? ",node_id"
+          : "";
+    const column = table === "contents" ? "id" : "content_id";
+    const rows = db
+      .prepare(`SELECT ${column}${key} FROM ${table} WHERE ${column}=?`)
+      .raw()
+      .safeIntegers(true)
+      .all(contentId) as [bigint, ...string[]][];
+    for (const key of rows)
+      archive.capture({ table, key }, "legacy-resource-original-missing", `content:${contentId}`);
+  }
+}

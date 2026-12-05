@@ -1,9 +1,10 @@
 import type Database from "better-sqlite3";
 import { realpath } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
-import { isSafeResource } from "@tau/collaboration";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isSafeResource, isLocalAssetReference, ASSET_PREFIX } from "@tau/collaboration";
 import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
 import databaseModule from "../database";
+import { isLegacyResourcePreparation, preserveUnavailableResource } from "./legacy-resources";
 
 export async function prepareLibraryResourceReference(
   database: { name: string; db: Database.Database },
@@ -35,12 +36,53 @@ export async function prepareLibraryResourceReference(
   }
   const path = resolvePath(reference);
   if (!path) {
+    if (
+      isLegacyResourcePreparation(database.db) &&
+      (isLocalAssetReference(reference) || reference.startsWith(ASSET_PREFIX))
+    )
+      return preserveUnavailableResource(database.db, reference, assertCurrent);
     if (isSafeResource(reference, field) && !reference.startsWith("tau-collab")) return reference;
     throw new Error("本机资源来源不可用，原引用保留");
   }
   if (database.db.inTransaction) throw new Error("资源读取不能持有业务写锁");
-  const actual = await realpath(path),
-    root = await realpath(join(context.directory, "resources"));
+  const root = await realpath(join(context.directory, "resources"));
+  let actual: string;
+  try {
+    actual = await realpath(path);
+  } catch (error) {
+    assertCurrent();
+    const within = relative(resolve(context.directory, "resources"), resolve(path));
+    if (
+      (error as NodeJS.ErrnoException).code === "ENOENT" &&
+      isLegacyResourcePreparation(database.db) &&
+      within &&
+      within !== ".." &&
+      !within.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) &&
+      !isAbsolute(within)
+    ) {
+      let parent = dirname(path);
+      for (;;) {
+        try {
+          const actualParent = await realpath(parent),
+            fromRoot = relative(root, actualParent);
+          assertCurrent();
+          if (
+            fromRoot &&
+            (fromRoot === ".." ||
+              fromRoot.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) ||
+              isAbsolute(fromRoot))
+          )
+            throw error;
+          return preserveUnavailableResource(database.db, reference, assertCurrent);
+        } catch (missing) {
+          if ((missing as NodeJS.ErrnoException).code !== "ENOENT" || dirname(parent) === parent)
+            throw missing;
+          parent = dirname(parent);
+        }
+      }
+    }
+    throw error;
+  }
   assertCurrent();
   const within = relative(root, actual);
   if (

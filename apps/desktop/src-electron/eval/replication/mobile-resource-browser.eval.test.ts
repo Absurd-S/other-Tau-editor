@@ -14,6 +14,7 @@ import replicaSchema from "@tau/db-schema/schema/main-replica.sql?raw";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import declarations from "@tau/db-schema/schema/main/40_resource.replication";
 import {
@@ -72,6 +73,13 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         dataVersion: 1,
         kind: "block",
       });
+      const image = await prepareContentContract("tau.image", {
+        type: "image",
+        dataVersion: 1,
+        kind: "block",
+        isVoid: true,
+        resources: [{ path: "url", kind: "image", preview: "previewUrl" }],
+      });
       for (let index = 0; index < 2; index++) {
         const text = `首次启用前正文-${index}`;
         baselineBodies.push(text);
@@ -81,13 +89,21 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
             tauContract: paragraph.id,
             children: [{ type: "formatted" as const, text }],
           },
+          {
+            type: "image" as const,
+            tauContract: image.id,
+            url: index
+              ? "tau-collab-local:21e151dd-0916-4a31-bd7b-2d1b36da6e0f"
+              : "~/.editor/resources/legacy-missing.png",
+            children: [{ type: "formatted" as const, text: "" }],
+          },
         ];
         CardTable.createCard(db, {
           tags: [],
           isTop: false,
           count: 4,
           content,
-          contracts: { [paragraph.id]: paragraph.contract },
+          contracts: { [paragraph.id]: paragraph.contract, [image.id]: image.contract },
         });
       }
     }
@@ -264,6 +280,44 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
           options: { policies },
         });
         expect(saved.profileHash).toBe(profile.hash);
+        const missing = db
+          .prepare(
+            "SELECT id,manifest FROM resource_blobs WHERE json_extract(manifest,'$.format')='tau-resource-unavailable' ORDER BY id"
+          )
+          .all() as { id: string; manifest: string }[];
+        expect(missing.map(row => JSON.parse(row.manifest).reason).sort()).toEqual([
+          "legacy-original-missing",
+          "legacy-source-unresolved",
+        ]);
+        for (const row of missing)
+          expect(
+            db.prepare("SELECT 1 FROM resource_local_files WHERE blob_id=?").get(row.id)
+          ).toBeUndefined();
+        const originals = db
+          .prepare(
+            "SELECT id FROM recovery_records WHERE reason_code='legacy-resource-original-missing' AND table_name IN('contents','content_document_blocks')"
+          )
+          .pluck()
+          .all() as string[];
+        const preserved = originals.map(id =>
+          new RecoveryRowStore(
+            db,
+            "library",
+            new Set(["contents", "content_document_blocks"])
+          ).read(id)
+        );
+        for (const reference of [
+          "~/.editor/resources/legacy-missing.png",
+          "tau-collab-local:21e151dd-0916-4a31-bd7b-2d1b36da6e0f",
+        ])
+          expect(
+            preserved.some(row =>
+              row.values.some(
+                value =>
+                  value.type === "text" && Buffer.from(value.bytes).includes(Buffer.from(reference))
+              )
+            )
+          ).toBe(true);
         configuration.actor = saved.actor;
         configuration.epoch = saved.epoch;
       }

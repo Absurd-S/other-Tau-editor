@@ -405,7 +405,8 @@ export async function prepareLibraryResource(
   context: ContentWriteContext,
   sourceId: string | undefined,
   reference: string,
-  field = ""
+  field = "",
+  legacyOriginalMissing = false
 ) {
   assertContentWriteContext(context);
   const { isSafeResource } = await import("@tau/collaboration");
@@ -418,7 +419,7 @@ export async function prepareLibraryResource(
         expectedGeneration: context.generation,
         expectedSourceId: sourceId,
       },
-      action: "prepare",
+      action: legacyOriginalMissing ? "archiveLegacy" : "prepare",
       reference,
     },
   });

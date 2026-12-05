@@ -1,5 +1,6 @@
 import * as tauri from "./tauri";
-import { indexCacheRecoveryPage } from "@tau/collaboration";
+import { indexCacheRecoveryPage, prepareNodeResourceUpdate } from "@tau/collaboration";
+import * as Y from "yjs";
 import { NativeCacheRecovery } from "./cache-recovery";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
 import { hasContentWriters, flushContentWriters } from "./contentWriteCoordinator";
@@ -24,7 +25,8 @@ export async function prepareLocalContent(
   contentId: number,
   context: ContentWriteContext,
   checkScope?: () => void,
-  cacheHint?: tauri.LocalCachePreparationEntry
+  cacheHint?: tauri.LocalCachePreparationEntry,
+  legacyOriginalMissing = false
 ): Promise<ContentPreparationResult> {
   const check = () => {
     assertContentWriteContext(context);
@@ -92,6 +94,7 @@ export async function prepareLocalContent(
       context,
       cacheId,
       cacheMode: "read-only",
+      legacyOriginalMissing,
       check: checkClosed,
       load: () => tauri.getContentDetail(contentId),
       project: projectLocalContent,
@@ -115,6 +118,16 @@ export async function prepareLocalContent(
         recover: async (head, base) => {
           const revision = await loaded.recover(head, base);
           if (revision) cacheReceipt = Object.freeze({ cacheId, cacheRevision: revision });
+          if (legacyOriginalMissing) {
+            const resources = await prepareNodeResourceUpdate(
+              Y.encodeStateAsUpdate(loaded.doc),
+              (reference, field) =>
+                tauri.prepareLibraryResource(context, library, reference, field, true),
+              checkClosed
+            );
+            checkClosed();
+            if (resources) Y.applyUpdate(loaded.doc, resources, "resource-preparation");
+          }
         },
         hasDrafts: () => Boolean(loaded.cached?.inputDrafts.length),
       });

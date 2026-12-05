@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
 import type DatabaseType from "better-sqlite3";
+import { createUnavailableResource } from "@tau/db-schema/replication";
 import type { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 const host = vi.hoisted(() => ({
   directory: "",
@@ -43,7 +44,7 @@ import type { IpcMainInvokeEvent, ipcMain } from "electron";
 import * as Y from "yjs";
 import { dirname, join, resolve } from "node:path";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import {
   NodeTree,
   readNodeDocument,
@@ -439,6 +440,46 @@ it("旧历史本机路径不借用今天的文件，预览保留文字并拒绝�
   expect(remotePreview.canUndo).toBe(false);
   expect(remotePreview.value.content[0]?.url).toBe("");
   expect(JSON.stringify(remotePreview.value.content)).toContain("[旧历史文字]");
+  const missing = createUnavailableResource(
+    left.store.configuration.source,
+    "~/.editor/resources/missing-original.png",
+    bytes => createHash("sha256").update(bytes).digest("hex")
+  );
+  left.store.write(db =>
+    db
+      .prepare("INSERT INTO resource_blobs(id,manifest)VALUES(?,?)")
+      .run(missing.rootHash, canonicalJson(missing))
+  );
+  await edit(left, session, `tau-resource:${missing.rootHash}`, "[缺原件描述]");
+  await prepared(left, card.contentId);
+  const missingEntry = (await api.list())[0];
+  if (!missingEntry) throw new Error("缺件描述历史未保存");
+  const missingPreview = await api.preview(missingEntry.sequence);
+  expect(missingPreview.unavailableResourceCount).toBe(1);
+  expect(missingPreview.pendingResourceCount).toBe(0);
+  expect(missingPreview.canRestore).toBe(false);
+  expect(missingPreview.value.content[0]?.url).toBe("");
+  const retained = Y.encodeStateAsUpdate(session.doc);
+  await expect(
+    api.apply({
+      kind: "restore",
+      operationId: randomUUID(),
+      sequence: missingEntry.sequence,
+      versionKey: missingEntry.versionKey,
+      expectedRevision: missingPreview.headRevision,
+    })
+  ).rejects.toThrow("可验证的历史副本");
+  expect(Y.encodeStateAsUpdate(session.doc)).toEqual(retained);
+  await left.sync.flush();
+  await right.sync.flush();
+  const receivedEntry = (await remote.list()).find(
+    row => row.versionKey === missingEntry.versionKey
+  );
+  if (!receivedEntry) throw new Error("缺件描述历史未跨端接收");
+  const receivedPreview = await remote.preview(receivedEntry.sequence);
+  expect(receivedPreview.unavailableResourceCount).toBe(1);
+  expect(receivedPreview.canRestore).toBe(false);
+  expect(receivedPreview.value.content[0]?.url).toBe("");
 });
 
 it("附件导入、日志和清单事务失败不确认输入，换连接取消后重试不会污染历史原件", async () => {

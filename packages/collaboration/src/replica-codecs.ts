@@ -62,6 +62,7 @@ import {
   RESOURCE_REFERENCE_PREFIX,
   validateHistoryResourceSet,
   readResourceManifest,
+  readResourceMaterial,
   readJsonValueReferences,
 } from "@tau/db-schema/replication";
 import { readPomodoroCalendarPlan } from "@tau/db-schema/pomodoro";
@@ -663,6 +664,12 @@ export const standardReplicaCodecs: ReplicaCodecs = {
   "resource-manifest@1": immutableJsonValueReplicaCodec(value => {
     readResourceManifest(value, bytes => bytesToHex(sha256(bytes)));
   }),
+  "resource-manifest@2": {
+    ...immutableJsonValueReplicaCodec(value => {
+      readResourceMaterial(value, bytes => bytesToHex(sha256(bytes)));
+    }),
+    wireCompatibleWith: ["resource-manifest@1"],
+  },
   "session-record@1": sessionRecordReplicaCodec,
   "resource-source@1": resourceSourceReplicaCodec,
   "resource-source@2": resourceSourceWithLegacyReplicaCodec,

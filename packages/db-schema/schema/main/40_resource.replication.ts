@@ -84,7 +84,7 @@ export const webViewPreferenceReplicationPolicy = {
 
 export default {
   resource_blobs: {
-    policy: { identity: "natural", appendOnly: true, codecs: { manifest: "resource-manifest@1" } },
+    policy: { identity: "natural", appendOnly: true, codecs: { manifest: "resource-manifest@2" } },
   },
   resource_local_files: { policy: { scope: "local" } },
   web_link: {

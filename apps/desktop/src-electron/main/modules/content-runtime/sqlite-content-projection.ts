@@ -15,6 +15,7 @@ import { ContentIdentityTable } from "@tau/database-replication/main/entity-iden
 import { ContentDocumentStateTable } from "../tables/content-document-state";
 import { projectContentTitle } from "../collaboration/content-sessions";
 import { ContentDocumentIntents } from "../tables/content-document-intents";
+import { preserveUnavailableContentRows } from "./legacy-resources";
 import type {
   ContentProjectionHead,
   ContentProjectionStore,
@@ -77,6 +78,8 @@ export class SqliteContentProjection implements ContentProjectionStore {
       const head = this.readHead();
       if (write.documentId !== head.documentId || write.expectedStateHash !== head.stateHash)
         throw new Error("正文检查点已变化，原输入已保留");
+      if (write.checkpoint && write.checkpoint.hash !== head.stateHash)
+        preserveUnavailableContentRows(db, source.contentId, write.checkpoint.state);
       const { changed, writtenBlocks } =
         write.kind === "blocks"
           ? ContentDocumentBlocks.commit(db, source.contentId, write)

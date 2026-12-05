@@ -1,8 +1,59 @@
 use crate::chunked_sync::{hash, protocol, Chunk, Manifest};
 use crate::plugin_files::TemporaryFile;
+use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+pub(crate) fn unavailable_material(source: &str, reference: &str) -> Value {
+    let reason = if reference.starts_with("tau-collab-local:")
+        || reference.starts_with("tau-collab-asset:")
+    {
+        "legacy-source-unresolved"
+    } else {
+        "legacy-original-missing"
+    };
+    let mut value = json!({"format":"tau-resource-unavailable","version":1,"sourceId":source,"referenceHash":hash(reference.as_bytes()),"reason":reason});
+    let digest = hash(value.to_string().as_bytes());
+    value["rootHash"] = json!(digest);
+    value
+}
+
+pub(crate) fn unavailable(raw: &str, expected: &str) -> Result<bool, String> {
+    let mut value: Value =
+        serde_json::from_str(raw).map_err(|_| "RESOURCE_INVALID: 资源清单不是JSON")?;
+    if value["format"] != "tau-resource-unavailable" {
+        return Ok(false);
+    }
+    let valid_hash = |v: &str| {
+        v.len() == 64
+            && v.bytes()
+                .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+    };
+    if value.as_object().is_none_or(|v| v.len() != 6)
+        || value["version"] != 1
+        || !matches!(
+            value["reason"].as_str(),
+            Some("legacy-original-missing" | "legacy-source-unresolved")
+        )
+        || !value["sourceId"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty() && v.encode_utf16().count() <= 4096 && !v.contains('\0'))
+        || !value["referenceHash"].as_str().is_some_and(valid_hash)
+        || value["rootHash"] != expected
+        || !valid_hash(expected)
+    {
+        return Err("RESOURCE_INVALID: 历史缺件描述身份无效".into());
+    }
+    value
+        .as_object_mut()
+        .ok_or("RESOURCE_INVALID: 历史缺件描述无效")?
+        .remove("rootHash");
+    if hash(value.to_string().as_bytes()) != expected {
+        return Err("RESOURCE_INVALID: 历史缺件描述摘要无效".into());
+    }
+    Ok(true)
+}
 
 pub(crate) fn id(reference: &str) -> Result<&str, String> {
     let value = reference
@@ -19,6 +70,9 @@ pub(crate) fn id(reference: &str) -> Result<&str, String> {
 }
 
 pub(crate) fn manifest(raw: &str, expected: &str) -> Result<Manifest, String> {
+    if unavailable(raw, expected)? {
+        return Err("RESOURCE_ORIGINAL_UNAVAILABLE: 历史资源原件暂不可用，旧引用已保留".into());
+    }
     let parsed = Manifest::parse(raw.as_bytes())?;
     let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
     if parsed.name != "resource"

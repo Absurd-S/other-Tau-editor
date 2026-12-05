@@ -110,7 +110,9 @@ JSON 引用先转换为可移植值，再交给合并类型；接收按本机映
 
 ## 资源清单
 
-`resource_blobs.manifest` 使用宿主注入的 `resource-manifest@1`，解析及摘要规则由 `readResourceManifest` 共用。清单固定名称 `resource`，每个分片保存长度和 SHA-256，根摘要覆盖版本、名称、总长度与有序分片；`tau-resource:<rootHash>` 不含本机地址。描述只能追加，字节走资料库提供方的独立分片对象。`resource_local_files` 是本机就绪回执，不能作为远端可用性的证明，也不参与用户事实复制。
+`resource_blobs.manifest` 使用宿主注入的 `resource-manifest@2`，通过 `readResourceMaterial` 接纳原 `resource-manifest@1` 文件清单及独立的历史缺件描述。正常文件仍由 `readResourceManifest` 严格验证：固定名称 `resource`，每个分片保存长度和 SHA-256，根摘要覆盖版本、名称、总长度与有序分片；`tau-resource:<rootHash>` 不含本机地址。描述只能追加，字节走资料库提供方的独立分片对象。`resource_local_files` 是本机就绪回执，不能作为远端可用性的证明，也不参与用户事实复制。
+
+历史缺件描述使用 `tau-resource-unavailable` 格式；身份覆盖来源库、原引用摘要与缺件原因，不含文件长度、分片或原地址。它区分已确认文件缺失与旧来源不可解析，不能当作空文件或原字节证明。仅首次旧库准备可建立描述，所属原行的保全与规范化同事务提交；已登记库和未知旧队列不能走该降级路径。两端资源调度不为缺件请求字节或建立本机回执，访问返回 `RESOURCE_ORIGINAL_UNAVAILABLE`；历史保留文字预览，缺原件的恢复与撤销保持禁止。
 
 ## 延后准备的事务组
 

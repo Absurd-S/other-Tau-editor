@@ -4,7 +4,7 @@ import {
   MANIFEST_BYTES,
   type ChunkManifest,
 } from "../chunked-storage";
-import { canonicalJson, sqlValue, type ValueReference } from "./value";
+import { canonicalJson, readObject, sqlValue, type ValueReference } from "./value";
 
 export const RESOURCE_REFERENCE_PREFIX = "tau-resource:";
 export function isRemoteFileWithoutSnapshot(source: {
@@ -53,4 +53,65 @@ export function readResourceManifest(
   )
     throw new Error("资料库资源清单身份或摘要无效");
   return manifest;
+}
+
+export interface UnavailableResource {
+  readonly format: "tau-resource-unavailable";
+  readonly version: 1;
+  readonly sourceId: string;
+  readonly referenceHash: string;
+  readonly reason: "legacy-original-missing" | "legacy-source-unresolved";
+  readonly rootHash: string;
+}
+export type ResourceMaterial = ChunkManifest | UnavailableResource;
+export const isUnavailableResource = (value: ResourceMaterial): value is UnavailableResource =>
+  value.format === "tau-resource-unavailable";
+
+export function createUnavailableResource(
+  sourceId: string,
+  reference: string,
+  digest: (bytes: Uint8Array) => string,
+  reason: UnavailableResource["reason"] = "legacy-original-missing"
+): UnavailableResource {
+  if (!reference) throw new Error("RESOURCE_INVALID: 历史缺件引用为空");
+  const payload = {
+    format: "tau-resource-unavailable" as const,
+    version: 1 as const,
+    sourceId,
+    referenceHash: digest(new TextEncoder().encode(reference)),
+    reason,
+  };
+  const material: UnavailableResource = {
+    ...payload,
+    rootHash: digest(new TextEncoder().encode(canonicalJson(payload))),
+  };
+  readResourceMaterial(material, digest);
+  return material;
+}
+
+/** 缺件身份只证明旧引用，不能作为原字节、长度或本机就绪的证明。 */
+export function readResourceMaterial(
+  input: unknown,
+  digest: (bytes: Uint8Array) => string
+): ResourceMaterial {
+  const value = readObject(input);
+  if (value.format !== "tau-resource-unavailable") return readResourceManifest(input, digest);
+  const { rootHash, ...payload } = value;
+  if (
+    Object.keys(value).sort().join(",") !==
+      "format,reason,referenceHash,rootHash,sourceId,version" ||
+    value.version !== 1 ||
+    !["legacy-original-missing", "legacy-source-unresolved"].includes(String(value.reason)) ||
+    typeof value.sourceId !== "string" ||
+    !value.sourceId ||
+    value.sourceId.length > 4096 ||
+    value.sourceId.includes("\0") ||
+    typeof value.referenceHash !== "string" ||
+    !/^[a-f0-9]{64}$/.test(value.referenceHash) ||
+    typeof rootHash !== "string" ||
+    !/^[a-f0-9]{64}$/.test(rootHash) ||
+    digest(new TextEncoder().encode(canonicalJson(payload))) !== rootHash
+  )
+    throw new Error("RESOURCE_INVALID: 历史缺件描述身份或摘要无效");
+  return value as unknown as UnavailableResource;
 }

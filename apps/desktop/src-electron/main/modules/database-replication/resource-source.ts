@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
 import type { ReplicaResourceFiles } from "./resource-files";
+import { isLocalAssetReference, ASSET_PREFIX } from "@tau/collaboration";
 
 export async function prepareReplicaBytes(
   bytes: Uint8Array,
@@ -36,6 +37,7 @@ export async function prepareReplicaFileSource(
     readonly localPath: (reference: string) => string | null;
     readonly download: (url: string) => Promise<Response>;
     readonly check: () => void;
+    readonly unavailable?: (reference: string) => string;
   }
 ): Promise<string> {
   input.check();
@@ -44,8 +46,30 @@ export async function prepareReplicaFileSource(
     return reference;
   }
   const local = input.localPath(reference);
-  if (local) return input.files.importFile(local, input.check);
-  if (!/^https?:\/\//i.test(reference)) throw new Error("文件来源不可用，原资料保留");
+  if (local) {
+    try {
+      return await input.files.importFile(local, input.check);
+    } catch (error) {
+      input.check();
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !input.unavailable) throw error;
+      try {
+        await lstat(local);
+      } catch (missing) {
+        if ((missing as NodeJS.ErrnoException).code === "ENOENT")
+          return input.unavailable(reference);
+        throw missing;
+      }
+      throw error;
+    }
+  }
+  if (!/^https?:\/\//i.test(reference)) {
+    if (
+      input.unavailable &&
+      (isLocalAssetReference(reference) || reference.startsWith(ASSET_PREFIX))
+    )
+      return input.unavailable(reference);
+    throw new Error("文件来源不可用，原资料保留");
+  }
   const response = await input.download(reference);
   try {
     input.check();
