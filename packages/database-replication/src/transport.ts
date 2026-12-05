@@ -1,9 +1,14 @@
 import { Buffer, decodeUtf8 } from "./bytes";
-import { createHash } from "./crypto";
 import { canonicalJson, readObject } from "@tau/db-schema/replication";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
 import { publishReplicaCheckpoint } from "./checkpoint-transfer";
-import { replicaObjectExists } from "./objects";
+import {
+  replicaObjectExists,
+  bytesHash,
+  libraryObjectRoot,
+  schemaHistoryObjectName,
+} from "./objects";
+export { bytesHash, libraryObjectRoot, schemaHistoryObjectName } from "./objects";
 import type { ReplicaCommitted, ReplicaConfiguration } from "./store";
 import type { ReplicaFramePage } from "./frame-pages";
 import type { PublicationFlushResult } from "./publication-queue";
@@ -67,11 +72,6 @@ export type ReplicationStatus = {
     readonly failed: readonly { id: string; error: string }[];
   };
 };
-export const bytesHash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-export function libraryObjectRoot(source: string, epoch: string): string {
-  return `tau-replica-v1/${bytesHash(Buffer.from(canonicalJson([source, epoch])))}/`;
-}
-
 export class AutomaticReplicaSync {
   readonly libraryRoot: string;
   readonly dataRoot: string;
@@ -279,7 +279,11 @@ export class AutomaticReplicaSync {
           origin: this.dataScope,
           target: { schemaRevision: this.schemaRevision, profile: this.endpoint.profile.hash },
         });
-        const name = `${this.libraryRoot}schema-history/${hash}.json`;
+        const name = schemaHistoryObjectName(
+          this.endpoint.configuration.source,
+          this.endpoint.configuration.epoch,
+          hash
+        );
         let saved = await this.provider.get(name);
         if (saved === undefined) {
           await this.provider.putImmutable(name, bytes);

@@ -6,7 +6,10 @@ import type { LogicalRow } from "@tau/db-schema/replication";
 import { createMobileReplicaEndpoint } from "../replica-endpoint";
 import { createMobileCapturePlanner } from "../replica-capture";
 import { prepareCaptureRegistration } from "@tau/database-replication/capture-registration";
-import { readReplicaCheckpoint } from "@tau/database-replication/checkpoint-transfer";
+import {
+  readReplicaCheckpoint,
+  readReplicaJoinCheckpoint,
+} from "@tau/database-replication/checkpoint-transfer";
 import { libraryObjectRoot } from "@tau/database-replication/transport";
 import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
 import type { ReplicaBootstrapObservation } from "@tau/database-replication/bootstrap";
@@ -18,6 +21,7 @@ import type { WorkerNativeReply, WorkerReplicaCall, WorkerReplicaReply } from ".
 import {
   recoverMainReplicaProfilePath,
   describeMainReplicaSchemaHistory,
+  initializeMainReplicaProfileHistory,
 } from "@tau/database-replication/main/profile-material";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { upgradeMobileReplica } from "./upgrade";
@@ -60,9 +64,23 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
     const { scope, options } = request.input;
     const profileAnchor = options.profileAnchor;
     const resolveHistory: ReplicaStoreOptions["resolvePreviousProfiles"] = profileAnchor
-      ? async (database, profile) =>
-          (await recoverMainReplicaProfilePath(database, profileAnchor, profile, SCHEMA_REVISION))
-            .previousProfiles
+      ? async (database, profile, checkpoint) =>
+          checkpoint?.profileHistory
+            ? initializeMainReplicaProfileHistory(
+                database,
+                profileAnchor,
+                profile,
+                SCHEMA_REVISION,
+                checkpoint
+              )
+            : (
+                await recoverMainReplicaProfilePath(
+                  database,
+                  profileAnchor,
+                  profile,
+                  SCHEMA_REVISION
+                )
+              ).previousProfiles
       : undefined;
     const schemaHistory: ReplicaStoreOptions["schemaHistory"] = profileAnchor
       ? async (database, profile) =>
@@ -109,14 +127,32 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
           ...(options.bootstrap === "join"
             ? {
                 checkpoint: (profile: import("@tau/db-schema/replication").ReplicationProfile) =>
-                  readReplicaCheckpoint(
-                    {
-                      get: name =>
-                        boundary<Uint8Array | undefined>(id => ({ type: "checkpoint", id, name })),
-                    },
-                    `${libraryObjectRoot(scope.configuration.sourceId, scope.configuration.epoch)}data/${options.schemaRevision}/${profile.hash}/`,
-                    profile
-                  ),
+                  profileAnchor
+                    ? readReplicaJoinCheckpoint(
+                        {
+                          get: name =>
+                            boundary<Uint8Array | undefined>(id => ({
+                              type: "checkpoint",
+                              id,
+                              name,
+                            })),
+                        },
+                        profileAnchor,
+                        profile,
+                        options.schemaRevision
+                      )
+                    : readReplicaCheckpoint(
+                        {
+                          get: name =>
+                            boundary<Uint8Array | undefined>(id => ({
+                              type: "checkpoint",
+                              id,
+                              name,
+                            })),
+                        },
+                        `${libraryObjectRoot(scope.configuration.sourceId, scope.configuration.epoch)}data/${options.schemaRevision}/${profile.hash}/`,
+                        profile
+                      ),
               }
             : {}),
           async observe() {

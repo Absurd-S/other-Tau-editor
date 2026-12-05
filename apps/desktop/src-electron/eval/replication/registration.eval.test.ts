@@ -78,8 +78,13 @@ import { bytesHash, AutomaticReplicaSync } from "@tau/database-replication/trans
 import {
   rememberMainReplicaProfile,
   recoverMainReplicaProfile,
+  describeMainReplicaSchemaHistory,
+  initializeMainReplicaProfileHistory,
 } from "@tau/database-replication/main/profile-material";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-driver";
+import { readReplicaJoinCheckpoint } from "@tau/database-replication/checkpoint-transfer";
+import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 
 import {
@@ -1326,11 +1331,73 @@ it("配对格式只携带已就绪来源，未知材料拒绝且重读往返保�
     schemaRevision: library.schemaRevision,
   });
   expect(readReplicaPairing(canonicalJson(pairing))).toEqual(pairing);
+  const binding = {
+    dataScope: { schemaRevision: pairing.schemaRevision - 1, profile: "b".repeat(64) },
+    schemaHistory: "c".repeat(64),
+  };
+  const guestLibrary = { ...library, generation: "upgraded-guest" };
+  const guestInput = {
+    ...request,
+    initialization: "join" as const,
+    epoch: pairing.epoch,
+    ...binding,
+  };
+  const guest = await current.registrations.request(guestLibrary, guestInput);
+  expect(
+    await current.registrations.request(guestLibrary, {
+      ...guestInput,
+      dataScope: {
+        profile: binding.dataScope.profile,
+        schemaRevision: binding.dataScope.schemaRevision,
+      },
+    })
+  ).toEqual(guest);
+  await expect(
+    current.registrations.update({ ...guest, schemaHistory: "d".repeat(64) }, { enabled: false })
+  ).rejects.toThrow("REPLICA_REGISTRATION_MIGRATION_REQUIRED");
+  await expect(
+    current.registrations.request(guestLibrary, {
+      ...guestInput,
+      dataScope: { ...binding.dataScope, profile: "e".repeat(64) },
+    })
+  ).rejects.toThrow("REPLICA_REGISTRATION_CONFLICT");
+  expect(await current.registrations.readGeneration(guestLibrary.generation)).toEqual(guest);
+  const guestActive = await current.registrations.update(guest, { phase: "active" });
+  expect(readReplicaPairing(replicaPairing(guestActive))).toMatchObject(binding);
+  expect(
+    readReplicaPairing(
+      replicaPairing(active, {
+        profileHash: active.profileHash,
+        schemaRevision: active.schemaRevision,
+        dataScope: { schemaRevision: active.schemaRevision - 1, profile: active.profileHash },
+      })
+    )
+  ).toMatchObject({
+    dataScope: { schemaRevision: active.schemaRevision - 1, profile: active.profileHash },
+  });
   for (const invalid of [
     "not-json",
     canonicalJson({ ...pairing, credential: "unexpected" }),
     canonicalJson({ ...pairing, version: 2 }),
     canonicalJson({ ...pairing, sourceId: "" }),
+    canonicalJson({ ...pairing, profileHash: [pairing.profileHash] }),
+    canonicalJson({ ...pairing, schemaHistory: "a".repeat(64) }),
+    canonicalJson({
+      ...pairing,
+      dataScope: { schemaRevision: pairing.schemaRevision + 1, profile: pairing.profileHash },
+    }),
+    canonicalJson({
+      ...pairing,
+      dataScope: {
+        schemaRevision: pairing.schemaRevision,
+        profile: pairing.profileHash === "a".repeat(64) ? "b".repeat(64) : "a".repeat(64),
+      },
+    }),
+    canonicalJson({
+      ...pairing,
+      dataScope: { schemaRevision: pairing.schemaRevision - 1, profile: "b".repeat(64) },
+      schemaHistory: ["a".repeat(64)],
+    }),
     " ".repeat(4097),
   ])
     expect(() => readReplicaPairing(invalid)).toThrow("REPLICA_PAIRING_INVALID");
@@ -2314,7 +2381,14 @@ it("普通桌面开库沿原登记升级并合并旧版离线队列，预检及C
   };
   const policies = (catalog: readonly TableDefinition[]) =>
     Object.fromEntries(
-      catalog.map(table => [table.name, table.name === "upgrade_facts" ? {} : { scope: "local" }])
+      catalog.map(table => [
+        table.name,
+        table.name === "upgrade_facts"
+          ? {}
+          : table.name === "library_identity"
+            ? libraryIdentityReplicationPolicy
+            : { scope: "local" },
+      ])
     ) as Record<string, TablePolicy>;
   const open = (name: string) => {
     const database = new Database(join(f.directory, name));
@@ -2362,6 +2436,7 @@ it("普通桌面开库沿原登记升级并合并旧版离线队列，预检及C
       configuration(savedLeft),
       policies(readReplicationCatalog(left))
     );
+    right.exec("DELETE FROM library_identity");
     oldRight = await ReplicaStore.open(
       new ReplicaDriver({}, right),
       configuration(savedRight),
@@ -2476,6 +2551,153 @@ it("普通桌面开库沿原登记升级并合并旧版离线队列，预检及C
     expect(puts.slice(before).filter(name => originalNames.has(name))).toEqual([]);
     for (const object of originalObjects)
       expect(inventory().find(current => current.name === object.name)).toEqual(object);
+    // 新设备从公开规则与原基线加入；提交失败不能留下半条规则路径或半份资料。
+    const inspected = await inspectMainReplicaRegistration(
+      left,
+      savedLeft.generation,
+      secrets.registrations,
+      policies
+    );
+    if (!inspected) throw new Error("source registration missing");
+    const history = await describeMainReplicaSchemaHistory(
+      left,
+      savedLeft,
+      inspected.profile,
+      SCHEMA_REVISION
+    );
+    if (!history || !inspected.dataScope) throw new Error("upgraded source history missing");
+    const pairing = replicaPairing(
+      { ...savedLeft, phase: "active" },
+      {
+        profileHash: inspected.profile.hash,
+        schemaRevision: SCHEMA_REVISION,
+        dataScope: inspected.dataScope,
+        schemaHistory: history.hash,
+      }
+    );
+    const guest = open("upgrade-guest.db");
+    reopened.push(guest);
+    guest.exec("DELETE FROM library_identity");
+    migrate(guest);
+    const savedGuest = await requestDesktopReplicaRegistration({
+      database: guest,
+      generation: "upgrade-guest",
+      registrations: secrets.registrations,
+      enrollment: { initialization: "join", providerId: savedLeft.providerId, pairing },
+      policies,
+      check: () => undefined,
+    });
+    expect(readReplicaPairing(pairing)).toMatchObject({
+      profileHash: inspected.profile.hash,
+      dataScope: inspected.dataScope,
+      schemaHistory: history.hash,
+    });
+    const candidate = await inspectMainReplicaRegistration(
+      guest,
+      savedGuest.generation,
+      secrets.registrations,
+      policies
+    );
+    expect(candidate?.initialized).toBe(false);
+    expect(candidate?.dataScope).toEqual(inspected.dataScope);
+    const initialize = () =>
+      prepareDriverReplicaJoin(
+        new ReplicaDriver({}, guest),
+        {
+          configuration: {
+            sourceId: savedGuest.sourceId,
+            generation: savedGuest.generation,
+            epoch: savedGuest.epoch,
+            actor: savedGuest.actor,
+            profileHash: inspected.profile.hash,
+            tables: mainReplicaCaptureTables(inspected.policies),
+          },
+          policies: inspected.policies,
+          storeOptions: {
+            resolvePreviousProfiles: (db, profile, checkpoint) => {
+              if (!checkpoint) throw new Error("join checkpoint missing");
+              return initializeMainReplicaProfileHistory(
+                db,
+                savedGuest,
+                profile,
+                SCHEMA_REVISION,
+                checkpoint
+              );
+            },
+          },
+        },
+        {
+          check: () => undefined,
+          beforeCommit: async () => undefined,
+          createDriver: async image => new ReplicaDriver({}, Buffer.from(image)),
+          checkpoint: profile =>
+            readReplicaJoinCheckpoint(provider, savedGuest, profile, SCHEMA_REVISION),
+        }
+      );
+    guest.exec(
+      "CREATE TEMP TRIGGER fail_join AFTER INSERT ON replica_state BEGIN INSERT INTO upgrade_commit_guard VALUES(1,999);END"
+    );
+    const guestOriginal = guest.serialize();
+    await expect(initialize()).rejects.toThrow("同步原生回放失败: 19");
+    expect(guest.serialize()).toEqual(guestOriginal);
+    expect(guest.prepare("SELECT key FROM schema_meta WHERE key LIKE 'replica:%'").all()).toEqual(
+      []
+    );
+    expect(guest.prepare("SELECT * FROM upgrade_facts").all()).toEqual([]);
+    guest.exec("DROP TRIGGER fail_join");
+    await initialize();
+    expect(guest.prepare("SELECT title,score,extra FROM upgrade_facts").get()).toEqual({
+      title: "baseline",
+      score: 0n,
+      extra: "legacy",
+    });
+    expect(await recoverMainReplicaProfile(guest, profile.hash)).toMatchObject({
+      hash: profile.hash,
+    });
+    expect(
+      guest
+        .prepare("SELECT value FROM schema_meta WHERE key=?")
+        .pluck()
+        .get(`replica:definition:${profile.hash}`)
+    ).toBeUndefined();
+    const bound = JSON.parse(
+      guest
+        .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
+        .pluck()
+        .get() as string
+    );
+    expect(bound).toMatchObject({
+      actor: savedGuest.actor,
+      generation: savedGuest.generation,
+      sourceId: savedGuest.sourceId,
+      epoch: savedGuest.epoch,
+    });
+    expect(bound.actor).not.toBe(savedLeft.actor);
+    guest
+      .prepare("INSERT INTO schema_meta(key,value,updated_at)VALUES(?,?,1)")
+      .run(`replica:definition:${profile.hash}`, "{}");
+    await expect(recoverMainReplicaProfile(guest, profile.hash)).rejects.toThrow(
+      "REPLICA_PROFILE_MATERIAL_DAMAGED"
+    );
+    guest.prepare("DELETE FROM schema_meta WHERE key=?").run(`replica:definition:${profile.hash}`);
+    await secrets.registrations.update(savedGuest, { phase: "active" });
+    await restore(guest, savedGuest, "upgrade-guest.db");
+    await host.start("upgrade-guest.db");
+    expect(guest.prepare("SELECT title,score,extra FROM upgrade_facts").get()).toEqual({
+      title: "upgraded",
+      score: 7n,
+      extra: "remote extra",
+    });
+    const guestCheckpoint = raw(guest).checkpoint;
+    expect(guestCheckpoint).toEqual(frozenLeft.checkpoint);
+    await host.close("upgrade-guest.db");
+    const guestCold = puts.length;
+    const coldGuest = new Database(join(f.directory, "upgrade-guest.db"), { fileMustExist: true });
+    reopened.push(coldGuest);
+    await restore(coldGuest, savedGuest, "upgrade-guest.db");
+    await host.start("upgrade-guest.db");
+    expect(puts.slice(guestCold)).toEqual([]);
+    await host.close("upgrade-guest.db");
     for (const name of ["upgrade-left.db", "upgrade-right.db"]) await host.close(name);
     const cold = puts.length,
       beforeReopen = migrations;
@@ -2506,7 +2728,8 @@ it("普通桌面开库沿原登记升级并合并旧版离线队列，预检及C
   } finally {
     oldLeft?.close({ keepDatabase: true });
     oldRight?.close({ keepDatabase: true });
-    for (const name of ["upgrade-left.db", "upgrade-right.db"]) await host.close(name);
+    for (const name of ["upgrade-left.db", "upgrade-right.db", "upgrade-guest.db"])
+      await host.close(name);
     if (left.open) left.close();
     if (right.open) right.close();
     for (const database of reopened) if (database.open) database.close();

@@ -10,7 +10,11 @@ import schema from "@tau/db-schema/schema/main.sql?raw";
 import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { replicaMetadataPolicies, type TablePolicy } from "@tau/db-schema/replication";
+import {
+  compileReplicationProfile,
+  replicaMetadataPolicies,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
@@ -26,6 +30,12 @@ import type {
 } from "../../../../mobile/validation/replication/candidate-fixture";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import {
+  rememberMainReplicaProfile,
+  rememberMainReplicaProfileStep,
+  describeMainReplicaSchemaHistory,
+} from "@tau/database-replication/main/profile-material";
+import { bytesHash } from "@tau/database-replication/transport";
 
 it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
   "生产移动首次加入保留原目标、旧队列及失败原件，崩溃重开后原基线与新增修改分别接纳",
@@ -344,17 +354,65 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
     );
     policies.library_identity = libraryIdentityReplicationPolicy;
     policies.home_panel_layout = {};
-    const source = await ReplicaStore.open(
+    sourceDb.exec("ALTER TABLE home_panel_layout DROP COLUMN hidden");
+    const previous = await ReplicaStore.open(
       new ReplicaDriver({}, sourceDb),
       { source: identity.sourceId, epoch: "candidate-pairing", actor: "candidate-source" },
       policies
     );
     const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
+    const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+    const oldProfile = previous.profile;
+    const anchor = {
+      sourceId: identity.sourceId,
+      generation: "candidate-source-generation",
+      epoch: "candidate-pairing",
+      actor: "candidate-source",
+      schemaRevision: SCHEMA_REVISION - 1,
+      profileHash: oldProfile.hash,
+    };
+    rememberMainReplicaProfile(sourceDb, oldProfile);
+    const originalSync = new AutomaticReplicaSync(previous, provider, SCHEMA_REVISION - 1, 60000);
+    await originalSync.start();
+    await originalSync.stop();
+    const originalObjects = relay.objects() as { name: string; hash: string; bytes: number }[];
+    previous.close({ keepDatabase: true });
+    sourceDb.exec("ALTER TABLE home_panel_layout ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0");
+    const upgradedProfile = await compileReplicationProfile(
+      readReplicationCatalog(sourceDb),
+      { ...policies, ...replicaMetadataPolicies },
+      async bytes => bytesHash(bytes)
+    );
+    rememberMainReplicaProfileStep(sourceDb, anchor, upgradedProfile, SCHEMA_REVISION);
+    const source = await ReplicaStore.open(
+      new ReplicaDriver({}, sourceDb),
+      { source: identity.sourceId, epoch: anchor.epoch, actor: anchor.actor },
+      policies,
+      undefined,
+      undefined,
+      undefined,
+      {
+        initialization: "resume",
+        previousProfiles: [oldProfile],
+        schemaHistory: async (db, profile) =>
+          (await describeMainReplicaSchemaHistory(db, anchor, profile, SCHEMA_REVISION))?.bytes,
+      }
+    );
+    const history = await describeMainReplicaSchemaHistory(
+      sourceDb,
+      anchor,
+      source.profile,
+      SCHEMA_REVISION
+    );
+    if (!history) throw new Error("upgraded source has no public rule history");
+    const dataScope = { schemaRevision: anchor.schemaRevision, profile: anchor.profileHash };
     const sourceSync = new AutomaticReplicaSync(
       source,
-      new LoopbackReplicaProvider(relay.url, relay.token),
+      provider,
       SCHEMA_REVISION,
-      60000
+      60000,
+      undefined,
+      dataScope
     );
     const workingFile = join(directory, "working.db");
     const working = new Database(workingFile);
@@ -525,6 +583,8 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
             epoch: "candidate-pairing",
             profileHash: source.profile.hash,
             schemaRevision: SCHEMA_REVISION,
+            dataScope,
+            schemaHistory: history.hash,
           }),
           policies: { ...policies, ...replicaMetadataPolicies },
           relayUrl: origin,
@@ -584,6 +644,37 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
           );
           expect(target.prepare("SELECT * FROM replica_events").all()).toEqual([]);
           expect(target.prepare("SELECT * FROM replica_outbox").all()).toEqual([]);
+          expect(target.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(
+            sourceDb.prepare("SELECT checkpoint FROM replica_state").pluck().get()
+          );
+          const path = JSON.parse(
+            target
+              .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
+              .pluck()
+              .get() as string
+          );
+          expect(path).toMatchObject({
+            generation: `candidate-${name}`,
+            actor: resumed.registration.actor,
+            sourceId: identity.sourceId,
+            epoch: anchor.epoch,
+          });
+          expect(path.steps.map((step: { profile: string }) => step.profile)).toEqual([
+            oldProfile.hash,
+            source.profile.hash,
+          ]);
+          expect(
+            target
+              .prepare("SELECT value FROM schema_meta WHERE key=?")
+              .pluck()
+              .get(`replica:definition:${oldProfile.hash}`)
+          ).toBeUndefined();
+          expect(
+            target
+              .prepare("SELECT value FROM schema_meta WHERE key=?")
+              .pluck()
+              .get(`replica:compiled:${oldProfile.hash}`)
+          ).toBeTypeOf("string");
         } finally {
           target.close();
         }
@@ -596,6 +687,12 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
           request => request.method !== "GET" || !request.path.startsWith("/objects/")
         )
       ).toEqual([]);
+      for (const original of originalObjects)
+        expect(
+          (relay.objects() as { name: string; hash: string; bytes: number }[]).find(
+            object => object.name === original.name
+          )
+        ).toEqual(original);
       expect(working.open).toBe(true);
       expect(await digest(workingFile)).toBe(workingHash);
       await working.backup(join(directory, "working-after.db"));

@@ -6,8 +6,13 @@ import {
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-driver";
 import { requireCurrentReplicaRegistration } from "@tau/database-replication/registration";
-import { readReplicaCheckpoint } from "@tau/database-replication/checkpoint-transfer";
-import { libraryObjectRoot, type ReplicaObjectProvider } from "@tau/database-replication/transport";
+import { readReplicaJoinCheckpoint } from "@tau/database-replication/checkpoint-transfer";
+import {
+  initializeMainReplicaProfileHistory,
+  recoverMainReplicaProfilePath,
+} from "@tau/database-replication/main/profile-material";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { type ReplicaObjectProvider } from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../modules/database-replication/codecs";
 import {
@@ -52,7 +57,7 @@ export async function installDesktopReplicaLibrary(
       generation: registration.generation,
       epoch: registration.epoch,
       actor: registration.actor,
-      profileHash: registration.profileHash,
+      profileHash: inspected.profile.hash,
       tables: mainReplicaCaptureTables(policies),
     };
     const storeOptions = mainReplicaStorageTypes(policies).length
@@ -63,7 +68,31 @@ export async function installDesktopReplicaLibrary(
     await current();
     await prepareDriverReplicaJoin(
       new ReplicaDriver({}, db),
-      { configuration, policies, codecs: desktopReplicaCodecs, storeOptions },
+      {
+        configuration,
+        policies,
+        codecs: desktopReplicaCodecs,
+        storeOptions: {
+          ...storeOptions,
+          resolvePreviousProfiles: async (database, profile, checkpoint) =>
+            checkpoint?.profileHistory
+              ? initializeMainReplicaProfileHistory(
+                  database,
+                  registration,
+                  profile,
+                  SCHEMA_REVISION,
+                  checkpoint
+                )
+              : (
+                  await recoverMainReplicaProfilePath(
+                    database,
+                    registration,
+                    profile,
+                    SCHEMA_REVISION
+                  )
+                ).previousProfiles,
+        },
+      },
       {
         check: validate,
         beforeCommit: current,
@@ -73,7 +102,7 @@ export async function installDesktopReplicaLibrary(
         },
         async checkpoint(profile) {
           await current();
-          return readReplicaCheckpoint(
+          return readReplicaJoinCheckpoint(
             {
               async get(name) {
                 await current();
@@ -82,8 +111,9 @@ export async function installDesktopReplicaLibrary(
                 return value;
               },
             },
-            `${libraryObjectRoot(registration.sourceId, registration.epoch)}data/${registration.schemaRevision}/${profile.hash}/`,
-            profile
+            registration,
+            profile,
+            SCHEMA_REVISION
           );
         },
       }

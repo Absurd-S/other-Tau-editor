@@ -108,7 +108,8 @@ export interface ReplicaStoreOptions {
   readonly previousProfiles?: readonly ReplicationProfile[];
   readonly resolvePreviousProfiles?: (
     database: Database.Database,
-    profile: ReplicationProfile
+    profile: ReplicationProfile,
+    checkpoint?: ReplicaCheckpointSource
   ) => Promise<readonly ReplicationProfile[]>;
   readonly initialization?: "create" | "resume";
   readonly projector?: ReplicaProjectorFactory;
@@ -306,7 +307,11 @@ export class ReplicaStore {
         throw new Error("REPLICA_PROFILE_PATH_INVALID: 规则路径不能同时静态提供和动态恢复");
       options = {
         ...options,
-        previousProfiles: await options.resolvePreviousProfiles(driver.db, profile),
+        previousProfiles: await options.resolvePreviousProfiles(
+          driver.db,
+          profile,
+          checkpoint && "pages" in checkpoint ? checkpoint : undefined
+        ),
       };
     }
     const store = new ReplicaStore(

@@ -1,3 +1,4 @@
+import { schemaHistoryObjectName } from "@tau/database-replication/transport";
 import { invoke } from "@tauri-apps/api/core";
 import { readCaptureRegistration } from "@tau/database-replication/capture-registration";
 import { assertMainReplicaCaptureTables } from "@tau/database-replication/main/storage";
@@ -153,9 +154,26 @@ async function createWorkerClient(
             typeof data.name !== "string"
           )
             throw new Error("REPLICA_REQUEST_INVALID: 工作线程未登记检查点读取");
-          const prefix = `${libraryObjectRoot(frozen.configuration.sourceId, frozen.configuration.epoch)}data/${frozenOptions.schemaRevision}/${frozen.configuration.profileHash}/`;
+          const anchor = frozenOptions.profileAnchor;
+          const origin = anchor?.dataScope ?? {
+            schemaRevision: anchor?.schemaRevision ?? frozenOptions.schemaRevision,
+            profile: anchor?.profileHash ?? frozen.configuration.profileHash,
+          };
+          const prefix = `${libraryObjectRoot(frozen.configuration.sourceId, frozen.configuration.epoch)}data/${origin.schemaRevision}/${origin.profile}/`;
           const tail = data.name.startsWith(prefix) ? data.name.slice(prefix.length) : "";
-          if (tail !== "checkpoint.json" && !/^checkpoint-parts\/[a-f0-9]{64}\.bin$/.test(tail))
+          const history =
+            anchor?.schemaHistory &&
+            data.name ===
+              schemaHistoryObjectName(
+                frozen.configuration.sourceId,
+                frozen.configuration.epoch,
+                anchor.schemaHistory
+              );
+          if (
+            !history &&
+            tail !== "checkpoint.json" &&
+            !/^checkpoint-parts\/[a-f0-9]{64}\.bin$/.test(tail)
+          )
             throw new Error("REPLICA_REQUEST_INVALID: 检查点请求越出资料库范围");
           const value = await trackLibraryRequest(
             checkpointProvider.get(data.name),
@@ -165,7 +183,7 @@ async function createWorkerClient(
           if (
             value !== undefined &&
             (!(value instanceof Uint8Array) ||
-              value.byteLength > (tail === "checkpoint.json" ? 4 : 16) * 1024 * 1024)
+              value.byteLength > (history ? 64 : tail === "checkpoint.json" ? 4 : 16) * 1024 * 1024)
           )
             throw new Error("REPLICA_CAPACITY: 检查点字节超过预算或格式无效");
           reply({ type: "nativeReply", id: data.id, ok: true, value });

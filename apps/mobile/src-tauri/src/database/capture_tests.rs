@@ -543,6 +543,9 @@ fn native_capture_ports() {
                         )
                     }
                     UpgradeRequest::Preview { scope } => replica_upgrade::preview(&db, &scope),
+                    UpgradeRequest::Materials { scope, profiles } => {
+                        replica_upgrade::materials(&db, &scope, &profiles)
+                    }
                     UpgradeRequest::Commit { request } => {
                         Ok(json!({"token":replica_upgrade::commit(&db,&request)?}))
                     }

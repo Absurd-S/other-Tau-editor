@@ -1,4 +1,6 @@
 import { app, BrowserWindow, type WebContents } from "electron";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { describeMainReplicaSchemaHistory } from "@tau/database-replication/main/profile-material";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { readReplicaPairing, replicaPairing } from "@tau/database-replication/registration";
 import { inspectMainReplicaRegistration } from "@tau/database-replication/main/registration";
@@ -45,7 +47,24 @@ export async function describeDesktopReplicaLibrary(event: PairingEvent) {
     throw new Error("DATABASE_REPLACED: 原资料库已变化");
   if (!inspected?.initialized || inspected.registration.phase !== "active")
     throw new Error("REPLICA_PAIRING_NOT_READY: 当前资料库的自动同步尚未就绪");
-  return replicaPairing(inspected.registration);
+  const history = await describeMainReplicaSchemaHistory(
+    db,
+    inspected.registration,
+    inspected.profile,
+    SCHEMA_REVISION
+  );
+  if (libraryNameForRequest(event) !== name || database.getDatabase(name) !== db)
+    throw new Error("DATABASE_REPLACED: 原资料库已变化");
+  const original = inspected.dataScope;
+  return replicaPairing(inspected.registration, {
+    profileHash: inspected.profile.hash,
+    schemaRevision: SCHEMA_REVISION,
+    ...(original &&
+    (original.profile !== inspected.profile.hash || original.schemaRevision !== SCHEMA_REVISION)
+      ? { dataScope: original }
+      : {}),
+    ...(history ? { schemaHistory: history.hash } : {}),
+  });
 }
 export async function continueDesktopReplicaPairing(event: PairingEvent, id: string) {
   const name = libraryNameForRequest(event);

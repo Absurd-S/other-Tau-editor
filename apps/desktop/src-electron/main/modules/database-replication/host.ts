@@ -32,7 +32,11 @@ import {
   type ReplicaObjectProvider,
   type ReplicaDataScope,
 } from "@tau/database-replication/transport";
-import { readReplicaCheckpoint } from "@tau/database-replication/checkpoint-transfer";
+import {
+  readReplicaCheckpoint,
+  readReplicaJoinCheckpoint,
+  type ReplicaJoinOrigin,
+} from "@tau/database-replication/checkpoint-transfer";
 import { connectReplicaQueryNotifications } from "./live";
 import { ReplicaResourceFiles } from "./resource-files";
 import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
@@ -42,6 +46,7 @@ export interface DesktopReplicaRegistration {
   readonly schemaRevision: number;
   readonly dataScope?: ReplicaDataScope;
   readonly join: boolean;
+  readonly joinOrigin?: ReplicaJoinOrigin;
   readonly provider: (
     signal: AbortSignal
   ) => Promise<ReplicaObjectProvider & { close?(): Promise<void> }>;
@@ -171,11 +176,18 @@ export class DesktopReplicaHost {
         throw new Error("资料库资源宿主目录尚未配置");
       const checkpoint =
         registration.join && !database.prepare("SELECT 1 FROM replica_state LIMIT 1").get()
-          ? await readReplicaCheckpoint(
-              provider,
-              `${libraryObjectRoot(registration.configuration.source, registration.configuration.epoch)}data/${registration.schemaRevision}/${profile.hash}/`,
-              profile
-            )
+          ? registration.joinOrigin
+            ? await readReplicaJoinCheckpoint(
+                provider,
+                registration.joinOrigin,
+                profile,
+                registration.schemaRevision
+              )
+            : await readReplicaCheckpoint(
+                provider,
+                `${libraryObjectRoot(registration.configuration.source, registration.configuration.epoch)}data/${registration.schemaRevision}/${profile.hash}/`,
+                profile
+              )
           : undefined;
       check();
       initializing = true;

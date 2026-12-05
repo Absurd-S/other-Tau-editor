@@ -8,7 +8,7 @@ import {
   type ReplicationProfile,
 } from "@tau/db-schema/replication";
 import type { CapturedSourceOptions } from "./captured-source";
-import type { ReplicaDriver } from "./driver";
+import type { CapturedRow, ReplicaDriver } from "./driver";
 import { ReplicaStore } from "./store";
 import { standaloneImage } from "./physical";
 import { allocatorSequences } from "./allocator-sequences";
@@ -42,6 +42,18 @@ export interface ReplicaBootstrapAccess {
 
 const metadata = ["replica_state", "replica_identity", "replica_rows", "replica_capture_state"];
 
+export function isBootstrapProfileMaterial(row: CapturedRow, profileHash: string): boolean {
+  const key = row.newValues[0];
+  return (
+    row.table === "schema_meta" &&
+    row.operation === "insert" &&
+    typeof key === "string" &&
+    (key === "replica:profile-path" ||
+      key === `replica:definition:${profileHash}` ||
+      /^replica:compiled:[0-9a-f]{64}$/.test(key))
+  );
+}
+
 /** 首次基线与捕获一起规划；加入只接纳共同检查点，不合并独立资料库。 */
 export async function prepareReplicaBootstrap(
   options: Omit<CapturedSourceOptions, "createDriver">,
@@ -73,7 +85,16 @@ export async function prepareReplicaBootstrap(
     try {
       driver = await access.createDriver(standaloneImage(observation.image));
       access.check();
-      driver.startDelta([...new Set([...configuration.tables, ...REPLICA_METADATA])]);
+      const hasSchemaMeta = driver.db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_meta'")
+        .get();
+      driver.startDelta([
+        ...new Set([
+          ...configuration.tables,
+          ...REPLICA_METADATA,
+          ...(hasSchemaMeta ? ["schema_meta"] : []),
+        ]),
+      ]);
       if (access.preparation && !access.checkpoint) {
         if (access.preparation.tables.some(table => !configuration.tables.includes(table)))
           throw new Error("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留");
@@ -140,11 +161,12 @@ export async function prepareReplicaBootstrap(
         bytes.length > 64 * 1024 * 1024 ||
         driver
           .inspect(bytes)
-          .some(
-            row =>
-              !metadata.some(name => name === row.table) &&
-              !(join && configuration.tables.includes(row.table)) &&
-              !(!join && access.preparation?.tables.includes(row.table))
+          .some(row =>
+            row.table === "schema_meta"
+              ? !(join && isBootstrapProfileMaterial(row, configuration.profileHash))
+              : !metadata.some(name => name === row.table) &&
+                !(join && configuration.tables.includes(row.table)) &&
+                !(!join && access.preparation?.tables.includes(row.table))
           )
       )
         throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线修改越出核验范围或超出预算");

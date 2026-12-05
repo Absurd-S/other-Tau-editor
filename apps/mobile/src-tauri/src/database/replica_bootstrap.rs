@@ -246,13 +246,28 @@ fn commit_with(
     let rows = replica_native::inspect(bytes)?;
     if rows.is_empty()
         || rows.iter().any(|row| {
-            !BASELINE_METADATA.contains(&row.table())
-                && !prepared_tables.iter().any(|table| table == row.table())
-                && !(join.is_some()
-                    && configuration
-                        .tables
-                        .iter()
-                        .any(|table| table == row.table()))
+            if row.table() == "schema_meta" {
+                !(join.is_some()
+                    && row.operation() == "insert"
+                    && row.text_key(0).is_some_and(|key| {
+                        key == "replica:profile-path"
+                            || key == format!("replica:definition:{}", configuration.profile_hash)
+                            || key.strip_prefix("replica:compiled:").is_some_and(|hash| {
+                                hash.len() == 64
+                                    && hash.bytes().all(|value| {
+                                        value.is_ascii_digit() || (b'a'..=b'f').contains(&value)
+                                    })
+                            })
+                    }))
+            } else {
+                !BASELINE_METADATA.contains(&row.table())
+                    && !prepared_tables.iter().any(|table| table == row.table())
+                    && !(join.is_some()
+                        && configuration
+                            .tables
+                            .iter()
+                            .any(|table| table == row.table()))
+            }
         })
     {
         return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线越出核验范围".into());
@@ -276,6 +291,9 @@ fn commit_with(
     let mut observed = configuration.tables.clone();
     observed.extend(METADATA.iter().map(|name| name.to_string()));
     observed.push("replica_capture_state".into());
+    if join.is_some() {
+        observed.push("schema_meta".into());
+    }
     replica_commit::commit_observed_checked(
         db,
         expected,
@@ -562,6 +580,43 @@ mod tests {
         assert!(commit(&db, &configuration, &stamp, &bytes)
             .unwrap_err()
             .contains("REPLICA_BOOTSTRAP_INVALID"));
+        let (target, mut joined) = fixture();
+        let profile = serde_json::json!({"version":1,"tables":[{"name":"facts"}]}).to_string();
+        joined.profile_hash = format!("{:x}", Sha256::digest(profile.as_bytes()));
+        let join = JoinBootstrap {
+            tables: vec!["facts".into()],
+            sequences: BTreeMap::new(),
+            profile,
+        };
+        for sql in [
+            "UPDATE schema_meta SET value='foreign' WHERE key='local_generation'",
+            "INSERT INTO schema_meta VALUES('credential','foreign')",
+            "INSERT INTO schema_meta VALUES('replica:definition:foreign','{}')",
+        ] {
+            let (candidate, _) = fixture();
+            let mut changes = Session::new(&candidate).unwrap();
+            changes.attach(Some("schema_meta")).unwrap();
+            candidate.execute_batch(sql).unwrap();
+            let mut bytes = Vec::new();
+            changes.changeset_strm(&mut bytes).unwrap();
+            let before = replica_commit::token(&target).unwrap();
+            let error = commit_join(&target, &joined, &before, &bytes, &join).unwrap_err();
+            assert!(
+                error.contains("REPLICA_BOOTSTRAP_INVALID"),
+                "{sql}: {error}"
+            );
+            assert_eq!(replica_commit::token(&target).unwrap(), before);
+            assert_eq!(
+                target
+                    .query_row(
+                        "SELECT value FROM schema_meta WHERE key='local_generation'",
+                        [],
+                        |row| row.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                "generation"
+            );
+        }
         for material in [
             "INSERT INTO replica_events VALUES('original','actor',1,1,x'00FF',0)",
             "INSERT INTO replica_capture_state VALUES('main','{}',0)",

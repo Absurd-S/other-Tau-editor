@@ -13,7 +13,17 @@ import { ReplicaRegistrations } from "@tau/database-replication/registration";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
-import type { TablePolicy } from "@tau/db-schema/replication";
+import {
+  compileReplicationProfile,
+  replicaMetadataPolicies,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import { bytesHash } from "@tau/database-replication/transport";
+import {
+  rememberMainReplicaProfile,
+  rememberMainReplicaProfileStep,
+  describeMainReplicaSchemaHistory,
+} from "@tau/database-replication/main/profile-material";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
@@ -43,14 +53,65 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
     );
     policies.library_identity = libraryIdentityReplicationPolicy;
     policies.home_panel_layout = {};
-    const source = await ReplicaStore.open(
+    sourceDb.exec("ALTER TABLE home_panel_layout DROP COLUMN hidden");
+    const previous = await ReplicaStore.open(
       new ReplicaDriver({}, sourceDb),
       { source: identity.sourceId, epoch: "candidate", actor: "source" },
       policies
     );
     const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
     const sourceProvider = new LoopbackReplicaProvider(relay.url, relay.token);
-    const sync = new AutomaticReplicaSync(source, sourceProvider, SCHEMA_REVISION, 60000);
+    const oldProfile = previous.profile;
+    const anchor = {
+      sourceId: identity.sourceId,
+      generation: "source-generation",
+      epoch: "candidate",
+      actor: "source",
+      schemaRevision: SCHEMA_REVISION - 1,
+      profileHash: oldProfile.hash,
+    };
+    rememberMainReplicaProfile(sourceDb, oldProfile);
+    const oldSync = new AutomaticReplicaSync(previous, sourceProvider, SCHEMA_REVISION - 1, 60000);
+    await oldSync.start();
+    await oldSync.stop();
+    previous.close({ keepDatabase: true });
+    sourceDb.exec("ALTER TABLE home_panel_layout ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0");
+    const profile = await compileReplicationProfile(
+      readReplicationCatalog(sourceDb),
+      { ...policies, ...replicaMetadataPolicies },
+      async bytes => bytesHash(bytes)
+    );
+    rememberMainReplicaProfileStep(sourceDb, anchor, profile, SCHEMA_REVISION);
+    const source = await ReplicaStore.open(
+      new ReplicaDriver({}, sourceDb),
+      { source: identity.sourceId, epoch: anchor.epoch, actor: anchor.actor },
+      policies,
+      undefined,
+      undefined,
+      undefined,
+      {
+        initialization: "resume",
+        previousProfiles: [oldProfile],
+        schemaHistory: async (db, profile) =>
+          (await describeMainReplicaSchemaHistory(db, anchor, profile, SCHEMA_REVISION))?.bytes,
+      }
+    );
+    const history = await describeMainReplicaSchemaHistory(
+      sourceDb,
+      anchor,
+      source.profile,
+      SCHEMA_REVISION
+    );
+    if (!history) throw new Error("source history missing");
+    const dataScope = { schemaRevision: anchor.schemaRevision, profile: anchor.profileHash };
+    const sync = new AutomaticReplicaSync(
+      source,
+      sourceProvider,
+      SCHEMA_REVISION,
+      60000,
+      undefined,
+      dataScope
+    );
     const objectRequests: { method: string; path: string }[] = [];
     const trace = createServer((request, response) => {
       objectRequests.push({ method: request.method ?? "", path: request.url ?? "" });
@@ -124,6 +185,8 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
               epoch: "candidate",
               profileHash: source.profile.hash,
               schemaRevision: SCHEMA_REVISION,
+              dataScope,
+              schemaHistory: history.hash,
             }),
           },
           registrations,
@@ -273,6 +336,9 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
           expect(unchanged.prepare("SELECT * FROM replica_state").all()).toEqual([]);
           expect(unchanged.prepare("SELECT * FROM replica_rows").all()).toEqual([]);
           expect(unchanged.prepare("SELECT * FROM replica_inbox").all()).toEqual([]);
+          expect(
+            unchanged.prepare("SELECT key FROM schema_meta WHERE key LIKE 'replica:%'").all()
+          ).toEqual([]);
           unchanged.close();
         }
         if (scenario === "pause") {
@@ -298,6 +364,25 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
         ])
           expect(target.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
         expect(target.pragma("integrity_check", { simple: true })).toBe("ok");
+        const path = JSON.parse(
+          target
+            .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
+            .pluck()
+            .get() as string
+        );
+        expect(path).toMatchObject({
+          generation: base.id,
+          actor: installed.registration.actor,
+          sourceId: identity.sourceId,
+          epoch: anchor.epoch,
+        });
+        expect(path.steps.map((step: { profile: string }) => step.profile)).toEqual([
+          oldProfile.hash,
+          source.profile.hash,
+        ]);
+        expect(target.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(
+          sourceDb.prepare("SELECT checkpoint FROM replica_state").pluck().get()
+        );
         target.close();
         writeFileSync(join(profileDirectory, "after-install.db"), readFileSync(file));
         let resumeGets = 0;

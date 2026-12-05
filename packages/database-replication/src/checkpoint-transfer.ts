@@ -8,7 +8,66 @@ import {
 } from "@tau/db-schema/replication";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
 import type { ReplicaObjectProvider } from "./transport";
-import { replicaObjectExists } from "./objects";
+import { replicaObjectExists, libraryObjectRoot, schemaHistoryObjectName } from "./objects";
+import { decodeReplicaSchemaHistory, type ReplicaSchemaStep } from "./schema-history";
+import type { ReplicaRegistration } from "./registration";
+
+export type ReplicaJoinOrigin = Pick<
+  ReplicaRegistration,
+  "sourceId" | "epoch" | "profileHash" | "schemaRevision" | "dataScope" | "schemaHistory"
+>;
+
+export async function readReplicaJoinCheckpoint(
+  provider: Pick<ReplicaObjectProvider, "get">,
+  origin: ReplicaJoinOrigin,
+  current: ReplicationProfile,
+  schemaRevision: number
+): Promise<ReplicaCheckpointSource> {
+  const scope = origin.dataScope ?? {
+    schemaRevision: origin.schemaRevision,
+    profile: origin.profileHash,
+  };
+  let profileHistory: readonly ReplicaSchemaStep[];
+  if (origin.schemaHistory) {
+    const bytes = await provider.get(
+      schemaHistoryObjectName(origin.sourceId, origin.epoch, origin.schemaHistory)
+    );
+    if (!bytes) throw new Error("REPLICA_SCHEMA_HISTORY_MISSING: 配对规则见证尚未到齐，原候选保留");
+    profileHistory = decodeReplicaSchemaHistory(bytes, origin.schemaHistory, {
+      source: origin.sourceId,
+      epoch: origin.epoch,
+      origin: scope,
+      target: { schemaRevision: origin.schemaRevision, profile: origin.profileHash },
+    }).steps;
+    const last = profileHistory.at(-1);
+    if (!last || last.schemaRevision > schemaRevision)
+      throw new Error("REPLICA_PROFILE_CHANGED: 配对结构比当前软件更新");
+    if (last.profile.hash !== current.hash) {
+      if (last.schemaRevision >= schemaRevision)
+        throw new Error("REPLICA_PROFILE_CHANGED: 当前结构与配对不符");
+      profileHistory = [...profileHistory, { schemaRevision, profile: current }];
+    }
+  } else {
+    if (
+      scope.profile !== current.hash ||
+      origin.profileHash !== current.hash ||
+      origin.schemaRevision > schemaRevision
+    )
+      throw new Error("REPLICA_SCHEMA_HISTORY_MISSING: 旧配对缺少原规则见证，原请求与候选保留");
+    profileHistory = [{ schemaRevision: scope.schemaRevision, profile: current }];
+  }
+  const first = profileHistory[0];
+  if (!first || first.profile.hash !== scope.profile)
+    throw new Error("REPLICA_SCHEMA_HISTORY_INVALID: 原基线规则不符");
+  const checkpoint = await readReplicaCheckpoint(
+    provider,
+    `${libraryObjectRoot(origin.sourceId, origin.epoch)}data/${scope.schemaRevision}/${scope.profile}/`,
+    first.profile
+  );
+  if (checkpoint.header.source !== origin.sourceId || checkpoint.header.epoch !== origin.epoch)
+    throw new Error("REPLICA_SCHEMA_HISTORY_INVALID: 原基线不属于配对资料库");
+  return { ...checkpoint, profileHistory };
+}
 
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 const MAX_PART_BYTES = 16 * 1024 * 1024;

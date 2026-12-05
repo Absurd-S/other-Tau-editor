@@ -100,6 +100,12 @@ export interface ReplicaCheckpointSource {
   readonly header: ReplicaCheckpoint;
   readonly rowCount: number;
   readonly pages: AsyncIterable<readonly LogicalRow[]>;
+  readonly profileHistory?: readonly ReplicaProfileHistoryStep[];
+}
+export interface ReplicaProfileHistoryStep {
+  readonly schemaRevision: number;
+  readonly profile: ReplicationProfile;
+  readonly material?: Uint8Array;
 }
 export interface ValidationIssue {
   readonly code: string;

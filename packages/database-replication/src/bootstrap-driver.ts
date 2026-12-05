@@ -4,7 +4,11 @@ import {
   replicaMetadataPolicies,
   REPLICA_METADATA,
 } from "@tau/db-schema/replication";
-import { prepareReplicaBootstrap, type ReplicaBootstrapAccess } from "./bootstrap";
+import {
+  isBootstrapProfileMaterial,
+  prepareReplicaBootstrap,
+  type ReplicaBootstrapAccess,
+} from "./bootstrap";
 import type { CapturedSourceOptions } from "./captured-source";
 import { readReplicationCatalog, quoteIdentifier } from "./catalog";
 import { applyAllocatorSequences } from "./allocator-sequences";
@@ -34,7 +38,18 @@ export async function prepareDriverReplicaJoin(
   if (profile.hash !== configuration.profileHash)
     throw new Error("REPLICA_PROFILE_CHANGED: 原连接与基线登记结构不符");
   const facts = profile.tables.map(table => table.name).sort();
-  const observed = [...new Set([...configuration.tables, ...REPLICA_METADATA, ...baseline])];
+  const observed = [
+    ...new Set([
+      ...configuration.tables,
+      ...REPLICA_METADATA,
+      ...baseline,
+      ...(driver.db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_meta'")
+        .get()
+        ? ["schema_meta"]
+        : []),
+    ]),
+  ];
   const ready = () => {
     access.check();
     const state = driver.db
@@ -113,7 +128,9 @@ export async function prepareDriverReplicaJoin(
               rows.some(
                 row =>
                   row.operation !== "insert" ||
-                  (!baseline.includes(row.table) && !facts.includes(row.table))
+                  (row.table === "schema_meta"
+                    ? !isBootstrapProfileMaterial(row, configuration.profileHash)
+                    : !baseline.includes(row.table) && !facts.includes(row.table))
               )
             )
               throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线越出核验范围");

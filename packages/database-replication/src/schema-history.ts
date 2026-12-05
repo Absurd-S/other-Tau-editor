@@ -5,6 +5,7 @@ import {
   referencedSchemaNames,
   readObject,
   type ReplicationProfile,
+  type ReplicaProfileHistoryStep,
 } from "@tau/db-schema/replication";
 import { encodeUtf8, decodeUtf8 } from "./bytes";
 import { createHash } from "./crypto";
@@ -24,11 +25,7 @@ const identifier = (value: unknown): value is string =>
 const profileHash = (value: unknown): value is string =>
   typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
-export interface ReplicaSchemaStep {
-  readonly schemaRevision: number;
-  readonly profile: ReplicationProfile;
-  readonly material?: Uint8Array;
-}
+export type ReplicaSchemaStep = ReplicaProfileHistoryStep;
 export interface ReplicaSchemaHistory {
   readonly source: string;
   readonly epoch: string;

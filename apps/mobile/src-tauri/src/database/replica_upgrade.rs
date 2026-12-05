@@ -3,7 +3,7 @@ use super::{
     replica_commit, replica_native,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use rusqlite::{ffi, params, Connection};
+use rusqlite::{ffi, params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -93,6 +93,59 @@ pub(crate) fn preview(db: &Connection, scope: &CaptureScope) -> Result<Value, St
         return Err("REPLICA_UPGRADE_CAPACITY: 升级后映像超过预算".into());
     }
     Ok(json!({"expected":expected,"image":STANDARD.encode(image)}))
+}
+
+pub(crate) fn materials(
+    db: &Connection,
+    scope: &CaptureScope,
+    profiles: &[String],
+) -> Result<Value, String> {
+    if serde_json::to_vec(profiles)
+        .map_err(|e| e.to_string())?
+        .len()
+        > 65536
+    {
+        return Err("REPLICA_PROFILE_MATERIAL_CAPACITY: 规则路径超过读取预算".into());
+    }
+    let mut unique = std::collections::HashSet::new();
+    if profiles.iter().any(|hash| {
+        hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|value| value.is_ascii_digit() || (b'a'..=b'f').contains(&value))
+            || !unique.insert(hash)
+    }) {
+        return Err("REPLICA_PROFILE_MATERIAL_DAMAGED: 规则身份无效".into());
+    }
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    capture_registration::inspect(&tx, &scope.configuration)?;
+    let mut remaining = MAX_BYTES;
+    let mut result = serde_json::Map::new();
+    for hash in profiles {
+        let definition = format!("replica:definition:{hash}");
+        let compiled = format!("replica:compiled:{hash}");
+        let (key, size): (String, i64) = tx.query_row(
+            "SELECT key,length(CAST(value AS BLOB)) FROM schema_meta WHERE key IN (?1,?2) ORDER BY CASE key WHEN ?1 THEN 0 ELSE 1 END LIMIT 1",
+            params![definition,compiled], |row| Ok((row.get(0)?,row.get(1)?))
+        ).optional().map_err(|e| e.to_string())?.ok_or("REPLICA_PROFILE_MATERIAL_MISSING: 原规则见证缺失，原材料保留")?;
+        if size <= 0 || size as u64 > remaining as u64 {
+            return Err("REPLICA_PROFILE_MATERIAL_CAPACITY: 规则材料超过读取预算".into());
+        }
+        remaining -= size as usize;
+        let value: String = tx
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key=?1",
+                [&key],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        result.insert(
+            hash.clone(),
+            json!({"kind":if key == definition {"definition"} else {"compiled"},"value":value}),
+        );
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Value::Object(result))
 }
 
 #[derive(Deserialize)]
@@ -235,8 +288,16 @@ pub(crate) fn commit(db: &Connection, request: &UpgradeCommit) -> Result<String,
 #[serde(tag = "command", rename_all = "camelCase", deny_unknown_fields)]
 pub enum UpgradeRequest {
     Observe,
-    Preview { scope: CaptureScope },
-    Commit { request: Box<UpgradeCommit> },
+    Preview {
+        scope: CaptureScope,
+    },
+    Materials {
+        scope: CaptureScope,
+        profiles: Vec<String>,
+    },
+    Commit {
+        request: Box<UpgradeCommit>,
+    },
 }
 
 #[tauri::command]
@@ -256,6 +317,10 @@ pub async fn replica_upgrade(
             UpgradeRequest::Preview { scope } => {
                 if db.database_name() != scope.database { return Err("DATABASE_REPLACED: 升级资料库已切换".into()); }
                 preview(&db,&scope)
+            }
+            UpgradeRequest::Materials { scope, profiles } => {
+                if db.database_name() != scope.database { return Err("DATABASE_REPLACED: 原规则资料库已切换".into()); }
+                materials(&db,&scope,&profiles)
             }
             UpgradeRequest::Commit { request } => {
                 if db.database_name() != request.scope.database { return Err("DATABASE_REPLACED: 升级资料库已切换".into()); }
@@ -299,6 +364,37 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn profile_material_reads_keep_original_definition_and_reject_foreign_scope() {
+        let (db, scope) = fixture(false);
+        let hash = "b".repeat(64);
+        db.execute(
+            "INSERT INTO schema_meta VALUES(?1,'compiled',1)",
+            [format!("replica:compiled:{hash}")],
+        )
+        .unwrap();
+        let before = super::tests::material(&db);
+        assert_eq!(
+            materials(&db, &scope, std::slice::from_ref(&hash)).unwrap()[&hash],
+            json!({"kind":"compiled","value":"compiled"})
+        );
+        db.execute(
+            "INSERT INTO schema_meta VALUES(?1,'damaged original',1)",
+            [format!("replica:definition:{hash}")],
+        )
+        .unwrap();
+        assert_eq!(
+            materials(&db, &scope, std::slice::from_ref(&hash)).unwrap()[&hash],
+            json!({"kind":"definition","value":"damaged original"})
+        );
+        assert!(materials(&db, &scope, &[hash.clone(), hash.clone()]).is_err());
+        assert!(materials(&db, &scope, &["local_generation".into()]).is_err());
+        let mut other = scope.clone();
+        other.configuration.actor = "another device".into();
+        assert!(materials(&db, &other, &[hash]).is_err());
+        assert_eq!(super::tests::material(&db), before);
+    }
+
     fn material(db: &Connection) -> String {
         let mut output = Vec::new();
         for sql in [

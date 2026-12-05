@@ -1,4 +1,17 @@
 import type { ReplicaObjectProvider } from "./transport";
+import { Buffer } from "./bytes";
+import { createHash } from "./crypto";
+import { canonicalJson } from "@tau/db-schema/replication";
+
+export const bytesHash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+export function libraryObjectRoot(source: string, epoch: string): string {
+  return `tau-replica-v1/${bytesHash(Buffer.from(canonicalJson([source, epoch])))}/`;
+}
+export function schemaHistoryObjectName(source: string, epoch: string, hash: string): string {
+  if (!/^[a-f0-9]{64}$/.test(hash))
+    throw new Error("REPLICA_SCHEMA_HISTORY_INVALID: 规则见证摘要无效");
+  return `${libraryObjectRoot(source, epoch)}schema-history/${hash}.json`;
+}
 
 /** 内容寻址对象已由不可变协议确认时，只查元数据，不重传原字节。 */
 export async function replicaObjectExists(

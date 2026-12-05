@@ -1,5 +1,10 @@
 import { prepareLearningResourceSource } from "@tau/database-replication/main/learning-resources";
-import { parseMainReplicaProfilePath } from "@tau/database-replication/main/profile-material";
+import {
+  parseMainReplicaProfilePath,
+  assembleMainReplicaSchemaHistory,
+  decodeMainReplicaProfileMaterial,
+  type StoredReplicaProfileMaterial,
+} from "@tau/database-replication/main/profile-material";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import {
   readLegacyInlineDocument,
@@ -29,7 +34,7 @@ import {
   replicaPairing,
 } from "@tau/database-replication/registration";
 import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
-import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
+import type { TableDefinition, TablePolicy, ReplicationProfile } from "@tau/db-schema/replication";
 import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
 import { trackLibraryRequest } from "./ipc-requests";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
@@ -96,16 +101,96 @@ export async function observeMobileReplicaRegistration(
 }
 export const prepareMobileReplicaRegistration = (input: ObservationInput) =>
   observeMobileReplicaRegistration(input, "replica_registration_prepare");
+
+function observedProfileHistory(observation: MainReplicaRegistrationObservation) {
+  return async (registration: ReplicaRegistration, profile: ReplicationProfile) => {
+    const dataScope = registration.dataScope ?? {
+      schemaRevision: registration.schemaRevision,
+      profile: registration.profileHash,
+    };
+    if (
+      !observation.state &&
+      !observation.hasReplicaMaterial &&
+      registration.phase === "requested" &&
+      registration.initialization === "join"
+    )
+      return { dataScope };
+    const path = parseMainReplicaProfilePath(observation.profilePath, registration);
+    const last = path.steps.at(-1);
+    if (!last || last.profile !== profile.hash || last.schemaRevision > SCHEMA_REVISION)
+      throw new Error("REPLICA_PROFILE_PATH_INVALID: 当前结构与原登记路径不符，原材料保留");
+    return { dataScope };
+  };
+}
+
 export async function describeMobileReplicaLibrary(input: ObservationInput) {
+  const observation = await observeMobileReplicaRegistration(input);
   const inspected = await inspectMainReplicaRegistrationObservation(
-    await observeMobileReplicaRegistration(input),
-    mobileReplicaRegistrations
+    observation,
+    mobileReplicaRegistrations,
+    undefined,
+    observedProfileHistory(observation)
   );
   input.check();
   assertContentWriteContext(input.context);
   if (!inspected?.initialized || inspected.registration.phase !== "active")
     throw new Error("REPLICA_PAIRING_NOT_READY: 当前资料库的自动同步尚未就绪");
-  return replicaPairing(inspected.registration);
+  const registration = inspected.registration;
+  const path = parseMainReplicaProfilePath(observation.profilePath, registration);
+  const profiles: Awaited<ReturnType<typeof decodeMainReplicaProfileMaterial>>[] = [];
+  if (path.steps.length > 1) {
+    const material = await trackLibraryRequest(
+      (input.transport ?? invoke)<Record<string, StoredReplicaProfileMaterial>>("replica_upgrade", {
+        payload: {
+          command: "materials",
+          scope: {
+            database: input.context.database,
+            configuration: captureConfiguration(
+              registration,
+              inspected.policies,
+              observation.capture,
+              inspected.profile.hash
+            ),
+          },
+          profiles: path.steps.slice(0, -1).map(step => step.profile),
+        },
+      }),
+      "replica_upgrade"
+    );
+    input.check();
+    assertContentWriteContext(input.context);
+    let remaining = 64 * 1024 * 1024;
+    for (const step of path.steps.slice(0, -1)) {
+      if (!material[step.profile])
+        throw new Error("REPLICA_PROFILE_MATERIAL_MISSING: 原规则见证缺失，原材料保留");
+      const decoded = await decodeMainReplicaProfileMaterial(
+        step.profile,
+        material[step.profile],
+        remaining
+      );
+      remaining -= decoded.byteLength;
+      profiles.push(decoded);
+    }
+  }
+  const history = await assembleMainReplicaSchemaHistory(
+    registration,
+    inspected.profile,
+    SCHEMA_REVISION,
+    path,
+    profiles
+  );
+  input.check();
+  assertContentWriteContext(input.context);
+  const original = inspected.dataScope;
+  return replicaPairing(registration, {
+    profileHash: inspected.profile.hash,
+    schemaRevision: SCHEMA_REVISION,
+    ...(original &&
+    (original.profile !== inspected.profile.hash || original.schemaRevision !== SCHEMA_REVISION)
+      ? { dataScope: original }
+      : {}),
+    ...(history ? { schemaHistory: history.hash } : {}),
+  });
 }
 export async function requestMobileReplicaRegistration(
   input: ObservationInput & {
@@ -519,7 +604,13 @@ export async function prepareMobileReplicaLibrary(input: {
     input.policies,
     input.check
   );
-  assertObservedMainReplicaRegistration(await observe(), registration);
+  const observation = await observe();
+  await inspectMainReplicaRegistrationObservation(
+    observation,
+    input.registrations ?? mobileReplicaRegistrations,
+    input.policies,
+    observedProfileHistory(observation)
+  );
   return { candidate, registration };
 }
 
@@ -551,11 +642,17 @@ export async function installMobileReplicaLibrary(
   const inspected = await inspectMainReplicaRegistrationObservation(
     observed,
     registrations,
-    input.policies
+    input.policies,
+    observedProfileHistory(observed)
   );
   if (!inspected) throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选缺少原登记");
   await current();
-  const configuration = captureConfiguration(registration, inspected.policies, observed.capture);
+  const configuration = captureConfiguration(
+    registration,
+    inspected.policies,
+    observed.capture,
+    inspected.profile.hash
+  );
   const scope = { candidate: prepared.candidate, configuration };
   const invokeCandidate = input.transport ?? invoke;
   const lease = await trackLibraryRequest(
@@ -595,7 +692,8 @@ export async function installMobileReplicaLibrary(
       {
         policies: inspected.policies,
         bootstrap: "join",
-        schemaRevision: registration.schemaRevision,
+        schemaRevision: SCHEMA_REVISION,
+        profileAnchor: registration,
       },
       check,
       transport,
@@ -610,7 +708,12 @@ export async function installMobileReplicaLibrary(
       input.signal
     );
     await current();
-    if (!assertObservedMainReplicaRegistration(await observe(), registration))
+    if (
+      !assertObservedMainReplicaRegistration(await observe(), {
+        ...registration,
+        profileHash: inspected.profile.hash,
+      })
+    )
       throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选基线未就绪，禁止发布");
     registration = await registrations.update(await current(), { phase: "active" });
     check();
@@ -666,7 +769,8 @@ export async function publishMobileReplicaLibrary(
   const inspected = await inspectMainReplicaRegistrationObservation(
     observed,
     registrations,
-    input.policies
+    input.policies,
+    observedProfileHistory(observed)
   );
   if (!inspected || !inspected.initialized)
     throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选基线未就绪，禁止发布");
@@ -679,7 +783,12 @@ export async function publishMobileReplicaLibrary(
       throw new Error("REPLICA_REGISTRATION_PAUSED: 发布须有原活动登记，原材料保留");
   };
   await current();
-  const configuration = captureConfiguration(registration, inspected.policies, observed.capture);
+  const configuration = captureConfiguration(
+    registration,
+    inspected.policies,
+    observed.capture,
+    inspected.profile.hash
+  );
   const published = await trackLibraryRequest(
     (input.transport ?? invoke)<{ database: string; generation: string }>(
       "replica_library_publish",
@@ -694,11 +803,15 @@ export async function publishMobileReplicaLibrary(
   const verified = await inspectMainReplicaRegistrationObservation(
     confirmed,
     registrations,
-    input.policies
+    input.policies,
+    observedProfileHistory(confirmed)
   );
   if (!confirmed.published || !verified?.initialized)
     throw new Error("REPLICA_PUBLICATION_PENDING: 正式资料库尚未确认，固定目标保留");
-  assertObservedMainReplicaRegistration(confirmed, registration);
+  assertObservedMainReplicaRegistration(confirmed, {
+    ...registration,
+    profileHash: inspected.profile.hash,
+  });
   await current();
   return { candidate, registration, database: published.database };
 }
@@ -726,18 +839,7 @@ export async function restoreMobileReplicaRegistration(input: {
     observation,
     input.registrations,
     input.policies,
-    async (registration, profile) => {
-      const path = parseMainReplicaProfilePath(observation.profilePath, registration);
-      const last = path.steps.at(-1);
-      if (!last || last.profile !== profile.hash || last.schemaRevision > SCHEMA_REVISION)
-        throw new Error("REPLICA_PROFILE_PATH_INVALID: 当前结构与原登记路径不符，原材料保留");
-      return {
-        dataScope: {
-          schemaRevision: registration.schemaRevision,
-          profile: registration.profileHash,
-        },
-      };
-    }
+    observedProfileHistory(observation)
   );
   check();
   if (!inspected) return;
@@ -780,10 +882,12 @@ export async function restoreMobileReplicaRegistration(input: {
           actor: registration.actor,
           profileHash: registration.profileHash,
           schemaRevision: registration.schemaRevision,
+          dataScope: registration.dataScope,
+          schemaHistory: registration.schemaHistory,
         },
         ...(!inspected.initialized
           ? registration.initialization === "join"
-            ? { bootstrap: "join" as const, schemaRevision: registration.schemaRevision }
+            ? { bootstrap: "join" as const, schemaRevision: SCHEMA_REVISION }
             : { bootstrap: "create" as const }
           : {}),
       },

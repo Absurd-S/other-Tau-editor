@@ -4,16 +4,31 @@ import {
   compileReplicationProfile,
   readObject,
   type ReplicationProfile,
+  type ReplicaCheckpointSource,
 } from "@tau/db-schema/replication";
 import { createHash } from "../crypto";
 import type { ReplicaRegistration } from "../registration";
 import type { ReplicaDataScope } from "../transport";
-import { encodeReplicaSchemaHistory } from "../schema-history";
+import {
+  encodeReplicaSchemaHistory,
+  decodeReplicaProfileMaterial,
+  encodeReplicaProfileMaterial,
+  type ReplicaSchemaStep,
+} from "../schema-history";
+import { encodeUtf8 } from "../bytes";
+import { quoteIdentifier } from "../catalog";
 
 const pathKey = "replica:profile-path";
 export type ProfileAnchor = Pick<
   ReplicaRegistration,
-  "sourceId" | "generation" | "epoch" | "actor" | "schemaRevision" | "profileHash"
+  | "sourceId"
+  | "generation"
+  | "epoch"
+  | "actor"
+  | "schemaRevision"
+  | "profileHash"
+  | "dataScope"
+  | "schemaHistory"
 >;
 interface ProfilePath {
   readonly version: 1;
@@ -26,7 +41,7 @@ interface ProfilePath {
 const pathError = () =>
   new Error("REPLICA_PROFILE_PATH_INVALID: 本机规则路径与原登记不符，原材料保留");
 
-/** 安全登记固定原基线；后续规则路径留在同一主库，不改写原登记或启停意图。 */
+/** 安全登记固定初始规则绑定；后续规则路径留在同一主库，不改写原登记或启停意图。 */
 export function readMainReplicaProfilePath(
   db: Database.Database,
   anchor: ProfileAnchor
@@ -45,15 +60,19 @@ export function parseMainReplicaProfilePath(
   material: string | undefined,
   anchor: ProfileAnchor
 ): ProfilePath {
-  if (material === undefined)
+  if (material === undefined) {
+    if (anchor.dataScope && anchor.dataScope.profile !== anchor.profileHash) throw pathError();
     return {
       version: 1,
       sourceId: anchor.sourceId,
       generation: anchor.generation,
       epoch: anchor.epoch,
       actor: anchor.actor,
-      steps: [{ schemaRevision: anchor.schemaRevision, profile: anchor.profileHash }],
+      steps: [
+        anchor.dataScope ?? { schemaRevision: anchor.schemaRevision, profile: anchor.profileHash },
+      ],
     };
+  }
   try {
     if (new TextEncoder().encode(material).byteLength > 65536) throw pathError();
     const path = readObject(JSON.parse(material));
@@ -84,7 +103,17 @@ export function parseMainReplicaProfilePath(
       hashes.add(step.profile);
     }
     const first = path.steps[0];
-    if (first.schemaRevision !== anchor.schemaRevision || first.profile !== anchor.profileHash)
+    const origin = anchor.dataScope ?? {
+      schemaRevision: anchor.schemaRevision,
+      profile: anchor.profileHash,
+    };
+    const bound = path.steps.find(step => step.profile === anchor.profileHash);
+    if (
+      first.schemaRevision !== origin.schemaRevision ||
+      first.profile !== origin.profile ||
+      !bound ||
+      bound.schemaRevision > anchor.schemaRevision
+    )
       throw pathError();
     return path as unknown as ProfilePath;
   } catch {
@@ -128,21 +157,36 @@ export async function recoverMainReplicaProfilePath(
   anchor: ProfileAnchor,
   current: ReplicationProfile,
   schemaRevision: number
-): Promise<{ previousProfiles: readonly ReplicationProfile[]; dataScope: ReplicaDataScope }> {
+): Promise<{
+  previousProfiles: readonly ReplicationProfile[];
+  dataScope: ReplicaDataScope;
+  profileHistory: readonly ReplicaSchemaStep[];
+}> {
   const path = readMainReplicaProfilePath(db, anchor);
   const last = path.steps.at(-1);
   if (!last || last.profile !== current.hash || last.schemaRevision > schemaRevision)
     throw pathError();
   const previousProfiles: ReplicationProfile[] = [];
+  const profileHistory: ReplicaSchemaStep[] = [];
   let remaining = 64 * 1024 * 1024;
   for (const step of path.steps.slice(0, -1)) {
-    const profile = await recoverMainReplicaProfile(db, step.profile, remaining);
-    remaining -= new TextEncoder().encode(canonicalJson(profile.definition)).byteLength;
-    previousProfiles.push(profile);
+    const value = await readMainReplicaProfileMaterial(db, step.profile, remaining);
+    remaining -= value.byteLength;
+    previousProfiles.push(value.profile);
+    profileHistory.push({
+      schemaRevision: step.schemaRevision,
+      profile: value.profile,
+      material: value.material,
+    });
   }
+  profileHistory.push({ schemaRevision: last.schemaRevision, profile: current });
   return {
     previousProfiles,
-    dataScope: { schemaRevision: anchor.schemaRevision, profile: anchor.profileHash },
+    profileHistory,
+    dataScope: anchor.dataScope ?? {
+      schemaRevision: anchor.schemaRevision,
+      profile: anchor.profileHash,
+    },
   };
 }
 
@@ -154,15 +198,128 @@ export async function describeMainReplicaSchemaHistory(
 ) {
   const path = readMainReplicaProfilePath(db, anchor);
   const history = await recoverMainReplicaProfilePath(db, anchor, current, schemaRevision);
+  return assembleMainReplicaSchemaHistory(
+    anchor,
+    current,
+    schemaRevision,
+    path,
+    history.profileHistory
+  );
+}
+
+export async function assembleMainReplicaSchemaHistory(
+  anchor: ProfileAnchor,
+  current: ReplicationProfile,
+  schemaRevision: number,
+  input: ProfilePath,
+  profiles: readonly Pick<ReplicaSchemaStep, "profile" | "material">[]
+) {
+  const path = parseMainReplicaProfilePath(canonicalJson(input), anchor);
+  const last = path.steps.at(-1);
+  if (!last || last.profile !== current.hash || last.schemaRevision > schemaRevision)
+    throw pathError();
   if (path.steps.length === 1) return;
   return encodeReplicaSchemaHistory({
     source: anchor.sourceId,
     epoch: anchor.epoch,
-    steps: path.steps.map((step, index) => ({
-      schemaRevision: index === path.steps.length - 1 ? schemaRevision : step.schemaRevision,
-      profile: history.previousProfiles[index] ?? current,
-    })),
+    steps: path.steps.map((step, index) => {
+      const value =
+        step.profile === current.hash
+          ? { profile: current }
+          : profiles.find(value => value.profile.hash === step.profile);
+      if (!value) throw new Error("REPLICA_PROFILE_MATERIAL_MISSING: 旧规则见证缺失，原材料保留");
+      return {
+        ...value,
+        schemaRevision: index === path.steps.length - 1 ? schemaRevision : step.schemaRevision,
+      };
+    }),
   });
+}
+
+/** 首加只在空候选中保全规则，路径绑定目标本机登记。 */
+export async function initializeMainReplicaProfileHistory(
+  db: Database.Database,
+  anchor: ProfileAnchor,
+  current: ReplicationProfile,
+  schemaRevision: number,
+  checkpoint: ReplicaCheckpointSource
+): Promise<readonly ReplicationProfile[]> {
+  const steps = checkpoint.profileHistory;
+  const origin = anchor.dataScope ?? {
+    schemaRevision: anchor.schemaRevision,
+    profile: anchor.profileHash,
+  };
+  if (
+    !steps?.length ||
+    checkpoint.header.source !== anchor.sourceId ||
+    checkpoint.header.epoch !== anchor.epoch ||
+    checkpoint.header.profile !== origin.profile
+  )
+    throw pathError();
+  if (db.prepare("SELECT 1 FROM replica_state LIMIT 1").get()) throw pathError();
+  for (const table of current.tables)
+    if (db.prepare(`SELECT 1 FROM ${quoteIdentifier(table.name)} LIMIT 1`).get())
+      throw new Error("REPLICA_BOOTSTRAP_NOT_EMPTY: 加入不能覆盖现有资料");
+  const path = parseMainReplicaProfilePath(
+    canonicalJson({
+      version: 1,
+      sourceId: anchor.sourceId,
+      generation: anchor.generation,
+      epoch: anchor.epoch,
+      actor: anchor.actor,
+      steps: steps.map(step => ({
+        schemaRevision: step.schemaRevision,
+        profile: step.profile.hash,
+      })),
+    }),
+    anchor
+  );
+  const last = path.steps.at(-1);
+  if (!last || last.profile !== current.hash || last.schemaRevision > schemaRevision)
+    throw pathError();
+  const materials: { hash: string; value: string; profile: ReplicationProfile }[] = [];
+  let remaining = 64 * 1024 * 1024;
+  for (const step of steps) {
+    const bytes = step.material ?? (await encodeReplicaProfileMaterial(step.profile));
+    remaining -= bytes.byteLength;
+    if (remaining < 0)
+      throw new Error("REPLICA_PROFILE_MATERIAL_CAPACITY: 规则路径超过保存预算，原材料保留");
+    materials.push({
+      hash: step.profile.hash,
+      value: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      profile: decodeReplicaProfileMaterial(bytes, step.profile.hash),
+    });
+  }
+  if (
+    db
+      .prepare("SELECT 1 FROM schema_meta WHERE key IN (?,?)")
+      .get(key(current.hash), `replica:compiled:${current.hash}`)
+  )
+    await recoverMainReplicaProfile(db, current.hash);
+  db.transaction(() => {
+    const raw = db.prepare("SELECT value FROM schema_meta WHERE key=?").pluck().get(pathKey);
+    if (
+      raw !== undefined &&
+      (typeof raw !== "string" ||
+        canonicalJson(parseMainReplicaProfilePath(raw, anchor)) !== canonicalJson(path))
+    )
+      throw pathError();
+    const insert = db.prepare(
+      "INSERT INTO schema_meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING"
+    );
+    for (const item of materials) {
+      const name = `replica:compiled:${item.hash}`;
+      const previous = db.prepare("SELECT value FROM schema_meta WHERE key=?").pluck().get(name);
+      if (previous !== undefined) {
+        if (typeof previous !== "string") throw damaged();
+        decodeReplicaProfileMaterial(encodeUtf8(previous), item.hash);
+      }
+      insert.run(name, item.value, Date.now());
+    }
+    rememberMainReplicaProfile(db, current);
+    insert.run(pathKey, canonicalJson(path), Date.now());
+  }).immediate();
+  return materials.slice(0, -1).map(item => item.profile);
 }
 
 const key = (hash: string) => {
@@ -188,24 +345,61 @@ export async function recoverMainReplicaProfile(
   hash: string,
   maxBytes = 64 * 1024 * 1024
 ): Promise<ReplicationProfile> {
+  return (await readMainReplicaProfileMaterial(db, hash, maxBytes)).profile;
+}
+
+export interface StoredReplicaProfileMaterial {
+  readonly kind: "definition" | "compiled";
+  readonly value: string;
+}
+
+async function readMainReplicaProfileMaterial(
+  db: Database.Database,
+  hash: string,
+  maxBytes: number
+) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw damaged();
   const name = key(hash);
-  const raw = db
+  const compiled = `replica:compiled:${hash}`;
+  const material = db
     .transaction(() => {
-      const length = db
-        .prepare("SELECT length(CAST(value AS BLOB)) FROM schema_meta WHERE key=?")
-        .pluck()
-        .get(name) as number | bigint | undefined;
-      if (length === undefined)
+      const row = db
+        .prepare(
+          "SELECT key,length(CAST(value AS BLOB)) AS bytes FROM schema_meta WHERE key IN (?,?) ORDER BY CASE key WHEN ? THEN 0 ELSE 1 END LIMIT 1"
+        )
+        .get(name, compiled, name) as { key: string; bytes: number | bigint } | undefined;
+      if (!row)
         throw new Error("REPLICA_PROFILE_MATERIAL_MISSING: 旧结构与声明见证缺失，原队列保留");
-      if (BigInt(length) < 1n || BigInt(length) > BigInt(maxBytes))
+      if (BigInt(row.bytes) < 1n || BigInt(row.bytes) > BigInt(maxBytes))
         throw new Error("REPLICA_PROFILE_MATERIAL_CAPACITY: 旧结构见证超过读取预算，原队列保留");
-      return db.prepare("SELECT value FROM schema_meta WHERE key=?").pluck().get(name);
+      const value = db.prepare("SELECT value FROM schema_meta WHERE key=?").pluck().get(row.key);
+      if (typeof value !== "string") throw damaged();
+      return { kind: row.key === name ? ("definition" as const) : ("compiled" as const), value };
     })
     .deferred();
+  return decodeMainReplicaProfileMaterial(hash, material, maxBytes);
+}
+
+export async function decodeMainReplicaProfileMaterial(
+  hash: string,
+  input: StoredReplicaProfileMaterial,
+  maxBytes = 64 * 1024 * 1024
+): Promise<{ profile: ReplicationProfile; material?: Uint8Array; byteLength: number }> {
+  key(hash);
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || typeof input.value !== "string")
+    throw damaged();
+  const bytes = encodeUtf8(input.value);
+  if (!bytes.byteLength || bytes.byteLength > maxBytes)
+    throw new Error("REPLICA_PROFILE_MATERIAL_CAPACITY: 旧结构见证超过读取预算，原队列保留");
   try {
-    if (typeof raw !== "string") throw damaged();
-    const definition = readObject(JSON.parse(raw));
+    if (input.kind === "compiled")
+      return {
+        profile: decodeReplicaProfileMaterial(bytes, hash),
+        material: bytes,
+        byteLength: bytes.byteLength,
+      };
+    if (input.kind !== "definition") throw damaged();
+    const definition = readObject(JSON.parse(input.value));
     if (
       definition.version !== 1 ||
       !Array.isArray(definition.catalog) ||
@@ -219,7 +413,7 @@ export async function recoverMainReplicaProfile(
       async bytes => createHash("sha256").update(bytes).digest("hex")
     );
     if (profile.hash !== hash) throw damaged();
-    return profile;
+    return { profile, byteLength: bytes.byteLength };
   } catch {
     throw damaged();
   }

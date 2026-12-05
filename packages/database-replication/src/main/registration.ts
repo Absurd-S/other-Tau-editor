@@ -149,7 +149,11 @@ export async function requestMainReplicaRegistrationObservation(
   let pairing: ReplicaPairing | undefined;
   if (input.initialization === "join") {
     pairing = readReplicaPairing(input.pairing);
-    if (pairing.schemaRevision !== SCHEMA_REVISION || pairing.profileHash !== profile.hash)
+    if (
+      pairing.schemaRevision > SCHEMA_REVISION ||
+      (pairing.profileHash !== profile.hash &&
+        (pairing.schemaRevision === SCHEMA_REVISION || !pairing.schemaHistory))
+    )
       throw new Error("REPLICA_PROFILE_CHANGED: 配对结构不匹配，原资料保留");
     if (!profile.tables.some(table => table.name === "library_identity")) throw migration();
   }
@@ -160,17 +164,26 @@ export async function requestMainReplicaRegistrationObservation(
   const library: ReplicaRegistrationLibrary = {
     sourceId,
     generation: observation.generation,
-    profileHash: profile.hash,
-    schemaRevision: SCHEMA_REVISION,
+    profileHash: pairing?.profileHash ?? profile.hash,
+    schemaRevision: pairing?.schemaRevision ?? SCHEMA_REVISION,
     hasReplicaMaterial: observation.hasReplicaMaterial,
   };
   const registration = await registrations.request(library, {
     providerId: input.providerId,
     initialization: input.initialization,
-    ...(pairing ? { epoch: pairing.epoch } : {}),
+    ...(pairing
+      ? {
+          epoch: pairing.epoch,
+          dataScope: pairing.dataScope,
+          schemaHistory: pairing.schemaHistory,
+        }
+      : {}),
   });
   check();
-  assertObservedMainReplicaRegistration(observation, registration);
+  assertObservedMainReplicaRegistration(observation, {
+    ...registration,
+    profileHash: profile.hash,
+  });
   return registration;
 }
 
@@ -238,7 +251,9 @@ export function assertMainReplicaRegistration(
       ...registration,
       profileHash:
         profileHash ??
-        readMainReplicaProfilePath(database, registration).steps.at(-1)?.profile ??
+        (mainReplicaState(database)
+          ? readMainReplicaProfilePath(database, registration).steps.at(-1)?.profile
+          : undefined) ??
         registration.profileHash,
     }
   );
@@ -332,8 +347,20 @@ export async function inspectMainReplicaRegistration(
     observeMainReplicaRegistration(database, generation),
     registrations,
     selectPolicies,
-    (registration, profile) =>
-      recoverMainReplicaProfilePath(database, registration, profile, SCHEMA_REVISION)
+    async (registration, profile) => {
+      if (
+        !mainReplicaMaterial(database) &&
+        registration.phase === "requested" &&
+        registration.initialization === "join"
+      )
+        return {
+          dataScope: registration.dataScope ?? {
+            schemaRevision: registration.schemaRevision,
+            profile: registration.profileHash,
+          },
+        };
+      return recoverMainReplicaProfilePath(database, registration, profile, SCHEMA_REVISION);
+    }
   );
   if (cookie !== database.pragma("schema_version", { simple: true })) throw migration();
   if (inspected)

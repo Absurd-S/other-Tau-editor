@@ -7,6 +7,7 @@ import {
   rememberMainReplicaProfileStep,
   recoverMainReplicaProfilePath,
   describeMainReplicaSchemaHistory,
+  initializeMainReplicaProfileHistory,
 } from "@tau/database-replication/main/profile-material";
 import { prepareLegacyTableResources } from "../content-runtime/table-input";
 import { prepareAssistantOrigin } from "../task-assistant/ownership";
@@ -216,11 +217,11 @@ async function upgradeDesktopReplicaRegistration(
     : await input.registrations.readGeneration(input.generation);
   if (!registration) return;
   const state = observation.state;
-  const path = readMainReplicaProfilePath(database, registration);
   if (!state) {
     input.assertCurrentSchema();
     return;
   }
+  const path = readMainReplicaProfilePath(database, registration);
   if (
     observation.sourceId !== registration.sourceId ||
     state.sourceId !== registration.sourceId ||
@@ -391,11 +392,22 @@ export async function restoreDesktopReplicaRegistration(input: {
     schemaRevision: inspected.library.schemaRevision,
     dataScope: inspected.dataScope,
     join: registration.initialization === "join",
+    joinOrigin: registration,
     policies: () => inspected.policies,
     resourceDirectory: input.resourceDirectory,
     storeOptions: {
       initialization: inspected.initialized ? "resume" : "create",
-      previousProfiles: inspected.previousProfiles,
+      resolvePreviousProfiles: async (database, profile, checkpoint) =>
+        checkpoint?.profileHistory
+          ? initializeMainReplicaProfileHistory(
+              database,
+              registration,
+              profile,
+              SCHEMA_REVISION,
+              checkpoint
+            )
+          : (await recoverMainReplicaProfilePath(database, registration, profile, SCHEMA_REVISION))
+              .previousProfiles,
       schemaHistory: async (database, profile) =>
         (await describeMainReplicaSchemaHistory(database, registration, profile, SCHEMA_REVISION))
           ?.bytes,

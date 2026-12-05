@@ -1,4 +1,5 @@
-import { canonicalJson } from "@tau/db-schema/replication";
+import { canonicalJson, readObject } from "@tau/db-schema/replication";
+import type { ReplicaDataScope } from "./transport";
 import { encodeUtf8 } from "./bytes";
 import { createHash, randomUUID } from "./crypto";
 
@@ -6,7 +7,11 @@ export interface ReplicaRegistrationScope {
   readonly sourceId: string;
   readonly generation: string;
 }
-export interface ReplicaRegistration extends ReplicaRegistrationScope {
+export interface ReplicaSchemaBinding {
+  readonly dataScope?: ReplicaDataScope;
+  readonly schemaHistory?: string;
+}
+export interface ReplicaRegistration extends ReplicaRegistrationScope, ReplicaSchemaBinding {
   readonly format: "tau-replica-registration";
   readonly version: 1;
   readonly epoch: string;
@@ -28,7 +33,7 @@ export interface ReplicaRegistrationLibrary extends ReplicaRegistrationScope {
   readonly schemaRevision: number;
   readonly hasReplicaMaterial: boolean;
 }
-export interface ReplicaPairing {
+export interface ReplicaPairing extends ReplicaSchemaBinding {
   readonly format: "tau-replica-pairing";
   readonly version: 1;
   readonly sourceId: string;
@@ -45,15 +50,17 @@ export function readReplicaPairing(value: string): ReplicaPairing {
       !data ||
       typeof data !== "object" ||
       Array.isArray(data) ||
-      Object.keys(data).length !== keys.length ||
-      Object.keys(data).some(key => !keys.includes(key)) ||
+      keys.some(key => !Object.hasOwn(data, key)) ||
+      Object.keys(data).some(key => ![...keys, "dataScope", "schemaHistory"].includes(key)) ||
       data.format !== "tau-replica-pairing" ||
       data.version !== 1 ||
       !identifier(data.sourceId) ||
       !identifier(data.epoch) ||
+      typeof data.profileHash !== "string" ||
       !/^[a-f0-9]{64}$/.test(data.profileHash) ||
       !Number.isSafeInteger(data.schemaRevision) ||
-      data.schemaRevision < 1
+      data.schemaRevision < 1 ||
+      !validSchemaBinding(data)
     )
       throw new Error("invalid pairing");
     return data;
@@ -61,7 +68,13 @@ export function readReplicaPairing(value: string): ReplicaPairing {
     throw new Error("REPLICA_PAIRING_INVALID: 配对资料无效或版本不兼容，原资料保留");
   }
 }
-export function replicaPairing(registration: ReplicaRegistration): string {
+export function replicaPairing(
+  registration: ReplicaRegistration,
+  current: Pick<
+    ReplicaPairing,
+    "profileHash" | "schemaRevision" | "dataScope" | "schemaHistory"
+  > = registration
+): string {
   if (registration.phase !== "active")
     throw new Error("REPLICA_PAIRING_NOT_READY: 来源基线尚未就绪");
   return canonicalJson(
@@ -71,8 +84,10 @@ export function replicaPairing(registration: ReplicaRegistration): string {
         version: 1,
         sourceId: registration.sourceId,
         epoch: registration.epoch,
-        profileHash: registration.profileHash,
-        schemaRevision: registration.schemaRevision,
+        profileHash: current.profileHash,
+        schemaRevision: current.schemaRevision,
+        ...(current.dataScope ? { dataScope: current.dataScope } : {}),
+        ...(current.schemaHistory ? { schemaHistory: current.schemaHistory } : {}),
       })
     )
   );
@@ -97,6 +112,34 @@ const identifier = (value: unknown): value is string =>
   value.length > 0 &&
   !value.includes("\0") &&
   encodeUtf8(value).length <= 256;
+function validSchemaBinding(
+  value: ReplicaSchemaBinding & { schemaRevision: number; profileHash: string }
+): boolean {
+  try {
+    if (value.dataScope === undefined) return value.schemaHistory === undefined;
+    const scope = readObject(value.dataScope);
+    return (
+      Object.keys(scope).length === 2 &&
+      Number.isSafeInteger(scope.schemaRevision) &&
+      Number(scope.schemaRevision) > 0 &&
+      Number(scope.schemaRevision) <= value.schemaRevision &&
+      typeof scope.profile === "string" &&
+      /^[a-f0-9]{64}$/.test(scope.profile) &&
+      (scope.schemaRevision !== value.schemaRevision || scope.profile === value.profileHash) &&
+      (scope.profile === value.profileHash || value.schemaHistory !== undefined) &&
+      (value.schemaHistory === undefined ||
+        (typeof value.schemaHistory === "string" && /^[a-f0-9]{64}$/.test(value.schemaHistory)))
+    );
+  } catch {
+    return false;
+  }
+}
+function sameSchemaBinding(left: ReplicaSchemaBinding, right: ReplicaSchemaBinding): boolean {
+  return (
+    canonicalJson(left.dataScope ?? null) === canonicalJson(right.dataScope ?? null) &&
+    left.schemaHistory === right.schemaHistory
+  );
+}
 const migration = () =>
   new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 登记身份或结构不匹配，原登记和队列保留");
 
@@ -144,8 +187,8 @@ export function readReplicaRegistration(
       !data ||
       typeof data !== "object" ||
       Array.isArray(data) ||
-      Object.keys(data).length !== fields.length ||
-      Object.keys(data).some(key => !fields.includes(key)) ||
+      fields.some(key => !Object.hasOwn(data, key)) ||
+      Object.keys(data).some(key => ![...fields, "dataScope", "schemaHistory"].includes(key)) ||
       data.format !== "tau-replica-registration" ||
       data.version !== 1 ||
       ![
@@ -157,9 +200,11 @@ export function readReplicaRegistration(
         data.intentId,
       ].every(identifier) ||
       data.actor.includes("#") ||
+      typeof data.profileHash !== "string" ||
       !/^[a-f0-9]{64}$/.test(data.profileHash) ||
       !Number.isSafeInteger(data.schemaRevision) ||
       data.schemaRevision < 1 ||
+      !validSchemaBinding(data) ||
       !["create", "join"].includes(data.initialization) ||
       !["requested", "active"].includes(data.phase) ||
       typeof data.enabled !== "boolean"
@@ -222,6 +267,8 @@ export class ReplicaRegistrations {
       readonly providerId: string;
       readonly initialization: "create" | "join";
       readonly epoch?: string;
+      readonly dataScope?: ReplicaDataScope;
+      readonly schemaHistory?: string;
     }
   ): Promise<ReplicaRegistration> {
     const key = replicaRegistrationKey(library);
@@ -239,7 +286,8 @@ export class ReplicaRegistrations {
         if (
           existing.providerId !== input.providerId ||
           existing.initialization !== input.initialization ||
-          (input.epoch !== undefined && existing.epoch !== input.epoch)
+          (input.epoch !== undefined && existing.epoch !== input.epoch) ||
+          !sameSchemaBinding(existing, input)
         )
           throw new Error("REPLICA_REGISTRATION_CONFLICT: 已有另一份登记，原绑定和队列保留");
         await this.remember(existing);
@@ -257,6 +305,8 @@ export class ReplicaRegistrations {
           epoch: input.epoch ?? randomUUID(),
           profileHash: library.profileHash,
           schemaRevision: library.schemaRevision,
+          ...(input.dataScope ? { dataScope: input.dataScope } : {}),
+          ...(input.schemaHistory ? { schemaHistory: input.schemaHistory } : {}),
           providerId: input.providerId,
           initialization: input.initialization,
           phase: "requested",
@@ -280,6 +330,7 @@ export class ReplicaRegistrations {
       const raw = await this.port.read(key);
       if (raw === undefined) throw migration();
       const current = readReplicaRegistration(raw, expected);
+      if (!sameSchemaBinding(current, expected)) throw migration();
       for (const field of fields.filter(field => !["phase", "enabled", "intentId"].includes(field)))
         if (Reflect.get(current, field) !== Reflect.get(expected, field)) throw migration();
       if (expected.phase === "active" && current.phase !== "active") throw migration();
@@ -321,7 +372,8 @@ export async function requireCurrentReplicaRegistration(
     saved.profileHash !== expected.profileHash ||
     saved.schemaRevision !== expected.schemaRevision ||
     saved.providerId !== expected.providerId ||
-    saved.initialization !== expected.initialization
+    saved.initialization !== expected.initialization ||
+    !sameSchemaBinding(saved, expected)
   )
     throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 本机登记已变化，原材料保留");
   return saved;
