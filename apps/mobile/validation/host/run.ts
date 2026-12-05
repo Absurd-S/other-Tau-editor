@@ -70,6 +70,50 @@ export async function validateMobileHost(
     )
       throw new Error("原生中心与插件运行时的平台或版本不一致");
     checks.push("原生中心选版与插件运行时共用平台和客户端版本");
+    if (__TAU_PLUGIN_VALIDATION_SUITE__ === "replication-guard") {
+      const { captureContentWriteContext, assertContentWriteContext } =
+        await import("@/services/content-write-context");
+      const { observeMobileReplicaRegistration, requestMobileReplicaRegistration } =
+        await import("@/services/replica-registration");
+      const context = await captureContentWriteContext(database);
+      const input = { context, check: () => assertContentWriteContext(context) };
+      const before = await observeMobileReplicaRegistration(input);
+      let refused = false;
+      try {
+        await requestMobileReplicaRegistration({
+          ...input,
+          enrollment: { initialization: "create", providerId: "validation.unavailable" },
+        });
+      } catch (error) {
+        if (!(error instanceof Error) || error.name !== "MainReplicationNotReady") throw error;
+        refused = true;
+      }
+      if (!refused) throw new Error("未完成的全库验收没有阻止正式登记");
+      const after = await observeMobileReplicaRegistration(input);
+      if (JSON.stringify(before) !== JSON.stringify(after))
+        throw new Error("拒绝登记改变了原资料库的复制材料");
+      checks.push("实际原生登记观察与正式总门禁拒绝，原复制材料保全");
+      const marker = "原生普通应用正文持久性验收";
+      const saved = localStorage.getItem("tau-replica-validation-card");
+      const id = saved
+        ? Number(saved)
+        : (
+            await createQuickCard({
+              content: mobileMarkdown.importFromMarkdown(marker),
+              count: marker.length,
+            })
+          ).id;
+      const card = await getCardDetail(id);
+      if (!JSON.stringify(card.content).includes(marker)) throw new Error("原生卡片正文未保全");
+      navigator.push("contentDetail", { cardId: id });
+      await until(() => document.body.textContent?.includes(marker));
+      checks.push(
+        saved ? "独立进程重开保留正文与普通页面" : "实际快速收集、原生SQLite与普通正文页面"
+      );
+      localStorage.setItem("tau-replica-validation-card", String(id));
+      await report("passed");
+      return;
+    }
     if (__TAU_PLUGIN_VALIDATION_SOURCE_URL__) {
       const response = await fetch(__TAU_PLUGIN_VALIDATION_SOURCE_URL__);
       if (!response.ok) throw new Error(`读取验证包清单失败：${response.status}`);

@@ -2976,3 +2976,13 @@ master新增的来源去重原先读取data.sourceQuizItemId。同一真实业�
 独立只读核验mobile-resource-browser/fcce1f32-e072-4651-8f24-27c45ca3ebde：三份库各46条逻辑事实、28个事件／32次变更一致，14条未变基线事实没有再发布。逐份解码3份Yjs并核对当前正文、拥有者和ref_count；按文档身份独立回查6条已接受创建活动及其卡片／正文目标，提交失败没有留下额外活动。发布准备组与原生捕获批次均排空，完整性／外键通过。原生及桌面各26份文件、176568517字节逐块长度／SHA256及整份原字节一致，4份冻结真实输入摘要保持。这里的历史是实际创建活动；3份正文都未进行用户编辑，历史版本为0，不把它算作编辑历史回放新增证据。
 
 证据为mobile-controlled-unopened-content-browser.log、mobile-controlled-closed-content-native.log、mobile-unopened-content-services.log及上述目录的summary.json、native.log、independent-unopened-bodies-resources.json。schema47、148表／154索引、pending4和关闭的总门禁保持；真实全库、普通移动完整AppShell／WebView、平台真机及当前原生安装包继续作为全局缺口。
+
+## 当前结构的原生交付与移动普通入口保全
+
+当前生产代码快照9f51df79a／schema47已重新完成Android0.9.3（9003）正式APK和iOS0.9.3（7）App Store分发IPA。Android独立检查应用身份、正式证书、实际DEX中的JNI保留方法、arm64单架构及ZIP／ELF的16KiB对齐；APK为55630896字节，SHA256为b85ed853b13b0276a83aa3b51ff7a10ba1457b891ee01cb70f0744db9e4d7bd5。iOS独立检查严格签名、团队／应用身份、非开发分发描述文件、arm64及IOS设备平台；IPA为23343025字节，SHA256为2838a4f551172ca599b2f35ce2fa105bb9a889a618892765033eaa91a75eb643。没有安装真机、上传或发布；Android标准入口同时运行schema准备与Rust检查；Mac两架构当前签名应用的全部原生运行探针亦已通过，常规公证及安装包生成尚在执行。桌面四入口在本批生产编译后通过，实际用户应用仍占用24678，未关闭该实例。
+
+复用现有plugin-validation的原生普通AppShell驱动，增加replication-guard套件；生产构建不加载该驱动。专用新建iOS模拟器及com.txiong.tau-replica-acceptance应用使用授权schema24样本的SQLite一致性备份和资源／会话副本，不复制用户设置凭据。真实WKWebView、普通AppShell、原生SQLite及正式登记函数确认：旧库启动升级至47，未完成门禁拒绝前后复制材料不变；实际快速收集保存正文并经普通正文页面读取；结束专用进程后独立启动保留同一卡片和正文。该构建为专用debug验收应用，不能称作正式IPA已安装或正向同步已通过。一次SDK缓存工具空等按既有方式停止本次子进程并在生成工程禁用该缓存后重试；生产工程标识已恢复，验收进程及专用模拟器已停止，隔离资料保留。
+
+进程重开后对目标做SQLite一致性备份，再以只读SQL及冻结文件摘要独立核验：116张原表共622094条原始记录保留；结构元数据按47更新，42条漫步日牌仅JSON键序变化，条目／引用／原因／游标和时间均同原值；原内容ID序列只为实际新增的1份正文递增。原220份历史的全部字段、前序／目标引用及7156798字节编码载荷逐项相等；目标另有本次原生正文操作的2份新历史，尚未据此宣称完整历史回放验收。样本内359份资源及508份会话材料共867文件／1304830385字节与冻结原件及目标逐文件核对，原库摘要保持；完整性为ok、外键无违规。普通真实全库正向同步、多端混合业务、全操作历史回放、真实旧复制队列样本与真机验证仍未完成，pending4与总门禁保持。
+
+证据在忽略目录output/replica-business/schema47-appshell（两次原生报告、独立记录／历史／文件审计、隔离材料与构建日志）、schema47-android和schema47-ios（正式包及独立核验），以及schema47-native-*日志。原未归属／缺失材料仍按统一台账保全，不删除或填空换绿。
