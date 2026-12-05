@@ -3106,3 +3106,11 @@ iOS IPA为23363768字节，SHA-256 525d3845863c7fb126e903f69fa48bbb26c3e5e9a357f
 再次普通冷启动两端，实际图片／视频与附件回读复验通过；81个服务对象名称／摘要不变，PUT增量0。停机后的第二份一致性副本确认事实、事件、正文状态、全部历史与资源持有、5份原字节均无变化。证据为output/replica-business/physical-ios的media/result.json、media/offline-verification.json、media/independent-image-compression.json、media/independent-zip.json、media/cold-verification.json、media/cold-independent.json、independent-media-final.json和independent-media-cold.json，以及原始失败、现有契约日志与停机副本。
 
 本轮关闭图片／视频／普通文件的上述iPhone场景，不代替全部编码、系统文件选择与音频路由中断、完整移动共享输入或Android真机，也不代替真实全库与未提供旧队列。pending4、统一旧材料缺口及正式总门禁保持；下一项刷新本轮修复后的两端生产包、本机快速Mac包和包内四入口，再汇总剩余外部条件。
+
+## 媒体验收修复的三端交付快照
+
+代码56052ddbb包含已合入的master 4babfe2f0及真机媒体修复。Android正式arm64 APK耗时141.85秒，55896952字节，SHA-256 0638a6be436006599ae233233f3a30b5c8558a03c8141da86d7360ec08a98681；原证书、9003／0.9.3、包名与JNI、DEX及ZIP／ELF的16KB对齐通过。iOS正式设备IPA耗时173.94秒，23443743字节，SHA-256 462a0025497b7493c6374bed6c24004090f131adc6b5941a0aed0b7dc4a22ed3；原Apple Distribution及App Store描述文件、非调试执行权、设备arm64、图标和严格签名通过。两份冻结生产前端分别504／489份JS及各1份WASM，没有本轮验收驱动。
+
+Mac日常快速包86.17秒完成，0.73.0／arm64／ad-hoc，未走Developer ID、公证、DMG／ZIP和更新清单。源码四入口、随包原生运行时及ASAR四入口均通过；ASAR SHA-256为9de44519ad4f97d32d0119722c40cfe1c0d98995b50a1fd8e7721ff0f7e163dc。三个产物未安装到用户正式应用、未上传。证据与可安装文件在output/replica-business/final-56052ddbb；额外普通桌面整机入口仍被24678监听占用，保留运行实例。
+
+交付后复核本地master发现又新增六项提交，固定b0bb326db；内容涉及PDF元信息及移动迁移、日程周期／例外／笔记关联、提醒投递、附件大小与交互及微信读书插件。SQL新增5表、PDF新增8字段，不能把这一轮仅称为界面漂移或继续按“只剩外部资料”收尾。当前已验证快照原样保留，下一项合入该固定版本，完成新增声明、旧规则升级与实际生产者核验，再决定哪些构建／压力需要更新；不为旧PDF已删除日志扩建归档体系。
