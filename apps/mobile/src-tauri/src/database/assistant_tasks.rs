@@ -190,6 +190,7 @@ pub(crate) fn original_date(
     recurrence_id: i64,
     date: i64,
     zone: super::calendar_time::CalendarTimeZone,
+    holidays: &super::calendar_holidays::HolidayDays,
 ) -> Result<i64, String> {
     let id = tx
         .query_row(
@@ -199,23 +200,17 @@ pub(crate) fn original_date(
         )
         .map_err(|e| e.to_string())?;
     let day = zone.day(date);
-    let candidates = super::todo_calendar_sync::assistant_occurrences(
-        tx,
-        id,
-        day,
-        day,
-        zone,
-        &super::calendar_holidays::HolidayDays::new(),
+    let metadata = recurrence_state(tx, id)?;
+    let candidates = super::todo_calendar_sync::scheduled_occurrences(
+        tx, id, &metadata, day, day, zone, holidays,
     )?;
-    if let Some(candidates) = candidates {
-        if candidates.len() > 1 {
-            return Err("OCCURRENCE_AMBIGUOUS: 当天有多个实例，请在助理中明确原始日期".into());
-        }
-        if let Some((original, _)) = candidates.first_key_value() {
-            return Ok(zone.day_start(*original));
-        }
+    if candidates.len() > 1 {
+        return Err("OCCURRENCE_AMBIGUOUS: 当天有多个实例，请在助理中明确原始日期".into());
     }
-    Ok(date)
+    candidates
+        .first_key_value()
+        .map(|(original, _)| zone.day_start(*original))
+        .ok_or_else(|| "TODO_RECURRENCE_INVALID: 该日期没有有效周期实例".into())
 }
 
 pub(crate) fn stop_rule(
