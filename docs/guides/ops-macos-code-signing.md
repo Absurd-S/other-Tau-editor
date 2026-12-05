@@ -40,7 +40,7 @@ xcrun stapler validate "apps/desktop/release/mac-arm64/Tau.app"
 
 ### Apple 芯片本机打包
 
-在 Apple 芯片 Mac 上，用原生 arm64 版 Node.js 在仓库根执行 `pnpm build:mac:arm`。只生成 arm64 的 DMG 和 ZIP，产物位于 `apps/desktop/release/local-mac-arm/`。本机打包默认跳过 Apple 公证，签名沿用本机 electron-builder 配置，构建完成后验证 arm64 原生运行时。
+在 Apple 芯片 Mac 上，用原生 arm64 版 Node.js 在仓库根执行 `pnpm build:mac:arm`。本地测试只生成 `apps/desktop/release/local-mac-arm/mac-arm64/Tau.app`，使用 ad-hoc 临时签名，不需要正式证书或公证凭据，不生成 DMG、ZIP 和更新清单。类型检查、生产编译、启动检查和 arm64 原生运行时验证仍会执行；正式发行使用上面的双架构入口。
 
 ## 发布到客户端更新服务器
 

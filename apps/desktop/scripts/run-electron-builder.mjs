@@ -153,13 +153,14 @@ const restoreHostNativeModules = () => {
 
 const builderArgs = process.argv.slice(2);
 if (macArmBuild) {
-  // 显式指定格式及架构，覆盖配置里的双架构目标。
+  // 本机验证只生成临时签名目录包，省去发行压缩和公证。
+  env.CSC_IDENTITY_AUTO_DISCOVERY = "false";
   builderArgs.push(
     "--mac",
-    "dmg",
-    "zip",
+    "dir",
     "--arm64",
     `-c.directories.output=${macArmBuild.outputDir}`,
+    "-c.mac.identity=-",
     "-c.mac.notarize=false",
     "--publish",
     "never"
