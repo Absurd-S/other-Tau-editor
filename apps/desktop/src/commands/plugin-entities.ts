@@ -83,9 +83,10 @@ export const deletePluginEntity = (
   databaseName: string,
   pluginId: string,
   id: number,
-  expectedRevision: string
+  expectedRevision: string,
+  storage?: Record<string, PluginStorageDeclaration>
 ): Promise<void> =>
-  invoke("plugin-entities:delete", { databaseName, pluginId, id, expectedRevision });
+  invoke("plugin-entities:delete", { databaseName, pluginId, id, expectedRevision, storage });
 
 /** 一批插件内容所属的插件与类型（各处按声明的外观显示） */
 export const pluginEntityOwners = (

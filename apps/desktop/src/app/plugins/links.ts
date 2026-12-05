@@ -22,17 +22,25 @@ export function createDesktopLinks(databaseName: string): LinksAdapter {
       { databaseName, signal: context.signal }
     );
   return {
-    add: (context, { from, ...link }, readable) =>
+    add: (context, { from, ...link }, readable, storage) =>
       bound(context).addPluginLink(
         databaseName,
         context.pluginId,
         { ...link, from: entityId(from) },
-        readable
+        readable,
+        storage
       ),
     list: (context, from, role) =>
       bound(context).listPluginLinks(databaseName, context.pluginId, entityId(from), role),
-    remove: (context, id) => bound(context).removePluginLink(databaseName, context.pluginId, id),
-    reorder: (context, from, ids) =>
-      bound(context).reorderPluginLinks(databaseName, context.pluginId, entityId(from), ids),
+    remove: (context, id, storage) =>
+      bound(context).removePluginLink(databaseName, context.pluginId, id, storage),
+    reorder: (context, from, ids, storage) =>
+      bound(context).reorderPluginLinks(
+        databaseName,
+        context.pluginId,
+        entityId(from),
+        ids,
+        storage
+      ),
   };
 }

@@ -3160,3 +3160,11 @@ walk_visits、walk_daily_decks已销项，pending 2→0。SQL相邻声明选择�
 Node与移动WASM的6项迁移契约通过，覆盖真实deferred-FK COMMIT失败、取消后原件与留底一起回滚、重试、无状态变化的重复零写、分块和完整检查点／元数据恢复、错误身份与待处理输入拒绝。原生完整153表首次基线再加入“主行缺失但正文／既有空历史核验回执完整”的源材料，故障安装保留原件、重试成功，恢复正文与状态原字节一致；发布门禁仍验证原来源回执。证据为output/replica-business/stage1-content-header-contract.log及stage1-content-header-native.log。
 
 93MB授权源的新隔离备份按接入后的共用入口再次通过独立原行／弱引用SQL对账、外键及重复零写验证，原源SHA未变；这份源没有缺主行的可恢复候选，恢复正向证据来自构造场景。普通移动对“仅分块、尚未完成格式／历史准备”的缺主行来源，仍须核验恢复与原生正文准备的先后装配；无出生来源也仍是本阶段缺口，不以恢复部分样本代替完整准备。缺原件只读兼容、旧插件边界与真实全库首次基线继续推进。
+
+## 旧插件通用预检与写入边界
+
+同源SQL仅按storage_contract统计缺声明的plugin_id及实体／记录／删除快照条数，登记观察和只读查询可读取摘要，不含私有载荷。SDK自动把registerKind／registerCollection声明传给删除、关联和事务，与现有创建／更新管道汇合；两端后端按持久replica_state在实际写入事务核验，旧运行时缺声明返回稳定错误码及更新提示。未启用库的旧行为保留，声明资料读取、跨端恢复不依赖本机安装列表；无插件ID或业务字段分支。
+
+桌面25项后端契约通过，覆盖旧库继续写、已启用库拒绝无声明创建／修改／删除／关联、混合事务全量回滚、合法声明正常写及无隐私只读预检；SDK54项通过。跨端业务6项通过，含编号碰撞、离线异字段融合、重复投递、正文引用及手动恢复，另1项原生环境门控未在本轮JS套件执行。证据为output/replica-business/stage1-plugin-boundary-contract.log、stage1-plugin-boundary-sdk-contract.log及stage1-plugin-boundary-business.log。共用／SDK／桌面／移动类型、数据库边界与文档检查通过；原生fmt／clippy及完整契约套件通过，结果见stage1-plugin-boundary-native-all.log。
+
+本批不代表完整插件准备结束：未声明资料明确留本机只读、启用后插件migrate的原行保全与捕获接线、普通预检界面仍待下一工作单元。阶段1继续进行，门禁关闭，阶段2—5未开始。

@@ -824,6 +824,7 @@ it("声明资料在同号碰撞、离线整值竞争和重复投递后保留正�
   PluginLinkTable.add(leftDb, {
     ...scope,
     id: "reply-source",
+    storage: { reply: readPluginStorageDeclaration(kinds.get("reply")) },
     from: answer.id,
     to: { kind: "plugin-entity", id: String(question.id) },
     role: "source",
@@ -851,6 +852,7 @@ it("声明资料在同号碰撞、离线整值竞争和重复投递后保留正�
   PluginLinkTable.add(leftDb, {
     ...scope,
     id: "link-a",
+    storage: { note: readPluginStorageDeclaration(kinds.get("note")) },
     from: question.id,
     to: { kind: "plugin-entity", id: String(answer.id) },
     role: "reply",
@@ -937,6 +939,7 @@ it("声明资料在同号碰撞、离线整值竞争和重复投递后保留正�
       ...scope,
       id: answer.id,
       expectedRevision: ownUpdate.revision,
+      storage: { reply: readPluginStorageDeclaration(kinds.get("reply")) },
     })
   ).toThrow("PLUGIN_CONFLICT:");
   for (const db of [leftDb, rightDb]) {
@@ -967,6 +970,7 @@ it("声明资料在同号碰撞、离线整值竞争和重复投递后保留正�
     ...scope,
     id: deleting.id,
     expectedRevision: deleting.revision,
+    storage: { reply: readPluginStorageDeclaration(kinds.get("reply")) },
   });
   left.reconcile();
   await exchange(left, right, true);

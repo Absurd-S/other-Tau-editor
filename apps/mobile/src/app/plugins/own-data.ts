@@ -119,12 +119,16 @@ export function createMobileOwnData(
     if (write) changed();
     return result;
   };
-  const prepareValue = <T>(
+  const prepareValue = async <T>(
     context: PluginContext,
     value: T,
     storage: PluginStorageDeclaration | undefined
-  ) =>
-    preparePluginStorageValue(value, storage, async reference => {
+  ) => {
+    if (storage === undefined) {
+      await ready(context);
+      await raw(context, "plugin_own_read", { method: "storage.assert" });
+    }
+    return preparePluginStorageValue(value, storage, async reference => {
       check(context);
       const result = await invoke<string>("plugin_library_resource", {
         database,
@@ -135,6 +139,7 @@ export function createMobileOwnData(
       check(context);
       return result;
     });
+  };
   const storageValues: PluginStorageValuesAdapter = {
     async pending(context, scope, version) {
       await ready(context);
@@ -170,9 +175,9 @@ export function createMobileOwnData(
   const reserve = (context: PluginContext) => call<string>(context, { method: "reserve" }, true);
   const entities: EntitiesAdapter & Required<Pick<EntitiesAdapter, "registerKind">> = {
     async create(context, input, indexes) {
+      const meta = await prepareValue(context, input.meta, input.storage);
       const id = await reserve(context);
       const content = await data.prepareContent(context, input.content);
-      const meta = await prepareValue(context, input.meta, input.storage);
       return call(
         context,
         {
@@ -224,8 +229,8 @@ export function createMobileOwnData(
         true
       );
     },
-    delete: async (context, id, expectedRevision) => {
-      await call(context, { method: "entity.delete", id, expectedRevision }, true);
+    delete: async (context, id, expectedRevision, storage) => {
+      await call(context, { method: "entity.delete", id, expectedRevision, storage }, true);
     },
     registerKind(context, definition) {
       check(context);
@@ -286,28 +291,32 @@ export function createMobileOwnData(
         true
       );
     },
-    delete: async (context, collection, id, expectedRevision) => {
-      await call(context, { method: "record.delete", collection, id, expectedRevision }, true);
+    delete: async (context, collection, id, expectedRevision, storage) => {
+      await call(
+        context,
+        { method: "record.delete", collection, id, expectedRevision, storage },
+        true
+      );
     },
   };
   const links: LinksAdapter = {
-    async add(context, link, readable) {
+    async add(context, link, readable, storage) {
       await settled(context);
       const allowed = readable && (await canRead(context, link.to.kind));
       const result = await raw<Awaited<ReturnType<LinksAdapter["add"]>>>(
         context,
         "plugin_own_write",
-        { method: "link.add", ...link, readable: allowed }
+        { method: "link.add", ...link, readable: allowed, storage }
       );
       changed();
       return result;
     },
     list: (context, from, role) => call(context, { method: "link.list", from, role }),
-    remove: async (context, id) => {
-      await call(context, { method: "link.remove", id }, true);
+    remove: async (context, id, storage) => {
+      await call(context, { method: "link.remove", id, storage }, true);
     },
-    reorder: async (context, from, ids) => {
-      await call(context, { method: "link.reorder", from, ids }, true);
+    reorder: async (context, from, ids, storage) => {
+      await call(context, { method: "link.reorder", from, ids, storage }, true);
     },
   };
   const transaction: TransactionAdapter = {
@@ -321,8 +330,8 @@ export function createMobileOwnData(
       for (const op of ops) {
         check(context);
         if (op.op === "entity.create") {
-          const content = await data.prepareContent(context, op.input.content);
           const meta = await prepareValue(context, op.input.meta, op.input.storage);
+          const content = await data.prepareContent(context, op.input.content);
           prepared.push({
             ...op,
             input: {

@@ -3,6 +3,49 @@ use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension, 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+pub(super) fn declaration_required(conn: &Connection) -> Result<bool, String> {
+    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state')", [], |row| row.get(0)).map_err(|e|e.to_string())?;
+    if !exists {
+        return Ok(false);
+    }
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {
+        row.get(0)
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub(super) fn assert_declaration(
+    conn: &Connection,
+    incoming: Option<&Value>,
+) -> Result<(), String> {
+    if incoming.is_none_or(Value::is_null) && declaration_required(conn)? {
+        return Err("PLUGIN_STORAGE_DECLARATION_REQUIRED: 此资料库已启用自动同步，请在插件页更新或启用插件完成存储声明迁移；当前旧版本只可读取".into());
+    }
+    Ok(())
+}
+
+pub(super) fn assert_mutation(
+    conn: &Connection,
+    current: Option<&str>,
+    incoming: Option<&Value>,
+) -> Result<(), String> {
+    assert_declaration(conn, incoming)?;
+    if declaration_required(conn)? {
+        assert_version(current, incoming)?;
+    }
+    Ok(())
+}
+
+pub(super) fn readiness(conn: &Connection) -> Result<Value, String> {
+    let mut statement = conn
+        .prepare(include_str!(
+            "../../../../../packages/db-schema/src/plugin-storage-readiness.sql"
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows=statement.query_map([], |row| Ok(json!({"pluginId":row.get::<_,String>(0)?,"entities":row.get::<_,i64>(1)?,"records":row.get::<_,i64>(2)?,"operations":row.get::<_,i64>(3)?,"total":row.get::<_,i64>(4)?}))).map_err(|e|e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|"PLUGIN_STORAGE_READINESS_INVALID: 插件存储预检材料无效，原数据保留".to_string())?;
+    Ok(json!({"declarationRequired": declaration_required(conn)?,"undeclared":rows}))
+}
+
 pub(super) fn revision(fields: &[&str]) -> String {
     let mut hash = Sha256::new();
     for field in fields {
@@ -370,6 +413,61 @@ pub(super) fn commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undeclared_runtime_is_writable_before_enrollment_and_readonly_after_enrollment() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::migrator::ensure_main_schema(&conn).unwrap();
+        let request = json!({"method":"record.insert","id":"old","collection":"any","data":{"private":"local"}});
+        {
+            let tx = conn.transaction().unwrap();
+            super::super::plugin_records::write(&tx, "legacy.alpha", &request).unwrap();
+            tx.commit().unwrap();
+        }
+        let before = conn
+            .query_row(
+                "SELECT data FROM plugin_records WHERE id='old'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        assert_eq!(
+            readiness(&conn).unwrap(),
+            json!({"declarationRequired":false,"undeclared":[{"pluginId":"legacy.alpha","entities":0,"records":1,"operations":0,"total":1}]})
+        );
+        conn.execute_batch("INSERT INTO replica_state VALUES('main','source','epoch','profile','actor',0,0,0,x'00',x'00')").unwrap();
+        for request in [
+            json!({"method":"record.insert","id":"new","collection":"any","data":{}}),
+            json!({"method":"record.update","id":"old","collection":"any","data":{}}),
+            json!({"method":"record.delete","id":"old","collection":"any"}),
+        ] {
+            let tx = conn.transaction().unwrap();
+            assert!(
+                super::super::plugin_records::write(&tx, "legacy.alpha", &request)
+                    .unwrap_err()
+                    .contains("PLUGIN_STORAGE_DECLARATION_REQUIRED")
+            );
+        }
+        assert_eq!(
+            conn.query_row(
+                "SELECT data FROM plugin_records WHERE id='old'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            before
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM plugin_records", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let tx = conn.transaction().unwrap();
+        super::super::plugin_records::write(&tx,"legacy.alpha",&json!({"method":"record.insert","id":"declared","collection":"any","storage":{"version":1},"data":{}})).unwrap();
+        super::super::plugin_records::write(&tx,"legacy.alpha",&json!({"method":"record.delete","id":"declared","collection":"any","storage":{"version":1}})).unwrap();
+        tx.commit().unwrap();
+    }
 
     #[test]
     fn plugin_declaration_schema_upgrade_keeps_raw_values_and_unconfirmed_input() {

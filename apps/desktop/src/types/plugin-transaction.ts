@@ -14,7 +14,12 @@ export type PluginTransactionCommitOp =
       indexes: Record<string, PluginIndexes>;
       storage?: Record<string, PluginStorageDeclaration>;
     }
-  | { op: "entity.delete"; id: number; expectedRevision?: string }
+  | {
+      op: "entity.delete";
+      id: number;
+      expectedRevision?: string;
+      storage?: Record<string, PluginStorageDeclaration>;
+    }
   | {
       op: "record.insert";
       collection: string;
@@ -32,7 +37,13 @@ export type PluginTransactionCommitOp =
       expectedRevision?: string;
       indexes: PluginIndexes;
     }
-  | { op: "record.delete"; collection: string; id: string; expectedRevision?: string }
+  | {
+      op: "record.delete";
+      collection: string;
+      id: string;
+      expectedRevision?: string;
+      storage?: PluginStorageDeclaration;
+    }
   | {
       op: "link.add";
       id: string;
@@ -41,6 +52,12 @@ export type PluginTransactionCommitOp =
       role: string;
       data: Record<string, unknown>;
       readable: boolean;
+      storage?: Record<string, PluginStorageDeclaration>;
     }
-  | { op: "link.remove"; id: string }
-  | { op: "link.reorder"; from: number; ids: string[] };
+  | { op: "link.remove"; id: string; storage?: Record<string, PluginStorageDeclaration> }
+  | {
+      op: "link.reorder";
+      from: number;
+      ids: string[];
+      storage?: Record<string, PluginStorageDeclaration>;
+    };

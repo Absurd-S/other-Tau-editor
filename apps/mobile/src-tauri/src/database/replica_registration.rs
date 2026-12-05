@@ -75,6 +75,7 @@ pub struct RegistrationObservation {
     capture: Option<super::capture::CaptureConfiguration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile_path: Option<String>,
+    plugin_storage: Value,
 }
 
 fn quoted(name: &str) -> String {
@@ -290,6 +291,7 @@ pub(crate) fn observe(
         state,
         capture,
         profile_path,
+        plugin_storage: super::plugin_storage::readiness(&tx)?,
     })
 }
 

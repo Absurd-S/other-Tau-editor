@@ -101,6 +101,7 @@ export default class PluginTransactionTable {
           ...scope,
           id: op.id,
           expectedRevision: op.expectedRevision,
+          storage: op.storage,
         });
         return;
       case "record.insert":
@@ -117,10 +118,10 @@ export default class PluginTransactionTable {
         PluginLinkTable.add(db, { ...scope, ...op });
         return;
       case "link.remove":
-        PluginLinkTable.remove(db, { ...scope, id: op.id });
+        PluginLinkTable.remove(db, { ...scope, id: op.id, storage: op.storage });
         return;
       case "link.reorder":
-        PluginLinkTable.reorder(db, { ...scope, from: op.from, ids: op.ids });
+        PluginLinkTable.reorder(db, { ...scope, from: op.from, ids: op.ids, storage: op.storage });
         return;
       default:
         throw new Error("未知的写入");

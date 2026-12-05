@@ -203,6 +203,7 @@ pub(super) fn write(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Resu
     let id = id(request)?;
     match request["method"].as_str() {
         Some("record.insert") => {
+            super::plugin_storage::assert_declaration(tx, request.get("storage"))?;
             let indexes = read_indexes(request.get("indexes"), &["createdAt", "updatedAt"])?;
             let data = serialize_object(&request["data"], &indexes, 64 * 1024)?;
             let exists: bool = tx
@@ -236,6 +237,7 @@ pub(super) fn write(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Resu
                     |row| row.get(0),
                 )
                 .map_err(|error| error.to_string())?;
+            super::plugin_storage::assert_declaration(tx, request.get("storage"))?;
             super::plugin_storage::assert_version(stored.as_deref(), request.get("storage"))?;
             let storage = request
                 .get("storage")
@@ -252,6 +254,14 @@ pub(super) fn write(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Resu
         }
         Some("record.delete") => {
             let current = get(tx, plugin, collection, id)?.ok_or("记录不存在")?;
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT storage_contract FROM plugin_records WHERE id=?1 AND plugin_id=?2",
+                    params![id, plugin],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            super::plugin_storage::assert_mutation(tx, stored.as_deref(), request.get("storage"))?;
             revision(&current, request)?;
             tx.execute(
                 "DELETE FROM plugin_records WHERE id=?1 AND plugin_id=?2 AND collection=?3",

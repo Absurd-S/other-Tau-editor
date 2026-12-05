@@ -6,6 +6,8 @@ import { writeAsPlugin } from "../domain-event-origin";
 import { accessPluginRef } from "./plugin-refs";
 import { adoptPluginData } from "./plugin-records";
 import { LINK_COLUMNS as COLUMNS, type LinkRow } from "./plugin-link-rows";
+import type { PluginStorageDeclaration } from "@tau/db-schema/plugin-storage";
+import { assertPluginStorageMutation } from "@tau/database-replication/main/plugin-storage-values";
 
 /** 一个来源最多的关联数 */
 const MAX_LINKS = 1000;
@@ -53,9 +55,10 @@ export default class PluginLinkTable {
 
   private static assertOwnEntity(db: Database.Database, pluginId: string, from: number) {
     const owned = db
-      .prepare("SELECT 1 FROM plugin_entities WHERE id = ? AND plugin_id = ?")
-      .get(from, pluginId);
+      .prepare("SELECT kind,storage_contract FROM plugin_entities WHERE id = ? AND plugin_id = ?")
+      .get(from, pluginId) as { kind: string; storage_contract: string | null } | undefined;
     if (!owned) throw new Error("内容不存在");
+    return owned;
   }
 
   static add(
@@ -67,6 +70,7 @@ export default class PluginLinkTable {
       role: string;
       data: Record<string, unknown>;
       readable: boolean;
+      storage?: Record<string, PluginStorageDeclaration>;
     }
   ): PluginLink {
     this.assertScope(db, request);
@@ -77,7 +81,8 @@ export default class PluginLinkTable {
     if (data.length > MAX_DATA) throw new Error("data 超过 4 KB");
     return writeAsPlugin(request.pluginId, () =>
       db.transaction(() => {
-        this.assertOwnEntity(db, request.pluginId, request.from);
+        const owned = this.assertOwnEntity(db, request.pluginId, request.from);
+        assertPluginStorageMutation(db, owned.storage_contract, request.storage?.[owned.kind]);
         const { kind, id } = request.to;
         const existing = db
           .prepare(
@@ -142,25 +147,44 @@ export default class PluginLinkTable {
     ).map(toLink);
   }
 
-  static remove(db: Database.Database, request: PluginEntityScope & { id: string }): void {
-    this.assertScope(db, request);
-    writeAsPlugin(request.pluginId, () =>
-      db
-        .prepare("DELETE FROM plugin_links WHERE id = ? AND plugin_id = ?")
-        .run(request.id, request.pluginId)
-    );
+  static remove(
+    db: Database.Database,
+    request: PluginEntityScope & { id: string; storage?: Record<string, PluginStorageDeclaration> }
+  ): void {
+    db.transaction(() => {
+      this.assertScope(db, request);
+      const owned = db
+        .prepare(
+          "SELECT e.kind,e.storage_contract FROM plugin_links l JOIN plugin_entities e ON e.id=l.from_id AND e.plugin_id=l.plugin_id WHERE l.id=? AND l.plugin_id=?"
+        )
+        .get(request.id, request.pluginId) as
+        | { kind: string; storage_contract: string | null }
+        | undefined;
+      if (owned)
+        assertPluginStorageMutation(db, owned.storage_contract, request.storage?.[owned.kind]);
+      writeAsPlugin(request.pluginId, () =>
+        db
+          .prepare("DELETE FROM plugin_links WHERE id = ? AND plugin_id = ?")
+          .run(request.id, request.pluginId)
+      );
+    }).immediate();
   }
 
   /** ids 须恰好是来源在同一角色下的全部关联 */
   static reorder(
     db: Database.Database,
-    request: PluginEntityScope & { from: number; ids: string[] }
+    request: PluginEntityScope & {
+      from: number;
+      ids: string[];
+      storage?: Record<string, PluginStorageDeclaration>;
+    }
   ): void {
     this.assertScope(db, request);
     if (!Array.isArray(request.ids) || !request.ids.length) throw new Error("ids 无效");
     writeAsPlugin(request.pluginId, () =>
       db.transaction(() => {
-        this.assertOwnEntity(db, request.pluginId, request.from);
+        const owned = this.assertOwnEntity(db, request.pluginId, request.from);
+        assertPluginStorageMutation(db, owned.storage_contract, request.storage?.[owned.kind]);
         const marks = request.ids.map(() => "?").join(", ");
         const rows = db
           .prepare(`SELECT id, role FROM plugin_links WHERE from_id = ? AND id IN (${marks})`)

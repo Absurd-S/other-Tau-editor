@@ -12,6 +12,7 @@ import {
 } from "@tau/db-schema/replication";
 import { quoteIdentifier, readReplicationCatalog } from "../catalog";
 import { createHash } from "../crypto";
+import { readPluginStorageReadiness, type PluginStorageReadiness } from "./plugin-storage-values";
 import type { ReplicationStatus } from "../transport";
 import type { ReplicaDataScope } from "../transport";
 import { recoverMainReplicaProfilePath, readMainReplicaProfilePath } from "./profile-material";
@@ -83,6 +84,7 @@ export interface MainReplicaControlRequest {
   readonly intentId?: string;
 }
 export interface MainReplicaRegistrationObservation {
+  readonly pluginStorage?: PluginStorageReadiness;
   readonly sourceId?: string;
   readonly generation: string;
   readonly schemaRevision?: number;
@@ -270,6 +272,7 @@ export function observeMainReplicaRegistration(
       hasReplicaMaterial: mainReplicaMaterial(database),
       catalog: readReplicationCatalog(database),
       state: mainReplicaState(database),
+      pluginStorage: readPluginStorageReadiness(database),
     }))
     .deferred();
 }

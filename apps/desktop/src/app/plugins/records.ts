@@ -84,14 +84,15 @@ export function createDesktopRecords(databaseName: string): RecordsAdapter {
         )
       );
     },
-    async delete(context, collection, id, expectedRevision) {
+    async delete(context, collection, id, expectedRevision, storage) {
       await mapConflict(() =>
         bound(context).deletePluginRecord(
           databaseName,
           context.pluginId,
           collection,
           id,
-          expectedRevision
+          expectedRevision,
+          storage
         )
       );
     },

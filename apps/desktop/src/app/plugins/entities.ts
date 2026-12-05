@@ -147,11 +147,17 @@ export function createDesktopEntities(databaseName: string): EntitiesAdapter {
         )
       );
     },
-    async delete(context, id, expectedRevision) {
+    async delete(context, id, expectedRevision, storage) {
       const numeric = numericId(id);
       if (!numeric) throw new Error("内容不存在");
       await mapConflict(() =>
-        bound(context).deletePluginEntity(databaseName, context.pluginId, numeric, expectedRevision)
+        bound(context).deletePluginEntity(
+          databaseName,
+          context.pluginId,
+          numeric,
+          expectedRevision,
+          storage
+        )
       );
       invalidatePluginEntityAppearance();
     },

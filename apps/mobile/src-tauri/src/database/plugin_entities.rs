@@ -258,6 +258,7 @@ fn assert_revision(current: &Value, request: &Value) -> Result<(), String> {
 fn create(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Result<Value, String> {
     let id = identifier(&request["id"])?;
     let input = &request["input"];
+    super::plugin_storage::assert_declaration(tx, input.get("storage"))?;
     let kind = text(&input["kind"], "类型", 128, false)?;
     let key = text(&input["key"], "key", 200, false)?;
     let title = input
@@ -345,6 +346,7 @@ fn update(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Result<Value, 
         )
         .map_err(sql_error)?;
     let incoming = request["storage"].get(current["kind"].as_str().ok_or("类型无效")?);
+    super::plugin_storage::assert_declaration(tx, incoming)?;
     super::plugin_storage::assert_version(stored.as_deref(), incoming)?;
     let storage = incoming
         .map(super::plugin_storage::declaration)
@@ -359,6 +361,18 @@ fn delete(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Result<Value, 
     let deleted_at = common::now_millis();
     let id = identifier(&request["id"])?;
     let current = require(tx, plugin, id)?;
+    let stored: Option<String> = tx
+        .query_row(
+            "SELECT storage_contract FROM plugin_entities WHERE id=?1 AND plugin_id=?2",
+            params![id, plugin],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    super::plugin_storage::assert_mutation(
+        tx,
+        stored.as_deref(),
+        request["storage"].get(current["kind"].as_str().ok_or("类型无效")?),
+    )?;
     assert_revision(&current, request)?;
     let row = super::plugin_data::row_snapshot(tx, "plugin_entities", id)?;
     let content_id = row["content_id"].as_i64().ok_or("正文身份无效")?;

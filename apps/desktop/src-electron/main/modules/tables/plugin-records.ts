@@ -1,7 +1,12 @@
 import { canonicalJson } from "@tau/db-schema/replication";
-import { readPluginStorageDeclaration } from "@tau/db-schema/plugin-storage";
+import {
+  readPluginStorageDeclaration,
+  type PluginStorageDeclaration,
+} from "@tau/db-schema/plugin-storage";
 import {
   assertPluginStorageVersion,
+  assertPluginStorageDeclaration,
+  assertPluginStorageMutation,
   pluginStorageRevision,
 } from "@tau/database-replication/main/plugin-storage-values";
 import { asynchronousDatabaseCommand } from "../database-command";
@@ -134,32 +139,37 @@ export default class PluginRecordTable {
   }
 
   static insert(db: Database.Database, request: PluginRecordInsert): PluginRecordRow {
-    this.assertScope(db, request);
-    if (typeof request.id !== "string" || !RECORD_ID.test(request.id))
-      throw new Error("记录 ID 无效");
-    const data = this.serialize(request.data, request.indexes);
-    const now = Date.now();
-    const exists = db.prepare("SELECT 1 FROM plugin_records WHERE id = ?").get(request.id);
-    if (exists) throw new Error(`${CONFLICT_PREFIX}记录 ID 已存在`);
-    writeAsPlugin(request.pluginId, () =>
-      db
-        .prepare(
-          `INSERT INTO plugin_records (id, plugin_id, collection, data, create_time, update_time, storage_contract)
+    return db
+      .transaction(() => {
+        this.assertScope(db, request);
+        assertPluginStorageDeclaration(db, request.storage);
+        if (typeof request.id !== "string" || !RECORD_ID.test(request.id))
+          throw new Error("记录 ID 无效");
+        const data = this.serialize(request.data, request.indexes);
+        const now = Date.now();
+        const exists = db.prepare("SELECT 1 FROM plugin_records WHERE id = ?").get(request.id);
+        if (exists) throw new Error(`${CONFLICT_PREFIX}记录 ID 已存在`);
+        writeAsPlugin(request.pluginId, () =>
+          db
+            .prepare(
+              `INSERT INTO plugin_records (id, plugin_id, collection, data, create_time, update_time, storage_contract)
            VALUES (?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          request.id,
-          request.pluginId,
-          request.collection,
-          data,
-          now,
-          now,
-          request.storage === undefined
-            ? null
-            : canonicalJson(readPluginStorageDeclaration(request.storage))
-        )
-    );
-    return toRecord(this.row(db, request, request.id) as Row);
+            )
+            .run(
+              request.id,
+              request.pluginId,
+              request.collection,
+              data,
+              now,
+              now,
+              request.storage === undefined
+                ? null
+                : canonicalJson(readPluginStorageDeclaration(request.storage))
+            )
+        );
+        return toRecord(this.row(db, request, request.id) as Row);
+      })
+      .immediate();
   }
 
   static get(db: Database.Database, request: PluginRecordScope & { id: string }) {
@@ -211,6 +221,7 @@ export default class PluginRecordTable {
           toRecord(current).revision !== request.expectedRevision
         )
           throw new Error(`${CONFLICT_PREFIX}数据已被修改，请重新读取后再试`);
+        assertPluginStorageDeclaration(db, request.storage);
         assertPluginStorageVersion(current.storage_contract, request.storage);
         // 同一毫秒内连续修改也要换出新的 revision
         const now = Math.max(Date.now(), current.update_time + 1);
@@ -231,13 +242,18 @@ export default class PluginRecordTable {
 
   static remove(
     db: Database.Database,
-    request: PluginRecordScope & { id: string; expectedRevision?: string }
+    request: PluginRecordScope & {
+      id: string;
+      expectedRevision?: string;
+      storage?: PluginStorageDeclaration;
+    }
   ): void {
     this.assertScope(db, request);
     writeAsPlugin(request.pluginId, () =>
       db.transaction(() => {
         const current = this.row(db, request, request.id);
         if (!current) throw new Error("记录不存在");
+        assertPluginStorageMutation(db, current.storage_contract, request.storage);
         if (
           request.expectedRevision !== undefined &&
           toRecord(current).revision !== request.expectedRevision

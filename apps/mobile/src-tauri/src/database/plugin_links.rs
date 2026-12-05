@@ -103,6 +103,23 @@ fn own_kind(conn: &Connection, plugin: &str, from: i64) -> Result<String, String
     .ok_or_else(|| "内容不存在".into())
 }
 
+fn assert_storage(
+    conn: &Connection,
+    plugin: &str,
+    from: i64,
+    kind: &str,
+    request: &Value,
+) -> Result<(), String> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT storage_contract FROM plugin_entities WHERE id=?1 AND plugin_id=?2",
+            params![from, plugin],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    super::plugin_storage::assert_mutation(conn, stored.as_deref(), request["storage"].get(kind))
+}
+
 fn rows(conn: &Connection, plugin: &str, from: i64) -> Result<Vec<LinkRow>, String> {
     let mut statement = conn
         .prepare(&format!(
@@ -153,6 +170,7 @@ fn add(
     let id = link_id(&request["id"])?;
     let from = from_id(request)?;
     let kind = own_kind(tx, plugin, from)?;
+    assert_storage(tx, plugin, from, &kind, request)?;
     let reference: EntityRef =
         serde_json::from_value(request["to"].clone()).map_err(|_| "关联目标无效")?;
     let role = role(&request["role"])?;
@@ -261,6 +279,7 @@ pub(super) fn write(
                 .map_err(sql_error)?;
             if let Some(from) = from {
                 let kind = own_kind(tx, plugin, from)?;
+                assert_storage(tx, plugin, from, &kind, request)?;
                 tx.execute(
                     "DELETE FROM plugin_links WHERE id=?1 AND plugin_id=?2",
                     params![id, plugin],
@@ -273,6 +292,7 @@ pub(super) fn write(
         Some("link.reorder") => {
             let from = from_id(request)?;
             let kind = own_kind(tx, plugin, from)?;
+            assert_storage(tx, plugin, from, &kind, request)?;
             let ids = request["ids"]
                 .as_array()
                 .filter(|ids| !ids.is_empty() && ids.len() <= MAX_LINKS)

@@ -7,6 +7,7 @@ import PluginRecordTable from "../tables/plugin-records";
 import {
   readPluginStorageValues,
   commitPluginStorageValues,
+  readPluginStorageReadiness,
 } from "@tau/database-replication/main/plugin-storage-values";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 
@@ -25,6 +26,71 @@ describe("PluginRecordTable", () => {
     db.exec(MAIN_SCHEMA_SQL);
   });
   afterEach(() => db.close());
+
+  it("未启用库保留旧插件写法，启用后无声明的创建、更新和删除在事务内拒绝且保留原值", () => {
+    const legacy = insert({ secret: "local-only" });
+    PluginRecordTable.update(db, {
+      ...scope,
+      id: legacy.id,
+      data: { secret: "old-plugin-still-works" },
+    });
+    const removed = insert({ old: true });
+    PluginRecordTable.remove(db, { ...scope, id: removed.id });
+    db.exec(
+      "INSERT INTO replica_state VALUES('main','source','epoch','profile','actor',0,0,0,x'00',x'00')"
+    );
+    const before = db.prepare("SELECT * FROM plugin_records ORDER BY id").all();
+    expect(() => insert({ new: true })).toThrow("PLUGIN_STORAGE_DECLARATION_REQUIRED");
+    expect(() =>
+      PluginRecordTable.update(db, { ...scope, id: legacy.id, data: { secret: "changed" } })
+    ).toThrow("PLUGIN_STORAGE_DECLARATION_REQUIRED");
+    expect(() => PluginRecordTable.remove(db, { ...scope, id: legacy.id })).toThrow(
+      "PLUGIN_STORAGE_DECLARATION_REQUIRED"
+    );
+    expect(db.prepare("SELECT * FROM plugin_records ORDER BY id").all()).toEqual(before);
+    expect(PluginRecordTable.get(db, { ...scope, id: legacy.id })?.data).toEqual({
+      secret: "old-plugin-still-works",
+    });
+    const storage = { version: 1 },
+      declared = PluginRecordTable.insert(db, {
+        ...scope,
+        id: "declared",
+        data: { value: 1 },
+        storage,
+      });
+    expect(() =>
+      PluginRecordTable.update(db, { ...scope, id: declared.id, data: { value: 2 } })
+    ).toThrow("PLUGIN_STORAGE_DECLARATION_REQUIRED");
+    PluginRecordTable.update(db, { ...scope, id: declared.id, data: { value: 2 }, storage });
+    expect(PluginRecordTable.get(db, { ...scope, id: declared.id })?.data).toEqual({ value: 2 });
+    PluginRecordTable.remove(db, { ...scope, id: declared.id, storage });
+    expect(PluginRecordTable.get(db, { ...scope, id: declared.id })).toBeNull();
+    expect(db.prepare("SELECT id FROM recovery_records").all()).toEqual([]);
+  });
+
+  it("声明预检按插件聚合实体、记录及删除快照，不读取或返回业务载荷", () => {
+    insert({ privateValue: "do-not-export" }, { pluginId: "legacy.alpha" });
+    insert({ privateValue: "do-not-export" }, { pluginId: "legacy.beta" });
+    db.exec(
+      "INSERT INTO plugin_entities(id,plugin_id,kind,key,content_id,create_time,update_time)VALUES(7,'legacy.alpha','arbitrary','original',0,1,1);INSERT INTO plugin_operations(plugin_id,action,entity,entity_id,payload,create_time)VALUES('legacy.alpha','delete','plugin-entity','7','not-json',1),('legacy.alpha','delete','todo','8','{}',1)"
+    );
+    PluginRecordTable.insert(db, {
+      ...scope,
+      pluginId: "declared.gamma",
+      id: "declared",
+      data: { privateValue: "do-not-export" },
+      storage: { version: 1 },
+    });
+    const before = db.prepare("SELECT total_changes()").pluck().get();
+    expect(readPluginStorageReadiness(db)).toEqual({
+      declarationRequired: false,
+      undeclared: [
+        { pluginId: "legacy.alpha", entities: 1, records: 1, operations: 1, total: 3 },
+        { pluginId: "legacy.beta", entities: 0, records: 1, operations: 0, total: 1 },
+      ],
+    });
+    expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(before);
+  });
 
   it.each(["UTF-8", "UTF-16le", "UTF-16be"])(
     "声明迁移按原行见证整页回滚，重试保留原文本与未知列且不能跨插件接纳：%s",

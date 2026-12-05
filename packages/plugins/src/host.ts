@@ -597,7 +597,12 @@ export interface EntitiesAdapter {
     storage?: Record<string, PluginStorageDeclaration>
   ): Promise<PluginOwnEntity>;
   /** 删除后由用户在插件详情页恢复，宿主负责记录可恢复的快照 */
-  delete(context: PluginContext, id: string, expectedRevision: string): Promise<void>;
+  delete(
+    context: PluginContext,
+    id: string,
+    expectedRevision: string,
+    storage?: Record<string, PluginStorageDeclaration>
+  ): Promise<void>;
   /** 引用了本插件某项内容的来源；entity 为 null 表示不属于卡片 / 文章 / 项目文档，宿主只计数 */
   backlinks(
     context: PluginContext,
@@ -650,7 +655,8 @@ export interface RecordsAdapter {
     context: PluginContext,
     collection: string,
     id: string,
-    expectedRevision: string
+    expectedRevision: string,
+    storage?: PluginStorageDeclaration
   ): Promise<void>;
 }
 
@@ -668,11 +674,21 @@ export interface LinksAdapter {
       role: string;
       data: PluginLinkData;
     },
-    readable: boolean
+    readable: boolean,
+    storage?: Record<string, PluginStorageDeclaration>
   ): Promise<PluginLink>;
   list(context: PluginContext, from: string, role?: string): Promise<PluginLink[]>;
-  remove(context: PluginContext, id: string): Promise<void>;
-  reorder(context: PluginContext, from: string, ids: string[]): Promise<void>;
+  remove(
+    context: PluginContext,
+    id: string,
+    storage?: Record<string, PluginStorageDeclaration>
+  ): Promise<void>;
+  reorder(
+    context: PluginContext,
+    from: string,
+    ids: string[],
+    storage?: Record<string, PluginStorageDeclaration>
+  ): Promise<void>;
 }
 
 /** 事务里的一条写入，参数已按单独调用时的规则校验；不带 expectedRevision 即不核对版本 */
@@ -686,7 +702,12 @@ export type PluginTransactionOp =
       indexes: Record<string, PluginIndexes>;
       storage?: Record<string, PluginStorageDeclaration>;
     }
-  | { op: "entity.delete"; id: string; expectedRevision?: string }
+  | {
+      op: "entity.delete";
+      id: string;
+      expectedRevision?: string;
+      storage?: Record<string, PluginStorageDeclaration>;
+    }
   | {
       op: "record.insert";
       collection: string;
@@ -704,7 +725,13 @@ export type PluginTransactionOp =
       expectedRevision?: string;
       indexes: PluginIndexes;
     }
-  | { op: "record.delete"; collection: string; id: string; expectedRevision?: string }
+  | {
+      op: "record.delete";
+      collection: string;
+      id: string;
+      expectedRevision?: string;
+      storage?: PluginStorageDeclaration;
+    }
   | {
       op: "link.add";
       id: string;
@@ -713,9 +740,15 @@ export type PluginTransactionOp =
       role: string;
       data: PluginLinkData;
       readable: boolean;
+      storage?: Record<string, PluginStorageDeclaration>;
     }
-  | { op: "link.remove"; id: string }
-  | { op: "link.reorder"; from: string; ids: string[] };
+  | { op: "link.remove"; id: string; storage?: Record<string, PluginStorageDeclaration> }
+  | {
+      op: "link.reorder";
+      from: string;
+      ids: string[];
+      storage?: Record<string, PluginStorageDeclaration>;
+    };
 
 /** 原子提交：宿主在一个数据库事务里按顺序执行，任何一条失败全部回滚 */
 export interface TransactionAdapter {
@@ -4278,7 +4311,12 @@ export class PluginHost {
         });
       },
       delete: async (id: string, options: PluginWriteOptions) => {
-        await entitiesAdapter().delete(context, readId(id), readRevision(options));
+        await entitiesAdapter().delete(
+          context,
+          readId(id),
+          readRevision(options),
+          allKindStorage()
+        );
         this.assertActive(entry, activation);
       },
       update: async (id: string, patch: PluginOwnEntityPatch, options: PluginWriteOptions) =>
@@ -4296,7 +4334,7 @@ export class PluginHost {
   }
 
   private buildLinksContext(deps: ContextDeps): PluginContext["links"] {
-    const { context, entry, activation, deliver, readLinkAdd } = deps;
+    const { context, entry, activation, deliver, readLinkAdd, allKindStorage } = deps;
     const linksAdapter = () => {
       this.assertActive(entry, activation);
       if (!this.options.links) throw new Error("当前宿主不支持插件关联");
@@ -4308,7 +4346,12 @@ export class PluginHost {
       add: async (from: string, to: PluginEntityRef, options?: PluginLinkOptions) => {
         const { readable, ...link } = await readLinkAdd(from, to, options);
         return deliver<PluginLink>(
-          await linksAdapter().add(context, { id: crypto.randomUUID(), ...link }, readable)
+          await linksAdapter().add(
+            context,
+            { id: crypto.randomUUID(), ...link },
+            readable,
+            allKindStorage()
+          )
         );
       },
       list: async (from: string, options?: { role?: string }) => {
@@ -4317,11 +4360,11 @@ export class PluginHost {
         return deliver<PluginLink[]>(await linksAdapter().list(context, readId(from), role));
       },
       remove: async (id: string) => {
-        await linksAdapter().remove(context, readId(id));
+        await linksAdapter().remove(context, readId(id), allKindStorage());
         this.assertActive(entry, activation);
       },
       reorder: async (from: string, ids: readonly string[]) => {
-        await linksAdapter().reorder(context, readId(from), readReorderIds(ids));
+        await linksAdapter().reorder(context, readId(from), readReorderIds(ids), allKindStorage());
         this.assertActive(entry, activation);
       },
     });
@@ -4421,11 +4464,13 @@ export class PluginHost {
         );
       },
       delete: async (name: string, id: string, options: PluginWriteOptions) => {
+        const collection = collectionOf(name);
         await recordsAdapter().delete(
           context,
-          collectionOf(name).name,
+          collection.name,
           readId(id),
-          readRevision(options)
+          readRevision(options),
+          collection.storage && readPluginStorageDeclaration(collection.storage)
         );
         this.assertActive(entry, activation);
       },
@@ -4504,6 +4549,7 @@ export class PluginHost {
               push({
                 op: "entity.delete",
                 id: readId(id),
+                storage: allKindStorage(),
                 ...(revision === undefined ? {} : { expectedRevision: revision }),
               });
             }),
@@ -4547,6 +4593,9 @@ export class PluginHost {
               push({
                 op: "record.delete",
                 collection: collectionOf(name).name,
+                storage:
+                  collectionOf(name).storage &&
+                  readPluginStorageDeclaration(collectionOf(name).storage),
                 id: readId(id),
                 ...(revision === undefined ? {} : { expectedRevision: revision }),
               });
@@ -4556,11 +4605,19 @@ export class PluginHost {
           add: (from: string, to: PluginEntityRef, options?: PluginLinkOptions) =>
             write(async () => {
               const link = await readLinkAdd(from, to, options);
-              push({ op: "link.add", id: crypto.randomUUID(), ...link });
+              push({ op: "link.add", id: crypto.randomUUID(), ...link, storage: allKindStorage() });
             }),
-          remove: (id: string) => write(() => push({ op: "link.remove", id: readId(id) })),
+          remove: (id: string) =>
+            write(() => push({ op: "link.remove", id: readId(id), storage: allKindStorage() })),
           reorder: (from: string, ids: readonly string[]) =>
-            write(() => push({ op: "link.reorder", from: readId(from), ids: readReorderIds(ids) })),
+            write(() =>
+              push({
+                op: "link.reorder",
+                from: readId(from),
+                ids: readReorderIds(ids),
+                storage: allKindStorage(),
+              })
+            ),
         }),
       });
       let result: T;

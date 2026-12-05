@@ -5,6 +5,8 @@ import {
 } from "@tau/db-schema/plugin-storage";
 import {
   assertPluginStorageVersion,
+  assertPluginStorageDeclaration,
+  assertPluginStorageMutation,
   pluginStorageRevision,
 } from "@tau/database-replication/main/plugin-storage-values";
 import { preparePluginStoragePayload } from "./plugin-storage";
@@ -291,6 +293,7 @@ export default class PluginEntityTable {
     request: PluginEntityScope & { input: PluginEntityCreate }
   ): Promise<PluginEntityRecord> {
     this.assertScope(db, request);
+    assertPluginStorageDeclaration(db, request.input.storage);
     const content = await this.resolveContent(db, request.input);
     const meta = await preparePluginStoragePayload(db, request.input.meta, request.input.storage);
     request = { ...request, input: { ...request.input, meta } };
@@ -313,6 +316,7 @@ export default class PluginEntityTable {
 
   /** 新建的第一步（异步，在数据库事务之外）：核对索引字段并解析初始正文 */
   static async resolveContent(db: Database.Database, input: PluginEntityCreate) {
+    assertPluginStorageDeclaration(db, input.storage);
     assertIndexedValues(input.meta as never, input.indexes ?? {});
     return resolvePluginContent(db, input.content, EMPTY_CONTENT);
   }
@@ -325,6 +329,7 @@ export default class PluginEntityTable {
     content: Pick<import("@/types/content").IContent, "content" | "contracts">,
     id: number
   ): PluginEntityRecord {
+    assertPluginStorageDeclaration(db, input.storage);
     const { kind, key, title, meta } = input;
     const existing = db
       .prepare("SELECT id FROM plugin_entities WHERE plugin_id = ? AND kind = ? AND key = ?")
@@ -469,6 +474,7 @@ export default class PluginEntityTable {
         )
           throw new Error(`${CONFLICT_PREFIX}数据已被修改，请重新读取后再试`);
         const storage = request.storage?.[current.kind];
+        assertPluginStorageDeclaration(db, storage);
         assertPluginStorageVersion(current.storage_contract, storage);
         const { title, meta } = request.patch;
         // 同一毫秒内连续修改也要换出新的 revision
@@ -490,13 +496,18 @@ export default class PluginEntityTable {
   /** 删除前把行快照存入 plugin_operations，正文延迟释放；7 天内可由用户在插件详情页恢复 */
   static remove(
     db: Database.Database,
-    request: PluginEntityScope & { id: number; expectedRevision?: string }
+    request: PluginEntityScope & {
+      id: number;
+      expectedRevision?: string;
+      storage?: Record<string, PluginStorageDeclaration>;
+    }
   ): void {
     this.assertScope(db, request);
     writeAsPlugin(request.pluginId, () =>
       db.transaction(() => {
         const current = this.row(db, request.pluginId, request.id);
         if (!current) throw new Error("内容不存在");
+        assertPluginStorageMutation(db, current.storage_contract, request.storage?.[current.kind]);
         if (
           request.expectedRevision !== undefined &&
           toRecord(current).revision !== request.expectedRevision

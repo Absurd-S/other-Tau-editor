@@ -29,6 +29,7 @@
     "./src/replication/*.sql": "./src/replication/*.sql",
     "./src/whiteboard-page-keys.sql": "./src/whiteboard-page-keys.sql",
     "./src/flashcard-schedule-seed.sql": "./src/flashcard-schedule-seed.sql",
+    "./src/plugin-storage-readiness.sql": "./src/plugin-storage-readiness.sql",
     "./src/*": "./src/*.ts",
     "./content-metrics": "./content-metrics.ts",
     "./data-versions": "./data-versions.ts",

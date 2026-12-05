@@ -268,6 +268,10 @@ pub fn plugin_own_read(
                 &request["scope"],
                 request["version"].as_u64().ok_or("插件存储版本无效")?,
             ),
+            "storage.assert" => {
+                super::plugin_storage::assert_declaration(&conn, request.get("storage"))?;
+                Ok(Value::Null)
+            }
             "link.list" => plugin_links::read(&conn, &plugin_id, &request, &scope),
             _ => Err("不支持的插件读取操作".into()),
         }
@@ -452,6 +456,65 @@ mod tests {
             .unwrap()
             .map(|value| serde_json::from_str(&value.unwrap()).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn enrolled_legacy_entity_and_link_mutations_rollback_the_entire_batch() {
+        let mut conn = database();
+        let storage = json!({"question":{"version":1}});
+        {
+            let tx = conn.transaction().unwrap();
+            for (id, key) in [("101", "first"), ("102", "target")] {
+                let mut op = entity_op(id, key);
+                op["method"] = json!("entity.create");
+                op["input"]["storage"] = json!({"version":1});
+                apply(&tx, "legacy.generic", &op, ZONE, &HolidayDays::new()).unwrap();
+            }
+            let mut link = link_op("101", "102");
+            link["method"] = json!("link.add");
+            apply(&tx, "legacy.generic", &link, ZONE, &HolidayDays::new()).unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute_batch("INSERT INTO replica_state VALUES('main','source','epoch','profile','actor',0,0,0,x'00',x'00')").unwrap();
+        for op in [
+            json!({"method":"entity.update","id":"101","patch":{"title":"blocked"}}),
+            json!({"method":"entity.delete","id":"101"}),
+            json!({"method":"link.remove","id":"question-link"}),
+            json!({"method":"link.reorder","from":"101","ids":["question-link"]}),
+            json!({"method":"link.add","id":"blocked","from":"101","to":{"kind":"plugin-entity","id":"102"},"role":"another","data":{},"readable":false}),
+        ] {
+            {
+                let tx = conn.transaction().unwrap();
+                apply(&tx,"legacy.generic",&json!({"method":"record.insert","id":"rolled-back","collection":"events","data":{},"storage":{"version":1}}),ZONE,&HolidayDays::new()).unwrap();
+                assert!(apply(&tx, "legacy.generic", &op, ZONE, &HolidayDays::new())
+                    .unwrap_err()
+                    .contains("PLUGIN_STORAGE_DECLARATION_REQUIRED"));
+            }
+            assert_eq!(count(&conn, "plugin_records"), 0);
+            assert_eq!(count(&conn, "plugin_entities"), 2);
+            assert_eq!(count(&conn, "plugin_links"), 1);
+            assert_eq!(
+                conn.query_row(
+                    "SELECT title FROM plugin_entities WHERE id=101",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+                "first"
+            );
+        }
+        let tx = conn.transaction().unwrap();
+        for mut op in [
+            json!({"method":"link.reorder","from":"101","ids":["question-link"]}),
+            json!({"method":"link.remove","id":"question-link"}),
+            json!({"method":"entity.delete","id":"101"}),
+        ] {
+            op["storage"] = storage.clone();
+            apply(&tx, "legacy.generic", &op, ZONE, &HolidayDays::new()).unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(count(&conn, "plugin_entities"), 1);
+        assert_eq!(count(&conn, "plugin_links"), 0);
     }
 
     #[test]

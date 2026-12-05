@@ -72,6 +72,14 @@ export const deletePluginRecord = (
   pluginId: string,
   collection: string,
   id: string,
-  expectedRevision: string
+  expectedRevision: string,
+  storage?: PluginStorageDeclaration
 ): Promise<void> =>
-  invoke("plugin-records:delete", { databaseName, pluginId, collection, id, expectedRevision });
+  invoke("plugin-records:delete", {
+    databaseName,
+    pluginId,
+    collection,
+    id,
+    expectedRevision,
+    storage,
+  });

@@ -10,6 +10,73 @@ import {
 import { canonicalJson } from "@tau/db-schema/replication";
 import { RecoveryRowStore } from "../recovery-rows";
 import { createHash } from "../crypto";
+import readinessSql from "@tau/db-schema/src/plugin-storage-readiness.sql?raw";
+
+export interface PluginStorageReadiness {
+  readonly declarationRequired: boolean;
+  readonly undeclared: readonly {
+    pluginId: string;
+    entities: number;
+    records: number;
+    operations: number;
+    total: number;
+  }[];
+}
+
+export function pluginStorageDeclarationRequired(db: Database.Database): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state'").get() &&
+    db.prepare("SELECT 1 FROM replica_state LIMIT 1").get()
+  );
+}
+
+export function readPluginStorageReadiness(db: Database.Database): PluginStorageReadiness {
+  return db
+    .transaction(() => {
+      const rows = db.prepare(readinessSql).safeIntegers(false).all() as {
+        plugin_id: string;
+        entities: number;
+        records: number;
+        operations: number;
+        total: number;
+      }[];
+      if (
+        rows.some(
+          row =>
+            typeof row.plugin_id !== "string" ||
+            [row.entities, row.records, row.operations, row.total].some(
+              value => !Number.isSafeInteger(value) || value < 0
+            )
+        )
+      )
+        throw new Error("PLUGIN_STORAGE_READINESS_INVALID: 插件存储预检材料无效，原数据保留");
+      return {
+        declarationRequired: pluginStorageDeclarationRequired(db),
+        undeclared: rows.map(({ plugin_id, ...counts }) => ({ pluginId: plugin_id, ...counts })),
+      };
+    })
+    .deferred();
+}
+
+export function assertPluginStorageDeclaration(
+  db: Database.Database,
+  incoming: PluginStorageDeclaration | undefined
+): boolean {
+  const required = pluginStorageDeclarationRequired(db);
+  if (incoming == null && required)
+    throw new Error(
+      "PLUGIN_STORAGE_DECLARATION_REQUIRED: 此资料库已启用自动同步，请在插件页更新或启用插件完成存储声明迁移；当前旧版本只可读取"
+    );
+  return required;
+}
+
+export function assertPluginStorageMutation(
+  db: Database.Database,
+  current: string | null,
+  incoming: PluginStorageDeclaration | undefined
+): void {
+  if (assertPluginStorageDeclaration(db, incoming)) assertPluginStorageVersion(current, incoming);
+}
 
 export function pluginStorageRevision(...fields: readonly string[]): string {
   const hash = createHash("sha256");

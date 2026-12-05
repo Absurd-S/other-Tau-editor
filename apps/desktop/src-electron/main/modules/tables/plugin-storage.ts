@@ -9,6 +9,8 @@ import {
 import {
   readPluginStorageValues,
   commitPluginStorageValues,
+  assertPluginStorageDeclaration,
+  readPluginStorageReadiness,
 } from "@tau/database-replication/main/plugin-storage-values";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { asynchronousDatabaseCommand } from "../database-command";
@@ -28,6 +30,7 @@ export async function preparePluginStoragePayload<T>(
   declaration: PluginStorageDeclaration | undefined,
   check: () => void = () => undefined
 ): Promise<T> {
+  assertPluginStorageDeclaration(db, declaration);
   return preparePluginStorageValue(value, declaration, reference =>
     prepareReplicaFileForDatabase(db, reference, check)
   );
@@ -37,6 +40,7 @@ export default class PluginStorageTable {
   static getListenEvents() {
     return {
       "plugin-storage:pending": this.pending.bind(this),
+      "plugin-storage:readiness": (db: Database.Database) => readPluginStorageReadiness(db),
       "plugin-storage:commit": asynchronousDatabaseCommand(this.commit.bind(this)),
     };
   }
