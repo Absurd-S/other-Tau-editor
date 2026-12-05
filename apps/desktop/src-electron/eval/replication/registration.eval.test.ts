@@ -2,6 +2,15 @@
 import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.replication.ts";
 import { afterEach, expect, it, vi } from "vitest";
 vi.mock("electron");
+vi.mock("../../main/modules/whiteboard-documents", () => ({
+  default: {
+    forLibrary: async () => ({
+      prepareResources: async () => {
+        throw new Error("full registration fixture has no whiteboard documents");
+      },
+    }),
+  },
+}));
 vi.mock("../../main/modules/pi-session-host", async () => {
   const { installSessionProjection } = await import("../../main/modules/pi-session-files");
   const { PiSessionAccess } = await import("../../main/modules/pi-session-access");
@@ -133,7 +142,11 @@ import {
 import { replicaFilePreparation } from "../../main/modules/content-runtime/file-source-input";
 import { resourceReferenceId } from "@tau/db-schema/replication";
 import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
-import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
+import {
+  assertCurrentMainSchema,
+  ensureMainSchema,
+  initializeReplicaMainSchema,
+} from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { resolveSessionFile } from "../../main/modules/pi-session-paths";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -1409,6 +1422,7 @@ it("配对格式只携带已就绪来源，未知材料拒绝且重读往返保�
 
 it("全部正式声明共同装配后实际业务增量双向合入，普通全库门禁仍独立生效", async () => {
   const f = fixture();
+  const secrets = f.open();
   const source = new Database(join(f.directory, "complete-source.db"));
   const target = new Database(join(f.directory, "complete-target.db"));
   const left = new DesktopReplicaHost(() => undefined);
@@ -1417,9 +1431,10 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     { host: left, name: "complete-source.db" },
     { host: right, name: "complete-target.db" }
   );
-  source.exec(MAIN_SQL);
+  ensureMainSchema(source);
   initializeReplicaMainSchema(target, "complete-target");
   source.exec("INSERT INTO library_identity VALUES(1,'complete-source','complete-base',NULL,1)");
+  source.exec("INSERT INTO schema_meta VALUES('local_generation','complete-source',1)");
   const question = await prepareFlashcardQuestion("实际导入题干");
   source.exec(
     "INSERT INTO vibe_learning_project(id,create_time,update_time,title,desc) VALUES(81,1,1,'来源项目','[]');INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time) VALUES(82,81,'来源测验',1,1)"
@@ -1431,6 +1446,17 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     .run(JSON.stringify(question.prompt), JSON.stringify(question.promptContracts));
   const relay = await startLocalReplicaRelay({ database: join(f.directory, "complete-relay.db") });
   relays.push(relay);
+  const bytes = new LoopbackReplicaProvider(relay.url, relay.token);
+  const puts: string[] = [];
+  const provider = {
+    get: bytes.get.bind(bytes),
+    list: bytes.list.bind(bytes),
+    changes: bytes.changes.bind(bytes),
+    async putImmutable(name: string, value: Uint8Array) {
+      puts.push(name);
+      await bytes.putImmutable(name, value);
+    },
+  };
   const registration = (actor: string, joinBaseline: boolean) => ({
     configuration: { source: "complete-source", epoch: "complete-epoch", actor },
     schemaRevision: SCHEMA_REVISION,
@@ -1448,20 +1474,73 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       })
     ).rejects.toBeInstanceOf(MainReplicationNotReady);
     expect(source.serialize().equals(untouched)).toBe(true);
+    await expect(
+      requestDesktopReplicaRegistration({
+        database: source,
+        generation: "complete-source",
+        registrations: secrets.registrations,
+        enrollment: { initialization: "create", providerId: request.providerId },
+        check: () => undefined,
+      })
+    ).rejects.toBeInstanceOf(MainReplicationNotReady);
+    expect(await secrets.registrations.readGeneration("complete-source")).toBeUndefined();
+    expect(source.serialize().equals(untouched)).toBe(true);
     // 合成测试库没有历史坏材料；显式注入原声明只用于核验组合，不开放产品门禁。
     const policies = (catalog: readonly TableDefinition[]) => {
       const audit = auditMainReplicationCatalog(catalog);
       expect(audit.issues.filter(issue => issue.code !== "pending")).toEqual([]);
       return audit.policies;
     };
-    left.register("complete-source.db", { ...registration("left", false), policies });
-    right.register("complete-target.db", { ...registration("right", true), policies });
+    sourceHost.databases.set("complete-source.db", source);
+    const enroll = (
+      database: Database.Database,
+      generation: string,
+      enrollment: Parameters<typeof requestDesktopReplicaRegistration>[0]["enrollment"]
+    ) =>
+      requestDesktopReplicaRegistration({
+        database,
+        generation,
+        enrollment,
+        registrations: secrets.registrations,
+        policies,
+        check: () => undefined,
+      });
+    const restore = (
+      name: string,
+      database: Database.Database,
+      generation: string,
+      host: DesktopReplicaHost
+    ) =>
+      restoreDesktopReplicaRegistration({
+        name,
+        database,
+        generation,
+        host,
+        registrations: secrets.registrations,
+        policies,
+        resourceDirectory: join(f.directory, name, "resources"),
+        provider: async () => provider,
+        assertCurrentSchema: () => assertCurrentMainSchema(database),
+      });
+    const requested = await enroll(source, "complete-source", {
+      initialization: "create",
+      providerId: request.providerId,
+    });
+    await restore("complete-source.db", source, "complete-source", left);
     const managed = await left.open("complete-source.db", source, {
       databaseName: "complete-source.db",
       connectionId: "left",
     });
     sourceHost.databases.set("complete-source.db", managed);
     await left.start("complete-source.db");
+    const active = await secrets.registrations.read(requested);
+    if (!active) throw new Error("complete source registration absent");
+    await enroll(target, "complete-target", {
+      initialization: "join",
+      providerId: request.providerId,
+      pairing: replicaPairing(active),
+    });
+    await restore("complete-target.db", target, "complete-target", right);
     const received = await right.open("complete-target.db", target, {
       databaseName: "complete-target.db",
       connectionId: "right",
@@ -1588,6 +1667,41 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       ).toBe("组合分组");
       expect(db.pragma("foreign_key_check")).toEqual([]);
       expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+    }
+    const confirmed = await secrets.registrations.readGeneration("complete-source");
+    expect(confirmed).toMatchObject({
+      sourceId: "complete-source",
+      actor: active.actor,
+      phase: "active",
+    });
+    expect(puts.length).toBeGreaterThan(0);
+    const published = relay.objects();
+    await left.close("complete-source.db");
+    source.close();
+    const reopened = new Database(join(f.directory, "complete-source.db"));
+    const cold = puts.length;
+    try {
+      sourceHost.databases.set("complete-source.db", reopened);
+      await restore("complete-source.db", reopened, "complete-source", left);
+      const current = await left.open("complete-source.db", reopened, {
+        databaseName: "complete-source.db",
+        connectionId: "reopened-left",
+      });
+      sourceHost.databases.set("complete-source.db", current);
+      await expect(left.start("complete-source.db")).rejects.toThrow("部分同步修改存在冲突");
+      expect(await secrets.registrations.readGeneration("complete-source")).toEqual(confirmed);
+      expect(puts.slice(cold)).toEqual([]);
+      expect(relay.objects()).toEqual(published);
+      for (const event of originalInputs) {
+        const raw = current
+          .prepare("SELECT payload FROM replica_events WHERE id=?")
+          .pluck()
+          .get(event.id) as Buffer;
+        expect(raw.equals(event.payload)).toBe(true);
+      }
+    } finally {
+      await left.close("complete-source.db");
+      if (reopened.open) reopened.close();
     }
   } finally {
     await right.close("complete-target.db");
