@@ -38,6 +38,8 @@ export interface VersionedField {
   readonly sources?: readonly string[];
 }
 export interface ReplicaValueCodec {
+  /** 原 SQL 材料尚无声明时只留本机；不改变合法事实的网络格式。 */
+  readonly localSql?: (values: readonly SqlValue[], row: ReplicaSqlRow) => boolean;
   forProfile?(profile: ReplicationProfile, codecs: ReplicaCodecs): ReplicaValueCodec;
   restoresSql?(
     before: ReplicaSqlRow,

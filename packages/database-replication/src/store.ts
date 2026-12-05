@@ -1,4 +1,5 @@
 import { Buffer } from "./bytes";
+import { LocalRows } from "./local-rows";
 import { createHash, randomUUID } from "./crypto";
 import type Database from "better-sqlite3";
 import metadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
@@ -699,6 +700,7 @@ export class ReplicaStore {
     validateReplicaUniqueKeys(driver.db, this.profile);
     if (!partial) new ChunkedBlobVerifier(driver.db, this.profile).validate(undefined, true);
     const physical = new PhysicalRows(this.profile, rows, bindings, driver.db, this.codecs);
+    const local = new LocalRows(driver.db, this.profile, this.codecs);
     for (const table of this.profile.tables) {
       const normalizedValues = (input: readonly ReturnType<typeof sqlValue>[]) => {
         const values = new Map(table.columns.map((column, index) => [column.name, input[index]]));
@@ -733,6 +735,7 @@ export class ReplicaStore {
           : driver.db.prepare(`SELECT * FROM ${quoteIdentifier(table.name)}`).all()
       ) as Record<string, null | bigint | number | string | Buffer>[];
       const current = actual
+        .filter(row => !local.isLocal(table, row))
         .map(row =>
           normalizedValues(table.columns.map(column => sqlValue(row[column.name] ?? null)))
         )

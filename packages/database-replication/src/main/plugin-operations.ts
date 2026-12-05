@@ -129,6 +129,22 @@ export const pluginOperationCodec: ReplicaValueCodec = {
   forProfile(profile, codecs) {
     const configured = codec.forProfile!(profile, codecs);
     return {
+      localSql(values, row) {
+        if (
+          row.entity?.kind !== "text" ||
+          row.entity.value !== "plugin-entity" ||
+          row.action?.kind !== "text" ||
+          row.action.value !== "delete"
+        )
+          return false;
+        if (values[2]?.kind !== "text") return true;
+        try {
+          const payload = JSON.parse(values[2].value);
+          return payload?.row?.storage_contract == null;
+        } catch {
+          return true;
+        }
+      },
       ...configured,
       references(value) {
         const references = [...configured.references!(value)],

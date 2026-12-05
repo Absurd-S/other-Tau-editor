@@ -9,15 +9,26 @@ use tauri::{AppHandle, Emitter, WebviewWindow};
 pub struct RegistrationScope {
     pub database: String,
     pub generation: String,
+    #[serde(default)]
+    pub local_read_only_plugins: Option<Vec<String>>,
 }
 
 pub(super) fn has_replica_material(db: &Connection) -> Result<bool, String> {
     replica_material(db, &table_names(db)?)
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_registration(
     db: &Connection,
     generation: &str,
+) -> Result<RegistrationObservation, String> {
+    prepare_registration_with_plugins(db, generation, None)
+}
+
+fn prepare_registration_with_plugins(
+    db: &Connection,
+    generation: &str,
+    plugins: Option<&[String]>,
 ) -> Result<RegistrationObservation, String> {
     super::pdf_preparation::prepare_bookmarks(db, generation)?;
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
@@ -32,6 +43,9 @@ pub(crate) fn prepare_registration(
         .map_err(|e| e.to_string())?;
     if generation.is_empty() || actual.as_deref() != Some(generation) {
         return Err("DATABASE_REPLACED: 原同步登记资料库代次已变化".into());
+    }
+    if let Some(plugins) = plugins {
+        super::plugin_storage::confirm_readonly(&tx, plugins)?;
     }
     let previous: Option<String> = tx
         .query_row(
@@ -394,7 +408,11 @@ pub async fn replica_registration_prepare(
         if db.database_name() != payload.database {
             return Err("DATABASE_REPLACED: 原同步登记资料库已切换".into());
         }
-        prepare_registration(&db, &payload.generation)
+        prepare_registration_with_plugins(
+            &db,
+            &payload.generation,
+            payload.local_read_only_plugins.as_deref(),
+        )
     })
     .await
     .map_err(|_| "REPLICA_REGISTRATION_FAILED: 登记准备中断，原材料保留".to_string())?

@@ -127,7 +127,7 @@ export function SyncSection() {
       setControlPending(new Set(inFlight.current));
     },
   });
-  const setAutomatic = (enabled: boolean) => {
+  const setAutomatic = (enabled: boolean, localReadOnlyPlugins?: readonly string[]) => {
     if (inFlight.current.has(controlOwner)) return;
     inFlight.current.add(controlOwner);
     setControlPending(new Set(inFlight.current));
@@ -138,6 +138,7 @@ export function SyncSection() {
         enabled,
         providerId: selectedId,
         intentId: automatic.data?.registration?.intentId,
+        ...(localReadOnlyPlugins !== undefined ? { localReadOnlyPlugins } : {}),
       },
     });
   };
@@ -494,6 +495,7 @@ export function SyncSection() {
       {tab === "overview" ? (
         <>
           <AutomaticSyncSection
+            key={controlOwner}
             status={activeControl ? automatic.data : undefined}
             loading={!activeControl || automatic.isLoading}
             busy={controlPending.has(controlOwner)}

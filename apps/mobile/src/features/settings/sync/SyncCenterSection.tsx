@@ -479,12 +479,15 @@ export function SyncCenterSection(props: SyncCenterProps) {
     (!originalProvider || originalProvider === provider?.id);
   const automaticSection = (
     <AutomaticSyncSection
+      key={automatic.scopeKey}
       status={automatic.status}
       error={automatic.error}
       loading={automatic.loading}
       busy={automatic.busy || busy}
       ready={ready}
-      onSet={enabled => automatic.set(enabled, provider?.id)}
+      onSet={(enabled, localReadOnlyPlugins) =>
+        automatic.set(enabled, provider?.id, localReadOnlyPlugins)
+      }
       onRead={automatic.read}
     />
   );

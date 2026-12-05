@@ -12,7 +12,11 @@ import {
 } from "@tau/db-schema/replication";
 import { quoteIdentifier, readReplicationCatalog } from "../catalog";
 import { createHash } from "../crypto";
-import { readPluginStorageReadiness, type PluginStorageReadiness } from "./plugin-storage-values";
+import {
+  readPluginStorageReadiness,
+  assertPluginStorageReady,
+  type PluginStorageReadiness,
+} from "./plugin-storage-values";
 import type { ReplicationStatus } from "../transport";
 import type { ReplicaDataScope } from "../transport";
 import { recoverMainReplicaProfilePath, readMainReplicaProfilePath } from "./profile-material";
@@ -72,6 +76,7 @@ export interface MainReplicaRegistration {
   readonly dataScope?: ReplicaDataScope;
 }
 export interface MainReplicaControlStatus {
+  readonly pluginStorage?: PluginStorageReadiness;
   readonly registration?: Pick<
     ReplicaRegistration,
     "providerId" | "enabled" | "phase" | "intentId"
@@ -79,6 +84,7 @@ export interface MainReplicaControlStatus {
   readonly runtime: ReplicationStatus;
 }
 export interface MainReplicaControlRequest {
+  readonly localReadOnlyPlugins?: readonly string[];
   readonly enabled: boolean;
   readonly providerId?: string;
   readonly intentId?: string;
@@ -140,6 +146,7 @@ export async function requestMainReplicaRegistrationObservation(
   check: () => void = () => undefined
 ): Promise<ReplicaRegistration> {
   check();
+  assertPluginStorageReady(observation.pluginStorage);
   const policies = selectPolicies(observation.catalog);
   if (observation.schemaRevision !== undefined && observation.schemaRevision !== SCHEMA_REVISION)
     throw migration();

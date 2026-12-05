@@ -60,6 +60,7 @@ export type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservat
   readonly capture?: CapturedSourceConfiguration;
 };
 interface ObservationInput {
+  readonly localReadOnlyPlugins?: readonly string[];
   readonly context: ContentWriteContext;
   readonly check: () => void;
   readonly transport?: ReplicaInvoke;
@@ -92,7 +93,13 @@ export async function observeMobileReplicaRegistration(
   assertContentWriteContext(input.context);
   const observation = await trackLibraryRequest(
     (input.transport ?? invoke)<NativeRegistrationObservation>(command, {
-      payload: { database: input.context.database, generation: input.context.generation },
+      payload: {
+        database: input.context.database,
+        generation: input.context.generation,
+        ...(command === "replica_registration_prepare" && input.localReadOnlyPlugins !== undefined
+          ? { localReadOnlyPlugins: input.localReadOnlyPlugins }
+          : {}),
+      },
     }),
     command
   );

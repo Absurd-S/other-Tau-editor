@@ -539,6 +539,12 @@ export default class PluginEntityTable {
     const id = Number(row.id);
     const contentId = Number(row.content_id);
     db.transaction(() => {
+      assertPluginStorageDeclaration(
+        db,
+        row.storage_contract == null
+          ? undefined
+          : readPluginStorageDeclaration(JSON.parse(String(row.storage_contract)))
+      );
       if (db.prepare("SELECT 1 FROM plugin_entities WHERE id = ?").get(id))
         throw new Error("这项内容已经存在");
       if (

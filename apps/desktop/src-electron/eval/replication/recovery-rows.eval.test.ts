@@ -14,8 +14,9 @@ import { prepareLegacyCollections } from "@tau/database-replication/legacy-colle
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { binding, peer, policies, namespace } from "./fixture";
+import { binding, peer, policies, namespace, exchange } from "./fixture";
 
 const databases: Database.Database[] = [],
   stores: ReplicaStore[] = [];
@@ -219,6 +220,80 @@ it("保留 UTF16 文本原字节，超过查看预算可流式验证而不丢弃
     store.capture({ table: "recovery_records", key: [record.id] }, "invalid", "component")
   ).toThrow("范围");
 });
+
+it.each(["node", "wasm"] as const)(
+  "%s未声明的本机行与必需引用者保留原位，迁移后按新事实一起接入且禁止退回本机",
+  async kind => {
+    const runtime = kind === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const source = `CREATE TABLE private_values(id INTEGER PRIMARY KEY AUTOINCREMENT,raw TEXT,storage_contract TEXT); CREATE TABLE private_links(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER NOT NULL REFERENCES private_values(id),label TEXT);`;
+    const { jsonValueReplicaCodec } = await import("@tau/collaboration/replication");
+    const codecs = {
+      "declared-value@1": {
+        ...jsonValueReplicaCodec(),
+        localSql: (values: readonly import("@tau/db-schema/replication").SqlValue[]) =>
+          values[0]?.kind === "null",
+      },
+    };
+    const declared = {
+      ...policies,
+      private_values: { codecs: { storage_contract: "declared-value@1" } },
+    };
+    const pc = await peer(undefined, ":memory:", "local-source", {
+      driver: runtime?.open(),
+      policies: declared,
+      codecs,
+      initialize(db) {
+        db.exec(
+          source +
+            `INSERT INTO private_values VALUES(1,' {"legacy":"readable"} ',NULL); INSERT INTO private_links VALUES(1,1,'unchanged child');`
+        );
+      },
+    });
+    stores.push(pc);
+    const target = await peer(pc.checkpoint(), ":memory:", "local-target", {
+      driver: runtime?.open(),
+      policies: declared,
+      codecs,
+      initialize: db => db.exec(source),
+    });
+    stores.push(target);
+    const original = pc.driver.db
+      .prepare("SELECT CAST(raw AS BLOB),storage_contract FROM private_values")
+      .raw()
+      .get();
+    expect(pc.logicalRows().some(row => row.ref.table.startsWith("private_"))).toBe(false);
+    expect(target.driver.db.prepare("SELECT * FROM private_values").all()).toEqual([]);
+    target.write(db => db.exec("INSERT INTO folders(title) VALUES('remote write')"));
+    await exchange(target, pc, true);
+    expect(
+      pc.driver.db
+        .prepare("SELECT CAST(raw AS BLOB),storage_contract FROM private_values")
+        .raw()
+        .get()
+    ).toEqual(original);
+    pc.write(db =>
+      db.exec(`UPDATE private_values SET storage_contract='{"version":1}' WHERE id=1`)
+    );
+    await exchange(pc, target, true);
+    expect(target.driver.db.prepare("SELECT raw FROM private_values").pluck().get()).toBe(
+      ' {"legacy":"readable"} '
+    );
+    const joined = target.driver.db
+      .prepare("SELECT c.label,p.raw FROM private_links c JOIN private_values p ON p.id=c.owner_id")
+      .get();
+    expect(joined).toEqual({ label: "unchanged child", raw: ' {"legacy":"readable"} ' });
+    expect(() =>
+      pc.write(db => db.exec("UPDATE private_values SET storage_contract=NULL WHERE id=1"))
+    ).toThrow("REPLICA_LOCAL_SCOPE");
+    expect(pc.driver.db.prepare("SELECT storage_contract FROM private_values").pluck().get()).toBe(
+      '{"version":1}'
+    );
+    const frames = pc.frames().length;
+    pc.reconcile();
+    await exchange(target, pc, true);
+    expect(pc.frames()).toHaveLength(frames);
+  }
+);
 
 it("通用复制检查点携带完整恢复材料，接收方按来源地址查看而不生成同号业务对象", async () => {
   let id = "";

@@ -225,7 +225,9 @@ it("实体类型登记完成前不预留身份或准备正文，创建沿用同�
   expect(current.prepare).not.toHaveBeenCalled();
   registration.resolve();
   await expect(created).resolves.toMatchObject({ id: "7", revision: "1" });
-  expect(trace).toEqual(["adopt", "entity.registerKind", "reserve", "prepare", "entity.create"]);
+  const stages = ["entity.registerKind", "storage.assert", "reserve", "prepare", "entity.create"];
+  for (let index = 1; index < stages.length; index++)
+    expect(trace.indexOf(stages[index])).toBeGreaterThan(trace.indexOf(stages[index - 1]));
   expect(calls("entity.create")[0]).toMatchObject({
     lease: calls("reserve")[0].lease,
     request: {

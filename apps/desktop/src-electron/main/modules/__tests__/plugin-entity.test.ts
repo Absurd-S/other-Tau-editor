@@ -353,6 +353,22 @@ describe("PluginEntityTable", () => {
     ]);
   });
 
+  it("仅留本机的未声明删除快照不能绕过只读边界恢复，原正文和快照保留", async () => {
+    const created = await note("local-only");
+    PluginEntityTable.remove(db, { ...scope, id: created.id });
+    const [operation] = PluginDataTable.operations(db, scope);
+    db.exec(
+      "INSERT INTO replica_state VALUES('main','source','epoch','profile','actor',0,0,0,x'00',x'00')"
+    );
+    const before = db.prepare("SELECT * FROM plugin_operations").all();
+    expect(() =>
+      PluginDataTable.restore(db, { databaseName: scope.databaseName, id: operation.id })
+    ).toThrow("PLUGIN_STORAGE_DECLARATION_REQUIRED");
+    expect(PluginEntityTable.byId(db, created.id)).toBeNull();
+    expect(refCount(created.contentId)).toBe(0);
+    expect(db.prepare("SELECT * FROM plugin_operations").all()).toEqual(before);
+  });
+
   it("删除可在 7 天内恢复：ID、key 与正文不变，编号不被新内容占用", async () => {
     const created = await note("2026-W43");
     expect(() =>

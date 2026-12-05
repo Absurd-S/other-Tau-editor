@@ -42,8 +42,37 @@ pub(super) fn readiness(conn: &Connection) -> Result<Value, String> {
             "../../../../../packages/db-schema/src/plugin-storage-readiness.sql"
         ))
         .map_err(|e| e.to_string())?;
-    let rows=statement.query_map([], |row| Ok(json!({"pluginId":row.get::<_,String>(0)?,"entities":row.get::<_,i64>(1)?,"records":row.get::<_,i64>(2)?,"operations":row.get::<_,i64>(3)?,"total":row.get::<_,i64>(4)?}))).map_err(|e|e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|"PLUGIN_STORAGE_READINESS_INVALID: 插件存储预检材料无效，原数据保留".to_string())?;
+    let rows=statement.query_map([], |row| {
+        let mut item=json!({"pluginId":row.get::<_,String>(0)?,"entities":row.get::<_,i64>(1)?,"records":row.get::<_,i64>(2)?,"operations":row.get::<_,i64>(3)?,"total":row.get::<_,i64>(4)?});
+        if row.get::<_,bool>(5)? { item["localReadOnly"]=json!(true); }
+        Ok(item)
+    }).map_err(|e|e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|"PLUGIN_STORAGE_READINESS_INVALID: 插件存储预检材料无效，原数据保留".to_string())?;
     Ok(json!({"declarationRequired": declaration_required(conn)?,"undeclared":rows}))
+}
+
+pub(super) fn confirm_readonly(tx: &Transaction<'_>, plugins: &[String]) -> Result<(), String> {
+    if declaration_required(tx)? {
+        return Err("PLUGIN_STORAGE_SELECTION_INVALID: 已启用资料库不能更换首次准备选择".into());
+    }
+    let ready = readiness(tx)?;
+    let pending: std::collections::HashSet<&str> = ready["undeclared"]
+        .as_array()
+        .ok_or("插件准备清单无效")?
+        .iter()
+        .filter_map(|item| item["pluginId"].as_str())
+        .collect();
+    let mut selected = plugins.to_vec();
+    selected.sort();
+    selected.dedup();
+    if selected.len() != plugins.len()
+        || selected.iter().any(|id| {
+            id.is_empty() || id.encode_utf16().count() > 128 || !pending.contains(id.as_str())
+        })
+    {
+        return Err("PLUGIN_STORAGE_SELECTION_INVALID: 插件准备清单已变化，请刷新".into());
+    }
+    tx.execute("INSERT INTO schema_meta(key,value,updated_at) VALUES('replica_plugin_local_readonly',?1,0) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",[serde_json::to_string(&selected).map_err(|e|e.to_string())?]).map_err(|e|e.to_string())?;
+    Ok(())
 }
 
 pub(super) fn revision(fields: &[&str]) -> String {
@@ -449,7 +478,21 @@ mod tests {
             readiness(&conn).unwrap(),
             json!({"declarationRequired":false,"undeclared":[{"pluginId":"legacy.alpha","entities":0,"records":1,"operations":0,"total":1}]})
         );
+        {
+            let tx = conn.transaction().unwrap();
+            assert!(confirm_readonly(&tx, &["other".into()]).is_err());
+            confirm_readonly(&tx, &["legacy.alpha".into()]).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            readiness(&conn).unwrap()["undeclared"][0]["localReadOnly"],
+            json!(true)
+        );
         conn.execute_batch("INSERT INTO replica_state VALUES('main','source','epoch','profile','actor',0,0,0,x'00',x'00')").unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            assert!(confirm_readonly(&tx, &[]).is_err());
+        }
         for request in [
             json!({"method":"record.insert","id":"new","collection":"any","data":{}}),
             json!({"method":"record.update","id":"old","collection":"any","data":{}}),

@@ -471,6 +471,17 @@ pub(super) fn restore(
     }
     let payload: Value = serde_json::from_str(&raw).map_err(|_| "恢复快照损坏")?;
     let row = &payload["row"];
+    let storage = match &row["storage_contract"] {
+        Value::Null => None,
+        Value::String(raw) => {
+            Some(serde_json::from_str::<Value>(raw).map_err(|_| "插件恢复声明损坏")?)
+        }
+        _ => return Err("插件恢复声明损坏".into()),
+    };
+    super::plugin_storage::assert_declaration(tx, storage.as_ref())?;
+    if let Some(storage) = &storage {
+        super::plugin_storage::declaration(storage)?;
+    }
     let id = identifier(&row["id"])?;
     if row["plugin_id"] != plugin {
         return Err("恢复快照归属不匹配".into());
@@ -728,6 +739,34 @@ mod tests {
             );
         }
         assert!(next_id(&conn).unwrap() > id);
+    }
+
+    #[test]
+    fn undeclared_local_snapshot_cannot_bypass_readonly_scope_through_restore() {
+        let mut conn = database();
+        let entity = create_entity(&mut conn, "local.any", "retained", json!({}));
+        let operation = remove(&mut conn, "local.any", &entity);
+        conn.execute_batch("INSERT INTO replica_state VALUES('main','source','epoch','profile','actor',0,0,0,x'00',x'00')").unwrap();
+        assert!(restore_operation(&mut conn, "local.any", operation)
+            .unwrap_err()
+            .contains("PLUGIN_STORAGE_DECLARATION_REQUIRED"));
+        assert!(get(
+            &conn,
+            "local.any",
+            entity["id"].as_str().unwrap().parse().unwrap()
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(ref_count(&conn, &entity), 0);
+        assert_eq!(
+            conn.query_row(
+                "SELECT restored_time FROM plugin_operations WHERE id=?1",
+                [operation],
+                |row| row.get::<_, Option<i64>>(0)
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

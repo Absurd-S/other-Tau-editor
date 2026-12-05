@@ -32,7 +32,11 @@ export async function readMobileReplicaControl(
   );
   input.check();
   assertContentWriteContext(input.context);
+  const pluginStorage = !saved
+    ? (await observeMobileReplicaRegistration(input)).pluginStorage
+    : undefined;
   return {
+    ...(pluginStorage?.undeclared.length ? { pluginStorage } : {}),
     ...(saved
       ? {
           registration: {
@@ -99,6 +103,7 @@ export async function setMobileReplicaControl(
       } else {
         saved = await requestMobileReplicaRegistration({
           ...input,
+          localReadOnlyPlugins: request.localReadOnlyPlugins,
           check,
           registrations,
           enrollment: { initialization: "create", providerId: request.providerId },

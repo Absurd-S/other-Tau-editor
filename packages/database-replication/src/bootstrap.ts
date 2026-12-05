@@ -92,16 +92,22 @@ export async function prepareReplicaBootstrap(
       const hasSchemaMeta = driver.db
         .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_meta'")
         .get();
+      const preparedTables = !access.checkpoint ? (access.preparation?.tables ?? []) : [];
+      if (
+        preparedTables.some(
+          table => !configuration.tables.includes(table) && policies[table]?.scope !== "local"
+        )
+      )
+        throw new Error("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留");
       driver.startDelta([
         ...new Set([
           ...configuration.tables,
+          ...preparedTables,
           ...REPLICA_METADATA,
           ...(hasSchemaMeta ? ["schema_meta"] : []),
         ]),
       ]);
       if (access.preparation && !access.checkpoint) {
-        if (access.preparation.tables.some(table => !configuration.tables.includes(table)))
-          throw new Error("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留");
         await access.preparation.run(driver.db, access.check, driver);
         access.check();
       }

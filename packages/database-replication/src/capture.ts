@@ -29,6 +29,7 @@ import type {
 import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
 import { bindValue, localKey, type IdentityBinding } from "./physical";
 import { quoteIdentifier } from "./catalog";
+import { LocalRows, scopeCapturedRows } from "./local-rows";
 
 export interface CapturedEvent {
   readonly event: ReplicaEvent;
@@ -100,6 +101,9 @@ export function normalizeCapture(
     return row;
   };
   const inputs = new Map<string, CapturedInput>();
+  changes = scopeCapturedRows(driver.db, profile, codecs, changes, (table, key) =>
+    Boolean(knownBinding(table, key.map(sqlValue)))
+  );
   const readers = new Map<string, ReturnType<typeof captureReader>>();
   for (const change of changes) {
     const table = replicationTable(profile, change.table);
@@ -501,17 +505,22 @@ export function bootstrapRows(
   checkpointId: string,
   codecs: ReplicaCodecs = {}
 ): { rows: LogicalRow[]; bindings: IdentityBinding[] } {
+  const local = new LocalRows(driver.db, profile, codecs);
   const changes: CapturedRow[] = profile.tables.flatMap(table => {
     const reader = captureReader(driver, table);
     const values = driver.db.prepare(reader.select).raw().all() as NativeScalar[][];
-    return values.map(input => ({
-      table: table.name,
-      operation: "insert" as const,
-      indirect: false,
-      primaryKey: table.columns.map(column => column.primaryKey > 0),
-      oldValues: table.columns.map(() => undefined),
-      newValues: reader.decode(input),
-    }));
+    return values
+      .filter(
+        input => !local.isLocal(table, local.row(table, input.slice(0, table.columns.length)))
+      )
+      .map(input => ({
+        table: table.name,
+        operation: "insert" as const,
+        indirect: false,
+        primaryKey: table.columns.map(column => column.primaryKey > 0),
+        oldValues: table.columns.map(() => undefined),
+        newValues: reader.decode(input),
+      }));
   });
   const header = {
     protocol: 1 as const,

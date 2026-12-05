@@ -192,5 +192,8 @@
   "placeholder.uploadExcluded": "仅保存在原设备（未上传云端）",
   "placeholder.uploadExcludedHint": "如需在此设备查看，请在原设备的「云端同步 › 不参与同步的文件」中恢复同步",
   "placeholder.downloadSkipped": "超过大文件阈值，已跳过自动下载",
-  "placeholder.notDownloaded": "尚未下载到本机"
+  "placeholder.notDownloaded": "尚未下载到本机",
+  "automatic.pluginPreparation": "以下插件的旧资料尚未适配自动同步。请到插件页更新或启用，然后刷新。",
+  "automatic.pluginLegacyCount": "{{pluginId}}：{{count}} 项旧资料",
+  "automatic.pluginLocalOnly": "这些旧资料仅留本机只读，插件完成迁移后再同步"
 }

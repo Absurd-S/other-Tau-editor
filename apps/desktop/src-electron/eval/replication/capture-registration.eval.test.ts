@@ -1,4 +1,8 @@
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
+import { confirmPluginStorageReadOnly } from "@tau/database-replication/main/plugin-storage-values";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { mobileReplicaCodecs } from "../../../../mobile/src/services/replica-codecs";
+import { mobileContentReplicaProjection } from "../../../../mobile/src/services/replica-content-projection";
 import {
   mainReplicaStoreOptions,
   mainReplicaCaptureTables,
@@ -616,263 +620,311 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
   180000
 );
 
-it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
-  "普通原生首次基线保全失联行并接管旧周期，提交失败不改原件且重试不重复发布",
-  async () => {
-    const directory = resolve("../../output/replica-business/recurrence-bootstrap", randomUUID());
-    mkdirSync(directory, { recursive: true });
-    const file = join(directory, "main.db"),
-      db = new Database(file);
-    db.exec(schema);
-    db.exec(
-      "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1);"
-    );
-    const group = db
-      .prepare("INSERT INTO todo_group(title,create_time,update_time)VALUES('original-group',1,1)")
-      .run().lastInsertRowid;
-    db.prepare(
-      "INSERT INTO todo_item(id,group_id,title,type,create_time,update_time) VALUES(700,?,'original','recurring',100,100)"
-    ).run(group);
-    db.prepare(
-      "INSERT INTO todo_recurrence(id,todo_item_id,type,interval,start_date,create_time,update_time) VALUES(800,700,'daily',1,?,400,500)"
-    ).run(dateTime("2026-01-01") + 123);
-    db.prepare(
-      "INSERT INTO todo_recurrence_completion(recurrence_id,scheduled_date,completed_at,create_time) VALUES(800,?,800,700)"
-    ).run(dateTime("2026-02-01") + 123);
-    db.exec(
-      "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(1,'old deck',1,1);INSERT INTO flashcards(id,deck_id,type,prompt,detail,data,due_time,review_count,status,create_time,update_time)VALUES(910,1,'qa','[]','[]','{}',100,9,'review',1,2);INSERT INTO flashcard_reviews(card_id,deck_id,rating,review_time,interval)VALUES(910,1,'easy',10,123)"
-    );
-    db.exec(
-      "INSERT INTO cards(id,create_time,update_time,tags,content_id)VALUES(920,2,3,CAST(x'61FF0062' AS TEXT),999); INSERT INTO doc_task_group_names SELECT id,99,'lost birth' FROM todo_group; INSERT INTO doc_task_group_names SELECT id,create_time,'live birth' FROM todo_group;"
-    );
-    db.exec(
-      "INSERT INTO cards(id,create_time,update_time,tags) VALUES(921,4,5,'[]');INSERT INTO walk_visits VALUES('card',921,100,7,0,1,1),('card',999,50,2,0,1,1)"
-    );
-    const oldDeck = JSON.stringify([
-      { ref: { kind: "card", id: 999 }, reason: { type: "random" } },
-      {
-        ref: { kind: "card", id: 921 },
-        reason: { type: "stale", days: 7 },
-        future: { preserved: true },
-      },
-    ]);
-    db.prepare("INSERT INTO walk_daily_decks VALUES('2026-01-01',?,2,1,1)").run(oldDeck);
-    const legacyDoc = await createTestDocument(
-      {
-        title: "",
-        bannerBg: "",
-        bannerPosition: "center",
-        content: [
-          { type: "paragraph", collabId: "restored", children: [{ text: "preserved body" }] },
-        ],
-      },
-      { documentId: "legacy-state", baselineId: "base", epoch: 0 }
-    );
-    const legacyBody = readNodeDocument(legacyDoc).content,
-      legacyContracts = legacyDoc.getMap("node-tree:contracts").toJSON(),
-      legacyState = Y.encodeStateAsUpdate(legacyDoc);
-    legacyDoc.destroy();
-    for (const [hash, contract] of Object.entries(legacyContracts))
-      db.prepare("INSERT INTO content_contract_definitions VALUES(?,?)").run(
-        hash,
-        JSON.stringify(contract)
+for (const runtimeKind of ["node", "wasm"] as const)
+  it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
+    `普通原生首次基线保全失联行并接管旧周期，提交失败不改原件且重试不重复发布 ${runtimeKind}`,
+    async () => {
+      const wasm = runtimeKind === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+      const codecs = wasm ? mobileReplicaCodecs : desktopReplicaCodecs;
+      const contentProjection = wasm ? mobileContentReplicaProjection : contentReplicaProjection;
+      const directory = resolve("../../output/replica-business/recurrence-bootstrap", randomUUID());
+      mkdirSync(directory, { recursive: true });
+      const file = join(directory, "main.db"),
+        db = new Database(file);
+      db.exec(schema);
+      db.exec(
+        "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1);"
       );
-    const legacyRevision = createHash("sha256")
-      .update(JSON.stringify(legacyBody))
-      .update("\n")
-      .update(JSON.stringify(legacyContracts))
-      .digest("hex");
-    db.pragma("foreign_keys=OFF");
-    db.prepare(
-      "INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)VALUES(42,'legacy-state',4,?,?)"
-    ).run(JSON.stringify(Object.keys(legacyContracts)), legacyRevision);
-    db.prepare("INSERT INTO content_document_states VALUES(42,?,?,?)").run(
-      legacyRevision,
-      createHash("sha256").update(legacyState).digest("hex"),
-      legacyState
-    );
-    // 此样本只有初始检查点，没有编辑历史；主行丢失前的空历史核验回执仍在。
-    db.prepare("INSERT INTO content_document_history_receipts VALUES(42,?)").run(
-      createHash("sha256").update(legacyState).digest("hex")
-    );
-    db.exec(
-      "INSERT INTO entity_identities VALUES('content','legacy-content',42,100,NULL);INSERT INTO cards(id,create_time,update_time,tags,content_id)VALUES(922,100,100,'[]',42)"
-    );
-    db.pragma("foreign_keys=ON");
-    const policies = { ...auditMainReplicationCatalog(readReplicationCatalog(db)).policies };
-    db.exec(
-      "INSERT INTO calendar_group(id,name,create_time,update_time)VALUES(1,'calendar-group',1,1);INSERT INTO calendar(id,title,color,group_id,create_time,update_time)VALUES(1,'calendar','blue',1,1,1);INSERT INTO calendar_event(id,calendar_id,title,start_date,create_time,update_time)VALUES(900,1,'original-arrangement',1,1,1)"
-    );
-    const profile = await compileReplicationProfile(
-      readReplicationCatalog(db),
-      { ...policies, ...replicaMetadataPolicies },
-      async bytes => createHash("sha256").update(bytes).digest("hex")
-    );
-    const configuration: CapturedSourceConfiguration = {
-      sourceId: "library",
-      generation: "generation",
-      epoch: "recurrence",
-      actor: "native",
-      profileHash: profile.hash,
-      tables: mainReplicaCaptureTables(policies),
-    };
-    const scope = { database: "library", configuration };
-    const port = nativeResourcePort(directory, join(directory, "native.log"), {
-      test: "database::capture::tests::native_capture_ports",
-      environment: { TAU_NATIVE_CAPTURE_DB: file },
-      marker: "TAU_NATIVE_CAPTURE_REPLY:",
-    });
-    let observations = 0;
-    const prepare = () =>
-      prepareReplicaBootstrap(
-        {
-          configuration,
-          policies,
-          codecs: desktopReplicaCodecs,
-          storeOptions: mainReplicaStoreOptions(policies, { content: contentReplicaProjection }),
-        },
-        {
-          check: () => undefined,
-          preparation: mainReplicaBootstrapPreparation("library", policies),
-          async observe() {
-            const value = await port.request<
-              { status: "ready" } | { status: "snapshot"; stamp: string; image: string }
-            >({ action: "bootstrapObserve", scope });
-            observations++;
-            return value.status === "ready"
-              ? value
-              : { ...value, image: Buffer.from(value.image, "base64") };
-          },
-          createDriver: async image => new ReplicaDriver({}, Buffer.from(image)),
-          commit: input =>
-            port.request({
-              action: "bootstrapCommit",
-              scope,
-              ...input,
-              bytes: Buffer.from(input.bytes).toString("base64"),
-            }),
-        }
-      );
-    try {
-      await port.request({
-        action: "unmanaged",
-        sql: "CREATE TEMP TRIGGER reject_initial_rule BEFORE INSERT ON main.replica_capture_state BEGIN SELECT RAISE(ABORT,'recurrence-baseline-failure'); END",
-      });
-      // SQLite changeset 安装将触发器拒绝报告为 SQLITE_ABORT；移除同一触发器后必须完整成功。
-      await expect(prepare()).rejects.toThrow("Native apply refused: 4");
-      for (const table of [
-        "todo_recurrence_history",
-        "todo_occurrence_override",
-        "recovery_records",
-        "replica_state",
-      ])
-        expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
-      expect(db.prepare("SELECT start_date FROM todo_recurrence").pluck().get()).toBe(
-        dateTime("2026-01-01") + 123
-      );
-      expect(
-        db.prepare("SELECT schedule_seed,review_count,due_time FROM flashcards").get()
-      ).toEqual({ schedule_seed: null, review_count: 9, due_time: 100 });
-      expect(db.prepare("SELECT id FROM cards ORDER BY id").pluck().all()).toEqual([920, 921, 922]);
-      expect(db.prepare("SELECT id FROM contents").all()).toEqual([]);
-      expect(db.prepare("SELECT items FROM walk_daily_decks").pluck().get()).toBe(oldDeck);
-      expect(
-        db.prepare("SELECT group_created_at FROM doc_task_group_names ORDER BY 1").pluck().all()
-      ).toEqual([1, 99]);
-      await port.request({ action: "unmanaged", sql: "DROP TRIGGER reject_initial_rule" });
-      await prepare();
-      expect(db.prepare("SELECT id FROM cards ORDER BY id").pluck().all()).toEqual([921, 922]);
-      expect(
-        JSON.parse(
-          db.prepare("SELECT content FROM content_snapshots WHERE id=42").pluck().get() as string
+      const group = db
+        .prepare(
+          "INSERT INTO todo_group(title,create_time,update_time)VALUES('original-group',1,1)"
         )
-      ).toEqual(legacyBody);
-      expect(
-        db.prepare("SELECT state FROM content_document_states WHERE content_id=42").pluck().get()
-      ).toEqual(Buffer.from(legacyState));
-      expect(db.prepare("SELECT entity_id,seen_count FROM walk_visits").all()).toEqual([
-        { entity_id: 921, seen_count: 7 },
+        .run().lastInsertRowid;
+      db.prepare(
+        "INSERT INTO todo_item(id,group_id,title,type,create_time,update_time) VALUES(700,?,'original','recurring',100,100)"
+      ).run(group);
+      db.prepare(
+        "INSERT INTO todo_recurrence(id,todo_item_id,type,interval,start_date,create_time,update_time) VALUES(800,700,'daily',1,?,400,500)"
+      ).run(dateTime("2026-01-01") + 123);
+      db.prepare(
+        "INSERT INTO todo_recurrence_completion(recurrence_id,scheduled_date,completed_at,create_time) VALUES(800,?,800,700)"
+      ).run(dateTime("2026-02-01") + 123);
+      db.exec(
+        "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(1,'old deck',1,1);INSERT INTO flashcards(id,deck_id,type,prompt,detail,data,due_time,review_count,status,create_time,update_time)VALUES(910,1,'qa','[]','[]','{}',100,9,'review',1,2);INSERT INTO flashcard_reviews(card_id,deck_id,rating,review_time,interval)VALUES(910,1,'easy',10,123)"
+      );
+      db.exec(
+        "INSERT INTO cards(id,create_time,update_time,tags,content_id)VALUES(920,2,3,CAST(x'61FF0062' AS TEXT),999); INSERT INTO doc_task_group_names SELECT id,99,'lost birth' FROM todo_group; INSERT INTO doc_task_group_names SELECT id,create_time,'live birth' FROM todo_group;"
+      );
+      db.exec(
+        "INSERT INTO cards(id,create_time,update_time,tags) VALUES(921,4,5,'[]');INSERT INTO walk_visits VALUES('card',921,100,7,0,1,1),('card',999,50,2,0,1,1)"
+      );
+      const oldDeck = JSON.stringify([
+        { ref: { kind: "card", id: 999 }, reason: { type: "random" } },
+        {
+          ref: { kind: "card", id: 921 },
+          reason: { type: "stale", days: 7 },
+          future: { preserved: true },
+        },
       ]);
-      expect(db.prepare("SELECT items,cursor FROM walk_daily_decks").get()).toEqual({
-        items: JSON.stringify([JSON.parse(oldDeck)[1]]),
-        cursor: 1,
+      db.prepare("INSERT INTO walk_daily_decks VALUES('2026-01-01',?,2,1,1)").run(oldDeck);
+      const legacyDoc = await createTestDocument(
+        {
+          title: "",
+          bannerBg: "",
+          bannerPosition: "center",
+          content: [
+            { type: "paragraph", collabId: "restored", children: [{ text: "preserved body" }] },
+          ],
+        },
+        { documentId: "legacy-state", baselineId: "base", epoch: 0 }
+      );
+      const legacyBody = readNodeDocument(legacyDoc).content,
+        legacyContracts = legacyDoc.getMap("node-tree:contracts").toJSON(),
+        legacyState = Y.encodeStateAsUpdate(legacyDoc);
+      legacyDoc.destroy();
+      for (const [hash, contract] of Object.entries(legacyContracts))
+        db.prepare("INSERT INTO content_contract_definitions VALUES(?,?)").run(
+          hash,
+          JSON.stringify(contract)
+        );
+      const legacyRevision = createHash("sha256")
+        .update(JSON.stringify(legacyBody))
+        .update("\n")
+        .update(JSON.stringify(legacyContracts))
+        .digest("hex");
+      db.pragma("foreign_keys=OFF");
+      db.prepare(
+        "INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)VALUES(42,'legacy-state',4,?,?)"
+      ).run(JSON.stringify(Object.keys(legacyContracts)), legacyRevision);
+      db.prepare("INSERT INTO content_document_states VALUES(42,?,?,?)").run(
+        legacyRevision,
+        createHash("sha256").update(legacyState).digest("hex"),
+        legacyState
+      );
+      // 此样本只有初始检查点，没有编辑历史；主行丢失前的空历史核验回执仍在。
+      db.prepare("INSERT INTO content_document_history_receipts VALUES(42,?)").run(
+        createHash("sha256").update(legacyState).digest("hex")
+      );
+      db.exec(
+        "INSERT INTO entity_identities VALUES('content','legacy-content',42,100,NULL);INSERT INTO cards(id,create_time,update_time,tags,content_id)VALUES(922,100,100,'[]',42)"
+      );
+      db.exec(
+        "INSERT INTO plugin_entities(id,plugin_id,kind,key,title,content_id,meta,create_time,update_time) VALUES(811,'arbitrary.legacy','note','original','local only',42,' {\"old\":true} ',1,1); INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time) VALUES('bad','arbitrary.legacy','values',CAST(X'80FF' AS TEXT),1,1); INSERT INTO plugin_links VALUES('old-link','arbitrary.legacy',811,'card','921',4,'source',0,'{}',1); INSERT INTO plugin_operations(plugin_id,entity,entity_id,action,payload,create_time) VALUES('arbitrary.legacy','plugin-entity','811','delete','{\"row\":{\"plugin_id\":\"arbitrary.legacy\",\"kind\":\"note\",\"meta\":{\"old\":true}}}',1)"
+      );
+      confirmPluginStorageReadOnly(db, ["arbitrary.legacy"]);
+      db.pragma("foreign_keys=ON");
+      const policies = { ...auditMainReplicationCatalog(readReplicationCatalog(db)).policies };
+      db.exec(
+        "INSERT INTO calendar_group(id,name,create_time,update_time)VALUES(1,'calendar-group',1,1);INSERT INTO calendar(id,title,color,group_id,create_time,update_time)VALUES(1,'calendar','blue',1,1,1);INSERT INTO calendar_event(id,calendar_id,title,start_date,create_time,update_time)VALUES(900,1,'original-arrangement',1,1,1)"
+      );
+      const profile = await compileReplicationProfile(
+        readReplicationCatalog(db),
+        { ...policies, ...replicaMetadataPolicies },
+        async bytes => createHash("sha256").update(bytes).digest("hex")
+      );
+      const configuration: CapturedSourceConfiguration = {
+        sourceId: "library",
+        generation: "generation",
+        epoch: "recurrence",
+        actor: "native",
+        profileHash: profile.hash,
+        tables: mainReplicaCaptureTables(policies),
+      };
+      const scope = { database: "library", configuration };
+      const port = nativeResourcePort(directory, join(directory, "native.log"), {
+        test: "database::capture::tests::native_capture_ports",
+        environment: { TAU_NATIVE_CAPTURE_DB: file },
+        marker: "TAU_NATIVE_CAPTURE_REPLY:",
       });
-      const logical = readLogicalRows(
-        (
+      let observations = 0;
+      const prepare = () =>
+        prepareReplicaBootstrap(
+          {
+            configuration,
+            policies,
+            codecs,
+            storeOptions: mainReplicaStoreOptions(policies, { content: contentProjection }),
+          },
+          {
+            check: () => undefined,
+            preparation: mainReplicaBootstrapPreparation("library", policies),
+            async observe() {
+              const value = await port.request<
+                { status: "ready" } | { status: "snapshot"; stamp: string; image: string }
+              >({ action: "bootstrapObserve", scope });
+              observations++;
+              return value.status === "ready"
+                ? value
+                : { ...value, image: Buffer.from(value.image, "base64") };
+            },
+            createDriver: async image =>
+              wasm ? wasm.open(image) : new ReplicaDriver({}, Buffer.from(image)),
+            commit: input =>
+              port.request({
+                action: "bootstrapCommit",
+                scope,
+                ...input,
+                bytes: Buffer.from(input.bytes).toString("base64"),
+              }),
+          }
+        );
+      try {
+        await port.request({
+          action: "unmanaged",
+          sql: "CREATE TEMP TRIGGER reject_initial_rule BEFORE INSERT ON main.replica_capture_state BEGIN SELECT RAISE(ABORT,'recurrence-baseline-failure'); END",
+        });
+        // SQLite changeset 安装将触发器拒绝报告为 SQLITE_ABORT；移除同一触发器后必须完整成功。
+        await expect(prepare()).rejects.toThrow("Native apply refused: 4");
+        for (const table of [
+          "todo_recurrence_history",
+          "todo_occurrence_override",
+          "recovery_records",
+          "local_recovery_records",
+          "local_recovery_record_parts",
+          "replica_state",
+        ])
+          expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
+        expect(db.prepare("SELECT start_date FROM todo_recurrence").pluck().get()).toBe(
+          dateTime("2026-01-01") + 123
+        );
+        expect(
+          db.prepare("SELECT schedule_seed,review_count,due_time FROM flashcards").get()
+        ).toEqual({ schedule_seed: null, review_count: 9, due_time: 100 });
+        expect(db.prepare("SELECT id FROM cards ORDER BY id").pluck().all()).toEqual([
+          920, 921, 922,
+        ]);
+        expect(db.prepare("SELECT id FROM contents").all()).toEqual([]);
+        expect(
+          db
+            .prepare("SELECT hex(CAST(data AS BLOB)) FROM plugin_records WHERE id='bad'")
+            .pluck()
+            .get()
+        ).toBe("80FF");
+        expect(db.prepare("SELECT items FROM walk_daily_decks").pluck().get()).toBe(oldDeck);
+        expect(
+          db.prepare("SELECT group_created_at FROM doc_task_group_names ORDER BY 1").pluck().all()
+        ).toEqual([1, 99]);
+        await port.request({ action: "unmanaged", sql: "DROP TRIGGER reject_initial_rule" });
+        await prepare();
+        expect(db.prepare("SELECT id FROM cards ORDER BY id").pluck().all()).toEqual([921, 922]);
+        expect(
+          JSON.parse(
+            db.prepare("SELECT content FROM content_snapshots WHERE id=42").pluck().get() as string
+          )
+        ).toEqual(legacyBody);
+        expect(
+          db.prepare("SELECT state FROM content_document_states WHERE content_id=42").pluck().get()
+        ).toEqual(Buffer.from(legacyState));
+        expect(db.prepare("SELECT entity_id,seen_count FROM walk_visits").all()).toEqual([
+          { entity_id: 921, seen_count: 7 },
+        ]);
+        expect(db.prepare("SELECT items,cursor FROM walk_daily_decks").get()).toEqual({
+          items: JSON.stringify([JSON.parse(oldDeck)[1]]),
+          cursor: 1,
+        });
+        const logical = readLogicalRows(
+          (
+            db
+              .prepare(
+                "SELECT baseline FROM replica_rows WHERE table_name IN('cards','walk_visits','walk_daily_decks')"
+              )
+              .pluck()
+              .all() as Buffer[]
+          ).map(bytes => JSON.parse(bytes.toString("utf8"))),
+          profile
+        );
+        const identity = db
+          .prepare(
+            "SELECT global_key,birth FROM replica_identity WHERE table_name='cards' AND json_extract(local_key,'$[0].value')='921'"
+          )
+          .get() as { global_key: string; birth: string };
+        const target = { table: "cards", key: identity.global_key, birth: identity.birth };
+        const visit = logical.find(row => row.ref.table === "walk_visits")!;
+        expect(
+          Object.values(visit.fields)
+            .map(field => field.value)
+            .find(value => value.kind === "reference")
+        ).toEqual({ kind: "reference", target });
+        const deck = logical.find(row => row.ref.table === "walk_daily_decks")!;
+        expect(
+          Object.values(deck.fields)
+            .flatMap(field => (field.value.kind === "values" ? (field.value.references ?? []) : []))
+            .map(ref => ref.target)
+        ).toEqual([target]);
+        expect(
+          db.prepare("SELECT group_created_at FROM doc_task_group_names").pluck().all()
+        ).toEqual([1]);
+        const archive = new RecoveryRowStore(db, "library", new Set());
+        const localArchive = new RecoveryRowStore(db, "library", new Set(), "local");
+        const localPackets = (
+          db.prepare("SELECT id FROM local_recovery_records").pluck().all() as string[]
+        ).map(id => localArchive.read(id));
+        const oldRecord = localPackets.find(packet => packet.header.table === "plugin_records")!;
+        expect(
+          oldRecord.values[oldRecord.header.columns.findIndex(column => column.name === "data")]
+        ).toEqual({ type: "text", bytes: Uint8Array.of(0x80, 0xff) });
+        expect(db.prepare("SELECT meta FROM plugin_entities WHERE id=811").pluck().get()).toBe(
+          ' {"old":true} '
+        );
+        expect(db.prepare("SELECT id FROM plugin_links WHERE id='old-link'").pluck().get()).toBe(
+          "old-link"
+        );
+        expect(
           db
             .prepare(
-              "SELECT baseline FROM replica_rows WHERE table_name IN('cards','walk_visits','walk_daily_decks')"
+              "SELECT 1 FROM replica_rows WHERE table_name IN('plugin_entities','plugin_records','plugin_links','plugin_operations')"
             )
-            .pluck()
-            .all() as Buffer[]
-        ).map(bytes => JSON.parse(bytes.toString("utf8"))),
-        profile
-      );
-      const identity = db
-        .prepare(
-          "SELECT global_key,birth FROM replica_identity WHERE table_name='cards' AND json_extract(local_key,'$[0].value')='921'"
-        )
-        .get() as { global_key: string; birth: string };
-      const target = { table: "cards", key: identity.global_key, birth: identity.birth };
-      const visit = logical.find(row => row.ref.table === "walk_visits")!;
-      expect(
-        Object.values(visit.fields)
-          .map(field => field.value)
-          .find(value => value.kind === "reference")
-      ).toEqual({ kind: "reference", target });
-      const deck = logical.find(row => row.ref.table === "walk_daily_decks")!;
-      expect(
-        Object.values(deck.fields)
-          .flatMap(field => (field.value.kind === "values" ? (field.value.references ?? []) : []))
-          .map(ref => ref.target)
-      ).toEqual([target]);
-      expect(db.prepare("SELECT group_created_at FROM doc_task_group_names").pluck().all()).toEqual(
-        [1]
-      );
-      const archive = new RecoveryRowStore(db, "library", new Set());
-      const originals = (
-        db.prepare("SELECT id FROM recovery_records").pluck().all() as string[]
-      ).map(id => archive.read(id));
-      expect(originals.find(row => row.header.table === "cards")?.values[3]).toEqual({
-        type: "text",
-        bytes: Uint8Array.of(97, 255, 0, 98),
-      });
-      expect(db.pragma("foreign_key_check")).toEqual([]);
-      expect(
-        db
-          .prepare(
-            "SELECT series_id,rule_create_time,rule_update_time FROM todo_recurrence_history"
+            .all()
+        ).toEqual([]);
+        const originals = (
+          db.prepare("SELECT id FROM recovery_records").pluck().all() as string[]
+        ).map(id => archive.read(id));
+        expect(originals.find(row => row.header.table === "cards")?.values[3]).toEqual({
+          type: "text",
+          bytes: Uint8Array.of(97, 255, 0, 98),
+        });
+        expect(db.pragma("foreign_key_check")).toEqual([]);
+        expect(
+          db
+            .prepare(
+              "SELECT series_id,rule_create_time,rule_update_time FROM todo_recurrence_history"
+            )
+            .get()
+        ).toEqual({
+          series_id: "recurrence:800:400",
+          rule_create_time: 400,
+          rule_update_time: 500,
+        });
+        expect(
+          JSON.parse(
+            db.prepare("SELECT state_json FROM todo_occurrence_override").pluck().get() as string
           )
-          .get()
-      ).toEqual({ series_id: "recurrence:800:400", rule_create_time: 400, rule_update_time: 500 });
-      expect(
-        JSON.parse(
-          db.prepare("SELECT state_json FROM todo_occurrence_override").pluck().get() as string
-        )
-      ).toMatchObject({ completedAt: 800, completionCreatedAt: 700 });
-      expect(
-        JSON.parse(db.prepare("SELECT schedule_seed FROM flashcards").pluck().get() as string)
-      ).toMatchObject({ version: 1, reviewCount: 9, dueTime: 100 });
-      expect(db.prepare("SELECT interval,schedule_version FROM flashcard_reviews").get()).toEqual({
-        interval: 123,
-        schedule_version: null,
-      });
-      const before = db.prepare("SELECT * FROM recovery_records ORDER BY id").all();
-      expect(before.length).toBeGreaterThan(0);
-      await prepare();
-      expect(observations).toBe(3);
-      expect(
-        db.prepare("SELECT title FROM calendar_event_records WHERE id=900").pluck().get()
-      ).toBe("original-arrangement");
-      expect(db.prepare("SELECT title FROM calendar_event WHERE id=900").pluck().get()).toBe(
-        "original-arrangement"
-      );
-      expect(db.prepare("SELECT * FROM recovery_records ORDER BY id").all()).toEqual(before);
-      expect(db.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(0);
-    } finally {
-      await port.close();
-      db.close();
-    }
-  },
-  120000
-);
+        ).toMatchObject({ completedAt: 800, completionCreatedAt: 700 });
+        expect(
+          JSON.parse(db.prepare("SELECT schedule_seed FROM flashcards").pluck().get() as string)
+        ).toMatchObject({ version: 1, reviewCount: 9, dueTime: 100 });
+        expect(db.prepare("SELECT interval,schedule_version FROM flashcard_reviews").get()).toEqual(
+          {
+            interval: 123,
+            schedule_version: null,
+          }
+        );
+        const before = db.prepare("SELECT * FROM recovery_records ORDER BY id").all();
+        expect(before.length).toBeGreaterThan(0);
+        await prepare();
+        expect(observations).toBe(3);
+        expect(
+          db.prepare("SELECT title FROM calendar_event_records WHERE id=900").pluck().get()
+        ).toBe("original-arrangement");
+        expect(db.prepare("SELECT title FROM calendar_event WHERE id=900").pluck().get()).toBe(
+          "original-arrangement"
+        );
+        expect(db.prepare("SELECT * FROM recovery_records ORDER BY id").all()).toEqual(before);
+        expect(db.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(0);
+      } finally {
+        await port.close();
+        db.close();
+      }
+    },
+    120000
+  );

@@ -16,6 +16,12 @@ import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import {
+  confirmPluginStorageReadOnly,
+  readPluginStorageReadiness,
+  assertPluginStorageReady,
+} from "@tau/database-replication/main/plugin-storage-values";
+import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
+import {
   mainReplicaCaptureTables,
   mainReplicaStoreOptions,
 } from "@tau/database-replication/main/storage";
@@ -61,6 +67,7 @@ import {
   closeTableReferencePeers,
   assertHealthy,
   policies,
+  namespace,
 } from "./table-reference-fixture";
 
 const caches: CollaborationLocalStore[] = [];
@@ -705,6 +712,124 @@ it("正文待办可在另一端手动恢复原节点与格式，正文拥有者�
   expect(b.prepare("SELECT content FROM contents WHERE id=?").pluck().get(own)).toContain(
     "接收端自己的正文"
   );
+  for (const store of [left, right]) assertHealthy(store);
+});
+
+it("明确保留的旧插件值原位只读，坏文本逐字节留底并通过完整规则基线，迁移后接入增量", async () => {
+  const extra = {
+    plugin_entities: pluginEntityReplicationPolicy,
+    plugin_records: pluginRecordReplicationPolicy,
+    plugin_links: pluginLinkReplicationPolicy,
+  };
+  let source = "";
+  const left = await peer(
+    "legacy-local-left",
+    undefined,
+    ":memory:",
+    { fail: false },
+    false,
+    extra,
+    namespace,
+    async db => {
+      db.prepare(
+        "INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time) VALUES('legacy','opaque.extension','values',?,1,1)"
+      ).run(' {"old":"still readable"} ');
+      db.exec(
+        "INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time) VALUES('bad','opaque.extension','damaged',CAST(X'80FF' AS TEXT),1,1)"
+      );
+      expect(() => assertPluginStorageReady(readPluginStorageReadiness(db))).toThrow(
+        "PLUGIN_STORAGE_PREPARATION_REQUIRED"
+      );
+      confirmPluginStorageReadOnly(db, ["opaque.extension"]);
+      source = pluginStorageSource(db);
+      const driver = new ReplicaDriver({}, db);
+      try {
+        await mainReplicaBootstrapPreparation(source, policies(db, extra))!.run(
+          db,
+          () => {},
+          driver
+        );
+      } finally {
+        driver.stop();
+      }
+    }
+  );
+  const right = await peer(
+    "legacy-local-right",
+    left.checkpoint(),
+    ":memory:",
+    { fail: false },
+    false,
+    extra
+  );
+  const a = ordinary(managedReplicaDatabase(left)),
+    b = ordinary(managedReplicaDatabase(right));
+  const row = {
+    databaseName: ":memory:",
+    pluginId: "opaque.extension",
+    collection: "values",
+    id: "legacy",
+  };
+  expect(PluginRecordTable.get(a, row)?.data).toEqual({ old: "still readable" });
+  expect(PluginRecordTable.get(b, row)).toBeNull();
+  expect(
+    a.prepare("SELECT hex(CAST(data AS BLOB)) FROM plugin_records WHERE id='bad'").pluck().get()
+  ).toBe("80FF");
+  const archive = new RecoveryRowStore(a, source, new Set(["plugin_records"]), "local");
+  const ids = a
+    .prepare("SELECT id FROM local_recovery_records WHERE reason_code='local-storage-undeclared'")
+    .pluck()
+    .all() as string[];
+  const raw = ids
+    .map(id => archive.read(id))
+    .find(packet =>
+      packet.values.some(
+        (value, index) =>
+          packet.header.columns[index]?.name === "id" &&
+          value.type === "text" &&
+          new TextDecoder().decode(value.bytes) === "bad"
+      )
+    )!;
+  const saved = raw.values[raw.header.columns.findIndex(column => column.name === "data")];
+  if (saved?.type !== "text") throw new Error("坏文本未按原类型保全");
+  expect(Buffer.from(saved.bytes)).toEqual(Buffer.from([0x80, 0xff]));
+  PluginRecordTable.insert(b, {
+    ...row,
+    id: "remote",
+    data: { declared: true },
+    storage: { version: 1 },
+  });
+  await exchange(right, left, true);
+  expect(
+    a.prepare("SELECT hex(CAST(data AS BLOB)) FROM plugin_records WHERE id='bad'").pluck().get()
+  ).toBe("80FF");
+  const candidates = PluginStorageTable.pending(a, {
+    ...row,
+    scope: { type: "record", name: "values" },
+    version: 1,
+  });
+  await PluginStorageTable.commit(a, {
+    ...row,
+    scope: { type: "record", name: "values" },
+    declaration: { version: 1 },
+    updates: candidates.map(original => ({
+      original,
+      migrated: { value: { renamed: JSON.parse(original.raw).old } },
+    })),
+  });
+  await exchange(left, right, true);
+  expect(PluginRecordTable.get(b, row)?.data).toEqual({ renamed: "still readable" });
+  expect(() =>
+    PluginStorageTable.pending(a, {
+      ...row,
+      scope: { type: "record", name: "damaged" },
+      version: 1,
+    })
+  ).toThrow();
+  expect(
+    a.prepare("SELECT hex(CAST(data AS BLOB)) FROM plugin_records WHERE id='bad'").pluck().get()
+  ).toBe("80FF");
+  expect(b.prepare("SELECT * FROM plugin_records WHERE id='bad'").get()).toBeUndefined();
   for (const store of [left, right]) assertHealthy(store);
 });
 

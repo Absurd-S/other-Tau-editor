@@ -72,45 +72,55 @@ export function useAutomaticSync(database: string | null) {
   const status = snapshot?.key === key ? snapshot.status : undefined;
   const error =
     failure?.key === key ? failure.error : readFailure?.key === key ? readFailure.error : undefined;
-  const set = useMemoizedFn(async (enabled: boolean, providerId?: string) => {
-    const current = owner.current;
-    if (!database || !status || !current?.active || current.key !== key || current.changing) return;
-    current.changing = true;
-    current.serial++;
-    setChanging(key);
-    setFailure(undefined);
-    const check = () => {
-      if (!current.active || owner.current !== current)
-        throw new Error("DATABASE_REPLACED: 原同步启停页面已失效");
-    };
-    try {
-      const context = await captureContentWriteContext(database);
-      check();
-      assertContentWriteContext(context);
-      const next = await setMobileReplicaControl({
-        context,
-        check,
-        request: { enabled, providerId, intentId: status.registration?.intentId },
-      });
-      check();
-      setSnapshot({ key, status: next });
-    } catch (error) {
-      if (current.active && owner.current === current) setFailure({ key, error });
-    } finally {
-      if (current.active && owner.current === current) {
-        await read(true);
-        current.changing = false;
-        setChanging(undefined);
+  const set = useMemoizedFn(
+    async (enabled: boolean, providerId?: string, localReadOnlyPlugins?: readonly string[]) => {
+      const current = owner.current;
+      if (!database || !status || !current?.active || current.key !== key || current.changing)
+        return;
+      current.changing = true;
+      current.serial++;
+      setChanging(key);
+      setFailure(undefined);
+      const check = () => {
+        if (!current.active || owner.current !== current)
+          throw new Error("DATABASE_REPLACED: 原同步启停页面已失效");
+      };
+      try {
+        const context = await captureContentWriteContext(database);
+        check();
+        assertContentWriteContext(context);
+        const next = await setMobileReplicaControl({
+          context,
+          check,
+          request: {
+            enabled,
+            providerId,
+            intentId: status.registration?.intentId,
+            ...(localReadOnlyPlugins !== undefined ? { localReadOnlyPlugins } : {}),
+          },
+        });
+        check();
+        setSnapshot({ key, status: next });
+      } catch (error) {
+        if (current.active && owner.current === current) setFailure({ key, error });
+      } finally {
+        if (current.active && owner.current === current) {
+          await read(true);
+          current.changing = false;
+          setChanging(undefined);
+        }
       }
     }
-  });
+  );
   return {
+    scopeKey: key,
     status,
     error,
     loading: !status && error === undefined,
     busy: changing === key,
     blocked: replacement.active || !status || changing === key || Boolean(status.registration),
     read: () => void read(),
-    set: (enabled: boolean, providerId?: string) => void set(enabled, providerId),
+    set: (enabled: boolean, providerId?: string, localReadOnlyPlugins?: readonly string[]) =>
+      void set(enabled, providerId, localReadOnlyPlugins),
   };
 }

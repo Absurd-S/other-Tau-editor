@@ -90,6 +90,18 @@ describe("PluginRecordTable", () => {
       ],
     });
     expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(before);
+    db.prepare(
+      "INSERT INTO schema_meta(key,value,updated_at)VALUES('replica_plugin_local_readonly',?,0)"
+    ).run(JSON.stringify({ invalid: "legacy.alpha" }));
+    expect(
+      readPluginStorageReadiness(db).undeclared.map(item => [
+        item.pluginId,
+        item.localReadOnly ?? false,
+      ])
+    ).toEqual([
+      ["legacy.alpha", false],
+      ["legacy.beta", false],
+    ]);
   });
 
   it.each(["UTF-8", "UTF-16le", "UTF-16be"])(

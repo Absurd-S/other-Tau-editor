@@ -83,7 +83,8 @@ export async function peer(
   control = { fail: false },
   fullReplay = false,
   extra: Record<string, TablePolicy> = {},
-  source = namespace
+  source = namespace,
+  initialize?: (db: Database.Database) => void | Promise<void>
 ) {
   const db = new Database(filename);
   if (
@@ -95,6 +96,7 @@ export async function peer(
   else ensureMainSchema(db);
   if (!checkpoint && !db.prepare("SELECT 1 FROM replica_state").get())
     ContentIdentityTable.establishBaseline(db);
+  await initialize?.(db);
   const store = await ReplicaStore.open(
     new ReplicaDriver({}, db),
     { ...source, actor },

@@ -1,4 +1,6 @@
 import type { MainReplicaControlStatus } from "@tau/database-replication/main/registration";
+import { useState } from "react";
+import { Checkbox } from "@tau/ui";
 import { GroupLabel } from "../../../components/GroupLabel";
 import { ActionButton } from "../storage/fields";
 import { syncTranslator, useSyncI18n } from "./i18n";
@@ -9,11 +11,15 @@ export function AutomaticSyncSection(props: {
   readonly busy: boolean;
   readonly loading: boolean;
   readonly ready: boolean;
-  readonly onSet: (enabled: boolean) => void;
+  readonly onSet: (enabled: boolean, localReadOnlyPlugins?: readonly string[]) => void;
   readonly onRead: () => void;
 }) {
   useSyncI18n();
   const registration = props.status?.registration;
+  const pending = !registration ? (props.status?.pluginStorage?.undeclared ?? []) : [];
+  const pendingKey = JSON.stringify(pending.map(item => [item.pluginId, item.total]));
+  const [consent, setConsent] = useState<string>();
+  const localOnly = consent === pendingKey;
   const failure = props.error ?? props.status?.runtime.error;
   const phase = props.loading
     ? "reading"
@@ -45,6 +51,31 @@ export function AutomaticSyncSection(props: {
             {failure instanceof Error ? failure.message : String(failure)}
           </p>
         )}
+        {pending.length > 0 && (
+          <div className="space-y-2">
+            <p className="text-ink-2 text-tau-sm">
+              {syncTranslator.t("automatic.pluginPreparation")}
+            </p>
+            <ul className="text-ink-2 text-tau-sm">
+              {pending.map(item => (
+                <li key={item.pluginId}>
+                  {syncTranslator.t("automatic.pluginLegacyCount", {
+                    pluginId: item.pluginId,
+                    count: item.total,
+                  })}
+                </li>
+              ))}
+            </ul>
+            <div className="text-ink-1 text-tau-sm">
+              <Checkbox
+                checked={localOnly}
+                label={syncTranslator.t("automatic.pluginLocalOnly")}
+                disabled={props.busy || props.loading}
+                onChange={event => setConsent(event.target.checked ? pendingKey : undefined)}
+              />
+            </div>
+          </div>
+        )}
         <div className="flex gap-2">
           <ActionButton
             emphasis
@@ -53,6 +84,7 @@ export function AutomaticSyncSection(props: {
               props.busy ||
               props.loading ||
               !props.status ||
+              (pending.length > 0 && !localOnly) ||
               (!registration?.enabled && !props.ready)
             }
             label={syncTranslator.t(
@@ -62,7 +94,12 @@ export function AutomaticSyncSection(props: {
                   ? "automatic.pause"
                   : "automatic.resume"
             )}
-            onClick={() => props.onSet(!registration?.enabled)}
+            onClick={() =>
+              props.onSet(
+                !registration?.enabled,
+                pending.length && localOnly ? pending.map(item => item.pluginId) : undefined
+              )
+            }
           />
           {registration?.enabled && (
             <ActionButton

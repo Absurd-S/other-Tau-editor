@@ -182,6 +182,14 @@ pub(crate) fn preparation_tables(
         for table in declared {
             if table == "$captured" {
                 tables.extend(configuration.tables.iter().cloned());
+            } else if table == "$local" {
+                tables.extend(
+                    declarations
+                        .get("local")
+                        .ok_or("REPLICA_PREPARATION_SCOPE: 缺少本机准备声明")?
+                        .iter()
+                        .cloned(),
+                );
             } else {
                 tables.push(table.clone());
             }
@@ -200,9 +208,10 @@ pub(crate) fn commit_prepared(
     preparation: &str,
 ) -> Result<Option<String>, String> {
     let tables = preparation_tables(preparation, configuration)?;
+    let local = preparation_tables("local", configuration)?;
     if tables
         .iter()
-        .any(|table| !configuration.tables.contains(table))
+        .any(|table| !configuration.tables.contains(table) && !local.contains(table))
     {
         return Err("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留".into());
     }
@@ -298,6 +307,9 @@ fn commit_with(
         BTreeMap::new()
     };
     let mut observed = configuration.tables.clone();
+    observed.extend(prepared_tables.iter().cloned());
+    observed.sort();
+    observed.dedup();
     observed.extend(METADATA.iter().map(|name| name.to_string()));
     observed.push("replica_capture_state".into());
     if join.is_some() {

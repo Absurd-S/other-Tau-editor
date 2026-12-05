@@ -1,5 +1,6 @@
 import { Buffer } from "./bytes";
 import type Database from "better-sqlite3";
+import { LocalRows } from "./local-rows";
 import {
   canonicalJson,
   nativeValue,
@@ -56,7 +57,7 @@ export class CodecRowAdmissions {
   constructor(
     private readonly db: Database.Database,
     private readonly profile: ReplicationProfile,
-    codecs: ReplicaCodecs
+    private readonly codecs: ReplicaCodecs
   ) {
     this.validators = new Map(
       profile.tables.flatMap(table => {
@@ -111,6 +112,7 @@ export class CodecRowAdmissions {
       );
     let sql: ReplicaSqlRow | undefined, signature: string | undefined;
     return {
+      native: row,
       exists: row !== undefined,
       bytes: columns.reduce((size, column) => {
         const value = row?.[column];
@@ -145,6 +147,7 @@ export class CodecRowAdmissions {
     if (!this.validators.size) return () => undefined;
     // 校验只读同一事务快照；下一次 prepare 重新读取，不能沿用旧祖先。
     const memo = CodecAdmissionMemo.for(this.profile);
+    const local = new LocalRows(this.db, this.profile, this.codecs);
     const cache = new Map<string, { row: ReturnType<CodecRowAdmissions["read"]>; bytes: number }>();
     let cachedBytes = 0;
     const load = (address: ReplicaRowAddress) => {
@@ -201,7 +204,8 @@ export class CodecRowAdmissions {
     >();
     for (const [key, address] of affected) {
       const original = load(address);
-      if (!original.exists) {
+      const table = this.profile.tables.find(table => table.name === address.table)!;
+      if (!original.exists || (original.native && local.isLocal(table, original.native))) {
         staged.set(key, undefined);
         continue;
       }

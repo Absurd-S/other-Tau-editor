@@ -4,10 +4,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import {
-  ReplicaStore,
-  type ReplicaStoreOptions,
-} from "@tau/database-replication/store";
+import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import type {
   ReplicaCheckpoint,
   ReplicaCheckpointSource,
@@ -35,13 +32,14 @@ export async function peer(
   filename = ":memory:",
   actor: string = randomUUID(),
   options?: {
+    driver?: import("@tau/database-replication/driver").ReplicaDriver;
     initialize?(db: Database.Database): void;
     policies?: Record<string, TablePolicy>;
     storeOptions?: ReplicaStoreOptions;
     codecs?: import("@tau/db-schema/replication").ReplicaCodecs;
   }
 ): Promise<ReplicaStore> {
-  const driver = new ReplicaDriver({ nativeBinding: binding }, filename);
+  const driver = options?.driver ?? new ReplicaDriver({ nativeBinding: binding }, filename);
   driver.db.exec(schema.replaceAll("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
   options?.initialize?.(driver.db);
   try {

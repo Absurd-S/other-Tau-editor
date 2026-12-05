@@ -20,6 +20,7 @@ export interface PluginStorageReadiness {
     records: number;
     operations: number;
     total: number;
+    localReadOnly?: true;
   }[];
 }
 
@@ -39,6 +40,7 @@ export function readPluginStorageReadiness(db: Database.Database): PluginStorage
         records: number;
         operations: number;
         total: number;
+        local_readonly: number;
       }[];
       if (
         rows.some(
@@ -52,10 +54,44 @@ export function readPluginStorageReadiness(db: Database.Database): PluginStorage
         throw new Error("PLUGIN_STORAGE_READINESS_INVALID: 插件存储预检材料无效，原数据保留");
       return {
         declarationRequired: pluginStorageDeclarationRequired(db),
-        undeclared: rows.map(({ plugin_id, ...counts }) => ({ pluginId: plugin_id, ...counts })),
+        undeclared: rows.map(({ plugin_id, local_readonly, ...counts }) => ({
+          pluginId: plugin_id,
+          ...counts,
+          ...(local_readonly ? { localReadOnly: true as const } : {}),
+        })),
       };
     })
     .deferred();
+}
+
+export function confirmPluginStorageReadOnly(
+  db: Database.Database,
+  plugins: readonly string[]
+): void {
+  if (
+    !Array.isArray(plugins) ||
+    plugins.some(id => typeof id !== "string" || !id || id.length > 128) ||
+    new Set(plugins).size !== plugins.length
+  )
+    throw new Error("PLUGIN_STORAGE_SELECTION_INVALID: 请重新读取插件准备清单");
+  db.transaction(() => {
+    if (pluginStorageDeclarationRequired(db))
+      throw new Error("PLUGIN_STORAGE_SELECTION_INVALID: 已启用资料库不能更换首次准备选择");
+    const pending = new Set(readPluginStorageReadiness(db).undeclared.map(item => item.pluginId));
+    if (plugins.some(id => !pending.has(id)))
+      throw new Error("PLUGIN_STORAGE_SELECTION_INVALID: 插件准备清单已变化，请刷新");
+    db.prepare(
+      "INSERT INTO schema_meta(key,value,updated_at) VALUES('replica_plugin_local_readonly',?,0) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value"
+    ).run(JSON.stringify([...plugins].sort()));
+  }).immediate();
+}
+
+export function assertPluginStorageReady(readiness: PluginStorageReadiness | undefined): void {
+  const missing = readiness?.undeclared.filter(item => !item.localReadOnly) ?? [];
+  if (missing.length)
+    throw new Error(
+      `PLUGIN_STORAGE_PREPARATION_REQUIRED: 请在插件页更新或启用插件完成存储声明迁移，或明确仅留本机只读：${missing.map(item => item.pluginId).join("、")}`
+    );
 }
 
 export function assertPluginStorageDeclaration(

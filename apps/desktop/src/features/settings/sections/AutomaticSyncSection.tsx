@@ -1,5 +1,6 @@
 import type { MainReplicaControlStatus } from "@tau/database-replication/main/registration";
-import { Button } from "@tau/ui";
+import { useState } from "react";
+import { Button, Checkbox } from "@tau/ui";
 import { SettingsGroup } from "../components/SettingsGroup";
 import { useSyncI18n } from "../sync/i18n";
 
@@ -17,11 +18,15 @@ export function AutomaticSyncSection({
   busy: boolean;
   ready: boolean;
   loading: boolean;
-  onSet: (enabled: boolean) => void;
+  onSet: (enabled: boolean, localReadOnlyPlugins?: readonly string[]) => void;
   onRead: () => void;
 }) {
   const { t } = useSyncI18n();
   const registration = status?.registration;
+  const pending = !registration ? (status?.pluginStorage?.undeclared ?? []) : [];
+  const pendingKey = JSON.stringify(pending.map(item => [item.pluginId, item.total]));
+  const [consent, setConsent] = useState<string>();
+  const localOnly = consent === pendingKey;
   const failure = error ?? status?.runtime.error;
   const phase = loading
     ? "reading"
@@ -50,12 +55,43 @@ export function AutomaticSyncSection({
           {failure instanceof Error ? failure.message : String(failure)}
         </p>
       )}
+      {pending.length > 0 && (
+        <div className="mt-3 space-y-2">
+          <p className="text-tau-meta text-ink-2">{t("automatic.pluginPreparation")}</p>
+          <ul className="text-tau-meta text-ink-2">
+            {pending.map(item => (
+              <li key={item.pluginId}>
+                {t("automatic.pluginLegacyCount", { pluginId: item.pluginId, count: item.total })}
+              </li>
+            ))}
+          </ul>
+          <div className="text-tau-meta text-ink-1">
+            <Checkbox
+              checked={localOnly}
+              label={t("automatic.pluginLocalOnly")}
+              disabled={busy || loading}
+              onChange={event => setConsent(event.target.checked ? pendingKey : undefined)}
+            />
+          </div>
+        </div>
+      )}
       <div className="mt-3 flex gap-2">
         <Button
           variant="primary"
           loading={busy}
-          disabled={busy || loading || !status || (!registration?.enabled && !ready)}
-          onClick={() => onSet(!registration?.enabled)}
+          disabled={
+            busy ||
+            loading ||
+            !status ||
+            (!registration?.enabled && !ready) ||
+            (pending.length > 0 && !localOnly)
+          }
+          onClick={() =>
+            onSet(
+              !registration?.enabled,
+              pending.length && localOnly ? pending.map(item => item.pluginId) : undefined
+            )
+          }
         >
           {t(
             !registration

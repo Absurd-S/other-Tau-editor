@@ -35,5 +35,6 @@
     "todo_schedule_occurrence"
   ],
   "flashcards": ["flashcards"],
-  "legacy-references": ["$captured"]
+  "legacy-references": ["$captured", "$local"],
+  "local": ["local_recovery_records", "local_recovery_record_parts"]
 }

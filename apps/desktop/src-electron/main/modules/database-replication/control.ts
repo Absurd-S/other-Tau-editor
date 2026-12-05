@@ -10,6 +10,10 @@ import type { ReplicaRegistrations } from "@tau/database-replication/registratio
 import type { DatabaseConnection } from "@/types/database-connection";
 import { replicaDatabasePhysicalConnection } from "./managed";
 import {
+  readPluginStorageReadiness,
+  confirmPluginStorageReadOnly,
+} from "@tau/database-replication/main/plugin-storage-values";
+import {
   requestDesktopReplicaRegistration,
   restoreDesktopReplicaRegistration,
 } from "./registration";
@@ -43,7 +47,11 @@ export async function readDesktopReplicaControl(
   input: ControlInput
 ): Promise<MainReplicaControlStatus> {
   const saved = await registration(input);
+  const pluginStorage = !saved
+    ? readPluginStorageReadiness(replicaDatabasePhysicalConnection(input.database))
+    : undefined;
   return {
+    ...(pluginStorage?.undeclared.length ? { pluginStorage } : {}),
     ...(saved
       ? {
           registration: {
@@ -89,6 +97,13 @@ export async function setDesktopReplicaControl(
     let saved = await registration({ ...input, check });
     if (saved?.intentId !== request.intentId) throw conflict();
     if (request.enabled) {
+      if (request.localReadOnlyPlugins !== undefined) {
+        if (saved) throw conflict();
+        confirmPluginStorageReadOnly(
+          replicaDatabasePhysicalConnection(input.database),
+          request.localReadOnlyPlugins
+        );
+      }
       if (!request.providerId || (saved && saved.providerId !== request.providerId))
         throw new Error("REPLICA_PROVIDER_CHANGED: 请使用原同步服务继续，原登记与队列保留");
       if (saved)

@@ -807,6 +807,55 @@ it("切换语言保留进行中的数据库同步进度，不重发上传或重�
   }
 });
 
+it("旧插件资料须明确选择本机只读，选择不能带到另一个资料库", async () => {
+  const status: MainReplicaControlStatus = {
+    runtime: { phase: "stopped" },
+    pluginStorage: {
+      declarationRequired: false,
+      undeclared: [{ pluginId: "legacy.any", entities: 0, records: 2, operations: 0, total: 2 }],
+    },
+  };
+  libraries.controlRead.mockResolvedValue(status);
+  libraries.controlSet.mockResolvedValue({
+    registration: { providerId: "test.sync", enabled: true, phase: "active", intentId: "accepted" },
+    runtime: { phase: "idle" },
+  });
+  render();
+  const checkbox = () =>
+    [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find(input =>
+      input.closest("label")?.textContent?.includes(syncTranslator.t("automatic.pluginLocalOnly"))
+    )!;
+  await vi.waitFor(() => expect(checkbox()?.checked).toBe(false));
+  expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(true);
+  await act(async () => checkbox().click());
+  expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(false);
+  await act(async () => {
+    useSettingStore.setState(s => ({
+      setting: {
+        ...s.setting,
+        database: {
+          active: "other.db",
+          databases: [...s.setting.database.databases, { name: "other.db", version: 1 }],
+        },
+      },
+    }));
+    rememberDatabaseConnection({ databaseName: "other.db", connectionId: "other-connection" });
+  });
+  await vi.waitFor(() => expect(checkbox()?.checked).toBe(false));
+  expect(button(syncTranslator.t("automatic.enable")).disabled).toBe(true);
+  await act(async () => checkbox().click());
+  await act(async () => button(syncTranslator.t("automatic.enable")).click());
+  expect(libraries.controlSet).toHaveBeenCalledWith(
+    {
+      enabled: true,
+      providerId: "test.sync",
+      intentId: undefined,
+      localReadOnlyPlugins: ["legacy.any"],
+    },
+    { databaseName: "other.db", connectionId: "other-connection" }
+  );
+});
+
 it("自动同步在插件不可用时仍可暂停，暂停期间隐藏整库操作并等待回执", async () => {
   mocks.pluginState = "failed";
   const registration: NonNullable<MainReplicaControlStatus["registration"]> = {

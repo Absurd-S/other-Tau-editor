@@ -16,6 +16,9 @@ import { prepareLegacyPomodoroCalendars } from "./prepare-pomodoro-calendars";
 import { prepareLegacyFlashcardSchedules } from "./flashcard-projection";
 import { prepareLegacyCalendarRecords } from "./prepare-calendar-records";
 import { prepareLegacyContentHeaders } from "./prepare-content-headers";
+import { preserveLocalRows } from "../local-rows";
+import { mainReplicaCodecs } from "./codecs";
+import { assertPluginStorageReady, readPluginStorageReadiness } from "./plugin-storage-values";
 
 export function mainReplicaBootstrapPreparation(
   source: string,
@@ -47,7 +50,11 @@ export function mainReplicaBootstrapPreparation(
       ...new Set(
         kinds.flatMap(kind =>
           preparationTables[kind].flatMap(table =>
-            table === "$captured" ? mainReplicaCaptureTables(policies) : [table]
+            table === "$captured"
+              ? mainReplicaCaptureTables(policies)
+              : table === "$local"
+                ? preparationTables.local
+                : [table]
           )
         )
       ),
@@ -61,6 +68,20 @@ export function mainReplicaBootstrapPreparation(
           async bytes => createHash("sha256").update(bytes).digest("hex")
         );
         check();
+        const codecs = Object.fromEntries(
+          Object.entries(mainReplicaCodecs).map(([id, codec]) => [
+            id,
+            codec.forProfile?.(profile, mainReplicaCodecs) ?? codec,
+          ])
+        );
+        if (
+          profile.tables.some(table =>
+            ["plugin_records", "plugin_entities", "plugin_operations"].includes(table.name)
+          )
+        ) {
+          assertPluginStorageReady(readPluginStorageReadiness(database));
+          preserveLocalRows(driver, { source, profile, codecs, check });
+        }
         if (types.includes("content")) {
           const result = prepareLegacyContentHeaders(database, { source, check });
           if (result.unresolved.length)
@@ -69,6 +90,7 @@ export function mainReplicaBootstrapPreparation(
         prepareLegacyReferences(driver, {
           source,
           profile,
+          codecs,
           check,
           additional: mainReplicaLegacyReferences(policies).map(({ table, reference }) => ({
             table,

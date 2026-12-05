@@ -3,11 +3,13 @@ import {
   sqlValue,
   type ReplicationField,
   type ReplicationProfile,
+  type ReplicaCodecs,
 } from "@tau/db-schema/replication";
 import { RecoveryRowStore, type RecoveryRowReference } from "./recovery-rows";
 import { bindValue } from "./physical";
 import { quoteIdentifier, readReplicationCatalog } from "./catalog";
 import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
+import { LocalRows } from "./local-rows";
 
 type Reference = NonNullable<ReplicationField["reference"]>;
 export interface LegacyReferenceRule {
@@ -94,12 +96,14 @@ export function prepareLegacyReferences(
   input: {
     readonly source: string;
     readonly profile: ReplicationProfile;
+    readonly codecs?: ReplicaCodecs;
     readonly additional?: readonly LegacyReferenceRule[];
     readonly recoverable: (orphan: LegacyOrphan) => boolean;
     readonly check: () => void;
   }
 ): LegacyReferenceSummary {
   const db = driver.db;
+  const local = new LocalRows(db, input.profile, input.codecs ?? {});
   const catalog = new Map(readReplicationCatalog(db).map(table => [table.name, table]));
   const rules: LegacyReferenceRule[] = input.profile.tables.flatMap(table =>
     table.fields.flatMap(field =>
@@ -215,6 +219,10 @@ export function prepareLegacyReferences(
         if (!selected(absent.condition)) return [];
         const current = read(seed);
         if (!current) return [];
+        const table = input.profile.tables.find(table => table.name === seed.table);
+        const localRow =
+          table && local.tables.has(table.name) ? local.read(table, seed.key) : undefined;
+        if (table && localRow && local.isLocal(table, localRow)) return [];
         if (
           input.recoverable({
             ...seed,
