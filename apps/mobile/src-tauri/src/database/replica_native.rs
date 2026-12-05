@@ -108,6 +108,29 @@ impl SqlValue {
     }
 }
 impl RowChange {
+    pub(crate) fn text_key(&self, column: usize) -> Option<&str> {
+        if self.primary_key.get(column) != Some(&true) {
+            return None;
+        }
+        self.old_values
+            .get(column)
+            .into_iter()
+            .chain(self.new_values.get(column))
+            .find_map(|value| match value {
+                SqlValue::Text(value) => Some(value.as_str()),
+                _ => None,
+            })
+    }
+    pub(crate) fn changes_column(&self, column: usize) -> bool {
+        match (self.old_values.get(column), self.new_values.get(column)) {
+            (_, Some(SqlValue::Missing) | None) => false,
+            (Some(old), Some(new)) => old.compare(new) != Ordering::Equal,
+            _ => true,
+        }
+    }
+    pub(crate) fn operation(&self) -> &str {
+        self.operation
+    }
     pub(crate) fn table(&self) -> &str {
         &self.table
     }

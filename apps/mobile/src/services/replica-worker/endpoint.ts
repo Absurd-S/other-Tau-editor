@@ -16,6 +16,7 @@ import type {
 } from "./protocol";
 
 const nativeCommands = new Set([
+  "replica_upgrade",
   "replica_bootstrap_observe",
   "replica_bootstrap_commit",
   "replica_capture_registration",
@@ -30,7 +31,7 @@ const nativeCommands = new Set([
 
 /** 线程只持有规划副本；原生请求由当前WebView核验作用域并纳入切库排空。 */
 async function createWorkerClient(
-  mode: "open" | "bootstrap",
+  mode: "open" | "bootstrap" | "upgrade",
   scope: MobileCaptureScope,
   options: WorkerReplicaOptions,
   check: () => void,
@@ -44,7 +45,8 @@ async function createWorkerClient(
   const frozenOptions = structuredClone(options);
   if (mode === "bootstrap" && frozenOptions.bootstrap !== "join")
     throw new Error("REPLICA_JOIN_REQUIRED: 独立候选只接受加入基线");
-  assertMainReplicaCaptureTables(frozenOptions.policies, frozen.configuration.tables);
+  if (mode !== "upgrade")
+    assertMainReplicaCaptureTables(frozenOptions.policies, frozen.configuration.tables);
   if (
     frozenOptions.bootstrap === "join" &&
     (!checkpointProvider ||
@@ -172,6 +174,13 @@ async function createWorkerClient(
         if (!nativeCommands.has(data.command))
           throw new Error("REPLICA_REQUEST_INVALID: 工作线程原生命令无效");
         if (
+          (data.command === "replica_upgrade" && mode !== "upgrade") ||
+          (mode === "upgrade" &&
+            data.command !== "replica_upgrade" &&
+            !data.command.startsWith("replica_capture_"))
+        )
+          throw new Error("REPLICA_REQUEST_INVALID: 升级线程不能执行其他宿主命令");
+        if (
           mode === "bootstrap" &&
           data.command !== "replica_bootstrap_observe" &&
           data.command !== "replica_bootstrap_commit"
@@ -192,23 +201,36 @@ async function createWorkerClient(
         )
           throw new Error("REPLICA_REQUEST_INVALID: 基线候选与登记模式不符");
         const payload =
-          data.command === "replica_capture_registration"
-            ? { ...frozen, ...(frozenOptions.profile ? { profile: frozenOptions.profile } : {}) }
-            : data.command === "replica_bootstrap_observe"
-              ? frozen
-              : data.command === "replica_capture_observe" ||
-                  data.command === "replica_capture_snapshot"
-                ? captureScope
-                : data.command === "replica_capture_extend"
-                  ? { ...incoming, scope: frozen, previous: captureScope.configuration }
-                  : {
-                      ...incoming,
-                      scope:
-                        data.command === "replica_endpoint" ||
-                        data.command === "replica_bootstrap_commit"
-                          ? frozen
-                          : captureScope,
-                    };
+          data.command === "replica_upgrade"
+            ? Reflect.get(incoming, "command") === "preview"
+              ? { command: "preview", scope: frozen }
+              : Reflect.get(incoming, "command") === "commit" &&
+                  Reflect.get(incoming, "request") &&
+                  typeof Reflect.get(incoming, "request") === "object"
+                ? {
+                    command: "commit",
+                    request: { ...Reflect.get(incoming, "request"), scope: frozen },
+                  }
+                : (() => {
+                    throw new Error("REPLICA_REQUEST_INVALID: 升级请求无效");
+                  })()
+            : data.command === "replica_capture_registration"
+              ? { ...frozen, ...(frozenOptions.profile ? { profile: frozenOptions.profile } : {}) }
+              : data.command === "replica_bootstrap_observe"
+                ? frozen
+                : data.command === "replica_capture_observe" ||
+                    data.command === "replica_capture_snapshot"
+                  ? captureScope
+                  : data.command === "replica_capture_extend"
+                    ? { ...incoming, scope: frozen, previous: captureScope.configuration }
+                    : {
+                        ...incoming,
+                        scope:
+                          data.command === "replica_endpoint" ||
+                          data.command === "replica_bootstrap_commit"
+                            ? frozen
+                            : captureScope,
+                      };
         const value = await trackLibraryRequest(
           transport<unknown>(data.command, { payload }),
           data.command
@@ -361,6 +383,25 @@ export async function bootstrapMobileReplicaWorker(
     if (client.options.bootstrap !== "join")
       throw new Error("REPLICA_JOIN_REQUIRED: 独立候选只接受加入基线");
     await client.request("bootstrap", { scope: client.scope, options: client.options });
+  } finally {
+    await client.close();
+  }
+}
+
+export async function upgradeMobileReplicaWorker(
+  scope: MobileCaptureScope,
+  anchor: NonNullable<WorkerReplicaOptions["profileAnchor"]>,
+  check: () => void,
+  transport: ReplicaInvoke = invoke,
+  policies?: WorkerReplicaCalls["upgrade"]["input"]["policies"]
+): Promise<void> {
+  const client = await createWorkerClient("upgrade", scope, { policies: {} }, check, transport);
+  try {
+    await client.request("upgrade", {
+      scope: client.scope,
+      anchor: structuredClone(anchor),
+      policies,
+    });
   } finally {
     await client.close();
   }

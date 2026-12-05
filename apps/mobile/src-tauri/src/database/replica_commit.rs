@@ -298,88 +298,7 @@ pub(crate) fn commit_observed_checked(
             return Ok(None);
         }
         before_apply()?;
-        let changes = replica_native::inspect(bytes)?;
-        let mut tables = observed_tables.to_vec();
-        for row in changes {
-            let table = row.table().to_owned();
-            let quoted = format!("\"{}\"", table.replace('"', "\"\""));
-            let mut statement = connection
-                .prepare(&format!("PRAGMA table_info({quoted})"))
-                .map_err(|e| e.to_string())?;
-            let keys = statement
-                .query_map([], |row| row.get::<_, i64>(5))
-                .map_err(|e| e.to_string())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|e| e.to_string())?;
-            let expected_keys = row.primary_key();
-            if keys.is_empty()
-                || keys.len() != expected_keys.len()
-                || keys
-                    .iter()
-                    .zip(expected_keys)
-                    .any(|(key, want)| (*key != 0) != *want)
-            {
-                return Err("Native schema changed; input retained".into());
-            }
-            if !tables.contains(&table) {
-                tables.push(table);
-            }
-        }
-        let mut session = Session::new(connection).map_err(|e| e.to_string())?;
-        for table in &tables {
-            session
-                .attach(Some(table.as_str()))
-                .map_err(|e| e.to_string())?;
-        }
-        let applied = replica_native::apply(connection, bytes)?;
-        if applied.status != ffi::SQLITE_OK {
-            return Err(format!("Native apply refused: {}", applied.status));
-        }
-        let mut actual = Vec::new();
-        session
-            .changeset_strm(&mut actual)
-            .map_err(|e| e.to_string())?;
-        drop(session);
-        if !replica_native::same_effects(bytes, &actual)? {
-            return Err("Unexpected native side effects; transaction rolled back".into());
-        }
-        for (table, sequence) in sequences {
-            if *sequence < 0 {
-                return Err("Invalid allocator sequence".into());
-            }
-            let schema: Option<String> = connection
-                .query_row(
-                    "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
-                    [table],
-                    |row| row.get(0),
-                )
-                .ok();
-            if !schema.is_some_and(|sql| sql.to_ascii_uppercase().contains("AUTOINCREMENT")) {
-                return Err("Unknown allocator table".into());
-            }
-            let found: i64 = connection
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_sequence WHERE name=?1",
-                    [table],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            if found == 0 {
-                connection
-                    .execute(
-                        "INSERT INTO sqlite_sequence(name,seq) VALUES(?1,?2)",
-                        params![table, sequence],
-                    )
-                    .map_err(|e| e.to_string())?;
-            } else {
-                connection
-                    .execute(
-                        "UPDATE sqlite_sequence SET seq=MAX(seq,?2) WHERE name=?1",
-                        params![table, sequence],
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-        }
+        apply_in_transaction(connection, bytes, sequences, observed_tables)?;
         before_commit()?;
         Ok(Some(token(connection)?))
     })();
@@ -420,4 +339,99 @@ pub fn scalar(value: rusqlite::types::ValueRef<'_>) -> Result<Value, String> {
             serde_json::json!({"kind":"blob","value":value.iter().map(|byte|format!("{byte:02x}")).collect::<String>()})
         }
     })
+}
+
+/** 已有迁移事务复用相同安装核验，事务的提交与回滚仍由外层持有。 */
+pub(crate) fn apply_in_transaction(
+    connection: &Connection,
+    bytes: &[u8],
+    sequences: &BTreeMap<String, i64>,
+    observed_tables: &[String],
+) -> Result<(), String> {
+    if connection.is_autocommit() {
+        return Err("REPLICA_INSTALL_INVALID: 安装要求现有事务".into());
+    }
+    let changes = replica_native::inspect(bytes)?;
+    let mut tables = observed_tables.to_vec();
+    for row in changes {
+        let table = row.table().to_owned();
+        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+        let mut statement = connection
+            .prepare(&format!("PRAGMA table_info({quoted})"))
+            .map_err(|e| e.to_string())?;
+        let keys = statement
+            .query_map([], |row| row.get::<_, i64>(5))
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        let expected_keys = row.primary_key();
+        if keys.is_empty()
+            || keys.len() != expected_keys.len()
+            || keys
+                .iter()
+                .zip(expected_keys)
+                .any(|(key, want)| (*key != 0) != *want)
+        {
+            return Err("Native schema changed; input retained".into());
+        }
+        if !tables.contains(&table) {
+            tables.push(table);
+        }
+    }
+    let mut session = Session::new(connection).map_err(|e| e.to_string())?;
+    for table in &tables {
+        session
+            .attach(Some(table.as_str()))
+            .map_err(|e| e.to_string())?;
+    }
+    let applied = replica_native::apply(connection, bytes)?;
+    if applied.status != ffi::SQLITE_OK {
+        return Err(format!("Native apply refused: {}", applied.status));
+    }
+    let mut actual = Vec::new();
+    session
+        .changeset_strm(&mut actual)
+        .map_err(|e| e.to_string())?;
+    drop(session);
+    if !replica_native::same_effects(bytes, &actual)? {
+        return Err("Unexpected native side effects; transaction rolled back".into());
+    }
+    for (table, sequence) in sequences {
+        if *sequence < 0 {
+            return Err("Invalid allocator sequence".into());
+        }
+        let schema: Option<String> = connection
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
+                [table],
+                |row| row.get(0),
+            )
+            .ok();
+        if !schema.is_some_and(|sql| sql.to_ascii_uppercase().contains("AUTOINCREMENT")) {
+            return Err("Unknown allocator table".into());
+        }
+        let found: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_sequence WHERE name=?1",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if found == 0 {
+            connection
+                .execute(
+                    "INSERT INTO sqlite_sequence(name,seq) VALUES(?1,?2)",
+                    params![table, sequence],
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            connection
+                .execute(
+                    "UPDATE sqlite_sequence SET seq=MAX(seq,?2) WHERE name=?1",
+                    params![table, sequence],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }

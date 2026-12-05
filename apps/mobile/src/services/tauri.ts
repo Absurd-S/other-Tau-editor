@@ -214,13 +214,21 @@ function normalizeDiaryEntry(raw: RawDiaryEntry): DiaryEntry {
 const BOOTSTRAP_TIMEOUT_MS = 8_000;
 let bootstrapInFlight: Promise<BootstrapResponse> | null = null;
 
-function runBootstrap(): Promise<BootstrapResponse> {
-  const request = trackedInvoke<BootstrapResponse>("bootstrap_app");
-  return withTimeout(
-    request,
-    BOOTSTRAP_TIMEOUT_MS,
-    `BOOTSTRAP_TIMEOUT: 引导超时（${BOOTSTRAP_TIMEOUT_MS / 1000} 秒），请重试`
-  );
+async function runBootstrap(): Promise<BootstrapResponse> {
+  const load = () =>
+    withTimeout(
+      trackedInvoke<BootstrapResponse>("bootstrap_app"),
+      BOOTSTRAP_TIMEOUT_MS,
+      `BOOTSTRAP_TIMEOUT: 引导超时（${BOOTSTRAP_TIMEOUT_MS / 1000} 秒），请重试`
+    );
+  try {
+    return await load();
+  } catch (error) {
+    if (!String(error).includes("REPLICA_UPGRADE_REQUIRED:")) throw error;
+    const { prepareActiveMobileReplicaUpgrade } = await import("./replica-upgrade");
+    await prepareActiveMobileReplicaUpgrade();
+    return load();
+  }
 }
 
 export function bootstrapApp(): Promise<BootstrapResponse> {

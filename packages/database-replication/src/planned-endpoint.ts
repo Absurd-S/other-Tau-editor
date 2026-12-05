@@ -86,7 +86,7 @@ export class PlannedReplicaEndpoint {
       this.#history = new ReplicaProfileHistory(
         store.driver,
         store.profile,
-        this.storeOptions.previousProfiles ?? [],
+        store.previousProfiles,
         this.codecs
       );
     }, checkpoint);

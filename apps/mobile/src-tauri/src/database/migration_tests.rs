@@ -891,8 +891,14 @@ fn calendar_canonical_upgrade_preserves_bytes_and_refuses_cache_reseeding() {
         include_str!("../../../../../packages/db-schema/schema/main/58_calendar_event_records.sql")
             .trim();
     assert!(MAIN_SCHEMA_SQL.contains(records));
-    conn.execute_batch(&MAIN_SCHEMA_SQL.replacen(records, "", 1))
-        .unwrap();
+    let event_receipt_trigger = "CREATE TRIGGER IF NOT EXISTS trg_plugin_create_event_delete\nAFTER DELETE ON calendar_event_records\nWHEN COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=0 BEGIN\n  UPDATE plugin_create_receipts SET retired=1 WHERE entity='event' AND entity_id=OLD.id AND created_at=OLD.create_time;\nEND;";
+    assert!(MAIN_SCHEMA_SQL.contains(event_receipt_trigger));
+    conn.execute_batch(&MAIN_SCHEMA_SQL.replacen(records, "", 1).replacen(
+        event_receipt_trigger,
+        "",
+        1,
+    ))
+    .unwrap();
     conn.execute_batch("INSERT INTO calendar_event(id,calendar_id,title,start_date,create_time,update_time)VALUES(10,40,CAST(x'61FF0062' AS TEXT),123,9223372036854775800,777),(11,40,'legacy',456,2,3);
       INSERT INTO todo_calendar_mapping(todo_item_id,calendar_event_id,sync_type,recurrence_date,create_time)VALUES(27,11,'recurring',456,5);
       INSERT INTO calendar_group(id,name,is_system,create_time,update_time)VALUES(30,'system',1,1,1);

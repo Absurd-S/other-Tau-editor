@@ -8,6 +8,14 @@ import { createServer, build } from "vite";
 import { chromium } from "@playwright/test";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import metadata from "@tau/db-schema/schema/main/54_replication.sql?raw";
+import mainSql from "@tau/db-schema/schema/main.sql?raw";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
+import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import { LoopbackReplicaProvider } from "../../main/modules/database-replication/local-relay";
+import type { ReplicaRegistration } from "@tau/database-replication/registration";
 import {
   readReplicationCatalog,
   resolveReplicationCatalog,
@@ -40,7 +48,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
           rolldownOptions: { input: resolve("../mobile/validation/replication/index.html") },
         },
       });
-    const schema = `${metadata};CREATE TABLE library_identity(id INTEGER PRIMARY KEY,source_id TEXT NOT NULL);INSERT INTO library_identity VALUES(1,'library');CREATE TABLE schema_meta(key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL);INSERT INTO schema_meta VALUES('local_generation','generation');INSERT INTO schema_meta VALUES('main_schema_version','${SCHEMA_REVISION}');CREATE TABLE browser_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL,score INTEGER NOT NULL,note TEXT NOT NULL,bytes BLOB,wide INTEGER);CREATE TABLE browser_refs(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER NOT NULL REFERENCES browser_facts(id));`;
+    const schema = `${metadata};CREATE TABLE library_identity(id INTEGER PRIMARY KEY,source_id TEXT NOT NULL);INSERT INTO library_identity VALUES(1,'library');CREATE TABLE schema_meta(key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL,updated_at INTEGER NOT NULL DEFAULT 0);INSERT INTO schema_meta(key,value) VALUES('local_generation','generation');INSERT INTO schema_meta(key,value) VALUES('main_schema_version','${SCHEMA_REVISION}');CREATE TABLE browser_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL,score INTEGER NOT NULL,note TEXT NOT NULL,bytes BLOB,wide INTEGER);CREATE TABLE browser_refs(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER NOT NULL REFERENCES browser_facts(id));`;
     const ownedSchema =
       schema +
       "CREATE TABLE browser_owned(owner INTEGER PRIMARY KEY REFERENCES browser_facts(id) ON DELETE CASCADE,native_note TEXT NOT NULL DEFAULT '',remote_note TEXT NOT NULL DEFAULT '');CREATE TABLE capture_preparation_receipts(id INTEGER PRIMARY KEY,note TEXT NOT NULL);";
@@ -78,7 +86,8 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         environment: { TAU_NATIVE_CAPTURE_DB: file },
         marker: "TAU_NATIVE_CAPTURE_REPLY:",
       });
-    let port = openNative();
+    let openCurrentNative = openNative;
+    let port = openCurrentNative();
     const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
     const server = await createServer({
       configFile: false,
@@ -104,7 +113,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
                       if (!(error instanceof Error) || !error.message.includes("exited 95"))
                         throw error;
                     });
-                    port = openNative();
+                    port = openCurrentNative();
                     result = true;
                   } else result = await port.request(input);
                   response.setHeader("content-type", "application/json");
@@ -225,6 +234,138 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         resolve("../../output/replica-business/wasm-browser-latest.json"),
         JSON.stringify(report, null, 2)
       );
+      await port.close();
+      const upgradeFile = join(directory, "upgrade.db");
+      const upgradeDb = new Database(upgradeFile);
+      upgradeDb.pragma("journal_mode=WAL");
+      upgradeDb.exec(mainSql);
+      upgradeDb.exec(
+        "DROP INDEX idx_pdf_annotation_key;ALTER TABLE pdf_annotations DROP COLUMN annotation_key;INSERT INTO library_identity VALUES(1,'library','upgrade-base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','upgrade-generation',1),('main_schema_version','45',1);INSERT INTO home_panel_layout VALUES('original',10,0,1);INSERT INTO pdf_annotations(id,create_time,update_time,pdf_id,page_num,annotation_payload,notes)VALUES(9,1,1,7,1,'{}','[]')"
+      );
+      upgradeDb
+        .prepare("UPDATE schema_meta SET value=? WHERE key='main_schema_version'")
+        .run(String(SCHEMA_REVISION - 1));
+      const upgradePolicies = Object.fromEntries(
+        readReplicationCatalog(upgradeDb).map(table => [
+          table.name,
+          ["home_panel_layout", "pdf_annotations"].includes(table.name) ? {} : { scope: "local" },
+        ])
+      ) as Record<string, TablePolicy>;
+      const upgradeProfile = await compileReplicationProfile(
+        readReplicationCatalog(upgradeDb),
+        { ...upgradePolicies, ...replicaMetadataPolicies },
+        async bytes => bytesHash(bytes)
+      );
+      const upgradeConfiguration = {
+        sourceId: "library",
+        generation: "upgrade-generation",
+        epoch: "browser-upgrade",
+        actor: "upgrade-native",
+        profileHash: upgradeProfile.hash,
+        tables: ["home_panel_layout", "pdf_annotations"],
+      };
+      const openUpgrade = () =>
+        nativeResourcePort(directory, join(directory, "upgrade-native.log"), {
+          test: "database::capture::tests::native_capture_ports",
+          environment: { TAU_NATIVE_CAPTURE_DB: upgradeFile },
+          marker: "TAU_NATIVE_CAPTURE_REPLY:",
+        });
+      openCurrentNative = openUpgrade;
+      port = openCurrentNative();
+      await prepareReplicaBootstrap(
+        { configuration: upgradeConfiguration, policies: upgradePolicies },
+        {
+          check: () => undefined,
+          async observe() {
+            const value = await port.request<
+              { status: "ready" } | { status: "snapshot"; stamp: string; image: string }
+            >({
+              action: "bootstrapObserve",
+              scope: { database: "library", configuration: upgradeConfiguration },
+            });
+            return value.status === "snapshot"
+              ? { ...value, image: Buffer.from(value.image, "base64") }
+              : value;
+          },
+          async createDriver(image) {
+            return new ReplicaDriver({}, Buffer.from(image));
+          },
+          commit: input =>
+            port.request({
+              action: "bootstrapCommit",
+              scope: { database: "library", configuration: upgradeConfiguration },
+              ...input,
+              bytes: Buffer.from(input.bytes).toString("base64"),
+            }),
+        }
+      );
+      const oldStore = await ReplicaStore.open(
+        new ReplicaDriver({}, upgradeDb),
+        { source: "library", epoch: "browser-upgrade", actor: "upgrade-native" },
+        upgradePolicies
+      );
+      rememberMainReplicaProfile(upgradeDb, oldStore.profile);
+      const registered: ReplicaRegistration = {
+        format: "tau-replica-registration",
+        version: 1,
+        sourceId: "library",
+        generation: "upgrade-generation",
+        epoch: "browser-upgrade",
+        actor: "upgrade-native",
+        profileHash: oldStore.profile.hash,
+        schemaRevision: SCHEMA_REVISION - 1,
+        providerId: "fixture.storage",
+        initialization: "create",
+        phase: "active",
+        enabled: true,
+        intentId: "upgrade-intent",
+      };
+      const sync = new AutomaticReplicaSync(
+        oldStore,
+        new LoopbackReplicaProvider(relay.url, relay.token),
+        SCHEMA_REVISION - 1,
+        60000
+      );
+      await sync.start();
+      await sync.stop();
+      const originalObjects = relay.objects() as { name: string; hash: string; bytes: number }[];
+      const originalNames = new Set(originalObjects.map(object => object.name));
+      oldStore.close();
+      await port.request({ action: "write", sql: "UPDATE home_panel_layout SET sort=sort+7" });
+      const upgraded = await page.evaluate(value => window.runReplicationUpgrade(value), {
+        registration: registered,
+        policies: upgradePolicies,
+        relayToken: relay.token,
+      });
+      expect(errors).toEqual([]);
+      expect(upgraded.puts.filter(name => originalNames.has(name))).toEqual([]);
+      for (const object of originalObjects)
+        expect(
+          (relay.objects() as typeof originalObjects).find(current => current.name === object.name)
+        ).toEqual(object);
+      const audit = new Database(upgradeFile, { readonly: true, fileMustExist: true });
+      try {
+        expect(audit.prepare("SELECT sort FROM home_panel_layout").pluck().get()).toBe(21);
+        expect(
+          audit.prepare("SELECT annotation_key FROM pdf_annotations WHERE id=9").pluck().get()
+        ).toBe("mobile-upgraded");
+        expect(audit.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);
+        expect(audit.prepare("SELECT profile_hash FROM replica_state").pluck().get()).toBe(
+          upgraded.profile
+        );
+        expect(
+          audit
+            .prepare("SELECT payload FROM replica_events ORDER BY sequence")
+            .pluck()
+            .all()
+            .map(bytes => JSON.parse((bytes as Buffer).toString()).profile)
+        ).toEqual([registered.profileHash, upgraded.profile]);
+        expect(audit.pragma("integrity_check", { simple: true })).toBe("ok");
+        expect(audit.pragma("foreign_key_check")).toEqual([]);
+      } finally {
+        audit.close();
+      }
+      writeFileSync(join(directory, "upgrade-summary.json"), JSON.stringify(upgraded, null, 2));
     } finally {
       await browser?.close();
       await server.close();

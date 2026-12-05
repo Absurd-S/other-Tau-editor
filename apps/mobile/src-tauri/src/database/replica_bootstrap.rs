@@ -24,7 +24,10 @@ pub struct JoinBootstrap {
     pub profile: String,
 }
 
-fn join_tables(join: &JoinBootstrap, configuration: &CaptureConfiguration) -> Result<(), String> {
+pub(crate) fn join_tables(
+    join: &JoinBootstrap,
+    configuration: &CaptureConfiguration,
+) -> Result<(), String> {
     if join.profile.is_empty()
         || join.profile.len() > 64 * 1024 * 1024
         || format!("{:x}", Sha256::digest(join.profile.as_bytes())) != configuration.profile_hash

@@ -5,7 +5,9 @@ import { createMobileReplicaWorker } from "../../src/services/replica-worker/end
 import { settleLibraryRequests } from "../../src/services/ipc-requests";
 import type { MobileReplicaHost } from "../../src/services/replica-host";
 import { restoreMobileReplicaRegistration } from "../../src/services/replica-registration";
-import { setActiveDatabase } from "../../src/services/database-runtime";
+import { setActiveDatabase, databaseReplacementState } from "../../src/services/database-runtime";
+import { prepareActiveMobileReplicaUpgrade } from "../../src/services/replica-upgrade";
+import type { ReplicaRegistration } from "@tau/database-replication/registration";
 import {
   ReplicaRegistrations,
   replicaRegistrationKey,
@@ -114,6 +116,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
             ? { action }
             : {
                 action,
+                ...(action === "registration" && value.profile ? { profile: value.profile } : {}),
                 ...(action === "observe" ||
                 action === "registration" ||
                 action === "bootstrapObserve"
@@ -1228,6 +1231,143 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
 declare global {
   interface Window {
     runReplicationBrowser: typeof runReplicationBrowser;
+    runReplicationUpgrade: typeof runReplicationUpgrade;
   }
 }
 window.runReplicationBrowser = runReplicationBrowser;
+window.runReplicationUpgrade = runReplicationUpgrade;
+
+export async function runReplicationUpgrade(input: {
+  registration: ReplicaRegistration;
+  policies: Record<string, TablePolicy>;
+  relayToken: string;
+}) {
+  const native = async <T>(value: unknown): Promise<T> => {
+    const response = await fetch("/replica-native", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(value),
+    });
+    const result = await response.json();
+    if (!response.ok || result.error)
+      throw new Error(result.error ?? `native failure ${response.status}`);
+    return result.result;
+  };
+  const transport: ReplicaInvoke = async <T>(
+    command: string,
+    args: { payload: unknown }
+  ): Promise<T> => {
+    const value = args.payload as Record<string, unknown>;
+    if (command === "replica_upgrade") return native({ action: "upgrade", payload: value });
+    if (command === "replica_endpoint") return native({ action: "endpoint", payload: value });
+    if (command === "replica_registration_observe")
+      return native({ action: "registrationObserve", generation: value.generation });
+    const action: Record<string, string> = {
+      replica_capture_registration: "registration",
+      replica_capture_observe: "observe",
+      replica_capture_snapshot: "snapshot",
+      replica_capture_tail: "tail",
+      replica_capture_inverse: "inverse",
+      replica_capture_commit: "convert",
+    };
+    const name = action[command];
+    if (!name) throw new Error(`unexpected upgrade command ${command}`);
+    return native(
+      name === "snapshot"
+        ? { action: name }
+        : name === "tail"
+          ? { action: name, request: value }
+          : name === "observe" || name === "registration"
+            ? {
+                action: name,
+                scope: value,
+                ...(name === "registration" && value.profile ? { profile: value.profile } : {}),
+              }
+            : { action: name, ...value }
+    );
+  };
+  const key = replicaRegistrationKey(input.registration);
+  const records = new Map([[key, canonicalJson(input.registration)]]);
+  const registrations = new ReplicaRegistrations({
+    read: async key => records.get(key),
+    compare: async (key, expected, value) => {
+      if (records.get(key) !== expected) return false;
+      records.set(key, value);
+      return true;
+    },
+  });
+  setActiveDatabase("library");
+  const context = {
+    database: "library",
+    generation: input.registration.generation,
+    version: databaseReplacementState("library").version,
+  };
+  const old = records.get(key);
+  const before = await transport<{ required: boolean }>("replica_upgrade", {
+    payload: { command: "observe" },
+  });
+  assert(before.required, "old ordinary schema did not request an upgrade");
+  await prepareActiveMobileReplicaUpgrade({
+    transport,
+    registrations,
+    policies: () => input.policies,
+  });
+  assert(records.get(key) === old, "upgrade replaced the original secure registration");
+  const after = await transport<{
+    required: boolean;
+    observation: { capture: CapturedSourceConfiguration };
+  }>("replica_upgrade", { payload: { command: "observe" } });
+  assert(!after.required, "upgrade left the ordinary schema incomplete");
+  assert(
+    after.observation.capture.profileHash !== input.registration.profileHash,
+    "upgrade did not activate the new field profile"
+  );
+  const provider = new HttpReplicaProvider(location.origin, input.relayToken);
+  const puts: string[] = [];
+  let host: MobileReplicaHost | undefined;
+  const restore = async () => {
+    const opened = await restoreMobileReplicaRegistration({
+      context,
+      registrations,
+      transport,
+      check: () => undefined,
+      policies: () => input.policies,
+      provider: async () => ({
+        get: provider.get.bind(provider),
+        list: provider.list.bind(provider),
+        changes: provider.changes.bind(provider),
+        async putImmutable(name, bytes) {
+          puts.push(name);
+          await provider.putImmutable(name, bytes);
+        },
+      }),
+    });
+    if (!opened) throw new Error("ordinary upgraded host absent");
+    host = opened;
+    await opened.resume();
+  };
+  try {
+    await restore();
+    await native({
+      action: "business",
+      kind: "transaction",
+      sql: "UPDATE home_panel_layout SET sort=sort+4;UPDATE pdf_annotations SET annotation_key='mobile-upgraded' WHERE id=9",
+    });
+    await host?.resume();
+    await host?.close();
+    host = undefined;
+    await native({ action: "reopen" });
+    const cold = puts.length;
+    await restore();
+    assert(puts.length === cold, "cold upgraded host republished existing facts");
+    assert(records.get(key) === old, "cold upgraded host rewrote original registration intent");
+    return {
+      puts,
+      profile: after.observation.capture.profileHash,
+      origin: input.registration.profileHash,
+    };
+  } finally {
+    await host?.close();
+    setActiveDatabase("");
+  }
+}

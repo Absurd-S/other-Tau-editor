@@ -10,7 +10,7 @@ import type { ReplicaRegistration } from "../registration";
 import type { ReplicaDataScope } from "../transport";
 
 const pathKey = "replica:profile-path";
-type ProfileAnchor = Pick<
+export type ProfileAnchor = Pick<
   ReplicaRegistration,
   "sourceId" | "generation" | "epoch" | "actor" | "schemaRevision" | "profileHash"
 >;
@@ -35,7 +35,16 @@ export function readMainReplicaProfilePath(
       "SELECT CASE WHEN length(CAST(value AS BLOB))<=65536 THEN value END AS value FROM schema_meta WHERE key=?"
     )
     .get(pathKey) as { value: string | null } | undefined;
-  if (!raw)
+  if (!raw) return parseMainReplicaProfilePath(undefined, anchor);
+  if (typeof raw.value !== "string") throw pathError();
+  return parseMainReplicaProfilePath(raw.value, anchor);
+}
+
+export function parseMainReplicaProfilePath(
+  material: string | undefined,
+  anchor: ProfileAnchor
+): ProfilePath {
+  if (material === undefined)
     return {
       version: 1,
       sourceId: anchor.sourceId,
@@ -45,8 +54,8 @@ export function readMainReplicaProfilePath(
       steps: [{ schemaRevision: anchor.schemaRevision, profile: anchor.profileHash }],
     };
   try {
-    if (typeof raw.value !== "string") throw pathError();
-    const path = readObject(JSON.parse(raw.value));
+    if (new TextEncoder().encode(material).byteLength > 65536) throw pathError();
+    const path = readObject(JSON.parse(material));
     if (
       path.version !== 1 ||
       Object.keys(path).length !== 6 ||

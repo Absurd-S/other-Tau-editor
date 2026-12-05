@@ -238,6 +238,7 @@ pub fn run() {
             database::replica_library_bootstrap::replica_library_bootstrap_open,
             database::replica_library_bootstrap::replica_library_bootstrap_close,
             database::capture_exchange::replica_capture_registration,
+            database::replica_upgrade::replica_upgrade,
             database::capture_exchange::replica_bootstrap_observe,
             database::capture_exchange::replica_bootstrap_commit,
             database::capture_exchange::replica_capture_extend,

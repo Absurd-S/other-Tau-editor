@@ -41,6 +41,7 @@ pub(crate) mod replica_library_bootstrap;
 pub(crate) mod replica_library_lock;
 pub(crate) mod replica_library_publication;
 pub(crate) mod replica_registration;
+pub(crate) mod replica_upgrade;
 pub use operation_preparation::{
     OperationPreparationPage, OperationPreparationPayload, OperationPreparationProgress,
 };

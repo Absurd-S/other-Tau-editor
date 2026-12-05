@@ -89,6 +89,7 @@ export interface MainReplicaRegistrationObservation {
   readonly hasReplicaMaterial: boolean;
   readonly catalog: readonly TableDefinition[];
   readonly state?: { sourceId: string; epoch: string; actor: string; profileHash: string };
+  readonly profilePath?: string;
 }
 export type MainReplicaEnrollment =
   | { readonly initialization: "create"; readonly providerId: string }
@@ -268,7 +269,7 @@ export async function inspectMainReplicaRegistrationObservation(
     registration: ReplicaRegistration,
     profile: ReplicationProfile
   ) => Promise<{
-    previousProfiles: readonly ReplicationProfile[];
+    previousProfiles?: readonly ReplicationProfile[];
     dataScope: ReplicaDataScope;
   }>
 ): Promise<MainReplicaRegistration | undefined> {

@@ -10,6 +10,7 @@ import type { PublicationFlushResult } from "@tau/database-replication/publicati
 import type { LogicalRow, ReplicaCheckpoint, ReplicationProfile } from "@tau/db-schema/replication";
 import type { MobileCaptureScope } from "../replica-capture";
 import type { createMobileReplicaEndpoint } from "../replica-endpoint";
+import type { ProfileAnchor } from "@tau/database-replication/main/profile-material";
 
 export type WorkerReplicaOptions = Pick<
   CapturedSourceOptions,
@@ -17,6 +18,7 @@ export type WorkerReplicaOptions = Pick<
 > &
   Pick<ReplicaStoreOptions, "eventWindow" | "previousProfiles"> & {
     readonly profile?: ReplicationProfile;
+    readonly profileAnchor?: ProfileAnchor;
   } & (
     | { readonly bootstrap?: "create" }
     | { readonly bootstrap: "join"; readonly schemaRevision: number }
@@ -25,6 +27,14 @@ export type WorkerReplicaDiagnostics = Awaited<
   ReturnType<typeof createMobileReplicaEndpoint>
 >["diagnostics"];
 export interface WorkerReplicaCalls {
+  upgrade: {
+    input: {
+      scope: MobileCaptureScope;
+      anchor: ProfileAnchor;
+      policies?: Readonly<Record<string, import("@tau/db-schema/replication").TablePolicy>>;
+    };
+    output: void;
+  };
   bootstrap: {
     input: {
       scope: MobileCaptureScope;

@@ -324,7 +324,10 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
   remote.close({ keepDatabase: true });
   const ddl = "ALTER TABLE facts ADD COLUMN extra TEXT NOT NULL DEFAULT 'legacy'";
   remote.driver.db.exec(ddl);
-  const options = { initialization: "resume", previousProfiles: [previous] } as const;
+  const options = {
+    initialization: "resume",
+    resolvePreviousProfiles: async () => [previous],
+  } as const;
   const upgradedRemote = await ReplicaStore.open(
     remote.driver,
     remote.configuration,

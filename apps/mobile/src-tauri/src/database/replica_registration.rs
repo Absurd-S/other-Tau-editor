@@ -72,6 +72,8 @@ pub struct RegistrationObservation {
     state: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capture: Option<super::capture::CaptureConfiguration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_path: Option<String>,
 }
 
 fn quoted(name: &str) -> String {
@@ -277,6 +279,7 @@ pub(crate) fn observe(
     } else {
         None
     };
+    let profile_path = tx.query_row("SELECT CASE WHEN length(CAST(value AS BLOB))<=65536 THEN value END FROM schema_meta WHERE key='replica:profile-path'",[],|row|row.get::<_,String>(0)).optional().map_err(|_|"REPLICA_PROFILE_PATH_INVALID: 规则路径损坏或超过读取预算".to_string())?;
     Ok(RegistrationObservation {
         source_id,
         generation: generation.into(),
@@ -285,6 +288,7 @@ pub(crate) fn observe(
         catalog: catalog(&tx).map_err(|e| e.to_string())?,
         state,
         capture,
+        profile_path,
     })
 }
 

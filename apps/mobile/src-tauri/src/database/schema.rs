@@ -36,6 +36,9 @@ pub(super) fn ensure_main_file(root: &std::path::Path, name: &str) -> Result<Con
     }
     .map_err(|e| format!("DB_OPEN_FAILED: {e}"))?;
     super::replica_library_publication::validate_existing(root, name, &conn)?;
+    if super::replica_upgrade::required(&conn)? {
+        return Err("REPLICA_UPGRADE_REQUIRED: 已有同步资料库须先完成本机升级，原材料保留".into());
+    }
     migrator::ensure_main_schema(&conn)?;
     Ok(conn)
 }
@@ -48,6 +51,14 @@ pub fn open_database_by_name(app: &AppHandle, db_name: &str) -> Result<MainConne
 }
 
 pub fn open_active_database(app: &AppHandle) -> Result<ActiveConnection, String> {
+    open_active_connection(app, false)
+}
+
+pub(crate) fn open_active_replica_database(app: &AppHandle) -> Result<ActiveConnection, String> {
+    open_active_connection(app, true)
+}
+
+fn open_active_connection(app: &AppHandle, replica: bool) -> Result<ActiveConnection, String> {
     let setting = load_or_init_setting(app)?;
     let db_name = get_active_database_name(&setting);
     if db_name.is_empty() {
@@ -58,21 +69,47 @@ pub fn open_active_database(app: &AppHandle) -> Result<ActiveConnection, String>
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some(cached) = guard.as_ref() {
+    if let Some(cached) = guard.as_mut() {
         if cached.db_name == db_name {
+            if !replica && !cached.prepared {
+                ensure_database_file(app, &db_name)?;
+                cached.prepared = true;
+            }
             return Ok(ActiveConnection { _guard: guard });
         }
     }
-    let conn = open_database_by_name(app, &db_name)?;
+    let conn = if replica {
+        let root = crate::setting::resolve_app_dir(app)?;
+        let path = crate::setting::resolve_database_path_at(&root, &db_name)?;
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| e.to_string())?;
+        super::replica_library_publication::validate_existing(&root, &db_name, &connection)?;
+        connection
+            .execute_batch("PRAGMA foreign_keys=ON;PRAGMA busy_timeout=5000;")
+            .map_err(|e| e.to_string())?;
+        if !super::replica_registration::has_replica_material(&connection)? {
+            return Err("REPLICA_UPGRADE_INVALID: 原资料库没有可接管的复制材料".into());
+        }
+        MainConnection::new(connection)
+    } else {
+        open_database_by_name(app, &db_name)?
+    };
     let compression_name = db_name.clone();
-    *guard = Some(CachedConnection { db_name, conn });
-    crate::history_compression::request(app.clone(), compression_name);
+    *guard = Some(CachedConnection {
+        db_name,
+        conn,
+        prepared: !replica,
+    });
+    if !replica {
+        crate::history_compression::request(app.clone(), compression_name);
+    }
     Ok(ActiveConnection { _guard: guard })
 }
 
 struct CachedConnection {
     db_name: String,
     conn: MainConnection,
+    prepared: bool,
 }
 
 /// 每次查询重开连接会连带重跑迁移检查（ensure_database_file），是 IPC 延迟的大头；

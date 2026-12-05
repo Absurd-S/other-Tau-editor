@@ -15,6 +15,10 @@ import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
 import { Buffer } from "@tau/database-replication/bytes";
 import type { ReplicaInvoke } from "../replica-capture";
 import type { WorkerNativeReply, WorkerReplicaCall, WorkerReplicaReply } from "./protocol";
+import { recoverMainReplicaProfilePath } from "@tau/database-replication/main/profile-material";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { upgradeMobileReplica } from "./upgrade";
+import type { ReplicaStoreOptions } from "@tau/database-replication/store";
 
 let endpoint: Awaited<ReturnType<typeof createMobileReplicaEndpoint>> | undefined;
 let queue: Promise<unknown> = Promise.resolve();
@@ -41,11 +45,22 @@ const boundary = <T>(message: (id: number) => WorkerReplicaReply): Promise<T> =>
 const transport: ReplicaInvoke = <T>(command: string, args: { payload: unknown }) =>
   boundary<T>(id => ({ type: "native", id, command, args }));
 async function call(request: WorkerReplicaCall): Promise<unknown> {
+  if (request.method === "upgrade") {
+    if (endpoint || typeof document !== "undefined")
+      throw new Error("REPLICA_WORKER_REQUIRED: 升级要求独立规划线程");
+    return upgradeMobileReplica(request.input, transport);
+  }
   if (request.method === "open" || request.method === "bootstrap") {
     if (endpoint) throw new Error("REPLICA_OPEN: 工作线程已经持有资料库");
     if (typeof document !== "undefined")
       throw new Error("REPLICA_WORKER_REQUIRED: 规划只能运行于工作线程");
     const { scope, options } = request.input;
+    const profileAnchor = options.profileAnchor;
+    const resolveHistory: ReplicaStoreOptions["resolvePreviousProfiles"] = profileAnchor
+      ? async (database, profile) =>
+          (await recoverMainReplicaProfilePath(database, profileAnchor, profile, SCHEMA_REVISION))
+            .previousProfiles
+      : undefined;
     if (request.method === "bootstrap" && options.bootstrap !== "join")
       throw new Error("REPLICA_JOIN_REQUIRED: 独立候选只接受加入基线");
     const capturedOptions = {
@@ -55,7 +70,11 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       codecs: mobileReplicaCodecs,
       storeOptions: {
         eventWindow: options.eventWindow,
-        previousProfiles: options.previousProfiles,
+        ...(resolveHistory
+          ? {
+              resolvePreviousProfiles: resolveHistory,
+            }
+          : { previousProfiles: options.previousProfiles }),
         ...mainReplicaStoreOptions(options.policies, { content: mobileContentReplicaProjection }),
       },
     };

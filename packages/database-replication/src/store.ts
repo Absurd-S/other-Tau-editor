@@ -102,6 +102,10 @@ export interface PreparedReplicaPlan {
 }
 export interface ReplicaStoreOptions {
   readonly previousProfiles?: readonly ReplicationProfile[];
+  readonly resolvePreviousProfiles?: (
+    database: Database.Database,
+    profile: ReplicationProfile
+  ) => Promise<readonly ReplicationProfile[]>;
   readonly initialization?: "create" | "resume";
   readonly projector?: ReplicaProjectorFactory;
   readonly eventWindow?: false | EventWindowLimits;
@@ -173,6 +177,7 @@ export class ReplicaStore {
     };
   }
   private readonly rowStorage: ReplicaRows;
+  readonly previousProfiles: readonly ReplicationProfile[];
   readonly #history: ReplicaProfileHistory;
   #materializedProfile: string;
   #baselineIdentity: { profile: string; id: string } | undefined;
@@ -187,10 +192,11 @@ export class ReplicaStore {
     policies: Readonly<Record<string, TablePolicy>>,
     historicalCodecs: ReplicaCodecs
   ) {
+    this.previousProfiles = options.previousProfiles ?? [];
     this.#history = new ReplicaProfileHistory(
       driver,
       profile,
-      options.previousProfiles ?? [],
+      this.previousProfiles,
       historicalCodecs
     );
     this.#materializedProfile = this.stateOrNull()?.profile_hash ?? profile.hash;
@@ -289,6 +295,14 @@ export class ReplicaStore {
           (!codecs[field.codec] || (field.codecReferences && !codecs[field.codec]?.references))
         )
           throw new Error(`复制合并类型未装配: ${field.codec}`);
+    if (options.resolvePreviousProfiles) {
+      if (options.previousProfiles)
+        throw new Error("REPLICA_PROFILE_PATH_INVALID: 规则路径不能同时静态提供和动态恢复");
+      options = {
+        ...options,
+        previousProfiles: await options.resolvePreviousProfiles(driver.db, profile),
+      };
+    }
     const store = new ReplicaStore(
       driver,
       profile,

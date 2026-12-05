@@ -531,6 +531,23 @@ fn native_capture_ports() {
                 }
                 Ok(reply.value)
             }
+            "upgrade" => {
+                use super::super::replica_upgrade::{self, UpgradeRequest};
+                let request: UpgradeRequest =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                match request {
+                    UpgradeRequest::Observe => {
+                        let generation = super::super::schema::database_generation(&db)?;
+                        Ok(
+                            json!({"database":"library","required":replica_upgrade::required(&db)?,"observation":super::super::replica_registration::observe(&db,&generation)?}),
+                        )
+                    }
+                    UpgradeRequest::Preview { scope } => replica_upgrade::preview(&db, &scope),
+                    UpgradeRequest::Commit { request } => {
+                        Ok(json!({"token":replica_upgrade::commit(&db,&request)?}))
+                    }
+                }
+            }
             "tail" => {
                 let request =
                     serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?;

@@ -248,7 +248,7 @@ pub(super) fn needs_main_initialization(conn: &Connection) -> Result<bool, Strin
 }
 
 pub fn ensure_main_schema(conn: &Connection) -> Result<(), String> {
-    prepare_main_schema(conn, None)
+    prepare_main_schema(conn, None, false, |_| Ok(()), |_| Ok(()))
 }
 
 fn assert_empty_replica_schema(conn: &Connection) -> Result<(), String> {
@@ -275,10 +275,24 @@ pub(super) fn initialize_replica_schema(conn: &Connection, generation: &str) -> 
         return Err("REPLICA_SCOPE_INVALID: 新库代次无效".into());
     }
     assert_empty_replica_schema(conn)?;
-    prepare_main_schema(conn, Some(generation))
+    prepare_main_schema(conn, Some(generation), false, |_| Ok(()), |_| Ok(()))
 }
 
-fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> Result<(), String> {
+pub(crate) fn upgrade_main_schema(
+    conn: &Connection,
+    before_schema: impl FnOnce(&Connection) -> Result<(), String>,
+    after_schema: impl FnOnce(&Connection) -> Result<(), String>,
+) -> Result<(), String> {
+    prepare_main_schema(conn, None, true, before_schema, after_schema)
+}
+
+fn prepare_main_schema(
+    conn: &Connection,
+    replica_generation: Option<&str>,
+    upgrading: bool,
+    before_schema: impl FnOnce(&Connection) -> Result<(), String>,
+    after_schema: impl FnOnce(&Connection) -> Result<(), String>,
+) -> Result<(), String> {
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
@@ -289,7 +303,7 @@ fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> R
     .map_err(|e| format!("DB_SCHEMA_MIGRATION_FAILED: Failed to set main PRAGMA: {e}"))?;
 
     let calendar_bootstrap = calendar_records::needs_bootstrap(conn)?;
-    if !calendar_bootstrap && !needs_main_initialization(conn)? {
+    if !upgrading && !calendar_bootstrap && !needs_main_initialization(conn)? {
         return super::document_task_identities::prepare(conn);
     }
 
@@ -300,6 +314,7 @@ fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> R
     let result = (|| {
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
+        before_schema(&tx)?;
         if replica_generation.is_some() {
             assert_empty_replica_schema(&tx)?;
         }
@@ -747,6 +762,10 @@ fn prepare_main_schema(conn: &Connection, replica_generation: Option<&str>) -> R
         set_meta(&tx, "main_schema_hash", &compute_hash(MAIN_SCHEMA_SQL))?;
         if let Some(generation) = replica_generation {
             set_meta(&tx, "local_generation", generation)?;
+        }
+        after_schema(&tx)?;
+        if !row_ids::foreign_key_errors(&tx)?.is_subset(&foreign_keys) {
+            return Err("主库升级安装引入了外键不一致".into());
         }
         tx.commit().map_err(|e| {
             format!("DB_SCHEMA_MIGRATION_FAILED: Failed to commit schema update: {e}")

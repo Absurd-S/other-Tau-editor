@@ -307,7 +307,7 @@ pub async fn replica_capture_tail(
 ) -> Result<CaptureTail, String> {
     crate::plugin_transport::window_allowed(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut db = super::open_active_database(&app)?;
+        let mut db = super::schema::open_active_replica_database(&app)?;
         if db.database_name() != payload.scope.database {
             return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
         }
@@ -326,7 +326,7 @@ pub async fn replica_capture_observe(
 ) -> Result<CaptureObservation, String> {
     crate::plugin_transport::window_allowed(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut db = super::open_active_database(&app)?;
+        let mut db = super::schema::open_active_replica_database(&app)?;
         if db.database_name() != payload.database {
             return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
         }
@@ -356,7 +356,7 @@ pub async fn replica_capture_snapshot(
 ) -> Result<CaptureSnapshot, String> {
     crate::plugin_transport::window_allowed(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut db = super::open_active_database(&app)?;
+        let mut db = super::schema::open_active_replica_database(&app)?;
         if db.database_name() != payload.database {
             return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
         }
@@ -388,7 +388,7 @@ pub async fn replica_capture_inverse(
 ) -> Result<String, String> {
     crate::plugin_transport::window_allowed(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut db = super::open_active_database(&app)?;
+        let mut db = super::schema::open_active_replica_database(&app)?;
         if db.database_name() != payload.scope.database {
             return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
         }
@@ -409,7 +409,7 @@ pub async fn replica_capture_commit(
         return Err("REPLICA_CAPTURE_CAPACITY: 元数据增量超过预算".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let db = super::open_active_database(&app)?;
+        let db = super::schema::open_active_replica_database(&app)?;
         if db.database_name() != payload.scope.database {
             return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
         }
@@ -518,7 +518,7 @@ pub async fn replica_capture_registration(
 ) -> Result<super::capture_registration::CaptureRegistration, String> {
     crate::plugin_transport::window_allowed(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let db = super::open_active_database(&app)?;
+        let db = super::schema::open_active_replica_database(&app)?;
         if db.database_name() != payload.database {
             return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
         }
@@ -546,7 +546,7 @@ pub async fn replica_capture_extend(
 ) -> Result<Option<String>, String> {
     crate::plugin_transport::window_allowed(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let db = super::open_active_database(&app)?;
+        let db = super::schema::open_active_replica_database(&app)?;
         if db.database_name() != payload.scope.database {
             return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
         }

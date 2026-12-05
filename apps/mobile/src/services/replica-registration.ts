@@ -1,4 +1,6 @@
 import { prepareLearningResourceSource } from "@tau/database-replication/main/learning-resources";
+import { parseMainReplicaProfilePath } from "@tau/database-replication/main/profile-material";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import {
   readLegacyInlineDocument,
   prepareInlineDocumentMaterial,
@@ -45,7 +47,7 @@ import {
 import { mediaSourceLocation, isResourceAppearanceLiteral } from "@tau/collaboration/replication";
 import { prepareMobilePdfSessions } from "./replica-session-preparation";
 
-type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservation, "catalog"> & {
+export type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservation, "catalog"> & {
   readonly catalog: readonly ReplicationCatalogTable[];
   readonly capture?: CapturedSourceConfiguration;
 };
@@ -58,14 +60,15 @@ interface ObservationInput {
 function captureConfiguration(
   registration: ReplicaRegistration,
   policies: Readonly<Record<string, TablePolicy>>,
-  retained?: CapturedSourceConfiguration
+  retained?: CapturedSourceConfiguration,
+  profileHash = registration.profileHash
 ): CapturedSourceConfiguration {
   return {
     sourceId: registration.sourceId,
     generation: registration.generation,
     epoch: registration.epoch,
     actor: registration.actor,
-    profileHash: registration.profileHash,
+    profileHash,
     tables: [
       ...new Set([...mainReplicaCaptureTables(policies), ...(retained?.tables ?? [])]),
     ].sort(),
@@ -722,7 +725,19 @@ export async function restoreMobileReplicaRegistration(input: {
   const inspected = await inspectMainReplicaRegistrationObservation(
     observation,
     input.registrations,
-    input.policies
+    input.policies,
+    async (registration, profile) => {
+      const path = parseMainReplicaProfilePath(observation.profilePath, registration);
+      const last = path.steps.at(-1);
+      if (!last || last.profile !== profile.hash || last.schemaRevision > SCHEMA_REVISION)
+        throw new Error("REPLICA_PROFILE_PATH_INVALID: 当前结构与原登记路径不符，原材料保留");
+      return {
+        dataScope: {
+          schemaRevision: registration.schemaRevision,
+          profile: registration.profileHash,
+        },
+      };
+    }
   );
   check();
   if (!inspected) return;
@@ -734,7 +749,7 @@ export async function restoreMobileReplicaRegistration(input: {
       captured.generation !== registration.generation ||
       captured.epoch !== registration.epoch ||
       captured.actor !== registration.actor ||
-      captured.profileHash !== registration.profileHash)
+      captured.profileHash !== inspected.profile.hash)
   )
     throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 原捕获配置身份不匹配，原材料保留");
   const current = async () => {
@@ -748,21 +763,40 @@ export async function restoreMobileReplicaRegistration(input: {
     {
       scope: {
         database: input.context.database,
-        configuration: captureConfiguration(registration, inspected.policies, captured),
+        configuration: captureConfiguration(
+          registration,
+          inspected.policies,
+          captured,
+          inspected.profile.hash
+        ),
       },
       options: {
         policies: inspected.policies,
         profile: inspected.profile,
+        profileAnchor: {
+          sourceId: registration.sourceId,
+          generation: registration.generation,
+          epoch: registration.epoch,
+          actor: registration.actor,
+          profileHash: registration.profileHash,
+          schemaRevision: registration.schemaRevision,
+        },
         ...(!inspected.initialized
           ? registration.initialization === "join"
             ? { bootstrap: "join" as const, schemaRevision: registration.schemaRevision }
             : { bootstrap: "create" as const }
           : {}),
       },
-      schemaRevision: registration.schemaRevision,
+      schemaRevision: inspected.library.schemaRevision,
+      dataScope: inspected.dataScope,
       enabled: async () => (await current()).enabled,
       async ready() {
-        if (!assertObservedMainReplicaRegistration(await observe(), registration))
+        if (
+          !assertObservedMainReplicaRegistration(await observe(), {
+            ...registration,
+            profileHash: inspected.profile.hash,
+          })
+        )
           throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 登记基线未就绪，禁止发布");
         registration = await input.registrations.update(await current(), { phase: "active" });
         check();
