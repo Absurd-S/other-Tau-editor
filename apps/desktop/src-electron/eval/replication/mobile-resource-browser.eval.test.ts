@@ -7,6 +7,8 @@ import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "no
 import { join, resolve } from "node:path";
 import { build, createServer } from "vite";
 import { chromium, type Page } from "@playwright/test";
+import { collectNodeDocumentResources, readNodeDocument } from "@tau/collaboration";
+import * as Y from "yjs";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import replicaSchema from "@tau/db-schema/schema/main-replica.sql?raw";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
@@ -28,6 +30,7 @@ import { desktopReplicaCodecs } from "../../main/modules/database-replication/co
 import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import CardTable from "../../main/modules/tables/card";
+import { LibraryHistory } from "../../main/modules/content-runtime/library-history";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import {
   LoopbackReplicaProvider,
@@ -190,6 +193,16 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       bytes: number;
       origin: "mobile" | "desktop";
     }[] = [];
+    const edits: {
+      contentId: number;
+      documentId: string;
+      operationId: string;
+      stateHash: string;
+      text: string;
+      reference: string;
+      expectedText: string;
+    }[] = [];
+    const expectedBodies = new Map<number, string>();
     let captureFaults = 0,
       crashes = 0,
       duplicateImports = 0;
@@ -399,6 +412,24 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
           }
         } else reference = await sourceFiles.importFile(input);
         records.push({ reference, hash: hash(bytes), bytes: bytes.length, origin });
+        if (fullLibrary && round % 4 === 0) {
+          const index = (round / 4) % baselineBodies.length;
+          const contentId = Number(
+            db
+              .prepare("SELECT content_id FROM cards ORDER BY id LIMIT 1 OFFSET ?")
+              .pluck()
+              .get(index)
+          );
+          const text = `实际移动编辑-${round} `;
+          const edit = await page.evaluate(
+            ({ contentId, text, reference }) =>
+              window.resourceBrowser.editContent(contentId, text, reference),
+            { contentId, text, reference }
+          );
+          const expectedText = text + (expectedBodies.get(contentId) ?? baselineBodies[index]);
+          expectedBodies.set(contentId, expectedText);
+          edits.push({ ...edit, expectedText });
+        }
       }
       await sync.flush();
       await page.evaluate(() => window.resourceBrowser.setMode("missing"));
@@ -572,6 +603,27 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
           .all()
           .join("\n");
         for (const text of baselineBodies) expect(bodies).toContain(text);
+        const history = new LibraryHistory(connection);
+        for (const edit of edits) {
+          const row = connection
+            .prepare(
+              "SELECT sequence FROM content_history_versions WHERE document_id=? AND json_extract(metadata,'$.operationId')=?"
+            )
+            .get(edit.documentId, edit.operationId) as { sequence: number | bigint } | undefined;
+          if (!row) throw new Error("actual mobile edit operation absent from durable history");
+          const document = history.replay(edit.documentId, Number(row.sequence));
+          try {
+            expect(hash(Y.encodeStateAsUpdate(document))).toBe(edit.stateHash);
+            const paragraphs = readNodeDocument(document)
+              .content.filter(node => node.type === "paragraph")
+              .map(node => (node.children ?? []).map(child => child.text ?? "").join(""))
+              .join("\n");
+            expect(paragraphs).toBe(edit.expectedText);
+            expect(collectNodeDocumentResources(document)).toContain(edit.reference);
+          } finally {
+            document.destroy();
+          }
+        }
       }
       expect(errors).toEqual([]);
       const diagnostics = await page.evaluate(() => window.resourceBrowser.diagnostics());
@@ -606,6 +658,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         unopenedNativeCardPreparedAfterEnrollment: fullLibrary,
         unopenedNativeCardCommitFailureRecovered: fullLibrary,
         unopenedNativeCardPreparedWhilePaused: fullLibrary,
+        actualMobileEditHistory: edits,
         factTables: profile.tables.map(table => table.name),
         missingAndBadPartsRecovered: true,
         committedPartsAndReceiptsSurviveCrash: true,

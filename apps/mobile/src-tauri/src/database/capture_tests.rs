@@ -903,6 +903,7 @@ fn native_capture_ports() {
             | "readHistoryCache"
             | "writeHistoryCache"
             | "readCacheRecovery"
+            | "confirmHistoryCache"
             | "readLocalPreparation" => {
                 let cache = path
                     .parent()
@@ -915,6 +916,21 @@ fn native_capture_ports() {
                     ))
                     .map_err(|e| e.to_string())?;
                 crate::content_history::prepare(&connection).map_err(|e| e.to_string())?;
+                if input["action"] == "confirmHistoryCache" {
+                    let payload: super::super::ContentCacheConfirmation =
+                        serde_json::from_value(input["payload"].clone())
+                            .map_err(|error| error.to_string())?;
+                    if payload.expected_database_name != "library"
+                        || !super::super::content_preparation::receipt_matches(&db, &payload)?
+                    {
+                        return Ok(json!(false));
+                    }
+                    return crate::collaboration::local_preparation::confirm_cache(
+                        &mut connection,
+                        &payload,
+                    )
+                    .map(|confirmed| json!(confirmed));
+                }
                 if input["action"] == "readLocalPreparation" {
                     let payload: crate::collaboration::LocalCachePreparationPayload =
                         serde_json::from_value(input["payload"].clone())

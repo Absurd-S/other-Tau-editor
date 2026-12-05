@@ -174,6 +174,14 @@ Object.assign(window, {
         ).state;
       if (command === "collab_cache_read")
         return native({ action: "readHistoryCache", id: args.documentId });
+      if (command === "collab_cache_snapshot" || command === "collab_cache_append")
+        return native({
+          action: "writeHistoryCache",
+          payload: args.payload,
+          snapshot: command === "collab_cache_snapshot",
+        });
+      if (command === "collab_cache_confirm_prepared")
+        return native({ action: "confirmHistoryCache", payload: args.payload });
       if (command === "update_content") {
         const payload = args.payload as { contentId: number };
         await native({ action: "updateContent", payload });
@@ -202,6 +210,99 @@ Object.assign(window, {
 });
 
 const resourceBrowser = {
+  async editContent(contentId: number, text: string, reference: string) {
+    const tauri = await import("../../src/services/tauri");
+    const { captureContentWriteContext, assertContentWriteContext } =
+      await import("../../src/services/content-write-context");
+    const { loadLocalContent, localContentCacheId, projectLocalContent } =
+      await import("../../src/services/load-local-content");
+    const { ContentSaveSnapshot } = await import("../../src/services/content-document-state");
+    const { nodeRetentions } = await import("../../src/features/collaboration/core/retention");
+    const { prepareContentContract } = await import("@tau/db-schema/content-contracts");
+    const { NodeTree, bytesToBase64, readNodeDocument } = await import("@tau/collaboration");
+    const Y = await import("yjs");
+    const context = await captureContentWriteContext("library");
+    const source = await tauri.getContentDetail(contentId);
+    const cacheId = localContentCacheId(source, context);
+    const loaded = await loadLocalContent({
+      source,
+      context,
+      cacheId,
+      cacheMode: "read-only",
+      check: () => assertContentWriteContext(context),
+      load: () => tauri.getContentDetail(contentId),
+      project: projectLocalContent,
+    });
+    const tree = new NodeTree(loaded.doc);
+    try {
+      if (!loaded.cached)
+        await tauri.collabWriteCache(
+          {
+            documentId: cacheId,
+            ...nodeRetentions(loaded.doc),
+            metadata: loaded.metadata,
+            state: bytesToBase64(Y.encodeStateAsUpdate(loaded.doc)),
+          },
+          true
+        );
+      const before = Y.encodeStateVector(loaded.doc);
+      const paragraph = tree.snapshot().find(node => node.type === "paragraph");
+      if (!paragraph?.collabId) throw new Error("editable paragraph absent");
+      tree.insertText(String(paragraph.collabId), 0, text, "resource-history-input");
+      const image = await prepareContentContract("tau.image", {
+        type: "image",
+        dataVersion: 1,
+        kind: "block",
+        isVoid: true,
+        resources: [{ path: "url", kind: "image", preview: "previewUrl" }],
+      });
+      await tree.installContracts({ [image.id]: image.contract }, "resource-history-contract");
+      tree.insertNode(
+        { type: "image", tauContract: image.id, url: reference, children: [{ text: "" }] },
+        null,
+        tree.snapshot().length,
+        "resource-history-input",
+        true
+      );
+      const operationId = crypto.randomUUID();
+      const cacheRevision = await tauri.collabWriteCache({
+        documentId: cacheId,
+        ...nodeRetentions(loaded.doc),
+        metadata: { ...loaded.metadata, pending: true },
+        state: bytesToBase64(Y.encodeStateAsUpdate(loaded.doc, before)),
+        history: { operationId, checkpoint: bytesToBase64(Y.encodeStateAsUpdate(loaded.doc)) },
+      });
+      const snapshot = ContentSaveSnapshot.capture(loaded.doc, loaded.source, context, {
+        base: loaded.base ?? undefined,
+        initialMetadata: loaded.metadata,
+        paths: loaded.paths,
+      });
+      const value = readNodeDocument(loaded.doc);
+      const receipt = { cacheId, cacheRevision };
+      const saved = await tauri.updateContent({
+        contentId,
+        content: value.content,
+        count: 0,
+        snapshot,
+        cacheReceipt: receipt,
+      });
+      const history = await tauri.prepareContentHistory(context, saved);
+      if (!history.prepared || !(await tauri.confirmPreparedContentCache(context, saved, receipt)))
+        throw new Error("native edit history or cache receipt remained pending");
+      if (!saved.documentId || !saved.stateHash) throw new Error("saved edit has no stable state");
+      return {
+        contentId,
+        documentId: saved.documentId,
+        operationId,
+        stateHash: saved.stateHash,
+        text,
+        reference,
+      };
+    } finally {
+      tree.dispose();
+      loaded.doc.destroy();
+    }
+  },
   async createClosedCard(text: string) {
     const tauri = await import("../../src/services/tauri");
     return tauri.createQuickCard({
