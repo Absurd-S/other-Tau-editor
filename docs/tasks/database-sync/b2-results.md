@@ -2830,3 +2830,9 @@ library_identity／entity_identities表级销项，pending6→4；剩余为cards
 相关十份行为文件最终134项通过；日记复制5项通过，1项既有压力门控未启动，未冒充本轮完整混合压力。索引升级仅在会写回原资料的转换阶段观察来源水位，索引缓存阶段继续独立；新索引编排与原来源保护均保留。原生迁移48项通过、2项既有环境门控未启动，升级故障3项通过，并补验仅SQL注释改变、profile不变及空复制增量时，原检查点、baseline、计数与原事件保全。
 
 schema build／check／prepare、两端类型、两端Vite生产构建、桌面四入口、数据库边界与文档检查通过；原生Clippy按仓库check:rust的既有口径通过。证据为output/replica-business/profile-mobile-master-*.log。schema46／148表／153索引、pending4与关闭的总门禁保持，升级库首次加入和真实全库总验收仍在唯一进行中任务。
+
+## 首次加入旧基线的共同接纳
+
+ReplicaStore沿显式previousProfiles接纳旧规则的整包及分页检查点；原头部、baseline行与发布字节保持，当前物理行及materialized缓存经同一历史规则派生。分页中断只保留原行及准确接纳进度，重试核对重复原行；安装完成后重开使用当前缓存，旧／新profile增量继续合并。没有重编码原基线或重新发布已存在事实。
+
+现有规划续接验收在原两端升级／丢确认场景后，用空的当前结构目标接收旧原生发布分页：人为中断后事实仍为空，baseline原字节与来源一致；重试后手写SQL期望baseline／0／legacy，整包目标结果相同。关闭共同引擎后重开仍发布原基线、发件为空，接收原两端实际旧／新profile事件后得到remote／7／new value。规划、结构与文本主键25项通过，三包类型通过，证据为profile-join-baseline-*.log。此段只证明共同接纳契约，普通配对取得历史规则、完整AppShell、真实全库及平台验收仍未完成；pending4与总门禁保持。

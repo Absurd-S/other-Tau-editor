@@ -370,7 +370,10 @@ export class ReplicaStore {
       return store;
     }
     if (checkpoint) {
-      const seed = decodeReplicaCheckpoint(encodeReplicaCheckpoint(checkpoint), profile);
+      const bytes = encodeReplicaCheckpoint(checkpoint);
+      const original = decodeReplicaCheckpoint(bytes, store.#history.frameProfile(bytes));
+      const seed = store.#history.checkpoint(bytes);
+      store.#baselineIdentity = { profile: original.profile, id: original.id };
       if (seed.source !== configuration.source || seed.epoch !== configuration.epoch)
         throw new Error("检查点不属于当前资料库");
       for (const table of profile.tables)
@@ -395,7 +398,7 @@ export class ReplicaStore {
       driver.db.transaction(() => {
         driver.apply(delta);
         persistBindings(driver.db, physical.bindings, profile);
-        store.insertState(seed, seed.rows);
+        store.insertState(original, seed.rows);
       })();
     } else {
       if (
@@ -427,7 +430,9 @@ export class ReplicaStore {
   private async importCheckpoint(source: ReplicaCheckpointSource): Promise<void> {
     if (!Number.isSafeInteger(source.rowCount) || source.rowCount < 0 || source.header.rows.length)
       throw new Error("分页检查点的行数或头部无效");
-    const header = decodeReplicaCheckpoint(encodeReplicaCheckpoint(source.header), this.profile);
+    const bytes = encodeReplicaCheckpoint(source.header);
+    const originalProfile = this.#history.frameProfile(bytes);
+    const header = decodeReplicaCheckpoint(bytes, originalProfile);
     this.#baselineIdentity = { profile: header.profile, id: header.id };
     if (header.source !== this.configuration.source || header.epoch !== this.configuration.epoch)
       throw new Error("检查点不属于当前资料库");
@@ -468,7 +473,7 @@ export class ReplicaStore {
     let seen = 0;
     for await (const input of source.pages) {
       if (!input.length || input.length > 1000) throw new Error("检查点分页行数无效");
-      const rows = readLogicalRows(input, this.profile);
+      const rows = readLogicalRows(input, originalProfile);
       seen += rows.length;
       if (seen > source.rowCount) throw new Error("检查点行数超出声明");
       this.driver.db
@@ -476,6 +481,8 @@ export class ReplicaStore {
           const receipt = readReceipt();
           if (!receipt || receipt.encoding_id !== key) throw new Error("检查点接纳回执丢失");
           const received = progress(receipt.detail) + this.rowStorage.stage(rows);
+          if (header.profile !== this.profile.hash)
+            this.rowStorage.save(this.#history.rows(rows, header.profile, header.id));
           if (received > source.rowCount) throw new Error("检查点接纳行数超出声明");
           this.driver.db
             .prepare("UPDATE replica_inbox SET detail=? WHERE encoding_id=?")

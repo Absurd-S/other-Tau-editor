@@ -395,6 +395,89 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
   expect(f.native.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all()).toEqual(
     frozenQueue
   );
+
+  const emptyCurrent = () => {
+    const driver = new ReplicaDriver();
+    driver.db.exec(schema + ddl);
+    owned.push(() => {
+      if (driver.db.open) driver.close();
+    });
+    return driver;
+  };
+  const joiningDriver = emptyCurrent();
+  const joiningConfiguration = { ...configuration, actor: "joining" };
+  const source = await endpoint.publicationCheckpointSource();
+  await expect(
+    ReplicaStore.open(
+      joiningDriver,
+      joiningConfiguration,
+      {},
+      {
+        ...source,
+        pages: (async function* () {
+          yield* source.pages;
+          throw new Error("checkpoint stream interrupted");
+        })(),
+      },
+      undefined,
+      {},
+      { ...options, initialization: "create" }
+    )
+  ).rejects.toThrow("checkpoint stream interrupted");
+  expect(joiningDriver.db.prepare("SELECT * FROM facts").all()).toEqual([]);
+  expect(
+    joiningDriver.db
+      .prepare(
+        "SELECT row_key,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key"
+      )
+      .all()
+  ).toEqual(frozenBaseline.rows);
+  const joining = await ReplicaStore.open(
+    joiningDriver,
+    joiningConfiguration,
+    {},
+    await endpoint.publicationCheckpointSource(),
+    undefined,
+    {},
+    { ...options, initialization: "create" }
+  );
+  expect(joiningDriver.db.prepare("SELECT title,score,extra FROM facts").all()).toEqual([
+    { title: "baseline", score: 0n, extra: "legacy" },
+  ]);
+  expect(await collect(Promise.resolve(joining.publicationCheckpointSource()))).toEqual(original);
+  const inlineDriver = emptyCurrent();
+  const inline = await ReplicaStore.open(
+    inlineDriver,
+    { ...configuration, actor: "inline-joining" },
+    {},
+    original,
+    undefined,
+    {},
+    { ...options, initialization: "create" }
+  );
+  owned.push(() => inline.close());
+  expect(inlineDriver.db.prepare("SELECT title,score,extra FROM facts").all()).toEqual([
+    { title: "baseline", score: 0n, extra: "legacy" },
+  ]);
+  expect(await collect(Promise.resolve(inline.publicationCheckpointSource()))).toEqual(original);
+  joining.close({ keepDatabase: true });
+  const reopened = await ReplicaStore.open(
+    joiningDriver,
+    joiningConfiguration,
+    {},
+    undefined,
+    undefined,
+    {},
+    options
+  );
+  owned.push(() => reopened.close());
+  expect(await collect(Promise.resolve(reopened.publicationCheckpointSource()))).toEqual(original);
+  expect(joiningDriver.db.prepare("SELECT * FROM replica_outbox").all()).toEqual([]);
+  for (const frame of await endpoint.frames()) await reopened.receive(frame);
+  reopened.reconcile();
+  expect(joiningDriver.db.prepare("SELECT title,score,extra FROM facts").all()).toEqual([
+    { title: "remote", score: 7n, extra: "new value" },
+  ]);
 });
 
 it("原生确认的远端增量能推进空闲来源观察，随后本地写入按准确尾段继续且与完整重放一致", async () => {
