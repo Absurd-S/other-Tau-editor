@@ -8,10 +8,13 @@ import {
   readRecoveryHeader,
   decodeRecoveryRecord,
 } from "@tau/db-schema/recovery";
-import { canonicalJson } from "@tau/db-schema/replication";
+import { canonicalJson, compileReplicationProfile } from "@tau/db-schema/replication";
+import { prepareLegacyReferences } from "@tau/database-replication/legacy-references";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import type { ReplicaStore } from "@tau/database-replication/store";
-import { peer, policies, namespace } from "./fixture";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { binding, peer, policies, namespace } from "./fixture";
 
 const databases: Database.Database[] = [],
   stores: ReplicaStore[] = [];
@@ -253,4 +256,149 @@ it("通用复制检查点携带完整恢复材料，接收方按来源地址查�
   expect(() =>
     remote.capture({ table: "old_values", key: [220n] }, "unresolved", "component")
   ).toThrow("已有复制会话");
+});
+
+async function legacyReferenceFixture() {
+  const driver = new ReplicaDriver({ nativeBinding: binding });
+  const db = driver.db;
+  db.defaultSafeIntegers(false);
+  databases.push(db);
+  db.pragma("foreign_keys=OFF");
+  db.exec(
+    recoverySql +
+      `
+    CREATE TABLE owners(id INTEGER PRIMARY KEY AUTOINCREMENT);
+    CREATE TABLE retained_parents(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER NOT NULL REFERENCES owners(id),raw TEXT,wide INTEGER,bytes BLOB);
+    CREATE TABLE retained_children(id INTEGER PRIMARY KEY AUTOINCREMENT,parent_id INTEGER NOT NULL REFERENCES retained_parents(id) ON DELETE CASCADE,note TEXT);
+    CREATE TABLE retained_optional(id INTEGER PRIMARY KEY AUTOINCREMENT,parent_id INTEGER REFERENCES retained_parents(id) ON DELETE SET NULL,note TEXT);
+    CREATE TABLE retirement_effects(id INTEGER PRIMARY KEY AUTOINCREMENT,note TEXT);
+    CREATE TRIGGER retire_parent AFTER DELETE ON retained_parents BEGIN UPDATE retirement_effects SET note='retired' WHERE id=1; END;
+    INSERT INTO owners VALUES(1);
+    INSERT INTO retained_parents VALUES(10,99,CAST(x'61FF0062' AS TEXT),9223372036854775807,x'00FF80'),(11,1,'healthy',7,x'01');
+    INSERT INTO retained_children VALUES(20,10,'retained child'),(21,11,'healthy child');
+    INSERT INTO retained_optional VALUES(30,10,'surviving weak reference');
+    INSERT INTO retirement_effects VALUES(1,'original retirement input');
+  `
+  );
+  db.pragma("foreign_keys=ON");
+  const profile = await compileReplicationProfile(
+    readReplicationCatalog(db),
+    {
+      ...Object.fromEntries(
+        Object.entries(declarations).map(([name, value]) => [name, value.policy])
+      ),
+      retained_optional: {
+        references: [
+          {
+            columns: ["parent_id"],
+            targetTable: "retained_parents",
+            targetColumns: ["id"],
+            required: false,
+          },
+        ],
+      },
+      retained_parents: { triggerRoles: { retire_parent: "fact" } },
+    },
+    async bytes => createHash("sha256").update(bytes).digest("hex")
+  );
+  const prepare = (check = () => undefined, recoverable = () => false) =>
+    prepareLegacyReferences(driver, {
+      profile,
+      source: "all-libraries",
+      check,
+      recoverable,
+    });
+  return { db, prepare };
+}
+
+it("任意声明的失联拥有者及从属行先保全原字节，取消或删除失败整组回滚且可幂等重试", async () => {
+  const { db, prepare } = await legacyReferenceFixture();
+  expect(() =>
+    prepare(() => {
+      if (db.inTransaction && db.prepare("SELECT 1 FROM recovery_records LIMIT 1").get())
+        throw new Error("cancel-preparation");
+    })
+  ).toThrow("cancel-preparation");
+  expect(db.prepare("SELECT id FROM retained_children ORDER BY id").pluck().all()).toEqual([
+    20, 21,
+  ]);
+  expect(db.prepare("SELECT id FROM recovery_records").all()).toEqual([]);
+  db.exec(
+    "CREATE TEMP TRIGGER fail_orphan_delete BEFORE DELETE ON retained_parents BEGIN SELECT RAISE(ABORT,'orphan-delete-failure');END"
+  );
+  expect(() => prepare()).toThrow("orphan-delete-failure");
+  expect(db.prepare("SELECT id FROM retained_parents ORDER BY id").pluck().all()).toEqual([10, 11]);
+  expect(db.prepare("SELECT id FROM retained_children ORDER BY id").pluck().all()).toEqual([
+    20, 21,
+  ]);
+  expect(db.prepare("SELECT id FROM recovery_records").all()).toEqual([]);
+  db.exec("DROP TRIGGER fail_orphan_delete");
+  expect(prepare()).toEqual({
+    tables: {
+      retained_parents: { preserved: 1, removed: 1, recoverable: 0 },
+      retained_children: { preserved: 1, removed: 1, recoverable: 0 },
+      retained_optional: { preserved: 1, removed: 0, recoverable: 0 },
+      retirement_effects: { preserved: 1, removed: 0, recoverable: 0 },
+    },
+  });
+  expect(db.prepare("SELECT id FROM retained_parents").pluck().all()).toEqual([11]);
+  expect(db.prepare("SELECT id FROM retained_children").pluck().all()).toEqual([21]);
+  expect(db.pragma("foreign_key_check")).toEqual([]);
+  expect(db.prepare("SELECT parent_id,note FROM retained_optional").get()).toEqual({
+    parent_id: null,
+    note: "surviving weak reference",
+  });
+  expect(db.prepare("SELECT note FROM retirement_effects").pluck().get()).toBe("retired");
+  const originals = new RecoveryRowStore(
+    db,
+    "all-libraries",
+    new Set(["retained_parents", "retained_children", "retained_optional", "retirement_effects"])
+  );
+  const records = (db.prepare("SELECT id FROM recovery_records").pluck().all() as string[]).map(
+    id => originals.read(id)
+  );
+  expect(records.find(record => record.header.table === "retained_parents")?.values).toEqual([
+    { type: "integer", value: "10" },
+    { type: "integer", value: "99" },
+    { type: "text", bytes: Uint8Array.of(97, 255, 0, 98) },
+    { type: "integer", value: "9223372036854775807" },
+    { type: "blob", bytes: Uint8Array.of(0, 255, 128) },
+  ]);
+  expect(records.find(record => record.header.table === "retained_children")?.values).toEqual([
+    { type: "integer", value: "20" },
+    { type: "integer", value: "10" },
+    { type: "text", bytes: new TextEncoder().encode("retained child") },
+  ]);
+  expect(records.find(record => record.header.table === "retained_optional")?.values).toEqual([
+    { type: "integer", value: "30" },
+    { type: "integer", value: "10" },
+    { type: "text", bytes: new TextEncoder().encode("surviving weak reference") },
+  ]);
+  expect(records.find(record => record.header.table === "retirement_effects")?.values).toEqual([
+    { type: "integer", value: "1" },
+    { type: "text", bytes: new TextEncoder().encode("original retirement input") },
+  ]);
+  const before = db.prepare("SELECT total_changes()").pluck().get();
+  expect(prepare()).toEqual({ tables: {} });
+  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(before);
+});
+
+it("存储拥有者仍可恢复的记录留在活动表，事务前已修复的引用不会被旧扫描结果删除", async () => {
+  const { db, prepare } = await legacyReferenceFixture();
+  expect(prepare(undefined, () => true)).toEqual({
+    tables: { retained_parents: { preserved: 0, removed: 0, recoverable: 1 } },
+  });
+  expect(db.prepare("SELECT id FROM retained_parents ORDER BY id").pluck().all()).toEqual([10, 11]);
+  expect(db.prepare("SELECT id FROM recovery_records").all()).toEqual([]);
+  let repaired = false;
+  expect(
+    prepare(() => {
+      if (!db.inTransaction && !repaired) {
+        repaired = true;
+        db.prepare("INSERT INTO owners VALUES(?)").run(99);
+      }
+    })
+  ).toEqual({ tables: {} });
+  expect(db.prepare("SELECT id FROM retained_parents ORDER BY id").pluck().all()).toEqual([10, 11]);
+  expect(db.prepare("SELECT id FROM recovery_records").all()).toEqual([]);
 });

@@ -74,6 +74,7 @@ pub enum SqlValue {
     Integer(String),
     Real(f64),
     Text(String),
+    TextBytes(Vec<u8>),
     Blob(Vec<u8>),
 }
 
@@ -97,12 +98,13 @@ impl SqlValue {
             Self::Real(_) => 3,
             Self::Text(_) => 4,
             Self::Blob(_) => 5,
+            Self::TextBytes(_) => 6,
         };
         match (self, other) {
             (Self::Missing, Self::Missing) | (Self::Null, Self::Null) => Ordering::Equal,
             (Self::Integer(a), Self::Integer(b)) | (Self::Text(a), Self::Text(b)) => a.cmp(b),
             (Self::Real(a), Self::Real(b)) => a.total_cmp(b),
-            (Self::Blob(a), Self::Blob(b)) => a.cmp(b),
+            (Self::Blob(a), Self::Blob(b)) | (Self::TextBytes(a), Self::TextBytes(b)) => a.cmp(b),
             _ => kind(self).cmp(&kind(other)),
         }
     }
@@ -225,11 +227,10 @@ unsafe fn value(input: *mut ffi::sqlite3_value) -> Result<SqlValue, String> {
             } else {
                 slice::from_raw_parts(data, length)
             };
-            SqlValue::Text(
-                std::str::from_utf8(bytes)
-                    .map_err(|error| error.to_string())?
-                    .to_owned(),
-            )
+            match std::str::from_utf8(bytes) {
+                Ok(text) => SqlValue::Text(text.to_owned()),
+                Err(_) => SqlValue::TextBytes(bytes.to_vec()),
+            }
         }
         ffi::SQLITE_BLOB => {
             let data = ffi::sqlite3_value_blob(input);

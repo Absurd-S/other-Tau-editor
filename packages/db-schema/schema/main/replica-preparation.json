@@ -34,5 +34,6 @@
     "todo_recurrence_projection_state",
     "todo_schedule_occurrence"
   ],
-  "flashcards": ["flashcards"]
+  "flashcards": ["flashcards"],
+  "legacy-references": ["$captured"]
 }

@@ -488,7 +488,7 @@ pub async fn replica_bootstrap_commit(
         if payload.join.is_some() && payload.preparation.is_some() {
             return Err("REPLICA_PREPARATION_SCOPE: 加入不能整理旧基线".into());
         }
-        let prepared_tables = payload.preparation.as_deref().map(super::replica_bootstrap::preparation_tables).transpose()?;
+        let prepared_tables = payload.preparation.as_deref().map(|kind| super::replica_bootstrap::preparation_tables(kind, &payload.scope.configuration)).transpose()?;
         let committed = match &payload.join {
             Some(join) => super::replica_bootstrap::commit_join(&db, &payload.scope.configuration, &payload.expected, &bytes, join),
             None => match &payload.preparation {

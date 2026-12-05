@@ -381,9 +381,6 @@ export default {
     policy: whiteboardDirectoryReplicationPolicy,
   },
   cards: {
-    pending: [
-      "真实隔离副本683张旧卡片中2张引用已缺失的正文，且没有对应正文元数据或分块；保留原行，等待可归属旧缓存／备份核验，不补造空正文",
-    ],
     policy: cardReplicationPolicy,
   },
   articles: {

@@ -1,19 +1,14 @@
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
-import calendarDeclarations from "@tau/db-schema/schema/main/58_calendar_event_records.replication.ts";
 import {
   mainReplicaStoreOptions,
   mainReplicaCaptureTables,
 } from "@tau/database-replication/main/storage";
-import learningDeclarations from "@tau/db-schema/schema/main/50_learning.replication.ts";
-import taskDeclarations from "@tau/db-schema/schema/main/51_task_assistant.replication.ts";
-import recoveryDeclarations from "@tau/db-schema/schema/main/57_recovery_records.replication.ts";
-import preparationTables from "@tau/db-schema/schema/main/replica-preparation.json";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { dateTime } from "@tau/database-replication/main/task-time";
 // @vitest-environment node
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
-import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import Database from "better-sqlite3";
@@ -39,6 +34,7 @@ import {
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import {
@@ -617,7 +613,7 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
 );
 
 it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
-  "普通原生首次基线原子接管旧周期和打卡，提交失败不改原件且重试不重复发布",
+  "普通原生首次基线保全失联行并接管旧周期，提交失败不改原件且重试不重复发布",
   async () => {
     const directory = resolve("../../output/replica-business/recurrence-bootstrap", randomUUID());
     mkdirSync(directory, { recursive: true });
@@ -642,49 +638,13 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
     db.exec(
       "INSERT INTO flashcard_decks(id,name,create_time,update_time)VALUES(1,'old deck',1,1);INSERT INTO flashcards(id,deck_id,type,prompt,detail,data,due_time,review_count,status,create_time,update_time)VALUES(910,1,'qa','[]','[]','{}',100,9,'review',1,2);INSERT INTO flashcard_reviews(card_id,deck_id,rating,review_time,interval)VALUES(910,1,'easy',10,123)"
     );
-    const policies = noteValidationPolicies(readReplicationCatalog(db), false, true);
-    const declarations = {
-      ...learningDeclarations,
-      ...taskDeclarations,
-      ...recoveryDeclarations,
-      ...calendarDeclarations,
-    };
-    for (const table of [
-      "todo_group",
-      "todo_item",
-      "calendar_group",
-      "calendar",
-      "calendar_event_records",
-      "todo_recurrence_history",
-      "todo_occurrence_override",
-      "recovery_records",
-      "recovery_record_parts",
-      "flashcard_decks",
-      "flashcards",
-      "flashcard_reviews",
-      "flashcard_references",
-    ] as const)
-      policies[table] = declarations[table].policy;
-    policies.todo_item = {
-      ...policies.todo_item,
-      columnScopes: { description_content_id: "local" },
-      references: policies.todo_item.references?.filter(
-        ref => !ref.columns.includes("description_content_id")
-      ),
-    };
-    for (const table of ["calendar", "calendar_event_records"]) {
-      const column = table === "calendar" ? "description_content_id" : "detail_content_id";
-      policies[table] = {
-        ...policies[table],
-        columnScopes: { [column]: "local" },
-        references: policies[table].references?.filter(ref => !ref.columns.includes(column)),
-      };
-    }
+    db.exec(
+      "INSERT INTO cards(id,create_time,update_time,tags,content_id)VALUES(920,2,3,CAST(x'61FF0062' AS TEXT),999); INSERT INTO doc_task_group_names SELECT id,99,'lost birth' FROM todo_group; INSERT INTO doc_task_group_names SELECT id,create_time,'live birth' FROM todo_group;"
+    );
+    const policies = { ...auditMainReplicationCatalog(readReplicationCatalog(db)).policies };
     db.exec(
       "INSERT INTO calendar_group(id,name,create_time,update_time)VALUES(1,'calendar-group',1,1);INSERT INTO calendar(id,title,color,group_id,create_time,update_time)VALUES(1,'calendar','blue',1,1,1);INSERT INTO calendar_event(id,calendar_id,title,start_date,create_time,update_time)VALUES(900,1,'original-arrangement',1,1,1)"
     );
-    for (const table of preparationTables["main"])
-      if (policies[table].scope === "local") policies[table] = { scope: "projection" };
     const profile = await compileReplicationProfile(
       readReplicationCatalog(db),
       { ...policies, ...replicaMetadataPolicies },
@@ -755,8 +715,25 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
       expect(
         db.prepare("SELECT schedule_seed,review_count,due_time FROM flashcards").get()
       ).toEqual({ schedule_seed: null, review_count: 9, due_time: 100 });
+      expect(db.prepare("SELECT id FROM cards").pluck().all()).toEqual([920]);
+      expect(
+        db.prepare("SELECT group_created_at FROM doc_task_group_names ORDER BY 1").pluck().all()
+      ).toEqual([1, 99]);
       await port.request({ action: "unmanaged", sql: "DROP TRIGGER reject_initial_rule" });
       await prepare();
+      expect(db.prepare("SELECT id FROM cards").all()).toEqual([]);
+      expect(db.prepare("SELECT group_created_at FROM doc_task_group_names").pluck().all()).toEqual(
+        [1]
+      );
+      const archive = new RecoveryRowStore(db, "library", new Set());
+      const originals = (
+        db.prepare("SELECT id FROM recovery_records").pluck().all() as string[]
+      ).map(id => archive.read(id));
+      expect(originals.find(row => row.header.table === "cards")?.values[3]).toEqual({
+        type: "text",
+        bytes: Uint8Array.of(97, 255, 0, 98),
+      });
+      expect(db.pragma("foreign_key_check")).toEqual([]);
       expect(
         db
           .prepare(

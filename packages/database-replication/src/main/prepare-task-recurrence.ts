@@ -140,7 +140,22 @@ export function prepareLegacyRecurrences(
             for (const row of mappingRows)
               save({ table: "todo_calendar_mapping", key: [row.id] }, reason);
           };
-          if (!item) refuse("孤立旧周期缺少原拥有者，原行保留并等待旧材料处置");
+          if (!item) {
+            mappingRows = read("SELECT * FROM todo_calendar_mapping WHERE todo_item_id=?", id);
+            preserve("legacy-missing-reference");
+            for (const row of schedules)
+              db.prepare("DELETE FROM todo_schedule_occurrence WHERE calendar_event_id=?").run(
+                row.calendar_event_id
+              );
+            db.prepare("DELETE FROM todo_calendar_mapping WHERE todo_item_id=?").run(id);
+            db.prepare("DELETE FROM todo_occurrence_override WHERE todo_item_id=?").run(id);
+            db.prepare("DELETE FROM todo_recurrence_history WHERE todo_item_id=?").run(id);
+            for (const row of completions)
+              db.prepare("DELETE FROM todo_recurrence_completion WHERE id=?").run(row.id);
+            db.prepare("DELETE FROM todo_recurrence WHERE todo_item_id=?").run(id);
+            db.prepare("DELETE FROM todo_recurrence_projection_state WHERE todo_item_id=?").run(id);
+            return saved;
+          }
           if ([...history, ...overrides].some(row => row.todo_created_at !== item.create_time))
             refuse("周期历史属于另一个待办生命期，原资料保留");
           const segments = history.map(row => ({

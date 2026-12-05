@@ -1,7 +1,14 @@
 import preparationTables from "@tau/db-schema/schema/main/replica-preparation.json";
-import { mainReplicaStorageTypes } from "@tau/db-schema/main-replication";
-import type { TablePolicy } from "@tau/db-schema/replication";
+import {
+  mainReplicaLegacyReferences,
+  mainReplicaStorageTypes,
+} from "@tau/db-schema/main-replication";
+import { compileReplicationProfile, type TablePolicy } from "@tau/db-schema/replication";
 import type { ReplicaBootstrapAccess } from "../bootstrap";
+import { readReplicationCatalog } from "../catalog";
+import { createHash } from "../crypto";
+import { prepareLegacyReferences } from "../legacy-references";
+import { mainReplicaCaptureTables } from "./storage";
 import { taskRecurrenceBootstrapPreparation } from "./prepare-task-recurrence";
 import { prepareLegacyPomodoroCalendars } from "./prepare-pomodoro-calendars";
 import { prepareLegacyFlashcardSchedules } from "./flashcard-projection";
@@ -14,8 +21,10 @@ export function mainReplicaBootstrapPreparation(
   const types = mainReplicaStorageTypes(policies);
   const recurrence = types.includes("task-recurrence"),
     calendar = types.includes("calendar-records"),
-    flashcards = types.includes("flashcards");
-  if (!calendar && !flashcards)
+    flashcards = types.includes("flashcards"),
+    references =
+      policies.recovery_records && (policies.recovery_records.scope ?? "fact") === "fact";
+  if (!calendar && !flashcards && !references)
     return recurrence ? taskRecurrenceBootstrapPreparation(source) : undefined;
   const base: keyof typeof preparationTables | undefined = calendar
     ? recurrence
@@ -27,14 +36,61 @@ export function mainReplicaBootstrapPreparation(
   const kinds: (keyof typeof preparationTables)[] = [
     ...(base ? [base] : []),
     ...(flashcards ? ["flashcards" as const] : []),
+    ...(references ? ["legacy-references" as const] : []),
   ];
   return {
     kind: kinds.join("+"),
-    tables: [...new Set(kinds.flatMap(kind => preparationTables[kind]))],
-    run(database, check) {
-      if (recurrence) taskRecurrenceBootstrapPreparation(source).run(database, check);
+    tables: [
+      ...new Set(
+        kinds.flatMap(kind =>
+          preparationTables[kind].flatMap(table =>
+            table === "$captured" ? mainReplicaCaptureTables(policies) : [table]
+          )
+        )
+      ),
+    ],
+    async run(database, check, driver) {
+      const prepareReferences = async () => {
+        if (!references) return;
+        const profile = await compileReplicationProfile(
+          readReplicationCatalog(database),
+          policies,
+          async bytes => createHash("sha256").update(bytes).digest("hex")
+        );
+        check();
+        prepareLegacyReferences(driver, {
+          source,
+          profile,
+          check,
+          additional: mainReplicaLegacyReferences(policies).map(({ table, reference }) => ({
+            table,
+            columns: reference.columns,
+            reference: {
+              table: reference.targetTable,
+              columns: reference.targetColumns,
+              discriminator: reference.discriminator,
+              variants: reference.variants,
+            },
+          })),
+          recoverable(orphan) {
+            if (!types.includes("content") || orphan.target !== "contents") return false;
+            return ["content_documents", "content_document_blocks", "content_document_states"].some(
+              table =>
+                Boolean(
+                  database
+                    .prepare(`SELECT 1 FROM "${table}" WHERE content_id=? LIMIT 1`)
+                    .get(orphan.targetValues[0])
+                )
+            );
+          },
+        });
+      };
+      if (recurrence) await taskRecurrenceBootstrapPreparation(source).run(database, check, driver);
       if (flashcards) prepareLegacyFlashcardSchedules(database, check);
-      if (!calendar) return;
+      if (!calendar) {
+        await prepareReferences();
+        return;
+      }
       let after: bigint | undefined;
       do {
         check();
@@ -57,6 +113,7 @@ export function mainReplicaBootstrapPreparation(
         if (!page.hasMore) break;
         after = page.after;
       } while (true);
+      await prepareReferences();
     },
   };
 }

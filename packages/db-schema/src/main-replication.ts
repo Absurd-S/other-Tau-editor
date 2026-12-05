@@ -1,4 +1,4 @@
-import type { TableDefinition, TablePolicy } from "./replication/profile";
+import type { ForeignKeyDefinition, TableDefinition, TablePolicy } from "./replication/profile";
 import { mainReplicationSources } from "./main-replication-sources.generated";
 
 export type MainReplicaStorage =
@@ -15,6 +15,7 @@ export interface MainReplicationDeclaration {
   readonly storage?: MainReplicaStorage;
   readonly policy?: TablePolicy;
   readonly pending?: readonly string[];
+  readonly legacyReferences?: readonly ForeignKeyDefinition[];
 }
 export type MainReplicationDeclarations = Readonly<Record<string, MainReplicationDeclaration>>;
 export interface MainReplicationSource {
@@ -112,4 +113,16 @@ export function mainReplicaStorageTypes(
       if (declaration.storage && policies[name] && (policies[name].scope ?? "fact") === "fact")
         types.add(declaration.storage);
   return [...types].sort();
+}
+
+/** 弱拥有者只在首次基线前清理历史断链，运行期仍沿用原声明语义。 */
+export function mainReplicaLegacyReferences(policies: Readonly<Record<string, TablePolicy>>) {
+  const sources: readonly MainReplicationSource[] = mainReplicationSources;
+  return sources.flatMap(source =>
+    Object.entries(source.tables).flatMap(([table, declaration]) =>
+      policies[table] && (policies[table].scope ?? "fact") !== "local"
+        ? (declaration.legacyReferences ?? []).map(reference => ({ table, reference }))
+        : []
+    )
+  );
 }

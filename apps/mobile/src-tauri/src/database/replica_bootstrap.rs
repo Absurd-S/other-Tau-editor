@@ -162,7 +162,10 @@ pub(crate) fn commit_join(
     })
 }
 
-pub(crate) fn preparation_tables(kind: &str) -> Result<Vec<String>, String> {
+pub(crate) fn preparation_tables(
+    kind: &str,
+    configuration: &CaptureConfiguration,
+) -> Result<Vec<String>, String> {
     let declarations: BTreeMap<String, Vec<String>> = serde_json::from_str(include_str!(
         "../../../../../packages/db-schema/schema/main/replica-preparation.json"
     ))
@@ -176,7 +179,13 @@ pub(crate) fn preparation_tables(kind: &str) -> Result<Vec<String>, String> {
         let declared = declarations
             .get(selected)
             .ok_or("REPLICA_PREPARATION_SCOPE: 未知首次准备类型")?;
-        tables.extend(declared.iter().cloned());
+        for table in declared {
+            if table == "$captured" {
+                tables.extend(configuration.tables.iter().cloned());
+            } else {
+                tables.push(table.clone());
+            }
+        }
     }
     tables.sort();
     tables.dedup();
@@ -190,7 +199,7 @@ pub(crate) fn commit_prepared(
     bytes: &[u8],
     preparation: &str,
 ) -> Result<Option<String>, String> {
-    let tables = preparation_tables(preparation)?;
+    let tables = preparation_tables(preparation, configuration)?;
     if tables
         .iter()
         .any(|table| !configuration.tables.contains(table))

@@ -190,7 +190,7 @@ it("旧历史只作为保留材料，首次准备保存原排期而新增评分�
   driver.db.exec(schema + sql);
   const preparation = mainReplicaBootstrapPreparation("library", flashcardPolicies(driver.db));
   if (!preparation) throw new Error("闪卡首次准备未装配");
-  preparation.run(driver.db, () => undefined);
+  await preparation.run(driver.db, () => undefined, driver);
   const store = await ReplicaStore.open(
     driver,
     { source: "library", epoch: "flashcards", actor: "a" },

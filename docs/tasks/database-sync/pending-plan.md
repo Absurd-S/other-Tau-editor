@@ -1,10 +1,10 @@
 # 同步主线执行计划与待接管台账
 
-本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。盘点基线为 `7034527ee`，原有91项中已关闭PDF三表、音视频四表、网页／来源五表、发布／转录四表、正文核心四表、历史五表、文章／正文来源三表、日记三表、正文关系／白板组合三表、洞见两表、共享绑定、聊天目录及助理本机pin、助理操作、活动／统计三表、原始活动恢复、工作区偏好及白板五表、多维表格三表及项目四表、正文任务设置与本机身份目录及周期规则／完成／历史／例外四表及待办／日历五表、正文任务日程与番茄钟三表及闪卡四表、学习资源与测验五表及插件记录／实体／关联三表及创建回执与操作历史、稳定身份两表，剩余4项；部分已有局部实现和验证，不能据此视为从零未做。
+本台账记录交付顺序和销项状态；具体阻塞语义以各行链接的 SQL 相邻声明为准。盘点基线为 `7034527ee`，原有91项中已关闭PDF三表、音视频四表、网页／来源五表、发布／转录四表、正文核心四表、历史五表、文章／正文来源三表、日记三表、正文关系／白板组合三表、洞见两表、共享绑定、聊天目录及助理本机pin、助理操作、活动／统计三表、原始活动恢复、工作区偏好及白板五表、多维表格三表及项目四表、正文任务设置与本机身份目录及周期规则／完成／历史／例外四表及待办／日历五表、正文任务日程与番茄钟三表及闪卡四表、学习资源与测验五表及插件记录／实体／关联三表及创建回执与操作历史、稳定身份两表，剩余2项；部分已有局部实现和验证，不能据此视为从零未做。
 
 ## 当前执行范围
 
-后续以[五阶段约束](next-phases.md)为准，原“只剩旧材料则停止”的出口已被新的自动处置授权替代；仍禁止按样本ID或插件名特判。当前唯一进行中项为保存活跃PDF升级修复提交；随后进入阶段1通用准备，将原4项pending归零。后续阶段不提前实现。
+后续以[五阶段约束](next-phases.md)为准，原“只剩旧材料则停止”的出口已被新的自动处置授权替代；仍禁止按样本ID或插件名特判。固定合并bd245c904和活跃PDF修复9842a9c32已提交；阶段1已完成通用断链扫描、原行字节保全及两端首次准备接线，关闭cards与doc_task_group_names，pending由4降至2；当前唯一进行中项转为walk_visits／walk_daily_decks的旧弱引用准备。可恢复正文材料、缺历史原件兼容、旧插件本机只读与全库基线仍须在本阶段闭环。后续阶段不提前实现。
 
 ## 当前纠偏阶段
 
@@ -53,7 +53,7 @@
    两端发布均保留候选id为最终本机代次，按耐久归属恢复固定目标，正式标记最后提交，重开不再初始化旧候选。移动已补同卷完整目录落位、普通主库路径解析和旧整库覆盖互锁；4处真实SIGKILL及原生19项契约、独立原字节／捕获对账见[移动发布](b2-results.md#移动候选的耐久发布与统一路径)。两端设置已接共用耐久配对请求、保留／恢复和普通切库接纳，阶段故障及独立对账见[配对流程](b2-results.md#耐久配对请求与普通设置入口)。桌面普通开库入口已支持原连接、既有预编译／绑定语句和事务函数在首次启用时接入捕获，确认失败的原基线恢复及独立对账见[原连接接管](b2-results.md#桌面首次启用的既有连接与语句接管)。桌面普通设置已接启用、暂停／恢复与状态，以及旧整库文件租约互锁，见[桌面启停](b2-results.md#桌面普通启停状态与整库互锁)。移动准入与普通启停／状态已接，原生互锁、暂停离线队列、恢复丢回执及新暂停竞态的定向验证和独立对账见[移动启停](b2-results.md#移动普通启停状态与原生准入互锁)；完整AppShell正向配对及重开见[原生正向验收](b2-results.md#完整移动appshell正向配对与原生搜索闭环)；iPhone实际键盘与麦克风的有限真机范围已通过，见[真机证据](b2-results.md#独立iphone的实际输入音频与后台取消验收)。普通LibraryCreation生成新id并在preparing重试分配新暂存目录的语义只适用于普通空库，不用于配对基线。
 
 2. **已完成定向接线：已有登记的旧profile、未确认队列与升级库首次加入。** 剩余四项均为已登记的真实旧材料，见下表。共同引擎的定义保全、原连接复制状态升级／故障回滚／重开已有证据，跨版本HTTP已沿原数据目录补接旧发件及不兼容收件，冻结对象与PUT清单证明旧事实未重传，见[传输续接](b2-results.md#跨版本原命名空间与旧收件续接)。移动规划／工作线程已接原基线发布、派生分页与旧收件重试。桌面普通开库已接原登记、显式规则路径、现有DDL的隔离预检及原库升级。移动普通启动已接旧捕获排空、现有DDL与复制状态／捕获配置的原子切换，沿原登记及dataScope恢复，实际Rust／Worker／WASM／HTTP与原生重开已有[定向证据](b2-results.md#移动启动的旧捕获与原子结构升级)。移动切换旧库也已复用同一升级与全局写屏障，失败沿现有启动页重试；共同引擎已通过显式历史规则接纳旧整包／分页基线、中断重试与重开；普通桌面与移动宿主已按内容摘要发布经过核验的公开历史规则，原基线及事件不改写；配对描述与空目标的规则保全／原子首次安装已接通，两端候选故障矩阵及14份副本独立核验通过，见[跨版本首次加入](b2-results.md#跨版本配对与空目标原子首次安装)。授权样本已核对为schema24且没有复制队列表，不能将构造队列验证称为真实旧队列验收。全部历史结构／策略变迁与普通产品完整链路尚未整体验收；随后进入正式全库总验收，不能以重新登记、删除队列或重建空库替代。
-3. **IN_PROGRESS：已验证活跃PDF升级并保存收尾提交，随后进入新阶段1。** 当前schema48／153表／164索引、102张事实表规则。完整登记／配对／冷重开与旧profile／队列定向续接已有证据；移动未打开正文准备及实际快速收集已补齐。专用iOS普通AppShell用真实旧库隔离副本完成启动升级、登记拒绝保全及正文创建／进程重开，622094条原始记录、220份旧历史载荷与867份样本材料已独立核验，见[原生普通入口](b2-results.md#当前结构的原生交付与移动普通入口保全)。完整规则下移动正文／历史／附件的24轮三端压力已通过，见[移动组合](b2-results.md#完整声明下移动实际保存与附件历史组合验收)；实际双桌面正文／附件／待办／白板共库已完成原编辑器／连接／输入保留、重开及独立历史／引用／资源对账，见[桌面共库](b2-results.md#完整声明下正文附件与待办白板共库验收)。
+3. **已完成当前合并收尾：进入新阶段1通用准备。** 当前schema48／153表／164索引、102张事实表规则。完整登记／配对／冷重开与旧profile／队列定向续接已有证据；移动未打开正文准备及实际快速收集已补齐。专用iOS普通AppShell用真实旧库隔离副本完成启动升级、登记拒绝保全及正文创建／进程重开，622094条原始记录、220份旧历史载荷与867份样本材料已独立核验，见[原生普通入口](b2-results.md#当前结构的原生交付与移动普通入口保全)。完整规则下移动正文／历史／附件的24轮三端压力已通过，见[移动组合](b2-results.md#完整声明下移动实际保存与附件历史组合验收)；实际双桌面正文／附件／待办／白板共库已完成原编辑器／连接／输入保留、重开及独立历史／引用／资源对账，见[桌面共库](b2-results.md#完整声明下正文附件与待办白板共库验收)。
 
    普通移动AppShell已完成完整规则的设置启用、实际配对／切库、正文回传／普通搜索、暂停恢复及独立进程重开，补齐空库来源身份及接收后的搜索索引缺口；独立事实、创建及真实编辑日志回放与冷重开零PUT见[原生正向验收](b2-results.md#完整移动appshell正向配对与原生搜索闭环)。移动录音已改为稳定来源／正文匹配、原生作用域复核及共同请求排空；普通找回入正文、两原生端原字节／历史资源持有与冷重开零PUT已独立核验，旧裸编号／损坏材料保留，见[录音闭环](b2-results.md#移动录音归属与普通找回的跨端闭环)。桌面音频笔记已绑定原连接并经共同资源准备；随后完整桌面共库增加共享实际输入、历史读取、结束共享及离线目标重开，移动补齐共享投影迟到结果的上下文复核，见[共享接管](b2-results.md#共享实际输入与增量复制共库验收)。统一矩阵复核已完成授权schema24旧历史的440次独立回放，修复可核验旧local基线的共同准入，220份真实版本经桌面／移动计算及独立摘要核对通过，见[真实旧历史](b2-results.md#真实旧历史的全量回放与原本机会话身份兼容)。最终工程关口已通过schema与675项原生标准检查；固定本地master d6a9d1542的九项变更已在当前worktree整合，81项相关行为及类型／两端编译通过，见[最终整合](b2-results.md#最终关口整合本地master九项变更)。整合后的6bdea92df已完成两端移动安装包与本机快速Mac包及独立核验，见[当前交付](b2-results.md#整合后移动产物与本机快速mac包)。独立iPhone已完成实际输入、麦克风、后台取消识别和冷重开；两端各88事实、45事件、13份历史及两段67260字节原音频独立核验通过，46条未变事实零重发，冷重开零PUT，见[真机证据](b2-results.md#独立iphone的实际输入音频与后台取消验收)。本轮修复已保存为97fd97ba6，随后固定整合本地master 4babfe2f0的六项变更，见[新增整合](b2-results.md#真机输入修复后的master整合)。图片、视频与普通附件的iPhone离线／重开、实际解码／播放／回读及两端原字节、21份历史／37项持有已核验，见[媒体验收](b2-results.md#iphone图片视频与普通附件的离线和冷重开验收)。56052ddbb的Android／iOS生产包与快速Mac包及包内四入口已核验，见[交付快照](b2-results.md#媒体验收修复的三端交付快照)。随后master新增5表及PDF元信息，下一项固定整合b0bb326db并核对声明、旧规则升级和实际生产者；原91项仍为87关闭／4项旧材料，新存储另列本轮核对。完整真实全库混合、全部历史结构／策略路径及真实旧复制队列样本仍不能由局部结果代替。当前普通桌面未经验证装配的额外整机复验仍被用户运行中的Tau占用24678阻挡，保留实例。6bdea92df的Android正式APK与iOS分发IPA已有独立证据，本轮真机修复尚需刷新生产包；此前Mac两架构发行快照的原生检查、x64正式DMG／ZIP与票据仍作为对应旧提交的证据，不能称为本轮代码的正式发行包。既有正式发行证据只对应原提交，日常本机快包不等待正式公证。日常本机快包入口已实跑并验证，不重复正式签名／公证；iPhone结果仅覆盖已列场景，其他未实测平台与系统中断继续保留缺口。四项旧材料与总门禁保持，不删除原行或补造正文，不提前更新官网或退役任务目录。
 
@@ -91,13 +91,13 @@
 
 ## 销项与进度更新
 
-当前PDF三表、批次2a三组13表及2b正文核心四表／历史五表／文章来源三表均已销项，pending为4；分组证据集中在[结果记录](b2-results.md)。不再为PDF开启边界归档、删除撤销或恢复子提交。
+当前PDF三表、批次2a三组13表及2b正文核心四表／历史五表／文章来源三表均已销项，pending为2；分组证据集中在[结果记录](b2-results.md)。不再为PDF开启边界归档、删除撤销或恢复子提交。
 
 后续沿稳定身份、旧profile／未确认队列、正式全库总验收继续推进；其余新业务仍按2～5表小组串行销账，每组1～3提交；每组结束记录实际关闭表名、pending前后值、定向验证与仍有的材料／平台缺口。不能以复跑已有底座验证替代活跃业务接线，也不能为了孤立旧材料重新扩建归档体系。
 
 ## 单表核对口径
 
-当前实际catalog为153表、全部已分类，4张表仍保留pending；PDF三表已补policy，不能把增加声明当作业务销项。单表阻塞不再包含普通宿主／真机矩阵、全库总验收或其他业务全部拥有者；这些要求只保留在独立全局门禁和最终验收任务。
+当前实际catalog为153表、全部已分类，2张表仍保留pending；PDF三表已补policy，不能把增加声明当作业务销项。单表阻塞不再包含普通宿主／真机矩阵、全库总验收或其他业务全部拥有者；这些要求只保留在独立全局门禁和最终验收任务。
 
 | 表／最小组                                          | 现有实现可复用                           | 仅在所属批次核对的表内缺口                                                             |
 | --------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------- |
@@ -187,30 +187,30 @@ PDF三表已销项。pdfs的托管资源读写、索引／缩略图就绪、双�
 
 ### 2b · 正文、历史、关系与完整拥有者
 
-| 项目                                                                                                          | 完成情况                                                           |
-| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| [contents](/packages/db-schema/schema/main/10_core.replication.ts#L119)                                       | 已闭环：共同正文／契约、原位投影、旧起点保护与生产写入口           |
-| [content_documents](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L66)                  | 已闭环：共同正文／契约、原位投影、旧起点保护与生产写入口           |
-| [content_document_states](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L70)            | 已闭环：共同正文／契约、原位投影、旧起点保护与生产写入口           |
-| [content_entity_relations](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L79)           | 已闭环：共同关系投影、稳定无向端点、创作板拥有者及忽略集合         |
-| [content_contract_definitions](/packages/db-schema/schema/main/11_contract_definitions.replication.ts#L6)     | 已闭环：共同正文／契约、原位投影、旧起点保护与生产写入口           |
-| [content_document_blocks](/packages/db-schema/schema/main/13_content_blocks.replication.ts#L6)                | 已闭环：共同资源、正文基线／拥有者、导入来源与撤销                 |
-| [document_history_entries](/packages/db-schema/schema/main/13_content_blocks.replication.ts#L11)              | 已闭环：共同归档／资源／退役、原输入保留及发布屏障                 |
-| [document_history_payloads](/packages/db-schema/schema/main/13_content_blocks.replication.ts#L13)             | 已闭环：共同归档／资源／退役、原输入保留及发布屏障                 |
-| [content_history_retirements](/packages/db-schema/schema/main/14_content_history_versions.replication.ts#L40) | 已闭环：共同归档／资源／退役、原输入保留及发布屏障                 |
-| [content_history_resources](/packages/db-schema/schema/main/14_content_history_versions.replication.ts#L48)   | 已闭环：共同归档／资源／退役、原输入保留及发布屏障                 |
-| [content_history_versions](/packages/db-schema/schema/main/14_content_history_versions.replication.ts#L53)    | 已闭环：共同归档／资源／退役、原输入保留及发布屏障                 |
-| [content_import_origins](/packages/db-schema/schema/main/15_content_import_origins.replication.ts#L10)        | 已闭环：共同资源、正文基线／拥有者、导入来源与撤销                 |
-| [cards](/packages/db-schema/schema/main/10_core.replication.ts#L164)                                          | 保留pending：真实副本2张卡片缺正文／元数据／分块，等待可归属旧材料 |
-| [articles](/packages/db-schema/schema/main/10_core.replication.ts#L168)                                       | 已闭环：共同资源、正文基线／拥有者、导入来源与撤销                 |
-| [daily_notes](/packages/db-schema/schema/main/10_core.replication.ts#L177)                                    | 已闭环：正文／历史持有、图片资源、双端生产者与旧分段接管           |
-| [diary_entries](/packages/db-schema/schema/main/10_core.replication.ts#L181)                                  | 已闭环：正文／历史持有、图片资源、双端生产者与旧分段接管           |
-| [diary_segments](/packages/db-schema/schema/main/10_core.replication.ts#L185)                                 | 已闭环：正文／历史持有、图片资源、双端生产者与旧分段接管           |
-| [content_links](/packages/db-schema/schema/main/20_content.replication.ts#L42)                                | 已闭环：共同关系投影、稳定无向端点、创作板拥有者及忽略集合         |
-| [compose_boards](/packages/db-schema/schema/main/10_core.replication.ts#L156)                                 | 已闭环：共同关系投影、稳定无向端点、创作板拥有者及忽略集合         |
-| [knowledge_ai_insights](/packages/db-schema/schema/main/10_core.replication.ts#L157)                          | 已闭环：完整分析快照、独立处理、类型化引用与旧结果往返             |
-| [content_ai_insights](/packages/db-schema/schema/main/10_core.replication.ts#L148)                            | 已闭环：完整分析快照、独立处理、类型化引用与旧结果往返             |
-| [collaboration_bindings](/packages/db-schema/schema/main/10_core.replication.ts#L171)                         | 已闭环：出生保护、外部权威互锁、原基线续传与受管资源               |
+| 项目                                                                                                          | 完成情况                                                          |
+| ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| [contents](/packages/db-schema/schema/main/10_core.replication.ts#L119)                                       | 已闭环：共同正文／契约、原位投影、旧起点保护与生产写入口          |
+| [content_documents](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L66)                  | 已闭环：共同正文／契约、原位投影、旧起点保护与生产写入口          |
+| [content_document_states](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L70)            | 已闭环：共同正文／契约、原位投影、旧起点保护与生产写入口          |
+| [content_entity_relations](/packages/db-schema/schema/main/11_content_contracts.replication.ts#L79)           | 已闭环：共同关系投影、稳定无向端点、创作板拥有者及忽略集合        |
+| [content_contract_definitions](/packages/db-schema/schema/main/11_contract_definitions.replication.ts#L6)     | 已闭环：共同正文／契约、原位投影、旧起点保护与生产写入口          |
+| [content_document_blocks](/packages/db-schema/schema/main/13_content_blocks.replication.ts#L6)                | 已闭环：共同资源、正文基线／拥有者、导入来源与撤销                |
+| [document_history_entries](/packages/db-schema/schema/main/13_content_blocks.replication.ts#L11)              | 已闭环：共同归档／资源／退役、原输入保留及发布屏障                |
+| [document_history_payloads](/packages/db-schema/schema/main/13_content_blocks.replication.ts#L13)             | 已闭环：共同归档／资源／退役、原输入保留及发布屏障                |
+| [content_history_retirements](/packages/db-schema/schema/main/14_content_history_versions.replication.ts#L40) | 已闭环：共同归档／资源／退役、原输入保留及发布屏障                |
+| [content_history_resources](/packages/db-schema/schema/main/14_content_history_versions.replication.ts#L48)   | 已闭环：共同归档／资源／退役、原输入保留及发布屏障                |
+| [content_history_versions](/packages/db-schema/schema/main/14_content_history_versions.replication.ts#L53)    | 已闭环：共同归档／资源／退役、原输入保留及发布屏障                |
+| [content_import_origins](/packages/db-schema/schema/main/15_content_import_origins.replication.ts#L10)        | 已闭环：共同资源、正文基线／拥有者、导入来源与撤销                |
+| [cards](/packages/db-schema/schema/main/10_core.replication.ts#L164)                                          | 已销项：通用断链扫描，同事务原行保全／清理，真实2条与原生基线核验 |
+| [articles](/packages/db-schema/schema/main/10_core.replication.ts#L168)                                       | 已闭环：共同资源、正文基线／拥有者、导入来源与撤销                |
+| [daily_notes](/packages/db-schema/schema/main/10_core.replication.ts#L177)                                    | 已闭环：正文／历史持有、图片资源、双端生产者与旧分段接管          |
+| [diary_entries](/packages/db-schema/schema/main/10_core.replication.ts#L181)                                  | 已闭环：正文／历史持有、图片资源、双端生产者与旧分段接管          |
+| [diary_segments](/packages/db-schema/schema/main/10_core.replication.ts#L185)                                 | 已闭环：正文／历史持有、图片资源、双端生产者与旧分段接管          |
+| [content_links](/packages/db-schema/schema/main/20_content.replication.ts#L42)                                | 已闭环：共同关系投影、稳定无向端点、创作板拥有者及忽略集合        |
+| [compose_boards](/packages/db-schema/schema/main/10_core.replication.ts#L156)                                 | 已闭环：共同关系投影、稳定无向端点、创作板拥有者及忽略集合        |
+| [knowledge_ai_insights](/packages/db-schema/schema/main/10_core.replication.ts#L157)                          | 已闭环：完整分析快照、独立处理、类型化引用与旧结果往返            |
+| [content_ai_insights](/packages/db-schema/schema/main/10_core.replication.ts#L148)                            | 已闭环：完整分析快照、独立处理、类型化引用与旧结果往返            |
+| [collaboration_bindings](/packages/db-schema/schema/main/10_core.replication.ts#L171)                         | 已闭环：出生保护、外部权威互锁、原基线续传与受管资源              |
 
 ### 2c · 持久会话、助理、操作历史与本机边界
 
@@ -244,23 +244,23 @@ PDF三表已销项。pdfs的托管资源读写、索引／缩略图就绪、双�
 
 ### 4 · 待办、日历、周期与计时
 
-| 项目                                                                                                   | 完成情况                                                 |
-| ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
-| [todo_item](/packages/db-schema/schema/main/50_learning.replication.ts#L240)                           | 已闭环：当前与截止／周期生产者、正文持有及本机标记边界   |
-| [doc_task_settings](/packages/db-schema/schema/main/50_learning.replication.ts#L288)                   | 已闭环：稳定正文／task槽位、实际排除／转出与事务回滚     |
-| [doc_task_group_names](/packages/db-schema/schema/main/50_learning.replication.ts#L310)                | 代码完成；真实7条旧别名缺原分组出生，数据阻塞，原行保留  |
-| [todo_recurrence](/packages/db-schema/schema/main/50_learning.replication.ts#L324)                     | 已闭环：由规范历史生成本机当前规则                       |
-| [todo_recurrence_completion](/packages/db-schema/schema/main/50_learning.replication.ts#L351)          | 已闭环：由规范例外生成本机完成缓存                       |
-| [todo_calendar_mapping](/packages/db-schema/schema/main/50_learning.replication.ts#L367)               | 已闭环：已证明本机标记映射，不进入竞争事实               |
-| [calendar_event](/packages/db-schema/schema/main/50_learning.replication.ts#L422)                      | 已闭环：规范记录投影及本机自动标记读取                   |
-| [pomodoro_sessions](/packages/db-schema/schema/main/50_learning.replication.ts#L465)                   | 已闭环：仅已结束历史、循环字段保全、双端原事务与时长计划 |
-| [pomodoro_calendar_mapping](/packages/db-schema/schema/main/50_learning.replication.ts#L507)           | 已闭环：规范历史日程归属、跨天关系、删除回滚与重试       |
-| [doc_task_calendar_link](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L16)         | 已闭环：正文出生引用、系列／日期成组校验和真实生产者     |
-| [todo_schedule_occurrence](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L46)       | 已闭环：规范日程／系列引用、待办出生校验及原日期原子组   |
-| [todo_recurrence_history](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L66)        | 已闭环：出生引用、规则codec、双端实际写入及旧准备        |
-| [todo_occurrence_override](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L80)       | 已闭环：别名准备、完成／跳过／撤销及独立改期             |
-| [document_task_identities](/packages/db-schema/schema/main/53_document_task_changes.replication.ts#L6) | 已闭环：双端任务ID生产者、分批旧投影准备及错误保全       |
-| [calendar_event_records](/packages/db-schema/schema/main/58_calendar_event_records.replication.ts#L33) | 已闭环：日程事实、单份正文持有、原子时间与旧来源准备     |
+| 项目                                                                                                   | 完成情况                                                  |
+| ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| [todo_item](/packages/db-schema/schema/main/50_learning.replication.ts#L240)                           | 已闭环：当前与截止／周期生产者、正文持有及本机标记边界    |
+| [doc_task_settings](/packages/db-schema/schema/main/50_learning.replication.ts#L288)                   | 已闭环：稳定正文／task槽位、实际排除／转出与事务回滚      |
+| [doc_task_group_names](/packages/db-schema/schema/main/50_learning.replication.ts#L310)                | 已销项：相邻准备声明、完整原行留底，真实7条与原生基线核验 |
+| [todo_recurrence](/packages/db-schema/schema/main/50_learning.replication.ts#L324)                     | 已闭环：由规范历史生成本机当前规则                        |
+| [todo_recurrence_completion](/packages/db-schema/schema/main/50_learning.replication.ts#L351)          | 已闭环：由规范例外生成本机完成缓存                        |
+| [todo_calendar_mapping](/packages/db-schema/schema/main/50_learning.replication.ts#L367)               | 已闭环：已证明本机标记映射，不进入竞争事实                |
+| [calendar_event](/packages/db-schema/schema/main/50_learning.replication.ts#L422)                      | 已闭环：规范记录投影及本机自动标记读取                    |
+| [pomodoro_sessions](/packages/db-schema/schema/main/50_learning.replication.ts#L465)                   | 已闭环：仅已结束历史、循环字段保全、双端原事务与时长计划  |
+| [pomodoro_calendar_mapping](/packages/db-schema/schema/main/50_learning.replication.ts#L507)           | 已闭环：规范历史日程归属、跨天关系、删除回滚与重试        |
+| [doc_task_calendar_link](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L16)         | 已闭环：正文出生引用、系列／日期成组校验和真实生产者      |
+| [todo_schedule_occurrence](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L46)       | 已闭环：规范日程／系列引用、待办出生校验及原日期原子组    |
+| [todo_recurrence_history](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L66)        | 已闭环：出生引用、规则codec、双端实际写入及旧准备         |
+| [todo_occurrence_override](/packages/db-schema/schema/main/51_task_assistant.replication.ts#L80)       | 已闭环：别名准备、完成／跳过／撤销及独立改期              |
+| [document_task_identities](/packages/db-schema/schema/main/53_document_task_changes.replication.ts#L6) | 已闭环：双端任务ID生产者、分批旧投影准备及错误保全        |
+| [calendar_event_records](/packages/db-schema/schema/main/58_calendar_event_records.replication.ts#L33) | 已闭环：日程事实、单份正文持有、原子时间与旧来源准备      |
 
 ### 5 · 学习、闪卡、测验与漫步
 

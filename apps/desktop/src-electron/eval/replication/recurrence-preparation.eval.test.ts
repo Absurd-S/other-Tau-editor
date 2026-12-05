@@ -211,7 +211,7 @@ it.each(["birth", "history", "alias", "date", "owner", "document", "mapping"] as
   }
 );
 
-it("保全后插入历史失败整组回滚，缺原拥有者的孤立旧行始终原样保留", () => {
+it("保全或写入失败整组回滚，缺原拥有者的孤立旧行留底后退出活动表", () => {
   const db = database();
   legacy(db, 1);
   const before = material(db);
@@ -223,35 +223,58 @@ it("保全后插入历史失败整组回滚，缺原拥有者的孤立旧行始�
   db.exec("DROP TRIGGER preparation_fail");
   expect(prepare(db).unresolved).toEqual([]);
   legacy(db, 220, true);
+  const originals = db.prepare("SELECT * FROM todo_recurrence WHERE id=220").get();
+  db.exec(
+    "CREATE TEMP TRIGGER orphan_exit_failure BEFORE DELETE ON todo_recurrence BEGIN SELECT RAISE(ABORT,'orphan-exit-fault');END"
+  );
   const beforeExit = material(db);
-  const result = prepare(db, 219n);
-  expect(result.unresolved).toEqual([{ todo: 220n, reason: expect.stringContaining("原行保留") }]);
-  expect(result.recovered).toEqual([]);
+  expect(() => prepare(db, 219n)).toThrow("orphan-exit-fault");
   expect(material(db)).toEqual(beforeExit);
+  db.exec("DROP TRIGGER orphan_exit_failure");
+  const result = prepare(db, 219n);
+  expect(result.unresolved).toEqual([]);
+  expect(db.prepare("SELECT * FROM todo_recurrence WHERE id=220").all()).toEqual([]);
+  expect(
+    db.prepare("SELECT * FROM todo_recurrence_completion WHERE recurrence_id=220").all()
+  ).toEqual([]);
+  const original = result.recovered
+    .map(id => packet(db, id))
+    .find(row => row.header.table === "todo_recurrence");
+  expect(original?.values[1]).toEqual({
+    type: "integer",
+    value: String((originals as { todo_item_id: number }).todo_item_id),
+  });
+  expect(result.recovered.map(id => packet(db, id).header.table).sort()).toEqual([
+    "todo_recurrence",
+    "todo_recurrence_completion",
+  ]);
 });
 
-it("分页游标不隐瞒前页问题，孤立周期有日程引用时仍拒绝删除", () => {
+it("分页清理失联周期时保留独立日程和健康任务", () => {
   const db = database();
   legacy(db, 1, true);
   legacy(db, 2);
   db.prepare(
     "INSERT INTO calendar_event(calendar_id,title,start_date,todo_item_id,create_time,update_time)VALUES(1,'event',?,1,2,3)"
   ).run(dateTime("2026-02-01"));
+  const event = db.prepare("SELECT * FROM calendar_event").get();
   const first = prepare(db, undefined, 1),
     second = prepare(db, first.after, 1);
   expect(first).toMatchObject({
     hasMore: true,
-    prepared: [],
-    unresolved: [{ todo: 1n, reason: expect.any(String) }],
+    prepared: [1n],
+    unresolved: [],
   });
   expect(second).toMatchObject({ hasMore: false, prepared: [2n], unresolved: [] });
-  expect(db.prepare("SELECT todo_item_id FROM todo_recurrence WHERE id=1").pluck().get()).toBe(1);
-  expect(db.prepare("SELECT * FROM recovery_records WHERE component_id='todo:1'").all()).toEqual(
-    []
-  );
+  expect(db.prepare("SELECT * FROM todo_recurrence WHERE id=1").all()).toEqual([]);
+  expect(db.prepare("SELECT * FROM calendar_event").get()).toEqual(event);
+  expect(first.recovered.map(id => packet(db, id).header.table).sort()).toEqual([
+    "todo_recurrence",
+    "todo_recurrence_completion",
+  ]);
 });
 
-it("活跃周期的规范材料跨端接管，孤立旧原行留在来源且不妨碍正常增量", async () => {
+it("活跃周期和孤立旧行留底均跨端接管，正常增量不受失联拥有者影响", async () => {
   let recovered: readonly string[] = [];
   const left = await recurrenceReplica("left", undefined, ":memory:", {
     recoveryRecords: true,
@@ -269,12 +292,10 @@ it("活跃周期的规范材料跨端接管，孤立旧原行留在来源且不�
       ).run(dateTime("2026-02-01"));
       legacy(db, 220, true);
       const result = prepare(db);
-      expect(result.unresolved).toEqual([
-        { todo: 220n, reason: expect.stringContaining("原行保留") },
-      ]);
+      expect(result.unresolved).toEqual([]);
       expect(
         db.prepare("SELECT todo_item_id FROM todo_recurrence WHERE id=220").pluck().get()
-      ).toBe(220);
+      ).toBeUndefined();
       recovered = result.recovered;
     },
   });

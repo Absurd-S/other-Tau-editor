@@ -35,7 +35,11 @@ export interface ReplicaBootstrapAccess {
   readonly preparation?: {
     readonly kind: string;
     readonly tables: readonly string[];
-    run(database: Database.Database, check: () => void): void;
+    run(
+      database: Database.Database,
+      check: () => void,
+      driver: ReplicaDriver
+    ): void | Promise<void>;
   };
   check(): void;
 }
@@ -98,7 +102,7 @@ export async function prepareReplicaBootstrap(
       if (access.preparation && !access.checkpoint) {
         if (access.preparation.tables.some(table => !configuration.tables.includes(table)))
           throw new Error("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留");
-        access.preparation.run(driver.db, access.check);
+        await access.preparation.run(driver.db, access.check, driver);
         access.check();
       }
       let checkpoint: ReplicaCheckpointSource | undefined;

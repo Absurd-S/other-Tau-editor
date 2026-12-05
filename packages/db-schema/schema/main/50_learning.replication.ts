@@ -397,7 +397,13 @@ export default {
     },
   },
   doc_task_group_names: {
-    pending: ["真实旧分组别名缺少可核验出生目标，原行保留并等待旧材料处置"],
+    legacyReferences: [
+      {
+        columns: ["group_id", "group_created_at"],
+        targetTable: "todo_group",
+        targetColumns: ["id", "create_time"],
+      },
+    ],
     policy: {
       identity: "natural",
       references: [

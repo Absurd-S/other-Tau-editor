@@ -92,7 +92,16 @@ export async function requestDesktopReplicaRegistration(input: {
     !observation.hasReplicaMaterial &&
     observation.sourceId
   ) {
-    mainReplicaBootstrapPreparation(observation.sourceId, policies)?.run(database, check);
+    const preparation = mainReplicaBootstrapPreparation(observation.sourceId, policies);
+    if (preparation) {
+      const driver = new ReplicaDriver({}, database);
+      try {
+        await preparation.run(database, check, driver);
+      } finally {
+        driver.stop();
+        database.defaultSafeIntegers(false);
+      }
+    }
     if (
       policies.vibe_learning_resources &&
       (policies.vibe_learning_resources.scope ?? "fact") === "fact"

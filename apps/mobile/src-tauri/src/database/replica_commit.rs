@@ -9,6 +9,66 @@ use std::slice;
 mod installation_tests {
     use super::*;
 
+    #[test]
+    fn legacy_invalid_utf8_removal_preserves_raw_text_type_in_installation_audit() {
+        let original = |value: &str| {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!("CREATE TABLE old_text(id INTEGER PRIMARY KEY,value TEXT);INSERT INTO old_text VALUES(1,{value})")).unwrap();
+            db
+        };
+        let deletion = |value: &str| {
+            let mut db = original(value);
+            replica_native::capture_transaction(
+                &mut db,
+                &["old_text"],
+                |tx| tx.execute("DELETE FROM old_text", []),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+            .1
+        };
+        let bytes = deletion("CAST(x'61FF0062' AS TEXT)");
+        assert!(replica_native::same_effects(&bytes, &bytes).unwrap());
+        assert!(
+            !replica_native::same_effects(&bytes, &deletion("CAST(x'61FE0062' AS TEXT)")).unwrap()
+        );
+        assert!(!replica_native::same_effects(&bytes, &deletion("x'61FF0062'")).unwrap());
+        let target = original("CAST(x'61FF0062' AS TEXT)");
+        assert!(commit(
+            &target,
+            &token(&target).unwrap(),
+            &bytes,
+            &BTreeMap::new(),
+            || {}
+        )
+        .unwrap()
+        .is_some());
+        assert_eq!(
+            target
+                .query_row("SELECT count(*) FROM old_text", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let changed = original("CAST(x'61FE0062' AS TEXT)");
+        assert!(commit(
+            &changed,
+            &token(&changed).unwrap(),
+            &bytes,
+            &BTreeMap::new(),
+            || {}
+        )
+        .is_err());
+        assert_eq!(
+            changed
+                .query_row("SELECT hex(CAST(value AS BLOB)) FROM old_text", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap(),
+            "61FE0062"
+        );
+    }
+
     fn database() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
         crate::database::migrator::ensure_main_schema(&connection).unwrap();
