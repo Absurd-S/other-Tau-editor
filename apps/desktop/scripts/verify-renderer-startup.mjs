@@ -42,7 +42,7 @@ async function verifyApplication(directory) {
   try {
     initial.exec(sql);
     const meta = initial.prepare("INSERT INTO schema_meta VALUES(?,?,1)");
-    meta.run("main_schema_hash", createHash("sha256").update(sql).digest("hex"));
+    meta.run("main_schema_hash", createHash("sha1").update(sql).digest("hex"));
     meta.run("main_schema_version", String(version));
     meta.run("local_generation", randomUUID());
     initial

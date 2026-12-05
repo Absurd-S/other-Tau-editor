@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import type { TablePolicy } from "@tau/db-schema/replication";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import PathUtil from "../../utils/PathUtil";
 import { LoopbackReplicaProvider } from "./local-relay";
 import type { DesktopReplicaRegistration } from "./host";
@@ -55,6 +56,7 @@ export function readReplicaValidation():
   const basicNotes = data.profile === "basic-notes";
   const resourceNotes = data.profile === "resource-notes";
   const basicBoards = data.profile === "basic-boards";
+  const fullLibrary = data.profile === "full-library";
   if (
     basicBoards &&
     (tables.size !== whiteboardValidationTables.length ||
@@ -80,13 +82,11 @@ export function readReplicaValidation():
     database: data.database,
     registration: {
       configuration: { source: data.source, epoch: data.epoch, actor: data.actor },
-      schemaRevision: 1,
+      schemaRevision: fullLibrary ? SCHEMA_REVISION : 1,
       join: data.join,
       provider: async () => new LoopbackReplicaProvider(endpoint, token),
       validationTables: [...tables].sort(),
-      resourceDirectory: resourceNotes
-        ? join(PathUtil.getAppDir(), "replica-resources", data.database)
-        : undefined,
+      resourceDirectory: join(PathUtil.getAppDir(), "replica-resources", data.database),
       validateConnection: basicTodos
         ? database => {
             const unsupported =
@@ -108,6 +108,18 @@ export function readReplicaValidation():
           return noteValidationPolicies(catalog, true, resourceNotes);
         if (basicBoards) return whiteboardValidationPolicies(catalog);
         const audit = auditMainReplicationCatalog(catalog);
+        if (fullLibrary) {
+          const facts = Object.entries(audit.policies)
+            .filter(([, policy]) => (policy.scope ?? "fact") === "fact")
+            .map(([name]) => name);
+          if (
+            audit.issues.some(issue => issue.code !== "pending") ||
+            tables.size !== facts.length ||
+            facts.some(name => !tables.has(name))
+          )
+            throw new Error("完整复制验证必须保留全部声明与事实范围");
+          return audit.policies;
+        }
         for (const name of tables)
           if (
             !audit.policies[name] ||

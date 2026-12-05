@@ -18,6 +18,9 @@ import { DesktopReplicaHost } from "../host";
 import { readDesktopReplicaControl, setDesktopReplicaControl } from "../control";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { startLocalReplicaRelay, LoopbackReplicaProvider } from "../local-relay";
+import { readReplicaValidation } from "../validation";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
 
 const closers: (() => Promise<void>)[] = [];
 const evidence =
@@ -46,6 +49,59 @@ const policies = (catalog: readonly TableDefinition[]): Record<string, TablePoli
           : { scope: "local" },
     ])
   );
+
+it("完整隔离验证保留全部事实及投影声明，缺项或新增未分类表时拒绝且普通入口不启用", () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "tau-replica-full-validation-")));
+  const database = new Database(":memory:");
+  try {
+    database.exec(MAIN_SQL);
+    const catalog = readReplicationCatalog(database);
+    const audit = auditMainReplicationCatalog(catalog);
+    const tables = Object.entries(audit.policies)
+      .filter(([, policy]) => (policy.scope ?? "fact") === "fact")
+      .map(([name]) => name);
+    expect(tables.length).toBeGreaterThan(0);
+    const root = join(home, ".editor");
+    mkdirSync(root);
+    const configuration = {
+      database: "data.db",
+      profile: "full-library",
+      tables,
+      source: "source",
+      epoch: "epoch",
+      actor: "actor",
+      join: false,
+      url: "http://127.0.0.1:12345",
+      token: "fixture",
+    };
+    const save = (value: typeof configuration) =>
+      writeFileSync(join(root, "replica-validation.json"), JSON.stringify(value));
+    save(configuration);
+    vi.stubEnv("TAU_HOME_DIR", home);
+    vi.stubEnv("TAU_REPLICA_VALIDATION", "");
+    expect(readReplicaValidation()).toBeUndefined();
+    vi.stubEnv("TAU_REPLICA_VALIDATION", "1");
+    const registration = readReplicaValidation()?.registration;
+    if (!registration?.policies) throw new Error("full validation registration missing");
+    expect(registration.policies(catalog)).toEqual(audit.policies);
+    expect(() =>
+      registration.policies?.([...catalog, { ...catalog[0], name: "undeclared_future_table" }])
+    ).toThrow("全部声明与事实范围");
+    for (const selected of [tables.slice(1), [...tables, "schema_meta"]]) {
+      save({ ...configuration, tables: selected });
+      expect(() => readReplicaValidation()?.registration.policies?.(catalog)).toThrow(
+        "全部声明与事实范围"
+      );
+    }
+    save({ ...configuration, url: "https://example.test" });
+    expect(() => readReplicaValidation()).toThrow("本机服务");
+  } finally {
+    vi.unstubAllEnvs();
+    database.close();
+    rmSync(home, { recursive: true });
+  }
+});
+
 async function fixture(name: string, intercept?: (value: string) => Promise<void>) {
   const location = evidence
     ? join(evidence, name)

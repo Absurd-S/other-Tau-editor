@@ -1,9 +1,16 @@
 import { test, expect, _electron, type ElectronApplication, type Page } from "@playwright/test";
 import { randomUUID, createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { startLocalReplicaRelay } from "../src-electron/main/modules/database-replication/local-relay";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import {
+  noteValidationTables,
+  resourceNoteValidationTables,
+} from "../src-electron/main/modules/database-replication/content-validation";
+import { whiteboardValidationTables } from "../src-electron/main/modules/database-replication/whiteboard-validation";
 import * as Y from "yjs";
 import {
   WhiteboardModel,
@@ -26,6 +33,7 @@ import {
 
 const desktop = resolve(__dirname, ".."),
   localRequire = createRequire(join(desktop, "package.json"));
+const documentEnd = process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End";
 const applications: ElectronApplication[] = [];
 async function invoke<T>(page: Page, channel: string, ...args: unknown[]): Promise<T> {
   return page.evaluate(
@@ -43,7 +51,65 @@ async function launch(
   relayUrl: string,
   offline = false,
   validationTables: readonly string[] = ["home_panel_layout", "todo_group", "todo_item"]
-): Promise<{ application: ElectronApplication; page: Page }> {
+): Promise<{ application: ElectronApplication; page: Page; validationTables: readonly string[] }> {
+  const file = join(directory, "home/.editor/replica-validation.json");
+  const configuration = JSON.parse(readFileSync(file, "utf8"));
+  const Database = localRequire("better-sqlite3");
+  const schema = readFileSync(resolve(desktop, "../../packages/db-schema/schema/main.sql"), "utf8");
+  const databaseFile = join(directory, "home/.editor", configuration.database);
+  if (!existsSync(databaseFile)) {
+    const initial = new Database(databaseFile);
+    try {
+      const replicaTarget = configuration.join && process.env.TAU_REPLICA_FULL_APPLICATION === "1";
+      initial.exec(
+        replicaTarget
+          ? readFileSync(
+              resolve(desktop, "../../packages/db-schema/schema/main-replica.sql"),
+              "utf8"
+            )
+          : schema
+      );
+      const meta = initial.prepare("INSERT INTO schema_meta VALUES(?,?,1)");
+      meta.run("main_schema_hash", createHash("sha1").update(schema).digest("hex"));
+      meta.run(
+        "main_schema_version",
+        String(
+          JSON.parse(
+            readFileSync(
+              resolve(desktop, "../../packages/db-schema/schema/main-version.json"),
+              "utf8"
+            )
+          )
+        )
+      );
+      meta.run("local_generation", randomUUID());
+      if (replicaTarget) meta.run("calendar_records_storage", "2");
+      if (!configuration.join)
+        initial
+          .prepare("INSERT INTO library_identity VALUES(1,?,?,NULL,1)")
+          .run(configuration.source, configuration.epoch);
+    } finally {
+      initial.close();
+    }
+  }
+  if (process.env.TAU_REPLICA_FULL_APPLICATION === "1") {
+    const catalog = new Database(":memory:");
+    try {
+      catalog.exec(schema);
+      const audit = auditMainReplicationCatalog(readReplicationCatalog(catalog));
+      expect(audit.issues.filter(issue => issue.code !== "pending")).toEqual([]);
+      validationTables = Object.entries(audit.policies)
+        .filter(([, policy]) => (policy.scope ?? "fact") === "fact")
+        .map(([name]) => name)
+        .sort();
+    } finally {
+      catalog.close();
+    }
+    writeFileSync(
+      file,
+      JSON.stringify({ ...configuration, profile: "full-library", tables: validationTables })
+    );
+  }
   const port = await availablePort();
   const environment = Object.fromEntries(
     Object.entries(process.env).filter(
@@ -51,6 +117,8 @@ async function launch(
         !["ELECTRON_RUN_AS_NODE", "VITE_DEV_SERVER_URL"].includes(name) && typeof value === "string"
     )
   ) as Record<string, string>;
+  const temporary = join(directory, "temporary");
+  mkdirSync(temporary, { recursive: true });
   const application = await _electron.launch({
     executablePath: localRequire("electron"),
     args: [
@@ -61,6 +129,7 @@ async function launch(
     env: {
       ...environment,
       TAU_HOME_DIR: join(directory, "home"),
+      TMPDIR: temporary,
       TAU_TELEMETRY_DISABLED: "1",
       TAU_CONTENT_PRODUCTION_DIRECTORY: directory,
       TAU_CONTENT_PRODUCTION_APP: desktop,
@@ -89,7 +158,7 @@ async function launch(
       phase: offline ? "error" : "idle",
       validationTables,
     });
-  return { application, page };
+  return { application, page, validationTables };
 }
 async function openTodos(page: Page) {
   writeFileSync(
@@ -120,21 +189,7 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
   const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") }),
     source = randomUUID(),
     epoch = randomUUID();
-  const tables = [
-    "articles",
-    "cards",
-    "content_document_states",
-    "content_documents",
-    "content_history_versions",
-    "contents",
-    "entity_identities",
-    "library_identity",
-    "todo_group",
-    "todo_item",
-    "todo_note_link",
-    "resource_blobs",
-    "content_history_resources",
-  ].sort();
+  const tables = [...resourceNoteValidationTables].sort();
   const folders = [join(directory, "a"), join(directory, "b")];
   for (const [index, folder] of folders.entries()) {
     const root = join(folder, "home/.editor");
@@ -229,7 +284,7 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
     await expect(bEditor).toContainText("[关闭正文写入]", { timeout: 30000 });
     const original = await bEditor.elementHandle();
     await bEditor.click();
-    await b.page.keyboard.press("Control+End");
+    await b.page.keyboard.press(documentEnd);
     await expect
       .poll(
         async () =>
@@ -266,9 +321,10 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
     } finally {
       tree.dispose();
       doc.destroy();
+      await invoke(a.page, "local-content:unsubscribe", viewA.viewId);
     }
     await aEditor.click();
-    await a.page.keyboard.press("Control+End");
+    await a.page.keyboard.press(documentEnd);
     await a.page.keyboard.insertText("-资源后继续输入");
     await expect(bEditor).toContainText("-资源后继续输入", { timeout: 30000 });
     expect(
@@ -288,6 +344,7 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
       expect(finalReference).not.toBe(reference);
     } finally {
       received.destroy();
+      await invoke(b.page, "local-content:unsubscribe", viewB.viewId);
     }
     let local = "";
     await expect
@@ -377,7 +434,7 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
     await expect(bEditor).not.toContainText("-资源后继续输入");
     await expect(aEditor).not.toContainText("-资源后继续输入", { timeout: 30000 });
     await bEditor.click();
-    await b.page.keyboard.press("Control+End");
+    await b.page.keyboard.press(documentEnd);
     await b.page.keyboard.insertText("-恢复后继续输入");
     await expect(aEditor).toContainText("-恢复后继续输入", { timeout: 30000 });
     expect(
@@ -420,6 +477,7 @@ test("真实正文附件自动准备、跨端读取和重开保留原编辑器",
           resourceReplacementReplicated: true,
           reopened: true,
           reference: finalReference,
+          scope: a.validationTables,
           fullObjectiveComplete: false,
         },
         null,
@@ -743,19 +801,7 @@ test("真实正文编辑器双向增量合入，保留原编辑器、焦点、�
     relayPort = Number(new URL(relayUrl).port);
   const source = randomUUID(),
     epoch = randomUUID(),
-    tables = [
-      "articles",
-      "cards",
-      "content_document_states",
-      "content_documents",
-      "content_history_versions",
-      "contents",
-      "entity_identities",
-      "library_identity",
-      "todo_group",
-      "todo_item",
-      "todo_note_link",
-    ];
+    tables = [...noteValidationTables].sort();
   const folders = [join(directory, "a"), join(directory, "b")];
   for (const [index, folder] of folders.entries()) {
     const appDirectory = join(folder, "home/.editor");
@@ -805,7 +851,7 @@ test("真实正文编辑器双向增量合入，保留原编辑器、焦点、�
   };
   const appendText = async (page: Page, editor: ReturnType<Page["locator"]>, text: string) => {
     await editor.click();
-    await page.keyboard.press("Control+End");
+    await page.keyboard.press(documentEnd);
     await page.keyboard.insertText(text);
   };
   try {
@@ -1002,7 +1048,7 @@ test("真实正文编辑器双向增量合入，保留原编辑器、焦点、�
       })
       .toBe(cardA.id);
     await bEditor.click();
-    await b.page.keyboard.press("Control+End");
+    await b.page.keyboard.press(documentEnd);
     await b.page.keyboard.press("Control+Z");
     await expect(bEditor).not.toContainText(rightInputs[rounds - 1], { timeout: 15000 });
     for (const input of leftInputs) await expect(bEditor).toContainText(input);
@@ -1291,7 +1337,7 @@ test("真实正文编辑器双向增量合入，保留原编辑器、焦点、�
           trueSourceHistoryReplicatedAndPreviewed: true,
           offlineRestartRecovery: true,
           text: await finalSourceEditor.innerText(),
-          scope: tables,
+          scope: a.validationTables,
           operatingSystemImeVerified: false,
           fullGoalComplete: false,
         },
@@ -1327,13 +1373,7 @@ test("真实白板双实例原位合入、离线输入和重开保留画布与�
     port = Number(new URL(url).port),
     source = randomUUID(),
     epoch = randomUUID();
-  const tables = [
-      "entity_identities",
-      "library_identity",
-      "white_board_contents",
-      "white_boards",
-      "whiteboard_documents",
-    ],
+  const tables = [...whiteboardValidationTables].sort(),
     folders = [join(directory, "a"), join(directory, "b")];
   for (const [index, folder] of folders.entries()) {
     const appDirectory = join(folder, "home/.editor");
@@ -1376,8 +1416,7 @@ test("真实白板双实例原位合入、离线输入和重开保留画布与�
     const root = page.locator("[data-whiteboard-root]:visible").first(),
       container = root.locator("#rich-text-container-sync-text");
     await expect(container).toContainText("板内同步", { timeout: 30000 });
-    await root.getByRole("button", { name: "切换指针模式" }).click();
-    await page.getByRole("menuitemradio", { name: "文本", exact: true }).click();
+    await root.getByRole("button", { name: "内容框", exact: true }).click();
     await container.click({ position: { x: 35, y: 10 } });
     const editor = container.locator('[contenteditable="true"]').first();
     await expect(editor).toBeFocused();
@@ -1385,7 +1424,7 @@ test("真实白板双实例原位合入、离线输入和重开保留画布与�
   };
   const append = async (page: Page, editor: ReturnType<Page["locator"]>, text: string) => {
     await editor.click();
-    await page.keyboard.press("Control+End");
+    await page.keyboard.press(documentEnd);
     await page.keyboard.insertText(text);
   };
   try {
@@ -1538,11 +1577,11 @@ test("真实白板双实例原位合入、离线输入和重开保留画布与�
       for (const marker of [...inputsA, ...inputsB]) expect(text.split(marker).length - 1).toBe(1);
     }
     await left.editor.click();
-    await a.page.keyboard.press("Control+End");
-    await a.page.keyboard.press("Control+z");
+    await a.page.keyboard.press(documentEnd);
+    await a.page.keyboard.press(process.platform === "darwin" ? "Meta+z" : "Control+z");
     await expect(left.editor).not.toContainText(inputsA.at(-1) ?? "", { timeout: 30000 });
     await expect(left.editor).toContainText(inputsB.at(-1) ?? "");
-    await a.page.keyboard.press("Control+y");
+    await a.page.keyboard.press(process.platform === "darwin" ? "Meta+Shift+z" : "Control+y");
     await expect(right.editor).toContainText(inputsA.at(-1) ?? "", { timeout: 30000 });
     await relay.close();
     relayClosed = true;
@@ -1571,7 +1610,7 @@ test("真实白板双实例原位合入、离线输入和重开保留画布与�
           redoReplicated: true,
           offlineRestartRecovery: true,
           text: await left.editor.innerText(),
-          scope: tables,
+          scope: a.validationTables,
           fullObjectiveComplete: false,
         },
         null,
