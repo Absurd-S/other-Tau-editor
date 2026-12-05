@@ -280,7 +280,13 @@ pub async fn replica_endpoint(
             return Err("DATABASE_REPLACED: 接收资料库已切换".into());
         }
         let reply = execute(&db, &payload)?;
+        drop(db);
         if !reply.tables.is_empty() {
+            if let Err(error) = super::reconcile::run_reconcile(&app, &payload.scope.database) {
+                crate::logger::error(format!(
+                    "[replica] 接收已提交，搜索缓存待重建: {error}"
+                ));
+            }
             if let Err(error) = app.emit(
                 "database:replica-committed",
                 json!({"database":payload.scope.database,"generation":payload.scope.configuration.generation,"tables":reply.tables}),

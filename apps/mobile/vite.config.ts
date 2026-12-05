@@ -17,10 +17,16 @@ function resolveMobileAiEnabled(env = process.env): boolean {
 // https://vite.dev/config/
 export default defineConfig(async ({ mode }) => {
   const aiEnabled = resolveMobileAiEnabled();
+  const replicaApplication =
+    mode === "plugin-validation" &&
+    process.env.TAU_PLUGIN_VALIDATION_SUITE === "replication-application";
   return {
     build: { target: ["chrome107", "edge107", "firefox104", "safari16"] },
     define: {
       __TAU_MOBILE_AI_ENABLED__: JSON.stringify(aiEnabled),
+      __TAU_REPLICA_APPLICATION_URL__: JSON.stringify(
+        replicaApplication ? (process.env.TAU_REPLICA_APPLICATION_URL ?? "") : ""
+      ),
       __TAU_PLUGIN_VALIDATION_SUITE__: JSON.stringify(
         mode === "plugin-validation" ? (process.env.TAU_PLUGIN_VALIDATION_SUITE ?? "basic") : ""
       ),
@@ -62,6 +68,14 @@ export default defineConfig(async ({ mode }) => {
         "lucide-react",
       ],
       alias: {
+        ...(replicaApplication
+          ? {
+              "@tau/db-schema/main-replication": path.resolve(
+                __dirname,
+                "validation/host/main-policies.ts"
+              ),
+            }
+          : {}),
         ...(!aiEnabled
           ? {
               "@/pages.ai": path.resolve(__dirname, "src/pages.ai.disabled.ts"),

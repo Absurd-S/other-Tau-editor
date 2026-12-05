@@ -70,6 +70,11 @@ export async function validateMobileHost(
     )
       throw new Error("原生中心与插件运行时的平台或版本不一致");
     checks.push("原生中心选版与插件运行时共用平台和客户端版本");
+    if (__TAU_PLUGIN_VALIDATION_SUITE__ === "replication-application") {
+      const { validateReplicaApplication } = await import("./replication");
+      await validateReplicaApplication(runtime, navigator, database, sources);
+      return;
+    }
     if (__TAU_PLUGIN_VALIDATION_SUITE__ === "replication-guard") {
       const { captureContentWriteContext, assertContentWriteContext } =
         await import("@/services/content-write-context");

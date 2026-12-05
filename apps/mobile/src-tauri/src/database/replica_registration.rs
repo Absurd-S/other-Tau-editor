@@ -46,6 +46,7 @@ pub(crate) fn prepare_registration(
             "REPLICA_REGISTRATION_MIGRATION_REQUIRED: 原登记代次须显式恢复，原材料保留".into(),
         );
     }
+    super::content_contracts::ensure_source(&tx, super::common::now_millis())?;
     tx.execute("INSERT INTO schema_meta(key,value,updated_at) VALUES('replica_registration_generation',?1,0) ON CONFLICT(key) DO NOTHING", [generation]).map_err(|e| e.to_string())?;
     let assistant_origin_column: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_assistant_operation') WHERE name='execution_origin')", [], |row|row.get(0)).map_err(|e|e.to_string())?;
     if assistant_origin_column && !replica_material(&tx, &table_names(&tx)?)? {
@@ -778,11 +779,25 @@ mod tests {
         let (root, db) = registration_fixture();
         db.execute_batch("CREATE TEMP TRIGGER reject_registration BEFORE INSERT ON schema_meta WHEN NEW.key='replica_registration_generation' BEGIN SELECT RAISE(ABORT,'registration failed');END").unwrap();
         assert!(prepare_registration(&db, "original-generation").is_err());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM library_identity", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
         assert!(assert_legacy_sync(&root, "data.db").is_ok());
         db.execute_batch("DROP TRIGGER reject_registration")
             .unwrap();
-        prepare_registration(&db, "original-generation").unwrap();
-        prepare_registration(&db, "original-generation").unwrap();
+        let source = prepare_registration(&db, "original-generation")
+            .unwrap()
+            .source_id
+            .expect("空资料库登记必须建立来源身份");
+        assert_eq!(
+            prepare_registration(&db, "original-generation")
+                .unwrap()
+                .source_id,
+            Some(source)
+        );
         assert!(assert_legacy_sync(&root, "data.db")
             .unwrap_err()
             .contains("REPLICA_BRANCH_RECOVERY_REQUIRED"));
@@ -797,6 +812,37 @@ mod tests {
             .unwrap(),
             9007199254740993
         );
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn registration_preserves_old_queue_when_its_source_identity_is_missing() {
+        let (root, db) = registration_fixture();
+        db.execute_batch(
+            "INSERT INTO replica_inbox VALUES('old-source-queue',x'00FF80',NULL,'received',NULL)",
+        )
+        .unwrap();
+        assert!(prepare_registration(&db, "original-generation")
+            .err()
+            .expect("旧队列缺少来源身份时必须拒绝登记")
+            .contains("REPLICA_SOURCE_RECOVERY_REQUIRED"));
+        assert_eq!(
+            db.query_row(
+                "SELECT hex(payload) FROM replica_inbox WHERE encoding_id='old-source-queue'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "00FF80"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM library_identity", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(assert_legacy_sync(&root, "data.db").is_err());
         drop(db);
         fs::remove_dir_all(root).unwrap();
     }

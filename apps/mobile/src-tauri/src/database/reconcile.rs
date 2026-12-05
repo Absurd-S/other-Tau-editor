@@ -491,7 +491,7 @@ fn reconcile_content_indexes(
     Ok(stats)
 }
 
-fn run_reconcile(app: &AppHandle, db_name: &str) -> Result<(), String> {
+pub(super) fn run_reconcile(app: &AppHandle, db_name: &str) -> Result<(), String> {
     let started_at = Instant::now();
     crate::logger::info(format!(
         "[mobile-reconcile] run start: db={}, stage=open-main",
