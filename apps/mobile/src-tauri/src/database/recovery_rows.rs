@@ -119,6 +119,7 @@ pub(crate) struct RecoveryRowStore<'a> {
     conn: &'a Connection,
     source: &'a str,
     allowed: &'a [&'a str],
+    local: bool,
 }
 
 impl<'a> RecoveryRowStore<'a> {
@@ -134,7 +135,34 @@ impl<'a> RecoveryRowStore<'a> {
             conn,
             source,
             allowed,
+            local: false,
         })
+    }
+
+    pub fn new_local(
+        conn: &'a Connection,
+        source: &'a str,
+        allowed: &'a [&'a str],
+    ) -> Result<Self, String> {
+        let mut store = Self::new(conn, source, allowed)?;
+        store.local = true;
+        Ok(store)
+    }
+
+    fn records_table(&self) -> &'static str {
+        if self.local {
+            "local_recovery_records"
+        } else {
+            "recovery_records"
+        }
+    }
+
+    fn parts_table(&self) -> &'static str {
+        if self.local {
+            "local_recovery_record_parts"
+        } else {
+            "recovery_record_parts"
+        }
     }
 
     fn stream(
@@ -206,7 +234,7 @@ impl<'a> RecoveryRowStore<'a> {
         component: &str,
     ) -> Result<SourceRecord, String> {
         if !self.allowed.contains(&table)
-            || ["recovery_", "replica_", "sqlite_"]
+            || ["recovery_", "local_recovery_", "replica_", "sqlite_"]
                 .iter()
                 .any(|prefix| table.starts_with(prefix))
         {
@@ -360,7 +388,7 @@ impl<'a> RecoveryRowStore<'a> {
                 })
                 .map_err(|e| e.to_string())?;
         let incomplete: bool = !configured && self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name GLOB 'replica_*')",[],|row|row.get(0)).map_err(|e|e.to_string())?;
-        if active || incomplete {
+        if !self.local && (active || incomplete) {
             return Err("已有复制会话需显式迁移，不能绕过会话保全".into());
         }
         if !valid_identifier(&json!(reason)) || !valid_identifier(&json!(component)) {
@@ -381,9 +409,11 @@ impl<'a> RecoveryRowStore<'a> {
         let parts = length.div_ceil(PART_BYTES);
         if self
             .conn
-            .query_row("SELECT 1 FROM recovery_records WHERE id=?1", [&id], |_| {
-                Ok(())
-            })
+            .query_row(
+                &format!("SELECT 1 FROM {} WHERE id=?1", self.records_table()),
+                [&id],
+                |_| Ok(()),
+            )
             .optional()
             .map_err(|e| e.to_string())?
             .is_some()
@@ -396,12 +426,20 @@ impl<'a> RecoveryRowStore<'a> {
                 created: false,
             });
         }
-        self.conn.execute("INSERT INTO recovery_records(id,source_id,component_id,reason_code,table_name,byte_length,part_count)VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,self.source,component,reason,table,length as i64,parts as i64]).map_err(|e|e.to_string())?;
+        self.conn.execute(&format!("INSERT INTO {}(id,source_id,component_id,reason_code,table_name,byte_length,part_count)VALUES(?1,?2,?3,?4,?5,?6,?7)", self.records_table()),params![id,self.source,component,reason,table,length as i64,parts as i64]).map_err(|e|e.to_string())?;
         let mut buffer = Vec::with_capacity(PART_BYTES);
         let mut index = 0;
         let mut flush = |buffer: &mut Vec<u8>| -> Result<(), String> {
             if !buffer.is_empty() {
-                self.conn.execute("INSERT INTO recovery_record_parts(record_id,part_index,data)VALUES(?1,?2,?3)",params![id,index,buffer.as_slice()]).map_err(|e|e.to_string())?;
+                self.conn
+                    .execute(
+                        &format!(
+                            "INSERT INTO {}(record_id,part_index,data)VALUES(?1,?2,?3)",
+                            self.parts_table()
+                        ),
+                        params![id, index, buffer.as_slice()],
+                    )
+                    .map_err(|e| e.to_string())?;
                 index += 1;
                 buffer.clear();
             }
@@ -430,11 +468,11 @@ impl<'a> RecoveryRowStore<'a> {
     }
 
     pub fn verify(&self, id: &str) -> Result<(), String> {
-        let (source,component,reason,table,length,count):(String,String,String,String,i64,i64)=self.conn.query_row("SELECT source_id,component_id,reason_code,table_name,byte_length,part_count FROM recovery_records WHERE id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).map_err(|e|format!("RECOVERY_STORAGE: {e}"))?;
+        let (source,component,reason,table,length,count):(String,String,String,String,i64,i64)=self.conn.query_row(&format!("SELECT source_id,component_id,reason_code,table_name,byte_length,part_count FROM {} WHERE id=?1", self.records_table()),[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).map_err(|e|format!("RECOVERY_STORAGE: {e}"))?;
         if length <= 0 || count <= 0 {
             return Err("恢复材料索引无效".into());
         }
-        let mut statement=self.conn.prepare("SELECT part_index,CASE WHEN typeof(data)='blob' AND length(data)<=16384 THEN data END FROM recovery_record_parts WHERE record_id=?1 ORDER BY part_index").map_err(|e|format!("RECOVERY_STORAGE: {e}"))?;
+        let mut statement=self.conn.prepare(&format!("SELECT part_index,CASE WHEN typeof(data)='blob' AND length(data)<=16384 THEN data END FROM {} WHERE record_id=?1 ORDER BY part_index", self.parts_table())).map_err(|e|format!("RECOVERY_STORAGE: {e}"))?;
         let mut cursor = statement
             .query([id])
             .map_err(|e| format!("RECOVERY_STORAGE: {e}"))?;
@@ -502,7 +540,7 @@ impl<'a> RecoveryRowStore<'a> {
     /// 仅供有界索引筛选；采用字段前仍须核验完整包摘要。
     pub fn peek_text(&self, id: &str, name: &str, limit: usize) -> Result<Option<String>, String> {
         let (source,component,reason,table,length):(String,String,String,String,i64)=self.conn.query_row(
-            "SELECT source_id,component_id,reason_code,table_name,byte_length FROM recovery_records WHERE id=?1",
+            &format!("SELECT source_id,component_id,reason_code,table_name,byte_length FROM {} WHERE id=?1", self.records_table()),
             [id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))
         ).map_err(|e|format!("RECOVERY_STORAGE: {e}"))?;
         if source != self.source || !self.allowed.contains(&table.as_str()) || length < 12 {
@@ -510,7 +548,7 @@ impl<'a> RecoveryRowStore<'a> {
         }
         let part = |index: usize| -> Result<Vec<u8>, String> {
             let bytes:Option<Vec<u8>>=self.conn.query_row(
-                "SELECT CASE WHEN typeof(data)='blob' AND length(data)<=?3 THEN data END FROM recovery_record_parts WHERE record_id=?1 AND part_index=?2",
+                &format!("SELECT CASE WHEN typeof(data)='blob' AND length(data)<=?3 THEN data END FROM {} WHERE record_id=?1 AND part_index=?2", self.parts_table()),
                 params![id,index,PART_BYTES],|row|row.get(0)
             ).map_err(|e|format!("RECOVERY_STORAGE: {e}"))?;
             bytes

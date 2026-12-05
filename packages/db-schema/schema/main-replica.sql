@@ -2358,6 +2358,25 @@ CREATE TABLE IF NOT EXISTS recovery_record_parts (
   PRIMARY KEY(record_id,part_index)
 );
 
+-- 插件声明迁移前的私有值沿同一原行格式留本机，不发布未知业务载荷。
+CREATE TABLE IF NOT EXISTS local_recovery_records (
+  id TEXT PRIMARY KEY NOT NULL,
+  source_id TEXT NOT NULL,
+  component_id TEXT NOT NULL,
+  reason_code TEXT NOT NULL,
+  table_name TEXT NOT NULL,
+  byte_length INTEGER NOT NULL CHECK(byte_length>0),
+  part_count INTEGER NOT NULL CHECK(part_count>0)
+);
+CREATE INDEX IF NOT EXISTS idx_local_recovery_records_component
+  ON local_recovery_records(source_id,component_id,id);
+CREATE TABLE IF NOT EXISTS local_recovery_record_parts (
+  record_id TEXT NOT NULL REFERENCES local_recovery_records(id) ON DELETE RESTRICT,
+  part_index INTEGER NOT NULL CHECK(part_index>=0),
+  data BLOB NOT NULL,
+  PRIMARY KEY(record_id,part_index)
+);
+
 -- 用户安排及已完成番茄钟保留日程事实；待办窗口标记只在本机物化。
 CREATE TABLE IF NOT EXISTS calendar_event_records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

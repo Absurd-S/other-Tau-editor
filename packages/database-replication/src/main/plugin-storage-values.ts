@@ -219,7 +219,8 @@ export function commitPluginStorageValues(
       const originals = new RecoveryRowStore(
         db,
         source,
-        new Set(locations.map(location => location.table))
+        new Set(locations.map(location => location.table)),
+        "local"
       );
       for (const update of updates) {
         const location =

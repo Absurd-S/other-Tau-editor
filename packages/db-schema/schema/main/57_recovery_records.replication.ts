@@ -1,6 +1,8 @@
 import type { MainReplicationDeclarations } from "../../main-replication";
 
 export default {
+  local_recovery_records: { policy: { scope: "local" } },
+  local_recovery_record_parts: { policy: { scope: "local" } },
   recovery_records: {
     policy: {
       appendOnly: true,

@@ -51,23 +51,29 @@ const integer = (value: unknown) => {
   return Number(value);
 };
 
-/** 初次复制前的保全原语；原表行的退出由上层在同一事务中完成。 */
+/** 原表行的变更由上层在同一事务中完成；私有旧材料只能使用本机留底。 */
 export class RecoveryRowStore {
   readonly #tables = new Map<string, Table>();
   readonly #schema: unknown;
+  readonly #records: string;
+  readonly #parts: string;
   constructor(
     readonly db: Database.Database,
     readonly source: string,
-    private readonly allowedTables: ReadonlySet<string>
+    private readonly allowedTables: ReadonlySet<string>,
+    private readonly storage: "replicated" | "local" = "replicated"
   ) {
     if (!source || source.length > 4096 || source.includes("\0"))
       throw new Error("恢复材料来源无效");
     this.#schema = db.pragma("schema_version", { simple: true });
+    this.#records = storage === "local" ? "local_recovery_records" : "recovery_records";
+    this.#parts = storage === "local" ? "local_recovery_record_parts" : "recovery_record_parts";
   }
   private table(name: string): Table {
     if (
       !this.allowedTables.has(name) ||
       name.startsWith("recovery_") ||
+      name.startsWith("local_recovery_") ||
       name.startsWith("replica_") ||
       name.startsWith("sqlite_")
     )
@@ -167,13 +173,14 @@ export class RecoveryRowStore {
           .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state'")
           .get();
         if (
-          (configured && this.db.prepare("SELECT 1 FROM replica_state LIMIT 1").get()) ||
-          (!configured &&
-            this.db
-              .prepare(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name GLOB 'replica_*' LIMIT 1"
-              )
-              .get())
+          this.storage === "replicated" &&
+          ((configured && this.db.prepare("SELECT 1 FROM replica_state LIMIT 1").get()) ||
+            (!configured &&
+              this.db
+                .prepare(
+                  "SELECT 1 FROM sqlite_schema WHERE type='table' AND name GLOB 'replica_*' LIMIT 1"
+                )
+                .get()))
         )
           throw new Error("已有复制会话需经过显式迁移，不能绕过会话保全");
         const { table, cells, prefix, length } = this.sourceRecord(ref, reason, component);
@@ -181,7 +188,7 @@ export class RecoveryRowStore {
         this.streamSource(ref, table, cells, prefix, bytes => hash.update(bytes));
         const id = hash.digest("hex"),
           parts = Math.ceil(length / RECOVERY_PART_BYTES);
-        const previous = this.db.prepare("SELECT * FROM recovery_records WHERE id=?").get(id) as
+        const previous = this.db.prepare(`SELECT * FROM ${this.#records} WHERE id=?`).get(id) as
           | RecoveryRecord
           | undefined;
         if (previous) {
@@ -190,11 +197,11 @@ export class RecoveryRowStore {
         }
         this.db
           .prepare(
-            "INSERT INTO recovery_records(id,source_id,component_id,reason_code,table_name,byte_length,part_count) VALUES(?,?,?,?,?,?,?)"
+            `INSERT INTO ${this.#records}(id,source_id,component_id,reason_code,table_name,byte_length,part_count) VALUES(?,?,?,?,?,?,?)`
           )
           .run(id, this.source, component, reason, ref.table, length, parts);
         const insert = this.db.prepare(
-          "INSERT INTO recovery_record_parts(record_id,part_index,data) VALUES(?,?,?)"
+          `INSERT INTO ${this.#parts}(record_id,part_index,data) VALUES(?,?,?)`
         );
         let buffer = Buffer.alloc(RECOVERY_PART_BYTES),
           used = 0,
@@ -261,7 +268,7 @@ export class RecoveryRowStore {
     return { table, cells, prefix, length };
   }
   private record(id: string): RecoveryRecord {
-    const record = this.db.prepare("SELECT * FROM recovery_records WHERE id=?").get(id) as
+    const record = this.db.prepare(`SELECT * FROM ${this.#records} WHERE id=?`).get(id) as
       | RecoveryRecord
       | undefined;
     if (!record) throw new Error("恢复材料不存在");
@@ -272,9 +279,7 @@ export class RecoveryRowStore {
       count = Number(record.part_count);
     let index = 0;
     for (const row of this.db
-      .prepare(
-        "SELECT part_index,data FROM recovery_record_parts WHERE record_id=? ORDER BY part_index"
-      )
+      .prepare(`SELECT part_index,data FROM ${this.#parts} WHERE record_id=? ORDER BY part_index`)
       .iterate(id) as Iterable<{ part_index: bigint | number; data: Buffer }>) {
       if (
         Number(row.part_index) !== index ||

@@ -118,13 +118,16 @@ describe("PluginRecordTable", () => {
         references: [{ path: ["customOwner"], kind: "card" as const }],
       };
       db.exec(
+        "INSERT INTO replica_state VALUES('main','source','epoch','profile','actor',0,0,0,x'00',x'00')"
+      );
+      db.exec(
         `CREATE TEMP TRIGGER fail_plugin_migration BEFORE UPDATE ON plugin_records WHEN NEW.id='${b.id}' BEGIN SELECT RAISE(ABORT,'migration failed'); END`
       );
       expect(() =>
         commitPluginStorageValues(db, "library", scope.pluginId, storageScope, declaration, updates)
       ).toThrow("migration failed");
       expect(db.prepare("SELECT * FROM plugin_records ORDER BY id").all()).toEqual(before);
-      expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(0);
+      expect(db.prepare("SELECT count(*) FROM local_recovery_records").pluck().get()).toBe(0);
       db.exec("DROP TRIGGER fail_plugin_migration");
       expect(() =>
         commitPluginStorageValues(db, "library", "other", storageScope, declaration, updates)
@@ -155,8 +158,9 @@ describe("PluginRecordTable", () => {
       expect(
         db.prepare("SELECT vendor_old FROM plugin_records WHERE id=?").pluck().get(a.id)
       ).toEqual(Buffer.from([0, 255, 128]));
-      const originals = new RecoveryRowStore(db, "library", new Set(["plugin_records"]));
-      const packets = db.prepare("SELECT id FROM recovery_records").pluck().all() as string[];
+      const originals = new RecoveryRowStore(db, "library", new Set(["plugin_records"]), "local");
+      const packets = db.prepare("SELECT id FROM local_recovery_records").pluck().all() as string[];
+      expect(db.prepare("SELECT id FROM recovery_records").all()).toEqual([]);
       expect(
         packets
           .map(id => {

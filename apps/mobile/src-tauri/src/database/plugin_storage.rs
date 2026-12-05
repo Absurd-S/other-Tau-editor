@@ -293,6 +293,20 @@ pub(super) fn pending(
     Ok(json!(rows))
 }
 
+pub(super) fn commit_captured(
+    conn: &Connection,
+    source: &str,
+    plugin: &str,
+    request: &Value,
+) -> Result<Value, String> {
+    let tx =
+        super::capture::transaction_with_behavior(conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+    let result = commit(&tx, source, plugin, request)?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(result)
+}
+
 pub(super) fn commit(
     tx: &Transaction<'_>,
     source: &str,
@@ -309,7 +323,7 @@ pub(super) fn commit(
         .filter(|updates| !updates.is_empty() && updates.len() <= 64)
         .ok_or("插件迁移页无效")?;
     let allowed: Vec<_> = locations.iter().map(|location| location.table).collect();
-    let originals = RecoveryRowStore::new(tx, source, &allowed)?;
+    let originals = RecoveryRowStore::new_local(tx, source, &allowed)?;
     let mut seen = std::collections::HashSet::new();
     for update in updates {
         let original = &update["original"];
@@ -535,6 +549,7 @@ mod tests {
             assert_eq!(page[0]["raw"], " {\"owner\":\"a\",\"label\":\"旧值\"}\n");
             let updates:Vec<_>=page.as_array().unwrap().iter().map(|original|json!({"original":original,"migrated":{"value":{"renamedOwner":original["id"],"label":"旧值"}}})).collect();
             let request = json!({"scope":scope,"declaration":{"version":1},"updates":updates});
+            conn.execute_batch("INSERT INTO replica_state VALUES('main','source','epoch','profile','actor',0,0,0,x'00',x'00')").unwrap();
             conn.execute_batch("CREATE TEMP TRIGGER fail_migration BEFORE UPDATE ON plugin_records WHEN NEW.id='b' BEGIN SELECT RAISE(ABORT,'migration failed');END").unwrap();
             {
                 let tx = conn.transaction().unwrap();
@@ -547,7 +562,7 @@ mod tests {
                 page
             );
             assert_eq!(
-                conn.query_row("SELECT count(*) FROM recovery_records", [], |row| row
+                conn.query_row("SELECT count(*) FROM local_recovery_records", [], |row| row
                     .get::<_, i64>(0))
                     .unwrap(),
                 0
@@ -577,11 +592,100 @@ mod tests {
                 ]
             );
             assert_eq!(
-                conn.query_row("SELECT count(*) FROM recovery_records", [], |row| row
+                conn.query_row("SELECT count(*) FROM local_recovery_records", [], |row| row
                     .get::<_, i64>(0))
                     .unwrap(),
                 2
             );
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM recovery_records", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
         }
+    }
+
+    #[test]
+    fn enrolled_migration_commit_failure_rolls_back_private_originals_and_capture_queue() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::migrator::ensure_main_schema(&conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON; INSERT INTO library_identity VALUES(1,'source','baseline',NULL,1); INSERT INTO schema_meta VALUES('local_generation','generation',1); INSERT INTO plugin_records(id,plugin_id,collection,data,storage_contract,create_time,update_time) VALUES('record','arbitrary.storage','values',' {\"old\":\"preserve\"} ', '{\"version\":1}',1,1); CREATE TABLE migration_failure(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES plugin_entities(id) DEFERRABLE INITIALLY DEFERRED);").unwrap();
+        let configuration = super::super::capture::CaptureConfiguration {
+            source_id: "source".into(),
+            generation: "generation".into(),
+            epoch: "epoch".into(),
+            actor: "native".into(),
+            profile_hash: "a".repeat(64),
+            tables: vec!["plugin_records".into()],
+        };
+        super::super::capture::configure(&mut conn, &configuration).unwrap();
+        conn.execute_batch("INSERT INTO replica_state VALUES('main','source','epoch','profile','native',0,0,0,x'00',x'00'); CREATE TEMP TRIGGER fail_migration_commit AFTER UPDATE ON plugin_records BEGIN INSERT INTO migration_failure VALUES(1,987654);END;").unwrap();
+        let scope = json!({"type":"record","name":"values"});
+        let original = pending(&conn, "source", "arbitrary.storage", &scope, 2).unwrap();
+        let request = json!({"scope":scope,"declaration":{"version":2},"updates":[{"original":original[0],"migrated":{"value":{"new":"preserve"}}}]});
+        assert!(
+            commit_captured(&conn, "source", "arbitrary.storage", &request)
+                .unwrap_err()
+                .contains("FOREIGN KEY")
+        );
+        assert_eq!(
+            pending(&conn, "source", "arbitrary.storage", &scope, 2).unwrap(),
+            original
+        );
+        for table in [
+            "local_recovery_records",
+            "local_recovery_record_parts",
+            "replica_capture_batches",
+            "migration_failure",
+        ] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        conn.execute_batch("DROP TRIGGER fail_migration_commit")
+            .unwrap();
+        commit_captured(&conn, "source", "arbitrary.storage", &request).unwrap();
+        let packet: String = conn
+            .query_row("SELECT id FROM local_recovery_records", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let archive = RecoveryRowStore::new_local(&conn, "source", &["plugin_records"]).unwrap();
+        archive.verify(&packet).unwrap();
+        assert_eq!(
+            archive.peek_text(&packet, "data", 1024).unwrap(),
+            Some(" {\"old\":\"preserve\"} ".into())
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM recovery_records", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+            1
+        );
+        let mut statement = conn
+            .prepare("SELECT bytes FROM replica_capture_parts ORDER BY part")
+            .unwrap();
+        let bytes = statement
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .concat();
+        let changes = super::super::replica_native::inspect(&bytes).unwrap();
+        assert!(!changes.is_empty());
+        assert!(changes
+            .iter()
+            .all(|change| change.table() == "plugin_records"));
     }
 }

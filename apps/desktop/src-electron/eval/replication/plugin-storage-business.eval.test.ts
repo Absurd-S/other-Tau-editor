@@ -14,6 +14,7 @@ import { mkdirSync } from "node:fs";
 import Database from "better-sqlite3";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import {
   mainReplicaCaptureTables,
   mainReplicaStoreOptions,
@@ -42,6 +43,7 @@ import PluginDataTable from "../../main/modules/tables/plugin-data";
 import PluginRecordTable from "../../main/modules/tables/plugin-records";
 import PluginLinkTable from "../../main/modules/tables/plugin-links";
 import PluginRefsTable from "../../main/modules/tables/plugin-refs";
+import PluginStorageTable, { pluginStorageSource } from "../../main/modules/tables/plugin-storage";
 import CardTable from "../../main/modules/tables/card";
 import CalendarTable from "../../main/modules/tables/calendar";
 import CalendarEventTable from "../../main/modules/tables/calendar-event";
@@ -703,6 +705,83 @@ it("正文待办可在另一端手动恢复原节点与格式，正文拥有者�
   expect(b.prepare("SELECT content FROM contents WHERE id=?").pluck().get(own)).toContain(
     "接收端自己的正文"
   );
+  for (const store of [left, right]) assertHealthy(store);
+});
+
+it("启用后的插件声明迁移进入真实增量，私有留底留本机，远端无需安装插件即可接收", async () => {
+  const extra = {
+    plugin_entities: pluginEntityReplicationPolicy,
+    plugin_records: pluginRecordReplicationPolicy,
+    plugin_links: pluginLinkReplicationPolicy,
+  };
+  const left = await peer("migration-left", undefined, ":memory:", { fail: false }, false, extra);
+  const right = await peer(
+    "migration-right",
+    left.checkpoint(),
+    ":memory:",
+    { fail: false },
+    false,
+    extra
+  );
+  const a = ordinary(managedReplicaDatabase(left)),
+    b = ordinary(managedReplicaDatabase(right));
+  const scope = { databaseName: ":memory:", pluginId: "arbitrary.storage" };
+  PluginRecordTable.insert(a, {
+    ...scope,
+    collection: "private-values",
+    id: "record",
+    data: { opaqueOld: "preserved" },
+    storage: { version: 1 },
+  });
+  await exchange(left, right, true);
+  const storageScope = { type: "record", name: "private-values" } as const;
+  const source = pluginStorageSource(a);
+  const originals = PluginStorageTable.pending(a, { ...scope, scope: storageScope, version: 2 });
+  expect(originals).toHaveLength(1);
+  await PluginStorageTable.commit(a, {
+    ...scope,
+    scope: storageScope,
+    declaration: { version: 2 },
+    updates: originals.map(original => ({
+      original,
+      migrated: { value: { renamed: JSON.parse(original.raw).opaqueOld } },
+    })),
+  });
+  expect(PluginStorageTable.pending(a, { ...scope, scope: storageScope, version: 2 })).toEqual([]);
+  const archive = new RecoveryRowStore(a, source, new Set(["plugin_records"]), "local");
+  const ids = a.prepare("SELECT id FROM local_recovery_records").pluck().all() as string[];
+  expect(ids).toHaveLength(1);
+  const saved = archive.read(ids[0]!);
+  const oldData = saved.values[saved.header.columns.findIndex(column => column.name === "data")];
+  if (oldData?.type !== "text") throw new Error("原插件值没有保全");
+  expect(new TextDecoder().decode(oldData.bytes)).toBe(originals[0]!.raw);
+  await exchange(left, right, true);
+  expect(
+    PluginRecordTable.get(b, { ...scope, collection: storageScope.name, id: "record" })?.data
+  ).toEqual({ renamed: "preserved" });
+  expect(b.prepare("SELECT id FROM local_recovery_records").all()).toEqual([]);
+  const events = a.prepare("SELECT payload FROM replica_events").all() as { payload: Buffer }[];
+  for (const event of events.map(row =>
+    decodeReplicaEvent(row.payload, left.profile, left.limits)
+  )) {
+    expect(event.mutations.some(mutation => mutation.row.table.startsWith("local_recovery_"))).toBe(
+      false
+    );
+  }
+  expect(() =>
+    PluginRecordTable.remove(b, { ...scope, collection: storageScope.name, id: "record" })
+  ).toThrow("PLUGIN_STORAGE_DECLARATION_REQUIRED");
+  PluginRecordTable.update(b, {
+    ...scope,
+    collection: storageScope.name,
+    id: "record",
+    data: { renamed: "remote-upgraded" },
+    storage: { version: 2 },
+  });
+  await exchange(right, left, true);
+  expect(
+    PluginRecordTable.get(a, { ...scope, collection: storageScope.name, id: "record" })?.data
+  ).toEqual({ renamed: "remote-upgraded" });
   for (const store of [left, right]) assertHealthy(store);
 });
 

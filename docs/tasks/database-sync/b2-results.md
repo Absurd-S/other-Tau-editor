@@ -3168,3 +3168,11 @@ Node与移动WASM的6项迁移契约通过，覆盖真实deferred-FK COMMIT失�
 桌面25项后端契约通过，覆盖旧库继续写、已启用库拒绝无声明创建／修改／删除／关联、混合事务全量回滚、合法声明正常写及无隐私只读预检；SDK54项通过。跨端业务6项通过，含编号碰撞、离线异字段融合、重复投递、正文引用及手动恢复，另1项原生环境门控未在本轮JS套件执行。证据为output/replica-business/stage1-plugin-boundary-contract.log、stage1-plugin-boundary-sdk-contract.log及stage1-plugin-boundary-business.log。共用／SDK／桌面／移动类型、数据库边界与文档检查通过；原生fmt／clippy及完整契约套件通过，结果见stage1-plugin-boundary-native-all.log。
 
 本批不代表完整插件准备结束：未声明资料明确留本机只读、启用后插件migrate的原行保全与捕获接线、普通预检界面仍待下一工作单元。阶段1继续进行，门禁关闭，阶段2—5未开始。
+
+## 启用后插件声明迁移与本机原行保全
+
+复用RecoveryRowStore同一原始SQLite行格式、分片和校验，增加明确local的两张本机留底表；未知插件旧值不因迁移留底而进入共享恢复事实。仅本机存储允许已有复制状态时保全，原共享存储的旁路拒绝保持。移动storage.commit改走同一原生捕获事务；留底、合法迁移值及捕获批次同提交、同回滚。主库版本仍为48，纯加法增至155表／165索引，事实表范围不增加；SQL、相邻声明、schema常量与AI说明同批更新。
+
+桌面迁移／实体及schema对账22项、原行保全10项通过；UTF8／UTF16两种字节序、未知BLOB列、失败回滚、归属及旧见证保护保留。真实受管桌面入口从声明v1迁移v2后产生增量，未安装插件的接收端原样接收，旧运行时拒写、v2运行时回传成功；7项跨端业务通过，另1项原生门控未在JS套件执行。本机留底逐字节核验，远端本机表为空，实际事件中无本机留底表。原生4项定向通过，含实际deferred-FK COMMIT失败后原值、私有留底和捕获批次全回滚，重试后仅迁移事实进入changeset；源码与入口使用同一捕获提交函数。证据见output/replica-business/stage1-plugin-migration-{contract,recovery,business,native}.log。
+
+共用／桌面／移动类型、schema build／check／prepare、数据库边界及文档检查通过；原生fmt／clippy与703项完整契约通过，18项环境门控未在标准套件执行，见stage1-plugin-migration-native-all.log。未声明资料的明确本机只读保留及普通预检界面尚未完成；本批只解决启用后的插件自迁移通道，不据此关闭阶段1或开放门禁。缺原件兼容与93MB真实全库基线继续保留为阶段1验收条件。

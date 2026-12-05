@@ -1982,6 +1982,26 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `part_index` | `INTEGER NOT NULL CHECK(part_index>=0)`                            |
 | `data`       | `BLOB NOT NULL`                                                    |
 
+### `local_recovery_records`
+
+| 字段           | SQLite 定义                             |
+| -------------- | --------------------------------------- |
+| `id`           | `TEXT PRIMARY KEY NOT NULL`             |
+| `source_id`    | `TEXT NOT NULL`                         |
+| `component_id` | `TEXT NOT NULL`                         |
+| `reason_code`  | `TEXT NOT NULL`                         |
+| `table_name`   | `TEXT NOT NULL`                         |
+| `byte_length`  | `INTEGER NOT NULL CHECK(byte_length>0)` |
+| `part_count`   | `INTEGER NOT NULL CHECK(part_count>0)`  |
+
+### `local_recovery_record_parts`
+
+| 字段         | SQLite 定义                                                              |
+| ------------ | ------------------------------------------------------------------------ |
+| `record_id`  | `TEXT NOT NULL REFERENCES local_recovery_records(id) ON DELETE RESTRICT` |
+| `part_index` | `INTEGER NOT NULL CHECK(part_index>=0)`                                  |
+| `data`       | `BLOB NOT NULL`                                                          |
+
 ### `calendar_event_records`
 
 | 字段                | SQLite 定义                         |
