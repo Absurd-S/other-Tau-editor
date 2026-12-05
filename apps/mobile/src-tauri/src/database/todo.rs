@@ -449,7 +449,11 @@ pub fn create_content(app: AppHandle, payload: CreateContentPayload) -> Result<i
     let name = conn.database_name().to_owned();
     create_content_in(&mut conn, payload, &name)
 }
-pub(crate) fn create_content_in(conn: &mut rusqlite::Connection, payload: CreateContentPayload, name: &str) -> Result<i64, String> {
+pub(crate) fn create_content_in(
+    conn: &mut rusqlite::Connection,
+    payload: CreateContentPayload,
+    name: &str,
+) -> Result<i64, String> {
     let tx = super::capture::transaction(conn)
         .map_err(|e| format_db_error("CONTENT_CREATE_FAILED", "begin transaction", e))?;
     crate::library_resources::check_write_scope(&tx, name, payload.resource_scope.as_ref())?;

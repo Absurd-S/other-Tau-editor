@@ -6,6 +6,7 @@ const path = require("node:path");
 const {
   pruneJavaScriptSourceMaps,
   pruneBundledNativeBinaries,
+  pruneCommonBuildArtifacts,
 } = require("../apps/desktop/scripts/prune-packaged-native-modules.cjs");
 
 test("递归删除 JavaScript 调试映射，保留执行代码、类型、数据映射和二进制", () => {
@@ -111,5 +112,35 @@ test("嵌套的 pi 与 7zip 预编译程序只保留目标架构，不修改开�
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  }
+});
+
+test("SQLite 安装包只保留本次构建的复制扩展，预编译残留不进入产物且开发依赖不变", () => {
+  // x64 包曾混入 arm64 预编译文件，在完整产物架构检查时失败。
+  const root = fs.mkdtempSync(path.join(tmpdir(), "tau-package-sqlite-"));
+  const development = path.join(root, "development", "better-sqlite3");
+  const packaged = path.join(root, "packaged");
+  const runtime = path.join("build", "Release", "better_sqlite3.node");
+  const original = Buffer.from([0, 255, 128, 1, 42]);
+  try {
+    fs.mkdirSync(path.join(development, "prebuilds"), { recursive: true });
+    fs.mkdirSync(path.dirname(path.join(development, runtime)), { recursive: true });
+    fs.writeFileSync(path.join(development, runtime), original);
+    for (const arch of ["arm64", "x64"])
+      fs.writeFileSync(path.join(development, "prebuilds", `darwin-${arch}.node`), arch);
+    fs.cpSync(development, path.join(packaged, "better-sqlite3"), { recursive: true });
+    for (let repeat = 0; repeat < 2; repeat++) {
+      pruneCommonBuildArtifacts(packaged);
+      assert.equal(fs.existsSync(path.join(packaged, "better-sqlite3", "prebuilds")), false);
+      assert.deepEqual(fs.readFileSync(path.join(packaged, "better-sqlite3", runtime)), original);
+    }
+    assert.deepEqual(fs.readFileSync(path.join(development, runtime)), original);
+    for (const arch of ["arm64", "x64"])
+      assert.equal(
+        fs.readFileSync(path.join(development, "prebuilds", `darwin-${arch}.node`), "utf8"),
+        arch
+      );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

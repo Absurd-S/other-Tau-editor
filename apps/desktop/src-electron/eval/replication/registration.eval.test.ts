@@ -133,7 +133,7 @@ import {
 import { replicaFilePreparation } from "../../main/modules/content-runtime/file-source-input";
 import { resourceReferenceId } from "@tau/db-schema/replication";
 import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
-import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { resolveSessionFile } from "../../main/modules/pi-session-paths";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -143,6 +143,8 @@ import {
 } from "../../main/modules/database-replication/managed";
 import { adoptPiSessionCatalog } from "../../main/modules/pi-session-adoption";
 import PdfTable from "../../main/modules/tables/pdf";
+import TodoGroupTable from "../../main/modules/tables/todo-group";
+import TodoItemTable from "../../main/modules/tables/todo-item";
 import pdfIndexDBManager from "../../main/modules/pdf-index-db";
 import { projectSessionLog } from "@tau/database-replication/main/session-log";
 import type { DatabaseReplicaNotice } from "../../../shared/database-reads";
@@ -1402,6 +1404,98 @@ it("配对格式只携带已就绪来源，未知材料拒绝且重读往返保�
   ])
     expect(() => readReplicaPairing(invalid)).toThrow("REPLICA_PAIRING_INVALID");
 });
+
+it("全部正式声明共同装配后实际业务增量双向合入，普通全库门禁仍独立生效", async () => {
+  const f = fixture();
+  const source = new Database(join(f.directory, "complete-source.db"));
+  const target = new Database(join(f.directory, "complete-target.db"));
+  const left = new DesktopReplicaHost(() => undefined);
+  const right = new DesktopReplicaHost(() => undefined);
+  hosts.push(
+    { host: left, name: "complete-source.db" },
+    { host: right, name: "complete-target.db" }
+  );
+  source.exec(MAIN_SQL);
+  initializeReplicaMainSchema(target, "complete-target");
+  source.exec("INSERT INTO library_identity VALUES(1,'complete-source','complete-base',NULL,1)");
+  const relay = await startLocalReplicaRelay({ database: join(f.directory, "complete-relay.db") });
+  relays.push(relay);
+  const registration = (actor: string, joinBaseline: boolean) => ({
+    configuration: { source: "complete-source", epoch: "complete-epoch", actor },
+    schemaRevision: SCHEMA_REVISION,
+    join: joinBaseline,
+    provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
+    resourceDirectory: join(f.directory, actor, "resources"),
+  });
+  try {
+    left.register("complete-source.db", registration("left", false));
+    const untouched = source.serialize();
+    await expect(
+      left.open("complete-source.db", source, {
+        databaseName: "complete-source.db",
+        connectionId: "left",
+      })
+    ).rejects.toBeInstanceOf(MainReplicationNotReady);
+    expect(source.serialize().equals(untouched)).toBe(true);
+    // 空测试库没有历史坏材料；显式注入原声明只用于核验组合，不开放产品门禁。
+    const policies = (catalog: readonly TableDefinition[]) => {
+      const audit = auditMainReplicationCatalog(catalog);
+      expect(audit.issues.filter(issue => issue.code !== "pending")).toEqual([]);
+      return audit.policies;
+    };
+    left.register("complete-source.db", { ...registration("left", false), policies });
+    right.register("complete-target.db", { ...registration("right", true), policies });
+    const managed = await left.open("complete-source.db", source, {
+      databaseName: "complete-source.db",
+      connectionId: "left",
+    });
+    sourceHost.databases.set("complete-source.db", managed);
+    await left.start("complete-source.db");
+    const received = await right.open("complete-target.db", target, {
+      databaseName: "complete-target.db",
+      connectionId: "right",
+    });
+    sourceHost.databases.set("complete-target.db", received);
+    await right.start("complete-target.db");
+    const item = managed.transaction(() => {
+      const group = TodoGroupTable.createGroup(managed, { title: "组合分组" });
+      if (!group) throw new Error("group creation failed");
+      return TodoItemTable.createItem(managed, { groupId: group.id, title: "组合任务" });
+    })();
+    await left.start("complete-source.db");
+    await right.start("complete-target.db");
+    const remote = received
+      .prepare("SELECT id FROM todo_item WHERE title=?")
+      .pluck()
+      .get("组合任务") as number;
+    expect(typeof remote).toBe("number");
+    received.transaction(() =>
+      TodoItemTable.toggleCompleteCascade(received, { id: remote, isCompleted: true })
+    )();
+    await right.start("complete-target.db");
+    await left.start("complete-source.db");
+    expect(
+      managed.prepare("SELECT is_completed FROM todo_item WHERE id=?").pluck().get(item.id)
+    ).toBe(1);
+    for (const db of [managed, received]) {
+      expect(
+        db
+          .prepare(
+            "SELECT g.title FROM todo_item i JOIN todo_group g ON g.id=i.group_id WHERE i.title=?"
+          )
+          .pluck()
+          .get("组合任务")
+      ).toBe("组合分组");
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+      expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+    }
+  } finally {
+    await right.close("complete-target.db");
+    await left.close("complete-source.db");
+    if (target.open) target.close();
+    if (source.open) source.close();
+  }
+}, 20000);
 
 it("空桌面目标沿普通配对登记原子取得来源身份，原基线与后续增量分别保留", async () => {
   const f = fixture(),

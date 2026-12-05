@@ -119,8 +119,9 @@ pub(crate) fn update_session(
     focus_ms: i64,
     time_zone: CalendarTimeZone,
 ) -> Result<PomodoroSession, String> {
-    let tx = crate::database::capture::transaction_with_behavior(&conn, TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    let tx =
+        crate::database::capture::transaction_with_behavior(&conn, TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
     let result = update_session_in_transaction(&tx, session_id, focus_ms, time_zone)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(result)
@@ -216,7 +217,8 @@ pub fn pomodoro_delete_session(
     payload: DeletePomodoroSessionPayload,
 ) -> Result<i64, String> {
     let mut conn = schema::open_active_database(&app)?;
-    let tx = conn.transaction()
+    let tx = conn
+        .transaction()
         .map_err(|e| format_db_error("POMODORO_DELETE_FAILED", "begin transaction", e))?;
     // 删会话同步清日历事件与映射（对齐桌面 deleteSession）
     crate::database::calendar::delete_calendar_events_for_session(&tx, payload.session_id)?;
@@ -237,7 +239,8 @@ pub fn pomodoro_delete_sessions(
 ) -> Result<i64, String> {
     let mut conn = schema::open_active_database(&app)?;
     // 事务保证要么全删要么全留；total 只计实际删除的行数
-    let tx = conn.transaction()
+    let tx = conn
+        .transaction()
         .map_err(|e| format_db_error("POMODORO_DELETE_FAILED", "begin transaction", e))?;
     let mut total = 0i64;
     for id in &payload.session_ids {

@@ -75,7 +75,7 @@ curl -L --retry 3 -o ggml-base.bin \
 
 ## Android 构建与覆盖安装
 
-1. 设置 `JAVA_HOME`、`ANDROID_HOME`、`NDK_HOME`，再设置 `ANDROID_NDK_HOME` 为与 `NDK_HOME` 相同的路径，供原生音频依赖选择 NDK CMake 工具链；将 JDK bin、SDK platform-tools 加入 PATH，使用符合生成工程要求的版本。`adb devices -l` 应识别指定设备，手机信任授权由用户完成。
+1. 设置 `JAVA_HOME`、`ANDROID_HOME`、`NDK_HOME`，再将 `ANDROID_NDK_HOME` 与 `ANDROID_NDK_ROOT` 都指向同一个 NDK 目录，供 Tauri 与 CMake 定位原生工具链；将 JDK bin、SDK platform-tools 加入 PATH，使用符合生成工程要求的版本。`adb devices -l` 应识别指定设备，手机信任授权由用户完成。
 2. 恢复正式签名目录（默认 `~/.editor-mobile-signing`）中的 keystore 与 credentials.env，或通过现有 `TAURI_ANDROID_*` 环境变量提供同一证书。备份存私有位置，不打印密码、不入库。
 3. 没有生成工程时才执行 `pnpm --filter mobile exec tauri android init`。已有工程不要因签名错误直接删除；备份原生自定义配置后再决定是否重建。
 4. 可先执行 `pnpm --filter mobile prepare:android:signing` 检查已有签名，再执行 `pnpm --filter mobile build:android:release`。正式构建与调试包入口会先运行 `check:rust`（Rust 格式检查、clippy 与单元测试，rustc 级 warning 即失败）再校验签名、更新工程签名配置并继续 Tauri；dev 入口不跑该检查。典型产物为 `apps/mobile/src-tauri/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk`，以本次 CLI 输出为准。

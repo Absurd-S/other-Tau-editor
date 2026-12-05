@@ -195,8 +195,9 @@ pub(super) fn prepare_page(
     if !conn.is_autocommit() {
         return Err("活动分页准备需要独立事务".into());
     }
-    let tx = crate::database::capture::transaction_with_behavior(&conn, TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    let tx =
+        crate::database::capture::transaction_with_behavior(&conn, TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
     check_generation(&tx, expected_generation)?;
     if tx
         .query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {

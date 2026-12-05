@@ -122,12 +122,15 @@ const pruneCommonBuildArtifacts = nodeModulesDir => {
     "better-sqlite3/bin",
     "better-sqlite3/deps",
     "better-sqlite3/src",
+    "better-sqlite3/prebuilds",
   ]);
 
   keepOnly(path.join(nodeModulesDir, "better-sqlite3", "build", "Release"), [
     "better_sqlite3.node",
   ]);
 };
+
+exports.pruneCommonBuildArtifacts = pruneCommonBuildArtifacts;
 
 const pruneJavaScriptSourceMaps = directory => {
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
