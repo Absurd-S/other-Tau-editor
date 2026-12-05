@@ -20,6 +20,7 @@ import {
   canonicalJson,
   compileReplicationProfile,
   decodeReplicaEvent,
+  readLogicalRows,
   replicaMetadataPolicies,
   type TablePolicy,
 } from "@tau/db-schema/replication";
@@ -641,6 +642,18 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
     db.exec(
       "INSERT INTO cards(id,create_time,update_time,tags,content_id)VALUES(920,2,3,CAST(x'61FF0062' AS TEXT),999); INSERT INTO doc_task_group_names SELECT id,99,'lost birth' FROM todo_group; INSERT INTO doc_task_group_names SELECT id,create_time,'live birth' FROM todo_group;"
     );
+    db.exec(
+      "INSERT INTO cards(id,create_time,update_time,tags) VALUES(921,4,5,'[]');INSERT INTO walk_visits VALUES('card',921,100,7,0,1,1),('card',999,50,2,0,1,1)"
+    );
+    const oldDeck = JSON.stringify([
+      { ref: { kind: "card", id: 999 }, reason: { type: "random" } },
+      {
+        ref: { kind: "card", id: 921 },
+        reason: { type: "stale", days: 7 },
+        future: { preserved: true },
+      },
+    ]);
+    db.prepare("INSERT INTO walk_daily_decks VALUES('2026-01-01',?,2,1,1)").run(oldDeck);
     const policies = { ...auditMainReplicationCatalog(readReplicationCatalog(db)).policies };
     db.exec(
       "INSERT INTO calendar_group(id,name,create_time,update_time)VALUES(1,'calendar-group',1,1);INSERT INTO calendar(id,title,color,group_id,create_time,update_time)VALUES(1,'calendar','blue',1,1,1);INSERT INTO calendar_event(id,calendar_id,title,start_date,create_time,update_time)VALUES(900,1,'original-arrangement',1,1,1)"
@@ -715,13 +728,45 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
       expect(
         db.prepare("SELECT schedule_seed,review_count,due_time FROM flashcards").get()
       ).toEqual({ schedule_seed: null, review_count: 9, due_time: 100 });
-      expect(db.prepare("SELECT id FROM cards").pluck().all()).toEqual([920]);
+      expect(db.prepare("SELECT id FROM cards ORDER BY id").pluck().all()).toEqual([920, 921]);
+      expect(db.prepare("SELECT items FROM walk_daily_decks").pluck().get()).toBe(oldDeck);
       expect(
         db.prepare("SELECT group_created_at FROM doc_task_group_names ORDER BY 1").pluck().all()
       ).toEqual([1, 99]);
       await port.request({ action: "unmanaged", sql: "DROP TRIGGER reject_initial_rule" });
       await prepare();
-      expect(db.prepare("SELECT id FROM cards").all()).toEqual([]);
+      expect(db.prepare("SELECT id FROM cards").pluck().all()).toEqual([921]);
+      expect(db.prepare("SELECT entity_id,seen_count FROM walk_visits").all()).toEqual([
+        { entity_id: 921, seen_count: 7 },
+      ]);
+      expect(db.prepare("SELECT items,cursor FROM walk_daily_decks").get()).toEqual({
+        items: JSON.stringify([JSON.parse(oldDeck)[1]]),
+        cursor: 1,
+      });
+      const logical = readLogicalRows(
+        (
+          db
+            .prepare(
+              "SELECT baseline FROM replica_rows WHERE table_name IN('cards','walk_visits','walk_daily_decks')"
+            )
+            .pluck()
+            .all() as Buffer[]
+        ).map(bytes => JSON.parse(bytes.toString("utf8"))),
+        profile
+      );
+      const target = logical.find(row => row.ref.table === "cards")!.ref;
+      const visit = logical.find(row => row.ref.table === "walk_visits")!;
+      expect(
+        Object.values(visit.fields)
+          .map(field => field.value)
+          .find(value => value.kind === "reference")
+      ).toEqual({ kind: "reference", target });
+      const deck = logical.find(row => row.ref.table === "walk_daily_decks")!;
+      expect(
+        Object.values(deck.fields)
+          .flatMap(field => (field.value.kind === "values" ? (field.value.references ?? []) : []))
+          .map(ref => ref.target)
+      ).toEqual([target]);
       expect(db.prepare("SELECT group_created_at FROM doc_task_group_names").pluck().all()).toEqual(
         [1]
       );

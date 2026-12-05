@@ -208,16 +208,12 @@ export const walkDailyDeckReplicationPolicy = {
 
 export default {
   walk_visits: {
+    legacyReferences: walkVisitsReplicationPolicy.references,
     policy: walkVisitsReplicationPolicy,
-    pending: [
-      "代码已接管；真实旧足迹115条未保存原目标出生（含4条缺目标），保留原行并待统一材料裁决",
-    ],
   },
   walk_daily_decks: {
+    legacyCollections: [{ column: "items", cursor: "cursor" }],
     policy: walkDailyDeckReplicationPolicy,
-    pending: [
-      "代码已接管；真实42份旧牌堆未保存目标出生（含11个缺目标条目），原JSON保留并待统一材料裁决",
-    ],
   },
   flashcard_decks: {
     policy: { atomicGroups: [["meta"]] },

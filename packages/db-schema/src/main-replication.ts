@@ -16,6 +16,7 @@ export interface MainReplicationDeclaration {
   readonly policy?: TablePolicy;
   readonly pending?: readonly string[];
   readonly legacyReferences?: readonly ForeignKeyDefinition[];
+  readonly legacyCollections?: readonly { readonly column: string; readonly cursor?: string }[];
 }
 export type MainReplicationDeclarations = Readonly<Record<string, MainReplicationDeclaration>>;
 export interface MainReplicationSource {
@@ -122,6 +123,17 @@ export function mainReplicaLegacyReferences(policies: Readonly<Record<string, Ta
     Object.entries(source.tables).flatMap(([table, declaration]) =>
       policies[table] && (policies[table].scope ?? "fact") !== "local"
         ? (declaration.legacyReferences ?? []).map(reference => ({ table, reference }))
+        : []
+    )
+  );
+}
+
+export function mainReplicaLegacyCollections(policies: Readonly<Record<string, TablePolicy>>) {
+  const sources: readonly MainReplicationSource[] = mainReplicationSources;
+  return sources.flatMap(source =>
+    Object.entries(source.tables).flatMap(([table, declaration]) =>
+      policies[table] && (policies[table].scope ?? "fact") === "fact"
+        ? (declaration.legacyCollections ?? []).map(collection => ({ table, ...collection }))
         : []
     )
   );

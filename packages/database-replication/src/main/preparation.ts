@@ -1,6 +1,7 @@
 import preparationTables from "@tau/db-schema/schema/main/replica-preparation.json";
 import {
   mainReplicaLegacyReferences,
+  mainReplicaLegacyCollections,
   mainReplicaStorageTypes,
 } from "@tau/db-schema/main-replication";
 import { compileReplicationProfile, type TablePolicy } from "@tau/db-schema/replication";
@@ -8,6 +9,7 @@ import type { ReplicaBootstrapAccess } from "../bootstrap";
 import { readReplicationCatalog } from "../catalog";
 import { createHash } from "../crypto";
 import { prepareLegacyReferences } from "../legacy-references";
+import { prepareLegacyCollections } from "../legacy-collections";
 import { mainReplicaCaptureTables } from "./storage";
 import { taskRecurrenceBootstrapPreparation } from "./prepare-task-recurrence";
 import { prepareLegacyPomodoroCalendars } from "./prepare-pomodoro-calendars";
@@ -83,6 +85,12 @@ export function mainReplicaBootstrapPreparation(
                 )
             );
           },
+        });
+        prepareLegacyCollections(driver, {
+          source,
+          profile,
+          collections: mainReplicaLegacyCollections(policies),
+          check,
         });
       };
       if (recurrence) await taskRecurrenceBootstrapPreparation(source).run(database, check, driver);

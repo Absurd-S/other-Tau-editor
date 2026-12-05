@@ -27,6 +27,67 @@ export interface LegacyReferenceSummary {
   >;
 }
 
+export function preserveLegacyMutation(
+  driver: ReplicaDriver,
+  input: {
+    readonly tables: readonly string[];
+    readonly originals: RecoveryRowStore;
+    readonly reason: string;
+    readonly component: string;
+    readonly check: () => void;
+  },
+  apply: () => void
+) {
+  const db = driver.db;
+  if (!db.inTransaction) throw new Error("旧资料处置必须与原行保全同事务");
+  let changes: readonly CapturedRow[];
+  driver.start(input.tables);
+  db.exec("SAVEPOINT tau_legacy_reference_preview");
+  try {
+    apply();
+    changes = driver.inspect(driver.take());
+  } finally {
+    db.exec("ROLLBACK TO tau_legacy_reference_preview; RELEASE tau_legacy_reference_preview");
+    driver.stop();
+  }
+  const records = changes.flatMap(row => {
+    if (row.operation === "insert") return [];
+    input.check();
+    const columns = db.prepare(`PRAGMA table_info(${quoteIdentifier(row.table)})`).all() as {
+      name: string;
+      pk: number | bigint;
+    }[];
+    if (columns.length !== row.primaryKey.length)
+      throw new Error("REPLICA_LEGACY_SCOPE: 原生捕获列与原表不符");
+    const key = columns
+      .map((column, index) => ({ column, index }))
+      .filter(({ column }) => Number(column.pk) > 0)
+      .sort((a, b) => Number(a.column.pk) - Number(b.column.pk))
+      .map(({ index }) => {
+        const value = row.oldValues[index];
+        if (!row.primaryKey[index] || value === undefined)
+          throw new Error("REPLICA_LEGACY_SCOPE: 原生捕获缺少原主键");
+        return value;
+      });
+    const result = input.originals.capture(
+      { table: row.table, key },
+      input.reason,
+      input.component
+    );
+    return [
+      {
+        table: row.table,
+        preserved: result.created ? 1 : 0,
+        removed: row.operation === "delete" ? 1 : 0,
+        recoverable: 0,
+      },
+    ];
+  });
+  driver.runVerified(changes, input.tables, apply);
+  input.check();
+  return records;
+}
+
 /** 只用于首次基线前；可恢复目标由存储拥有者准备，不能将其误当作孤儿删除。 */
 export function prepareLegacyReferences(
   driver: ReplicaDriver,
@@ -145,14 +206,13 @@ export function prepareLegacyReferences(
         )
           throw new Error("REPLICA_LEGACY_ACTIVE: 已有复制会话不能重做首次准备");
         const absent = missing(seed.rule, seed.target, seed.kind);
-        if (
-          !db
+        const selected = (condition: string) =>
+          db
             .prepare(
-              `SELECT 1 FROM ${quoteIdentifier(seed.table)} child WHERE ${absent.condition} AND ${whereKey(seed.table)}`
+              `SELECT 1 FROM ${quoteIdentifier(seed.table)} child WHERE ${condition} AND ${whereKey(seed.table)}`
             )
-            .get(...absent.values, ...binding(seed.key))
-        )
-          return [];
+            .get(...absent.values, ...binding(seed.key));
+        if (!selected(absent.condition)) return [];
         const current = read(seed);
         if (!current) return [];
         if (
@@ -210,45 +270,17 @@ export function prepareLegacyReferences(
             ).run(...binding(ref.key));
           }
         };
-        let changes: readonly CapturedRow[];
-        driver.start([...tables]);
-        db.exec("SAVEPOINT tau_legacy_reference_preview");
-        try {
-          apply();
-          changes = driver.inspect(driver.take());
-        } finally {
-          db.exec("ROLLBACK TO tau_legacy_reference_preview; RELEASE tau_legacy_reference_preview");
-          driver.stop();
-        }
-        // 触发器与 SQL 级联可能改动声明关系之外的原行，也必须先保全。
-        const removed = changes.flatMap(row => {
-          if (row.operation === "insert") return [];
-          const columns = catalog.get(row.table)?.columns;
-          if (!columns || columns.length !== row.primaryKey.length)
-            throw new Error("REPLICA_LEGACY_SCOPE: 原生捕获列与原表不符");
-          const ref = {
-            table: row.table,
-            key: primary(row.table).map(name => {
-              const index = columns.findIndex(column => column.name === name);
-              const value = row.oldValues[index];
-              if (!row.primaryKey[index] || value === undefined)
-                throw new Error("REPLICA_LEGACY_SCOPE: 原生捕获缺少原主键");
-              return value;
-            }),
-          };
-          const result = originals.capture(ref, "legacy-missing-reference", identity(seed));
-          return [
-            {
-              table: ref.table,
-              preserved: result.created ? 1 : 0,
-              removed: row.operation === "delete" ? 1 : 0,
-              recoverable: 0,
-            },
-          ];
-        });
-        driver.runVerified(changes, [...tables], apply);
-        input.check();
-        return removed;
+        return preserveLegacyMutation(
+          driver,
+          {
+            tables: [...tables],
+            originals,
+            reason: "legacy-missing-reference",
+            component: identity(seed),
+            check: input.check,
+          },
+          apply
+        );
       })
       .immediate();
 

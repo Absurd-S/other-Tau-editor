@@ -173,6 +173,18 @@ export function encodeJsonReferences(
   return { value: encoded, references: orderedValueReferences(references) };
 }
 
+/** 遍历 SQL 中的原始 JSON 地址，复用编码时的多态与空引用规则。 */
+export function visitJsonReferences(
+  value: SqlValue,
+  definitions: readonly JsonReferenceDefinition[],
+  visit: (value: JsonId, reference: SelectedReference) => void
+): void {
+  transformSql(value, definitions, (input, definition) => {
+    visit(id(input), definition);
+    return input;
+  });
+}
+
 export function decodeJsonReferences(
   value: SqlValue,
   definitions: readonly JsonReferenceDefinition[],

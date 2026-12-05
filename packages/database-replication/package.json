@@ -59,6 +59,7 @@
     "./main/task-time": "./src/main/task-time.ts",
     "./main/task-recurrence-projection": "./src/main/task-recurrence-projection.ts",
     "./legacy-references": "./src/legacy-references.ts",
+    "./legacy-collections": "./src/legacy-collections.ts",
     "./recovery-rows": "./src/recovery-rows.ts",
     "./main/task-preparation-values": "./src/main/task-preparation-values.ts",
     "./main/prepare-task-schedules": "./src/main/prepare-task-schedules.ts",

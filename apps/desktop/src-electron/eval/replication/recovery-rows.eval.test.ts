@@ -10,9 +10,10 @@ import {
 } from "@tau/db-schema/recovery";
 import { canonicalJson, compileReplicationProfile } from "@tau/db-schema/replication";
 import { prepareLegacyReferences } from "@tau/database-replication/legacy-references";
+import { prepareLegacyCollections } from "@tau/database-replication/legacy-collections";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
-import type { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaStore } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { binding, peer, policies, namespace } from "./fixture";
 
@@ -401,4 +402,144 @@ it("存储拥有者仍可恢复的记录留在活动表，事务前已修复的�
   ).toEqual({ tables: {} });
   expect(db.prepare("SELECT id FROM retained_parents ORDER BY id").pluck().all()).toEqual([10, 11]);
   expect(db.prepare("SELECT id FROM recovery_records").all()).toEqual([]);
+});
+
+it("旧弱引用按当前目标建立稳定出生，失联集合留底后移除且保留有效项、扩展属性和游标", async () => {
+  const db = database();
+  db.exec(`CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);
+    CREATE TABLE old_edges(kind TEXT NOT NULL,target_id INTEGER NOT NULL,seen INTEGER,PRIMARY KEY(kind,target_id));
+    CREATE TABLE old_lists(day TEXT NOT NULL PRIMARY KEY,items TEXT,cursor INTEGER);
+    INSERT INTO items VALUES(1,'live');
+    INSERT INTO old_edges VALUES('item',1,7),('item',99,3);`);
+  const live = { target: { kind: "item", id: 1 }, future: { preserved: true } },
+    lost = { target: { kind: "item", id: 99 } };
+  const raw = JSON.stringify([lost, live, lost]);
+  db.prepare("INSERT INTO old_lists VALUES('mixed',?,2),('empty',?,1),('valid',?,0)").run(
+    raw,
+    JSON.stringify([lost]),
+    JSON.stringify([live])
+  );
+  const reference = {
+    columns: ["target_id"],
+    targetTable: "items",
+    targetColumns: ["id"],
+    discriminator: "kind",
+    variants: { item: "items" },
+    required: false,
+  };
+  const declared = {
+    ...Object.fromEntries(
+      Object.entries(declarations).map(([name, value]) => [name, value.policy])
+    ),
+    old_values: { scope: "local" as const },
+    old_edges: { identity: "natural" as const, references: [reference] },
+    old_lists: {
+      identity: "natural" as const,
+      jsonReferences: {
+        items: [
+          {
+            path: ["*", "target", "id"],
+            targetTable: "items",
+            discriminator: "kind",
+            variants: { item: "items" },
+            required: false,
+          },
+        ],
+      },
+    },
+  };
+  const profile = await compileReplicationProfile(
+    readReplicationCatalog(db),
+    declared,
+    async bytes => createHash("sha256").update(bytes).digest("hex")
+  );
+  const driver = new ReplicaDriver({}, db);
+  const prepare = (check = () => {}) => {
+    prepareLegacyReferences(driver, {
+      source: "old-source",
+      profile,
+      check,
+      recoverable: () => false,
+      additional: [
+        {
+          table: "old_edges",
+          columns: reference.columns,
+          reference: {
+            table: "items",
+            columns: ["id"],
+            discriminator: "kind",
+            variants: reference.variants,
+          },
+        },
+      ],
+    });
+    return prepareLegacyCollections(driver, {
+      source: "old-source",
+      profile,
+      check,
+      collections: [{ table: "old_lists", column: "items", cursor: "cursor" }],
+    });
+  };
+  expect(() =>
+    prepare(() => {
+      if (db.prepare("SELECT 1 FROM recovery_records WHERE table_name='old_lists'").get())
+        throw new Error("cancel-after-original");
+    })
+  ).toThrow("cancel-after-original");
+  expect(db.prepare("SELECT items FROM old_lists WHERE day='mixed'").pluck().get()).toBe(raw);
+  expect(db.prepare("SELECT id FROM recovery_records WHERE table_name='old_lists'").all()).toEqual(
+    []
+  );
+  expect(prepare()).toEqual({
+    tables: { old_lists: { preserved: 2, removedEntries: 3, removedRows: 1 } },
+  });
+  expect(db.prepare("SELECT kind,target_id,seen FROM old_edges").all()).toEqual([
+    { kind: "item", target_id: 1n, seen: 7n },
+  ]);
+  expect(db.prepare("SELECT items,cursor FROM old_lists WHERE day='mixed'").get()).toEqual({
+    items: JSON.stringify([live]),
+    cursor: 1n,
+  });
+  expect(db.prepare("SELECT day FROM old_lists ORDER BY day").pluck().all()).toEqual([
+    "mixed",
+    "valid",
+  ]);
+  const archive = new RecoveryRowStore(db, "old-source", new Set());
+  const packets = (db.prepare("SELECT id FROM recovery_records").pluck().all() as string[]).map(
+    id => archive.read(id)
+  );
+  expect(
+    packets.find(
+      packet =>
+        packet.header.table === "old_lists" &&
+        packet.values[0]?.type === "text" &&
+        new TextDecoder().decode(packet.values[0].bytes) === "mixed"
+    )?.values[1]
+  ).toEqual({ type: "text", bytes: new TextEncoder().encode(raw) });
+  const changes = db.prepare("SELECT total_changes()").pluck().get();
+  prepare();
+  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
+  const store = await ReplicaStore.open(
+    driver,
+    { source: "old-source", epoch: "adopted", actor: "source" },
+    declared
+  );
+  stores.push(store);
+  const owner = store.logicalRows().find(row => row.ref.table === "items")!.ref;
+  const edge = store.logicalRows().find(row => row.ref.table === "old_edges")!;
+  expect(
+    Object.values(edge.fields)
+      .map(field => field.value)
+      .find(value => value.kind === "reference")
+  ).toEqual({
+    kind: "reference",
+    target: owner,
+  });
+  const list = store.logicalRows().find(row => row.ref.table === "old_lists")!;
+  expect(
+    Object.values(list.fields)
+      .map(field => field.value)
+      .flatMap(value => (value.kind === "values" ? (value.references ?? []) : []))
+      .map(reference => reference.target)
+  ).toEqual([owner]);
 });
