@@ -13,6 +13,11 @@ import type {
   VLResourceProcessingStatus,
   VLResourceCardSummary,
   VLResourceOutlineItem,
+  VLProjectUpgradeCancelResult,
+  VLProjectUpgradeCancelRequest,
+  VLProjectUpgradeRequest,
+  VLProjectUpgradeResult,
+  VLProjectUpgradeStatus,
 } from "@/types/vibe-learning";
 
 export type VLAddTaskResult =
@@ -286,6 +291,14 @@ export const readVLResourceRange = async (params: {
   return await invoke("vl-read-resource-range", params);
 };
 
+export const readVLResourceDocument = (
+  params: import("../../shared/vibe-learning-reading").VLResourceDocumentRequest
+): Promise<import("../../shared/vibe-learning-reading").VLResourceDocumentResult> =>
+  invoke("vl-read-resource-document", params);
+
+export const cancelVLResourceDocument = (requestId: string): Promise<void> =>
+  invoke("vl-cancel-resource-document", requestId);
+
 export const getVLResourceOutlines = async (params: {
   projectId: number;
   mainDbName: string;
@@ -315,6 +328,25 @@ export const getVLResourceCards = async (params: {
   error?: string;
 }> => {
   return await invoke("vl-get-resource-cards", params);
+};
+
+export const getVLProjectUpgradeStatus = async (params: {
+  projectId: number;
+  mainDbName: string;
+}): Promise<VLProjectUpgradeStatus> => {
+  return await invoke("vl-get-project-upgrade-status", params);
+};
+
+export const upgradeVLProjectResources = async (
+  params: VLProjectUpgradeRequest
+): Promise<VLProjectUpgradeResult> => {
+  return await invoke("vl-upgrade-project-resources", params);
+};
+
+export const cancelVLProjectUpgrade = async (
+  params: VLProjectUpgradeCancelRequest
+): Promise<VLProjectUpgradeCancelResult> => {
+  return await invoke("vl-cancel-project-upgrade", params);
 };
 
 export const grepVLResourceContent = async (params: {

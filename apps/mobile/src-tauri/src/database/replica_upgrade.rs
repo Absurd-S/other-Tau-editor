@@ -424,6 +424,24 @@ mod tests {
         commit(&db, &input).unwrap();
         assert!(has_new_column(&db));
         capture::verify_configuration(&db, &input.next).unwrap();
+        // 仅SQL注释改变也会更新主库指纹，复制规则与原事件不应因此重写。
+        db.execute(
+            "UPDATE schema_meta SET value='previous-comments' WHERE key='main_schema_hash'",
+            [],
+        )
+        .unwrap();
+        assert!(required(&db).unwrap());
+        let mut refresh = request(
+            &db,
+            CaptureScope {
+                database: input.scope.database.clone(),
+                configuration: input.next.clone(),
+            },
+        );
+        refresh.bytes.clear();
+        commit(&db, &refresh).unwrap();
+        assert!(!required(&db).unwrap());
+        capture::verify_configuration(&db, &input.next).unwrap();
         assert_eq!(db.query_row("SELECT hex(checkpoint)||':'||next_sequence||':'||hex(payload) FROM replica_state CROSS JOIN replica_events",[],|row|row.get::<_,String>(0)).unwrap(),"CAFE:1:00FFCAFEBABE");
         assert_eq!(
             db.query_row("SELECT hex(baseline) FROM replica_rows", [], |row| row

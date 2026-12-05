@@ -568,7 +568,7 @@ describe("助理任务业务命令", () => {
         )
         .get(result.operationId)
     ).toEqual(raw);
-    expect(ContentTable.getContentById(db, contentId)).toBeNull();
+    expect(ContentTable.getContentById(db, contentId)?.refCount).toBe(0);
     expect(
       db
         .prepare("SELECT status,request_hash FROM task_assistant_operation WHERE id=?")

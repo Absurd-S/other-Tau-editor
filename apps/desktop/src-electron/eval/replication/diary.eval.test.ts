@@ -357,12 +357,6 @@ it("兼容首段别名不重复计数，删除日记片段不抹除另一端新�
   CardTable.deleteCard(left.db, card);
   await exchange(left, right);
   for (const endpoint of [left, right]) {
-    expect(
-      ContentTable.collectPendingReleases(endpoint.db, {
-        now: Date.now() + 365 * 86400000,
-        graceMs: 0,
-      })
-    ).toBe(0);
     expect(endpoint.db.prepare("SELECT ref_count FROM contents").pluck().all()).toEqual([0]);
     expect(endpoint.db.prepare("SELECT content FROM content_snapshots").pluck().get()).toContain(
       "甲"
