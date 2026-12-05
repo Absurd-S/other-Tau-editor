@@ -31,6 +31,7 @@
     "./provider-session": "./src/provider-session.ts",
     "./registration": "./src/registration.ts",
     "./rows": "./src/rows.ts",
+    "./schema-history": "./src/schema-history.ts",
     "./slot-keys": "./src/slot-keys.ts",
     "./store": "./src/store.ts",
     "./transport": "./src/transport.ts",

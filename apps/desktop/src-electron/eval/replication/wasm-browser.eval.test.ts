@@ -14,6 +14,7 @@ import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
 import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import { decodeReplicaSchemaHistory } from "@tau/database-replication/schema-history";
 import { LoopbackReplicaProvider } from "../../main/modules/database-replication/local-relay";
 import type { ReplicaRegistration } from "@tau/database-replication/registration";
 import {
@@ -339,6 +340,21 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       });
       expect(errors).toEqual([]);
       expect(upgraded.puts.filter(name => originalNames.has(name))).toEqual([]);
+      const histories = upgraded.puts.filter(name => name.includes("/schema-history/"));
+      expect(histories).not.toEqual([]);
+      expect(new Set(histories).size).toBe(histories.length);
+      const historyProvider = new LoopbackReplicaProvider(relay.url, relay.token);
+      for (const name of histories) {
+        const bytes = await historyProvider.get(name);
+        const hash = /\/schema-history\/([a-f0-9]{64})\.json$/.exec(name)?.[1];
+        if (!bytes || !hash) throw new Error("published schema history missing");
+        decodeReplicaSchemaHistory(bytes, hash, {
+          source: registered.sourceId,
+          epoch: registered.epoch,
+          origin: { schemaRevision: registered.schemaRevision, profile: registered.profileHash },
+          target: { schemaRevision: SCHEMA_REVISION, profile: upgraded.profile },
+        });
+      }
       for (const object of originalObjects)
         expect(
           (relay.objects() as typeof originalObjects).find(current => current.name === object.name)

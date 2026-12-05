@@ -15,6 +15,10 @@ import {
 } from "@tau/database-replication/captured-source";
 import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
 import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
+import {
+  encodeReplicaSchemaHistory,
+  decodeReplicaSchemaHistory,
+} from "@tau/database-replication/schema-history";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 
 const schema =
@@ -396,6 +400,24 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
     frozenQueue
   );
 
+  const proof = await encodeReplicaSchemaHistory({
+    source: configuration.source,
+    epoch: configuration.epoch,
+    steps: [
+      { schemaRevision: 1, profile: previous },
+      { schemaRevision: 2, profile: upgradedRemote.profile },
+    ],
+  });
+  const history = decodeReplicaSchemaHistory(proof.bytes, proof.hash, {
+    source: configuration.source,
+    epoch: configuration.epoch,
+    origin: { schemaRevision: 1, profile: previous.hash },
+    target: { schemaRevision: 2, profile: upgradedRemote.profile.hash },
+  });
+  const joiningOptions = {
+    ...options,
+    resolvePreviousProfiles: async () => history.steps.slice(0, -1).map(step => step.profile),
+  };
   const emptyCurrent = () => {
     const driver = new ReplicaDriver();
     driver.db.exec(schema + ddl);
@@ -421,7 +443,7 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
       },
       undefined,
       {},
-      { ...options, initialization: "create" }
+      { ...joiningOptions, initialization: "create" }
     )
   ).rejects.toThrow("checkpoint stream interrupted");
   expect(joiningDriver.db.prepare("SELECT * FROM facts").all()).toEqual([]);
@@ -439,7 +461,7 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
     await endpoint.publicationCheckpointSource(),
     undefined,
     {},
-    { ...options, initialization: "create" }
+    { ...joiningOptions, initialization: "create" }
   );
   expect(joiningDriver.db.prepare("SELECT title,score,extra FROM facts").all()).toEqual([
     { title: "baseline", score: 0n, extra: "legacy" },
@@ -453,7 +475,7 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
     original,
     undefined,
     {},
-    { ...options, initialization: "create" }
+    { ...joiningOptions, initialization: "create" }
   );
   owned.push(() => inline.close());
   expect(inlineDriver.db.prepare("SELECT title,score,extra FROM facts").all()).toEqual([
@@ -468,7 +490,7 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
     undefined,
     undefined,
     {},
-    options
+    joiningOptions
   );
   owned.push(() => reopened.close());
   expect(await collect(Promise.resolve(reopened.publicationCheckpointSource()))).toEqual(original);

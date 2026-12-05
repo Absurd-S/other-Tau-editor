@@ -15,7 +15,10 @@ import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
 import { Buffer } from "@tau/database-replication/bytes";
 import type { ReplicaInvoke } from "../replica-capture";
 import type { WorkerNativeReply, WorkerReplicaCall, WorkerReplicaReply } from "./protocol";
-import { recoverMainReplicaProfilePath } from "@tau/database-replication/main/profile-material";
+import {
+  recoverMainReplicaProfilePath,
+  describeMainReplicaSchemaHistory,
+} from "@tau/database-replication/main/profile-material";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { upgradeMobileReplica } from "./upgrade";
 import type { ReplicaStoreOptions } from "@tau/database-replication/store";
@@ -61,6 +64,17 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
           (await recoverMainReplicaProfilePath(database, profileAnchor, profile, SCHEMA_REVISION))
             .previousProfiles
       : undefined;
+    const schemaHistory: ReplicaStoreOptions["schemaHistory"] = profileAnchor
+      ? async (database, profile) =>
+          (
+            await describeMainReplicaSchemaHistory(
+              database,
+              profileAnchor,
+              profile,
+              SCHEMA_REVISION
+            )
+          )?.bytes
+      : undefined;
     if (request.method === "bootstrap" && options.bootstrap !== "join")
       throw new Error("REPLICA_JOIN_REQUIRED: 独立候选只接受加入基线");
     const capturedOptions = {
@@ -70,6 +84,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       codecs: mobileReplicaCodecs,
       storeOptions: {
         eventWindow: options.eventWindow,
+        schemaHistory,
         ...(resolveHistory
           ? {
               resolvePreviousProfiles: resolveHistory,
@@ -157,6 +172,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.reconcile();
     case "frames":
       return value.frames();
+    case "schemaHistory":
+      return value.schemaHistory();
     case "framesPage":
       return value.framesPage(request.input);
     case "knownEncodings":

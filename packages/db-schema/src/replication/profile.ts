@@ -1,7 +1,7 @@
 import type { Digest } from "../chunked-storage";
 import { canonicalJson, compareText } from "./value";
 import type { SqlValue } from "./value";
-import { canonicalSql, canonicalTableSql } from "./schema-shape";
+import { canonicalReplicationTable, canonicalTableSql } from "./schema-shape";
 import { normalizeChunkedBlob, validateChunkedBlobTables } from "./chunked-profile";
 
 export interface ColumnDefinition {
@@ -739,34 +739,7 @@ export async function compileReplicationProfile(
         ]),
       };
     });
-  const shape = (table: TableDefinition) => {
-    const known = [
-      ...names,
-      ...table.columns.map(column => column.name),
-      ...table.foreignKeys.flatMap(key => [...key.targetColumns]),
-      ...table.indexes.map(index => index.name),
-      ...table.triggers.map(trigger => trigger.name),
-    ];
-    return {
-      ...table,
-      sql: canonicalTableSql(table.sql, table.columns, known),
-      columns: [...table.columns]
-        .sort((a, b) => compareText(a.name, b.name))
-        .map(column => ({
-          ...column,
-          type: canonicalSql(column.type),
-          defaultValue: canonicalSql(column.defaultValue ?? "NULL", known),
-        })),
-      foreignKeys: [...table.foreignKeys].sort((a, b) =>
-        compareText(canonicalJson(a), canonicalJson(b))
-      ),
-      indexes: table.indexes.map(index => ({ ...index, sql: canonicalSql(index.sql, known) })),
-      triggers: table.triggers.map(trigger => ({
-        ...trigger,
-        sql: canonicalSql(trigger.sql, known),
-      })),
-    };
-  };
+  const shape = (table: TableDefinition) => canonicalReplicationTable(table, [...names]);
   const shapes = tables.map(shape);
   const projections = catalog
     .filter(table => policies[table.name]?.scope === "projection")

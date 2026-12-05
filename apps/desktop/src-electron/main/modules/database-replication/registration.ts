@@ -6,6 +6,7 @@ import {
   readMainReplicaProfilePath,
   rememberMainReplicaProfileStep,
   recoverMainReplicaProfilePath,
+  describeMainReplicaSchemaHistory,
 } from "@tau/database-replication/main/profile-material";
 import { prepareLegacyTableResources } from "../content-runtime/table-input";
 import { prepareAssistantOrigin } from "../task-assistant/ownership";
@@ -395,6 +396,9 @@ export async function restoreDesktopReplicaRegistration(input: {
     storeOptions: {
       initialization: inspected.initialized ? "resume" : "create",
       previousProfiles: inspected.previousProfiles,
+      schemaHistory: async (database, profile) =>
+        (await describeMainReplicaSchemaHistory(database, registration, profile, SCHEMA_REVISION))
+          ?.bytes,
     },
     validateConnection: database => {
       assertMainReplicaRegistration(database, registration, inspected.profile.hash);

@@ -8,6 +8,7 @@ import type { ReplicaCommitted, ReplicaConfiguration } from "./store";
 import type { ReplicaFramePage } from "./frame-pages";
 import type { PublicationFlushResult } from "./publication-queue";
 import type { ReplicaBacklog } from "./backlog";
+import { decodeReplicaSchemaHistory } from "./schema-history";
 
 export interface ReplicaObjectChanges {
   readonly names: readonly string[];
@@ -27,6 +28,7 @@ export interface ReplicaObjectProvider {
 export interface ReplicaEndpoint {
   readonly configuration: ReplicaConfiguration;
   readonly profile: ReplicationProfile;
+  schemaHistory?(): Promise<Uint8Array | undefined>;
   checkpointSource(): ReplicaCheckpointSource | Promise<ReplicaCheckpointSource>;
   publicationCheckpointSource?(): ReplicaCheckpointSource | Promise<ReplicaCheckpointSource>;
   frames(): readonly Uint8Array[] | Promise<readonly Uint8Array[]>;
@@ -78,6 +80,7 @@ export class AutomaticReplicaSync {
   #running = false;
   #projectionDay: string | undefined;
   #checkpointUploaded = false;
+  #schemaHistoryUploaded = false;
   #waitingForPreparation = false;
   #backlog: ReplicaBacklog | undefined;
   #frameCursor: string | undefined;
@@ -265,6 +268,27 @@ export class AutomaticReplicaSync {
         throw new Error(
           "REPLICA_DATA_SCOPE_MIGRATION_REQUIRED: 已有原数据命名空间，必须沿原登记续接"
         );
+    }
+    if (!this.#schemaHistoryUploaded) {
+      const bytes = await this.endpoint.schemaHistory?.();
+      if (bytes) {
+        const hash = bytesHash(bytes);
+        decodeReplicaSchemaHistory(bytes, hash, {
+          source: this.endpoint.configuration.source,
+          epoch: this.endpoint.configuration.epoch,
+          origin: this.dataScope,
+          target: { schemaRevision: this.schemaRevision, profile: this.endpoint.profile.hash },
+        });
+        const name = `${this.libraryRoot}schema-history/${hash}.json`;
+        let saved = await this.provider.get(name);
+        if (saved === undefined) {
+          await this.provider.putImmutable(name, bytes);
+          saved = await this.provider.get(name);
+        }
+        if (!saved || saved.byteLength !== bytes.byteLength || bytesHash(saved) !== hash)
+          throw new Error("REPLICA_SCHEMA_HISTORY_INVALID: 远端规则见证损坏，原材料保留");
+      }
+      this.#schemaHistoryUploaded = true;
     }
     const checkpoint = !this.#checkpointUploaded
       ? await (this.endpoint.publicationCheckpointSource?.() ?? this.endpoint.checkpointSource())

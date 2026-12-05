@@ -50,6 +50,7 @@ export interface WorkerReplicaCalls {
   retryIncompatibleInputs: { input: undefined; output: number };
   reconcile: { input: undefined; output: void };
   frames: { input: undefined; output: readonly Uint8Array[] };
+  schemaHistory: { input: undefined; output: Uint8Array | undefined };
   framesPage: { input: string | undefined; output: ReplicaFramePage };
   knownEncodings: { input: readonly string[]; output: readonly string[] };
   backlog: { input: undefined; output: ReplicaBacklog };

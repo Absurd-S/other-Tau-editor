@@ -333,6 +333,7 @@ export async function createMobileReplicaWorker(
       reconcile: () => request("reconcile", undefined),
       frames: () => request("frames", undefined),
       framesPage: after => request("framesPage", after),
+      schemaHistory: () => request("schemaHistory", undefined),
       knownEncodings: encodings => request("knownEncodings", encodings),
       backlog: () => request("backlog", undefined),
       flushPublications: () => request("flushPublications", undefined),

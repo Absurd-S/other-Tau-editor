@@ -15,6 +15,10 @@ import {
 } from "@tau/db-schema/replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import { prepareReplicaProfileUpgrade } from "@tau/database-replication/profile-upgrade";
+import {
+  encodeReplicaSchemaHistory,
+  decodeReplicaSchemaHistory,
+} from "@tau/database-replication/schema-history";
 import { isReplicaFieldPublished } from "@tau/database-replication/publication-queue";
 import {
   auditMainReplicationCatalog,
@@ -563,5 +567,69 @@ it("原库升级保留原事件与队列，语句或COMMIT失败回滚，旧端�
     } finally {
       db.close();
     }
+  }
+});
+
+it("历史规则见证可独立往返，私有本机声明不发布且损坏或换绑材料被拒绝", async () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec(
+      "CREATE TABLE facts(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);CREATE INDEX facts_title ON [facts](title);CREATE TABLE device_secrets(id INTEGER PRIMARY KEY,value BLOB);INSERT INTO device_secrets VALUES(1,x'00FF80')"
+    );
+    const policies = { device_secrets: { scope: "local" } } as const;
+    const previous = await compileReplicationProfile(readReplicationCatalog(db), policies, digest);
+    const retainedDefinition = canonicalJson(previous.definition);
+    db.exec("ALTER TABLE facts ADD COLUMN extra TEXT NOT NULL DEFAULT 'legacy'");
+    const current = await compileReplicationProfile(readReplicationCatalog(db), policies, digest);
+    const input = {
+      source: "history-library",
+      epoch: "history-epoch",
+      steps: [
+        { schemaRevision: 1, profile: previous },
+        { schemaRevision: 2, profile: current },
+      ],
+    };
+    const scope = {
+      source: input.source,
+      epoch: input.epoch,
+      origin: { schemaRevision: 1, profile: previous.hash },
+      target: { schemaRevision: 2, profile: current.hash },
+    };
+    const encoded = await encodeReplicaSchemaHistory(input);
+    const read = decodeReplicaSchemaHistory(encoded.bytes, encoded.hash, scope);
+    expect(await encodeReplicaSchemaHistory(read)).toEqual(encoded);
+    expect(new TextDecoder().decode(encoded.bytes)).not.toContain("device_secrets");
+    expect(canonicalJson(previous.definition)).toBe(retainedDefinition);
+    expect(db.prepare("SELECT hex(value) FROM device_secrets").pluck().get()).toBe("00FF80");
+    const damaged = Uint8Array.from(encoded.bytes);
+    damaged[0] = 0;
+    expect(() => decodeReplicaSchemaHistory(damaged, encoded.hash, scope)).toThrow(
+      "REPLICA_SCHEMA_HISTORY_INVALID"
+    );
+    const substituted = JSON.parse(new TextDecoder().decode(encoded.bytes)) as {
+      steps: { material: { tables: { fields: { id: string }[] }[] } }[];
+    };
+    const field = substituted.steps[0]?.material.tables[0]?.fields[0];
+    if (!field) throw new Error("fixture field missing");
+    field.id = "unbound-field";
+    const substitutedBytes = new TextEncoder().encode(canonicalJson(substituted));
+    const substitutedHash = await digest(substitutedBytes);
+    expect(() => decodeReplicaSchemaHistory(substitutedBytes, substitutedHash, scope)).toThrow(
+      "REPLICA_SCHEMA_HISTORY_INVALID"
+    );
+    for (const changed of [
+      { ...scope, source: "another-library" },
+      { ...scope, epoch: "another-epoch" },
+      { ...scope, origin: scope.target },
+      { ...scope, target: scope.origin },
+    ])
+      expect(() => decodeReplicaSchemaHistory(encoded.bytes, encoded.hash, changed)).toThrow(
+        "REPLICA_SCHEMA_HISTORY_INVALID"
+      );
+    await expect(
+      encodeReplicaSchemaHistory({ ...input, steps: [...input.steps].reverse() })
+    ).rejects.toThrow("REPLICA_SCHEMA_HISTORY_INVALID");
+  } finally {
+    db.close();
   }
 });

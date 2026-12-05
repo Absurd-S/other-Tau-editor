@@ -8,6 +8,7 @@ import {
 import { createHash } from "../crypto";
 import type { ReplicaRegistration } from "../registration";
 import type { ReplicaDataScope } from "../transport";
+import { encodeReplicaSchemaHistory } from "../schema-history";
 
 const pathKey = "replica:profile-path";
 export type ProfileAnchor = Pick<
@@ -143,6 +144,25 @@ export async function recoverMainReplicaProfilePath(
     previousProfiles,
     dataScope: { schemaRevision: anchor.schemaRevision, profile: anchor.profileHash },
   };
+}
+
+export async function describeMainReplicaSchemaHistory(
+  db: Database.Database,
+  anchor: ProfileAnchor,
+  current: ReplicationProfile,
+  schemaRevision: number
+) {
+  const path = readMainReplicaProfilePath(db, anchor);
+  const history = await recoverMainReplicaProfilePath(db, anchor, current, schemaRevision);
+  if (path.steps.length === 1) return;
+  return encodeReplicaSchemaHistory({
+    source: anchor.sourceId,
+    epoch: anchor.epoch,
+    steps: path.steps.map((step, index) => ({
+      schemaRevision: index === path.steps.length - 1 ? schemaRevision : step.schemaRevision,
+      profile: history.previousProfiles[index] ?? current,
+    })),
+  });
 }
 
 const key = (hash: string) => {

@@ -364,6 +364,9 @@ export class PlannedReplicaEndpoint {
   retryIncompatibleInputs(): Promise<number> {
     return this.mutate(store => store.retryIncompatibleInputs());
   }
+  schemaHistory(): Promise<Uint8Array | undefined> {
+    return this.mutate(store => store.schemaHistory());
+  }
   reconcile(): Promise<void> {
     return this.mutate(store => store.reconcile());
   }

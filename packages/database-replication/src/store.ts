@@ -101,6 +101,10 @@ export interface PreparedReplicaPlan {
   readonly prepared: true;
 }
 export interface ReplicaStoreOptions {
+  readonly schemaHistory?: (
+    database: Database.Database,
+    profile: ReplicationProfile
+  ) => Promise<Uint8Array | undefined>;
   readonly previousProfiles?: readonly ReplicationProfile[];
   readonly resolvePreviousProfiles?: (
     database: Database.Database,
@@ -178,6 +182,7 @@ export class ReplicaStore {
   }
   private readonly rowStorage: ReplicaRows;
   readonly previousProfiles: readonly ReplicationProfile[];
+  readonly #schemaHistory: ReplicaStoreOptions["schemaHistory"];
   readonly #history: ReplicaProfileHistory;
   #materializedProfile: string;
   #baselineIdentity: { profile: string; id: string } | undefined;
@@ -193,6 +198,7 @@ export class ReplicaStore {
     historicalCodecs: ReplicaCodecs
   ) {
     this.previousProfiles = options.previousProfiles ?? [];
+    this.#schemaHistory = options.schemaHistory;
     this.#history = new ReplicaProfileHistory(
       driver,
       profile,
@@ -618,6 +624,9 @@ export class ReplicaStore {
       ...this.#history.checkpoint(this.state().checkpoint),
       rows: this.rowStorage.all("baseline"),
     };
+  }
+  schemaHistory(): Promise<Uint8Array | undefined> {
+    return this.#schemaHistory?.(this.driver.db, this.profile) ?? Promise.resolve(undefined);
   }
   checkpointSource(): ReplicaCheckpointSource {
     const header = this.#history.checkpoint(this.state().checkpoint),

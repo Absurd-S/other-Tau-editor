@@ -1,5 +1,5 @@
-import type { ColumnDefinition } from "./profile";
-import { compareText } from "./value";
+import type { ColumnDefinition, TableDefinition } from "./profile";
+import { canonicalJson, compareText } from "./value";
 
 interface Token {
   text: string;
@@ -98,6 +98,58 @@ function normalized(input: readonly Token[], identifiers: ReadonlySet<string>): 
 
 export function canonicalSql(sql: string, known: readonly string[] = []): readonly string[] {
   return normalized(tokens(sql), new Set(known.map(lower)));
+}
+
+export function referencedSchemaNames(
+  tables: readonly TableDefinition[],
+  names: readonly string[]
+): string[] {
+  const quoted = new Set(
+    tables.flatMap(table =>
+      [
+        table.sql,
+        ...table.indexes.map(index => index.sql),
+        ...table.triggers.map(trigger => trigger.sql),
+        ...table.columns.map(column => column.defaultValue ?? "NULL"),
+      ]
+        .flatMap(tokens)
+        .filter(token => token.kind === "quoted")
+        .map(token => lower(token.text))
+    )
+  );
+  return names.filter(name => quoted.has(lower(name))).sort(compareText);
+}
+
+export function canonicalReplicationTable<T extends TableDefinition>(
+  table: T,
+  names: readonly string[]
+) {
+  const known = [
+    ...names,
+    ...table.columns.map(column => column.name),
+    ...table.foreignKeys.flatMap(key => [...key.targetColumns]),
+    ...table.indexes.map(index => index.name),
+    ...table.triggers.map(trigger => trigger.name),
+  ];
+  return {
+    ...table,
+    sql: canonicalTableSql(table.sql, table.columns, known),
+    columns: [...table.columns]
+      .sort((a, b) => compareText(a.name, b.name))
+      .map(column => ({
+        ...column,
+        type: canonicalSql(column.type),
+        defaultValue: canonicalSql(column.defaultValue ?? "NULL", known),
+      })),
+    foreignKeys: [...table.foreignKeys].sort((a, b) =>
+      compareText(canonicalJson(a), canonicalJson(b))
+    ),
+    indexes: table.indexes.map(index => ({ ...index, sql: canonicalSql(index.sql, known) })),
+    triggers: table.triggers.map(trigger => ({
+      ...trigger,
+      sql: canonicalSql(trigger.sql, known),
+    })),
+  };
 }
 
 /** 可空性与默认值由 catalog 描述，这里只保留其余约束及存储选项。 */
