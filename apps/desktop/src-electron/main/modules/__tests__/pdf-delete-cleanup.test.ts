@@ -54,7 +54,7 @@ const session = (id: string, owner = 42) => {
 const remove = (id = 42) =>
   executeDatabaseCommand(db, PdfTable.getListenEvents()["delete-pdf"], db, id);
 const related = () =>
-  ["pdfs", "pdf_annotations", "pdf_bookmarks", "chat_session"].map(table =>
+  ["pdfs", "pdf_annotations", "pdf_bookmarks", "chat_session", "entity_lineage"].map(table =>
     db.prepare(`SELECT * FROM ${table} ORDER BY id`).all()
   );
 const annotation = () => {
@@ -66,7 +66,19 @@ const annotation = () => {
 describe("PdfTable.removePdf", () => {
   it("同一事务删除拥有者、批注与书签，提交后清理本机索引", async () => {
     annotation();
+    ChatSessionTable.create(db, {
+      id: "shared-main",
+      scope: "main-chat",
+      sessionFile: "main.jsonl",
+    });
+    db.exec(
+      "INSERT INTO entity_lineage(src_kind,src_id,dst_kind,dst_id,relation,create_time)VALUES('pdf','42','chat-session','shared-main','discussed_in',1),('pdf','43','chat-session','shared-main','discussed_in',1)"
+    );
     expect(await remove()).toBe(1);
+    expect(db.prepare("SELECT src_id,dst_id FROM entity_lineage").all()).toEqual([
+      { src_id: "43", dst_id: "shared-main" },
+    ]);
+    expect(ChatSessionTable.getById(db, "shared-main")?.scope).toBe("main-chat");
     expect(db.prepare("SELECT id FROM pdfs ORDER BY id").pluck().all()).toEqual([43]);
     expect(db.prepare("SELECT id FROM pdf_annotations").all()).toEqual([]);
     expect(db.prepare("SELECT id FROM pdf_bookmarks").all()).toEqual([]);
@@ -98,6 +110,9 @@ describe("PdfTable.removePdf", () => {
     "删除的%s失败时，原行、对话文件、索引与删除通知保持",
     async failure => {
       annotation();
+      db.exec(
+        "INSERT INTO entity_lineage(src_kind,src_id,dst_kind,dst_id,relation,create_time)VALUES('pdf','42','chat-session','kept','discussed_in',1)"
+      );
       const file = session("kept"),
         before = related(),
         bytes = readFileSync(file);
@@ -169,11 +184,11 @@ describe("PdfTable.removePdf", () => {
         domainRef: "42",
         sessionFile: "late.jsonl",
       })
-    ).toThrow("PDF 已删除");
+    ).toThrow("对话拥有者已删除或不存在");
     ChatSessionTable.create(db, { id: "kept-main", scope: "main-chat", sessionFile: "main.jsonl" });
     expect(() =>
       ChatSessionTable.update(db, "kept-main", { scope: "pdf-chat", domainRef: "42" })
-    ).toThrow("PDF 已删除");
+    ).toThrow("对话拥有者已删除或不存在");
     expect(ChatSessionTable.getById(db, "late")).toBeNull();
     expect(ChatSessionTable.getById(db, "kept-main")?.scope).toBe("main-chat");
   });

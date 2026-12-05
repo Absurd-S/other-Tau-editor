@@ -12,6 +12,7 @@ import { useLocalStorageState, useMemoizedFn } from "ahooks";
 import { DOCK_CHAT_MIN, clampDockChatWidth, useDockResize } from "@/hooks/useDockResize";
 import { IconButton, cn, toast } from "@tau/ui";
 import useSettingStore from "@/stores/useSettingStore";
+import useDatabaseConnected from "@/hooks/useDatabaseConnected";
 import { ResizableAndHideableSidebar as ResizeableAndHideableSidebar } from "@tau/ui";
 import { FadeScroll } from "@tau/ui";
 import { useVibeLearningPanelStore } from "../../panelStore";
@@ -28,7 +29,7 @@ import useChatSessionStore from "@/stores/useChatSessionStore";
 import AddResourceModal, { type AddResourceTab } from "./AddResourceModal";
 import GenerationHost, { type GenerationHostRef, type TaskStarted } from "./generate";
 import type { GenerateAppKey } from "./appMeta";
-import { ResourceGroup } from "./tree/ResourceGroup";
+import { ResourceGroup, type ResourceGroupRef } from "./tree/ResourceGroup";
 import { SourceRow } from "./tree/SourceRow";
 import { OutputGroup, type OutputGroupRef } from "./tree/OutputGroup";
 import { TaskStage } from "./stage/TaskStage";
@@ -39,6 +40,7 @@ import NoteEditorView from "./stage/NoteEditorView";
 import { PluginOutputStage } from "./stage/PluginOutputStage";
 import { canOpenInStage, openResourceExternally } from "./resourceKinds";
 import { useNotebookChatScope } from "./useNotebookChatScope";
+import { useResourceCards } from "./useResourceCards";
 import type { VLCitationTarget } from "@/utils/vlCitation";
 import type { SuspendedQuizInfo } from "./generate/apps/quizCitations";
 import { notebookNumber } from "@/features/vibe-learning/i18n";
@@ -118,9 +120,25 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
   );
 
   const generationRef = useRef<GenerationHostRef>(null);
+  const resourceGroupRef = useRef<ResourceGroupRef>(null);
   const outputRef = useRef<OutputGroupRef>(null);
   const startDockResize = useDockResize(dockWidth, setChatWidth);
   const chatScope = useNotebookChatScope(mainDbName, projectId, resources);
+  const isDbConnected = useDatabaseConnected();
+  const readyIdsKey = useMemo(
+    () =>
+      chatScope.readyResources
+        .map(r => r.id)
+        .sort((a, b) => a - b)
+        .join(","),
+    [chatScope.readyResources]
+  );
+  const { cards: resourceCardMap, status: resourceCardsStatus } = useResourceCards(
+    mainDbName,
+    projectId,
+    readyIdsKey,
+    isDbConnected
+  );
 
   const refreshResources = useMemoizedFn(async () => {
     await materialQuery.refetch();
@@ -416,9 +434,11 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
             <FadeScroll className="h-full py-3 pr-1 pl-2.5">
               <SourceRow projectId={projectId} />
               <ResourceGroup
+                ref={resourceGroupRef}
                 projectId={projectId}
                 mainDbName={mainDbName}
                 resources={resources}
+                cardMap={resourceCardMap}
                 activeResourceId={openedResource?.id ?? null}
                 scope={chatScope}
                 onOpen={openResource}
@@ -518,6 +538,10 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
                       : null
                   }
                   onAskQuote={handleAskQuote}
+                  card={resourceCardMap?.get(openedResource.id)}
+                  cardsReady={resourceCardsStatus === "ready"}
+                  onOpenUpgrade={() => resourceGroupRef.current?.openUpgrade("cards-only")}
+                  onJumpSection={handleCitationClick}
                 />
               ) : openedPluginOutput ? (
                 <PluginOutputStage
@@ -578,6 +602,7 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
               projectId={projectId}
               mainDbName={mainDbName}
               resources={resources}
+              resourceCardMap={resourceCardsStatus === "ready" ? (resourceCardMap ?? null) : null}
               scope={chatScope}
               activeReading={activeReading}
               quote={chatQuote}

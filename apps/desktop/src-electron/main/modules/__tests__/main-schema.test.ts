@@ -1459,3 +1459,26 @@ it("三类项目描述结构升级失败回滚，旧SQL原字节和未确认队�
       JSON.parse(db.prepare(`SELECT desc_contracts FROM ${table}`).pluck().get() as string)
     ).toEqual({});
 });
+
+it("结构标记仍有效但血缘表缺失时补齐表和索引，保留既有会话", () => {
+  ensureMainSchema(db);
+  db.prepare(
+    "INSERT INTO chat_session(id,scope,domain_ref,session_file,create_time,update_time) VALUES('reading','pdf-chat','42','reading.jsonl',1,1)"
+  ).run();
+  db.exec("DROP TABLE entity_lineage");
+  ensureMainSchema(db);
+  expect(db.prepare("SELECT scope,domain_ref FROM chat_session WHERE id='reading'").get()).toEqual({
+    scope: "pdf-chat",
+    domain_ref: "42",
+  });
+  db.prepare(
+    "INSERT INTO entity_lineage(src_kind,src_id,dst_kind,dst_id,relation,create_time) VALUES('pdf','42','chat-session','reading','discussed_in',1)"
+  ).run();
+  expect(() =>
+    db
+      .prepare(
+        "INSERT INTO entity_lineage(src_kind,src_id,dst_kind,dst_id,relation,create_time) VALUES('pdf','42','chat-session','reading','discussed_in',1)"
+      )
+      .run()
+  ).toThrow();
+});

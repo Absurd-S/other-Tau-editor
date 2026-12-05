@@ -1007,6 +1007,9 @@ class DatabaseModule implements Module {
             databaseName: name,
             connectionId,
           });
+          const mergedChats = ChatSessionTable.mergeLegacyReadingScopes(managed);
+          if (mergedChats > 0)
+            log.info(`[database] 归并历史阅读对话至主对话: db=${name}, count=${mergedChats}`);
           bindContentWriteConnection(managed, name);
           this.databases.set(name, managed);
           if (this.replicaHost.configured(name)) ensureMainSchema(managed);

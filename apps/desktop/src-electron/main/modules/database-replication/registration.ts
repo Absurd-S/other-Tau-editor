@@ -182,7 +182,7 @@ export async function requestDesktopReplicaRegistration(input: {
       (policies.chat_session.scope ?? "fact") === "fact" &&
       database
         .prepare(
-          "SELECT 1 FROM chat_session WHERE scope IN ('pdf-chat','audio-note-chat','video-note-chat') LIMIT 1"
+          "SELECT 1 FROM chat_session WHERE scope IN ('pdf-chat','audio-note-chat','video-note-chat','main-chat','vibe-learning-chat','content-chat') LIMIT 1"
         )
         .get()
     )

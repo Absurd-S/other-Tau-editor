@@ -15,6 +15,7 @@ import {
 import Operation from "./operation";
 import pdfIndexDBManager from "../pdf-index-db";
 import ChatSessionTable from "./chat-session";
+import EntityLineageTable from "./entity-lineage";
 import type { SqliteRow } from "../../types/table";
 import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
 import os from "node:os";
@@ -314,6 +315,7 @@ export default class PdfTable {
       removeBookmarks.run(id);
       const result = removePdf.run(id);
       if (result.changes > 0) {
+        EntityLineageTable.removeFromSrc(db, { kind: "pdf", id }, "discussed_in");
         Operation.insertOperation(db, "pdf", "delete", id, Date.now());
       }
       return result.changes;
