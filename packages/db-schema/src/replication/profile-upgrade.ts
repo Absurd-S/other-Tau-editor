@@ -19,6 +19,36 @@ export interface ReplicaUpgradeOrigin {
   readonly event: string;
 }
 
+function compatibleField(
+  previous: ReplicationField,
+  current: ReplicationField | undefined,
+  addedTables: ReadonlySet<string>
+): boolean {
+  if (!current) return false;
+  if (canonicalJson(previous) === canonicalJson(current)) return true;
+  const { jsonReferences: beforeJson, codecReferences: beforeCodecs, ...before } = previous;
+  const { jsonReferences: afterJson, codecReferences: afterCodecs, ...after } = current;
+  if (canonicalJson(before) !== canonicalJson(after)) return false;
+  // 新表只扩展可引用目录，不能改绑旧目标或改变既有引用语义。
+  const oldCodecs = (afterCodecs ?? []).filter(
+    reference => !addedTables.has(reference.targetTable)
+  );
+  if (canonicalJson(beforeCodecs ?? []) !== canonicalJson(oldCodecs)) return false;
+  if ((beforeJson?.length ?? 0) !== (afterJson?.length ?? 0)) return false;
+  return (beforeJson ?? []).every((reference, index) => {
+    const next = afterJson?.[index];
+    if (!next) return false;
+    if (canonicalJson(reference) === canonicalJson(next)) return true;
+    if (!reference.variants || !next.variants) return false;
+    const variants = Object.fromEntries(
+      Object.entries(next.variants).filter(
+        ([key, target]) => !(key === target && addedTables.has(target))
+      )
+    );
+    return canonicalJson(reference) === canonicalJson({ ...next, variants });
+  });
+}
+
 /** 只转换已证明的字段扩展；身份、既有类型或原子组变化必须由拥有者显式迁移。 */
 export function replicaProfileUpgrade(
   previous: ReplicationProfile,
@@ -30,6 +60,12 @@ export function replicaProfileUpgrade(
   ) => FieldValue
 ) {
   const additions = new Map<string, readonly ReplicationField[]>();
+  const oldTables = new Set(previous.tables.map(table => table.name));
+  const addedTables = new Set(
+    next.tables
+      .filter(table => !oldTables.has(table.name) && table.primaryKey.length === 1)
+      .map(table => table.name)
+  );
   const requireMigration = (table: string): never => {
     throw new Error(`REPLICA_PROFILE_MIGRATION_REQUIRED: 既有存储契约变化需要显式迁移: ${table}`);
   };
@@ -50,8 +86,11 @@ export function replicaProfileUpgrade(
     const oldIds = new Set(old.fields.map(field => field.id));
     for (const field of old.fields)
       if (
-        canonicalJson(field) !==
-        canonicalJson(current.fields.find(item => item.id === field.id) ?? null)
+        !compatibleField(
+          field,
+          current.fields.find(item => item.id === field.id),
+          addedTables
+        )
       )
         requireMigration(old.name);
     for (const column of old.columns.filter(

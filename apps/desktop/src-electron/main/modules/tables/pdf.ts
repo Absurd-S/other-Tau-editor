@@ -12,11 +12,17 @@ import {
   EHighlightColor,
   PdfAnnotationType,
   CreatePdfAnnotation,
+  type PdfCreateInput,
+  type PdfImportResult,
+  type PdfMetaPatch,
+  type PdfReadingStatus,
 } from "@/types";
+import { normalizeTags } from "@/utils/tags";
 import Operation from "./operation";
 import pdfIndexDBManager from "../pdf-index-db";
 import ChatSessionTable from "./chat-session";
 import EntityLineageTable from "./entity-lineage";
+import PdfMetaTable from "./pdf-meta";
 import type { SqliteRow } from "../../types/table";
 import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
 import os from "node:os";
@@ -37,7 +43,7 @@ export default class PdfTable {
   static getListenEvents() {
     return {
       "create-pdf": asynchronousDatabaseCommand(
-        async (db: Database.Database, input: Omit<Pdf, "id" | "createTime" | "updateTime">) => {
+        async (db: Database.Database, input: PdfCreateInput) => {
           const pdf = structuredClone(input);
           const filePath = await prepareReplicaFileInput(
             db,
@@ -47,6 +53,19 @@ export default class PdfTable {
             !pdf.isLocal ? pdf.remoteUrl : ""
           );
           return db.transaction(() => this.createPdf(db, { ...pdf, filePath }))();
+        }
+      ),
+      "pdf:import": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: PdfCreateInput) => {
+          const pdf = structuredClone(input);
+          const filePath = await prepareReplicaFileInput(
+            db,
+            "pdfs",
+            pdf.filePath,
+            undefined,
+            !pdf.isLocal ? pdf.remoteUrl : ""
+          );
+          return this.importPdf(db, { ...pdf, filePath });
         }
       ),
       "get-pdf-by-id": this.getPdfById.bind(this),
@@ -114,6 +133,11 @@ export default class PdfTable {
       "update-pdf-bookmark": this.updatePdfBookmark.bind(this),
       "get-pdf-bookmarks": this.getPdfBookmarks.bind(this),
       "delete-pdf-bookmark": this.removePdfBookmark.bind(this),
+      ...PdfMetaTable.getListenEvents(),
+      "pdf:patch-meta": (db: Database.Database, request: { id: number; patch: PdfMetaPatch }) => {
+        PdfMetaTable.patchMeta(db, request);
+        return this.getPdfById(db, request.id);
+      },
     };
   }
 
@@ -130,6 +154,14 @@ export default class PdfTable {
       pageCount: (pdf.page_count as number | null) ?? null,
       lastOpenTime: (pdf.last_open_time as number | null) ?? null,
       lastPage: (pdf.last_page as number | null) ?? null,
+      title: (pdf.title as string | null) ?? null,
+      readingStatus: (pdf.reading_status as Pdf["readingStatus"]) ?? "unread",
+      author: (pdf.author as string | null) ?? null,
+      pubYear: (pdf.pub_year as number | null) ?? null,
+      venue: (pdf.venue as string | null) ?? null,
+      summary: (pdf.summary as string | null) ?? null,
+      doi: (pdf.doi as string | null) ?? null,
+      contentHash: (pdf.content_hash as string | null) ?? null,
     } as Pdf;
   }
 
@@ -158,20 +190,23 @@ export default class PdfTable {
     };
   }
 
-  static createPdf(db: Database.Database, pdf: Omit<Pdf, "id" | "createTime" | "updateTime">): Pdf {
+  static createPdf(db: Database.Database, pdf: PdfCreateInput): Pdf {
     const stmt = db.prepare(`
-      INSERT INTO pdfs 
-      (tags, is_local, category, file_name, file_path, remote_url, create_time, update_time)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO pdfs
+      (tags, is_local, category, file_name, file_path, remote_url, title, author, content_hash, create_time, update_time)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const now = Date.now();
     const res = stmt.run(
-      JSON.stringify(pdf.tags),
+      JSON.stringify(normalizeTags(pdf.tags ?? [], { hierarchical: true })),
       Number(pdf.isLocal),
       pdf.category,
       pdf.fileName,
       pdf.filePath,
       pdf.remoteUrl,
+      pdf.title?.trim() || null,
+      pdf.author?.trim() || null,
+      pdf.contentHash || null,
       now,
       now
     );
@@ -179,6 +214,22 @@ export default class PdfTable {
     Operation.insertOperation(db, "pdf", "insert", res.lastInsertRowid, now);
 
     return this.getPdfById(db, Number(res.lastInsertRowid));
+  }
+
+  static importPdf(db: Database.Database, pdf: PdfCreateInput): PdfImportResult {
+    if (!pdf.contentHash?.trim()) throw new Error("导入 PDF 缺少内容哈希");
+    return db
+      .transaction(() => {
+        const existing = db
+          .prepare("SELECT id FROM pdfs WHERE content_hash = ? ORDER BY id LIMIT 1")
+          .get(pdf.contentHash) as { id: number } | undefined;
+        if (existing) {
+          PdfMetaTable.batchUpdate(db, { ids: [existing.id], addTags: pdf.tags });
+          return { pdf: this.getPdfById(db, existing.id), created: false };
+        }
+        return { pdf: this.createPdf(db, pdf), created: true };
+      })
+      .immediate();
   }
 
   static updatePdf(db: Database.Database, pdf: Pdf): Pdf {
@@ -261,13 +312,20 @@ export default class PdfTable {
     });
   }
 
-  // 阅读状态不是内容修改：不动 update_time（阅读器以 updateTime 作为重载键），也不记 operation
-  static recordOpen(db: Database.Database, id: number): void {
-    db.prepare("UPDATE pdfs SET last_open_time = ? WHERE id = ?").run(Date.now(), id);
+  // 阅读记录不是内容修改：不动 update_time（阅读器以 updateTime 作为重载键），也不记 operation。
+  // 返回推进后的阅读状态，渲染端据此决定是否提示「已标为…」
+  static recordOpen(db: Database.Database, id: number): PdfReadingStatus | null {
+    return db.transaction(() => {
+      db.prepare("UPDATE pdfs SET last_open_time = ? WHERE id = ?").run(Date.now(), id);
+      return PdfMetaTable.advanceOnOpen(db, id);
+    })();
   }
 
-  static recordPage(db: Database.Database, id: number, page: number): void {
-    db.prepare("UPDATE pdfs SET last_page = ? WHERE id = ?").run(page, id);
+  static recordPage(db: Database.Database, id: number, page: number): PdfReadingStatus | null {
+    return db.transaction(() => {
+      db.prepare("UPDATE pdfs SET last_page = ? WHERE id = ?").run(page, id);
+      return PdfMetaTable.advanceOnPage(db, id, page);
+    })();
   }
 
   static saveThumbnail(

@@ -67,6 +67,8 @@ export async function startLocalReplicaRelay(options: LocalRelayOptions) {
       } else response.destroy();
     });
   });
+  // 同进程规划可能占用事件循环，空闲连接由 relay 关闭时统一释放。
+  server.keepAliveTimeout = 0;
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     if (!authorized(request)) {
       response.writeHead(401);

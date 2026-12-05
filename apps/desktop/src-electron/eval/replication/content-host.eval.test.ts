@@ -4,6 +4,13 @@ import "../../../src/test-setup";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 import Database from "better-sqlite3";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import CalendarTable from "../../main/modules/tables/calendar";
+import CalendarEventTable from "../../main/modules/tables/calendar-event";
+import CalendarEventNoteLinkTable from "../../main/modules/tables/calendar-event-note-link";
+import { calendarRecordProjection } from "@tau/database-replication/main/calendar-record-projection";
+import { withReplicaInstallScope } from "@tau/database-replication/install-scope";
+
 import * as Y from "yjs";
 import { createInitialNodeDocument, NodeTree, readNodeDocument } from "@tau/collaboration";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
@@ -51,12 +58,30 @@ async function peer(
   checkpoint?: ReplicaCheckpoint,
   control = { fail: false },
   filename = ":memory:",
-  fullReplay = false
+  fullReplay = false,
+  calendar = false
 ) {
   const db = new Database(filename);
   ensureMainSchema(db);
   validateNoteConnection(db, Boolean(checkpoint));
   const policies = noteValidationPolicies(readReplicationCatalog(db));
+  if (calendar) {
+    const audit = auditMainReplicationCatalog(readReplicationCatalog(db));
+    for (const name of [
+      "calendar_group",
+      "calendar",
+      "calendar_event_records",
+      "calendar_event_recurrence",
+      "calendar_event_exception",
+      "calendar_event_note_link",
+      "calendar_event",
+      "calendar_event_origins",
+      "todo_calendar_mapping",
+    ])
+      policies[name] = audit.policies[name];
+    policies.pomodoro_calendar_mapping = { scope: "projection" };
+  }
+
   const store = await ReplicaStore.open(
     new ReplicaDriver({}, db),
     { source: "body-host", epoch: "epoch", actor },
@@ -812,3 +837,108 @@ it.runIf(process.env.TAU_REPLICA_OWNERS_STRESS === "1")(
   },
   300000
 );
+
+it("重复日程与关联正文跨端收发，投影重建不删除规则，真正删除才释放关联", async () => {
+  const left = await peer("calendar-left", undefined, undefined, undefined, false, true);
+  await create(left, "calendar-linked-body", "关联笔记");
+  const leftDb = managedReplicaDatabase(left);
+  const calendar = CalendarTable.createCalendar(leftDb, {
+    title: "同步日历",
+    color: "blue",
+    descriptionContentId: 0,
+    archived: false,
+    pinned: false,
+    visible: true,
+    orderIndex: 0,
+  });
+  const start = new Date(2026, 5, 1).getTime();
+  const event = CalendarEventTable.createEvent(leftDb, {
+    calendarId: calendar.id,
+    title: "每日日程",
+    detailContentId: 0,
+    startDate: start,
+    endDate: null,
+    startTime: null,
+    endTime: null,
+    allDay: true,
+    color: null,
+    recurrence: { type: "daily", interval: 1 },
+  });
+  CalendarEventNoteLinkTable.attachExisting(leftDb, {
+    eventId: event.id,
+    contentId: id(left, "calendar-linked-body"),
+  });
+  CalendarEventTable.deleteRecurringEvent(leftDb, {
+    masterId: event.id,
+    occurrenceDate: start + 86400000,
+    scope: "this",
+  });
+  leftDb
+    .prepare(
+      "INSERT INTO reminder_delivery(reminder_key,owner_type,owner_id,status,fired_at,update_time) VALUES('local-reminder','event',?,'snoozed',1,1)"
+    )
+    .run(event.id);
+  const right = await peer("calendar-right", left.checkpoint(), undefined, undefined, false, true);
+  await deliver(left, right);
+  const rightDb = managedReplicaDatabase(right);
+  const receivedId = Number(
+    rightDb.prepare("SELECT id FROM calendar_event WHERE title='每日日程'").pluck().get()
+  );
+  expect(
+    CalendarEventNoteLinkTable.list(rightDb, { eventId: receivedId }).map(link => link.contentId)
+  ).toEqual([id(right, "calendar-linked-body")]);
+  read(right, "calendar-linked-body", 2n);
+  expect(rightDb.prepare("SELECT reminder_key FROM reminder_delivery").all()).toEqual([]);
+  expect(
+    rightDb.prepare("SELECT occurrence_date,is_deleted FROM calendar_event_exception").all()
+  ).toEqual([{ occurrence_date: start + 86400000, is_deleted: 1 }]);
+
+  const before = right.frames();
+  right.write(db =>
+    withReplicaInstallScope(
+      db,
+      () => db.prepare("DELETE FROM calendar_event WHERE id=?").run(receivedId),
+      { required: true }
+    )
+  );
+  expect(rightDb.prepare("SELECT type,interval FROM calendar_event_recurrence").all()).toEqual([
+    { type: "daily", interval: 1 },
+  ]);
+  right.write(() => calendarRecordProjection(right.driver.db, right.profile).apply(undefined));
+  expect(CalendarEventTable.getEventById(rightDb, receivedId).title).toBe("每日日程");
+  expect(right.frames()).toEqual(before);
+  read(right, "calendar-linked-body", 2n);
+
+  CalendarEventTable.updateEvent(leftDb, {
+    ...CalendarEventTable.getEventById(leftDb, event.id),
+    title: "离线改名",
+    changedFields: ["title"],
+  });
+  CalendarEventTable.updateEvent(rightDb, {
+    ...CalendarEventTable.getEventById(rightDb, receivedId),
+    recurrence: { type: "daily", interval: 2 },
+    changedFields: [],
+  });
+  await deliver(left, right);
+  await deliver(right, left);
+  for (const [store, db, eventId] of [
+    [left, leftDb, event.id],
+    [right, rightDb, receivedId],
+  ] as const) {
+    const current = CalendarEventTable.getEventById(db, eventId);
+    expect(current.title).toBe("离线改名");
+    expect(current.recurrence).toMatchObject({ type: "daily", interval: 2 });
+    read(store, "calendar-linked-body", 2n);
+  }
+  CalendarEventTable.deleteEvent(rightDb, receivedId);
+  await deliver(right, left);
+  for (const [store, db] of [
+    [left, leftDb],
+    [right, rightDb],
+  ] as const) {
+    expect(db.prepare("SELECT id FROM calendar_event_note_link").all()).toEqual([]);
+    expect(db.prepare("SELECT event_id FROM calendar_event_recurrence").all()).toEqual([]);
+    expect(db.prepare("SELECT event_id FROM calendar_event_exception").all()).toEqual([]);
+    read(store, "calendar-linked-body", 1n);
+  }
+});

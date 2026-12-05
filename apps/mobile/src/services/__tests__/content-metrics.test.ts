@@ -398,7 +398,12 @@ it("空待办备注不创建正文", async () => {
 });
 
 it("日程新建与修改的备注也在提交边界重算", async () => {
-  const { calendarEventCreate, calendarEventUpdate } = await import("../tauri");
+  const { calendarEventCreate, calendarEventUpdate, calendarUpdateRecurringEvent } =
+    await import("../tauri");
+  setActiveDatabase("calendar.db");
+  invoke.mockImplementation(async command =>
+    command === "database_generation" ? "calendar-generation" : { id: 1 }
+  );
   const payload = {
     calendarId: 1,
     title: "日程",
@@ -409,10 +414,31 @@ it("日程新建与修改的备注也在提交边界重算", async () => {
   };
   await calendarEventCreate(payload);
   await calendarEventUpdate({ ...payload, id: 1 });
-  for (const [, args] of vi.mocked(invoke).mock.calls as unknown as [
+  await calendarUpdateRecurringEvent({
+    masterId: 1,
+    occurrenceDate: 1,
+    scope: "this",
+    event: { ...payload, id: 1 },
+  });
+
+  const writes = vi
+    .mocked(invoke)
+    .mock.calls.filter(([command]) => command !== "database_generation");
+  for (const [, args] of writes as unknown as [
     string,
-    { payload: { detailContentCount: number } },
+    {
+      payload: {
+        detailContentCount?: number;
+        event?: { detailContentCount?: number; resourceScope?: unknown };
+      };
+    },
   ][]) {
-    expect(args.payload.detailContentCount).toBe(2);
+    const event = args.payload.event ?? args.payload;
+    expect(event.detailContentCount).toBe(2);
+    if (args.payload.event)
+      expect(args.payload.event.resourceScope).toEqual({
+        expectedDatabaseName: "calendar.db",
+        expectedGeneration: "calendar-generation",
+      });
   }
 });

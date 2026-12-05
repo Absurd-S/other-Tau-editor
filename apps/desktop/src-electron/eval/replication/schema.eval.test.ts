@@ -13,7 +13,7 @@ import {
   type ReplicaCheckpoint,
   type TablePolicy,
 } from "@tau/db-schema/replication";
-import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { standardReplicaCodecs, jsonValueReplicaCodec } from "@tau/collaboration/replication";
 import { prepareReplicaProfileUpgrade } from "@tau/database-replication/profile-upgrade";
 import {
   encodeReplicaSchemaHistory,
@@ -631,5 +631,107 @@ it("历史规则见证可独立往返，私有本机声明不发布且损坏或�
     ).rejects.toThrow("REPLICA_SCHEMA_HISTORY_INVALID");
   } finally {
     db.close();
+  }
+});
+
+it("已确认规则路径可扩展新表引用目录，旧目标改绑和引用要求变化仍拒绝迁移", async () => {
+  const db = new Database(":memory:");
+  db.exec(
+    `CREATE TABLE owners(id INTEGER PRIMARY KEY AUTOINCREMENT);CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,subject TEXT,payload TEXT);INSERT INTO owners VALUES(1);INSERT INTO records VALUES(1,'{"table":"owners","target":1}','{}')`
+  );
+  const policies: Record<string, TablePolicy> = {
+    records: {
+      codecs: { payload: "json-value@1" },
+      codecReferences: {
+        payload: [{ targetCatalog: "single-key-facts", targetTable: "owners", required: false }],
+      },
+      jsonReferences: {
+        subject: [
+          {
+            path: ["target"],
+            targetTable: "owners",
+            required: false,
+            discriminator: "table",
+            targetCatalog: "single-key-facts",
+          },
+        ],
+      },
+    },
+  };
+  const codecs = {
+    ...standardReplicaCodecs,
+    "json-value@1": { ...jsonValueReplicaCodec(), references: () => [] },
+  };
+  const driver = new ReplicaDriver({}, db);
+  const old = await ReplicaStore.open(
+    driver,
+    { source: "known-catalog-upgrade", epoch: "epoch", actor: "a" },
+    policies,
+    undefined,
+    undefined,
+    codecs
+  );
+  old.write(database =>
+    database.exec(`UPDATE records SET subject='{"table":"owners","target":1,"label":"offline"}'`)
+  );
+  const profile = old.profile,
+    events = db.prepare("SELECT * FROM replica_events ORDER BY id").all();
+  const queue = db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all();
+  old.close({ keepDatabase: true });
+  db.exec("CREATE TABLE future_feature(id INTEGER PRIMARY KEY AUTOINCREMENT,payload TEXT)");
+  let upgraded: ReplicaStore | undefined;
+  try {
+    upgraded = await ReplicaStore.open(
+      driver,
+      { source: "known-catalog-upgrade", epoch: "epoch", actor: "a" },
+      policies,
+      undefined,
+      undefined,
+      codecs,
+      { previousProfiles: [profile], initialization: "resume" }
+    );
+    expect(db.prepare("SELECT subject,payload FROM records").get()).toEqual({
+      subject: '{"table":"owners","target":1,"label":"offline"}',
+      payload: "{}",
+    });
+    expect(db.prepare("SELECT * FROM replica_events ORDER BY id").all()).toEqual(events);
+    expect(db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all()).toEqual(queue);
+    const next = upgraded.profile;
+    for (const change of [
+      {
+        jsonReferences: {
+          subject: [
+            {
+              path: ["target"],
+              targetTable: "future_feature",
+              required: false,
+              discriminator: "table",
+              variants: { owners: "future_feature" },
+            },
+          ],
+        },
+      },
+      {
+        codecReferences: {
+          payload: [
+            { targetTable: "owners", required: true },
+            { targetTable: "future_feature", required: false },
+          ],
+        },
+      },
+    ]) {
+      const incompatible = await compileReplicationProfile(
+        readReplicationCatalog(db),
+        { records: { ...policies.records, ...change } },
+        digest
+      );
+      expect(() => prepareReplicaProfileUpgrade(driver, profile, incompatible, codecs)).toThrow(
+        "REPLICA_PROFILE_MIGRATION_REQUIRED"
+      );
+    }
+    expect(next.hash).not.toBe(profile.hash);
+  } finally {
+    if (upgraded) upgraded.close();
+    else if (db.open) db.close();
   }
 });

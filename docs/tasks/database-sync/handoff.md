@@ -20,14 +20,14 @@
 
 ## 当前边界与架构
 
-当前 schema 为 **37，146 表／150 索引**；146 表已分类，未分类／missing 为 0，仍有 **91 条 pending**，普通全库启用门禁关闭。这是待接管语义／生命周期的盘点，不是完成百分比。
+当前 schema 为 **48，153 表／164 索引**；153 表已分类，未分类／missing 为 0，原91项已有87项关闭，仍有 **4项真实旧材料 pending**，普通全库启用门禁关闭。这是待接管语义／生命周期的盘点，不是完成百分比。
 
 - `packages/database-replication`：两端共用的捕获规范化、身份／版本、队列、合并、约束、发布组、检查点及自动传输引擎。Node 与 WASM 使用注入的 SQLite 端口。
 - `packages/db-schema/schema/main/*.replication.ts`：与 SQL 相邻的存储声明，构建自动收集。普通列和真实外键复用通用规则；JSON／多态引用、协同值、派生状态与执行权需要明确语义。
 - `packages/database-replication/src/main/`：宿主显式装配的主库类型能力。正文发布策略现位于 `content-publication.ts`，桌面只绑定已有原生检查点读取器，移动工作线程选择 content 投影时装配同一策略。
 - `apps/mobile/src/services/content-history-preparation.ts`：缓存前缀证明、原生归档和历史资源准备的共同编排。Tauri 包装与浏览器验证复用同一流程，不复制业务同步逻辑。
 - `apps/mobile/src-tauri/src/database/capture.rs`：真实事务捕获及配置／代次核验。配置必须覆盖所读取的本机依赖；旧队列不能通过扩大表清单被隐式接管。
-- 桌面 `DesktopReplicaHost`、移动 `MobileReplicaHost` 已有宿主能力；完整普通启用／登记／配对仍未完成，移动原生 configure 目前仍受测试入口限制。不要把显式验证装配当成正式产品已可用。
+- 两端普通登记／恢复／配对／启停及捕获已接通，专用iPhone、模拟器和双桌面有定向证据；完整真实旧库正向混合与未测平台仍保持缺口。固定master b0bb326db已进入当前合并检查点；下一项为已启用复制的活跃PDF阅读状态回填升级，再刷新当前生产交付，详见执行台账。
 
 已在本地合并过固定 master `09eff603`，合并记录为 `9fa66fc`，合并前检查点为 `db0f513c`。这些是已核验的历史基线，不代表现在远端 master 的最新状态；换机先看实际 Git 图，保全工作再决定下一次整合。
 

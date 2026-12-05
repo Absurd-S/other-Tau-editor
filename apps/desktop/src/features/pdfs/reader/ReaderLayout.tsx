@@ -63,7 +63,7 @@ import { useCurrentDockTarget } from "@/services/active-dock-target";
 import { convertMaterialToCard } from "@/services/material-to-card";
 import type { Pdf, PdfAnnotation, PdfSearchResult } from "@/types";
 import type { PdfCitationTarget } from "@/utils/pdfCitation";
-import { pdfFileTitle, pdfText, pdfValue, usePdfI18n } from "../i18n";
+import { pdfDisplayTitle, pdfText, pdfValue, usePdfI18n } from "../i18n";
 import { invalidatePdfRelated, usePdfRelatedActions, usePdfRelatedItems } from "./pdfRelated";
 import {
   COLOR_SPECS,
@@ -218,7 +218,7 @@ export function ReaderLayout({
   const { commands: files } = useDatabaseCommands(captureCommands, mainDbName);
   const bookmarkStore = useReaderBookmarks(pdf.id);
   const sourceFingerprint = usePdfSourceFingerprint(fileBytes);
-  const pdfTitle = pdfFileTitle(pdf.fileName);
+  const pdfTitle = pdfDisplayTitle(pdf);
   const { related } = usePdfRelatedItems(pdf.id);
   const relatedActions = usePdfRelatedActions(pdf.id, pdfTitle);
   const dockTarget = useCurrentDockTarget();

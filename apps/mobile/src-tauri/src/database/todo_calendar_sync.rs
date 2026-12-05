@@ -912,6 +912,7 @@ mod tests {
         connection
             .execute_batch(
                 "
+            CREATE TABLE contents (id INTEGER PRIMARY KEY);
             CREATE TABLE calendar_group (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, is_system INTEGER,
                 order_index INTEGER, create_time INTEGER, update_time INTEGER,
@@ -923,6 +924,7 @@ mod tests {
                 visible INTEGER, order_index INTEGER, group_id INTEGER,
                 create_time INTEGER, update_time INTEGER, system_key TEXT
             );
+            CREATE TABLE calendar_event_records (id INTEGER PRIMARY KEY);
             CREATE TABLE calendar_event (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, create_time INTEGER, update_time INTEGER,
                 calendar_id INTEGER NOT NULL, title TEXT NOT NULL,

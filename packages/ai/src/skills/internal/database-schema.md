@@ -602,21 +602,31 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 `page_count` 由当前设备读取实际原件后派生，留作本机可重建值，不随用户事实复制；旧值仍保存在原行恢复材料中。
 
-| 字段             | SQLite 定义                         |
-| ---------------- | ----------------------------------- |
-| `id`             | `INTEGER PRIMARY KEY AUTOINCREMENT` |
-| `create_time`    | `INTEGER NOT NULL`                  |
-| `update_time`    | `INTEGER NOT NULL`                  |
-| `tags`           | `TEXT`                              |
-| `content`        | `TEXT`                              |
-| `is_local`       | `INTEGER NOT NULL`                  |
-| `category`       | `TEXT DEFAULT 'default'`            |
-| `file_name`      | `TEXT`                              |
-| `file_path`      | `TEXT`                              |
-| `remote_url`     | `TEXT`                              |
-| `page_count`     | `INTEGER`                           |
-| `last_open_time` | `INTEGER`                           |
-| `last_page`      | `INTEGER`                           |
+| 字段             | SQLite 定义                                                                                      |
+| ---------------- | ------------------------------------------------------------------------------------------------ |
+| `id`             | `INTEGER PRIMARY KEY AUTOINCREMENT`                                                              |
+| `create_time`    | `INTEGER NOT NULL`                                                                               |
+| `update_time`    | `INTEGER NOT NULL`                                                                               |
+| `tags`           | `TEXT`                                                                                           |
+| `content`        | `TEXT`                                                                                           |
+| `is_local`       | `INTEGER NOT NULL`                                                                               |
+| `category`       | `TEXT DEFAULT 'default'`                                                                         |
+| `file_name`      | `TEXT`                                                                                           |
+| `file_path`      | `TEXT`                                                                                           |
+| `remote_url`     | `TEXT`                                                                                           |
+| `page_count`     | `INTEGER`                                                                                        |
+| `last_open_time` | `INTEGER`                                                                                        |
+| `last_page`      | `INTEGER`                                                                                        |
+| `title`          | `TEXT`                                                                                           |
+| `reading_status` | `TEXT NOT NULL DEFAULT 'unread' CHECK(reading_status IN ('unread','reading','done','archived'))` |
+| `author`         | `TEXT`                                                                                           |
+| `pub_year`       | `INTEGER`                                                                                        |
+| `venue`          | `TEXT`                                                                                           |
+| `summary`        | `TEXT`                                                                                           |
+| `doi`            | `TEXT`                                                                                           |
+| `content_hash`   | `TEXT`                                                                                           |
+
+`tags` 是 JSON 字符串数组，`a/b` 表示层级标签。`title` 为空时界面显示去掉 `.pdf` 的 `file_name`。`reading_status`：`unread` 待读、`reading` 在读、`done` 已读、`archived` 归档。`doi` 存 DOI 或 `arXiv:` 编号；`content_hash` 是本地文件的 SHA-256，导入时用于去重。
 
 ### `pdf_annotations`
 
@@ -1291,6 +1301,88 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `location`          | `TEXT`                              |
 
 独立定时日程的 UTC 毫秒与原始 IANA 时区按起止分别保存。历史行为空，按原日期和分钟读取；全天日程按日期读取。`location` 是用户填写的地点文字（也可能是会议链接），没有填为空。
+
+### `calendar_event_recurrence`
+
+| 字段              | SQLite 定义                         |
+| ----------------- | ----------------------------------- |
+| `id`              | `INTEGER PRIMARY KEY AUTOINCREMENT` |
+| `event_id`        | `INTEGER NOT NULL UNIQUE`           |
+| `type`            | `TEXT NOT NULL`                     |
+| `interval`        | `INTEGER NOT NULL DEFAULT 1`        |
+| `weekdays`        | `TEXT`                              |
+| `month_day`       | `INTEGER`                           |
+| `month_nth`       | `INTEGER`                           |
+| `month_weekday`   | `INTEGER`                           |
+| `year_month`      | `INTEGER`                           |
+| `year_day`        | `INTEGER`                           |
+| `end_date`        | `INTEGER`                           |
+| `max_occurrences` | `INTEGER`                           |
+| `create_time`     | `INTEGER NOT NULL`                  |
+| `update_time`     | `INTEGER NOT NULL`                  |
+
+日程原生重复规则。`type` 取 `'daily' | 'weekdays' | 'weekly' | 'monthly' | 'yearly'`；`weekdays` 为 JSON 星期数组（0=周日..6=周六）；`month_nth`（1..4 或 -1）与 `month_weekday`（0..6）配合表达「每月第 N 个 / 最后一个周几」。
+
+### `calendar_event_exception`
+
+| 字段                | SQLite 定义                         |
+| ------------------- | ----------------------------------- |
+| `id`                | `INTEGER PRIMARY KEY AUTOINCREMENT` |
+| `event_id`          | `INTEGER NOT NULL`                  |
+| `occurrence_date`   | `INTEGER NOT NULL`                  |
+| `is_deleted`        | `INTEGER NOT NULL DEFAULT 0`        |
+| `override_event_id` | `INTEGER`                           |
+| `create_time`       | `INTEGER NOT NULL`                  |
+| `update_time`       | `INTEGER NOT NULL`                  |
+
+重复日程单次例外：`(event_id, occurrence_date)` 唯一；单次删除设 `is_deleted = 1`，单次编辑拆出独立 `calendar_event` 行并由 `override_event_id` 关联。
+
+### `calendar_event_note_link`
+
+| 字段          | SQLite 定义                         |
+| ------------- | ----------------------------------- |
+| `id`          | `INTEGER PRIMARY KEY AUTOINCREMENT` |
+| `event_id`    | `INTEGER NOT NULL`                  |
+| `content_id`  | `INTEGER NOT NULL`                  |
+| `title`       | `TEXT`                              |
+| `type`        | `TEXT`                              |
+| `sort_index`  | `INTEGER NOT NULL DEFAULT 0`        |
+| `create_time` | `INTEGER NOT NULL`                  |
+| `update_time` | `INTEGER NOT NULL`                  |
+
+日程关联的多篇笔记正文（对称 `todo_note_link`）。
+
+### `reminder_delivery`
+
+| 字段              | SQLite 定义                         |
+| ----------------- | ----------------------------------- |
+| `id`              | `INTEGER PRIMARY KEY AUTOINCREMENT` |
+| `reminder_key`    | `TEXT NOT NULL UNIQUE`              |
+| `owner_type`      | `TEXT NOT NULL`                     |
+| `owner_id`        | `INTEGER NOT NULL`                  |
+| `occurrence_date` | `INTEGER`                           |
+| `status`          | `TEXT NOT NULL`                     |
+| `snooze_until`    | `INTEGER`                           |
+| `fired_at`        | `INTEGER NOT NULL`                  |
+| `update_time`     | `INTEGER NOT NULL`                  |
+
+桌面端提醒投递与推迟（Snooze）持久化回执表，重启后避免重复触发已投递提醒。
+
+### `document_reminder_delivery`
+
+| 字段              | SQLite 定义                         |
+| ----------------- | ----------------------------------- |
+| `id`              | `INTEGER PRIMARY KEY AUTOINCREMENT` |
+| `reminder_key`    | `TEXT NOT NULL UNIQUE`              |
+| `owner_type`      | `TEXT NOT NULL`                     |
+| `owner_id`        | `INTEGER NOT NULL`                  |
+| `occurrence_date` | `INTEGER`                           |
+| `status`          | `TEXT NOT NULL`                     |
+| `snooze_until`    | `INTEGER`                           |
+| `fired_at`        | `INTEGER NOT NULL`                  |
+| `update_time`     | `INTEGER NOT NULL`                  |
+
+桌面端提醒投递与推迟（Snooze）文档待办持久化回执表，重启后避免重复触发已投递提醒。
 
 ### `weread_notebook`
 

@@ -1,7 +1,23 @@
 import Database from "better-sqlite3";
 import { asynchronousDatabaseCommand } from "../database-command";
-import { CalendarEvent, CreateCalendarEvent, UpdateCalendarEvent } from "@/types/calendar";
+import { prepareReplicaContentInput } from "../content-runtime/resource-input";
+import {
+  CalendarEvent,
+  CreateCalendarEvent,
+  DeleteRecurringCalendarEventPayload,
+  UpdateCalendarEvent,
+  UpdateRecurringCalendarEventPayload,
+} from "@/types/calendar";
 import type { CreateTodoSchedule } from "@/types/calendar";
+import {
+  annotateOverrideEvents,
+  applyRecurringDelete,
+  applyRecurringUpdate,
+  expandRecurringCalendarEvents,
+  getRecurrenceByEventId,
+  getVirtualCalendarEvent,
+  upsertEventRecurrence,
+} from "./calendar-event-recurrence";
 import { ProjectColorName } from "@/constants/project-colors";
 import Operation from "./operation";
 import ContentTable from "./content";
@@ -23,6 +39,23 @@ import {
 import { localPomodoroCalendarPlan } from "@tau/database-replication/main/pomodoro-calendar-plan";
 
 export default class CalendarEventTable {
+  private static async prepareDetailInput<T extends Omit<UpdateCalendarEvent, "id">>(
+    db: Database.Database,
+    input: T,
+    field: "detailContent" | "detailContentPatch"
+  ): Promise<T> {
+    if (input[field] === undefined) return input;
+    const prepared = await prepareReplicaContentInput(db, {
+      content: input[field],
+      contracts:
+        input.contracts ??
+        (input.detailContentId
+          ? ContentTable.getContentById(db, input.detailContentId)?.contracts
+          : undefined),
+    });
+    return { ...input, [field]: prepared.content, contracts: prepared.contracts };
+  }
+
   static listEventIds(
     db: Database.Database,
     query: {
@@ -51,9 +84,22 @@ export default class CalendarEventTable {
         this.createEvent(db, input),
       "calendar-event:create-for-todo": this.createEventForTodo.bind(this),
       "calendar-event:get-todo-schedules": this.getTodoSchedules.bind(this),
-      "calendar-event:update": (db: Database.Database, input: UpdateCalendarEvent) =>
-        this.updateEvent(db, input),
+      "calendar-event:update": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: UpdateCalendarEvent) =>
+          this.updateEvent(db, await this.prepareDetailInput(db, input, "detailContentPatch"))
+      ),
+      "calendar-event:update-recurring": asynchronousDatabaseCommand(
+        async (db: Database.Database, input: UpdateRecurringCalendarEventPayload) =>
+          this.updateRecurringEvent(db, {
+            ...input,
+            event: await this.prepareDetailInput(db, input.event, "detailContent"),
+          })
+      ),
       "calendar-event:delete": this.deleteEvent.bind(this),
+      "calendar-event:delete-recurring": (
+        db: Database.Database,
+        input: DeleteRecurringCalendarEventPayload
+      ) => this.deleteRecurringEvent(db, input),
       "calendar-event:get-by-id": this.getEventById.bind(this),
       "calendar-event:get-by-calendar-id": this.getEventsByCalendarId.bind(this),
       "calendar-event:count-by-calendar-ids": this.countCalendarEvents.bind(this),
@@ -182,8 +228,10 @@ export default class CalendarEventTable {
 
     if (activity === "user")
       Operation.insertOperation(db, "calendar_event", "insert", res.lastInsertRowid, now);
+    const createdId = Number(res.lastInsertRowid);
+    if (data.recurrence) upsertEventRecurrence(db, createdId, data.recurrence);
 
-    return this.getEventById(db, Number(res.lastInsertRowid));
+    return this.getEventById(db, createdId);
   }
 
   /** 默认用户日历：首个非系统分组、未归档的日历（与日程页补记同口径） */
@@ -351,9 +399,20 @@ export default class CalendarEventTable {
     const keepWall =
       !changedTime ||
       (zoned[0] != null && previous.start_utc_ms === zoned[0] && previous.end_utc_ms === zoned[1]);
+    const detailContentId =
+      data.detailContentPatch === undefined
+        ? data.detailContentId || 0
+        : ContentTable.createContent(db, {
+            content: structuredClone(data.detailContentPatch),
+            contracts:
+              data.contracts ??
+              (previous.detail_content_id
+                ? ContentTable.getContentById(db, Number(previous.detail_content_id))?.contracts
+                : undefined),
+          });
     const stmt = db.prepare(`
       UPDATE calendar_event SET
-        update_time = ?,
+        update_time = MAX(update_time + 1, ?),
         calendar_id = ?,
         title = ?,
         detail_content_id = ?,
@@ -370,7 +429,7 @@ export default class CalendarEventTable {
       now,
       data.calendarId,
       data.title,
-      data.detailContentId || 0,
+      detailContentId,
       keepWall ? previous.start_date : data.startDate,
       keepWall ? previous.end_date : (data.endDate ?? null),
       keepWall ? previous.start_time : (data.startTime ?? null),
@@ -384,10 +443,36 @@ export default class CalendarEventTable {
       data.id
     );
 
+    if (previous.detail_content_id && previous.detail_content_id !== detailContentId) {
+      ContentTable.deleteContent(db, Number(previous.detail_content_id));
+    }
     if (activity === "user")
       Operation.insertOperation(db, "calendar_event", "update", data.id, now);
+    if (data.recurrence !== undefined) upsertEventRecurrence(db, data.id, data.recurrence);
 
     return this.getEventById(db, data.id);
+  }
+
+  static updateRecurringEvent(
+    db: Database.Database,
+    payload: UpdateRecurringCalendarEventPayload
+  ): CalendarEvent {
+    return applyRecurringUpdate(db, payload, {
+      getEventById: (d, id) => this.getEventById(d, id),
+      createEvent: (d, data) => this.createEvent(d, data),
+      updateEvent: (d, data) => this.updateEvent(d, data),
+      deleteEvent: (d, id) => this.deleteEvent(d, id),
+    });
+  }
+
+  static deleteRecurringEvent(
+    db: Database.Database,
+    payload: DeleteRecurringCalendarEventPayload
+  ): number {
+    return applyRecurringDelete(db, payload, {
+      getEventById: (d, id) => this.getEventById(d, id),
+      deleteEvent: (d, id) => this.deleteEvent(d, id),
+    });
   }
 
   static deleteEvent(db: Database.Database, id: number): number {
@@ -395,6 +480,14 @@ export default class CalendarEventTable {
   }
 
   private static deleteEventInTransaction(db: Database.Database, id: number): number {
+    if (id <= 0) throw new Error("CALENDAR_RECURRENCE_SCOPE_REQUIRED: 删除重复实例时请选择作用域");
+    const overrides = db
+      .prepare(
+        "SELECT override_event_id AS id FROM calendar_event_exception WHERE event_id=? AND override_event_id IS NOT NULL"
+      )
+      .all(id) as Array<{ id: number }>;
+    for (const override of overrides) this.deleteEvent(db, override.id);
+    // 删除关联的详情内容与多笔记引用（维护 contents.ref_count）
     const event = this.getEventById(db, id);
     const owners = db
       .prepare(
@@ -419,6 +512,15 @@ export default class CalendarEventTable {
     if (event && event.detailContentId) {
       ContentTable.deleteContent(db, event.detailContentId);
     }
+    const noteLinks = db
+      .prepare("SELECT content_id FROM calendar_event_note_link WHERE event_id = ?")
+      .all(id) as Array<{ content_id: number }>;
+    if (noteLinks.length > 0) {
+      db.prepare("DELETE FROM calendar_event_note_link WHERE event_id = ?").run(id);
+      for (const link of noteLinks) {
+        if (link.content_id) ContentTable.releaseDeferred(db, link.content_id);
+      }
+    }
     db.prepare("DELETE FROM doc_task_calendar_link WHERE calendar_event_id=?").run(id);
     db.prepare("DELETE FROM todo_schedule_occurrence WHERE calendar_event_id=?").run(id);
 
@@ -434,6 +536,7 @@ export default class CalendarEventTable {
   }
 
   static getEventById(db: Database.Database, id: number): CalendarEvent {
+    if (id < 0) return getVirtualCalendarEvent(db, id, masterId => this.getEventById(db, masterId));
     const stmt = db.prepare("SELECT * FROM calendar_event WHERE id = ?");
     const row = (stmt.get(id) ??
       db
@@ -443,7 +546,15 @@ export default class CalendarEventTable {
     if (!row) {
       throw new Error(`CalendarEvent with id ${id} not found`);
     }
-    return this.parseCalendarEvent(row);
+    const event = this.parseCalendarEvent(row);
+    const recurrence = getRecurrenceByEventId(db, event.id);
+    if (recurrence) {
+      event.recurrence = recurrence;
+      event.recurringMasterId = event.id;
+      event.occurrenceDate = event.startDate;
+    }
+    annotateOverrideEvents(db, [event]);
+    return event;
   }
 
   static getEventsByCalendarId(db: Database.Database, calendarId: number): CalendarEvent[] {
@@ -507,6 +618,7 @@ export default class CalendarEventTable {
       WHERE (
         COALESCE(e.start_utc_ms,e.start_date) < ? AND COALESCE(e.end_utc_ms,e.start_utc_ms,e.end_date,e.start_date) >= ?
       )
+      AND NOT EXISTS (SELECT 1 FROM calendar_event_recurrence r WHERE r.event_id = e.id)
     `;
     const params: number[] = [new Date(endDate).setHours(24, 0, 0, 0), startDate];
 
@@ -533,6 +645,17 @@ export default class CalendarEventTable {
     const stmt = db.prepare(query);
     const rows = stmt.all(...params) as SqliteRow[];
     const events = rows.map(row => this.parseCalendarEvent(row));
+    annotateOverrideEvents(db, events);
+
+    // 虚拟展开原生重复日程
+    const recurringEvents = expandRecurringCalendarEvents(
+      db,
+      startDate,
+      endDate,
+      calendarIds,
+      row => this.parseCalendarEvent(row)
+    );
+    events.push(...recurringEvents);
 
     // 动态生成周期任务的日历事件
     try {

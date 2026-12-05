@@ -349,6 +349,7 @@ export default {
       ],
       codecs: { tags: "set@1" },
       triggerRoles: {
+        trg_todo_reminder_delivery_cleanup: "projection",
         dc_todo_item_delete: "notification",
         dc_todo_item_insert: "notification",
         dc_todo_item_meta_update: "notification",

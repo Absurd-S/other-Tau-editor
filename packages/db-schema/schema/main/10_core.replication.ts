@@ -321,6 +321,7 @@ export default {
         dc_task_contents_delete: "notification",
         dc_task_content_identity: "notification",
         trg_entity_identity_contents_delete: "projection",
+        trg_document_reminder_delivery_cleanup: "projection",
       },
     },
   },

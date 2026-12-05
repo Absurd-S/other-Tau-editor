@@ -17,6 +17,7 @@ import {
   decodeJsonReferences,
   decodeCodecSqlReferences,
   encodeJsonReferences,
+  normalizeJsonSql,
   withCodecValueReferences,
 } from "@tau/db-schema/replication";
 import type {
@@ -407,6 +408,23 @@ export class PhysicalRows {
           decodeJsonReferences(value, field.jsonReferences ?? [], resolveJsonReference)
         );
       if (codec?.projectSql) sql = codec.projectSql(sql);
+      // 等价 JSON 保留原 SQL 文本，升级不因键序变化改写已存在的事实。
+      if (field.jsonReferences && existing) {
+        const original = this.localDatabase
+          .prepare(
+            `SELECT ${field.columns.map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+          )
+          .raw()
+          .safeIntegers(true)
+          .get(...existing.local.map(bindValue)) as NativeScalar[] | undefined;
+        if (original) {
+          const before = original.map(sqlValue);
+          if (
+            canonicalJson(before.map(normalizeJsonSql)) === canonicalJson(sql.map(normalizeJsonSql))
+          )
+            sql = before;
+        }
+      }
       const result = sql[index];
       if (!result) throw new Error("复制列值数量不匹配");
       const fields = this.decodedFields.get(row) ?? new Map<string, readonly SqlValue[]>();

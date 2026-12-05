@@ -1,6 +1,70 @@
 import type { MainReplicationDeclarations } from "../../main-replication";
 
 export default {
+  calendar_event_recurrence: {
+    policy: {
+      identity: "keyed",
+      identityKey: ["event_id"],
+      references: [
+        { columns: ["event_id"], targetTable: "calendar_event_records", targetColumns: ["id"] },
+      ],
+      atomicGroups: [
+        [
+          "type",
+          "interval",
+          "weekdays",
+          "month_day",
+          "month_nth",
+          "month_weekday",
+          "year_month",
+          "year_day",
+          "end_date",
+          "max_occurrences",
+        ],
+      ],
+      triggerRoles: {
+        dc_calendar_event_recurrence_insert: "notification",
+        dc_calendar_event_recurrence_update: "notification",
+        dc_calendar_event_recurrence_delete: "notification",
+      },
+    },
+  },
+  calendar_event_exception: {
+    policy: {
+      identity: "keyed",
+      identityKey: ["event_id", "occurrence_date"],
+      references: [
+        { columns: ["event_id"], targetTable: "calendar_event_records", targetColumns: ["id"] },
+        {
+          columns: ["override_event_id"],
+          targetTable: "calendar_event_records",
+          targetColumns: ["id"],
+        },
+      ],
+      atomicGroups: [["is_deleted", "override_event_id"]],
+      triggerRoles: {
+        dc_calendar_event_exception_insert: "notification",
+        dc_calendar_event_exception_update: "notification",
+        dc_calendar_event_exception_delete: "notification",
+      },
+    },
+  },
+  calendar_event_note_link: {
+    policy: {
+      references: [
+        { columns: ["event_id"], targetTable: "calendar_event_records", targetColumns: ["id"] },
+        { columns: ["content_id"], targetTable: "contents", targetColumns: ["id"], retains: true },
+      ],
+      atomicGroups: [["title", "type"]],
+      triggerRoles: {
+        dc_calendar_event_note_link_insert: "notification",
+        dc_calendar_event_note_link_update: "notification",
+        dc_calendar_event_note_link_delete: "notification",
+      },
+    },
+  },
+  reminder_delivery: { policy: { scope: "local" } },
+  document_reminder_delivery: { policy: { scope: "local" } },
   task_assistant_content_pin: {
     policy: { scope: "local" },
   },

@@ -68,6 +68,7 @@ import PomodoroCalendarMappingTable from "./tables/pomodoro-calendar-mapping";
 import CalendarGroupTable from "./tables/calendar-group";
 import CalendarTable from "./tables/calendar";
 import CalendarEventTable from "./tables/calendar-event";
+import CalendarEventNoteLinkTable from "./tables/calendar-event-note-link";
 import ItemReminderTable from "./tables/item-reminder";
 import WebLinkTable from "./tables/web-link";
 import WebClipTable from "./tables/web-clip";
@@ -497,6 +498,14 @@ class DatabaseModule implements Module {
     if (/^vl-quiz:(create|update|delete)(-|$)/.test(eventName)) {
       broadcastDatabaseChange("vl-quiz:changed", dbName);
     }
+    // PDF 元数据 / 标签 / 状态写入：保活页面与其他窗口按库失效列表与阅读页状态
+    if (
+      /^(create-pdf|update-pdf|delete-pdf|pdf:(import|patch-meta|batch-update|rename-tag|delete-tag|record-open|record-page|save-thumbnail))$/.test(
+        eventName
+      )
+    ) {
+      broadcastDatabaseChange("pdf:changed", dbName);
+    }
     for (const cb of this.databaseWriteCallbacks) {
       try {
         cb(dbName, eventName);
@@ -677,6 +686,7 @@ class DatabaseModule implements Module {
       CalendarGroupTable, // 必须在 TodoCalendarSyncTable 和 PomodoroSessionTable 之前
       CalendarTable,
       CalendarEventTable,
+      CalendarEventNoteLinkTable,
       ItemReminderTable,
       TodoCalendarSyncTable, // 移到 CalendarGroupTable 之后
       WebLinkTable,

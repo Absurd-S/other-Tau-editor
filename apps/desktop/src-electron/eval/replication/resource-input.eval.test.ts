@@ -75,6 +75,8 @@ import DailyNoteTable from "../../main/modules/tables/daily-note";
 import ContentImportTable from "../../main/modules/tables/content-import";
 import importReplication from "@tau/db-schema/schema/main/15_content_import_origins.replication";
 import ContentTable from "../../main/modules/tables/content";
+import CalendarTable from "../../main/modules/tables/calendar";
+import CalendarEventTable from "../../main/modules/tables/calendar-event";
 import { executeDatabaseCommand } from "../../main/modules/database-command";
 import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
 import { LibraryHistory } from "../../main/modules/content-runtime/library-history";
@@ -2668,4 +2670,70 @@ it("正文任务分组在同名同号同出生冲突后仍绑定原身份，排�
   expect(tasks()[0].groupId).toBeNull();
   expect(tasks()[0].text).toContain("#工作");
   expect(Groups.listGroups(right.db).some(group => group.id === collision.id)).toBe(true);
+});
+
+it("普通与重复日程的备注修改沿共同资源准备，缺原件失败不改已有正文", async () => {
+  const side = await peer(pathFor("calendar-resource-input"), "left", noNetwork);
+  const calendar = CalendarTable.createCalendar(side.db, {
+    title: "日程资源",
+    color: "blue",
+    descriptionContentId: 0,
+    archived: false,
+    pinned: false,
+    visible: true,
+    orderIndex: 0,
+  });
+  const start = new Date(2026, 5, 1).getTime();
+  const event = CalendarEventTable.createEvent(side.db, {
+    calendarId: calendar.id,
+    title: "重复备注",
+    detailContentId: 0,
+    startDate: start,
+    endDate: null,
+    startTime: null,
+    endTime: null,
+    color: null,
+    allDay: true,
+    recurrence: { type: "daily", interval: 1 },
+  });
+  const path = join(side.directory, "resources", "calendar-original.bin");
+  const original = Buffer.from([0, 255, 128, 7]);
+  writeFileSync(path, original);
+  const raw = await input(path),
+    commands = CalendarEventTable.getListenEvents();
+  const plain = await executeDatabaseCommand(side.db, commands["calendar-event:update"], side.db, {
+    ...event,
+    detailContentPatch: raw.content,
+    contracts: raw.contracts,
+  });
+  const first = stored(side, plain.detailContentId);
+  expect(readFileSync((await side.files.resolve(String(first.content[0].url)))!)).toEqual(original);
+  const edited = await executeDatabaseCommand(
+    side.db,
+    commands["calendar-event:update-recurring"],
+    side.db,
+    {
+      masterId: event.id,
+      occurrenceDate: start,
+      scope: "all" as const,
+      event: { ...plain, detailContent: raw.content, contracts: raw.contracts },
+    }
+  );
+  expect(
+    readFileSync(
+      (await side.files.resolve(String(stored(side, edited.detailContentId).content[0].url)))!
+    )
+  ).toEqual(original);
+  const missing = await input(join(side.directory, "resources", "missing.bin"));
+  const before = CalendarEventTable.getEventById(side.db, event.id);
+  await expect(
+    executeDatabaseCommand(side.db, commands["calendar-event:update-recurring"], side.db, {
+      masterId: event.id,
+      occurrenceDate: start,
+      scope: "all" as const,
+      event: { ...before, detailContent: missing.content, contracts: missing.contracts },
+    })
+  ).rejects.toThrow();
+  expect(CalendarEventTable.getEventById(side.db, event.id)).toEqual(before);
+  expect(readFileSync(path)).toEqual(original);
 });

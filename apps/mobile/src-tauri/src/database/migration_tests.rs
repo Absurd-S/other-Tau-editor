@@ -2603,3 +2603,75 @@ fn flashcard_origin_upgrade_preserves_legacy_material_and_queue() {
     );
     assert_eq!(original(), before);
 }
+
+#[test]
+fn pdf_metadata_upgrade_backfills_once_and_preserves_pending_queue_on_retry() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
+    db.execute_batch(r#"DROP INDEX idx_pdfs_content_hash;
+      ALTER TABLE pdfs DROP COLUMN title;ALTER TABLE pdfs DROP COLUMN author;
+      ALTER TABLE pdfs DROP COLUMN reading_status;ALTER TABLE pdfs DROP COLUMN pub_year;
+      ALTER TABLE pdfs DROP COLUMN doi;ALTER TABLE pdfs DROP COLUMN venue;
+      ALTER TABLE pdfs DROP COLUMN summary;ALTER TABLE pdfs DROP COLUMN content_hash;
+      INSERT INTO pdfs(id,create_time,update_time,tags,is_local,file_name,page_count,last_open_time,last_page) VALUES
+      (1,1,7,'[]',1,'never.pdf',10,NULL,NULL),(2,1,7,'[]',1,'midway.pdf',10,5,4),
+      (3,1,7,'["course"]',1,'finished.pdf',10,5,10),(4,1,7,'[]',1,'single.pdf',1,5,1);
+      INSERT INTO schema_meta VALUES('main_schema_version','47',1);
+      INSERT INTO replica_inbox VALUES('unconfirmed',x'00FF80',NULL,'received',NULL);
+      CREATE TRIGGER reject_pdf_metadata BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'metadata-upgrade-failure'); END;"#).unwrap();
+    let failure = ensure_main_schema(&db).unwrap_err();
+    assert!(failure.contains("metadata-upgrade-failure"), "{failure}");
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('pdfs') WHERE name='reading_status'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER reject_pdf_metadata")
+        .unwrap();
+    ensure_main_schema(&db).unwrap();
+    let rows: Vec<(i64, i64, String, String, Option<String>)> = db
+        .prepare("SELECT id,update_time,tags,reading_status,title FROM pdfs ORDER BY id")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (1, 7, "[]".into(), "unread".into(), None),
+            (2, 7, "[]".into(), "reading".into(), None),
+            (3, 7, r#"["course"]"#.into(), "done".into(), None),
+            (4, 7, "[]".into(), "reading".into(), None)
+        ]
+    );
+    db.execute_batch("UPDATE pdfs SET reading_status='archived' WHERE id=1;UPDATE schema_meta SET value='old' WHERE key='main_schema_hash'").unwrap();
+    ensure_main_schema(&db).unwrap();
+    assert_eq!(
+        db.query_row("SELECT reading_status FROM pdfs WHERE id=1", [], |r| r
+            .get::<_, String>(
+            0
+        ))
+        .unwrap(),
+        "archived"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT encoding_id,payload,status FROM replica_inbox",
+            [],
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, String>(2)?
+            ))
+        )
+        .unwrap(),
+        ("unconfirmed".into(), vec![0, 255, 128], "received".into())
+    );
+}
