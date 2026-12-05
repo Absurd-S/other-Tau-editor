@@ -23,6 +23,7 @@ import { pendingRecordings, recordingDocumentKey } from "@/services/recording";
 declare const __TAU_REPLICA_APPLICATION_URL__: string;
 declare const __TAU_REPLICA_APPLICATION_RECORDING__: boolean;
 declare const __TAU_REPLICA_APPLICATION_CAPTURE__: boolean;
+declare const __TAU_REPLICA_APPLICATION_MEDIA__: boolean;
 const phaseKey = "tau-replica-application-phase";
 const marker = "普通移动应用自动同步正文";
 const peerMarker = "普通移动应用配对回传正文与搜索更新";
@@ -56,6 +57,220 @@ function fill(element: HTMLInputElement | HTMLTextAreaElement, value: string) {
   if (!setter) throw new Error("输入框不支持原生赋值");
   setter.call(element, value);
   element.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+async function validateNativeMedia(
+  cardId: number,
+  report: (status: string, extra?: object) => Promise<unknown>
+) {
+  const { Editor: SlateEditor, Transforms } = await import("slate");
+  const { ELEMENT_TO_NODE } = await import("slate-dom");
+  const { IResourceService } = await import("@tau/shared/host-services");
+  const { openLocalMediaPicker } = await import("@tau/editor/extensions/media");
+  const { ReactEditor } = await import("slate-react");
+  const { captureInsertionSubmission } = await import("@tau/editor/api");
+  const { readResourceBytes } = await import("@/services/tauri");
+  const sha = async (bytes: ArrayBuffer) =>
+    [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
+      .map(value => value.toString(16).padStart(2, "0"))
+      .join("");
+  type Material = {
+    kind: "image" | "video" | "file";
+    name: string;
+    mime: string;
+    bytes: number;
+    sha256: string;
+    reference?: string;
+    selectedBytes?: number;
+    selectedSha256?: string;
+  };
+  const control = (offline?: boolean) =>
+    fetch(
+      `${__TAU_REPLICA_APPLICATION_URL__}/validation/transport`,
+      offline === undefined ? undefined : { method: "POST", body: JSON.stringify({ offline }) }
+    ).then(response => {
+      if (!response.ok) throw new Error("验收服务控制失败");
+      return response.json() as Promise<{ offline: boolean }>;
+    });
+  await click("编辑");
+  const currentEditor = () => {
+    const element = [...document.querySelectorAll<HTMLElement>("[data-slate-editor]")].find(
+      visible
+    );
+    const node = element && ELEMENT_TO_NODE.get(element);
+    return SlateEditor.isEditor(node) && !ReactEditor.isReadOnly(node) ? node : false;
+  };
+  let editor = await until(currentEditor);
+  const key = "tau-replica-native-multimedia";
+  let materials: Material[];
+  const saved = localStorage.getItem(key);
+  if (saved) materials = JSON.parse(saved) as Material[];
+  else {
+    const response = await fetch(`${__TAU_REPLICA_APPLICATION_URL__}/fixtures/manifest`);
+    if (!response.ok) throw new Error("多媒体验收清单读取失败");
+    materials = (await response.json()) as Material[];
+    const files: File[] = [];
+    for (const material of materials) {
+      const fetched = await fetch(
+        `${__TAU_REPLICA_APPLICATION_URL__}/fixtures/${encodeURIComponent(material.name)}`
+      );
+      if (!fetched.ok) throw new Error("验收原件读取失败");
+      const bytes = await fetched.arrayBuffer();
+      if (bytes.byteLength !== material.bytes || (await sha(bytes)) !== material.sha256)
+        throw new Error("验收原件摘要不符");
+      files.push(new File([bytes], material.name, { type: material.mime }));
+    }
+    await control(true);
+    await report("media-provider-offline");
+    for (const [index, material] of materials.entries()) {
+      const previous = localStorage.getItem(`${key}:${material.name}`);
+      if (previous) Object.assign(material, JSON.parse(previous));
+      if (material.reference) {
+        if (!JSON.stringify((await getCardDetail(cardId)).content).includes(material.reference))
+          throw new Error("重试的原附件不在原正文中，保留材料等待核对");
+      } else {
+        editor = await until(currentEditor);
+        Transforms.insertNodes(
+          editor,
+          { type: "paragraph", children: [{ type: "formatted", text: "" }] },
+          { at: [editor.children.length], select: true }
+        );
+        await report("media-target", { kind: material.kind });
+        editor = await until(currentEditor);
+        Transforms.select(editor, SlateEditor.end(editor, []));
+        const target = captureInsertionSubmission(editor);
+        const reason = target.check();
+        target.dispose();
+        if (reason) throw new Error(`真实媒体插入目标不可用：${reason}`);
+        if (material.kind === "file") {
+          const reference = await editor.getService(IResourceService).upload(files[index]);
+          Transforms.insertNodes(
+            editor,
+            [
+              {
+                type: "file-attachment",
+                filePath: reference,
+                fileName: material.name,
+                fileType: material.mime,
+                size: material.bytes,
+                children: [{ type: "formatted", text: "" }],
+              },
+              { type: "paragraph", children: [{ type: "formatted", text: "" }] },
+            ] as Parameters<typeof Transforms.insertNodes>[1],
+            { at: [editor.children.length] }
+          );
+        } else {
+          // 仅提供系统文件选择边界；上传、插入、正文保存与原生捕获使用实际生产实现。
+          let upload: Promise<unknown> | undefined;
+          const clickInput = HTMLInputElement.prototype.click;
+          HTMLInputElement.prototype.click = function () {
+            if (this.type !== "file") return clickInput.call(this);
+            const selected = new DataTransfer();
+            selected.items.add(files[index]);
+            this.files = selected.files;
+            upload = Promise.resolve(
+              this.onchange?.call(this, new Event("change", { bubbles: true }))
+            );
+          };
+          try {
+            openLocalMediaPicker(editor, material.kind);
+          } finally {
+            HTMLInputElement.prototype.click = clickInput;
+          }
+          if (!upload) throw new Error("实际文件选择回调未执行");
+          await upload;
+        }
+        const reference = await until(async () => {
+          const content = (await getCardDetail(cardId)).content as Array<Record<string, unknown>>;
+          const node = content.find(
+            n => n.type === (material.kind === "file" ? "file-attachment" : material.kind)
+          );
+          const value =
+            node?.[
+              material.kind === "image" ? "url" : material.kind === "file" ? "filePath" : "src"
+            ];
+          return typeof value === "string" && value.startsWith("tau-resource:") ? value : false;
+        });
+        material.reference = reference;
+      }
+      const reference = material.reference;
+      if (!reference) throw new Error("实际媒体缺少持久引用");
+      if (material.kind === "image") {
+        const original = Uint8Array.from(
+          atob(await readResourceBytes(await resolveLibraryResource(reference))),
+          value => value.charCodeAt(0)
+        );
+        const digest = await sha(original.buffer);
+        if (digest !== material.sha256) {
+          const { getMobileSettingByPath } = await import("@/services/mobileSettingsBridge");
+          if (
+            !getMobileSettingByPath<boolean>("imageBed.enableCompression") ||
+            String.fromCharCode(...original.subarray(0, 4)) !== "RIFF" ||
+            String.fromCharCode(...original.subarray(8, 12)) !== "WEBP"
+          )
+            throw new Error("图片在未启用压缩或未知转换中改变了原件");
+          material.selectedBytes = material.bytes;
+          material.selectedSha256 = material.sha256;
+          material.bytes = original.length;
+          material.sha256 = digest;
+          material.mime = "image/webp";
+        }
+      }
+      localStorage.setItem(`${key}:${material.name}`, JSON.stringify(material));
+      await report("media-inserted", { material });
+    }
+    localStorage.setItem(key, JSON.stringify(materials));
+    await report("media-offline-saved", { materials });
+  }
+  await until(async () => !(await control()).offline);
+  const image = await until(() =>
+    [...document.querySelectorAll<HTMLImageElement>("[data-slate-editor] img")].find(
+      x =>
+        x.complete &&
+        x.naturalWidth > 0 &&
+        x.naturalHeight > 0 &&
+        Math.abs(x.naturalWidth / x.naturalHeight - 16 / 9) < 0.01
+    )
+  );
+  const video = await until(() =>
+    [...document.querySelectorAll<HTMLVideoElement>("[data-slate-editor] video")].find(
+      x => x.readyState >= 1 && x.videoWidth === 640 && x.videoHeight === 360 && x.duration > 1
+    )
+  );
+  video.muted = true;
+  await video.play();
+  await until(() => video.currentTime > 0.1);
+  video.pause();
+  const current = (await getCardDetail(cardId)).content;
+  if (!JSON.stringify(current).includes(materials.find(x => x.kind === "file")!.name))
+    throw new Error("普通附件未保存在正文");
+  const decoded = [];
+  for (const material of materials) {
+    const local = await resolveLibraryResource(material.reference!);
+    const base64 = await readResourceBytes(local);
+    const bytes = Uint8Array.from(atob(base64), x => x.charCodeAt(0));
+    if (bytes.length !== material.bytes || (await sha(bytes.buffer)) !== material.sha256)
+      throw new Error("原生资源回读原字节不符");
+    if (material.kind !== "file") {
+      const element = material.kind === "image" ? image : video;
+      const actual = await fetch(element.currentSrc);
+      if (!actual.ok) throw new Error("播放器字节回读失败");
+      const original = await actual.arrayBuffer();
+      if ((await sha(original)) !== material.sha256) throw new Error("显示或播放未使用对应原件");
+      decoded.push({
+        kind: material.kind,
+        bytes: original.byteLength,
+        mime: actual.headers.get("content-type"),
+      });
+    }
+  }
+  await report("media-passed", {
+    materials,
+    decoded,
+    videoSeconds: video.duration,
+    playedThroughSeconds: video.currentTime,
+    filePickerBoundarySupplied: true,
+  });
 }
 
 async function validateNativeInputs(
@@ -272,6 +487,7 @@ export async function validateReplicaApplication(
         peerCardId: Number(localStorage.getItem(peerKey)),
       });
       if (__TAU_REPLICA_APPLICATION_CAPTURE__) await validateNativeInputs(card.id, report);
+      if (__TAU_REPLICA_APPLICATION_MEDIA__) await validateNativeMedia(card.id, report);
       return;
     }
     if (role === "source") {

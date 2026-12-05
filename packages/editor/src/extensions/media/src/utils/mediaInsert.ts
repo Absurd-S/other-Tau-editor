@@ -59,7 +59,7 @@ const buildMediaElement = (mediaType: MediaType, payload: MediaInsertPayload): A
       ...base,
       type: "video",
       src: payload.src,
-      metaInfo: payload.metaInfo,
+      ...(payload.metaInfo ? { metaInfo: payload.metaInfo } : {}),
       children: [{ type: "formatted", text: "" }],
     } as VideoElement;
   }
@@ -67,7 +67,7 @@ const buildMediaElement = (mediaType: MediaType, payload: MediaInsertPayload): A
     ...base,
     type: "audio",
     src: payload.src,
-    title: payload.title,
+    ...(payload.title !== undefined ? { title: payload.title } : {}),
     ...(payload.metaInfo ? { metaInfo: payload.metaInfo } : {}),
     children: [{ type: "formatted", text: "" }],
   } as AudioElement;

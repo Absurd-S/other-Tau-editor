@@ -7,6 +7,8 @@ import { DndProvider } from "react-dnd";
 import { HTML5Backend } from "react-dnd-html5-backend";
 import { Editor as SlateEditor, Node, Transforms, createEditor } from "slate";
 import { Editor, createEditorKit } from "@tau/editor";
+import { video, openLocalMediaPicker } from "@tau/editor/extensions/media";
+import { IResourceService } from "../../../shared/host-services";
 import { defineElement, defineExtension } from "@tau/editor/api";
 import underline, { unwrapUnderline, wrapUnderline } from "@tau/editor/extensions/underline";
 import styledText, { unwrapStyledText, wrapStyledText } from "@tau/editor/extensions/styled-text";
@@ -18,6 +20,91 @@ import type { NodeTreeEditor } from "../withNodeTree";
 import { applyRemoteDocumentUpdate, holdRemoteDocumentUpdates } from "../remoteUpdates";
 
 describe("稳定节点文档与真实编辑器", () => {
+  it("本地视频无需附加元数据即可上传并在稳定正文中回放", async () => {
+    // 真机文件选择后的空 metaInfo 曾阻断稳定正文插入，视频没有进入上传与捕获。
+    const tree = new NodeTree(new Y.Doc({ gc: false }));
+    const kit = createEditorKit({
+      extensions: [
+        {
+          ...video,
+          elements: video.elements?.map(element => ({ ...element, render: () => null })),
+        },
+      ],
+      services: [
+        register =>
+          register(IResourceService, { upload: async () => "tau-resource:" + "a".repeat(64) }),
+      ],
+    });
+    const catalog = await ElementContractCatalog.prepare([
+      { owner: "host", elements: kit.extensions.flatMap(extension => extension.elements ?? []) },
+    ]);
+    await tree.installContracts(catalog.dictionary, null);
+    tree.insertNode(
+      {
+        type: "paragraph",
+        tauContract: catalog.current("paragraph")!.id,
+        children: [{ type: "formatted", text: "保留正文" }],
+      },
+      null,
+      0,
+      null
+    );
+    const source = createNodeTreeDocument(tree, { versions: catalog });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const picker = vi
+      .spyOn(HTMLInputElement.prototype, "click")
+      .mockImplementation(() => undefined);
+    let editor: NodeTreeEditor | undefined;
+    try {
+      await act(async () =>
+        root.render(
+          <Editor
+            kit={kit}
+            document={source}
+            readonly={false}
+            onInit={value => (editor = value as NodeTreeEditor)}
+          />
+        )
+      );
+      if (!editor) throw new Error("稳定正文未初始化");
+      const current = editor;
+      await act(async () => {
+        Transforms.select(current, SlateEditor.end(current, []));
+        openLocalMediaPicker(current, "video");
+      });
+      const input = document.querySelector<HTMLInputElement>(
+        'input[type="file"][accept="video/*"]'
+      );
+      if (!input?.onchange) throw new Error("未建立视频文件选择回调");
+      Object.defineProperty(input, "files", {
+        configurable: true,
+        value: [new File(["native-boundary"], "clip.mp4", { type: "video/mp4" })],
+      });
+      await act(async () => {
+        await input.onchange!.call(input, new Event("change"));
+      });
+      expect(Node.string(current)).toBe("保留正文");
+      const replay = new NodeTree(new Y.Doc({ gc: false }));
+      try {
+        Y.applyUpdate(replay.doc, Y.encodeStateAsUpdate(tree.doc));
+        expect(replay.read().find(node => node.type === "video")?.src).toBe(
+          "tau-resource:" + "a".repeat(64)
+        );
+      } finally {
+        replay.dispose();
+        replay.doc.destroy();
+      }
+    } finally {
+      picker.mockRestore();
+      await act(async () => root.unmount());
+      container.remove();
+      tree.dispose();
+      tree.doc.destroy();
+    }
+  });
+
   it("宿主冲刷覆盖同文档全部字段视图，释放后的旧视图不能再交付输入", async () => {
     const tree = new NodeTree(new Y.Doc({ gc: false }));
     const catalog = await ElementContractCatalog.prepare([
