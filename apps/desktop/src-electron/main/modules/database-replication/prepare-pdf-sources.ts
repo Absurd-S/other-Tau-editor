@@ -504,6 +504,7 @@ export async function prepareLegacyPdfSources(
   }
 ): Promise<{
   prepared: readonly { id: string; reference: string; original: string }[];
+  unavailable: readonly string[];
   hasMore: boolean;
   after?: string;
 }> {
@@ -522,6 +523,7 @@ export async function prepareLegacyPdfSources(
         id: string;
         reference: Buffer;
         invalid: number;
+        original_unavailable: number;
       }[]
     ).map(row => ({
       ...row,
@@ -529,6 +531,7 @@ export async function prepareLegacyPdfSources(
     }));
   })();
   const prepared: { id: string; reference: string; original: string }[] = [];
+  const unavailable: string[] = [];
   for (const row of rows.slice(0, limit)) {
     check();
     let source: string;
@@ -537,6 +540,10 @@ export async function prepareLegacyPdfSources(
       source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(row.reference);
     } catch {
       throw new Error("旧 PDF 来源文本损坏，原行和文件保留");
+    }
+    if (row.original_unavailable) {
+      unavailable.push(row.id);
+      continue;
     }
     if (source.startsWith(RESOURCE_REFERENCE_PREFIX)) {
       if (!db.prepare("SELECT 1 FROM resource_blobs WHERE id=?").get(resourceReferenceId(source)))
@@ -561,5 +568,5 @@ export async function prepareLegacyPdfSources(
     prepared.push({ id: String(row.id), reference, original });
   }
   const hasMore = rows.length > limit;
-  return { prepared, hasMore, ...(hasMore ? { after: rows[limit - 1].id } : {}) };
+  return { prepared, unavailable, hasMore, ...(hasMore ? { after: rows[limit - 1].id } : {}) };
 }

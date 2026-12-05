@@ -123,6 +123,7 @@
   "file.keepRemote": "遠程文件本身不受影響。",
   "file.localFiles": "本地文件",
   "file.missing": "文件丟失",
+  "file.originalUnavailable": "歷史原件暫不可用；原記錄和筆記已保留",
   "file.missingAction": "文件丟失 · 點擊重新定位",
   "file.nameHint": "· 默認取鏈接里的文件名",
   "file.namePlaceholder": "文件名.pdf",

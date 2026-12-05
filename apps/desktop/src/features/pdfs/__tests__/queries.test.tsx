@@ -272,6 +272,27 @@ it("选用已配置的远程存储后，将上传结果保存为远程 PDF", asy
   );
 });
 
+it("历史原件不可用时不下载远程现件替代或访问同名本机文件", async () => {
+  const reads = [...boundary.reads],
+    files = [...boundary.files];
+  await expect(
+    resolvePdfPath({
+      id: 14,
+      fileName: "paper.pdf",
+      filePath: "",
+      isLocal: false,
+      remoteUrl: "https://example.test/old.pdf",
+      originalUnavailable: true,
+      tags: [],
+      category: "",
+      createTime: 1,
+      updateTime: 1,
+    })
+  ).rejects.toThrow();
+  expect(boundary.reads).toEqual(reads);
+  expect([...boundary.files]).toEqual(files);
+});
+
 it("旧记录把本地路径标成远程时，仍能定位原 PDF 文件", async () => {
   const path = "/home/test/.editor/resources/paper.pdf";
   boundary.files.set(path, bytes);

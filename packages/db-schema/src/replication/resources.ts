@@ -7,6 +7,18 @@ import {
 import { canonicalJson, sqlValue, type ValueReference } from "./value";
 
 export const RESOURCE_REFERENCE_PREFIX = "tau-resource:";
+export function isRemoteFileWithoutSnapshot(source: {
+  filePath: string | null;
+  isLocal: boolean;
+  remoteUrl: string;
+}): boolean {
+  return (
+    !source.isLocal &&
+    /^https?:\/\//i.test(source.remoteUrl) &&
+    (!source.filePath || /^https?:\/\//i.test(source.filePath))
+  );
+}
+
 export function resourceReferenceId(reference: string): string {
   const id = reference.slice(RESOURCE_REFERENCE_PREFIX.length);
   if (!reference.startsWith(RESOURCE_REFERENCE_PREFIX) || !/^[a-f0-9]{64}$/.test(id))

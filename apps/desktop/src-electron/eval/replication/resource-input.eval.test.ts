@@ -117,6 +117,7 @@ import PublishHistoryTable from "../../main/modules/tables/publish-history";
 import PublishSelectionTable from "../../main/modules/tables/publish-selection";
 import ResourceSyncBlacklistTable from "../../main/modules/tables/resource-sync-blacklist";
 import TranscriptionTable from "../../main/modules/tables/transcription";
+import { prepareLegacyPdfSources } from "../../main/modules/database-replication/prepare-pdf-sources";
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
@@ -148,6 +149,85 @@ const facts = (side: Peer) =>
       "content_history_versions",
     ].map(table => [table, side.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()])
   );
+
+it("旧远程PDF缺少历史原件时保留原行并跨端建立缺件基线，不下载今天的文件充当原件", async () => {
+  const directory = pathFor("legacy-remote-original"),
+    db = new Database(join(directory, "legacy.db"));
+  ensureMainSchema(db);
+  const source = ContentIdentityTable.establishBaseline(db).sourceId;
+  const seed = (database: Database.Database) => {
+    for (const [id, path] of [
+      [1, ""],
+      [2, null],
+      [3, "https://example.test/old.pdf"],
+    ] as const)
+      database
+        .prepare(
+          "INSERT INTO pdfs(id,file_path,remote_url,is_local,create_time,update_time)VALUES(?,?,?,0,1,2)"
+        )
+        .run(id, path, "https://example.test/old.pdf");
+  };
+  seed(db);
+  expect(PdfTable.getPdfById(db, 1).originalUnavailable).toBe(false);
+  const original = db.prepare("SELECT * FROM pdfs ORDER BY id").all();
+  const download = vi.fn(async () => {
+    throw new Error("today's bytes are not historical originals");
+  });
+  try {
+    const page = await prepareLegacyPdfSources(db, {
+      source,
+      directory,
+      check: () => undefined,
+      localPath: () => null,
+      download,
+      files: {
+        importFile: async () => {
+          throw new Error("no snapshot supplied");
+        },
+      },
+    });
+    expect(page.unavailable).toEqual(["1", "2", "3"]);
+    expect(db.prepare("SELECT * FROM pdfs ORDER BY id").all()).toEqual(original);
+    expect(download).not.toHaveBeenCalled();
+    const writes = db.prepare("SELECT total_changes()").pluck().get();
+    await prepareLegacyPdfSources(db, {
+      source,
+      directory,
+      check: () => undefined,
+      localPath: () => null,
+      download,
+      files: {
+        importFile: async () => {
+          throw new Error("no snapshot supplied");
+        },
+      },
+    });
+    expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(writes);
+  } finally {
+    db.close();
+  }
+  const left = await peer(directory, "left", noNetwork, undefined, false, seed, {
+    pdfs: pdfReplicationPolicy,
+  });
+  const right = await peer(
+    directory,
+    "right",
+    noNetwork,
+    left.store.checkpoint(),
+    false,
+    undefined,
+    { pdfs: pdfReplicationPolicy }
+  );
+  const values = (side: Peer) =>
+    side.db
+      .prepare(
+        "SELECT file_path,is_local,remote_url,create_time,update_time FROM pdfs ORDER BY file_path"
+      )
+      .all();
+  expect(values(right)).toEqual(values(left));
+  expect(right.db.prepare("SELECT * FROM resource_blobs").all()).toEqual([]);
+  expect(PdfTable.getPdfList(right.db).every(pdf => pdf.originalUnavailable)).toBe(true);
+});
 
 it("PDF 正式创建与批注入口保全文件和截图，并发新增笔记、书签删除和撤销批注跨端保留", async () => {
   const path = pathFor("pdf-resource-input"),

@@ -38,6 +38,63 @@ const fresh =
 const migrated =
   'CREATE TABLE "records"("rating" REAL DEFAULT (0.5), "label" TEXT DEFAULT \'VALUE\' NOT NULL, "id" INTEGER PRIMARY KEY AUTOINCREMENT, CHECK("rating">=0), UNIQUE("label"))';
 
+it("只有类型明确声明网络值兼容时才升级旧编码，原检查点与未发事件值不变且原子组变化仍拒绝", async () => {
+  const db = new Database(":memory:");
+  db.exec(
+    "CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,payload TEXT,label TEXT);INSERT INTO records VALUES(1,'{\"n\":1}','kept')"
+  );
+  const register = jsonValueReplicaCodec(),
+    codecs = {
+      "retained@1": register,
+      "retained@2": { ...register, wireCompatibleWith: ["retained@1"] },
+    };
+  const before = { records: { codecs: { payload: "retained@1" } } },
+    after = { records: { codecs: { payload: "retained@2" } } };
+  const store = await ReplicaStore.open(
+    new ReplicaDriver({}, db),
+    { source: "codec-upgrade", actor: "source", epoch: "epoch" },
+    before,
+    undefined,
+    undefined,
+    codecs
+  );
+  try {
+    store.write(connection => connection.exec("UPDATE records SET payload='{\"n\":2}'"));
+    const checkpoint = store.checkpoint(),
+      catalog = readReplicationCatalog(db),
+      profile = await compileReplicationProfile(catalog, after, digest);
+    expect(() =>
+      prepareReplicaProfileUpgrade(store.driver, store.profile, profile, {
+        ...codecs,
+        "retained@2": register,
+      })
+    ).toThrow("REPLICA_PROFILE_MIGRATION_REQUIRED");
+    const upgrade = prepareReplicaProfileUpgrade(store.driver, store.profile, profile, codecs);
+    expect(upgrade.checkpoint(encodeReplicaCheckpoint(checkpoint)).rows).toEqual(checkpoint.rows);
+    const events = db
+      .prepare("SELECT payload FROM replica_events ORDER BY rowid")
+      .pluck()
+      .all() as Uint8Array[];
+    expect(events.length).toBeGreaterThan(0);
+    for (const bytes of events) {
+      const limits = { maxBytes: 1024 * 1024, maxMutations: 1000, maxDependencies: 1000 };
+      expect(upgrade.event(bytes, limits).mutations).toEqual(
+        decodeReplicaEvent(bytes, store.profile, limits).mutations
+      );
+    }
+    const changed = await compileReplicationProfile(
+      catalog,
+      { records: { ...after.records, atomicGroups: [["payload", "label"]] } },
+      digest
+    );
+    expect(() =>
+      prepareReplicaProfileUpgrade(store.driver, store.profile, changed, codecs)
+    ).toThrow("REPLICA_PROFILE_MIGRATION_REQUIRED");
+  } finally {
+    store.close();
+  }
+});
+
 it("普通新表通过持有引用声明参与计数，移动与回滚遵循实际行关系且声明进入结构指纹", async () => {
   const db = new Database(":memory:");
   db.exec(

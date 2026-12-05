@@ -472,12 +472,17 @@ export async function requestMobileReplicaRegistration(
     while (true) {
       const page: {
         source: string;
-        rows: { id: string; reference: string; fingerprint: string }[];
+        rows: {
+          id: string;
+          reference: string;
+          fingerprint: string;
+          originalUnavailable?: boolean;
+        }[];
       } = await requestPdf("replica_pdf_sources", { after });
       if (page.source !== observed.sourceId) throw new Error("PDF 原件来源已变化，原行和文件保留");
       if (!page.rows.length) break;
       for (const row of page.rows) {
-        if (!row.reference.startsWith("tau-resource:")) {
+        if (!row.originalUnavailable && !row.reference.startsWith("tau-resource:")) {
           const reference = await archiveMobileReplicaResource(
             {
               database: input.context.database,
@@ -578,11 +583,15 @@ export async function requestMobileReplicaRegistration(
     let after = 0;
     while (true) {
       check();
-      const page = await tauri.readContentPreparationPage(input.context, {
-        after,
-        limit: 16,
-        pendingOnly: false,
-      });
+      const page = await tauri.readContentPreparationPage(
+        input.context,
+        {
+          after,
+          limit: 16,
+          pendingOnly: false,
+        },
+        input.transport
+      );
       check();
       for (const id of page.contentIds) {
         const result = await prepareLocalContent(id, input.context, check);

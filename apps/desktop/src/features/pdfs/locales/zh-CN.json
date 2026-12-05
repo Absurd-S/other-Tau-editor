@@ -58,6 +58,7 @@
   "field.source": "来源",
   "field.aiSearch": "AI 检索",
   "file.missing": "文件丢失",
+  "file.originalUnavailable": "历史原件暂不可用；原记录和笔记已保留",
   "source.local": "本地",
   "source.remote": "远程",
   "feedback.renameFailed": "重命名失败",

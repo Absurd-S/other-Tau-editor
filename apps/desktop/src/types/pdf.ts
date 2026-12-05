@@ -132,6 +132,7 @@ export interface Pdf {
   fileName: string;
   filePath: string;
   remoteUrl: string;
+  originalUnavailable?: boolean;
   /** 本机根据原件生成缩略图时记录；未读取过为 null */
   pageCount?: number | null;
   lastOpenTime?: number | null;

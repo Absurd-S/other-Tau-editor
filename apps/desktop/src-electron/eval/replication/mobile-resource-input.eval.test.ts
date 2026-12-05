@@ -138,6 +138,10 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
     db.prepare(
       "INSERT INTO pdfs(id,create_time,update_time,is_local,file_path)VALUES(?,1,2,1,?)"
     ).run(id, pdfPath);
+  db.exec(
+    "INSERT INTO pdfs(id,create_time,update_time,is_local,file_path,remote_url)VALUES(90,1,2,0,'','https://example.test/historical.pdf')"
+  );
+  const missingOriginal = db.prepare("SELECT * FROM pdfs WHERE id=90").safeIntegers(true).get();
   db.prepare("INSERT INTO schema_meta VALUES('main_schema_version',?,1)").run(
     String(SCHEMA_REVISION)
   );
@@ -235,6 +239,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       replica_file_sources: "fileSources",
       replica_pdf_sessions: "pdfSessions",
       library_resource: "libraryResource",
+      read_content_preparation_page: "preparationPage",
     };
   setActiveDatabase("library");
   let commits = 0,
@@ -249,7 +254,7 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         if (!names[command]) throw new Error(`unexpected native command ${command}`);
         const result = await port.request<T>({
           action: names[command],
-          ...(command === "library_resource"
+          ...(["library_resource", "read_content_preparation_page"].includes(command)
             ? { payload: args?.payload }
             : { request: args?.payload }),
           ...(command === "replica_registration_observe" ? (args?.payload as object) : {}),
@@ -421,6 +426,9 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
     const registered = await requestMobileReplicaRegistration(input);
     const current = new Database(file, { readonly: true });
     try {
+      expect(current.prepare("SELECT * FROM pdfs WHERE id=90").safeIntegers(true).get()).toEqual(
+        missingOriginal
+      );
       const record = current.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get() as {
           notes: string;
           area_data: string;

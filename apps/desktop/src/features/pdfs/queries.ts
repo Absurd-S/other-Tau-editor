@@ -253,6 +253,7 @@ export const isPdfFile = (file: File) =>
 
 /** 文件实际所在的本地路径：远程文件会下载到缓存 */
 export async function resolvePdfPath(pdf: Pdf, context?: LibraryFileContext): Promise<string> {
+  if (pdf.originalUnavailable) throw new Error(pdfText("file.originalUnavailable"));
   if (pdf.filePath.startsWith(RESOURCE_REFERENCE_PREFIX))
     return resolveLocalMediaPath(pdf.filePath, context);
   if (pdf.isLocal) return resolveLocalMediaPath(pdf.filePath, context);

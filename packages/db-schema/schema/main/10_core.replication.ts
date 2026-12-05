@@ -243,7 +243,7 @@ export const pdfReplicationPolicy = {
   codecGroups: [
     {
       columns: ["file_path", "is_local", "remote_url"],
-      codec: "resource-source@1",
+      codec: "resource-source@2",
       references: [{ targetTable: "resource_blobs", required: true }],
     },
   ],

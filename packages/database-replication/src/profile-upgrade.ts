@@ -31,10 +31,17 @@ export function prepareReplicaProfileUpgrade(
   codecs: ReplicaCodecs = {}
 ) {
   const values = new Map<string, Record<string, SqlValue>>();
+  const compatibleCodec = (before: string, after: string) =>
+    codecs[after]?.wireCompatibleWith?.includes(before) === true;
   // 先核验已有契约，不能为了求默认值而接纳不支持的身份或字段变化。
-  replicaProfileUpgrade(previous, next, () => {
-    throw new Error("REPLICA_PROFILE_MIGRATION_REQUIRED: 默认值未准备");
-  });
+  replicaProfileUpgrade(
+    previous,
+    next,
+    () => {
+      throw new Error("REPLICA_PROFILE_MIGRATION_REQUIRED: 默认值未准备");
+    },
+    compatibleCodec
+  );
   const scratch = driver.fork();
   try {
     for (const old of previous.tables) {
@@ -67,50 +74,56 @@ export function prepareReplicaProfileUpgrade(
   } finally {
     scratch.close();
   }
-  return replicaProfileUpgrade(previous, next, (table, field, origin) => {
-    const row = values.get(table.name);
-    let sql = field.columns.map(column => {
-      const value = row?.[column];
-      if (!value) throw new Error("REPLICA_PROFILE_MIGRATION_REQUIRED: 新字段默认值缺失");
-      return value;
-    });
-    const unresolved = (): never => {
-      throw new Error(
-        `REPLICA_PROFILE_MIGRATION_REQUIRED: 新引用需要拥有者迁移: ${table.name}.${field.id}`
-      );
-    };
-    if (field.reference && !isEmptyReplicationReference(field, sql)) unresolved();
-    let references: readonly ValueReference[] | undefined;
-    if (field.jsonReferences) {
-      const value = sql[0];
-      if (sql.length !== 1 || !value) return unresolved();
-      const encoded = encodeJsonReferences(value, field.jsonReferences, unresolved);
-      sql = [encoded.value];
-      references = encoded.references;
-    }
-    if (!field.codec) return { kind: "values", values: sql, ...(references ? { references } : {}) };
-    const codec = codecs[field.codec];
-    if (!codec) throw new Error(`复制合并类型未装配: ${field.codec}`);
-    if (codec.prepareSql)
-      throw new Error(
-        `REPLICA_PROFILE_MIGRATION_REQUIRED: 依赖整行的类型需要显式迁移: ${table.name}.${field.id}`
-      );
-    if (codec.sqlReferences) sql = [...encodeCodecSqlReferences(field, codec, sql, unresolved)];
-    const value = codec.fromSql(sql, undefined, {
-      ...origin.stamp,
-      event: origin.event,
-      row,
-    });
-    if (
-      value.kind !== "values" ||
-      canonicalJson(codec.toSql(value)) !==
-        canonicalJson(codec.normalizeSql ? codec.normalizeSql(sql, row) : sql)
-    )
-      throw new Error(
-        `REPLICA_PROFILE_MIGRATION_REQUIRED: 新类型不能还原默认值: ${table.name}.${field.id}`
-      );
-    return field.codecReferences
-      ? withCodecValueReferences(field, value, codecs)
-      : { ...value, ...(references ? { references } : {}) };
-  });
+  return replicaProfileUpgrade(
+    previous,
+    next,
+    (table, field, origin) => {
+      const row = values.get(table.name);
+      let sql = field.columns.map(column => {
+        const value = row?.[column];
+        if (!value) throw new Error("REPLICA_PROFILE_MIGRATION_REQUIRED: 新字段默认值缺失");
+        return value;
+      });
+      const unresolved = (): never => {
+        throw new Error(
+          `REPLICA_PROFILE_MIGRATION_REQUIRED: 新引用需要拥有者迁移: ${table.name}.${field.id}`
+        );
+      };
+      if (field.reference && !isEmptyReplicationReference(field, sql)) unresolved();
+      let references: readonly ValueReference[] | undefined;
+      if (field.jsonReferences) {
+        const value = sql[0];
+        if (sql.length !== 1 || !value) return unresolved();
+        const encoded = encodeJsonReferences(value, field.jsonReferences, unresolved);
+        sql = [encoded.value];
+        references = encoded.references;
+      }
+      if (!field.codec)
+        return { kind: "values", values: sql, ...(references ? { references } : {}) };
+      const codec = codecs[field.codec];
+      if (!codec) throw new Error(`复制合并类型未装配: ${field.codec}`);
+      if (codec.prepareSql)
+        throw new Error(
+          `REPLICA_PROFILE_MIGRATION_REQUIRED: 依赖整行的类型需要显式迁移: ${table.name}.${field.id}`
+        );
+      if (codec.sqlReferences) sql = [...encodeCodecSqlReferences(field, codec, sql, unresolved)];
+      const value = codec.fromSql(sql, undefined, {
+        ...origin.stamp,
+        event: origin.event,
+        row,
+      });
+      if (
+        value.kind !== "values" ||
+        canonicalJson(codec.toSql(value)) !==
+          canonicalJson(codec.normalizeSql ? codec.normalizeSql(sql, row) : sql)
+      )
+        throw new Error(
+          `REPLICA_PROFILE_MIGRATION_REQUIRED: 新类型不能还原默认值: ${table.name}.${field.id}`
+        );
+      return field.codecReferences
+        ? withCodecValueReferences(field, value, codecs)
+        : { ...value, ...(references ? { references } : {}) };
+    },
+    compatibleCodec
+  );
 }

@@ -22,12 +22,28 @@ export interface ReplicaUpgradeOrigin {
 function compatibleField(
   previous: ReplicationField,
   current: ReplicationField | undefined,
-  addedTables: ReadonlySet<string>
+  addedTables: ReadonlySet<string>,
+  compatibleCodec: (previous: string, current: string) => boolean
 ): boolean {
   if (!current) return false;
   if (canonicalJson(previous) === canonicalJson(current)) return true;
-  const { jsonReferences: beforeJson, codecReferences: beforeCodecs, ...before } = previous;
-  const { jsonReferences: afterJson, codecReferences: afterCodecs, ...after } = current;
+  const {
+    codec: beforeCodec,
+    jsonReferences: beforeJson,
+    codecReferences: beforeCodecs,
+    ...before
+  } = previous;
+  const {
+    codec: afterCodec,
+    jsonReferences: afterJson,
+    codecReferences: afterCodecs,
+    ...after
+  } = current;
+  if (
+    beforeCodec !== afterCodec &&
+    !(beforeCodec && afterCodec && compatibleCodec(beforeCodec, afterCodec))
+  )
+    return false;
   if (canonicalJson(before) !== canonicalJson(after)) return false;
   // 新表只扩展可引用目录，不能改绑旧目标或改变既有引用语义。
   const oldCodecs = (afterCodecs ?? []).filter(
@@ -57,7 +73,8 @@ export function replicaProfileUpgrade(
     table: ReplicationTable,
     field: ReplicationField,
     origin: ReplicaUpgradeOrigin
-  ) => FieldValue
+  ) => FieldValue,
+  compatibleCodec: (previous: string, current: string) => boolean = () => false
 ) {
   const additions = new Map<string, readonly ReplicationField[]>();
   const oldTables = new Set(previous.tables.map(table => table.name));
@@ -89,7 +106,8 @@ export function replicaProfileUpgrade(
         !compatibleField(
           field,
           current.fields.find(item => item.id === field.id),
-          addedTables
+          addedTables,
+          compatibleCodec
         )
       )
         requireMigration(old.name);

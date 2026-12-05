@@ -121,6 +121,7 @@ pub(super) fn sources(db: &Connection, request: &SourceRequest) -> Result<Json, 
                         r.get::<_, String>(0)?,
                         r.get::<_, Vec<u8>>(1)?,
                         r.get::<_, bool>(2)?,
+                        r.get::<_, Option<bool>>(3)?.unwrap_or(false),
                     ))
                 },
             )
@@ -128,7 +129,7 @@ pub(super) fn sources(db: &Connection, request: &SourceRequest) -> Result<Json, 
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?;
         let mut prepared = Vec::new();
-        for (id, bytes, invalid) in rows {
+        for (id, bytes, invalid, original_unavailable) in rows {
             if invalid {
                 return Err("旧 PDF 来源文本损坏，原行和文件保留".into());
             }
@@ -140,7 +141,7 @@ pub(super) fn sources(db: &Connection, request: &SourceRequest) -> Result<Json, 
                 return Err("PDF 资源清单缺失，原引用保留".into());
             }
             let key = id.parse::<i64>().map_err(|e| e.to_string())?;
-            prepared.push(json!({"id":id,"reference":reference,"fingerprint":archive.fingerprint("pdfs", &[Value::Integer(key)])?}));
+            prepared.push(json!({"id":id,"reference":reference,"originalUnavailable":original_unavailable,"fingerprint":archive.fingerprint("pdfs", &[Value::Integer(key)])?}));
         }
         json!({"source":source,"rows":prepared})
     };

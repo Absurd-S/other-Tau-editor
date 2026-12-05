@@ -4,6 +4,7 @@ import {
   readObject,
   resourceReferenceId,
   resourceValueReference,
+  isRemoteFileWithoutSnapshot,
   type FieldValue,
   type ReplicaValueCodec,
   type SqlValue,
@@ -32,8 +33,22 @@ export function mediaSourceLocation(
     return undefined;
   return { field, reference: meta[field] as string };
 }
-function mediaResources(values: readonly SqlValue[]): string[] {
+function mediaResources(values: readonly SqlValue[], allowMissingOriginal = false): string[] {
   const first = values[0];
+  if (
+    allowMissingOriginal &&
+    values.length === 3 &&
+    (first?.kind === "null" || first?.kind === "text") &&
+    values[1]?.kind === "integer" &&
+    values[1].value === "0" &&
+    values[2]?.kind === "text" &&
+    isRemoteFileWithoutSnapshot({
+      filePath: first.kind === "text" ? first.value : null,
+      isLocal: false,
+      remoteUrl: values[2].value,
+    })
+  )
+    return [];
   if (values.length === 1 && first?.kind === "null") return [];
   if (first?.kind !== "text") throw new Error("文件来源尚未保全为资料库资源");
   if (first.value.startsWith("tau-resource:")) {
@@ -150,4 +165,8 @@ export function createResourceSourceCodec(
 }
 
 export const resourceSourceReplicaCodec = createResourceSourceCodec(mediaResources);
+export const resourceSourceWithLegacyReplicaCodec: ReplicaValueCodec = {
+  ...createResourceSourceCodec(values => mediaResources(values, true)),
+  wireCompatibleWith: ["resource-source@1"],
+};
 export const resourceAppearanceReplicaCodec = createResourceSourceCodec(appearanceResources);

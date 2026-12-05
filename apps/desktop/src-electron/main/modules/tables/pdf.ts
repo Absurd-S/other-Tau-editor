@@ -29,9 +29,15 @@ import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { asynchronousDatabaseCommand } from "../database-command";
 import { prepareReplicaFileInput } from "../content-runtime/file-source-input";
-import { canonicalJson, sqlValue, RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  sqlValue,
+  RESOURCE_REFERENCE_PREFIX,
+  isRemoteFileWithoutSnapshot,
+} from "@tau/db-schema/replication";
 import { prepareReplicaAnnotationInput } from "../content-runtime/annotation-input";
 import type { NativeScalar } from "../database-replication/driver";
+import { replicaDatabaseProfile } from "../database-replication/managed";
 
 const fileIdentity = (row: SqliteRow): PdfFileIdentity => ({
   filePath: typeof row.file_path === "string" ? row.file_path : "",
@@ -141,7 +147,7 @@ export default class PdfTable {
     };
   }
 
-  static parsePdf(pdf: SqliteRow): Pdf {
+  static parsePdf(pdf: SqliteRow, synchronized = false): Pdf {
     return {
       ...pdf,
       tags: JSON.parse((pdf.tags as string) || "[]"),
@@ -151,6 +157,7 @@ export default class PdfTable {
       fileName: pdf.file_name as string,
       filePath: pdf.file_path as string,
       remoteUrl: pdf.remote_url as string,
+      originalUnavailable: synchronized && isRemoteFileWithoutSnapshot(fileIdentity(pdf)),
       pageCount: (pdf.page_count as number | null) ?? null,
       lastOpenTime: (pdf.last_open_time as number | null) ?? null,
       lastPage: (pdf.last_page as number | null) ?? null,
@@ -264,13 +271,14 @@ export default class PdfTable {
   static getPdfById(db: Database.Database, id: number): Pdf {
     const stmt = db.prepare("SELECT * FROM pdfs WHERE id = ?");
     const pdf = stmt.get(id) as SqliteRow;
-    return this.parsePdf(pdf);
+    return this.parsePdf(pdf, Boolean(replicaDatabaseProfile(db)));
   }
 
   static getPdfList(db: Database.Database): Pdf[] {
     const stmt = db.prepare("SELECT * FROM pdfs ORDER BY create_time DESC");
     const pdfs = stmt.all() as SqliteRow[];
-    return pdfs.map(pdf => this.parsePdf(pdf));
+    const synchronized = Boolean(replicaDatabaseProfile(db));
+    return pdfs.map(pdf => this.parsePdf(pdf, synchronized));
   }
 
   /** 可重建缓存随原件来源分开，替换文件后不沿用旧封面。 */
@@ -301,7 +309,7 @@ export default class PdfTable {
       const thumbnailPath = this.getThumbnailPath(db, row.id as number, fileIdentity(row));
       const thumbnailVersion = existsSync(thumbnailPath) ? statSync(thumbnailPath).mtimeMs : null;
       return {
-        ...this.parsePdf(row),
+        ...this.parsePdf(row, Boolean(replicaDatabaseProfile(db))),
         annotationCount: Number(row.annotation_count) || 0,
         thumbnailPath: thumbnailVersion === null ? null : thumbnailPath,
         thumbnailVersion,

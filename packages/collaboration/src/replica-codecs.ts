@@ -17,6 +17,7 @@ import { createHistoryResourceAdmission } from "./replica-history-resources";
 import { tableReplicaCodec } from "./replica-table";
 import {
   resourceSourceReplicaCodec,
+  resourceSourceWithLegacyReplicaCodec,
   resourceAppearanceReplicaCodec,
 } from "./replica-resource-source";
 import {
@@ -664,6 +665,7 @@ export const standardReplicaCodecs: ReplicaCodecs = {
   }),
   "session-record@1": sessionRecordReplicaCodec,
   "resource-source@1": resourceSourceReplicaCodec,
+  "resource-source@2": resourceSourceWithLegacyReplicaCodec,
   "resource-appearance@1": resourceAppearanceReplicaCodec,
   "inline-notes@1": inlineNotesReplicaCodec(recordListReplicaCodec),
   "inline-document@1": inlineDocumentReplicaCodec(inlineNotesReplicaCodec(recordListReplicaCodec)),

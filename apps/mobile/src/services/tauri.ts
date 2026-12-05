@@ -86,6 +86,7 @@ import type {
   UpdateCalendarEventInput,
 } from "../features/calendar/types";
 import { logPerf } from "../utils/perf";
+import type { ReplicaInvoke } from "./replica-capture";
 import { invalidateCalendarAfterMutation } from "../features/calendar/cache";
 import { notifyReminderSourceChanged, publishReminderChange } from "../features/reminders/changes";
 import type { ContextEntity, EntityContext, PendingRefBatch } from "../features/context/types";
@@ -364,10 +365,11 @@ export async function prepareOperationBackgroundPage(
 
 export async function readContentPreparationPage(
   context: import("./content-write-context").ContentWriteContext,
-  options: { after?: number; limit?: number; pendingOnly?: boolean } = {}
+  options: { after?: number; limit?: number; pendingOnly?: boolean } = {},
+  transport: ReplicaInvoke = trackedInvoke
 ) {
   assertContentWriteContext(context);
-  const page = await trackedInvoke<{ contentIds: number[]; after: number; hasMore: boolean }>(
+  const page = await transport<{ contentIds: number[]; after: number; hasMore: boolean }>(
     "read_content_preparation_page",
     {
       payload: {

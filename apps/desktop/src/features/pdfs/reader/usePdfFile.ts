@@ -17,7 +17,7 @@ export interface PdfFileSource {
 export function usePdfFile(pdf: Pdf): PdfFileSource {
   const { database } = useDatabaseReady();
   const query = useQuery({
-    queryKey: ["pdfs", "file", database, pdf.id, pdf.updateTime],
+    queryKey: ["pdfs", "file", database, pdf.id, pdf.updateTime, pdf.originalUnavailable],
     queryFn: async () => {
       const resolvedPath = await resolvePdfPath(pdf);
       const raw = await readBinaryFile(resolvedPath);
