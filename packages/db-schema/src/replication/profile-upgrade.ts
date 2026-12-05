@@ -3,12 +3,13 @@ import type { ReplicationField, ReplicationProfile, ReplicationTable } from "./p
 import { replicationTable } from "./profile";
 import { canonicalSql } from "./schema-shape";
 import type { FieldValue, RowReference } from "./value";
-import { canonicalJson } from "./value";
+import { canonicalJson, readText } from "./value";
 import {
   decodeReplicaCheckpoint,
   decodeReplicaEvent,
   encodeReplicaCheckpoint,
   encodeReplicaEvent,
+  readLogicalRows,
   type ReplicaDecodeLimits,
 } from "./codec";
 
@@ -86,51 +87,60 @@ export function replicaProfileUpgrade(
       (additions.get(table.name) ?? []).map(field => [field.id, initialize(table, field, origin)])
     );
   };
-  return {
-    checkpoint(bytes: Uint8Array): ReplicaCheckpoint {
-      const checkpoint = decodeReplicaCheckpoint(bytes, previous);
-      const stamp = { clock: "0", actor: "seed", sequence: "0" };
-      const rows: LogicalRow[] = checkpoint.rows.map(row => ({
+  const rows = (input: unknown, checkpoint: string): LogicalRow[] => {
+    const stamp = { clock: "0", actor: "seed", sequence: "0" };
+    const event = readText(checkpoint);
+    return readLogicalRows(
+      readLogicalRows(input, previous).map(row => ({
         ...row,
         fields: {
           ...row.fields,
           ...Object.fromEntries(
-            Object.entries(fields({ row: row.ref, stamp, event: checkpoint.id })).map(
-              ([id, value]): [string, VersionedField] => [
-                id,
-                { value, stamp, event: checkpoint.id },
-              ]
+            Object.entries(fields({ row: row.ref, stamp, event })).map(
+              ([id, value]): [string, VersionedField] => [id, { value, stamp, event }]
             )
           ),
         },
-      }));
+      })),
+      next
+    );
+  };
+  return {
+    rows,
+    checkpoint(bytes: Uint8Array): ReplicaCheckpoint {
+      const checkpoint = decodeReplicaCheckpoint(bytes, previous);
       return decodeReplicaCheckpoint(
-        encodeReplicaCheckpoint({ ...checkpoint, profile: next.hash, rows }),
+        encodeReplicaCheckpoint({
+          ...checkpoint,
+          profile: next.hash,
+          rows: rows(checkpoint.rows, checkpoint.id),
+        }),
         next
       );
     },
     event(bytes: Uint8Array, limits: ReplicaDecodeLimits): ReplicaEvent {
       const event = decodeReplicaEvent(bytes, previous, limits);
       const stamp = { actor: event.actor, clock: event.clock, sequence: event.sequence };
-      return decodeReplicaEvent(
-        encodeReplicaEvent({
-          ...event,
-          profile: next.hash,
-          mutations: event.mutations.map(mutation =>
-            mutation.kind === "delete" || mutation.kind === "update"
-              ? mutation
-              : {
-                  ...mutation,
-                  fields: {
-                    ...mutation.fields,
-                    ...fields({ row: mutation.row, stamp, event: event.id }),
-                  },
-                }
-          ),
-        }),
-        next,
-        limits
-      );
+      const converted = encodeReplicaEvent({
+        ...event,
+        profile: next.hash,
+        mutations: event.mutations.map(mutation =>
+          mutation.kind === "delete" || mutation.kind === "update"
+            ? mutation
+            : {
+                ...mutation,
+                fields: {
+                  ...mutation.fields,
+                  ...fields({ row: mutation.row, stamp, event: event.id }),
+                },
+              }
+        ),
+      });
+      // 派生视图不发送；原包已按接纳预算核验，新增声明不能使合法旧包越界。
+      return decodeReplicaEvent(converted, next, {
+        ...limits,
+        maxBytes: Math.max(limits.maxBytes, converted.byteLength),
+      });
     },
   };
 }

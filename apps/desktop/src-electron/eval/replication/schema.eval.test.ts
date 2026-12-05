@@ -1,16 +1,21 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { expect, it } from "vitest";
 import {
   compileReplicationProfile,
+  canonicalJson,
   decodeReplicaEvent,
   encodeReplicaCheckpoint,
-  encodeReplicaEvent,
+  sqlValue,
+  wrapReplicaPublicationFrame,
   type ReplicaCheckpoint,
   type TablePolicy,
 } from "@tau/db-schema/replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import { prepareReplicaProfileUpgrade } from "@tau/database-replication/profile-upgrade";
+import { isReplicaFieldPublished } from "@tau/database-replication/publication-queue";
 import {
   auditMainReplicationCatalog,
   requireMainReplicationPolicies,
@@ -274,7 +279,7 @@ it("异步摘要期间调用方修改声明不会改写已编译profile的原定
   }
 });
 
-it("旧事件升级派生视图保留计数贡献、引用与删除，新端编辑和旧端离线队列可无损合并", async () => {
+it("原库升级保留原事件与队列，语句或COMMIT失败回滚，旧端离线修改升级后与新端无损合并并重开", async () => {
   const sql =
     "CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,visits INTEGER NOT NULL DEFAULT 0,parent INTEGER REFERENCES records(id))";
   const nextSql = sql.replace(
@@ -284,6 +289,8 @@ it("旧事件升级派生视图保留计数贡献、引用与删除，新端编�
   const policies = { records: { codecs: { visits: "counter@1" } } };
   const nextPolicies = { records: { codecs: { visits: "counter@1", score: "counter@1" } } };
   const configuration = { source: "upgrade-events", epoch: "epoch" };
+  const directory = resolve("../../output/replica-business/profile-inplace", randomUUID());
+  mkdirSync(directory, { recursive: true });
   const stores: ReplicaStore[] = [];
   const open = async (
     schema: string,
@@ -291,7 +298,7 @@ it("旧事件升级派生视图保留计数贡献、引用与删除，新端编�
     checkpoint?: ReplicaCheckpoint,
     rules: Record<string, TablePolicy> = policies
   ) => {
-    const driver = new ReplicaDriver({});
+    const driver = new ReplicaDriver({}, join(directory, `${actor}.db`));
     driver.db.exec(schema);
     if (!checkpoint)
       driver.db.exec(
@@ -322,20 +329,42 @@ it("旧事件升级派生视图保留计数贡献、引用与删除，新端编�
       standardReplicaCodecs
     );
     const baseline = Buffer.from(encodeReplicaCheckpoint(checkpoint));
-    const upgradedCheckpoint = upgrade.checkpoint(baseline);
-    const a = await open(nextSql, "a", upgradedCheckpoint, nextPolicies);
-    for (const frame of oldA.frames())
-      expect(await a.receive(encodeReplicaEvent(upgrade.event(frame, oldA.limits)))).toBe("known");
-    a.reconcile();
-    // 这里只验算转换后的历史；验算副本继续原来源序号，原位升级另由宿主提交。
-    a.driver.db
-      .prepare("UPDATE replica_state SET next_sequence=? WHERE id='main'")
-      .run(
-        oldA.driver.db
-          .prepare("SELECT next_sequence FROM replica_state WHERE id='main'")
-          .pluck()
-          .get()
+    const originals = (store: ReplicaStore) => ({
+      checkpoint: store.driver.db
+        .prepare("SELECT checkpoint FROM replica_state WHERE id='main'")
+        .pluck()
+        .get(),
+      baseline: store.driver.db
+        .prepare(
+          "SELECT row_key,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key"
+        )
+        .all(),
+      events: store.driver.db.prepare("SELECT * FROM replica_events ORDER BY rowid").all(),
+      outbox: store.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all(),
+      identities: store.driver.db.prepare("SELECT * FROM replica_identity ORDER BY rowid").all(),
+    });
+    const rawA = originals(oldA);
+    const migrateSql =
+      "ALTER TABLE records ADD COLUMN note TEXT NOT NULL DEFAULT 'fresh';ALTER TABLE records ADD COLUMN score INTEGER NOT NULL DEFAULT '42'";
+    const resume = (
+      driver: ReplicaStore["driver"],
+      actor: string,
+      previousProfiles = [oldProfile]
+    ) =>
+      ReplicaStore.open(
+        driver,
+        { ...configuration, actor },
+        nextPolicies,
+        undefined,
+        undefined,
+        standardReplicaCodecs,
+        { initialization: "resume", previousProfiles }
       );
+    oldA.close({ keepDatabase: true });
+    oldA.driver.db.exec(migrateSql);
+    let a = await resume(oldA.driver, "a");
+    stores.push(a);
+    expect(originals(a)).toEqual(rawA);
     a.write(db =>
       db.exec("UPDATE records SET note='upgraded',visits=visits+5 WHERE parent IS NULL")
     );
@@ -346,12 +375,55 @@ it("旧事件升级派生视图保留计数贡献、引用与删除，新端编�
       )
     );
     const raw = oldB.frames().map(frame => Buffer.from(frame));
+    const created = raw
+      .map(bytes => decodeReplicaEvent(bytes, oldProfile, oldB.limits))
+      .find(event => event.mutations.some(mutation => mutation.kind === "create"));
+    if (!created) throw new Error("旧队列没有实际创建事件");
     const queueBefore = oldB.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all();
     expect(queueBefore.length).toBeGreaterThan(0);
-    const b = await open(nextSql, "b", upgradedCheckpoint, nextPolicies);
+    const rawB = originals(oldB);
+    oldB.close({ keepDatabase: true });
+    oldB.driver.db.exec(migrateSql);
+    const metadata = () =>
+      Object.fromEntries(
+        [
+          "replica_state",
+          "replica_rows",
+          "replica_identity",
+          "replica_events",
+          "replica_outbox",
+          "replica_inbox",
+          "replica_applications",
+        ].map(table => [
+          table,
+          oldB.driver.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+        ])
+      );
+    const beforeUpgrade = metadata();
+    await expect(resume(oldB.driver, "b", [])).rejects.toThrow("复制身份或结构不匹配");
+    expect(metadata()).toEqual(beforeUpgrade);
+    oldB.driver.db.exec(
+      "CREATE TEMP TRIGGER fail_upgrade BEFORE UPDATE OF profile_hash ON replica_state WHEN NEW.profile_hash IS NOT OLD.profile_hash BEGIN SELECT RAISE(ABORT,'profile upgrade fault');END"
+    );
+    await expect(resume(oldB.driver, "b")).rejects.toThrow("profile upgrade fault");
+    expect(metadata()).toEqual(beforeUpgrade);
+    oldB.driver.db.exec(
+      "DROP TRIGGER fail_upgrade;CREATE TEMP TABLE upgrade_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE upgrade_child(id INTEGER REFERENCES upgrade_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_upgrade_commit AFTER UPDATE OF profile_hash ON replica_state WHEN NEW.profile_hash IS NOT OLD.profile_hash BEGIN INSERT INTO upgrade_child VALUES(99);END"
+    );
+    await expect(resume(oldB.driver, "b")).rejects.toThrow("FOREIGN KEY constraint failed");
+    expect(metadata()).toEqual(beforeUpgrade);
+    oldB.driver.db.exec(
+      "DROP TRIGGER fail_upgrade_commit;DROP TABLE upgrade_child;DROP TABLE upgrade_parent"
+    );
+    let b = await resume(oldB.driver, "b");
+    stores.push(b);
+    expect(originals(b)).toEqual(rawB);
     for (const bytes of raw) {
       const event = decodeReplicaEvent(bytes, oldProfile, oldB.limits);
-      const converted = upgrade.event(bytes, oldB.limits);
+      const converted = upgrade.event(bytes, { ...oldB.limits, maxBytes: bytes.length });
+      expect(() => upgrade.event(bytes, { ...oldB.limits, maxBytes: bytes.length - 1 })).toThrow(
+        "复制包超出接纳预算"
+      );
       expect({ ...converted, profile: event.profile, mutations: event.mutations }).toEqual(event);
       for (const [index, mutation] of event.mutations.entries()) {
         const result = converted.mutations[index];
@@ -361,11 +433,23 @@ it("旧事件升级派生视图保留计数贡献、引用与删除，新端编�
           for (const [id, value] of Object.entries(mutation.fields))
             expect(result.fields[id]).toEqual(value);
       }
-      expect(await b.receive(encodeReplicaEvent(converted))).toBe("known");
+      expect(await b.receive(bytes)).toBe("known");
+      const publication = wrapReplicaPublicationFrame(
+        bytes,
+        canonicalJson({ id: `old:${event.id}`, events: [event.id] })
+      );
+      expect(await b.receive(publication)).toBe("known");
     }
     b.reconcile();
     for (const frame of a.frames()) expect(await b.receive(frame)).toBe("known");
     for (const frame of b.frames()) expect(await a.receive(frame)).toBe("known");
+    a.reconcile();
+    b.reconcile();
+    a.close();
+    b.close();
+    a = await resume(new ReplicaDriver({}, join(directory, "a.db")), "a");
+    b = await resume(new ReplicaDriver({}, join(directory, "b.db")), "b");
+    stores.push(a, b);
     a.reconcile();
     b.reconcile();
     for (const store of [a, b]) {
@@ -389,23 +473,68 @@ it("旧事件升级派生视图保留计数贡献、引用与删除，新端编�
         store.driver.db.prepare("SELECT title FROM records WHERE title='deleted'").all()
       ).toEqual([]);
       expect(store.outcomes().every(outcome => outcome.status === "applied")).toBe(true);
+      const logical = store.logicalRows();
+      expect(logical.find(row => row.ref.birth === created.id)?.fields.score?.event).toBe(
+        created.id
+      );
+      expect(logical.find(row => row.deleted)?.fields.score?.event).toBe(checkpoint.id);
     }
+    const published = (column: string) =>
+      a.driver.db.transaction(() => {
+        const id = a.driver.db.prepare("SELECT id FROM records WHERE parent IS NULL").pluck().get();
+        if (typeof id !== "bigint") throw new Error("升级后缺少本机地址");
+        return isReplicaFieldPublished(a.driver.db, a.profile, "records", [sqlValue(id)], column);
+      })();
+    expect(published("title")).toBe(true);
+    expect(published("score")).toBe(false);
+    const intermediate = a.profile;
+    for (const store of [a, b]) {
+      store.close({ keepDatabase: true });
+      store.driver.db.exec("ALTER TABLE records ADD COLUMN extra TEXT NOT NULL DEFAULT 'second'");
+    }
+    a = await resume(a.driver, "a", [oldProfile, intermediate]);
+    b = await resume(b.driver, "b", [oldProfile, intermediate]);
+    stores.push(a, b);
+    a.write(db => db.exec("UPDATE records SET extra='continued' WHERE parent IS NULL"));
+    for (const frame of a.frames()) expect(await b.receive(frame)).toBe("known");
+    b.reconcile();
+    b.close();
+    b = await resume(new ReplicaDriver({}, join(directory, "b.db")), "b", [
+      oldProfile,
+      intermediate,
+    ]);
+    stores.push(b);
+    b.reconcile();
+    expect(
+      b.driver.db.prepare("SELECT visits,note,score,extra FROM records WHERE parent IS NULL").get()
+    ).toEqual({ visits: 22n, note: "upgraded", score: 42n, extra: "continued" });
+    expect(
+      b.driver.db.prepare("SELECT note,score,extra FROM records WHERE parent IS NOT NULL").get()
+    ).toEqual({ note: "fresh", score: 42n, extra: "second" });
+    expect(b.logicalRows().find(row => row.ref.birth === created.id)?.fields.extra?.event).toBe(
+      created.id
+    );
     expect(Buffer.from(encodeReplicaCheckpoint(checkpoint))).toEqual(baseline);
-    expect(oldB.frames().map(frame => Buffer.from(frame))).toEqual(raw);
-    expect(oldB.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all()).toEqual(
+    for (const event of rawB.events)
+      expect(
+        b.driver.db
+          .prepare("SELECT * FROM replica_events WHERE id=?")
+          .get((event as { id: string }).id)
+      ).toEqual(event);
+    expect(b.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all()).toEqual(
       queueBefore
     );
     const changed = await profileWithPolicies(sql, {
       records: { codecs: { visits: "max-integer@1" } },
     });
     expect(() =>
-      prepareReplicaProfileUpgrade(oldA.driver, oldProfile, changed, standardReplicaCodecs)
+      prepareReplicaProfileUpgrade(a.driver, oldProfile, changed, standardReplicaCodecs)
     ).toThrow("REPLICA_PROFILE_MIGRATION_REQUIRED");
     const volatile = await profileWithPolicies(
       sql.replace(/\)$/, ",introduced TEXT DEFAULT CURRENT_TIMESTAMP)")
     );
     expect(() =>
-      prepareReplicaProfileUpgrade(oldA.driver, oldProfile, volatile, standardReplicaCodecs)
+      prepareReplicaProfileUpgrade(a.driver, oldProfile, volatile, standardReplicaCodecs)
     ).toThrow("非常量默认值");
     const local = await profileWithPolicies(sql, {
       records: {
@@ -415,11 +544,13 @@ it("旧事件升级派生视图保留计数贡献、引用与删除，新端编�
       },
     });
     expect(() =>
-      prepareReplicaProfileUpgrade(oldA.driver, local, oldProfile, standardReplicaCodecs)
+      prepareReplicaProfileUpgrade(a.driver, local, oldProfile, standardReplicaCodecs)
     ).toThrow("REPLICA_PROFILE_MIGRATION_REQUIRED");
-    expect(oldB.frames().map(frame => Buffer.from(frame))).toEqual(raw);
+    expect(
+      b.driver.db.prepare("SELECT checkpoint FROM replica_state WHERE id='main'").pluck().get()
+    ).toEqual(rawB.checkpoint);
   } finally {
-    for (const store of stores) store.close();
+    for (const store of stores) if (store.driver.db.open) store.close();
   }
   async function profileWithPolicies(
     schema: string,

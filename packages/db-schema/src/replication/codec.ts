@@ -232,6 +232,22 @@ export function encodeReplicaCheckpoint(checkpoint: ReplicaCheckpoint): Uint8Arr
   return new TextEncoder().encode(canonicalJson(checkpoint));
 }
 
+/** 只读取本机检查点的来源身份，不将其事实行按另一版本规则解释。 */
+export function readReplicaCheckpointIdentity(bytes: Uint8Array): Omit<ReplicaCheckpoint, "rows"> {
+  const value = readObject(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+  if (value.protocol !== 1 || !Array.isArray(value.rows))
+    throw new UnsupportedReplicaProtocol("复制检查点版本不兼容");
+  const profile = readText(value.profile);
+  if (!/^[0-9a-f]{64}$/.test(profile)) throw new Error("复制检查点指纹无效");
+  return {
+    protocol: 1,
+    profile,
+    source: readText(value.source),
+    epoch: readText(value.epoch),
+    id: readText(value.id),
+  };
+}
+
 export function decodeReplicaCheckpoint(
   bytes: Uint8Array,
   profile: ReplicationProfile

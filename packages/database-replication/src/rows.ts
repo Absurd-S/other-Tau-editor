@@ -54,10 +54,14 @@ export function replicaRowsPageSql(
 export class ReplicaRows {
   constructor(
     readonly db: Database.Database,
-    readonly profile: ReplicationProfile
+    readonly profile: ReplicationProfile,
+    private readonly readRows?: (input: unknown, kind: "baseline" | "current") => LogicalRow[]
   ) {}
-  private decode(bytes: Buffer): LogicalRow {
-    const row = readLogicalRows([JSON.parse(decodeUtf8(bytes))], this.profile)[0];
+  private decode(bytes: Buffer, kind: "baseline" | "current" = "current"): LogicalRow {
+    const input = [JSON.parse(decodeUtf8(bytes))];
+    const row = (
+      this.readRows ? this.readRows(input, kind) : readLogicalRows(input, this.profile)
+    )[0];
     if (!row) throw new Error("复制行状态丢失");
     return row;
   }
@@ -106,7 +110,9 @@ export class ReplicaRows {
       }[];
       if (!page.length) return;
       after = page.at(-1)?.row_key;
-      yield page.map(row => this.decode(row.payload));
+      yield page.map(row =>
+        this.decode(row.payload, projection === "baseline" ? "baseline" : "current")
+      );
     }
   }
   stage(rows: readonly LogicalRow[]): number {
@@ -135,7 +141,7 @@ export class ReplicaRows {
         `SELECT ${projection} AS payload FROM replica_rows WHERE ${projection} IS NOT NULL ORDER BY row_key`
       )
       .all() as { payload: Buffer }[];
-    return values.map(row => this.decode(row.payload));
+    return values.map(row => this.decode(row.payload, kind));
   }
   lifetimes(ref: RowReference): LogicalRow[] {
     const values = this.db
@@ -287,7 +293,7 @@ export class ReplicaRows {
           ["current", value.payload],
         ] as const) {
           if (!bytes) continue;
-          const row = this.decode(bytes),
+          const row = this.decode(bytes, kind),
             key = referenceKey(row.ref);
           (kind === "baseline" ? baseline : current).set(key, row);
           queue.push(row.ref);

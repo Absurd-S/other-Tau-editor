@@ -65,14 +65,15 @@ export function readReplicaInputs(
   limits: ReplicaDecodeLimits,
   selectWindow?: (pending: readonly ReplicaEvent[]) => EventWindowSelection | undefined,
   forceFull = false,
-  retainWaiting?: (event: string) => boolean
+  retainWaiting?: (event: string) => boolean,
+  decode: (bytes: Uint8Array) => ReplicaEvent = bytes => decodeReplicaEvent(bytes, profile, limits)
 ) {
   const pending = db
     .prepare(
       "SELECT payload,equivocated FROM replica_events WHERE id IN(SELECT event_id FROM replica_inbox WHERE status='received' AND event_id IS NOT NULL)"
     )
     .all() as StoredEvent[];
-  let decoded = pending.map(row => decodeReplicaEvent(row.payload, profile, limits));
+  let decoded = pending.map(row => decode(row.payload));
   const count = db.prepare("SELECT count(*) FROM replica_events").pluck().get() as bigint;
   const evaluated = db.prepare("SELECT count(*) FROM replica_applications").pluck().get() as bigint;
   const complete = count === evaluated + BigInt(pending.length),
@@ -112,8 +113,7 @@ export function readReplicaInputs(
       ? pending
       : (db.prepare("SELECT payload,equivocated FROM replica_events").all() as StoredEvent[]);
   if (window) decoded = [...window.events];
-  else if (!incremental)
-    decoded = events.map(row => decodeReplicaEvent(row.payload, profile, limits));
+  else if (!incremental) decoded = events.map(row => decode(row.payload));
   const knownApplied = new Set<string>();
   if (incremental || window) {
     const selected = new Set(decoded.map(event => event.id));

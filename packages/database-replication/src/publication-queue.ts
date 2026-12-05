@@ -4,7 +4,7 @@ import {
   canonicalJson,
   referenceKey,
   valueReferences,
-  decodeReplicaCheckpoint,
+  readReplicaCheckpointIdentity,
   replicationTable,
   type LogicalRow,
   type ReplicaEvent,
@@ -72,13 +72,29 @@ export function isReplicaFieldPublished(
     value = row && !row.deleted ? row.fields[field.id] : undefined;
   if (!value) return false;
   const state = db
-    .prepare("SELECT actor_id,checkpoint FROM replica_state WHERE id='main'")
-    .get() as { actor_id: string; checkpoint: Uint8Array } | undefined;
+    .prepare(
+      "SELECT actor_id,source_id,epoch,profile_hash,checkpoint FROM replica_state WHERE id='main'"
+    )
+    .get() as
+    | {
+        actor_id: string;
+        source_id: string;
+        epoch: string;
+        profile_hash: string;
+        checkpoint: Uint8Array;
+      }
+    | undefined;
   if (!state) return false;
-  const checkpoint = decodeReplicaCheckpoint(state.checkpoint, profile),
-    events = [...new Set([value.event, ...(value.sources ?? [])])].filter(
-      id => id !== checkpoint.id
-    );
+  const checkpoint = readReplicaCheckpointIdentity(state.checkpoint);
+  if (
+    state.profile_hash !== profile.hash ||
+    checkpoint.source !== state.source_id ||
+    checkpoint.epoch !== state.epoch
+  )
+    throw new Error("字段发布依据与当前复制身份不符");
+  const events = [...new Set([value.event, ...(value.sources ?? [])])].filter(
+    id => id !== checkpoint.id
+  );
   if (!events.length) return false;
   const accepted = db.prepare(
       "SELECT e.actor FROM replica_events e JOIN replica_applications a ON a.event_id=e.id WHERE e.id=? AND a.status='applied'"
