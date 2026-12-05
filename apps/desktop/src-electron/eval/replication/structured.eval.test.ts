@@ -32,12 +32,25 @@ it("新业务表的删除快照从SQL声明自动映射，缺少字段的损坏�
   const open = async (actor: string, checkpoint?: ReplicaCheckpoint) => {
     const driver = new ReplicaDriver({ nativeBinding: binding });
     driver.db.exec(
-      "CREATE TABLE future_feature(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,opaque_json TEXT NOT NULL);CREATE TABLE archives(id INTEGER PRIMARY KEY AUTOINCREMENT,payload TEXT NOT NULL,label TEXT NOT NULL)"
+      "CREATE TABLE future_feature(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,opaque_json TEXT NOT NULL,kind TEXT NOT NULL DEFAULT 'retired',target_id INTEGER NOT NULL DEFAULT 42);CREATE TABLE archives(id INTEGER PRIMARY KEY AUTOINCREMENT,payload TEXT NOT NULL,label TEXT NOT NULL)"
     );
     const store = await ReplicaStore.open(
       driver,
       { ...namespace, actor },
       {
+        future_feature: {
+          references: [
+            {
+              columns: ["target_id"],
+              targetTable: "future_feature",
+              targetColumns: ["id"],
+              discriminator: "kind",
+              variants: { feature: "future_feature" },
+              required: false,
+              unknownVariant: "literal",
+            },
+          ],
+        },
         archives: {
           codecGroups: [
             {
@@ -98,7 +111,13 @@ it("新业务表的删除快照从SQL声明自动映射，缺少字段的损坏�
   await exchange(left, right, true);
   const stored = right.driver.db.prepare("SELECT payload FROM archives").pluck().get() as string;
   expect(JSON.parse(stored)).toEqual({
-    row: { id: Number(mapped), title: "source", opaque_json: '{"unclaimedId":1}' },
+    row: {
+      id: Number(mapped),
+      title: "source",
+      opaque_json: '{"unclaimedId":1}',
+      kind: "retired",
+      target_id: 42,
+    },
   });
   expect(right.driver.db.prepare("SELECT title FROM future_feature").all()).toEqual([
     { title: "receiver-own" },

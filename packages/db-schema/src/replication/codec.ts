@@ -8,9 +8,9 @@ import type {
   WriteMutation,
 } from "./model";
 import { replicaEventId } from "./model";
-import type { ReplicationField, ReplicationProfile } from "./profile";
+import type { ReplicationField, ReplicationProfile, ReplicationTable } from "./profile";
 import { orderedValueReferences, withJsonValueReferences } from "./structured";
-import { replicationTable, isEmptyReplicationReference } from "./profile";
+import { replicationTable, isEmptyReplicationReference, selectSqlReferenceTarget } from "./profile";
 import {
   assertCounter,
   canonicalJson,
@@ -58,7 +58,8 @@ function readDeclaredField(
   if (
     field.reference &&
     !isEmptyReplicationReference(field, decoded.values) &&
-    !Object.values(field.reference.variants ?? {}).includes(null)
+    !Object.values(field.reference.variants ?? {}).includes(null) &&
+    field.reference.unknownVariant !== "literal"
   )
     throw new Error("非空外键必须使用稳定引用");
   if (!field.jsonReferences && !field.codecReferences) {
@@ -101,20 +102,10 @@ function readDeclaredField(
   return decoded;
 }
 
-function readMutation(input: unknown, profile: ReplicationProfile, eventId: string): Mutation {
-  const value = readObject(input);
-  const row = checkedReference(value.row, profile);
-  const table = replicationTable(profile, row.table);
-  if (value.kind === "delete") return { kind: "delete", row } satisfies DeleteMutation;
-  if (value.kind !== "create" && value.kind !== "update" && value.kind !== "restore")
-    throw new Error("未知复制修改类型");
-  const fields: Record<string, FieldValue> = Object.create(null);
-  for (const [id, input] of Object.entries(readObject(value.fields))) {
-    const field = table.fields.find(field => field.id === id);
-    if (!field) throw new Error(`未知复制字段: ${row.table}.${id}`);
-    const decoded = readDeclaredField(input, field, profile);
-    fields[id] = decoded;
-  }
+function assertPolymorphicReferences(
+  table: ReplicationTable,
+  fields: Readonly<Record<string, FieldValue>>
+) {
   for (const field of table.fields) {
     const value = fields[field.id],
       reference = field.reference;
@@ -130,19 +121,32 @@ function readMutation(input: unknown, profile: ReplicationProfile, eventId: stri
     );
     const tagged = selector && fields[selector.id];
     const literal = tagged?.kind === "values" ? tagged.values[0] : undefined;
-    const kind =
-      literal && literal.kind !== "null" && literal.kind !== "blob"
-        ? String(literal.value)
-        : undefined;
+    const selected = selectSqlReferenceTarget(reference, literal);
     if (
-      !kind ||
-      !Object.hasOwn(reference.variants, kind) ||
+      selected === undefined ||
       (value.kind === "reference"
-        ? reference.variants[kind] !== value.target.table
-        : !isEmptyReplicationReference(field, value.values) && reference.variants[kind] !== null)
+        ? selected !== value.target.table
+        : !isEmptyReplicationReference(field, value.values) && selected !== null)
     )
       throw new Error("多态引用与判别列不一致");
   }
+}
+
+function readMutation(input: unknown, profile: ReplicationProfile, eventId: string): Mutation {
+  const value = readObject(input);
+  const row = checkedReference(value.row, profile);
+  const table = replicationTable(profile, row.table);
+  if (value.kind === "delete") return { kind: "delete", row } satisfies DeleteMutation;
+  if (value.kind !== "create" && value.kind !== "update" && value.kind !== "restore")
+    throw new Error("未知复制修改类型");
+  const fields: Record<string, FieldValue> = Object.create(null);
+  for (const [id, input] of Object.entries(readObject(value.fields))) {
+    const field = table.fields.find(field => field.id === id);
+    if (!field) throw new Error(`未知复制字段: ${row.table}.${id}`);
+    const decoded = readDeclaredField(input, field, profile);
+    fields[id] = decoded;
+  }
+  assertPolymorphicReferences(table, fields);
   for (const group of table.groups) {
     const count = group.filter(id => Object.hasOwn(fields, id)).length;
     if (count && count !== group.length) throw new Error("复制原子组不完整");
@@ -215,6 +219,10 @@ export function readLogicalRows(input: unknown, profile: ReplicationProfile): Lo
     );
     if (replicationTable(profile, ref.table).fields.some(field => !Object.hasOwn(fields, field.id)))
       throw new Error("复制检查点字段不完整");
+    assertPolymorphicReferences(
+      replicationTable(profile, ref.table),
+      Object.fromEntries(Object.entries(fields).map(([id, field]) => [id, field.value]))
+    );
     return {
       ref,
       deleted: value.deleted,

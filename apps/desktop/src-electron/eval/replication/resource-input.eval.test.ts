@@ -169,6 +169,9 @@ it("缺目标的旧发布账目和缺原件的排除意图原样进入首次基�
         )
         .run(9007199254740993n);
       database.exec(
+        "INSERT INTO publish_history(file_path,content_hash,source_type,source_id,publish_time)VALUES('retired.html','retained-hash','retired.source',73,5)"
+      );
+      database.exec(
         "INSERT INTO resource_sync_blacklist(file_name,create_time,update_time)VALUES('missing-original.bin',1,2)"
       );
     },
@@ -186,7 +189,7 @@ it("缺目标的旧发布账目和缺原件的排除意图原样进入首次基�
   const raw = (side: Peer) => ({
     history: side.db
       .prepare(
-        "SELECT file_path,content_hash,source_type,source_id,publish_time FROM publish_history"
+        "SELECT file_path,content_hash,source_type,source_id,publish_time FROM publish_history ORDER BY file_path"
       )
       .safeIntegers(true)
       .all(),
@@ -197,6 +200,11 @@ it("缺目标的旧发布账目和缺原件的排除意图原样进入首次基�
   });
   const original = raw(left);
   expect(raw(right)).toEqual(original);
+  expect(PublishHistoryTable.getByPath(right.db, "retired.html")).toMatchObject({
+    sourceType: "retired.source",
+    sourceId: 73,
+    contentHash: "retained-hash",
+  });
   const [legacy] = PublishHistoryTable.getAll(right.db);
   if (!legacy) throw new Error("旧发布账目未进入基线");
   expect({

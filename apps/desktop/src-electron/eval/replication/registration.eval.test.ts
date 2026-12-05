@@ -126,6 +126,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import {
   canonicalJson,
+  canonicalReplicationTable,
   compileReplicationProfile,
   decodeReplicaEvent,
   replicaMetadataPolicies,
@@ -3297,6 +3298,8 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
           preparedRoot: string;
           frozenSourceSha256: string;
           preparedDatabaseSha256: string;
+          phase?: string;
+          sourceBaselineValidated?: boolean;
         })
       : undefined;
     const root = prepared
@@ -3354,6 +3357,10 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       fullLibrary: true,
       passed: false,
       preparationReused: Boolean(prepared),
+      sourceBaselineValidated:
+        prepared?.sourceBaselineValidated === true ||
+        prepared?.phase === "receiver-baseline" ||
+        prepared?.phase === "independent-sql-audit",
       frozenSourceSha256: originalHash,
     };
     const started = performance.now();
@@ -3377,7 +3384,7 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       const { readPluginStorageReadiness, confirmPluginStorageReadOnly } =
         await import("@tau/database-replication/main/plugin-storage-values");
       const readiness = readPluginStorageReadiness(db);
-      if (readiness.undeclared.length)
+      if (readiness.undeclared.some(item => !item.localReadOnly))
         confirmPluginStorageReadOnly(
           db,
           readiness.undeclared.map(item => item.pluginId)
@@ -3388,7 +3395,10 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       );
       const policies = auditMainReplicationCatalog(readReplicationCatalog(db));
       expect(policies.issues).toEqual([]);
-      if (prepared) {
+      const sourceBaselinePresent = Boolean(
+        db.prepare("SELECT 1 FROM replica_state WHERE id='main'").get()
+      );
+      if (prepared && !sourceBaselinePresent) {
         const driver = new ReplicaDriver({}, db);
         try {
           await mainReplicaBootstrapPreparation(source, policies.policies)?.run(
@@ -3405,24 +3415,45 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       const rawRows = (
         connection: Database.Database,
         table: string,
-        omitted: readonly string[] = []
+        columns: readonly string[]
       ) => {
-        const columns = (
-          connection.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
-        ).filter(column => column.name !== "id" && !omitted.includes(column.name));
         return connection
           .prepare(
-            `SELECT ${columns.flatMap(({ name }) => [`typeof(${quoteIdentifier(name)})`, `hex(CAST(${quoteIdentifier(name)} AS BLOB))`]).join(",")} FROM ${quoteIdentifier(table)}`
+            `SELECT ${columns.flatMap(name => [`typeof(${quoteIdentifier(name)})`, `hex(CAST(${quoteIdentifier(name)} AS BLOB))`]).join(",")} FROM ${quoteIdentifier(table)}`
           )
           .raw()
           .all()
           .map(row => JSON.stringify(row))
           .sort();
       };
-      const originalRows = Object.fromEntries(names.map(table => [table, rawRows(db, table)]));
-      const originalPortableRows = Object.fromEntries(
-        names.map(table => [table, rawRows(db, table, ["source_id"])])
+      const frozen = new Database(originalFile, { readonly: true, fileMustExist: true });
+      const originalColumns = Object.fromEntries(
+        names.map(table => [
+          table,
+          (
+            frozen.prepare(`PRAGMA table_info(${quoteIdentifier(table)})`).all() as {
+              name: string;
+            }[]
+          ).map(column => column.name),
+        ])
       );
+      const portableColumns = Object.fromEntries(
+        names.map(table => [
+          table,
+          originalColumns[table]!.filter(name => name !== "id" && name !== "source_id"),
+        ])
+      );
+      let originalRows: Record<string, string[]>, originalPortableRows: Record<string, string[]>;
+      try {
+        originalRows = Object.fromEntries(
+          names.map(table => [table, rawRows(frozen, table, originalColumns[table]!)])
+        );
+        originalPortableRows = Object.fromEntries(
+          names.map(table => [table, rawRows(frozen, table, portableColumns[table]!)])
+        );
+      } finally {
+        frozen.close();
+      }
       sourceHost.databases.set("full-source.db", db);
       sourceHost.contexts.set("full-source.db", {
         directory: root,
@@ -3520,24 +3551,85 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
         desktopReplicaCodecs,
         desktopMainReplicaStoreOptions(policies.policies)
       );
-      store.reconcile();
+      const sourceBaselineResumed =
+        sourceBaselinePresent && report.sourceBaselineValidated === true;
+      if (!sourceBaselineResumed) store.reconcile();
+      report.sourceBaselineValidated = true;
+      report.sourceBaselineResumed = sourceBaselineResumed;
+      report.baselineRows = store.checkpointSource().rowCount;
       phase = "receiver-baseline";
       save();
-      initializeReplicaMainSchema(target, "isolated-full-target");
+      if (
+        !target.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()
+      )
+        initializeReplicaMainSchema(target, "isolated-full-target");
+      else {
+        expect(
+          target.prepare("SELECT value FROM schema_meta WHERE key='local_generation'").pluck().get()
+        ).toBe("isolated-full-target");
+        expect(
+          target.prepare("SELECT active FROM replica_install_context WHERE id='main'").pluck().get()
+        ).toBe(0);
+      }
+      const targetCatalog = readReplicationCatalog(target);
+      const targetProfile = await compileReplicationProfile(
+        targetCatalog,
+        { ...policies.policies, ...replicaMetadataPolicies },
+        async bytes => digest(bytes)
+      );
+      report.sourceProfile = store.profile.hash;
+      report.targetProfile = targetProfile.hash;
+      const schemaNames = targetCatalog.map(table => table.name);
+      report.profileDifferences = store.profile.tables.flatMap<{
+        table: string;
+        changed: string[];
+        extraColumns: string[];
+      }>(table => {
+        const next = targetProfile.tables.find(item => item.name === table.name);
+        if (!next) return [{ table: table.name, changed: ["missing-table"], extraColumns: [] }];
+        const before = canonicalReplicationTable(table, schemaNames);
+        const after = canonicalReplicationTable(next, schemaNames);
+        const changed = (Object.keys(before) as (keyof typeof before)[]).filter(
+          key => canonicalJson(before[key] ?? null) !== canonicalJson(after[key] ?? null)
+        );
+        return changed.length
+          ? [
+              {
+                table: table.name,
+                changed,
+                extraColumns: table.columns
+                  .filter(column => !next.columns.some(item => item.name === column.name))
+                  .map(column => column.name),
+              },
+            ]
+          : [];
+      });
+      save();
       received = await ReplicaStore.open(
         new ReplicaDriver({}, target),
         { source, epoch: registration.epoch, actor: "isolated-full-target" },
         policies.policies,
-        store.checkpoint(),
+        store.publicationCheckpointSource(),
         undefined,
         desktopReplicaCodecs,
         desktopMainReplicaStoreOptions(policies.policies)
       );
       phase = "independent-sql-audit";
       for (const table of names) {
-        expect(rawRows(db, table)).toEqual(originalRows[table]);
-        expect(rawRows(target, table, ["source_id"])).toEqual(originalPortableRows[table]);
+        expect(rawRows(db, table, originalColumns[table]!)).toEqual(originalRows[table]);
+        expect(rawRows(target, table, portableColumns[table]!)).toEqual(
+          originalPortableRows[table]
+        );
       }
+      expect(
+        target
+          .prepare("SELECT file_name,resource_id FROM resource_sync_blacklist ORDER BY file_name")
+          .all()
+      ).toEqual(
+        db
+          .prepare("SELECT file_name,resource_id FROM resource_sync_blacklist ORDER BY file_name")
+          .all()
+      );
       const targets: Record<string, string> = {
         card: "cards",
         article: "articles",
@@ -3554,7 +3646,10 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
         if (row.source_id === null) expect(remote.source_id).toBeNull();
         else {
           const table = targets[row.source_type ?? ""];
-          if (!table) throw new Error("发布来源缺少声明类型");
+          if (!table) {
+            expect(remote.source_id).toBe(row.source_id);
+            continue;
+          }
           const key = JSON.stringify([{ kind: "integer", value: String(row.source_id) }]);
           const identity = db
             .prepare(

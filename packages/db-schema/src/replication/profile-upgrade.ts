@@ -29,12 +29,14 @@ function compatibleField(
   if (canonicalJson(previous) === canonicalJson(current)) return true;
   const {
     codec: beforeCodec,
+    reference: beforeReference,
     jsonReferences: beforeJson,
     codecReferences: beforeCodecs,
     ...before
   } = previous;
   const {
     codec: afterCodec,
+    reference: afterReference,
     jsonReferences: afterJson,
     codecReferences: afterCodecs,
     ...after
@@ -45,6 +47,19 @@ function compatibleField(
   )
     return false;
   if (canonicalJson(before) !== canonicalJson(after)) return false;
+  if (canonicalJson(beforeReference ?? null) !== canonicalJson(afterReference ?? null)) {
+    if (
+      !beforeReference ||
+      !afterReference ||
+      beforeReference.required !== false ||
+      afterReference.required !== false ||
+      beforeReference.unknownVariant !== undefined ||
+      afterReference.unknownVariant !== "literal"
+    )
+      return false;
+    const { unknownVariant: _, ...unchanged } = afterReference;
+    if (canonicalJson(beforeReference) !== canonicalJson(unchanged)) return false;
+  }
   // 新表只扩展可引用目录，不能改绑旧目标或改变既有引用语义。
   const oldCodecs = (afterCodecs ?? []).filter(
     reference => !addedTables.has(reference.targetTable)

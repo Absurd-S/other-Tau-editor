@@ -3,6 +3,7 @@ import {
   canonicalJson,
   isEmptyReplicationReference,
   sqlValue,
+  selectSqlReferenceTarget,
   type ReplicaCodecs,
   type ReplicationProfile,
   type ReplicationTable,
@@ -87,8 +88,7 @@ export class LocalRows {
       let targetName: string | null = reference.table;
       if (reference.discriminator) {
         const discriminator = values[reference.discriminator];
-        if (discriminator?.kind !== "text") continue;
-        targetName = reference.variants?.[discriminator.value] ?? null;
+        targetName = selectSqlReferenceTarget(reference, discriminator) ?? null;
       }
       const target = this.profile.tables.find(item => item.name === targetName);
       if (!target || !this.tables.has(target.name)) continue;

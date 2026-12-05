@@ -44,7 +44,7 @@ export default class PublishHistoryTable {
       id: row.id as number,
       ...historyPath(row.file_path as string),
       contentHash: row.content_hash as string,
-      sourceType: (row.source_type ?? null) as PublishContentType | null,
+      sourceType: typeof row.source_type === "string" ? row.source_type : null,
       // 无映射的历史来源保留为空，不按当前同号对象改绑
       sourceId: (row.source_id ?? null) as number | null,
       publishTime: row.publish_time as number,

@@ -131,6 +131,7 @@ export default {
           discriminator: "source_type",
           variants: { card: "cards", article: "articles", project: "project" },
           required: false,
+          unknownVariant: "literal",
         },
       ],
       atomicGroups: [["content_hash", "source_type", "source_id", "publish_time"]],

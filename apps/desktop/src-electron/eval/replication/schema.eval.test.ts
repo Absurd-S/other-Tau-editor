@@ -95,6 +95,79 @@ it("只有类型明确声明网络值兼容时才升级旧编码，原检查点�
   }
 });
 
+it("弱引用增加未知来源保留规则时原队列无损升级，改绑已知目标和退回严格规则仍拒绝", async () => {
+  const driver = new ReplicaDriver({});
+  driver.db.exec(
+    "CREATE TABLE owners(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT);CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT,target_id INTEGER);INSERT INTO owners VALUES(42,'original');INSERT INTO records VALUES(1,'owner',42)"
+  );
+  const reference = {
+    columns: ["target_id"],
+    targetTable: "owners",
+    targetColumns: ["id"],
+    discriminator: "kind",
+    variants: { owner: "owners" },
+    required: false,
+  };
+  const before = { records: { references: [reference] } };
+  const after = { records: { references: [{ ...reference, unknownVariant: "literal" as const }] } };
+  const configuration = { source: "weak-source-upgrade", epoch: "epoch", actor: "a" };
+  let store = await ReplicaStore.open(driver, configuration, before);
+  try {
+    store.write(db => db.exec("INSERT INTO records(kind,target_id)VALUES('owner',42)"));
+    const previous = store.profile,
+      checkpoint = store.checkpoint();
+    const original = {
+      events: driver.db.prepare("SELECT * FROM replica_events ORDER BY id").all(),
+      outbox: driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all(),
+    };
+    const next = await compileReplicationProfile(readReplicationCatalog(driver.db), after, digest);
+    const upgrade = prepareReplicaProfileUpgrade(driver, previous, next);
+    expect(upgrade.checkpoint(encodeReplicaCheckpoint(checkpoint)).rows).toEqual(checkpoint.rows);
+    for (const bytes of store.frames())
+      expect(upgrade.event(bytes, store.limits).mutations).toEqual(
+        decodeReplicaEvent(bytes, previous, store.limits).mutations
+      );
+    const rebound = await compileReplicationProfile(
+      readReplicationCatalog(driver.db),
+      {
+        records: {
+          references: [
+            {
+              ...after.records.references[0],
+              targetTable: "records",
+              variants: { owner: "records" },
+            },
+          ],
+        },
+      },
+      digest
+    );
+    expect(() => prepareReplicaProfileUpgrade(driver, previous, rebound)).toThrow(
+      "REPLICA_PROFILE_MIGRATION_REQUIRED"
+    );
+    store.close({ keepDatabase: true });
+    store = await ReplicaStore.open(driver, configuration, after, undefined, undefined, undefined, {
+      initialization: "resume",
+      previousProfiles: [previous],
+    });
+    expect(driver.db.prepare("SELECT * FROM replica_events ORDER BY id").all()).toEqual(
+      original.events
+    );
+    expect(driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all()).toEqual(
+      original.outbox
+    );
+    store.write(db => db.exec("INSERT INTO records(kind,target_id)VALUES('retired.origin',42)"));
+    expect(
+      driver.db.prepare("SELECT target_id FROM records WHERE kind='retired.origin'").pluck().get()
+    ).toBe(42n);
+    expect(() => prepareReplicaProfileUpgrade(driver, store.profile, previous)).toThrow(
+      "REPLICA_PROFILE_MIGRATION_REQUIRED"
+    );
+  } finally {
+    store.close();
+  }
+});
+
 it("普通新表通过持有引用声明参与计数，移动与回滚遵循实际行关系且声明进入结构指纹", async () => {
   const db = new Database(":memory:");
   db.exec(

@@ -3252,3 +3252,17 @@ Node两端来源／既有批注书签2项、读取15项、结构／升级17项�
 同一套件使用先前专用验收的PNG、H.264 MP4、ZIP及WebP原件再次通过，134.50秒：24轮、26份资源、178937719字节，4次捕获故障、6次重复导入、5次缺片、9次坏片、1次上传丢确认及2次退出重开后，移动原生／桌面事实与完整重放一致，既有文件未改、空闲轮次没有重复读取分片。独立脚本以只读连接打开两端落盘副本，逐资源及分片核对摘要；对实际接收的PNG／WebP及2秒H.264视频执行完整解码，对ZIP两份载荷校验CRC并与所选原件逐字节比较，全部通过。证据为output/replica-business/current-media-{editor,document,resource-browser,mixed-browser,desktop-types}.log、current-media-independent.json，以及mobile-resource-browser/f8a64845-69b9-4d57-b4e8-3bf23950e145。
 
 这轮是现有资源管道的定向回归，不是阶段3全业务验收；没有重跑当前iPhone系统相册／文件选择器、Android真机或所有编码与容量边界。未完成的真实全库基线及旧发布账目继续是阶段1主线，pending仍为0，普通全库门禁关闭。
+
+## 退役发布来源的声明式保留与真实全库结构差异
+
+弱多态SQL引用增加显式unknownVariant: literal，只允许required:false且不持有目标。publish_history按该规则保留未知来源类型和原SQL编号；已知来源继续使用稳定地址，事件、检查点与SQL快照共用相同判别规则，不能把已知实体伪造成普通字面值，也不能为未知类型伪造实体地址。没有按退役类型名、插件ID或样本行特判；新发布输入仍限当前内容类型，历史读取模型可保留旧字符串。旧profile仅允许扩大这一弱引用接受范围，既有目标改绑、收紧要求和删除该选项仍拒绝；原事件与发件记录不改写。
+
+Node／WASM的未知类型基线及增量、同号无关对象、伪造事件／检查点拒绝通过，既有存储与schema套件51项、结构化引用／SQL快照8项通过。旧发布账目契约补入未知来源，原宽整数时间与新目标不覆盖旧账断言保留。普通宿主的旧离线队列、实际COMMIT失败回滚及冷重开不重传通过，12.35秒。两端类型及schema build／check／prepare通过，主库仍为48、155表／165索引。
+
+原4292份正文准备副本不重建，真实来源端已建立并整理630150条事实，168份退役来源账目不再阻断。首次接收尝试的整包JSON超过运行时字符串上限，198.25秒、Node验收进程峰值13727184KiB；该值包含来源建立／整理及失败编码，不是成功全库耗时或移动产品内存。验收入口改用正式publicationCheckpointSource分页，按已有本机只读选择、原基线及目标代次恢复，未删队列或清库；续接报告携带来源基线已核验状态，避免反复执行来源整理。旧账目独立判据改从冻结原库按原SQLite类型和字节读取，新增派生资源身份另作双端对账。
+
+独立只读SQL对账另确认4306条旧发布账目及1条资源排除项的全部原列、SQLite类型和字节未改变，168个非空退役来源在逻辑事实中保留原编号；报告为原准备目录independent-retired-source.json，它只证明来源基线。
+
+分页路径进一步确认schema48的真实旧库与全新库指纹不同：articles、cards、project_item、vl_note残留当前SQL没有的列；calendar、calendar_event_records、todo_group、todo_item有触发器差异，vibe_learning_resources有索引差异，前四表另有索引等差异。完整接收仍未通过，未强改指纹或换用缩减规则。证据为stage1-retired-origin-{final-contract,store-schema,structured,old-queue,full-baseline,paged-baseline-retry,paged-target-resume,profile-diff}.log及原准备目录baseline-verification.json；冻结源SHA不变。
+
+本块收口退役来源兼容，pending仍为0、门禁关闭，阶段1未完成。下一项普查这些旧物理结构差异，复用原行保全与当前SQL声明完成通用规范化；移动活动编辑会话、缺出生材料和插件独占资料范围继续保留，阶段2—5未开始。

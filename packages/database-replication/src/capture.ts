@@ -5,6 +5,7 @@ import {
   normalizeUnorderedReferences,
   referenceKey,
   replicationTable,
+  selectSqlReferenceTarget,
   rowDependencies,
   sqlValue,
   isEmptyReplicationReference,
@@ -369,10 +370,11 @@ export function normalizeCapture(
         const index = table.columns.findIndex(
           column => column.name === field.reference?.discriminator
         );
-        const selector = String(input.values[index]);
-        const selected = Object.hasOwn(field.reference.variants, selector)
-          ? field.reference.variants[selector]
-          : undefined;
+        const discriminator = input.values[index];
+        const selected = selectSqlReferenceTarget(
+          field.reference,
+          discriminator === undefined ? undefined : sqlValue(discriminator)
+        );
         if (selected === undefined)
           throw new Error(`多态引用类型未声明: ${table.name}.${field.reference.discriminator}`);
         if (selected === null) {

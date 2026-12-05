@@ -13,6 +13,7 @@ import {
   readReference,
   readSqlValue,
   replicationTable,
+  selectSqlReferenceTarget,
   sqlValue,
   type FieldValue,
   type ReplicaCodecs,
@@ -270,10 +271,14 @@ export function sqlSnapshotReplicaCodec(
           item.values.forEach(readSqlValue);
           let target = field.reference?.table;
           if (field.reference?.variants && field.reference.discriminator) {
-            const selected = original[field.reference.discriminator];
-            if (typeof selected !== "string" || !Object.hasOwn(field.reference.variants, selected))
-              throw new Error("SQL快照多态目标无效");
-            target = field.reference.variants[selected] ?? undefined;
+            const selected = selectSqlReferenceTarget(
+              field.reference,
+              Object.hasOwn(original, field.reference.discriminator)
+                ? rawRow(table.name, original)[field.reference.discriminator]
+                : undefined
+            );
+            if (selected === undefined) throw new Error("SQL快照多态目标无效");
+            target = selected ?? undefined;
           }
           if (
             field.reference &&
@@ -419,12 +424,8 @@ export function sqlSnapshotReplicaCodec(
               let target = field.reference.table;
               if (field.reference.variants && field.reference.discriminator) {
                 const discriminator = sql[field.reference.discriminator];
-                if (
-                  discriminator?.kind !== "text" ||
-                  !Object.hasOwn(field.reference.variants, discriminator.value)
-                )
-                  throw new Error("SQL快照多态目标无效");
-                const selected = field.reference.variants[discriminator.value];
+                const selected = selectSqlReferenceTarget(field.reference, discriminator);
+                if (selected === undefined) throw new Error("SQL快照多态目标无效");
                 if (selected === null) {
                   saved.fields.push(item);
                   continue;

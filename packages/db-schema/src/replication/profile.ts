@@ -18,6 +18,7 @@ export interface ForeignKeyDefinition {
   readonly required?: boolean;
   readonly discriminator?: string;
   readonly variants?: Readonly<Record<string, string | null>>;
+  readonly unknownVariant?: "literal";
   readonly retains?: true;
 }
 export interface TableDefinition {
@@ -116,12 +117,26 @@ export interface ReplicationField {
     readonly required?: boolean;
     readonly discriminator?: string;
     readonly variants?: Readonly<Record<string, string | null>>;
+    readonly unknownVariant?: "literal";
     readonly emptyValues?: readonly (readonly SqlValue[])[];
     readonly retains?: true;
   };
   readonly codec?: string;
   readonly jsonReferences?: readonly JsonReferenceDefinition[];
   readonly codecReferences?: readonly CodecReferenceDefinition[];
+}
+
+export function selectSqlReferenceTarget(
+  reference: NonNullable<ReplicationField["reference"]>,
+  discriminator: SqlValue | undefined
+): string | null | undefined {
+  if (!reference.variants) return reference.table;
+  if (!discriminator) return undefined;
+  if (discriminator.kind !== "null" && discriminator.kind !== "blob") {
+    const selector = String(discriminator.value);
+    if (Object.hasOwn(reference.variants, selector)) return reference.variants[selector];
+  }
+  return reference.unknownVariant === "literal" ? null : undefined;
 }
 export interface ReplicationTable extends TableDefinition {
   readonly unorderedReferences?: readonly (readonly [string, string])[];
@@ -314,6 +329,14 @@ export async function compileReplicationProfile(
             }))
         )
           throw new Error(`持有引用需要单列目标主键: ${table.name}`);
+        if (
+          foreignKey.unknownVariant !== undefined &&
+          (foreignKey.unknownVariant !== "literal" ||
+            !foreignKey.variants ||
+            foreignKey.required !== false ||
+            foreignKey.retains)
+        )
+          throw new Error(`未知多态字面值只允许用于弱引用: ${table.name}`);
         if (foreignKey.variants) {
           if (
             !foreignKey.discriminator ||
@@ -358,6 +381,7 @@ export async function compileReplicationProfile(
             ...(foreignKey.variants
               ? { variants: foreignKey.variants, discriminator: foreignKey.discriminator }
               : {}),
+            ...(foreignKey.unknownVariant ? { unknownVariant: foreignKey.unknownVariant } : {}),
             ...(foreignKey.emptyValues ? { emptyValues: foreignKey.emptyValues } : {}),
             ...(foreignKey.retains ? { retains: true as const } : {}),
           },

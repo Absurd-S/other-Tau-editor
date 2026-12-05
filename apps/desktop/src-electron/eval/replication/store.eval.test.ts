@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -9,7 +10,15 @@ import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { exchange, peer, visible, binding, policies, namespace, schema } from "./fixture";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
-import { canonicalJson, encodeReplicaCheckpoint } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  decodeReplicaCheckpoint,
+  decodeReplicaEvent,
+  encodeReplicaCheckpoint,
+  encodeReplicaEvent,
+  sqlValue,
+} from "@tau/db-schema/replication";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
@@ -1019,3 +1028,108 @@ it("同一编号按判别类型引用不同实体，接收后各指向正确对�
       .get()
   ).toBe("原分组");
 });
+
+it.each(["node", "wasm"] as const)(
+  "%s弱多态引用显式保留未知来源原值，已知来源仍映射且伪造事件和检查点被拒绝",
+  async kind => {
+    const runtime = kind === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const reference = {
+      columns: ["target_id"],
+      targetTable: "notes",
+      targetColumns: ["id"],
+      discriminator: "kind",
+      variants: { note: "notes", folder: "folders" },
+      required: false,
+      unknownVariant: "literal" as const,
+    };
+    const open = async (checkpoint?: ReplicaCheckpoint, required = false) => {
+      const store = await peer(checkpoint, ":memory:", undefined, {
+        driver: runtime?.open(),
+        policies: { ...policies, old_links: { references: [{ ...reference, required }] } },
+        initialize(db) {
+          db.exec(
+            "CREATE TABLE old_links(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT,target_id INTEGER NOT NULL,label TEXT NOT NULL)"
+          );
+          if (!checkpoint)
+            db.exec(
+              "INSERT INTO notes(id,title,body)VALUES(42,'original','kept');INSERT INTO old_links(kind,target_id,label)VALUES('retired.source',888,'legacy'),('note',42,'known')"
+            );
+        },
+      });
+      owned.push(store);
+      return store;
+    };
+    await expect(open(undefined, true)).rejects.toThrow("只允许用于弱引用");
+    const left = await open(),
+      right = await open(left.checkpoint());
+    right.write(db => db.exec("INSERT INTO notes(id,title,body)VALUES(888,'unrelated','local')"));
+    left.write(db =>
+      db.exec(
+        "INSERT INTO old_links(kind,target_id,label)VALUES('another.retired',888,'increment'),('note',42,'increment-known'),(NULL,999,'null-kind')"
+      )
+    );
+    await exchange(left, right, true);
+    const read = (store: ReplicaStore) =>
+      store.driver.db
+        .prepare(
+          "SELECT kind,target_id,label FROM old_links WHERE kind IS NULL OR kind<>'note' ORDER BY label"
+        )
+        .all();
+    expect(read(right)).toEqual([
+      { kind: "another.retired", target_id: 888n, label: "increment" },
+      { kind: "retired.source", target_id: 888n, label: "legacy" },
+      { kind: null, target_id: 999n, label: "null-kind" },
+    ]);
+    expect(read(left)).toEqual(read(right));
+    expect(
+      right.driver.db
+        .prepare(
+          "SELECT n.title FROM old_links l JOIN notes n ON n.id=l.target_id WHERE l.kind='note' ORDER BY l.label"
+        )
+        .pluck()
+        .all()
+    ).toEqual(["original", "original"]);
+    const event = decodeReplicaEvent(left.frames()[0]!, left.profile, left.limits);
+    const field = left.profile.tables
+      .find(table => table.name === "old_links")!
+      .fields.find(field => field.reference)!;
+    const known = event.mutations.find(
+      mutation => mutation.kind !== "delete" && mutation.fields[field.id]?.kind === "reference"
+    );
+    const unknown = event.mutations.find(
+      mutation =>
+        mutation.row.table === "old_links" &&
+        mutation.kind !== "delete" &&
+        mutation.fields[field.id]?.kind === "values"
+    );
+    if (!known || known.kind === "delete" || !unknown || unknown.kind === "delete")
+      throw new Error("缺少真实多态增量");
+    for (const [row, value] of [
+      [known.row, { kind: "values", values: [sqlValue(42n)] }],
+      [unknown.row, known.fields[field.id]],
+    ] as const) {
+      const forged = {
+        ...event,
+        mutations: event.mutations.map(mutation =>
+          mutation.row === row && mutation.kind !== "delete"
+            ? { ...mutation, fields: { ...mutation.fields, [field.id]: value! } }
+            : mutation
+        ),
+      };
+      expect(() =>
+        decodeReplicaEvent(encodeReplicaEvent(forged), left.profile, left.limits)
+      ).toThrow("判别列不一致");
+      const checkpoint = JSON.parse(canonicalJson(left.checkpoint()));
+      const saved = checkpoint.rows.find(
+        (item: { ref: { table: string }; fields: Record<string, { value: { kind: string } }> }) =>
+          item.ref.table === "old_links" &&
+          item.fields[field.id]?.value.kind ===
+            (value?.kind === "reference" ? "values" : "reference")
+      );
+      saved.fields[field.id].value = value;
+      expect(() =>
+        decodeReplicaCheckpoint(encodeReplicaCheckpoint(checkpoint), left.profile)
+      ).toThrow("判别列不一致");
+    }
+  }
+);
