@@ -804,6 +804,7 @@ class DatabaseModule implements Module {
           host: this.replicaHost,
           resourceDirectory: libraryRegistry.paths(name).resources,
           assertCurrentSchema: () => assertCurrentMainSchema(database),
+          migrateSchema: ensureMainSchema,
           provider: (registration, signal) => this.openReplicaProvider(name, registration, signal),
         });
       }

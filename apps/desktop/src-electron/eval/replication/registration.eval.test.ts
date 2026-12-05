@@ -74,7 +74,7 @@ import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import { readReplicationCatalog, quoteIdentifier } from "@tau/database-replication/catalog";
-import { bytesHash } from "@tau/database-replication/transport";
+import { bytesHash, AutomaticReplicaSync } from "@tau/database-replication/transport";
 import {
   rememberMainReplicaProfile,
   recoverMainReplicaProfile,
@@ -132,7 +132,10 @@ import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { resolveSessionFile } from "../../main/modules/pi-session-paths";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { replicaDatabaseProfile } from "../../main/modules/database-replication/managed";
+import {
+  replicaDatabaseProfile,
+  replicaDatabaseConnection,
+} from "../../main/modules/database-replication/managed";
 import { adoptPiSessionCatalog } from "../../main/modules/pi-session-adoption";
 import PdfTable from "../../main/modules/tables/pdf";
 import pdfIndexDBManager from "../../main/modules/pdf-index-db";
@@ -2290,3 +2293,222 @@ it("结构变化后仍可核验并重建原profile，原事件和未确认队列
     }
   }
 });
+
+it("普通桌面开库沿原登记升级并合并旧版离线队列，预检及COMMIT失败不改原包，冷重开不重传旧事实", async () => {
+  const f = fixture(),
+    secrets = f.open(),
+    reopened: Database.Database[] = [];
+  const relay = await startLocalReplicaRelay({ database: join(f.directory, "upgrade-relay.db") });
+  relays.push(relay);
+  const inventory = () => relay.objects() as { name: string; hash: string; bytes: number }[];
+  const base = new LoopbackReplicaProvider(relay.url, relay.token),
+    puts: string[] = [];
+  const provider = {
+    get: base.get.bind(base),
+    list: base.list.bind(base),
+    changes: base.changes.bind(base),
+    async putImmutable(name: string, bytes: Uint8Array) {
+      puts.push(name);
+      await base.putImmutable(name, bytes);
+    },
+  };
+  const policies = (catalog: readonly TableDefinition[]) =>
+    Object.fromEntries(
+      catalog.map(table => [table.name, table.name === "upgrade_facts" ? {} : { scope: "local" }])
+    ) as Record<string, TablePolicy>;
+  const open = (name: string) => {
+    const database = new Database(join(f.directory, name));
+    database.exec(MAIN_SQL);
+    database.exec(
+      "CREATE TABLE upgrade_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,score INTEGER NOT NULL);CREATE TABLE upgrade_commit_guard(id INTEGER PRIMARY KEY,target INTEGER NOT NULL REFERENCES upgrade_facts(id) DEFERRABLE INITIALLY DEFERRED);INSERT INTO library_identity VALUES(1,'upgrade-library','base',NULL,1)"
+    );
+    database
+      .prepare("INSERT INTO schema_meta(key,value,updated_at)VALUES('main_schema_version',?,1)")
+      .run(String(SCHEMA_REVISION - 1));
+    return database;
+  };
+  const left = open("upgrade-left.db"),
+    right = open("upgrade-right.db");
+  const host = new DesktopReplicaHost(() => undefined);
+  const configuration = (saved: Awaited<ReturnType<typeof secrets.registrations.request>>) => ({
+    source: saved.sourceId,
+    epoch: saved.epoch,
+    actor: saved.actor,
+  });
+  let oldLeft: ReplicaStore | undefined, oldRight: ReplicaStore | undefined;
+  try {
+    left.exec("INSERT INTO upgrade_facts VALUES(1,'baseline',0)");
+    const profile = await compileReplicationProfile(
+      readReplicationCatalog(left),
+      { ...policies(readReplicationCatalog(left)), ...replicaMetadataPolicies },
+      async bytes => bytesHash(bytes)
+    );
+    const savedLeft = await secrets.registrations.request(
+      {
+        sourceId: "upgrade-library",
+        generation: "upgrade-left",
+        profileHash: profile.hash,
+        schemaRevision: SCHEMA_REVISION - 1,
+        hasReplicaMaterial: false,
+      },
+      request
+    );
+    const savedRight = await secrets.registrations.request(
+      { ...savedLeft, generation: "upgrade-right", hasReplicaMaterial: false },
+      { ...request, initialization: "join", epoch: savedLeft.epoch }
+    );
+    oldLeft = await ReplicaStore.open(
+      new ReplicaDriver({}, left),
+      configuration(savedLeft),
+      policies(readReplicationCatalog(left))
+    );
+    oldRight = await ReplicaStore.open(
+      new ReplicaDriver({}, right),
+      configuration(savedRight),
+      policies(readReplicationCatalog(right)),
+      oldLeft.checkpoint()
+    );
+    rememberMainReplicaProfile(left, oldLeft.profile);
+    rememberMainReplicaProfile(right, oldRight.profile);
+    await secrets.registrations.update(savedLeft, { phase: "active" });
+    await secrets.registrations.update(savedRight, { phase: "active" });
+    const initial = new AutomaticReplicaSync(oldLeft, provider, SCHEMA_REVISION - 1, 60000);
+    await initial.start();
+    await initial.stop();
+    const originalObjects = inventory(),
+      originalNames = new Set(originalObjects.map(object => object.name));
+    const before = puts.length;
+    oldRight.write(db => db.exec("UPDATE upgrade_facts SET score=7"));
+    const raw = (db: Database.Database) => ({
+      checkpoint: db.prepare("SELECT checkpoint FROM replica_state").pluck().get(),
+      events: db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all(),
+      outbox: db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all(),
+      baseline: db
+        .prepare(
+          "SELECT row_key,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key"
+        )
+        .all(),
+    });
+    const frozenLeft = raw(left),
+      frozenRight = raw(right);
+    oldLeft.close({ keepDatabase: true });
+    oldLeft = undefined;
+    let migrations = 0;
+    const migrate = (db: Database.Database) => {
+      migrations++;
+      if (
+        !(db.pragma("table_info(upgrade_facts)") as { name: string }[]).some(
+          column => column.name === "extra"
+        )
+      )
+        db.exec("ALTER TABLE upgrade_facts ADD COLUMN extra TEXT NOT NULL DEFAULT 'legacy'");
+      db.prepare("UPDATE schema_meta SET value=? WHERE key='main_schema_version'").run(
+        String(SCHEMA_REVISION)
+      );
+    };
+    const restore = async (
+      database: Database.Database,
+      saved: typeof savedLeft,
+      name: string,
+      migration = migrate
+    ) => {
+      hosts.push({ host, name });
+      await restoreDesktopReplicaRegistration({
+        name,
+        database,
+        generation: saved.generation,
+        registrations: secrets.registrations,
+        host,
+        provider: async () => provider,
+        policies,
+        resourceDirectory: join(f.directory, "resources"),
+        migrateSchema: migration,
+        assertCurrentSchema() {
+          if (
+            database
+              .prepare("SELECT value FROM schema_meta WHERE key='main_schema_version'")
+              .pluck()
+              .get() !== String(SCHEMA_REVISION)
+          )
+            throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: old schema");
+        },
+      });
+      return host.open(name, database, { databaseName: name, connectionId: saved.generation });
+    };
+    const beforeFailure = left.serialize();
+    await expect(
+      restore(left, savedLeft, "upgrade-left.db", db => {
+        migrate(db);
+        db.exec("UPDATE upgrade_facts SET score=999");
+      })
+    ).rejects.toThrow("检测到未进入复制事务的写入，保留本机数据并暂停覆盖: upgrade_facts");
+    expect(left.serialize()).toEqual(beforeFailure);
+    expect(raw(left)).toEqual(frozenLeft);
+    left.exec(
+      "CREATE TEMP TRIGGER fail_upgrade AFTER UPDATE OF profile_hash ON replica_state BEGIN INSERT INTO upgrade_commit_guard VALUES(1,999);END"
+    );
+    await expect(restore(left, savedLeft, "upgrade-left.db")).rejects.toThrow(
+      "FOREIGN KEY constraint failed"
+    );
+    expect(raw(left)).toEqual(frozenLeft);
+    expect(left.prepare("SELECT profile_hash FROM replica_state").pluck().get()).toBe(profile.hash);
+    left.exec("DROP TRIGGER fail_upgrade");
+    const entry = replicaDatabaseConnection(left);
+    const managedLeft = await restore(left, savedLeft, "upgrade-left.db");
+    expect(managedLeft).toBe(entry);
+    managedLeft.exec("UPDATE upgrade_facts SET title='upgraded',extra='remote extra'");
+    await host.start("upgrade-left.db");
+    expect(raw(right)).toEqual(frozenRight);
+    oldRight.close({ keepDatabase: true });
+    oldRight = undefined;
+    await restore(right, savedRight, "upgrade-right.db");
+    expect(raw(right)).toEqual(frozenRight);
+    for (let pass = 0; pass < 3; pass++)
+      for (const name of ["upgrade-right.db", "upgrade-left.db"]) await host.start(name);
+    for (const database of [left, right])
+      expect(database.prepare("SELECT title,score,extra FROM upgrade_facts").get()).toEqual({
+        title: "upgraded",
+        score: 7n,
+        extra: "remote extra",
+      });
+    for (const saved of [savedLeft, savedRight])
+      expect(await secrets.registrations.read(saved)).toEqual({ ...saved, phase: "active" });
+    expect(puts.slice(before).filter(name => originalNames.has(name))).toEqual([]);
+    for (const object of originalObjects)
+      expect(inventory().find(current => current.name === object.name)).toEqual(object);
+    for (const name of ["upgrade-left.db", "upgrade-right.db"]) await host.close(name);
+    const cold = puts.length,
+      beforeReopen = migrations;
+    for (const [saved, name] of [
+      [savedLeft, "upgrade-left.db"],
+      [savedRight, "upgrade-right.db"],
+    ] as const) {
+      const database = new Database(join(f.directory, name), { fileMustExist: true });
+      reopened.push(database);
+      const material = database
+        .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
+        .pluck()
+        .get();
+      database.exec(
+        "UPDATE schema_meta SET value=json_set(value,'$.actor','foreign') WHERE key='replica:profile-path'"
+      );
+      const corrupt = database.serialize();
+      await expect(restore(database, saved, name)).rejects.toThrow("REPLICA_PROFILE_PATH_INVALID");
+      expect(database.serialize()).toEqual(corrupt);
+      database
+        .prepare("UPDATE schema_meta SET value=? WHERE key='replica:profile-path'")
+        .run(material);
+      await restore(database, saved, name);
+      await host.start(name);
+    }
+    expect(migrations).toBe(beforeReopen);
+    expect(puts.slice(cold)).toEqual([]);
+  } finally {
+    oldLeft?.close({ keepDatabase: true });
+    oldRight?.close({ keepDatabase: true });
+    for (const name of ["upgrade-left.db", "upgrade-right.db"]) await host.close(name);
+    if (left.open) left.close();
+    if (right.open) right.close();
+    for (const database of reopened) if (database.open) database.close();
+  }
+}, 30000);

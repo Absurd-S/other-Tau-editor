@@ -1,7 +1,12 @@
 import { prepareLegacyLearningResources } from "../content-runtime/learning-resource-input";
 import { prepareLegacyQuestionText } from "../content-runtime/question-input";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
-import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
+import {
+  rememberMainReplicaProfile,
+  readMainReplicaProfilePath,
+  rememberMainReplicaProfileStep,
+  recoverMainReplicaProfilePath,
+} from "@tau/database-replication/main/profile-material";
 import { prepareLegacyTableResources } from "../content-runtime/table-input";
 import { prepareAssistantOrigin } from "../task-assistant/ownership";
 import type Database from "better-sqlite3";
@@ -17,9 +22,24 @@ import {
   requestMainReplicaRegistrationObservation,
   type MainReplicaEnrollment,
 } from "@tau/database-replication/main/registration";
-import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
+import {
+  compileReplicationProfile,
+  replicaMetadataPolicies,
+  type TableDefinition,
+  type TablePolicy,
+  type ReplicationProfile,
+} from "@tau/db-schema/replication";
 import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
-import { replicaDatabasePhysicalConnection } from "./managed";
+import { replicaDatabasePhysicalConnection, prepareReplicaDatabaseConnection } from "./managed";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { standaloneImage } from "@tau/database-replication/physical";
+import { bytesHash } from "@tau/database-replication/transport";
+import { mainReplicaStorageTypes } from "@tau/db-schema/main-replication";
+import { ReplicaDriver } from "./driver";
+import { desktopReplicaCodecs } from "./codecs";
+import { desktopMainReplicaStoreOptions } from "./main-storage";
 import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
 import {
   prepareLegacyPdfAnnotations,
@@ -181,6 +201,152 @@ export async function requestDesktopReplicaRegistration(input: {
   return registration;
 }
 
+async function upgradeDesktopReplicaRegistration(
+  input: Parameters<typeof restoreDesktopReplicaRegistration>[0]
+) {
+  if (!input.migrateSchema) return;
+  const database = replicaDatabasePhysicalConnection(input.database);
+  const observation = observeMainReplicaRegistration(database, input.generation);
+  const registration = observation.sourceId
+    ? await input.registrations.read({
+        sourceId: observation.sourceId,
+        generation: input.generation,
+      })
+    : await input.registrations.readGeneration(input.generation);
+  if (!registration) return;
+  const state = observation.state;
+  const path = readMainReplicaProfilePath(database, registration);
+  if (!state) {
+    input.assertCurrentSchema();
+    return;
+  }
+  if (
+    observation.sourceId !== registration.sourceId ||
+    state.sourceId !== registration.sourceId ||
+    state.actor !== registration.actor ||
+    state.epoch !== registration.epoch ||
+    registration.schemaRevision > SCHEMA_REVISION ||
+    !path.steps.some(step => step.profile === state.profileHash)
+  )
+    throw new Error(
+      "REPLICA_REGISTRATION_MIGRATION_REQUIRED: 升级前原身份或规则路径不符，原材料保留"
+    );
+  let currentSchema = false;
+  try {
+    input.assertCurrentSchema();
+    currentSchema = true;
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      !error.message.startsWith("REPLICA_REGISTRATION_MIGRATION_REQUIRED:")
+    )
+      throw error;
+  }
+  if (currentSchema && state.profileHash === path.steps.at(-1)?.profile) return;
+  if (
+    database.prepare("SELECT 1 FROM replica_capture_batches LIMIT 1").get() ||
+    database.prepare("SELECT 1 FROM replica_capture_parts LIMIT 1").get()
+  )
+    throw new Error(
+      "REPLICA_CAPTURE_MIGRATION_REQUIRED: 须先按原规则确认原生捕获队列，未执行结构升级"
+    );
+  const capture = prepareReplicaDatabaseConnection(database);
+  let completed = false;
+  try {
+    const driver = new ReplicaDriver({}, database);
+    if (
+      BigInt(database.pragma("page_count", { simple: true }) as number | bigint) *
+        BigInt(database.pragma("page_size", { simple: true }) as number | bigint) >
+      256n * 1024n * 1024n
+    )
+      throw new Error("REPLICA_CAPACITY: 升级预检映像超过预算，原资料保留");
+    const stamp = driver.stamp(),
+      image = database.serialize();
+    if (image.byteLength > 256 * 1024 * 1024)
+      throw new Error("REPLICA_CAPACITY: 升级预检映像超过预算，原资料保留");
+    const candidate = driver.fork(standaloneImage(image));
+    let planned: ReplicaStore | undefined;
+    let profile: ReplicationProfile;
+    let policies: Readonly<Record<string, TablePolicy>>;
+    let history: Awaited<ReturnType<typeof recoverMainReplicaProfilePath>>;
+    try {
+      input.migrateSchema(candidate.db);
+      const catalog = readReplicationCatalog(candidate.db);
+      policies = (input.policies ?? requireMainReplicationPolicies)(catalog);
+      profile = await compileReplicationProfile(
+        catalog,
+        { ...policies, ...replicaMetadataPolicies },
+        async bytes => bytesHash(bytes)
+      );
+      rememberMainReplicaProfileStep(candidate.db, registration, profile, SCHEMA_REVISION);
+      history = await recoverMainReplicaProfilePath(
+        candidate.db,
+        registration,
+        profile,
+        SCHEMA_REVISION
+      );
+      planned = await ReplicaStore.open(
+        candidate,
+        {
+          source: registration.sourceId,
+          epoch: registration.epoch,
+          actor: registration.actor,
+        },
+        policies,
+        undefined,
+        undefined,
+        desktopReplicaCodecs,
+        {
+          initialization: "resume",
+          previousProfiles: history.previousProfiles,
+          ...(mainReplicaStorageTypes(policies).length
+            ? desktopMainReplicaStoreOptions(policies)
+            : {}),
+        }
+      );
+    } finally {
+      if (planned) planned.close();
+      else if (candidate.db.open) candidate.close();
+    }
+    await requireCurrentReplicaRegistration(input.registrations, registration);
+    if (driver.stamp() !== stamp)
+      throw new Error("REPLICA_UPGRADE_STALE: 升级预检期间原库变化，原资料保留，可重试");
+    input.migrateSchema(database);
+    input.assertCurrentSchema();
+    const actual = await compileReplicationProfile(
+      readReplicationCatalog(database),
+      { ...policies, ...replicaMetadataPolicies },
+      async bytes => bytesHash(bytes)
+    );
+    if (actual.hash !== profile.hash)
+      throw new Error("REPLICA_PROFILE_CHANGED: 实际升级结构与预检不同，原队列保留");
+    rememberMainReplicaProfileStep(database, registration, actual, SCHEMA_REVISION);
+    const upgraded = await ReplicaStore.open(
+      driver,
+      {
+        source: registration.sourceId,
+        epoch: registration.epoch,
+        actor: registration.actor,
+      },
+      policies,
+      undefined,
+      undefined,
+      desktopReplicaCodecs,
+      {
+        initialization: "resume",
+        previousProfiles: history.previousProfiles,
+        ...(mainReplicaStorageTypes(policies).length
+          ? desktopMainReplicaStoreOptions(policies)
+          : {}),
+      }
+    );
+    upgraded.close({ keepDatabase: true });
+    completed = true;
+  } finally {
+    capture.finish(!completed);
+  }
+}
+
 export async function restoreDesktopReplicaRegistration(input: {
   readonly name: string;
   readonly database: Database.Database;
@@ -193,9 +359,11 @@ export async function restoreDesktopReplicaRegistration(input: {
   ) => ReturnType<DesktopReplicaRegistration["provider"]>;
   readonly resourceDirectory: string;
   readonly assertCurrentSchema: () => void;
+  readonly migrateSchema?: (database: Database.Database) => void;
   readonly policies?: DesktopReplicaRegistration["policies"];
 }): Promise<boolean> {
   const database = replicaDatabasePhysicalConnection(input.database);
+  await upgradeDesktopReplicaRegistration(input);
   const inspected = await inspectMainReplicaRegistration(
     database,
     input.generation,
@@ -219,16 +387,20 @@ export async function restoreDesktopReplicaRegistration(input: {
       epoch: registration.epoch,
       actor: registration.actor,
     },
-    schemaRevision: registration.schemaRevision,
+    schemaRevision: inspected.library.schemaRevision,
+    dataScope: inspected.dataScope,
     join: registration.initialization === "join",
     policies: () => inspected.policies,
     resourceDirectory: input.resourceDirectory,
-    storeOptions: { initialization: inspected.initialized ? "resume" : "create" },
+    storeOptions: {
+      initialization: inspected.initialized ? "resume" : "create",
+      previousProfiles: inspected.previousProfiles,
+    },
     validateConnection: database => {
-      assertMainReplicaRegistration(database, registration);
+      assertMainReplicaRegistration(database, registration, inspected.profile.hash);
     },
     async ready() {
-      if (!assertMainReplicaRegistration(database, registration))
+      if (!assertMainReplicaRegistration(database, registration, inspected.profile.hash))
         throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 登记基线未就绪，禁止发布");
       registration = await input.registrations.update(registration, { phase: "active" });
     },

@@ -13,6 +13,8 @@ import {
 import { quoteIdentifier, readReplicationCatalog } from "../catalog";
 import { createHash } from "../crypto";
 import type { ReplicationStatus } from "../transport";
+import type { ReplicaDataScope } from "../transport";
+import { recoverMainReplicaProfilePath, readMainReplicaProfilePath } from "./profile-material";
 import {
   readReplicaPairing,
   type ReplicaPairing,
@@ -65,6 +67,8 @@ export interface MainReplicaRegistration {
   readonly policies: Readonly<Record<string, TablePolicy>>;
   readonly profile: ReplicationProfile;
   readonly initialized: boolean;
+  readonly previousProfiles?: readonly ReplicationProfile[];
+  readonly dataScope?: ReplicaDataScope;
 }
 export interface MainReplicaControlStatus {
   readonly registration?: Pick<
@@ -219,7 +223,8 @@ function mainReplicaState(database: Database.Database) {
 
 export function assertMainReplicaRegistration(
   database: Database.Database,
-  registration: ReplicaRegistration
+  registration: ReplicaRegistration,
+  profileHash?: string
 ): boolean {
   return assertObservedMainReplicaRegistration(
     {
@@ -228,7 +233,13 @@ export function assertMainReplicaRegistration(
       state: mainReplicaState(database),
       hasReplicaMaterial: mainReplicaMaterial(database),
     },
-    registration
+    {
+      ...registration,
+      profileHash:
+        profileHash ??
+        readMainReplicaProfilePath(database, registration).steps.at(-1)?.profile ??
+        registration.profileHash,
+    }
   );
 }
 
@@ -252,7 +263,14 @@ export async function inspectMainReplicaRegistrationObservation(
   registrations: ReplicaRegistrations,
   selectPolicies: (
     catalog: readonly TableDefinition[]
-  ) => Readonly<Record<string, TablePolicy>> = requireMainReplicationPolicies
+  ) => Readonly<Record<string, TablePolicy>> = requireMainReplicationPolicies,
+  resolveHistory?: (
+    registration: ReplicaRegistration,
+    profile: ReplicationProfile
+  ) => Promise<{
+    previousProfiles: readonly ReplicationProfile[];
+    dataScope: ReplicaDataScope;
+  }>
 ): Promise<MainReplicaRegistration | undefined> {
   const { sourceId, generation, hasReplicaMaterial, catalog } = observation;
   const registration = sourceId
@@ -262,10 +280,7 @@ export async function inspectMainReplicaRegistrationObservation(
     if (hasReplicaMaterial) throw migration();
     return;
   }
-  if (
-    registration.schemaRevision !== SCHEMA_REVISION ||
-    (observation.schemaRevision !== undefined && observation.schemaRevision !== SCHEMA_REVISION)
-  )
+  if (observation.schemaRevision !== undefined && observation.schemaRevision !== SCHEMA_REVISION)
     throw migration();
   const policies = selectPolicies(catalog);
   const profile = await compileReplicationProfile(
@@ -273,15 +288,25 @@ export async function inspectMainReplicaRegistrationObservation(
     { ...policies, ...replicaMetadataPolicies },
     async bytes => createHash("sha256").update(bytes).digest("hex")
   );
-  if (profile.hash !== registration.profileHash) throw migration();
+  const history = await resolveHistory?.(registration, profile);
+  if (
+    (registration.schemaRevision !== SCHEMA_REVISION ||
+      profile.hash !== registration.profileHash) &&
+    !history
+  )
+    throw migration();
   if (sourceId === undefined && !profile.tables.some(table => table.name === "library_identity"))
     throw migration();
-  const initialized = assertObservedMainReplicaRegistration(observation, registration);
+  const initialized = assertObservedMainReplicaRegistration(observation, {
+    ...registration,
+    profileHash: profile.hash,
+  });
   return {
     registration,
     policies,
     profile,
     initialized,
+    ...history,
     library: {
       sourceId: registration.sourceId,
       generation,
@@ -305,9 +330,12 @@ export async function inspectMainReplicaRegistration(
   const inspected = await inspectMainReplicaRegistrationObservation(
     observeMainReplicaRegistration(database, generation),
     registrations,
-    selectPolicies
+    selectPolicies,
+    (registration, profile) =>
+      recoverMainReplicaProfilePath(database, registration, profile, SCHEMA_REVISION)
   );
   if (cookie !== database.pragma("schema_version", { simple: true })) throw migration();
-  if (inspected) assertMainReplicaRegistration(database, inspected.registration);
+  if (inspected)
+    assertMainReplicaRegistration(database, inspected.registration, inspected.profile.hash);
   return inspected;
 }
