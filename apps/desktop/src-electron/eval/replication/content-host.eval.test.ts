@@ -8,7 +8,7 @@ import * as Y from "yjs";
 import { createInitialNodeDocument, NodeTree, readNodeDocument } from "@tau/collaboration";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { canonicalJson, type ReplicaCheckpoint } from "@tau/db-schema/replication";
-import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
@@ -63,7 +63,7 @@ async function peer(
     policies,
     checkpoint,
     undefined,
-    standardReplicaCodecs,
+    desktopReplicaCodecs,
     {
       eventWindow: fullReplay ? false : undefined,
       ...mainReplicaStoreOptions(policies, {
@@ -442,7 +442,7 @@ it("Rust 持久端按同一正文规则双向增量，提交前退出不留下�
       { source: "body-host", epoch: "epoch", actor: "native" },
       policies,
       checkpoint,
-      standardReplicaCodecs,
+      desktopReplicaCodecs,
       mainReplicaStoreOptions(policies, {
         content: contentReplicaProjection,
         readContentCheckpoint: (db, id) => ContentDocumentStateTable.read(db, id),

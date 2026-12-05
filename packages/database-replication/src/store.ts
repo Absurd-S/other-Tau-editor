@@ -421,6 +421,7 @@ export class ReplicaStore {
       )
         throw new Error("资料库初始化尚未完成，请继续接收原检查点");
       driver.db.transaction(() => {
+        store.#publicationPolicy?.assertBaselineReady?.();
         store.#chunkedBlobs.validate();
         const id = randomUUID();
         const seed = bootstrapRows(driver, profile, id, codecs);

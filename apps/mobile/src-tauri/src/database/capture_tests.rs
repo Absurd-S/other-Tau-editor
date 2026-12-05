@@ -892,7 +892,7 @@ fn native_capture_ports() {
                 serde_json::to_value(super::super::content_preparation::read_page(&db, &payload)?)
                     .map_err(|e| e.to_string())
             }
-            "prepareHistory" | "readHistoryCache" | "writeHistoryCache" => {
+            "prepareHistory" | "readHistoryCache" | "writeHistoryCache" | "readCacheRecovery" => {
                 let cache = path
                     .parent()
                     .ok_or("fixture root missing")?
@@ -904,6 +904,13 @@ fn native_capture_ports() {
                     ))
                     .map_err(|e| e.to_string())?;
                 crate::content_history::prepare(&connection).map_err(|e| e.to_string())?;
+                if input["action"] == "readCacheRecovery" {
+                    return crate::collaboration::read_cache_recovery(
+                        &connection,
+                        serde_json::from_value(input["payload"].clone())
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
                 if input["action"] == "readHistoryCache" {
                     return crate::collaboration::read_cache(
                         &mut connection,

@@ -190,6 +190,46 @@ export async function requestDesktopReplicaRegistration(input: {
         ...replicaFilePreparation(input.database, check),
         source: observation.sourceId,
       });
+    if (
+      mainReplicaStorageTypes(policies).includes("content") &&
+      database.prepare("SELECT 1 FROM contents LIMIT 1").get()
+    ) {
+      const { default: databaseModule } = await import("../database");
+      const name = [...databaseModule.databases].find(
+        ([, connection]) => replicaDatabasePhysicalConnection(connection) === database
+      )?.[0];
+      if (!name) throw new Error("正文准备所属资料库未连接，原材料保留");
+      const { getLocalContentRuntime } = await import("../content-runtime/composition");
+      const runtime = getLocalContentRuntime(name);
+      let after = 0;
+      while (true) {
+        const page = await runtime.prepareContentPage(
+          { db: input.database, name },
+          {
+            after,
+            limit: 16,
+            check,
+            prepareResources: Boolean(
+              policies.resource_blobs && (policies.resource_blobs.scope ?? "fact") === "fact"
+            ),
+          }
+        );
+        check();
+        const unresolved = page.results.find(
+          result =>
+            result.status === "failed" ||
+            result.status === "pending" ||
+            (result.status === "prepared" && result.pending)
+        );
+        if (unresolved)
+          throw new Error(
+            `REPLICA_BASELINE_NOT_READY: 正文 ${unresolved.contentId} 尚未完成准备，原材料保留${unresolved.status === "failed" ? `：${unresolved.error}` : ""}`
+          );
+        if (!page.hasMore) break;
+        after = page.after;
+        await setImmediate();
+      }
+    }
   }
   const registration = await requestMainReplicaRegistrationObservation(
     observeMainReplicaRegistration(database, input.generation),

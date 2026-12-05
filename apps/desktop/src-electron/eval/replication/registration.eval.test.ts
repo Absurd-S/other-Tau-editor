@@ -25,11 +25,28 @@ vi.mock("../../main/modules/pi-session-host", async () => {
 });
 const sourceHost = vi.hoisted(() => ({
   databases: new Map<string, import("better-sqlite3").Database>(),
+  runtimes: new Map<string, import("../../main/modules/content-runtime").ContentSessionRuntime>(),
 }));
+vi.mock("../../main/modules/content-runtime/composition", async importOriginal => {
+  const original =
+    await importOriginal<typeof import("../../main/modules/content-runtime/composition")>();
+  return {
+    ...original,
+    getLocalContentRuntime(name: string) {
+      const runtime = sourceHost.runtimes.get(name);
+      if (!runtime) throw new Error("fixture local content runtime missing");
+      return runtime;
+    },
+  };
+});
 vi.mock("../../main/modules/database", () => ({
   default: {
     databases: sourceHost.databases,
     getDatabase: (name: string) => sourceHost.databases.get(name),
+    replicaIncludes: (name: string, table: string) => {
+      const database = sourceHost.databases.get(name);
+      return database && replicaDatabaseProfile(database)?.tables.some(fact => fact.name === table);
+    },
     replicaResourceContext: (name: string) => {
       const db = sourceHost.databases.get(name);
       if (!db) throw new Error("fixture source database missing");
@@ -54,6 +71,12 @@ vi.mock("../../main/modules/database", () => ({
   },
 }));
 import Database from "better-sqlite3";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import CardTable from "../../main/modules/tables/card";
+import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
+import { CollaborationAssetService } from "../../main/modules/collaboration/asset-service";
+import { createLocalContentRuntime } from "../../main/modules/content-runtime/composition";
+import agentSchema from "@tau/db-schema/schema/content-agent.sql?raw";
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
 import {
   mkdirSync,
@@ -170,6 +193,7 @@ const hosts: { host: DesktopReplicaHost; name: string }[] = [];
 const relays: Awaited<ReturnType<typeof startLocalReplicaRelay>>[] = [];
 afterEach(async () => {
   sourceHost.databases.clear();
+  sourceHost.runtimes.clear();
   for (const { host, name } of hosts.splice(0)) await host.close(name);
   for (const relay of relays.splice(0)) await relay.close();
   for (const store of stores.splice(0)) store.close();
@@ -1423,8 +1447,12 @@ it("配对格式只携带已就绪来源，未知材料拒绝且重读往返保�
 it("全部正式声明共同装配后实际业务增量双向合入，普通全库门禁仍独立生效", async () => {
   const f = fixture();
   const secrets = f.open();
-  const source = new Database(join(f.directory, "complete-source.db"));
-  const target = new Database(join(f.directory, "complete-target.db"));
+  const sourceFile = join(f.directory, "complete-source", "main.db");
+  const targetFile = join(f.directory, "complete-target", "main.db");
+  mkdirSync(dirname(sourceFile), { recursive: true });
+  mkdirSync(dirname(targetFile), { recursive: true });
+  const source = new Database(sourceFile);
+  const target = new Database(targetFile);
   const left = new DesktopReplicaHost(() => undefined);
   const right = new DesktopReplicaHost(() => undefined);
   hosts.push(
@@ -1435,6 +1463,51 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
   initializeReplicaMainSchema(target, "complete-target");
   source.exec("INSERT INTO library_identity VALUES(1,'complete-source','complete-base',NULL,1)");
   source.exec("INSERT INTO schema_meta VALUES('local_generation','complete-source',1)");
+  const paragraph = await prepareContentContract("tau.paragraph", {
+    type: "paragraph",
+    dataVersion: 1,
+    kind: "block",
+  });
+  const coldText = "首次启用前未打开正文";
+  const coldResource = join(dirname(sourceFile), "resources", "cold-source.bin");
+  const coldBytes = Buffer.from("ordinary enrollment original resource bytes");
+  mkdirSync(dirname(coldResource), { recursive: true });
+  writeFileSync(coldResource, coldBytes);
+  const image = await prepareContentContract("tau.image", {
+    type: "image",
+    dataVersion: 1,
+    kind: "block",
+    isVoid: true,
+    resources: [{ path: "url", kind: "image", preview: "previewUrl" }],
+  });
+  const content = [
+    {
+      type: "image" as const,
+      tauContract: image.id,
+      url: coldResource,
+      children: [{ type: "formatted" as const, text: "" }],
+    },
+    {
+      type: "paragraph" as const,
+      tauContract: paragraph.id,
+      children: [{ type: "formatted" as const, text: coldText }],
+    },
+  ];
+  CardTable.createCard(source, {
+    content,
+    contracts: { [paragraph.id]: paragraph.contract, [image.id]: image.contract },
+    tags: [],
+    isTop: false,
+    count: 4,
+  });
+  expect(source.prepare("SELECT 1 FROM content_document_states").get()).toBeUndefined();
+  const cache = new CollaborationLocalStore(join(f.directory, "cold-local-content"), "content.db");
+  cache.db.exec(agentSchema);
+  const assets = new CollaborationAssetService(cache, dirname(sourceFile), async () => {
+    throw new Error("local body preparation requires no remote credentials");
+  });
+  const runtime = createLocalContentRuntime(cache, assets);
+  sourceHost.runtimes.set("complete-source.db", runtime);
   const question = await prepareFlashcardQuestion("实际导入题干");
   source.exec(
     "INSERT INTO vibe_learning_project(id,create_time,update_time,title,desc) VALUES(81,1,1,'来源项目','[]');INSERT INTO vl_quiz_set(id,project_id,name,create_time,update_time) VALUES(82,81,'来源测验',1,1)"
@@ -1518,7 +1591,7 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
         host,
         registrations: secrets.registrations,
         policies,
-        resourceDirectory: join(f.directory, name, "resources"),
+        resourceDirectory: join(dirname(database.name), "resources"),
         provider: async () => provider,
         assertCurrentSchema: () => assertCurrentMainSchema(database),
       });
@@ -1526,6 +1599,11 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       initialization: "create",
       providerId: request.providerId,
     });
+    expect(source.prepare("SELECT state_hash FROM content_document_states").get()).toMatchObject({
+      state_hash: expect.any(String),
+    });
+    expect(readFileSync(coldResource).equals(coldBytes)).toBe(true);
+    expect(source.prepare("SELECT 1 FROM resource_blobs LIMIT 1").get()).toBeDefined();
     await restore("complete-source.db", source, "complete-source", left);
     const managed = await left.open("complete-source.db", source, {
       databaseName: "complete-source.db",
@@ -1547,6 +1625,14 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     });
     sourceHost.databases.set("complete-target.db", received);
     await right.start("complete-target.db");
+    for (const connection of [managed, received]) {
+      const bodies = connection
+        .prepare("SELECT s.content FROM content_snapshots s JOIN cards c ON c.content_id=s.id")
+        .pluck()
+        .all()
+        .join("\n");
+      expect(bodies).toContain(coldText);
+    }
     const item = managed.transaction(() => {
       const group = TodoGroupTable.createGroup(managed, { title: "组合分组" });
       if (!group) throw new Error("group creation failed");
@@ -1678,7 +1764,7 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     const published = relay.objects();
     await left.close("complete-source.db");
     source.close();
-    const reopened = new Database(join(f.directory, "complete-source.db"));
+    const reopened = new Database(sourceFile);
     const cold = puts.length;
     try {
       sourceHost.databases.set("complete-source.db", reopened);
@@ -1706,6 +1792,8 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
   } finally {
     await right.close("complete-target.db");
     await left.close("complete-source.db");
+    runtime.shutdown();
+    if (cache.db.open) cache.db.close();
     if (target.open) target.close();
     if (source.open) source.close();
   }

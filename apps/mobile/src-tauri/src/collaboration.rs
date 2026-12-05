@@ -31,6 +31,14 @@ mod cache_schema;
 pub(crate) mod local_preparation;
 pub use local_preparation::*;
 
+#[cfg(test)]
+pub(crate) fn read_cache_recovery(
+    connection: &rusqlite::Connection,
+    payload: CacheRecoveryRead,
+) -> Result<Value, String> {
+    cache_adoption::read(connection, payload)
+}
+
 const IDENTITY_FILE: &str = "collaboration/identity.json";
 const DEFAULT_NICKNAME: &str = "Tau 用户";
 const NICKNAME_MAX_CHARS: usize = 40;

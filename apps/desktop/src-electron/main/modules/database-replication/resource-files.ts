@@ -293,7 +293,11 @@ export class ReplicaResourceFiles {
       }
       if (bytes) {
         if (!this.published.has(part.sha256)) {
-          await provider.putImmutable(this.object(part.sha256), bytes);
+          const existing = await provider.get(this.object(part.sha256));
+          this.checked(check);
+          if (existing && (existing.length !== part.size || digest(existing) !== part.sha256))
+            throw new Error("资源分片内容校验失败，清单保留供重试");
+          if (!existing) await provider.putImmutable(this.object(part.sha256), bytes);
           this.checked(check);
           this.rememberPublished(part.sha256);
         }

@@ -6,6 +6,6 @@ export interface FlashcardBlankElement {
   placeholder: string;
   answer: string;
   alternativeAnswers?: string[];
-  uuid: string;
+  uuid?: string;
   children: Descendant[];
 }

@@ -16,6 +16,7 @@ import {
 import { ReplicaRows } from "./rows";
 
 export interface ReplicaPublicationPolicy {
+  assertBaselineReady?(): void;
   scopes(
     event: ReplicaEvent,
     current: (ref: RowReference) => LogicalRow | undefined

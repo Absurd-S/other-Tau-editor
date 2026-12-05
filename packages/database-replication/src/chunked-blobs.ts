@@ -251,6 +251,10 @@ export function combineChunkedPublicationPolicy(
   if (!automatic) return provided;
   if (!provided) return automatic;
   return {
+    assertBaselineReady() {
+      automatic.assertBaselineReady?.();
+      provided.assertBaselineReady?.();
+    },
     scopes: (event, current) =>
       [
         ...new Set([...automatic.scopes(event, current), ...provided.scopes(event, current)]),

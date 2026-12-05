@@ -6,13 +6,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { build, createServer } from "vite";
-import { chromium } from "@playwright/test";
+import { chromium, type Page } from "@playwright/test";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import replicaSchema from "@tau/db-schema/schema/main-replica.sql?raw";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
-import { ReplicaRegistrations } from "@tau/database-replication/registration";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import declarations from "@tau/db-schema/schema/main/40_resource.replication";
 import {
   compileReplicationProfile,
@@ -27,6 +27,7 @@ import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
 import { ensureMainSchema } from "../../main/modules/main-schema";
+import CardTable from "../../main/modules/tables/card";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import {
   LoopbackReplicaProvider,
@@ -61,6 +62,32 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
     db.exec(
       "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1)"
     );
+    const baselineBodies: string[] = [];
+    if (fullLibrary) {
+      const paragraph = await prepareContentContract("tau.paragraph", {
+        type: "paragraph",
+        dataVersion: 1,
+        kind: "block",
+      });
+      for (let index = 0; index < 2; index++) {
+        const text = `首次启用前正文-${index}`;
+        baselineBodies.push(text);
+        const content = [
+          {
+            type: "paragraph" as const,
+            tauContract: paragraph.id,
+            children: [{ type: "formatted" as const, text }],
+          },
+        ];
+        CardTable.createCard(db, {
+          tags: [],
+          isTop: false,
+          count: 4,
+          content,
+          contracts: { [paragraph.id]: paragraph.contract },
+        });
+      }
+    }
     const catalog = readReplicationCatalog(db);
     const audit = fullLibrary ? auditMainReplicationCatalog(catalog) : undefined;
     if (audit) expect(audit.issues.filter(issue => issue.code !== "pending")).toEqual([]);
@@ -88,34 +115,6 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         ? [...mainReplicaCaptureTables(policies)]
         : ["resource_blobs", "resource_local_files"],
     };
-    let registrationRecords: [string, string][] | undefined;
-    if (fullLibrary) {
-      const values = new Map<string, string>();
-      const registrations = new ReplicaRegistrations({
-        read: async key => values.get(key),
-        async compare(key, expected, value) {
-          if (values.get(key) !== expected) return false;
-          values.set(key, value);
-          return true;
-        },
-      });
-      const saved = await registrations.request(
-        {
-          sourceId: configuration.sourceId,
-          generation: configuration.generation,
-          profileHash: configuration.profileHash,
-          schemaRevision,
-          hasReplicaMaterial: false,
-        },
-        {
-          initialization: "create",
-          providerId: "resource-browser.http",
-          epoch: configuration.epoch,
-        }
-      );
-      configuration.actor = saved.actor;
-      registrationRecords = [...values];
-    }
     const scope = { database: "library", configuration };
     const resourceScope = {
       expectedDatabaseName: "library",
@@ -193,7 +192,67 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
     let captureFaults = 0,
       crashes = 0,
       duplicateImports = 0;
+    let browserPage: Page | undefined;
+    const errors: string[] = [];
+    const startBrowser = async () => {
+      if (browserPage) return browserPage;
+      await server.listen();
+      const address = server.httpServer?.address();
+      if (!address || typeof address === "string")
+        throw new Error("resource browser server absent");
+      browser = await chromium.launch({
+        headless: true,
+        channel: process.env.TAU_BROWSER_CHANNEL ?? "msedge",
+      });
+      browserPage = await browser.newPage();
+      browserPage.on("pageerror", error => errors.push(error.message));
+      await browserPage.goto(
+        `http://127.0.0.1:${address.port}/validation/replication/resources.html`
+      );
+      await browserPage.waitForFunction(
+        () => Boolean(window.resourceBrowser),
+        {},
+        { timeout: 30000 }
+      );
+      return browserPage;
+    };
     try {
+      if (fullLibrary) {
+        const unprepared = new ReplicaDriver({}, file);
+        try {
+          await expect(
+            ReplicaStore.open(
+              unprepared,
+              { source: "library", epoch: configuration.epoch, actor: configuration.actor },
+              policies,
+              undefined,
+              undefined,
+              desktopReplicaCodecs,
+              storeOptions
+            )
+          ).rejects.toThrow("REPLICA_BASELINE_NOT_READY");
+          expect(unprepared.db.prepare("SELECT 1 FROM replica_state").get()).toBeUndefined();
+          expect(
+            unprepared.db.prepare("SELECT 1 FROM content_document_states").get()
+          ).toBeUndefined();
+          const original = unprepared.db
+            .prepare("SELECT content FROM content_snapshots ORDER BY id")
+            .pluck()
+            .all()
+            .join("\n");
+          for (const text of baselineBodies) expect(original).toContain(text);
+        } finally {
+          unprepared.close();
+        }
+        const page = await startBrowser();
+        const saved = await page.evaluate(input => window.resourceBrowser.enroll(input), {
+          scope,
+          options: { policies },
+        });
+        expect(saved.profileHash).toBe(profile.hash);
+        configuration.actor = saved.actor;
+        configuration.epoch = saved.epoch;
+      }
       await port.request({ action: "configure", configuration });
       const baseline = await ReplicaStore.open(
         new ReplicaDriver({}, file),
@@ -221,6 +280,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       };
       desktop = await create("desktop");
       full = await create("full");
+      full.reconcile();
       const sourceFiles = new ReplicaResourceFiles(
         desktop,
         join(directory, "desktop-files"),
@@ -230,26 +290,28 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         sourceFiles.sync(check)
       );
       await sync.start();
-      await server.listen();
-      const address = server.httpServer?.address();
-      if (!address || typeof address === "string")
-        throw new Error("resource browser server absent");
-      browser = await chromium.launch({
-        headless: true,
-        channel: process.env.TAU_BROWSER_CHANNEL ?? "msedge",
-      });
-      const page = await browser.newPage(),
-        errors: string[] = [];
-      page.on("pageerror", error => errors.push(error.message));
-      await page.goto(`http://127.0.0.1:${address.port}/validation/replication/resources.html`);
-      await page.waitForFunction(() => Boolean(window.resourceBrowser), {}, { timeout: 30000 });
+      const page = await startBrowser();
       await page.evaluate(input => window.resourceBrowser.open(input), {
         scope,
         options: { policies, maxBatches: 16 },
         relayToken: relay.token,
         schemaRevision,
-        registrationRecords,
+        ordinaryRegistration: fullLibrary,
       });
+      for (const connection of [db, desktop.driver.db, full.driver.db]) {
+        const bodies = (
+          connection
+            .prepare("SELECT s.content FROM content_snapshots s JOIN cards c ON c.content_id=s.id")
+            .all() as { content: string | null }[]
+        )
+          .map(row => row.content ?? "")
+          .join("\n");
+        for (const text of baselineBodies)
+          expect(
+            bodies,
+            "initial card body must survive enrollment and baseline reception"
+          ).toContain(text);
+      }
       await page.evaluate(() => window.resourceBrowser.pause());
       for (let round = 0; round < 24; round++) {
         const input = join(directory, "inputs", "same-path.bin");
@@ -462,6 +524,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       const diagnostics = await page.evaluate(() => window.resourceBrowser.diagnostics());
       if (fullLibrary) {
         expect(diagnostics.ordinaryRegistrationRestored).toBe(true);
+        expect(diagnostics.ordinaryRegistrationEnrolled).toBe(true);
         expect(diagnostics.registration).toMatchObject({
           actor: configuration.actor,
           phase: "active",
@@ -485,6 +548,8 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         productionBrowser: true,
         automaticMobileResourceHost: true,
         fullDeclarations: fullLibrary,
+        initialBodiesPreserved: fullLibrary,
+        unpreparedBaselineRefused: fullLibrary,
         factTables: profile.tables.map(table => table.name),
         missingAndBadPartsRecovered: true,
         committedPartsAndReceiptsSurviveCrash: true,

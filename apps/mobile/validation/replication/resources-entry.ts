@@ -1,5 +1,8 @@
 import { MobileReplicaHost, type MobileReplicaRegistration } from "../../src/services/replica-host";
-import { restoreMobileReplicaRegistration } from "../../src/services/replica-registration";
+import {
+  requestMobileReplicaRegistration,
+  restoreMobileReplicaRegistration,
+} from "../../src/services/replica-registration";
 import { setActiveDatabase, databaseReplacementState } from "../../src/services/database-runtime";
 import { ReplicaRegistrations } from "@tau/database-replication/registration";
 import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
@@ -11,6 +14,7 @@ let host: MobileReplicaHost | undefined;
 let registrations: ReplicaRegistrations | undefined;
 let generation = "";
 let ordinaryRegistrationRestored = false;
+let ordinaryRegistrationEnrolled = false;
 let mode: "normal" | "missing" | "corrupt" | "offline" | "lost-upload" = "normal";
 let crash: { action: "installChunk" | "resolve"; reference?: string } | undefined;
 let closed = false;
@@ -26,6 +30,29 @@ let nativeChunkReads = 0;
 let barrier: { reached(): void; wait: Promise<void> } | undefined;
 let barrierReached: Promise<void> | undefined;
 let releaseBarrier: (() => void) | undefined;
+function registrationStore() {
+  return (registrations ??= new ReplicaRegistrations({
+    read: async key => localStorage.getItem(key) ?? undefined,
+    async compare(key, expected, value) {
+      if ((localStorage.getItem(key) ?? undefined) !== expected) return false;
+      localStorage.setItem(key, value);
+      return true;
+    },
+  }));
+}
+async function expectFullGate(run: () => Promise<unknown>) {
+  const before = await native<{ stamp: string }>({ action: "snapshot" });
+  let refused = false;
+  try {
+    await run();
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== "MainReplicationNotReady") throw error;
+    refused = true;
+  }
+  if (!refused) throw new Error("ordinary full-library gate did not reject enrollment");
+  if ((await native<{ stamp: string }>({ action: "snapshot" })).stamp !== before.stamp)
+    throw new Error("ordinary full-library gate changed the original database");
+}
 async function native<T>(input: unknown): Promise<T> {
   const response = await fetch("/replica-native", {
     method: "POST",
@@ -49,6 +76,14 @@ const transport: ReplicaInvoke = async <T>(
     });
   if (command === "replica_pdf_sessions")
     return native<T>({ action: "pdfSessions", request: args.payload });
+  const preparation: Record<string, string> = {
+    replica_registration_prepare: "registrationPrepare",
+    replica_file_sources: "fileSources",
+    replica_pdf_sources: "pdfSources",
+    replica_pdf_annotations: "pdfAnnotations",
+  };
+  if (preparation[command])
+    return native<T>({ action: preparation[command], request: args.payload });
   if (command === "library_resource") {
     const request = args.payload as { action: string; reference: string };
     const exiting =
@@ -104,13 +139,79 @@ const transport: ReplicaInvoke = async <T>(
           }
   );
 };
+
+Object.assign(window, {
+  __TAURI_INTERNALS__: {
+    async invoke(command: string, args: Record<string, unknown>) {
+      if (command === "get_content_detail")
+        return (await native<{ detail: unknown }>({ action: "readContent", id: args.contentId }))
+          .detail;
+      if (command === "read_content_state")
+        return (
+          await native<{ state: unknown }>({
+            action: "readContent",
+            id: (args.payload as { contentId: number }).contentId,
+          })
+        ).state;
+      if (command === "collab_cache_read")
+        return native({ action: "readHistoryCache", id: args.documentId });
+      if (command === "update_content") {
+        const payload = args.payload as { contentId: number };
+        await native({ action: "updateContent", payload });
+        return (await native<{ detail: unknown }>({ action: "readContent", id: payload.contentId }))
+          .detail;
+      }
+      const preparation: Record<string, string> = {
+        read_content_preparation_page: "preparationPage",
+        collab_cache_recovery_read: "readCacheRecovery",
+        prepare_content_history: "prepareHistory",
+        read_content_history_resources: "readHistoryResources",
+        commit_content_history_resources: "commitHistoryResources",
+      };
+      if (preparation[command])
+        return native({
+          action: preparation[command],
+          [command === "read_content_history_resources"
+            ? "scope"
+            : command === "commit_content_history_resources"
+              ? "request"
+              : "payload"]: args.payload,
+        });
+      return transport(command, args as { payload: unknown });
+    },
+  },
+});
+
 const resourceBrowser = {
+  async enroll(input: { scope: MobileCaptureScope; options: WorkerReplicaOptions }) {
+    setActiveDatabase(input.scope.database);
+    generation = input.scope.configuration.generation;
+    const request = (policies?: () => typeof input.options.policies) =>
+      requestMobileReplicaRegistration({
+        context: {
+          database: input.scope.database,
+          generation,
+          version: databaseReplacementState(input.scope.database).version,
+        },
+        registrations: registrationStore(),
+        enrollment: { initialization: "create", providerId: "resource-browser.http" },
+        check: () => {
+          if (closed) throw new Error("resource browser scope closed");
+        },
+        transport,
+        policies,
+      });
+    await expectFullGate(() => request());
+    const saved = await request(() => input.options.policies);
+    ordinaryRegistrationEnrolled = true;
+    return saved;
+  },
   async open(input: {
     scope: MobileCaptureScope;
     options: WorkerReplicaOptions;
     relayToken: string;
     schemaRevision?: number;
-    registrationRecords?: [string, string][];
+    ordinaryRegistration?: boolean;
   }) {
     const registration: MobileReplicaRegistration = {
       scope: input.scope,
@@ -175,19 +276,9 @@ const resourceBrowser = {
     const check = () => {
       if (closed) throw new Error("resource browser scope closed");
     };
-    if (input.registrationRecords) {
+    if (input.ordinaryRegistration) {
       setActiveDatabase(input.scope.database);
       generation = input.scope.configuration.generation;
-      for (const [key, value] of input.registrationRecords)
-        if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
-      registrations = new ReplicaRegistrations({
-        read: async key => localStorage.getItem(key) ?? undefined,
-        async compare(key, expected, value) {
-          if ((localStorage.getItem(key) ?? undefined) !== expected) return false;
-          localStorage.setItem(key, value);
-          return true;
-        },
-      });
       const restore = (policies?: () => typeof input.options.policies) =>
         restoreMobileReplicaRegistration({
           context: {
@@ -195,23 +286,13 @@ const resourceBrowser = {
             generation,
             version: databaseReplacementState(input.scope.database).version,
           },
-          registrations: registrations!,
+          registrations: registrationStore(),
           provider: (_saved, signal) => registration.provider(signal),
           check,
           transport,
           policies,
         });
-      const before = await native<{ stamp: string }>({ action: "snapshot" });
-      let refused = false;
-      try {
-        await restore();
-      } catch (error) {
-        if (!(error instanceof Error) || error.name !== "MainReplicationNotReady") throw error;
-        refused = true;
-      }
-      if (!refused) throw new Error("ordinary full-library gate did not reject enrollment");
-      if ((await native<{ stamp: string }>({ action: "snapshot" })).stamp !== before.stamp)
-        throw new Error("ordinary full-library gate changed the original database");
+      await expectFullGate(() => restore());
       host = await restore(() => input.options.policies);
       if (!host) throw new Error("ordinary mobile registration absent");
       ordinaryRegistrationRestored = true;
@@ -275,6 +356,7 @@ const resourceBrowser = {
       nativeCalls,
       status: host?.status,
       ordinaryRegistrationRestored,
+      ordinaryRegistrationEnrolled,
       registration: await registrations?.readGeneration(generation),
     };
   },

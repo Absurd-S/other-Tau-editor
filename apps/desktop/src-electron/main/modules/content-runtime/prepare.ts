@@ -5,6 +5,9 @@ import { prepareContentHistory } from "./prepare-history";
 import databaseModule from "../database";
 import { ClosedCacheRecoveryDiscovery } from "./cache-recovery-discovery";
 import { pendingContentHistorySql } from "@tau/database-replication/main/content-publication";
+import { prepareReplicaSessionResources } from "./resource-preparation";
+import { HistoryResourceSets } from "./history-resources";
+import { setImmediate } from "node:timers/promises";
 
 export type ContentPreparationResult =
   | {
@@ -23,6 +26,7 @@ export interface ContentPreparationOptions {
   check?: () => void;
   pendingOnly?: boolean;
   includeUnprepared?: boolean;
+  prepareResources?: boolean;
 }
 
 /** 返回本轮已保存的检查点；异步保存期间的新输入仍属于下一轮。 */
@@ -30,7 +34,8 @@ export async function prepareContent(
   runtime: ContentSessionRuntime,
   binding: ContentDatabase,
   contentId: number,
-  checkScope?: () => void
+  checkScope?: () => void,
+  prepareResources = false
 ): Promise<ContentPreparationResult> {
   if (!Number.isSafeInteger(contentId) || contentId <= 0) throw new Error("内容 ID 不合法");
   const { db, name } = binding;
@@ -104,6 +109,8 @@ export async function prepareContent(
       });
       await runtime.recoverCache(session, assertCurrent, repository.checkpoint()?.state);
     }
+    if (prepareResources)
+      await prepareReplicaSessionResources(runtime, session, assertCurrent, true);
     await runtime.project(session, assertCurrent);
     assertCurrent();
     if (repository.shared()) return { status: "shared", contentId };
@@ -125,6 +132,13 @@ export async function prepareContent(
       contentId,
       checkpoint
     );
+    if (prepareResources && historyPrepared) {
+      const resources = new HistoryResourceSets(db);
+      while (!resources.prepare(head.documentId)) {
+        await setImmediate();
+        assertCurrent();
+      }
+    }
     return {
       status: "prepared",
       contentId,
@@ -187,7 +201,7 @@ export async function prepareContentPage(
   for (const { id } of rows.slice(0, limit)) {
     check();
     try {
-      results.push(await prepareContent(runtime, binding, id, check));
+      results.push(await prepareContent(runtime, binding, id, check, options.prepareResources));
     } catch (error) {
       check();
       results.push({

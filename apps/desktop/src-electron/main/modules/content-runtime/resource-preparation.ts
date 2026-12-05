@@ -10,13 +10,14 @@ export async function prepareReplicaResourceReference(
   session: RuntimeSession,
   reference: string,
   check: () => void,
-  field = ""
+  field = "",
+  required = false
 ) {
   const source = session.info.source;
   if (
     !source ||
     session.info.mode !== "local" ||
-    !databaseModule.replicaIncludes(source.databaseName, "resource_blobs")
+    (!required && !databaseModule.replicaIncludes(source.databaseName, "resource_blobs"))
   )
     return reference;
   check();
@@ -34,13 +35,14 @@ export async function prepareReplicaResourceReference(
 export async function prepareReplicaSessionResources(
   runtime: ContentSessionRuntime,
   session: RuntimeSession,
-  check: () => void
+  check: () => void,
+  required = false
 ) {
   const source = session.info.source;
   if (
     !source ||
     session.info.mode !== "local" ||
-    !databaseModule.replicaIncludes(source.databaseName, "resource_blobs")
+    (!required && !databaseModule.replicaIncludes(source.databaseName, "resource_blobs"))
   )
     return;
   const database = databaseModule.getDatabase(source.databaseName);
@@ -65,7 +67,14 @@ export async function prepareReplicaSessionResources(
         prepareNodeResourceUpdate(
           Y.encodeStateAsUpdate(session.doc),
           (reference, field) =>
-            prepareReplicaResourceReference(runtime, session, reference, assertCurrent, field),
+            prepareReplicaResourceReference(
+              runtime,
+              session,
+              reference,
+              assertCurrent,
+              field,
+              required
+            ),
           assertCurrent
         ),
       history: false,

@@ -33,7 +33,10 @@ import {
   type ReplicaRegistrations,
   replicaPairing,
 } from "@tau/database-replication/registration";
-import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
+import {
+  requireMainReplicationPolicies,
+  mainReplicaStorageTypes,
+} from "@tau/db-schema/main-replication";
 import type { TableDefinition, TablePolicy, ReplicationProfile } from "@tau/db-schema/replication";
 import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
 import { trackLibraryRequest } from "./ipc-requests";
@@ -557,8 +560,39 @@ export async function requestMobileReplicaRegistration(
         ),
     });
   }
+  await prepareMobileReplicaRegistration(input);
+  if (
+    input.enrollment.initialization === "create" &&
+    !observed.hasReplicaMaterial &&
+    mainReplicaStorageTypes(policies).includes("content")
+  ) {
+    const tauri = await import("./tauri");
+    const { prepareLocalContent } = await import("./content-preparation");
+    let after = 0;
+    while (true) {
+      check();
+      const page = await tauri.readContentPreparationPage(input.context, {
+        after,
+        limit: 16,
+        pendingOnly: false,
+      });
+      check();
+      for (const id of page.contentIds) {
+        const result = await prepareLocalContent(id, input.context, check);
+        check();
+        if (
+          result.status === "failed" ||
+          result.status === "pending" ||
+          ("pending" in result && result.pending)
+        )
+          throw new Error(`REPLICA_BASELINE_NOT_READY: 正文 ${id} 尚未完成准备，原材料保留`);
+      }
+      if (!page.hasMore) break;
+      after = page.after;
+    }
+  }
   const registration = await requestMainReplicaRegistrationObservation(
-    await prepareMobileReplicaRegistration(input),
+    await observeMobileReplicaRegistration(input),
     input.registrations ?? mobileReplicaRegistrations,
     input.enrollment,
     input.policies,

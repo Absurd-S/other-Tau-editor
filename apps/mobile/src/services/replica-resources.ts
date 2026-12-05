@@ -122,7 +122,15 @@ export class MobileReplicaResources {
           throw new Error("RESOURCE_INVALID: 原生分片回执校验失败");
         this.check();
         if (!this.published.has(part.sha256)) {
-          await this.provider.putImmutable(`${this.root}${part.sha256}.bin`, bytes);
+          const existing = await this.provider.get(`${this.root}${part.sha256}.bin`);
+          this.check();
+          if (
+            existing &&
+            (existing.length !== part.size || (await chunkHash(existing)) !== part.sha256)
+          )
+            throw new Error("RESOURCE_INVALID: 资源分片内容校验失败，清单保留供重试");
+          this.check();
+          if (!existing) await this.provider.putImmutable(`${this.root}${part.sha256}.bin`, bytes);
           this.check();
           this.rememberPublished(part.sha256);
         }
