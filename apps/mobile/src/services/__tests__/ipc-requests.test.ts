@@ -4,6 +4,7 @@ import { createMobileReplicaWorker } from "../replica-worker/endpoint";
 import { contentStateReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import { settleLibraryRequests } from "../ipc-requests";
 import { onReminderSourceChanged } from "../../features/reminders/changes";
+import * as replicaUpgrade from "../replica-upgrade";
 import {
   collabProjectContent,
   resourceSyncRefresh,
@@ -330,6 +331,64 @@ it("普通切库先保存输入并排空旧请求，切换期间所有业务前�
   expect(facts.get("switch-first")).toEqual(["saved-before-switch", "original"]);
   expect(facts.get("switch-second")).toEqual(["new-library-input"]);
 });
+
+it.each([false, true])(
+  "切换旧库在升级期间保持写屏障，失败后界面仍对应原生活动库且可重试：%#",
+  async fail => {
+    setActiveDatabase("upgrade-source");
+    let nativeDatabase = activeDatabase(),
+      shouldFail = fail,
+      ready = false;
+    const writes: string[] = [];
+    const entered = deferred(),
+      upgrading = deferred();
+    vi.spyOn(replicaUpgrade, "prepareActiveMobileReplicaUpgrade").mockImplementation(async () => {
+      entered.resolve();
+      await upgrading.promise;
+      if (shouldFail) throw new Error("upgrade commit failed; originals retained");
+      ready = true;
+    });
+    vi.mocked(invoke).mockImplementation(async command => {
+      if (command === "set_active_database") {
+        nativeDatabase = "upgrade-target";
+        return { activeDatabase: nativeDatabase, created: false, replicaUpgradeRequired: !ready };
+      }
+      if (command === "bootstrap_app") {
+        if (!ready) throw new Error("REPLICA_UPGRADE_REQUIRED: old schema");
+        return { activeDatabase: nativeDatabase };
+      }
+      if (command === "todo_create_group") {
+        if (!ready) throw new Error("REPLICA_UPGRADE_REQUIRED: old schema");
+        writes.push(nativeDatabase);
+        return {};
+      }
+      throw new Error(`unexpected upgrade boundary ${command}`);
+    });
+    const adopt = (result: { activeDatabase: string }) => setActiveDatabase(result.activeDatabase);
+    const switching = switchDatabase("upgrade-target", adopt);
+    const settled = fail ? expect(switching).rejects.toThrow("upgrade commit failed") : switching;
+    await entered.promise;
+    expect(activeDatabase()).toBe(nativeDatabase);
+    expect(databaseReplacementState().active).toBe(true);
+    await expect(todoCreateGroup({ title: "while-upgrading" })).rejects.toThrow(
+      "DATABASE_REPLACED"
+    );
+    upgrading.resolve();
+    await settled;
+    expect(activeDatabase()).toBe(nativeDatabase);
+    expect(databaseReplacementState().active).toBe(false);
+    expect(writes).toEqual([]);
+    if (fail) {
+      await expect(todoCreateGroup({ title: "before-retry" })).rejects.toThrow(
+        "REPLICA_UPGRADE_REQUIRED"
+      );
+      shouldFail = false;
+      await switchDatabase("upgrade-target", adopt);
+    }
+    await todoCreateGroup({ title: "after-upgrade" });
+    expect(writes).toEqual(["upgrade-target"]);
+  }
+);
 
 it("准备期间新增输入时保留原上下文，复核通过后才允许切库", async () => {
   setActiveDatabase("preflight-library");

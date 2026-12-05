@@ -31,6 +31,8 @@ pub struct DatabaseListResponse {
 pub struct ActiveDatabaseResponse {
     pub active_database: String,
     pub created: bool,
+    #[serde(default)]
+    pub replica_upgrade_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

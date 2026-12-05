@@ -273,6 +273,13 @@ export function setActiveDatabase(name: string, adopt: (result: ActiveDatabaseRe
       true
     );
     adopt(result);
+    if (result.replicaUpgradeRequired) {
+      const { prepareActiveMobileReplicaUpgrade } = await import("./replica-upgrade");
+      await prepareActiveMobileReplicaUpgrade();
+      const ready = await trackedInvoke<BootstrapResponse>("bootstrap_app", undefined, true);
+      if (ready.activeDatabase !== result.activeDatabase)
+        throw new Error("DATABASE_REPLACED: 升级期间活动资料库已变化");
+    }
     return result;
   });
 }

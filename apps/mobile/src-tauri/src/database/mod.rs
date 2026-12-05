@@ -456,10 +456,15 @@ pub fn set_active_database(app: AppHandle, name: String) -> Result<ActiveDatabas
         return Ok(ActiveDatabaseResponse {
             active_database: created.name,
             created: true,
+            replica_upgrade_required: false,
         });
     };
     let db_name = item.name.clone();
-    ensure_database_file(&app, &db_name)?;
+    let replica_upgrade_required = match ensure_database_file(&app, &db_name) {
+        Ok(()) => false,
+        Err(error) if error.starts_with("REPLICA_UPGRADE_REQUIRED:") => true,
+        Err(error) => return Err(error),
+    };
     let (created, changed) = mutate_setting_value(&app, |setting| {
         let changed = get_active_database_name(setting) != db_name;
         for name in &recovered {
@@ -473,11 +478,14 @@ pub fn set_active_database(app: AppHandle, name: String) -> Result<ActiveDatabas
         crate::ai::lifecycle::invalidate_all();
         crate::plugin_transport::invalidate();
     }
-    reconcile::trigger_reconcile(&app, &db_name);
+    if !replica_upgrade_required {
+        reconcile::trigger_reconcile(&app, &db_name);
+    }
 
     Ok(ActiveDatabaseResponse {
         active_database: db_name,
         created,
+        replica_upgrade_required,
     })
 }
 

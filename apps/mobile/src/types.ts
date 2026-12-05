@@ -29,6 +29,7 @@ export interface DatabaseListResponse {
 export interface ActiveDatabaseResponse {
   activeDatabase: string;
   created: boolean;
+  replicaUpgradeRequired?: boolean;
 }
 
 export interface CardListItem {

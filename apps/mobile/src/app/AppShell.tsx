@@ -357,10 +357,13 @@ function AppShellInner() {
         return;
       }
       changingDatabase.current = true;
+      let preparingUpgrade = false;
       try {
         const result = await tauri.setActiveDatabase(name, result => {
+          preparingUpgrade = result.replicaUpgradeRequired === true;
           flushSync(() => bootstrap.adoptDatabase(result));
         });
+        preparingUpgrade = false;
         const databaseName = result.activeDatabase || name;
         await emitDatabaseChange({
           reason: "switch",
@@ -370,6 +373,13 @@ function AppShellInner() {
         if (options?.report !== false)
           toast.success(shellT("database.switched", { name: databaseDisplayName(databaseName) }));
       } catch (error) {
+        if (preparingUpgrade) {
+          setStartupState({
+            phase: "failed",
+            code: parseInvokeError(error).code,
+            detail: String(error ?? "").replace(/^Error:\s*/, ""),
+          });
+        }
         if (options?.report === false) throw error;
         presentError(error, shellT("database.switchFailed"));
       } finally {
