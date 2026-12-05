@@ -9,6 +9,7 @@ import version from "@tau/db-schema/schema/main-version.json";
 import {
   assertCurrentMainSchema,
   ensureMainSchema,
+  finishMainSchemaDataMigrations,
   initializeReplicaMainSchema,
 } from "../main-schema";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
@@ -1547,4 +1548,42 @@ it("旧闪卡来源快照不被猜成新引用，升级回滚和重试保全原�
   } finally {
     db.close();
   }
+});
+
+it("已有复制会话的PDF回填等待新规则写连接，失败回滚后重开可继续且只回填一次", () => {
+  db.exec(currentSchema);
+  db.exec(`DROP INDEX idx_pdfs_content_hash;
+    ALTER TABLE pdfs DROP COLUMN title;ALTER TABLE pdfs DROP COLUMN author;
+    ALTER TABLE pdfs DROP COLUMN reading_status;ALTER TABLE pdfs DROP COLUMN pub_year;
+    ALTER TABLE pdfs DROP COLUMN venue;ALTER TABLE pdfs DROP COLUMN summary;
+    ALTER TABLE pdfs DROP COLUMN doi;ALTER TABLE pdfs DROP COLUMN content_hash;
+    INSERT INTO pdfs(create_time,update_time,tags,is_local,file_name,page_count,last_page,last_open_time)VALUES(1,7,'[]',1,'read.pdf',10,10,5);
+    INSERT INTO replica_state VALUES('main','source','epoch','old','actor',1,1,0,x'00FF',x'FF80');
+    INSERT INTO replica_inbox VALUES('old-event',x'00FF80',NULL,'received',NULL);
+  `);
+  ensureMainSchema(db);
+  expect(db.prepare("SELECT reading_status FROM pdfs").pluck().get()).toBe("unread");
+  db.exec(
+    "CREATE TEMP TRIGGER fail_pdf_backfill BEFORE UPDATE OF reading_status ON pdfs BEGIN SELECT RAISE(ABORT,'backfill-failure');END"
+  );
+  expect(() => finishMainSchemaDataMigrations(db)).toThrow("backfill-failure");
+  expect(db.prepare("SELECT reading_status FROM pdfs").pluck().get()).toBe("unread");
+  db.exec(`DROP TRIGGER fail_pdf_backfill;PRAGMA foreign_keys=ON;
+    CREATE TEMP TABLE pdf_commit_parent(id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE pdf_commit_child(id INTEGER REFERENCES pdf_commit_parent(id) DEFERRABLE INITIALLY DEFERRED);
+    CREATE TEMP TRIGGER fail_pdf_commit AFTER UPDATE OF reading_status ON main.pdfs BEGIN INSERT INTO pdf_commit_child VALUES(99); END;`);
+  expect(() => finishMainSchemaDataMigrations(db)).toThrow("FOREIGN KEY");
+  expect(db.prepare("SELECT reading_status FROM pdfs").pluck().get()).toBe("unread");
+  db.exec("DROP TRIGGER fail_pdf_commit");
+  ensureMainSchema(db);
+  finishMainSchemaDataMigrations(db);
+  expect(db.prepare("SELECT reading_status,update_time FROM pdfs").get()).toEqual({
+    reading_status: "done",
+    update_time: 7,
+  });
+  db.exec("UPDATE pdfs SET reading_status='archived'");
+  const before = db.prepare("SELECT total_changes()").pluck().get();
+  finishMainSchemaDataMigrations(db);
+  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(before);
+  expect(db.prepare("SELECT hex(payload) FROM replica_inbox").pluck().get()).toBe("00FF80");
 });

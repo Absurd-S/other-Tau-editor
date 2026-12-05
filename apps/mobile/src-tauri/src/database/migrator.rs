@@ -260,6 +260,43 @@ const PDF_META_COLUMNS: &[(&str, &str)] = &[
     ("doi", "TEXT"),
     ("content_hash", "TEXT"),
 ];
+const PDF_READING_STATUS_MIGRATION: &str = "migration:pdf-reading-status";
+
+pub(super) fn finish_main_schema_data_migrations(db: &Connection) -> Result<(), String> {
+    let pending = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key=?1)",
+            [PDF_READING_STATUS_MIGRATION],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !pending {
+        return Ok(());
+    }
+    let tx = super::capture::transaction_with_behavior(db, TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    if !tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key=?1)",
+            [PDF_READING_STATUS_MIGRATION],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
+    tx.execute_batch(&format!(
+        "{PDF_READING_STATUS_BACKFILL} WHERE reading_status='unread'"
+    ))
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM schema_meta WHERE key=?1",
+        [PDF_READING_STATUS_MIGRATION],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 /// 只在新加阅读状态列时执行一次：按打开记录与读到的页推断。
 const PDF_READING_STATUS_BACKFILL: &str = "UPDATE pdfs SET reading_status = CASE \
     WHEN last_open_time IS NULL THEN 'unread' \
@@ -615,8 +652,20 @@ fn prepare_main_schema(
                         tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}"))
                             .map_err(|e| e.to_string())?;
                         if table == "pdfs" && name == "reading_status" {
-                            tx.execute_batch(PDF_READING_STATUS_BACKFILL)
-                                .map_err(|e| e.to_string())?;
+                            let active = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state')", [], |row| row.get::<_,bool>(0)).map_err(|e|e.to_string())?
+                                && tx
+                                    .query_row(
+                                        "SELECT EXISTS(SELECT 1 FROM replica_state)",
+                                        [],
+                                        |row| row.get::<_, bool>(0),
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                            if active {
+                                tx.execute("INSERT INTO schema_meta(key,value,updated_at)VALUES(?1,'pending',?2) ON CONFLICT(key) DO NOTHING", params![PDF_READING_STATUS_MIGRATION, now_millis()]).map_err(|e|e.to_string())?;
+                            } else {
+                                tx.execute_batch(PDF_READING_STATUS_BACKFILL)
+                                    .map_err(|e| e.to_string())?;
+                            }
                         }
                     }
                 }

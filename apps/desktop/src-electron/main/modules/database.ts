@@ -107,7 +107,11 @@ import mainContentIndexDBManager, {
 import { loadSqliteVecExtension } from "../utils/sqlite-vec-loader";
 import { executeReadOnlySql, type SqlQueryInput } from "./sql-query";
 import { assertDatabaseNotSyncing } from "@tau/db-schema/sync";
-import { assertCurrentMainSchema, ensureMainSchema } from "./main-schema";
+import {
+  assertCurrentMainSchema,
+  ensureMainSchema,
+  finishMainSchemaDataMigrations,
+} from "./main-schema";
 import {
   mainReplicaMaterial,
   mainReplicaSource,
@@ -1023,6 +1027,7 @@ class DatabaseModule implements Module {
           bindContentWriteConnection(managed, name);
           this.databases.set(name, managed);
           if (this.replicaHost.configured(name)) ensureMainSchema(managed);
+          finishMainSchemaDataMigrations(managed);
           if (mode === "maintenance" && !this.replicaHost.joining(name))
             this.maintainDatabase(managed, name, database);
           // 先交付本机连接，再启动网络；离线不把资料库保持在加载状态。

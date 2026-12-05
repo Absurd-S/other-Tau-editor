@@ -39,6 +39,19 @@ const PDF_READING_STATUS_BACKFILL = `UPDATE pdfs SET reading_status = CASE
   WHEN page_count > 1 AND last_page >= page_count THEN 'done'
   ELSE 'reading' END`;
 
+const PDF_READING_STATUS_MIGRATION = "migration:pdf-reading-status";
+
+export function finishMainSchemaDataMigrations(db: Database.Database): void {
+  if (!db.prepare("SELECT 1 FROM schema_meta WHERE key=?").get(PDF_READING_STATUS_MIGRATION))
+    return;
+  db.transaction(() => {
+    if (!db.prepare("SELECT 1 FROM schema_meta WHERE key=?").get(PDF_READING_STATUS_MIGRATION))
+      return;
+    db.exec(PDF_READING_STATUS_BACKFILL + " WHERE reading_status='unread'");
+    db.prepare("DELETE FROM schema_meta WHERE key=?").run(PDF_READING_STATUS_MIGRATION);
+  }).immediate();
+}
+
 const schemaHash = createHash("sha1").update(MAIN_SCHEMA_SQL).digest("hex");
 const independentRowIdTables = rowIdTables(MAIN_SCHEMA_SQL);
 
@@ -317,7 +330,16 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
         for (const [name, definition] of columns) {
           if (existing.some(column => column.name === name)) continue;
           db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
-          if (table === "pdfs" && name === "reading_status") db.exec(PDF_READING_STATUS_BACKFILL);
+          if (table === "pdfs" && name === "reading_status") {
+            if (
+              tables.some(entry => entry.name === "replica_state") &&
+              db.prepare("SELECT 1 FROM replica_state LIMIT 1").get()
+            )
+              db.prepare(
+                "INSERT INTO schema_meta(key,value,updated_at)VALUES(?,'pending',?) ON CONFLICT(key) DO NOTHING"
+              ).run(PDF_READING_STATUS_MIGRATION, Date.now());
+            else db.exec(PDF_READING_STATUS_BACKFILL);
+          }
         }
       }
       const logExists = db

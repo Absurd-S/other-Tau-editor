@@ -2675,3 +2675,103 @@ fn pdf_metadata_upgrade_backfills_once_and_preserves_pending_queue_on_retry() {
         ("unconfirmed".into(), vec![0, 255, 128], "received".into())
     );
 }
+
+#[test]
+fn active_pdf_backfill_is_deferred_captured_and_retryable_without_repeating() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
+    db.execute_batch("ALTER TABLE pdfs DROP COLUMN reading_status;
+      INSERT INTO pdfs(create_time,update_time,tags,is_local,file_name,page_count,last_page,last_open_time)VALUES(1,7,'[]',1,'read.pdf',10,10,5);
+      INSERT INTO library_identity VALUES(1,'source','base',NULL,1);
+      INSERT INTO schema_meta VALUES('local_generation','generation',1);
+      INSERT INTO replica_state VALUES('main','source','epoch','old','actor',1,1,0,x'00FF',x'FF80');
+      INSERT INTO replica_inbox VALUES('old-event',x'00FF80',NULL,'received',NULL);").unwrap();
+    ensure_main_schema(&db).unwrap();
+    assert_eq!(
+        db.query_row("SELECT reading_status FROM pdfs", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "unread"
+    );
+    let profile = "a".repeat(64);
+    db.execute("UPDATE replica_state SET profile_hash=?1", [&profile])
+        .unwrap();
+    let configuration = crate::database::capture::CaptureConfiguration {
+        source_id: "source".into(),
+        generation: "generation".into(),
+        epoch: "epoch".into(),
+        actor: "actor".into(),
+        profile_hash: profile,
+        tables: vec!["pdfs".into()],
+    };
+    crate::database::capture::validate(&db, &configuration).unwrap();
+    let cookie: i64 = db
+        .pragma_query_value(None, "schema_version", |r| r.get(0))
+        .unwrap();
+    db.execute(
+        "INSERT INTO replica_capture_state(id,configuration,schema_cookie)VALUES('main',?1,?2)",
+        params![serde_json::to_string(&configuration).unwrap(), cookie],
+    )
+    .unwrap();
+    db.execute_batch("CREATE TEMP TRIGGER fail_pdf_backfill BEFORE UPDATE OF reading_status ON pdfs BEGIN SELECT RAISE(ABORT,'backfill-failure');END").unwrap();
+    assert!(finish_main_schema_data_migrations(&db)
+        .unwrap_err()
+        .contains("backfill-failure"));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_capture_batches", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER fail_pdf_backfill; PRAGMA foreign_keys=ON;
+      CREATE TEMP TABLE pdf_commit_parent(id INTEGER PRIMARY KEY);
+      CREATE TEMP TABLE pdf_commit_child(id INTEGER REFERENCES pdf_commit_parent(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TEMP TRIGGER fail_pdf_commit AFTER UPDATE OF reading_status ON main.pdfs BEGIN INSERT INTO pdf_commit_child VALUES(99); END;").unwrap();
+    assert!(finish_main_schema_data_migrations(&db)
+        .unwrap_err()
+        .contains("FOREIGN KEY"));
+    assert_eq!(
+        db.query_row("SELECT reading_status FROM pdfs", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "unread"
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_capture_batches", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER fail_pdf_commit").unwrap();
+    finish_main_schema_data_migrations(&db).unwrap();
+    assert_eq!(
+        db.query_row("SELECT reading_status,update_time FROM pdfs", [], |r| Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?
+        )))
+        .unwrap(),
+        ("done".into(), 7)
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_capture_batches", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    finish_main_schema_data_migrations(&db).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_capture_batches", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT payload FROM replica_inbox WHERE encoding_id='old-event'",
+            [],
+            |r| r.get::<_, Vec<u8>>(0)
+        )
+        .unwrap(),
+        vec![0, 255, 128]
+    );
+}

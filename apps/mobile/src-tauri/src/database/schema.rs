@@ -40,6 +40,7 @@ pub(super) fn ensure_main_file(root: &std::path::Path, name: &str) -> Result<Con
         return Err("REPLICA_UPGRADE_REQUIRED: 已有同步资料库须先完成本机升级，原材料保留".into());
     }
     migrator::ensure_main_schema(&conn)?;
+    migrator::finish_main_schema_data_migrations(&conn)?;
     Ok(conn)
 }
 
