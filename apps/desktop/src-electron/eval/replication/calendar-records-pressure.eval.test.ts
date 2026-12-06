@@ -34,6 +34,11 @@ import CalendarTable from "../../main/modules/tables/calendar";
 import { TaskAssistantEngine, readTask } from "../../main/modules/task-assistant/engine";
 import { dateTime } from "../../main/modules/task-assistant/common";
 import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
+import {
+  readTaskInstance,
+  queryOccurrenceStates,
+} from "../../main/modules/task-assistant/occurrences";
+import type { TaskWriteName } from "@tau/shared/task-assistant";
 
 afterEach(closeCalendarRecordReplicas);
 const frameHash = (replica: CalendarRecordReplica) => {
@@ -833,4 +838,266 @@ it.runIf(Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE))(
     }
   },
   90000
+);
+
+it.runIf(process.env.TAU_RECURRENCE_SEGMENT_PRESSURE === "1")(
+  "完整规则下未来周期分段与离线旧实例打卡改期自动收敛，保留失活输入且不完成新实例",
+  async () => {
+    const directory = resolve(
+      "../../output/replica-business/recurrence-segment-pressure",
+      randomUUID()
+    );
+    mkdirSync(directory, { recursive: true });
+    const left = await calendarRecordReplica("left", undefined, join(directory, "left.db"), {
+        fullProfile: true,
+      }),
+      count = 12;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(dateTime("2026-12-06") + 3600000);
+    try {
+      for (let round = 0; round < count; round++)
+        left.db.transaction(() => {
+          TodoItemTable.createWithRecurrence(left.db, {
+            groupId: 1,
+            title: `segments-${round}`,
+            recurrence: { type: "daily", interval: 1, startDate: dateTime("2026-12-01") },
+          });
+        })();
+      const checkpoint = left.store.checkpoint();
+      let right = await calendarRecordReplica("right", checkpoint, join(directory, "right.db"), {
+        fullProfile: true,
+      });
+      const oracle = await calendarRecordReplica(
+        "oracle",
+        checkpoint,
+        join(directory, "oracle.db"),
+        { fullProfile: true, eventWindow: false }
+      );
+      for (const frame of left.store.frames().toReversed())
+        for (const side of [right, oracle]) await side.store.receive(frame);
+      for (const side of [right, oracle]) side.store.reconcile();
+      const task = (side: CalendarRecordReplica, round: number) => {
+        const id = Number(
+            side.db
+              .prepare("SELECT id FROM todo_item WHERE title=?")
+              .pluck()
+              .get(`segments-${round}`)
+          ),
+          item = TodoItemTable.getItemById(side.db, id);
+        return { kind: "todo" as const, todoId: id, createdAt: item.createTime };
+      };
+      const run = (
+        side: CalendarRecordReplica,
+        round: number,
+        name: TaskWriteName,
+        requestId: string,
+        payload: Record<string, unknown>
+      ) => {
+        const ref = task(side, round),
+          current = readTask(side.db, ref);
+        return new TaskAssistantEngine(side.db).execute(
+          name,
+          {
+            requestId,
+            taskRef: ref,
+            revision: current.revision,
+            ...payload,
+          },
+          "segments"
+        );
+      };
+      let commitFailures = 0;
+      const inputs: { round: number; oldSeries: string; newSeries: string; skipped: boolean }[] =
+        [];
+      for (let round = 0; round < count; round++) {
+        const oldSeries = readTask(right.db, task(right, round)).recurrence?.[0]?.seriesId;
+        if (!oldSeries) throw new Error("周期共同起点不存在");
+        const payload = {
+          effectiveDate: "2026-12-10",
+          rule: { type: "daily", interval: 2, startDate: "2026-12-10" },
+        };
+        const amend = () => run(left, round, "set_todo_recurrence", `segment-${round}`, payload);
+        if (round % 3 === 0) {
+          const rows = left.db
+              .prepare("SELECT * FROM todo_recurrence_history ORDER BY series_id")
+              .all(),
+            item = TodoItemTable.getItemById(left.db, task(left, round).todoId);
+          left.db.exec(
+            "CREATE TEMP TABLE segment_commit_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE segment_commit_child(parent INTEGER REFERENCES segment_commit_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_segment_commit AFTER INSERT ON main.todo_recurrence_history BEGIN INSERT INTO segment_commit_child VALUES(-1);END"
+          );
+          expect(amend()).toMatchObject({ status: "failed" });
+          expect(
+            left.db.prepare("SELECT * FROM todo_recurrence_history ORDER BY series_id").all()
+          ).toEqual(rows);
+          expect(TodoItemTable.getItemById(left.db, task(left, round).todoId)).toEqual(item);
+          expect(
+            left.db
+              .prepare("SELECT status FROM task_assistant_operation WHERE request_id=?")
+              .pluck()
+              .get(`segment-${round}`)
+          ).toBe("failed");
+          left.db.exec(
+            "DROP TRIGGER fail_segment_commit;DROP TABLE segment_commit_child;DROP TABLE segment_commit_parent"
+          );
+          commitFailures++;
+        }
+        expect(amend()).toMatchObject({ status: "succeeded" });
+        const newSeries = readTask(left.db, task(left, round)).recurrence?.find(
+          segment => segment.effectiveDate === "2026-12-10"
+        )?.seriesId;
+        if (!newSeries || newSeries === oldSeries) throw new Error("新分段未取得独立实例身份");
+        expect(
+          run(right, round, "set_todo_completed", `before-${round}`, {
+            occurrence: { seriesId: oldSeries, occurrenceDate: "2026-12-08" },
+            completed: true,
+          })
+        ).toMatchObject({ status: "succeeded" });
+        const skipped = round % 2 === 1;
+        expect(
+          run(
+            right,
+            round,
+            skipped ? "update_todo_occurrence" : "set_todo_completed",
+            `old-future-${round}`,
+            {
+              occurrence: { seriesId: oldSeries, occurrenceDate: "2026-12-12" },
+              ...(skipped ? { action: "skip" } : { completed: true }),
+            }
+          )
+        ).toMatchObject({ status: "succeeded" });
+        if (!skipped)
+          expect(
+            run(right, round, "update_todo_occurrence", `old-reschedule-${round}`, {
+              occurrence: { seriesId: oldSeries, occurrenceDate: "2026-12-12" },
+              action: "reschedule",
+              scheduledAt: "2026-12-13",
+            })
+          ).toMatchObject({ status: "succeeded" });
+        inputs.push({ round, oldSeries, newSeries, skipped });
+      }
+      const frames = [...left.store.frames(), ...right.store.frames()];
+      for (const frame of frames.toReversed()) {
+        await oracle.store.receive(frame);
+        await oracle.store.receive(frame);
+      }
+      oracle.store.reconcile();
+      const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") }),
+        actual = new LoopbackReplicaProvider(relay.url, relay.token),
+        puts: string[] = [];
+      let offline = true,
+        lost = true,
+        lostAcks = 0;
+      const provider: ReplicaObjectProvider = {
+        get: name => actual.get(name),
+        list: (...args) => actual.list(...args),
+        async putImmutable(name, bytes) {
+          if (offline) throw new Error("segments HTTP 503");
+          puts.push(name);
+          await actual.putImmutable(name, bytes);
+          if (lost) {
+            lost = false;
+            lostAcks++;
+            throw new Error("segments upload acknowledgement lost");
+          }
+        },
+      };
+      const syncs = [left, right].map(
+        side => new AutomaticReplicaSync(side.store, provider, 1, 60000)
+      );
+      try {
+        await expect(syncs[0].start()).rejects.toThrow("segments HTTP 503");
+        offline = false;
+        await expect(syncs[0].flush()).rejects.toThrow("segments upload acknowledgement lost");
+        await syncs[1].start();
+        for (let pass = 0; pass < 3; pass++) for (const sync of syncs) await sync.flush();
+        const verify = (side: CalendarRecordReplica, currentComplete: boolean) => {
+          integrity(side);
+          expect(canonicalJson(side.store.logicalRows())).toBe(
+            canonicalJson(oracle.store.logicalRows())
+          );
+          expect(side.store.outcomes().every(outcome => outcome.status === "applied")).toBe(true);
+          for (const input of inputs) {
+            const ref = task(side, input.round),
+              segments = readTask(side.db, ref).recurrence ?? [],
+              oldSeries = segments.find(
+                segment => segment.effectiveDate === "2026-12-01"
+              )?.seriesId,
+              newSeries = segments.find(
+                segment => segment.effectiveDate === "2026-12-10"
+              )?.seriesId,
+              before = readTaskInstance(side.db, ref, "2026-12-08"),
+              future = readTaskInstance(side.db, ref, "2026-12-12"),
+              states = queryOccurrenceStates(side.db, ref, 10).items;
+            expect(oldSeries).toBeTypeOf("string");
+            expect(newSeries).toBeTypeOf("string");
+            expect(oldSeries).not.toBe(newSeries);
+            if (side === left) expect(newSeries).toBe(input.newSeries);
+            if (side === right) expect(oldSeries).toBe(input.oldSeries);
+            expect(before.occurrence.seriesId).toBe(oldSeries);
+            expect(before.completed).toBe(true);
+            expect(future.occurrence.seriesId).toBe(newSeries);
+            expect(future.completed).toBe(currentComplete);
+            expect(future.dueAt).toBe("2026-12-12");
+            expect(future.occurrenceState.skipped ?? false).toBe(false);
+            const retained = states.find(
+              value => value.seriesId === oldSeries && value.originalDate === "2026-12-12"
+            );
+            expect(retained).toMatchObject({ active: false, state: { skipped: input.skipped } });
+            if (!input.skipped) expect(retained?.state.scheduledAt).toBe("2026-12-13");
+            expect(states.filter(value => value.active)).toHaveLength(currentComplete ? 2 : 1);
+          }
+        };
+        for (const side of [left, right, oracle]) verify(side, false);
+        for (const input of inputs)
+          expect(
+            run(left, input.round, "set_todo_completed", `new-future-${input.round}`, {
+              occurrence: { seriesId: input.newSeries, occurrenceDate: "2026-12-12" },
+              completed: true,
+            })
+          ).toMatchObject({ status: "succeeded" });
+        for (let pass = 0; pass < 3; pass++) for (const sync of syncs) await sync.flush();
+        for (const frame of left.store.frames().toReversed()) await oracle.store.receive(frame);
+        oracle.store.reconcile();
+        for (const side of [left, right, oracle]) verify(side, true);
+        for (const sync of syncs) await sync.stop();
+        right.store.close();
+        right = await calendarRecordReplica("right", undefined, join(directory, "right.db"), {
+          fullProfile: true,
+        });
+        const reopened = new AutomaticReplicaSync(right.store, provider, 1, 60000);
+        syncs.push(reopened);
+        const before = puts.length;
+        await reopened.start();
+        verify(right, true);
+        expect(puts.length - before).toBe(0);
+        expect(commitFailures).toBe(4);
+        expect(lostAcks).toBe(1);
+        writeFileSync(
+          join(directory, "summary.json"),
+          JSON.stringify(
+            {
+              passed: true,
+              fullProfile: true,
+              inputs,
+              tasks: count,
+              commitFailures,
+              lostAcks,
+              oldCompletedInstances: count,
+              retainedInactiveInstances: count,
+              currentCompletedInstances: count,
+              reverseDuplicateFrames: frames.length,
+              coldPuts: puts.length - before,
+            },
+            null,
+            2
+          )
+        );
+      } finally {
+        for (const sync of syncs) await sync.stop();
+        await relay.close();
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  },
+  240000
 );
