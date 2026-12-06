@@ -24,7 +24,7 @@ import { getTemplateById, getDefaultTemplate } from "@/constants/ppt-templates";
 import { getReportTemplateById, getDefaultReportTemplate } from "@/constants/report-templates";
 import type { VideoEbookRewriteStyle } from "@/constants/prompts/video-ebook-rewrite";
 import type { LLMModelSetting, LLMProviderSetting, PiThinkingLevel } from "@/types/pi-llm";
-import type { VLNote, VLNoteType } from "@/types/vibe-learning";
+import type { VLNote } from "@/types/vibe-learning";
 import { getContentLength, getMarkdown } from "@/utils";
 import { parsePartialQuizPrompts, parseQuizResponse } from "./quizParse";
 import {
@@ -41,6 +41,11 @@ import { useSettingsStore } from "@/app/settingsStore";
 import { openPage } from "@/services/page-navigation";
 import { aiNotifyText } from "@/services/notifications/ai.i18n";
 import { dismissAiNotice, isViewingPage, notifyAiTask } from "@/services/notifications/aiNotify";
+import {
+  KEEP_PARTIAL_TASK_KINDS,
+  LIVE_SAVE_TASK_KINDS,
+  NOTE_PLACEHOLDER_BY_KIND,
+} from "../../../outputs/registry";
 import {
   useVLTaskStore,
   type VLOpenTarget,
@@ -77,20 +82,9 @@ export interface VLTaskInput {
   note?: VLNote;
 }
 
-/** 笔记类产物的类型与占位标题 */
-const NOTE_KIND: Partial<Record<VLTaskKind, { type: VLNoteType; title: string }>> = {
-  outline: { type: "outline", title: "学习大纲" },
-  highlights: { type: "highlights", title: "重点提炼" },
-  article: { type: "article", title: "学习文章" },
-  mindmap: { type: "mindmap", title: "思维导图" },
-  ppt: { type: "ppt", title: "演示文稿" },
-  report: { type: "report", title: "报告" },
-};
-
-/** 正文可以边生成边落库的类型（中途关应用也留得住已写的部分） */
-const LIVE_SAVE: VLTaskKind[] = ["outline", "highlights", "article"];
-/** 停止 / 失败时半截输出仍然可用的类型（HTML、JSON、插件产物的半截不可用） */
-const KEEP_PARTIAL: VLTaskKind[] = [...LIVE_SAVE, "mindmap"];
+const NOTE_KIND = NOTE_PLACEHOLDER_BY_KIND;
+const LIVE_SAVE = LIVE_SAVE_TASK_KINDS;
+const KEEP_PARTIAL = KEEP_PARTIAL_TASK_KINDS;
 
 const EMPTY_CONTENT: Descendant[] = [
   { type: "paragraph", children: [{ type: "formatted", text: "" }] },
@@ -109,6 +103,38 @@ interface Runtime {
   cancelled: boolean;
 }
 const runtimes = new Map<string, Runtime>();
+/** 仅保留最近有限数量的已结束运行时以支持重跑，避免长会话无限累积内存 */
+const MAX_RETAINED_FINISHED_RUNTIMES = 24;
+
+async function closeRuntimeWorkspace(runtime: Runtime): Promise<void> {
+  const ppt = runtime.ppt;
+  if (!ppt) return;
+  runtime.ppt = undefined;
+  try {
+    await ppt.workspace.close();
+  } catch (error) {
+    console.error("[vl-task] 关闭 PPT 临时工作区失败", error);
+  }
+}
+
+function evictOldFinishedRuntimes(keepTaskId: string): void {
+  const tasks = useVLTaskStore.getState().tasks;
+  const finishedIds: string[] = [];
+  for (const [id] of runtimes) {
+    if (id === keepTaskId) continue;
+    const status = tasks[id]?.status;
+    if (!status || status !== "running") {
+      finishedIds.push(id);
+    }
+  }
+  const overflow = finishedIds.length - MAX_RETAINED_FINISHED_RUNTIMES;
+  if (overflow <= 0) return;
+  for (const id of finishedIds.slice(0, overflow)) {
+    const stale = runtimes.get(id);
+    runtimes.delete(id);
+    if (stale) void closeRuntimeWorkspace(stale);
+  }
+}
 
 const commandsFor = (databaseName: string, signal?: AbortSignal) =>
   bindDatabaseCommands(
@@ -559,6 +585,7 @@ async function executeInner(
     writer.flush();
     store().patch(taskId, { ...patch, phaseSource: "builtin", finishedAt: Date.now() });
     store().bumpProducts(input.projectId);
+    evictOldFinishedRuntimes(taskId);
     const completedTask = store().tasks[taskId];
     const title = completedTask?.title || input.title || aiNotifyText("notebook.untitledProduct");
     const isOnNotebook = () =>
@@ -738,6 +765,7 @@ async function executeInner(
     });
   } catch (error) {
     await stopLiveSave();
+    await closeRuntimeWorkspace(runtime);
     // 已写出的正文照常落库（仅半截也可用的类型），产物不白费
     const partial = store().tasks[taskId]?.output ?? "";
     if (partial && KEEP_PARTIAL.includes(input.kind)) {
@@ -770,6 +798,7 @@ async function executeInner(
     await persist(taskId, runtime, content);
     finish({ status: "succeeded", phase: "completed" });
   } catch (error) {
+    await closeRuntimeWorkspace(runtime);
     await failPluginOutput(runtime, error);
     if (runtime.cancelled) finish({ status: "cancelled", phase: "stopped" });
     else

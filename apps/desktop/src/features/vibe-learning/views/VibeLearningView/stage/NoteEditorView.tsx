@@ -1,61 +1,65 @@
-import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
-import { useThemeStore } from "@tau/themes/react";
-import { notebookTranslator, notebookCount, useNotebookI18n } from "@/features/vibe-learning/i18n";
-import { isElectron } from "@/electron";
-import { useHtmlPreviewUrl } from "@/utils/html-preview";
-import { compilePPT, decodePPTFiles } from "@/services/ppt/document";
-import { withPPTRuntime } from "@/utils/ppt-runtime";
-import { memo, useEffect, useRef, useState, useMemo } from "react";
-import { Descendant } from "slate";
+import { memo, useEffect, useRef, useState } from "react";
+import type { Descendant } from "slate";
 import {
-  MoreHorizontal,
-  Sparkles,
-  History,
   CreditCard,
-  Trash2,
+  Download,
+  FileText,
+  History,
+  Image,
+  Import,
   Maximize,
   Minimize,
-  Download,
-  Image,
-  FileText,
-  Import,
+  MoreHorizontal,
+  Sparkles,
+  Trash2,
 } from "lucide-react";
 import { useMemoizedFn, useUnmount } from "ahooks";
+import { Button, ConfirmDialog, ErrorBoundary, IconButton, Menu, Spinner, toast } from "@tau/ui";
 import InsertNoteToTreeModal from "@/components/InsertNoteToTreeModal";
-import { sanitizeFileName } from "@/utils/file-name";
-import { captureBlobWithSnapdom } from "@/utils/snapdom-export";
-
-import { EditorRef } from "@tau/editor";
-import Editor from "@/components/ContentEditor";
-import { EditorBottomSpace } from "@/components/EditorBottomSpace";
-import { ErrorBoundary } from "@tau/ui";
-import MindMapRenderer from "@/components/ChatSidebar/MindMapRenderer";
-import { VLNote, type VLResource } from "@/types/vibe-learning";
+import { StageHeader } from "@/components/StageHeader";
+import { createContent, getContentById } from "@/commands";
+import { buildArticleFromContent, isContentIsArticle } from "@/commands/article";
+import { buildCardFromContent, isContentIsCard } from "@/commands/card";
+import {
+  createVLNote,
+  deleteVLNote,
+  ensureVLNoteResource,
+  updateVLNote,
+} from "@/commands/vibe-learning";
+import { notebookTranslator, useNotebookI18n } from "@/features/vibe-learning/i18n";
+import { getNoteSurface, NOTE_ICONS } from "@/features/vibe-learning/outputs/registry";
+import { usePage } from "@/page/PageProvider";
+import type { VLNote, VLResource } from "@/types/vibe-learning";
+import { getContentLength, getEditorText } from "@/utils";
 import type { VLCitationTarget } from "@/utils/vlCitation";
+import { DocumentNoteStage } from "./outputs/DocumentNoteStage";
+import { MindMapNoteStage } from "./outputs/MindMapNoteStage";
 import {
-  enhanceReportHtmlWithCitations,
-  exportReportHtmlWithCitations,
-  parseReportCitationBridgePayload,
-} from "@/utils/reportCitations";
-import {
+  exportMindMapElementToPng,
+  exportNoteEpub,
+  exportNoteMarkdown,
+  exportNotePdf,
+  exportNotePptHtml,
+  exportNoteReportHtml,
+} from "./outputs/noteExport";
+import { PPTNoteStage } from "./outputs/PPTNoteStage";
+import { ReportNoteStage } from "./outputs/ReportNoteStage";
+
+import { useDatabaseCommands } from "@/hooks/useDatabaseCommands";
+
+const noteCommands = {
+  createContent,
+  getContentById,
   createVLNote,
   updateVLNote,
   deleteVLNote,
   ensureVLNoteResource,
-} from "@/commands/vibe-learning";
-import { createContent, getContentById } from "@/commands";
-import { buildCardFromContent, isContentIsCard } from "@/commands/card";
-import { buildArticleFromContent, isContentIsArticle } from "@/commands/article";
-import { getContentLength, getEditorText, getMarkdown } from "@/utils";
-import { originalPPTSource } from "@/services/ppt/migrate";
-import { cleanPPTHtmlContent } from "@/services/ppt/legacy-html";
-import { cleanReportHtmlContent } from "@/constants/prompts/report-generation";
-import { buildDefaultEpubMetadata, exportSlateToEpubWithDialog } from "@/utils/epub-export";
-import { exportSlateToPdfWithDialog } from "@/utils/pdf-export";
-import { usePage } from "@/page/PageProvider";
-import { toast, ConfirmDialog, Button, IconButton, Menu, Spinner } from "@tau/ui";
-import { NOTE_ICONS } from "../appMeta";
-import { StageHeader } from "@/components/StageHeader";
+  buildCardFromContent,
+  buildArticleFromContent,
+  isContentIsCard,
+  isContentIsArticle,
+};
+
 const t = notebookTranslator.t;
 
 const DEFAULT_CONTENT: Descendant[] = [
@@ -65,17 +69,13 @@ const DEFAULT_CONTENT: Descendant[] = [
   },
 ];
 
-const downloadBlob = (blob: Blob, filename: string) => {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.click();
-  URL.revokeObjectURL(url);
-};
-
-const downloadTextFile = (content: string, filename: string, mimeType: string) =>
-  downloadBlob(new Blob([content], { type: mimeType }), filename);
+interface MenuItem {
+  key: string;
+  icon: React.ReactNode;
+  label: string;
+  danger?: boolean;
+  onClick: () => void;
+}
 
 interface NoteEditorViewProps {
   projectId: number;
@@ -99,19 +99,6 @@ interface NoteEditorViewProps {
   onCitationClick?: (target: VLCitationTarget) => void;
 }
 
-const noteCommands = {
-  createContent,
-  getContentById,
-  createVLNote,
-  updateVLNote,
-  deleteVLNote,
-  ensureVLNoteResource,
-  buildCardFromContent,
-  buildArticleFromContent,
-  isContentIsCard,
-  isContentIsArticle,
-};
-
 const NoteEditorView = memo((props: NoteEditorViewProps) => {
   useNotebookI18n();
   const {
@@ -131,13 +118,11 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
     onCitationClick,
   } = props;
   const { navigator } = usePage();
-  const themeKey = useThemeStore(state => state.theme);
-  const themeMode = useThemeStore(state => state.mode);
-
-  const editorRef = useRef<EditorRef>(null);
   const { commands: scoped } = useDatabaseCommands(noteCommands, mainDbName);
-  const noteSource = useRef(note);
-  noteSource.current = note;
+  const noteSourceRef = useRef(note);
+  noteSourceRef.current = note;
+  const createdNoteRef = useRef<{ note: VLNote; commands: typeof scoped } | null>(null);
+
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [title, setTitle] = useState(note?.title || "");
@@ -153,134 +138,37 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
   const [isCard, setIsCard] = useState(false);
   const [isArticle, setIsArticle] = useState(false);
   const [insertProjectModalOpen, setInsertProjectModalOpen] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
 
-  // 标题与新建正文是否有未落库变化
   const titleChangedRef = useRef(false);
   const contentDirtyRef = useRef(false);
   const currentNoteRef = useRef<VLNote | null>(note);
   const latestTitleRef = useRef(note?.title || "");
   const latestContentRef = useRef<Descendant[]>(DEFAULT_CONTENT);
   const saveInFlightRef = useRef<Promise<VLNote | null> | null>(null);
+  const mindMapExportRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLDivElement>(null);
 
-  // 是否是思维导图类型笔记
-  const isMindMap = currentNote?.type === "mindmap";
-
-  // 是否是 PPT 类型笔记
-  const isPPT = currentNote?.type === "ppt";
-
-  // 是否是报告类型笔记
-  const isReport = currentNote?.type === "report";
+  const surface = getNoteSurface(currentNote?.type);
+  const isCanvasSurface = surface !== "document";
 
   useEffect(() => {
+    let cancelled = false;
     if (currentNote?.contentId) {
-      scoped.isContentIsCard(currentNote.contentId).then(setIsCard);
-      scoped.isContentIsArticle(currentNote.contentId).then(setIsArticle);
+      scoped.isContentIsCard(currentNote.contentId).then(result => {
+        if (!cancelled) setIsCard(result);
+      });
+      scoped.isContentIsArticle(currentNote.contentId).then(result => {
+        if (!cancelled) setIsArticle(result);
+      });
     } else {
       setIsCard(false);
       setIsArticle(false);
     }
-  }, [currentNote?.contentId, scoped]);
-
-  // 思维导图的 Markdown 内容
-  const mindMapMarkdown = useMemo(() => {
-    if (!isMindMap) return "";
-    return getMarkdown(content);
-  }, [isMindMap, content]);
-
-  const ppt = useMemo(() => {
-    if (!isPPT) return { html: "" };
-    try {
-      const files = decodePPTFiles(content);
-      return {
-        html: files
-          ? compilePPT(files).html
-          : withPPTRuntime(originalPPTSource(content) ?? cleanPPTHtmlContent(getMarkdown(content))),
-      };
-    } catch (error) {
-      return { html: "", error: (error as Error).message };
-    }
-  }, [isPPT, content]);
-  const pptDeckHtml = ppt.html;
-  const pptPreviewUrl = useHtmlPreviewUrl(pptDeckHtml);
-
-  // 报告的 HTML 内容（从代码块中提取并清理）
-  const reportHtmlContent = useMemo(() => {
-    if (!isReport) return "";
-    const markdown = getMarkdown(content);
-    return cleanReportHtmlContent(markdown);
-  }, [isReport, content]);
-
-  const resourceNameMap = useMemo(
-    () => new Map((resources ?? []).map(item => [item.id, item.name])),
-    [resources]
-  );
-
-  const reportJumpHint = t("citation.jump");
-  const reportMissingLabel = t("citation.missing");
-  const reportPreviewHtml = useMemo(() => {
-    if (!reportHtmlContent) return "";
-    return enhanceReportHtmlWithCitations(reportHtmlContent, {
-      databaseName: mainDbName,
-      projectId,
-      resourceNames: resourceNameMap,
-      jumpHint: reportJumpHint,
-      missingLabel: reportMissingLabel,
-      theme: { key: themeKey, mode: themeMode },
-    });
-  }, [
-    reportHtmlContent,
-    mainDbName,
-    projectId,
-    resourceNameMap,
-    themeKey,
-    themeMode,
-    reportJumpHint,
-    reportMissingLabel,
-  ]);
-
-  // 报告预览 URL
-  const reportPreviewUrl = useHtmlPreviewUrl(reportPreviewHtml);
-
-  const reportWebviewRef = useRef<HTMLElement | null>(null);
-  const reportIframeRef = useRef<HTMLIFrameElement | null>(null);
-  const onCitationClickRef = useRef(onCitationClick);
-  onCitationClickRef.current = onCitationClick;
-
-  // 监听报告预览内的 :vlref 角标点击桥接事件（Electron webview 经 console-message，Web 经 postMessage）
-  useEffect(() => {
-    if (!isReport || !reportPreviewUrl) return;
-    if (isElectron) {
-      const webview = reportWebviewRef.current;
-      if (!webview) return;
-      const onConsoleMessage = (event: Event) => {
-        const message = (event as Event & { message?: unknown }).message;
-        const target = parseReportCitationBridgePayload(message, {
-          databaseName: mainDbName,
-          projectId,
-        });
-        if (target) onCitationClickRef.current?.(target);
-      };
-      webview.addEventListener("console-message", onConsoleMessage);
-      return () => webview.removeEventListener("console-message", onConsoleMessage);
-    }
-
-    const onWindowMessage = (event: MessageEvent) => {
-      if (!reportIframeRef.current || event.source !== reportIframeRef.current.contentWindow) {
-        return;
-      }
-      const target = parseReportCitationBridgePayload(event.data, {
-        databaseName: mainDbName,
-        projectId,
-      });
-      if (target) onCitationClickRef.current?.(target);
+    return () => {
+      cancelled = true;
     };
-    window.addEventListener("message", onWindowMessage);
-    return () => window.removeEventListener("message", onWindowMessage);
-  }, [isReport, reportPreviewUrl, mainDbName, projectId]);
-
-  const mindMapExportRef = useRef<HTMLDivElement>(null);
-  /** 导图 / PPT / 报告的画布区：全屏即对它调用系统全屏 */
-  const canvasRef = useRef<HTMLDivElement>(null);
+  }, [currentNote?.contentId, scoped]);
 
   useEffect(() => {
     const sync = () => setIsFullscreen(document.fullscreenElement === canvasRef.current);
@@ -289,28 +177,38 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
   }, []);
 
   useEffect(() => {
+    const note = noteSourceRef.current;
+    const created = createdNoteRef.current;
+    if (
+      note &&
+      created?.commands === scoped &&
+      created.note.id === note.id &&
+      created.note.contentId === note.contentId &&
+      created.note.createTime === note.createTime
+    ) {
+      createdNoteRef.current = null;
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
-    const sourceNote = noteSource.current;
-    titleChangedRef.current = false;
     const loadContent = async () => {
       setLoading(true);
       try {
-        if (sourceNote) {
-          // 编辑现有笔记
-          setTitle(sourceNote.title);
-          latestTitleRef.current = sourceNote.title;
-          setCurrentNote(sourceNote);
-          currentNoteRef.current = sourceNote;
-          setContentId(sourceNote.contentId);
+        if (note) {
+          setTitle(note.title);
+          latestTitleRef.current = note.title;
+          setCurrentNote(note);
+          currentNoteRef.current = note;
+          setContentId(note.contentId);
           titleChangedRef.current = false;
           contentDirtyRef.current = false;
-          const contentData = await scoped.getContentById(sourceNote.contentId);
-          if (!cancelled && contentData) {
+          const contentData = await scoped.getContentById(note.contentId);
+          if (cancelled) return;
+          if (contentData) {
             setContent(contentData.content);
             latestContentRef.current = contentData.content;
           }
         } else {
-          // 新建笔记
           setTitle("");
           latestTitleRef.current = "";
           setCurrentNote(null);
@@ -322,20 +220,20 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
           latestContentRef.current = DEFAULT_CONTENT;
         }
       } catch (error) {
+        if (cancelled) return;
         console.error("Failed to load note content:", error);
-        if (!cancelled) toast.error(t("note.loadFailed"));
+        toast.error(t("note.loadFailed"));
       } finally {
         if (!cancelled) setLoading(false);
       }
     };
-    loadContent();
+    void loadContent();
     return () => {
       cancelled = true;
     };
-    // 同一出生的更新由正文会话接收，列表刷新不能重置草稿。
   }, [mainDbName, note?.id, note?.contentId, note?.createTime, scoped]);
   useEffect(() => {
-    if (note && note.id === currentNote?.id) {
+    if (note && note.id === currentNote?.id && note.createTime === currentNote.createTime) {
       setCurrentNote(note);
       currentNoteRef.current = note;
       if (!titleChangedRef.current && !isEditingTitle) {
@@ -343,13 +241,11 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
         latestTitleRef.current = note.title;
       }
     }
-  }, [note, currentNote?.id, isEditingTitle]);
+  }, [note, currentNote?.id, currentNote?.createTime, isEditingTitle]);
 
-  // 处理 VLNote 的 title 更新和新建笔记（去重并发保存，避免退出/失焦重复创建）
+  // 去重并发保存，避免退出/失焦重复创建笔记
   const saveNote = useMemoizedFn(async (): Promise<VLNote | null> => {
-    if (saveInFlightRef.current) {
-      return saveInFlightRef.current;
-    }
+    if (saveInFlightRef.current) return saveInFlightRef.current;
 
     const activeNote = currentNoteRef.current;
     const nextTitle = latestTitleRef.current;
@@ -377,10 +273,7 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
         if (activeNote && activeNote.contentId) {
           let latestNote = activeNote;
           if (nextTitle !== activeNote.title) {
-            const updated = await scoped.updateVLNote({
-              id: activeNote.id,
-              title: autoTitle,
-            });
+            const updated = await scoped.updateVLNote({ id: activeNote.id, title: autoTitle });
             if (updated) {
               currentNoteRef.current = updated;
               setCurrentNote(updated);
@@ -390,27 +283,26 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
           }
           titleChangedRef.current = false;
           return latestNote;
-        } else {
-          const newContentId = await scoped.createContent(nextContent, count);
-          if (!newContentId) {
-            throw new Error("Failed to create content");
-          }
-          setContentId(newContentId);
-
-          const newNote = await scoped.createVLNote({
-            projectId,
-            contentId: newContentId,
-            title: autoTitle,
-          });
-          currentNoteRef.current = newNote;
-          setCurrentNote(newNote);
-          latestTitleRef.current = newNote.title;
-          setTitle(newNote.title);
-          onNoteSaved(newNote);
-          titleChangedRef.current = false;
-          contentDirtyRef.current = false;
-          return newNote;
         }
+
+        const newContentId = await scoped.createContent(nextContent, count);
+        if (!newContentId) throw new Error("Failed to create content");
+        setContentId(newContentId);
+
+        const newNote = await scoped.createVLNote({
+          projectId,
+          contentId: newContentId,
+          title: autoTitle,
+        });
+        createdNoteRef.current = { note: newNote, commands: scoped };
+        currentNoteRef.current = newNote;
+        setCurrentNote(newNote);
+        latestTitleRef.current = newNote.title;
+        setTitle(newNote.title);
+        onNoteSaved(newNote);
+        titleChangedRef.current = false;
+        contentDirtyRef.current = false;
+        return newNote;
       } catch (error) {
         console.error("Failed to save note:", error);
         toast.error(t("note.saveFailed"));
@@ -421,14 +313,12 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
     })();
 
     saveInFlightRef.current = run;
-    try {
-      return await run;
-    } finally {
+    void run.finally(() => {
       if (saveInFlightRef.current === run) saveInFlightRef.current = null;
-    }
+    });
+    return run;
   });
 
-  // 组件卸载时保存未落库的标题或新建笔记正文
   useUnmount(() => {
     if (titleChangedRef.current || (!currentNoteRef.current && contentDirtyRef.current)) {
       void saveNote();
@@ -456,23 +346,17 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
     titleChangedRef.current = true;
   });
 
-  // 完成标题编辑
   const handleTitleBlur = useMemoizedFn(() => {
     setIsEditingTitle(false);
-    if (titleChangedRef.current) {
-      saveNote();
-    }
+    if (titleChangedRef.current) void saveNote();
   });
 
-  // 转为卡片
   const handleConvertToCard = useMemoizedFn(async () => {
-    // 先保存笔记
     const savedNote = await saveNote();
     if (!savedNote || !savedNote.contentId) {
       toast.error(t("note.saveFirst"));
       return;
     }
-
     try {
       const card = await scoped.buildCardFromContent(savedNote.contentId);
       setIsCard(true);
@@ -484,14 +368,12 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
     }
   });
 
-  // 转为文章
   const handleConvertToArticle = useMemoizedFn(async () => {
     const savedNote = await saveNote();
     if (!savedNote || !savedNote.contentId) {
       toast.error(t("note.saveFirst"));
       return;
     }
-
     try {
       const article = await scoped.buildArticleFromContent(savedNote.contentId);
       setIsArticle(true);
@@ -503,7 +385,6 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
     }
   });
 
-  // 插入到项目
   const handleInsertToProject = useMemoizedFn(async () => {
     const savedNote = await saveNote();
     if (!savedNote || !savedNote.contentId) {
@@ -519,7 +400,6 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
       toast.error(t("note.saveFirst"));
       return;
     }
-
     try {
       const result = await scoped.ensureVLNoteResource({
         projectId,
@@ -541,7 +421,6 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
     }
   });
 
-  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const handleDelete = useMemoizedFn(() => {
     if (!currentNote) {
       onBack();
@@ -550,79 +429,16 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
     setDeleteConfirmOpen(true);
   });
 
-  // 切换全屏显示（系统全屏，Esc 退出）
   const handleToggleFullscreen = useMemoizedFn(() => {
     if (document.fullscreenElement) void document.exitFullscreen();
     else void canvasRef.current?.requestFullscreen();
   });
 
-  const handleDownloadPPT = useMemoizedFn(() => {
-    if (!pptDeckHtml.trim()) {
-      toast.error(t("note.noPpt"));
-      return;
-    }
-    const filename = `${sanitizeFileName(title, "演示文稿")}.html`;
-    downloadTextFile(pptDeckHtml, filename, "text/html;charset=utf-8");
-    toast.success(t("note.pptDownloaded"));
-  });
-
-  const handleDownloadReport = useMemoizedFn(() => {
-    if (!reportHtmlContent.trim()) {
-      toast.error(t("note.noReport"));
-      return;
-    }
-    const filename = `${sanitizeFileName(title, "报告")}.html`;
-    downloadTextFile(
-      exportReportHtmlWithCitations(reportHtmlContent),
-      filename,
-      "text/html;charset=utf-8"
-    );
-    toast.success(t("note.reportDownloaded"));
-  });
-
-  const handleDownloadMarkdown = useMemoizedFn(() => {
-    const markdown = getMarkdown(content);
-    if (!markdown.trim()) {
-      toast.error(t("note.noContent"));
-      return;
-    }
-    const filename = `${sanitizeFileName(title, "笔记")}.md`;
-    downloadTextFile(markdown, filename, "text/markdown;charset=utf-8");
-    toast.success(t("note.downloaded"));
-  });
-
   const handleExportEpub = useMemoizedFn(async () => {
     if (exportingDocumentFormat) return;
-
     setExportingDocumentFormat("epub");
     try {
-      const metadata = buildDefaultEpubMetadata({
-        content,
-        title,
-      });
-      const result = await exportSlateToEpubWithDialog({
-        content,
-        metadata,
-        defaultFileName: sanitizeFileName(title, "笔记"),
-      });
-
-      if (result.canceled) {
-        return;
-      }
-
-      if (result.filePath) {
-        if (result.warnings.length > 0) {
-          toast.warning(notebookCount("note.epubWarnings", result.warnings.length));
-        } else {
-          toast.success(t("note.epubExported"));
-        }
-        return;
-      }
-
-      toast.error(result.warnings[0] || t("note.epubFailed"));
-    } catch (error) {
-      console.error("Export EPUB failed:", error);
-      toast.error(t("note.epubFailed"));
+      await exportNoteEpub(content, title);
     } finally {
       setExportingDocumentFormat(null);
     }
@@ -630,236 +446,111 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
 
   const handleExportPdf = useMemoizedFn(async () => {
     if (exportingDocumentFormat) return;
-
     setExportingDocumentFormat("pdf");
     try {
-      const metadata = buildDefaultEpubMetadata({
-        content,
-        title,
-      });
-      const result = await exportSlateToPdfWithDialog({
-        content,
-        metadata,
-        defaultFileName: sanitizeFileName(title, "笔记"),
-      });
-
-      if (result.canceled) {
-        return;
-      }
-
-      if (result.filePath) {
-        if (result.warnings.length > 0) {
-          toast.warning(notebookCount("note.pdfWarnings", result.warnings.length));
-        } else {
-          toast.success(t("note.pdfExported"));
-        }
-        return;
-      }
-
-      toast.error(result.warnings[0] || t("note.pdfFailed"));
-    } catch (error) {
-      console.error("Export PDF failed:", error);
-      toast.error(t("note.pdfFailed"));
+      await exportNotePdf(content, title);
     } finally {
       setExportingDocumentFormat(null);
     }
   });
 
-  // 思维导图导出为图片（PNG）
   const handleExportMindMapImage = useMemoizedFn(async () => {
     if (exportingMindMapImage) return;
-    const exportElement = mindMapExportRef.current;
-    if (!exportElement) {
-      toast.error(t("note.noMap"));
-      return;
-    }
-
-    // 优先导出「思维导图真实画布层」（包含 svg 连线 + 节点的那层）
-    // 该层通常有显式 width/height（bounds），且 transform 仅用于 pan/zoom
-    const mindMapSvg = exportElement.querySelector(
-      "svg.pointer-events-none"
-    ) as SVGSVGElement | null;
-    const canvasElement = (mindMapSvg?.parentElement || null) as HTMLElement | null;
-    const captureTarget = canvasElement || exportElement;
-
-    const rect = captureTarget.getBoundingClientRect();
-    if (!rect.width || !rect.height) {
-      toast.error(t("note.mapNotReady"));
-      return;
-    }
-
-    setExportingMindMapImage(true);
-    try {
-      // snapdom 在克隆 DOM 时可能丢失百分比高度约束，导致导出为空白
-      // 这里临时把目标节点设为显式像素宽高 + 放开 overflow，确保能正确布局并被捕获
-      // 同时针对画布层去掉 transform，避免 pan/zoom 把内容移出画布导致截图为空
-      const originalStyle = {
-        width: captureTarget.style.width,
-        height: captureTarget.style.height,
-        maxHeight: captureTarget.style.maxHeight,
-        overflow: captureTarget.style.overflow,
-        transform: captureTarget.style.transform,
-        transformOrigin: captureTarget.style.transformOrigin,
-        background: captureTarget.style.background,
-      };
-
-      // 尽量使用原本的 bounds 尺寸（若存在），否则回退到当前可见 rect
-      const computed = window.getComputedStyle(captureTarget);
-      const computedWidth = parseFloat(computed.width) || rect.width;
-      const computedHeight = parseFloat(computed.height) || rect.height;
-
-      captureTarget.style.width = `${Math.ceil(computedWidth)}px`;
-      captureTarget.style.height = `${Math.ceil(computedHeight)}px`;
-      captureTarget.style.maxHeight = "none";
-      captureTarget.style.overflow = "visible";
-      captureTarget.style.transformOrigin = "top left";
-      captureTarget.style.transform = "none";
-      // 兜底背景，避免导出透明/纯白难以分辨（主题背景通常在更外层）
-      if (!captureTarget.style.background) {
-        captureTarget.style.background = computed.backgroundColor || "#ffffff";
-      }
-
-      let blob: Blob;
-      try {
-        // 等待遮罩层/布局更新，避免截图内容不完整
-        await new Promise<void>(resolve => {
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-        });
-
-        blob = await captureBlobWithSnapdom(captureTarget, {
-          dpr: window.devicePixelRatio || 2,
-          type: "png",
-          quality: 0.95,
-          filter: element => {
-            const el = element as HTMLElement | null;
-            return !el?.hasAttribute?.("data-export-mask");
-          },
-          filterMode: "hide",
-        });
-      } finally {
-        captureTarget.style.width = originalStyle.width;
-        captureTarget.style.height = originalStyle.height;
-        captureTarget.style.maxHeight = originalStyle.maxHeight;
-        captureTarget.style.overflow = originalStyle.overflow;
-        captureTarget.style.transform = originalStyle.transform;
-        captureTarget.style.transformOrigin = originalStyle.transformOrigin;
-        captureTarget.style.background = originalStyle.background;
-      }
-
-      const filename = `${sanitizeFileName(title, "思维导图")}.png`;
-      downloadBlob(blob, filename);
-      toast.success(t("note.imageExported"));
-    } catch (e) {
-      console.error("Export mindmap image failed:", e);
-      toast.error(t("note.exportFailed"));
-    } finally {
-      setExportingMindMapImage(false);
-    }
+    await exportMindMapElementToPng(mindMapExportRef.current, title, setExportingMindMapImage);
   });
 
-  // 更多菜单项
-  interface MenuItem {
-    key: string;
-    icon: React.ReactNode;
-    label: string;
-    danger?: boolean;
-    onClick: () => void;
-  }
+  const handleBack = useMemoizedFn(async () => {
+    if (titleChangedRef.current || (!currentNoteRef.current && contentDirtyRef.current)) {
+      await saveNote();
+    }
+    onBack();
+  });
 
-  const moreMenuItems: MenuItem[] =
-    isMindMap || isPPT || isReport
-      ? [
+  const addToResourcesItem: MenuItem = {
+    key: "add-to-resources",
+    icon: <Import className="size-4" strokeWidth={1.75} />,
+    label: t("note.addResources"),
+    onClick: handleAddToResourceList,
+  };
+  const deleteItem: MenuItem = {
+    key: "delete",
+    icon: <Trash2 className="size-4" strokeWidth={1.75} />,
+    label: t("note.delete"),
+    danger: true,
+    onClick: handleDelete,
+  };
+  const fullscreenItem: MenuItem = {
+    key: "fullscreen",
+    icon: isFullscreen ? (
+      <Minimize className="size-4" strokeWidth={1.75} />
+    ) : (
+      <Maximize className="size-4" strokeWidth={1.75} />
+    ),
+    label: isFullscreen ? t("note.exitFullscreen") : t("note.fullscreen"),
+    onClick: handleToggleFullscreen,
+  };
+  const documentExportItems: MenuItem[] = [
+    {
+      key: "download-md",
+      icon: <Download className="size-4" strokeWidth={1.75} />,
+      label: t("note.downloadMarkdown"),
+      onClick: () => exportNoteMarkdown(content, title),
+    },
+    {
+      key: "export-pdf",
+      icon: <FileText className="size-4" strokeWidth={1.75} />,
+      label: exportingDocumentFormat === "pdf" ? t("note.exportingPdf") : t("note.exportPdf"),
+      onClick: handleExportPdf,
+    },
+    {
+      key: "export-epub",
+      icon: <FileText className="size-4" strokeWidth={1.75} />,
+      label: exportingDocumentFormat === "epub" ? t("note.exportingEpub") : t("note.exportEpub"),
+      onClick: handleExportEpub,
+    },
+  ];
+
+  const moreMenuItems: MenuItem[] = (() => {
+    switch (surface) {
+      case "ppt":
+        return [
+          fullscreenItem,
+          addToResourcesItem,
           {
-            key: "fullscreen",
-            icon: isFullscreen ? (
-              <Minimize className="size-4" strokeWidth={1.75} />
-            ) : (
-              <Maximize className="size-4" strokeWidth={1.75} />
-            ),
-            label: isFullscreen ? t("note.exitFullscreen") : t("note.fullscreen"),
-            onClick: handleToggleFullscreen,
+            key: "download-html",
+            icon: <Download className="size-4" strokeWidth={1.75} />,
+            label: t("note.downloadHtml"),
+            onClick: () => exportNotePptHtml(content, title),
           },
-          ...(isPPT
-            ? [
-                {
-                  key: "add-to-resources",
-                  icon: <Import className="size-4" strokeWidth={1.75} />,
-                  label: t("note.addResources"),
-                  onClick: handleAddToResourceList,
-                },
-                {
-                  key: "download-html",
-                  icon: <Download className="size-4" strokeWidth={1.75} />,
-                  label: t("note.downloadHtml"),
-                  onClick: handleDownloadPPT,
-                },
-              ]
-            : []),
-          ...(isReport
-            ? [
-                {
-                  key: "add-to-resources",
-                  icon: <Import className="size-4" strokeWidth={1.75} />,
-                  label: t("note.addResources"),
-                  onClick: handleAddToResourceList,
-                },
-                {
-                  key: "download-html",
-                  icon: <Download className="size-4" strokeWidth={1.75} />,
-                  label: t("note.downloadHtml"),
-                  onClick: handleDownloadReport,
-                },
-              ]
-            : []),
-          ...(isMindMap
-            ? [
-                {
-                  key: "add-to-resources",
-                  icon: <Import className="size-4" strokeWidth={1.75} />,
-                  label: t("note.addResources"),
-                  onClick: handleAddToResourceList,
-                },
-                {
-                  key: "download-md",
-                  icon: <Download className="size-4" strokeWidth={1.75} />,
-                  label: t("note.downloadMarkdown"),
-                  onClick: handleDownloadMarkdown,
-                },
-                {
-                  key: "export-pdf",
-                  icon: <FileText className="size-4" strokeWidth={1.75} />,
-                  label:
-                    exportingDocumentFormat === "pdf"
-                      ? t("note.exportingPdf")
-                      : t("note.exportPdf"),
-                  onClick: handleExportPdf,
-                },
-                {
-                  key: "export-epub",
-                  icon: <FileText className="size-4" strokeWidth={1.75} />,
-                  label:
-                    exportingDocumentFormat === "epub"
-                      ? t("note.exportingEpub")
-                      : t("note.exportEpub"),
-                  onClick: handleExportEpub,
-                },
-                {
-                  key: "export-image",
-                  icon: <Image className="size-4" strokeWidth={1.75} />,
-                  label: exportingMindMapImage ? t("note.exporting") : t("note.exportImage"),
-                  onClick: handleExportMindMapImage,
-                },
-              ]
-            : []),
+          deleteItem,
+        ];
+      case "report":
+        return [
+          fullscreenItem,
+          addToResourcesItem,
           {
-            key: "delete",
-            icon: <Trash2 className="size-4" strokeWidth={1.75} />,
-            label: t("note.delete"),
-            danger: true,
-            onClick: handleDelete,
+            key: "download-html",
+            icon: <Download className="size-4" strokeWidth={1.75} />,
+            label: t("note.downloadHtml"),
+            onClick: () => exportNoteReportHtml(content, title),
           },
-        ]
-      : [
+          deleteItem,
+        ];
+      case "mindmap":
+        return [
+          fullscreenItem,
+          addToResourcesItem,
+          ...documentExportItems,
+          {
+            key: "export-image",
+            icon: <Image className="size-4" strokeWidth={1.75} />,
+            label: exportingMindMapImage ? t("note.exporting") : t("note.exportImage"),
+            onClick: handleExportMindMapImage,
+          },
+          deleteItem,
+        ];
+      case "document":
+        return [
           ...(!isCard
             ? [
                 {
@@ -880,52 +571,18 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
                 },
               ]
             : []),
-          {
-            key: "add-to-resources",
-            icon: <Import className="size-4" strokeWidth={1.75} />,
-            label: t("note.addResources"),
-            onClick: handleAddToResourceList,
-          },
+          addToResourcesItem,
           {
             key: "insert-to-project",
             icon: <Import className="size-4" strokeWidth={1.75} />,
             label: t("note.insertProject"),
             onClick: handleInsertToProject,
           },
-          {
-            key: "download-md",
-            icon: <Download className="size-4" strokeWidth={1.75} />,
-            label: t("note.downloadMarkdown"),
-            onClick: handleDownloadMarkdown,
-          },
-          {
-            key: "export-pdf",
-            icon: <FileText className="size-4" strokeWidth={1.75} />,
-            label: exportingDocumentFormat === "pdf" ? t("note.exportingPdf") : t("note.exportPdf"),
-            onClick: handleExportPdf,
-          },
-          {
-            key: "export-epub",
-            icon: <FileText className="size-4" strokeWidth={1.75} />,
-            label:
-              exportingDocumentFormat === "epub" ? t("note.exportingEpub") : t("note.exportEpub"),
-            onClick: handleExportEpub,
-          },
-          {
-            key: "delete",
-            icon: <Trash2 className="size-4" strokeWidth={1.75} />,
-            label: t("note.delete"),
-            danger: true,
-            onClick: handleDelete,
-          },
+          ...documentExportItems,
+          deleteItem,
         ];
-
-  const handleBack = useMemoizedFn(async () => {
-    if (titleChangedRef.current || (!currentNoteRef.current && contentDirtyRef.current)) {
-      await saveNote();
     }
-    onBack();
-  });
+  })();
 
   if (loading) {
     return (
@@ -937,9 +594,9 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
 
   const NoteIcon = NOTE_ICONS[currentNote?.type ?? "note"];
   const aiEdit =
-    currentNote && isPPT && onEditPPT
+    currentNote && surface === "ppt" && onEditPPT
       ? () => onEditPPT(currentNote)
-      : currentNote && isReport && onEditReport
+      : currentNote && surface === "report" && onEditReport
         ? () => onEditReport(currentNote)
         : null;
 
@@ -1009,110 +666,49 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
         }
       />
 
-      {/* 编辑器区域 */}
       <div
         ref={canvasRef}
         className={
-          isMindMap || isPPT || isReport
+          isCanvasSurface
             ? "rounded-tau-md bg-surface mx-4 mb-4 min-h-0 flex-1 overflow-hidden [&:fullscreen]:m-0 [&:fullscreen]:rounded-none"
             : "min-h-0 flex-1 overflow-auto"
         }
       >
         <div
           className={
-            isMindMap || isPPT || isReport
-              ? "h-full"
-              : "mx-auto flex min-h-full max-w-[760px] flex-col px-10 pt-2"
+            isCanvasSurface ? "h-full" : "mx-auto flex min-h-full max-w-[760px] flex-col px-10 pt-2"
           }
         >
           <ErrorBoundary>
-            {isMindMap ? (
-              <div ref={mindMapExportRef} className="relative h-full">
-                {exportingMindMapImage && (
-                  <div
-                    data-export-mask
-                    className="bg-surface/80 absolute inset-0 z-10 flex items-center justify-center backdrop-blur-[1px]"
-                  >
-                    <div className="text-tau-meta text-ink-2 flex items-center gap-2">
-                      <Spinner className="size-4" />
-                      {t("note.exportingImage")}
-                    </div>
-                  </div>
-                )}
-                <MindMapRenderer code={mindMapMarkdown} fillContainer />
-              </div>
-            ) : isPPT && ppt.error ? (
-              <p role="alert">{ppt.error}</p>
-            ) : isPPT ? (
-              <div className="h-full bg-black">
-                {isElectron ? (
-                  <webview
-                    src={pptPreviewUrl}
-                    partition="persist:ppt-preview"
-                    webpreferences="sandbox=true,contextIsolation=true,nodeIntegration=false"
-                    allowpopups={false}
-                    style={{
-                      width: "100%",
-                      height: "100%",
-                      border: "none",
-                    }}
-                  />
-                ) : (
-                  <iframe
-                    src={pptPreviewUrl}
-                    className="h-full w-full border-0"
-                    sandbox="allow-scripts allow-same-origin"
-                    title={t("note.pptPreview")}
-                  />
-                )}
-              </div>
-            ) : isReport ? (
-              <div className="bg-surface h-full">
-                {isElectron ? (
-                  <webview
-                    ref={el => {
-                      reportWebviewRef.current = el as HTMLElement | null;
-                    }}
-                    src={reportPreviewUrl}
-                    partition="persist:report-preview"
-                    webpreferences="sandbox=true,contextIsolation=true,nodeIntegration=false"
-                    allowpopups={false}
-                    style={{
-                      width: "100%",
-                      height: "100%",
-                      border: "none",
-                    }}
-                  />
-                ) : (
-                  <iframe
-                    ref={reportIframeRef}
-                    src={reportPreviewUrl}
-                    className="h-full w-full border-0"
-                    sandbox="allow-scripts allow-same-origin"
-                    title={t("note.reportPreview")}
-                  />
-                )}
-              </div>
+            {surface === "mindmap" ? (
+              <MindMapNoteStage
+                content={content}
+                exportRef={mindMapExportRef}
+                exportingImage={exportingMindMapImage}
+              />
+            ) : surface === "ppt" ? (
+              <PPTNoteStage content={content} />
+            ) : surface === "report" ? (
+              <ReportNoteStage
+                content={content}
+                projectId={projectId}
+                mainDbName={mainDbName}
+                resources={resources}
+                onCitationClick={onCitationClick}
+              />
             ) : (
-              <>
-                <Editor
-                  contentId={contentId || undefined}
-                  key={currentNote?.id || "new"}
-                  ref={editorRef}
-                  initValue={content}
-                  onChange={handleContentChange}
-                  onBlur={handleEditorBlur}
-                  readonly={false}
-                  editingContext={{ entityType: "vl-note", entityId: currentNote?.id }}
-                />
-                <EditorBottomSpace editorRef={editorRef} grow />
-              </>
+              <DocumentNoteStage
+                contentId={contentId}
+                noteId={currentNote?.id}
+                content={content}
+                onChange={handleContentChange}
+                onBlur={handleEditorBlur}
+              />
             )}
           </ErrorBoundary>
         </div>
       </div>
 
-      {/* 插入到项目弹窗 */}
       <InsertNoteToTreeModal
         mode="project"
         open={insertProjectModalOpen}

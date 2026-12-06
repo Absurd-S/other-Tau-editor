@@ -18,11 +18,14 @@ import { FadeScroll } from "@tau/ui";
 import { useVibeLearningPanelStore } from "../../panelStore";
 import {
   useNotebookPluginOutputs,
-  useNotebookMaterials,
   useNotebookUpdates,
   useRecordVibeLearningOpen,
+  useVLNotes,
+  useVLResources,
+  useVibeLearningDetail,
 } from "../../queries";
 import type { VLNote, VLResource, VLResourceStatus } from "@/types/vibe-learning";
+import { NotebookWorkspaceProvider } from "./NotebookWorkspaceContext";
 
 import ChatPanel, { type ActiveReadingContext, type NotebookChatQuote } from "./ChatPanel";
 import useChatSessionStore from "@/stores/useChatSessionStore";
@@ -43,7 +46,7 @@ import {
 import type { CitationJumpRequest } from "./stage/MarkdownReader";
 import NoteEditorView from "./stage/NoteEditorView";
 import { PluginOutputStage } from "./stage/PluginOutputStage";
-import { canOpenInStage, openResourceExternally } from "./resourceKinds";
+import { canOpenInStage, isInlineMediaType, openResourceExternally } from "./resourceKinds";
 import { useNotebookChatScope } from "./useNotebookChatScope";
 import { useResourceCards } from "./useResourceCards";
 import { NotebookSearchDialog } from "./search/NotebookSearchDialog";
@@ -75,8 +78,24 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
   const mainDbName = useSettingStore(state => state.setting.database.active);
   const treeCollapsed = useVibeLearningPanelStore(s => s.collapsed);
 
-  const materialQuery = useNotebookMaterials(projectId);
-  const { project, resources, notes, loading } = materialQuery;
+  const {
+    project,
+    loading: projectLoading,
+    error: projectError,
+  } = useVibeLearningDetail(projectId);
+  const {
+    resources,
+    loading: resourcesLoading,
+    error: resourcesError,
+    refresh: refreshResources,
+  } = useVLResources(projectId);
+  const {
+    notes,
+    loading: notesLoading,
+    error: notesError,
+    refresh: refreshNotes,
+  } = useVLNotes(projectId);
+  const loading = projectLoading || resourcesLoading || notesLoading;
   const [addTab, setAddTab] = useState<AddResourceTab | null>(null);
   /** 新建笔记保存后拿到的实体（列表刷新前也能继续编辑同一篇） */
   const [draftNote, setDraftNote] = useState<VLNote | null>(null);
@@ -151,17 +170,14 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
     isDbConnected
   );
 
-  const refreshResources = useMemoizedFn(async () => {
-    await materialQuery.refetch();
-  });
-  const refreshNotes = refreshResources;
   useNotebookUpdates(projectId, refreshResources);
+  const loadError = projectError || resourcesError || notesError;
   useEffect(() => {
-    if (materialQuery.error) {
-      console.error("Failed to load VibeLearning data:", materialQuery.error);
+    if (loadError) {
+      console.error("Failed to load VibeLearning data:", loadError);
       toast.error(t("nav.loadFailed"));
     }
-  }, [materialQuery.error]);
+  }, [loadError]);
 
   // 打开中的条目解析为实体；已被删掉的条目视为未打开
   const openedResource = useMemo(
@@ -172,12 +188,7 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
     opened?.kind === "note"
       ? (notes.find(n => n.id === opened.id) ?? (draftNote?.id === opened.id ? draftNote : null))
       : null;
-  // 编辑器只在换了一篇或强制重载时拿到新对象：列表刷新（改标题、别处生成完成）不打断正在编辑的内容
-  const stableNoteRef = useRef<{ key: string; note: VLNote | null }>({ key: "", note: null });
-  const noteKey = `${listNote?.id ?? ""}:${stageKey}`;
-  if (stableNoteRef.current.key !== noteKey)
-    stableNoteRef.current = { key: noteKey, note: listNote };
-  const openedNote = stableNoteRef.current.note;
+  const openedNote = listNote;
   const productVersion = useVLTaskStore(s => s.productVersion[projectId] ?? 0);
   const { outputs: pluginOutputs, ready: pluginOutputsReady } = useNotebookPluginOutputs(
     mainDbName,
@@ -251,7 +262,7 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
     }
     if (
       !resource.markdownPath &&
-      !["video", "audio", "html", "image"].includes(resource.resourceType) &&
+      !isInlineMediaType(resource.resourceType) &&
       resource.sourceType !== "note"
     ) {
       toast.info(t("citation.unavailable"));
@@ -405,6 +416,65 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
   const generate = useMemoizedFn((key: GenerateAppKey, resourceId?: number) =>
     generationRef.current?.open(key, resourceId)
   );
+  const generateOutput = useMemoizedFn(
+    (output: Parameters<GenerationHostRef["openOutput"]>[0], resourceId?: number) =>
+      generationRef.current?.openOutput(output, resourceId)
+  );
+  const editPPT = useMemoizedFn((note: VLNote) => generationRef.current?.editPPT(note));
+  const editReport = useMemoizedFn((note: VLNote) => generationRef.current?.editReport(note));
+  const openUpgrade = useMemoizedFn((mode?: "missing" | "cards-only" | "all") =>
+    resourceGroupRef.current?.openUpgrade(mode)
+  );
+  const openSearch = useMemoizedFn(() => setSearchOpen(true));
+  const toggleChat = useMemoizedFn(() => setChatOpen(prev => !prev));
+
+  const workspaceValue = useMemo(
+    () =>
+      project
+        ? {
+            projectId,
+            mainDbName,
+            project,
+            resources,
+            notes,
+            scope: chatScope,
+            chatOpen: !!chatOpen,
+            toggleChat,
+            closeStage,
+            refreshResources,
+            refreshNotes,
+            onCitationClick: handleCitationClick,
+            onAskQuote: handleAskQuote,
+            generate,
+            generateOutput,
+            editPPT,
+            editReport,
+            openUpgrade,
+            openSearch,
+          }
+        : null,
+    [
+      projectId,
+      mainDbName,
+      project,
+      resources,
+      notes,
+      chatScope,
+      chatOpen,
+      toggleChat,
+      closeStage,
+      refreshResources,
+      refreshNotes,
+      handleCitationClick,
+      handleAskQuote,
+      generate,
+      generateOutput,
+      editPPT,
+      editReport,
+      openUpgrade,
+      openSearch,
+    ]
+  );
 
   if (loading) {
     return (
@@ -414,7 +484,7 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
     );
   }
 
-  if (!project) {
+  if (!project || !workspaceValue) {
     return (
       <div className="flex h-full w-full items-center justify-center">
         <div className="bg-surface shadow-card rounded-tau-lg px-8 py-6 text-center">
@@ -425,7 +495,6 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
   }
 
   const dockChat = hasStage;
-  const toggleChat = () => setChatOpen(!chatOpen);
   const activeReading: ActiveReadingContext | null = openedResource
     ? {
         kind: "resource",
@@ -442,273 +511,287 @@ const VibeLearningView = memo((props: VibeLearningViewProps) => {
       : null;
 
   return (
-    <div className="flex h-full min-h-0 w-full flex-col px-4 pt-1 pb-4">
-      <div className="bg-surface shadow-card rounded-tau-lg relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        {suspendedQuiz && (
-          <div className="border-line-2 bg-accent-soft/45 text-tau-micro text-ink-1 flex shrink-0 items-center gap-2 border-b px-4 py-1.5">
-            <CircleHelp className="text-accent-text size-3.5 shrink-0" strokeWidth={1.75} />
-            <span className="min-w-0 truncate font-medium">
-              {suspendedQuiz.step === "result"
-                ? t("quiz.suspendedResultBanner", { name: suspendedQuiz.quizSetName })
-                : t("quiz.suspendedBanner", {
-                    name: suspendedQuiz.quizSetName,
-                    current: notebookNumber(suspendedQuiz.current),
-                    total: notebookNumber(suspendedQuiz.total),
-                  })}
-            </span>
-            <span className="flex-1" />
-            <button
-              type="button"
-              onClick={handleResumeQuiz}
-              className="bg-surface border-line-1 text-accent-text hover:bg-accent-soft ease-tau-out inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border px-2 font-medium transition-colors duration-[140ms]"
-            >
-              <RotateCcw className="size-3" strokeWidth={1.75} />
-              {t("quiz.resume")}
-            </button>
-            <IconButton
-              aria-label={t("quiz.dismissSuspended")}
-              title={t("quiz.dismissSuspended")}
-              onClick={handleDismissSuspendedQuiz}
-              className="size-5 shrink-0"
-            >
-              <X className="size-3" strokeWidth={1.75} />
-            </IconButton>
-          </div>
-        )}
-        <div className="relative flex min-h-0 flex-1 overflow-hidden">
-          {/* 左：纸内目录 */}
-          <ResizeableAndHideableSidebar
-            width={treeWidth ?? 256}
-            onWidthChange={setTreeWidth}
-            open={!treeCollapsed}
-            sidebarPosition="left"
-            minWidth={220}
-            maxWidth={420}
-            disableResize={treeCollapsed}
-            showDivider
-            className="h-full"
-          >
-            <FadeScroll className="h-full py-3 pr-1 pl-2.5">
-              <SourceRow projectId={projectId} />
-              <ResourceGroup
-                ref={resourceGroupRef}
-                projectId={projectId}
-                mainDbName={mainDbName}
-                resources={resources}
-                cardMap={resourceCardMap}
-                activeResourceId={openedResource?.id ?? null}
-                scope={chatScope}
-                onOpen={openResource}
-                onAdd={tab => setAddTab(tab ?? "file")}
-                onOpenSearch={() => setSearchOpen(true)}
-                onResourcesChange={refreshResources}
-                onDeleted={id => opened?.kind === "resource" && opened.id === id && setOpened(null)}
-              />
-              <div className="h-3" />
-              <OutputGroup
-                projectId={projectId}
-                mainDbName={mainDbName}
-                notebookTitle={project.title}
-                notes={notes}
-                resources={resources}
-                hasResources={resources.length > 0}
-                activeNoteId={openedNote?.id ?? null}
-                onOpenNote={openNote}
-                onCreateNote={() => {
-                  setDraftNote(null);
-                  openStage({ kind: "new-note" });
-                }}
-                onGenerate={key => generate(key)}
-                pluginOutputs={pluginOutputs}
-                activePluginOutputId={openedPluginOutput?.id ?? null}
-                onOpenPluginOutput={entity => openStage({ kind: "plugin-output", id: entity.id })}
-                onGenerateOutput={output => generationRef.current?.openOutput(output)}
-                onPluginOutputDeleted={id =>
-                  opened?.kind === "plugin-output" && opened.id === id && setOpened(null)
-                }
-                onEditPPT={note => generationRef.current?.editPPT(note)}
-                onEditReport={note => generationRef.current?.editReport(note)}
-                onNotesChange={refreshNotes}
-                onNoteDeleted={id => opened?.kind === "note" && opened.id === id && setOpened(null)}
-                onResourcesChange={refreshResources}
-                activeTaskId={opened?.kind === "task" ? opened.id : null}
-                onOpenTask={id => openStage({ kind: "task", id })}
-                quizSuspended={suspendedQuiz !== null}
-                onSuspendQuiz={setSuspendedQuiz}
-                onResumeQuiz={handleResumeQuiz}
-                onLocateQuizCitation={handleCitationClick}
-                onAskAiFromQuiz={handleAskQuote}
-                ref={outputRef}
-              />
-            </FadeScroll>
-          </ResizeableAndHideableSidebar>
-
-          {/* 中：阅读区 */}
-          {hasStage && (
-            <div className="min-w-0 flex-1">
-              {openedTask ? (
-                <TaskStage
-                  task={openedTask}
-                  chatOpen={!!chatOpen}
-                  onToggleChat={toggleChat}
-                  onClose={closeStage}
-                  onStartQuiz={
-                    openedTask.quizSetId !== undefined
-                      ? () => outputRef.current?.startQuiz(openedTask.quizSetId as number)
-                      : undefined
-                  }
-                />
-              ) : showTrace && noteTask ? (
-                <TaskStage
-                  task={noteTask}
-                  chatOpen={!!chatOpen}
-                  onToggleChat={toggleChat}
-                  onClose={closeStage}
-                  onShowProduct={
-                    openedNote || openedPluginOutput
-                      ? () => {
-                          setTraceView(false);
-                          setStageKey(k => k + 1);
-                        }
-                      : undefined
-                  }
-                />
-              ) : openedResource ? (
-                <ResourceStage
-                  key={`s${stageKey}`}
-                  resource={openedResource}
-                  projectId={projectId}
-                  mainDbName={mainDbName}
-                  chatOpen={!!chatOpen}
-                  onToggleChat={toggleChat}
-                  onClose={closeStage}
-                  onGenerate={generate}
-                  onGenerateOutput={(output, resourceId) =>
-                    generationRef.current?.openOutput(output, resourceId)
-                  }
-                  jumpTarget={citationJump?.resourceId === openedResource.id ? citationJump : null}
-                  returnNotice={
-                    jumpReturnFrom
-                      ? {
-                          title: jumpReturnFrom.title,
-                          onReturn: () => openStage(jumpReturnFrom.opened),
-                          onDismiss: () => setJumpReturnFrom(null),
-                        }
-                      : null
-                  }
-                  onAskQuote={handleAskQuote}
-                  notes={notes}
-                  preferredExcerptNoteId={preferredExcerptNoteId ?? null}
-                  onExcerptQuote={handleExcerptQuote}
-                  card={resourceCardMap?.get(openedResource.id)}
-                  cardsReady={resourceCardsStatus === "ready"}
-                  onOpenUpgrade={() => resourceGroupRef.current?.openUpgrade("cards-only")}
-                  onJumpSection={handleCitationClick}
-                />
-              ) : openedPluginOutput ? (
-                <PluginOutputStage
-                  key={`s${stageKey}`}
-                  entity={openedPluginOutput}
-                  notebook={{ id: projectId, title: project.title }}
-                  chatOpen={!!chatOpen}
-                  onToggleChat={toggleChat}
-                  onClose={closeStage}
-                  onShowTrace={noteTask ? () => setTraceView(true) : undefined}
-                />
-              ) : (
-                <NoteEditorView
-                  key={`s${stageKey}`}
-                  projectId={projectId}
-                  mainDbName={mainDbName}
-                  note={openedNote}
-                  onBack={closeStage}
-                  onNoteSaved={note => {
-                    setDraftNote(note);
-                    setOpened({ kind: "note", id: note.id });
-                    void refreshNotes();
-                  }}
-                  onResourcesChange={refreshResources}
-                  onNoteChanged={refreshNotes}
-                  chatOpen={!!chatOpen}
-                  onToggleChat={toggleChat}
-                  onEditPPT={note => generationRef.current?.editPPT(note)}
-                  onEditReport={note => generationRef.current?.editReport(note)}
-                  onShowTrace={noteTask ? () => setTraceView(true) : undefined}
-                  resources={resources}
-                  onCitationClick={handleCitationClick}
-                />
-              )}
+    <NotebookWorkspaceProvider value={workspaceValue}>
+      <div className="flex h-full min-h-0 w-full flex-col px-4 pt-1 pb-4">
+        <div className="bg-surface shadow-card rounded-tau-lg relative flex min-h-0 flex-1 flex-col overflow-hidden">
+          {suspendedQuiz && (
+            <div className="border-line-2 bg-accent-soft/45 text-tau-micro text-ink-1 flex shrink-0 items-center gap-2 border-b px-4 py-1.5">
+              <CircleHelp className="text-accent-text size-3.5 shrink-0" strokeWidth={1.75} />
+              <span className="min-w-0 truncate font-medium">
+                {suspendedQuiz.step === "result"
+                  ? t("quiz.suspendedResultBanner", { name: suspendedQuiz.quizSetName })
+                  : t("quiz.suspendedBanner", {
+                      name: suspendedQuiz.quizSetName,
+                      current: notebookNumber(suspendedQuiz.current),
+                      total: notebookNumber(suspendedQuiz.total),
+                    })}
+              </span>
+              <span className="flex-1" />
+              <button
+                type="button"
+                onClick={handleResumeQuiz}
+                className="bg-surface border-line-1 text-accent-text hover:bg-accent-soft ease-tau-out inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border px-2 font-medium transition-colors duration-[140ms]"
+              >
+                <RotateCcw className="size-3" strokeWidth={1.75} />
+                {t("quiz.resume")}
+              </button>
+              <IconButton
+                aria-label={t("quiz.dismissSuspended")}
+                title={t("quiz.dismissSuspended")}
+                onClick={handleDismissSuspendedQuiz}
+                className="size-5 shrink-0"
+              >
+                <X className="size-3" strokeWidth={1.75} />
+              </IconButton>
             </div>
           )}
+          <div className="relative flex min-h-0 flex-1 overflow-hidden">
+            {/* 左：纸内目录 */}
+            <ResizeableAndHideableSidebar
+              width={treeWidth ?? 256}
+              onWidthChange={setTreeWidth}
+              open={!treeCollapsed}
+              sidebarPosition="left"
+              minWidth={220}
+              maxWidth={420}
+              disableResize={treeCollapsed}
+              showDivider
+              className="h-full"
+            >
+              <FadeScroll className="h-full py-3 pr-1 pl-2.5">
+                <SourceRow projectId={projectId} />
+                <ResourceGroup
+                  ref={resourceGroupRef}
+                  projectId={projectId}
+                  mainDbName={mainDbName}
+                  resources={resources}
+                  cardMap={resourceCardMap}
+                  activeResourceId={openedResource?.id ?? null}
+                  scope={chatScope}
+                  onOpen={openResource}
+                  onAdd={tab => setAddTab(tab ?? "file")}
+                  onOpenSearch={() => setSearchOpen(true)}
+                  onResourcesChange={refreshResources}
+                  onDeleted={id =>
+                    opened?.kind === "resource" && opened.id === id && setOpened(null)
+                  }
+                />
+                <div className="h-3" />
+                <OutputGroup
+                  projectId={projectId}
+                  mainDbName={mainDbName}
+                  notebookTitle={project.title}
+                  notes={notes}
+                  resources={resources}
+                  hasResources={resources.length > 0}
+                  activeNoteId={openedNote?.id ?? null}
+                  onOpenNote={openNote}
+                  onCreateNote={() => {
+                    setDraftNote(null);
+                    openStage({ kind: "new-note" });
+                  }}
+                  onGenerate={key => generate(key)}
+                  pluginOutputs={pluginOutputs}
+                  activePluginOutputId={openedPluginOutput?.id ?? null}
+                  onOpenPluginOutput={entity => openStage({ kind: "plugin-output", id: entity.id })}
+                  onGenerateOutput={output => generationRef.current?.openOutput(output)}
+                  onPluginOutputDeleted={id =>
+                    opened?.kind === "plugin-output" && opened.id === id && setOpened(null)
+                  }
+                  onEditPPT={note => generationRef.current?.editPPT(note)}
+                  onEditReport={note => generationRef.current?.editReport(note)}
+                  onNotesChange={refreshNotes}
+                  onNoteDeleted={id =>
+                    opened?.kind === "note" && opened.id === id && setOpened(null)
+                  }
+                  onResourcesChange={refreshResources}
+                  activeTaskId={opened?.kind === "task" ? opened.id : null}
+                  onOpenTask={id => openStage({ kind: "task", id })}
+                  quizSuspended={suspendedQuiz !== null}
+                  onSuspendQuiz={setSuspendedQuiz}
+                  onResumeQuiz={handleResumeQuiz}
+                  onLocateQuizCitation={handleCitationClick}
+                  onAskAiFromQuiz={handleAskQuote}
+                  ref={outputRef}
+                />
+              </FadeScroll>
+            </ResizeableAndHideableSidebar>
 
-          {/* 右 / 中：对话（阅读区打开时停靠右栏，可拖宽、可收起） */}
-          <div
-            className={cn(
-              "relative flex min-h-0 min-w-0 flex-col",
-              dockChat ? "shrink-0 shadow-[inset_1px_0_0_var(--tau-line-2)]" : "flex-1",
-              dockChat && !chatOpen && "hidden"
+            {/* 中：阅读区 */}
+            {hasStage && (
+              <div className="min-w-0 flex-1">
+                {openedTask ? (
+                  <TaskStage
+                    task={openedTask}
+                    chatOpen={!!chatOpen}
+                    onToggleChat={toggleChat}
+                    onClose={closeStage}
+                    onStartQuiz={
+                      openedTask.quizSetId !== undefined
+                        ? () => outputRef.current?.startQuiz(openedTask.quizSetId as number)
+                        : undefined
+                    }
+                  />
+                ) : showTrace && noteTask ? (
+                  <TaskStage
+                    task={noteTask}
+                    chatOpen={!!chatOpen}
+                    onToggleChat={toggleChat}
+                    onClose={closeStage}
+                    onShowProduct={
+                      openedNote || openedPluginOutput
+                        ? () => {
+                            setTraceView(false);
+                            setStageKey(k => k + 1);
+                          }
+                        : undefined
+                    }
+                  />
+                ) : openedResource ? (
+                  <ResourceStage
+                    key={`s${stageKey}`}
+                    resource={openedResource}
+                    projectId={projectId}
+                    mainDbName={mainDbName}
+                    chatOpen={!!chatOpen}
+                    onToggleChat={toggleChat}
+                    onClose={closeStage}
+                    onGenerate={generate}
+                    onGenerateOutput={(output, resourceId) =>
+                      generationRef.current?.openOutput(output, resourceId)
+                    }
+                    jumpTarget={
+                      citationJump?.resourceId === openedResource.id ? citationJump : null
+                    }
+                    returnNotice={
+                      jumpReturnFrom
+                        ? {
+                            title: jumpReturnFrom.title,
+                            onReturn: () => openStage(jumpReturnFrom.opened),
+                            onDismiss: () => setJumpReturnFrom(null),
+                          }
+                        : null
+                    }
+                    onAskQuote={handleAskQuote}
+                    notes={notes}
+                    preferredExcerptNoteId={preferredExcerptNoteId ?? null}
+                    onExcerptQuote={handleExcerptQuote}
+                    card={resourceCardMap?.get(openedResource.id)}
+                    cardsReady={resourceCardsStatus === "ready"}
+                    onOpenUpgrade={() => resourceGroupRef.current?.openUpgrade("cards-only")}
+                    onJumpSection={handleCitationClick}
+                  />
+                ) : openedPluginOutput ? (
+                  <PluginOutputStage
+                    key={`s${stageKey}`}
+                    entity={openedPluginOutput}
+                    notebook={{ id: projectId, title: project.title }}
+                    chatOpen={!!chatOpen}
+                    onToggleChat={toggleChat}
+                    onClose={closeStage}
+                    onShowTrace={noteTask ? () => setTraceView(true) : undefined}
+                  />
+                ) : (
+                  <NoteEditorView
+                    key={`s${stageKey}`}
+                    projectId={projectId}
+                    mainDbName={mainDbName}
+                    note={openedNote}
+                    onBack={closeStage}
+                    onNoteSaved={note => {
+                      setDraftNote(note);
+                      setOpened({ kind: "note", id: note.id });
+                      void refreshNotes();
+                    }}
+                    onResourcesChange={refreshResources}
+                    onNoteChanged={refreshNotes}
+                    chatOpen={!!chatOpen}
+                    onToggleChat={toggleChat}
+                    onEditPPT={note => generationRef.current?.editPPT(note)}
+                    onEditReport={note => generationRef.current?.editReport(note)}
+                    onShowTrace={noteTask ? () => setTraceView(true) : undefined}
+                    resources={resources}
+                    onCitationClick={handleCitationClick}
+                  />
+                )}
+              </div>
             )}
-            style={dockChat ? { width: dockWidth } : undefined}
-          >
-            {dockChat && (
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                aria-label={t("nav.resizeChat")}
-                onPointerDown={startDockResize}
-                className="hover:bg-accent/30 absolute inset-y-0 -left-[3px] z-10 w-[6px] cursor-col-resize transition-colors"
+
+            {/* 右 / 中：对话（阅读区打开时停靠右栏，可拖宽、可收起） */}
+            <div
+              className={cn(
+                "relative flex min-h-0 min-w-0 flex-col",
+                dockChat ? "shrink-0 shadow-[inset_1px_0_0_var(--tau-line-2)]" : "flex-1",
+                dockChat && !chatOpen && "hidden"
+              )}
+              style={dockChat ? { width: dockWidth } : undefined}
+            >
+              {dockChat && (
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label={t("nav.resizeChat")}
+                  onPointerDown={startDockResize}
+                  className="hover:bg-accent/30 absolute inset-y-0 -left-[3px] z-10 w-[6px] cursor-col-resize transition-colors"
+                />
+              )}
+              <ChatPanel
+                isVisible={!dockChat || !!chatOpen}
+                projectId={projectId}
+                mainDbName={mainDbName}
+                resources={resources}
+                resourceCardMap={resourceCardsStatus === "ready" ? (resourceCardMap ?? null) : null}
+                scope={chatScope}
+                activeReading={activeReading}
+                quote={chatQuote}
+                onClearQuote={() => setChatQuote(null)}
+                onCitationClick={handleCitationClick}
+                onAnswerSavedToNote={savedNote => {
+                  setDraftNote(savedNote);
+                  openStage({ kind: "note", id: savedNote.id });
+                  void refreshNotes();
+                }}
+                title={project.title}
+                desc={project.desc}
+                docked={dockChat}
               />
-            )}
-            <ChatPanel
-              isVisible={!dockChat || !!chatOpen}
-              projectId={projectId}
-              mainDbName={mainDbName}
-              resources={resources}
-              resourceCardMap={resourceCardsStatus === "ready" ? (resourceCardMap ?? null) : null}
-              scope={chatScope}
-              activeReading={activeReading}
-              quote={chatQuote}
-              onClearQuote={() => setChatQuote(null)}
-              onCitationClick={handleCitationClick}
-              onAnswerSavedToNote={savedNote => {
-                setDraftNote(savedNote);
-                openStage({ kind: "note", id: savedNote.id });
-                void refreshNotes();
-              }}
-              title={project.title}
-              desc={project.desc}
-              docked={dockChat}
-            />
+            </div>
           </div>
         </div>
-      </div>
 
-      <AddResourceModal
-        open={addTab !== null}
-        initialTab={addTab ?? "file"}
-        projectId={projectId}
-        mainDbName={mainDbName}
-        onClose={() => setAddTab(null)}
-        onSuccess={refreshResources}
-        resources={resources}
-      />
-      <GenerationHost
-        ref={generationRef}
-        projectId={projectId}
-        mainDbName={mainDbName}
-        notebookTitle={project.title}
-        onTaskStarted={handleTaskStarted}
-      />
-      <NotebookSearchDialog
-        open={searchOpen}
-        onOpenChange={setSearchOpen}
-        projectId={projectId}
-        mainDbName={mainDbName}
-        resources={resources}
-        scope={chatScope}
-        onSelectHit={handleCitationClick}
-      />
-    </div>
+        <AddResourceModal
+          open={addTab !== null}
+          initialTab={addTab ?? "file"}
+          projectId={projectId}
+          mainDbName={mainDbName}
+          onClose={() => setAddTab(null)}
+          onSuccess={refreshResources}
+          resources={resources}
+        />
+        <GenerationHost
+          ref={generationRef}
+          projectId={projectId}
+          mainDbName={mainDbName}
+          notebookTitle={project.title}
+          resources={resources}
+          scopedResourceIds={
+            chatScope.isScoped && !chatScope.isEmptySelection
+              ? chatScope.selectedResourceIds
+              : undefined
+          }
+          onTaskStarted={handleTaskStarted}
+        />
+        <NotebookSearchDialog
+          open={searchOpen}
+          onOpenChange={setSearchOpen}
+          projectId={projectId}
+          mainDbName={mainDbName}
+          resources={resources}
+          scope={chatScope}
+          onSelectHit={handleCitationClick}
+        />
+      </div>
+    </NotebookWorkspaceProvider>
   );
 });
 

@@ -1,14 +1,9 @@
 import { promises as fs } from "fs";
-import { resolveLibraryResourcePath } from "@tau/shared/resource-path";
-import { libraryRegistry } from "../../services/library-storage/host";
-import { resourceContextForLocation } from "../../services/library-storage/resource-context";
 import log from "electron-log";
 import { ASRError } from "@tau/asr";
 import databaseModule from "../database";
-import markitdownModule from "../markitdown";
 import vibeLearningDBManager, { computeResourceContentHash } from "../vibe-learning-db";
 import VibeLearningResourceTable from "../tables/vibe-learning-resource";
-import { isOnlineVideoSourceType } from "@/types/vibe-learning";
 import type { VLResourceProcessingStatus } from "@/types/vibe-learning";
 import type { VibeLearningIndexQueue } from "./index";
 import {
@@ -22,14 +17,14 @@ import {
   type RebuildQueueForEmbeddingSwitchResult,
   type TaskStatus,
 } from "./types";
-import { isRemoteUrl, isMediaFile } from "./utils";
-import { downloadRemoteFile, buildSourceStableId } from "./media-download";
+import { convertResourceToMarkdown } from "./source-registry";
 import {
   saveMarkdown,
   updateResourceMarkdownPath,
   getAbsoluteMarkdownPath,
 } from "./markdown-store";
 import { sendToAllWindows, resourceTaskStatus } from "./broadcast";
+import { normalizeMainDbBase } from "../utils/index-db-storage";
 import { scheduleResourceCardGeneration, cancelResourceCardGeneration } from "./resource-card";
 import {
   invalidateUpgradeBatches,
@@ -217,8 +212,12 @@ export function addTask(
   task: Omit<IndexTask, "status" | "retryCount" | "generation">
 ): AddTaskResult {
   // 检查是否已存在相同资源的任务
+  const targetDb = normalizeMainDbBase(task.mainDbName);
   const existingTask = manager.queue.find(
-    t => t.resourceId === task.resourceId && t.mainDbName === task.mainDbName && !t.superseded
+    t =>
+      t.resourceId === task.resourceId &&
+      normalizeMainDbBase(t.mainDbName) === targetDb &&
+      !t.superseded
   );
 
   if (existingTask) {
@@ -355,7 +354,7 @@ export async function processQueue(manager: VibeLearningIndexQueue): Promise<voi
             other =>
               other !== t &&
               other.resourceId === t.resourceId &&
-              other.mainDbName === t.mainDbName &&
+              normalizeMainDbBase(other.mainDbName) === normalizeMainDbBase(t.mainDbName) &&
               !["pending", "completed", "failed"].includes(other.status)
           )
       );
@@ -436,104 +435,20 @@ export async function processTask(
         )
         .get(resourceId);
 
-    // 转换阶段
+    // 转换阶段：按 source-registry 分派对应资料源处理器
     if (type === "full" || type === "convert_only") {
       const originalSource = JSON.stringify(sourceState());
-      // 检查是否是来自笔记的资源
-      if (sourceType === "note" && sourceMetaInfo) {
-        markdownContent = await manager.processNoteResource(resourceId, sourceMetaInfo, mainDbName);
-      } else if (sourceType === "material" && sourceMetaInfo) {
-        markdownContent = await manager.processMaterialResource(
-          resourceId,
-          sourceMetaInfo,
-          mainDbName
-        );
-      } else if (sourceType && isOnlineVideoSourceType(sourceType) && sourceMetaInfo) {
-        markdownContent = await manager.processOnlineVideo(
-          resourceId,
-          sourceType,
-          sourceMetaInfo,
-          resourceName,
-          mainDbName,
-          originalPath
-        );
-      } else {
-        // 普通资源处理流程
-        log.info(`[VibeLearningIndexQueue] Converting resource ${resourceId}`);
-
-        // 如果是远程 URL，先下载到本地
-        let localFilePath = originalPath;
-        let needCleanup = false;
-
-        if (isRemoteUrl(originalPath)) {
-          manager.processingStatus.set(resourceId, "downloading");
-          manager.emit("status-change", resourceId, "downloading");
-          log.info(`[VibeLearningIndexQueue] Downloading remote file: ${originalPath}`);
-          localFilePath = await downloadRemoteFile(originalPath);
-          needCleanup = true;
-          log.info(`[VibeLearningIndexQueue] Downloaded to: ${localFilePath}`);
-        } else if (originalPath.startsWith("tau-resource:")) {
-          const file = await databaseModule.resolveReplicaResource(mainDbName, originalPath, () =>
-            manager.throwIfTaskStale(task, "source_resource")
-          );
-          if (!file) throw new Error("学习资料原件尚未到齐");
-          localFilePath = file;
-        } else {
-          localFilePath = resolveLibraryResourcePath(
-            localFilePath,
-            resourceContextForLocation(libraryRegistry.location(mainDbName))
-          );
-        }
-
-        try {
-          // 检查是否为媒体文件（视频/音频），走统一媒体处理管线
-          if (
-            resource?.resourceType === "audio" ||
-            resource?.resourceType === "video" ||
-            isMediaFile(localFilePath) ||
-            isMediaFile(resourceName)
-          ) {
-            const sourceStableId = await buildSourceStableId(originalPath, localFilePath);
-            markdownContent = await manager.processMediaResource(
-              localFilePath,
-              resourceId,
-              resourceName,
-              mainDbName,
-              sourceStableId
-            );
-          } else {
-            // 非媒体文件走 MarkItDown（PDF、Word、PPT 等）
-            manager.processingStatus.set(resourceId, "converting");
-            manager.emit("status-change", resourceId, "converting");
-
-            const imageDescConfig = await manager.getImageDescriptionConfig();
-
-            const result = await markitdownModule.convertFile({
-              filePath: localFilePath,
-              fileName: originalPath.startsWith("tau-resource:")
-                ? `${resourceName}.${resource?.resourceType ?? "bin"}`
-                : originalPath.split("/").pop() || resourceName,
-              imageLlm: imageDescConfig,
-            });
-
-            if (!result.success || !result.textContent) {
-              throw new Error(result.error || "Conversion failed");
-            }
-
-            markdownContent = result.textContent;
-          }
-        } finally {
-          // 清理临时下载的文件
-          if (needCleanup) {
-            try {
-              await fs.unlink(localFilePath);
-              log.info(`[VibeLearningIndexQueue] Cleaned up temp file: ${localFilePath}`);
-            } catch (e) {
-              log.warn(`[VibeLearningIndexQueue] Failed to cleanup temp file: ${e}`);
-            }
-          }
-        }
-      }
+      markdownContent = await convertResourceToMarkdown({
+        manager,
+        resourceId,
+        resourceName,
+        originalPath,
+        mainDbName,
+        sourceType,
+        sourceMetaInfo,
+        resourceType: resource?.resourceType,
+        check: () => manager.throwIfTaskStale(task, "source_resource"),
+      });
 
       manager.throwIfTaskStale(task, "before_markdown_save");
       vibeLearningDBManager.invalidateResourceCard(
@@ -697,6 +612,35 @@ export async function processTask(
   }
 }
 
+/** 项目删除或关库时，使匹配作用域的全部排队与在途任务失效，防止继续写回孤儿文件与索引 */
+export function invalidateTasksForScope(
+  manager: Pick<
+    VibeLearningIndexQueue,
+    "queue" | "processingStatus" | "taskProgressMap" | "resourceFailures"
+  >,
+  scope: { mainDbName: string; projectId?: number; resourceId?: number }
+): number {
+  const targetDb = normalizeMainDbBase(scope.mainDbName);
+  let invalidated = 0;
+  for (let i = manager.queue.length - 1; i >= 0; i -= 1) {
+    const task = manager.queue[i];
+    if (normalizeMainDbBase(task.mainDbName) !== targetDb) continue;
+    if (scope.projectId !== undefined && task.projectId !== scope.projectId) continue;
+    if (scope.resourceId !== undefined && task.resourceId !== scope.resourceId) continue;
+    task.superseded = true;
+    updateUpgradeTaskState(task, "index", "cancelled");
+    manager.processingStatus.delete(task.resourceId);
+    manager.taskProgressMap.delete(task.resourceId);
+    manager.resourceFailures.delete(task.resourceId);
+    sendToAllWindows("vibe-learning-status-change", resourceTaskStatus(task, "cancelled"));
+    if (task.status === "pending") {
+      manager.queue.splice(i, 1);
+    }
+    invalidated += 1;
+  }
+  return invalidated;
+}
+
 /** 取消该项目仍在排队（未开始执行）的索引任务，保留正在进行的任务 */
 export function cancelPendingProjectTasks(
   manager: Pick<
@@ -707,13 +651,13 @@ export function cancelPendingProjectTasks(
   projectId: number,
   batchId: string
 ): number {
-  const targetDb = mainDbName.replace(/\.db$/, "");
+  const targetDb = normalizeMainDbBase(mainDbName);
   let cancelled = 0;
   for (let i = manager.queue.length - 1; i >= 0; i -= 1) {
     const task = manager.queue[i];
     if (
       task.projectId === projectId &&
-      task.mainDbName.replace(/\.db$/, "") === targetDb &&
+      normalizeMainDbBase(task.mainDbName) === targetDb &&
       task.upgradeBatchId === batchId &&
       task.status === "pending"
     ) {
@@ -723,7 +667,7 @@ export function cancelPendingProjectTasks(
       const hasRunningTask = manager.queue.some(
         other =>
           other.resourceId === task.resourceId &&
-          other.mainDbName.replace(/\.db$/, "") === targetDb &&
+          normalizeMainDbBase(other.mainDbName) === targetDb &&
           !other.superseded &&
           !["pending", "completed", "failed"].includes(other.status)
       );
@@ -749,6 +693,7 @@ export async function deleteResourceComplete(
   }
 ): Promise<boolean> {
   const { resourceId, projectId, mainDbName, markdownPath } = params;
+  const targetDb = normalizeMainDbBase(mainDbName);
 
   log.info(
     `[VibeLearningIndexQueue] Deleting resource complete: resourceId=${resourceId}, projectId=${projectId}`
@@ -758,7 +703,8 @@ export async function deleteResourceComplete(
     // 1. 使队列中所有匹配任务失效（含正在执行的任务），避免完成后写回孤儿文件与索引
     for (let index = manager.queue.length - 1; index >= 0; index -= 1) {
       const queued = manager.queue[index];
-      if (queued.resourceId !== resourceId || queued.mainDbName !== mainDbName) continue;
+      if (queued.resourceId !== resourceId || normalizeMainDbBase(queued.mainDbName) !== targetDb)
+        continue;
       queued.superseded = true;
       updateUpgradeTaskState(queued, "index", "cancelled");
       sendToAllWindows("vibe-learning-status-change", resourceTaskStatus(queued, "cancelled"));
