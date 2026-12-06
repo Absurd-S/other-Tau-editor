@@ -359,8 +359,15 @@ it.each([false, true])(
     local.reconcile();
     const change = (table: string, write: () => void) => {
       const previousStamp = local.driver.stamp();
-      write();
-      local.invalidatePlanning({ previousStamp, changedTables: [table] });
+      local.driver.start([table, ...local.profile.tables.map(table => table.name)]);
+      let bytes: Buffer;
+      try {
+        write();
+        bytes = local.driver.take();
+      } finally {
+        local.driver.stop();
+      }
+      local.invalidatePlanning({ previousStamp, changes: local.driver.inspect(bytes) });
       local.flushPublications();
       local.reconcile();
     };

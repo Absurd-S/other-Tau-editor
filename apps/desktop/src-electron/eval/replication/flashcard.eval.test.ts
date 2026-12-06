@@ -808,10 +808,17 @@ it.runIf(Boolean(process.env.TAU_REPLICA_PROJECTION_SOURCE))(
         const started = performance.now();
         if (observer) {
           const previousStamp = observer.driver.stamp();
-          db.prepare(
-            "UPDATE resource_local_files SET file_path=file_path||'.benchmark' WHERE blob_id=(SELECT blob_id FROM resource_local_files ORDER BY blob_id LIMIT 1)"
-          ).run();
-          observer.invalidatePlanning({ previousStamp, changedTables: ["resource_local_files"] });
+          observer.driver.start(["resource_local_files"]);
+          let bytes: Buffer;
+          try {
+            db.prepare(
+              "UPDATE resource_local_files SET file_path=file_path||'.benchmark' WHERE blob_id=(SELECT blob_id FROM resource_local_files ORDER BY blob_id LIMIT 1)"
+            ).run();
+            bytes = observer.driver.take();
+          } finally {
+            observer.driver.stop();
+          }
+          observer.invalidatePlanning({ previousStamp, changes: observer.driver.inspect(bytes) });
           observer.reconcile();
         } else {
           db.exec("BEGIN");

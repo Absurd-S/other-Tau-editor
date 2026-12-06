@@ -342,29 +342,35 @@ async function fixture(
 }
 
 // 本机资源路径曾令已确认尾段失效全部事实证明，真实大库因此每几份附件重复核验六十万行。
-it("已确认的本机资料尾段不重读无关事实，真正事实变化和未知写入仍重新核验", async () => {
-  let normalized = 0;
+it("已确认的本机资料及纯投影列尾段不重读无关事实，真正事实变化和未知写入仍重新核验", async () => {
+  let normalized = 0,
+    unrelatedNormalized = 0;
   const original = jsonValueReplicaCodec();
   const f = await fixture(
     64,
     driver =>
       driver.db.exec(
-        "CREATE TABLE local_cache(id INTEGER PRIMARY KEY,value TEXT);INSERT INTO local_cache VALUES(1,'before')"
+        "CREATE TABLE local_cache(id INTEGER PRIMARY KEY,value TEXT);INSERT INTO local_cache VALUES(1,'before');ALTER TABLE facts ADD COLUMN cached_path TEXT"
       ),
     {
-      policies: { facts: { codecs: { title: "tracked@1" } }, local_cache: { scope: "local" } },
+      policies: {
+        facts: { codecs: { title: "tracked@1" }, columnScopes: { cached_path: "projection" } },
+        local_cache: { scope: "local" },
+      },
       codecs: {
         "tracked@1": {
           ...original,
           normalizeSql(values, row) {
             normalized++;
+            if (values[0]?.kind === "text" && values[0].value === '"unrelated"')
+              unrelatedNormalized++;
             return original.normalizeSql?.(values, row) ?? values;
           },
         },
       },
     }
   );
-  f.write("INSERT INTO facts VALUES(1,'\"kept\"',0)");
+  f.write("INSERT INTO facts(id,title,score) VALUES(1,'\"kept\"',0),(2,'\"unrelated\"',0)");
   await f.endpoint.reconcile();
   const before = normalized;
   expect(before).toBeGreaterThan(0);
@@ -373,6 +379,27 @@ it("已确认的本机资料尾段不重读无关事实，真正事实变化和�
   expect(normalized).toBe(before);
   expect(f.native.db.prepare("SELECT value FROM local_cache").pluck().get()).toBe("after");
   expect(f.native.db.prepare("SELECT title FROM facts").pluck().get()).toBe('"kept"');
+  const unrelatedBefore = unrelatedNormalized,
+    frames = f.native.db.prepare("SELECT payload FROM replica_events ORDER BY id").pluck().all();
+  f.write("UPDATE facts SET cached_path='local-file' WHERE id=1");
+  await f.endpoint.reconcile();
+  expect(unrelatedNormalized).toBe(unrelatedBefore);
+  expect(f.native.db.prepare("SELECT cached_path FROM facts WHERE id=1").pluck().get()).toBe(
+    "local-file"
+  );
+  expect(
+    f.native.db.prepare("SELECT payload FROM replica_events ORDER BY id").pluck().all()
+  ).toEqual(frames);
+  const remote = await f.peer("projection-then-remote");
+  for (const frame of frames) await remote.receive(frame as Buffer);
+  remote.reconcile();
+  remote.write(db => db.exec("UPDATE facts SET score=4 WHERE title='\"kept\"'"));
+  for (const frame of remote.frames()) await f.endpoint.receive(frame);
+  await f.endpoint.reconcile();
+  expect(f.native.db.prepare("SELECT score,cached_path FROM facts WHERE id=1").get()).toEqual({
+    score: 4n,
+    cached_path: "local-file",
+  });
   f.write("UPDATE facts SET title='\"changed\"' WHERE id=1");
   await f.endpoint.reconcile();
   expect(normalized).toBeGreaterThan(before);

@@ -60,7 +60,7 @@ import { ReplicaProfileHistory } from "./profile-history";
 import { ReplicaProjections, type ReplicaProjectorFactory } from "./projections";
 import { CodecRowAdmissions, codecAdmissionChanges } from "./codec-admissions";
 import { ReplicaCascades } from "./cascade-install";
-import { createFactMirror, syncFactSequences } from "./fact-mirror";
+import { createFactMirror, syncFactSequences, syncFactProjections } from "./fact-mirror";
 import { ReplicaConstraintPlanner } from "./constraint-planner";
 import {
   ChunkedBlobVerifier,
@@ -823,7 +823,8 @@ export class ReplicaStore {
           throw new Error("复制事务不能执行结构迁移");
         const bytes = this.driver.take();
         const changes = this.driver.inspect(bytes);
-        if (changes.length) validateImplicitReferences(this.driver.db, this.profile);
+        if (changes.length && !this.#projections.preservesFacts(changes))
+          validateImplicitReferences(this.driver.db, this.profile);
         this.#chunkedBlobs.validate(changes, true);
         if (changes.length) {
           const captured = normalizeCapture(
@@ -1668,52 +1669,53 @@ export class ReplicaStore {
     this.#factMirror?.close();
     if (!options.keepDatabase) this.driver.close();
   }
-  /** 本机私有表的准确尾段不改变已核验事实，派生依据仍需重新计算。 */
-  invalidatePlanning(confirmed?: {
-    previousStamp: string;
-    changedTables: readonly string[];
-  }): void {
+  /** 本机私有表及纯投影更新不改变已核验事实，派生读取依赖仍需重新计算。 */
+  invalidatePlanning(confirmed?: { previousStamp: string; changes: readonly CapturedRow[] }): void {
     if (this.#depth || this.driver.db.inTransaction)
       throw new Error("复制规划缓存只能在空闲观察上失效");
+    const changedTables = confirmed ? [...new Set(confirmed.changes.map(row => row.table))] : [];
+    const projectionChanges =
+      confirmed?.changes.filter(row => !this.#localObservationTables.has(row.table)) ?? [];
     const preserveFacts =
       confirmed &&
       this.#verifiedFactsStamp === confirmed.previousStamp &&
-      confirmed.changedTables.every(table => this.#localObservationTables.has(table));
+      this.#projections.preservesFacts(projectionChanges);
     const inputs = this.#publicationPolicy?.localInputs;
     const publicationAffected =
       this.#publicationPolicy &&
-      (inputs === undefined || confirmed?.changedTables.some(table => inputs.includes(table)));
+      (inputs === undefined || (confirmed && changedTables.some(table => inputs.includes(table))));
     if (
       preserveFacts &&
       this.#reconciledStamp === confirmed.previousStamp &&
       !this.#projections.pending &&
       !this.#publicationReplayRequired &&
       !publicationAffected &&
-      !this.#projections.observesLocalTables(confirmed.changedTables)
+      !this.#projections.observesLocalTables(changedTables)
     ) {
       this.#verifiedFactsStamp = this.driver.stamp();
       this.#reconciledStamp = this.#verifiedFactsStamp;
-      this.updateFactMirror(new Uint8Array());
+      this.updateFactMirror(new Uint8Array(), projectionChanges);
       return;
     }
     this.#reconciledStamp = undefined;
     this.#verifiedFactsStamp = preserveFacts ? this.driver.stamp() : undefined;
     if (!preserveFacts || publicationAffected) this.#publicationReplayRequired = true;
     this.#eventWindow?.clear();
-    if (preserveFacts) this.updateFactMirror(new Uint8Array());
+    if (preserveFacts) this.updateFactMirror(new Uint8Array(), projectionChanges);
     else {
       this.#factMirror?.close();
       this.#factMirror = undefined;
       this.#admissions.invalidate();
     }
-    this.#projections.invalidate(preserveFacts ? confirmed.changedTables : undefined);
+    this.#projections.invalidate(preserveFacts ? changedTables : undefined);
   }
-  private updateFactMirror(bytes: Uint8Array): void {
+  private updateFactMirror(bytes: Uint8Array, projections: readonly CapturedRow[] = []): void {
     const mirror = this.#factMirror;
     if (!mirror) return;
     try {
       mirror.db.transaction(() => {
         if (bytes.length) mirror.apply(bytes);
+        syncFactProjections(mirror, this.profile, projections);
         syncFactSequences(this.driver, mirror, this.profile);
       })();
     } catch (error) {

@@ -1,6 +1,6 @@
 import { Buffer } from "./bytes";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
-import type { ReplicaDriver, NativeScalar } from "./driver";
+import type { ReplicaDriver, NativeScalar, CapturedRow } from "./driver";
 import { quoteIdentifier } from "./catalog";
 
 /** 只缓存事实表；复制元数据和历史版本不进入每轮规划的 SQLite 快照。 */
@@ -53,4 +53,34 @@ export function syncFactSequences(
   const insert = mirror.db.prepare("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)");
   for (const sequence of sequences)
     if (facts.has(sequence.name)) insert.run(sequence.name, sequence.seq);
+}
+
+export function syncFactProjections(
+  mirror: ReplicaDriver,
+  profile: ReplicationProfile,
+  changes: readonly CapturedRow[]
+): void {
+  const bind = (value: NativeScalar | undefined) => {
+    if (value === undefined) throw new Error("投影观察更新缺少准确列值");
+    return value instanceof Uint8Array ? Buffer.from(value) : value;
+  };
+  for (const row of changes) {
+    const table = profile.tables.find(table => table.name === row.table);
+    if (!table || row.operation !== "update") throw new Error("投影观察更新超出事实镜像范围");
+    const columns = table.columns.flatMap((column, index) =>
+      !row.primaryKey[index] && row.newValues[index] !== undefined ? [{ column, index }] : []
+    );
+    if (!columns.length) continue;
+    const keys = table.primaryKey.map(column => {
+      const index = table.columns.findIndex(item => item.name === column);
+      return row.newValues[index] === undefined ? row.oldValues[index] : row.newValues[index];
+    });
+    if (keys.some(value => value === undefined)) throw new Error("投影观察更新缺少准确主键");
+    const result = mirror.db
+      .prepare(
+        `UPDATE ${quoteIdentifier(table.name)} SET ${columns.map(({ column }) => `${quoteIdentifier(column.name)}=?`).join(",")} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+      )
+      .run(...columns.map(({ index }) => bind(row.newValues[index])), ...keys.map(bind));
+    if (Number(result.changes) !== 1) throw new Error("投影观察更新未命中事实镜像原行");
+  }
 }

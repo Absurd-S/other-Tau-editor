@@ -397,9 +397,19 @@ it.each(["Node", "WASM"])(
       store.write(db => db.exec("INSERT INTO notes(title,body) VALUES('task','body')"));
       const facts = canonicalJson(store.logicalRows()),
         frames = store.frames();
-      let previousStamp = store.driver.stamp();
-      store.driver.db.exec("UPDATE unrelated SET value='new'");
-      store.invalidatePlanning({ previousStamp, changedTables: ["unrelated"] });
+      const change = (table: string, sql: string) => {
+        const previousStamp = store.driver.stamp();
+        store.driver.start([table, ...store.profile.tables.map(table => table.name)]);
+        let bytes: Buffer;
+        try {
+          store.driver.db.exec(sql);
+          bytes = store.driver.take();
+        } finally {
+          store.driver.stop();
+        }
+        store.invalidatePlanning({ previousStamp, changes: store.driver.inspect(bytes) });
+      };
+      change("unrelated", "UPDATE unrelated SET value='new'");
       fail = true;
       if (declared) expect(() => store.reconcile()).not.toThrow();
       else expect(() => store.reconcile()).toThrow("projection blocked");
@@ -408,9 +418,7 @@ it.each(["Node", "WASM"])(
       expect(store.driver.db.prepare("SELECT title FROM presentation").pluck().get()).toBe(
         "taskone"
       );
-      previousStamp = store.driver.stamp();
-      store.driver.db.exec("UPDATE local_input SET value='two'");
-      store.invalidatePlanning({ previousStamp, changedTables: ["local_input"] });
+      change("local_input", "UPDATE local_input SET value='two'");
       store.reconcile();
       expect(store.driver.db.prepare("SELECT title FROM presentation").pluck().get()).toBe(
         "tasktwo"

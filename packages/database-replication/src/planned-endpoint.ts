@@ -25,7 +25,7 @@ import {
   type ReplicaConfiguration,
   type ReplicaStoreOptions,
 } from "./store";
-import type { ReplicaDriver } from "./driver";
+import type { CapturedRow, ReplicaDriver } from "./driver";
 import { standaloneImage } from "./physical";
 import { readReplicaFramePage, type ReplicaFramePage } from "./frame-pages";
 import type { PublicationFlushResult } from "./publication-queue";
@@ -151,10 +151,10 @@ export class PlannedReplicaEndpoint {
       const metadata: readonly string[] = REPLICA_METADATA.filter(
         name => !name.startsWith("replica_capture_") && name !== "replica_install_context"
       );
-      const changedTables = new Set<string>();
+      const changes: CapturedRow[] = [];
       const unexpected = (bytes: Uint8Array, allowed: readonly string[]) =>
         driver.inspect(bytes).some(row => {
-          changedTables.add(row.table);
+          changes.push(row);
           return !allowed.includes(row.table);
         });
       if (
@@ -171,8 +171,7 @@ export class PlannedReplicaEndpoint {
         if (input.bytes.length) driver.applyVerified(input.bytes, metadata);
         applyAllocatorSequences(driver, input.sequences, tables);
       })();
-      if (driver.stamp() !== previousStamp)
-        store.invalidatePlanning({ previousStamp, changedTables: [...changedTables] });
+      if (driver.stamp() !== previousStamp) store.invalidatePlanning({ previousStamp, changes });
       cache.token = input.token;
       this.#captures++;
       return true;

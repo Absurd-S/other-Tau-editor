@@ -79,9 +79,26 @@ export class ReplicaProjections {
     this.#pending = Boolean(this.#projector);
   }
   private facts(bytes: Uint8Array): string {
+    return this.factVersions(this.driver.inspect(bytes));
+  }
+  preservesFacts(changes: readonly CapturedRow[]): boolean {
+    return changes.every(row => {
+      const table = this.profile.tables.find(table => table.name === row.table);
+      if (!table || row.operation !== "update") return false;
+      const projected = row.newValues.every((value, index) => {
+        if (value === undefined || row.primaryKey[index]) return true;
+        const column = table.columns[index]?.name;
+        if (!column) return false;
+        if (table.columnScopes[column] === "projection") return true;
+        const field = table.fields.find(field => field.columns.includes(column));
+        return Boolean(field?.codec && this.codecs[field.codec]?.projectedSql);
+      });
+      return projected && this.factVersions([row]) === "[]";
+    });
+  }
+  private factVersions(changes: readonly CapturedRow[]): string {
     return canonicalJson(
-      this.driver
-        .inspect(bytes)
+      changes
         .flatMap(row => {
           const table = this.profile.tables.find(table => table.name === row.table);
           const dynamic = new Set<string>();
