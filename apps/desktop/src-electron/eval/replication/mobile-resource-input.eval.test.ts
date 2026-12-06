@@ -640,15 +640,17 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       const livePath = join(directory, "sessions/library", created.row.sessionFile),
         liveBytes = readFileSync(livePath);
       let receivedRecordPages = 0,
+        liveRecordPages = 0,
         sessionBegins = 0,
         sessionTargets = 0;
       const liveSync = mobilePdfSessionSync(
         { database: "library", configuration },
         () => undefined,
         async <T>(command: string, args: { payload: unknown }) => {
-          const request = (args.payload as { request?: { action: string } }).request;
+          const request = (args.payload as { request?: { action: string; id?: string } }).request;
           if (command === "replica_pdf_sessions" && request?.action === "records")
             receivedRecordPages++;
+          if (request?.action === "records" && request.id === "live-pdf") liveRecordPages++;
           if (command === "replica_pdf_sessions" && request?.action === "begin") sessionBegins++;
           if (command === "replica_pdf_sessions" && request?.action === "target") sessionTargets++;
           return input.transport<T>(command, args);
@@ -813,6 +815,31 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         .get();
       // 目标仅有旧文件前缀，原件事实已到达；复用同一原生端口检验文件接收。
       writeFileSync(livePath, liveBytes);
+      const successor = receivedMaterials
+        .map(row => JSON.parse(row.material) as { nativeId: string; blob: string })
+        .find(record => record.nativeId === "remote-question");
+      if (!successor) throw new Error("远端后继原件缺失");
+      const delayedId = resourceReferenceId(successor.blob);
+      await port.request({
+        action: "unmanaged",
+        sql: `CREATE TEMP TABLE delayed_session_resource AS SELECT * FROM resource_local_files WHERE blob_id='${delayedId}';DELETE FROM resource_local_files WHERE blob_id='${delayedId}'`,
+      });
+      const beforeWaiting = liveRecordPages;
+      expect(await pdfRequest({ action: "target", id: "live-pdf" })).toMatchObject({
+        resourcesReady: false,
+      });
+      await liveSync.receive();
+      await liveSync.receive();
+      expect(liveRecordPages).toBe(beforeWaiting);
+      expect(readFileSync(livePath)).toEqual(liveBytes);
+      expect(materials()).toEqual(receivedMaterials);
+      await port.request({
+        action: "unmanaged",
+        sql: "INSERT INTO resource_local_files SELECT * FROM delayed_session_resource;DROP TABLE delayed_session_resource",
+      });
+      expect(await pdfRequest({ action: "target", id: "live-pdf" })).toMatchObject({
+        resourcesReady: true,
+      });
       const stage = await pdfRequest<{ leaseId: string; uploadId: string }>({
         action: "stageOpen",
       });

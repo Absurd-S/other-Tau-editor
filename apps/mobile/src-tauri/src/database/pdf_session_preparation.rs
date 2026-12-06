@@ -136,6 +136,18 @@ fn records_revision(db: &Connection, id: &str) -> Result<String, String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+fn records_ready(db: &Connection, id: &str) -> Result<bool, String> {
+    db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM chat_session_records r
+         WHERE r.session_id=?1 AND json_extract(r.material,'$.kind')<>'original'
+         AND NOT EXISTS(SELECT 1 FROM resource_local_files f
+                        WHERE f.blob_id=substr(json_extract(r.material,'$.blob'),14)))",
+        [id],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
 fn target(
     db: &Connection,
     root: &Path,
@@ -531,8 +543,11 @@ pub(crate) fn prepare(
                 .map_err(|e| e.to_string())?;
             let (_, size, revision) = target(&tx, root, request, id)?;
             let records_revision = records_revision(&tx, id)?;
+            let resources_ready = records_ready(&tx, id)?;
             tx.commit().map_err(|e| e.to_string())?;
-            return Ok(json!({"size":size,"revision":revision,"recordsRevision":records_revision}));
+            return Ok(
+                json!({"size":size,"revision":revision,"recordsRevision":records_revision,"resourcesReady":resources_ready}),
+            );
         }
         Action::Install {
             id,
@@ -617,7 +632,7 @@ pub(crate) fn prepare(
                 return Err("PDF 对话编号无效".into());
             }
             let (_, size, revision) = target_observed(&tx, root, request, &id)?;
-            targets.insert(id.clone(), json!({"size":size,"revision":revision,"recordsRevision":records_revision(&tx, &id)?}));
+            targets.insert(id.clone(), json!({"size":size,"revision":revision,"recordsRevision":records_revision(&tx, &id)?,"resourcesReady":records_ready(&tx, &id)?}));
             ids.push(id);
         }
         tx.commit().map_err(|e| e.to_string())?;

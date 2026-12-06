@@ -769,7 +769,13 @@ it.runIf(
       if (isAbsolute(within) || within.startsWith(".."))
         throw new Error("full join requires isolated validation materials");
     }
-    const directory = resolve("../../output/replica-business/mobile-full-join", randomUUID());
+    const resume = process.env.TAU_MOBILE_FULL_JOIN_RESUME;
+    const directory = resume
+      ? resolve(resume)
+      : resolve("../../output/replica-business/mobile-full-join", randomUUID());
+    const owned = relative(resolve("../../output/replica-business/mobile-full-join"), directory);
+    if (isAbsolute(owned) || owned.startsWith(".."))
+      throw new Error("full join resume is outside isolated candidates");
     const receiver = join(directory, "receiver");
     mkdirSync(receiver, { recursive: true });
     const checksum = async (file: string) => {
@@ -820,7 +826,7 @@ it.runIf(
     );
     const originalRelay = new Database(relayInput, { readonly: true, fileMustExist: true });
     try {
-      await originalRelay.backup(join(directory, "relay.db"));
+      if (!resume) await originalRelay.backup(join(directory, "relay.db"));
     } finally {
       originalRelay.close();
     }
@@ -834,6 +840,7 @@ it.runIf(
       sourceBytes: statSync(sourceFile).size,
       retainedSourceRecords: source.prepare("SELECT count(*) FROM replica_outbox").pluck().get(),
       independentBusinessHistoryReplayPending: true,
+      resumedPublishedCandidate: Boolean(resume),
     };
     const commands: { stage: string; action: string; command?: string }[] = [];
     let stage = "candidate",
@@ -880,12 +887,10 @@ it.runIf(
       report.validationTimedOut = true;
       void browser?.close();
     }, fullJoinBudget);
-    const target = join(
-      receiver,
-      "libraries",
-      createHash("sha256").update("paired.db").digest("hex"),
-      "paired.db"
-    );
+    let target = "";
+    let failure: unknown;
+    let failed = false;
+    const cleanupErrors: unknown[] = [];
     const candidate = join(receiver, "replica-candidates", "candidate-clean", "data.db");
     const openCandidate = () =>
       nativeResourcePort(receiver, join(directory, "candidate-native.log"), {
@@ -987,7 +992,27 @@ it.runIf(
         ],
         server: {
           host: "127.0.0.1",
-          port: 0,
+          port: resume
+            ? (() => {
+                const history = new Database(join(directory, "browser-profile/Default/History"), {
+                  readonly: true,
+                  fileMustExist: true,
+                });
+                try {
+                  const urls = history
+                    .prepare("SELECT url FROM urls WHERE url LIKE '%/validation/replication/%'")
+                    .pluck()
+                    .all() as string[];
+                  const origins = [...new Set(urls.map(url => new URL(url).origin))];
+                  if (origins.length !== 1 || new URL(origins[0]).hostname !== "127.0.0.1")
+                    throw new Error("retained browser origin is ambiguous");
+                  return Number(new URL(origins[0]).port);
+                } finally {
+                  history.close();
+                }
+              })()
+            : 0,
+          strictPort: Boolean(resume),
           fs: { allow: [resolve("../..")] },
           proxy: { "/objects": relay.url, "/changes": relay.url },
         },
@@ -1021,15 +1046,16 @@ it.runIf(
       };
       await page.goto(`${origin}/validation/replication/candidate.html`);
       await page.waitForFunction(() => typeof window.runMobileCandidateBrowser === "function");
-      const installed = await page.evaluate(
-        value => window.runMobileCandidateBrowser(value),
-        fixture
-      );
-      expect(installed.fullGateRetained).toBe(true);
-      expect(installed.activeScopePreserved).toBe(true);
-      expect(installed.leaseReleased).toBe(true);
-      report.installElapsedMs = performance.now() - started;
-      report.installed = installed;
+      if (!resume) {
+        const result = await page.evaluate(
+          value => window.runMobileCandidateBrowser(value),
+          fixture
+        );
+        expect(result.fullGateRetained).toBe(true);
+        expect(result.activeScopePreserved).toBe(true);
+        expect(result.leaseReleased).toBe(true);
+        report.installed = result;
+      }
       const published = await page.evaluate(
         value => window.publishMobileCandidateBrowser(value),
         fixture
@@ -1038,7 +1064,17 @@ it.runIf(
       expect(published.database).toBe("paired.db");
       expect(published.activeScopePreserved).toBe(true);
       expect(published.fullGateRetained).toBe(true);
+      if (!published.registration)
+        throw new Error("published candidate lost its durable registration");
+      const installed = { registration: published.registration };
+      report.installed ??= installed;
+      report.installElapsedMs = performance.now() - started;
       report.published = published;
+      target = await port.request<string>({ action: "publishedPath", database: "paired.db" });
+      const targetScope = relative(receiver, target);
+      if (!target || isAbsolute(targetScope) || targetScope.startsWith(".."))
+        throw new Error("published database escaped its candidate directory");
+      report.target = target;
       await stop();
       stage = "receive";
       port = nativeResourcePort(receiver, join(directory, "receiver-native.log"), {
@@ -1135,15 +1171,33 @@ it.runIf(
       }
       expect(report.validationTimedOut).not.toBe(true);
       report.passed = true;
+    } catch (error) {
+      failure = error;
+      failed = true;
+      report.failureName = error instanceof Error ? error.name : "UnknownFailure";
     } finally {
       clearTimeout(deadline);
       clearInterval(sampling);
       sample();
-      await browser?.close();
-      await server?.close();
-      await stop();
-      await relay.close();
-      source.close();
+      for (const close of [
+        () => browser?.close(),
+        () => server?.close(),
+        stop,
+        () => relay.close(),
+        () => source.close(),
+      ]) {
+        try {
+          await close();
+        } catch (error) {
+          cleanupErrors.push(error);
+        }
+      }
+      if (cleanupErrors.length) {
+        report.passed = false;
+        report.cleanupFailures = cleanupErrors.map(error =>
+          error instanceof Error ? error.name : "UnknownFailure"
+        );
+      }
       report.elapsedMs = performance.now() - started;
       report.peakSingleProcessRssBytes = peak;
       report.peakAggregateRssBytes = aggregatePeak;
@@ -1151,11 +1205,17 @@ it.runIf(
         "250ms sampled harness and descendants; aggregate RSS can double count shared pages";
       report.sourceUnchanged = (await checksum(sourceFile)) === sourceHash;
       report.relayInputUnchanged = (await checksum(relayInput)) === relayHash;
+      if (!report.sourceUnchanged || !report.relayInputUnchanged) report.passed = false;
       report.commands = commands;
       report.stage = stage;
       writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));
       console.info(`[mobile-full-join] ${directory}`);
     }
+    if (failed) throw failure;
+    if (cleanupErrors.length)
+      throw new AggregateError(cleanupErrors, "full join cleanup failed; original report retained");
+    expect(report.sourceUnchanged).toBe(true);
+    expect(report.relayInputUnchanged).toBe(true);
   },
   fullJoinBudget + 300000
 );

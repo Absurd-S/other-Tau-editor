@@ -28,6 +28,7 @@ interface SessionTarget {
   size: number | null;
   revision: string;
   recordsRevision?: string;
+  resourcesReady?: boolean;
 }
 interface SessionPage {
   ids: string[];
@@ -209,12 +210,16 @@ async function receiveMobilePdfSessions(
     if (!ids.length) break;
     for (const id of ids) {
       seen.add(id);
-      const { size, revision, recordsRevision } =
+      const { size, revision, recordsRevision, resourcesReady } =
         targets?.[id] ??
         (await access.request<SessionTarget>({
           action: "target",
           id,
         }));
+      if (resourcesReady === false) {
+        after = id;
+        continue;
+      }
       const witnessed =
         recordsRevision === undefined ? undefined : canonicalJson({ revision, recordsRevision });
       if (witnessed !== undefined && cache.get(id) === witnessed) {
@@ -280,7 +285,7 @@ export async function prepareMobilePdfSessions(
       seen.add(id);
       access.check();
       const observed = page.targets?.[id];
-      if (observed?.size !== null && observed && cache?.get(id) === observed.revision) {
+      if (observed && cache?.get(id) === observed.revision) {
         after = id;
         continue;
       }
@@ -288,6 +293,7 @@ export async function prepareMobilePdfSessions(
         action: "begin",
         id,
       });
+      if (!current && observed) cache?.set(id, observed.revision);
       if (!current || cache?.get(id) === current.revision) {
         after = id;
         continue;
