@@ -3,7 +3,7 @@ import type { ReplicaCheckpoint, TablePolicy } from "@tau/db-schema/replication"
 import declarations from "@tau/db-schema/schema/main/50_learning.replication";
 import { calendarEventRecordPolicy } from "@tau/db-schema/schema/main/58_calendar_event_records.replication";
 import { mainReplicaCodecs } from "@tau/database-replication/main/codecs";
-import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
@@ -14,6 +14,9 @@ import TodoCalendarSyncTable from "../../main/modules/tables/todo-calendar-sync"
 import type { TodoItem } from "@/types";
 import { dateTime } from "../../main/modules/task-assistant/common";
 import recoveryDeclarations from "@tau/db-schema/schema/main/57_recovery_records.replication";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
+import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 
 const stores: ReplicaStore[] = [];
 export function closeCalendarRecordReplicas() {
@@ -61,10 +64,12 @@ export async function calendarRecordReplica(
     fault?: { fail: boolean };
     seed?: boolean;
     eventWindow?: false;
+    fullProfile?: boolean;
   } = {}
 ) {
   const db = new Database(filename);
-  ensureMainSchema(db);
+  if (options.fullProfile && checkpoint) initializeReplicaMainSchema(db, actor);
+  else ensureMainSchema(db);
   if (
     options.seed !== false &&
     !checkpoint &&
@@ -77,7 +82,9 @@ export async function calendarRecordReplica(
   }
   options.initialize?.(db);
   const driver = new ReplicaDriver({}, db),
-    policies = calendarRecordPolicies(db);
+    policies = options.fullProfile
+      ? auditMainReplicationCatalog(readReplicationCatalog(db)).policies
+      : calendarRecordPolicies(db);
   try {
     const store = await ReplicaStore.open(
       driver,
@@ -85,11 +92,14 @@ export async function calendarRecordReplica(
       policies,
       checkpoint,
       undefined,
-      mainReplicaCodecs,
+      options.fullProfile ? desktopReplicaCodecs : mainReplicaCodecs,
       {
+        ...mainReplicaStoreOptions(policies, { content: contentReplicaProjection }),
         eventWindow: options.eventWindow,
         projector: (database, profile) => {
-          const create = mainReplicaStoreOptions(policies, {}).projector;
+          const create = mainReplicaStoreOptions(policies, {
+            content: contentReplicaProjection,
+          }).projector;
           if (!create) throw new Error("日程存储未装配读取投影");
           const projection = create(database, profile);
           return {

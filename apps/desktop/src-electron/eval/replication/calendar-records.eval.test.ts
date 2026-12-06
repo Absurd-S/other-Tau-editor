@@ -243,7 +243,7 @@ it("已经发布的用户日程不能通过新增自动映射改成缓存", asyn
         )
         .run(todo, event.id)
     )
-  ).toThrow("published manual calendar event");
+  ).toThrow("用户日程编号已被本机标记占用");
   expect(replica.db.prepare("SELECT title FROM calendar_event_records").pluck().all()).toEqual([
     "manual",
   ]);
@@ -383,7 +383,10 @@ it("旧库的规范副本升级保留全部存储值及坏 UTF8，失败回滚�
   const db = new Database(":memory:");
   try {
     if (!MAIN_SQL.includes(RECORD_SQL.trim())) throw new Error("旧库升级夹具未移除新分片");
-    db.exec(MAIN_SQL.replace(RECORD_SQL.trim(), ""));
+    const legacySql = MAIN_SQL.replace(RECORD_SQL.trim(), "")
+      .replace("AFTER DELETE ON calendar_event_records", "AFTER DELETE ON calendar_event")
+      .replace("WHEN NOT EXISTS (SELECT 1 FROM calendar_event_records WHERE id = OLD.id)", "");
+    db.exec(legacySql);
     db.exec(
       "INSERT INTO calendar_event(id,calendar_id,title,start_date,create_time,update_time)VALUES(10,40,CAST(x'61FF0062' AS TEXT),123,9223372036854775800,777),(11,40,'legacy',456,2,3);INSERT INTO todo_calendar_mapping(todo_item_id,calendar_event_id,sync_type,recurrence_date,create_time)VALUES(27,11,'recurring',456,5);INSERT INTO calendar_group(id,name,is_system,create_time,update_time)VALUES(30,'system',1,1,1);INSERT INTO calendar(id,title,color,group_id,create_time,update_time)VALUES(41,'orphan markers','red',30,1,1);INSERT INTO calendar_event(id,calendar_id,title,start_date,create_time,update_time)VALUES(12,41,'old unlinked marker',0,1,1)"
     );

@@ -25,6 +25,15 @@ import {
   type CalendarRecordReplica,
 } from "./calendar-records-fixture";
 import { setImmediate } from "node:timers/promises";
+import TodoRecurrenceTable from "../../main/modules/tables/todo-recurrence";
+import TodoRecurrenceCompletionTable from "../../main/modules/tables/todo-recurrence-completion";
+import PomodoroPresetTable from "../../main/modules/tables/pomodoro-preset";
+import PomodoroSessionTable from "../../main/modules/tables/pomodoro-session";
+import CalendarGroupTable from "../../main/modules/tables/calendar-group";
+import CalendarTable from "../../main/modules/tables/calendar";
+import { TaskAssistantEngine, readTask } from "../../main/modules/task-assistant/engine";
+import { dateTime } from "../../main/modules/task-assistant/common";
+import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
 
 afterEach(closeCalendarRecordReplicas);
 const frameHash = (replica: CalendarRecordReplica) => {
@@ -56,7 +65,10 @@ function integrity(replica: CalendarRecordReplica) {
   ).toBe(0);
 }
 
-it.runIf(process.env.TAU_CALENDAR_AUTHORITY_STRESS === "1")(
+it.runIf(
+  process.env.TAU_CALENDAR_AUTHORITY_STRESS === "1" ||
+    process.env.TAU_STAGE3_BUSINESS_STRESS === "1"
+)(
   "三个不同编号池在持续 HTTP 同步下生成本机标记、并发改字段、删除旧编辑和新生命期恢复仍一致",
   async () => {
     const directory = resolve(
@@ -65,7 +77,9 @@ it.runIf(process.env.TAU_CALENDAR_AUTHORITY_STRESS === "1")(
     );
     mkdirSync(directory, { recursive: true });
     const count = 72;
+    const fullProfile = process.env.TAU_STAGE3_BUSINESS_STRESS === "1";
     const left = await calendarRecordReplica("a", undefined, join(directory, "left.db"), {
+        fullProfile,
         initialize: db => {
           for (let at = 1; at < count; at++)
             db.prepare(
@@ -75,11 +89,13 @@ it.runIf(process.env.TAU_CALENDAR_AUTHORITY_STRESS === "1")(
       }),
       checkpoint = left.store.checkpoint(),
       right = await calendarRecordReplica("b", checkpoint, join(directory, "right.db"), {
+        fullProfile,
         initialize: db => shift(db, 10000),
       }),
       fault = { fail: false };
     const thirdFile = join(directory, "third.db");
     let third = await calendarRecordReplica("c", checkpoint, thirdFile, {
+      fullProfile,
       initialize: db => shift(db, 20000),
       fault,
     });
@@ -137,7 +153,7 @@ it.runIf(process.env.TAU_CALENDAR_AUTHORITY_STRESS === "1")(
       third.store.reconcile();
       if (at % 32 === 0) {
         third.store.close();
-        third = await calendarRecordReplica("c", undefined, thirdFile, { fault });
+        third = await calendarRecordReplica("c", undefined, thirdFile, { fault, fullProfile });
         reopens++;
       }
     }
@@ -267,8 +283,293 @@ it.runIf(process.env.TAU_CALENDAR_AUTHORITY_STRESS === "1")(
             markerActivityUnchanged: true,
             orphanMarkersCleanedAndRegenerated: count,
             integrity: true,
-            scope:
-              "three desktop replicas and real HTTP; operations/session/content facts outside this explicit calendar authority profile; not actual phone pressure",
+            fullProfile,
+            scope: fullProfile
+              ? "three desktop replicas, complete production declarations and real HTTP; actual phone pressure remains unverified"
+              : "three desktop replicas and real HTTP; operations/session/content facts outside this explicit calendar authority profile; not actual phone pressure",
+          },
+          null,
+          2
+        )
+      );
+    } finally {
+      for (const sync of syncs) await sync.stop();
+      await relay.close();
+    }
+  },
+  240000
+);
+
+it.runIf(process.env.TAU_STAGE3_BUSINESS_STRESS === "1")(
+  "完整声明下周期规则、实例完成改期与番茄钟在离线并发和传输故障后自动收敛，冷重开不重发",
+  async () => {
+    const directory = resolve("../../output/replica-business/task-calendar-combined", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const count = 16;
+    const left = await calendarRecordReplica("a", undefined, join(directory, "left.db"), {
+      fullProfile: true,
+      initialize(db) {
+        const group = CalendarGroupTable.getSystemGroup(db);
+        CalendarTable.createSystemCalendar(
+          db,
+          {
+            title: "专注",
+            color: "blue",
+            groupId: group.id,
+            descriptionContentId: 0,
+            archived: false,
+            pinned: false,
+            visible: true,
+            orderIndex: 0,
+          },
+          "pomodoro:calendar"
+        );
+      },
+    });
+    for (let at = 0; at < count; at++) {
+      left.db.transaction(() => {
+        TodoItemTable.createWithRecurrence(left.db, {
+          groupId: 1,
+          title: `recurring-${at}`,
+          recurrence: { type: "daily", interval: 1, startDate: dateTime("2026-12-01") },
+        });
+        TodoItemTable.createItem(left.db, {
+          groupId: 1,
+          title: `fields-${at}`,
+          dueAt: dateTime("2026-12-10"),
+        });
+        TodoItemTable.createItem(left.db, { groupId: 1, title: `deleted-${at}` });
+      })();
+    }
+    const checkpoint = left.store.checkpoint();
+    const rightFile = join(directory, "right.db");
+    let right = await calendarRecordReplica("z", checkpoint, rightFile, { fullProfile: true });
+    const oracle = await calendarRecordReplica("oracle", checkpoint, join(directory, "oracle.db"), {
+      fullProfile: true,
+      eventWindow: false,
+    });
+    for (const frame of left.store.frames()) await right.store.receive(frame);
+    right.store.reconcile();
+    const item = (side: CalendarRecordReplica, title: string) => {
+      const row = side.db.prepare("SELECT id FROM todo_item WHERE title=?").pluck().get(title);
+      if (typeof row !== "number") throw new Error("组合验收任务不存在");
+      return TodoItemTable.getItemById(side.db, row);
+    };
+    const engines = new Map([
+      [left, new TaskAssistantEngine(left.db)],
+      [right, new TaskAssistantEngine(right.db)],
+    ]);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(dateTime("2026-12-06") + 3600000);
+    try {
+      for (const [actor, side] of [left, right].entries()) {
+        const preset = side.db.transaction(() =>
+          PomodoroPresetTable.create(side.db, { name: `focus-${actor}`, mode: "countdown" })
+        )();
+        for (let at = 0; at < count; at++) {
+          const field = item(side, `fields-${at}`),
+            recurring = item(side, `recurring-${at}`),
+            removed = item(side, `deleted-${at}`);
+          side.db.transaction(() => {
+            TodoItemTable.updateItem(
+              side.db,
+              actor === 0
+                ? { id: field.id, title: `merged-${at}` }
+                : { id: field.id, dueAt: dateTime("2026-12-12") }
+            );
+            if (actor === 0) TodoItemTable.deleteItemCascade(side.db, { id: removed.id });
+            else TodoItemTable.updateItem(side.db, { id: removed.id, title: `late-edit-${at}` });
+          })();
+          const rule = TodoRecurrenceTable.getRecurrenceByItemId(side.db, {
+            todoItemId: recurring.id,
+          });
+          if (!rule) throw new Error("组合验收周期规则不存在");
+          const engine = engines.get(side);
+          if (!engine) throw new Error("组合验收业务入口不存在");
+          const ref = {
+            kind: "todo" as const,
+            todoId: recurring.id,
+            createdAt: recurring.createTime,
+          };
+          if (actor === 0) {
+            const current = readTask(side.db, ref);
+            // 保持同一发生身份，不能用新分段已替代的旧实例检验当前完成状态。
+            const result = engine.execute(
+              "set_todo_recurrence",
+              {
+                requestId: `rule-${at}`,
+                taskRef: ref,
+                revision: current.revision,
+                effectiveDate: "2026-12-01",
+                rule: { type: "daily", interval: 2, startDate: "2026-12-01" },
+              },
+              "combined"
+            );
+            expect(result, JSON.stringify(result.error)).toMatchObject({ status: "succeeded" });
+          } else {
+            TodoRecurrenceCompletionTable.completeRecurrence(side.db, {
+              recurrenceId: rule.id,
+              scheduledDate: dateTime("2026-12-09"),
+              originalOccurrence: true,
+            });
+            const current = readTask(side.db, ref),
+              series = current.recurrence?.find(segment => segment.effectiveDate <= "2026-12-09");
+            if (!series) throw new Error("组合验收周期分段不存在");
+            const result = engine.execute(
+              "update_todo_occurrence",
+              {
+                requestId: `reschedule-${at}`,
+                taskRef: ref,
+                revision: current.revision,
+                occurrence: { seriesId: series.seriesId, occurrenceDate: "2026-12-09" },
+                action: "reschedule",
+                scheduledAt: "2026-12-11",
+              },
+              "combined"
+            );
+            expect(result, JSON.stringify(result.error)).toMatchObject({ status: "succeeded" });
+          }
+          const start = dateTime("2026-12-06") + (10 + actor) * 3600000 + at * 60000;
+          PomodoroSessionTable.insertCompletedSession(side.db, {
+            presetId: preset.id,
+            startTime: start,
+            endTime: start + 60000,
+            expectedMs: 60000,
+            focusMs: 60000,
+            pauseTotalMs: 0,
+            pauseCount: 0,
+            pauses: [],
+            status: "completed",
+            boundTodoId: recurring.id,
+            boundTitle: recurring.title,
+          });
+        }
+      }
+    } finally {
+      clock.mockRestore();
+    }
+    const inputs = [...left.store.frames(), ...right.store.frames()];
+    for (const frame of inputs.toReversed()) {
+      await oracle.store.receive(frame);
+      await oracle.store.receive(frame);
+    }
+    oracle.store.reconcile();
+    const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
+    const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+    let offline = true,
+      loseAck = true,
+      lostAcks = 0,
+      offlineFailures = 0,
+      puts = 0;
+    const flaky: ReplicaObjectProvider = {
+      get: name => provider.get(name),
+      list: (...args) => provider.list(...args),
+      async putImmutable(name, bytes) {
+        if (offline) {
+          offlineFailures++;
+          throw new Error("REPLICA_HTTP_503");
+        }
+        puts++;
+        await provider.putImmutable(name, bytes);
+        if (loseAck && name.includes("/events/")) {
+          loseAck = false;
+          lostAcks++;
+          throw new Error("REPLICA_UPLOAD_ACK_LOST");
+        }
+      },
+    };
+    const leftSync = new AutomaticReplicaSync(left.store, flaky, 1, 60000);
+    const rightSync = new AutomaticReplicaSync(right.store, flaky, 1, 60000);
+    const syncs = [leftSync, rightSync];
+    try {
+      await expect(leftSync.start()).rejects.toThrow("REPLICA_HTTP_503");
+      offline = false;
+      await expect(leftSync.flush()).rejects.toThrow("REPLICA_UPLOAD_ACK_LOST");
+      await rightSync.start();
+      for (let pass = 0; pass < 3; pass++) for (const sync of syncs) await sync.flush();
+      const expected = canonicalJson(oracle.store.logicalRows());
+      for (const side of [left, right, oracle]) {
+        expect(canonicalJson(side.store.logicalRows())).toBe(expected);
+        integrity(side);
+        expect(side.store.outcomes()).toEqual(oracle.store.outcomes());
+        for (let at = 0; at < count; at++) {
+          const field = item(side, `merged-${at}`),
+            recurring = item(side, `recurring-${at}`);
+          expect(field.dueAt).toBe(dateTime("2026-12-12"));
+          expect(
+            side.db
+              .prepare("SELECT 1 FROM todo_item WHERE title IN (?,?)")
+              .get(`deleted-${at}`, `late-edit-${at}`)
+          ).toBeUndefined();
+          const rule = TodoRecurrenceTable.getRecurrenceByItemId(side.db, {
+            todoItemId: recurring.id,
+          });
+          expect(rule?.interval).toBe(2);
+          const state = JSON.parse(
+            side.db
+              .prepare(
+                "SELECT state_json FROM todo_occurrence_override WHERE todo_item_id=? AND occurrence_date='2026-12-09'"
+              )
+              .pluck()
+              .get(recurring.id) as string
+          );
+          expect(state).toMatchObject({
+            completedAt: dateTime("2026-12-06") + 3600000,
+            skipped: false,
+            scheduledAt: "2026-12-11",
+          });
+          if (!rule) throw new Error("合并后的周期规则不存在");
+          expect(
+            TodoRecurrenceCompletionTable.getCompletions(side.db, { recurrenceId: rule.id })
+          ).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                scheduledDate: dateTime("2026-12-09"),
+                completedAt: dateTime("2026-12-06") + 3600000,
+                skipped: false,
+              }),
+            ])
+          );
+          expect(PomodoroSessionTable.summaryByTodo(side.db, recurring.id)).toEqual({
+            count: 2,
+            focusMs: 120000,
+          });
+        }
+        expect(
+          side.db.prepare("SELECT count(*) FROM pomodoro_calendar_mapping").pluck().get()
+        ).toBe(count * 2);
+        expect(
+          side.db
+            .prepare(
+              "SELECT count(*) FROM pomodoro_sessions s LEFT JOIN pomodoro_calendar_mapping m ON m.pomodoro_session_id=s.id LEFT JOIN calendar_event e ON e.id=m.calendar_event_id WHERE m.id IS NULL OR e.id IS NULL"
+            )
+            .pluck()
+            .get()
+        ).toBe(0);
+      }
+      for (const sync of syncs) await sync.stop();
+      right.store.close();
+      right = await calendarRecordReplica("z", undefined, rightFile, { fullProfile: true });
+      const reopened = new AutomaticReplicaSync(right.store, flaky, 1, 60000);
+      syncs.push(reopened);
+      const beforePuts = puts;
+      await reopened.start();
+      expect(puts).toBe(beforePuts);
+      expect(canonicalJson(right.store.logicalRows())).toBe(expected);
+      expect(offlineFailures).toBeGreaterThan(0);
+      expect(lostAcks).toBe(1);
+      writeFileSync(
+        join(directory, "summary.json"),
+        JSON.stringify(
+          {
+            fullProfile: true,
+            tasksPerScenario: count,
+            capturedFrames: inputs.length,
+            offlineFailures,
+            lostAcks,
+            coldPuts: puts - beforePuts,
+            independentSql: true,
+            reverseDuplicateReplay: true,
+            passed: true,
           },
           null,
           2
