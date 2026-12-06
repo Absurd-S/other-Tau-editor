@@ -44,9 +44,13 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
   let readBarrier: { reached(): void; wait: Promise<void> } | undefined;
   let startupBarrier: { reached(): void; wait: Promise<void> } | undefined;
   let bootstrapBarrier: { reached(): void; wait: Promise<void> } | undefined;
-  let bootstrapStreamBarrier: { command: string; reached(): void; wait: Promise<void> } | undefined;
+  let bootstrapStreamBarrier:
+    | { command: string; lostReply?: boolean; reached(): void; wait: Promise<void> }
+    | undefined;
   let legacyBootstrapCalls = 0;
-  let fileBarrier: { command: string; reached(): void; wait: Promise<void> } | undefined;
+  let fileBarrier:
+    | { command: string; lostReply?: boolean; reached(): void; wait: Promise<void> }
+    | undefined;
   let receiveFaults = 0,
     crashes = 0,
     notices = 0;
@@ -78,7 +82,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     command: string,
     args: { payload: unknown }
   ): Promise<T> => {
-    if (command === "replica_bootstrap_stream") {
+    if (command === "replica_changeset_transfer") {
       const result = await native<T>({ action: "bootstrapStream", payload: args.payload });
       if (
         bootstrapStreamBarrier &&
@@ -88,6 +92,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         bootstrapStreamBarrier = undefined;
         barrier.reached();
         await barrier.wait;
+        if (barrier.lostReply) throw new Error("injected lost changeset open acknowledgement");
       }
       return result;
     }
@@ -115,6 +120,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         fileBarrier = undefined;
         barrier.reached();
         await barrier.wait;
+        if (barrier.lostReply) throw new Error("injected lost snapshot open acknowledgement");
       }
       return result;
     }
@@ -274,7 +280,11 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     (await native<{ status: string }>({ action: "bootstrapObserve", scope })).status === "snapshot",
     "canceling bootstrap partially activated replication"
   );
-  for (const command of ["open", "write"]) {
+  for (const { command, lostReply } of [
+    { command: "open" },
+    { command: "write" },
+    { command: "open", lostReply: true },
+  ]) {
     let reached!: () => void, release!: () => void;
     const reading = new Promise<void>(done => {
       reached = done;
@@ -282,7 +292,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     const waiting = new Promise<void>(done => {
       release = done;
     });
-    bootstrapStreamBarrier = { command, reached, wait: waiting };
+    bootstrapStreamBarrier = { command, lostReply, reached, wait: waiting };
     const before = await native<{ stamp: string }>({ action: "snapshot" });
     const controller = new AbortController();
     const starting = createMobileReplicaWorker(
@@ -332,6 +342,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
   const bootstrap = {
     streamCanceledOpen: true,
     streamCanceledWrite: true,
+    streamLostOpenReply: true,
     legacyWorkerCalls: legacyBootstrapCalls,
     resumePreservesUnregistered: true,
     failurePreserved: true,
@@ -343,7 +354,11 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       action: "endpoint",
       payload: { scope, request: { command: "stamp" } },
     });
-  for (const command of ["replica_snapshot_open", "replica_snapshot_read"]) {
+  for (const { command, lostReply } of [
+    { command: "replica_snapshot_open" },
+    { command: "replica_snapshot_read" },
+    { command: "replica_snapshot_open", lostReply: true },
+  ]) {
     let reached: () => void = () => undefined,
       release: () => void = () => undefined;
     const reading = new Promise<void>(resolve => {
@@ -353,7 +368,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       release = resolve;
     });
     const before = await fileWatermark();
-    fileBarrier = { command, reached, wait: waiting };
+    fileBarrier = { command, lostReply, reached, wait: waiting };
     const controller = new AbortController();
     const opening = createMobileReplicaWorker(
       scope,
@@ -389,6 +404,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
   const fileSnapshotCancellation = {
     lateOpen: true,
     interruptedRead: true,
+    lostOpenReply: true,
     watermarksPreserved: true,
   };
   const { runtime, planner } = await createMobileCapturePlanner(
@@ -1457,8 +1473,9 @@ window.runReplicationUpgrade = runReplicationUpgrade;
 
 export async function runReplicationUpgrade(input: {
   registration: ReplicaRegistration;
-  policies: Record<string, TablePolicy>;
+  policies?: Record<string, TablePolicy>;
   relayToken: string;
+  upgradeOnly?: true;
 }) {
   const native = async <T>(value: unknown): Promise<T> => {
     const response = await fetch("/replica-native", {
@@ -1477,6 +1494,8 @@ export async function runReplicationUpgrade(input: {
   ): Promise<T> => {
     const value = args.payload as Record<string, unknown>;
     if (command === "replica_upgrade") return native({ action: "upgrade", payload: value });
+    if (command === "replica_changeset_transfer")
+      return native({ action: "bootstrapStream", payload: value });
     const snapshots: Record<string, string> = {
       replica_snapshot_open: "snapshotOpen",
       replica_snapshot_read: "snapshotRead",
@@ -1534,7 +1553,7 @@ export async function runReplicationUpgrade(input: {
   await prepareActiveMobileReplicaUpgrade({
     transport,
     registrations,
-    policies: () => input.policies,
+    ...(input.policies ? { policies: () => input.policies as Record<string, TablePolicy> } : {}),
   });
   assert(records.get(key) === old, "upgrade replaced the original secure registration");
   const after = await transport<{
@@ -1546,6 +1565,14 @@ export async function runReplicationUpgrade(input: {
     after.observation.capture.profileHash !== input.registration.profileHash,
     "upgrade did not activate the new field profile"
   );
+  if (input.upgradeOnly) {
+    setActiveDatabase("");
+    return {
+      puts: [] as string[],
+      profile: after.observation.capture.profileHash,
+      origin: input.registration.profileHash,
+    };
+  }
   const provider = new HttpReplicaProvider(location.origin, input.relayToken);
   const puts: string[] = [];
   let host: MobileReplicaHost | undefined;
@@ -1555,7 +1582,7 @@ export async function runReplicationUpgrade(input: {
       registrations,
       transport,
       check: () => undefined,
-      policies: () => input.policies,
+      ...(input.policies ? { policies: () => input.policies as Record<string, TablePolicy> } : {}),
       provider: async () => ({
         get: provider.get.bind(provider),
         list: provider.list.bind(provider),

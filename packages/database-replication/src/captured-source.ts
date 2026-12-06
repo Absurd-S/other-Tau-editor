@@ -235,7 +235,7 @@ async function openObservation(
       undefined,
       options.codecs,
       // 来源投影已经随原事务提交，重新派生会破坏下一批捕获的准确前值。
-      { ...options.storeOptions, projector: undefined }
+      { ...options.storeOptions, projector: undefined, compactMetadata: false }
     );
     access.check();
     const last = batches.at(-1);

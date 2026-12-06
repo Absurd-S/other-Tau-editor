@@ -14,6 +14,20 @@ const PART_BYTES: usize = 512 * 1024;
 const FAILURE: &str = "REPLICA_CHANGESET_FAILED: 变化流暂存不可用，原资料与队列保留";
 
 #[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Target {
+    Bootstrap {
+        #[serde(default)]
+        join: Option<replica_bootstrap::JoinBootstrap>,
+        #[serde(default)]
+        preparation: Option<String>,
+    },
+    Upgrade {
+        plan: Box<super::replica_upgrade::UpgradePlan>,
+    },
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Request {
     Open {
@@ -21,10 +35,7 @@ pub enum Request {
         expected: String,
         bytes: u64,
         sha256: String,
-        #[serde(default)]
-        join: Option<replica_bootstrap::JoinBootstrap>,
-        #[serde(default)]
-        preparation: Option<String>,
+        target: Target,
     },
     Write {
         scope: CaptureScope,
@@ -60,8 +71,7 @@ struct Upload {
     written: u64,
     sha256: String,
     hash: Sha256,
-    join: Option<replica_bootstrap::JoinBootstrap>,
-    preparation: Option<String>,
+    target: Target,
 }
 impl Drop for Upload {
     fn drop(&mut self) {
@@ -140,22 +150,28 @@ pub(crate) fn execute(
             expected,
             bytes,
             sha256,
-            join,
-            preparation,
+            target,
         } => {
             if expected.is_empty()
                 || expected.len() > 1024
-                || bytes == 0
+                || (bytes == 0 && matches!(target, Target::Bootstrap { .. }))
                 || bytes > 9_007_199_254_740_991
                 || sha256.len() != 64
                 || !sha256
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                || (join.is_some() && preparation.is_some())
             {
                 return Err("REPLICA_CHANGESET_INVALID: 变化流描述无效".into());
             }
-            replica_bootstrap::uninitialized(db, &scope.configuration)?;
+            match &target {
+                Target::Bootstrap { join, preparation } => {
+                    if join.is_some() && preparation.is_some() {
+                        return Err("REPLICA_PREPARATION_SCOPE: 加入不能整理旧基线".into());
+                    }
+                    replica_bootstrap::uninitialized(db, &scope.configuration)?;
+                }
+                Target::Upgrade { .. } => super::replica_upgrade::ready(db, &scope)?,
+            }
             let mut state = uploads()?;
             if state.files.len() >= 2 {
                 return Err("REPLICA_CHANGESET_CAPACITY: 原变化流尚未释放".into());
@@ -197,8 +213,7 @@ pub(crate) fn execute(
                         written: 0,
                         sha256,
                         hash: Sha256::new(),
-                        join,
-                        preparation,
+                        target,
                     })),
                 },
             );
@@ -256,8 +271,7 @@ pub(crate) fn execute(
                 expected,
                 bytes,
                 sha256,
-                join,
-                preparation,
+                target,
                 ..
             } = &mut *upload;
             let mut changes = replica_native::ChangesetSource::new(
@@ -270,15 +284,22 @@ pub(crate) fn execute(
                     row.get::<_, bool>(0)
                 })
                 .map_err(|_| FAILURE)?;
-            let result = replica_bootstrap::commit_stream(
-                db,
-                &scope.configuration,
-                expected,
-                &mut changes,
-                join.as_ref(),
-                preparation.as_deref(),
-            );
-            if !existed || result.is_err() {
+            let upgrading = matches!(target, Target::Upgrade { .. });
+            let result = match target {
+                Target::Bootstrap { join, preparation } => replica_bootstrap::commit_stream(
+                    db,
+                    &scope.configuration,
+                    expected,
+                    &mut changes,
+                    join.as_ref(),
+                    preparation.as_deref(),
+                ),
+                Target::Upgrade { plan } => {
+                    super::replica_upgrade::commit_stream(db, &scope, expected, plan, &mut changes)
+                        .map(Some)
+                }
+            };
+            if !existed || upgrading || result.is_err() {
                 let (action, token, error) = match &result {
                     Ok(Some(token)) => ("installed", Some(token.as_str()), None),
                     Ok(None) => ("stale", None, None),
@@ -302,7 +323,7 @@ pub(crate) fn execute(
 }
 
 #[tauri::command]
-pub async fn replica_bootstrap_stream(
+pub async fn replica_changeset_transfer(
     app: AppHandle,
     window: WebviewWindow,
     payload: Request,

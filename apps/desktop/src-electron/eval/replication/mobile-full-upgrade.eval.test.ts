@@ -1,0 +1,290 @@
+// @vitest-environment node
+import { expect, it } from "vitest";
+import Database from "better-sqlite3";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { build, createServer } from "vite";
+import { chromium } from "@playwright/test";
+import { recoverMainReplicaProfile } from "@tau/database-replication/main/profile-material";
+import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
+import type { ReplicaRegistration } from "@tau/database-replication/registration";
+import { nativeResourcePort } from "./native-resource-port";
+
+async function sha256(path: string) {
+  const hash = createHash("sha256");
+  for await (const bytes of createReadStream(path)) hash.update(bytes);
+  return hash.digest("hex");
+}
+
+it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
+  "真实全库的旧格式与原发件经生产Worker文件升级保全，并先确认真实原生捕获",
+  async () => {
+    const source = resolve(process.env.TAU_MOBILE_FULL_UPGRADE_DB ?? "");
+    const within = relative(resolve("../../output/replica-business"), source);
+    if (isAbsolute(within) || within.startsWith(".."))
+      throw new Error("only authorized isolated validation input is allowed");
+    const root = resolve("../../output/replica-business/mobile-full-upgrade", randomUUID());
+    mkdirSync(root, { recursive: true });
+    const file = join(root, "main.db");
+    const originalHash = await sha256(source);
+    const original = new Database(source, { readonly: true, fileMustExist: true });
+    try {
+      await original.backup(file);
+    } finally {
+      original.close();
+    }
+    const db = new Database(file);
+    const state = db
+      .prepare("SELECT source_id,epoch,actor_id,profile_hash FROM replica_state")
+      .get() as {
+      source_id: string;
+      epoch: string;
+      actor_id: string;
+      profile_hash: string;
+    };
+    const profile = await recoverMainReplicaProfile(db, state.profile_hash);
+    if (!profile.definition) throw new Error("original declaration material missing");
+    const generation = db
+      .prepare("SELECT value FROM schema_meta WHERE key='local_generation'")
+      .pluck()
+      .get() as string;
+    const revision = Number(
+      db.prepare("SELECT value FROM schema_meta WHERE key='main_schema_version'").pluck().get()
+    );
+    const scope = {
+      database: "library",
+      configuration: {
+        sourceId: state.source_id,
+        epoch: state.epoch,
+        actor: state.actor_id,
+        generation,
+        profileHash: state.profile_hash,
+        tables: mainReplicaCaptureTables(profile.definition.policies),
+      },
+    };
+    const originalCaptureConfigured = Boolean(
+      db.prepare("SELECT 1 FROM replica_capture_state").get()
+    );
+    if (!originalCaptureConfigured) {
+      // 授权副本的旧发件来自此前验收，尚无移动捕获登记；本场景显式补足测试宿主配置。
+      db.prepare("INSERT INTO replica_capture_state VALUES('main',?,?)").run(
+        JSON.stringify(scope.configuration),
+        db.pragma("schema_version", { simple: true })
+      );
+    }
+    const immutable = (database: Database.Database) => ({
+      checkpoint: database.prepare("SELECT hex(checkpoint) FROM replica_state").pluck().get(),
+      events: database
+        .prepare("SELECT id,hex(payload) payload FROM replica_events ORDER BY id")
+        .all(),
+      outbox: database.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all(),
+    });
+    const old = immutable(db);
+    expect(old.outbox.length).toBeGreaterThan(0);
+    const rows = Number(db.prepare("SELECT count(*) FROM replica_rows").pluck().get());
+    expect(rows).toBeGreaterThan(600000);
+    const native = nativeResourcePort(root, join(root, "native.log"), {
+      test: "database::capture::tests::native_capture_ports",
+      environment: { TAU_NATIVE_CAPTURE_DB: file },
+      marker: "TAU_NATIVE_CAPTURE_REPLY:",
+    });
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    let server: Awaited<ReturnType<typeof createServer>> | undefined;
+    const commands: { command: string; part?: string; purpose?: string; bytes?: number }[] = [];
+    const report: Record<string, unknown> = {
+      passed: false,
+      source,
+      root,
+      sourceBytes: statSync(source).size,
+      sourceSha256: originalHash,
+      baselineRows: rows,
+      originalCaptureConfigured,
+      originalOutbox: old.outbox.length,
+      queueProvenance:
+        "previously constructed validation events; one actual native transaction added in this run",
+      platform: "production Chrome dedicated Worker/WASM and real Rust SQLite; not a phone process",
+    };
+    let processPeak = 0,
+      aggregatePeak = 0;
+    const sample = () => {
+      const rows = execFileSync("ps", ["-axo", "pid=,ppid=,rss="], { encoding: "utf8" })
+        .trim()
+        .split("\n")
+        .map(line => line.trim().split(/\s+/).map(Number));
+      const owned = new Set([process.pid]);
+      for (let before = -1; before !== owned.size;) {
+        before = owned.size;
+        for (const [pid, parent] of rows) if (owned.has(parent)) owned.add(pid);
+      }
+      let total = 0;
+      for (const [pid, , rss] of rows)
+        if (owned.has(pid)) {
+          processPeak = Math.max(processPeak, rss * 1024);
+          total += rss * 1024;
+        }
+      aggregatePeak = Math.max(aggregatePeak, total);
+    };
+    const sampling = setInterval(sample, 250);
+    try {
+      await native.request({
+        action: "business",
+        kind: "transaction",
+        sql: "UPDATE contents SET update_time=update_time+1 WHERE id=(SELECT MIN(id) FROM contents)",
+      });
+      expect(Number(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get())).toBe(
+        1
+      );
+      await db.backup(join(root, "before.db"));
+      const site = join(root, "site");
+      await build({
+        configFile: false,
+        root: resolve("../mobile"),
+        logLevel: "error",
+        build: {
+          outDir: site,
+          rolldownOptions: {
+            input: resolve("../mobile/validation/replication/index.html"),
+            output: { strictExecutionOrder: true },
+          },
+        },
+      });
+      server = await createServer({
+        configFile: false,
+        root: site,
+        logLevel: "error",
+        plugins: [
+          {
+            name: "full-library-upgrade-native",
+            configureServer(current) {
+              current.middlewares.use((request, response, next) => {
+                if (request.url !== "/replica-native") {
+                  next();
+                  return;
+                }
+                void (async () => {
+                  try {
+                    let body = "";
+                    for await (const chunk of request) body += String(chunk);
+                    const input = JSON.parse(body) as {
+                      action: string;
+                      payload?: { command?: string; purpose?: string; bytes?: number };
+                    };
+                    commands.push({
+                      command: input.action,
+                      part: input.payload?.command,
+                      purpose: input.payload?.purpose,
+                      ...(input.action === "bootstrapStream" && input.payload?.command === "open"
+                        ? { bytes: input.payload.bytes }
+                        : {}),
+                    });
+                    const result = await native.request(input);
+                    response.setHeader("content-type", "application/json");
+                    response.end(JSON.stringify({ result }));
+                  } catch (error) {
+                    response.statusCode = 500;
+                    response.end(
+                      JSON.stringify({
+                        error: error instanceof Error ? error.message : String(error),
+                      })
+                    );
+                  }
+                })();
+              });
+            },
+          },
+        ],
+        server: { host: "127.0.0.1", port: 0 },
+      });
+      await server.listen();
+      const address = server.httpServer?.address();
+      if (!address || typeof address === "string") throw new Error("upgrade server absent");
+      browser = await chromium.launch({
+        headless: true,
+        channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
+      });
+      const page = await browser.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", error => errors.push(error.message));
+      await page.goto(`http://127.0.0.1:${address.port}/validation/replication/index.html`);
+      await page.waitForFunction(() => typeof window.runReplicationUpgrade === "function");
+      const registration: ReplicaRegistration = {
+        format: "tau-replica-registration",
+        version: 1,
+        sourceId: state.source_id,
+        generation,
+        epoch: state.epoch,
+        actor: state.actor_id,
+        profileHash: state.profile_hash,
+        schemaRevision: revision,
+        providerId: "fixture.storage",
+        initialization: "create",
+        phase: "active",
+        enabled: true,
+        intentId: "full-library-upgrade",
+      };
+      const started = performance.now();
+      report.upgrade = await page.evaluate(input => window.runReplicationUpgrade(input), {
+        registration,
+        relayToken: "unused-upgrade-only",
+        upgradeOnly: true as const,
+      });
+      report.upgradeElapsedMs = performance.now() - started;
+      expect(errors).toEqual([]);
+      const current = immutable(db);
+      expect(current.checkpoint).toEqual(old.checkpoint);
+      for (const event of old.events) expect(current.events).toContainEqual(event);
+      for (const event of old.outbox) expect(current.outbox).toContainEqual(event);
+      expect(current.events.length).toBe(old.events.length + 1);
+      expect(current.outbox.length).toBe(old.outbox.length + 1);
+      expect(Number(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get())).toBe(
+        0
+      );
+      expect(db.prepare("SELECT materialized FROM replica_state").pluck().get()).toEqual(
+        Buffer.from("replica-rows-v2")
+      );
+      expect(await native.request({ action: "snapshotInventory" })).toBe(0);
+      expect(await native.request({ action: "bootstrapStreamInventory" })).toBe(0);
+      for (const suffix of ["planning-snapshots", "planning-changes"])
+        expect(readdirSync(file.replace(/\.db$/, "." + suffix))).toEqual([]);
+      expect(
+        commands.some(item => item.command === "snapshotOpen" && item.purpose === "upgrade")
+      ).toBe(true);
+      expect(
+        commands.some(item => item.command === "bootstrapStream" && item.part === "commit")
+      ).toBe(true);
+      expect(
+        commands.some(
+          item => item.command === "upgrade" && ["preview", "commit"].includes(item.part ?? "")
+        )
+      ).toBe(false);
+      expect(commands.some(item => item.command === "snapshot")).toBe(false);
+      expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+      report.passed = true;
+      report.finalOutbox = current.outbox.length;
+    } finally {
+      clearInterval(sampling);
+      sample();
+      report.peakSingleProcessRssBytes = processPeak;
+      report.peakAggregateRssBytes = aggregatePeak;
+      report.memoryScope =
+        "250ms sampled harness and descendants; aggregate RSS may double count shared pages";
+      await browser?.close();
+      await server?.close();
+      await native.close();
+      if (db.open) {
+        db.pragma("wal_checkpoint(TRUNCATE)");
+        db.close();
+      }
+      report.targetBytes = statSync(file).size;
+      report.sourceUnchanged = (await sha256(source)) === originalHash;
+      report.commands = commands;
+      writeFileSync(join(root, "summary.json"), JSON.stringify(report, null, 2));
+      expect(report.sourceUnchanged).toBe(true);
+      console.info("[mobile-full-upgrade]", root);
+    }
+  },
+  1800000
+);

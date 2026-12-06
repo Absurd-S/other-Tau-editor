@@ -125,6 +125,8 @@ export interface ReplicaStoreOptions {
     checkpoint?: ReplicaCheckpointSource
   ) => Promise<readonly ReplicationProfile[]>;
   readonly initialization?: "create" | "resume";
+  /** 捕获排空只转换当前事务，整库旧表示留到独立升级通道。 */
+  readonly compactMetadata?: false;
   readonly projector?: ReplicaProjectorFactory;
   readonly eventWindow?: false | EventWindowLimits;
   readonly publicationPolicy?: (
@@ -380,7 +382,10 @@ export class ReplicaStore {
         existing.actor_id !== configuration.actor
       )
         throw new Error("复制身份或结构不匹配，必须先完成显式迁移或分支初始化");
-      if (sameBytes(existing.materialized, LEGACY_ROW_STORAGE_FORMAT)) {
+      if (
+        sameBytes(existing.materialized, LEGACY_ROW_STORAGE_FORMAT) &&
+        options.compactMetadata !== false
+      ) {
         driver.db.transaction(() => compactReplicaMetadataPayloads(driver.db)).immediate();
         existing = store.state();
       }
@@ -403,7 +408,10 @@ export class ReplicaStore {
       }
       const seed = store.#history.checkpoint(existing.checkpoint);
       const materialized = existing.materialized;
-      if (!sameBytes(materialized, ROW_STORAGE_FORMAT))
+      if (
+        !sameBytes(materialized, ROW_STORAGE_FORMAT) &&
+        !sameBytes(materialized, LEGACY_ROW_STORAGE_FORMAT)
+      )
         driver.db
           .transaction(() => {
             store.rowStorage.seed(seed.rows);
@@ -893,7 +901,14 @@ export class ReplicaStore {
               .prepare(
                 "UPDATE replica_state SET next_sequence=?,lamport=?,revision=?,materialized=? WHERE id='main'"
               )
-              .run(sequence, clock, increment(state.revision), ROW_STORAGE_FORMAT);
+              .run(
+                sequence,
+                clock,
+                increment(state.revision),
+                sameBytes(state.materialized, LEGACY_ROW_STORAGE_FORMAT)
+                  ? LEGACY_ROW_STORAGE_FORMAT
+                  : ROW_STORAGE_FORMAT
+              );
           }
         }
         projected = this.#projections.apply(changes, bytes);

@@ -737,7 +737,7 @@ export async function installMobileReplicaLibrary(
     ): Promise<T> => {
       const cleanup =
         command === "replica_snapshot_release" ||
-        (command === "replica_bootstrap_stream" &&
+        (command === "replica_changeset_transfer" &&
           args.payload &&
           typeof args.payload === "object" &&
           Reflect.get(args.payload, "command") === "release");
@@ -760,7 +760,7 @@ export async function installMobileReplicaLibrary(
           "replica_snapshot_open",
           "replica_snapshot_read",
           "replica_snapshot_release",
-          "replica_bootstrap_stream",
+          "replica_changeset_transfer",
         ].includes(command)
       ) {
         target = "replica_library_bootstrap_planning";

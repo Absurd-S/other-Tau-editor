@@ -7,7 +7,7 @@ use std::slice;
 
 #[path = "replica_commit_stream.rs"]
 mod stream;
-pub(crate) use stream::commit_stream_checked;
+pub(crate) use stream::{apply_stream_in_transaction, commit_stream_checked};
 
 #[cfg(test)]
 mod installation_tests {

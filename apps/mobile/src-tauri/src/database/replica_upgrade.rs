@@ -40,12 +40,23 @@ pub(crate) fn required(db: &Connection) -> Result<bool, String> {
     Ok(false)
 }
 
-fn ready(db: &Connection, scope: &CaptureScope) -> Result<(), String> {
+pub(crate) fn ready(db: &Connection, scope: &CaptureScope) -> Result<(), String> {
     let current = capture_registration::inspect(db, &scope.configuration)?;
     if current.configuration != scope.configuration || current.pending {
         return Err("REPLICA_CAPTURE_PENDING: 先按原规则确认旧捕获队列，未执行结构升级".into());
     }
     Ok(())
+}
+
+pub(crate) fn prepare_file(db: &Connection) -> Result<(), String> {
+    migrator::upgrade_main_schema(
+        db,
+        |_| Ok(()),
+        |tx| {
+            tx.execute("UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version) WHERE id='main'",[]).map_err(|e|e.to_string())?;
+            Ok(())
+        },
+    )
 }
 
 pub(crate) fn preview(db: &Connection, scope: &CaptureScope) -> Result<Value, String> {
@@ -159,7 +170,57 @@ pub struct UpgradeCommit {
     pub witness: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpgradePlan {
+    pub next: capture::CaptureConfiguration,
+    pub profile: Value,
+    pub witness: String,
+}
+
 pub(crate) fn commit(db: &Connection, request: &UpgradeCommit) -> Result<String, String> {
+    if request.bytes.len() > MAX_BYTES.div_ceil(3) * 4 {
+        return Err("REPLICA_UPGRADE_CAPACITY: 升级提交超过预算".into());
+    }
+    let bytes = STANDARD.decode(&request.bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_BYTES {
+        return Err("REPLICA_UPGRADE_CAPACITY: 升级提交超过预算".into());
+    }
+    commit_changes(db, request, UpgradeChanges::Flat(&bytes))
+}
+
+pub(crate) fn commit_stream(
+    db: &Connection,
+    scope: &CaptureScope,
+    expected: &str,
+    plan: &UpgradePlan,
+    changes: &mut replica_native::ChangesetSource<'_>,
+) -> Result<String, String> {
+    let request = UpgradeCommit {
+        scope: scope.clone(),
+        expected: expected.into(),
+        bytes: String::new(),
+        next: plan.next.clone(),
+        profile: plan.profile.clone(),
+        witness: plan.witness.clone(),
+    };
+    if changes.bytes == 0 {
+        changes.read(|_| Ok(()))?;
+        commit_changes(db, &request, UpgradeChanges::Flat(&[]))
+    } else {
+        commit_changes(db, &request, UpgradeChanges::Stream(changes))
+    }
+}
+
+enum UpgradeChanges<'a, 'b> {
+    Flat(&'a [u8]),
+    Stream(&'a mut replica_native::ChangesetSource<'b>),
+}
+fn commit_changes(
+    db: &Connection,
+    request: &UpgradeCommit,
+    mut changes: UpgradeChanges<'_, '_>,
+) -> Result<String, String> {
     let previous = &request.scope.configuration;
     let next = &request.next;
     if previous.source_id != next.source_id
@@ -170,7 +231,6 @@ pub(crate) fn commit(db: &Connection, request: &UpgradeCommit) -> Result<String,
             .tables
             .iter()
             .all(|name| next.tables.contains(name))
-        || request.bytes.len() > MAX_BYTES.div_ceil(3) * 4
     {
         return Err("REPLICA_UPGRADE_INVALID: 升级不能换绑身份或缩小捕获范围".into());
     }
@@ -199,12 +259,27 @@ pub(crate) fn commit(db: &Connection, request: &UpgradeCommit) -> Result<String,
         },
         next,
     )?;
-    let bytes = STANDARD.decode(&request.bytes).map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_BYTES {
-        return Err("REPLICA_UPGRADE_CAPACITY: 升级提交超过预算".into());
-    }
     let mut column_names = BTreeMap::new();
-    for row in replica_native::inspect(&bytes)? {
+    let legacy:bool=db.query_row("SELECT materialized=CAST('replica-rows-v1' AS BLOB) FROM replica_state WHERE id='main'",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+    let dictionary = if legacy {
+        let checkpoint: Vec<u8> = db
+            .query_row(
+                "SELECT checkpoint FROM replica_state WHERE id='main'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let checkpoint: Value = serde_json::from_slice(&checkpoint)
+            .map_err(|_| "REPLICA_STORAGE_DAMAGED: 原检查点损坏")?;
+        checkpoint["id"]
+            .as_str()
+            .ok_or("REPLICA_STORAGE_DAMAGED: 原检查点身份缺失")?
+            .as_bytes()
+            .to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut validate = |row: replica_native::RowChange| {
         let table = row.table();
         if ![
             "replica_state",
@@ -240,7 +315,35 @@ pub(crate) fn commit(db: &Connection, request: &UpgradeCommit) -> Result<String,
         };
         let allowed = match table {
             "replica_state" => updates_only(&["profile_hash", "revision", "materialized"]),
-            "replica_rows" => updates_only(&["materialized"]),
+            "replica_rows" => {
+                if updates_only(&["materialized"]) {
+                    true
+                } else if legacy && updates_only(&["baseline", "materialized"]) {
+                    let baseline = columns
+                        .iter()
+                        .position(|name| name == "baseline")
+                        .ok_or("REPLICA_UPGRADE_INVALID: 原基线列缺失")?;
+                    let key = columns
+                        .iter()
+                        .position(|name| name == "row_key")
+                        .and_then(|index| row.text_key(index))
+                        .ok_or("REPLICA_UPGRADE_INVALID: 原行身份缺失")?;
+                    let reference: [String; 3] = serde_json::from_str(key)
+                        .map_err(|_| "REPLICA_UPGRADE_INVALID: 原行身份损坏")?;
+                    let (old, new) = row
+                        .reencoded_bytes(baseline)
+                        .ok_or("REPLICA_UPGRADE_INVALID: 基线转换缺少前后原值")?;
+                    super::replica_row_reencoding::preserves_row(
+                        old,
+                        new,
+                        [&reference[0], &reference[1], &reference[2]],
+                        &dictionary,
+                    )?;
+                    true
+                } else {
+                    false
+                }
+            }
             "replica_inbox" => updates_only(&["event_id", "status", "detail"]),
             "replica_identity" | "replica_applications" => true,
             "schema_meta" => {
@@ -256,6 +359,15 @@ pub(crate) fn commit(db: &Connection, request: &UpgradeCommit) -> Result<String,
         if !allowed {
             return Err("REPLICA_UPGRADE_INVALID: 升级安装不能覆盖原始材料".into());
         }
+        Ok(())
+    };
+    match &mut changes {
+        UpgradeChanges::Flat(bytes) => {
+            for row in replica_native::inspect(bytes)? {
+                validate(row)?;
+            }
+        }
+        UpgradeChanges::Stream(source) => source.visit(&mut validate)?,
     }
     migrator::upgrade_main_schema(
         db,
@@ -267,7 +379,17 @@ pub(crate) fn commit(db: &Connection, request: &UpgradeCommit) -> Result<String,
             Ok(())
         },
         |tx| {
-            replica_commit::apply_in_transaction(tx, &bytes, &BTreeMap::new(), &next.tables)?;
+            match &mut changes {
+                UpgradeChanges::Flat(bytes) => {
+                    replica_commit::apply_in_transaction(tx, bytes, &BTreeMap::new(), &next.tables)?
+                }
+                UpgradeChanges::Stream(source) => replica_commit::apply_stream_in_transaction(
+                    tx,
+                    source,
+                    &BTreeMap::new(),
+                    &next.tables,
+                )?,
+            }
             let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)", params![next.source_id,next.epoch,next.actor,next.profile_hash], |row|row.get(0)).map_err(|e|e.to_string())?;
             if !valid {
                 return Err("REPLICA_UPGRADE_INVALID: 升级后的复制身份不符".into());
@@ -278,6 +400,12 @@ pub(crate) fn commit(db: &Connection, request: &UpgradeCommit) -> Result<String,
                 .map_err(|e| e.to_string())?;
             tx.execute("UPDATE replica_capture_state SET configuration=?1,schema_cookie=?2 WHERE id='main'", params![serde_json::to_string(next).map_err(|e|e.to_string())?,cookie]).map_err(|e|e.to_string())?;
             capture_registration::remember_profile(tx, next, &request.profile)?;
+            if legacy {
+                let ready:bool=tx.query_row("SELECT materialized=CAST('replica-rows-v2' AS BLOB) FROM replica_state WHERE id='main'",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+                if !ready {
+                    return Err("REPLICA_UPGRADE_INVALID: 旧行转换尚未完整提交".into());
+                }
+            }
             Ok(())
         },
     )?;
@@ -420,6 +548,60 @@ mod tests {
         }
         format!("{output:?}")
     }
+    #[test]
+    fn file_preview_migrates_only_owned_copy_and_refuses_unconfirmed_native_capture() {
+        use super::super::replica_snapshot as snapshots;
+        let (db, scope) = fixture(true);
+        let before = material(&db);
+        let directory =
+            std::env::temp_dir().join(format!("tau-upgrade-file-{}", uuid::Uuid::new_v4()));
+        let raw_scope = json!({"database":scope.database,"configuration":scope.configuration});
+        let request =
+            serde_json::from_value(json!({"scope":raw_scope,"purpose":"upgrade"})).unwrap();
+        let observed = snapshots::open(&db, &request, &directory).unwrap();
+        assert!(!has_new_column(&db));
+        let prepared = snapshots::seal(observed).unwrap();
+        let files = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 1);
+        let copy =
+            Connection::open_with_flags(&files[0], rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        assert!(has_new_column(&copy));
+        assert_eq!(
+            prepared["bytes"].as_u64().unwrap(),
+            std::fs::metadata(&files[0]).unwrap().len()
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT hex(payload) FROM replica_events WHERE id='unconfirmed'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "00FFCAFEBABE"
+        );
+        assert_eq!(material(&db), before);
+        assert!(!has_new_column(&db));
+        drop(copy);
+        let release =
+            serde_json::from_value(json!({"scope":raw_scope,"id":prepared["id"]})).unwrap();
+        snapshots::release(&release).unwrap();
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        let tx = capture::transaction(&db).unwrap();
+        tx.execute("UPDATE home_panel_layout SET hidden=1-hidden", [])
+            .unwrap();
+        tx.commit().unwrap();
+        let queued = material(&db);
+        assert!(snapshots::open(&db, &request, &directory)
+            .unwrap_err()
+            .contains("REPLICA_CAPTURE_PENDING"));
+        assert_eq!(material(&db), queued);
+        assert!(!has_new_column(&db));
+        std::fs::remove_dir(directory).unwrap();
+    }
     fn has_new_column(db: &Connection) -> bool {
         db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('pdf_annotations') WHERE name='annotation_key')",[],|row|row.get(0)).unwrap()
     }
@@ -489,80 +671,106 @@ mod tests {
     }
     #[test]
     fn schema_metadata_and_capture_switch_commit_together_and_retry_after_real_commit_failure() {
-        let (db, scope) = fixture(true);
-        let original = material(&db);
-        let prepared = preview(&db, &scope).unwrap();
-        assert!(prepared["image"]
-            .as_str()
-            .is_some_and(|image| !image.is_empty()));
-        assert_eq!(material(&db), original);
-        assert!(!has_new_column(&db));
-        let mut input = request(&db, scope.clone());
-        unsafe {
-            ffi::sqlite3_set_authorizer(db.handle(), Some(deny_commit), std::ptr::null_mut());
-        }
-        assert!(commit(&db, &input).unwrap_err().contains("not authorized"));
-        unsafe {
-            ffi::sqlite3_set_authorizer(db.handle(), None, std::ptr::null_mut());
-        }
-        assert_eq!(material(&db), original);
-        assert!(!has_new_column(&db));
-        input.expected = replica_commit::token(&db).unwrap();
-        db.execute_batch("CREATE TEMP TRIGGER reject_capture_upgrade BEFORE UPDATE ON replica_capture_state BEGIN SELECT RAISE(ABORT,'capture-upgrade-fault');END").unwrap();
-        assert!(commit(&db, &input)
-            .unwrap_err()
-            .contains("capture-upgrade-fault"));
-        assert_eq!(material(&db), original);
-        assert!(!has_new_column(&db));
-        db.execute_batch("DROP TRIGGER reject_capture_upgrade")
-            .unwrap();
-        input.expected = replica_commit::token(&db).unwrap();
-        commit(&db, &input).unwrap();
-        assert!(has_new_column(&db));
-        capture::verify_configuration(&db, &input.next).unwrap();
-        // 仅SQL注释改变也会更新主库指纹，复制规则与原事件不应因此重写。
-        db.execute(
-            "UPDATE schema_meta SET value='previous-comments' WHERE key='main_schema_hash'",
-            [],
-        )
-        .unwrap();
-        assert!(required(&db).unwrap());
-        let mut refresh = request(
-            &db,
-            CaptureScope {
-                database: input.scope.database.clone(),
-                configuration: input.next.clone(),
-            },
-        );
-        refresh.bytes.clear();
-        commit(&db, &refresh).unwrap();
-        assert!(!required(&db).unwrap());
-        capture::verify_configuration(&db, &input.next).unwrap();
-        assert_eq!(db.query_row("SELECT hex(checkpoint)||':'||next_sequence||':'||hex(payload) FROM replica_state CROSS JOIN replica_events",[],|row|row.get::<_,String>(0)).unwrap(),"CAFE:1:00FFCAFEBABE");
-        assert_eq!(
-            db.query_row("SELECT hex(baseline) FROM replica_rows", [], |row| row
-                .get::<_, String>(
-                0
-            ))
-            .unwrap(),
-            "0001FF"
-        );
-        let tx = capture::transaction(&db).unwrap();
-        tx.execute("UPDATE home_panel_layout SET sort=sort+1", [])
-            .unwrap();
-        tx.commit().unwrap();
-        let configured: String = db
-            .query_row(
-                "SELECT configuration FROM replica_capture_batches",
+        for streamed in [false, true] {
+            let install = |db: &Connection, input: &UpgradeCommit| {
+                if !streamed {
+                    return commit(db, input);
+                }
+                let bytes = STANDARD.decode(&input.bytes).unwrap();
+                let hash = format!("{:x}", Sha256::digest(&bytes));
+                let mut reader = std::io::Cursor::new(bytes);
+                let length = reader.get_ref().len() as u64;
+                let mut changes =
+                    replica_native::ChangesetSource::new(&mut reader, length, &hash).unwrap();
+                commit_stream(
+                    db,
+                    &input.scope,
+                    &input.expected,
+                    &UpgradePlan {
+                        next: input.next.clone(),
+                        profile: input.profile.clone(),
+                        witness: input.witness.clone(),
+                    },
+                    &mut changes,
+                )
+            };
+
+            let (db, scope) = fixture(true);
+            let original = material(&db);
+            let prepared = preview(&db, &scope).unwrap();
+            assert!(prepared["image"]
+                .as_str()
+                .is_some_and(|image| !image.is_empty()));
+            assert_eq!(material(&db), original);
+            assert!(!has_new_column(&db));
+            let mut input = request(&db, scope.clone());
+            unsafe {
+                ffi::sqlite3_set_authorizer(db.handle(), Some(deny_commit), std::ptr::null_mut());
+            }
+            assert!(install(&db, &input).unwrap_err().contains("not authorized"));
+            unsafe {
+                ffi::sqlite3_set_authorizer(db.handle(), None, std::ptr::null_mut());
+            }
+            assert_eq!(material(&db), original);
+            assert!(!has_new_column(&db));
+            input.expected = replica_commit::token(&db).unwrap();
+            db.execute_batch("CREATE TEMP TRIGGER reject_capture_upgrade BEFORE UPDATE ON replica_capture_state BEGIN SELECT RAISE(ABORT,'capture-upgrade-fault');END").unwrap();
+            assert!(install(&db, &input)
+                .unwrap_err()
+                .contains("capture-upgrade-fault"));
+            assert_eq!(material(&db), original);
+            assert!(!has_new_column(&db));
+            db.execute_batch("DROP TRIGGER reject_capture_upgrade")
+                .unwrap();
+            input.expected = replica_commit::token(&db).unwrap();
+            install(&db, &input).unwrap();
+            assert!(has_new_column(&db));
+            capture::verify_configuration(&db, &input.next).unwrap();
+            // 仅SQL注释改变也会更新主库指纹，复制规则与原事件不应因此重写。
+            db.execute(
+                "UPDATE schema_meta SET value='previous-comments' WHERE key='main_schema_hash'",
                 [],
-                |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(
-            serde_json::from_str::<capture::CaptureConfiguration>(&configured).unwrap(),
-            input.next
-        );
+            assert!(required(&db).unwrap());
+            let mut refresh = request(
+                &db,
+                CaptureScope {
+                    database: input.scope.database.clone(),
+                    configuration: input.next.clone(),
+                },
+            );
+            refresh.bytes.clear();
+            install(&db, &refresh).unwrap();
+            assert!(!required(&db).unwrap());
+            capture::verify_configuration(&db, &input.next).unwrap();
+            assert_eq!(db.query_row("SELECT hex(checkpoint)||':'||next_sequence||':'||hex(payload) FROM replica_state CROSS JOIN replica_events",[],|row|row.get::<_,String>(0)).unwrap(),"CAFE:1:00FFCAFEBABE");
+            assert_eq!(
+                db.query_row("SELECT hex(baseline) FROM replica_rows", [], |row| row
+                    .get::<_, String>(
+                    0
+                ))
+                .unwrap(),
+                "0001FF"
+            );
+            let tx = capture::transaction(&db).unwrap();
+            tx.execute("UPDATE home_panel_layout SET sort=sort+1", [])
+                .unwrap();
+            tx.commit().unwrap();
+            let configured: String = db
+                .query_row(
+                    "SELECT configuration FROM replica_capture_batches",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<capture::CaptureConfiguration>(&configured).unwrap(),
+                input.next
+            );
+        }
     }
+
     #[test]
     fn stale_plans_and_attempts_to_rewrite_original_events_are_rejected() {
         let (db, scope) = fixture(true);

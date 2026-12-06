@@ -18,7 +18,7 @@ pub(crate) fn commit_stream_checked(
     })
 }
 
-fn apply_stream_in_transaction(
+pub(crate) fn apply_stream_in_transaction(
     connection: &Connection,
     changes: &mut ChangesetSource<'_>,
     sequences: &BTreeMap<String, i64>,

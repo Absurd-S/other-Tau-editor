@@ -245,7 +245,10 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
                 try {
                   let body = "";
                   for await (const chunk of request) body += String(chunk);
-                  const input = JSON.parse(body) as { action?: string };
+                  const input = JSON.parse(body) as {
+                    action?: string;
+                    payload?: { command?: string };
+                  };
                   let result: unknown;
                   if (input.action === "reopen") {
                     await port.close().catch(error => {
@@ -254,6 +257,13 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
                     });
                     port = openCurrentNative();
                     result = true;
+                  } else if (
+                    !port.running &&
+                    (input.action === "snapshotRelease" ||
+                      (input.action === "bootstrapStream" && input.payload?.command === "release"))
+                  ) {
+                    // 故障端口已死亡，只回收JS拥有者；原生孤儿文件由下一进程启动清理。
+                    result = null;
                   } else result = await port.request(input);
                   response.setHeader("content-type", "application/json");
                   response.end(JSON.stringify({ result }));
@@ -329,6 +339,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       expect(result.fileSnapshotCancellation).toEqual({
         lateOpen: true,
         interruptedRead: true,
+        lostOpenReply: true,
         watermarksPreserved: true,
       });
       expect(result.writes).toBe(32);
@@ -347,6 +358,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       expect(result.bootstrap).toEqual({
         streamCanceledOpen: true,
         streamCanceledWrite: true,
+        streamLostOpenReply: true,
         legacyWorkerCalls: 0,
         resumePreservesUnregistered: true,
         failurePreserved: true,
@@ -411,6 +423,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       expect(result.bootstrap).toMatchObject({
         streamCanceledOpen: true,
         streamCanceledWrite: true,
+        streamLostOpenReply: true,
         legacyWorkerCalls: 0,
       });
       const report = {

@@ -134,6 +134,17 @@ impl RowChange {
             _ => true,
         }
     }
+    pub(crate) fn reencoded_bytes(&self, column: usize) -> Option<(&[u8], &[u8])> {
+        let old = match self.old_values.get(column)? {
+            SqlValue::Blob(value) | SqlValue::TextBytes(value) => value.as_slice(),
+            SqlValue::Text(value) => value.as_bytes(),
+            _ => return None,
+        };
+        let SqlValue::Blob(new) = self.new_values.get(column)? else {
+            return None;
+        };
+        Some((old, new))
+    }
     pub(crate) fn operation(&self) -> &str {
         self.operation
     }

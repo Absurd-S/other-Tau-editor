@@ -242,7 +242,7 @@ pub fn run() {
             database::replica_upgrade::replica_upgrade,
             database::capture_exchange::replica_bootstrap_observe,
             database::capture_exchange::replica_bootstrap_commit,
-            database::replica_bootstrap_stream::replica_bootstrap_stream,
+            database::replica_changeset_transfer::replica_changeset_transfer,
             database::capture_exchange::replica_capture_extend,
             database::capture_exchange::replica_capture_snapshot,
             database::capture_exchange::replica_capture_observe,

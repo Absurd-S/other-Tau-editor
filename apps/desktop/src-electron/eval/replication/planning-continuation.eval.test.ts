@@ -15,6 +15,7 @@ import {
 } from "@tau/database-replication/captured-source";
 import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
 import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
+import { ReplicaRows } from "@tau/database-replication/rows";
 import {
   encodeReplicaSchemaHistory,
   decodeReplicaSchemaHistory,
@@ -262,11 +263,8 @@ async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => 
     expect(store.driver.db.prepare("SELECT title,score FROM facts ORDER BY title").all()).toEqual(
       native.db.prepare("SELECT title,score FROM facts ORDER BY title").all()
     );
-    const rows = native.db
-      .prepare("SELECT COALESCE(materialized,baseline) value FROM replica_rows ORDER BY row_key")
-      .all() as { value: Buffer }[];
     expect(canonicalJson(store.logicalRows())).toBe(
-      canonicalJson(rows.map(row => JSON.parse(row.value.toString())))
+      canonicalJson(new ReplicaRows(native.db, baseline.profile).all("current"))
     );
   };
   return {

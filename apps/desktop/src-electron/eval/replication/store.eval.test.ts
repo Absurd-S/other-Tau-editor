@@ -94,6 +94,33 @@ it("旧JSON元数据转换失败保留原包，重试保全全部逻辑版本及
   db.transaction(() => compactReplicaMetadataPayloads(db))();
   expect(raw()).toEqual(compacted);
   const runtime = await WasmReplicaRuntime.create();
+  const deferred = await ReplicaStore.open(
+    runtime.open(legacyImage),
+    store.configuration,
+    policies,
+    undefined,
+    undefined,
+    {},
+    { initialization: "resume", compactMetadata: false }
+  );
+  try {
+    const originalBaseline = deferred.driver.db
+      .prepare("SELECT row_key,baseline FROM replica_rows ORDER BY row_key")
+      .all();
+    deferred.write(db => db.exec("UPDATE folders SET title='after pending capture' WHERE id=1"));
+    expect(
+      deferred.driver.db.prepare("SELECT row_key,baseline FROM replica_rows ORDER BY row_key").all()
+    ).toEqual(originalBaseline);
+    expect(
+      deferred.driver.db.prepare("SELECT materialized FROM replica_state").pluck().get()
+    ).toEqual(Buffer.from("replica-rows-v1"));
+    const current = canonicalJson(deferred.logicalRows());
+    deferred.driver.db.transaction(() => compactReplicaMetadataPayloads(deferred.driver.db))();
+    expect(canonicalJson(deferred.logicalRows())).toBe(current);
+    expect(deferred.frames().slice(0, store.frames().length)).toEqual(store.frames());
+  } finally {
+    deferred.close();
+  }
   const wasm = await ReplicaStore.open(
     runtime.open(legacyImage),
     store.configuration,

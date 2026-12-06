@@ -25,6 +25,11 @@ impl Drop for SnapshotFile {
     fn drop(&mut self) {
         drop(self.file.take());
         let _ = fs::remove_file(&self.path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = self.path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(sidecar));
+        }
     }
 }
 impl SnapshotFile {
@@ -134,6 +139,7 @@ impl SnapshotFile {
 
 struct OwnedSnapshot {
     scope: CaptureScope,
+    purpose: SnapshotPurpose,
     snapshot: Arc<Mutex<SnapshotFile>>,
 }
 #[derive(Default)]
@@ -155,12 +161,13 @@ fn snapshots() -> Result<std::sync::MutexGuard<'static, Snapshots>, String> {
 fn owns(left: &CaptureScope, right: &CaptureScope) -> bool {
     left.database == right.database && left.configuration == right.configuration
 }
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SnapshotPurpose {
     Bootstrap,
     Capture,
     Receive,
+    Upgrade,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -249,6 +256,7 @@ pub(crate) fn open(
             super::capture::verify_configuration(&tx, &input.scope.configuration)?
         }
         SnapshotPurpose::Receive => super::replica_exchange::validate_state(&tx, &input.scope)?,
+        SnapshotPurpose::Upgrade => super::replica_upgrade::ready(&tx, &input.scope)?,
     }
     let mut state = snapshots()?;
     if state.files.len() >= 2 {
@@ -264,7 +272,11 @@ pub(crate) fn open(
             if entry.file_type().map_err(|_| FAILURE)?.is_file()
                 && name
                     .strip_prefix("frozen-")
-                    .and_then(|name| name.strip_suffix(".db"))
+                    .and_then(|name| {
+                        [".db", ".db-wal", ".db-shm", ".db-journal"]
+                            .iter()
+                            .find_map(|suffix| name.strip_suffix(suffix))
+                    })
                     .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok())
             {
                 fs::remove_file(entry.path()).map_err(|_| FAILURE)?;
@@ -279,6 +291,7 @@ pub(crate) fn open(
         id,
         OwnedSnapshot {
             scope: input.scope.clone(),
+            purpose: input.purpose,
             snapshot: Arc::new(Mutex::new(snapshot)),
         },
     );
@@ -289,17 +302,50 @@ pub(crate) fn seal(mut result: Value) -> Result<Value, String> {
         return Ok(result);
     }
     let id = result["id"].as_str().ok_or(FAILURE)?.to_owned();
-    let file = {
+    let (file, purpose) = {
         let state = snapshots()?;
-        Arc::clone(&state.files.get(&id).ok_or(FAILURE)?.snapshot)
+        let owned = state.files.get(&id).ok_or(FAILURE)?;
+        (Arc::clone(&owned.snapshot), owned.purpose)
     };
     let mut snapshot = file.lock().map_err(|_| FAILURE)?;
-    if let Err(error) = snapshot.seal() {
+    let sealed = (|| {
+        if matches!(purpose, SnapshotPurpose::Upgrade) {
+            let candidate =
+                Connection::open_with_flags(&snapshot.path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .map_err(|_| FAILURE)?;
+            candidate
+                .execute_batch(
+                    "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-8192",
+                )
+                .map_err(|_| FAILURE)?;
+            super::replica_upgrade::prepare_file(&candidate)?;
+            let busy: i64 = candidate
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .map_err(|_| FAILURE)?;
+            if busy != 0 {
+                return Err(FAILURE.to_string());
+            }
+            candidate
+                .pragma_update(None, "journal_mode", "OFF")
+                .map_err(|_| FAILURE)?;
+            drop(candidate);
+            snapshot.bytes = snapshot
+                .file
+                .as_ref()
+                .ok_or(FAILURE)?
+                .metadata()
+                .map_err(|_| FAILURE)?
+                .len();
+        }
+        snapshot.seal()
+    })();
+    if let Err(error) = sealed {
         drop(snapshot);
         snapshots()?.files.remove(&id);
         return Err(error);
     }
     result["sha256"] = json!(snapshot.sha256);
+    result["bytes"] = json!(snapshot.bytes);
     Ok(result)
 }
 

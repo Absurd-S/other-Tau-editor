@@ -17,8 +17,7 @@ impl<'a> ChangesetSource<'a> {
         bytes: u64,
         sha256: &'a str,
     ) -> Result<Self, String> {
-        if bytes == 0
-            || bytes > 9_007_199_254_740_991
+        if bytes > 9_007_199_254_740_991
             || sha256.len() != 64
             || !sha256
                 .bytes()

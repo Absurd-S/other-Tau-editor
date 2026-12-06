@@ -104,7 +104,7 @@ fn native_replica_library_ports() {
             if input["action"] == "planning" {
                 let raw = &input["payload"];
                 let lease = raw["lease"].as_str().ok_or("lease missing")?;
-                let committing = raw["command"] == "replica_bootstrap_stream"
+                let committing = raw["command"] == "replica_changeset_transfer"
                     && raw["payload"]["command"] == "commit";
                 let failing =
                     committing && (input["fault"] == "before" || input["fault"] == "commit");
@@ -377,9 +377,9 @@ fn closing_candidate_lease_releases_late_snapshot_and_partial_changes_without_wr
     )
     .unwrap();
     let scope = serde_json::json!({"database":"paired.db","configuration":bootstrap_scope(fixture.request()).configuration});
-    let input=call("replica_bootstrap_stream",serde_json::json!({"command":"open","expected":snapshot["stamp"],"bytes":3,"sha256":"0".repeat(64),"join":{"tables":["home_panel_layout"],"sequences":{},"profile":"not installed"}})).unwrap();
+    let input=call("replica_changeset_transfer",serde_json::json!({"command":"open","expected":snapshot["stamp"],"bytes":3,"sha256":"0".repeat(64),"target":{"kind":"bootstrap","join":{"tables":["home_panel_layout"],"sequences":{},"profile":"not installed"}}})).unwrap();
     call(
-        "replica_bootstrap_stream",
+        "replica_changeset_transfer",
         serde_json::json!({"command":"write","id":input["id"],"offset":0,"bytes":"AA=="}),
     )
     .unwrap();

@@ -501,7 +501,7 @@ mod tests {
     }
     #[test]
     fn staged_chunks_keep_source_unchanged_until_verified_commit_and_release_owned_files() {
-        use super::super::replica_bootstrap_stream as stream;
+        use super::super::replica_changeset_transfer as stream;
         let (db, configuration) = fixture();
         let directory =
             std::env::temp_dir().join(format!("tau-bootstrap-stream-{}", uuid::Uuid::new_v4()));
@@ -512,7 +512,7 @@ mod tests {
             stream::execute(&db, serde_json::from_value(value).unwrap(), &directory)
         };
         let stamp = replica_commit::token(&db).unwrap();
-        let open=invoke(serde_json::json!({"command":"open","scope":scope,"expected":stamp,"bytes":bytes.len(),"sha256":hash})).unwrap();
+        let open=invoke(serde_json::json!({"command":"open","scope":scope,"expected":stamp,"bytes":bytes.len(),"sha256":hash,"target":{"kind":"bootstrap"}})).unwrap();
         let id = open["id"].as_str().unwrap();
         assert!(
             invoke(serde_json::json!({"command":"commit","scope":scope,"id":id}))
@@ -545,7 +545,7 @@ mod tests {
         invoke(serde_json::json!({"command":"release","scope":scope,"id":id})).unwrap();
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
         let stamp = replica_commit::token(&db).unwrap();
-        let opened=invoke(serde_json::json!({"command":"open","scope":scope,"expected":stamp,"bytes":bytes.len(),"sha256":hash})).unwrap();
+        let opened=invoke(serde_json::json!({"command":"open","scope":scope,"expected":stamp,"bytes":bytes.len(),"sha256":hash,"target":{"kind":"bootstrap"}})).unwrap();
         let id = opened["id"].as_str().unwrap();
         invoke(serde_json::json!({"command":"write","scope":scope,"id":id,"offset":0,"bytes":STANDARD.encode(&bytes)})).unwrap();
         assert!(

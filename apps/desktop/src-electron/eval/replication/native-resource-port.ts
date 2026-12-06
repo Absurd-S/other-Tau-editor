@@ -118,6 +118,9 @@ export function nativeResourcePort(
   });
   let tail: Promise<unknown> = Promise.resolve();
   return {
+    get running() {
+      return !closed;
+    },
     request<T>(input: unknown): Promise<T> {
       const task = tail.then(
         () =>
@@ -139,7 +142,7 @@ export function nativeResourcePort(
                     ? streamCommand
                     : undefined) ??
                   (typeof purpose === "string" &&
-                  ["capture", "receive", "bootstrap"].includes(purpose)
+                  ["capture", "receive", "bootstrap", "upgrade"].includes(purpose)
                     ? purpose
                     : undefined),
               ],

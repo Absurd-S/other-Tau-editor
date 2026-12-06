@@ -147,7 +147,7 @@ window.runMobileCandidateBrowser = async (
     if (
       (action === "bootstrapCommit" ||
         (action === "planning" &&
-          (args.payload as { command?: string }).command === "replica_bootstrap_stream" &&
+          (args.payload as { command?: string }).command === "replica_changeset_transfer" &&
           (args.payload as { payload?: { command?: string } }).payload?.command === "commit")) &&
       !injected &&
       ["commit", "before", "after"].includes(fixture.name)

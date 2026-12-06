@@ -521,7 +521,7 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
                     input.action === "planning" &&
                     terminated &&
                     (input.payload?.command === "replica_snapshot_release" ||
-                      (input.payload?.command === "replica_bootstrap_stream" &&
+                      (input.payload?.command === "replica_changeset_transfer" &&
                         input.payload.payload?.command === "release"))
                   ) {
                     // 原生进程死亡已释放登记，孤立缓存由下一次实际启动清理。

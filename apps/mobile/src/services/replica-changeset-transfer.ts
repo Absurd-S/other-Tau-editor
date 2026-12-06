@@ -17,7 +17,7 @@ interface SyncFile {
 }
 
 /** SQLite回调保持同步，只在打开与回收私有OPFS文件时跨异步边界。 */
-export async function createMobileBootstrapChanges(scope: MobileCaptureScope) {
+export async function createMobileChangesetSpools(scope: MobileCaptureScope) {
   if (typeof document !== "undefined")
     throw new Error("REPLICA_WORKER_REQUIRED: 变化流要求专用工作线程");
   const root = await navigator.storage.getDirectory();
@@ -107,8 +107,32 @@ export async function commitMobileBootstrapChanges(
   input: ReplicaBootstrapCommit & { changes: ReplicaChangesetSource },
   transport: ReplicaInvoke
 ): Promise<string | null> {
+  const { changes, expected, ...target } = input;
+  return transferMobileReplicaChanges(
+    scope,
+    { changes, expected, target: { kind: "bootstrap", ...target } },
+    transport
+  );
+}
+
+export type MobileChangesetTarget =
+  | ({ kind: "bootstrap" } & Pick<ReplicaBootstrapCommit, "join" | "preparation">)
+  | {
+      kind: "upgrade";
+      plan: {
+        next: MobileCaptureScope["configuration"];
+        profile: import("@tau/db-schema/replication").ReplicationProfile;
+        witness: string;
+      };
+    };
+
+export async function transferMobileReplicaChanges(
+  scope: MobileCaptureScope,
+  input: { expected: string; changes: ReplicaChangesetSource; target: MobileChangesetTarget },
+  transport: ReplicaInvoke
+): Promise<string | null> {
   const { changes, ...proposal } = input;
-  const opened = await transport<{ id: string }>("replica_bootstrap_stream", {
+  const opened = await transport<{ id: string }>("replica_changeset_transfer", {
     payload: {
       command: "open",
       scope,
@@ -130,7 +154,7 @@ export async function commitMobileBootstrapChanges(
       )
         throw new Error("REPLICA_CHANGESET_DAMAGED: 变化流分片越界");
       hash.update(bytes);
-      const reply = await transport<{ offset: number }>("replica_bootstrap_stream", {
+      const reply = await transport<{ offset: number }>("replica_changeset_transfer", {
         payload: {
           command: "write",
           scope,
@@ -145,11 +169,11 @@ export async function commitMobileBootstrapChanges(
     }
     if (hash.digest("hex") !== changes.sha256)
       throw new Error("REPLICA_CHANGESET_DAMAGED: 变化流摘要不符");
-    return await transport("replica_bootstrap_stream", {
+    return await transport("replica_changeset_transfer", {
       payload: { command: "commit", scope, id: opened.id },
     });
   } finally {
-    await transport("replica_bootstrap_stream", {
+    await transport("replica_changeset_transfer", {
       payload: { command: "release", scope, id: opened.id },
     });
   }

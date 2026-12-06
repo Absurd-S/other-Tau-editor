@@ -23,7 +23,7 @@ export async function openMobileReplicaFileSnapshot(
 /** 原生只交付所属作用域的不可变字节；WASM副本通过原CAS水位提交。 */
 export async function observeMobileReplicaFileSnapshot(
   scope: MobileCaptureScope,
-  purpose: "bootstrap" | "capture" | "receive",
+  purpose: "bootstrap" | "capture" | "receive" | "upgrade",
   runtime: WasmReplicaRuntime,
   check: () => void,
   transport: ReplicaInvoke

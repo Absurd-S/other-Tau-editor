@@ -522,16 +522,16 @@ fn native_capture_ports() {
                 super::super::replica_commit::token(&db)
                     .map(|value| json!({"stamp":value,"pending":pending}))
             }
-            "bootstrapStreamInventory" => {
-                Ok(json!(super::super::replica_bootstrap_stream::active_count()))
-            }
+            "bootstrapStreamInventory" => Ok(json!(
+                super::super::replica_changeset_transfer::active_count()
+            )),
             "bootstrapStream" => {
                 if input["payload"]["scope"]["database"] != "library" {
                     return Err("DATABASE_REPLACED".into());
                 }
                 let request =
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
-                super::super::replica_bootstrap_stream::execute(
+                super::super::replica_changeset_transfer::execute(
                     &db,
                     request,
                     &path.with_extension("planning-changes"),

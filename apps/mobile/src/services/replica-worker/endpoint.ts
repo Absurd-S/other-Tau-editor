@@ -1,5 +1,5 @@
 import { replicaPlanningDirectory } from "../replica-file-snapshot";
-import { replicaChangesDirectory } from "../replica-bootstrap-changes";
+import { replicaChangesDirectory } from "../replica-changeset-transfer";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { schemaHistoryObjectName } from "@tau/database-replication/transport";
 import { invoke } from "@tauri-apps/api/core";
@@ -29,7 +29,7 @@ const nativeCommands = new Set([
   "replica_upgrade",
   "replica_bootstrap_observe",
   "replica_bootstrap_commit",
-  "replica_bootstrap_stream",
+  "replica_changeset_transfer",
   "replica_capture_registration",
   "replica_capture_extend",
   "replica_capture_observe",
@@ -217,6 +217,7 @@ async function createWorkerClient(
           (data.command === "replica_upgrade" && mode !== "upgrade") ||
           (mode === "upgrade" &&
             data.command !== "replica_upgrade" &&
+            data.command !== "replica_changeset_transfer" &&
             !data.command.startsWith("replica_capture_") &&
             !snapshotCommands.has(data.command))
         )
@@ -225,7 +226,7 @@ async function createWorkerClient(
           mode === "bootstrap" &&
           data.command !== "replica_bootstrap_observe" &&
           data.command !== "replica_bootstrap_commit" &&
-          data.command !== "replica_bootstrap_stream" &&
+          data.command !== "replica_changeset_transfer" &&
           !snapshotCommands.has(data.command)
         )
           throw new Error("REPLICA_REQUEST_INVALID: 独立候选只允许基线观察与提交");
@@ -235,8 +236,9 @@ async function createWorkerClient(
         if (
           (data.command === "replica_bootstrap_observe" ||
             data.command === "replica_bootstrap_commit" ||
-            data.command === "replica_bootstrap_stream") &&
-          !frozenOptions.bootstrap
+            data.command === "replica_changeset_transfer") &&
+          !frozenOptions.bootstrap &&
+          mode !== "upgrade"
         )
           throw new Error("REPLICA_REQUEST_INVALID: 普通恢复不能重新登记基线");
         if (
@@ -245,12 +247,22 @@ async function createWorkerClient(
         )
           throw new Error("REPLICA_REQUEST_INVALID: 基线候选与登记模式不符");
         let uploadScope: MobileCaptureScope | undefined;
-        if (data.command === "replica_bootstrap_stream") {
+        if (data.command === "replica_changeset_transfer") {
           const command = Reflect.get(incoming, "command");
           if (!["open", "write", "commit", "release"].includes(command))
             throw new Error("REPLICA_REQUEST_INVALID: 变化流命令无效");
           if (command === "open") {
-            if ((frozenOptions.bootstrap === "join") !== Object.hasOwn(incoming, "join"))
+            const target = Reflect.get(incoming, "target");
+            if (
+              !target ||
+              typeof target !== "object" ||
+              Reflect.get(target, "kind") !== (mode === "upgrade" ? "upgrade" : "bootstrap")
+            )
+              throw new Error("REPLICA_REQUEST_INVALID: 变化流用途越出线程范围");
+            if (
+              mode !== "upgrade" &&
+              (frozenOptions.bootstrap === "join") !== Object.hasOwn(target, "join")
+            )
               throw new Error("REPLICA_REQUEST_INVALID: 变化流与登记模式不符");
             uploadScope = frozen;
           } else {
@@ -267,10 +279,11 @@ async function createWorkerClient(
           if (data.command === "replica_snapshot_open") {
             const purpose = Reflect.get(incoming, "purpose");
             if (
-              !["bootstrap", "capture", "receive"].includes(purpose) ||
+              !["bootstrap", "capture", "receive", "upgrade"].includes(purpose) ||
+              (purpose === "upgrade" && mode !== "upgrade") ||
               (purpose === "bootstrap" && !frozenOptions.bootstrap) ||
               (mode === "bootstrap" && purpose !== "bootstrap") ||
-              (mode === "upgrade" && purpose !== "capture")
+              (mode === "upgrade" && purpose !== "capture" && purpose !== "upgrade")
             )
               throw new Error("REPLICA_REQUEST_INVALID: 快照用途越出线程范围");
             snapshotScope = purpose === "capture" ? captureScope : frozen;
@@ -327,7 +340,7 @@ async function createWorkerClient(
           transport<unknown>(data.command, { payload }),
           data.command
         );
-        if (data.command === "replica_bootstrap_stream") {
+        if (data.command === "replica_changeset_transfer") {
           if (Reflect.get(incoming, "command") === "open" && uploadScope) {
             const id = value && typeof value === "object" ? Reflect.get(value, "id") : undefined;
             if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id))
@@ -384,33 +397,34 @@ async function createWorkerClient(
     (closing ??= (async () => {
       terminate(new Error("REPLICA_CLOSED: 规划工作线程已关闭"));
       await Promise.allSettled([...native]);
+      const owners = new Map(
+        [frozen, captureScope, ...snapshotScopes.values(), ...uploadScopes.values()].map(
+          owner => [JSON.stringify(owner), owner] as const
+        )
+      );
+      // open成功但回执丢失时没有ID，排空后按原拥有者回收，后继线程仍等待本次关闭。
       const released = await Promise.allSettled(
-        [...uploadScopes]
-          .map(([id, owner]) =>
-            trackLibraryRequest(
-              transport("replica_bootstrap_stream", {
-                payload: { command: "release", scope: owner, id },
-              }),
-              "replica_bootstrap_stream"
-            )
-          )
-          .concat(
-            [...snapshotScopes].map(([id, owner]) =>
-              trackLibraryRequest(
-                transport("replica_snapshot_release", { payload: { scope: owner, id } }),
-                "replica_snapshot_release"
-              )
-            )
-          )
+        [...owners.values()].flatMap(owner => [
+          trackLibraryRequest(
+            transport("replica_snapshot_release", { payload: { scope: owner } }),
+            "replica_snapshot_release"
+          ),
+          ...(frozenOptions.bootstrap || mode === "upgrade"
+            ? [
+                trackLibraryRequest(
+                  transport("replica_changeset_transfer", {
+                    payload: { command: "release", scope: owner },
+                  }),
+                  "replica_changeset_transfer"
+                ),
+              ]
+            : []),
+        ])
       );
       for (const result of released) if (result.status === "rejected") throw result.reason;
       snapshotScopes.clear();
       uploadScopes.clear();
-      if (
-        mode !== "upgrade" &&
-        typeof navigator !== "undefined" &&
-        navigator.storage?.getDirectory
-      ) {
+      if (typeof navigator !== "undefined" && navigator.storage?.getDirectory) {
         try {
           const root = await navigator.storage.getDirectory();
           for (const directory of [

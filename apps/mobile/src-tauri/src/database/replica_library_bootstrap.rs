@@ -48,7 +48,7 @@ impl Drop for Lease {
             database: self.scope.candidate.name.clone(),
             configuration: self.scope.configuration.clone(),
         };
-        let _ = super::replica_bootstrap_stream::release(&scope, None);
+        let _ = super::replica_changeset_transfer::release(&scope, None);
         if let Ok(request) = serde_json::from_value(
             serde_json::json!({"scope":{"database":scope.database,"configuration":scope.configuration}}),
         ) {
@@ -109,13 +109,15 @@ pub(crate) fn planning(
                 )?;
                 Ok(serde_json::Value::Null)
             }
-            "replica_bootstrap_stream" => {
+            "replica_changeset_transfer" => {
                 if input["command"] == "open"
-                    && (input.get("join").is_none() || input.get("preparation").is_some())
+                    && (input["target"]["kind"] != "bootstrap"
+                        || input["target"].get("join").is_none()
+                        || input["target"].get("preparation").is_some())
                 {
                     return Err("REPLICA_REQUEST_INVALID: 独立候选只接受加入基线".into());
                 }
-                super::replica_bootstrap_stream::execute(
+                super::replica_changeset_transfer::execute(
                     db,
                     serde_json::from_value(input).map_err(|_| "REPLICA_REQUEST_INVALID")?,
                     &directory.join("changes"),

@@ -3,9 +3,9 @@ import {
   replicaPlanningDirectory,
 } from "../replica-file-snapshot";
 import {
-  createMobileBootstrapChanges,
+  createMobileChangesetSpools,
   commitMobileBootstrapChanges,
-} from "../replica-bootstrap-changes";
+} from "../replica-changeset-transfer";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
 import { mobileReplicaCodecs } from "../replica-codecs";
@@ -135,7 +135,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       planningDirectory: replicaPlanningDirectory(scope),
     });
     if (options.bootstrap === "create" || options.bootstrap === "join") {
-      const changes = await createMobileBootstrapChanges(scope);
+      const changes = await createMobileChangesetSpools(scope);
       try {
         await prepareReplicaBootstrap(
           { ...capturedOptions, configuration: scope.configuration },
