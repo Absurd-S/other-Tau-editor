@@ -1,9 +1,9 @@
 // @vitest-environment node
 import { expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
+import { createReadStream, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { createServer, build } from "vite";
 import { chromium } from "@playwright/test";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
@@ -31,6 +31,141 @@ import { bytesHash } from "@tau/database-replication/transport";
 import { startLocalReplicaRelay } from "../../main/modules/database-replication/local-relay";
 import { nativeResourcePort } from "./native-resource-port";
 import type { BrowserReplicaFixture } from "../../../../mobile/validation/replication/browser-entry";
+
+it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
+  "真实Worker按分片摘要导入私有文件，完整SQL事实与原生只读对账且失败或关闭不留规划文件",
+  async () => {
+    const directory = resolve("../../output/replica-business/wasm-file-planning", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const file = process.env.TAU_WASM_FILE_DB
+      ? resolve(process.env.TAU_WASM_FILE_DB)
+      : join(directory, "source.db");
+    const within = relative(resolve("../../output/replica-business"), file);
+    if (isAbsolute(within) || within.startsWith(".."))
+      throw new Error("only isolated validation input is allowed");
+    if (!process.env.TAU_WASM_FILE_DB) {
+      const seed = new Database(file);
+      seed.exec(
+        "CREATE TABLE facts(id INTEGER PRIMARY KEY,value TEXT,bytes BLOB);INSERT INTO facts VALUES(1,'中文',x'00FF');CREATE TABLE refs(id INTEGER PRIMARY KEY,owner INTEGER REFERENCES facts(id));INSERT INTO refs VALUES(1,1)"
+      );
+      seed.close();
+    }
+    const digest = async () => {
+      const hash = createHash("sha256");
+      for await (const bytes of createReadStream(file)) hash.update(bytes);
+      return hash.digest("hex");
+    };
+    const sha256 = await digest(),
+      bytes = statSync(file).size;
+    const source = new Database(file, { readonly: true, fileMustExist: true });
+    const tables = (
+      source
+        .prepare(
+          "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+        .all() as { name: string }[]
+    ).map(row => row.name);
+    expect(tables.length).toBeGreaterThan(0);
+    const counts = tables.map(table => ({
+      table,
+      rows: String(
+        source
+          .prepare(`SELECT count(*) FROM "${table.replaceAll('"', '""')}"`)
+          .pluck()
+          .get()
+      ),
+    }));
+    const foreignKeys = source.pragma("foreign_key_check");
+    source.close();
+    const site = join(directory, "site");
+    await build({
+      configFile: false,
+      root: resolve("../mobile"),
+      logLevel: "error",
+      build: {
+        outDir: site,
+        rolldownOptions: {
+          input: resolve("../mobile/validation/replication/index.html"),
+          output: { strictExecutionOrder: true },
+        },
+      },
+    });
+    const server = await createServer({
+      configFile: false,
+      root: site,
+      logLevel: "error",
+      plugins: [
+        {
+          name: "readonly-planning-input",
+          configureServer(current) {
+            current.middlewares.use((request, response, next) => {
+              if (request.url !== "/replica-planning-image") {
+                next();
+                return;
+              }
+              response.setHeader("cache-control", "no-store");
+              response.setHeader("content-length", bytes);
+              createReadStream(file).pipe(response);
+            });
+          },
+        },
+      ],
+      server: { host: "127.0.0.1", port: 0 },
+    });
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      await server.listen();
+      const address = server.httpServer?.address();
+      if (!address || typeof address === "string") throw new Error("validation server absent");
+      browser = await chromium.launch({
+        headless: true,
+        channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
+      });
+      const page = await browser.newPage();
+      await page.goto(`http://127.0.0.1:${address.port}/validation/replication/index.html`);
+      await page.waitForFunction(() => typeof window.runReplicaFilePlanning === "function");
+      const result = (await page.evaluate(input => window.runReplicaFilePlanning(input), {
+        bytes,
+        sha256,
+        tables,
+      })) as {
+        counts: typeof counts;
+        integrity: string;
+        foreignKeys: unknown;
+        corruptRejected: boolean;
+        filesAfterClose: number;
+        wasmHeapAllocatedBytes: number;
+        elapsedMs: number;
+      };
+      expect(result.counts).toEqual(counts);
+      expect(result.integrity).toBe("ok");
+      expect(result.foreignKeys).toEqual(foreignKeys);
+      expect(result.corruptRejected).toBe(true);
+      expect(result.filesAfterClose).toBe(0);
+      expect(await digest()).toBe(sha256);
+      writeFileSync(
+        join(directory, "summary.json"),
+        JSON.stringify(
+          {
+            bytes,
+            sha256,
+            ...result,
+            sourceUnchanged: true,
+            scope:
+              "actual Chrome dedicated worker private SQLite files; native snapshot/bootstrap integration still pending",
+          },
+          null,
+          2
+        )
+      );
+      console.info("[wasm-file-planning]", directory);
+    } finally {
+      await browser?.close();
+      await server.close();
+    }
+  },
+  480000
+);
 
 it.runIf(process.env.TAU_WASM_BROWSER === "1")(
   "实际Chromium运行WASM规划器并确认Rust原生捕获，三端HTTP和完整重放保留并发输入",

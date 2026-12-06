@@ -2,6 +2,7 @@ import sqlite3InitModule, {
   type Sqlite3Static,
   type PreparedStatement,
   type SqlValue,
+  type SAHPoolUtil,
 } from "@sqlite.org/sqlite-wasm";
 import type Database from "better-sqlite3";
 import { Buffer } from "./bytes";
@@ -12,6 +13,7 @@ import {
   type NativeScalar,
   type ReplicaChangesetRead,
 } from "./driver";
+import { createHash } from "./crypto";
 import { standaloneImage } from "./physical";
 
 type RawText = {
@@ -21,8 +23,14 @@ type RawText = {
 
 /** WASM只持有隔离规划映像；用户库由宿主的耐久原生事务负责。 */
 export class WasmReplicaRuntime {
-  private constructor(readonly sqlite: Sqlite3Static) {}
-  static async create(options: { wasmUrl?: string } = {}): Promise<WasmReplicaRuntime> {
+  private readonly files = new Set<string>();
+  private constructor(
+    readonly sqlite: Sqlite3Static,
+    readonly planningPool?: SAHPoolUtil
+  ) {}
+  static async create(
+    options: { wasmUrl?: string; planningDirectory?: string } = {}
+  ): Promise<WasmReplicaRuntime> {
     const initialize = sqlite3InitModule as (options?: {
       locateFile(path: string): string;
     }) => Promise<Sqlite3Static>;
@@ -45,10 +53,96 @@ export class WasmReplicaRuntime {
       !sqlite.capi.sqlite3_deserialize
     )
       throw new Error("SQLite WASM缺少复制所需能力");
-    return new WasmReplicaRuntime(sqlite);
+    let pool: SAHPoolUtil | undefined;
+    if (options.planningDirectory !== undefined) {
+      if (!/^tau-replica-plan-[a-f0-9]{16,64}$/.test(options.planningDirectory))
+        throw new Error("REPLICA_PLANNING_SCOPE: 规划文件作用域无效");
+      pool = await sqlite.installOpfsSAHPoolVfs({
+        name: "tau-replica-planning",
+        directory: options.planningDirectory,
+        initialCapacity: 12,
+        preserveOnInitFailure: true,
+        clearOnInit: true,
+      });
+      await pool.reserveMinimumCapacity(12);
+    }
+    return new WasmReplicaRuntime(sqlite, pool);
+  }
+  private fileName(): string {
+    return `/replica-${crypto.randomUUID()}.db`;
+  }
+  get planningFiles(): number {
+    return this.files.size;
+  }
+  releaseFile(name: string): void {
+    this.planningPool?.unlink(name);
+    this.files.delete(name);
+  }
+  async closePlanningFiles(): Promise<void> {
+    if (this.files.size) throw new Error("REPLICA_PLANNING_BUSY: 规划连接尚未关闭");
+    await this.planningPool?.removeVfs();
+  }
+  async openFile(
+    chunks: AsyncIterable<Uint8Array>,
+    expected: { readonly bytes: number; readonly sha256: string }
+  ): Promise<ReplicaDriver> {
+    const pool = this.planningPool;
+    if (!pool) throw new Error("REPLICA_PLANNING_REQUIRED: 需要私有文件规划能力");
+    const expectedBytes = expected.bytes;
+    if (
+      !Number.isSafeInteger(expectedBytes) ||
+      expectedBytes < 512 ||
+      expectedBytes % 512 ||
+      !/^[a-f0-9]{64}$/.test(expected.sha256)
+    )
+      throw new Error("REPLICA_SNAPSHOT_INVALID: 规划文件长度无效");
+    const name = this.fileName(),
+      iterator = chunks[Symbol.asyncIterator]();
+    const header = new Uint8Array(100);
+    const digest = createHash("sha256");
+    let received = 0,
+      ended = false;
+    try {
+      await pool.importDb(name, async () => {
+        const next = await iterator.next();
+        if (next.done) {
+          ended = true;
+          if (
+            received !== expectedBytes ||
+            digest.digest("hex") !== expected.sha256 ||
+            new DataView(header.buffer).getUint32(56, false) !== 1
+          )
+            throw new Error("REPLICA_SNAPSHOT_INVALID: 规划文件不完整或编码不支持");
+          return undefined;
+        }
+        const bytes = next.value;
+        if (
+          !(bytes instanceof Uint8Array) ||
+          !bytes.length ||
+          bytes.length > REPLICA_STREAM_CHUNK_BYTES ||
+          received + bytes.length > expectedBytes
+        )
+          throw new Error("REPLICA_SNAPSHOT_INVALID: 规划分片超过声明范围");
+        if (received < header.length)
+          header.set(bytes.subarray(0, header.length - received), received);
+        received += bytes.length;
+        digest.update(bytes);
+        return bytes;
+      });
+      return this.openDatabase(undefined, name);
+    } catch (error) {
+      pool.unlink(name);
+      throw error;
+    } finally {
+      if (!ended) await iterator.return?.();
+    }
   }
   open(image?: Uint8Array): ReplicaDriver {
-    const database = new WasmDatabase(this, image);
+    return this.openDatabase(image, this.planningPool && !image ? this.fileName() : undefined);
+  }
+  private openDatabase(image?: Uint8Array, name?: string): ReplicaDriver {
+    const database = new WasmDatabase(this, image, name);
+    if (name) this.files.add(name);
     return new ReplicaDriver({
       // 窄适配面遵循SQL引擎现有同步连接契约，额外宿主API不在WASM开放。
       database: database as Database.Database,
@@ -68,8 +162,8 @@ export class WasmReplicaRuntime {
 
 class WasmDatabase {
   readonly handle: InstanceType<Sqlite3Static["oo1"]["DB"]>;
-  readonly name = ":memory:";
-  readonly memory = true;
+  readonly name: string;
+  readonly memory: boolean;
   readonly readonly = false;
   readonly betterSqlite3 = false;
   private safe = true;
@@ -79,9 +173,24 @@ class WasmDatabase {
   private streaming = false;
   constructor(
     private readonly runtime: WasmReplicaRuntime,
-    image?: Uint8Array
+    image?: Uint8Array,
+    name?: string
   ) {
-    this.handle = new runtime.sqlite.oo1.DB(":memory:", "c");
+    this.name = name ?? ":memory:";
+    this.memory = !name;
+    this.handle =
+      name && runtime.planningPool
+        ? new runtime.planningPool.OpfsSAHPoolDb(name)
+        : new runtime.sqlite.oo1.DB(":memory:", "c");
+    if (name) {
+      try {
+        this.handle.exec("PRAGMA cache_size=-8192;PRAGMA journal_size_limit=0");
+      } catch (error) {
+        this.handle.close();
+        runtime.releaseFile(name);
+        throw error;
+      }
+    }
     if (image) {
       const standalone = standaloneImage(image);
       if (
@@ -642,9 +751,11 @@ class WasmDatabase {
     throw new Error(`WASM复制调用无效: ${name}`);
   }
   close() {
+    if (!this.open) return this;
     this.command("stop");
     this.command("stopDelta");
     this.handle.close();
+    if (!this.memory) this.runtime.releaseFile(this.name);
     return this;
   }
   column(statement: PreparedStatement, index: number, safe: boolean): NativeScalar {

@@ -1,3 +1,4 @@
+import type { FilePlanningFixture } from "./file-planning.worker";
 import {
   ReplicaDiagnostics,
   type ReplicaDiagnosticEvent,
@@ -1303,6 +1304,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
 declare global {
   interface Window {
     runReplicationBrowser: typeof runReplicationBrowser;
+    runReplicaFilePlanning: typeof runReplicaFilePlanning;
     runReplicationUpgrade: typeof runReplicationUpgrade;
   }
 }
@@ -1443,3 +1445,22 @@ export async function runReplicationUpgrade(input: {
     setActiveDatabase("");
   }
 }
+
+export function runReplicaFilePlanning(input: FilePlanningFixture): Promise<unknown> {
+  const worker = new Worker(new URL("./file-planning.worker.ts", import.meta.url), {
+    type: "module",
+  });
+  return new Promise((resolve, reject) => {
+    worker.onmessage = ({ data }) => {
+      worker.terminate();
+      if (data.error) reject(new Error(data.error));
+      else resolve(data.result);
+    };
+    worker.onerror = event => {
+      worker.terminate();
+      reject(new Error(event.message));
+    };
+    worker.postMessage(input);
+  });
+}
+window.runReplicaFilePlanning = runReplicaFilePlanning;

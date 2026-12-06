@@ -15,7 +15,7 @@
 
 桌面原生端口随正式 `better-sqlite3` 补丁依赖构建，支持采用已打开的连接；现有用户库连接工厂尚未默认启用复制。原生源码与开发命令见 [桌面 SQLite 端口](/apps/desktop/native/sqlite-replication/README.md)。移动捕获与接收命令已注册，自动宿主接受显式配置；普通库的配置启用、提供方及应用装配仍受全库门禁约束。持久连接测试不等同实际手机应用验收。
 
-SQL复制引擎集中在共享包，桌面保留Node-API连接、提交效果、业务投影与文件宿主；`ReplicaDriver` 的隔离副本继续使用来源后端，转换器由宿主注入映像工厂。共享运行时不加载Node内建模块或原生SQLite，字节与SHA-256接口显式适配。移动 `replica-capture.ts` 使用同一引擎及官方SQLite WASM构建，通过已注册的Rust捕获命令读取原件和原子确认；请求前后复核调用方作用域，失效后不交付迟到结果。运行时只处理内存规划映像，耐久用户数据、原件与确认留在原生库。详细端口与UTF-8准入边界见 [SQL引擎](/packages/database-replication/README.md)。
+SQL复制引擎集中在共享包，桌面保留Node-API连接、提交效果、业务投影与文件宿主；`ReplicaDriver` 的隔离副本继续使用来源后端，转换器由宿主注入映像工厂。共享运行时不加载Node内建模块或原生SQLite，字节与SHA-256接口显式适配。移动 `replica-capture.ts` 使用同一引擎及官方SQLite WASM构建，通过已注册的Rust捕获命令读取原件和原子确认；请求前后复核调用方作用域，失效后不交付迟到结果。运行时提供内存规划与可选OPFS私有文件规划；当前普通移动快照边界仍使用内存映像。耐久用户数据、原件与确认留在原生库。详细端口与UTF-8准入边界见 [SQL引擎](/packages/database-replication/README.md)。
 
 本机登记组件共用 `ReplicaRegistrations` 的意图／确认协议，保存于既有系统安全存储的宿主专用命名空间，不进入主库同步：桌面沿用safeStorage加密的本机SQLite，iOS使用不同步的ThisDeviceOnly Keychain，Android使用AndroidKeyStore和noBackup目录中的AtomicFile。登记只保存来源／本机代次、actor／epoch、原基线profile／结构版本、提供方标识与启停意图，凭据继续由原插件安全存储持有。CAS不能把损坏或解密失败当作缺失，基线确认保留最新暂停意图。完整门禁、实际库身份／材料核验和普通开库生命周期仍由宿主负责；安全存储适配并不自行启用复制或连接提供方。协议与拒绝边界见 [登记组件](/packages/database-replication/README.md)。
 
@@ -462,6 +462,12 @@ SDK 的 `listFiles` 已在插件内完成完整分页，适配器使用完整相
 查询刷新保持缓存、连接编号和查询键；协同更新合入既有 Y.Doc。接收不清空 QueryClient、不换页面或编辑器 key。其余页面、编辑草稿、旧库迁移和平台运行仍是实际用户库启用的宿主前提。
 
 工作区偏好的集合类型由SQL相邻声明按键指定，未声明键保留原文本寄存器语义；共同键值处理器在捕获与物化对账时使用行上下文，不把未知JSON数组猜为无序集合。远端偏好沿共同读取依赖通知刷新，查询与写回缓存按资料库连接隔离。
+
+## WASM私有文件规划端口
+
+`WasmReplicaRuntime.create({planningDirectory})`只在专用工作线程中使用保留前缀的OPFS SAH池，目录仅存可重建规划文件，不存用户唯一原件。初始化可清理同一私有目录的旧规划内容，失败保留其他实例的存储；池容量固定有界。`openFile`以最多512KiB的分片校验声明长度、完整SHA-256和UTF-8 SQLite头，再打开私有SQLite连接；不将整文件转成base64、ArrayBuffer或WASM反序列化映像。
+
+文件连接的fork继续使用该私有文件后端和共同SQL／捕获／changeset端口，每连接SQLite页缓存8MiB；关闭连接解除文件映射，仍有活动连接时禁止删除VFS。坏摘要、截断和超出声明范围的输入不留下可用规划文件；原生用户库与资源不受影响。该端口不改变事件或检查点格式；普通移动引导、捕获与接收仍须通过原生一致性分段快照接入，原256MiB整映像边界保持明确，不能据端口可用推断移动全库已完成。
 
 ## 结构化诊断与只读摘要
 

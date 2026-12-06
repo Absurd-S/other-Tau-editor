@@ -12,7 +12,7 @@
 
 `main/legacy-schema.prepareLegacySchema`接收可信的当前SQL、同源事实表清单、来源身份和取消检查。仅供首次启用使用：先复用RecoveryRowStore保全退役列所在的完整原行，再按当前SQL退役列并替换命名索引／触发器；同名对象换表也按全局名称处理。保全与结构变化处于同一事务，失败或取消全部回滚，重复准备不新增留底。已有任何复制材料时拒绝执行，未列入范围的表保留原结构。它不解释旧字段的业务含义，也不执行插件业务迁移。
 
-`WasmReplicaRuntime` 使用锁定的官方SQLite WASM 3.54.1，提供内存规划连接、两个独立Session、变化迭代、原始捕获还原、差量及序列化。输入映像必须为UTF-8；官方构建省略UTF-16，遇到其他编码明确拒绝并保留原件。INTEGER用bigint，REAL用number（包括整数外观的REAL），文本保留NUL，二进制以准确字节传递。本机原始捕获还原暂停来源触发器并恢复设置，普通事件安装继续核验副作用。规划映像不是耐久用户库，不写OPFS、IndexedDB或主机文件。
+`WasmReplicaRuntime` 使用锁定的官方SQLite WASM 3.54.1，提供内存规划连接、两个独立Session、变化迭代、原始捕获还原、差量及序列化。输入映像必须为UTF-8；官方构建省略UTF-16，遇到其他编码明确拒绝并保留原件。INTEGER用bigint，REAL用number（包括整数外观的REAL），文本保留NUL，二进制以准确字节传递。本机原始捕获还原暂停来源触发器并恢复设置，普通事件安装继续核验副作用。规划副本不是耐久用户库；可选私有文件后端写OPFS，用户唯一原件仍留原生库，不开放主机路径。
 
 `PluginReplicaProvider` 适配宿主注入的插件字节调用，保留资料库命名空间、容量、不可变回读确认、失效及关闭排空契约；插件会话与配置仍由两端宿主负责。
 
@@ -91,3 +91,5 @@
 跨包系统边界与启用门禁见 [复制架构](/docs/architecture/database-replication.md)。共享引擎及浏览器运行时可用不表示完整主库、普通移动自动宿主或真实平台矩阵已经验收。
 
 `publication-queue` 的 `isReplicaFieldPublished` 供类型宿主在已核验的同一事务快照中查询字段发布依据。它核对当前字段的全部事件贡献，区分已接收／封存、仍待发布和仅有初始基线的状态；不把缺少pending行当作本机已经发布的证明。宿主继续负责资源、意图和历史准备，通用提供方不判断业务拥有者。
+
+WASM可选私有文件规划使用`WasmReplicaRuntime.create({wasmUrl, planningDirectory})`与`openFile(chunks, {bytes, sha256})`。分片最多512KiB，完整校验后才返回同一`ReplicaDriver`；文件仅作隔离规划，原生库仍负责耐久提交。关闭所有driver后调用`closePlanningFiles()`释放所属私有目录；活动连接不能提前删除。普通移动快照接入仍有独立容量验收，端口不开放主机路径或更改协议。
