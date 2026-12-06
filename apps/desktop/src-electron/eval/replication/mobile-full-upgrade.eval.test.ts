@@ -8,8 +8,11 @@ import {
   appendFileSync,
   copyFileSync,
   createReadStream,
+  existsSync,
   mkdirSync,
+  readFileSync,
   readdirSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -45,6 +48,13 @@ async function sha256(path: string) {
   const hash = createHash("sha256");
   for await (const bytes of createReadStream(path)) hash.update(bytes);
   return hash.digest("hex");
+}
+
+function assertPlanningFilesReleased(file: string) {
+  for (const suffix of ["planning-snapshots", "planning-changes"]) {
+    const directory = file.replace(/\.db$/, "." + suffix);
+    if (existsSync(directory)) expect(readdirSync(directory)).toEqual([]);
+  }
 }
 
 const coldOnly = !!process.env.TAU_MOBILE_FULL_COLD_DB;
@@ -524,8 +534,7 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
       );
       expect(await native.request({ action: "snapshotInventory" })).toBe(0);
       expect(await native.request({ action: "bootstrapStreamInventory" })).toBe(0);
-      for (const suffix of ["planning-snapshots", "planning-changes"])
-        expect(readdirSync(file.replace(/\.db$/, "." + suffix))).toEqual([]);
+      assertPlanningFilesReleased(file);
       expect(
         commands.some(item => item.command === "snapshotOpen" && item.purpose === "upgrade")
       ).toBe(upgradeRequired);
@@ -574,4 +583,100 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
     }
   },
   validationBudget + 300000
+);
+
+it.runIf(!!process.env.TAU_MOBILE_FULL_COMPLETED_RUN)(
+  "完整冷恢复已完成时独立复核清理与剩余门禁，未创建的规划目录有效而残留文件仍拒绝",
+  async () => {
+    const root = resolve(process.env.TAU_MOBILE_FULL_COMPLETED_RUN ?? "");
+    const within = relative(resolve("../../output/replica-business"), root);
+    if (isAbsolute(within) || within.startsWith(".."))
+      throw new Error("completed verification requires isolated validation material");
+    const report = JSON.parse(readFileSync(join(root, "summary.json"), "utf8")) as {
+      passed: boolean;
+      fullNetwork: boolean;
+      coldOnly: boolean;
+      source: string;
+      sourceSha256: string;
+      sourceUnchanged: boolean;
+      ordinaryUpgradeRequired: boolean;
+      validationTimedOut?: boolean;
+      publishedFramesVerified: number;
+      upgrade: { puts: string[]; coldPuts: string[] };
+      commands: { command: string; purpose?: string; part?: string }[];
+    };
+    expect(report.fullNetwork && report.coldOnly && report.sourceUnchanged).toBe(true);
+    expect(report.validationTimedOut).not.toBe(true);
+    expect(report.ordinaryUpgradeRequired).toBe(false);
+    expect(report.upgrade.puts).toEqual([]);
+    expect(report.upgrade.coldPuts).toEqual([]);
+    expect(report.publishedFramesVerified).toBeGreaterThan(0);
+    expect(await sha256(report.source)).toBe(report.sourceSha256);
+    const contract = join(root, `cleanup-contract-${randomUUID()}.db`),
+      changes = contract.replace(/\.db$/, ".planning-changes");
+    assertPlanningFilesReleased(contract);
+    mkdirSync(changes);
+    try {
+      assertPlanningFilesReleased(contract);
+      writeFileSync(join(changes, "unfinished.bin"), Buffer.of(1));
+      expect(() => assertPlanningFilesReleased(contract)).toThrow();
+    } finally {
+      rmSync(changes, { recursive: true });
+    }
+    const file = join(root, "main.db"),
+      native = nativeResourcePort(root, join(root, "completed-verification-native.log"), {
+        test: "database::capture::tests::native_capture_ports",
+        environment: { TAU_NATIVE_CAPTURE_DB: file },
+        marker: "TAU_NATIVE_CAPTURE_REPLY:",
+      });
+    try {
+      expect(await native.request({ action: "snapshotInventory" })).toBe(0);
+      expect(await native.request({ action: "bootstrapStreamInventory" })).toBe(0);
+      assertPlanningFilesReleased(file);
+      expect(
+        report.commands.some(item => item.command === "snapshotOpen" && item.purpose === "upgrade")
+      ).toBe(false);
+      expect(
+        report.commands.some(item => item.command === "bootstrapStream" && item.part === "commit")
+      ).toBe(false);
+      expect(
+        report.commands.some(
+          item => item.command === "upgrade" && ["preview", "commit"].includes(item.part ?? "")
+        )
+      ).toBe(false);
+      expect(report.commands.some(item => item.command === "snapshot")).toBe(false);
+    } finally {
+      await native.close();
+    }
+    const db = new Database(file, { readonly: true, fileMustExist: true });
+    try {
+      expect(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);
+      expect(db.prepare("SELECT materialized FROM replica_state").pluck().get()).toEqual(
+        Buffer.from("replica-rows-v2")
+      );
+      expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+    } finally {
+      db.close();
+    }
+    writeFileSync(
+      join(root, "completed-run-verification.json"),
+      JSON.stringify(
+        {
+          passed: true,
+          originalHarnessPassed: report.passed,
+          originalSummaryRetained: true,
+          fullNetworkCompleted: true,
+          allPuts: 0,
+          temporaryArtifactsReleased: true,
+          absentEmptyAndRetainedArtifactContractVerified: true,
+          remainingColdAssertionsVerified: true,
+          dataIntegrityRequiresIndependentAudit: true,
+        },
+        null,
+        2
+      )
+    );
+  },
+  300000
 );

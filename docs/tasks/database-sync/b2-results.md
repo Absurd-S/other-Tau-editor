@@ -3753,3 +3753,13 @@ TAU_RECURRENCE_SEGMENT_PRESSURE=1复用既有日历压力夹具、完整155表�
 约5.1秒通过，桌面类型与文档检查通过；产物recurrence-segment-pressure/09f9a5ff-d615-4fdb-9f34-bfb168cd7cb9/independent-audit.json。独立只读审计匹配完整真实库profile，三端142条逻辑行／身份和74份原事件一致；逐项回放54次成功业务命令、4份原失败输入、24个规则分段及42次实例变更，按原子字段逻辑戳重放出的36份实例状态与三端SQL一致。旧打卡、新打卡和失活状态均未串号，77个提供方对象SHA及三库文件SHA通过。日志stage3-recurrence-segment-*。
 
 该批补齐桌面完整规则的跨生效分段并发，未修改生产实现，不替代移动实际生产者、真实全库／日历呈现组合或手机压力。阶段3与容量长测继续，总门禁false。
+
+## 阶段3当前全库冷恢复的实物核验与清理契约
+
+6bcd067b-38e1-45fb-93fe-46ca3918b659沿9351380f已确认瘦身来源、原19份事件／来源索引及全部提供方对象执行当前生产构建冷恢复，不新增来源业务事务。Worker／真实Rust完成完整资源排空，全部PUT与coldPuts均为0；库630403072字节保持，冷恢复4691329.413209毫秒。250毫秒采样单进程峰值2337947648字节、聚合5317361664字节，包含Node／Chrome与工具链、聚合可能重复计算共享页；这不是手机内存或性能通过。
+
+原长测在收尾处因未创建main.planning-changes目录而抛ENOENT，summary.passed=false原样保留。没有发生changeset导出时不应要求预先创建空目录；清理契约现明确为目录不存在或为空均有效，仍拒绝任何残留文件。环境门控TAU_MOBILE_FULL_COMPLETED_RUN对同一已完成产物补验原生快照／流句柄为0、规划材料已释放、没有旧整份映像或升级旁路、完整性／外键和零PUT等剩余断言；同时实际验证目录缺省、空目录及残留文件拒绝，约3秒通过，不重复78分钟业务链路。completed-run-verification.json单独记录通过及originalHarnessPassed=false，不改写原长测结果；桌面类型与文档检查通过。
+
+独立只读审计independent-network-audit.json保留passed=false、independentDataIntegrityPassed=true与completedNetworkWithFixtureFailure=true：102张事实表633723行的SQLite类型和原值、632372份原基线、633286份身份及19份原事件／索引逐项保全；19份来源事件与提供方原信封逐字节一致。4776个远端对象SHA全部通过，1266页632372行旧基线无PUT，3486份应传原资源分片18975488字节通过；23份声明缺件和1份明确排除仍按原规则保留。目标SHA为813f2e7614f3383985f1bbf95d1d866d4fe7cda2e18ad7a464e420888e21d052，原来源SHA未变。日志stage3-current-full-cold-{verification,audit}.log。
+
+本轮完成当前构建的全库来源冷恢复实物核验；独立审计与补验共同作为后续新接收端输入依据，不把原长测写成绿灯，也不据此关闭新端、实际手机、全部业务历史或平台缺口。阶段3唯一进行中，总门禁false。
