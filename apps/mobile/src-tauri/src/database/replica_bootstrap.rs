@@ -67,7 +67,10 @@ pub(crate) enum BootstrapObservation {
     Snapshot { stamp: String, image: String },
 }
 
-fn uninitialized(db: &Connection, configuration: &CaptureConfiguration) -> Result<bool, String> {
+pub(crate) fn uninitialized(
+    db: &Connection,
+    configuration: &CaptureConfiguration,
+) -> Result<bool, String> {
     let existing: bool = db
         .query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {
             row.get(0)

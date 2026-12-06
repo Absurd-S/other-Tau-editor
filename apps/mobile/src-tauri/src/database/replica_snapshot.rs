@@ -1,0 +1,718 @@
+use super::{capture_exchange::CaptureScope, replica_commit};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rusqlite::{ffi, Connection, OpenFlags};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use tauri::{AppHandle, Manager, WebviewWindow};
+
+const PART_BYTES: usize = 512 * 1024;
+const FAILURE: &str = "REPLICA_SNAPSHOT_FAILED: 规划快照不可用，原资料与队列保留";
+
+struct SnapshotFile {
+    path: PathBuf,
+    file: Option<File>,
+    stamp: String,
+    bytes: u64,
+    sha256: String,
+}
+impl Drop for SnapshotFile {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+impl SnapshotFile {
+    fn freeze(db: &Connection, directory: &Path) -> Result<Self, String> {
+        if db.is_autocommit() {
+            return Err("REPLICA_SNAPSHOT_INVALID: 快照要求一致性读取事务".into());
+        }
+        db.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(|_| FAILURE)?;
+        let stamp = replica_commit::token(db)?;
+        fs::create_dir_all(directory).map_err(|_| FAILURE)?;
+        let path = directory.join(format!("frozen-{}.db", uuid::Uuid::new_v4()));
+        drop(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|_| FAILURE)?,
+        );
+        let mut snapshot = Self {
+            path,
+            file: None,
+            stamp,
+            bytes: 0,
+            sha256: String::new(),
+        };
+        {
+            let destination =
+                Connection::open_with_flags(&snapshot.path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .map_err(|_| FAILURE)?;
+            destination
+                .execute_batch("PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF")
+                .map_err(|_| FAILURE)?;
+            // 来源读事务固定同一版本；只复制私有文件，不序列化完整映像。
+            let backup = unsafe {
+                ffi::sqlite3_backup_init(
+                    destination.handle(),
+                    c"main".as_ptr(),
+                    db.handle(),
+                    c"main".as_ptr(),
+                )
+            };
+            if backup.is_null() {
+                return Err(FAILURE.into());
+            }
+            let status = loop {
+                let status = unsafe { ffi::sqlite3_backup_step(backup, 128) };
+                if status != ffi::SQLITE_OK {
+                    break status;
+                }
+            };
+            let finish = unsafe { ffi::sqlite3_backup_finish(backup) };
+            if status != ffi::SQLITE_DONE || finish != ffi::SQLITE_OK {
+                return Err(FAILURE.into());
+            }
+        }
+        if replica_commit::token(db)? != snapshot.stamp {
+            return Err(FAILURE.into());
+        }
+        let file = File::open(&snapshot.path).map_err(|_| FAILURE)?;
+        snapshot.bytes = file.metadata().map_err(|_| FAILURE)?.len();
+        if snapshot.bytes < 512
+            || snapshot.bytes % 512 != 0
+            || snapshot.bytes > 9_007_199_254_740_991
+        {
+            return Err(FAILURE.into());
+        }
+        snapshot.file = Some(file);
+        Ok(snapshot)
+    }
+    fn seal(&mut self) -> Result<(), String> {
+        let file = self.file.as_mut().ok_or(FAILURE)?;
+        file.seek(SeekFrom::Start(0)).map_err(|_| FAILURE)?;
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0; PART_BYTES];
+        loop {
+            let length = file.read(&mut buffer).map_err(|_| FAILURE)?;
+            if length == 0 {
+                break;
+            }
+            hash.update(&buffer[..length]);
+        }
+        self.sha256 = format!("{:x}", hash.finalize());
+        Ok(())
+    }
+    fn read(&mut self, offset: u64, length: usize) -> Result<Vec<u8>, String> {
+        if length == 0 || length > PART_BYTES || offset > self.bytes {
+            return Err("REPLICA_SNAPSHOT_INVALID: 快照读取超过范围".into());
+        }
+        let count = (self.bytes - offset).min(length as u64) as usize;
+        let file = self.file.as_mut().ok_or(FAILURE)?;
+        file.seek(SeekFrom::Start(offset)).map_err(|_| FAILURE)?;
+        let mut bytes = vec![0; count];
+        file.read_exact(&mut bytes).map_err(|_| FAILURE)?;
+        Ok(bytes)
+    }
+}
+
+struct OwnedSnapshot {
+    scope: CaptureScope,
+    snapshot: Arc<Mutex<SnapshotFile>>,
+}
+#[derive(Default)]
+struct Snapshots {
+    files: BTreeMap<String, OwnedSnapshot>,
+    roots: HashSet<PathBuf>,
+}
+static SNAPSHOTS: OnceLock<Mutex<Snapshots>> = OnceLock::new();
+fn snapshots() -> Result<std::sync::MutexGuard<'static, Snapshots>, String> {
+    SNAPSHOTS
+        .get_or_init(|| Mutex::new(Snapshots::default()))
+        .lock()
+        .map_err(|_| FAILURE.into())
+}
+fn owns(left: &CaptureScope, right: &CaptureScope) -> bool {
+    left.database == right.database && left.configuration == right.configuration
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SnapshotPurpose {
+    Bootstrap,
+    Capture,
+    Receive,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRequest {
+    scope: CaptureScope,
+    purpose: SnapshotPurpose,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadRequest {
+    scope: CaptureScope,
+    id: String,
+    offset: u64,
+    length: usize,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseRequest {
+    scope: CaptureScope,
+    id: Option<String>,
+}
+
+fn validate_generation(db: &Connection, scope: &CaptureScope) -> Result<(), String> {
+    let generation: String = db
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='local_generation'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| FAILURE)?;
+    if generation != scope.configuration.generation {
+        return Err("DATABASE_REPLACED: 规划资料库已切换".into());
+    }
+    Ok(())
+}
+fn read(db: &Connection, input: &ReadRequest) -> Result<Value, String> {
+    validate_generation(db, &input.scope)?;
+    let file = {
+        let state = snapshots()?;
+        let owned = state.files.get(&input.id).ok_or(FAILURE)?;
+        if !owns(&owned.scope, &input.scope) {
+            return Err("REPLICA_SNAPSHOT_INVALID: 快照来源不符".into());
+        }
+        Arc::clone(&owned.snapshot)
+    };
+    let mut snapshot = file.lock().map_err(|_| FAILURE)?;
+    if snapshot.sha256.len() != 64 {
+        return Err("REPLICA_SNAPSHOT_NOT_READY: 快照摘要尚未完成".into());
+    }
+    let bytes = snapshot.read(input.offset, input.length)?;
+    Ok(json!({"offset":input.offset,"bytes":STANDARD.encode(bytes)}))
+}
+
+fn release(input: &ReleaseRequest) -> Result<(), String> {
+    let mut state = snapshots()?;
+    if let Some(id) = &input.id {
+        if state
+            .files
+            .get(id)
+            .is_some_and(|owned| !owns(&owned.scope, &input.scope))
+        {
+            return Err("REPLICA_SNAPSHOT_INVALID: 快照来源不符".into());
+        }
+        state.files.remove(id);
+    } else {
+        state
+            .files
+            .retain(|_, owned| !owns(&owned.scope, &input.scope));
+    }
+    Ok(())
+}
+fn open(db: &Connection, input: &OpenRequest, directory: &Path) -> Result<Value, String> {
+    validate_generation(db, &input.scope)?;
+    let tx = db.unchecked_transaction().map_err(|_| FAILURE)?;
+    match input.purpose {
+        SnapshotPurpose::Bootstrap => {
+            if !super::replica_bootstrap::uninitialized(&tx, &input.scope.configuration)? {
+                return Ok(json!({"status":"ready"}));
+            }
+        }
+        SnapshotPurpose::Capture => {
+            super::capture::verify_configuration(&tx, &input.scope.configuration)?
+        }
+        SnapshotPurpose::Receive => super::replica_exchange::validate_state(&tx, &input.scope)?,
+    }
+    let mut state = snapshots()?;
+    if state.files.len() >= 2 {
+        return Err("REPLICA_SNAPSHOT_CAPACITY: 原规划快照尚未释放".into());
+    }
+    if !state.roots.contains(directory) {
+        fs::create_dir_all(directory).map_err(|_| FAILURE)?;
+        // 此专用缓存只存可重建快照；进程退出后不保留孤立的大文件。
+        for entry in fs::read_dir(directory).map_err(|_| FAILURE)? {
+            let entry = entry.map_err(|_| FAILURE)?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if entry.file_type().map_err(|_| FAILURE)?.is_file()
+                && name
+                    .strip_prefix("frozen-")
+                    .and_then(|name| name.strip_suffix(".db"))
+                    .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok())
+            {
+                fs::remove_file(entry.path()).map_err(|_| FAILURE)?;
+            }
+        }
+        state.roots.insert(directory.to_owned());
+    }
+    let snapshot = SnapshotFile::freeze(&tx, directory)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let result = json!({"status":"snapshot","id":id,"stamp":snapshot.stamp,"bytes":snapshot.bytes,"sha256":snapshot.sha256});
+    state.files.insert(
+        id,
+        OwnedSnapshot {
+            scope: input.scope.clone(),
+            snapshot: Arc::new(Mutex::new(snapshot)),
+        },
+    );
+    Ok(result)
+}
+fn seal(mut result: Value) -> Result<Value, String> {
+    if result["status"] == "ready" {
+        return Ok(result);
+    }
+    let id = result["id"].as_str().ok_or(FAILURE)?.to_owned();
+    let file = {
+        let state = snapshots()?;
+        Arc::clone(&state.files.get(&id).ok_or(FAILURE)?.snapshot)
+    };
+    let mut snapshot = file.lock().map_err(|_| FAILURE)?;
+    if let Err(error) = snapshot.seal() {
+        drop(snapshot);
+        snapshots()?.files.remove(&id);
+        return Err(error);
+    }
+    result["sha256"] = json!(snapshot.sha256);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn replica_snapshot_open(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: OpenRequest,
+) -> Result<Value, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let directory = app
+            .path()
+            .app_cache_dir()
+            .map_err(|_| FAILURE)?
+            .join("replica-planning");
+        let db = super::schema::open_active_replica_database(&app)?;
+        if db.database_name() != payload.scope.database {
+            return Err("DATABASE_REPLACED: 规划资料库已切换".into());
+        }
+        let result = open(&db, &payload, &directory)?;
+        drop(db);
+        seal(result)
+    })
+    .await
+    .map_err(|_| FAILURE.to_string())?
+}
+#[tauri::command]
+pub async fn replica_snapshot_read(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: ReadRequest,
+) -> Result<Value, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = super::schema::open_active_replica_database(&app)?;
+        if db.database_name() != payload.scope.database {
+            return Err("DATABASE_REPLACED: 规划资料库已切换".into());
+        }
+        read(&db, &payload)
+    })
+    .await
+    .map_err(|_| FAILURE.to_string())?
+}
+#[tauri::command]
+pub async fn replica_snapshot_release(
+    window: WebviewWindow,
+    payload: ReleaseRequest,
+) -> Result<(), String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    release(&payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fingerprints(db: &Connection) -> Vec<(String, u64, String)> {
+        use rusqlite::types::ValueRef;
+        let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+        let tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").unwrap().query_map([],|row|row.get::<_,String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        tables
+            .into_iter()
+            .map(|table| {
+                let mut columns = db
+                    .prepare(&format!("PRAGMA table_info({})", quoted(&table)))
+                    .unwrap()
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                let fields = columns
+                    .iter()
+                    .map(|(name, _)| quoted(name))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                columns.sort_by_key(|(_, position)| *position);
+                let keys = columns
+                    .iter()
+                    .filter(|(_, position)| *position > 0)
+                    .map(|(name, _)| quoted(name))
+                    .collect::<Vec<_>>();
+                let order = if keys.is_empty() {
+                    "rowid".to_owned()
+                } else {
+                    keys.join(",")
+                };
+                let mut query = db
+                    .prepare(&format!(
+                        "SELECT {fields} FROM {} ORDER BY {order}",
+                        quoted(&table)
+                    ))
+                    .unwrap();
+                let width = query.column_count();
+                let mut rows = query.query([]).unwrap();
+                let mut hash = Sha256::new();
+                let mut count = 0u64;
+                while let Some(row) = rows.next().unwrap() {
+                    count += 1;
+                    for column in 0..width {
+                        match row.get_ref(column).unwrap() {
+                            ValueRef::Null => hash.update([0]),
+                            ValueRef::Integer(value) => {
+                                hash.update([1]);
+                                hash.update(value.to_le_bytes());
+                            }
+                            ValueRef::Real(value) => {
+                                hash.update([2]);
+                                hash.update(value.to_bits().to_le_bytes());
+                            }
+                            ValueRef::Text(bytes) => {
+                                hash.update([3]);
+                                hash.update((bytes.len() as u64).to_le_bytes());
+                                hash.update(bytes);
+                            }
+                            ValueRef::Blob(bytes) => {
+                                hash.update([4]);
+                                hash.update((bytes.len() as u64).to_le_bytes());
+                                hash.update(bytes);
+                            }
+                        }
+                    }
+                }
+                (table, count, format!("{:x}", hash.finalize()))
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires TAU_REPLICA_SNAPSHOT_DB isolated real library"]
+    fn real_isolated_library_file_snapshot() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("output/replica-business")
+            .canonicalize()
+            .unwrap();
+        let input = PathBuf::from(
+            std::env::var("TAU_REPLICA_SNAPSHOT_DB").expect("isolated input required"),
+        )
+        .canonicalize()
+        .unwrap();
+        assert!(input.starts_with(&root));
+        let directory = root
+            .join("native-file-snapshot")
+            .join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&directory).unwrap();
+        let hash_file = |path: &Path| {
+            let mut file = File::open(path).unwrap();
+            let mut hash = Sha256::new();
+            let mut buffer = vec![0; PART_BYTES];
+            loop {
+                let size = file.read(&mut buffer).unwrap();
+                if size == 0 {
+                    break;
+                }
+                hash.update(&buffer[..size]);
+            }
+            format!("{:x}", hash.finalize())
+        };
+        let original = hash_file(&input);
+        let source = Connection::open_with_flags(&input, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let started = std::time::Instant::now();
+        let tx = source.unchecked_transaction().unwrap();
+        let mut snapshot = SnapshotFile::freeze(&tx, &directory.join("cache")).unwrap();
+        let freeze_ms = started.elapsed().as_secs_f64() * 1000.0;
+        drop(tx);
+        snapshot.seal().unwrap();
+        let copy =
+            Connection::open_with_flags(&snapshot.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let before = fingerprints(&source);
+        assert!(!before.is_empty());
+        assert_eq!(fingerprints(&copy), before);
+        assert_eq!(
+            copy.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert!(copy
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query([])
+            .unwrap()
+            .next()
+            .unwrap()
+            .is_none());
+        let mut offset = 0;
+        let mut hash = Sha256::new();
+        while offset < snapshot.bytes {
+            let bytes = snapshot.read(offset, PART_BYTES).unwrap();
+            offset += bytes.len() as u64;
+            hash.update(bytes);
+        }
+        assert_eq!(format!("{:x}", hash.finalize()), snapshot.sha256);
+        assert_eq!(hash_file(&input), original);
+        let path = snapshot.path.clone();
+        let bytes = snapshot.bytes;
+        drop(copy);
+        drop(snapshot);
+        drop(source);
+        assert!(!path.exists());
+        fs::write(directory.join("summary.json"),serde_json::to_vec_pretty(&json!({"bytes":bytes,"sourceHash":original,"freezeMs":freeze_ms,"totalMs":started.elapsed().as_secs_f64()*1000.0,"tables":before.len(),"rows":before.iter().map(|(_,count,_)|count).sum::<u64>(),"typedSqlAndRealBitsEqual":true,"fullFileHashEqual":true,"sourceUnchanged":true,"closedFileRemoved":true,"scope":"native file snapshot only; mobile worker and full bootstrap integration pending"})).unwrap()).unwrap();
+        eprintln!("[replica-native-file-snapshot] {}", directory.display());
+    }
+    #[test]
+    fn frozen_wal_file_preserves_original_types_after_new_source_writes_and_releases_on_drop() {
+        let directory = std::env::temp_dir().join(format!("tau-snapshot-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let source = Connection::open(directory.join("source.db")).unwrap();
+        source.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE facts(id INTEGER PRIMARY KEY,value TEXT,wide INTEGER,real REAL,bytes BLOB);INSERT INTO facts VALUES(1,CAST(x'610062FF' AS TEXT),9223372036854775807,1.25,x'00FF')").unwrap();
+        let tx = source.unchecked_transaction().unwrap();
+        let mut snapshot = SnapshotFile::freeze(&tx, &directory).unwrap();
+        let path = snapshot.path.clone();
+        let old_stamp = snapshot.stamp.clone();
+        drop(tx);
+        source
+            .execute("INSERT INTO facts(id,value) VALUES(2,'later')", [])
+            .unwrap();
+        snapshot.seal().unwrap();
+        assert_ne!(replica_commit::token(&source).unwrap(), old_stamp);
+        let copy = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            copy.query_row("SELECT count(*) FROM facts", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            copy.query_row(
+                "SELECT hex(CAST(value AS BLOB)),wide,real,hex(bytes) FROM facts",
+                [],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, f64>(2)?,
+                    row.get::<_, String>(3)?
+                ))
+            )
+            .unwrap(),
+            ("610062FF".into(), i64::MAX, 1.25, "00FF".into())
+        );
+        let mut hash = Sha256::new();
+        let mut offset = 0;
+        while offset < snapshot.bytes {
+            let bytes = snapshot.read(offset, 1009).unwrap();
+            offset += bytes.len() as u64;
+            hash.update(bytes);
+        }
+        assert_eq!(format!("{:x}", hash.finalize()), snapshot.sha256);
+        assert!(snapshot.read(snapshot.bytes + 1, 1).is_err());
+        assert!(snapshot.read(0, PART_BYTES + 1).is_err());
+        assert!(snapshot.read(snapshot.bytes, 1).unwrap().is_empty());
+        drop(copy);
+        drop(snapshot);
+        assert!(!path.exists());
+        assert_eq!(
+            source
+                .query_row("SELECT count(*) FROM facts", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        drop(source);
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn scope_generation_and_pending_queue_are_preserved_until_owned_release() {
+        use super::super::capture::{self, CaptureConfiguration};
+        let directory =
+            std::env::temp_dir().join(format!("tau-snapshot-scope-{}", uuid::Uuid::new_v4()));
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        db.execute_batch("INSERT INTO library_identity VALUES(1,'source','baseline',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1);CREATE TABLE facts(id INTEGER PRIMARY KEY,value TEXT);INSERT INTO facts VALUES(1,'original')").unwrap();
+        let configuration = CaptureConfiguration {
+            source_id: "source".into(),
+            generation: "generation".into(),
+            epoch: "epoch".into(),
+            actor: "native".into(),
+            profile_hash: "a".repeat(64),
+            tables: vec!["facts".into()],
+        };
+        capture::configure(&mut db, &configuration).unwrap();
+        db.execute("INSERT INTO replica_state VALUES('main','source','epoch',?1,'native',0,0,0,x'CAFE',x'BEEF')",[configuration.profile_hash.clone()]).unwrap();
+        let scope = CaptureScope {
+            database: "library".into(),
+            configuration,
+        };
+        let before = replica_commit::token(&db).unwrap();
+        let first = open(
+            &db,
+            &OpenRequest {
+                scope: scope.clone(),
+                purpose: SnapshotPurpose::Receive,
+            },
+            &directory,
+        )
+        .unwrap();
+        assert_eq!(replica_commit::token(&db).unwrap(), before);
+        let first_id = first["id"].as_str().unwrap().to_owned();
+        let transaction = capture::transaction(&db).unwrap();
+        transaction
+            .execute("UPDATE facts SET value='pending'", [])
+            .unwrap();
+        transaction.commit().unwrap();
+        assert!(open(
+            &db,
+            &OpenRequest {
+                scope: scope.clone(),
+                purpose: SnapshotPurpose::Receive
+            },
+            &directory
+        )
+        .unwrap_err()
+        .contains("REPLICA_CAPTURE_PENDING"));
+        let second = open(
+            &db,
+            &OpenRequest {
+                scope: scope.clone(),
+                purpose: SnapshotPurpose::Capture,
+            },
+            &directory,
+        )
+        .unwrap();
+        let second = seal(second).unwrap();
+        let id = second["id"].as_str().unwrap().to_owned();
+        assert!(open(
+            &db,
+            &OpenRequest {
+                scope: scope.clone(),
+                purpose: SnapshotPurpose::Capture
+            },
+            &directory
+        )
+        .unwrap_err()
+        .contains("REPLICA_SNAPSHOT_CAPACITY"));
+        let mut wrong = scope.clone();
+        wrong.configuration.actor = "other".into();
+        assert!(read(
+            &db,
+            &ReadRequest {
+                scope: wrong.clone(),
+                id: id.clone(),
+                offset: 0,
+                length: 512
+            }
+        )
+        .is_err());
+        assert!(release(&ReleaseRequest {
+            scope: wrong,
+            id: Some(id.clone())
+        })
+        .is_err());
+        let mut digest = Sha256::new();
+        let mut offset = 0;
+        while offset < second["bytes"].as_u64().unwrap() {
+            let reply = read(
+                &db,
+                &ReadRequest {
+                    scope: scope.clone(),
+                    id: id.clone(),
+                    offset,
+                    length: PART_BYTES,
+                },
+            )
+            .unwrap();
+            let bytes = STANDARD.decode(reply["bytes"].as_str().unwrap()).unwrap();
+            offset += bytes.len() as u64;
+            digest.update(bytes);
+        }
+        assert_eq!(
+            format!("{:x}", digest.finalize()),
+            second["sha256"].as_str().unwrap()
+        );
+        assert!(
+            db.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+                > 0
+        );
+        db.execute(
+            "UPDATE schema_meta SET value='replacement' WHERE key='local_generation'",
+            [],
+        )
+        .unwrap();
+        assert!(read(
+            &db,
+            &ReadRequest {
+                scope: scope.clone(),
+                id: id.clone(),
+                offset: 0,
+                length: 512
+            }
+        )
+        .unwrap_err()
+        .contains("DATABASE_REPLACED"));
+        let paths = {
+            let state = snapshots().unwrap();
+            [&first_id, &id].map(|id| state.files[id].snapshot.lock().unwrap().path.clone())
+        };
+        release(&ReleaseRequest { scope, id: None }).unwrap();
+        assert!(paths.iter().all(|path| !path.exists()));
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn missing_read_transaction_and_unwritable_destination_never_change_source() {
+        let source = Connection::open_in_memory().unwrap();
+        source
+            .execute_batch("CREATE TABLE facts(id INTEGER PRIMARY KEY);INSERT INTO facts VALUES(7)")
+            .unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("tau-snapshot-failure-{}", uuid::Uuid::new_v4()));
+        assert!(SnapshotFile::freeze(&source, &directory).is_err());
+        assert!(!directory.exists());
+        fs::write(&directory, b"keep").unwrap();
+        let tx = source.unchecked_transaction().unwrap();
+        assert!(SnapshotFile::freeze(&tx, &directory).is_err());
+        assert_eq!(
+            tx.query_row("SELECT id FROM facts", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+        assert_eq!(fs::read(&directory).unwrap(), b"keep");
+        drop(tx);
+        fs::remove_file(directory).unwrap();
+    }
+}
