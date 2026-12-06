@@ -3,6 +3,7 @@ import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage"
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaStore as SharedReplicaStore } from "@tau/database-replication/store";
 import { mobileReplicaCodecs } from "../../../../mobile/src/services/replica-codecs";
+import { mobileContentReplicaProjection } from "../../../../mobile/src/services/replica-content-projection";
 import { cleanup } from "./whiteboard-host-fixture";
 import { afterEach, expect, it } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -10,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import type { ReplicaStore } from "@tau/database-replication/store";
 import schema from "@tau/db-schema/schema/main.sql?raw";
+import replicaSchema from "@tau/db-schema/schema/main-replica.sql?raw";
 import { whiteboardReplicaProjection } from "@tau/database-replication/main/whiteboard-projection";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { NativeReplicaEndpoint } from "../../main/modules/database-replication/native-endpoint";
@@ -23,6 +25,7 @@ import {
   repository,
   create,
   update,
+  fullLibrary,
 } from "./whiteboard-host-fixture";
 afterEach(closeWhiteboardHosts);
 it("原白板仓库的目录、稳定页身份和正文在接收端同事务投影，已有本机页编号保留", async () => {
@@ -90,6 +93,35 @@ it("原白板仓库的目录、稳定页身份和正文在接收端同事务投�
     expect(
       JSON.parse(peer.db.prepare("SELECT tags FROM white_boards").pluck().get() as string)
     ).toEqual(["desktop", "phone"]);
+  // 稀疏元信息变更不携带未变化的所属键，接收仍须重建派生正文与标题。
+  left.db
+    .prepare(
+      "UPDATE white_board_contents SET update_time=update_time+1 WHERE page_key=json_array(?,?)"
+    )
+    .run("document", f.page);
+  await exchange(left.store, right.store, true);
+  for (const target of [left, right]) {
+    const raw = target.db
+      .prepare(
+        "SELECT c.data FROM whiteboard_document_pages p JOIN white_board_contents c ON c.id=p.content_id WHERE p.document_id=? AND p.page_id=?"
+      )
+      .pluck()
+      .get("document", f.page);
+    expect(typeof raw).toBe("string");
+    expect(JSON.parse(raw as string).children[0].body).toBe("真实白板手机");
+  }
+  left.db
+    .prepare("UPDATE white_boards SET update_time=update_time+1 WHERE document_id=?")
+    .run("document");
+  await exchange(left.store, right.store, true);
+  for (const target of [left, right]) {
+    expect(
+      target.db
+        .prepare("SELECT title FROM white_boards WHERE document_id=?")
+        .pluck()
+        .get("document")
+    ).toBe("并发标题");
+  }
   expect(left.store.logicalRows()).toEqual(right.store.logicalRows());
   expect(right.db.pragma("foreign_key_check")).toEqual([]);
 });
@@ -320,7 +352,43 @@ it.runIf(process.env.TAU_WHITEBOARD_REPLICA_STRESS === "1")(
       for (const frame of waiting.get(target.store) ?? []) await target.store.receive(frame);
       target.store.reconcile();
     }
+    const verifySqlProjection = (db: typeof seed.db) => {
+      for (let index = 0; index < fixtures.length; index++) {
+        const documentId = `board-${index}`;
+        expect(
+          db.prepare("SELECT title FROM white_boards WHERE document_id=?").pluck().get(documentId)
+        ).toBe("[0][1][2][3]");
+        const pages = db
+          .prepare(
+            "SELECT p.page_id,p.visible,p.page_index,c.data FROM whiteboard_document_pages p JOIN white_board_contents c ON c.id=p.content_id WHERE p.document_id=?"
+          )
+          .all(documentId) as {
+          page_id: string;
+          visible: number;
+          page_index: number;
+          data: string;
+        }[];
+        expect(pages.filter(page => page.visible === 1)).toHaveLength(1);
+        for (const page of pages) {
+          expect(typeof page.data).toBe("string");
+          const value = JSON.parse(page.data);
+          expect(value.documentId).toBe(documentId);
+          expect(value.pageId).toBe(page.page_id);
+          if (page.visible) {
+            expect(page.page_index).toBe(0);
+            expect(value.children).toHaveLength(1);
+            expect(value.children[0].body).toBe("真实白板<0><1><2><3>");
+            expect(value.children[0].geometry.x).toBe(index + 3);
+          } else {
+            expect(page.page_index).toBe(-1);
+            expect(value.children).toEqual([]);
+          }
+        }
+      }
+    };
+    verifySqlProjection(oracle.db);
     for (const [actor, target] of devices.entries()) {
+      verifySqlProjection(target.db);
       expect(target.store.logicalRows()).toEqual(oracle.store.logicalRows());
       expect(target.store.backlog()).toEqual({
         waiting: false,
@@ -359,11 +427,13 @@ it.runIf(process.env.TAU_WHITEBOARD_REPLICA_STRESS === "1")(
     devices[0].store.close();
     const reopened = await peer("actor-0", undefined, join(path, "peer-0.db"));
     expect(reopened.store.logicalRows()).toEqual(oracle.store.logicalRows());
+    verifySqlProjection(reopened.db);
     writeFileSync(
       join(path, "summary.json"),
       JSON.stringify(
         {
           status: "passed",
+          fullDeclarations: fullLibrary,
           boards: 8,
           sourceWrites: 96,
           sourceRollbacks: rollbacks,
@@ -372,6 +442,7 @@ it.runIf(process.env.TAU_WHITEBOARD_REPLICA_STRESS === "1")(
           duplicates,
           reopen: true,
           pageIdsPreserved: true,
+          initialPageBindings: oldIds,
           fullReplayOracle: true,
           fullObjectiveComplete: false,
         },
@@ -387,7 +458,7 @@ it("正式共同装配在移动WASM原位投影白板并保留双端独立编辑
   const left = await peer("desktop"),
     wasm = await WasmReplicaRuntime.create(),
     driver = wasm.open();
-  driver.db.exec(schema);
+  driver.db.exec(fullLibrary ? replicaSchema : schema);
   const right = await SharedReplicaStore.open(
     driver,
     { ...namespace, actor: "mobile" },
@@ -395,7 +466,7 @@ it("正式共同装配在移动WASM原位投影白板并保留双端独立编辑
     left.store.checkpoint(),
     undefined,
     mobileReplicaCodecs,
-    mainReplicaStoreOptions(left.declaration, {})
+    mainReplicaStoreOptions(left.declaration, { content: mobileContentReplicaProjection })
   );
   cleanup.push(() => right.close());
   right.reconcile();

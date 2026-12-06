@@ -8,6 +8,7 @@ import { prepareWhiteboardContract } from "@tau/db-schema/content-contracts";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { WhiteboardDocumentRepository } from "@tau/database-replication/main/whiteboard-repository";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { stateHash } from "../../main/modules/whiteboard-documents/journal";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
@@ -17,9 +18,12 @@ import { desktopReplicaCodecs } from "../../main/modules/database-replication/co
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
+import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
+import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
 import { namespace } from "./fixture";
 
 export const cleanup: (() => void)[] = [];
+export const fullLibrary = process.env.TAU_WHITEBOARD_FULL_LIBRARY === "1";
 export function closeWhiteboardHosts() {
   for (const dispose of cleanup.splice(0).reverse()) dispose();
 }
@@ -29,7 +33,9 @@ export function directory() {
   return path;
 }
 export const policies = (database: Database.Database) =>
-  whiteboardValidationPolicies(readReplicationCatalog(database));
+  fullLibrary
+    ? auditMainReplicationCatalog(readReplicationCatalog(database)).policies
+    : whiteboardValidationPolicies(readReplicationCatalog(database));
 export async function peer(
   actor: string,
   checkpoint?: ReplicaCheckpoint,
@@ -38,7 +44,10 @@ export async function peer(
   fullReplay = false
 ) {
   const database = new Database(path);
-  database.exec(schema);
+  if (fullLibrary) {
+    if (checkpoint) initializeReplicaMainSchema(database, `fixture-${actor}`);
+    else ensureMainSchema(database);
+  } else database.exec(schema);
   if (!checkpoint && !database.prepare("SELECT 1 FROM replica_state").get())
     ContentIdentityTable.establishBaseline(database);
   const declaration = policies(database),
@@ -52,8 +61,13 @@ export async function peer(
       {
         eventWindow: fullReplay ? false : undefined,
         projector(db, profile) {
-          const projection = mainReplicaStoreOptions(declaration, {}).projector!(db, profile);
+          const projection = (
+            fullLibrary
+              ? desktopMainReplicaStoreOptions(declaration)
+              : mainReplicaStoreOptions(declaration, {})
+          ).projector!(db, profile);
           return {
+            localInputs: projection.localInputs,
             tables: projection.tables,
             apply(changes) {
               const tables = projection.apply(changes);

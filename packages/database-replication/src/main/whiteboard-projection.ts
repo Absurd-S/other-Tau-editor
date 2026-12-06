@@ -22,8 +22,28 @@ export function whiteboardReplicaProjection(
   const repository = new WhiteboardDocumentRepository(db, ""),
     table = profile.tables.find(table => table.name === "whiteboard_documents");
   const documentIndex = table?.columns.findIndex(column => column.name === "document_id") ?? -1;
-  const pages = profile.tables.find(table => table.name === "white_board_contents"),
-    pageIndex = pages?.columns.findIndex(column => column.name === "page_key") ?? -1;
+  const pages = profile.tables.find(table => table.name === "white_board_contents");
+  const directories = profile.tables.find(table => table.name === "white_boards");
+  const owners = new Map(
+    [
+      { table: pages, column: "page_key", page: true },
+      { table: directories, column: "document_id", page: false },
+    ].flatMap(({ table, column, page }) =>
+      table
+        ? [
+            [
+              table.name,
+              {
+                index: table.columns.findIndex(item => item.name === column),
+                idIndex: table.columns.findIndex(item => item.name === "id"),
+                lookup: db.prepare(`SELECT ${column} FROM ${table.name} WHERE id=?`).pluck(),
+                page,
+              },
+            ] as const,
+          ]
+        : []
+    )
+  );
   const tables = [
     ...entities.tables,
     "whiteboard_documents",
@@ -47,9 +67,20 @@ export function whiteboardReplicaProjection(
           if (row.table === table?.name)
             for (const value of [row.oldValues[documentIndex], row.newValues[documentIndex]])
               if (typeof value === "string") ids.add(value);
-          if (row.table === pages?.name)
-            for (const value of [row.oldValues[pageIndex], row.newValues[pageIndex]])
+          const owner = owners.get(row.table);
+          if (owner) {
+            const values: unknown[] = [row.oldValues[owner.index], row.newValues[owner.index]];
+            if (values[0] === undefined && values[1] === undefined) {
+              const id = row.newValues[owner.idIndex] ?? row.oldValues[owner.idIndex];
+              if (typeof id === "number" || typeof id === "bigint")
+                values.push(owner.lookup.get(id));
+            }
+            for (const value of values)
               if (typeof value === "string") {
+                if (!owner.page) {
+                  ids.add(value);
+                  continue;
+                }
                 const key: unknown = JSON.parse(value);
                 if (
                   !Array.isArray(key) ||
@@ -59,6 +90,7 @@ export function whiteboardReplicaProjection(
                   throw new Error("白板页稳定槽位无效");
                 ids.add(key[0]);
               }
+          }
         }
       let changed = false;
       for (const id of ids) {

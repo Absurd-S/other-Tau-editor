@@ -268,9 +268,12 @@ export class WhiteboardDocumentRepository {
     const hash = stateHash(Y.encodeStateAsUpdate(model.doc));
     const missing = this.db
       .prepare(`SELECT 1 FROM white_board_contents c WHERE c.page_key IN(
-      SELECT json_array(?,key) FROM json_each(?)) AND (c.data IS NULL OR NOT EXISTS(SELECT 1 FROM whiteboard_document_pages p WHERE p.content_id=c.id)) LIMIT 1`)
+      SELECT json_array(?,value) FROM json_each(?)) AND (c.data IS NULL OR c.name IS NULL OR NOT EXISTS(SELECT 1 FROM whiteboard_document_pages p WHERE p.content_id=c.id)) LIMIT 1`)
       .get(documentId, JSON.stringify([...model.pages.keys()]));
-    if (row.revision_hash === hash && !missing) return false;
+    const missingDirectory =
+      row.board_id !== null &&
+      this.db.prepare("SELECT 1 FROM white_boards WHERE id=? AND title IS NULL").get(row.board_id);
+    if (row.revision_hash === hash && !missing && !missingDirectory) return false;
     let boardCreatedAt: number | null = null;
     if (row.board_id !== null) {
       const created = this.db
