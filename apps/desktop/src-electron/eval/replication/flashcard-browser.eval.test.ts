@@ -9,12 +9,16 @@ import { join, resolve } from "node:path";
 import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
 import schema from "@tau/db-schema/schema/main.sql?raw";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
+import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import FlashcardTable from "../../main/modules/tables/flashcard";
 import CardTable from "../../main/modules/tables/card";
 import type { FlashcardReviewPayload } from "@/types";
@@ -100,7 +104,13 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
         ],
       });
     })();
-    const policies = flashcardPolicies(db);
+    const fullProfile = process.env.TAU_STAGE3_BUSINESS_STRESS === "1";
+    const policies = fullProfile
+        ? auditMainReplicationCatalog(readReplicationCatalog(db)).policies
+        : flashcardPolicies(db),
+      storeOptions = fullProfile
+        ? mainReplicaStoreOptions(policies, { content: contentReplicaProjection })
+        : { projector: flashcardProjection };
     const baseline = await ReplicaStore.open(
       new ReplicaDriver({}, file),
       { source: "library", epoch: "flashcards", actor: "mobile" },
@@ -108,7 +118,7 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
       undefined,
       undefined,
       desktopReplicaCodecs,
-      { projector: flashcardProjection }
+      storeOptions
     );
     const checkpoint = baseline.checkpoint(),
       configuration = {
@@ -226,7 +236,8 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
       await db.backup(join(directory, "baseline.db"));
       const create = async (actor: string) => {
         const driver = new ReplicaDriver({}, join(directory, `${actor}.db`));
-        driver.db.exec(schema);
+        if (fullProfile) initializeReplicaMainSchema(driver.db, actor);
+        else driver.db.exec(schema);
         return ReplicaStore.open(
           driver,
           { source: "library", epoch: configuration.epoch, actor },
@@ -234,7 +245,7 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
           checkpoint,
           undefined,
           desktopReplicaCodecs,
-          { projector: flashcardProjection, eventWindow: actor === "full" ? false : undefined }
+          { ...storeOptions, eventWindow: actor === "full" ? false : undefined }
         );
       };
       desktop = await create("desktop");
@@ -531,6 +542,7 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
         configuration,
         diagnostics,
         productionBrowser: true,
+        fullDeclaredProfile: fullProfile,
         sourceFlashcardTablesInitiallyEmpty: true,
         sharedReviews: 25,
         localOnlyReviewNormalizedBeforePeerReceive: true,

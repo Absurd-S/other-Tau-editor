@@ -23,9 +23,15 @@ import {
 import { ReplicaStore } from "@tau/database-replication/store";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import {
+  mainReplicaCaptureTables,
+  mainReplicaStoreOptions,
+} from "@tau/database-replication/main/storage";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
-import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
+import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import PluginKvTable from "../../main/modules/tables/plugin-kv";
 import PluginRecordTable from "../../main/modules/tables/plugin-records";
 import PluginEntityTable from "../../main/modules/tables/plugin-entity";
@@ -69,6 +75,7 @@ const facts = (db: Database.Database) =>
 it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
   "插件持久值与内部记录按SDK整值契约双向同步，停用和回滚不传授权，旧编辑不复活删除记录",
   async () => {
+    const fullProfile = process.env.TAU_STAGE3_BUSINESS_STRESS === "1";
     const material = JSON.parse(
       readFileSync(
         resolve("../../output/replica-business/mobile-resource-input-latest.json"),
@@ -95,10 +102,13 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
     const catalog = readReplicationCatalog(db),
       audit = auditMainReplicationCatalog(catalog);
     expect(() => requireMainReplicationPolicies(catalog)).toThrow(MainReplicationNotReady);
-    const policies: Record<string, TablePolicy> = Object.fromEntries(
-      catalog.map(table => [table.name, { scope: "local" }])
-    );
-    for (const name of tables) policies[name] = declarations[name].policy;
+    const policies: Record<string, TablePolicy> = fullProfile
+      ? audit.policies
+      : Object.fromEntries(catalog.map(table => [table.name, { scope: "local" }]));
+    if (!fullProfile) for (const name of tables) policies[name] = declarations[name].policy;
+    const storeOptions = fullProfile
+      ? mainReplicaStoreOptions(policies, { content: contentReplicaProjection })
+      : {};
     const profile = await compileReplicationProfile(
       catalog,
       { ...policies, ...replicaMetadataPolicies },
@@ -110,7 +120,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
       epoch: "plugin-owned-data",
       actor: "native-plugin",
       profileHash: profile.hash,
-      tables,
+      tables: fullProfile ? mainReplicaCaptureTables(policies) : tables,
     };
     const scope = { database: "library", configuration };
     const openNative = () =>
@@ -187,7 +197,14 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
     };
     const own = async <T>(request: Record<string, unknown>, pluginId = plugin): Promise<T> => {
       calls++;
-      return port.request<T>({ action: "business", kind: "pluginOwn", pluginId, request });
+      return port.request<T>({
+        action: "business",
+        kind: "pluginOwn",
+        pluginId,
+        request: String(request.method).startsWith("record.")
+          ? { storage: { version: 1 }, ...request }
+          : request,
+      });
     };
     const read = (id: string) =>
       port.request<{ id: string; data: unknown; revision: string; updatedAt: number }>({
@@ -201,29 +218,39 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
       const baseline = await ReplicaStore.open(
         new ReplicaDriver({}, file),
         { source: "library", epoch: configuration.epoch, actor: configuration.actor },
-        policies
+        policies,
+        undefined,
+        undefined,
+        desktopReplicaCodecs,
+        storeOptions
       );
       const checkpoint = baseline.checkpoint();
       baseline.close();
       await db.backup(join(directory, "baseline.db"));
       const create = async (actor: string) => {
         const driver = new ReplicaDriver({}, join(directory, `${actor}.db`));
-        driver.db.exec(schema);
+        if (fullProfile) initializeReplicaMainSchema(driver.db, actor);
+        else driver.db.exec(schema);
         return ReplicaStore.open(
           driver,
           { source: "library", epoch: configuration.epoch, actor },
           policies,
           checkpoint,
           undefined,
-          undefined,
-          { eventWindow: actor === "full" ? false : undefined }
+          desktopReplicaCodecs,
+          { ...storeOptions, eventWindow: actor === "full" ? false : undefined }
         );
       };
       desktop = await create("desktop");
       full = await create("full");
       const store = desktop,
         managed = managedReplicaDatabase(store),
-        desktopScope = { databaseName: "desktop", pluginId: plugin, collection: "states" };
+        desktopScope = {
+          databaseName: "desktop",
+          pluginId: plugin,
+          collection: "states",
+          storage: { version: 1 },
+        };
       store.write(connection =>
         connection.exec("INSERT INTO plugin_ref_grants VALUES('capture-other','card','2',2,2)")
       );
@@ -511,6 +538,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
         configuration,
         readiness: { total: audit.total, classified: audit.classified, issues: audit.issues },
         productionBrowser: true,
+        fullDeclaredProfile: fullProfile,
         wholeValueRevisionPairsKept: true,
         grantsStayLocal: true,
         orphanAdoptionCreatesNoFactEvent: true,

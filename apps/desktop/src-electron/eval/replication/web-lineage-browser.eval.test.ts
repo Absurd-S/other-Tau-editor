@@ -9,10 +9,16 @@ import { join, resolve } from "node:path";
 import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
 import schema from "@tau/db-schema/schema/main.sql?raw";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
+import {
+  mainReplicaCaptureTables,
+  mainReplicaStoreOptions,
+} from "@tau/database-replication/main/storage";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
@@ -39,6 +45,7 @@ const logical = (db: Database.Database) =>
 it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
   "网页剪藏及弱谱系在真实副本双向重映射，同号创建和历史缺失目标不会串绑，失败与重开后收敛",
   async () => {
+    const fullProfile = process.env.TAU_STAGE3_BUSINESS_STRESS === "1";
     const material = JSON.parse(
       readFileSync(
         resolve("../../output/replica-business/mobile-resource-input-latest.json"),
@@ -65,7 +72,12 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
       | { id: number; content_id: number }
       | undefined;
     if (!card) throw new Error("actual source card absent");
-    const policies = webLineagePolicies(db);
+    const policies = fullProfile
+        ? auditMainReplicationCatalog(readReplicationCatalog(db)).policies
+        : webLineagePolicies(db),
+      storeOptions = fullProfile
+        ? mainReplicaStoreOptions(policies, { content: contentReplicaProjection })
+        : { projector: contentReplicaProjection };
     const baseline = await ReplicaStore.open(
       new ReplicaDriver({}, file),
       { source: "library", epoch: "web-lineage", actor: "mobile" },
@@ -73,7 +85,7 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
       undefined,
       undefined,
       desktopReplicaCodecs,
-      { projector: contentReplicaProjection }
+      storeOptions
     );
     const checkpoint = baseline.checkpoint(),
       configuration = {
@@ -82,15 +94,17 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
         epoch: "web-lineage",
         actor: "mobile",
         profileHash: baseline.profile.hash,
-        tables: [
-          ...new Set([
-            ...Object.entries(policies)
-              .filter(([, policy]) => policy.scope !== "local")
-              .map(([name]) => name),
-          ]),
-        ]
-          .filter(name => !name.startsWith("replica_"))
-          .sort(),
+        tables: fullProfile
+          ? mainReplicaCaptureTables(policies)
+          : [
+              ...new Set([
+                ...Object.entries(policies)
+                  .filter(([, policy]) => policy.scope !== "local")
+                  .map(([name]) => name),
+              ]),
+            ]
+              .filter(name => !name.startsWith("replica_"))
+              .sort(),
       };
     baseline.close();
     const savedState = db.prepare("SELECT * FROM replica_state").get() as Record<string, unknown>;
@@ -170,7 +184,8 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
       await db.backup(join(directory, "baseline.db"));
       const create = async (actor: string) => {
         const driver = new ReplicaDriver({}, join(directory, `${actor}.db`));
-        driver.db.exec(schema);
+        if (fullProfile) initializeReplicaMainSchema(driver.db, actor);
+        else driver.db.exec(schema);
         return ReplicaStore.open(
           driver,
           { source: "library", epoch: configuration.epoch, actor },
@@ -178,7 +193,7 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
           checkpoint,
           undefined,
           desktopReplicaCodecs,
-          { projector: contentReplicaProjection, eventWindow: actor === "full" ? false : undefined }
+          { ...storeOptions, eventWindow: actor === "full" ? false : undefined }
         );
       };
       desktop = await create("desktop");
@@ -453,6 +468,7 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
         configuration,
         diagnostics,
         productionBrowser: true,
+        fullDeclaredProfile: fullProfile,
         scopedLineageKinds: ["card", "article", "web-clip"],
         webClipReferencesMapped: true,
         weakMissingTargetsRemainDistinct: true,

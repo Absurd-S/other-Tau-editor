@@ -10,10 +10,13 @@ import { join, resolve } from "node:path";
 import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
 import schema from "@tau/db-schema/schema/main.sql?raw";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
@@ -88,7 +91,13 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
       .prepare("SELECT content_id,document_id FROM content_documents ORDER BY document_id LIMIT 2")
       .all() as { content_id: number; document_id: string }[];
     if (documents.length !== 2) throw new Error("two actual documents required");
-    const policies = learningPolicies(db);
+    const fullProfile = process.env.TAU_STAGE3_BUSINESS_STRESS === "1";
+    const policies = fullProfile
+        ? auditMainReplicationCatalog(readReplicationCatalog(db)).policies
+        : learningPolicies(db),
+      storeOptions = fullProfile
+        ? mainReplicaStoreOptions(policies, { content: contentReplicaProjection })
+        : { projector: contentReplicaProjection };
     const baseline = await ReplicaStore.open(
       new ReplicaDriver({}, file),
       { source: "library", epoch: "learning", actor: "mobile" },
@@ -96,7 +105,7 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
       undefined,
       undefined,
       desktopReplicaCodecs,
-      { projector: contentReplicaProjection }
+      storeOptions
     );
     const checkpoint = baseline.checkpoint(),
       configuration = {
@@ -201,7 +210,8 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
       await db.backup(join(directory, "baseline.db"));
       const create = async (actor: string) => {
         const driver = new ReplicaDriver({}, join(directory, `${actor}.db`));
-        driver.db.exec(schema);
+        if (fullProfile) initializeReplicaMainSchema(driver.db, actor);
+        else driver.db.exec(schema);
         return ReplicaStore.open(
           driver,
           { source: "library", epoch: configuration.epoch, actor },
@@ -209,7 +219,7 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
           checkpoint,
           undefined,
           desktopReplicaCodecs,
-          { projector: contentReplicaProjection, eventWindow: actor === "full" ? false : undefined }
+          { ...storeOptions, eventWindow: actor === "full" ? false : undefined }
         );
       };
       desktop = await create("desktop");
@@ -513,6 +523,7 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
         configuration,
         diagnostics,
         productionBrowser: true,
+        fullDeclaredProfile: fullProfile,
         sourceLearningTablesInitiallyEmpty: true,
         nativeDesktopAndFullReplayEqual: true,
         fullObjectiveComplete: false,

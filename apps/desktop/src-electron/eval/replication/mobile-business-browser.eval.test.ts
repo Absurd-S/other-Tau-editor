@@ -11,13 +11,17 @@ import { chromium } from "@playwright/test";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { compileReplicationProfile, replicaMetadataPolicies } from "@tau/db-schema/replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { calendarRecordProjection } from "@tau/database-replication/main/calendar-record-projection";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
-import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
+import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import {
   startLocalReplicaRelay,
   LoopbackReplicaProvider,
@@ -53,6 +57,7 @@ const visible = (db: Database.Database) =>
 it.runIf(process.env.TAU_MOBILE_BUSINESS_BROWSER === "1")(
   "真实资料副本在移动WASM工作线程和Rust主库原位接收任务与日程，业务并发及故障后与完整重放一致",
   async () => {
+    const fullProfile = process.env.TAU_STAGE3_BUSINESS_STRESS === "1";
     const material = JSON.parse(
       readFileSync(
         resolve("../../output/replica-business/mobile-resource-input-latest.json"),
@@ -94,7 +99,13 @@ it.runIf(process.env.TAU_MOBILE_BUSINESS_BROWSER === "1")(
       }));
     const originalRows = retained(db);
     const catalog = readReplicationCatalog(db),
-      policies = calendarRecordPolicies(db);
+      policies = fullProfile
+        ? auditMainReplicationCatalog(catalog).policies
+        : calendarRecordPolicies(db),
+      codecs = fullProfile ? desktopReplicaCodecs : standardReplicaCodecs,
+      storeOptions = fullProfile
+        ? mainReplicaStoreOptions(policies, { content: contentReplicaProjection })
+        : { projector: calendarRecordProjection };
     const profile = await compileReplicationProfile(
       catalog,
       { ...policies, ...replicaMetadataPolicies },
@@ -196,22 +207,24 @@ it.runIf(process.env.TAU_MOBILE_BUSINESS_BROWSER === "1")(
         policies,
         undefined,
         undefined,
-        standardReplicaCodecs
+        codecs,
+        storeOptions
       );
       const checkpoint = baseline.checkpoint();
       baseline.close();
       await db.backup(join(directory, "baseline.db"));
       const create = async (actor: string) => {
         const driver = new ReplicaDriver({}, join(directory, `${actor}.db`));
-        driver.db.exec(schema);
+        if (fullProfile) initializeReplicaMainSchema(driver.db, actor);
+        else driver.db.exec(schema);
         return ReplicaStore.open(
           driver,
           { source: "library", epoch: configuration.epoch, actor },
           policies,
           checkpoint,
           undefined,
-          standardReplicaCodecs,
-          { projector: calendarRecordProjection, eventWindow: actor === "full" ? false : undefined }
+          codecs,
+          { ...storeOptions, eventWindow: actor === "full" ? false : undefined }
         );
       };
       desktop = await create("desktop");
@@ -483,7 +496,8 @@ it.runIf(process.env.TAU_MOBILE_BUSINESS_BROWSER === "1")(
         originalBodiesAndHistoryKept: true,
         nativeDesktopAndFullReplayEqual: true,
         productionBrowser: true,
-        calendarAndTodoProfileOnly: true,
+        calendarAndTodoProfileOnly: !fullProfile,
+        fullDeclaredProfile: fullProfile,
         fullObjectiveComplete: false,
       };
       writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));
