@@ -628,7 +628,7 @@ it("跨版本HTTP同步沿原命名空间保留旧字节，补接旧收件与离
   expect(inventory()).toEqual(unchanged);
 });
 
-it("离线唯一约束冲突持续报告并保留输入，后续独立事务仍通过增量游标接收", async () => {
+it("离线唯一约束自动收敛并保留原包，后续独立事务继续同步且不进入错误状态", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tau-durable-conflict-"));
   directories.push(directory);
   const source = await peer(undefined, ":memory:", "first"),
@@ -658,17 +658,17 @@ it("离线唯一约束冲突持续报告并保留输入，后续独立事务仍�
       await provider.putImmutable(`${sync.dataRoot}events/${bytesHash(frame)}.bin`, frame);
   };
   await publish();
-  await expect(sync.start()).rejects.toThrow("冲突");
-  expect(sync.status).toMatchObject({ phase: "error", backlog: { conflict: true } });
+  await sync.start();
+  expect(sync.status).toMatchObject({ phase: "idle", backlog: { conflict: true } });
   expect(
     target.driver.db.prepare("SELECT title FROM folders ORDER BY title").pluck().all()
   ).toEqual(["同名目录", "独立目录"]);
-  await expect(sync.flush()).rejects.toThrow("冲突");
+  await sync.flush();
   await sync.stop();
-  await expect(sync.start()).rejects.toThrow("冲突");
+  await sync.start();
   source.write(db => db.exec("INSERT INTO notes(title,body)VALUES('后续独立笔记','正文')"));
   await publish();
-  await expect(sync.flush()).rejects.toThrow("冲突");
+  await sync.flush();
   expect(target.driver.db.prepare("SELECT title,body FROM notes").all()).toEqual([
     { title: "后续独立笔记", body: "正文" },
   ]);
@@ -676,6 +676,17 @@ it("离线唯一约束冲突持续报告并保留输入，后续独立事务仍�
     expect.arrayContaining(original)
   );
   expect(target.driver.db.pragma("foreign_key_check")).toEqual([]);
+  expect(sync.status).toMatchObject({ phase: "idle", backlog: { conflict: true } });
+  expect(
+    target
+      .diagnosticSummary()
+      .recent.some(
+        event =>
+          event.phase === "conflict" &&
+          event.table === "folders" &&
+          event.reason === "SQLITE_CONSTRAINT_UNIQUE"
+      )
+  ).toBe(true);
 });
 
 it("Rust 持久端重建规划器后仍报告坏包与缺片，补齐发布组只清除真实已解决的等待", async () => {

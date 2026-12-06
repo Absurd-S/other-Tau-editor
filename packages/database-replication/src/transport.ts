@@ -471,8 +471,6 @@ export class AutomaticReplicaSync {
     }
     if (this.#backlog.invalid || this.#backlog.incompatible)
       throw new Error("同步输入已保留但不能应用，请检查损坏数据或升级到兼容软件");
-    if (this.#backlog.conflict)
-      throw new Error("部分同步修改存在冲突，原输入已保留，独立数据继续同步");
     if (preparation?.failed.length)
       throw new Error(`部分数据等待准备，原修改已保留: ${preparation.failed[0]?.error}`);
     if (this.#resources?.failed.length)

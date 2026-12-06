@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { canonicalJson } from "@tau/db-schema/replication";
 import type { ReplicaStore } from "@tau/database-replication/store";
-import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
 import {
   startLocalReplicaRelay,
   LoopbackReplicaProvider,
@@ -123,10 +123,7 @@ it.runIf(process.env.TAU_UNIQUE_RELATIONS_STRESS === "1")(
           100
         );
         syncs.push(sync);
-        await sync.start().catch(error => {
-          expect(String(error)).toContain("冲突");
-          expect(sync.status).toMatchObject({ phase: "error", backlog: { conflict: true } });
-        });
+        await sync.start();
       }
       await vi.waitFor(
         () => {
@@ -139,19 +136,66 @@ it.runIf(process.env.TAU_UNIQUE_RELATIONS_STRESS === "1")(
         { timeout: 40000 }
       );
       for (const sync of syncs) {
-        await expect(sync.flush()).rejects.toThrow("冲突");
-        expect(sync.status).toMatchObject({ phase: "error", backlog: { conflict: true } });
+        await sync.flush();
+        expect(sync.status).toMatchObject({ phase: "idle", backlog: { conflict: true } });
       }
+      // 已隔离旧冲突不能使新的普通事务停在红色状态，也不能在冷重开时重发旧事实。
+      for (const [index, store] of [left, right, third].entries())
+        store.write(db => db.prepare("INSERT INTO opaque(wide)VALUES(?)").run(count * 2 + index));
+      await vi.waitFor(
+        () => {
+          for (const store of [left, right, third])
+            expect(store.driver.db.prepare("SELECT count(*) FROM opaque").pluck().get()).toBe(
+              BigInt(count * 2 + 3)
+            );
+        },
+        { timeout: 40000 }
+      );
+      for (const sync of syncs) {
+        await sync.flush();
+        expect(sync.status.phase).toBe("idle");
+      }
+      for (const store of [left, right, third])
+        for (const frame of store.frames()) await oracle.receive(frame);
+      oracle.reconcile();
+      await syncs[2].stop();
+      third.close();
+      third = await make("c", thirdFile);
+      let coldPuts = 0;
+      const coldProvider = new LoopbackReplicaProvider(relay.url, relay.token);
+      const cold = new AutomaticReplicaSync(
+        third,
+        {
+          get: coldProvider.get.bind(coldProvider),
+          list: coldProvider.list.bind(coldProvider),
+          changes: coldProvider.changes.bind(coldProvider),
+          putImmutable: async (name, bytes) => {
+            coldPuts++;
+            await coldProvider.putImmutable(name, bytes);
+          },
+        },
+        1,
+        60000
+      );
+      syncs.push(cold);
+      await cold.start();
+      await cold.flush();
+      expect(coldPuts).toBe(0);
+      expect(cold.status).toMatchObject({ phase: "idle", backlog: { conflict: true } });
+      reopens++;
       for (const store of [left, right, third, oracle]) {
         expect(store.driver.db.prepare("SELECT count(*) FROM notes").pluck().get()).toBe(
           BigInt(count)
         );
         expect(store.driver.db.prepare("SELECT count(*) FROM opaque").pluck().get()).toBe(
-          BigInt(count * 2)
+          BigInt(count * 2 + 3)
         );
         expect(store.outcomes().filter(outcome => outcome.status === "conflict")).toHaveLength(
           count
         );
+        expect(canonicalJson(store.logicalRows())).toBe(canonicalJson(oracle.logicalRows()));
+        const encodings = new Set(store.frames().map(frame => bytesHash(frame)));
+        for (const frame of frames) expect(encodings.has(bytesHash(frame))).toBe(true);
         expect(store.driver.db.pragma("integrity_check", { simple: true })).toBe("ok");
         expect(store.driver.db.pragma("foreign_key_check")).toEqual([]);
       }
@@ -162,7 +206,10 @@ it.runIf(process.env.TAU_UNIQUE_RELATIONS_STRESS === "1")(
             owners: count,
             sourceEvents: count * 4,
             conflictingClaims: count,
-            independentWrites: count * 2,
+            independentWrites: count * 2 + 3,
+            automaticAfterConflict: true,
+            coldReopenPuts: coldPuts,
+            originalInputsPreserved: true,
             heldFramesRecoveredByHttp: held.length,
             duplicates,
             applyThenThrowRollbacks: rollbacks,
