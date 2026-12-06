@@ -1,0 +1,351 @@
+import collections, json, re, sqlite3, struct, sys, time
+from pathlib import Path
+from local_rows import audit_local_rows
+
+def typed(v):
+    if v is None:
+        return ('null', None)
+    if isinstance(v, int):
+        return ('integer', v)
+    if isinstance(v, float):
+        return ('real', struct.pack('>d', v))
+    if isinstance(v, str):
+        return ('text', v.encode())
+    return ('blob', v)
+
+def key(raw):
+    if isinstance(raw, str) or not raw.startswith(b'\xa1\x01'):
+        values = json.loads(raw)
+        return tuple(((v['kind'], int(v['value']) if v['kind'] == 'integer' else bytes.fromhex(v['value']) if v['kind'] == 'blob' else v['value'].encode() if v['kind'] == 'text' else struct.pack('>d', v['value']) if v['kind'] == 'real' else None) for v in values))
+    p = 2
+
+    def byte():
+        nonlocal p
+        v = raw[p]
+        p += 1
+        return v
+
+    def uint():
+        v = 0
+        shift = 0
+        while True:
+            b = byte()
+            v += (b & 127) << shift
+            if b < 128:
+                return v
+            shift += 7
+
+    def data(n):
+        nonlocal p
+        r = raw[p:p + n]
+        assert len(r) == n
+        p += n
+        return r
+    result = []
+    for _ in range(uint()):
+        kind = byte()
+        if kind == 0:
+            v = ('null', None)
+        elif kind == 1:
+            wide = byte()
+            if wide == 1:
+                n = struct.unpack('>q', data(8))[0]
+            else:
+                assert wide == 0
+                b = byte()
+                sign = -1 if b & 64 else 1
+                n = b & 63
+                shift = 6
+                while b & 128:
+                    b = byte()
+                    n += (b & 127) << shift
+                    shift += 7
+                n *= sign
+            v = ('integer', n)
+        elif kind == 2:
+            v = ('real', data(8))
+        elif kind in (3, 4):
+            v = ('text' if kind == 3 else 'blob', data(uint()))
+        else:
+            raise ValueError('unknown key tag')
+        result.append(v)
+    assert p == len(raw)
+    return tuple(result)
+
+def native(v):
+    kind, value = v
+    return value.decode() if kind == 'text' else struct.unpack('>d', value)[0] if kind == 'real' else value
+
+def inspect(source, target, declarations_path):
+    dbs = [sqlite3.connect(Path(p).resolve().as_uri() + '?mode=ro', uri=True) for p in [source, target]]
+    for d in dbs:
+        d.execute('PRAGMA query_only=ON')
+        d.execute('BEGIN')
+    h = dbs[0].execute('SELECT profile_hash FROM replica_state').fetchone()[0]
+    profile = json.loads(dbs[0].execute('SELECT value FROM schema_meta WHERE key=?', ('replica:profile:' + h,)).fetchone()[0])
+    tables = {t['name']: t for t in profile['tables']}
+    maps = []
+    reverse = []
+    for d in dbs:
+        m = collections.defaultdict(dict)
+        r = collections.defaultdict(dict)
+        for table, g, b, raw in d.execute('SELECT table_name,global_key,birth,local_key FROM replica_identity'):
+            k = key(raw)
+            assert k not in m[table]
+            m[table][k] = (g, b)
+            r[table][g, b] = k
+        maps.append(m)
+        reverse.append(r)
+    quote = lambda v: '"' + v.replace('"', '""') + '"'
+    refmaps = {}
+
+    def reference(side, ref, values, row, idx):
+        if all((v[0] == 'null' for v in values)):
+            return ('empty', values)
+        for empty in ref.get('emptyValues', []):
+            if values == key(json.dumps(empty)):
+                return ('empty', values)
+        name = ref['table']
+        if ref.get('discriminator'):
+            variant = row[idx[ref['discriminator']]]
+            if variant not in ref['variants']:
+                assert ref.get('unknownVariant') == 'literal', ('unknown reference variant', ref['discriminator'])
+                return ('literal', values)
+            name = ref['variants'][variant]
+            if name is None:
+                return ('literal', values)
+        cols = ref['columns']
+        pk = tables[name]['primaryKey']
+        types = {c['name']: c['type'].upper() for c in tables[name]['columns']}
+        values = tuple((('integer', int(v[1])) if types[c] == 'INTEGER' and v[0] == 'text' and re.fullmatch(b'[+-]?\\d+', v[1]) else v for c, v in zip(cols, values)))
+        if cols == pk:
+            found = maps[side][name].get(values)
+        else:
+            cachekey = (side, name, tuple(cols))
+            if cachekey not in refmaps:
+                refmaps[cachekey] = {tuple((typed(v) for v in row[len(pk):])): maps[side][name].get(tuple((typed(v) for v in row[:len(pk)]))) for row in dbs[side].execute('SELECT ' + ','.join(map(quote, pk + cols)) + ' FROM ' + quote(name))}
+            found = refmaps[cachekey].get(values)
+        if found is None and ref.get('required') is False:
+            return ('unbound-weak', name, values)
+        assert found is not None, ('unmapped-reference', name, cols)
+        return ('reference', name, found)
+
+    def canonical(v):
+        return json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    declarations = json.loads(Path(declarations_path).read_text())
+    contracts = declarations['codecs']
+
+    def json_reference(side, definition, value, parent):
+        if value is None or value in definition.get('emptyValues', []):
+            return value
+        table = definition['targetTable']
+        kind = None
+        if definition.get('keyPrefix'):
+            kind, address = value.rsplit(':', 1)
+            table = definition['variants'][kind]
+            value = address
+        elif definition.get('variants'):
+            table = definition['variants'][parent[definition['discriminator']]]
+        if table is None:
+            return value
+        pk = tables[table]['primaryKey']
+        assert len(pk) == 1
+        sqltype = next((c['type'] for c in tables[table]['columns'] if c['name'] == pk[0]))
+        address = int(value) if sqltype.upper() == 'INTEGER' else value
+        found = maps[side][table].get((typed(address),))
+        if found is None:
+            assert definition.get('required') is False, ('unmapped-json-reference', table)
+            return {'$auditUnbound': table, 'value': value}
+        return {'$auditRef': [table, *found], 'format': 'key:' + kind if kind else 'string' if isinstance(value, str) else 'number'}
+
+    def visit(side, value, path, definition, parent=None):
+        if not path:
+            return json_reference(side, definition, value, parent)
+        if value is None:
+            return value
+        head, *tail = path
+        if head == '*':
+            if isinstance(value, list):
+                return [visit(side, x, tail, definition, value) for x in value]
+            assert isinstance(value, dict)
+            return {k: visit(side, x, tail, definition, value) for k, x in value.items()}
+        assert isinstance(value, (dict, list))
+        if isinstance(value, list):
+            return [visit(side, x, tail, definition, value) if str(i) == head else x for i, x in enumerate(value)]
+        return {k: visit(side, x, tail, definition, value) if k == head else x for k, x in value.items()}
+    projection_checks = collections.Counter()
+
+    def scalar(side, values, field, row, idx):
+        if not field.get('codec') and (not field.get('jsonReferences')):
+            return values
+        codec = field.get('codec')
+        if codec in ('whiteboard-page-value@1', 'whiteboard-directory-value@1'):
+            slot = 'page_key' if codec == 'whiteboard-page-value@1' else 'document_id'
+            if row[idx[slot]] is None:
+                return values
+            if codec == 'whiteboard-directory-value@1' and field['columns'] == ['snapshot']:
+                doc = dbs[side].execute('SELECT board_id FROM whiteboard_documents WHERE document_id=?', (row[idx[slot]],)).fetchone()
+                assert doc and doc[0] == row[idx['id']]
+                if side == 1:
+                    assert values == (('null', None),)
+                projection_checks['directorySnapshotsKeptLocal'] += 1
+                return ('canonical-whiteboard-cache', row[idx[slot]])
+            if codec == 'whiteboard-page-value@1' and field['columns'] == ['data']:
+                document = dbs[side].execute('SELECT d.document_id,d.revision,p.page_id FROM whiteboard_document_pages p JOIN whiteboard_documents d ON d.document_id=p.document_id WHERE p.content_id=?', (row[idx['id']],)).fetchall()
+                assert len(document) == 1
+                value = json.loads(native(values[0]))
+                did, revision, pid = document[0]
+                assert value['documentId'] == did and value['pageId'] == pid and (value['revision'] == revision), 'stale-whiteboard-projection'
+                projection_checks['currentCanonicalPageWitnesses'] += 1
+                value = {k: v for k, v in value.items() if k != 'revision'}
+                return ('canonical-whiteboard-page', canonical(value))
+        contract = contracts.get(field.get('codec'), {})
+        if field.get('codec') == 'data-table@2':
+            assert len(values) == 2
+            columns, rows = [json.loads(native(v)) for v in values]
+            assert isinstance(columns, list) and isinstance(rows, list)
+            for column in columns:
+                if column['type'] == 'relation':
+                    definition = {'path': ['config', 'targetTableId'], 'targetTable': 'data_tables', 'required': False}
+                    column.update(visit(side, column, definition['path'], definition))
+            normalized = []
+            for row in rows:
+                definition = {'path': ['detailContentId'], 'targetTable': 'contents', 'emptyValues': [0]}
+                row = visit(side, row, definition['path'], definition)
+                for column in columns:
+                    model = declarations['dataTableModels'][column['type']]
+                    cid = column['id']
+                    if cid not in row:
+                        continue
+                    cell = {'value': row[cid]}
+                    for path in model.get('contentRefPaths', []):
+                        definition = {'path': path, 'targetTable': 'contents', 'emptyValues': [0]}
+                        cell = visit(side, cell, path, definition)
+                    for definition in model.get('valueReferences', []):
+                        cell = visit(side, cell, definition['path'], definition)
+                    row = {**row, cid: cell['value']}
+                normalized.append(row)
+            return ('data-table', canonical(columns), canonical(normalized))
+        if contract.get('ownerDefinition'):
+            assert len(values) == 2
+            scope = native(values[0])
+            owner = json_reference(side, contract['ownerDefinition'], native(values[1]), {'scope': scope})
+            return ('owner', scope, canonical(owner))
+        reference_list = field.get('codec') in ('project-items@1', 'project-roots@1', 'whiteboard-directory-pages@1')
+        result = []
+        for column, (tag, data) in enumerate(values):
+            if tag == 'null' and field.get('codec') in ('set@1', 'project-items@1', 'project-roots@1'):
+                tag, data = ('text', b'[]')
+            if tag != 'text':
+                result.append((tag, data))
+                continue
+            try:
+                value = json.loads(data)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                result.append((tag, data))
+                continue
+            if field.get('codec') == 'knowledge-insights@1' and column == 0:
+                assert isinstance(value, dict)
+                dismissed = []
+                for item in value.get('dismissed', []):
+                    if isinstance(item, str):
+                        kind, under, tail = item.split('\x00', 2)
+                        item = {'kind': kind, 'under': under or None, 'contents': [] if kind in ('asked', 'gap', 'thin') else tail.split(','), 'text': tail if kind in ('asked', 'gap', 'thin') else ''}
+                    dismissed.append(item)
+                value = {**value, 'dismissed': dismissed}
+            for definition in field.get('jsonReferences', []):
+                value = visit(side, value, definition['path'], definition)
+            for group in contract.get('sqlReferences', []):
+                if group['column'] == column:
+                    for definition in group['definitions']:
+                        value = visit(side, value, definition['path'], definition)
+            if field.get('codec') == 'knowledge-insights@1' and column == 0:
+                for item in value['dismissed']:
+                    item['contents'] = sorted(item['contents'], key=canonical)
+                value['dismissed'] = sorted(value['dismissed'], key=canonical)
+            if reference_list:
+                assert len(field['codecReferences']) == 1 and isinstance(value, list)
+                definition = {'path': ['*'], **field['codecReferences'][0]}
+                value = visit(side, value, definition['path'], definition)
+            if field.get('codec') == 'set@1':
+                assert isinstance(value, list)
+                value = sorted(set((canonical(x) for x in value)))
+            result.append(('json', canonical(value)))
+        return tuple(result)
+    report = {}
+    differences = collections.Counter()
+    missing = collections.Counter()
+    checks = collections.Counter()
+    failures = collections.Counter()
+    unbound_rows = []
+    for name, t in tables.items():
+        context_columns = ['page_key' if f.get('codec') == 'whiteboard-page-value@1' else 'document_id' for f in t['fields'] if f.get('codec') in ('whiteboard-page-value@1', 'whiteboard-directory-value@1')]
+        cols = list(dict.fromkeys(t['primaryKey'] + [c for f in t['fields'] for c in f['columns']] + [f['reference']['discriminator'] for f in t['fields'] if f.get('reference', {}).get('discriminator')] + context_columns))
+        idx = {c: i for i, c in enumerate(cols)}
+        pk = t['primaryKey']
+        sql = 'SELECT ' + ','.join(map(quote, cols)) + ' FROM ' + quote(name)
+        find = sql + ' WHERE ' + ' AND '.join((quote(c) + ' IS ?' for c in pk))
+        count = 0
+        unbound = 0
+        for row in dbs[0].execute(sql):
+            local = tuple((typed(row[idx[c]]) for c in pk))
+            global_id = maps[0][name].get(local)
+            if global_id is None:
+                unbound += 1
+                unbound_rows.append((name, local))
+                continue
+            targetkey = reverse[1][name].get(global_id)
+            assert targetkey is not None, (name, 'missing binding')
+            other = dbs[1].execute(find, tuple((native(v) for v in targetkey))).fetchone()
+            if other is None:
+                missing[name] += 1
+                continue
+            count += 1
+            unordered = {c for pair in t.get('unorderedReferences', []) for c in pair}
+            normalized = {}
+            for f in t['fields']:
+                a = tuple((typed(row[idx[c]]) for c in f['columns']))
+                b = tuple((typed(other[idx[c]]) for c in f['columns']))
+                if f.get('reference'):
+                    try:
+                        a = reference(0, f['reference'], a, row, idx)
+                        b = reference(1, f['reference'], b, other, idx)
+                    except AssertionError as error:
+                        raise AssertionError((name, f['id'], str(error))) from error
+                    checks['references'] += 1
+                    if len(f['columns']) == 1:
+                        normalized[f['columns'][0]] = (a, b)
+                else:
+                    checks['fields'] += 1
+                    a = scalar(0, a, f, row, idx)
+                    b = scalar(1, b, f, other, idx)
+                if a != b:
+                    label = name + '.' + f['id'] + ':' + f.get('codec', 'raw')
+                    if not set(f['columns']) & unordered:
+                        differences[label] += 1
+                    if f.get('reference'):
+                        if f['reference'].get('required') is not False and (not set(f['columns']) & unordered):
+                            failures[label] += 1
+                    elif not f.get('codec') and (not f.get('jsonReferences')):
+                        failures[label] += 1
+            for pair in t.get('unorderedReferences', []):
+                a = sorted([normalized[c][0] for c in pair], key=repr)
+                b = sorted([normalized[c][1] for c in pair], key=repr)
+                if a != b:
+                    failures[name + '.unordered:' + str(pair)] += 1
+        report[name] = {'boundRows': count, 'unboundSourceRows': unbound}
+        target_count = dbs[1].execute('SELECT count(*) FROM ' + quote(name)).fetchone()[0]
+        assert target_count == count, (name, 'unaccounted target physical rows')
+    local_scope = audit_local_rows(dbs[0], tables, unbound_rows, typed, native)
+    for d in dbs:
+        d.rollback()
+        d.close()
+    return {'tables': report, 'differences': dict(differences), 'scalarOrRequiredReferenceFailures': dict(failures), 'missingPhysicalRows': dict(missing), 'checks': dict(checks), 'projectionWitnessChecks': dict(projection_checks), 'localReadOnlyOriginals': local_scope, 'codecAndWeakReferenceSemanticAuditPending': bool(differences)}
+if __name__ == '__main__':
+    started = time.monotonic()
+    report = inspect(*sys.argv[1:3], sys.argv[4])
+    report['seconds'] = time.monotonic() - started
+    Path(sys.argv[3]).write_text(json.dumps(report, indent=2) + '\n')
+    print(json.dumps({k: v for k, v in report.items() if k != 'tables'}))
+    if report['differences'] or report['scalarOrRequiredReferenceFailures'] or report['missingPhysicalRows']:
+        sys.exit(1)
