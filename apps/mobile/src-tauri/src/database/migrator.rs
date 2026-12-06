@@ -266,38 +266,67 @@ const PDF_META_COLUMNS: &[(&str, &str)] = &[
 const PDF_READING_STATUS_MIGRATION: &str = "migration:pdf-reading-status";
 
 pub(super) fn finish_main_schema_data_migrations(db: &Connection) -> Result<(), String> {
-    let pending = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key=?1)",
-            [PDF_READING_STATUS_MIGRATION],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if !pending {
+    let mut migrations = vec![(
+        PDF_READING_STATUS_MIGRATION.to_string(),
+        format!("{PDF_READING_STATUS_BACKFILL} WHERE reading_status='unread'"),
+    )];
+    for table in ["video_notes", "audio_note_sources"] {
+        for column in ["title", "watch_status"] {
+            if let Some(migration) = media_metadata_migration(table, column, true) {
+                migrations.push(migration);
+            }
+        }
+    }
+    let pending = |connection: &Connection, key: &str| -> Result<bool, String> {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key=?1)",
+                [key],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
+    };
+    let mut found = false;
+    for (key, _) in &migrations {
+        found |= pending(db, key)?;
+    }
+    if !found {
         return Ok(());
     }
     let tx = super::capture::transaction_with_behavior(db, TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    if !tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key=?1)",
-            [PDF_READING_STATUS_MIGRATION],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(());
+    for (key, sql) in migrations {
+        if !pending(&tx, &key)? {
+            continue;
+        }
+        tx.execute_batch(&sql).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM schema_meta WHERE key=?1", [key])
+            .map_err(|e| e.to_string())?;
     }
-    tx.execute_batch(&format!(
-        "{PDF_READING_STATUS_BACKFILL} WHERE reading_status='unread'"
-    ))
-    .map_err(|e| e.to_string())?;
-    tx.execute(
-        "DELETE FROM schema_meta WHERE key=?1",
-        [PDF_READING_STATUS_MIGRATION],
-    )
-    .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
+}
+
+fn media_metadata_migration(
+    table: &str,
+    column: &str,
+    has_project_item: bool,
+) -> Option<(String, String)> {
+    let (kind, owner, foreign) = match table {
+        "video_notes" => ("video-note", "video_note_item", "video_note_id"),
+        "audio_note_sources" => ("audio-note", "audio_note_entries", "source_id"),
+        _ => return None,
+    };
+    let sql = match column {
+        "title" => {
+            let from_project = if has_project_item {
+                format!("(SELECT NULLIF(TRIM(pi.title), '') FROM project_item pi WHERE pi.ref_id={table}.id AND (pi.ref_type='{kind}' OR pi.project_item_type='{kind}') ORDER BY pi.update_time DESC LIMIT 1),")
+            } else { String::new() };
+            format!("UPDATE {table} SET title=COALESCE({from_project} CASE WHEN json_valid(meta_info) THEN COALESCE(NULLIF(TRIM(json_extract(meta_info,'$.title')),''),NULLIF(TRIM(json_extract(meta_info,'$.fileName')),'')) END,'') WHERE title=''")
+        },
+        "watch_status" => format!("UPDATE {table} SET watch_status='watching' WHERE watch_status='unwatched' AND auto_complete_suppressed=0 AND EXISTS(SELECT 1 FROM {owner} n WHERE n.{foreign}={table}.id)"),
+        _ => return None,
+    };
+    Some((format!("migration:media:{table}:{column}"), sql))
 }
 
 /// 只在新加阅读状态列时执行一次：按打开记录与读到的页推断。
@@ -305,6 +334,55 @@ const PDF_READING_STATUS_BACKFILL: &str = "UPDATE pdfs SET reading_status = CASE
     WHEN last_open_time IS NULL THEN 'unread' \
     WHEN page_count > 1 AND last_page >= page_count THEN 'done' \
     ELSE 'reading' END";
+
+const VIDEO_NOTE_META_COLUMNS: &[(&str, &str)] = &[
+    ("speakers", "TEXT DEFAULT ''"),
+    ("title", "TEXT NOT NULL DEFAULT ''"),
+    ("tags", "TEXT NOT NULL DEFAULT '[]'"),
+    (
+        "watch_status",
+        "TEXT NOT NULL DEFAULT 'unwatched' CHECK(watch_status IN ('unwatched','watching','done','archived'))",
+    ),
+    (
+        "prev_watch_status",
+        "TEXT NOT NULL DEFAULT 'watching' CHECK(prev_watch_status IN ('unwatched','watching','done'))",
+    ),
+    (
+        "auto_complete_suppressed",
+        "INTEGER NOT NULL DEFAULT 0 CHECK(auto_complete_suppressed IN (0,1))",
+    ),
+    ("author", "TEXT NOT NULL DEFAULT ''"),
+    ("venue", "TEXT NOT NULL DEFAULT ''"),
+    ("memo", "TEXT NOT NULL DEFAULT ''"),
+    ("duration_ms", "INTEGER"),
+    ("last_position_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_open_time", "INTEGER"),
+    ("cover_path", "TEXT NOT NULL DEFAULT ''"),
+    ("content_hash", "TEXT NOT NULL DEFAULT ''"),
+];
+
+const AUDIO_NOTE_META_COLUMNS: &[(&str, &str)] = &[
+    ("title", "TEXT NOT NULL DEFAULT ''"),
+    ("tags", "TEXT NOT NULL DEFAULT '[]'"),
+    (
+        "watch_status",
+        "TEXT NOT NULL DEFAULT 'unwatched' CHECK(watch_status IN ('unwatched','watching','done','archived'))",
+    ),
+    (
+        "prev_watch_status",
+        "TEXT NOT NULL DEFAULT 'watching' CHECK(prev_watch_status IN ('unwatched','watching','done'))",
+    ),
+    (
+        "auto_complete_suppressed",
+        "INTEGER NOT NULL DEFAULT 0 CHECK(auto_complete_suppressed IN (0,1))",
+    ),
+    ("author", "TEXT NOT NULL DEFAULT ''"),
+    ("venue", "TEXT NOT NULL DEFAULT ''"),
+    ("memo", "TEXT NOT NULL DEFAULT ''"),
+    ("last_position_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_open_time", "INTEGER"),
+    ("content_hash", "TEXT NOT NULL DEFAULT ''"),
+];
 
 pub fn ensure_main_schema(conn: &Connection) -> Result<(), String> {
     prepare_main_schema(conn, None, false, |_| Ok(()), |_| Ok(()))
@@ -602,6 +680,7 @@ fn prepare_main_schema(
             tx.execute_batch("ALTER TABLE todo_note_link ADD COLUMN document_task_origin TEXT")
                 .map_err(|e| e.to_string())?;
         }
+        let mut data_migrations = Vec::new();
         for (table, additions) in [
             (
                 "plugin_create_receipts",
@@ -641,6 +720,8 @@ fn prepare_main_schema(
                     ("thumbnail_resource", "TEXT"),
                 ],
             ),
+            ("video_notes", VIDEO_NOTE_META_COLUMNS.to_vec()),
+            ("audio_note_sources", AUDIO_NOTE_META_COLUMNS.to_vec()),
             ("pdfs", PDF_META_COLUMNS.to_vec()),
         ] {
             let columns: Vec<String> = tx
@@ -671,9 +752,26 @@ fn prepare_main_schema(
                                     .map_err(|e| e.to_string())?;
                             }
                         }
+                        if let Some((key, sql)) = media_metadata_migration(table, name,
+                            tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_item')", [], |row|row.get::<_,bool>(0)).map_err(|e|e.to_string())?) {
+                            let owner = if table == "video_notes" { "video_note_item" } else { "audio_note_entries" };
+                            let has_owner = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)", [owner], |row|row.get::<_,bool>(0)).map_err(|e|e.to_string())?;
+                            if name != "watch_status" || has_owner {
+                                let active = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_state')", [], |row|row.get::<_,bool>(0)).map_err(|e|e.to_string())?
+                                    && tx.query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row|row.get::<_,bool>(0)).map_err(|e|e.to_string())?;
+                                if active {
+                                    tx.execute("INSERT INTO schema_meta(key,value,updated_at)VALUES(?1,'pending',?2) ON CONFLICT(key) DO NOTHING", params![key,now_millis()]).map_err(|e|e.to_string())?;
+                                } else {
+                                    data_migrations.push(sql);
+                                }
+                            }
+                        }
                     }
                 }
             }
+        }
+        for sql in data_migrations {
+            tx.execute_batch(&sql).map_err(|e| e.to_string())?;
         }
         for (table, additions) in [
             (
@@ -689,7 +787,6 @@ fn prepare_main_schema(
                 "pomodoro_sessions",
                 vec![("cycle_id", "INTEGER"), ("cycle_round", "INTEGER")],
             ),
-            ("video_notes", vec![("speakers", "TEXT DEFAULT ''")]),
         ] {
             let columns: Vec<String> = tx
                 .prepare(&format!("PRAGMA table_info({table})"))

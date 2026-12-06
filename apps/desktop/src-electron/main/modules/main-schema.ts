@@ -43,14 +43,111 @@ const PDF_READING_STATUS_BACKFILL = `UPDATE pdfs SET reading_status = CASE
 const PDF_READING_STATUS_MIGRATION = "migration:pdf-reading-status";
 
 export function finishMainSchemaDataMigrations(db: Database.Database): void {
-  if (!db.prepare("SELECT 1 FROM schema_meta WHERE key=?").get(PDF_READING_STATUS_MIGRATION))
-    return;
+  const migrations = [
+    {
+      key: PDF_READING_STATUS_MIGRATION,
+      sql: PDF_READING_STATUS_BACKFILL + " WHERE reading_status='unread'",
+    },
+    ...["video_notes", "audio_note_sources"].flatMap(table =>
+      ["title", "watch_status"].flatMap(column => {
+        const migration = mediaMetadataMigration(table, column, true);
+        return migration ? [migration] : [];
+      })
+    ),
+  ];
+  const pending = db.prepare("SELECT 1 FROM schema_meta WHERE key=?");
+  if (!migrations.some(migration => pending.get(migration.key))) return;
   db.transaction(() => {
-    if (!db.prepare("SELECT 1 FROM schema_meta WHERE key=?").get(PDF_READING_STATUS_MIGRATION))
-      return;
-    db.exec(PDF_READING_STATUS_BACKFILL + " WHERE reading_status='unread'");
-    db.prepare("DELETE FROM schema_meta WHERE key=?").run(PDF_READING_STATUS_MIGRATION);
+    for (const migration of migrations) {
+      if (!pending.get(migration.key)) continue;
+      db.exec(migration.sql);
+      db.prepare("DELETE FROM schema_meta WHERE key=?").run(migration.key);
+    }
   }).immediate();
+}
+
+const VIDEO_NOTE_META_COLUMNS = [
+  ["speakers", "TEXT DEFAULT ''"],
+  ["title", "TEXT NOT NULL DEFAULT ''"],
+  ["tags", "TEXT NOT NULL DEFAULT '[]'"],
+  [
+    "watch_status",
+    "TEXT NOT NULL DEFAULT 'unwatched' CHECK(watch_status IN ('unwatched','watching','done','archived'))",
+  ],
+  [
+    "prev_watch_status",
+    "TEXT NOT NULL DEFAULT 'watching' CHECK(prev_watch_status IN ('unwatched','watching','done'))",
+  ],
+  [
+    "auto_complete_suppressed",
+    "INTEGER NOT NULL DEFAULT 0 CHECK(auto_complete_suppressed IN (0,1))",
+  ],
+  ["author", "TEXT NOT NULL DEFAULT ''"],
+  ["venue", "TEXT NOT NULL DEFAULT ''"],
+  ["memo", "TEXT NOT NULL DEFAULT ''"],
+  ["duration_ms", "INTEGER"],
+  ["last_position_ms", "INTEGER NOT NULL DEFAULT 0"],
+  ["last_open_time", "INTEGER"],
+  ["cover_path", "TEXT NOT NULL DEFAULT ''"],
+  ["content_hash", "TEXT NOT NULL DEFAULT ''"],
+] as const;
+
+const AUDIO_NOTE_META_COLUMNS = [
+  ["title", "TEXT NOT NULL DEFAULT ''"],
+  ["tags", "TEXT NOT NULL DEFAULT '[]'"],
+  [
+    "watch_status",
+    "TEXT NOT NULL DEFAULT 'unwatched' CHECK(watch_status IN ('unwatched','watching','done','archived'))",
+  ],
+  [
+    "prev_watch_status",
+    "TEXT NOT NULL DEFAULT 'watching' CHECK(prev_watch_status IN ('unwatched','watching','done'))",
+  ],
+  [
+    "auto_complete_suppressed",
+    "INTEGER NOT NULL DEFAULT 0 CHECK(auto_complete_suppressed IN (0,1))",
+  ],
+  ["author", "TEXT NOT NULL DEFAULT ''"],
+  ["venue", "TEXT NOT NULL DEFAULT ''"],
+  ["memo", "TEXT NOT NULL DEFAULT ''"],
+  ["last_position_ms", "INTEGER NOT NULL DEFAULT 0"],
+  ["last_open_time", "INTEGER"],
+  ["content_hash", "TEXT NOT NULL DEFAULT ''"],
+] as const;
+
+const mediaTitleBackfillSql = (
+  table: "video_notes" | "audio_note_sources",
+  refType: "video-note" | "audio-note",
+  hasProjectItem: boolean
+) => {
+  const fromProject = hasProjectItem
+    ? `(SELECT NULLIF(TRIM(pi.title), '') FROM project_item pi WHERE pi.ref_id = ${table}.id AND (pi.ref_type = '${refType}' OR pi.project_item_type = '${refType}') ORDER BY pi.update_time DESC LIMIT 1),`
+    : "";
+  return `UPDATE ${table} SET title = COALESCE(
+    ${fromProject}
+    CASE WHEN json_valid(meta_info) THEN COALESCE(
+      NULLIF(TRIM(json_extract(meta_info, '$.title')), ''),
+      NULLIF(TRIM(json_extract(meta_info, '$.fileName')), '')
+    ) END,
+    ''
+  ) WHERE title = ''`;
+};
+
+function mediaMetadataMigration(table: string, column: string, hasProjectItem: boolean) {
+  if (table !== "video_notes" && table !== "audio_note_sources") return;
+  const owner = table === "video_notes" ? "video_note_item" : "audio_note_entries";
+  const foreign = table === "video_notes" ? "video_note_id" : "source_id";
+  const sql =
+    column === "title"
+      ? mediaTitleBackfillSql(
+          table,
+          table === "video_notes" ? "video-note" : "audio-note",
+          hasProjectItem
+        )
+      : column === "watch_status"
+        ? `UPDATE ${table} SET watch_status='watching' WHERE watch_status='unwatched' AND auto_complete_suppressed=0 AND EXISTS(SELECT 1 FROM ${owner} n WHERE n.${foreign}=${table}.id)`
+        : undefined;
+  return sql ? { key: `migration:media:${table}:${column}`, sql } : undefined;
 }
 
 const schemaHash = createHash("sha1").update(MAIN_SCHEMA_SQL).digest("hex");
@@ -311,6 +408,7 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
             if (!columns.some(column => column.name === name))
               db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
       }
+      const dataMigrations: string[] = [];
       for (const [table, columns] of [
         [
           "pomodoro_presets",
@@ -328,26 +426,41 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
             ["cycle_round", "INTEGER"],
           ],
         ],
-        ["video_notes", [["speakers", "TEXT DEFAULT ''"]]],
+        ["video_notes", VIDEO_NOTE_META_COLUMNS],
+        ["audio_note_sources", AUDIO_NOTE_META_COLUMNS],
         ["pdfs", PDF_META_COLUMNS],
       ] as const) {
         if (!tables.some(entry => entry.name === table)) continue;
         const existing = db.pragma(`table_info(${table})`) as { name: string }[];
+        const hasProjectItem = tables.some(entry => entry.name === "project_item");
         for (const [name, definition] of columns) {
           if (existing.some(column => column.name === name)) continue;
           db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
-          if (table === "pdfs" && name === "reading_status") {
+          if (
+            name === "watch_status" &&
+            !tables.some(
+              entry =>
+                entry.name === (table === "video_notes" ? "video_note_item" : "audio_note_entries")
+            )
+          )
+            continue;
+          const migration =
+            table === "pdfs" && name === "reading_status"
+              ? { key: PDF_READING_STATUS_MIGRATION, sql: PDF_READING_STATUS_BACKFILL }
+              : mediaMetadataMigration(table, name, hasProjectItem);
+          if (migration) {
             if (
               tables.some(entry => entry.name === "replica_state") &&
               db.prepare("SELECT 1 FROM replica_state LIMIT 1").get()
             )
               db.prepare(
                 "INSERT INTO schema_meta(key,value,updated_at)VALUES(?,'pending',?) ON CONFLICT(key) DO NOTHING"
-              ).run(PDF_READING_STATUS_MIGRATION, Date.now());
-            else db.exec(PDF_READING_STATUS_BACKFILL);
+              ).run(migration.key, Date.now());
+            else dataMigrations.push(migration.sql);
           }
         }
       }
+      for (const sql of dataMigrations) db.exec(sql);
       const logExists = db
         .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_change_log'")
         .get();

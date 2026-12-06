@@ -2677,6 +2677,138 @@ fn pdf_metadata_upgrade_backfills_once_and_preserves_pending_queue_on_retry() {
 }
 
 #[test]
+fn active_media_backfill_is_captured_atomically_and_preserves_original_queue() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
+    db.execute_batch("DROP INDEX idx_video_notes_status_open;DROP INDEX idx_audio_note_sources_status_open;
+      ALTER TABLE video_notes DROP COLUMN title;ALTER TABLE video_notes DROP COLUMN watch_status;
+      ALTER TABLE audio_note_sources DROP COLUMN title;ALTER TABLE audio_note_sources DROP COLUMN watch_status;
+      INSERT INTO video_notes(id,create_time,update_time,meta_info)VALUES(1,1,7,'{\"fileName\":\"video-original\"}');
+      INSERT INTO audio_note_sources(id,create_time,update_time,meta_info)VALUES(1,1,9,'{\"title\":\"audio-original\"}');
+      INSERT INTO contents(id,create_time,update_time,content,count,ref_count)VALUES(10,1,1,'[]',0,1),(11,1,1,'[]',0,1);
+      INSERT INTO video_note_item(create_time,update_time,video_note_id,content_id,title)VALUES(1,1,1,10,'');
+      INSERT INTO audio_note_entries(create_time,update_time,source_id,content_id,title)VALUES(1,1,1,11,'');
+      INSERT INTO library_identity VALUES(1,'source','base',NULL,1);
+      INSERT INTO schema_meta VALUES('local_generation','generation',1);
+      INSERT INTO replica_state VALUES('main','source','epoch','old','actor',1,1,0,x'00FF',x'FF80');
+      INSERT INTO replica_inbox VALUES('old-event',x'00FF80',NULL,'received',NULL);").unwrap();
+    ensure_main_schema(&db).unwrap();
+    let values = || {
+        ["video_notes", "audio_note_sources"].map(|table| {
+            db.query_row(
+                &format!("SELECT title,watch_status,update_time FROM {table}"),
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+        })
+    };
+    let original = values();
+    assert_eq!(
+        original,
+        [
+            ("".into(), "unwatched".into(), 7),
+            ("".into(), "unwatched".into(), 9)
+        ]
+    );
+    let pending = || {
+        db.prepare(
+            "SELECT key,value FROM schema_meta WHERE key LIKE 'migration:media:%' ORDER BY key",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let markers = pending();
+    assert!(!markers.is_empty());
+    let profile = "b".repeat(64);
+    db.execute("UPDATE replica_state SET profile_hash=?1", [&profile])
+        .unwrap();
+    let configuration = crate::database::capture::CaptureConfiguration {
+        source_id: "source".into(),
+        generation: "generation".into(),
+        epoch: "epoch".into(),
+        actor: "actor".into(),
+        profile_hash: profile,
+        tables: vec!["audio_note_sources".into(), "video_notes".into()],
+    };
+    crate::database::capture::validate(&db, &configuration).unwrap();
+    let cookie: i64 = db
+        .pragma_query_value(None, "schema_version", |row| row.get(0))
+        .unwrap();
+    db.execute(
+        "INSERT INTO replica_capture_state(id,configuration,schema_cookie)VALUES('main',?1,?2)",
+        params![serde_json::to_string(&configuration).unwrap(), cookie],
+    )
+    .unwrap();
+    db.execute_batch("CREATE TEMP TRIGGER reject_media_backfill BEFORE UPDATE OF title ON audio_note_sources BEGIN SELECT RAISE(ABORT,'media-backfill-failure');END").unwrap();
+    assert!(finish_main_schema_data_migrations(&db)
+        .unwrap_err()
+        .contains("media-backfill-failure"));
+    assert_eq!(values(), original);
+    assert_eq!(pending(), markers);
+    db.execute_batch("DROP TRIGGER reject_media_backfill;PRAGMA foreign_keys=ON;
+      CREATE TEMP TABLE media_parent(id INTEGER PRIMARY KEY);
+      CREATE TEMP TABLE media_child(id INTEGER REFERENCES media_parent(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TEMP TRIGGER reject_media_commit AFTER UPDATE OF title ON main.video_notes BEGIN INSERT INTO media_child VALUES(99);END;").unwrap();
+    assert!(finish_main_schema_data_migrations(&db)
+        .unwrap_err()
+        .contains("FOREIGN KEY"));
+    assert_eq!(values(), original);
+    assert_eq!(pending(), markers);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER reject_media_commit")
+        .unwrap();
+    finish_main_schema_data_migrations(&db).unwrap();
+    assert_eq!(
+        values(),
+        [
+            ("video-original".into(), "watching".into(), 7),
+            ("audio-original".into(), "watching".into(), 9)
+        ]
+    );
+    assert!(pending().is_empty());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        1
+    );
+    let before = db.total_changes();
+    finish_main_schema_data_migrations(&db).unwrap();
+    assert_eq!(db.total_changes(), before);
+    assert_eq!(
+        db.query_row("SELECT payload FROM replica_inbox", [], |row| row
+            .get::<_, Vec<u8>>(0))
+            .unwrap(),
+        vec![0, 255, 128]
+    );
+    assert_eq!(
+        db.query_row("SELECT checkpoint FROM replica_state", [], |row| row
+            .get::<_, Vec<u8>>(0))
+            .unwrap(),
+        vec![0, 255]
+    );
+}
+
+#[test]
 fn active_pdf_backfill_is_deferred_captured_and_retryable_without_repeating() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
@@ -2774,4 +2906,48 @@ fn active_pdf_backfill_is_deferred_captured_and_retryable_without_repeating() {
         .unwrap(),
         vec![0, 255, 128]
     );
+}
+
+#[test]
+fn media_completion_undo_upgrade_preserves_state_and_rolls_back_before_retry() {
+    let column = "        auto_complete_suppressed INTEGER NOT NULL DEFAULT 0 CHECK(auto_complete_suppressed IN (0,1)),\n";
+    let previous = MAIN_SCHEMA_SQL.replace(column, "");
+    assert_ne!(previous, MAIN_SCHEMA_SQL);
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(&previous).unwrap();
+    conn.execute_batch("INSERT INTO video_notes(id,create_time,update_time,meta_info,title,watch_status) VALUES(1,1,123,'broken json','保留视频','watching');
+        INSERT INTO audio_note_sources(id,create_time,update_time,meta_info,title,watch_status) VALUES(1,1,456,'{}','保留音频','done');
+        INSERT INTO schema_meta(key,value,updated_at) VALUES('main_schema_version','26',1);
+        CREATE TEMP TRIGGER interrupt_media_upgrade BEFORE UPDATE ON schema_meta WHEN NEW.key='main_schema_version' BEGIN SELECT RAISE(ABORT,'media upgrade interrupted'); END;").unwrap();
+    assert!(ensure_main_schema(&conn)
+        .unwrap_err()
+        .contains("media upgrade interrupted"));
+    assert!(conn
+        .prepare("SELECT auto_complete_suppressed FROM video_notes")
+        .is_err());
+    conn.execute_batch("DROP TRIGGER interrupt_media_upgrade")
+        .unwrap();
+    ensure_main_schema(&conn).unwrap();
+    for (table, title, status, time) in [
+        ("video_notes", "保留视频", "watching", 123),
+        ("audio_note_sources", "保留音频", "done", 456),
+    ] {
+        let row: (String, String, i64, i64) = conn.query_row(
+            &format!("SELECT title,watch_status,update_time,auto_complete_suppressed FROM {table} WHERE id=1"), [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!(row, (title.into(), status.into(), time, 0));
+        conn.execute_batch(&format!(
+            "UPDATE {table} SET auto_complete_suppressed=1 WHERE id=1"
+        ))
+        .unwrap();
+        assert!(conn
+            .execute_batch(&format!(
+                "UPDATE {table} SET auto_complete_suppressed=2 WHERE id=1"
+            ))
+            .is_err());
+    }
+    ensure_main_schema(&conn).unwrap();
+    let flags: (i64, i64) = conn.query_row("SELECT (SELECT auto_complete_suppressed FROM video_notes WHERE id=1),(SELECT auto_complete_suppressed FROM audio_note_sources WHERE id=1)", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(flags, (1, 1));
 }

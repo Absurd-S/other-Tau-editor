@@ -111,8 +111,8 @@ function audioStatusOf(
   const row =
     id === null
       ? undefined
-      : (db.prepare("SELECT meta_info FROM audio_note_sources WHERE id=?").get(id) as
-          | { meta_info: string }
+      : (db.prepare("SELECT meta_info, title FROM audio_note_sources WHERE id=?").get(id) as
+          | { meta_info: string; title?: string }
           | undefined);
   let meta: (VideoMetaInfo & { filePath?: string; title?: string }) | null = null;
   try {
@@ -136,9 +136,13 @@ function audioStatusOf(
     state: "available",
     media: "audio",
     videoNoteId: id,
-    title: item?.title || meta.title || "",
+    title: row?.title?.trim() || item?.title || meta.title || "",
     metaInfo: meta,
-    localMissing: meta.type === "local" ? !meta.filePath || !existsSync(meta.filePath) : false,
+    localMissing:
+      meta.type === "local"
+        ? !meta.filePath ||
+          (!meta.filePath.startsWith("tau-resource:") && !existsSync(meta.filePath))
+        : false,
     place: item && projectId ? { kind: "project", projectId, itemId: item.id } : null,
     notes: db
       .prepare(
@@ -155,8 +159,8 @@ function statusOf(db: Database.Database, reference: ContentEntityReference): Vid
   const row =
     videoNoteId === null
       ? undefined
-      : (db.prepare("SELECT meta_info FROM video_notes WHERE id=?").get(videoNoteId) as
-          | { meta_info: string }
+      : (db.prepare("SELECT meta_info, title FROM video_notes WHERE id=?").get(videoNoteId) as
+          | { meta_info: string; title?: string }
           | undefined);
   const meta = row ? parseMeta(row.meta_info) : null;
   if (videoNoteId === null || !meta) return { state: "deleted" };
@@ -164,9 +168,11 @@ function statusOf(db: Database.Database, reference: ContentEntityReference): Vid
   return {
     state: "available",
     videoNoteId,
-    title: videoTitle(meta, title),
+    title: videoTitle(meta, row?.title?.trim() || title),
     metaInfo: meta,
-    localMissing: isLocalVideoMeta(meta) ? !meta.filePath || !existsSync(meta.filePath) : false,
+    localMissing: isLocalVideoMeta(meta)
+      ? !meta.filePath || (!meta.filePath.startsWith("tau-resource:") && !existsSync(meta.filePath))
+      : false,
     place,
     notes: db
       .prepare(

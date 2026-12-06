@@ -1,4 +1,5 @@
 import { fallbackCommandContext, type CommandContext } from "@tau/rpc";
+import log from "electron-log";
 import Database from "better-sqlite3";
 import { basename } from "node:path";
 import { VideoNote } from "@/types";
@@ -50,10 +51,17 @@ export default class VideoNoteTable {
         }
       ),
       "delete-video-note": asynchronousDatabaseCommand(
-        async (db: Database.Database, id: number, ctx: CommandContext = fallbackCommandContext) =>
-          ChatSessionTable.removeDomainWithOwner(db, "video-note-chat", String(id), () =>
-            this.deleteVideoNote(db, id, ctx)
-          )
+        async (db: Database.Database, id: number, ctx: CommandContext = fallbackCommandContext) => {
+          const effects: Array<() => void> = [];
+          const result = await ChatSessionTable.removeDomainWithOwner(
+            db,
+            "video-note-chat",
+            String(id),
+            () => this.deleteVideoNote(db, id, ctx, effect => effects.push(effect))
+          );
+          for (const effect of effects) effect();
+          return result;
+        }
       ),
       "get-video-note-by-id": this.getVideoNoteById.bind(this),
       "get-all-video-notes": this.getAllVideoNotes.bind(this),
@@ -311,22 +319,29 @@ export default class VideoNoteTable {
   static deleteVideoNote(
     db: Database.Database,
     id: number,
-    ctx: CommandContext = fallbackCommandContext
+    ctx: CommandContext = fallbackCommandContext,
+    afterCommit: (effect: () => void) => void = effect => effect()
   ): number {
-    VideoNoteItemTable.removeByVideoNoteId(db, id);
-    // 清理遗留旧 video-note-chat 桶与谱系关联（跨文档的 main-chat 会话本体不删除）
-    ChatSessionTable.removeByDomain(db, "video-note-chat", String(id));
-    EntityLineageTable.removeFromSrc(db, { kind: "video-note", id }, "discussed_in");
-    videoNoteIndexQueue.cleanupVideoNoteArtifacts(basename(db.name), id);
-
-    const stmt = db.prepare(`
-      DELETE FROM video_notes WHERE id = ?
-    `);
-    const result = stmt.run(id);
-    Operation.insertOperation(db, "video-note", "delete", id, Date.now());
-    if (result.changes > 0) {
-      ctx.broadcastAll("video-note:deleted", { databaseName: basename(db.name), videoNoteId: id });
-    }
-    return result.changes;
+    const deleted = db.transaction(() => {
+      VideoNoteItemTable.removeByVideoNoteId(db, id);
+      ChatSessionTable.removeByDomain(db, "video-note-chat", String(id));
+      EntityLineageTable.removeFromSrc(db, { kind: "video-note", id }, "discussed_in");
+      const result = db.prepare("DELETE FROM video_notes WHERE id = ?").run(id);
+      if (result.changes > 0) Operation.insertOperation(db, "video-note", "delete", id, Date.now());
+      return result.changes;
+    })();
+    if (deleted > 0)
+      afterCommit(() => {
+        try {
+          videoNoteIndexQueue.cleanupVideoNoteArtifacts(basename(db.name), id);
+        } catch (error) {
+          log.warn("[video-note] committed deletion index cleanup failed", error);
+        }
+        ctx.broadcastAll("video-note:deleted", {
+          databaseName: basename(db.name),
+          videoNoteId: id,
+        });
+      });
+    return deleted;
   }
 }

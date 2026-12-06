@@ -79,6 +79,34 @@ describe.skipIf(!nativeAvailable)("ChatSessionTable", () => {
       ...extra,
     });
 
+  it("批量删除跨媒体拥有者仅清理选中会话，拥有者失败时目录原处回滚", async () => {
+    db.exec(
+      "CREATE TABLE audio_note_sources(id INTEGER PRIMARY KEY);INSERT INTO audio_note_sources VALUES(42)"
+    );
+    create("video", { scope: "video-note-chat", domainRef: "42" });
+    create("audio", { scope: "audio-note-chat", domainRef: "42" });
+    create("pdf", { scope: "pdf-chat", domainRef: "7" });
+    const original = db.prepare("SELECT * FROM chat_session ORDER BY id").all();
+    const domains = [
+      { scope: "video-note-chat" as const, domainRef: "42" },
+      { scope: "audio-note-chat" as const, domainRef: "42" },
+    ];
+    await expect(
+      ChatSessionTable.removeDomainsWithOwner(db, domains, () => {
+        db.exec("DELETE FROM video_notes WHERE id=42");
+        throw new Error("owner-delete-failed");
+      })
+    ).rejects.toThrow("owner-delete-failed");
+    expect(db.prepare("SELECT * FROM chat_session ORDER BY id").all()).toEqual(original);
+    expect(db.prepare("SELECT id FROM video_notes").pluck().all()).toEqual([42]);
+    await ChatSessionTable.removeDomainsWithOwner(db, domains, () => {
+      db.exec("DELETE FROM video_notes WHERE id=42;DELETE FROM audio_note_sources WHERE id=42");
+    });
+    expect(db.prepare("SELECT id FROM chat_session ORDER BY id").pluck().all()).toEqual(["pdf"]);
+    expect(db.prepare("SELECT id FROM video_notes").all()).toEqual([]);
+    expect(db.prepare("SELECT id FROM audio_note_sources").all()).toEqual([]);
+  });
+
   it("采用已有原生文件时保留目标目录的用户元数据，并按真实投影更新消息数", () => {
     const session = native("existing-native");
     const original = {

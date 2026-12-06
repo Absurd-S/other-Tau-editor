@@ -77,10 +77,7 @@ export async function openContentToolHost(
         contracts?: ContentContractDictionary;
         expectedRevision?: string;
       };
-      const state = await agent.readEditSnapshot(fixture.db, 7);
-      const target =
-        fixture.localSessions.get(state.identity.documentId) ??
-        fixture.runtime.content.sessions.get(state.identity.documentId);
+      const target = contentSession(fixture.db, 7);
       if (!target?.replaceContent) throw new Error("正文替换会话不可用");
       await target.replaceContent(payload.content, payload.contracts, payload.expectedRevision);
       return readCurrent();

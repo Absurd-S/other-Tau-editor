@@ -28,6 +28,10 @@ import {
   MainReplicationNotReady,
 } from "@tau/db-schema/main-replication";
 import mainSchema from "@tau/db-schema/schema/main.sql?raw";
+import {
+  audioSourceReplicationPolicy,
+  videoSourceReplicationPolicy,
+} from "@tau/db-schema/schema/main/10_core.replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
@@ -39,6 +43,90 @@ const fresh =
   "CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL DEFAULT 'VALUE',rating REAL DEFAULT 0.5,UNIQUE(label),CHECK(rating>=0))";
 const migrated =
   'CREATE TABLE "records"("rating" REAL DEFAULT (0.5), "label" TEXT DEFAULT \'VALUE\' NOT NULL, "id" INTEGER PRIMARY KEY AUTOINCREMENT, CHECK("rating">=0), UNIQUE("label"))';
+
+it("旧媒体发件沿原规则升级新增集合、封面和状态组，保留原包并从新字段继续捕获", async () => {
+  const driver = new ReplicaDriver();
+  driver.db.exec("CREATE TABLE resource_blobs(id TEXT PRIMARY KEY NOT NULL,manifest TEXT)");
+  const previousPolicy: TablePolicy = {
+    codecs: { meta_info: "resource-source@1", speakers: "json-object@1" },
+    codecReferences: { meta_info: [{ targetTable: "resource_blobs", required: true }] },
+    atomicGroups: [["transcript", "transcript_segments", "transcript_word_segments"]],
+  };
+  const before = {
+    video_notes: previousPolicy,
+    audio_note_sources: { ...previousPolicy, columnScopes: { duration_ms: "local" as const } },
+  };
+  for (const table of ["video_notes", "audio_note_sources"])
+    driver.db
+      .exec(`CREATE TABLE ${table}(id INTEGER PRIMARY KEY AUTOINCREMENT,meta_info TEXT NOT NULL,speakers TEXT DEFAULT '',transcript TEXT DEFAULT '',transcript_segments TEXT DEFAULT '',transcript_word_segments TEXT DEFAULT '',duration_ms INTEGER);
+      INSERT INTO ${table}(meta_info,speakers)VALUES('{"type":"remote","url":"https://example.com/original"}','{}')`);
+  const configuration = { source: "media-field-upgrade", epoch: "epoch", actor: "original" };
+  let store = await ReplicaStore.open(
+    driver,
+    configuration,
+    before,
+    undefined,
+    undefined,
+    standardReplicaCodecs
+  );
+  try {
+    store.write(db => db.exec("UPDATE video_notes SET transcript='unconfirmed transcript'"));
+    const previous = store.profile;
+    const original = () => [
+      driver.db.prepare("SELECT * FROM replica_events ORDER BY id").all(),
+      driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all(),
+      driver.db.prepare("SELECT row_key,baseline FROM replica_rows ORDER BY row_key").all(),
+    ];
+    const preserved = original();
+    store.close({ keepDatabase: true });
+    for (const table of ["video_notes", "audio_note_sources"])
+      driver.db.exec(`ALTER TABLE ${table} ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+        ALTER TABLE ${table} ADD COLUMN watch_status TEXT NOT NULL DEFAULT 'unwatched';
+        ALTER TABLE ${table} ADD COLUMN prev_watch_status TEXT NOT NULL DEFAULT 'watching';
+        ALTER TABLE ${table} ADD COLUMN auto_complete_suppressed INTEGER NOT NULL DEFAULT 0`);
+    driver.db.exec("ALTER TABLE video_notes ADD COLUMN cover_path TEXT NOT NULL DEFAULT ''");
+    store = await ReplicaStore.open(
+      driver,
+      configuration,
+      {
+        video_notes: videoSourceReplicationPolicy,
+        audio_note_sources: audioSourceReplicationPolicy,
+      },
+      undefined,
+      undefined,
+      standardReplicaCodecs,
+      { initialization: "resume", previousProfiles: [previous] }
+    );
+    expect(original()).toEqual(preserved);
+    expect(
+      driver.db
+        .prepare(
+          "SELECT transcript,tags,watch_status,prev_watch_status,auto_complete_suppressed,cover_path FROM video_notes"
+        )
+        .get()
+    ).toEqual({
+      transcript: "unconfirmed transcript",
+      tags: "[]",
+      watch_status: "unwatched",
+      prev_watch_status: "watching",
+      auto_complete_suppressed: 0n,
+      cover_path: "",
+    });
+    const frames = store.frames().length;
+    store.write(db =>
+      db.exec(
+        "UPDATE video_notes SET tags='[\"new tag\"]',watch_status='archived',prev_watch_status='unwatched'"
+      )
+    );
+    expect(store.frames().length).toBe(frames + 1);
+    expect(
+      driver.db.prepare("SELECT tags,watch_status,prev_watch_status FROM video_notes").get()
+    ).toEqual({ tags: '["new tag"]', watch_status: "archived", prev_watch_status: "unwatched" });
+    store.reconcile();
+  } finally {
+    store.close();
+  }
+});
 
 it.each(["node", "wasm"] as const)(
   "%s旧规则升级保全未修改基线的新增字段与原发件，尾部未捕获写入仍拒绝覆盖",

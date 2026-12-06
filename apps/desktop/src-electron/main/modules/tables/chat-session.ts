@@ -280,11 +280,24 @@ export default class ChatSessionTable {
     domainRef: string,
     removeOwner: () => T
   ): Promise<T> {
+    return this.removeDomainsWithOwner(db, [{ scope, domainRef }], removeOwner);
+  }
+
+  static async removeDomainsWithOwner<T>(
+    db: Database.Database,
+    domains: readonly {
+      scope: "pdf-chat" | "audio-note-chat" | "video-note-chat" | "vibe-learning-chat";
+      domainRef: string;
+    }[],
+    removeOwner: () => T
+  ): Promise<T> {
     const read = () =>
       db
-        .prepare("SELECT * FROM chat_session WHERE scope=? AND domain_ref=? ORDER BY id")
+        .prepare(
+          "SELECT * FROM chat_session WHERE (scope,domain_ref) IN (SELECT json_extract(value,'$.scope'),json_extract(value,'$.domainRef') FROM json_each(?)) ORDER BY id"
+        )
         .safeIntegers(true)
-        .all(scope, domainRef) as Record<string, NativeScalar>[];
+        .all(canonicalJson(domains)) as Record<string, NativeScalar>[];
     return this.removePreparedMediaRows(db, read, removeOwner);
   }
 

@@ -222,12 +222,20 @@ export const articleReplicationPolicy = {
 } satisfies TablePolicy;
 
 const mediaSourceReplicationPolicy = {
-  codecs: { meta_info: "resource-source@1", speakers: "json-object@1" },
+  codecs: { meta_info: "resource-source@1", speakers: "json-object@1", tags: "set@1" },
   codecReferences: { meta_info: [{ targetTable: "resource_blobs", required: true }] },
-  atomicGroups: [["transcript", "transcript_segments", "transcript_word_segments"]],
+  atomicGroups: [
+    ["transcript", "transcript_segments", "transcript_word_segments"],
+    ["watch_status", "prev_watch_status", "auto_complete_suppressed"],
+  ],
 } satisfies TablePolicy;
 export const videoSourceReplicationPolicy = {
   ...mediaSourceReplicationPolicy,
+  codecs: { ...mediaSourceReplicationPolicy.codecs, cover_path: "resource-appearance@1" },
+  codecReferences: {
+    ...mediaSourceReplicationPolicy.codecReferences,
+    cover_path: [{ targetTable: "resource_blobs", required: true }],
+  },
   triggerRoles: { trg_entity_identity_video_notes_delete: "fact" },
 } satisfies TablePolicy;
 export const audioSourceReplicationPolicy = {

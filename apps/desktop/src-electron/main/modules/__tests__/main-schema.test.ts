@@ -1693,6 +1693,54 @@ it("旧闪卡来源快照不被猜成新引用，升级回滚和重试保全原�
   }
 });
 
+it("已有复制会话的媒体标题与状态回填保留旧队列，整批失败后可原处重试且不重复", () => {
+  db.exec(currentSchema);
+  db.exec(`DROP INDEX idx_video_notes_status_open;DROP INDEX idx_audio_note_sources_status_open;
+    ALTER TABLE video_notes DROP COLUMN title;ALTER TABLE video_notes DROP COLUMN watch_status;
+    ALTER TABLE audio_note_sources DROP COLUMN title;ALTER TABLE audio_note_sources DROP COLUMN watch_status;
+    INSERT INTO video_notes(id,create_time,update_time,meta_info)VALUES(1,1,7,'{"fileName":"video-original"}');
+    INSERT INTO audio_note_sources(id,create_time,update_time,meta_info)VALUES(1,1,9,'{"title":"audio-original"}');
+    INSERT INTO contents(id,create_time,update_time,content,count,ref_count)VALUES(10,1,1,'[]',0,1),(11,1,1,'[]',0,1);
+    INSERT INTO video_note_item(create_time,update_time,video_note_id,content_id,title)VALUES(1,1,1,10,'');
+    INSERT INTO audio_note_entries(create_time,update_time,source_id,content_id,title)VALUES(1,1,1,11,'');
+    INSERT INTO replica_state VALUES('main','source','epoch','old','actor',1,1,0,x'00FF',x'FF80');
+    INSERT INTO replica_inbox VALUES('old-event',x'00FF80',NULL,'received',NULL);`);
+  ensureMainSchema(db);
+  const values = () =>
+    ["video_notes", "audio_note_sources"].map(table =>
+      db.prepare(`SELECT title,watch_status,update_time FROM ${table}`).get()
+    );
+  const original = values();
+  expect(original).toEqual([
+    { title: "", watch_status: "unwatched", update_time: 7 },
+    { title: "", watch_status: "unwatched", update_time: 9 },
+  ]);
+  const pending = () =>
+    db
+      .prepare("SELECT key,value FROM schema_meta WHERE key LIKE 'migration:media:%' ORDER BY key")
+      .all();
+  const markers = pending();
+  expect(markers.length).toBeGreaterThan(0);
+  db.exec(
+    "CREATE TEMP TRIGGER reject_media_backfill BEFORE UPDATE OF title ON audio_note_sources BEGIN SELECT RAISE(ABORT,'media-backfill-failure');END"
+  );
+  expect(() => finishMainSchemaDataMigrations(db)).toThrow("media-backfill-failure");
+  expect(values()).toEqual(original);
+  expect(pending()).toEqual(markers);
+  db.exec("DROP TRIGGER reject_media_backfill");
+  finishMainSchemaDataMigrations(db);
+  expect(values()).toEqual([
+    { title: "video-original", watch_status: "watching", update_time: 7 },
+    { title: "audio-original", watch_status: "watching", update_time: 9 },
+  ]);
+  expect(pending()).toEqual([]);
+  const before = db.prepare("SELECT total_changes()").pluck().get();
+  finishMainSchemaDataMigrations(db);
+  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(before);
+  expect(db.prepare("SELECT hex(payload) FROM replica_inbox").pluck().get()).toBe("00FF80");
+  expect(db.prepare("SELECT hex(checkpoint) FROM replica_state").pluck().get()).toBe("00FF");
+});
+
 it("已有复制会话的PDF回填等待新规则写连接，失败回滚后重开可继续且只回填一次", () => {
   db.exec(currentSchema);
   db.exec(`DROP INDEX idx_pdfs_content_hash;

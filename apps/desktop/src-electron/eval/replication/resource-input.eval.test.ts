@@ -78,6 +78,7 @@ import ContentTable from "../../main/modules/tables/content";
 import CalendarTable from "../../main/modules/tables/calendar";
 import CalendarEventTable from "../../main/modules/tables/calendar-event";
 import { executeDatabaseCommand } from "../../main/modules/database-command";
+import { fallbackCommandContext } from "@tau/rpc";
 import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
 import { LibraryHistory } from "../../main/modules/content-runtime/library-history";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
@@ -98,6 +99,7 @@ import {
 
 import AudioNoteTable from "../../main/modules/tables/audio-note";
 import VideoNoteTable from "../../main/modules/tables/video-note";
+import MediaNoteLibraryTable from "../../main/modules/tables/media-note-library";
 import AudioNoteItemTable from "../../main/modules/tables/audio-note-item";
 import VideoNoteItemTable from "../../main/modules/tables/video-note-item";
 import coreReplication from "@tau/db-schema/schema/main/10_core.replication";
@@ -1304,6 +1306,106 @@ it("音视频正式生产者跨端保全原字节、正文拥有者及并发说�
   expect(stored(right, remoteAudioItem.contentId).content).toEqual(
     stored(left, body.contentId).content
   );
+});
+
+it("独立媒体库的真实创建、封面和重定位沿共同资源管道，标签并发与批量删除跨端收敛", async () => {
+  const path = pathFor("media-library-input");
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const selected = {
+    video_notes: videoSourceReplicationPolicy,
+    audio_note_sources: audioSourceReplicationPolicy,
+  };
+  const left = await peer(path, "left", provider, undefined, false, undefined, selected);
+  const right = await peer(
+    path,
+    "right",
+    provider,
+    left.store.checkpoint(),
+    false,
+    undefined,
+    selected
+  );
+  const commands = MediaNoteLibraryTable.getListenEvents();
+  const file = join(left.directory, "resources", "library.mp4");
+  const bytes = Buffer.from([0, 255, 1, 128, 3]);
+  writeFileSync(file, bytes);
+  const source = await executeDatabaseCommand(
+    left.db,
+    commands["media-note:create-item"],
+    left.db,
+    {
+      kind: "video",
+      metaInfo: { type: "local", filePath: file },
+      title: "独立来源",
+      tags: ["基础"],
+    }
+  );
+  await executeDatabaseCommand(left.db, commands["media-note:patch-meta"], left.db, {
+    ref: { kind: "video", id: source.id },
+    patch: { coverPath: file },
+  });
+  const local = MediaNoteLibraryTable.getOne(left.db, { kind: "video", id: source.id });
+  if (!local) throw new Error("created library source missing");
+  expect(local.sourceMissing).toBe(false);
+  for (const side of [left, right]) await side.sync.start();
+  const sync = async () => {
+    for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
+  };
+  await sync();
+  const received = right.db
+    .prepare("SELECT id,meta_info,cover_path FROM video_notes WHERE title=?")
+    .get("独立来源") as { id: number; meta_info: string; cover_path: string };
+  for (const reference of [JSON.parse(received.meta_info).filePath, received.cover_path]) {
+    const resolved = await right.files.resolve(reference);
+    if (!resolved) throw new Error("library resource bytes absent");
+    expect(readFileSync(resolved)).toEqual(bytes);
+  }
+  for (const [side, id, tag] of [
+    [left, source.id, "甲"],
+    [right, received.id, "乙"],
+  ] as const)
+    await executeDatabaseCommand(side.db, commands["media-note:patch-meta"], side.db, {
+      ref: { kind: "video", id },
+      patch: { tags: ["基础", tag] },
+    });
+  await sync();
+  for (const [side, id] of [
+    [left, source.id],
+    [right, received.id],
+  ] as const)
+    expect(
+      MediaNoteLibraryTable.getOne(side.db, { kind: "video", id })?.tags.slice().sort()
+    ).toEqual(["基础", "甲", "乙"].sort());
+  const replacement = join(left.directory, "resources", "replacement.mp4"),
+    changed = Buffer.from([7, 0, 255, 8]);
+  writeFileSync(replacement, changed);
+  await executeDatabaseCommand(left.db, commands["media-note:relink-local"], left.db, {
+    ref: { kind: "video", id: source.id },
+    filePath: replacement,
+  });
+  await sync();
+  const relocated = JSON.parse(
+    right.db
+      .prepare("SELECT meta_info FROM video_notes WHERE id=?")
+      .pluck()
+      .get(received.id) as string
+  ).filePath;
+  const resolved = await right.files.resolve(relocated);
+  if (!resolved) throw new Error("relocated bytes absent");
+  expect(readFileSync(resolved)).toEqual(changed);
+  await executeDatabaseCommand(
+    left.db,
+    commands["media-note:delete-batch"],
+    left.db,
+    [{ kind: "video", id: source.id }],
+    fallbackCommandContext
+  );
+  await sync();
+  expect(MediaNoteLibraryTable.getOne(right.db, { kind: "video", id: received.id })).toBeNull();
+  expect(readFileSync(file)).toEqual(bytes);
+  expect(readFileSync(replacement)).toEqual(changed);
 });
 
 it("旧音视频来源升级保全原行且业务提交失败可原处重试", async () => {

@@ -1,5 +1,5 @@
 import * as Y from "yjs";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useInsertionEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Descendant } from "slate";
 import { NodeTree } from "@tau/collaboration";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
@@ -117,7 +117,7 @@ export function useTransientContentDocument(
       cancelled = true;
     };
   }, [source, contracts, kit, readonly, revision, registry]);
-  useEffect(
+  useInsertionEffect(
     () => () => {
       for (const tree of trees.current) {
         tree.dispose();

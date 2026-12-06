@@ -1844,8 +1844,13 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
       originalInputs.push(...added);
     }
     await left.start("complete-source.db");
-    await expect(right.start("complete-target.db")).rejects.toThrow("部分同步修改存在冲突");
-    await expect(left.start("complete-source.db")).rejects.toThrow("部分同步修改存在冲突");
+    await right.start("complete-target.db");
+    await left.start("complete-source.db");
+    for (const [host, name] of [
+      [left, "complete-source.db"],
+      [right, "complete-target.db"],
+    ] as const)
+      expect(host.status(name)).toMatchObject({ phase: "idle", backlog: { conflict: true } });
     for (const db of [managed, received])
       for (const event of originalInputs) {
         const raw = db
@@ -1874,8 +1879,13 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
     received.transaction(() =>
       received.prepare("DELETE FROM vl_quiz_item WHERE id=?").run(remoteQuestion)
     )();
-    await expect(right.start("complete-target.db")).rejects.toThrow("部分同步修改存在冲突");
-    await expect(left.start("complete-source.db")).rejects.toThrow("部分同步修改存在冲突");
+    await right.start("complete-target.db");
+    await left.start("complete-source.db");
+    for (const [host, name] of [
+      [left, "complete-source.db"],
+      [right, "complete-target.db"],
+    ] as const)
+      expect(host.status(name)).toMatchObject({ phase: "idle", backlog: { conflict: true } });
     expect(
       managed.prepare("SELECT is_completed FROM todo_item WHERE id=?").pluck().get(item.id)
     ).toBe(1);
@@ -1913,7 +1923,11 @@ it("全部正式声明共同装配后实际业务增量双向合入，普通全�
         connectionId: "reopened-left",
       });
       sourceHost.databases.set("complete-source.db", current);
-      await expect(left.start("complete-source.db")).rejects.toThrow("部分同步修改存在冲突");
+      await left.start("complete-source.db");
+      expect(left.status("complete-source.db")).toMatchObject({
+        phase: "idle",
+        backlog: { conflict: true },
+      });
       expect(await secrets.registrations.readGeneration("complete-source")).toEqual(confirmed);
       expect(puts.slice(cold)).toEqual([]);
       expect(relay.objects()).toEqual(published);
