@@ -3685,3 +3685,13 @@ Node／真实SQLite WASM投影和发布屏障36项通过：无关本机观察不
 独立Python只读审计直接解析原始事件，不调用复制合并、codec或题面业务解码器：逐份核对50次实际提交、700次类型化引用映射、两端当前答卷与删题后的原出生绑定；完整事件及私有逻辑行字节一致，3份原基线相等，未出现硬约束隔离或坏包。另核验8份资源文件的原分片SHA、3份输入原件、6行正文拥有者计数及77个实际提供方对象SHA，两份主库读取前后SHA不变。证据为output/replica-business/learning-resources/8efe4d44-2a41-46a4-b2f5-59534349a1bf/independent-audit.json及stage3-learning-*日志。
 
 这项覆盖完整规则下的桌面实际生产者与HTTP组合，不计手机、原生端该业务组合或真实全库通过，也不把答卷回放扩大为正文多版本编辑历史通过。真实全库资源排空、冷重开及首次加入继续在同一阶段执行，总门禁false。
+
+## 阶段3真实正文新增图片与独立历史回放
+
+已恢复授权的原93MB只读快照来源output/replica-resume/d2da0d40-036f-4c16-a511-b63c43ade1d2/source.db，SHA 0968a737e776382ccc442d108abd1ec6cb5332aaad34161e9a9d5ce2868b2ee2。原有“正文连同既有本机附件”夹具仍未通过采样：4292份可读正文中4244份满足当前契约，320份声明资源；有20次库外路径、2次文件缺失观察，当前保全根内没有自含的既有附件样本。该计数是观察次数，不推定独立文件数或与23份缺件描述一一对应；原库、原引用和现有文件保留，不扩建旧对象恢复能力。诊断在stage3-real-content-sampling-diagnostic.log与real-content-legacy-material-gap.json。
+
+另加明确分开的“真实正文副本新增授权图片”场景：从原快照取三份有可编辑文字且无待解析本机资源的正文，保留全部原节点，使用四份授权只读图片作新的业务输入。现有gated资源／历史压力复用完整155表声明与正式装配；内容执行只替换Electron传输，实际在生产content-runtime浏览器模块中转换，不伪造转换结果。新增图片声明直接取内建规则，保持原正文契约身份。环境为TAU_REPLICA_REAL_CONTENT_ATTACHMENTS指向capture-resources-latest.json，加TAU_CONTENT_RESOURCE_FULL_LIBRARY=1、TAU_CONTENT_RESOURCE_HISTORY=1、TAU_CONTENT_RESOURCE_COLD_STRESS=1和真实来源两项参数。
+
+三端12轮独立冷写完成108次正文／同路径附件替换、9次业务事务回滚，恢复三端传输后当前状态和全部版本收敛。独立只读审计直接沿previous_id解析raw／gzip载荷并用Yjs原语重放129份历史，三端共387次，其中逐项核对108次实际输入各三份回放共324次：手写文字标记、原正文完整前缀、原图片字节加每次输入标记均一致；另核验333份文件的分片SHA、9行拥有者、4份原图片及582个实际提供方对象SHA，三库和93MB来源SHA均未变。证据为content-resource-business/f89bcd7c-afac-457a-b56a-d0b285daa963/independent-audit.json及stage3-real-content-insertion-*日志；默认相关用例5项及桌面类型通过，另3项需环境参数；新增场景已按上述参数单独通过。
+
+该场景只证明真实正文副本中的新增／替换操作与历史，不关闭上方既有附件材料缺口，不计真实全库或手机通过。已生成后续移动原生历史／附件组合使用的resource-input-business-latest.json；全库仍从原队列和提供方对象持续排空，阶段3唯一进行中，总门禁false。

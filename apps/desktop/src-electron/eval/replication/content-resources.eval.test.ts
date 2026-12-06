@@ -69,6 +69,7 @@ import {
   collectNodeDocumentResources,
   readDocumentIdentity,
   readNodeDocument,
+  type ContentNode,
 } from "@tau/collaboration";
 import { canonicalJson, resourceReferenceId } from "@tau/db-schema/replication";
 import { exchange } from "./fixture";
@@ -84,9 +85,14 @@ import { HistoryResourceSets } from "../../main/modules/content-runtime/history-
 import { LibraryHistory } from "../../main/modules/content-runtime/library-history";
 import { prepareReplicaContentInput } from "../../main/modules/content-runtime/resource-input";
 import { realColdResourceWorkload } from "./resource-input-business";
+import { openContentExecutionFixture } from "./content-execution-fixture";
 import { ContentDocumentTable } from "../../main/modules/tables/content-document";
 import { validateStoredContent } from "@tau/database-replication/main/content-document";
-import { collectContentResources, mapContentResources } from "@tau/db-schema/content-resources";
+import {
+  BUILTIN_CONTENT_RESOURCES,
+  collectContentResources,
+  mapContentResources,
+} from "@tau/db-schema/content-resources";
 import { normalizeLocalResourcePath } from "@tau/shared/resource-path";
 
 const cleanup: (() => void | Promise<void>)[] = [];
@@ -462,241 +468,320 @@ it.runIf(process.env.TAU_CONTENT_RESOURCE_STRESS === "1")(
   240000
 );
 
+async function runRealContentResources(attachments?: string) {
+  const filename = process.env.TAU_REPLICA_BUSINESS_SOURCE,
+    resourceRoot = process.env.TAU_REPLICA_RESOURCE_SOURCE;
+  if (!filename || !resourceRoot) throw new Error("缺少真实只读来源");
+  const images = attachments
+    ? (
+        JSON.parse(readFileSync(attachments, "utf8")) as {
+          originals: { file: string; hash: string }[];
+        }
+      ).originals
+    : undefined;
+  if (images) {
+    expect(images.length).toBeGreaterThan(0);
+    for (const image of images) {
+      expect(/\.(png|jpe?g|webp)$/i.test(image.file)).toBe(true);
+      expect(hash(readFileSync(image.file))).toBe(image.hash);
+    }
+  }
+  const insertionContract = images
+    ? await prepareContentContract("tau.image", {
+        type: "image",
+        dataVersion: 1,
+        kind: "block",
+        isVoid: true,
+        resources: BUILTIN_CONTENT_RESOURCES.image,
+      })
+    : undefined;
+  const path = resolve("../../output/replica-business/content-resource-business", randomUUID());
+  mkdirSync(path, { recursive: true });
+  const snapshotHash = hash(readFileSync(filename)),
+    source = new Database(filename, { readonly: true, fileMustExist: true }),
+    materials: {
+      id: number;
+      stored: NonNullable<ReturnType<typeof ContentDocumentTable.read>>;
+      files: Map<string, { path: string; hash: string }>;
+    }[] = [];
+  const sampling = {
+    scanned: 0,
+    readable: 0,
+    valid: 0,
+    withResources: 0,
+    pathOutsideRoot: 0,
+    missingFile: 0,
+    overBudget: 0,
+  };
+  const hasText = (nodes: readonly ContentNode[]): boolean =>
+    nodes.some(
+      node =>
+        (typeof node.text === "string" && node.text.trim().length > 0) ||
+        (Array.isArray(node.children) && hasText(node.children))
+    );
+  try {
+    for (const id of source
+      .prepare("SELECT content_id FROM content_documents ORDER BY content_id DESC")
+      .pluck()
+      .all() as number[]) {
+      sampling.scanned++;
+      let stored = ContentDocumentTable.read(source, id);
+      if (!stored) continue;
+      sampling.readable++;
+      if (validateStoredContent(stored.content, stored.contracts).length) continue;
+      sampling.valid++;
+      if (images && insertionContract) {
+        if (!hasText(stored.content)) continue;
+        const existing = Object.fromEntries(
+          Object.values(stored.contracts).map(contract => [contract.type, contract.resources])
+        );
+        if (
+          collectContentResources(stored.content, existing).some(
+            resource => !/^https?:\/\//.test(resource.url)
+          )
+        )
+          continue;
+        const image = images[materials.length % images.length];
+        stored = {
+          ...stored,
+          content: [
+            ...stored.content,
+            {
+              type: "image",
+              tauContract: insertionContract.id,
+              url: image.file,
+              children: [{ type: "formatted", text: "" }],
+            },
+          ],
+          contracts: { ...stored.contracts, [insertionContract.id]: insertionContract.contract },
+        };
+      }
+      const declarations = Object.fromEntries(
+          Object.values(stored.contracts).map(contract => [contract.type, contract.resources])
+        ),
+        refs = collectContentResources(stored.content, declarations);
+      if (refs.length) sampling.withResources++;
+      const files = new Map<string, { path: string; hash: string }>();
+      let unsupported = false;
+      for (const { url } of refs) {
+        if (/^https?:\/\//.test(url)) continue;
+        const normalized = normalizeLocalResourcePath(url),
+          marker = ".editor/resources/",
+          at = normalized.indexOf(marker);
+        const file =
+          at >= 0 ? resolve(resourceRoot, normalized.slice(at + marker.length)) : normalized;
+        if (
+          !file.startsWith(resolve(resourceRoot)) ||
+          !existsSync(file) ||
+          !statSync(file).isFile() ||
+          statSync(file).size > 4 * 1024 * 1024
+        ) {
+          if (!file.startsWith(resolve(resourceRoot))) sampling.pathOutsideRoot++;
+          else if (!existsSync(file) || !statSync(file).isFile()) sampling.missingFile++;
+          else sampling.overBudget++;
+          unsupported = true;
+          break;
+        }
+        files.set(url, { path: file, hash: hash(readFileSync(file)) });
+      }
+      if (!unsupported && files.size) {
+        materials.push({ id, stored, files });
+        if (materials.length === 3) break;
+      }
+    }
+  } finally {
+    source.close();
+  }
+  console.info("[real-content-sampling]", sampling);
+  expect(materials.length).toBeGreaterThan(0);
+  cleanup.push(await openContentExecutionFixture(path));
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token),
+    left = await peer(path, "left", provider),
+    checkpoint = left.store.checkpoint(),
+    right = await peer(path, "right", provider, checkpoint),
+    third = await peer(path, "third", provider, checkpoint);
+  const cases: {
+    originalId: number;
+    document: string;
+    expected: unknown;
+    resourceHashes: Map<string, string>;
+  }[] = [];
+  const strip = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(strip)
+      : value && typeof value === "object"
+        ? Object.fromEntries(
+            Object.entries(value)
+              .filter(([key]) => key !== "collabId")
+              .map(([key, value]) => [key, strip(value)])
+          )
+        : value;
+  for (const material of materials) {
+    host.directory = left.directory;
+    const replacements = new Map<string, string>();
+    for (const [reference, file] of material.files) {
+      const copied = join(left.directory, "resources", `${randomUUID()}-${basename(file.path)}`);
+      copyFileSync(file.path, copied);
+      replacements.set(reference, copied);
+    }
+    const declarations = Object.fromEntries(
+      Object.values(material.stored.contracts).map(contract => [contract.type, contract.resources])
+    );
+    const content = mapContentResources(material.stored.content, declarations, url =>
+      replacements.get(url)
+    );
+    const card = CardTable.createCard(
+      left.db,
+      await prepareReplicaContentInput(left.db, {
+        count: 0,
+        tags: [],
+        isTop: false,
+        content: content as import("slate").Descendant[],
+        contracts: material.stored.contracts,
+      })
+    );
+    const opened = await left.runtime.open(
+        { db: left.db, name: left.name },
+        { contentId: card.contentId }
+      ),
+      session = left.runtime.requireSession(opened.documentId);
+    await left.runtime.project(session);
+    if (includeHistory) {
+      const candidate = new Y.Doc({ gc: false });
+      try {
+        Y.applyUpdate(candidate, Y.encodeStateAsUpdate(session.doc));
+        candidate.getText("title").insert(0, "历史资源采样");
+        await left.runtime.acceptUpdates(
+          session,
+          Y.encodeStateAsUpdate(candidate),
+          () => undefined
+        );
+      } finally {
+        candidate.destroy();
+      }
+      expect(
+        await left.runtime.prepareContent({ db: left.db, name: left.name }, card.contentId)
+      ).toMatchObject({ status: "prepared", pending: false });
+    }
+    const hashes = new Map<string, string>();
+    for (const reference of collectNodeDocumentResources(session.doc)) {
+      if (!reference.startsWith("tau-resource:")) continue;
+      const file = await left.files.resolve(reference);
+      if (!file) throw new Error("实际正文附件未准备");
+      hashes.set(reference, hash(readFileSync(file)));
+    }
+    const expected = strip(readNodeDocument(session.doc).content);
+    const restored = mapContentResources(
+      readNodeDocument(session.doc).content,
+      declarations,
+      url => {
+        for (const [original, file] of material.files)
+          if (hashes.get(url) === file.hash) return original;
+        return undefined;
+      }
+    );
+    expect(strip(restored)).toEqual(strip(material.stored.content));
+    cases.push({
+      originalId: material.id,
+      document: documentId(left, card.contentId),
+      expected,
+      resourceHashes: hashes,
+    });
+  }
+  for (const side of [left, right, third]) await side.sync.start();
+  for (let round = 0; round < 3; round++)
+    for (const side of [left, right, third]) await side.sync.flush();
+  for (const side of [left, right, third]) {
+    for (const sample of cases) {
+      const content = localContent(side, sample.document),
+        opened = await side.runtime.open({ db: side.db, name: side.name }, { contentId: content }),
+        session = side.runtime.requireSession(opened.documentId);
+      expect(strip(readNodeDocument(session.doc).content)).toEqual(sample.expected);
+      for (const [reference, expectedHash] of sample.resourceHashes) {
+        const file = await side.files.resolve(reference);
+        if (!file) throw new Error("真实正文附件缺失");
+        expect(hash(readFileSync(file))).toBe(expectedHash);
+      }
+      if (includeHistory) {
+        const versions = side.db
+          .prepare("SELECT id,sequence FROM content_history_versions WHERE document_id=?")
+          .all(sample.document) as { id: string; sequence: number }[];
+        expect(versions.length).toBeGreaterThan(1);
+        for (const version of versions) {
+          const set = new HistoryResourceSets(side.db).verify(version.id);
+          expect(set.unresolved).toEqual([]);
+          expect(set.resources).toEqual(
+            [...sample.resourceHashes.keys()].map(resourceReferenceId).sort()
+          );
+          const archived = new LibraryHistory(side.db).replay(sample.document, version.sequence);
+          try {
+            expect(strip(readNodeDocument(archived).content)).toEqual(sample.expected);
+          } finally {
+            archived.destroy();
+          }
+        }
+      }
+    }
+    expect(canonicalJson(side.store.logicalRows())).toBe(canonicalJson(left.store.logicalRows()));
+    expect(side.db.pragma("integrity_check", { simple: true })).toBe("ok");
+    expect(side.db.pragma("foreign_key_check")).toEqual([]);
+  }
+  const coldWorkload =
+    process.env.TAU_CONTENT_RESOURCE_COLD_STRESS === "1"
+      ? await realColdResourceWorkload(host, cleanup, [left, right, third], cases)
+      : undefined;
+  for (const material of materials)
+    for (const file of material.files.values())
+      expect(hash(readFileSync(file.path))).toBe(file.hash);
+  for (const image of images ?? []) expect(hash(readFileSync(image.file))).toBe(image.hash);
+  expect(hash(readFileSync(filename))).toBe(snapshotHash);
+  const report = {
+    path,
+    snapshotHash,
+    documents: cases.map(sample => ({
+      originalId: sample.originalId,
+      document: sample.document,
+      resources: [...sample.resourceHashes].map(([reference, hash]) => ({ reference, hash })),
+    })),
+    sourceUnchanged: true,
+    attachmentInsertion: Boolean(images),
+    persistentPeers: 3,
+    actualRuntime: true,
+    actualHttp: true,
+    coldWorkload,
+    historyResources: includeHistory,
+    historyVersions: Number(
+      left.db.prepare("SELECT count(*) FROM content_history_versions").pluck().get()
+    ),
+    scope: images
+      ? "real body samples with explicit insertion of read-only image originals through production producers"
+      : "original body and managed file samples copied through production producers; full-library adoption and legacy-history resources remain pending",
+    fullObjectiveComplete: false,
+  };
+  writeFileSync(join(path, "summary.json"), JSON.stringify(report, null, 2));
+  writeFileSync(
+    coldWorkload
+      ? "../../output/replica-business/resource-input-business-latest.json"
+      : includeHistory
+        ? "../../output/replica-business/content-resource-history-business-latest.json"
+        : "../../output/replica-business/content-resource-business-latest.json",
+    JSON.stringify(report, null, 2)
+  );
+}
+
 it.runIf(
   Boolean(process.env.TAU_REPLICA_BUSINESS_SOURCE && process.env.TAU_REPLICA_RESOURCE_SOURCE)
 )(
   "真实正文和托管附件通过原运行时自动准备后在三端完整保留，原材料保持只读",
-  async () => {
-    const filename = process.env.TAU_REPLICA_BUSINESS_SOURCE,
-      resourceRoot = process.env.TAU_REPLICA_RESOURCE_SOURCE;
-    if (!filename || !resourceRoot) throw new Error("缺少真实只读来源");
-    const path = resolve("../../output/replica-business/content-resource-business", randomUUID());
-    mkdirSync(path, { recursive: true });
-    const snapshotHash = hash(readFileSync(filename)),
-      source = new Database(filename, { readonly: true, fileMustExist: true }),
-      materials: {
-        id: number;
-        stored: NonNullable<ReturnType<typeof ContentDocumentTable.read>>;
-        files: Map<string, { path: string; hash: string }>;
-      }[] = [];
-    try {
-      for (const id of source
-        .prepare("SELECT content_id FROM content_documents ORDER BY content_id DESC")
-        .pluck()
-        .all() as number[]) {
-        const stored = ContentDocumentTable.read(source, id);
-        if (!stored || validateStoredContent(stored.content, stored.contracts).length) continue;
-        const declarations = Object.fromEntries(
-            Object.values(stored.contracts).map(contract => [contract.type, contract.resources])
-          ),
-          refs = collectContentResources(stored.content, declarations);
-        const files = new Map<string, { path: string; hash: string }>();
-        let unsupported = false;
-        for (const { url } of refs) {
-          if (/^https?:\/\//.test(url)) continue;
-          const normalized = normalizeLocalResourcePath(url),
-            marker = ".editor/resources/",
-            at = normalized.indexOf(marker);
-          const file =
-            at >= 0 ? resolve(resourceRoot, normalized.slice(at + marker.length)) : normalized;
-          if (
-            !file.startsWith(resolve(resourceRoot)) ||
-            !existsSync(file) ||
-            !statSync(file).isFile() ||
-            statSync(file).size > 4 * 1024 * 1024
-          ) {
-            unsupported = true;
-            break;
-          }
-          files.set(url, { path: file, hash: hash(readFileSync(file)) });
-        }
-        if (!unsupported && files.size) {
-          materials.push({ id, stored, files });
-          if (materials.length === 3) break;
-        }
-      }
-    } finally {
-      source.close();
-    }
-    expect(materials.length).toBeGreaterThan(0);
-    const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
-    cleanup.push(() => relay.close());
-    const provider = new LoopbackReplicaProvider(relay.url, relay.token),
-      left = await peer(path, "left", provider),
-      checkpoint = left.store.checkpoint(),
-      right = await peer(path, "right", provider, checkpoint),
-      third = await peer(path, "third", provider, checkpoint);
-    const cases: {
-      originalId: number;
-      document: string;
-      expected: unknown;
-      resourceHashes: Map<string, string>;
-    }[] = [];
-    const strip = (value: unknown): unknown =>
-      Array.isArray(value)
-        ? value.map(strip)
-        : value && typeof value === "object"
-          ? Object.fromEntries(
-              Object.entries(value)
-                .filter(([key]) => key !== "collabId")
-                .map(([key, value]) => [key, strip(value)])
-            )
-          : value;
-    for (const material of materials) {
-      host.directory = left.directory;
-      const replacements = new Map<string, string>();
-      for (const [reference, file] of material.files) {
-        const copied = join(left.directory, "resources", `${randomUUID()}-${basename(file.path)}`);
-        copyFileSync(file.path, copied);
-        replacements.set(reference, copied);
-      }
-      const declarations = Object.fromEntries(
-        Object.values(material.stored.contracts).map(contract => [
-          contract.type,
-          contract.resources,
-        ])
-      );
-      const content = mapContentResources(material.stored.content, declarations, url =>
-        replacements.get(url)
-      );
-      const card = CardTable.createCard(
-        left.db,
-        await prepareReplicaContentInput(left.db, {
-          count: 0,
-          tags: [],
-          isTop: false,
-          content: content as import("slate").Descendant[],
-          contracts: material.stored.contracts,
-        })
-      );
-      const opened = await left.runtime.open(
-          { db: left.db, name: left.name },
-          { contentId: card.contentId }
-        ),
-        session = left.runtime.requireSession(opened.documentId);
-      await left.runtime.project(session);
-      if (includeHistory) {
-        const candidate = new Y.Doc({ gc: false });
-        try {
-          Y.applyUpdate(candidate, Y.encodeStateAsUpdate(session.doc));
-          candidate.getText("title").insert(0, "历史资源采样");
-          await left.runtime.acceptUpdates(
-            session,
-            Y.encodeStateAsUpdate(candidate),
-            () => undefined
-          );
-        } finally {
-          candidate.destroy();
-        }
-        expect(
-          await left.runtime.prepareContent({ db: left.db, name: left.name }, card.contentId)
-        ).toMatchObject({ status: "prepared", pending: false });
-      }
-      const hashes = new Map<string, string>();
-      for (const reference of collectNodeDocumentResources(session.doc)) {
-        if (!reference.startsWith("tau-resource:")) continue;
-        const file = await left.files.resolve(reference);
-        if (!file) throw new Error("实际正文附件未准备");
-        hashes.set(reference, hash(readFileSync(file)));
-      }
-      const expected = strip(readNodeDocument(session.doc).content);
-      const restored = mapContentResources(
-        readNodeDocument(session.doc).content,
-        declarations,
-        url => {
-          for (const [original, file] of material.files)
-            if (hashes.get(url) === file.hash) return original;
-          return undefined;
-        }
-      );
-      expect(strip(restored)).toEqual(strip(material.stored.content));
-      cases.push({
-        originalId: material.id,
-        document: documentId(left, card.contentId),
-        expected,
-        resourceHashes: hashes,
-      });
-    }
-    for (const side of [left, right, third]) await side.sync.start();
-    for (let round = 0; round < 3; round++)
-      for (const side of [left, right, third]) await side.sync.flush();
-    for (const side of [left, right, third]) {
-      for (const sample of cases) {
-        const content = localContent(side, sample.document),
-          opened = await side.runtime.open(
-            { db: side.db, name: side.name },
-            { contentId: content }
-          ),
-          session = side.runtime.requireSession(opened.documentId);
-        expect(strip(readNodeDocument(session.doc).content)).toEqual(sample.expected);
-        for (const [reference, expectedHash] of sample.resourceHashes) {
-          const file = await side.files.resolve(reference);
-          if (!file) throw new Error("真实正文附件缺失");
-          expect(hash(readFileSync(file))).toBe(expectedHash);
-        }
-        if (includeHistory) {
-          const versions = side.db
-            .prepare("SELECT id,sequence FROM content_history_versions WHERE document_id=?")
-            .all(sample.document) as { id: string; sequence: number }[];
-          expect(versions.length).toBeGreaterThan(1);
-          for (const version of versions) {
-            const set = new HistoryResourceSets(side.db).verify(version.id);
-            expect(set.unresolved).toEqual([]);
-            expect(set.resources).toEqual(
-              [...sample.resourceHashes.keys()].map(resourceReferenceId).sort()
-            );
-            const archived = new LibraryHistory(side.db).replay(sample.document, version.sequence);
-            try {
-              expect(strip(readNodeDocument(archived).content)).toEqual(sample.expected);
-            } finally {
-              archived.destroy();
-            }
-          }
-        }
-      }
-      expect(canonicalJson(side.store.logicalRows())).toBe(canonicalJson(left.store.logicalRows()));
-      expect(side.db.pragma("integrity_check", { simple: true })).toBe("ok");
-      expect(side.db.pragma("foreign_key_check")).toEqual([]);
-    }
-    const coldWorkload =
-      process.env.TAU_CONTENT_RESOURCE_COLD_STRESS === "1"
-        ? await realColdResourceWorkload(host, cleanup, [left, right, third], cases)
-        : undefined;
-    for (const material of materials)
-      for (const file of material.files.values())
-        expect(hash(readFileSync(file.path))).toBe(file.hash);
-    expect(hash(readFileSync(filename))).toBe(snapshotHash);
-    const report = {
-      path,
-      snapshotHash,
-      documents: cases.map(sample => ({
-        originalId: sample.originalId,
-        document: sample.document,
-        resources: [...sample.resourceHashes].map(([reference, hash]) => ({ reference, hash })),
-      })),
-      sourceUnchanged: true,
-      persistentPeers: 3,
-      actualRuntime: true,
-      actualHttp: true,
-      coldWorkload,
-      historyResources: includeHistory,
-      historyVersions: Number(
-        left.db.prepare("SELECT count(*) FROM content_history_versions").pluck().get()
-      ),
-      scope:
-        "original body and managed file samples copied through production producers; full-library adoption and legacy-history resources remain pending",
-      fullObjectiveComplete: false,
-    };
-    writeFileSync(join(path, "summary.json"), JSON.stringify(report, null, 2));
-    writeFileSync(
-      coldWorkload
-        ? "../../output/replica-business/resource-input-business-latest.json"
-        : includeHistory
-          ? "../../output/replica-business/content-resource-history-business-latest.json"
-          : "../../output/replica-business/content-resource-business-latest.json",
-      JSON.stringify(report, null, 2)
-    );
-  },
+  () => runRealContentResources(),
+  600000
+);
+
+it.runIf(Boolean(process.env.TAU_REPLICA_REAL_CONTENT_ATTACHMENTS))(
+  "真实正文副本新增授权图片，经普通写入、冷写和历史回放后保留原件",
+  () => runRealContentResources(process.env.TAU_REPLICA_REAL_CONTENT_ATTACHMENTS),
   600000
 );
 
