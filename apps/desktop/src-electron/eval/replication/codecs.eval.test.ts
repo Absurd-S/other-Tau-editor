@@ -400,7 +400,25 @@ it.each(["native", "wasm"] as const)(
       read,
       check,
     };
-    const captured = await prepareSessionLog("session", local, canonicalJson(log), access);
+    // 真实旧库冷重开曾逐行重写已具备原件的记录，产生数千笔无共享意图的本机捕获。
+    const captured = await prepareSessionLog("session", local, canonicalJson(log), {
+      ...access,
+      bytes: async () => {
+        throw new Error("未变原行不应重新写归档");
+      },
+    });
+    expect(JSON.parse(captured)).toEqual(log);
+    expect(
+      JSON.parse(
+        await prepareSessionLog("session", local, captured, {
+          ...access,
+          read: async reference => {
+            if (reference === log[ancestor].blob) throw new Error("旧原行暂不可读");
+            return read(reference);
+          },
+        })
+      )
+    ).toEqual(log);
     const merged = await projectSessionLog("session", JSON.parse(captured), local, "", {
       read,
       check,

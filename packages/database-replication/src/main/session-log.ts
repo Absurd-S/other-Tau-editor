@@ -99,6 +99,12 @@ export async function prepareSessionLog(
       .filter(record => record.kind === "entry")
       .map(record => [signature(record), record])
   );
+  const entriesByNative = new Map<string, SessionLogRecord[]>();
+  for (const record of oldEntries.values()) {
+    const entries = entriesByNative.get(record.nativeId);
+    if (entries) entries.push(record);
+    else entriesByNative.set(record.nativeId, [record]);
+  }
   const log: Record<string, SessionLogRecord> = Object.assign(Object.create(null), before);
   const lines = text.split("\n").filter(line => line.trim());
   const append = (record: SessionLogRecord) => {
@@ -168,7 +174,23 @@ export async function prepareSessionLog(
       keys.set(entry.id, entry.id);
       continue;
     }
-    const blob = await access.bytes(new TextEncoder().encode(lines[index + 1]));
+    const raw = new TextEncoder().encode(lines[index + 1]);
+    let blob: string | undefined;
+    if (access.read)
+      for (const record of entriesByNative.get(entry.id) ?? []) {
+        if (record.parent !== parent || canonicalJson(record.links) !== canonicalJson(links))
+          continue;
+        const original = await access.read(record.blob).catch(() => undefined);
+        access.check();
+        if (
+          original?.length === raw.length &&
+          original.every((value, index) => value === raw[index])
+        ) {
+          blob = record.blob;
+          break;
+        }
+      }
+    blob ??= await access.bytes(raw);
     const old = oldEntries.get(signature({ nativeId: entry.id, blob, parent, links }));
     const material = old
       ? { assets: old.assets, unverifiedAssets: old.unverifiedAssets }

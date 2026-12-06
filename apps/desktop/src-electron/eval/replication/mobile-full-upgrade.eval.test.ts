@@ -26,6 +26,15 @@ import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import type { ReplicaRegistration } from "@tau/database-replication/registration";
 import { nativeResourceDirectory, nativeResourcePort } from "./native-resource-port";
 import { startLocalReplicaRelay } from "../../main/modules/database-replication/local-relay";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+
+const validationBudget = Number(process.env.TAU_MOBILE_FULL_UPGRADE_TIMEOUT_MS ?? 1800000);
+if (
+  !Number.isSafeInteger(validationBudget) ||
+  validationBudget < 60000 ||
+  validationBudget > 7200000
+)
+  throw new Error("full-library validation budget is invalid");
 
 async function sha256(path: string) {
   const hash = createHash("sha256");
@@ -137,6 +146,28 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
     expect(rows).toBeGreaterThan(600000);
     const audit = auditMainReplicationCatalog(readReplicationCatalog(db));
     expect(audit.issues).toEqual([]);
+    const inspector = new ReplicaDriver();
+    let originalBatchesPrivate = true;
+    try {
+      for (const batch of db
+        .prepare("SELECT id FROM replica_capture_batches ORDER BY id")
+        .all() as {
+        id: number;
+      }[]) {
+        const parts = db
+          .prepare("SELECT bytes FROM replica_capture_parts WHERE batch_id=? ORDER BY part")
+          .pluck()
+          .all(batch.id) as Buffer[];
+        if (
+          inspector
+            .inspect(Buffer.concat(parts))
+            .some(row => audit.policies[row.table]?.scope !== "local")
+        )
+          originalBatchesPrivate = false;
+      }
+    } finally {
+      inspector.close();
+    }
     if (fullNetwork) {
       const isolated = (file: string) => {
         const within = relative(resolve("../../output/replica-business"), file);
@@ -194,12 +225,15 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       originalCaptureConfigured,
       originalOutbox: old.outbox.length,
       originalNativeBatches: existingBatches,
+      originalBatchesPrivate,
       queueProvenance:
         "previous validation events and any retained capture batches preserved; one actual native transaction added in this run",
       platform: "production Chrome dedicated Worker/WASM and real Rust SQLite; not a phone process",
     };
     let processPeak = 0,
       aggregatePeak = 0;
+    const samplingStarted = Date.now();
+    let recordedAt = 0;
     const sample = () => {
       const rows = execFileSync("ps", ["-axo", "pid=,ppid=,rss="], { encoding: "utf8" })
         .trim()
@@ -217,8 +251,33 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
           total += rss * 1024;
         }
       aggregatePeak = Math.max(aggregatePeak, total);
+      if (Date.now() - recordedAt >= 10000) {
+        recordedAt = Date.now();
+        writeFileSync(
+          join(root, "progress.json"),
+          JSON.stringify({
+            source,
+            sourceSha256: originalHash,
+            fullNetwork,
+            originalOutbox: old.outbox.length,
+            originalNativeBatches: existingBatches,
+            originalBatchesPrivate,
+            elapsedMs: Date.now() - samplingStarted,
+            peakSingleProcessRssBytes: processPeak,
+            peakAggregateRssBytes: aggregatePeak,
+            memoryScope: report.memoryScope ?? "250ms sampled harness and descendants",
+            nativeCommands: commands.length,
+          })
+        );
+      }
     };
     const sampling = setInterval(sample, 250);
+    const deadline = setTimeout(() => {
+      report.validationTimedOut = true;
+      void browser?.close().catch(error => {
+        report.timeoutCloseError = error instanceof Error ? error.message : String(error);
+      });
+    }, validationBudget);
     try {
       await native.request({
         action: "business",
@@ -352,6 +411,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
         intentId: "full-library-upgrade",
       };
       const started = performance.now();
+      expect(report.validationTimedOut).not.toBe(true);
       report.upgrade = await page.evaluate(input => window.runReplicationUpgrade(input), {
         registration,
         policies: audit.policies,
@@ -367,9 +427,11 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       for (const event of old.events) expect(current.events).toContainEqual(event);
       if (fullNetwork) {
         expect(current.outbox).toEqual([]);
-        expect(current.events.length).toBeGreaterThanOrEqual(
-          old.events.length + existingBatches + 2
-        );
+        if (originalBatchesPrivate) expect(current.events.length).toBe(old.events.length + 2);
+        else
+          expect(current.events.length).toBeGreaterThanOrEqual(
+            old.events.length + existingBatches + 2
+          );
         expect((report.upgrade as { coldPuts: string[] }).coldPuts).toEqual([]);
         report.remoteObjects = relay?.objects();
       } else {
@@ -401,9 +463,11 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       expect(commands.some(item => item.command === "snapshot")).toBe(false);
       expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
       expect(db.pragma("foreign_key_check")).toEqual([]);
+      expect(report.validationTimedOut).not.toBe(true);
       report.passed = true;
       report.finalOutbox = current.outbox.length;
     } finally {
+      clearTimeout(deadline);
       clearInterval(sampling);
       sample();
       report.peakSingleProcessRssBytes = processPeak;
@@ -431,5 +495,5 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       console.info("[mobile-full-upgrade]", root);
     }
   },
-  1800000
+  validationBudget + 300000
 );
