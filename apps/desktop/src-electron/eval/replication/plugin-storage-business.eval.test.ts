@@ -10,7 +10,7 @@ import {
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { randomUUID } from "node:crypto";
 import { resolve, join } from "node:path";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
@@ -37,7 +37,8 @@ import { contentReplicaProjection } from "../../main/modules/database-replicatio
 import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
 import { captureLibraryHistory } from "../../main/modules/content-runtime/library-history";
 import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
-import type { PluginStorageDefinition } from "@tau/plugins";
+import type { PluginContext, PluginRecord, PluginStorageDefinition } from "@tau/plugins";
+import { PluginHost, createMemoryStorage } from "@tau/plugins/host";
 import {
   pluginEntityReplicationPolicy,
   pluginRecordReplicationPolicy,
@@ -71,7 +72,9 @@ import {
 } from "./table-reference-fixture";
 
 const caches: CollaborationLocalStore[] = [];
+const hosts: PluginHost[] = [];
 afterEach(async () => {
+  for (const host of hosts.splice(0)) await host.dispose();
   for (const cache of caches.splice(0)) cache.db.close();
   await closeTableReferencePeers();
 });
@@ -833,7 +836,7 @@ it("明确保留的旧插件值原位只读，坏文本逐字节留底并通过�
   for (const store of [left, right]) assertHealthy(store);
 });
 
-it("启用后的插件声明迁移进入真实增量，私有留底留本机，远端无需安装插件即可接收", async () => {
+it("未安装和旧版插件无损接收，SDK插件迁移失败保全并重试后恢复双向增量", async () => {
   const extra = {
     plugin_entities: pluginEntityReplicationPolicy,
     plugin_records: pluginRecordReplicationPolicy,
@@ -851,63 +854,242 @@ it("启用后的插件声明迁移进入真实增量，私有留底留本机，�
   const a = ordinary(managedReplicaDatabase(left)),
     b = ordinary(managedReplicaDatabase(right));
   const scope = { databaseName: ":memory:", pluginId: "arbitrary.storage" };
-  PluginRecordTable.insert(a, {
-    ...scope,
-    collection: "private-values",
-    id: "record",
-    data: { opaqueOld: "preserved" },
-    storage: { version: 1 },
-  });
+  const collection = "private-values";
+  const directory = resolve("../../output/replica-business/plugin-storage-version", randomUUID());
+  mkdirSync(directory, { recursive: true });
+  await left.driver.db.backup(join(directory, "before.db"));
+  const openPlugin = (db: Database.Database, storage?: PluginStorageDefinition) => {
+    let context!: PluginContext;
+    const toRecord = (row: NonNullable<ReturnType<typeof PluginRecordTable.get>>) =>
+      row as PluginRecord;
+    const recordScope = (context: PluginContext, collection: string) => ({
+      databaseName: scope.databaseName,
+      pluginId: context.pluginId,
+      collection,
+    });
+    const host = new PluginHost({
+      workspaceId: scope.databaseName,
+      storage: createMemoryStorage(),
+      storageValues: {
+        async pending(context, scope, version) {
+          return PluginStorageTable.pending(db, {
+            databaseName: ":memory:",
+            pluginId: context.pluginId,
+            scope,
+            version,
+          });
+        },
+        async commit(context, scope, declaration, updates) {
+          await PluginStorageTable.commit(db, {
+            databaseName: ":memory:",
+            pluginId: context.pluginId,
+            scope,
+            declaration,
+            updates,
+          });
+        },
+      },
+      records: {
+        async insert(context, collection, record, indexes) {
+          return toRecord(
+            PluginRecordTable.insert(db, {
+              ...recordScope(context, collection),
+              ...record,
+              indexes,
+            })
+          );
+        },
+        async get(context, collection, id) {
+          const row = PluginRecordTable.get(db, { ...recordScope(context, collection), id });
+          return row ? toRecord(row) : null;
+        },
+        async query(context, collection, query) {
+          const page = PluginRecordTable.query(db, { ...recordScope(context, collection), query });
+          return { ...page, items: page.items.map(toRecord) };
+        },
+        async count(context, collection, where) {
+          return PluginRecordTable.count(db, { ...recordScope(context, collection), where });
+        },
+        async update(context, collection, id, data, expectedRevision, indexes, storage) {
+          return toRecord(
+            PluginRecordTable.update(db, {
+              ...recordScope(context, collection),
+              id,
+              data,
+              expectedRevision,
+              indexes,
+              storage,
+            })
+          );
+        },
+        async delete(context, collection, id, expectedRevision, storage) {
+          PluginRecordTable.remove(db, {
+            ...recordScope(context, collection),
+            id,
+            expectedRevision,
+            storage,
+          });
+        },
+      },
+    });
+    hosts.push(host);
+    host.registerTrusted({
+      id: scope.pluginId,
+      name: "Opaque storage fixture",
+      version: `${storage?.version ?? 0}.0.0`,
+      apiVersion: 1,
+      create: () => ({
+        activate(active) {
+          context = active;
+          active.records.registerCollection({ name: collection, ...(storage ? { storage } : {}) });
+        },
+      }),
+    });
+    return { host, context: () => context };
+  };
+  const sourcePlugin = openPlugin(a, { version: 1 });
+  await sourcePlugin.host.enable(scope.pluginId);
+  const record = await sourcePlugin
+    .context()
+    .records.insert(collection, { opaqueOld: "preserved" });
+  const recordScope = { ...scope, collection, id: record.id };
   await exchange(left, right, true);
+  expect(PluginRecordTable.get(b, recordScope)?.data).toEqual({ opaqueOld: "preserved" });
+  const legacy = openPlugin(b);
+  await legacy.host.enable(scope.pluginId);
+  const legacyRecord = (await legacy.context().records.get(collection, record.id))!;
+  const beforeRejected = b.prepare("SELECT id,payload FROM replica_events ORDER BY id").all();
+  await expect(legacy.context().records.insert(collection, { unwanted: true })).rejects.toThrow(
+    "PLUGIN_STORAGE_DECLARATION_REQUIRED"
+  );
+  await expect(
+    legacy
+      .context()
+      .records.update(
+        collection,
+        record.id,
+        { unwanted: true },
+        { expectedRevision: legacyRecord.revision }
+      )
+  ).rejects.toThrow("PLUGIN_STORAGE_DECLARATION_REQUIRED");
+  await expect(
+    legacy
+      .context()
+      .records.delete(collection, record.id, { expectedRevision: legacyRecord.revision })
+  ).rejects.toThrow("PLUGIN_STORAGE_DECLARATION_REQUIRED");
+  expect(b.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+    beforeRejected
+  );
+  await legacy.host.disable(scope.pluginId);
+  const changed = await sourcePlugin
+    .context()
+    .records.update(
+      collection,
+      record.id,
+      { opaqueOld: "preserved while disabled" },
+      { expectedRevision: record.revision }
+    );
+  await exchange(left, right, true);
+  expect(PluginRecordTable.get(b, recordScope)?.data).toEqual(changed.data);
   const storageScope = { type: "record", name: "private-values" } as const;
-  const source = pluginStorageSource(a);
-  const originals = PluginStorageTable.pending(a, { ...scope, scope: storageScope, version: 2 });
+  const source = pluginStorageSource(b);
+  const originals = PluginStorageTable.pending(b, { ...scope, scope: storageScope, version: 2 });
   expect(originals).toHaveLength(1);
-  await PluginStorageTable.commit(a, {
-    ...scope,
-    scope: storageScope,
-    declaration: { version: 2 },
-    updates: originals.map(original => ({
-      original,
-      migrated: { value: { renamed: JSON.parse(original.raw).opaqueOld } },
-    })),
+  const upgraded = openPlugin(b, {
+    version: 2,
+    migrate(original) {
+      return { value: { renamed: JSON.parse(original.raw).opaqueOld } };
+    },
   });
-  expect(PluginStorageTable.pending(a, { ...scope, scope: storageScope, version: 2 })).toEqual([]);
-  const archive = new RecoveryRowStore(a, source, new Set(["plugin_records"]), "local");
-  const ids = a.prepare("SELECT id FROM local_recovery_records").pluck().all() as string[];
+  b.exec(
+    "CREATE TEMP TRIGGER fail_plugin_migration BEFORE INSERT ON replica_events BEGIN SELECT RAISE(ABORT,'plugin migration commit fault');END"
+  );
+  await expect(upgraded.host.enable(scope.pluginId)).rejects.toThrow(
+    "plugin migration commit fault"
+  );
+  expect(PluginStorageTable.pending(b, { ...scope, scope: storageScope, version: 2 })).toEqual(
+    originals
+  );
+  expect(b.prepare("SELECT id FROM local_recovery_records").all()).toEqual([]);
+  b.exec("DROP TRIGGER fail_plugin_migration");
+  await upgraded.host.enable(scope.pluginId);
+  expect(PluginStorageTable.pending(b, { ...scope, scope: storageScope, version: 2 })).toEqual([]);
+  const archive = new RecoveryRowStore(b, source, new Set(["plugin_records"]), "local");
+  const ids = b.prepare("SELECT id FROM local_recovery_records").pluck().all() as string[];
   expect(ids).toHaveLength(1);
   const saved = archive.read(ids[0]!);
   const oldData = saved.values[saved.header.columns.findIndex(column => column.name === "data")];
   if (oldData?.type !== "text") throw new Error("原插件值没有保全");
   expect(new TextDecoder().decode(oldData.bytes)).toBe(originals[0]!.raw);
-  await exchange(left, right, true);
-  expect(
-    PluginRecordTable.get(b, { ...scope, collection: storageScope.name, id: "record" })?.data
-  ).toEqual({ renamed: "preserved" });
-  expect(b.prepare("SELECT id FROM local_recovery_records").all()).toEqual([]);
-  const events = a.prepare("SELECT payload FROM replica_events").all() as { payload: Buffer }[];
+  await exchange(right, left, true);
+  expect((await sourcePlugin.context().records.get(collection, record.id))?.data).toEqual({
+    renamed: "preserved while disabled",
+  });
+  expect(a.prepare("SELECT id FROM local_recovery_records").all()).toEqual([]);
+  const events = b.prepare("SELECT payload FROM replica_events").all() as { payload: Buffer }[];
   for (const event of events.map(row =>
-    decodeReplicaEvent(row.payload, left.profile, left.limits)
+    decodeReplicaEvent(row.payload, right.profile, right.limits)
   )) {
     expect(event.mutations.some(mutation => mutation.row.table.startsWith("local_recovery_"))).toBe(
       false
     );
   }
-  expect(() =>
-    PluginRecordTable.remove(b, { ...scope, collection: storageScope.name, id: "record" })
-  ).toThrow("PLUGIN_STORAGE_DECLARATION_REQUIRED");
-  PluginRecordTable.update(b, {
-    ...scope,
-    collection: storageScope.name,
-    id: "record",
-    data: { renamed: "remote-upgraded" },
-    storage: { version: 2 },
-  });
+  const migrated = (await upgraded.context().records.get(collection, record.id))!;
+  await upgraded
+    .context()
+    .records.update(
+      collection,
+      record.id,
+      { renamed: "remote-upgraded" },
+      { expectedRevision: migrated.revision }
+    );
   await exchange(right, left, true);
-  expect(
-    PluginRecordTable.get(a, { ...scope, collection: storageScope.name, id: "record" })?.data
-  ).toEqual({ renamed: "remote-upgraded" });
+  const received = (await sourcePlugin.context().records.get(collection, record.id))!;
+  expect(received.data).toEqual({ renamed: "remote-upgraded" });
+  await expect(
+    sourcePlugin
+      .context()
+      .records.update(
+        collection,
+        record.id,
+        { opaqueOld: "downgrade" },
+        { expectedRevision: received.revision }
+      )
+  ).rejects.toThrow("插件存储声明已变化");
+  await sourcePlugin.host.disable(scope.pluginId);
+  const current = openPlugin(a, { version: 2 });
+  await current.host.enable(scope.pluginId);
+  await current
+    .context()
+    .records.update(
+      collection,
+      record.id,
+      { renamed: "source-upgraded" },
+      { expectedRevision: received.revision }
+    );
+  await exchange(left, right, true);
+  expect((await upgraded.context().records.get(collection, record.id))?.data).toEqual({
+    renamed: "source-upgraded",
+  });
   for (const store of [left, right]) assertHealthy(store);
+  await left.driver.db.backup(join(directory, "left.db"));
+  await right.driver.db.backup(join(directory, "right.db"));
+  writeFileSync(
+    join(directory, "inputs.json"),
+    JSON.stringify({
+      plugin: scope.pluginId,
+      collection,
+      recordId: record.id,
+      inputs: [
+        record.data,
+        changed.data,
+        { renamed: "preserved while disabled" },
+        { renamed: "remote-upgraded" },
+        { renamed: "source-upgraded" },
+      ],
+    })
+  );
+  console.info("[plugin-storage-version]", directory);
 });
 
 it("声明资料在同号碰撞、离线整值竞争和重复投递后保留正文、类型化关系与未变事实", async () => {
