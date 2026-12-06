@@ -5,6 +5,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::slice;
 
+#[path = "replica_commit_stream.rs"]
+mod stream;
+pub(crate) use stream::commit_stream_checked;
+
 #[cfg(test)]
 mod installation_tests {
     use super::*;
@@ -350,6 +354,18 @@ pub(crate) fn commit_observed_checked(
     before_apply: impl FnOnce() -> Result<(), String>,
     before_commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<String>, String> {
+    commit_transaction(connection, expected, || {
+        before_apply()?;
+        apply_in_transaction(connection, bytes, sequences, observed_tables)?;
+        before_commit()
+    })
+}
+
+fn commit_transaction(
+    connection: &Connection,
+    expected: &str,
+    apply: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<String>, String> {
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| e.to_string())?;
@@ -357,9 +373,7 @@ pub(crate) fn commit_observed_checked(
         if token(connection)? != expected {
             return Ok(None);
         }
-        before_apply()?;
-        apply_in_transaction(connection, bytes, sequences, observed_tables)?;
-        before_commit()?;
+        apply()?;
         Ok(Some(token(connection)?))
     })();
     match result {
@@ -456,6 +470,13 @@ pub(crate) fn apply_in_transaction(
     if !replica_native::same_effects(bytes, &actual)? {
         return Err("Unexpected native side effects; transaction rolled back".into());
     }
+    apply_sequences(connection, sequences)
+}
+
+fn apply_sequences(
+    connection: &Connection,
+    sequences: &BTreeMap<String, i64>,
+) -> Result<(), String> {
     for (table, sequence) in sequences {
         if *sequence < 0 {
             return Err("Invalid allocator sequence".into());

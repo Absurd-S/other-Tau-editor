@@ -735,7 +735,13 @@ export async function installMobileReplicaLibrary(
       command: string,
       args: { payload: unknown }
     ): Promise<T> => {
-      await current();
+      const cleanup =
+        command === "replica_snapshot_release" ||
+        (command === "replica_bootstrap_stream" &&
+          args.payload &&
+          typeof args.payload === "object" &&
+          Reflect.get(args.payload, "command") === "release");
+      if (!cleanup) await current();
       let target: string, payload: unknown;
       if (command === "replica_bootstrap_observe") {
         target = "replica_library_bootstrap_observe";
@@ -749,9 +755,19 @@ export async function installMobileReplicaLibrary(
           bytes: proposal.bytes,
           join: proposal.join,
         };
+      } else if (
+        [
+          "replica_snapshot_open",
+          "replica_snapshot_read",
+          "replica_snapshot_release",
+          "replica_bootstrap_stream",
+        ].includes(command)
+      ) {
+        target = "replica_library_bootstrap_planning";
+        payload = { lease, command, payload: args.payload };
       } else throw new Error("REPLICA_REQUEST_INVALID: 独立候选只允许基线观察与提交");
       const value = await invokeCandidate<T>(target, { payload });
-      await current();
+      if (!cleanup) await current();
       return value;
     };
     await bootstrapMobileReplicaWorker(

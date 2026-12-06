@@ -101,6 +101,55 @@ fn native_replica_library_ports() {
                 super::super::replica_library_bootstrap::release(&root, owner, &payload.lease)?;
                 return Ok(serde_json::Value::Null);
             }
+            if input["action"] == "planning" {
+                let raw = &input["payload"];
+                let lease = raw["lease"].as_str().ok_or("lease missing")?;
+                let committing = raw["command"] == "replica_bootstrap_stream"
+                    && raw["payload"]["command"] == "commit";
+                let failing =
+                    committing && (input["fault"] == "before" || input["fault"] == "commit");
+                if failing {
+                    let crash = input["fault"] == "before";
+                    super::super::replica_library_bootstrap::with_lease(
+                        &root,
+                        owner,
+                        lease,
+                        |db, _| {
+                            db.commit_hook(Some(move || {
+                                if crash {
+                                    std::process::exit(96);
+                                }
+                                true
+                            }))
+                            .map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                let request = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                let result = super::super::replica_library_bootstrap::planning(
+                    &root,
+                    owner,
+                    request,
+                    &root.join("planning-cache"),
+                );
+                if failing {
+                    super::super::replica_library_bootstrap::with_lease(
+                        &root,
+                        owner,
+                        lease,
+                        |db, _| {
+                            db.commit_hook(None::<fn() -> bool>)
+                                .map_err(|e| e.to_string())
+                        },
+                    )?;
+                }
+                let result = result?;
+                if committing && input["fault"] == "after" && result.is_string() {
+                    std::process::exit(98);
+                }
+                return Ok(result);
+            }
             if input["action"] == "bootstrapObserve" {
                 let scope =
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
@@ -295,6 +344,65 @@ fn candidate_lease_refuses_replaced_file_even_when_copied_generation_matches() {
     );
     bootstrap::release_window(&owner).unwrap();
     assert_eq!(fs::read(fixture.database()).unwrap(), before);
+}
+
+#[test]
+fn closing_candidate_lease_releases_late_snapshot_and_partial_changes_without_writing_user_data() {
+    use super::super::replica_library_bootstrap as bootstrap;
+    let fixture = Fixture::new();
+    let request = fixture.request();
+    drop(prepare(&fixture.0, &request).unwrap());
+    let owner = uuid::Uuid::new_v4().to_string();
+    let lease = bootstrap::acquire(&fixture.0, &owner, bootstrap_scope(request)).unwrap();
+    let directory = fixture.0.join("cache");
+    let call = |command: &str, payload: serde_json::Value| {
+        bootstrap::planning(
+            &fixture.0,
+            &owner,
+            serde_json::from_value(
+                serde_json::json!({"lease":lease,"command":command,"payload":payload}),
+            )
+            .unwrap(),
+            &directory,
+        )
+    };
+    assert!(call(
+        "replica_snapshot_open",
+        serde_json::json!({"purpose":"capture"})
+    )
+    .is_err());
+    let snapshot = call(
+        "replica_snapshot_open",
+        serde_json::json!({"purpose":"bootstrap"}),
+    )
+    .unwrap();
+    let scope = serde_json::json!({"database":"paired.db","configuration":bootstrap_scope(fixture.request()).configuration});
+    let input=call("replica_bootstrap_stream",serde_json::json!({"command":"open","expected":snapshot["stamp"],"bytes":3,"sha256":"0".repeat(64),"join":{"tables":["home_panel_layout"],"sequences":{},"profile":"not installed"}})).unwrap();
+    call(
+        "replica_bootstrap_stream",
+        serde_json::json!({"command":"write","id":input["id"],"offset":0,"bytes":"AA=="}),
+    )
+    .unwrap();
+    bootstrap::release_window(&owner).unwrap();
+    let release: super::super::replica_snapshot::ReleaseRequest =
+        serde_json::from_value(serde_json::json!({"scope":scope,"id":snapshot["id"]})).unwrap();
+    super::super::replica_snapshot::release(&release).unwrap();
+    for child in ["snapshots", "changes"] {
+        assert_eq!(fs::read_dir(directory.join(child)).unwrap().count(), 0);
+    }
+    let db = Connection::open(fixture.database()).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_state", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM home_panel_layout", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 fn schema(db: &Connection) -> Vec<(String, String, Option<String>)> {

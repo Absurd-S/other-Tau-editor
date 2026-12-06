@@ -36,10 +36,14 @@ export interface ReplicaBootstrapCommit {
 export interface ReplicaBootstrapAccess {
   observe(): Promise<ReplicaBootstrapObservation>;
   createDriver(image: Uint8Array): Promise<ReplicaDriver>;
+  openSnapshot?(): Promise<
+    | { readonly status: "ready" }
+    | { readonly status: "snapshot"; readonly stamp: string; readonly driver: ReplicaDriver }
+  >;
   checkpoint?(profile: ReplicationProfile): Promise<ReplicaCheckpointSource>;
   commit(input: ReplicaBootstrapCommit & { bytes: Uint8Array }): Promise<string | null>;
   readonly changes?: {
-    create(): ReplicaChangesetSpool;
+    create(): ReplicaChangesetSpool | Promise<ReplicaChangesetSpool>;
     commit(
       input: ReplicaBootstrapCommit & { changes: ReplicaChangesetSource }
     ): Promise<string | null>;
@@ -81,20 +85,13 @@ export async function prepareReplicaBootstrap(
     let spool: ReplicaChangesetSpool | undefined;
     try {
       access.check();
-      const observation = await access.observe();
-      access.check();
-      if (observation?.status === "ready") return;
-      if (
-        observation?.status !== "snapshot" ||
-        typeof observation.stamp !== "string" ||
-        !observation.stamp ||
-        observation.stamp.length > 1024 ||
-        !(observation.image instanceof Uint8Array) ||
-        !observation.image.length ||
-        observation.image.length > 256 * 1024 * 1024
-      )
-        throw new Error("REPLICA_REPLY_INVALID: 首次登记观察无效，原材料保留");
-      let driver: ReplicaDriver | undefined;
+      const observation = access.openSnapshot
+        ? await access.openSnapshot()
+        : await access.observe();
+      let driver =
+        observation?.status === "snapshot" && "driver" in observation
+          ? observation.driver
+          : undefined;
       let store: ReplicaStore | undefined;
       let bytes: Uint8Array | undefined;
       let changes: ReplicaChangesetSource | undefined;
@@ -106,7 +103,23 @@ export async function prepareReplicaBootstrap(
           }
         | undefined;
       try {
-        driver = await access.createDriver(standaloneImage(observation.image));
+        access.check();
+        if (observation?.status === "ready") return;
+        if (
+          observation?.status !== "snapshot" ||
+          typeof observation.stamp !== "string" ||
+          !observation.stamp ||
+          observation.stamp.length > 1024 ||
+          (!driver &&
+            (!("image" in observation) ||
+              !(observation.image instanceof Uint8Array) ||
+              !observation.image.length ||
+              observation.image.length > 256 * 1024 * 1024))
+        )
+          throw new Error("REPLICA_REPLY_INVALID: 首次登记观察无效，原材料保留");
+        if (!driver && "image" in observation)
+          driver = await access.createDriver(standaloneImage(observation.image));
+        if (!driver) throw new Error("REPLICA_REPLY_INVALID: 首次登记缺少隔离规划连接");
         access.check();
         const hasSchemaMeta = driver.db
           .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_meta'")
@@ -195,7 +208,7 @@ export async function prepareReplicaBootstrap(
             throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线修改越出核验范围");
         };
         if (access.changes) {
-          const output = access.changes.create();
+          const output = await access.changes.create();
           spool = output;
           driver.writeDelta(bytes => output.write(bytes));
           changes = output.seal();

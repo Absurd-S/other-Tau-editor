@@ -345,6 +345,9 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         localDependencyCaptured: true,
       });
       expect(result.bootstrap).toEqual({
+        streamCanceledOpen: true,
+        streamCanceledWrite: true,
+        legacyWorkerCalls: 0,
         resumePreservesUnregistered: true,
         failurePreserved: true,
         canceledStartupDrained: true,
@@ -383,6 +386,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
           action => action[0] === name && (purpose === undefined || action[1] === purpose)
         ).length;
       const fileSnapshots = {
+        bootstrap: actions("snapshotOpen", "bootstrap"),
         capture: actions("snapshotOpen", "capture"),
         receive: actions("snapshotOpen", "receive"),
         reads: actions("snapshotRead"),
@@ -390,13 +394,30 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         activeAfterClose: await port.request<number>({ action: "snapshotInventory" }),
       };
       expect(fileSnapshots.capture).toBeGreaterThan(0);
+      expect(fileSnapshots.bootstrap).toBeGreaterThan(0);
       expect(fileSnapshots.receive).toBeGreaterThan(0);
       expect(fileSnapshots.reads).toBeGreaterThan(fileSnapshots.capture + fileSnapshots.receive);
       expect(fileSnapshots.activeAfterClose).toBe(0);
+      const bootstrapStream = {
+        opened: actions("bootstrapStream", "open"),
+        written: actions("bootstrapStream", "write"),
+        committed: actions("bootstrapStream", "commit"),
+        activeAfterClose: await port.request<number>({ action: "bootstrapStreamInventory" }),
+      };
+      expect(bootstrapStream.opened).toBeGreaterThan(0);
+      expect(bootstrapStream.written).toBeGreaterThan(0);
+      expect(bootstrapStream.committed).toBeGreaterThan(0);
+      expect(bootstrapStream.activeAfterClose).toBe(0);
+      expect(result.bootstrap).toMatchObject({
+        streamCanceledOpen: true,
+        streamCanceledWrite: true,
+        legacyWorkerCalls: 0,
+      });
       const report = {
         directory,
         productionBuild,
         fileSnapshots,
+        bootstrapStream,
         ...Object.fromEntries(Object.entries(result).filter(([key]) => key !== "peerImages")),
       };
       writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));

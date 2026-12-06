@@ -44,6 +44,8 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
   let readBarrier: { reached(): void; wait: Promise<void> } | undefined;
   let startupBarrier: { reached(): void; wait: Promise<void> } | undefined;
   let bootstrapBarrier: { reached(): void; wait: Promise<void> } | undefined;
+  let bootstrapStreamBarrier: { command: string; reached(): void; wait: Promise<void> } | undefined;
+  let legacyBootstrapCalls = 0;
   let fileBarrier: { command: string; reached(): void; wait: Promise<void> } | undefined;
   let receiveFaults = 0,
     crashes = 0,
@@ -76,6 +78,21 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     command: string,
     args: { payload: unknown }
   ): Promise<T> => {
+    if (command === "replica_bootstrap_stream") {
+      const result = await native<T>({ action: "bootstrapStream", payload: args.payload });
+      if (
+        bootstrapStreamBarrier &&
+        bootstrapStreamBarrier.command === Reflect.get(args.payload as object, "command")
+      ) {
+        const barrier = bootstrapStreamBarrier;
+        bootstrapStreamBarrier = undefined;
+        barrier.reached();
+        await barrier.wait;
+      }
+      return result;
+    }
+    if (command === "replica_bootstrap_observe" || command === "replica_bootstrap_commit")
+      legacyBootstrapCalls++;
     const snapshots: Record<string, string> = {
       replica_snapshot_open: "snapshotOpen",
       replica_snapshot_read: "snapshotRead",
@@ -83,6 +100,16 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     };
     if (snapshots[command]) {
       const result = await native<T>({ action: snapshots[command], payload: args.payload });
+      if (
+        command === "replica_snapshot_open" &&
+        Reflect.get(args.payload as object, "purpose") === "bootstrap" &&
+        bootstrapBarrier
+      ) {
+        const barrier = bootstrapBarrier;
+        bootstrapBarrier = undefined;
+        barrier.reached();
+        await barrier.wait;
+      }
       if (fileBarrier?.command === command) {
         const barrier = fileBarrier;
         fileBarrier = undefined;
@@ -247,6 +274,50 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     (await native<{ status: string }>({ action: "bootstrapObserve", scope })).status === "snapshot",
     "canceling bootstrap partially activated replication"
   );
+  for (const command of ["open", "write"]) {
+    let reached!: () => void, release!: () => void;
+    const reading = new Promise<void>(done => {
+      reached = done;
+    });
+    const waiting = new Promise<void>(done => {
+      release = done;
+    });
+    bootstrapStreamBarrier = { command, reached, wait: waiting };
+    const before = await native<{ stamp: string }>({ action: "snapshot" });
+    const controller = new AbortController();
+    const starting = createMobileReplicaWorker(
+      scope,
+      { policies: fixture.policies, bootstrap: "create" },
+      () => undefined,
+      transport,
+      controller.signal
+    );
+    const canceled = starting.then(
+      () => {
+        throw new Error("canceled changeset opened");
+      },
+      error => {
+        if (!(error instanceof Error) || !error.message.includes("REPLICA_CLOSED")) throw error;
+      }
+    );
+    await reading;
+    controller.abort();
+    release();
+    await canceled;
+    assert(
+      (await native<{ stamp: string }>({ action: "snapshot" })).stamp === before.stamp,
+      "canceled changeset changed source waterline"
+    );
+    assert(
+      (await native<number>({ action: "bootstrapStreamInventory" })) === 0,
+      "canceled changeset retained native staging"
+    );
+    assert(
+      (await native<number>({ action: "snapshotInventory" })) === 0,
+      "canceled changeset retained snapshot"
+    );
+  }
+  assert(legacyBootstrapCalls === 0, "formal worker still used whole-image bootstrap");
   const initialized = await createMobileReplicaWorker(
     scope,
     { policies: fixture.policies, bootstrap: "create" },
@@ -259,6 +330,9 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     "worker did not atomically activate the baseline and capture"
   );
   const bootstrap = {
+    streamCanceledOpen: true,
+    streamCanceledWrite: true,
+    legacyWorkerCalls: legacyBootstrapCalls,
     resumePreservesUnregistered: true,
     failurePreserved: true,
     canceledStartupDrained: true,

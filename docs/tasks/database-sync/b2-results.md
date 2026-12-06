@@ -3447,3 +3447,19 @@ Notebook实际生产者新增source_meta_info.pdfId；补相邻JSON稳定引用�
 Notebook两端同号PDF创建、跨端关联及普通更新改绑，经实际表入口／HTTP／独立SQL连接目标核验和完整逻辑状态对账通过；JSON路径升级同时验证旧基线、未确认事件原字节及拒绝旧裸编号。共享升级契约19项、资源现有行为及新增Notebook契约5项通过／2项压力环境门控未运行。旧升级夹具对紧凑WITHOUT ROWID身份／行表的排序已改为实际主键，仍逐行比较全部原始值；标注迟到回执夹具对齐已存在的失效连接拒写规则，保留原编辑器／输入／选区及后继缓存隔离断言。
 
 两端类型、共享引擎类型、两端前端生产构建、schema build／check／prepare和AI Schema对账4项通过；新功能相关桌面行为43项、白板125项、官网5项通过；Rust现有迁移51项通过／2项真实资料门控未运行。日志output/replica-business/master-026544-{schema,replication,behavior,locale,whiteboard,desktop-types,mobile-types,desktop-build,mobile-build,native-migrations,website,schema-docs}.log。原生生成的无关通知权限文件恢复，原用户资料／output不入Git。下一项仍为阶段3移动首次引导大changeset分段安装与升级文件路径，再以586MB真实副本验普通全库／冷重开／整进程峰值；pending0、总门禁false保持。
+
+## 阶段3容量：正式首次引导与配对候选接文件及分段安装
+
+共同bootstrap可接已打开的隔离文件驱动及异步取得的同步字节暂存。普通移动首次登记、首次加入及独立候选均使用同一WASM文件运行时；OPFS变化流与SAH数据库目录分开，SQLite回调同步读写有界字节，完整长度与SHA-256固定整份变化。原生分片暂存最多两份、单片512KiB，重复分片必须原字节一致；普通恢复不能借此重新初始化，旧队列拒绝覆盖。原映像／平面调用方继续保留原预算，没有扩大单包或把449MB整包装入内存。
+
+原生流式安装复用既有逐值SQLite解析与安装作用域，保留原始TEXT／BLOB、整数／REAL位值、CAS、完整范围、身份、分配水位和最终COMMIT核验。逐行摘要多重集及实际效果分片放SQLite自身拥有的临时磁盘库，关闭即删除，不新增主库表、持久用户材料或恢复协议。候选文件操作沿原窗口连接租约，关闭／窗口销毁回收迟到快照与部分上传；原生进程重启只清理专用缓存保留格式文件。错误进入已有安全诊断白名单，原生安装沿既有日志记录installed／stale／rollback，不记录分片载荷。
+
+首次实际生产测试发现SQLite Backup会重写目标schema cookie，原生捕获配置严格核验因此拒绝安装；未改原库或放宽校验，改为私有快照保留来源cookie，并以cookie79的非初始结构见证补契约。失败探针a9f229b9-d474-4741-8ec4-a5f76cc20ca2保留作回归依据。
+
+修复后实际生产Chrome＋Worker／WASM＋Rust／HTTP通过，121842毫秒：首次登记5次文件快照请求、4次变化流打开／3次写入／2次提交，原映像bootstrap工作线程调用为0；捕获24份／接收47份、合计499次读取／76次释放，关闭后原生快照及变化流登记均为0。迟到变化流open和在途write分别取消，原水位不变、原生暂存清空；原有快照取消、32次捕获写入／4类故障、32轮接收／14次故障／2次崩溃／4次过期、6轮普通生命周期及8次提供方开闭、HTTP与完整重放独立对账全部保留。报告output/replica-business/wasm-browser/e5c1ea58-b757-4893-9194-f70b738beee0/summary.json，日志stage3-bootstrap-stream-browser.log。
+
+独立配对候选生产构建另通过7类场景，50786毫秒：clean、最终COMMIT失败、COMMIT前／后进程退出96／98、旧队列保全拒绝、取消、暂停。实际新文件端口均有调用，旧整映像observe／commit工作线程调用为0；候选安装后重开检查点读取为0，登记／actor不变，活动工作库原字节不变，各故障前后备份、独立SQL类型／基线／原队列及原远端对象仍核验。报告output/replica-business/mobile-candidate/1b71ed08-ce7f-46c8-ad91-eb6e1ab4b2aa/summary.json及stage3-bootstrap-stream-candidate.log。故障钩子仍在实际SQLite COMMIT处触发；原生进程死亡后的清理回执只结束已消失的登记，孤立缓存由重试的真实原生启动清理，不跳过原件对账。
+
+相关Rust54项通过／2项环境门控未运行，含新流式副作用／坏摘要／截断／COMMIT失败、重复分片／丢回执／旧水位拒绝、已确认后新队列保全、来源cookie及候选租约清理契约；日志stage3-native-file-stream-regressions.log。两端类型、共享类型、两端前端生产构建、数据库边界与文档检查通过；Clippy按仓库规定all-targets、-A clippy::all -D warnings配置通过。额外全Clippy试跑遇85条风格lint，不将其当项目门禁或扩修无关代码。
+
+本项只关闭正式入口与分段安装接线，未把构造规模结果当成真实586MB移动容量通过。完整旧库升级仍有整映像限制，接下来统一升级文件路径，再执行真实全库首次加入／增量／冷重开零重传、整进程峰值与完整业务异常矩阵。阶段3继续、阶段4—5未开始、总门禁false。原用户库与资源未写入，output及原件不进Git。

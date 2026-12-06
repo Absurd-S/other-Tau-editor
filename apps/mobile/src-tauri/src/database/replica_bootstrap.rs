@@ -257,6 +257,67 @@ fn commit_with(
     {
         return Err("REPLICA_BOOTSTRAP_CAPACITY: 首次登记候选无效或超过预算".into());
     }
+    commit_changes(
+        db,
+        configuration,
+        expected,
+        BootstrapChanges::Flat(bytes),
+        join,
+        prepared_tables,
+        before_commit,
+    )
+}
+
+pub(crate) fn commit_stream(
+    db: &Connection,
+    configuration: &CaptureConfiguration,
+    expected: &str,
+    changes: &mut replica_native::ChangesetSource<'_>,
+    join: Option<&JoinBootstrap>,
+    preparation: Option<&str>,
+) -> Result<Option<String>, String> {
+    if join.is_some() && preparation.is_some() {
+        return Err("REPLICA_PREPARATION_SCOPE: 加入不能整理旧基线".into());
+    }
+    let tables = preparation
+        .map(|kind| preparation_tables(kind, configuration))
+        .transpose()?
+        .unwrap_or_default();
+    let local = preparation_tables("local", configuration)?;
+    if tables
+        .iter()
+        .any(|table| !configuration.tables.contains(table) && !local.contains(table))
+    {
+        return Err("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留".into());
+    }
+    commit_changes(
+        db,
+        configuration,
+        expected,
+        BootstrapChanges::Stream(changes),
+        join,
+        &tables,
+        || Ok(()),
+    )
+}
+
+enum BootstrapChanges<'a, 'b> {
+    Flat(&'a [u8]),
+    Stream(&'a mut replica_native::ChangesetSource<'b>),
+}
+
+fn commit_changes(
+    db: &Connection,
+    configuration: &CaptureConfiguration,
+    expected: &str,
+    mut changes: BootstrapChanges<'_, '_>,
+    join: Option<&JoinBootstrap>,
+    prepared_tables: &[String],
+    before_commit: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    if expected.is_empty() || expected.len() > 1024 {
+        return Err("REPLICA_BOOTSTRAP_INVALID: 首次登记水位无效".into());
+    }
     if !uninitialized(db, configuration)? {
         capture::verify_configuration(db, configuration)?;
         return Ok(Some(replica_commit::token(db)?));
@@ -264,9 +325,10 @@ fn commit_with(
     if join.is_none() {
         capture::validate(db, configuration).map_err(|e| e.to_string())?;
     }
-    let rows = replica_native::inspect(bytes)?;
-    if rows.is_empty()
-        || rows.iter().any(|row| {
+    let mut count = 0u64;
+    let mut validate = |row: replica_native::RowChange| {
+        count += 1;
+        let outside = {
             if row.table() == "schema_meta" {
                 !(join.is_some()
                     && row.operation() == "insert"
@@ -289,9 +351,22 @@ fn commit_with(
                             .iter()
                             .any(|table| table == row.table()))
             }
-        })
-    {
-        return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线越出核验范围".into());
+        };
+        if outside {
+            return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线越出核验范围".into());
+        }
+        Ok(())
+    };
+    match &mut changes {
+        BootstrapChanges::Flat(bytes) => {
+            for row in replica_native::inspect(bytes)? {
+                validate(row)?;
+            }
+        }
+        BootstrapChanges::Stream(source) => source.visit(&mut validate)?,
+    }
+    if count == 0 {
+        return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线没有事实".into());
     }
     let counters = if let Some(join) = join {
         join_tables(join, configuration)?;
@@ -318,48 +393,61 @@ fn commit_with(
     if join.is_some() {
         observed.push("schema_meta".into());
     }
-    replica_commit::commit_observed_checked(
-        db,
-        expected,
-        bytes,
-        &counters,
-        &observed,
-        || {
-            if !uninitialized(db, configuration)? {
-                return Err("REPLICA_BOOTSTRAP_CONFLICT: 原基线已变化".into());
-            }
-            if let Some(join) = join {
-                for table in &join.tables {
-                    let occupied: bool = db
-                        .query_row(
-                            &format!(
-                                "SELECT EXISTS(SELECT 1 FROM \"{}\")",
-                                table.replace('"', "\"\"")
-                            ),
-                            [],
-                            |row| row.get(0),
-                        )
-                        .map_err(|e| e.to_string())?;
-                    if occupied {
-                        return Err("REPLICA_BOOTSTRAP_NOT_EMPTY: 加入不能覆盖现有资料".into());
-                    }
+    let before_apply = || {
+        if !uninitialized(db, configuration)? {
+            return Err("REPLICA_BOOTSTRAP_CONFLICT: 原基线已变化".into());
+        }
+        if let Some(join) = join {
+            for table in &join.tables {
+                let occupied: bool = db
+                    .query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM \"{}\")",
+                            table.replace('"', "\"\"")
+                        ),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if occupied {
+                    return Err("REPLICA_BOOTSTRAP_NOT_EMPTY: 加入不能覆盖现有资料".into());
                 }
             }
-            Ok(())
-        },
-        || {
-            capture::validate(db, configuration).map_err(|e| e.to_string())?;
-            let valid: bool = db.query_row(
+        }
+        Ok(())
+    };
+    let validate_commit = || {
+        capture::validate(db, configuration).map_err(|e| e.to_string())?;
+        let valid: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)",
             params![configuration.source_id, configuration.epoch, configuration.actor, configuration.profile_hash], |row| row.get(0)
         ).map_err(|e| e.to_string())?;
-            if !valid {
-                return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线身份不匹配，原资料保留".into());
-            }
-            capture::verify_configuration(db, configuration)?;
-            before_commit()
-        },
-    )
+        if !valid {
+            return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线身份不匹配，原资料保留".into());
+        }
+        capture::verify_configuration(db, configuration)?;
+        before_commit()
+    };
+    match changes {
+        BootstrapChanges::Flat(bytes) => replica_commit::commit_observed_checked(
+            db,
+            expected,
+            bytes,
+            &counters,
+            &observed,
+            before_apply,
+            validate_commit,
+        ),
+        BootstrapChanges::Stream(source) => replica_commit::commit_stream_checked(
+            db,
+            expected,
+            source,
+            &counters,
+            &observed,
+            before_apply,
+            validate_commit,
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -410,6 +498,84 @@ mod tests {
         let mut bytes = Vec::new();
         session.changeset_strm(&mut bytes).unwrap();
         bytes
+    }
+    #[test]
+    fn staged_chunks_keep_source_unchanged_until_verified_commit_and_release_owned_files() {
+        use super::super::replica_bootstrap_stream as stream;
+        let (db, configuration) = fixture();
+        let directory =
+            std::env::temp_dir().join(format!("tau-bootstrap-stream-{}", uuid::Uuid::new_v4()));
+        let bytes = candidate(&configuration);
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let scope = serde_json::json!({"database":"library","configuration":configuration});
+        let invoke = |value: serde_json::Value| {
+            stream::execute(&db, serde_json::from_value(value).unwrap(), &directory)
+        };
+        let stamp = replica_commit::token(&db).unwrap();
+        let open=invoke(serde_json::json!({"command":"open","scope":scope,"expected":stamp,"bytes":bytes.len(),"sha256":hash})).unwrap();
+        let id = open["id"].as_str().unwrap();
+        assert!(
+            invoke(serde_json::json!({"command":"commit","scope":scope,"id":id}))
+                .unwrap_err()
+                .contains("DAMAGED")
+        );
+        assert!(invoke(serde_json::json!({"command":"write","scope":scope,"id":id,"offset":1,"bytes":STANDARD.encode([1])})).is_err());
+        let part = bytes.len() / 2;
+        for offset in [0, 0, part] {
+            let end = if offset == 0 { part } else { bytes.len() };
+            invoke(serde_json::json!({"command":"write","scope":scope,"id":id,"offset":offset,"bytes":STANDARD.encode(&bytes[offset..end])})).unwrap();
+        }
+        assert_eq!(replica_commit::token(&db).unwrap(), stamp);
+        assert!(invoke(serde_json::json!({"command":"write","scope":scope,"id":id,"offset":0,"bytes":STANDARD.encode(vec![0;part])})).unwrap_err().contains("DAMAGED"));
+        let mut wrong = scope.clone();
+        wrong["configuration"]["actor"] = serde_json::json!("other");
+        assert!(invoke(serde_json::json!({"command":"release","scope":wrong,"id":id})).is_err());
+        db.execute("UPDATE facts SET label='later input'", [])
+            .unwrap();
+        assert!(
+            invoke(serde_json::json!({"command":"commit","scope":scope,"id":id}))
+                .unwrap()
+                .is_null()
+        );
+        assert!(!db
+            .prepare("SELECT 1 FROM replica_state")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        invoke(serde_json::json!({"command":"release","scope":scope,"id":id})).unwrap();
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        let stamp = replica_commit::token(&db).unwrap();
+        let opened=invoke(serde_json::json!({"command":"open","scope":scope,"expected":stamp,"bytes":bytes.len(),"sha256":hash})).unwrap();
+        let id = opened["id"].as_str().unwrap();
+        invoke(serde_json::json!({"command":"write","scope":scope,"id":id,"offset":0,"bytes":STANDARD.encode(&bytes)})).unwrap();
+        assert!(
+            invoke(serde_json::json!({"command":"commit","scope":scope,"id":id}))
+                .unwrap()
+                .is_string()
+        );
+        let tx = capture::transaction(&db).unwrap();
+        tx.execute("UPDATE facts SET label='after baseline'", [])
+            .unwrap();
+        tx.commit().unwrap();
+        let queued: Vec<u8> = db
+            .query_row("SELECT bytes FROM replica_capture_parts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(
+            invoke(serde_json::json!({"command":"commit","scope":scope,"id":id}))
+                .unwrap()
+                .is_string()
+        );
+        assert_eq!(
+            db.query_row("SELECT bytes FROM replica_capture_parts", [], |row| row
+                .get::<_, Vec<u8>>(0))
+                .unwrap(),
+            queued
+        );
+        invoke(serde_json::json!({"command":"release","scope":scope,"id":id})).unwrap();
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        std::fs::remove_dir(directory).unwrap();
     }
     #[test]
     fn baseline_and_capture_commit_together_and_lost_reply_never_replaces_new_input() {

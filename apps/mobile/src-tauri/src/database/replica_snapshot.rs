@@ -82,6 +82,13 @@ impl SnapshotFile {
             if status != ffi::SQLITE_DONE || finish != ffi::SQLITE_OK {
                 return Err(FAILURE.into());
             }
+            // Backup会更新目标的schema cookie；隔离规划必须继续使用来源捕获见证。
+            let cookie: i64 = db
+                .pragma_query_value(None, "schema_version", |row| row.get(0))
+                .map_err(|_| FAILURE)?;
+            destination
+                .pragma_update(None, "schema_version", cookie)
+                .map_err(|_| FAILURE)?;
         }
         if replica_commit::token(db)? != snapshot.stamp {
             return Err(FAILURE.into());
@@ -506,6 +513,7 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let source = Connection::open(directory.join("source.db")).unwrap();
         source.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE facts(id INTEGER PRIMARY KEY,value TEXT,wide INTEGER,real REAL,bytes BLOB);INSERT INTO facts VALUES(1,CAST(x'610062FF' AS TEXT),9223372036854775807,1.25,x'00FF')").unwrap();
+        source.pragma_update(None, "schema_version", 79).unwrap();
         let tx = source.unchecked_transaction().unwrap();
         let mut snapshot = SnapshotFile::freeze(&tx, &directory).unwrap();
         let path = snapshot.path.clone();
@@ -517,6 +525,11 @@ mod tests {
         snapshot.seal().unwrap();
         assert_ne!(replica_commit::token(&source).unwrap(), old_stamp);
         let copy = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            copy.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            79
+        );
         assert_eq!(
             copy.query_row("SELECT count(*) FROM facts", [], |row| row.get::<_, i64>(0))
                 .unwrap(),

@@ -1,4 +1,5 @@
 import { replicaPlanningDirectory } from "../replica-file-snapshot";
+import { replicaChangesDirectory } from "../replica-bootstrap-changes";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { schemaHistoryObjectName } from "@tau/database-replication/transport";
 import { invoke } from "@tauri-apps/api/core";
@@ -28,6 +29,7 @@ const nativeCommands = new Set([
   "replica_upgrade",
   "replica_bootstrap_observe",
   "replica_bootstrap_commit",
+  "replica_bootstrap_stream",
   "replica_capture_registration",
   "replica_capture_extend",
   "replica_capture_observe",
@@ -76,6 +78,7 @@ async function createWorkerClient(
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   const native = new Set<Promise<unknown>>();
   const snapshotScopes = new Map<string, MobileCaptureScope>();
+  const uploadScopes = new Map<string, MobileCaptureScope>();
   let closing: Promise<void> | undefined;
   const listeners = new Set<(change: ReplicaCommitted) => void>();
   const active = () => {
@@ -222,6 +225,7 @@ async function createWorkerClient(
           mode === "bootstrap" &&
           data.command !== "replica_bootstrap_observe" &&
           data.command !== "replica_bootstrap_commit" &&
+          data.command !== "replica_bootstrap_stream" &&
           !snapshotCommands.has(data.command)
         )
           throw new Error("REPLICA_REQUEST_INVALID: 独立候选只允许基线观察与提交");
@@ -230,7 +234,8 @@ async function createWorkerClient(
           throw new Error("REPLICA_REQUEST_INVALID: 原生请求无效");
         if (
           (data.command === "replica_bootstrap_observe" ||
-            data.command === "replica_bootstrap_commit") &&
+            data.command === "replica_bootstrap_commit" ||
+            data.command === "replica_bootstrap_stream") &&
           !frozenOptions.bootstrap
         )
           throw new Error("REPLICA_REQUEST_INVALID: 普通恢复不能重新登记基线");
@@ -239,6 +244,22 @@ async function createWorkerClient(
           (frozenOptions.bootstrap === "join") !== Object.hasOwn(incoming, "join")
         )
           throw new Error("REPLICA_REQUEST_INVALID: 基线候选与登记模式不符");
+        let uploadScope: MobileCaptureScope | undefined;
+        if (data.command === "replica_bootstrap_stream") {
+          const command = Reflect.get(incoming, "command");
+          if (!["open", "write", "commit", "release"].includes(command))
+            throw new Error("REPLICA_REQUEST_INVALID: 变化流命令无效");
+          if (command === "open") {
+            if ((frozenOptions.bootstrap === "join") !== Object.hasOwn(incoming, "join"))
+              throw new Error("REPLICA_REQUEST_INVALID: 变化流与登记模式不符");
+            uploadScope = frozen;
+          } else {
+            const id = Reflect.get(incoming, "id");
+            if (typeof id !== "string" || !uploadScopes.has(id))
+              throw new Error("REPLICA_REQUEST_INVALID: 变化流不属于当前线程");
+            uploadScope = uploadScopes.get(id);
+          }
+        }
         let snapshotScope: MobileCaptureScope | undefined;
         let snapshotPayload: unknown;
         if (snapshotCommands.has(data.command)) {
@@ -270,6 +291,7 @@ async function createWorkerClient(
           }
         }
         const payload =
+          (uploadScope ? { ...incoming, scope: uploadScope } : undefined) ??
           snapshotPayload ??
           (data.command === "replica_upgrade"
             ? Reflect.get(incoming, "command") === "preview"
@@ -305,6 +327,15 @@ async function createWorkerClient(
           transport<unknown>(data.command, { payload }),
           data.command
         );
+        if (data.command === "replica_bootstrap_stream") {
+          if (Reflect.get(incoming, "command") === "open" && uploadScope) {
+            const id = value && typeof value === "object" ? Reflect.get(value, "id") : undefined;
+            if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id))
+              throw new Error("REPLICA_REPLY_INVALID: 变化流暂存身份无效");
+            uploadScopes.set(id, structuredClone(uploadScope));
+          } else if (Reflect.get(incoming, "command") === "release")
+            uploadScopes.delete(String(Reflect.get(incoming, "id")));
+        }
         if (
           data.command === "replica_snapshot_open" &&
           snapshotScope &&
@@ -354,15 +385,27 @@ async function createWorkerClient(
       terminate(new Error("REPLICA_CLOSED: 规划工作线程已关闭"));
       await Promise.allSettled([...native]);
       const released = await Promise.allSettled(
-        [...snapshotScopes].map(([id, owner]) =>
-          trackLibraryRequest(
-            transport("replica_snapshot_release", { payload: { scope: owner, id } }),
-            "replica_snapshot_release"
+        [...uploadScopes]
+          .map(([id, owner]) =>
+            trackLibraryRequest(
+              transport("replica_bootstrap_stream", {
+                payload: { command: "release", scope: owner, id },
+              }),
+              "replica_bootstrap_stream"
+            )
           )
-        )
+          .concat(
+            [...snapshotScopes].map(([id, owner]) =>
+              trackLibraryRequest(
+                transport("replica_snapshot_release", { payload: { scope: owner, id } }),
+                "replica_snapshot_release"
+              )
+            )
+          )
       );
       for (const result of released) if (result.status === "rejected") throw result.reason;
       snapshotScopes.clear();
+      uploadScopes.clear();
       if (
         mode !== "upgrade" &&
         typeof navigator !== "undefined" &&
@@ -370,7 +413,16 @@ async function createWorkerClient(
       ) {
         try {
           const root = await navigator.storage.getDirectory();
-          await root.removeEntry(replicaPlanningDirectory(frozen), { recursive: true });
+          for (const directory of [
+            replicaPlanningDirectory(frozen),
+            replicaChangesDirectory(frozen),
+          ]) {
+            try {
+              await root.removeEntry(directory, { recursive: true });
+            } catch (error) {
+              if (!(error instanceof DOMException && error.name === "NotFoundError")) throw error;
+            }
+          }
         } catch (error) {
           if (!(error instanceof DOMException && error.name === "NotFoundError")) throw error;
         }

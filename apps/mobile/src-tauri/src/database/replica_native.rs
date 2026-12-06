@@ -10,6 +10,10 @@ use std::os::raw::{c_int, c_void};
 use std::sync::{Arc, Mutex};
 use std::{ptr, slice};
 
+#[path = "replica_native_stream.rs"]
+mod stream;
+pub(crate) use stream::{apply_stream, visit_stream, ChangesetSource};
+
 struct ReadScope<'a>(&'a mut Connection);
 
 impl Drop for ReadScope<'_> {
@@ -275,58 +279,62 @@ pub fn inspect(bytes: &[u8]) -> Result<Vec<RowChange>, String> {
             if status != ffi::SQLITE_ROW {
                 return Err(format!("Invalid changeset: {status}"));
             }
-            let (mut table, mut count, mut code, mut indirect) = (ptr::null(), 0, 0, 0);
-            checked(ffi::sqlite3changeset_op(
-                handle,
-                &mut table,
-                &mut count,
-                &mut code,
-                &mut indirect,
-            ))?;
-            let (mut primary_key, mut pk_count) = (ptr::null_mut(), 0);
-            checked(ffi::sqlite3changeset_pk(
-                handle,
-                &mut primary_key,
-                &mut pk_count,
-            ))?;
-            if table.is_null() || primary_key.is_null() || count < 1 || pk_count != count {
-                return Err("Invalid changeset table definition".into());
-            }
-            let mut old_values = Vec::new();
-            let mut new_values = Vec::new();
-            for column in 0..count {
-                let (mut before, mut after) = (ptr::null_mut(), ptr::null_mut());
-                if code != ffi::SQLITE_INSERT {
-                    checked(ffi::sqlite3changeset_old(handle, column, &mut before))?;
-                }
-                if code != ffi::SQLITE_DELETE {
-                    checked(ffi::sqlite3changeset_new(handle, column, &mut after))?;
-                }
-                old_values.push(value(before)?);
-                new_values.push(value(after)?);
-            }
-            rows.push(RowChange {
-                table: CStr::from_ptr(table)
-                    .to_str()
-                    .map_err(|error| error.to_string())?
-                    .to_owned(),
-                operation: match code {
-                    ffi::SQLITE_INSERT => "insert",
-                    ffi::SQLITE_UPDATE => "update",
-                    ffi::SQLITE_DELETE => "delete",
-                    _ => return Err("Unknown changeset operation".into()),
-                },
-                indirect: indirect != 0,
-                primary_key: slice::from_raw_parts(primary_key, count as usize)
-                    .iter()
-                    .map(|flag| *flag != 0)
-                    .collect(),
-                old_values,
-                new_values,
-            });
+            rows.push(read_row(handle)?);
         }
         Ok(rows)
     }
+}
+
+unsafe fn read_row(handle: *mut ffi::sqlite3_changeset_iter) -> Result<RowChange, String> {
+    let (mut table, mut count, mut code, mut indirect) = (ptr::null(), 0, 0, 0);
+    checked(ffi::sqlite3changeset_op(
+        handle,
+        &mut table,
+        &mut count,
+        &mut code,
+        &mut indirect,
+    ))?;
+    let (mut primary_key, mut pk_count) = (ptr::null_mut(), 0);
+    checked(ffi::sqlite3changeset_pk(
+        handle,
+        &mut primary_key,
+        &mut pk_count,
+    ))?;
+    if table.is_null() || primary_key.is_null() || count < 1 || pk_count != count {
+        return Err("Invalid changeset table definition".into());
+    }
+    let mut old_values = Vec::new();
+    let mut new_values = Vec::new();
+    for column in 0..count {
+        let (mut before, mut after) = (ptr::null_mut(), ptr::null_mut());
+        if code != ffi::SQLITE_INSERT {
+            checked(ffi::sqlite3changeset_old(handle, column, &mut before))?;
+        }
+        if code != ffi::SQLITE_DELETE {
+            checked(ffi::sqlite3changeset_new(handle, column, &mut after))?;
+        }
+        old_values.push(value(before)?);
+        new_values.push(value(after)?);
+    }
+    Ok(RowChange {
+        table: CStr::from_ptr(table)
+            .to_str()
+            .map_err(|error| error.to_string())?
+            .to_owned(),
+        operation: match code {
+            ffi::SQLITE_INSERT => "insert",
+            ffi::SQLITE_UPDATE => "update",
+            ffi::SQLITE_DELETE => "delete",
+            _ => return Err("Unknown changeset operation".into()),
+        },
+        indirect: indirect != 0,
+        primary_key: slice::from_raw_parts(primary_key, count as usize)
+            .iter()
+            .map(|flag| *flag != 0)
+            .collect(),
+        old_values,
+        new_values,
+    })
 }
 
 unsafe extern "C" fn abort_conflict(
@@ -357,10 +365,29 @@ unsafe extern "C" fn abort_conflict(
 }
 
 pub fn apply(connection: &Connection, bytes: &[u8]) -> Result<ApplyResult, String> {
+    let length = c_int::try_from(bytes.len()).map_err(|error| error.to_string())?;
+    apply_with(connection, |context| unsafe {
+        ffi::sqlite3changeset_apply_v2(
+            connection.handle(),
+            length,
+            bytes.as_ptr().cast_mut().cast(),
+            None,
+            Some(abort_conflict),
+            context,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ffi::SQLITE_CHANGESETAPPLY_FKNOACTION,
+        )
+    })
+}
+
+fn apply_with(
+    connection: &Connection,
+    apply: impl FnOnce(*mut c_void) -> c_int,
+) -> Result<ApplyResult, String> {
     if connection.is_autocommit() {
         return Err("Apply requires an outer transaction".into());
     }
-    let length = c_int::try_from(bytes.len()).map_err(|error| error.to_string())?;
     let guarded:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_install_context')",[],|row|row.get(0)).map_err(|e|e.to_string())?;
     if guarded {
         let active: i64 = connection
@@ -381,19 +408,7 @@ pub fn apply(connection: &Connection, bytes: &[u8]) -> Result<ApplyResult, Strin
             .map_err(|e| e.to_string())?;
     }
     let mut conflicts = Vec::new();
-    let status = unsafe {
-        ffi::sqlite3changeset_apply_v2(
-            connection.handle(),
-            length,
-            bytes.as_ptr().cast_mut().cast(),
-            None,
-            Some(abort_conflict),
-            (&mut conflicts as *mut Vec<Conflict>).cast(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ffi::SQLITE_CHANGESETAPPLY_FKNOACTION,
-        )
-    };
+    let status = apply((&mut conflicts as *mut Vec<Conflict>).cast());
     if guarded {
         connection
             .execute(

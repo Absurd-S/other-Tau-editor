@@ -1,4 +1,11 @@
-import { replicaPlanningDirectory } from "../replica-file-snapshot";
+import {
+  observeMobileReplicaFileSnapshot,
+  replicaPlanningDirectory,
+} from "../replica-file-snapshot";
+import {
+  createMobileBootstrapChanges,
+  commitMobileBootstrapChanges,
+} from "../replica-bootstrap-changes";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
 import { mobileReplicaCodecs } from "../replica-codecs";
@@ -123,73 +130,94 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
         ...mainReplicaStoreOptions(options.policies, { content: mobileContentReplicaProjection }),
       },
     };
-    if (options.bootstrap === "create" || options.bootstrap === "join")
-      await prepareReplicaBootstrap(
-        { ...capturedOptions, configuration: scope.configuration },
-        {
-          check: () => undefined,
-          ...(options.bootstrap === "create"
-            ? {
-                preparation: mainReplicaBootstrapPreparation(
-                  scope.configuration.sourceId,
-                  options.policies
-                ),
-              }
-            : {}),
-          ...(options.bootstrap === "join"
-            ? {
-                checkpoint: (profile: import("@tau/db-schema/replication").ReplicationProfile) =>
-                  profileAnchor
-                    ? readReplicaJoinCheckpoint(
-                        {
-                          get: name =>
-                            boundary<Uint8Array | undefined>(id => ({
-                              type: "checkpoint",
-                              id,
-                              name,
-                            })),
-                        },
-                        profileAnchor,
-                        profile,
-                        options.schemaRevision
-                      )
-                    : readReplicaCheckpoint(
-                        {
-                          get: name =>
-                            boundary<Uint8Array | undefined>(id => ({
-                              type: "checkpoint",
-                              id,
-                              name,
-                            })),
-                        },
-                        `${libraryObjectRoot(scope.configuration.sourceId, scope.configuration.epoch)}data/${options.schemaRevision}/${profile.hash}/`,
-                        profile
-                      ),
-              }
-            : {}),
-          async observe() {
-            const observation = await transport<
-              { status: "ready" } | { status: "snapshot"; stamp: string; image: string }
-            >("replica_bootstrap_observe", { payload: scope });
-            if (observation?.status === "snapshot" && typeof observation.image === "string")
-              return { ...observation, image: Buffer.from(observation.image, "base64") };
-            return observation as ReplicaBootstrapObservation;
-          },
-          async createDriver(image) {
-            const runtime = await WasmReplicaRuntime.create({ wasmUrl });
-            return runtime.open(image);
-          },
-          commit: input =>
-            transport("replica_bootstrap_commit", {
-              payload: { scope, ...input, bytes: Buffer.from(input.bytes).toString("base64") },
-            }),
-        }
-      );
-    if (request.method === "bootstrap") return;
     const planningRuntime = await WasmReplicaRuntime.create({
       wasmUrl,
       planningDirectory: replicaPlanningDirectory(scope),
     });
+    if (options.bootstrap === "create" || options.bootstrap === "join") {
+      const changes = await createMobileBootstrapChanges(scope);
+      try {
+        await prepareReplicaBootstrap(
+          { ...capturedOptions, configuration: scope.configuration },
+          {
+            check: () => undefined,
+            openSnapshot: () =>
+              observeMobileReplicaFileSnapshot(
+                scope,
+                "bootstrap",
+                planningRuntime,
+                () => undefined,
+                transport
+              ),
+            changes: {
+              create: changes.create,
+              commit: input => commitMobileBootstrapChanges(scope, input, transport),
+            },
+            ...(options.bootstrap === "create"
+              ? {
+                  preparation: mainReplicaBootstrapPreparation(
+                    scope.configuration.sourceId,
+                    options.policies
+                  ),
+                }
+              : {}),
+            ...(options.bootstrap === "join"
+              ? {
+                  checkpoint: (profile: import("@tau/db-schema/replication").ReplicationProfile) =>
+                    profileAnchor
+                      ? readReplicaJoinCheckpoint(
+                          {
+                            get: name =>
+                              boundary<Uint8Array | undefined>(id => ({
+                                type: "checkpoint",
+                                id,
+                                name,
+                              })),
+                          },
+                          profileAnchor,
+                          profile,
+                          options.schemaRevision
+                        )
+                      : readReplicaCheckpoint(
+                          {
+                            get: name =>
+                              boundary<Uint8Array | undefined>(id => ({
+                                type: "checkpoint",
+                                id,
+                                name,
+                              })),
+                          },
+                          `${libraryObjectRoot(scope.configuration.sourceId, scope.configuration.epoch)}data/${options.schemaRevision}/${profile.hash}/`,
+                          profile
+                        ),
+                }
+              : {}),
+            async observe() {
+              const observation = await transport<
+                { status: "ready" } | { status: "snapshot"; stamp: string; image: string }
+              >("replica_bootstrap_observe", { payload: scope });
+              if (observation?.status === "snapshot" && typeof observation.image === "string")
+                return { ...observation, image: Buffer.from(observation.image, "base64") };
+              return observation as ReplicaBootstrapObservation;
+            },
+            async createDriver(image) {
+              const runtime = await WasmReplicaRuntime.create({ wasmUrl });
+              return runtime.open(image);
+            },
+            commit: input =>
+              transport("replica_bootstrap_commit", {
+                payload: { scope, ...input, bytes: Buffer.from(input.bytes).toString("base64") },
+              }),
+          }
+        );
+      } finally {
+        await changes.close();
+      }
+    }
+    if (request.method === "bootstrap") {
+      await planningRuntime.closePlanningFiles();
+      return;
+    }
     await prepareCaptureRegistration(scope.configuration, options.policies, {
       check: () => undefined,
       inspect: () => transport("replica_capture_registration", { payload: scope }),

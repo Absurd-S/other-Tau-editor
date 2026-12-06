@@ -9,6 +9,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use tauri::Manager;
 use tauri::{AppHandle, WebviewWindow};
 
 #[derive(Clone, Deserialize)]
@@ -39,6 +40,118 @@ struct Lease {
     scope: CandidateBootstrapScope,
     db: MainConnection,
     ownership: Option<super::replica_library_lock::CandidateOwnership>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let scope = super::capture_exchange::CaptureScope {
+            database: self.scope.candidate.name.clone(),
+            configuration: self.scope.configuration.clone(),
+        };
+        let _ = super::replica_bootstrap_stream::release(&scope, None);
+        if let Ok(request) = serde_json::from_value(
+            serde_json::json!({"scope":{"database":scope.database,"configuration":scope.configuration}}),
+        ) {
+            let _ = super::replica_snapshot::release(&request);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidatePlanningRequest {
+    lease: String,
+    command: String,
+    payload: serde_json::Value,
+}
+
+pub(crate) fn planning(
+    root: &Path,
+    owner: &str,
+    payload: CandidatePlanningRequest,
+    directory: &Path,
+) -> Result<serde_json::Value, String> {
+    let database = leases()
+        .lock()
+        .map_err(|_| "REPLICA_CANDIDATE_BUSY")?
+        .get(owner)
+        .filter(|lease| lease.id == payload.lease && lease.root == root)
+        .map(|lease| lease.scope.candidate.name.clone())
+        .ok_or("REPLICA_CANDIDATE_CLOSED: 原候选租约已结束")?;
+    let is_open = payload.command == "replica_snapshot_open";
+    let result = with_lease(root, owner, &payload.lease, |db, configuration| {
+        let mut input = payload.payload;
+        let object = input
+            .as_object_mut()
+            .ok_or("REPLICA_REQUEST_INVALID: 候选规划请求无效")?;
+        object.insert(
+            "scope".into(),
+            serde_json::json!({"database":database,"configuration":configuration}),
+        );
+        match payload.command.as_str() {
+            "replica_snapshot_open" => {
+                if input["purpose"] != "bootstrap" {
+                    return Err("REPLICA_REQUEST_INVALID: 候选只能打开首次规划快照".into());
+                }
+                super::replica_snapshot::open(
+                    db,
+                    &serde_json::from_value(input).map_err(|_| "REPLICA_REQUEST_INVALID")?,
+                    &directory.join("snapshots"),
+                )
+            }
+            "replica_snapshot_read" => super::replica_snapshot::read(
+                db,
+                &serde_json::from_value(input).map_err(|_| "REPLICA_REQUEST_INVALID")?,
+            ),
+            "replica_snapshot_release" => {
+                super::replica_snapshot::release(
+                    &serde_json::from_value(input).map_err(|_| "REPLICA_REQUEST_INVALID")?,
+                )?;
+                Ok(serde_json::Value::Null)
+            }
+            "replica_bootstrap_stream" => {
+                if input["command"] == "open"
+                    && (input.get("join").is_none() || input.get("preparation").is_some())
+                {
+                    return Err("REPLICA_REQUEST_INVALID: 独立候选只接受加入基线".into());
+                }
+                super::replica_bootstrap_stream::execute(
+                    db,
+                    serde_json::from_value(input).map_err(|_| "REPLICA_REQUEST_INVALID")?,
+                    &directory.join("changes"),
+                )
+            }
+            _ => Err("REPLICA_REQUEST_INVALID: 候选规划命令无效".into()),
+        }
+    })?;
+    if is_open {
+        super::replica_snapshot::seal(result)
+    } else {
+        Ok(result)
+    }
+}
+
+#[tauri::command]
+pub async fn replica_library_bootstrap_planning(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: CandidatePlanningRequest,
+) -> Result<serde_json::Value, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    let owner = window.label().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        planning(
+            &crate::setting::resolve_app_dir(&app)?,
+            &owner,
+            payload,
+            &app.path()
+                .app_cache_dir()
+                .map_err(|_| "REPLICA_SNAPSHOT_FAILED")?
+                .join("replica-candidates"),
+        )
+    })
+    .await
+    .map_err(|_| "REPLICA_BOOTSTRAP_FAILED: 候选规划中断，原材料保留".to_owned())?
 }
 
 fn leases() -> &'static Mutex<BTreeMap<String, Lease>> {

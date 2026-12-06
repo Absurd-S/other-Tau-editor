@@ -493,7 +493,11 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
                   if (!name) throw new Error("candidate case missing");
                   let body = "";
                   for await (const chunk of request) body += String(chunk);
-                  const input = JSON.parse(body) as { action: string; name?: string };
+                  const input = JSON.parse(body) as {
+                    action: string;
+                    name?: string;
+                    payload?: { command?: string; payload?: { command?: string } };
+                  };
                   let result: unknown;
                   if (input.action === "backup") {
                     if (
@@ -513,6 +517,15 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
                   } else if (input.action === "leaseClose" && terminated) {
                     await stop();
                     result = null;
+                  } else if (
+                    input.action === "planning" &&
+                    terminated &&
+                    (input.payload?.command === "replica_snapshot_release" ||
+                      (input.payload?.command === "replica_bootstrap_stream" &&
+                        input.payload.payload?.command === "release"))
+                  ) {
+                    // 原生进程死亡已释放登记，孤立缓存由下一次实际启动清理。
+                    result = null;
                   } else {
                     if (!active || active.name !== name) {
                       await stop();
@@ -520,7 +533,10 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
                       terminated = false;
                     }
                     if (
-                      (input.action === "bootstrapObserve" || input.action === "bootstrapCommit") &&
+                      (input.action === "bootstrapObserve" ||
+                        input.action === "bootstrapCommit" ||
+                        (input.action === "planning" &&
+                          input.payload?.command === "replica_snapshot_open")) &&
                       !before.has(name)
                     ) {
                       await backup(name, "before");
@@ -609,6 +625,9 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
           continue;
         }
         expect(initial.registration.phase).toBe("active");
+        expect(initial.nativeCommands).toContain("replica_library_bootstrap_planning");
+        expect(initial.nativeCommands).not.toContain("replica_library_bootstrap_observe");
+        expect(initial.nativeCommands).not.toContain("replica_library_bootstrap_commit");
         expect(initial.leaseReleased).toBe(true);
         await page.reload();
         await page.waitForFunction(() => typeof window.runMobileCandidateBrowser === "function");

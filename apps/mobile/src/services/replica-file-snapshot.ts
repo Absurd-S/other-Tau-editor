@@ -8,7 +8,6 @@ import { trackLibraryRequest } from "./ipc-requests";
 export const replicaPlanningDirectory = (scope: MobileCaptureScope) =>
   `tau-replica-plan-${replicaDiagnosticId(JSON.stringify([scope.database, scope.configuration.generation]))}`;
 
-/** 原生只交付所属作用域的不可变字节；WASM副本通过原CAS水位提交。 */
 export async function openMobileReplicaFileSnapshot(
   scope: MobileCaptureScope,
   purpose: "capture" | "receive",
@@ -16,6 +15,19 @@ export async function openMobileReplicaFileSnapshot(
   check: () => void,
   transport: ReplicaInvoke
 ): Promise<{ stamp: string; driver: ReplicaDriver }> {
+  const result = await observeMobileReplicaFileSnapshot(scope, purpose, runtime, check, transport);
+  if (result.status !== "snapshot") throw new Error("REPLICA_SNAPSHOT_INVALID: 原生捕获快照未打开");
+  return result;
+}
+
+/** 原生只交付所属作用域的不可变字节；WASM副本通过原CAS水位提交。 */
+export async function observeMobileReplicaFileSnapshot(
+  scope: MobileCaptureScope,
+  purpose: "bootstrap" | "capture" | "receive",
+  runtime: WasmReplicaRuntime,
+  check: () => void,
+  transport: ReplicaInvoke
+): Promise<{ status: "ready" } | { status: "snapshot"; stamp: string; driver: ReplicaDriver }> {
   const frozen = structuredClone(scope);
   const request = async <T>(command: string, payload: unknown) => {
     check();
@@ -34,6 +46,10 @@ export async function openMobileReplicaFileSnapshot(
     }>("replica_snapshot_open", { payload: { scope: frozen, purpose } }),
     "replica_snapshot_open"
   );
+  if (purpose === "bootstrap" && result?.status === "ready") {
+    check();
+    return { status: "ready" };
+  }
   if (
     !result ||
     result.status !== "snapshot" ||
@@ -104,7 +120,7 @@ export async function openMobileReplicaFileSnapshot(
   if (!driver) throw new Error("REPLICA_SNAPSHOT_INVALID: 规划快照未打开");
   try {
     check();
-    return { stamp: result.stamp, driver };
+    return { status: "snapshot", stamp: result.stamp, driver };
   } catch (error) {
     driver.close();
     throw error;

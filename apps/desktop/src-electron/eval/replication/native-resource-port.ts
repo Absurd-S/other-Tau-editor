@@ -127,12 +127,17 @@ export function nativeResourcePort(
               return;
             }
             const purpose = (input as { payload?: { purpose?: unknown } }).payload?.purpose;
+            const streamCommand = (input as { payload?: { command?: unknown } }).payload?.command;
             current = {
               action: [
                 (input as { action?: unknown }).action,
                 (input as { request?: { request?: { action?: unknown }; action?: unknown } })
                   .request?.request?.action ??
                   (input as { request?: { action?: unknown } }).request?.action ??
+                  (typeof streamCommand === "string" &&
+                  ["open", "write", "commit", "release"].includes(streamCommand)
+                    ? streamCommand
+                    : undefined) ??
                   (typeof purpose === "string" &&
                   ["capture", "receive", "bootstrap"].includes(purpose)
                     ? purpose

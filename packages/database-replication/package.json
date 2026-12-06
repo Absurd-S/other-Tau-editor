@@ -15,6 +15,7 @@
     "./catalog": "./src/catalog.ts",
     "./checkpoint-transfer": "./src/checkpoint-transfer.ts",
     "./changeset": "./src/changeset.ts",
+    "./crypto": "./src/crypto.ts",
     "./chunked-blobs": "./src/chunked-blobs.ts",
     "./codec-admissions": "./src/codec-admissions.ts",
     "./constraint-planner": "./src/constraint-planner.ts",

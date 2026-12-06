@@ -137,6 +137,7 @@ window.runMobileCandidateBrowser = async (
       replica_library_observe: "observe",
       replica_library_bootstrap_observe: "bootstrapObserve",
       replica_library_bootstrap_commit: "bootstrapCommit",
+      replica_library_bootstrap_planning: "planning",
       replica_library_bootstrap_open: "leaseOpen",
       replica_library_bootstrap_close: "leaseClose",
     };
@@ -144,7 +145,10 @@ window.runMobileCandidateBrowser = async (
     if (!action) throw new Error("candidate attempted a command outside its isolated lease");
     let fault: string | undefined;
     if (
-      action === "bootstrapCommit" &&
+      (action === "bootstrapCommit" ||
+        (action === "planning" &&
+          (args.payload as { command?: string }).command === "replica_bootstrap_stream" &&
+          (args.payload as { payload?: { command?: string } }).payload?.command === "commit")) &&
       !injected &&
       ["commit", "before", "after"].includes(fixture.name)
     ) {
