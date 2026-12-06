@@ -1,9 +1,10 @@
 // @vitest-environment node
 import { expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { mkdirSync, writeFileSync, createReadStream } from "node:fs";
+import { mkdirSync, writeFileSync, createReadStream, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
+import { join, resolve, relative, isAbsolute } from "node:path";
 import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
 import schema from "@tau/db-schema/schema/main.sql?raw";
@@ -14,6 +15,7 @@ import {
   compileReplicationProfile,
   replicaMetadataPolicies,
   type TablePolicy,
+  canonicalJson,
 } from "@tau/db-schema/replication";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
@@ -34,7 +36,11 @@ import {
   rememberMainReplicaProfile,
   rememberMainReplicaProfileStep,
   describeMainReplicaSchemaHistory,
+  recoverMainReplicaProfile,
+  readMainReplicaProfilePath,
 } from "@tau/database-replication/main/profile-material";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { ReplicaRows } from "@tau/database-replication/rows";
 import { bytesHash } from "@tau/database-replication/transport";
 
 it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
@@ -744,4 +750,388 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
     }
   },
   360000
+);
+
+const fullJoinBudget = Number(process.env.TAU_MOBILE_FULL_JOIN_TIMEOUT_MS ?? 3600000);
+if (!Number.isSafeInteger(fullJoinBudget) || fullJoinBudget < 60000 || fullJoinBudget > 7200000)
+  throw new Error("full-library join validation budget is invalid");
+
+it.runIf(
+  Boolean(process.env.TAU_MOBILE_FULL_JOIN_SOURCE && process.env.TAU_MOBILE_FULL_JOIN_RELAY)
+)(
+  "真实全库从已发布瘦身来源经普通候选加入，自动接收全部事件与原件后冷重开不回传旧事实",
+  async () => {
+    const sourceFile = resolve(process.env.TAU_MOBILE_FULL_JOIN_SOURCE ?? "");
+    const relayInput = resolve(process.env.TAU_MOBILE_FULL_JOIN_RELAY ?? "");
+    for (const file of [sourceFile, relayInput]) {
+      const within = relative(resolve("../../output/replica-business"), file);
+      if (isAbsolute(within) || within.startsWith(".."))
+        throw new Error("full join requires isolated validation materials");
+    }
+    const directory = resolve("../../output/replica-business/mobile-full-join", randomUUID());
+    const receiver = join(directory, "receiver");
+    mkdirSync(receiver, { recursive: true });
+    const checksum = async (file: string) => {
+      const hash = createHash("sha256");
+      for await (const bytes of createReadStream(file)) hash.update(bytes);
+      return hash.digest("hex");
+    };
+    const sourceHash = await checksum(sourceFile),
+      relayHash = await checksum(relayInput);
+    const source = new Database(sourceFile, { readonly: true, fileMustExist: true });
+    const state = source
+      .prepare("SELECT source_id,epoch,actor_id,profile_hash FROM replica_state")
+      .get() as {
+      source_id: string;
+      epoch: string;
+      actor_id: string;
+      profile_hash: string;
+    };
+    const profile = await recoverMainReplicaProfile(source, state.profile_hash);
+    const audit = auditMainReplicationCatalog(readReplicationCatalog(source));
+    expect(audit.issues).toEqual([]);
+    expect(source.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);
+    expect(source.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(0);
+    const stored = JSON.parse(
+      source
+        .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
+        .pluck()
+        .get() as string
+    ) as {
+      generation: string;
+      steps: { profile: string; schemaRevision: number }[];
+    };
+    const first = stored.steps[0];
+    if (!first) throw new Error("full join source lacks its original profile path");
+    const anchor = {
+      sourceId: state.source_id,
+      epoch: state.epoch,
+      actor: state.actor_id,
+      generation: stored.generation,
+      profileHash: first.profile,
+      schemaRevision: first.schemaRevision,
+    };
+    const path = readMainReplicaProfilePath(source, anchor);
+    const history = await describeMainReplicaSchemaHistory(
+      source,
+      anchor,
+      profile,
+      SCHEMA_REVISION
+    );
+    const originalRelay = new Database(relayInput, { readonly: true, fileMustExist: true });
+    try {
+      await originalRelay.backup(join(directory, "relay.db"));
+    } finally {
+      originalRelay.close();
+    }
+    const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
+    const report: Record<string, unknown> = {
+      passed: false,
+      source: sourceFile,
+      sourceSha256: sourceHash,
+      relayInput,
+      platform: "production Chrome Worker/WASM with real Rust SQLite; not an actual phone",
+      sourceBytes: statSync(sourceFile).size,
+      independentBusinessHistoryReplayPending: true,
+    };
+    const commands: { stage: string; action: string; command?: string }[] = [];
+    let stage = "candidate",
+      peak = 0,
+      aggregatePeak = 0,
+      recordedAt = 0;
+    let port: ReturnType<typeof nativeResourcePort> | undefined;
+    let browser: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
+    let server: Awaited<ReturnType<typeof createServer>> | undefined;
+    const started = performance.now();
+    const sample = () => {
+      const rows = execFileSync("ps", ["-axo", "pid=,ppid=,rss="], { encoding: "utf8" })
+        .trim()
+        .split("\n")
+        .map(line => line.trim().split(/\s+/).map(Number));
+      const owned = new Set([process.pid]);
+      for (let count = -1; count !== owned.size;) {
+        count = owned.size;
+        for (const [pid, parent] of rows) if (owned.has(parent)) owned.add(pid);
+      }
+      let total = 0;
+      for (const [pid, , rss] of rows)
+        if (owned.has(pid)) {
+          peak = Math.max(peak, rss * 1024);
+          total += rss * 1024;
+        }
+      aggregatePeak = Math.max(aggregatePeak, total);
+      if (Date.now() - recordedAt >= 10000) {
+        recordedAt = Date.now();
+        writeFileSync(
+          join(directory, "progress.json"),
+          JSON.stringify({
+            stage,
+            elapsedMs: performance.now() - started,
+            peakSingleProcessRssBytes: peak,
+            peakAggregateRssBytes: aggregatePeak,
+            nativeCommands: commands.length,
+          })
+        );
+      }
+    };
+    const sampling = setInterval(sample, 250);
+    const deadline = setTimeout(() => {
+      report.validationTimedOut = true;
+      void browser?.close();
+    }, fullJoinBudget);
+    const target = join(
+      receiver,
+      "libraries",
+      createHash("sha256").update("paired.db").digest("hex"),
+      "paired.db"
+    );
+    const candidate = join(receiver, "replica-candidates", "candidate-clean", "data.db");
+    const openCandidate = () =>
+      nativeResourcePort(receiver, join(directory, "candidate-native.log"), {
+        test: "database::replica_library::tests::native_replica_library_ports",
+        environment: {},
+        marker: "TAU_NATIVE_CANDIDATE_REPLY:",
+      });
+    const stop = async () => {
+      const current = port;
+      port = undefined;
+      await current?.close();
+    };
+    try {
+      const site = join(directory, "site");
+      await build({
+        configFile: false,
+        root: resolve("../mobile"),
+        logLevel: "error",
+        build: {
+          outDir: site,
+          rolldownOptions: {
+            input: [
+              resolve("../mobile/validation/replication/candidate.html"),
+              resolve("../mobile/validation/replication/index.html"),
+            ],
+            output: { strictExecutionOrder: true },
+          },
+        },
+      });
+      port = openCandidate();
+      server = await createServer({
+        configFile: false,
+        root: site,
+        logLevel: "error",
+        plugins: [
+          {
+            name: "full-library-join-native",
+            configureServer(current) {
+              current.middlewares.use((request, response, next) => {
+                if (!["/candidate-native/clean", "/replica-native"].includes(request.url ?? "")) {
+                  next();
+                  return;
+                }
+                void (async () => {
+                  try {
+                    let body = "";
+                    for await (const chunk of request) body += String(chunk);
+                    const input = JSON.parse(body) as {
+                      action: string;
+                      name?: string;
+                      payload?: { command?: string };
+                    };
+                    commands.push({ stage, action: input.action, command: input.payload?.command });
+                    let result: unknown;
+                    if (stage === "candidate" && input.action === "backup") {
+                      if (!input.name || !/^(after-install|after-resume)$/.test(input.name))
+                        throw new Error("invalid candidate backup name");
+                      const db = new Database(candidate, { readonly: true, fileMustExist: true });
+                      try {
+                        await db.backup(join(directory, input.name + ".db"));
+                      } finally {
+                        db.close();
+                      }
+                    } else if (input.action === "reopen") {
+                      await stop();
+                      port =
+                        stage === "candidate"
+                          ? openCandidate()
+                          : nativeResourcePort(receiver, join(directory, "receiver-native.log"), {
+                              test: "database::capture::tests::native_capture_ports",
+                              environment: { TAU_NATIVE_CAPTURE_DB: target },
+                              marker: "TAU_NATIVE_CAPTURE_REPLY:",
+                            });
+                      result = true;
+                    } else {
+                      if (!port) throw new Error("full join native port is closed");
+                      result = await port.request(input);
+                    }
+                    response.setHeader("content-type", "application/json");
+                    response.end(JSON.stringify({ result }));
+                  } catch (error) {
+                    response.statusCode = 500;
+                    response.setHeader("content-type", "application/json");
+                    response.end(
+                      JSON.stringify({
+                        error: error instanceof Error ? error.message : String(error),
+                      })
+                    );
+                  }
+                })();
+              });
+            },
+          },
+        ],
+        server: {
+          host: "127.0.0.1",
+          port: 0,
+          fs: { allow: [resolve("../..")] },
+          proxy: { "/objects": relay.url, "/changes": relay.url },
+        },
+      });
+      await server.listen();
+      const address = server.httpServer?.address();
+      if (!address || typeof address === "string") throw new Error("full join server absent");
+      const origin = `http://127.0.0.1:${address.port}`;
+      browser = await chromium.launchPersistentContext(join(directory, "browser-profile"), {
+        headless: true,
+        channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
+      });
+      const page = await browser.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", error => errors.push(error.message));
+      const fixture: MobileCandidateFixture = {
+        name: "clean",
+        pairing: JSON.stringify({
+          format: "tau-replica-pairing",
+          version: 1,
+          sourceId: state.source_id,
+          epoch: state.epoch,
+          profileHash: profile.hash,
+          schemaRevision: SCHEMA_REVISION,
+          dataScope: path.steps[0],
+          ...(history ? { schemaHistory: history.hash } : {}),
+        }),
+        policies: audit.policies,
+        relayUrl: origin,
+        relayToken: relay.token,
+      };
+      await page.goto(`${origin}/validation/replication/candidate.html`);
+      await page.waitForFunction(() => typeof window.runMobileCandidateBrowser === "function");
+      const installed = await page.evaluate(
+        value => window.runMobileCandidateBrowser(value),
+        fixture
+      );
+      expect(installed.fullGateRetained).toBe(true);
+      expect(installed.activeScopePreserved).toBe(true);
+      expect(installed.leaseReleased).toBe(true);
+      report.installElapsedMs = performance.now() - started;
+      report.installed = installed;
+      const published = await page.evaluate(
+        value => window.publishMobileCandidateBrowser(value),
+        fixture
+      );
+      expect(published.failed).toBeUndefined();
+      expect(published.database).toBe("paired.db");
+      expect(published.activeScopePreserved).toBe(true);
+      expect(published.fullGateRetained).toBe(true);
+      report.published = published;
+      await stop();
+      stage = "receive";
+      port = nativeResourcePort(receiver, join(directory, "receiver-native.log"), {
+        test: "database::capture::tests::native_capture_ports",
+        environment: { TAU_NATIVE_CAPTURE_DB: target },
+        marker: "TAU_NATIVE_CAPTURE_REPLY:",
+      });
+      await page.goto(`${origin}/validation/replication/index.html`);
+      await page.waitForFunction(() => typeof window.runReplicationUpgrade === "function");
+      expect(report.validationTimedOut).not.toBe(true);
+      const received = await page.evaluate(input => window.runReplicationUpgrade(input), {
+        registration: installed.registration,
+        policies: audit.policies,
+        relayToken: relay.token,
+        drainResources: true as const,
+        resumeCurrent: true as const,
+        expectedProfileHash: profile.hash,
+        receiveOnly: true as const,
+      });
+      expect(received.puts).toEqual([]);
+      expect(received.coldPuts).toEqual([]);
+      expect(errors).toEqual([]);
+      report.received = received;
+      report.receiveElapsedMs = performance.now() - started - Number(report.installElapsedMs);
+      await stop();
+      stage = "verify";
+      const db = new Database(target, { readonly: true, fileMustExist: true });
+      try {
+        const digest = (connection: Database.Database) => {
+          const hash = createHash("sha256");
+          let count = 0;
+          for (const page of new ReplicaRows(connection, profile).currentPages())
+            for (const row of page) {
+              hash.update(canonicalJson(row) + "\n");
+              count++;
+            }
+          expect(count).toBeGreaterThan(600000);
+          return { rows: count, sha256: hash.digest("hex") };
+        };
+        const expected = digest(source);
+        expect(digest(db)).toEqual(expected);
+        report.logicalState = expected;
+        expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+        expect(db.pragma("foreign_key_check")).toEqual([]);
+        const events = (connection: Database.Database) =>
+          connection
+            .prepare(
+              "SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events ORDER BY id"
+            )
+            .safeIntegers()
+            .all();
+        expect(events(db)).toEqual(events(source));
+        expect(db.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(0);
+        expect(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);
+        let files = 0,
+          bytes = 0;
+        for (const row of source
+          .prepare("SELECT blob_id,file_path FROM resource_local_files ORDER BY blob_id")
+          .iterate() as Iterable<{ blob_id: string; file_path: string }>) {
+          const path = db
+            .prepare("SELECT file_path FROM resource_local_files WHERE blob_id=?")
+            .pluck()
+            .get(row.blob_id);
+          expect(typeof path).toBe("string");
+          if (typeof path !== "string") throw new Error("received resource missing");
+          const within = relative(receiver, path);
+          expect(!isAbsolute(within) && !within.startsWith("..")).toBe(true);
+          expect(await checksum(path)).toBe(await checksum(row.file_path));
+          bytes += statSync(path).size;
+          files++;
+        }
+        expect(files).toBeGreaterThan(0);
+        report.resources = { files, bytes, rawBytesEqual: true };
+      } finally {
+        db.close();
+      }
+      expect(report.validationTimedOut).not.toBe(true);
+      report.passed = true;
+    } finally {
+      clearTimeout(deadline);
+      clearInterval(sampling);
+      sample();
+      await browser?.close();
+      await server?.close();
+      await stop();
+      await relay.close();
+      source.close();
+      report.elapsedMs = performance.now() - started;
+      report.peakSingleProcessRssBytes = peak;
+      report.peakAggregateRssBytes = aggregatePeak;
+      report.memoryScope =
+        "250ms sampled harness and descendants; aggregate RSS can double count shared pages";
+      report.sourceUnchanged = (await checksum(sourceFile)) === sourceHash;
+      report.relayInputUnchanged = (await checksum(relayInput)) === relayHash;
+      report.commands = commands;
+      report.stage = stage;
+      writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));
+      console.info(`[mobile-full-join] ${directory}`);
+    }
+  },
+  fullJoinBudget + 300000
 );

@@ -1499,6 +1499,8 @@ export async function runReplicationUpgrade(input: {
   upgradeOnly?: true;
   drainResources?: true;
   resumeCurrent?: true;
+  expectedProfileHash?: string;
+  receiveOnly?: true;
 }) {
   const native = async <T>(value: unknown): Promise<T> => {
     const response = await fetch("/replica-native", {
@@ -1590,8 +1592,10 @@ export async function runReplicationUpgrade(input: {
   }>("replica_upgrade", { payload: { command: "observe" } });
   assert(!after.required, "upgrade left the ordinary schema incomplete");
   assert(
-    after.observation.capture.profileHash !== input.registration.profileHash,
-    "upgrade did not activate the new field profile"
+    input.expectedProfileHash
+      ? after.observation.capture.profileHash === input.expectedProfileHash
+      : after.observation.capture.profileHash !== input.registration.profileHash,
+    "ordinary host did not activate the expected field profile"
   );
   if (input.upgradeOnly) {
     setActiveDatabase("");
@@ -1624,35 +1628,39 @@ export async function runReplicationUpgrade(input: {
     if (!opened) throw new Error("ordinary upgraded host absent");
     host = opened;
     await opened.resume();
+    return opened;
+  };
+  const drainResources = async (current: MobileReplicaHost) => {
+    let remainingRounds = (current.status.resources?.pending ?? 0) + 32;
+    while (current.status.resources?.pending) {
+      assert(
+        !current.status.resources.failed.length,
+        "full-library resources contain failed material"
+      );
+      assert(remainingRounds-- > 0, "full-library resource paging did not finish");
+      await current.resume();
+    }
+    assert(
+      current.status.resources?.pending === 0 && current.status.resources.failed.length === 0,
+      "full-library resources did not finish cleanly"
+    );
   };
   try {
-    await restore();
-    if (input.drainResources) {
-      let remainingRounds = (host?.status.resources?.pending ?? 0) + 32;
-      while (host?.status.resources?.pending) {
-        assert(
-          !host.status.resources.failed.length,
-          "full-library resources contain failed material"
-        );
-        assert(remainingRounds-- > 0, "full-library resource paging did not finish");
-        await host.resume();
-      }
-      assert(
-        host?.status.resources?.failed.length === 0,
-        "full-library resources did not finish cleanly"
-      );
-    }
-    await native({
-      action: "business",
-      kind: "transaction",
-      sql: "UPDATE home_panel_layout SET sort=sort+4;UPDATE pdf_annotations SET annotation_key='mobile-upgraded' WHERE id=9",
-    });
+    const opened = await restore();
+    if (input.drainResources) await drainResources(opened);
+    if (!input.receiveOnly)
+      await native({
+        action: "business",
+        kind: "transaction",
+        sql: "UPDATE home_panel_layout SET sort=sort+4;UPDATE pdf_annotations SET annotation_key='mobile-upgraded' WHERE id=9",
+      });
     await host?.resume();
     await host?.close();
     host = undefined;
     await native({ action: "reopen" });
     const cold = puts.length;
-    await restore();
+    const reopened = await restore();
+    if (input.drainResources) await drainResources(reopened);
     assert(puts.length === cold, "cold upgraded host republished existing facts");
     assert(records.get(key) === old, "cold upgraded host rewrote original registration intent");
     return {
