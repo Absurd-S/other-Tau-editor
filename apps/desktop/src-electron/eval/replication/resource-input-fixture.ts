@@ -9,9 +9,10 @@ import type { Descendant } from "slate";
 
 export function resourceInputFixture(
   host: ResourceRuntimeHost,
-  cleanup: (() => void | Promise<void>)[]
+  cleanup: (() => void | Promise<void>)[],
+  fullLibrary = false
 ) {
-  const base = contentResourceFixture(host, cleanup, true);
+  const base = contentResourceFixture(host, cleanup, true, fullLibrary);
   type Peer = Awaited<ReturnType<typeof base.peer>>;
   async function input(path: string) {
     const { image, paragraph } = await base.contracts();

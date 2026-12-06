@@ -131,6 +131,11 @@ afterEach(async () => {
 });
 const { peer, input, create, stored, write, prepareAndClose, localContent, hash, contracts } =
   resourceInputFixture(host, cleanup);
+const fullLibrary = process.env.TAU_RESOURCE_INPUT_FULL_LIBRARY === "1";
+const fullPeer = resourceInputFixture(host, cleanup, true).peer;
+const resourcePressure = process.env.TAU_PDF_WEB_PRESSURE === "1";
+if (resourcePressure && !fullLibrary)
+  throw new Error("PDF/web pressure requires full library rules");
 type Peer = Awaited<ReturnType<typeof peer>>;
 const noNetwork: ReplicaObjectProvider = {
   get: async () => undefined,
@@ -308,192 +313,341 @@ it("旧远程PDF缺少历史原件时保留原行并跨端建立缺件基线，�
   expect(PdfTable.getPdfList(right.db).every(pdf => pdf.originalUnavailable)).toBe(true);
 });
 
-it("PDF 正式创建与批注入口保全文件和截图，并发新增笔记、书签删除和撤销批注跨端保留", async () => {
-  const path = pathFor("pdf-resource-input"),
-    remote = await startLocalReplicaRelay({ database: join(path, "relay.db") });
-  cleanup.push(() => remote.close());
-  const provider = new LoopbackReplicaProvider(remote.url, remote.token),
-    selected = {
-      pdfs: pdfReplicationPolicy,
-      pdf_annotations: pdfAnnotationReplicationPolicy,
-      pdf_bookmarks: pdfBookmarkReplicationPolicy,
-    },
-    left = await peer(path, "left", provider, undefined, false, undefined, selected),
-    right = await peer(
-      path,
-      "right",
-      provider,
-      left.store.checkpoint(),
-      false,
-      db => {
-        for (const name of ["pdfs", "pdf_annotations", "pdf_bookmarks"])
-          db.prepare("INSERT INTO sqlite_sequence(name,seq)VALUES(?,1000)").run(name);
+it(
+  "PDF 正式创建与批注入口保全文件和截图，并发新增笔记、书签删除和撤销批注跨端保留",
+  async () => {
+    const openPeer = fullLibrary ? fullPeer : peer;
+    const path = pathFor("pdf-resource-input"),
+      remote = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+    cleanup.push(() => remote.close());
+    const actual = new LoopbackReplicaProvider(remote.url, remote.token),
+      faults = { offline: false, lost: false },
+      puts: string[] = [];
+    const provider: ReplicaObjectProvider = {
+      async get(name) {
+        if (faults.offline) throw new Error("pdf provider 503");
+        return actual.get(name);
       },
-      selected
-    );
-  const original = join(left.directory, "resources", "original.pdf"),
-    picture = join(left.directory, "resources", "capture.png"),
-    originalBytes = Buffer.from("%PDF-1.7\nsource\0unchanged"),
-    pictureBytes = Buffer.from([137, 80, 78, 71, 0, 255, 128]);
-  writeFileSync(original, originalBytes);
-  writeFileSync(picture, pictureBytes);
-  const command = PdfTable.getListenEvents(),
-    pdf = await executeDatabaseCommand(left.db, command["create-pdf"], left.db, {
-      fileName: "original.pdf",
-      filePath: original,
-      isLocal: true,
-      remoteUrl: "",
-      tags: [],
-      category: "default",
-    }),
-    { image, paragraph } = await contracts(),
-    imageNote = {
-      id: "image-note",
+      async list(prefix, after) {
+        if (faults.offline) throw new Error("pdf provider 503");
+        return actual.list(prefix, after);
+      },
+      async putImmutable(name, bytes) {
+        if (faults.offline) throw new Error("pdf provider 503");
+        puts.push(name);
+        await actual.putImmutable(name, bytes);
+        if (faults.lost) {
+          faults.lost = false;
+          throw new Error("pdf upload acknowledgement lost");
+        }
+      },
+    };
+    const selected = {
+        pdfs: pdfReplicationPolicy,
+        pdf_annotations: pdfAnnotationReplicationPolicy,
+        pdf_bookmarks: pdfBookmarkReplicationPolicy,
+      },
+      left = await openPeer(path, "left", provider, undefined, false, undefined, selected),
+      right = await openPeer(
+        path,
+        "right",
+        provider,
+        left.store.checkpoint(),
+        false,
+        db => {
+          for (const name of ["pdfs", "pdf_annotations", "pdf_bookmarks"])
+            db.prepare("INSERT INTO sqlite_sequence(name,seq)VALUES(?,1000)").run(name);
+        },
+        selected
+      );
+    const original = join(left.directory, "resources", "original.pdf"),
+      picture = join(left.directory, "resources", "capture.png"),
+      originalBytes = Buffer.from("%PDF-1.7\nsource\0unchanged"),
+      pictureBytes = Buffer.from([137, 80, 78, 71, 0, 255, 128]);
+    writeFileSync(original, originalBytes);
+    writeFileSync(picture, pictureBytes);
+    const command = PdfTable.getListenEvents(),
+      pdf = await executeDatabaseCommand(left.db, command["create-pdf"], left.db, {
+        fileName: "original.pdf",
+        filePath: original,
+        isLocal: true,
+        remoteUrl: "",
+        tags: [],
+        category: "default",
+      }),
+      { image, paragraph } = await contracts(),
+      imageNote = {
+        id: "image-note",
+        note: [
+          {
+            type: "image" as const,
+            collabId: "annotation-image",
+            tauContract: image.id,
+            url: picture,
+            children: [{ type: "formatted" as const, text: "" }],
+          },
+        ],
+        contracts: { [image.id]: image.contract },
+      },
+      annotation = await executeDatabaseCommand(left.db, command["add-pdf-annotation"], left.db, {
+        pdfId: pdf.id,
+        annotation: { id: "engine-object", pageIndex: 0 } as never,
+        notes: [imageNote],
+        type: "area",
+        areaData: {
+          captureUrl: picture,
+          pageIndex: 0,
+          rect: { x: 0, y: 0, width: 10, height: 10 },
+        },
+      }),
+      bookmark = await executeDatabaseCommand(left.db, command["add-pdf-bookmark"], left.db, {
+        pdfId: pdf.id,
+        bookmark: {
+          title: "original",
+          target: {
+            type: "destination",
+            destination: { pageIndex: 0, zoom: { mode: PdfZoomMode.Unknown }, view: [] },
+          },
+          children: [],
+        },
+      });
+    const sync = async () => {
+      for (let pass = 0; pass < 2; pass++)
+        for (const side of [left, right]) await side.sync.flush();
+    };
+    for (const side of [left, right]) await side.sync.start();
+    await sync();
+    const rightPdf = PdfTable.getPdfList(right.db)[0];
+    if (!rightPdf) throw new Error("接收端 PDF 缺失");
+    expect(rightPdf.id).not.toBe(pdf.id);
+    const remoteAnnotation = PdfTable.getPdfAnnotations(right.db, rightPdf.id)[0],
+      remoteBookmark = PdfTable.getPdfBookmarks(right.db, rightPdf.id)[0];
+    if (!remoteAnnotation || !remoteBookmark) throw new Error("接收端批注／书签缺失");
+    expect(remoteAnnotation.pdfId).toBe(rightPdf.id);
+    expect(remoteBookmark.bookmark).toEqual(bookmark.bookmark);
+    for (const [reference, bytes] of [
+      [rightPdf.filePath, originalBytes],
+      [remoteAnnotation.areaData?.captureUrl, pictureBytes],
+    ] as const) {
+      if (!reference) throw new Error("托管资源引用缺失");
+      const resolved = await right.files.resolve(reference);
+      if (!resolved) throw new Error("接收端原字节未就绪");
+      expect(readFileSync(resolved)).toEqual(bytes);
+    }
+    const extraNote = (id: string) => ({
+      id,
       note: [
         {
-          type: "image" as const,
-          collabId: "annotation-image",
-          tauContract: image.id,
-          url: picture,
-          children: [{ type: "formatted" as const, text: "" }],
+          type: "paragraph" as const,
+          collabId: id,
+          tauContract: paragraph.id,
+          children: [{ type: "formatted" as const, text: id }],
         },
       ],
-      contracts: { [image.id]: image.contract },
-    },
-    annotation = await executeDatabaseCommand(left.db, command["add-pdf-annotation"], left.db, {
-      pdfId: pdf.id,
-      annotation: { id: "engine-object", pageIndex: 0 } as never,
-      notes: [imageNote],
-      type: "area",
-      areaData: { captureUrl: picture, pageIndex: 0, rect: { x: 0, y: 0, width: 10, height: 10 } },
-    }),
-    bookmark = await executeDatabaseCommand(left.db, command["add-pdf-bookmark"], left.db, {
-      pdfId: pdf.id,
-      bookmark: {
-        title: "original",
-        target: {
-          type: "destination",
-          destination: { pageIndex: 0, zoom: { mode: PdfZoomMode.Unknown }, view: [] },
-        },
-        children: [],
-      },
+      contracts: { [paragraph.id]: paragraph.contract },
     });
-  const sync = async () => {
-    for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
-  };
-  for (const side of [left, right]) await side.sync.start();
-  await sync();
-  const rightPdf = PdfTable.getPdfList(right.db)[0];
-  if (!rightPdf) throw new Error("接收端 PDF 缺失");
-  expect(rightPdf.id).not.toBe(pdf.id);
-  const remoteAnnotation = PdfTable.getPdfAnnotations(right.db, rightPdf.id)[0],
-    remoteBookmark = PdfTable.getPdfBookmarks(right.db, rightPdf.id)[0];
-  if (!remoteAnnotation || !remoteBookmark) throw new Error("接收端批注／书签缺失");
-  expect(remoteAnnotation.pdfId).toBe(rightPdf.id);
-  expect(remoteBookmark.bookmark).toEqual(bookmark.bookmark);
-  for (const [reference, bytes] of [
-    [rightPdf.filePath, originalBytes],
-    [remoteAnnotation.areaData?.captureUrl, pictureBytes],
-  ] as const) {
-    if (!reference) throw new Error("托管资源引用缺失");
-    const resolved = await right.files.resolve(reference);
-    if (!resolved) throw new Error("接收端原字节未就绪");
-    expect(readFileSync(resolved)).toEqual(bytes);
-  }
-  const extraNote = (id: string) => ({
-    id,
-    note: [
-      {
-        type: "paragraph" as const,
-        collabId: id,
-        tauContract: paragraph.id,
-        children: [{ type: "formatted" as const, text: id }],
-      },
-    ],
-    contracts: { [paragraph.id]: paragraph.contract },
-  });
-  await executeDatabaseCommand(left.db, command["update-pdf-annotation"], left.db, {
-    ...annotation,
-    notes: [...annotation.notes, extraNote("left-note")],
-  });
-  await executeDatabaseCommand(right.db, command["update-pdf-annotation"], right.db, {
-    ...remoteAnnotation,
-    notes: [...remoteAnnotation.notes, extraNote("right-note")],
-  });
-  executeDatabaseCommand(right.db, command["delete-pdf-bookmark"], right.db, remoteBookmark.id);
-  executeDatabaseCommand(left.db, command["update-pdf-bookmark"], left.db, {
-    ...bookmark,
-    bookmark: { ...bookmark.bookmark, title: "concurrent" },
-  });
-  await sync();
-  for (const side of [left, right]) {
-    const parent = PdfTable.getPdfList(side.db)[0];
-    expect(
-      PdfTable.getPdfAnnotations(side.db, parent.id)[0]
-        .notes.map(note => note.id)
-        .sort()
-    ).toEqual(["image-note", "left-note", "right-note"]);
-    expect(PdfTable.getPdfBookmarks(side.db, parent.id)).toEqual([]);
-  }
-  const restoredInput = PdfTable.getPdfAnnotationById(left.db, annotation.id);
-  executeDatabaseCommand(left.db, command["delete-pdf-annotation"], left.db, annotation.id);
-  const restored = await executeDatabaseCommand(
-    left.db,
-    command["add-pdf-annotation"],
-    left.db,
-    restoredInput
-  );
-  expect(restored.id).toBe(annotation.id);
-  await sync();
-  const final = PdfTable.getPdfAnnotations(right.db, rightPdf.id);
-  expect(final.map(record => record.notes.map(note => note.id).sort())).toEqual([
-    ["image-note", "left-note", "right-note"],
-  ]);
-  expect(final[0].areaData).toEqual(restored.areaData);
-  expect(canonicalJson(left.store.logicalRows())).toBe(canonicalJson(right.store.logicalRows()));
-  const recorded = left.db
-    .prepare("SELECT id,payload FROM replica_events ORDER BY actor,sequence")
-    .all() as { id: string; payload: Buffer }[];
-  const history = recorded.flatMap(frame => {
-    const event = JSON.parse(frame.payload.toString("utf8")) as {
-      mutations: {
-        kind: string;
-        row: { table: string };
-        fields?: Record<string, { kind: string; values?: { kind: string; value: string }[] }>;
-      }[];
-    };
-    return event.mutations.filter(mutation => mutation.row.table === "pdf_bookmarks");
-  });
-  expect(history.map(mutation => mutation.kind).sort()).toEqual(["create", "delete", "update"]);
-  const payloads = history
-    .filter(mutation => mutation.kind !== "delete")
-    .map(mutation => {
-      const value = mutation.fields?.bookmark_payload?.values?.[0];
-      if (value?.kind !== "text") throw new Error("用户书签操作缺少原始载荷");
-      return JSON.parse(value.value);
+    await executeDatabaseCommand(left.db, command["update-pdf-annotation"], left.db, {
+      ...annotation,
+      notes: [...annotation.notes, extraNote("left-note")],
     });
-  expect(payloads.sort((a, b) => a.title.localeCompare(b.title))).toEqual([
-    { ...bookmark.bookmark, title: "concurrent" },
-    bookmark.bookmark,
-  ]);
-  await executeDatabaseCommand(left.db, command["add-pdf-bookmark"], left.db, {
-    pdfId: pdf.id,
-    bookmark: bookmark.bookmark,
-  });
-  await sync();
-  executeDatabaseCommand(left.db, command["delete-pdf"], left.db, pdf.id);
-  await sync();
-  expect(PdfTable.getPdfList(right.db)).toEqual([]);
-  expect(right.db.prepare("SELECT * FROM pdf_bookmarks").all()).toEqual([]);
-  expect(right.db.prepare("SELECT * FROM pdf_annotations").all()).toEqual([]);
-  const retained = await right.files.resolve(rightPdf.filePath);
-  if (!retained) throw new Error("已删除 PDF 的历史原件被提前丢弃");
-  expect(readFileSync(retained)).toEqual(originalBytes);
-  for (const record of recorded)
-    expect(
-      left.db.prepare("SELECT payload FROM replica_events WHERE id=?").pluck().get(record.id)
-    ).toEqual(record.payload);
-});
+    await executeDatabaseCommand(right.db, command["update-pdf-annotation"], right.db, {
+      ...remoteAnnotation,
+      notes: [...remoteAnnotation.notes, extraNote("right-note")],
+    });
+    executeDatabaseCommand(right.db, command["delete-pdf-bookmark"], right.db, remoteBookmark.id);
+    executeDatabaseCommand(left.db, command["update-pdf-bookmark"], left.db, {
+      ...bookmark,
+      bookmark: { ...bookmark.bookmark, title: "concurrent" },
+    });
+    await sync();
+    const expectedNotes = ["image-note", "left-note", "right-note"];
+    let commitFaults = 0,
+      offlineFaults = 0,
+      lostAcknowledgements = 0;
+    if (resourcePressure) {
+      for (let round = 0; round < 16; round++) {
+        for (const side of [left, right]) await side.sync.stop();
+        for (const target of [
+          { side: left, annotationId: annotation.id, pdfId: pdf.id, actor: "left" },
+          { side: right, annotationId: remoteAnnotation.id, pdfId: rightPdf.id, actor: "right" },
+        ]) {
+          const current = PdfTable.getPdfAnnotationById(target.side.db, target.annotationId);
+          if (!current) throw new Error("pressure annotation missing");
+          const id = `${target.actor}-${round}`,
+            payload = { ...current, notes: [...current.notes, extraNote(id)] },
+            write = () =>
+              executeDatabaseCommand(
+                target.side.db,
+                command["update-pdf-annotation"],
+                target.side.db,
+                payload
+              );
+          if (round % 4 === 0) {
+            const before = target.side.db
+                .prepare("SELECT * FROM pdf_annotations ORDER BY id")
+                .all(),
+              events = target.side.store.frames();
+            target.side.db.exec(
+              "CREATE TEMP TABLE pdf_commit_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE pdf_commit_child(parent INTEGER REFERENCES pdf_commit_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_pdf_commit AFTER UPDATE ON main.pdf_annotations BEGIN INSERT INTO pdf_commit_child VALUES(-1);END"
+            );
+            await expect(write()).rejects.toThrow("FOREIGN KEY constraint failed");
+            expect(
+              target.side.db.prepare("SELECT * FROM pdf_annotations ORDER BY id").all()
+            ).toEqual(before);
+            expect(target.side.store.frames()).toEqual(events);
+            target.side.db.exec(
+              "DROP TRIGGER fail_pdf_commit;DROP TABLE pdf_commit_child;DROP TABLE pdf_commit_parent"
+            );
+            commitFaults++;
+          }
+          await write();
+          await executeDatabaseCommand(target.side.db, command["pdf:patch-meta"], target.side.db, {
+            id: target.pdfId,
+            patch:
+              target.actor === "left"
+                ? { title: `library-${round}`, pubYear: 2000 + round }
+                : { author: `device-${round}`, venue: `journal-${round}` },
+          });
+          expectedNotes.push(id);
+        }
+        if (round % 5 === 0) {
+          faults.offline = true;
+          await expect(left.sync.start()).rejects.toThrow("pdf provider 503");
+          await left.sync.stop();
+          faults.offline = false;
+          offlineFaults++;
+        }
+        if (round % 4 === 0) {
+          faults.lost = true;
+          await expect(left.sync.start()).rejects.toThrow("pdf upload acknowledgement lost");
+          lostAcknowledgements++;
+        } else await left.sync.start();
+        await left.sync.flush();
+        await right.sync.start();
+        await sync();
+        for (const side of [left, right]) {
+          const parent = PdfTable.getPdfList(side.db)[0];
+          expect(
+            PdfTable.getPdfAnnotations(side.db, parent.id)[0]
+              .notes.map(note => note.id)
+              .sort()
+          ).toEqual([...expectedNotes].sort());
+          expect(parent.title).toBe(`library-${round}`);
+          expect(parent.author).toBe(`device-${round}`);
+          expect(parent.pubYear).toBe(2000 + round);
+          expect(parent.venue).toBe(`journal-${round}`);
+          expect(parent.updateTime).toBe(pdf.updateTime);
+          expect(side.sync.status.phase).toBe("idle");
+        }
+      }
+    }
+    for (const side of [left, right]) {
+      const parent = PdfTable.getPdfList(side.db)[0];
+      expect(
+        PdfTable.getPdfAnnotations(side.db, parent.id)[0]
+          .notes.map(note => note.id)
+          .sort()
+      ).toEqual([...expectedNotes].sort());
+      expect(PdfTable.getPdfBookmarks(side.db, parent.id)).toEqual([]);
+    }
+    const restoredInput = PdfTable.getPdfAnnotationById(left.db, annotation.id);
+    executeDatabaseCommand(left.db, command["delete-pdf-annotation"], left.db, annotation.id);
+    const restored = await executeDatabaseCommand(
+      left.db,
+      command["add-pdf-annotation"],
+      left.db,
+      restoredInput
+    );
+    expect(restored.id).toBe(annotation.id);
+    await sync();
+    const final = PdfTable.getPdfAnnotations(right.db, rightPdf.id);
+    expect(final.map(record => record.notes.map(note => note.id).sort())).toEqual([
+      [...expectedNotes].sort(),
+    ]);
+    expect(final[0].areaData).toEqual(restored.areaData);
+    if (resourcePressure)
+      for (const side of [left, right])
+        await side.store.driver.db.backup(join(path, `before-delete-${side.name}.db`));
+    expect(canonicalJson(left.store.logicalRows())).toBe(canonicalJson(right.store.logicalRows()));
+    const recorded = left.db
+      .prepare("SELECT id,payload FROM replica_events ORDER BY actor,sequence")
+      .all() as { id: string; payload: Buffer }[];
+    const history = recorded.flatMap(frame => {
+      const event = JSON.parse(frame.payload.toString("utf8")) as {
+        mutations: {
+          kind: string;
+          row: { table: string };
+          fields?: Record<string, { kind: string; values?: { kind: string; value: string }[] }>;
+        }[];
+      };
+      return event.mutations.filter(mutation => mutation.row.table === "pdf_bookmarks");
+    });
+    expect(history.map(mutation => mutation.kind).sort()).toEqual(["create", "delete", "update"]);
+    const payloads = history
+      .filter(mutation => mutation.kind !== "delete")
+      .map(mutation => {
+        const value = mutation.fields?.bookmark_payload?.values?.[0];
+        if (value?.kind !== "text") throw new Error("用户书签操作缺少原始载荷");
+        return JSON.parse(value.value);
+      });
+    expect(payloads.sort((a, b) => a.title.localeCompare(b.title))).toEqual([
+      { ...bookmark.bookmark, title: "concurrent" },
+      bookmark.bookmark,
+    ]);
+    await executeDatabaseCommand(left.db, command["add-pdf-bookmark"], left.db, {
+      pdfId: pdf.id,
+      bookmark: bookmark.bookmark,
+    });
+    await sync();
+    executeDatabaseCommand(left.db, command["delete-pdf"], left.db, pdf.id);
+    await sync();
+    expect(PdfTable.getPdfList(right.db)).toEqual([]);
+    expect(right.db.prepare("SELECT * FROM pdf_bookmarks").all()).toEqual([]);
+    expect(right.db.prepare("SELECT * FROM pdf_annotations").all()).toEqual([]);
+    const retained = await right.files.resolve(rightPdf.filePath);
+    if (!retained) throw new Error("已删除 PDF 的历史原件被提前丢弃");
+    expect(readFileSync(retained)).toEqual(originalBytes);
+    for (const record of recorded)
+      expect(
+        left.db.prepare("SELECT payload FROM replica_events WHERE id=?").pluck().get(record.id)
+      ).toEqual(record.payload);
+    if (resourcePressure) {
+      await left.close();
+      await right.sync.stop();
+      const before = puts.length,
+        reopened = await openPeer(path, "left", provider);
+      await reopened.sync.start();
+      await reopened.sync.flush();
+      expect(puts.slice(before)).toEqual([]);
+      expect(PdfTable.getPdfList(reopened.db)).toEqual([]);
+      expect(reopened.store.logicalRows()).toEqual(right.store.logicalRows());
+      writeFileSync(
+        join(path, "summary.json"),
+        JSON.stringify(
+          {
+            passed: true,
+            fullDeclarations: fullLibrary,
+            rounds: 16,
+            expectedNotes,
+            commitFaults,
+            offlineFaults,
+            lostAcknowledgements,
+            coldPuts: 0,
+            originalFiles: [
+              { file: original, bytes: originalBytes.toString("hex") },
+              { file: picture, bytes: pictureBytes.toString("hex") },
+            ],
+            fullObjectiveComplete: false,
+          },
+          null,
+          2
+        )
+      );
+      console.info("[pdf-resource-pressure]", path);
+    }
+  },
+  resourcePressure ? 180000 : undefined
+);
 
 it("正式新建和关闭正文后的替换在提交前保全附件，覆盖同路径并重开后三端历史仍读到各版原件", async () => {
   const path = pathFor("resource-input-runtime"),
@@ -1593,171 +1747,334 @@ it("旧音视频来源升级保全原行且业务提交失败可原处重试", a
   ).toBeNull();
 });
 
-it("网页五表正式生产者传送本地原件、正文与URL谱系，偏好只接受所属笔记且删除后释放", async () => {
-  const path = pathFor("web-source-input"),
-    relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
-  cleanup.push(() => relay.close());
-  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
-  const selected = {
-    project_item: projectReplication.project_item.policy,
-    white_board_contents: coreReplication.white_board_contents.policy,
-    web_page: webPageReplicationPolicy,
-    web_link: resourceReplication.web_link.policy,
-    web_clip: resourceReplication.web_clip.policy,
-    web_note: resourceReplication.web_note.policy,
-    web_view_preference: resourceReplication.web_view_preference.policy,
-    entity_lineage: {
-      ...entityLineageReplicationPolicy,
-      references: entityLineageReplicationPolicy.references.map(reference => ({
-        ...reference,
-        variants: Object.fromEntries(
-          Object.entries(reference.variants).filter(
-            ([, table]) =>
-              table === null || ["cards", "articles", "web_clip", "project_item"].includes(table)
-          )
-        ),
-      })),
-    },
-  };
-  const left = await peer(path, "left", provider, undefined, false, undefined, selected);
-  const right = await peer(
-    path,
-    "right",
-    provider,
-    left.store.checkpoint(),
-    false,
-    db => {
-      for (const name of ["web_link", "web_clip", "web_note", "project_item"])
-        db.prepare("INSERT INTO sqlite_sequence(name,seq)VALUES(?,1000)").run(name);
-    },
-    selected
-  );
-  const file = join(left.directory, "resources", "original.html"),
-    bytes = Buffer.from("<html>原件\0</html>");
-  writeFileSync(file, bytes);
-  const link = await executeDatabaseCommand(
-    left.db,
-    WebLinkTable.getListenEvents()["web-link:create"],
-    left.db,
-    { title: "本地网页", url: file, sourceType: "local" }
-  );
-  const body = await create(left, file);
-  await prepareAndClose(left, body.contentId);
-  const owner = Number(
-    left.db
-      .prepare(
-        "INSERT INTO project_item(create_time,update_time,project_item_type,title)VALUES(1,1,'webview','网页')"
-      )
-      .run().lastInsertRowid
-  );
-  const note = await executeDatabaseCommand(
-    left.db,
-    WebNoteTable.getListenEvents()["web-note:create"],
-    left.db,
-    { projectItemId: owner, contentId: body.contentId, title: "伴读笔记" }
-  );
-  const clip = await executeDatabaseCommand(
-    left.db,
-    WebClipTable.getListenEvents()["web-clip:create"],
-    left.db,
-    { contentId: body.contentId, url: "https://example.test/source", title: "网页解析" }
-  );
-  recordClipArchive(left.db, {
-    url: "https://example.test/source",
-    pageTitle: "来源",
-    target: "card",
-    entityId: body.id,
-    engine: "smart",
-  });
-  await executeDatabaseCommand(
-    left.db,
-    WebViewPreferenceTable.getListenEvents()["web-view-preference:set"],
-    left.db,
-    { projectItemId: owner, preferredContentId: body.contentId }
-  );
-  expect(() =>
-    executeDatabaseCommand(
+it(
+  "网页五表正式生产者传送本地原件、正文与URL谱系，偏好只接受所属笔记且删除后释放",
+  async () => {
+    const openPeer = fullLibrary ? fullPeer : peer;
+    const path = pathFor("web-source-input"),
+      relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+    cleanup.push(() => relay.close());
+    const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+    const selected = {
+      project_item: projectReplication.project_item.policy,
+      white_board_contents: coreReplication.white_board_contents.policy,
+      web_page: webPageReplicationPolicy,
+      web_link: resourceReplication.web_link.policy,
+      web_clip: resourceReplication.web_clip.policy,
+      web_note: resourceReplication.web_note.policy,
+      web_view_preference: resourceReplication.web_view_preference.policy,
+      entity_lineage: {
+        ...entityLineageReplicationPolicy,
+        references: fullLibrary
+          ? entityLineageReplicationPolicy.references
+          : entityLineageReplicationPolicy.references.map(reference => ({
+              ...reference,
+              variants: Object.fromEntries(
+                Object.entries(reference.variants).filter(
+                  ([, table]) =>
+                    table === null ||
+                    ["cards", "articles", "web_clip", "project_item"].includes(table)
+                )
+              ),
+            })),
+      },
+    };
+    const left = await openPeer(path, "left", provider, undefined, false, undefined, selected);
+    const right = await openPeer(
+      path,
+      "right",
+      provider,
+      left.store.checkpoint(),
+      false,
+      db => {
+        for (const name of [
+          "web_link",
+          "web_clip",
+          "web_note",
+          "project_item",
+          "cards",
+          "contents",
+          "entity_lineage",
+        ])
+          db.prepare("INSERT INTO sqlite_sequence(name,seq)VALUES(?,1000)").run(name);
+      },
+      selected
+    );
+    const file = join(left.directory, "resources", "original.html"),
+      bytes = Buffer.from("<html>原件\0</html>");
+    writeFileSync(file, bytes);
+    const link = await executeDatabaseCommand(
+      left.db,
+      WebLinkTable.getListenEvents()["web-link:create"],
+      left.db,
+      { title: "本地网页", url: file, sourceType: "local" }
+    );
+    const body = await create(left, file);
+    await prepareAndClose(left, body.contentId);
+    const owner = Number(
+      left.db
+        .prepare(
+          "INSERT INTO project_item(create_time,update_time,project_item_type,title)VALUES(1,1,'webview','网页')"
+        )
+        .run().lastInsertRowid
+    );
+    const note = await executeDatabaseCommand(
+      left.db,
+      WebNoteTable.getListenEvents()["web-note:create"],
+      left.db,
+      { projectItemId: owner, contentId: body.contentId, title: "伴读笔记" }
+    );
+    const clip = await executeDatabaseCommand(
+      left.db,
+      WebClipTable.getListenEvents()["web-clip:create"],
+      left.db,
+      { contentId: body.contentId, url: "https://example.test/source", title: "网页解析" }
+    );
+    recordClipArchive(left.db, {
+      url: "https://example.test/source",
+      pageTitle: "来源",
+      target: "card",
+      entityId: body.id,
+      engine: "smart",
+    });
+    await executeDatabaseCommand(
       left.db,
       WebViewPreferenceTable.getListenEvents()["web-view-preference:set"],
       left.db,
-      { projectItemId: owner, preferredContentId: body.contentId + 1000 }
-    )
-  ).toThrow("不属于");
-  const edgeFrame = left.store
-    .frames()
-    .map(bytes => {
-      const frame = JSON.parse(new TextDecoder().decode(bytes));
-      return frame.event ?? frame;
-    })
-    .find(event =>
-      event.mutations.some(
-        (mutation: { row: { table: string } }) => mutation.row.table === "entity_lineage"
-      )
+      { projectItemId: owner, preferredContentId: body.contentId }
     );
-  const edgeMutation = edgeFrame.mutations.find(
-    (mutation: { row: { table: string } }) => mutation.row.table === "entity_lineage"
-  );
-  const kindField = left.store.profile.tables
-    .find(table => table.name === "entity_lineage")
-    ?.fields.find(field => field.columns[0] === "src_kind");
-  if (!kindField) throw new Error("谱系判别字段缺失");
-  edgeMutation.fields[kindField.id] = { kind: "values", values: [sqlValue("card")] };
-  expect(() =>
-    decodeReplicaEvent(new TextEncoder().encode(JSON.stringify(edgeFrame)), left.store.profile, {
-      maxBytes: 16 * 1024 * 1024,
-      maxMutations: 10000,
-      maxDependencies: 10000,
-    })
-  ).toThrow("多态引用与判别列不一致");
-  const sync = async () => {
-    for (let pass = 0; pass < 2; pass++) for (const side of [left, right]) await side.sync.flush();
-  };
-  for (const side of [left, right]) await side.sync.start();
-  await sync();
-  const receivedLink = right.db.prepare("SELECT id,url FROM web_link").get() as {
-    id: number;
-    url: string;
-  };
-  expect(receivedLink.id).not.toBe(link.id);
-  const resolved = await right.files.resolve(receivedLink.url);
-  if (!resolved) throw new Error("接收端网页原件缺失");
-  expect(readFileSync(resolved)).toEqual(bytes);
-  const receivedNote = right.db
-    .prepare("SELECT id,project_item_id,content_id FROM web_note")
-    .get() as { id: number; project_item_id: number; content_id: number };
-  expect(receivedNote.project_item_id).not.toBe(owner);
-  expect(
-    WebViewPreferenceTable.getByProjectItemId(right.db, receivedNote.project_item_id)
-      ?.preferredContentId
-  ).toBe(receivedNote.content_id);
-  const edge = right.db
-    .prepare("SELECT src_id,dst_id FROM entity_lineage WHERE src_kind='web-page'")
-    .get() as { src_id: string; dst_id: string };
-  expect(edge.src_id).toBe("https://example.test/source");
-  const remoteCard = right.db.prepare("SELECT id FROM cards").get() as { id: number };
-  expect(edge.dst_id).toBe(String(remoteCard.id));
-  await executeDatabaseCommand(
-    left.db,
-    WebNoteTable.getListenEvents()["web-note:delete"],
-    left.db,
-    note.id
-  );
-  await executeDatabaseCommand(
-    left.db,
-    WebClipTable.getListenEvents()["web-clip:delete"],
-    left.db,
-    clip.id
-  );
-  await sync();
-  expect(WebNoteTable.listByProjectItemId(right.db, receivedNote.project_item_id)).toEqual([]);
-  expect(
-    WebViewPreferenceTable.getByProjectItemId(right.db, receivedNote.project_item_id)
-      ?.preferredContentId
-  ).toBeNull();
-  expect(stored(right, receivedNote.content_id).content).toEqual(
-    stored(left, body.contentId).content
-  );
-});
+    expect(() =>
+      executeDatabaseCommand(
+        left.db,
+        WebViewPreferenceTable.getListenEvents()["web-view-preference:set"],
+        left.db,
+        { projectItemId: owner, preferredContentId: body.contentId + 1000 }
+      )
+    ).toThrow("不属于");
+    const edgeFrame = left.store
+      .frames()
+      .map(bytes => {
+        const frame = JSON.parse(new TextDecoder().decode(bytes));
+        return frame.event ?? frame;
+      })
+      .find(event =>
+        event.mutations.some(
+          (mutation: { row: { table: string } }) => mutation.row.table === "entity_lineage"
+        )
+      );
+    const edgeMutation = edgeFrame.mutations.find(
+      (mutation: { row: { table: string } }) => mutation.row.table === "entity_lineage"
+    );
+    const kindField = left.store.profile.tables
+      .find(table => table.name === "entity_lineage")
+      ?.fields.find(field => field.columns[0] === "src_kind");
+    if (!kindField) throw new Error("谱系判别字段缺失");
+    edgeMutation.fields[kindField.id] = { kind: "values", values: [sqlValue("card")] };
+    expect(() =>
+      decodeReplicaEvent(new TextEncoder().encode(JSON.stringify(edgeFrame)), left.store.profile, {
+        maxBytes: 16 * 1024 * 1024,
+        maxMutations: 10000,
+        maxDependencies: 10000,
+      })
+    ).toThrow("多态引用与判别列不一致");
+    const sync = async () => {
+      for (let pass = 0; pass < 2; pass++)
+        for (const side of [left, right]) await side.sync.flush();
+    };
+    for (const side of [left, right]) await side.sync.start();
+    await sync();
+    const receivedLink = right.db.prepare("SELECT id,url FROM web_link").get() as {
+      id: number;
+      url: string;
+    };
+    expect(receivedLink.id).not.toBe(link.id);
+    const resolved = await right.files.resolve(receivedLink.url);
+    if (!resolved) throw new Error("接收端网页原件缺失");
+    expect(readFileSync(resolved)).toEqual(bytes);
+    const receivedNote = right.db
+      .prepare("SELECT id,project_item_id,content_id FROM web_note")
+      .get() as { id: number; project_item_id: number; content_id: number };
+    expect(receivedNote.project_item_id).not.toBe(owner);
+    expect(
+      WebViewPreferenceTable.getByProjectItemId(right.db, receivedNote.project_item_id)
+        ?.preferredContentId
+    ).toBe(receivedNote.content_id);
+    const edge = right.db
+      .prepare("SELECT src_id,dst_id FROM entity_lineage WHERE src_kind='web-page'")
+      .get() as { src_id: string; dst_id: string };
+    expect(edge.src_id).toBe("https://example.test/source");
+    const remoteCard = right.db.prepare("SELECT id FROM cards").get() as { id: number };
+    expect(edge.dst_id).toBe(String(remoteCard.id));
+    const clipInputs: { actor: string; round: number; title: string; url: string }[] = [];
+    let commitFaults = 0;
+    if (resourcePressure) {
+      for (let round = 0; round < 16; round++) {
+        for (const side of [left, right]) await side.sync.stop();
+        for (const target of [
+          { side: left, contentId: body.contentId, cardId: body.id, projectItemId: owner },
+          {
+            side: right,
+            contentId: receivedNote.content_id,
+            cardId: remoteCard.id,
+            projectItemId: receivedNote.project_item_id,
+          },
+        ]) {
+          const url = `https://example.test/parallel/${round}`,
+            title = `${target.side.name}-${round}`,
+            payload = { contentId: target.contentId, url, title },
+            writeClip = async () =>
+              executeDatabaseCommand(
+                target.side.db,
+                WebClipTable.getListenEvents()["web-clip:create"],
+                target.side.db,
+                payload
+              );
+          if (round % 4 === 0) {
+            const original = target.side.db.prepare("SELECT * FROM web_clip ORDER BY id").all(),
+              events = target.side.store.frames();
+            target.side.db.exec(
+              "CREATE TEMP TABLE web_commit_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE web_commit_child(parent INTEGER REFERENCES web_commit_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_web_commit AFTER INSERT ON main.web_clip BEGIN INSERT INTO web_commit_child VALUES(-1);END"
+            );
+            await expect(writeClip()).rejects.toThrow("FOREIGN KEY constraint failed");
+            expect(target.side.db.prepare("SELECT * FROM web_clip ORDER BY id").all()).toEqual(
+              original
+            );
+            expect(target.side.store.frames()).toEqual(events);
+            target.side.db.exec(
+              "DROP TRIGGER fail_web_commit;DROP TABLE web_commit_child;DROP TABLE web_commit_parent"
+            );
+            commitFaults++;
+          }
+          await writeClip();
+          recordClipArchive(target.side.db, {
+            url,
+            pageTitle: title,
+            target: "card",
+            entityId: target.cardId,
+            engine: "smart",
+          });
+          await executeDatabaseCommand(
+            target.side.db,
+            WebViewPreferenceTable.getListenEvents()["web-view-preference:set"],
+            target.side.db,
+            {
+              projectItemId: target.projectItemId,
+              preferredContentId:
+                (round % 2 === 0) === (target.side.name === "left") ? target.contentId : null,
+            }
+          );
+          clipInputs.push({ actor: target.side.name, round, title, url });
+        }
+        await left.sync.start();
+        await right.sync.start();
+        await sync();
+        for (const [side, contentId] of [
+          [left, body.contentId],
+          [right, receivedNote.content_id],
+        ] as const) {
+          expect(
+            side.db
+              .prepare("SELECT title FROM web_clip WHERE content_id=?")
+              .pluck()
+              .all(contentId)
+              .sort()
+          ).toEqual(["网页解析", ...clipInputs.map(input => input.title)].sort());
+          const edges = side.db
+            .prepare(
+              "SELECT src_id,dst_id FROM entity_lineage WHERE src_kind='web-page' ORDER BY src_id"
+            )
+            .all() as { src_id: string; dst_id: string }[];
+          expect(edges.map(row => row.src_id)).toEqual(
+            [
+              ...new Set(["https://example.test/source", ...clipInputs.map(input => input.url)]),
+            ].sort()
+          );
+          expect(
+            edges.every(row => row.dst_id === String(side === left ? body.id : remoteCard.id))
+          ).toBe(true);
+          expect(side.sync.status.phase).toBe("idle");
+        }
+      }
+      for (const side of [left, right])
+        await side.store.driver.db.backup(join(path, `before-delete-${side.name}.db`));
+    }
+    await executeDatabaseCommand(
+      left.db,
+      WebNoteTable.getListenEvents()["web-note:delete"],
+      left.db,
+      note.id
+    );
+    await executeDatabaseCommand(
+      left.db,
+      WebClipTable.getListenEvents()["web-clip:delete"],
+      left.db,
+      clip.id
+    );
+    await sync();
+    expect(WebNoteTable.listByProjectItemId(right.db, receivedNote.project_item_id)).toEqual([]);
+    expect(
+      WebViewPreferenceTable.getByProjectItemId(right.db, receivedNote.project_item_id)
+        ?.preferredContentId
+    ).toBeNull();
+    expect(stored(right, receivedNote.content_id).content).toEqual(
+      stored(left, body.contentId).content
+    );
+    if (resourcePressure) {
+      for (const [side, contentId] of [
+        [left, body.contentId],
+        [right, receivedNote.content_id],
+      ] as const) {
+        expect(
+          side.db
+            .prepare("SELECT title FROM web_clip WHERE content_id=?")
+            .pluck()
+            .all(contentId)
+            .sort()
+        ).toEqual(clipInputs.map(input => input.title).sort());
+        expect(
+          side.db.prepare("SELECT ref_count FROM contents WHERE id=?").pluck().get(contentId)
+        ).toBe(clipInputs.length + 1);
+      }
+      const remoteObjects = relay.objects();
+      await left.close();
+      await right.sync.stop();
+      const reopened = await openPeer(path, "left", provider),
+        coldPuts: string[] = [];
+      const fault = vi.spyOn(provider, "putImmutable").mockImplementation(async name => {
+        coldPuts.push(name);
+        throw new Error("cold web material was republished");
+      });
+      try {
+        await reopened.sync.start();
+        await reopened.sync.flush();
+        expect(coldPuts).toEqual([]);
+        expect(relay.objects()).toEqual(remoteObjects);
+        expect(reopened.store.logicalRows()).toEqual(right.store.logicalRows());
+      } finally {
+        fault.mockRestore();
+      }
+      writeFileSync(
+        join(path, "summary.json"),
+        JSON.stringify(
+          {
+            passed: true,
+            fullDeclarations: fullLibrary,
+            rounds: 16,
+            clipInputs,
+            commitFaults,
+            coldPuts: 0,
+            originalFile: { file, bytes: bytes.toString("hex") },
+            fullObjectiveComplete: false,
+          },
+          null,
+          2
+        )
+      );
+      console.info("[web-source-pressure]", path);
+    }
+  },
+  resourcePressure ? 180000 : undefined
+);
 
 it("正式创作板与内嵌表格跨端保持关系、持有及并发忽略资料，接收端可移除连接", async () => {
   const path = pathFor("relations-group"),
