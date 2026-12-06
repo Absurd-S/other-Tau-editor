@@ -4,6 +4,8 @@ import { canonicalJson, sqlValue } from "@tau/db-schema/replication";
 import { withReplicaInstallScope } from "./install-scope";
 
 export type NativeScalar = null | bigint | number | string | Uint8Array;
+export type ReplicaChangesetRead = (capacity: number) => Uint8Array;
+export const REPLICA_STREAM_CHUNK_BYTES = 512 * 1024;
 export interface CapturedRow {
   readonly table: string;
   readonly operation: "insert" | "update" | "delete";
@@ -11,6 +13,12 @@ export interface CapturedRow {
   readonly primaryKey: readonly boolean[];
   readonly oldValues: readonly (NativeScalar | undefined)[];
   readonly newValues: readonly (NativeScalar | undefined)[];
+}
+export interface StreamedCapturedRow extends CapturedRow {
+  readonly textBytes: {
+    readonly oldValues: readonly (Uint8Array | undefined)[];
+    readonly newValues: readonly (Uint8Array | undefined)[];
+  };
 }
 export interface ReplicaDriverRuntime {
   readonly database: Database.Database;
@@ -58,44 +66,83 @@ export class ReplicaDriver {
   stopDelta(): void {
     this.command("stopDelta");
   }
+  writeChanges(write: (bytes: Uint8Array) => void): void {
+    this.command("writeChanges", this.streamWrite(write));
+  }
+  writeDelta(write: (bytes: Uint8Array) => void): void {
+    this.command("writeDelta", this.streamWrite(write));
+  }
+  private streamWrite(write: (bytes: Uint8Array) => void): (bytes: Uint8Array) => void {
+    return bytes => {
+      if (
+        !(bytes instanceof Uint8Array) ||
+        !bytes.length ||
+        bytes.length > REPLICA_STREAM_CHUNK_BYTES
+      )
+        throw new Error("变化流输出超出预算或返回无效字节");
+      assertSynchronous(write(bytes));
+    };
+  }
+  private streamRead(read: ReplicaChangesetRead): ReplicaChangesetRead {
+    return capacity => {
+      const limit = Math.min(capacity, REPLICA_STREAM_CHUNK_BYTES);
+      if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error("变化流读取预算无效");
+      const bytes = read(limit);
+      if (!(bytes instanceof Uint8Array) || bytes.length > limit)
+        throw new Error("变化流读取超出预算或返回无效字节");
+      return Buffer.from(bytes);
+    };
+  }
+  visitChanges(read: ReplicaChangesetRead, visit: (row: StreamedCapturedRow) => void): void {
+    this.command("visitChanges", {
+      read: this.streamRead(read),
+      visit: (row: StreamedCapturedRow) => {
+        validateCapturedRow(row);
+        for (const values of ["oldValues", "newValues"] as const) {
+          const bytes = row.textBytes?.[values];
+          if (
+            !Array.isArray(bytes) ||
+            bytes.length !== row[values].length ||
+            row[values].some((value, index) =>
+              typeof value === "string"
+                ? !(bytes[index] instanceof Uint8Array)
+                : bytes[index] !== undefined
+            )
+          )
+            throw new Error("变化流缺少原始SQLite文本字节");
+        }
+        assertSynchronous(visit(row));
+      },
+    });
+  }
+  applyChanges(read: ReplicaChangesetRead): void {
+    withReplicaInstallScope(this.db, () => {
+      const value = this.command("applyChanges", this.streamRead(read));
+      if (!value || typeof value !== "object" || Reflect.get(value, "status") !== 0)
+        throw new Error("同步原生变化流回放失败");
+    });
+  }
   inspect(bytes: Uint8Array): readonly CapturedRow[] {
     const rows = this.command("inspect", Buffer.from(bytes));
     if (!Array.isArray(rows)) throw new Error("同步捕获行无效");
-    for (const row of rows) {
-      if (
-        !row ||
-        typeof row !== "object" ||
-        typeof row.table !== "string" ||
-        !["insert", "update", "delete"].includes(row.operation) ||
-        !Array.isArray(row.primaryKey) ||
-        !row.primaryKey.every((key: unknown) => typeof key === "boolean") ||
-        !Array.isArray(row.oldValues) ||
-        !Array.isArray(row.newValues)
-      )
-        throw new Error("同步原生行格式无效");
-      if (
-        row.oldValues.length !== row.primaryKey.length ||
-        row.newValues.length !== row.primaryKey.length
-      )
-        throw new Error("同步原生行列数无效");
-      for (const value of [...row.oldValues, ...row.newValues])
-        if (
-          value !== undefined &&
-          value !== null &&
-          typeof value !== "bigint" &&
-          typeof value !== "number" &&
-          typeof value !== "string" &&
-          !(value instanceof Uint8Array) &&
-          !Buffer.isBuffer(value)
-        )
-          throw new Error("同步原生值无效");
-    }
+    for (const row of rows) validateCapturedRow(row);
     return rows as CapturedRow[];
   }
   diff(before: Uint8Array, tables: readonly string[]): Buffer {
     const result = this.command("diff", { before: Buffer.from(before), tables });
     if (!Buffer.isBuffer(result)) throw new Error("同步差量无效");
     return result;
+  }
+  writeDifference(
+    before: Uint8Array,
+    tables: readonly string[],
+    write: (bytes: Uint8Array) => void
+  ): void {
+    this.command("writeDifference", {
+      before: Buffer.from(before),
+      tables,
+      write: this.streamWrite(write),
+    });
   }
   apply(bytes: Uint8Array): void {
     withReplicaInstallScope(this.db, () => {
@@ -153,4 +200,39 @@ export class ReplicaDriver {
   close(): void {
     this.db.close();
   }
+}
+
+function validateCapturedRow(row: CapturedRow): void {
+  if (
+    !row ||
+    typeof row !== "object" ||
+    typeof row.table !== "string" ||
+    !["insert", "update", "delete"].includes(row.operation) ||
+    !Array.isArray(row.primaryKey) ||
+    !row.primaryKey.every((key: unknown) => typeof key === "boolean") ||
+    !Array.isArray(row.oldValues) ||
+    !Array.isArray(row.newValues)
+  )
+    throw new Error("同步原生行格式无效");
+  if (
+    row.oldValues.length !== row.primaryKey.length ||
+    row.newValues.length !== row.primaryKey.length
+  )
+    throw new Error("同步原生行列数无效");
+  for (const value of [...row.oldValues, ...row.newValues])
+    if (
+      value !== undefined &&
+      value !== null &&
+      typeof value !== "bigint" &&
+      typeof value !== "number" &&
+      typeof value !== "string" &&
+      !(value instanceof Uint8Array) &&
+      !Buffer.isBuffer(value)
+    )
+      throw new Error("同步原生值无效");
+}
+
+function assertSynchronous(value: unknown): void {
+  if (value && typeof value === "object" && typeof Reflect.get(value, "then") === "function")
+    throw new Error("变化流回调不能等待异步工作");
 }

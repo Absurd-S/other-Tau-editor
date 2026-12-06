@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { createServer, build } from "vite";
 import { chromium } from "@playwright/test";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
-import metadata from "@tau/db-schema/schema/main/54_replication.sql?raw";
+import replicaSql from "@tau/db-schema/schema/main-replica.sql?raw";
 import mainSql from "@tau/db-schema/schema/main.sql?raw";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
@@ -46,10 +46,13 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         logLevel: "error",
         build: {
           outDir: site,
-          rolldownOptions: { input: resolve("../mobile/validation/replication/index.html") },
+          rolldownOptions: {
+            input: resolve("../mobile/validation/replication/index.html"),
+            output: { strictExecutionOrder: true },
+          },
         },
       });
-    const schema = `${metadata};CREATE TABLE library_identity(id INTEGER PRIMARY KEY,source_id TEXT NOT NULL);INSERT INTO library_identity VALUES(1,'library');CREATE TABLE schema_meta(key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL,updated_at INTEGER NOT NULL DEFAULT 0);INSERT INTO schema_meta(key,value) VALUES('local_generation','generation');INSERT INTO schema_meta(key,value) VALUES('main_schema_version','${SCHEMA_REVISION}');CREATE TABLE browser_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL,score INTEGER NOT NULL,note TEXT NOT NULL,bytes BLOB,wide INTEGER);CREATE TABLE browser_refs(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER NOT NULL REFERENCES browser_facts(id));`;
+    const schema = `${replicaSql};INSERT INTO library_identity VALUES(1,'library','browser-base',NULL,1);INSERT INTO schema_meta(key,value,updated_at) VALUES('local_generation','generation',0),('main_schema_version','${SCHEMA_REVISION}',0);CREATE TABLE browser_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL,score INTEGER NOT NULL,note TEXT NOT NULL,bytes BLOB,wide INTEGER);CREATE TABLE browser_refs(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER NOT NULL REFERENCES browser_facts(id));`;
     const ownedSchema =
       schema +
       "CREATE TABLE browser_owned(owner INTEGER PRIMARY KEY REFERENCES browser_facts(id) ON DELETE CASCADE,native_note TEXT NOT NULL DEFAULT '',remote_note TEXT NOT NULL DEFAULT '');CREATE TABLE capture_preparation_receipts(id INTEGER PRIMARY KEY,note TEXT NOT NULL);";

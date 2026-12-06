@@ -3,7 +3,301 @@ import { expect, it } from "vitest";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { canonicalJson } from "@tau/db-schema/replication";
+import { canonicalJson, REPLICA_METADATA } from "@tau/db-schema/replication";
+import Database from "better-sqlite3";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  createReadStream,
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+  openSync,
+  closeSync,
+  readSync,
+  writeSync,
+  statSync,
+} from "node:fs";
+import { join, resolve, relative, isAbsolute } from "node:path";
+import REPLICA_SQL from "@tau/db-schema/schema/main-replica.sql?raw";
+import { standaloneImage } from "@tau/database-replication/physical";
+import {
+  REPLICA_STREAM_CHUNK_BYTES,
+  type ReplicaChangesetRead,
+  type ReplicaDriver as SharedReplicaDriver,
+} from "@tau/database-replication/driver";
+
+function changesetReader(parts: readonly Uint8Array[]): ReplicaChangesetRead {
+  let part = 0,
+    offset = 0,
+    turn = 0;
+  return capacity => {
+    let current = parts[part];
+    while (current && offset === current.length) {
+      part++;
+      offset = 0;
+      current = parts[part];
+    }
+    if (!current) return new Uint8Array();
+    const size = Math.min(capacity, 1 + ((turn++ * 4093) % 65521), current.length - offset);
+    const bytes = current.subarray(offset, offset + size);
+    offset += size;
+    return bytes;
+  };
+}
+
+it.runIf(!!process.env.TAU_REPLICA_STREAM_LIBRARY)(
+  "真实完整规划库通过原生变化流导出、检查和事务接纳，来源原件保持只读",
+  async () => {
+    const input = process.env.TAU_REPLICA_STREAM_LIBRARY;
+    if (!input) throw new Error("缺少授权全库规划见证");
+    const witness = JSON.parse(readFileSync(input, "utf8")) as {
+      root: string;
+      baselineRows: number;
+      sourceUnchanged: boolean;
+      planningDatabaseBytes: number[];
+    };
+    const sourceFile = join(resolve(witness.root), "planning-0.db");
+    const within = relative(resolve("../../output/replica-business"), sourceFile);
+    if (!within || within === ".." || within.startsWith("../") || isAbsolute(within))
+      throw new Error("来源不在授权隔离验收目录");
+    if (
+      !witness.sourceUnchanged ||
+      witness.baselineRows < 600000 ||
+      statSync(sourceFile).size !== witness.planningDatabaseBytes[0]
+    )
+      throw new Error("完整规划材料见证不符，来源保留");
+    const sha = async (path: string) => {
+      const hash = createHash("sha256");
+      for await (const bytes of createReadStream(path)) hash.update(bytes);
+      return hash.digest("hex");
+    };
+    const sourceHash = await sha(sourceFile);
+    const root = resolve("../../output/replica-business/native-stream", randomUUID());
+    mkdirSync(root, { recursive: true });
+    const source = new ReplicaDriver(
+      {},
+      new Database(sourceFile, { readonly: true, fileMustExist: true })
+    );
+    const targetFile = join(root, "target.db"),
+      target = new ReplicaDriver({}, targetFile);
+    target.db.exec(REPLICA_SQL);
+    const changesetFile = join(root, "baseline.changeset");
+    const fd = openSync(changesetFile, "wx+", 0o600);
+    const report: Record<string, unknown> = {
+      passed: false,
+      root,
+      sourceFile,
+      targetFile,
+      rawStreamPortsOnly: true,
+      fullBootstrapPassed: false,
+      resourceOriginalsTransferred: false,
+    };
+    const started = performance.now();
+    try {
+      const configuration = JSON.parse(
+        source.db.prepare("SELECT configuration FROM replica_capture_state").pluck().get() as string
+      ) as { tables: string[] };
+      const tables = [
+        ...new Set([...configuration.tables, ...REPLICA_METADATA, "schema_meta"]),
+      ].sort();
+      report.tables = tables;
+      report.baselineRows = Number(
+        source.db.prepare("SELECT count(*) FROM replica_rows").pluck().get()
+      );
+      expect(report.baselineRows).toBe(witness.baselineRows);
+      let changesetBytes = 0,
+        chunks = 0,
+        largestChunk = 0;
+      const hash = createHash("sha256");
+      source.writeDifference(standaloneImage(target.db.serialize()), tables, bytes => {
+        for (let offset = 0; offset < bytes.length;) {
+          const written = writeSync(fd, bytes, offset, bytes.length - offset);
+          if (!written) throw new Error("全库变化流暂存中断");
+          offset += written;
+        }
+        changesetBytes += bytes.length;
+        chunks++;
+        largestChunk = Math.max(largestChunk, bytes.length);
+        hash.update(bytes);
+      });
+      const expected = hash.digest("hex");
+      report.exportMs = performance.now() - started;
+      report.changesetBytes = changesetBytes;
+      report.chunks = chunks;
+      report.largestChunk = largestChunk;
+      expect(changesetBytes).toBe(statSync(changesetFile).size);
+      const reader = () => {
+        let offset = 0;
+        const digest = createHash("sha256");
+        return {
+          read(capacity: number) {
+            if (offset === changesetBytes) return new Uint8Array();
+            const bytes = Buffer.alloc(Math.min(capacity, changesetBytes - offset));
+            const received = readSync(fd, bytes, 0, bytes.length, offset);
+            if (!received) throw new Error("全库变化流提前截断");
+            offset += received;
+            const value = bytes.subarray(0, received);
+            digest.update(value);
+            return value;
+          },
+          verify() {
+            expect(offset).toBe(changesetBytes);
+            expect(digest.digest("hex")).toBe(expected);
+          },
+        };
+      };
+      let count = 0;
+      const inspection = reader(),
+        inspecting = performance.now();
+      const allowed = new Set(tables);
+      source.visitChanges(inspection.read, row => {
+        if (!allowed.has(row.table)) throw new Error("全库变化流越出核验范围");
+        count++;
+      });
+      inspection.verify();
+      report.inspectedRows = count;
+      report.inspectMs = performance.now() - inspecting;
+      const application = reader(),
+        applying = performance.now();
+      target.db.transaction(() => {
+        target.db.pragma("defer_foreign_keys=ON");
+        target.applyChanges(application.read);
+        application.verify();
+        expect(target.db.pragma("foreign_key_check")).toEqual([]);
+      })();
+      report.applyMs = performance.now() - applying;
+      expect(Number(target.db.prepare("SELECT count(*) FROM replica_rows").pluck().get())).toBe(
+        witness.baselineRows
+      );
+      report.passed = true;
+    } catch (error) {
+      report.failure = error instanceof Error ? error.message : String(error);
+      throw error;
+    } finally {
+      closeSync(fd);
+      source.close();
+      target.close();
+      report.sourceUnchanged = (await sha(sourceFile)) === sourceHash;
+      report.elapsedMs = performance.now() - started;
+      report.peakRssKiB = process.resourceUsage().maxRSS;
+      writeFileSync(join(root, "verification.json"), JSON.stringify(report, null, 2));
+      expect(report.sourceUnchanged).toBe(true);
+    }
+  },
+  900000
+);
+
+it("Node与WASM的变化流跨字节边界保留原SQL类型，读取和COMMIT失败回滚后可重新回放", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  const schema =
+    "CREATE TABLE facts(id INTEGER PRIMARY KEY,label TEXT,bytes BLOB,wide INTEGER,real_value REAL);INSERT INTO facts VALUES(1,'before',x'00',1,1.25),(2,'removed',NULL,NULL,NULL);CREATE TABLE parent(id INTEGER PRIMARY KEY);CREATE TABLE deferred(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)";
+  const raw = (driver: SharedReplicaDriver) =>
+    driver.db
+      .prepare(
+        "SELECT id,typeof(label),hex(CAST(label AS BLOB)),hex(bytes),wide,typeof(real_value),real_value FROM facts ORDER BY id"
+      )
+      .raw()
+      .all();
+  const payload = Buffer.alloc(REPLICA_STREAM_CHUNK_BYTES + 13);
+  for (let index = 0; index < payload.length; index++) payload[index] = (index * 31) % 256;
+  for (const sourceIsWasm of [false, true]) {
+    const source = sourceIsWasm ? runtime.open() : new ReplicaDriver({});
+    const target = sourceIsWasm ? new ReplicaDriver({}) : runtime.open();
+    try {
+      for (const driver of [source, target]) driver.db.exec(schema);
+      const before = raw(target),
+        image = target.db.serialize();
+      source.start(["facts"]);
+      source.startDelta(["facts"]);
+      source.db.transaction(() => {
+        source.db.exec(
+          "UPDATE facts SET label=CAST(x'F08080' AS TEXT) WHERE id=1;DELETE FROM facts WHERE id=2"
+        );
+        source.db
+          .prepare("INSERT INTO facts VALUES(3,?,?,?,?)")
+          .run("中文\0😀", payload, 9223372036854775806n, -1.5);
+      })();
+      const ordinary: Uint8Array[] = [],
+        delta: Uint8Array[] = [];
+      const outputFailure = new Error("fixture output interrupted");
+      expect(() =>
+        source.writeChanges(() => {
+          throw outputFailure;
+        })
+      ).toThrow(outputFailure);
+      source.writeChanges(bytes => ordinary.push(bytes));
+      source.writeDelta(bytes => delta.push(bytes));
+      source.stop();
+      source.stopDelta();
+      const difference: Uint8Array[] = [];
+      expect(() =>
+        source.writeDifference(image, ["facts"], () => {
+          throw outputFailure;
+        })
+      ).toThrow(outputFailure);
+      source.writeDifference(image, ["facts"], bytes => difference.push(bytes));
+      for (const parts of [ordinary, delta, difference]) {
+        const changes: string[] = [];
+        target.visitChanges(changesetReader(parts), row => {
+          // 验证器需要在逐行检查时读取本机稳定绑定，迭代器不得占住业务连接。
+          target.db.prepare("SELECT count(*) FROM facts").get();
+          changes.push(row.operation);
+          if (row.operation === "update")
+            expect(Buffer.from(row.textBytes.newValues[1] ?? []).toString("hex")).toBe("f08080");
+        });
+        expect(changes.sort()).toEqual(["delete", "insert", "update"]);
+      }
+      const visitFailure = new Error("fixture visitor interrupted");
+      expect(() =>
+        target.visitChanges(changesetReader(delta), () => {
+          throw visitFailure;
+        })
+      ).toThrow(visitFailure);
+      const read = changesetReader(delta),
+        inputFailure = new Error("fixture input interrupted");
+      let readBytes = 0;
+      expect(() =>
+        target.db.transaction(() =>
+          target.applyChanges(capacity => {
+            const bytes = read(capacity);
+            readBytes += bytes.length;
+            if (readBytes > payload.length / 2) throw inputFailure;
+            return bytes;
+          })
+        )()
+      ).toThrow(inputFailure);
+      expect(raw(target)).toEqual(before);
+      expect(() =>
+        target.db.transaction(() => {
+          target.applyChanges(changesetReader(delta));
+          target.db.exec("INSERT INTO deferred VALUES(999)");
+        })()
+      ).toThrow();
+      expect(raw(target)).toEqual(before);
+      expect(target.db.pragma("foreign_key_check")).toEqual([]);
+      expect(() =>
+        target.db.transaction(() => target.applyChanges(capacity => new Uint8Array(capacity + 1)))()
+      ).toThrow();
+      expect(raw(target)).toEqual(before);
+      target.db.transaction(() => target.applyChanges(changesetReader(difference)))();
+      expect(raw(target)).toEqual([
+        [1n, "text", "F08080", "00", 1n, "real", 1.25],
+        [
+          3n,
+          "text",
+          "E4B8ADE6968700F09F9880",
+          payload.toString("hex").toUpperCase(),
+          9223372036854775806n,
+          "real",
+          -1.5,
+        ],
+      ]);
+    } finally {
+      source.close();
+      target.close();
+    }
+  }
+});
 
 it("真实WASM的事务、类型、原始捕获和原生端口往返保留同一SQL观察", async () => {
   const runtime = await WasmReplicaRuntime.create(),

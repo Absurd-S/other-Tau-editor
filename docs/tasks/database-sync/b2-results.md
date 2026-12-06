@@ -3300,3 +3300,17 @@ Node／WASM契约覆盖坏UTF8、BLOB、宽整数、跨表触发器替换、COMM
 再以该完整规划库的准确capture配置，通过真实Rust原生端点执行snapshot，实际收到REPLICA_INSTALL_CAPACITY。原生进程核验约0.03秒，含编译外壳10.47秒，前后事实／身份／事件／未确认队列／捕获批次的条数与配置不变。native-capacity.json明确fullLibraryNativeAcceptancePassed为false；这是生产拒绝边界的复现，不是移动全库验收通过。普通捕获snapshot同样有256MiB整库预算；小规模24轮资源套件的测试桥原始snapshot不含这个原生预算，后续规模验收必须使用真实生产边界。
 
 桌面候选宿主现改为调用内的私有临时文件规划，所有重规划驱动关闭后一起清理；不增加持久恢复状态、不改变候选归属或最终CAS核验。原有12类安装／中断／取消／暂停／旧队列／丢确认／语句与COMMIT失败／占用／并发／替换／损坏场景通过，28.10秒，17个实际临时规划目录全部清理；桌面类型检查通过，日志为stage1-file-planner-{candidate,types}.log，候选报告为desktop-candidate/e62a39ae-a5f6-496f-a6fb-c346ab31bffa/summary.json。单份差量与移动冷重开／捕获映像仍是同一主线的明确缺口，下一步沿现有分页、隔离规划与事务核验实现有界字节路径；不削减事实或清除队列。pending仍为0、门禁关闭、阶段1未完成。
+
+## 共用流式变化端口与完整原生字节接纳
+
+共用ReplicaDriver接入SQLite现有流式changeset接口，支持捕获／差量导出、观察差异导出、逐行读取及外层事务接纳。Node与WASM共用同步短读和有界字节契约；逐行结果额外携带SQLite原始TEXT字节，坏UTF8不会因JavaScript替换字符而丢失核验依据。捕获和应用中的回调禁止再次执行当前连接的SQL，访问独立变化迭代器时仍可查询本机绑定。回调失败释放迭代器／函数绑定、恢复连接状态，原捕获可重新导出。未新增主库表或改动变化字节格式，原小载荷接口继续保留原契约。
+
+Node／WASM实际跨端契约覆盖BLOB分片、宽整数、REAL、嵌入NUL及坏UTF8原字节，包含普通捕获、独立delta和观察差异三种导出；输出、读取、访问回调中断及真正COMMIT外键失败均回滚并可重试。相关WASM／存储回归36项通过，完整大库项单独环境门控实跑，两端和共享包类型检查通过。补丁按权威Node-API源码重新生成，锁文件仅更新三处补丁摘要；原生绑定重建及既有捕获／BLOB／有符号64位烟雾通过。
+
+同一完整规划库以只读连接参与原生流式压力，原632372条基线事实及其身份／元数据产生1334894383字节changeset，746639个回调块、最大524288字节，逐行读取1898034条变化后在新隔离目标事务接纳。导出10.80秒、读取11.18秒、应用28.57秒，Vitest整轮52.92秒；Node验收进程峰值785776KiB，来源SHA不变。该数值只对应本次原生字节端口进程。
+
+独立Python以只读事务逐主键比较140张表，覆盖全部102张事实表，共1898035条SQL行；逐列SQLite类型、文本／BLOB原字节、宽整数和REAL位表示完全一致，完整性与外键检查通过，来源SHA未变。材料为native-stream/e7f40c95-5331-465a-8123-600b46ae05e3中的verification.json、baseline.changeset、target.db及independent-sql-audit.json；日志为stage1-stream-{full-library,independent-audit,regression,desktop-types,mobile-types,driver-types,native-build-final}.log。原生字节试跑不启动提供方，不转移外部资源原件，报告明确rawStreamPortsOnly为true、fullBootstrapPassed为false；它也不代表WASM大库规划或当前手机内存。
+
+生产浏览器烟雾另暴露旧最小夹具缺少登记预检所需主库表，以及Rolldown分块后CommonJS包装器提前调用的启动错误。夹具改用同源主库SQL，移动生产构建与验收入口保持源码依赖初始化顺序，原32次写入、4类故障、HTTP回放、升级与重开断言保留；实际Chrome／Rust端口通过，71.46秒。iOS配置的普通移动生产前端构建通过，6.43秒；日志为stage1-stream-{browser-smoke,mobile-build}.log，不代表新的手机安装包或真机复验。
+
+正式bootstrap尚使用单份变化载荷，下一步将可重读变化流接入普通候选提交，保持同等的完整摘要、范围、分配水位和实际副作用核验，再接原生分段输入及移动大库观察／规划。当前只闭合流式端口及原始字节压力，阶段1、普通全库门禁和其他旧材料项保持，阶段2—5未开始。

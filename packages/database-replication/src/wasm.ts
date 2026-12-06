@@ -5,7 +5,13 @@ import sqlite3InitModule, {
 } from "@sqlite.org/sqlite-wasm";
 import type Database from "better-sqlite3";
 import { Buffer } from "./bytes";
-import { ReplicaDriver, type CapturedRow, type NativeScalar } from "./driver";
+import {
+  ReplicaDriver,
+  REPLICA_STREAM_CHUNK_BYTES,
+  type CapturedRow,
+  type NativeScalar,
+  type ReplicaChangesetRead,
+} from "./driver";
 import { standaloneImage } from "./physical";
 
 type RawText = {
@@ -33,6 +39,9 @@ export class WasmReplicaRuntime {
     if (
       !sqlite.capi.sqlite3session_create ||
       !sqlite.capi.sqlite3changeset_apply_v2 ||
+      !sqlite.capi.sqlite3session_changeset_strm ||
+      !sqlite.capi.sqlite3changeset_start_strm ||
+      !sqlite.capi.sqlite3changeset_apply_v2_strm ||
       !sqlite.capi.sqlite3_deserialize
     )
       throw new Error("SQLite WASM缺少复制所需能力");
@@ -67,6 +76,7 @@ class WasmDatabase {
   private depth = 0;
   private session = 0;
   private delta = 0;
+  private streaming = false;
   constructor(
     private readonly runtime: WasmReplicaRuntime,
     image?: Uint8Array
@@ -131,10 +141,12 @@ class WasmDatabase {
     throw new Error("WASM复制规划不启用unsafe模式");
   }
   exec(sql: string) {
+    this.assertAvailable();
     this.handle.exec(sql);
     return this;
   }
   prepare(sql: string): Database.Statement {
+    this.assertAvailable();
     return new WasmStatement(this, sql, this.safe) as Database.Statement;
   }
   pragma(sql: string, options?: { simple?: boolean }): unknown {
@@ -145,6 +157,7 @@ class WasmDatabase {
     return options?.simple ? statement.pluck().get() : statement.all();
   }
   function(name: string, fn: (...values: NativeScalar[]) => NativeScalar) {
+    this.assertAvailable();
     this.handle.createFunction(name, (_context, ...values) =>
       fn(
         ...(values.map(value =>
@@ -187,6 +200,9 @@ class WasmDatabase {
       exclusive: run("EXCLUSIVE"),
     });
   }
+  private assertAvailable(): void {
+    if (this.streaming) throw new Error("WASM变化流回调不能重入当前数据库");
+  }
   private check(status: number) {
     if (status !== this.capi.SQLITE_OK)
       throw new Error(`SQLite WASM失败(${status}): ${this.capi.sqlite3_errmsg(this.pointer)}`);
@@ -221,6 +237,7 @@ class WasmDatabase {
     }
   }
   serialize(): Buffer {
+    this.assertAvailable();
     const size = this.wasm.alloc(8);
     let pointer = 0;
     try {
@@ -300,69 +317,182 @@ class WasmDatabase {
     }
   }
   private inspect(bytes: Uint8Array): CapturedRow[] {
-    return this.input(bytes, input => {
-      const output = this.wasm.alloc(28);
-      let iterator = 0;
-      try {
-        this.check(this.capi.sqlite3changeset_start(output, bytes.length, input));
-        iterator = this.wasm.peekPtr(output);
-        const rows: CapturedRow[] = [];
-        for (;;) {
-          const status = this.capi.sqlite3changeset_next(iterator);
-          if (status === this.capi.SQLITE_DONE) break;
-          if (status !== this.capi.SQLITE_ROW) this.check(status);
-          this.check(
-            this.capi.sqlite3changeset_op(
-              iterator,
-              output + 4,
-              output + 8,
-              output + 12,
-              output + 16
-            )
-          );
-          this.check(this.capi.sqlite3changeset_pk(iterator, output + 20, output + 24));
-          const table = this.wasm.cstrToJs(this.wasm.peekPtr(output + 4)),
-            count = this.wasm.peek32(output + 8),
-            operation = this.wasm.peek32(output + 12),
-            keys = this.wasm.peekPtr(output + 20);
-          const oldValues: (NativeScalar | undefined)[] = [],
-            newValues: (NativeScalar | undefined)[] = [];
-          for (let column = 0; column < count; column++) {
-            for (const [values, read, present] of [
-              [oldValues, this.capi.sqlite3changeset_old, operation !== this.capi.SQLITE_INSERT],
-              [newValues, this.capi.sqlite3changeset_new, operation !== this.capi.SQLITE_DELETE],
-            ] as const) {
-              if (!present) values.push(undefined);
-              else {
-                this.check(read(iterator, column, output + 24));
-                values.push(this.value(this.wasm.peekPtr(output + 24)));
+    const rows: CapturedRow[] = [];
+    this.input(bytes, input =>
+      this.visitIterator(
+        output => this.capi.sqlite3changeset_start(output, bytes.length, input),
+        row => rows.push(row)
+      )
+    );
+    return rows;
+  }
+  private visitIterator(
+    start: (output: number) => number,
+    visit: (row: CapturedRow) => void,
+    rawText = false
+  ): void {
+    const output = this.wasm.alloc(28);
+    let iterator = 0;
+    try {
+      this.wasm.pokePtr(output, 0);
+      const status = start(output);
+      iterator = this.wasm.peekPtr(output);
+      this.check(status);
+      for (;;) {
+        const status = this.capi.sqlite3changeset_next(iterator);
+        if (status === this.capi.SQLITE_DONE) break;
+        if (status !== this.capi.SQLITE_ROW) this.check(status);
+        this.check(
+          this.capi.sqlite3changeset_op(iterator, output + 4, output + 8, output + 12, output + 16)
+        );
+        this.check(this.capi.sqlite3changeset_pk(iterator, output + 20, output + 24));
+        const table = this.wasm.cstrToJs(this.wasm.peekPtr(output + 4)),
+          count = this.wasm.peek32(output + 8),
+          operation = this.wasm.peek32(output + 12),
+          keys = this.wasm.peekPtr(output + 20);
+        const oldValues: (NativeScalar | undefined)[] = [],
+          newValues: (NativeScalar | undefined)[] = [];
+        const oldText: (Uint8Array | undefined)[] = [],
+          newText: (Uint8Array | undefined)[] = [];
+        for (let column = 0; column < count; column++) {
+          for (const [values, read, present] of [
+            [oldValues, this.capi.sqlite3changeset_old, operation !== this.capi.SQLITE_INSERT],
+            [newValues, this.capi.sqlite3changeset_new, operation !== this.capi.SQLITE_DELETE],
+          ] as const) {
+            let pointer = 0;
+            if (present) {
+              this.check(read(iterator, column, output + 24));
+              pointer = this.wasm.peekPtr(output + 24);
+            }
+            values.push(this.value(pointer));
+            if (rawText) {
+              let text: Uint8Array | undefined;
+              if (pointer && this.capi.sqlite3_value_type(pointer) === this.capi.SQLITE_TEXT) {
+                const data = (this.wasm.exports as RawText).sqlite3_value_text(pointer);
+                text = Buffer.from(
+                  this.wasm.heap8u().subarray(data, data + this.capi.sqlite3_value_bytes(pointer))
+                );
               }
+              (values === oldValues ? oldText : newText).push(text);
             }
           }
-          if (!table) throw new Error("WASM changeset表名无效");
-          rows.push({
-            table,
-            operation:
-              operation === this.capi.SQLITE_INSERT
-                ? "insert"
-                : operation === this.capi.SQLITE_UPDATE
-                  ? "update"
-                  : "delete",
-            indirect: this.wasm.peek32(output + 16) !== 0,
-            primaryKey: Array.from(
-              this.wasm.heap8u().subarray(keys, keys + count),
-              value => value !== 0
-            ),
-            oldValues,
-            newValues,
-          });
         }
-        return rows;
-      } finally {
-        if (iterator) this.capi.sqlite3changeset_finalize(iterator);
-        this.wasm.dealloc(output);
+        if (!table) throw new Error("WASM changeset表名无效");
+        visit({
+          table,
+          operation:
+            operation === this.capi.SQLITE_INSERT
+              ? "insert"
+              : operation === this.capi.SQLITE_UPDATE
+                ? "update"
+                : "delete",
+          indirect: this.wasm.peek32(output + 16) !== 0,
+          primaryKey: Array.from(
+            this.wasm.heap8u().subarray(keys, keys + count),
+            value => value !== 0
+          ),
+          oldValues,
+          newValues,
+          ...(rawText ? { textBytes: { oldValues: oldText, newValues: newText } } : {}),
+        });
       }
-    });
+    } finally {
+      if (iterator) this.capi.sqlite3changeset_finalize(iterator);
+      this.wasm.dealloc(output);
+    }
+  }
+  private streamInput<T>(read: ReplicaChangesetRead, body: (input: number) => T): T {
+    let failed = false,
+      failure: unknown;
+    const input = this.wasm.installFunction(
+      "i(ppp)",
+      (_context: number, data: number, size: number) => {
+        try {
+          const capacity = this.wasm.peek32(size);
+          if (capacity <= 0) {
+            this.wasm.poke32(size, 0);
+            return this.capi.SQLITE_OK;
+          }
+          const bytes = read(capacity);
+          this.wasm.heap8u().set(bytes, data);
+          this.wasm.poke32(size, bytes.length);
+          return this.capi.SQLITE_OK;
+        } catch (error) {
+          failed = true;
+          failure = error;
+          this.wasm.poke32(size, 0);
+          return this.capi.SQLITE_ABORT;
+        }
+      }
+    );
+    try {
+      const value = body(input);
+      if (failed) throw failure;
+      return value;
+    } catch (error) {
+      if (failed) throw failure;
+      throw error;
+    } finally {
+      this.wasm.uninstallFunction(input);
+    }
+  }
+  private writeStream(session: number, write: (bytes: Uint8Array) => void): void {
+    if (!session) throw new Error("WASM捕获尚未开始");
+    let failed = false,
+      failure: unknown;
+    const output = this.wasm.installFunction(
+      "i(ppp)",
+      (_context: number, data: number, size: number) => {
+        try {
+          for (let offset = 0; offset < size; offset += REPLICA_STREAM_CHUNK_BYTES)
+            write(
+              Buffer.from(
+                this.wasm
+                  .heap8u()
+                  .subarray(
+                    data + offset,
+                    data + Math.min(offset + REPLICA_STREAM_CHUNK_BYTES, size)
+                  )
+              )
+            );
+          return this.capi.SQLITE_OK;
+        } catch (error) {
+          failed = true;
+          failure = error;
+          return this.capi.SQLITE_ABORT;
+        }
+      }
+    );
+    this.streaming = true;
+    try {
+      const status = this.capi.sqlite3session_changeset_strm(session, output, 0);
+      if (failed) throw failure;
+      this.check(status);
+    } finally {
+      this.streaming = false;
+      this.wasm.uninstallFunction(output);
+    }
+  }
+  private applyStream(read: ReplicaChangesetRead): { status: number } {
+    if (!this.inTransaction) throw new Error("WASM应用变化要求外层事务");
+    this.streaming = true;
+    try {
+      return this.streamInput(read, input => ({
+        status: this.capi.sqlite3changeset_apply_v2_strm(
+          this.pointer,
+          input,
+          0,
+          0,
+          () => this.capi.SQLITE_CHANGESET_ABORT,
+          0,
+          0,
+          0,
+          0x0008
+        ),
+      }));
+    } finally {
+      this.streaming = false;
+    }
   }
   private apply(bytes: Uint8Array, captured: boolean): { status: number } {
     if (!this.inTransaction) throw new Error("WASM应用变化要求外层事务");
@@ -409,7 +539,10 @@ class WasmDatabase {
       this.wasm.dealloc(state);
     }
   }
-  private diff(request: { before: Uint8Array; tables: readonly string[] }): Buffer {
+  private diff(
+    request: { before: Uint8Array; tables: readonly string[] },
+    write?: (bytes: Uint8Array) => void
+  ): Buffer | undefined {
     if (this.session) throw new Error("WASM差量要求空闲捕获端口");
     this.exec("ATTACH ':memory:' AS replica_before");
     let session = 0;
@@ -418,6 +551,10 @@ class WasmDatabase {
       session = this.start(request.tables);
       for (const table of request.tables)
         this.check(this.capi.sqlite3session_diff(session, "replica_before", table, 0));
+      if (write) {
+        this.writeStream(session, write);
+        return;
+      }
       return this.take(session);
     } finally {
       if (session) this.capi.sqlite3session_delete(session);
@@ -425,6 +562,7 @@ class WasmDatabase {
     }
   }
   command(name: string, input?: unknown): unknown {
+    this.assertAvailable();
     switch (name) {
       case "start":
       case "startDelta": {
@@ -447,6 +585,30 @@ class WasmDatabase {
         if (this.delta) this.capi.sqlite3session_delete(this.delta);
         this.delta = 0;
         return;
+      case "writeChanges":
+      case "writeDelta":
+        if (typeof input === "function")
+          return this.writeStream(
+            name === "writeChanges" ? this.session : this.delta,
+            input as (bytes: Uint8Array) => void
+          );
+        break;
+      case "visitChanges": {
+        if (!input || typeof input !== "object") break;
+        const read = Reflect.get(input, "read"),
+          visit = Reflect.get(input, "visit");
+        if (typeof read !== "function" || typeof visit !== "function") break;
+        return this.streamInput(read as ReplicaChangesetRead, stream =>
+          this.visitIterator(
+            output => this.capi.sqlite3changeset_start_strm(output, stream, 0),
+            visit as (row: CapturedRow) => void,
+            true
+          )
+        );
+      }
+      case "applyChanges":
+        if (typeof input === "function") return this.applyStream(input as ReplicaChangesetRead);
+        break;
       case "take":
         return this.take(this.session);
       case "takeDelta":
@@ -458,7 +620,8 @@ class WasmDatabase {
       case "applyCaptured":
         if (input instanceof Uint8Array) return this.apply(input, name === "applyCaptured");
         break;
-      case "diff": {
+      case "diff":
+      case "writeDifference": {
         if (!input || typeof input !== "object") break;
         const before = Reflect.get(input, "before"),
           tables = Reflect.get(input, "tables");
@@ -467,7 +630,12 @@ class WasmDatabase {
           Array.isArray(tables) &&
           tables.every(value => typeof value === "string")
         )
-          return this.diff({ before, tables });
+          if (name === "diff") return this.diff({ before, tables });
+          else {
+            const write = Reflect.get(input, "write");
+            if (typeof write === "function")
+              return this.diff({ before, tables }, write as (bytes: Uint8Array) => void);
+          }
         break;
       }
     }

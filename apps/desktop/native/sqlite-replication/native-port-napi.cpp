@@ -20,10 +20,15 @@ Napi::Value Value(Napi::Env env, sqlite3_value* value) {
 	return value ? Data::GetValueJS(env, value, true) : env.Undefined();
 }
 
-int Inspect(Napi::Env env, const void* bytes, int length, Napi::Array rows) {
-	sqlite3_changeset_iter* iterator = nullptr;
-	int status = sqlite3changeset_start(&iterator, length, const_cast<void*>(bytes));
-	if (status != SQLITE_OK) return status;
+Napi::Value TextBytes(Napi::Env env, sqlite3_value* value) {
+	if (!value || sqlite3_value_type(value) != SQLITE_TEXT) return env.Undefined();
+	const unsigned char* data = sqlite3_value_text(value);
+	const int size = sqlite3_value_bytes(value);
+	return Napi::Buffer<unsigned char>::Copy(env, data ? data : reinterpret_cast<const unsigned char*>(""), size);
+}
+
+int InspectRows(Napi::Env env, sqlite3_changeset_iter* iterator, Napi::Array rows, Napi::Function* visit = nullptr) {
+	int status = SQLITE_OK;
 	uint32_t row_index = 0;
 	while ((status = sqlite3changeset_next(iterator)) == SQLITE_ROW) {
 		Napi::HandleScope scope(env);
@@ -39,6 +44,8 @@ int Inspect(Napi::Env env, const void* bytes, int length, Napi::Array rows) {
 		auto old_values = Napi::Array::New(env, columns);
 		auto new_values = Napi::Array::New(env, columns);
 		auto keys = Napi::Array::New(env, columns);
+		auto old_text = Napi::Array::New(env, visit ? columns : 0);
+		auto new_text = Napi::Array::New(env, visit ? columns : 0);
 		for (int column = 0; column < columns; ++column) {
 			sqlite3_value* before = nullptr;
 			sqlite3_value* after = nullptr;
@@ -49,6 +56,10 @@ int Inspect(Napi::Env env, const void* bytes, int length, Napi::Array rows) {
 			old_values.Set(column, Value(env, before));
 			new_values.Set(column, Value(env, after));
 			keys.Set(column, Napi::Boolean::New(env, primary_key[column] != 0));
+			if (visit) {
+				old_text.Set(column, TextBytes(env, before));
+				new_text.Set(column, TextBytes(env, after));
+			}
 		}
 		if (status != SQLITE_OK) break;
 		row.Set("table", StringFromUtf8(env, table, -1));
@@ -57,10 +68,68 @@ int Inspect(Napi::Env env, const void* bytes, int length, Napi::Array rows) {
 		row.Set("primaryKey", keys);
 		row.Set("oldValues", old_values);
 		row.Set("newValues", new_values);
-		rows.Set(row_index++, row);
+		if (visit) {
+			auto text = Napi::Object::New(env);
+			text.Set("oldValues", old_text);
+			text.Set("newValues", new_text);
+			row.Set("textBytes", text);
+			visit->Call({row});
+		}
+		else rows.Set(row_index++, row);
+		if (env.IsExceptionPending()) return SQLITE_ABORT;
 	}
+	return status;
+}
+
+int FinishInspect(Napi::Env env, sqlite3_changeset_iter* iterator, Napi::Array rows, Napi::Function* visit = nullptr) {
+	int status = InspectRows(env, iterator, rows, visit);
 	int final_status = sqlite3changeset_finalize(iterator);
 	return status == SQLITE_DONE ? final_status : status;
+}
+
+int Inspect(Napi::Env env, const void* bytes, int length, Napi::Array rows) {
+	sqlite3_changeset_iter* iterator = nullptr;
+	int status = sqlite3changeset_start(&iterator, length, const_cast<void*>(bytes));
+	if (status != SQLITE_OK) { if (iterator) sqlite3changeset_finalize(iterator); return status; }
+	return FinishInspect(env, iterator, rows);
+}
+
+struct Stream {
+	Napi::Function callback;
+};
+
+int Read(void* context, void* bytes, int* length) {
+	auto* stream = static_cast<Stream*>(context);
+	auto env = stream->callback.Env();
+	Napi::HandleScope scope(env);
+	if (*length <= 0) { *length = 0; return SQLITE_OK; }
+	auto value = stream->callback.Call({Napi::Number::New(env, *length)});
+	if (env.IsExceptionPending()) { *length = 0; return SQLITE_ABORT; }
+	if (!value.IsBuffer()) {
+		Napi::TypeError::New(env, "Changeset input must return a Buffer").ThrowAsJavaScriptException();
+		*length = 0; return SQLITE_ABORT;
+	}
+	auto buffer = value.As<Napi::Buffer<char>>();
+	if (buffer.Length() > static_cast<size_t>(*length)) {
+		Napi::RangeError::New(env, "Changeset input exceeds requested capacity").ThrowAsJavaScriptException();
+		*length = 0; return SQLITE_ABORT;
+	}
+	if (buffer.Length()) memcpy(bytes, buffer.Data(), buffer.Length());
+	*length = static_cast<int>(buffer.Length());
+	return SQLITE_OK;
+}
+
+int Write(void* context, const void* bytes, int length) {
+	auto* stream = static_cast<Stream*>(context);
+	auto env = stream->callback.Env();
+	for (int offset = 0; offset < length;) {
+		Napi::HandleScope scope(env);
+		const int size = length - offset > 512 * 1024 ? 512 * 1024 : length - offset;
+		stream->callback.Call({Napi::Buffer<char>::Copy(env, static_cast<const char*>(bytes) + offset, size)});
+		if (env.IsExceptionPending()) return SQLITE_ABORT;
+		offset += size;
+	}
+	return SQLITE_OK;
 }
 
 }
@@ -156,6 +225,46 @@ NODE_METHOD(Database::JS_tauSync) {
 		session = nullptr;
 		return env.Undefined();
 	}
+	if (action == "writeChanges" || action == "writeDelta") {
+		sqlite3_session* session = action == "writeChanges" ? db->tau_session : db->tau_delta;
+		if (!session) return ThrowTypeError(env, "No capture session is active");
+		if (!info[1].IsFunction()) return ThrowTypeError(env, "Changeset output must be a function");
+		TauSync::Stream stream{info[1].As<Napi::Function>()};
+		db->busy = true;
+		int status = sqlite3session_changeset_strm(session, TauSync::Write, &stream);
+		db->busy = false;
+		if (env.IsExceptionPending()) return env.Undefined();
+		if (status != SQLITE_OK) return TauSync::Fail(env, db, status);
+		return env.Undefined();
+	}
+	if (action == "visitChanges") {
+		if (!info[1].IsObject()) return ThrowTypeError(env, "Changeset inspection requires callbacks");
+		auto request = info[1].As<Napi::Object>();
+		if (!request.Get("read").IsFunction() || !request.Get("visit").IsFunction()) return ThrowTypeError(env, "Invalid changeset inspection callbacks");
+		TauSync::Stream stream{request.Get("read").As<Napi::Function>()};
+		auto visit = request.Get("visit").As<Napi::Function>();
+		sqlite3_changeset_iter* iterator = nullptr;
+		int status = sqlite3changeset_start_strm(&iterator, TauSync::Read, &stream);
+		if (status == SQLITE_OK) status = TauSync::FinishInspect(env, iterator, Napi::Array::New(env), &visit);
+		else if (iterator) sqlite3changeset_finalize(iterator);
+		if (env.IsExceptionPending()) return env.Undefined();
+		if (status != SQLITE_OK) return TauSync::Fail(env, db, status);
+		return env.Undefined();
+	}
+	if (action == "applyChanges") {
+		if (!info[1].IsFunction()) return ThrowTypeError(env, "Changeset input must be a function");
+		if (sqlite3_get_autocommit(db->db_handle)) return ThrowTypeError(env, "Apply requires an outer transaction");
+		TauSync::Stream stream{info[1].As<Napi::Function>()};
+		std::vector<TauSync::Conflict> conflicts;
+		db->busy = true;
+		int status = sqlite3changeset_apply_v2_strm(db->db_handle, TauSync::Read, &stream, nullptr, TauSync::AbortConflict, &conflicts, nullptr, nullptr, SQLITE_CHANGESETAPPLY_FKNOACTION);
+		db->busy = false;
+		if (db->was_js_error) { db->ThrowDatabaseError(env); return env.Undefined(); }
+		if (env.IsExceptionPending()) return env.Undefined();
+		auto result = Napi::Object::New(env);
+		result.Set("status", Napi::Number::New(env, status));
+		return result;
+	}
 	if (action == "take" || action == "takeDelta") {
 		sqlite3_session* session = action == "take" ? db->tau_session : db->tau_delta;
 		if (!session) return ThrowTypeError(env, "No capture session is active");
@@ -167,11 +276,12 @@ NODE_METHOD(Database::JS_tauSync) {
 		sqlite3_free(bytes);
 		return result;
 	}
-	if (action == "diff") {
+	if (action == "diff" || action == "writeDifference") {
 		if (!info[1].IsObject()) return ThrowTypeError(env, "Diff requires a snapshot and tables");
 		auto request = info[1].As<Napi::Object>();
 		if (!request.Get("before").IsBuffer() || !request.Get("tables").IsArray()) return ThrowTypeError(env, "Invalid diff request");
 		if (db->tau_diff_attached || db->tau_session) return ThrowTypeError(env, "Diff requires an idle capture connection");
+        if (action == "writeDifference" && !request.Get("write").IsFunction()) return ThrowTypeError(env, "Changeset output must be a function");
 		auto before = request.Get("before").As<Napi::Buffer<char>>();
 		if (!before.Length() || before.Length() > static_cast<size_t>(MAX_BUFFER_SIZE)) return ThrowRangeError(env, "Invalid diff snapshot size");
 		auto tables = request.Get("tables").As<Napi::Array>();
@@ -201,12 +311,21 @@ NODE_METHOD(Database::JS_tauSync) {
 		}
 		int length=0;
 		void* bytes=nullptr;
-		if (status==SQLITE_OK) status=sqlite3session_changeset(session,&length,&bytes);
+		if (status==SQLITE_OK) {
+			if (action == "writeDifference") {
+				TauSync::Stream stream{request.Get("write").As<Napi::Function>()};
+				db->busy = true;
+				status = sqlite3session_changeset_strm(session, TauSync::Write, &stream);
+				db->busy = false;
+			} else status=sqlite3session_changeset(session,&length,&bytes);
+		}
 		if (session) sqlite3session_delete(session);
 		int detached=sqlite3_exec(db->db_handle,"DETACH replica_before",nullptr,nullptr,nullptr);
 		if (detached==SQLITE_OK) {db->tau_diff_attached=false; db->tau_diff_image.clear();}
 		if (status==SQLITE_OK) status=detached;
+		if (env.IsExceptionPending()) { sqlite3_free(bytes); return env.Undefined(); }
 		if (status!=SQLITE_OK) {sqlite3_free(bytes); return TauSync::Fail(env,db,status);}
+		if (action == "writeDifference") return env.Undefined();
 		auto result=Napi::Buffer<char>::Copy(env,length?static_cast<char*>(bytes):"",length);
 		sqlite3_free(bytes);
 		return result;
@@ -218,6 +337,7 @@ NODE_METHOD(Database::JS_tauSync) {
 		if (action == "inspect") {
 			auto rows = Napi::Array::New(env);
 			int status = TauSync::Inspect(env, bytes.Data(), static_cast<int>(bytes.Length()), rows);
+			if (env.IsExceptionPending()) return env.Undefined();
 			if (status != SQLITE_OK) return TauSync::Fail(env, db, status);
 			return rows;
 		}

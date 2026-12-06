@@ -21,7 +21,11 @@ export default defineConfig(async ({ mode }) => {
     mode === "plugin-validation" &&
     process.env.TAU_PLUGIN_VALIDATION_SUITE === "replication-application";
   return {
-    build: { target: ["chrome107", "edge107", "firefox104", "safari16"] },
+    build: {
+      target: ["chrome107", "edge107", "firefox104", "safari16"],
+      // 共用模块分块后仍按源码依赖初始化，避免提前调用尚未赋值的CommonJS包装器。
+      rolldownOptions: { output: { strictExecutionOrder: true } },
+    },
     define: {
       __TAU_MOBILE_AI_ENABLED__: JSON.stringify(aiEnabled),
       __TAU_REPLICA_APPLICATION_URL__: JSON.stringify(

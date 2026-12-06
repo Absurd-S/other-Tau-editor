@@ -4,6 +4,8 @@
 
 `ReplicaDriver` 接收同步SQLite运行时端口；`fork` 必须继续使用同一后端，`CapturedSourcePlanner` 的隔离映像由调用方工厂创建。SQL接口类型沿用现有连接契约，`better-sqlite3` 只作为类型依赖，不在共享运行时加载。桌面的Node-API连接、提交后效果和查询依赖采集由桌面宿主持有；WASM不提供主机文件、扩展装载或宿主查询通知。
 
+`ReplicaDriver.writeChanges`、`writeDelta`和`writeDifference`使用SQLite流式changeset接口，同步交付有界字节块；`writeDifference`仍接收调用方提供的原观察映像。`visitChanges`允许短读并逐行交付`StreamedCapturedRow`，其中`textBytes`保留每个TEXT值的SQLite原字节，核验时不能仅依赖JavaScript解码后的文本。`applyChanges`要求外层事务，沿用安装作用域和原生冲突拒绝；调用方负责完整字节摘要、准确范围、分配水位及实际副作用核验。读、写和访问回调必须同步，回调失败会结束当前流，原捕获仍可重新导出；宿主负责字节暂存和资源释放。Node与WASM使用同一格式，原有小载荷接口保持原契约。
+
 `main/legacy-schema.prepareLegacySchema`接收可信的当前SQL、同源事实表清单、来源身份和取消检查。仅供首次启用使用：先复用RecoveryRowStore保全退役列所在的完整原行，再按当前SQL退役列并替换命名索引／触发器；同名对象换表也按全局名称处理。保全与结构变化处于同一事务，失败或取消全部回滚，重复准备不新增留底。已有任何复制材料时拒绝执行，未列入范围的表保留原结构。它不解释旧字段的业务含义，也不执行插件业务迁移。
 
 `WasmReplicaRuntime` 使用锁定的官方SQLite WASM 3.54.1，提供内存规划连接、两个独立Session、变化迭代、原始捕获还原、差量及序列化。输入映像必须为UTF-8；官方构建省略UTF-16，遇到其他编码明确拒绝并保留原件。INTEGER用bigint，REAL用number（包括整数外观的REAL），文本保留NUL，二进制以准确字节传递。本机原始捕获还原暂停来源触发器并恢复设置，普通事件安装继续核验副作用。规划映像不是耐久用户库，不写OPFS、IndexedDB或主机文件。
