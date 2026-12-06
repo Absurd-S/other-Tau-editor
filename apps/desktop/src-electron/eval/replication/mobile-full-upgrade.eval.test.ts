@@ -249,23 +249,34 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
     };
     let processPeak = 0,
       aggregatePeak = 0;
+    const peakRssByProcessType: Record<string, number> = {};
     const samplingStarted = Date.now();
     let recordedAt = 0;
     const sample = () => {
-      const rows = execFileSync("ps", ["-axo", "pid=,ppid=,rss="], { encoding: "utf8" })
+      const rows = execFileSync("ps", ["-axo", "pid=,ppid=,rss=,comm="], { encoding: "utf8" })
         .trim()
         .split("\n")
-        .map(line => line.trim().split(/\s+/).map(Number));
+        .map(line => {
+          const match = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/);
+          if (!match) throw new Error("validation memory sample is malformed");
+          return {
+            pid: Number(match[1]),
+            parent: Number(match[2]),
+            rss: Number(match[3]) * 1024,
+            kind: basename(match[4]),
+          };
+        });
       const owned = new Set([process.pid]);
       for (let before = -1; before !== owned.size;) {
         before = owned.size;
-        for (const [pid, parent] of rows) if (owned.has(parent)) owned.add(pid);
+        for (const { pid, parent } of rows) if (owned.has(parent)) owned.add(pid);
       }
       let total = 0;
-      for (const [pid, , rss] of rows)
+      for (const { pid, rss, kind } of rows)
         if (owned.has(pid)) {
-          processPeak = Math.max(processPeak, rss * 1024);
-          total += rss * 1024;
+          processPeak = Math.max(processPeak, rss);
+          peakRssByProcessType[kind] = Math.max(peakRssByProcessType[kind] ?? 0, rss);
+          total += rss;
         }
       aggregatePeak = Math.max(aggregatePeak, total);
       if (Date.now() - recordedAt >= 10000) {
@@ -282,6 +293,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
             elapsedMs: Date.now() - samplingStarted,
             peakSingleProcessRssBytes: processPeak,
             peakAggregateRssBytes: aggregatePeak,
+            peakRssByProcessType,
             memoryScope: report.memoryScope ?? "250ms sampled harness and descendants",
             nativeCommands: commands.length,
           })
@@ -489,6 +501,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       sample();
       report.peakSingleProcessRssBytes = processPeak;
       report.peakAggregateRssBytes = aggregatePeak;
+      report.peakRssByProcessType = peakRssByProcessType;
       report.memoryScope =
         "250ms sampled harness and descendants; aggregate RSS may double count shared pages";
       if (browser && !browser.pages().every(page => page.isClosed()))

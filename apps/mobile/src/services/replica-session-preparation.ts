@@ -24,6 +24,16 @@ interface Access {
   check(): void;
 }
 
+interface SessionTarget {
+  size: number | null;
+  revision: string;
+  recordsRevision?: string;
+}
+interface SessionPage {
+  ids: string[];
+  targets?: Record<string, SessionTarget>;
+}
+
 export function mobilePdfSessionSync(
   scope: MobileCaptureScope,
   check: () => void,
@@ -70,7 +80,7 @@ export function mobilePdfSessionSync(
       receiveMobilePdfSessions(
         {
           ...access,
-          install: async (id, revision, bytes) => {
+          install: async (id, revision, bytes, recordsRevision) => {
             check();
             const stage = await trackLibraryRequest(
               transport<{ leaseId: string; uploadId: string }>("replica_pdf_sessions", {
@@ -91,6 +101,7 @@ export function mobilePdfSessionSync(
                 action: "install",
                 id,
                 revision,
+                ...(recordsRevision === undefined ? {} : { recordsRevision }),
                 ...stage,
               });
             } finally {
@@ -132,7 +143,12 @@ async function readSessionResource(
   return Buffer.concat(chunks);
 }
 
-async function sessionRecords(access: Access, id: string, revision: string) {
+async function sessionRecords(
+  access: Access,
+  id: string,
+  revision: string,
+  recordsRevision?: string
+) {
   const before: Record<string, SessionLogRecord> = Object.create(null);
   let after: string | null = null;
   while (true) {
@@ -140,6 +156,7 @@ async function sessionRecords(access: Access, id: string, revision: string) {
       action: "records",
       id,
       revision,
+      ...(recordsRevision === undefined ? {} : { recordsRevision }),
       after,
     });
     if (!records.length) return readSessionLog(before);
@@ -178,7 +195,8 @@ async function receiveMobilePdfSessions(
     install(
       id: string,
       revision: string,
-      bytes: Uint8Array
+      bytes: Uint8Array,
+      recordsRevision?: string
     ): Promise<{ applied: boolean; revision?: string }>;
   },
   cache = new Map<string, string>()
@@ -187,19 +205,31 @@ async function receiveMobilePdfSessions(
     installed = 0;
   const seen = new Set<string>();
   while (true) {
-    const { ids }: { ids: string[] } = await access.request({ action: "page", after });
+    const { ids, targets }: SessionPage = await access.request({ action: "page", after });
     if (!ids.length) break;
     for (const id of ids) {
       seen.add(id);
-      const { size, revision } = await access.request<{ size: number | null; revision: string }>({
-        action: "target",
-        id,
-      });
-      const log = await sessionRecords(access, id, revision);
+      const { size, revision, recordsRevision } =
+        targets?.[id] ??
+        (await access.request<SessionTarget>({
+          action: "target",
+          id,
+        }));
+      const witnessed =
+        recordsRevision === undefined ? undefined : canonicalJson({ revision, recordsRevision });
+      if (witnessed !== undefined && cache.get(id) === witnessed) {
+        after = id;
+        continue;
+      }
+      const log = await sessionRecords(access, id, revision, recordsRevision);
       const stamp = (value: string) =>
-        bytesHash(
-          new TextEncoder().encode(canonicalJson({ revision: value, ids: Object.keys(log).sort() }))
-        );
+        recordsRevision === undefined
+          ? bytesHash(
+              new TextEncoder().encode(
+                canonicalJson({ revision: value, ids: Object.keys(log).sort() })
+              )
+            )
+          : canonicalJson({ revision: value, recordsRevision });
       if (cache.get(id) !== stamp(revision)) {
         const before = size === null ? undefined : await sessionBytes(access, id, revision, size);
         const bytes = await projectSessionLog(id, log, before, "", {
@@ -214,7 +244,7 @@ async function receiveMobilePdfSessions(
           read: reference => readSessionResource(access, reference),
         });
         if (bytes) {
-          const result = await access.install(id, revision, bytes);
+          const result = await access.install(id, revision, bytes, recordsRevision);
           if (result.applied) {
             if (typeof result.revision !== "string") throw new Error("PDF 对话接收缺少文件见证");
             cache.set(id, stamp(result.revision));
@@ -237,7 +267,7 @@ export async function prepareMobilePdfSessions(
   let prepared = 0;
   const seen = new Set<string>();
   while (true) {
-    const page: { ids: string[] } = await access.request({
+    const page: SessionPage = await access.request({
       action: "page",
       after,
       history: Boolean(cache),
@@ -249,6 +279,11 @@ export async function prepareMobilePdfSessions(
     for (const id of page.ids) {
       seen.add(id);
       access.check();
+      const observed = page.targets?.[id];
+      if (observed?.size !== null && observed && cache?.get(id) === observed.revision) {
+        after = id;
+        continue;
+      }
       const current = await access.request<{ revision: string; size: number } | null>({
         action: "begin",
         id,

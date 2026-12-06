@@ -801,6 +801,9 @@ mod tests {
             value
         };
         let before = fingerprint();
+        let empty_target = call(json!({"action":"target","id":"pdf-session"})).unwrap();
+        let page = call(json!({"action":"page","after":null})).unwrap();
+        assert_eq!(page["targets"]["pdf-session"], empty_target);
         let revision =
             call(json!({"action":"begin","id":"pdf-session"})).unwrap()["revision"].clone();
         let reference = call(json!({"action":"archive","id":"pdf-session","revision":revision,"offset":0,"length":bytes.len()})).unwrap();
@@ -821,6 +824,37 @@ mod tests {
             .unwrap();
         assert_eq!(call(commit.clone()).unwrap()["prepared"], 1);
         assert_eq!(call(commit.clone()).unwrap()["prepared"], 0);
+        let populated_target = call(json!({"action":"target","id":"pdf-session"})).unwrap();
+        assert_eq!(populated_target["revision"], empty_target["revision"]);
+        assert_ne!(
+            populated_target["recordsRevision"],
+            empty_target["recordsRevision"]
+        );
+        assert!(call(json!({"action":"records","id":"pdf-session","revision":revision,"recordsRevision":empty_target["recordsRevision"],"after":null})).unwrap_err().contains("见证已过期"));
+        let records = call(json!({"action":"records","id":"pdf-session","revision":revision,"recordsRevision":populated_target["recordsRevision"],"after":null})).unwrap();
+        assert_eq!(records["records"], json!([item]));
+        assert_eq!(
+            call(json!({"action":"target","id":"pdf-session"})).unwrap(),
+            populated_target
+        );
+        let material = item["material"].as_str().unwrap();
+        db.execute(
+            "UPDATE chat_session_records SET material=?1 WHERE session_id='pdf-session'",
+            [format!("{material} ")],
+        )
+        .unwrap();
+        let edited_target = call(json!({"action":"target","id":"pdf-session"})).unwrap();
+        assert_eq!(edited_target["revision"], populated_target["revision"]);
+        assert_ne!(
+            edited_target["recordsRevision"],
+            populated_target["recordsRevision"]
+        );
+        assert!(call(json!({"action":"records","id":"pdf-session","revision":revision,"recordsRevision":populated_target["recordsRevision"],"after":null})).unwrap_err().contains("见证已过期"));
+        db.execute(
+            "UPDATE chat_session_records SET material=?1 WHERE session_id='pdf-session'",
+            [material],
+        )
+        .unwrap();
         fs::write(&path, b"changed").unwrap();
         assert!(call(commit.clone()).unwrap_err().contains("见证已过期"));
         fs::write(&path, bytes).unwrap();

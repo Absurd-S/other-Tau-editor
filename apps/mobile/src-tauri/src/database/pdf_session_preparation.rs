@@ -9,6 +9,7 @@ use rusqlite::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value as Json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -50,6 +51,7 @@ enum Action {
     Install {
         id: String,
         revision: String,
+        records_revision: Option<String>,
         lease_id: String,
         upload_id: String,
     },
@@ -68,6 +70,7 @@ enum Action {
     Records {
         id: String,
         revision: String,
+        records_revision: Option<String>,
         after: Option<String>,
     },
     Read {
@@ -113,6 +116,26 @@ struct Snapshot {
     revision: String,
 }
 
+fn records_revision(db: &Connection, id: &str) -> Result<String, String> {
+    let mut query = db
+        .prepare("SELECT CAST(id AS BLOB),CAST(material AS BLOB) FROM chat_session_records WHERE session_id=?1 ORDER BY id")
+        .map_err(|e| e.to_string())?;
+    let mut rows = query.query([id]).map_err(|e| e.to_string())?;
+    let mut digest = Sha256::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        for column in 0..2 {
+            let bytes = row
+                .get_ref(column)
+                .map_err(|e| e.to_string())?
+                .as_blob()
+                .map_err(|e| e.to_string())?;
+            digest.update((bytes.len() as u64).to_be_bytes());
+            digest.update(bytes);
+        }
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 fn target(
     db: &Connection,
     root: &Path,
@@ -127,6 +150,15 @@ fn target(
         return Ok(result);
     }
     guard(db, root, request)?;
+    target_observed(db, root, request, id)
+}
+
+fn target_observed(
+    db: &Connection,
+    root: &Path,
+    request: &SessionRequest,
+    id: &str,
+) -> Result<(PathBuf, Option<u64>, String), String> {
     let (name, row) = row(db, root, request, id)?;
     let path = store::session_dir(root, &request.scope.database)?.join(name);
     let (size, digest) = match fs::symlink_metadata(&path) {
@@ -143,6 +175,7 @@ fn install(
     request: &SessionRequest,
     id: &str,
     revision: &str,
+    expected_records: Option<&str>,
     lease: &str,
     upload: &str,
 ) -> Result<Json, String> {
@@ -160,7 +193,12 @@ fn install(
             )
             .map_err(|e| e.to_string())?;
             let (path, _, current) = target(&tx, root, request, id)?;
-            if current != revision {
+            if current != revision
+                || match expected_records {
+                    Some(expected) => records_revision(&tx, id)? != expected,
+                    None => false,
+                }
+            {
                 return Ok(json!({"applied":false}));
             }
             let count = store::install_projection(&path, staged, id)?;
@@ -489,23 +527,45 @@ pub(crate) fn prepare(
             };
         }
         Action::Target { id } => {
-            let (_, size, revision) = target(db, root, request, id)?;
-            return Ok(json!({"size":size,"revision":revision}));
+            let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
+                .map_err(|e| e.to_string())?;
+            let (_, size, revision) = target(&tx, root, request, id)?;
+            let records_revision = records_revision(&tx, id)?;
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(json!({"size":size,"revision":revision,"recordsRevision":records_revision}));
         }
         Action::Install {
             id,
             revision,
+            records_revision,
             lease_id,
             upload_id,
-        } => return install(db, root, request, id, revision, lease_id, upload_id),
+        } => {
+            return install(
+                db,
+                root,
+                request,
+                id,
+                revision,
+                records_revision.as_deref(),
+                lease_id,
+                upload_id,
+            )
+        }
         Action::Records {
             id,
             revision,
+            records_revision: expected_records,
             after,
         } => {
             let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)
                 .map_err(|e| e.to_string())?;
-            if target(&tx, root, request, id)?.2 != *revision {
+            if target(&tx, root, request, id)?.2 != *revision
+                || match expected_records {
+                    Some(expected) => records_revision(&tx, id)? != *expected,
+                    None => false,
+                }
+            {
                 return Err("PDF 对话准备见证已过期，请重试；原文件保留".into());
             }
             let records = tx.prepare("SELECT id,material FROM chat_session_records WHERE session_id=?1 AND (?2 IS NULL OR id>?2) ORDER BY id LIMIT 64").map_err(|e|e.to_string())?
@@ -535,6 +595,7 @@ pub(crate) fn prepare(
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?;
         let mut ids = Vec::new();
+        let mut targets = BTreeMap::new();
         for (id, name, invalid, orphan) in rows {
             let id = String::from_utf8(id).map_err(|_| "PDF 对话编号损坏")?;
             let historical = request.capture.is_some()
@@ -555,10 +616,12 @@ pub(crate) fn prepare(
             if !identity(&id) {
                 return Err("PDF 对话编号无效".into());
             }
+            let (_, size, revision) = target_observed(&tx, root, request, &id)?;
+            targets.insert(id.clone(), json!({"size":size,"revision":revision,"recordsRevision":records_revision(&tx, &id)?}));
             ids.push(id);
         }
         tx.commit().map_err(|e| e.to_string())?;
-        return Ok(json!({"ids":ids}));
+        return Ok(json!({"ids":ids,"targets":targets}));
     }
     let (id, expected) = match &request.request {
         Action::Begin { id } => (id, None),

@@ -639,10 +639,20 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       });
       const livePath = join(directory, "sessions/library", created.row.sessionFile),
         liveBytes = readFileSync(livePath);
+      let receivedRecordPages = 0,
+        sessionBegins = 0,
+        sessionTargets = 0;
       const liveSync = mobilePdfSessionSync(
         { database: "library", configuration },
         () => undefined,
-        input.transport
+        async <T>(command: string, args: { payload: unknown }) => {
+          const request = (args.payload as { request?: { action: string } }).request;
+          if (command === "replica_pdf_sessions" && request?.action === "records")
+            receivedRecordPages++;
+          if (command === "replica_pdf_sessions" && request?.action === "begin") sessionBegins++;
+          if (command === "replica_pdf_sessions" && request?.action === "target") sessionTargets++;
+          return input.transport<T>(command, args);
+        }
       );
       const captureLive = liveSync.capture;
       await port.request({
@@ -810,6 +820,26 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       await liveSync.receive();
       expect(readFileSync(livePath)).toEqual(liveBytes);
       await port.request({ action: "aiRun", leaseId: stage.leaseId, active: false });
+      const stableFile = await pdfRequest<{ revision: string }>({
+        action: "target",
+        id: "live-pdf",
+      });
+      await pdfRequest({
+        action: "stageWrite",
+        ...stage,
+        offset: 0,
+        data: liveBytes.toString("base64"),
+      });
+      expect(
+        await pdfRequest({
+          action: "install",
+          id: "live-pdf",
+          revision: stableFile.revision,
+          recordsRevision: "0".repeat(64),
+          ...stage,
+        })
+      ).toEqual({ applied: false });
+      expect(readFileSync(livePath)).toEqual(liveBytes);
       await pdfRequest({ action: "stageClose", ...stage });
 
       await port.request({
@@ -858,7 +888,15 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       expect(current.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
         publishedBeforeReceive
       );
+      const stableRecordPages = receivedRecordPages;
+      const stableBegins = sessionBegins,
+        stableTargets = sessionTargets;
+      expect(stableRecordPages).toBeGreaterThan(0);
+      expect(await captureLive()).toBe(0);
       expect(await liveSync.receive()).toBe(0);
+      expect(receivedRecordPages).toBe(stableRecordPages);
+      expect(sessionBegins).toBe(stableBegins);
+      expect(sessionTargets).toBe(stableTargets);
 
       renameSync(livePath, `${livePath}.owned-before-receive`);
       expect(await liveSync.receive()).toBeGreaterThan(0);
