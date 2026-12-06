@@ -7,6 +7,8 @@ import {
   REPLICA_METADATA,
   type ReplicaCheckpoint,
   type ReplicaCheckpointSource,
+  type ReplicaCodecs,
+  type TablePolicy,
 } from "@tau/db-schema/replication";
 import {
   CapturedSourcePlanner,
@@ -16,6 +18,7 @@ import {
 import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
 import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import { ReplicaRows } from "@tau/database-replication/rows";
+import { jsonValueReplicaCodec } from "@tau/collaboration/replication";
 import {
   encodeReplicaSchemaHistory,
   decodeReplicaSchemaHistory,
@@ -36,11 +39,34 @@ afterEach(async () => {
   for (const close of owned.splice(0).reverse()) await close();
 });
 
-async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => void) {
+async function fixture(
+  maxBatches = 64,
+  initialize?: (driver: ReplicaDriver) => void,
+  rules: { policies?: Record<string, TablePolicy>; codecs?: ReplicaCodecs } = {}
+) {
   const native = new ReplicaDriver();
   native.db.exec(schema);
   initialize?.(native);
-  const baseline = await ReplicaStore.open(native, configuration);
+  const policies = rules.policies ?? {},
+    codecs = rules.codecs ?? {};
+  const tables = [...new Set(["facts", ...Object.keys(policies)])];
+  const physicalSchema = (
+    native.db
+      .prepare(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+      )
+      .all() as { sql: string }[]
+  )
+    .map(row => row.sql)
+    .join("; ");
+  const baseline = await ReplicaStore.open(
+    native,
+    configuration,
+    policies,
+    undefined,
+    undefined,
+    codecs
+  );
   owned.push(() => baseline.close());
   const checkpoint = baseline.checkpoint();
   const scope = {
@@ -49,7 +75,7 @@ async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => 
     actor: configuration.actor,
     generation: "generation",
     profileHash: baseline.profile.hash,
-    tables: ["facts"],
+    tables,
   };
   native.db
     .prepare("INSERT INTO replica_capture_state VALUES('main',?,1)")
@@ -64,7 +90,7 @@ async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => 
   const write = (sql: string) => {
     const before = native.stamp();
     const inverse = new ReplicaDriver({}, native.db.serialize());
-    native.start(["facts"]);
+    native.start(tables);
     let bytes: Buffer;
     try {
       native.db.transaction(() => native.db.exec(sql))();
@@ -84,7 +110,7 @@ async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => 
     native.db
       .prepare("INSERT INTO replica_capture_parts VALUES(?,0,?,?)")
       .run(BigInt(id), bytes, payloadHash);
-    inverses.set(id, inverse.diff(native.db.serialize(), ["facts"]));
+    inverses.set(id, inverse.diff(native.db.serialize(), tables));
     inverse.close();
     links.push({
       before,
@@ -149,7 +175,8 @@ async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => 
   };
   const planner = new CapturedSourcePlanner(access, {
     configuration: scope,
-    policies: {},
+    policies,
+    codecs,
     maxBatches,
     createDriver(image) {
       observation = new ReplicaDriver({}, Buffer.from(image));
@@ -163,7 +190,7 @@ async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => 
         check() {
           if (!native.db.open) throw new Error("native closed");
         },
-        allocators: ["facts"],
+        allocators: tables,
         createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
         async prepare(advance) {
           for (let page = 0; page < 8; page++) {
@@ -230,8 +257,8 @@ async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => 
         },
       },
       configuration,
-      {},
-      {},
+      policies,
+      codecs,
       storeOptions
     );
     owned.push(() => endpoint.close());
@@ -241,14 +268,14 @@ async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => 
   const endpoint = await openEndpoint();
   const peer = async (actor: string, seed: ReplicaCheckpoint = checkpoint) => {
     const driver = new ReplicaDriver();
-    driver.db.exec(schema);
+    driver.db.exec(physicalSchema);
     const store = await ReplicaStore.open(
       driver,
       { ...configuration, actor },
-      {},
+      policies,
       seed,
       undefined,
-      {},
+      codecs,
       { eventWindow: false }
     );
     owned.push(() => store.close());
@@ -313,6 +340,48 @@ async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => 
     },
   };
 }
+
+// 本机资源路径曾令已确认尾段失效全部事实证明，真实大库因此每几份附件重复核验六十万行。
+it("已确认的本机资料尾段不重读无关事实，真正事实变化和未知写入仍重新核验", async () => {
+  let normalized = 0;
+  const original = jsonValueReplicaCodec();
+  const f = await fixture(
+    64,
+    driver =>
+      driver.db.exec(
+        "CREATE TABLE local_cache(id INTEGER PRIMARY KEY,value TEXT);INSERT INTO local_cache VALUES(1,'before')"
+      ),
+    {
+      policies: { facts: { codecs: { title: "tracked@1" } }, local_cache: { scope: "local" } },
+      codecs: {
+        "tracked@1": {
+          ...original,
+          normalizeSql(values, row) {
+            normalized++;
+            return original.normalizeSql?.(values, row) ?? values;
+          },
+        },
+      },
+    }
+  );
+  f.write("INSERT INTO facts VALUES(1,'\"kept\"',0)");
+  await f.endpoint.reconcile();
+  const before = normalized;
+  expect(before).toBeGreaterThan(0);
+  f.write("UPDATE local_cache SET value='after' WHERE id=1");
+  await f.endpoint.reconcile();
+  expect(normalized).toBe(before);
+  expect(f.native.db.prepare("SELECT value FROM local_cache").pluck().get()).toBe("after");
+  expect(f.native.db.prepare("SELECT title FROM facts").pluck().get()).toBe('"kept"');
+  f.write("UPDATE facts SET title='\"changed\"' WHERE id=1");
+  await f.endpoint.reconcile();
+  expect(normalized).toBeGreaterThan(before);
+  expect(f.native.db.prepare("SELECT title FROM facts").pluck().get()).toBe('"changed"');
+  await f.replay();
+  f.native.db.exec("UPDATE facts SET title='invalid-json' WHERE id=1");
+  await expect(f.endpoint.reconcile()).rejects.toThrow(SyntaxError);
+  expect(f.native.db.prepare("SELECT title FROM facts").pluck().get()).toBe("invalid-json");
+});
 
 // 真实大库重放相同分配水位曾误改观察戳，下一笔捕获因此重复核验旧事实。
 it("重复确认分配水位保持观察不变，较小水位不回退且已删编号不复用", async () => {

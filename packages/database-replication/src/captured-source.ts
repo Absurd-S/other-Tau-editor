@@ -351,10 +351,11 @@ export class CapturedSourcePlanner {
       try {
         const { driver, store } = observed;
         const tables = [...this.options.configuration.tables, ...metadata];
-        if (
-          frozen.bytes.length > 64 * 1024 * 1024 ||
-          driver.inspect(frozen.bytes).some(row => !tables.includes(row.table))
-        )
+        const changedTables =
+          frozen.bytes.length > 64 * 1024 * 1024
+            ? undefined
+            : driver.inspect(frozen.bytes).map(row => row.table);
+        if (!changedTables || changedTables.some(table => !tables.includes(table)))
           throw new Error("已确认安装超出来源观察范围");
         const previousStamp = driver.stamp();
         driver.db.transaction(() => {
@@ -362,7 +363,8 @@ export class CapturedSourcePlanner {
           if (frozen.bytes.length) driver.applyVerified(frozen.bytes, tables);
           applyAllocatorSequences(driver, frozen.sequences, this.options.configuration.tables);
         })();
-        if (driver.stamp() !== previousStamp) store.invalidatePlanning();
+        if (driver.stamp() !== previousStamp)
+          store.invalidatePlanning({ previousStamp, changedTables });
         observed.stamp = frozen.token;
         this.#installs++;
         return true;

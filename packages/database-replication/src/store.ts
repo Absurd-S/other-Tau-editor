@@ -24,6 +24,7 @@ import {
   encodeReplicaCheckpoint,
   encodeReplicaEvent,
   MAX_COUNTER,
+  REPLICA_METADATA,
   readLogicalRows,
   reconcileReplicaEvents,
   replicaEventId,
@@ -173,6 +174,7 @@ export class ReplicaStore {
   }
   readonly #admissions: CodecRowAdmissions;
   readonly #projections: ReplicaProjections;
+  readonly #localObservationTables: ReadonlySet<string>;
   readonly #cascades: ReplicaCascades;
   get cascadeTables() {
     return this.#cascades.tables;
@@ -254,6 +256,16 @@ export class ReplicaStore {
       policies,
       options.projector,
       codecs
+    );
+    const protectedTables = new Set<string>([
+      ...profile.tables.map(table => table.name),
+      ...this.#projections.tables,
+      ...REPLICA_METADATA,
+    ]);
+    this.#localObservationTables = new Set(
+      Object.entries(policies).flatMap(([table, policy]) =>
+        policy.scope === "local" && !protectedTables.has(table) ? [table] : []
+      )
     );
     this.#cascades = new ReplicaCascades(driver, profile);
     this.#chunkedBlobs = new ChunkedBlobVerifier(driver.db, profile);
@@ -1656,17 +1668,27 @@ export class ReplicaStore {
     this.#factMirror?.close();
     if (!options.keepDatabase) this.driver.close();
   }
-  /** 隔离观察采用外部已确认增量后，旧派生依据不能继续充当核验结果。 */
-  invalidatePlanning(): void {
+  /** 本机私有表的准确尾段不改变已核验事实，派生依据仍需重新计算。 */
+  invalidatePlanning(confirmed?: {
+    previousStamp: string;
+    changedTables: readonly string[];
+  }): void {
     if (this.#depth || this.driver.db.inTransaction)
       throw new Error("复制规划缓存只能在空闲观察上失效");
+    const preserveFacts =
+      confirmed &&
+      this.#verifiedFactsStamp === confirmed.previousStamp &&
+      confirmed.changedTables.every(table => this.#localObservationTables.has(table));
     this.#reconciledStamp = undefined;
-    this.#verifiedFactsStamp = undefined;
+    this.#verifiedFactsStamp = preserveFacts ? this.driver.stamp() : undefined;
     this.#publicationReplayRequired = true;
     this.#eventWindow?.clear();
-    this.#factMirror?.close();
-    this.#factMirror = undefined;
-    this.#admissions.invalidate();
+    if (preserveFacts) this.updateFactMirror(new Uint8Array());
+    else {
+      this.#factMirror?.close();
+      this.#factMirror = undefined;
+      this.#admissions.invalidate();
+    }
     this.#projections.invalidate();
   }
   private updateFactMirror(bytes: Uint8Array): void {

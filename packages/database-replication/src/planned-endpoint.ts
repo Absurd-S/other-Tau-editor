@@ -151,13 +151,17 @@ export class PlannedReplicaEndpoint {
       const metadata: readonly string[] = REPLICA_METADATA.filter(
         name => !name.startsWith("replica_capture_") && name !== "replica_install_context"
       );
+      const changedTables = new Set<string>();
+      const unexpected = (bytes: Uint8Array, allowed: readonly string[]) =>
+        driver.inspect(bytes).some(row => {
+          changedTables.add(row.table);
+          return !allowed.includes(row.table);
+        });
       if (
         input.batches.reduce((sum, bytes) => sum + bytes.length, input.bytes.length) >
           64 * 1024 * 1024 ||
-        input.batches.some(bytes =>
-          driver.inspect(bytes).some(row => !tables.includes(row.table))
-        ) ||
-        driver.inspect(input.bytes).some(row => !metadata.includes(row.table))
+        input.batches.some(bytes => unexpected(bytes, tables)) ||
+        unexpected(input.bytes, metadata)
       )
         throw new Error("已确认来源增量超出接收观察范围");
       const previousStamp = driver.stamp();
@@ -167,7 +171,8 @@ export class PlannedReplicaEndpoint {
         if (input.bytes.length) driver.applyVerified(input.bytes, metadata);
         applyAllocatorSequences(driver, input.sequences, tables);
       })();
-      if (driver.stamp() !== previousStamp) store.invalidatePlanning();
+      if (driver.stamp() !== previousStamp)
+        store.invalidatePlanning({ previousStamp, changedTables: [...changedTables] });
       cache.token = input.token;
       this.#captures++;
       return true;
