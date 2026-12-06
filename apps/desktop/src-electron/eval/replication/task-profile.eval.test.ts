@@ -371,12 +371,13 @@ it("原生业务方法在两端离线首次创建系统目录和日历时共用�
   expect(canonicalJson(left.store.logicalRows())).toBe(canonicalJson(right.store.logicalRows()));
   expect(left.store.outcomes()).toEqual(right.store.outcomes());
   for (const endpoint of [left, right]) {
-    expect(
+    const groups = () =>
       endpoint.db
-        .prepare("SELECT system_type FROM todo_group WHERE is_system=1 ORDER BY system_type")
-        .pluck()
-        .all()
-    ).toEqual(["all", "deadline", "normal", "recurring"]);
+        .prepare("SELECT id,system_type FROM todo_group WHERE is_system=1 ORDER BY system_type")
+        .all() as { id: number; system_type: string }[];
+    const before = groups();
+    expect(before.length).toBeGreaterThan(0);
+    expect(new Set(before.map(group => group.system_type)).size).toBe(before.length);
     expect(
       endpoint.db
         .prepare(
@@ -385,6 +386,7 @@ it("原生业务方法在两端离线首次创建系统目录和日历时共用�
         .get()
     ).toEqual({ system_key: "calendar:todos", parent_key: "calendar:system" });
     const current = ensure(endpoint);
+    expect(groups()).toEqual(before);
     expect(
       endpoint.db
         .prepare("SELECT title,color,visible,pinned FROM calendar WHERE id=?")

@@ -13,7 +13,7 @@ import { RESOURCE_REFERENCE_PREFIX } from "@tau/db-schema/replication";
 import type { LibraryFileContext } from "@/commands/contracts/library-storage";
 import { bindDatabaseCommands } from "@/services/command-context";
 
-const DIRECT_PREFIXES = ["data:", "blob:", "http://localhost", "ltoh://"];
+const DIRECT_PREFIXES = ["data:", "blob:", "http://localhost", "http://127.0.0.1", "ltoh://"];
 
 const fileDirCache = new Map<string, string>();
 

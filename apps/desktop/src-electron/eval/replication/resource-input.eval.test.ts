@@ -1,5 +1,7 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
+import sharp from "sharp";
+import { mediaSourceFingerprint } from "@/utils/mediaNoteSource";
 import type DatabaseType from "better-sqlite3";
 const host = vi.hoisted(() => ({
   directory: "",
@@ -1361,6 +1363,67 @@ it("独立媒体库的真实创建、封面和重定位沿共同资源管道，�
     const resolved = await right.files.resolve(reference);
     if (!resolved) throw new Error("library resource bytes absent");
     expect(readFileSync(resolved)).toEqual(bytes);
+  }
+  const image = await sharp({
+    create: { width: 4, height: 4, channels: 3, background: "blue" },
+  })
+    .webp()
+    .toBuffer();
+  await executeDatabaseCommand(left.db, commands["media-note:save-cover"], left.db, {
+    id: source.id,
+    image,
+    expectedSourcePath: local.sourcePath,
+    expectedContentHash: local.contentHash,
+    durationMs: 1234,
+  });
+  await sync();
+  const coverBytes = readFileSync(MediaNoteLibraryTable.getCoverFilePath(left.db, source.id));
+  for (const [side, id] of [
+    [left, source.id],
+    [right, received.id],
+  ] as const) {
+    const entry = MediaNoteLibraryTable.getOne(side.db, { kind: "video", id });
+    if (!entry) throw new Error("media source disappeared after cover extraction");
+    expect(entry.coverPath).toMatch(/^tau-resource:/);
+    expect(entry.durationMs).toBe(1234);
+    expect(entry.updateTime).toBe(local.updateTime);
+    const resolved = await side.files.resolve(entry.coverPath);
+    if (!resolved) throw new Error("extracted cover bytes absent");
+    expect(readFileSync(resolved)).toEqual(coverBytes);
+  }
+  const transcript = {
+    kind: "video" as const,
+    id: source.id,
+    expectedUpdateTime: local.updateTime,
+    expectedSource: mediaSourceFingerprint("video", local.metaInfo),
+    expectedContentHash: local.contentHash,
+    transcript: "跨端字幕",
+    transcriptSegments: [{ start: 0, end: 1000, text: "跨端字幕" }],
+    transcriptWordSegments: [{ start: 0, end: 1000, text: "跨端字幕" }],
+  };
+  await executeDatabaseCommand(
+    left.db,
+    commands["media-note:save-transcript-if-empty"],
+    left.db,
+    transcript
+  );
+  await sync();
+  for (const [side, id] of [
+    [left, source.id],
+    [right, received.id],
+  ] as const) {
+    const row = side.db
+      .prepare(
+        "SELECT transcript,transcript_segments,transcript_word_segments FROM video_notes WHERE id=?"
+      )
+      .get(id) as {
+      transcript: string;
+      transcript_segments: string;
+      transcript_word_segments: string;
+    };
+    expect(row.transcript).toBe(transcript.transcript);
+    expect(JSON.parse(row.transcript_segments)).toEqual(transcript.transcriptSegments);
+    expect(JSON.parse(row.transcript_word_segments)).toEqual(transcript.transcriptWordSegments);
   }
   for (const [side, id, tag] of [
     [left, source.id, "甲"],

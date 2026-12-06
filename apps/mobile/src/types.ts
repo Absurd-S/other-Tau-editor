@@ -602,6 +602,8 @@ export interface UpdateTodoItemPayload {
 
 export interface TodoBatchUndoSnapshotItem {
   id: number;
+  action: "reschedule" | "setPriority" | "addTags" | "moveGroup";
+  expectedFingerprint: string;
   dueAt: number | null;
   type: TodoItemType;
   priority: TodoPriority;

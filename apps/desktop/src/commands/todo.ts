@@ -1,3 +1,4 @@
+import type { TodoReminderAnchor } from "@tau/shared/reminders";
 import { invoke } from "@/electron";
 import { bindDatabaseCommands, currentCommandScope } from "@/services/command-context";
 import type { Descendant } from "slate";
@@ -8,6 +9,7 @@ import {
   UpdateTodoGroup,
   TodoItem,
   CreateTodoItem,
+  CreateScheduledTodoItem,
   CreateRecurringTodoItem,
   UpdateTodoItem,
   MoveAndReorderPayload,
@@ -22,7 +24,6 @@ import {
   TodoRecurrenceCompletion,
   TodoCalendarMapping,
   TodoCalendarEventSource,
-  TodoScheduleSlot,
   TodoScheduleUndo,
   EventConversionBlockReason,
   TodoPriority,
@@ -72,6 +73,10 @@ export const listTodoItemsByType = async (
   return invoke("todo:list-items-by-type", { type });
 };
 
+export const prepareTodoCompletion = async (ids: number[]): Promise<void> => {
+  await invoke("todo:prepare-completion", ids);
+};
+
 export const batchUpdateTodoItems = async (
   payload: TodoBatchUpdatePayload
 ): Promise<TodoBatchUpdateResult> => {
@@ -90,7 +95,7 @@ export const createTodoWithRecurrence = async (
 
 /** 建普通待办并同时安排进某个时段（快速添加写了时段、日程页新建待办） */
 export const createTodoWithSchedule = async (
-  payload: CreateTodoItem & { schedule: TodoScheduleSlot }
+  payload: CreateScheduledTodoItem
 ): Promise<{ item: TodoItem; event: CalendarEvent; undo: TodoScheduleUndo }> => {
   return invoke("todo:create-with-schedule", payload);
 };
@@ -287,12 +292,14 @@ export const updateNoteTitleSnapshot = async (linkId: number, title: string): Pr
 export const updateTodoReminders = async (
   todoId: number,
   offsets: number[],
-  expectedOffsets?: number[]
+  expectedOffsets?: number[],
+  expectedAnchor?: TodoReminderAnchor
 ): Promise<number[]> => {
   return invoke("todo:update-reminders", {
     todoId,
     offsets,
     ...(expectedOffsets === undefined ? {} : { expectedOffsets }),
+    ...(expectedAnchor === undefined ? {} : { expectedAnchor }),
   });
 };
 

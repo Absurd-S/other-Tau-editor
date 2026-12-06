@@ -1,4 +1,5 @@
 import { mediaSourceLocation } from "@tau/collaboration/replication";
+import type { TodoReminderAnchor } from "@tau/shared/reminders";
 import type { ContentContractDictionary } from "@tau/db-schema/content-contracts";
 import type { ContentCacheReceipt } from "./content-history-preparation";
 import type { PomodoroNoteRequest, PomodoroNotePage } from "@tau/db-schema/pomodoro";
@@ -2336,7 +2337,8 @@ export function reminderSet(
   kind: ReminderOwnerKind,
   id: number,
   offsets: number[],
-  expectedOffsets?: number[]
+  expectedOffsets?: number[],
+  expectedAnchor?: TodoReminderAnchor
 ) {
   return trackedInvoke<number[]>("reminder_set", {
     payload: {
@@ -2344,6 +2346,7 @@ export function reminderSet(
       id,
       offsets,
       ...(expectedOffsets !== undefined ? { expectedOffsets } : {}),
+      ...(expectedAnchor !== undefined ? { expectedAnchor } : {}),
     },
   });
 }

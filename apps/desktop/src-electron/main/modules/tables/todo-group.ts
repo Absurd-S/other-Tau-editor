@@ -24,8 +24,9 @@ const SYSTEM_GROUPS: Array<{
 ];
 
 const GROUP_DIRECTORY_SQL =
-  "SELECT id,title,is_archived,(is_archived=0) AS writable,color,create_time,(COALESCE(is_system,0)=0) AS editable FROM todo_group";
+  "SELECT id,title,is_archived,(is_archived=0) AS writable,color,create_time,(COALESCE(is_system,0)=0) AS editable,CASE WHEN COALESCE(is_system,0)=0 THEN 'user' WHEN system_type='inbox' THEN 'inbox' ELSE 'system' END AS kind FROM todo_group";
 interface GroupDirectoryRow {
+  kind: TodoGroupDirectory["kind"];
   color: string | null;
   create_time: number;
   editable: number;
@@ -122,6 +123,7 @@ export default class TodoGroupTable {
       title: row.title,
       isArchived: !!row.is_archived,
       writable: !!row.writable,
+      kind: row.kind,
     };
   }
 

@@ -19,6 +19,7 @@ import {
 } from "@tau/shared/task-assistant";
 import { queryTasks } from "../query";
 import TodoItemTable from "../../tables/todo-item";
+import ItemReminderTable from "../../tables/item-reminder";
 import { must } from "../../../test-support";
 
 describe("助理任务业务命令", () => {
@@ -1010,5 +1011,37 @@ describe("助理任务业务命令", () => {
     expect(
       db.prepare("SELECT title FROM todo_item WHERE title='不得重新执行'").get()
     ).toBeUndefined();
+  });
+
+  it("助理改期不把继承的旧提醒伪装成显式新提醒，明确的新提醒仍可同次保存", () => {
+    const item = TodoItemTable.createItem(db, {
+      groupId,
+      title: "全天",
+      dueAt: new Date(2026, 5, 2).getTime(),
+      remindBefore: -32400000,
+    });
+    const ref: TaskRef = { kind: "todo", todoId: item.id, createdAt: item.createTime };
+    const update = (requestId: string, patch: Record<string, unknown>) =>
+      engine.execute(
+        "update_todo",
+        {
+          requestId,
+          taskRef: ref,
+          revision: readTask(db, ref).revision,
+          patch,
+        },
+        "b"
+      );
+    expect(update("shift-anchor", { dueAt: new Date(2026, 5, 2, 14).toISOString() }).status).toBe(
+      "succeeded"
+    );
+    expect(ItemReminderTable.getTodoReminders(db, item.id)).toEqual([]);
+    expect(
+      update("explicit-new", {
+        dueAt: new Date(2026, 5, 3, 14).toISOString(),
+        reminderOffsets: [900000],
+      }).status
+    ).toBe("succeeded");
+    expect(TodoItemTable.getItemById(db, item.id)?.remindBefore).toBe(900000);
   });
 });
