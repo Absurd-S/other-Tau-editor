@@ -585,7 +585,7 @@ export function validateImplicitReferences(
       if (!column) throw new Error("JSON 引用列缺失");
       for (const row of db
         .prepare(
-          `SELECT ${quoteIdentifier(column)} AS payload,${quoteIdentifier(table.primaryKey[0] ?? "")} AS owner FROM ${quoteIdentifier(table.name)}`
+          `SELECT ${quoteIdentifier(column)} AS payload,${quoteIdentifier(table.primaryKey[0] ?? "")} AS owner FROM ${quoteIdentifier(table.name)} WHERE ${quoteIdentifier(column)} IS NOT NULL`
         )
         .iterate() as Iterable<{ payload: NativeScalar; owner: NativeScalar }>)
         encodeJsonReferences(sqlValue(row.payload), field.jsonReferences, (value, definition) => {
