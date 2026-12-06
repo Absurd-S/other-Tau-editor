@@ -148,6 +148,8 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
     expect(audit.issues).toEqual([]);
     const inspector = new ReplicaDriver();
     let originalBatchesPrivate = true;
+    let originalFactBatches = 0;
+    const catalog = new Map(readReplicationCatalog(db).map(table => [table.name, table]));
     try {
       for (const batch of db
         .prepare("SELECT id FROM replica_capture_batches ORDER BY id")
@@ -158,12 +160,26 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
           .prepare("SELECT bytes FROM replica_capture_parts WHERE batch_id=? ORDER BY part")
           .pluck()
           .all(batch.id) as Buffer[];
-        if (
-          inspector
-            .inspect(Buffer.concat(parts))
-            .some(row => audit.policies[row.table]?.scope !== "local")
-        )
+        const changes = inspector.inspect(Buffer.concat(parts));
+        if (changes.some(row => audit.policies[row.table]?.scope !== "local"))
           originalBatchesPrivate = false;
+        if (
+          changes.some(row => {
+            const table = profile.tables.find(table => table.name === row.table);
+            if (!table) return false;
+            if (row.operation !== "update") return true;
+            const columns = new Set(table.fields.flatMap(field => field.columns));
+            return catalog
+              .get(row.table)
+              ?.columns.some(
+                (column, index) =>
+                  !row.primaryKey[index] &&
+                  row.newValues[index] !== undefined &&
+                  columns.has(column.name)
+              );
+          })
+        )
+          originalFactBatches++;
       }
     } finally {
       inspector.close();
@@ -226,6 +242,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       originalOutbox: old.outbox.length,
       originalNativeBatches: existingBatches,
       originalBatchesPrivate,
+      originalFactBatches,
       queueProvenance:
         "previous validation events and any retained capture batches preserved; one actual native transaction added in this run",
       platform: "production Chrome dedicated Worker/WASM and real Rust SQLite; not a phone process",
@@ -430,14 +447,14 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
         if (originalBatchesPrivate) expect(current.events.length).toBe(old.events.length + 2);
         else
           expect(current.events.length).toBeGreaterThanOrEqual(
-            old.events.length + existingBatches + 2
+            old.events.length + originalFactBatches + 2
           );
         expect((report.upgrade as { coldPuts: string[] }).coldPuts).toEqual([]);
         report.remoteObjects = relay?.objects();
       } else {
         for (const event of old.outbox) expect(current.outbox).toContainEqual(event);
-        expect(current.events.length).toBe(old.events.length + existingBatches + 1);
-        expect(current.outbox.length).toBe(old.outbox.length + existingBatches + 1);
+        expect(current.events.length).toBe(old.events.length + originalFactBatches + 1);
+        expect(current.outbox.length).toBe(old.outbox.length + originalFactBatches + 1);
       }
       expect(Number(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get())).toBe(
         0

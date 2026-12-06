@@ -354,6 +354,7 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         failurePreserved: true,
         extended: true,
         localDependencyCaptured: true,
+        startupBacklogDrained: true,
       });
       expect(result.bootstrap).toEqual({
         streamCanceledOpen: true,

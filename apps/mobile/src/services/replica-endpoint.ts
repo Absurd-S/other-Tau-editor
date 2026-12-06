@@ -54,13 +54,15 @@ export async function createMobileReplicaEndpoint(
         await capture.planner.advance(input);
       },
       async prepare(advance) {
-        for (let page = 0; page < 32; page++) {
+        let stalled = 0;
+        while (stalled < 32) {
           active();
           const result = await capture.planner.convert();
           active();
           if (result.status === "committed" && result.continuation) advance(result.continuation);
           if (result.status === "idle" || (result.status === "committed" && !result.pending))
             return;
+          stalled = result.status === "committed" && result.converted > 0 ? 0 : stalled + 1;
         }
         throw new Error("REPLICA_CAPTURE_PENDING: 本机队列仍在整理，稍后继续");
       },

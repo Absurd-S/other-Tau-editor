@@ -645,10 +645,31 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       !(await native<{ pending: boolean }>({ action: "registration", scope })).pending,
       "local dependency capture was not confirmed"
     );
+    // 真实全库曾在连续32轮仍有进展时退出；小批量复现同一个启动边界。
+    for (let at = 0; at < 161; at++)
+      await native({
+        action: "write",
+        sql: `UPDATE capture_preparation_receipts SET note='startup-backlog-${at}' WHERE id=1`,
+      });
+    assert(
+      (await native<{ pending: boolean }>({ action: "registration", scope })).pending,
+      "startup backlog was not captured"
+    );
+    await mobile.endpoint.reconcile();
+    assert(
+      !(await native<{ pending: boolean }>({ action: "registration", scope })).pending,
+      "startup stopped while old capture batches were still making progress"
+    );
+    assert(
+      (await mobile.endpoint.rows("SELECT note FROM capture_preparation_receipts WHERE id=1"))[0]
+        ?.note === "startup-backlog-160",
+      "startup backlog did not retain the last native value"
+    );
     const captureRegistration = {
       failurePreserved: true,
       extended: true,
       localDependencyCaptured: true,
+      startupBacklogDrained: true,
     };
     heartbeat = setInterval(() => {
       heartbeatTicks++;
