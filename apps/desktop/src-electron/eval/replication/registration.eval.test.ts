@@ -2864,7 +2864,14 @@ it("结构变化后仍可核验并重建原profile，原事件和未确认队列
           "replica_outbox",
           "replica_rows",
           "replica_applications",
-        ].map(table => [table, db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()])
+        ].map(table => [
+          table,
+          db
+            .prepare(
+              `SELECT * FROM ${table} ORDER BY ${table === "replica_rows" ? "row_key" : table === "replica_identity" ? "table_name,global_key,birth" : "rowid"}`
+            )
+            .all(),
+        ])
       );
     const raw = queue();
     expect((raw.replica_events as unknown[]).length).toBeGreaterThan(0);

@@ -9,6 +9,7 @@ import {
   type ReplicaLibraryRequest,
 } from "@tau/database-replication/main/registration";
 import type { ReplicaRegistrations } from "@tau/database-replication/registration";
+import { replicaSchemaCookieMatches } from "@tau/database-replication/metadata-maintenance";
 import { requestDesktopReplicaRegistration } from "../../modules/database-replication/registration";
 import { assertCurrentMainSchema, initializeReplicaMainSchema } from "../../modules/main-schema";
 import { isMissingFile } from "./error";
@@ -250,7 +251,7 @@ async function prepareCandidate<T>(
       )
         throw new Error("REPLICA_CANDIDATE_CHANGED: 原候选配对归属已变化");
       assertCurrentMainSchema(db);
-      if (String(db.pragma("schema_version", { simple: true })) !== schemaCookie)
+      if (!replicaSchemaCookieMatches(db, schemaCookie))
         throw new Error("REPLICA_PROFILE_CHANGED: 原候选结构已变化");
       if (
         db.prepare("SELECT value FROM schema_meta WHERE key='local_generation'").pluck().get() !==

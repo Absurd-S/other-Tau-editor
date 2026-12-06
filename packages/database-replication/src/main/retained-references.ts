@@ -1,12 +1,8 @@
-import type { Buffer } from "../bytes";
 import type Database from "better-sqlite3";
-import {
-  readLogicalRows,
-  nativeValue,
-  readSqlValue,
-  type ReplicationProfile,
-} from "@tau/db-schema/replication";
+import { nativeValue, readSqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
 import { quoteIdentifier } from "../catalog";
+import { ReplicaRows } from "../rows";
+import { decodeStoredKey } from "../stored-values";
 
 /** 只有声明为持有的引用参与计数，身份映射和读取投影不制造额外持有。 */
 export function retainedReferenceCount(
@@ -68,27 +64,19 @@ export function readCodecRetentions(
     );
     if (!fields.length) continue;
     tables.add(table.name);
-    const raw = database
-      .prepare(
-        "SELECT coalesce(materialized,baseline) AS payload FROM replica_rows WHERE table_name=?"
-      )
-      .all(table.name) as { payload: Buffer }[];
-    for (const row of readLogicalRows(
-      raw.map(row => JSON.parse(row.payload.toString())),
-      profile
-    ))
+    for (const row of new ReplicaRows(database, profile).inTable(table.name))
       for (const field of fields) {
         const value = row.fields[field.id]?.value;
         if (value?.kind !== "values") continue;
         for (const reference of value.references ?? []) {
           if (reference.target.table !== target) continue;
           const local = binding.get(target, reference.target.key, reference.target.birth);
-          if (typeof local !== "string") {
+          if (local === undefined) {
             if (!row.deleted) throw new Error("耐久持有的资料缺少本机地址");
             continue;
           }
-          const key: unknown = JSON.parse(local);
-          if (!Array.isArray(key) || key.length !== 1) throw new Error("耐久持有需要单列本机地址");
+          const key = decodeStoredKey(local);
+          if (key.length !== 1) throw new Error("耐久持有需要单列本机地址");
           const id = Number(nativeValue(readSqlValue(key[0])));
           if (!Number.isSafeInteger(id) || id <= 0) throw new Error("耐久持有的资料地址无效");
           addresses.add(id);

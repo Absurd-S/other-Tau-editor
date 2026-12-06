@@ -19,9 +19,140 @@ import {
   sqlValue,
 } from "@tau/db-schema/replication";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { ReplicaRows } from "@tau/database-replication/rows";
+import { persistBindings, standaloneImage } from "@tau/database-replication/physical";
+import { compactReplicaMetadataPayloads } from "@tau/database-replication/metadata-maintenance";
+import { decodeStoredRow } from "@tau/database-replication/row-encoding";
+import { decodeStoredKey } from "@tau/database-replication/stored-values";
 
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
+
+it("旧JSON元数据转换失败保留原包，重试保全全部逻辑版本及未确认队列", async () => {
+  const store = await peer(undefined, ":memory:", "metadata-upgrade", {
+    initialize(db) {
+      db.exec("INSERT INTO folders VALUES(1,'before')");
+    },
+  });
+  owned.push(store);
+  store.write(db => db.exec("UPDATE folders SET title='after' WHERE id=1"));
+  const db = store.driver.db,
+    dictionary = Buffer.from(store.checkpoint().id);
+  for (const record of db.prepare("SELECT * FROM replica_rows").all() as {
+    row_key: string;
+    table_name: string;
+    global_key: string;
+    birth: string;
+    baseline: Buffer | null;
+    materialized: Buffer | null;
+  }[]) {
+    const legacy = (payload: Buffer | null) =>
+      payload &&
+      Buffer.from(canonicalJson(decodeStoredRow({ ...record, payload }, () => dictionary)));
+    db.prepare("UPDATE replica_rows SET baseline=?,materialized=? WHERE row_key=?").run(
+      legacy(record.baseline),
+      legacy(record.materialized),
+      record.row_key
+    );
+  }
+  for (const row of db.prepare("SELECT * FROM replica_identity").all() as {
+    table_name: string;
+    global_key: string;
+    birth: string;
+    local_key: Buffer;
+  }[])
+    db.prepare(
+      "UPDATE replica_identity SET local_key=? WHERE table_name=? AND global_key=? AND birth=?"
+    ).run(canonicalJson(decodeStoredKey(row.local_key)), row.table_name, row.global_key, row.birth);
+  db.prepare("UPDATE replica_state SET materialized=?").run(Buffer.from("replica-rows-v1"));
+  const raw = () => [
+    db.prepare("SELECT * FROM replica_rows ORDER BY row_key").all(),
+    db.prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth").all(),
+  ];
+  const queues = () => [
+    db.prepare("SELECT checkpoint FROM replica_state").get(),
+    db.prepare("SELECT * FROM replica_events ORDER BY id").all(),
+    db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all(),
+  ];
+  const before = raw(),
+    unchanged = queues(),
+    logical = canonicalJson(store.logicalRows());
+  const legacyImage = standaloneImage(db.serialize());
+  db.exec(
+    "CREATE TEMP TRIGGER fail_metadata BEFORE UPDATE OF local_key ON replica_identity BEGIN SELECT RAISE(ABORT,'metadata-conversion-failure');END"
+  );
+  expect(() => db.transaction(() => compactReplicaMetadataPayloads(db))()).toThrow(
+    "metadata-conversion-failure"
+  );
+  expect(raw()).toEqual(before);
+  expect(queues()).toEqual(unchanged);
+  db.exec("DROP TRIGGER fail_metadata");
+  db.transaction(() => compactReplicaMetadataPayloads(db))();
+  expect(canonicalJson(store.logicalRows())).toBe(logical);
+  expect(queues()).toEqual(unchanged);
+  const compacted = raw();
+  db.transaction(() => compactReplicaMetadataPayloads(db))();
+  expect(raw()).toEqual(compacted);
+  const runtime = await WasmReplicaRuntime.create();
+  const wasm = await ReplicaStore.open(
+    runtime.open(legacyImage),
+    store.configuration,
+    policies,
+    undefined,
+    undefined,
+    {},
+    { initialization: "resume" }
+  );
+  try {
+    expect(canonicalJson(wasm.logicalRows())).toBe(logical);
+    expect(wasm.frames()).toEqual(store.frames());
+    expect(wasm.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all()).toEqual(
+      unchanged[2]
+    );
+  } finally {
+    wasm.close();
+  }
+});
+
+it("新旧身份键同时指向同一本机编号时拒绝归属歧义，原事实和未确认输入不变", async () => {
+  const store = await peer(undefined, ":memory:", "key-collision", {
+    initialize(db) {
+      db.exec("INSERT INTO folders VALUES(1,'original')");
+    },
+  });
+  owned.push(store);
+  const database = store.driver.db,
+    key = [sqlValue(1n)];
+  database
+    .prepare(
+      "INSERT INTO replica_identity(table_name,global_key,birth,local_key)VALUES('folders','other','legacy',?)"
+    )
+    .run(canonicalJson(key));
+  const rows = new ReplicaRows(database, store.profile);
+  const original = () => [
+    database.prepare("SELECT * FROM folders").all(),
+    database
+      .prepare(
+        "SELECT table_name,global_key,birth,typeof(local_key),hex(CAST(local_key AS BLOB)) FROM replica_identity ORDER BY table_name,global_key,birth"
+      )
+      .all(),
+    store.frames().map(bytes => Buffer.from(bytes).toString("hex")),
+    database.prepare("SELECT * FROM replica_outbox").all(),
+  ];
+  const before = original();
+  expect(() => rows.binding("folders", key)).toThrow("REPLICA_IDENTITY_CONFLICT");
+  expect(() =>
+    persistBindings(
+      database,
+      [{ ref: { table: "folders", key: "other", birth: "legacy" }, local: key }],
+      store.profile
+    )
+  ).toThrow("REPLICA_IDENTITY_CONFLICT");
+  expect(() => store.write(db => db.exec("UPDATE folders SET title='changed' WHERE id=1"))).toThrow(
+    "REPLICA_IDENTITY_CONFLICT"
+  );
+  expect(original()).toEqual(before);
+});
 
 it("新附属表仅凭主键外键关系参与同步，同号创建与字段并发保持正确归属，级联删除不复活", async () => {
   const sql =

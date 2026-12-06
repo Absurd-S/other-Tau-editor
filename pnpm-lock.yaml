@@ -2105,6 +2105,12 @@ importers:
       buffer:
         specifier: 6.0.3
         version: 6.0.3
+      fflate:
+        specifier: 0.8.3
+        version: 0.8.3
+      lib0:
+        specifier: 0.2.117
+        version: 0.2.117(patch_hash=7018d9bf0b5dff72f694c40dc271b56dd065de05ab53005bc64a1a309b2d0199)
       yjs:
         specifier: 13.6.32
         version: 13.6.32

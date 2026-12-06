@@ -14,6 +14,7 @@ import { standaloneImage } from "./physical";
 import { allocatorSequences } from "./allocator-sequences";
 import { readReplicationCatalog } from "./catalog";
 import { createHash } from "./crypto";
+import { packReplicaMetadata } from "./metadata-maintenance";
 import {
   readVerifiedChanges,
   type ReplicaChangesetSource,
@@ -208,9 +209,13 @@ export async function prepareReplicaBootstrap(
         }
       } finally {
         if (driver?.db.open) {
-          driver.stopDelta();
-          if (store) store.close();
-          else driver.close();
+          try {
+            driver.stopDelta();
+            if (changes) packReplicaMetadata(driver.db, true);
+          } finally {
+            if (store) store.close();
+            else driver.close();
+          }
         }
       }
       access.check();

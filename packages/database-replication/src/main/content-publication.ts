@@ -8,6 +8,7 @@ import { Buffer } from "../bytes";
 import { NODE_DOCUMENT_MAX_BYTES } from "@tau/collaboration";
 import { collectNodeDocumentResources, isSafeResource } from "@tau/collaboration";
 import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
+import { decodeStoredKey } from "../stored-values";
 
 export const pendingContentHistorySql = `EXISTS(
   SELECT 1 FROM document_history_entries e WHERE e.document_id=d.document_id
@@ -100,10 +101,10 @@ export function createContentPublicationPolicy(read: ReadCheckpoint = readCheckp
           "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
         )
         .pluck()
-        .get(...ref) as string | undefined;
-      if (!local) return;
-      const key: unknown = JSON.parse(local);
-      if (!Array.isArray(key) || key.length !== 1) throw new Error("正文发布本机地址无效");
+        .get(...ref);
+      if (local === undefined) return;
+      const key = decodeStoredKey(local);
+      if (key.length !== 1) throw new Error("正文发布本机地址无效");
       const value = readSqlValue(key[0]);
       if (value.kind !== "integer") throw new Error("正文发布本机地址不是整数");
       const contentId = Number(value.value);

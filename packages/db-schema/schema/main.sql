@@ -2047,10 +2047,10 @@ CREATE TABLE IF NOT EXISTS replica_identity (
   table_name TEXT NOT NULL,
   global_key TEXT NOT NULL,
   birth TEXT NOT NULL,
-  local_key TEXT NOT NULL,
+  local_key BLOB NOT NULL,
   PRIMARY KEY(table_name,global_key,birth),
   UNIQUE(table_name,local_key)
-);
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS replica_events (
   id TEXT PRIMARY KEY NOT NULL,
   actor TEXT NOT NULL,
@@ -2085,8 +2085,7 @@ CREATE TABLE IF NOT EXISTS replica_rows (
   baseline BLOB,
   materialized BLOB,
   CHECK(baseline IS NOT NULL OR materialized IS NOT NULL)
-);
-CREATE INDEX IF NOT EXISTS idx_replica_rows_entity ON replica_rows(table_name,global_key,birth);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_replica_inbox_status_event ON replica_inbox(status,event_id);
 CREATE INDEX IF NOT EXISTS idx_replica_events_order ON replica_events(lamport,actor,sequence);
 CREATE INDEX IF NOT EXISTS idx_replica_events_equivocated ON replica_events(id) WHERE equivocated=1;

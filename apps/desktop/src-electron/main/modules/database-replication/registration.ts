@@ -36,7 +36,10 @@ import { replicaDatabasePhysicalConnection, prepareReplicaDatabaseConnection } f
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { standaloneImage } from "@tau/database-replication/physical";
+import { packReplicaMetadata } from "@tau/database-replication/metadata-maintenance";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { bytesHash } from "@tau/database-replication/transport";
 import { mainReplicaStorageTypes } from "@tau/db-schema/main-replication";
 import { ReplicaDriver } from "./driver";
@@ -331,20 +334,17 @@ async function upgradeDesktopReplicaRegistration(
       "REPLICA_CAPTURE_MIGRATION_REQUIRED: 须先按原规则确认原生捕获队列，未执行结构升级"
     );
   const capture = prepareReplicaDatabaseConnection(database);
+  let directory: string | undefined;
   let completed = false;
   try {
+    directory = await mkdtemp(join(tmpdir(), "tau-replica-upgrade-"));
     const driver = new ReplicaDriver({}, database);
-    if (
-      BigInt(database.pragma("page_count", { simple: true }) as number | bigint) *
-        BigInt(database.pragma("page_size", { simple: true }) as number | bigint) >
-      256n * 1024n * 1024n
-    )
-      throw new Error("REPLICA_CAPACITY: 升级预检映像超过预算，原资料保留");
-    const stamp = driver.stamp(),
-      image = database.serialize();
-    if (image.byteLength > 256 * 1024 * 1024)
-      throw new Error("REPLICA_CAPACITY: 升级预检映像超过预算，原资料保留");
-    const candidate = driver.fork(standaloneImage(image));
+    const stamp = driver.stamp();
+    const file = join(directory, "planning.db");
+    await database.backup(file);
+    if (driver.stamp() !== stamp)
+      throw new Error("REPLICA_UPGRADE_STALE: 升级预检期间原库变化，原资料保留，可重试");
+    const candidate = driver.fork(file);
     let planned: ReplicaStore | undefined;
     let profile: ReplicationProfile;
     let policies: Readonly<Record<string, TablePolicy>>;
@@ -421,9 +421,11 @@ async function upgradeDesktopReplicaRegistration(
       }
     );
     upgraded.close({ keepDatabase: true });
+    packReplicaMetadata(database, true);
     completed = true;
   } finally {
     capture.finish(!completed);
+    if (directory) await rm(directory, { recursive: true, force: true });
   }
 }
 
@@ -443,6 +445,7 @@ export async function restoreDesktopReplicaRegistration(input: {
   readonly policies?: DesktopReplicaRegistration["policies"];
 }): Promise<boolean> {
   const database = replicaDatabasePhysicalConnection(input.database);
+  packReplicaMetadata(database);
   await upgradeDesktopReplicaRegistration(input);
   const inspected = await inspectMainReplicaRegistration(
     database,

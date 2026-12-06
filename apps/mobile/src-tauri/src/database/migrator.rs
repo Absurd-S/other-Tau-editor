@@ -7,6 +7,9 @@ mod row_ids;
 #[path = "main_replication_keys.rs"]
 mod replication_keys;
 
+#[path = "main_replica_metadata.rs"]
+mod replica_metadata;
+
 #[path = "main_content_history.rs"]
 mod content_history;
 #[path = "whiteboard_page_keys.rs"]
@@ -379,6 +382,7 @@ fn prepare_main_schema(
         content_history::migrate(&tx)?;
         whiteboard_page_keys::migrate(&tx)?;
         replication_keys::migrate(&tx, MAIN_SCHEMA_SQL)?;
+        replica_metadata::migrate(&tx)?;
         let identity_index: Option<String> = tx.query_row("SELECT sql FROM sqlite_schema WHERE type='index' AND name='idx_entity_identities_active'", [], |row| row.get(0)).optional().map_err(|e| e.to_string())?;
         if identity_index.is_some_and(|sql| sql.to_uppercase().contains("CREATE UNIQUE INDEX")) {
             tx.execute_batch("DROP INDEX idx_entity_identities_active")

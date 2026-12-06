@@ -11,6 +11,7 @@ import { readRecoveryHeader, RECOVERY_HEADER_BYTES } from "@tau/db-schema/recove
 import type { CapturedRow, NativeScalar } from "./driver";
 import { quoteIdentifier as q } from "./catalog";
 import { referencedPublicationScopes, type ReplicaPublicationPolicy } from "./publication-queue";
+import { decodeStoredKey } from "./stored-values";
 
 export const CHUNKED_SCOPE_PREFIX = "chunked-blob:";
 export class ChunkedBlobError extends Error {
@@ -234,10 +235,10 @@ export function chunkedBlobPublicationPolicy(
           "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
         )
         .pluck()
-        .get(...ref) as string | undefined;
-      if (!local) return false;
-      const key: unknown = JSON.parse(local);
-      if (!Array.isArray(key) || key.length !== 1) return invalid("发布清单本机映射无效");
+        .get(...ref);
+      if (local === undefined) return false;
+      const key = decodeStoredKey(local);
+      if (key.length !== 1) return invalid("发布清单本机映射无效");
       return verifier.verify(table, nativeValue(readSqlValue(key[0])), true);
     },
     receivable: () => true,

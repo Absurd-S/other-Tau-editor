@@ -6,6 +6,10 @@
 
 `ReplicaDriver.writeChanges`、`writeDelta`和`writeDifference`使用SQLite流式changeset接口，同步交付有界字节块；`writeDifference`仍接收调用方提供的原观察映像。`visitChanges`允许短读并逐行交付`StreamedCapturedRow`，其中`textBytes`保留每个TEXT值的SQLite原字节，核验时不能仅依赖JavaScript解码后的文本。`applyChanges`要求外层事务，沿用安装作用域和原生冲突拒绝；调用方负责完整字节摘要、准确范围、分配水位及实际副作用核验。读、写和访问回调必须同步，回调失败会结束当前流，原捕获仍可重新导出；宿主负责字节暂存和资源释放。`changeset.readVerifiedChanges`每次读取核对完整长度与SHA-256；`applyVerifiedChanges`要求外层事务，用SQLite临时摘要多重集核对实际SQL效果，保留SQL类型、缺值、原始TEXT与BLOB，不依赖捕获顺序或indirect标记。临时摘要和字节暂存不进入主库、事件或检查点。Node与WASM使用同一格式，原有小载荷接口保持原契约。
 
+私有`replica_rows`保留完整逻辑值、版本、来源和生命周期，使用带校验的二进制压缩表示；原检查点身份作为稳定字典，SQL身份列与逻辑引用相互核对。普通表与`appendOnly`声明共用编码，不从可能有损的业务SQL投影猜补旧版本。旧JSON行和本机键可读，`replica-rows-v1`在同一事务无损转换为`replica-rows-v2`，完成标记与全部行／键共同提交；这里的版本只表示本机存储，原事件和检查点网络格式不变。转换逐行核对规范逻辑值，失败回滚，已完成的冷重开不重复扫描或转换。行分页继续按展开后的逻辑字节预算。两张私有表采用相同列与主键的WITHOUT ROWID布局；实体范围查询复用`row_key`主键，不再维护重复实体索引。本机键保留INTEGER、REAL、TEXT、BLOB和NULL的类型区别，兼容旧JSON身份查找；不同表示归属冲突时拒绝写入。
+
+`metadata-maintenance`在支持的文件连接上整理页内空隙；有隐藏rowid且没有保全依据的未知无索引表会阻止整理。整理前耐久保存完整结构与捕获配置见证，完成后只在见证未变时重接捕获schema cookie并消费意图；整理完成后状态提交失败可沿原文件恢复，不重放基线。用户事实、原事件、检查点及未确认队列不因此改写；该入口要求事务外且宿主已冻结开库／安装过程。
+
 `main/legacy-schema.prepareLegacySchema`接收可信的当前SQL、同源事实表清单、来源身份和取消检查。仅供首次启用使用：先复用RecoveryRowStore保全退役列所在的完整原行，再按当前SQL退役列并替换命名索引／触发器；同名对象换表也按全局名称处理。保全与结构变化处于同一事务，失败或取消全部回滚，重复准备不新增留底。已有任何复制材料时拒绝执行，未列入范围的表保留原结构。它不解释旧字段的业务含义，也不执行插件业务迁移。
 
 `WasmReplicaRuntime` 使用锁定的官方SQLite WASM 3.54.1，提供内存规划连接、两个独立Session、变化迭代、原始捕获还原、差量及序列化。输入映像必须为UTF-8；官方构建省略UTF-16，遇到其他编码明确拒绝并保留原件。INTEGER用bigint，REAL用number（包括整数外观的REAL），文本保留NUL，二进制以准确字节传递。本机原始捕获还原暂停来源触发器并恢复设置，普通事件安装继续核验副作用。规划映像不是耐久用户库，不写OPFS、IndexedDB或主机文件。

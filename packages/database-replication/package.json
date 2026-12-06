@@ -32,6 +32,9 @@
     "./provider-session": "./src/provider-session.ts",
     "./registration": "./src/registration.ts",
     "./rows": "./src/rows.ts",
+    "./row-encoding": "./src/row-encoding.ts",
+    "./metadata-maintenance": "./src/metadata-maintenance.ts",
+    "./stored-values": "./src/stored-values.ts",
     "./schema-history": "./src/schema-history.ts",
     "./slot-keys": "./src/slot-keys.ts",
     "./store": "./src/store.ts",
@@ -95,7 +98,9 @@
     "@tau/db-schema": "workspace:*",
     "@noble/hashes": "2.4.0",
     "buffer": "6.0.3",
-    "@sqlite.org/sqlite-wasm": "3.54.1-build1"
+    "@sqlite.org/sqlite-wasm": "3.54.1-build1",
+    "fflate": "0.8.3",
+    "lib0": "0.2.117"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",

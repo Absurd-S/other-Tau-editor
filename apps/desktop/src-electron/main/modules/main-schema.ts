@@ -9,6 +9,7 @@ import REPLICA_SCHEMA_SQL from "@tau/db-schema/schema/main-replica.sql?raw";
 import MAIN_SCHEMA_VERSION from "@tau/db-schema/schema/main-version.json";
 import { migrateRowIds, rowIdTables, seedRowIdSequences } from "./main-row-ids";
 import { upgradeReplicationKeys } from "./main-replication-keys";
+import { upgradeReplicaMetadata } from "./main-replica-metadata";
 import { upgradeContentHistory } from "./main-content-history";
 import { upgradeWhiteboardPageKeys } from "./main-whiteboard-pages";
 import { upgradeEntityIdentities } from "./main-entity-identities";
@@ -148,11 +149,15 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
     versionChanged && "version",
   ].filter(Boolean);
   const foreignKeyErrors = () => db.pragma("foreign_key_check") as Record<string, unknown>[];
+  const foreignKeyFingerprint = (row: Record<string, unknown>) =>
+    JSON.stringify(row, (_key, value: unknown) =>
+      typeof value === "bigint" ? value.toString() : value
+    );
   db.pragma("foreign_keys = OFF");
   try {
     db.transaction(() => {
       if (replicaGeneration !== undefined) assertEmptyReplicaSchema(db);
-      const foreignKeys = new Set(foreignKeyErrors().map(row => JSON.stringify(row)));
+      const foreignKeys = new Set(foreignKeyErrors().map(foreignKeyFingerprint));
       migrateRowIds(db, independentRowIdTables);
       for (const table of ["project", "database_item", "vibe_learning_project"]) {
         const columns = db.pragma(`table_info(${table})`) as { name: string }[];
@@ -162,6 +167,7 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
       upgradeContentHistory(db);
       upgradeWhiteboardPageKeys(db);
       upgradeReplicationKeys(db, MAIN_SCHEMA_SQL);
+      upgradeReplicaMetadata(db);
       upgradeEntityIdentities(db, MAIN_SCHEMA_SQL);
       upgradeCreateReceipts(db, MAIN_SCHEMA_SQL);
       const exclusionColumns = db.pragma("table_info(resource_sync_blacklist)") as {
@@ -432,7 +438,7 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
           "UPDATE document_task_projection_state SET ready=0,after_content_id=0,epoch=lower(hex(randomblob(16))) WHERE id='main'"
         ).run();
       seedRowIdSequences(db, independentRowIdTables);
-      if (foreignKeyErrors().some(row => !foreignKeys.has(JSON.stringify(row))))
+      if (foreignKeyErrors().some(row => !foreignKeys.has(foreignKeyFingerprint(row))))
         throw new Error("主库编号升级引入了外键不一致");
       const write = db.prepare(
         "INSERT INTO schema_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"

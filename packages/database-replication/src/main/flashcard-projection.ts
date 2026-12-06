@@ -4,7 +4,6 @@ import { mainReplicaMaterial } from "./registration";
 import {
   compareStamp,
   compareText,
-  readLogicalRows,
   nativeValue,
   referenceKey,
   type LogicalRow,
@@ -17,8 +16,8 @@ import {
   fsrsSchedule,
   fsrsStatusAfter,
 } from "@tau/shared/fsrs-schedule";
-import { Buffer } from "../bytes";
 import { readBindings } from "../physical";
+import { ReplicaRows } from "../rows";
 import type { ReplicaProjector } from "../projections";
 
 interface Seed {
@@ -121,15 +120,7 @@ export function flashcardReplicaProjection(
           "SELECT card_id,rating,review_time,schedule_version FROM flashcard_reviews WHERE id=?"
         )
         .safeIntegers(true);
-      const payloads = db
-        .prepare(
-          "SELECT COALESCE(materialized,baseline) payload FROM replica_rows WHERE table_name='flashcard_reviews'"
-        )
-        .all() as { payload: Buffer }[];
-      for (const row of readLogicalRows(
-        payloads.map(row => JSON.parse(row.payload.toString())),
-        profile
-      )) {
+      for (const row of new ReplicaRows(db, profile).inTable("flashcard_reviews")) {
         if (row.deleted) continue;
         const key = bindings.get(referenceKey(row.ref));
         if (!key || key.length !== 1) throw new Error("闪卡评分缺少稳定本机地址");

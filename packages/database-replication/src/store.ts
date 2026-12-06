@@ -42,7 +42,8 @@ import { normalizeCapture, bootstrapRows } from "./capture";
 import { quoteIdentifier, readReplicationCatalog } from "./catalog";
 import { ReplicaDriver, type CapturedRow } from "./driver";
 import { withReplicaInstallScope } from "./install-scope";
-import { ReplicaRows, ROW_STORAGE_FORMAT } from "./rows";
+import { ReplicaRows, ROW_STORAGE_FORMAT, LEGACY_ROW_STORAGE_FORMAT } from "./rows";
+import { compactReplicaMetadataPayloads } from "./metadata-maintenance";
 import { ReplicaProfileHistory } from "./profile-history";
 import { validateReplicaHierarchies } from "./hierarchy";
 import { validateReplicaSlotKeys } from "./slot-keys";
@@ -210,15 +211,20 @@ export class ReplicaStore {
     );
     this.#materializedProfile = this.stateOrNull()?.profile_hash ?? profile.hash;
     this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs);
-    this.rowStorage = new ReplicaRows(driver.db, profile, (input, kind) => {
-      const baseline = this.originalCheckpointIdentity();
-      // 升级前的缓存只供SQL核对；新增字段的最终版本由完整事件重放生成。
-      return this.#history.rows(
-        input,
-        kind === "baseline" ? baseline.profile : this.#materializedProfile,
-        baseline.id
-      );
-    });
+    this.rowStorage = new ReplicaRows(
+      driver.db,
+      profile,
+      (input, kind) => {
+        const baseline = this.originalCheckpointIdentity();
+        // 升级前的缓存只供SQL核对；新增字段的最终版本由完整事件重放生成。
+        return this.#history.rows(
+          input,
+          kind === "baseline" ? baseline.profile : this.#materializedProfile,
+          baseline.id
+        );
+      },
+      () => this.originalCheckpointIdentity().id
+    );
     this.#projections = new ReplicaProjections(
       driver,
       profile,
@@ -326,7 +332,7 @@ export class ReplicaStore {
       declaredPolicies,
       declaredCodecs
     );
-    const existing = store.stateOrNull();
+    let existing = store.stateOrNull();
     if (options.initialization === "resume" && !existing)
       throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 原复制基线缺失，禁止隐式新建");
     if (options.initialization === "create" && existing)
@@ -350,6 +356,10 @@ export class ReplicaStore {
         existing.actor_id !== configuration.actor
       )
         throw new Error("复制身份或结构不匹配，必须先完成显式迁移或分支初始化");
+      if (sameBytes(existing.materialized, LEGACY_ROW_STORAGE_FORMAT)) {
+        driver.db.transaction(() => compactReplicaMetadataPayloads(driver.db)).immediate();
+        existing = store.state();
+      }
       if (existing.profile_hash !== profile.hash) {
         if (!sameBytes(existing.materialized, ROW_STORAGE_FORMAT))
           throw new Error(
@@ -364,13 +374,12 @@ export class ReplicaStore {
         return store;
       }
       const seed = store.#history.checkpoint(existing.checkpoint);
-      if (!sameBytes(existing.materialized, ROW_STORAGE_FORMAT))
+      const materialized = existing.materialized;
+      if (!sameBytes(materialized, ROW_STORAGE_FORMAT))
         driver.db
           .transaction(() => {
             store.rowStorage.seed(seed.rows);
-            store.rowStorage.replace(
-              readLogicalRows(JSON.parse(existing.materialized.toString()), profile)
-            );
+            store.rowStorage.replace(readLogicalRows(JSON.parse(materialized.toString()), profile));
             driver.db
               .prepare("UPDATE replica_state SET checkpoint=?,materialized=? WHERE id='main'")
               .run(Buffer.from(encodeReplicaCheckpoint({ ...seed, rows: [] })), ROW_STORAGE_FORMAT);
@@ -619,6 +628,7 @@ export class ReplicaStore {
   private insertState(checkpoint: ReplicaCheckpoint, rows: readonly LogicalRow[]): void {
     validateImplicitReferences(this.driver.db, this.profile);
     this.#admissions.prepare();
+    this.#baselineIdentity ??= { profile: checkpoint.profile, id: checkpoint.id };
     this.rowStorage.seed(checkpoint.rows);
     if (rows !== checkpoint.rows) this.rowStorage.replace(rows);
     this.driver.db

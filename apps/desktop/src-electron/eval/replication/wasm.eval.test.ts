@@ -22,6 +22,11 @@ import REPLICA_SQL from "@tau/db-schema/schema/main-replica.sql?raw";
 import { standaloneImage } from "@tau/database-replication/physical";
 import { applyVerifiedChanges } from "@tau/database-replication/changeset";
 import { createReplicaChangesetFile } from "../../main/modules/database-replication/changeset-file";
+import { encodeStoredRow, decodeStoredRow } from "@tau/database-replication/row-encoding";
+import { encodeStoredKey, decodeStoredKey } from "@tau/database-replication/stored-values";
+import type { LogicalRow } from "@tau/db-schema/replication";
+import { referenceKey } from "@tau/db-schema/replication";
+import { replicaRowsPageSql } from "@tau/database-replication/rows";
 import {
   REPLICA_STREAM_CHUNK_BYTES,
   type ReplicaChangesetRead,
@@ -46,6 +51,153 @@ function changesetReader(parts: readonly Uint8Array[]): ReplicaChangesetRead {
     return bytes;
   };
 }
+
+it("私有行和身份紧凑编码保留旧逻辑版本与SQL类型，损坏字节或字典不能被接纳", async () => {
+  const originalKey = [
+    { kind: "integer" as const, value: "-9223372036854775808" },
+    { kind: "real" as const, value: 1 },
+    { kind: "text" as const, value: "中文\0😀" },
+    { kind: "blob" as const, value: "00ff" },
+    { kind: "null" as const },
+  ];
+  expect(decodeStoredKey(encodeStoredKey(originalKey))).toEqual(originalKey);
+  expect(decodeStoredKey(canonicalJson(originalKey))).toEqual(originalKey);
+  expect(decodeStoredKey(Buffer.from(canonicalJson(originalKey)))).toEqual(originalKey);
+  expect(encodeStoredKey([{ kind: "integer", value: "1" }])).not.toEqual(
+    encodeStoredKey([{ kind: "real", value: 1 }])
+  );
+  expect(() => decodeStoredKey(encodeStoredKey(originalKey).subarray(0, -1))).toThrow();
+  const blob = Buffer.alloc(20000);
+  let state = 7;
+  for (let index = 0; index < blob.length; index++) {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    blob[index] = state >>> 24;
+  }
+  const initial = { clock: "0", actor: "seed", sequence: "0" };
+  const row: LogicalRow = {
+    ref: { table: "facts", key: "original", birth: "keyed" },
+    deleted: true,
+    lifecycle: { clock: "3", actor: "b", sequence: "2" },
+    lifecycleEvent: "delete",
+    fields: {
+      values: {
+        value: {
+          kind: "values",
+          values: [...originalKey, { kind: "blob", value: blob.toString("hex") }],
+          references: [],
+        },
+        stamp: initial,
+        event: "checkpoint",
+        sources: ["first", "second"],
+      },
+      owner: {
+        value: { kind: "reference", target: { table: "owners", key: "stable", birth: "keyed" } },
+        stamp: initial,
+        event: "checkpoint",
+      },
+    },
+  };
+  const dictionary = Buffer.from("checkpoint"),
+    payload = encodeStoredRow(row, dictionary);
+  const record = {
+    row_key: referenceKey(row.ref),
+    table_name: row.ref.table,
+    global_key: row.ref.key,
+    birth: row.ref.birth,
+    payload,
+  };
+  expect(decodeStoredRow(record, () => dictionary)).toEqual(row);
+  expect(decodeStoredRow({ ...record, payload: encodeStoredRow(row) }, () => undefined)).toEqual(
+    row
+  );
+  expect(
+    decodeStoredRow({ ...record, payload: Buffer.from(canonicalJson(row)) }, () => undefined)
+  ).toEqual(row);
+  expect(() => decodeStoredRow({ ...record, global_key: "other" }, () => dictionary)).toThrow();
+  const dictionaryRow = { ...row, fields: { owner: row.fields.owner } };
+  const dictionaryRecord = { ...record, payload: encodeStoredRow(dictionaryRow, dictionary) };
+  expect(decodeStoredRow(dictionaryRecord, () => dictionary)).toEqual(dictionaryRow);
+  const headerEnd = dictionaryRecord.payload.indexOf(124, 4) + 1;
+  let compressedOffset = headerEnd;
+  while (dictionaryRecord.payload[compressedOffset++] & 128) {
+    /* 跳过原展开长度 */
+  }
+  const shortExpansion = Buffer.concat([
+    dictionaryRecord.payload.subarray(0, headerEnd),
+    Buffer.from([1]),
+    dictionaryRecord.payload.subarray(compressedOffset),
+  ]);
+  expect(() =>
+    decodeStoredRow({ ...dictionaryRecord, payload: shortExpansion }, () => dictionary)
+  ).toThrow();
+  expect(() => decodeStoredRow(dictionaryRecord, () => Buffer.from("other checkpoint"))).toThrow();
+  const damaged = Buffer.from(payload);
+  damaged[damaged.length - 1] ^= 1;
+  expect(() => decodeStoredRow({ ...record, payload: damaged }, () => dictionary)).toThrow();
+  const oversized = Buffer.from(payload);
+  oversized.write("9999999999", 4, "ascii");
+  expect(() => decodeStoredRow({ ...record, payload: oversized }, () => dictionary)).toThrow();
+  const runtime = await WasmReplicaRuntime.create();
+  const utf16 = ["UTF-16le", "UTF-16be"].map(encoding => {
+    const driver = new ReplicaDriver({});
+    driver.db.pragma(`encoding='${encoding}'`);
+    return driver;
+  });
+  for (const driver of [new ReplicaDriver({}), ...utf16, runtime.open()]) {
+    try {
+      driver.db.exec(
+        "CREATE TABLE replica_rows(row_key TEXT PRIMARY KEY,table_name TEXT,global_key TEXT,birth TEXT,baseline BLOB,materialized BLOB)"
+      );
+      const expected: LogicalRow[] = [];
+      const insert = driver.db.prepare("INSERT INTO replica_rows VALUES(?,?,?,?,?,NULL)");
+      for (let index = 0; index < 5; index++) {
+        const large: LogicalRow = {
+          ...row,
+          ref: { ...row.ref, key: JSON.stringify(["键'\0😀", index]) },
+          fields: {
+            text: {
+              stamp: initial,
+              event: "checkpoint",
+              value: { kind: "values", values: [{ kind: "text", value: "文".repeat(400000) }] },
+            },
+          },
+        };
+        expected.push(large);
+        insert.run(
+          referenceKey(large.ref),
+          large.ref.table,
+          large.ref.key,
+          large.ref.birth,
+          encodeStoredRow(large, dictionary)
+        );
+      }
+      const actual: unknown[] = [];
+      let after: string | undefined,
+        pages = 0;
+      for (;;) {
+        const page = driver.db
+          .prepare(replicaRowsPageSql("baseline", 500, after))
+          .all() as (typeof record)[];
+        if (!page.length) break;
+        const restored = page.map(value => decodeStoredRow(value, () => dictionary));
+        // 压缩后的分页继续按展开前的逻辑字节预算，不能把小载荷变成大内存页。
+        expect(
+          restored.reduce<number>(
+            (total, value) => total + Buffer.byteLength(canonicalJson(value)) + 1,
+            0
+          )
+        ).toBeLessThanOrEqual(4 * 1024 * 1024 - 1);
+        actual.push(...restored);
+        after = page.at(-1)?.row_key;
+        pages++;
+      }
+      expect(pages).toBeGreaterThan(1);
+      expect(actual).toEqual(expected);
+    } finally {
+      driver.close();
+    }
+  }
+});
 
 it.runIf(!!process.env.TAU_REPLICA_STREAM_LIBRARY)(
   "真实完整规划库通过原生变化流导出、检查和事务接纳，来源原件保持只读",

@@ -8,7 +8,6 @@ import {
   canonicalJson,
   nativeValue,
   sqlValue,
-  readSqlValue,
   readFieldValue,
   naturalRowKey,
   referenceKey,
@@ -32,6 +31,7 @@ import type {
 import type { ReplicaDriver, NativeScalar } from "./driver";
 import { quoteIdentifier } from "./catalog";
 import { ChunkedBlobVerifier } from "./chunked-blobs";
+import { decodeStoredKey, encodeStoredKey, storedKeyCandidates } from "./stored-values";
 
 export interface IdentityBinding {
   readonly ref: RowReference;
@@ -46,6 +46,34 @@ export const bindValue = (value: SqlValue) => {
   const raw = nativeValue(value);
   return raw instanceof Uint8Array ? Buffer.from(raw) : raw;
 };
+
+// 跨分页复用读取语句，避免逐行准备的原生对象积压到GC才释放。
+const readStatements = new WeakMap<Database.Database, Map<string, Database.Statement>>();
+function physicalRead(
+  db: Database.Database,
+  sql: string,
+  mode: "object" | "value" | "array" = "object"
+): Database.Statement {
+  let statements = readStatements.get(db);
+  if (!statements) {
+    statements = new Map();
+    readStatements.set(db, statements);
+  }
+  const key = mode + ":" + sql;
+  let statement = statements.get(key);
+  if (!statement) {
+    statement = db.prepare(sql).safeIntegers(true);
+    if (mode === "value") statement.pluck();
+    if (mode === "array") statement.raw();
+  } else statements.delete(key);
+  statements.set(key, statement);
+  while (statements.size > 256) {
+    const first = statements.keys().next().value;
+    if (first === undefined) break;
+    statements.delete(first);
+  }
+  return statement;
+}
 
 function integerAddress(table: ReplicationTable): boolean {
   return (
@@ -75,13 +103,11 @@ export function standaloneImage(bytes: Uint8Array): Buffer {
 export function readBindings(db: Database.Database): IdentityBinding[] {
   const values = db
     .prepare("SELECT table_name,global_key,birth,local_key FROM replica_identity")
-    .all() as { table_name: string; global_key: string; birth: string; local_key: string }[];
+    .all() as { table_name: string; global_key: string; birth: string; local_key: unknown }[];
   return values.map(value => {
-    const parsed: unknown = JSON.parse(value.local_key);
-    if (!Array.isArray(parsed)) throw new Error("复制本机身份损坏");
     return {
       ref: { table: value.table_name, key: value.global_key, birth: value.birth },
-      local: parsed.map(readSqlValue),
+      local: decodeStoredKey(value.local_key),
     };
   });
 }
@@ -94,8 +120,24 @@ export function persistBindings(
   const insert = db.prepare(
     "INSERT INTO replica_identity(table_name,global_key,birth,local_key) VALUES(?,?,?,?) ON CONFLICT(table_name,global_key,birth) DO UPDATE SET local_key=excluded.local_key"
   );
-  for (const binding of bindings)
-    insert.run(binding.ref.table, binding.ref.key, binding.ref.birth, canonicalJson(binding.local));
+  const existing = db.prepare(
+    "SELECT global_key,birth FROM replica_identity WHERE table_name=? AND local_key=?"
+  );
+  for (const binding of bindings) {
+    for (const candidate of storedKeyCandidates(binding.local)) {
+      const match = existing.get(binding.ref.table, candidate) as
+        | { global_key: string; birth: string }
+        | undefined;
+      if (match && (match.global_key !== binding.ref.key || match.birth !== binding.ref.birth))
+        throw new Error("REPLICA_IDENTITY_CONFLICT: 复制本机身份映射冲突，原材料保留");
+    }
+    insert.run(
+      binding.ref.table,
+      binding.ref.key,
+      binding.ref.birth,
+      encodeStoredKey(binding.local)
+    );
+  }
   const tables = new Map(profile.tables.map(table => [table.name, table]));
   const high = new Map<string, bigint>();
   for (const binding of bindings) {
@@ -163,22 +205,19 @@ export class PhysicalRows {
         const key = table.primaryKey[0];
         if (!key) throw new Error("复制整数主键缺失");
         const max = integerWatermark(
-          database
-            .prepare(
-              `SELECT COALESCE(MAX(${quoteIdentifier(key)}),0) FROM ${quoteIdentifier(table.name)}`
-            )
-            .safeIntegers(true)
-            .pluck()
-            .get()
+          physicalRead(
+            database,
+            `SELECT COALESCE(MAX(${quoteIdentifier(key)}),0) FROM ${quoteIdentifier(table.name)}`,
+            "value"
+          ).get()
         );
-        const sequence = database
-          .prepare("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'")
-          .get()
-          ? (database
-              .prepare("SELECT seq FROM sqlite_sequence WHERE name=?")
-              .safeIntegers(true)
-              .pluck()
-              .get(table.name) as unknown)
+        const sequence = physicalRead(
+          database,
+          "SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'"
+        ).get()
+          ? (physicalRead(database, "SELECT seq FROM sqlite_sequence WHERE name=?", "value").get(
+              table.name
+            ) as unknown)
           : undefined;
         const mapped = existing
           .filter(item => item.ref.table === table.name)
@@ -187,13 +226,11 @@ export class PhysicalRows {
           );
         const poolSequence =
           table.allocator === table.name ||
-          !database.prepare("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'").get()
+          !physicalRead(database, "SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'").get()
             ? undefined
-            : database
-                .prepare("SELECT seq FROM sqlite_sequence WHERE name=?")
-                .safeIntegers(true)
-                .pluck()
-                .get(table.allocator);
+            : physicalRead(database, "SELECT seq FROM sqlite_sequence WHERE name=?", "value").get(
+                table.allocator
+              );
         const previous = sequences.get(table.allocator) ?? 0n;
         sequences.set(
           table.allocator,
@@ -328,11 +365,10 @@ export class PhysicalRows {
     if (!row) throw new Error("复制引用行缺失");
     if (table.columnScopes[column]) {
       const binding = this.binding(ref);
-      const local = this.localDatabase
-        .prepare(
-          `SELECT ${quoteIdentifier(column)} FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-        )
-        .get(...binding.local.map(bindValue)) as Record<string, NativeScalar> | undefined;
+      const local = physicalRead(
+        this.localDatabase,
+        `SELECT ${quoteIdentifier(column)} FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+      ).get(...binding.local.map(bindValue)) as Record<string, NativeScalar> | undefined;
       const value = local?.[column];
       if (value !== undefined) return sqlValue(value);
       const declared = table.columnDefaults[column];
@@ -341,7 +377,11 @@ export class PhysicalRows {
       if (!definition) throw new Error("本机列定义缺失");
       if (definition.defaultValue !== null)
         return sqlValue(
-          this.database.prepare(`SELECT ${definition.defaultValue}`).pluck().get() as NativeScalar
+          physicalRead(
+            this.database,
+            `SELECT ${definition.defaultValue}`,
+            "value"
+          ).get() as NativeScalar
         );
       if (!definition.notNull) return { kind: "null" };
       throw new Error(`本机非空列没有可用默认值: ${table.name}.${column}`);
@@ -410,13 +450,11 @@ export class PhysicalRows {
       if (codec?.projectSql) sql = codec.projectSql(sql);
       // 等价 JSON 保留原 SQL 文本，升级不因键序变化改写已存在的事实。
       if (field.jsonReferences && existing) {
-        const original = this.localDatabase
-          .prepare(
-            `SELECT ${field.columns.map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-          )
-          .raw()
-          .safeIntegers(true)
-          .get(...existing.local.map(bindValue)) as NativeScalar[] | undefined;
+        const original = physicalRead(
+          this.localDatabase,
+          `SELECT ${field.columns.map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`,
+          "array"
+        ).get(...existing.local.map(bindValue)) as NativeScalar[] | undefined;
         if (original) {
           const before = original.map(sqlValue);
           if (
@@ -447,7 +485,9 @@ export class PhysicalRows {
       /CHAR|CLOB|TEXT/.test(type) &&
       (resolved.kind === "integer" || resolved.kind === "real")
     ) {
-      const text = this.database.prepare("SELECT CAST(? AS TEXT)").pluck().get(bindValue(resolved));
+      const text = physicalRead(this.database, "SELECT CAST(? AS TEXT)", "value").get(
+        bindValue(resolved)
+      );
       if (typeof text !== "string") throw new Error("复制文本引用无法按SQLite类型还原");
       return sqlValue(text);
     }

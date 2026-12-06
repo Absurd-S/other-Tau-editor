@@ -15,6 +15,7 @@ import { readReplicationCatalog, quoteIdentifier } from "./catalog";
 import { applyAllocatorSequences } from "./allocator-sequences";
 import { createHash } from "./crypto";
 import { replicaMaterialExists } from "./replica-material";
+import { packReplicaMetadata } from "./metadata-maintenance";
 import type { CapturedRow, ReplicaDriver } from "./driver";
 import {
   applyVerifiedChanges,
@@ -37,6 +38,7 @@ export async function prepareDriverReplicaJoin(
   const configuration = structuredClone(options.configuration);
   const policies = structuredClone(options.policies);
   access.check();
+  packReplicaMetadata(driver.db);
   const profile = await compileReplicationProfile(
     readReplicationCatalog(driver.db),
     { ...policies, ...replicaMetadataPolicies },
@@ -133,7 +135,9 @@ export async function prepareDriverReplicaJoin(
         return true;
       })
       .immediate();
-    return committed ? driver.stamp() : null;
+    if (!committed) return null;
+    packReplicaMetadata(driver.db, true);
+    return driver.stamp();
   };
   await prepareReplicaBootstrap(
     { ...options, configuration, policies },

@@ -1,4 +1,4 @@
-import { Buffer, decodeUtf8 } from "./bytes";
+import { Buffer } from "./bytes";
 import type Database from "better-sqlite3";
 import {
   canonicalJson,
@@ -34,6 +34,7 @@ import { allocatorSequences, applyAllocatorSequences } from "./allocator-sequenc
 import type { CapturedSourceCommit } from "./captured-source";
 import { replicaRowsPageSql } from "./rows";
 import { ReplicaProfileHistory } from "./profile-history";
+import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 
 export interface PlannedReplicaEffects {
   publish(): void;
@@ -342,7 +343,9 @@ export class PlannedReplicaEndpoint {
           after = last;
           const input = values.map(value => {
             if (!(value.payload instanceof Uint8Array)) throw new Error("手机基线分页损坏");
-            return JSON.parse(decodeUtf8(value.payload));
+            return decodeStoredRow(value as unknown as StoredReplicaRow, () =>
+              Buffer.from(original.id, "utf8")
+            );
           });
           yield publication
             ? readLogicalRows(input, profile)

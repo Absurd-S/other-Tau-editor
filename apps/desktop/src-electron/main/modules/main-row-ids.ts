@@ -42,7 +42,7 @@ export function migrateRowIds(db: Database.Database, tables: ReadonlySet<string>
         hidden: number;
       }[]
     )
-      .filter(column => column.hidden === 0)
+      .filter(column => Number(column.hidden) === 0)
       .map(column => identifier(column.name))
       .join(",");
     db.exec(`CREATE TABLE ${identifier(temporary)} ${definition}`);
@@ -65,12 +65,16 @@ export function seedRowIdSequences(db: Database.Database, tables: ReadonlySet<st
   const insert = db.prepare(
     "INSERT INTO sqlite_sequence(name,seq) SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name=?)"
   );
-  for (const { table_name: table, max_id: id } of db.prepare(ROW_ID_HIGH_WATER_SQL).all() as {
+  for (const { table_name: table, max_id: id } of db
+    .prepare(ROW_ID_HIGH_WATER_SQL)
+    .safeIntegers(true)
+    .all() as {
     table_name: string;
-    max_id: number;
+    max_id: number | bigint;
   }[]) {
     if (!tables.has(table)) continue;
-    if (!Number.isSafeInteger(id)) throw new Error(`${table} 的历史编号超出安全范围`);
+    if ((typeof id !== "number" && typeof id !== "bigint") || !Number.isSafeInteger(Number(id)))
+      throw new Error(`${table} 的历史编号超出安全范围`);
     update.run(id, table, id);
     insert.run(table, id, table);
   }

@@ -1824,7 +1824,7 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `table_name` | `TEXT NOT NULL` |
 | `global_key` | `TEXT NOT NULL` |
 | `birth`      | `TEXT NOT NULL` |
-| `local_key`  | `TEXT NOT NULL` |
+| `local_key`  | `BLOB NOT NULL` |
 
 ### `replica_events`
 

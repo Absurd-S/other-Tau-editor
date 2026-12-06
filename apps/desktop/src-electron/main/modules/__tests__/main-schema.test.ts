@@ -19,6 +19,141 @@ import { getNextModuleEntityId, getNextTaskEntityId } from "../tables/module-ent
 import { canonicalContractJson, prepareContentContract } from "@tau/db-schema/content-contracts";
 import { readContractDictionary } from "@tau/database-replication/main/content-contract-store";
 import OperationTable from "../tables/operation";
+import { upgradeReplicaMetadata } from "../main-replica-metadata";
+import { ReplicaDriver } from "../database-replication/driver";
+import {
+  packReplicaMetadata,
+  replicaSchemaCookieMatches,
+} from "@tau/database-replication/metadata-maintenance";
+
+it("整理完成后捕获状态提交失败可冷重开恢复，隐藏rowid和未确认原字节不变", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tau-metadata-pack-")),
+    file = join(directory, "source.db");
+  let database = new Database(file);
+  try {
+    database.exec(`CREATE TABLE schema_meta(key TEXT PRIMARY KEY,value TEXT,updated_at INTEGER);
+      CREATE TABLE facts(id TEXT PRIMARY KEY,bytes BLOB);INSERT INTO facts(rowid,id,bytes)VALUES(17,'kept',x'00FF80'),(31,'other',x'0080');
+      CREATE TABLE replica_capture_state(id TEXT PRIMARY KEY,configuration TEXT,schema_cookie INTEGER);
+      CREATE TABLE queue(id TEXT PRIMARY KEY,payload BLOB);INSERT INTO queue VALUES('unconfirmed',x'00FF80')`);
+    const cookie = Number(database.pragma("schema_version", { simple: true }));
+    database.prepare("INSERT INTO replica_capture_state VALUES('main','original',?)").run(cookie);
+    const raw = () => [
+      database.prepare("SELECT rowid,id,hex(bytes) FROM facts ORDER BY rowid").all(),
+      database.prepare("SELECT id,hex(payload) FROM queue").all(),
+    ];
+    const before = raw();
+    database.exec(
+      "CREATE TEMP TRIGGER fail_pack BEFORE UPDATE ON replica_capture_state BEGIN SELECT RAISE(ABORT,'pack-commit-failure');END"
+    );
+    expect(() => packReplicaMetadata(database, true)).toThrow("pack-commit-failure");
+    expect(raw()).toEqual(before);
+    database.close();
+    database = new Database(file);
+    expect(packReplicaMetadata(database)).toBe(true);
+    expect(replicaSchemaCookieMatches(database, String(cookie))).toBe(true);
+    expect(raw()).toEqual(before);
+    expect(database.prepare("SELECT schema_cookie FROM replica_capture_state").pluck().get()).toBe(
+      database.pragma("schema_version", { simple: true })
+    );
+    const recovered = database.serialize();
+    expect(packReplicaMetadata(database)).toBe(false);
+    expect(database.serialize()).toEqual(recovered);
+    database.exec(
+      "CREATE TABLE opaque(bytes BLOB);INSERT INTO opaque(rowid,bytes)VALUES(19,x'00FF')"
+    );
+    expect(replicaSchemaCookieMatches(database, String(cookie))).toBe(false);
+    // 未知无索引表的隐藏编号没有保全证明时，不进行整理。
+    expect(packReplicaMetadata(database, true)).toBe(false);
+    expect(database.prepare("SELECT rowid,hex(bytes) FROM opaque").all()).toEqual([
+      { rowid: 19, "hex(bytes)": "00FF" },
+    ]);
+  } finally {
+    if (database.open) database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it("复制元数据布局升级回滚或重试均保全原字节、额外列和旧变化载荷", () => {
+  db.exec(`CREATE TABLE replica_identity(table_name TEXT NOT NULL,global_key TEXT NOT NULL,birth TEXT NOT NULL,local_key TEXT NOT NULL,extra BLOB,PRIMARY KEY(table_name,global_key,birth),UNIQUE(table_name,local_key));
+    CREATE TABLE replica_rows(row_key TEXT PRIMARY KEY NOT NULL,table_name TEXT NOT NULL,global_key TEXT NOT NULL,birth TEXT NOT NULL,baseline BLOB,materialized BLOB,CHECK(baseline IS NOT NULL OR materialized IS NOT NULL));
+    CREATE INDEX idx_replica_rows_entity ON replica_rows(table_name,global_key,birth);
+    CREATE INDEX retained_metadata_index ON replica_rows(birth);
+    CREATE VIEW metadata_keys AS SELECT local_key FROM replica_identity;
+    CREATE TABLE replica_events(id TEXT PRIMARY KEY,payload BLOB);
+    CREATE TABLE replica_outbox(event_id TEXT PRIMARY KEY REFERENCES replica_events(id));
+    INSERT INTO replica_events VALUES('unconfirmed',x'00FF80');INSERT INTO replica_outbox VALUES('unconfirmed');
+    INSERT INTO replica_rows VALUES('original','facts','global','birth',x'00FF',NULL);
+    INSERT INTO replica_identity VALUES('facts','global','birth','[{"kind":"integer","value":"1"}]',x'00FF')`);
+  const source = new ReplicaDriver({}, db),
+    target = new ReplicaDriver({}, Buffer.from(db.serialize()));
+  const original = (driver: ReplicaDriver) => [
+    driver.db
+      .prepare(
+        "SELECT row_key,table_name,global_key,birth,hex(baseline),hex(materialized) FROM replica_rows ORDER BY row_key"
+      )
+      .all(),
+    driver.db
+      .prepare(
+        "SELECT table_name,global_key,birth,typeof(local_key),hex(CAST(local_key AS BLOB)),hex(extra) FROM replica_identity ORDER BY table_name,global_key,birth"
+      )
+      .all(),
+    driver.db.prepare("SELECT id,hex(payload) FROM replica_events ORDER BY id").all(),
+    driver.db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all(),
+  ];
+  try {
+    target.db.pragma("foreign_keys=OFF");
+    target.db.exec(
+      "CREATE TEMP TRIGGER keep_metadata BEFORE UPDATE ON main.replica_identity BEGIN SELECT RAISE(ABORT,'retained-metadata-trigger');END"
+    );
+    const before = original(target),
+      oldSchema = target.db
+        .prepare(
+          "SELECT sql FROM sqlite_schema WHERE name IN ('replica_rows','replica_identity') ORDER BY name"
+        )
+        .all();
+    expect(() =>
+      target.db.transaction(() => {
+        upgradeReplicaMetadata(target.db);
+        throw new Error("metadata-upgrade-failure");
+      })()
+    ).toThrow("metadata-upgrade-failure");
+    expect(original(target)).toEqual(before);
+    expect(
+      target.db
+        .prepare(
+          "SELECT sql FROM sqlite_schema WHERE name IN ('replica_rows','replica_identity') ORDER BY name"
+        )
+        .all()
+    ).toEqual(oldSchema);
+    target.db.transaction(() => upgradeReplicaMetadata(target.db))();
+    expect(original(target)).toEqual(before);
+    expect(() => target.db.exec("UPDATE replica_identity SET local_key='changed'")).toThrow(
+      "retained-metadata-trigger"
+    );
+    target.db.exec("DROP TRIGGER keep_metadata");
+    source.start(["replica_rows", "replica_identity"]);
+    source.db.exec(
+      `UPDATE replica_rows SET materialized=x'AB00FF';UPDATE replica_identity SET local_key='[{"kind":"integer","value":"2"}]'`
+    );
+    const bytes = source.take();
+    source.stop();
+    target.db.pragma("foreign_keys=ON");
+    target.db.transaction(() =>
+      target.applyVerified(bytes, ["replica_rows", "replica_identity"])
+    )();
+    expect(original(target)).toEqual(original(source));
+    expect(target.db.prepare("SELECT local_key FROM metadata_keys").pluck().get()).toBe(
+      source.db.prepare("SELECT local_key FROM replica_identity").pluck().get()
+    );
+    target.db.pragma("foreign_keys=OFF");
+    const cookie = target.db.pragma("schema_version", { simple: true });
+    target.db.transaction(() => upgradeReplicaMetadata(target.db))();
+    expect(target.db.pragma("schema_version", { simple: true })).toBe(cookie);
+  } finally {
+    source.stop();
+    target.close();
+  }
+});
 
 it("插件声明的加列升级失败保留旧原字节和未确认输入，重试只增加空版本列", () => {
   db.exec(currentSchema);
@@ -1041,9 +1176,12 @@ describe("主库当前基线", () => {
     expect(db.prepare("SELECT content FROM contents WHERE id=1").get()).toEqual({ content });
   });
 
-  it("旧库升级保留正文、额外列、外键、索引、视图与触发器，并恢复历史编号上限", () => {
-    db.exec(currentSchema.replaceAll(" AUTOINCREMENT", ""));
-    db.exec(`
+  it.each([false, true])(
+    "旧库升级在整数读取模式%s下保留正文、额外列、外键和历史编号上限",
+    safeIntegers => {
+      db.defaultSafeIntegers(safeIntegers);
+      db.exec(currentSchema.replaceAll(" AUTOINCREMENT", ""));
+      db.exec(`
       ALTER TABLE cards ADD COLUMN extra TEXT;
       INSERT INTO contents(id,create_time,update_time,content) VALUES(10,1,1,'原正文');
       INSERT INTO cards(id,create_time,update_time,content_id,extra) VALUES(7,1,1,10,'额外字段');
@@ -1058,32 +1196,37 @@ describe("主库当前基线", () => {
       INSERT INTO migration_meta VALUES('task:id-seq:contents','900');
       INSERT INTO schema_meta VALUES('main_schema_version','13',1);
     `);
-    ensureMainSchema(db);
-    expect(db.prepare("SELECT content FROM migration_view").get()).toEqual({ content: "原正文" });
-    expect(db.prepare("SELECT extra,content_id FROM cards WHERE id=7").get()).toEqual({
-      extra: "额外字段",
-      content_id: 10,
-    });
-    expect(db.prepare("SELECT * FROM migration_child").all()).toEqual([{ id: 1, content_id: 10 }]);
-    expect(
-      db.prepare("SELECT retired_at FROM entity_identities WHERE entity_id='original'").get()
-    ).toEqual({ retired_at: null });
-    expect(
-      db.prepare("SELECT name FROM sqlite_master WHERE name='idx_cards_extra'").get()
-    ).toBeTruthy();
-    expect(
-      db.prepare("INSERT INTO cards(create_time,update_time) VALUES(2,2)").run().lastInsertRowid
-    ).toBe(811);
-    expect(
-      db.prepare("INSERT INTO contents(create_time,update_time) VALUES(2,2)").run().lastInsertRowid
-    ).toBe(901);
-    db.exec("UPDATE contents SET count=1 WHERE id=10");
-    expect(db.prepare("SELECT extra FROM cards WHERE id=7").get()).toEqual({ extra: "已触发" });
-    expect(db.pragma("foreign_key_check")).toEqual([]);
-    const changes = db.prepare("SELECT total_changes() AS count").get();
-    ensureMainSchema(db);
-    expect(db.prepare("SELECT total_changes() AS count").get()).toEqual(changes);
-  });
+      ensureMainSchema(db);
+      db.defaultSafeIntegers(false);
+      expect(db.prepare("SELECT content FROM migration_view").get()).toEqual({ content: "原正文" });
+      expect(db.prepare("SELECT extra,content_id FROM cards WHERE id=7").get()).toEqual({
+        extra: "额外字段",
+        content_id: 10,
+      });
+      expect(db.prepare("SELECT * FROM migration_child").all()).toEqual([
+        { id: 1, content_id: 10 },
+      ]);
+      expect(
+        db.prepare("SELECT retired_at FROM entity_identities WHERE entity_id='original'").get()
+      ).toEqual({ retired_at: null });
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE name='idx_cards_extra'").get()
+      ).toBeTruthy();
+      expect(
+        db.prepare("INSERT INTO cards(create_time,update_time) VALUES(2,2)").run().lastInsertRowid
+      ).toBe(811);
+      expect(
+        db.prepare("INSERT INTO contents(create_time,update_time) VALUES(2,2)").run()
+          .lastInsertRowid
+      ).toBe(901);
+      db.exec("UPDATE contents SET count=1 WHERE id=10");
+      expect(db.prepare("SELECT extra FROM cards WHERE id=7").get()).toEqual({ extra: "已触发" });
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+      const changes = db.prepare("SELECT total_changes() AS count").get();
+      ensureMainSchema(db);
+      expect(db.prepare("SELECT total_changes() AS count").get()).toEqual(changes);
+    }
+  );
 
   it.each([
     ["cards", "create_time,update_time", "1,1"],
