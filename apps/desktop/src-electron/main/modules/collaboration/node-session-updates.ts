@@ -2,6 +2,10 @@ import * as Y from "yjs";
 import { createHash, randomUUID } from "node:crypto";
 import {
   applyNodeDocumentUpdate,
+  validateNodeDocument,
+  CollaborationError,
+  NODE_DOCUMENT_MAX_BYTES,
+  type PreparedScopedContentUpdate,
   ScopedContentConflictError,
   DocumentWriteQueue,
   NODE_DOCUMENT_VERSION,
@@ -120,7 +124,7 @@ export class NodeSessionUpdates {
       | Uint8Array
       | {
           bytes: number;
-          build: () => Promise<Uint8Array | null>;
+          build: () => Promise<Uint8Array | PreparedScopedContentUpdate | null>;
           commit?: (candidate: Y.Doc) => void;
           authoritative?: true;
           history?: HistoryMetadata | false;
@@ -157,44 +161,70 @@ export class NodeSessionUpdates {
             if (meta.get("version") !== NODE_DOCUMENT_VERSION)
               throw new Error("正文协议已变化，请重新打开");
             const identity = readDocumentIdentity(session.doc);
-            const before = Y.encodeStateVector(session.doc),
-              baseline = Y.encodeStateAsUpdate(session.doc);
-            const bytes = scoped ? await scoped.build() : raw;
-            if (!bytes) return;
-            if (scoped) {
-              assertWritable();
-              if (!equal(baseline, Y.encodeStateAsUpdate(session.doc))) continue;
-            }
-            let accepted: Uint8Array | undefined;
-            let candidate = await applyNodeDocumentUpdate(
-              session.doc,
-              bytes,
-              identity,
-              {
-                allowLocalResources: session.info.mode === "local",
-              },
-              update => {
-                accepted = update;
-              }
-            );
+            const observed = session.doc;
+            let transactions = 0;
+            const changed = () => {
+              transactions++;
+            };
+            observed.on("beforeTransaction", changed);
+            let prepared: PreparedScopedContentUpdate | undefined;
+            let candidate: Y.Doc | undefined;
+            let committed = false;
             try {
+              const before = Y.encodeStateVector(observed),
+                baseline = Y.encodeStateAsUpdate(observed);
+              let checkedTransactions = transactions;
+              const stateUnchanged = () => {
+                if (session.doc !== observed || observed.isDestroyed) return false;
+                if (checkedTransactions === transactions) return true;
+                if (!equal(baseline, Y.encodeStateAsUpdate(observed))) return false;
+                checkedTransactions = transactions;
+                return true;
+              };
+              const built = scoped ? await scoped.build() : raw;
+              if (!built) return;
+              if (!(built instanceof Uint8Array)) prepared = built;
+              const bytes = built instanceof Uint8Array ? built : built.update;
+              if (scoped) {
+                assertWritable();
+                if (!stateUnchanged()) continue;
+              }
+              let accepted: Uint8Array | undefined = prepared?.acceptedUpdate;
+              if (prepared) {
+                if (!bytes.byteLength || bytes.byteLength > NODE_DOCUMENT_MAX_BYTES)
+                  throw new CollaborationError("INVALID_UPDATE", "更新容量无效", 400);
+                candidate = prepared.candidate;
+                await validateNodeDocument(candidate, identity, observed, {
+                  allowLocalResources: session.info.mode === "local",
+                });
+              } else {
+                candidate = await applyNodeDocumentUpdate(
+                  observed,
+                  bytes,
+                  identity,
+                  { allowLocalResources: session.info.mode === "local" },
+                  update => {
+                    accepted = update;
+                  }
+                );
+              }
               if (this.prepareCandidate && !scoped?.authoritative) {
-                const prepared = await this.prepareCandidate(
+                const normalized = await this.prepareCandidate(
                   session,
                   Y.encodeStateAsUpdate(candidate),
                   assertWritable
                 );
-                if (prepared) {
+                if (normalized) {
                   const original = candidate;
-                  candidate = await applyNodeDocumentUpdate(original, prepared, identity, {
+                  candidate = await applyNodeDocumentUpdate(original, normalized, identity, {
                     allowLocalResources: session.info.mode === "local",
                   });
-                  original.destroy();
+                  if (original !== prepared?.candidate) original.destroy();
                   accepted = Y.encodeStateAsUpdate(candidate, before);
                 }
               }
               assertWritable();
-              if (!equal(baseline, Y.encodeStateAsUpdate(session.doc))) continue;
+              if (!stateUnchanged()) continue;
               const candidateState = Y.encodeStateAsUpdate(candidate);
               if (equal(baseline, candidateState)) {
                 stage = "delta.journal";
@@ -209,10 +239,12 @@ export class NodeSessionUpdates {
                   session.cacheWriteFailed = false;
                   session.dirty = false;
                 }
-                if (scoped?.commit) this.journal.commitReceipt(() => scoped.commit?.(candidate));
+                const retained = candidate;
+                if (scoped?.commit) this.journal.commitReceipt(() => scoped.commit?.(retained));
                 journalSaved = true;
                 stage = "delta.confirm";
                 this.confirmDrafts(session.doc, session.info.id);
+                committed = true;
                 return;
               }
               const delta = Y.encodeStateAsUpdate(candidate, before);
@@ -240,11 +272,12 @@ export class NodeSessionUpdates {
                     }
                   : undefined;
               stage = "delta.journal";
+              const retained = candidate;
               this.journal.commitUpdate(
                 session.info.id,
                 delta,
-                () => session.retainNodeState?.(candidate),
-                scoped?.commit ? () => scoped.commit?.(candidate) : undefined,
+                () => session.retainNodeState?.(retained),
+                scoped?.commit ? () => scoped.commit?.(retained) : undefined,
                 history
               );
               journalSaved = true;
@@ -262,9 +295,12 @@ export class NodeSessionUpdates {
               } else Y.applyUpdate(session.doc, delta, "renderer-persisted");
               stage = "delta.confirm";
               this.confirmDrafts(session.doc, session.info.id);
+              committed = true;
               return;
             } finally {
-              candidate.destroy();
+              prepared?.release(committed);
+              if (candidate !== prepared?.candidate) candidate?.destroy();
+              observed.off("beforeTransaction", changed);
             }
           }
           throw new Error("正文持续变化，编辑尚未确认保存，请重试");

@@ -425,6 +425,7 @@ describe("正文后台准备", () => {
   it("实际正文冷写经受管连接自动等待，后台准备同事务安装状态后才封存相关事件", async () => {
     const f = await setup();
     addColdContent(f, 8);
+    await f.sessionRuntime.prepareContent(binding(f), 8);
     const path = join(dirname(f.db.name), "publication.db");
     await f.db.backup(path);
     const raw = new Database(path),
@@ -454,9 +455,11 @@ describe("正文后台准备", () => {
         },
       ],
     });
+    const publishedBody = store.frames();
+    expect(publishedBody.length).toBeGreaterThan(0);
     db.prepare("UPDATE articles SET title='实际等待发布的标题' WHERE id=8").run();
     expect(ContentDocumentIntents.read(db, 8).length).toBeGreaterThan(0);
-    expect(store.frames()).toEqual([]);
+    expect(store.frames()).toEqual(publishedBody);
     const pending = raw
       .prepare("SELECT event_id FROM replica_publication_pending ORDER BY event_id")
       .pluck()

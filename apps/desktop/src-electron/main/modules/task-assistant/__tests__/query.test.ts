@@ -9,6 +9,7 @@ import TodoCalendarSyncTable from "../../tables/todo-calendar-sync";
 import { reindexDocTasks } from "../../doc-tasks/indexer";
 import { TaskAssistantEngine } from "../engine";
 import CalendarTable from "../../tables/calendar";
+import CalendarEventTable from "../../tables/calendar-event";
 import { requireCalendar } from "../directory-access";
 import { readDirectory, queryDirectories } from "../catalog";
 import { queryTasks, queryEvents } from "../query";
@@ -68,7 +69,7 @@ describe("统一只读查询", () => {
       queryTasks(db, index, "test", { completed: true }).items.map(item => item.title)
     ).toEqual(["正文待办"]);
   });
-  it("日程查询动态投影周期实例，不增加物化事件", () => {
+  it("日程查询动态投影周期实例，不增加物化事件", async () => {
     engine.execute(
       "create_todo",
       {
@@ -80,10 +81,159 @@ describe("统一只读查询", () => {
       "b"
     );
     const before = db.prepare("SELECT count(*) n FROM calendar_event").get();
-    const result = queryEvents(db, "test", { start: "2026-10-10", end: "2026-10-12" }, index);
+    const result = await queryEvents(db, "test", { start: "2026-10-10", end: "2026-10-12" }, index);
     expect(result.items).toHaveLength(3);
     expect(result.items.every(item => !item.writable && !!item.occurrence)).toBe(true);
     expect(db.prepare("SELECT count(*) n FROM calendar_event").get()).toEqual(before);
+  });
+  it("原生重复展开实例只读，持久主日程的查询身份仍可修改和删除", async () => {
+    const calendar = CalendarTable.createCalendar(db, {
+      title: "工作日历",
+      color: "blue",
+      descriptionContentId: 0,
+      archived: false,
+      pinned: false,
+      visible: true,
+      orderIndex: 0,
+    });
+    const master = CalendarEventTable.createEvent(db, {
+      calendarId: calendar.id,
+      title: "每日例会",
+      detailContentId: 0,
+      startDate: new Date(2026, 11, 1).getTime(),
+      endDate: null,
+      startTime: 540,
+      endTime: 600,
+      allDay: false,
+      color: null,
+      recurrence: { type: "daily", interval: 1 },
+    });
+    const query = { calendarIds: [calendar.id] };
+    const display = await queryEvents(
+      db,
+      "test",
+      {
+        ...query,
+        start: "2026-12-01",
+        end: "2026-12-02",
+      },
+      index
+    );
+    expect(display.items.map(item => [item.series?.originalDate, item.writable])).toEqual([
+      ["2026-12-01", false],
+      ["2026-12-02", false],
+    ]);
+
+    const stored = await queryEvents(db, "test", { ...query, view: "stored" }, index);
+    const target = must(
+      stored.items.find(item => item.eventId === master.id),
+      "持久主日程"
+    );
+    expect(target.writable).toBe(true);
+    expect(
+      engine.execute(
+        "update_calendar_event",
+        {
+          requestId: "rename-master",
+          eventId: target.eventId,
+          createdAt: target.createdAt,
+          revision: target.revision,
+          patch: { title: "更新后的例会" },
+        },
+        "b"
+      ).status
+    ).toBe("succeeded");
+
+    const updated = await queryEvents(db, "test", { ...query, view: "stored" }, index);
+    const fresh = must(
+      updated.items.find(item => item.eventId === master.id),
+      "更新后的主日程"
+    );
+    expect(fresh.title).toBe("更新后的例会");
+    expect(
+      engine.execute(
+        "delete_calendar_event",
+        {
+          requestId: "delete-master",
+          eventId: fresh.eventId,
+          createdAt: fresh.createdAt,
+          revision: fresh.revision,
+        },
+        "b"
+      ).status
+    ).toBe("succeeded");
+    expect((await queryEvents(db, "test", { ...query, view: "stored" }, index)).items).toEqual([]);
+  });
+
+  it("普通单次日程展示查询的可写身份可直接用于修改", async () => {
+    const calendar = CalendarTable.createCalendar(db, {
+      title: "工作日历",
+      color: "blue",
+      descriptionContentId: 0,
+      archived: false,
+      pinned: false,
+      visible: true,
+      orderIndex: 0,
+    });
+    CalendarEventTable.createEvent(db, {
+      calendarId: calendar.id,
+      title: "单次会议",
+      detailContentId: 0,
+      startDate: new Date(2026, 11, 1).getTime(),
+      endDate: null,
+      startTime: 540,
+      endTime: 600,
+      allDay: false,
+      color: null,
+    });
+    const query = { start: "2026-12-01", end: "2026-12-01", calendarIds: [calendar.id] };
+    const display = await queryEvents(db, "test", query, index);
+    const target = must(display.items[0], "单次日程");
+    expect(target.writable).toBe(true);
+    expect(
+      engine.execute(
+        "update_calendar_event",
+        {
+          requestId: "rename-single-event",
+          eventId: target.eventId,
+          createdAt: target.createdAt,
+          revision: target.revision,
+          patch: { title: "更新后的单次会议" },
+        },
+        "b"
+      ).status
+    ).toBe("succeeded");
+    expect((await queryEvents(db, "test", query, index)).items.map(item => item.title)).toEqual([
+      "更新后的单次会议",
+    ]);
+  });
+
+  it("目录单项和分页均保留真实角色，归档不改变用户项目角色", () => {
+    const inbox = must(TodoGroupTable.getInboxGroup(db), "收件箱");
+    const system = must(
+      TodoGroupTable.getSystemGroups(db).find(group => group.systemType === "all"),
+      "系统筛选目录"
+    );
+    const roles = [
+      { id: inbox.id, kind: "inbox", editable: false },
+      { id: groupId, kind: "user", editable: true },
+      { id: system.id, kind: "system", editable: false },
+    ];
+    const page = TodoGroupTable.queryDirectoryItems(db, { afterId: 0, limit: 50 });
+    for (const role of roles) {
+      const item = TodoGroupTable.getDirectoryItem(db, role.id);
+      expect(item).toMatchObject(role);
+      expect(page.find(entry => entry.id === role.id)).toEqual(item);
+    }
+
+    TodoGroupTable.archiveGroup(db, { id: String(groupId), isArchived: true });
+    const archived = TodoGroupTable.getDirectoryItem(db, groupId);
+    expect(archived).toMatchObject({ kind: "user", editable: true, writable: false });
+    expect(
+      TodoGroupTable.queryDirectoryItems(db, { afterId: 0, archived: true, limit: 50 }).find(
+        entry => entry.id === groupId
+      )
+    ).toEqual(archived);
   });
   it("目录分页游标绑定归档条件，避免混用时漏掉目录", () => {
     const first = queryDirectories(db, "todo-list", { limit: 1 });
@@ -141,7 +291,7 @@ describe("统一只读查询", () => {
     ).toMatchObject({ archived: true, writable: false });
   });
 
-  it("持久日程按身份分页，不因日期顺序漏掉不同年份的安排", () => {
+  it("持久日程按身份分页，不因日期顺序漏掉不同年份的安排", async () => {
     const calendar = CalendarTable.createCalendar(db, {
       title: "工作日历",
       color: "blue",
@@ -171,7 +321,7 @@ describe("统一只读查询", () => {
     const actual = new Set<number>();
     let cursor: string | undefined;
     do {
-      const page = queryEvents(db, "test", {
+      const page = await queryEvents(db, "test", {
         view: "stored",
         calendarIds: [calendar.id],
         pageSize: 1,

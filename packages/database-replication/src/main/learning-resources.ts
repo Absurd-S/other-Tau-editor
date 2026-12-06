@@ -32,7 +32,9 @@ export async function prepareLearningResourceSource<T extends LearningResourceSo
     thumbnailResource = await resource(thumbnailResource);
   const originalPath =
     type === "local" ||
-    (!/^https?:\/\//i.test(input.originalPath) && !["note", "material"].includes(type))
+    (input.originalPath !== "" &&
+      !/^https?:\/\//i.test(input.originalPath) &&
+      !["note", "material"].includes(type))
       ? await resource(input.originalPath)
       : input.originalPath;
   return {

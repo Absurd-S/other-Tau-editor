@@ -952,6 +952,30 @@ it("学习普通写入口原子保全原件、转换文件和题面，来源重�
   expect(left.db.prepare("SELECT * FROM vibe_learning_resources").all()).toEqual([]);
   expect(left.store.frames()).toEqual(before);
   left.store.driver.db.exec("DROP TRIGGER fail_learning_write");
+  const cover = join(left.directory, "resources", "private-video-cover.bin"),
+    coverBytes = Buffer.from([0, 255, 1, 8, 0]);
+  writeFileSync(cover, coverBytes);
+  const videos = await executeDatabaseCommand(
+    left.db,
+    VibeLearningResourceTable.getListenEvents()["vl-ensure-online-video-resources"],
+    left.db,
+    [
+      {
+        projectId: project.id,
+        name: "private-video",
+        originalPath: "",
+        resourceType: "video",
+        sourceType: "example.provider",
+        sourceMetaInfo: JSON.stringify({
+          type: "example.provider",
+          opaqueRef: { object: ["private", 7] },
+          thumbnail: cover,
+        }),
+      },
+    ]
+  );
+  expect(videos[0].originalPath).toBe("");
+  expect(videos[0].thumbnailResource).toMatch(/^tau-resource:/);
   const resource = await handler(left.db, {
     projectId: project.id,
     name: "original.txt",
@@ -1040,6 +1064,16 @@ it("学习普通写入口原子保全原件、转换文件和题面，来源重�
   await right.sync.flush();
   await left.sync.flush();
   const received = VibeLearningResourceTable.getAllResources(right.db);
+  const receivedVideo = received.find(row => row.name === "private-video")!;
+  expect(receivedVideo.originalPath).toBe("");
+  expect(JSON.parse(receivedVideo.sourceMetaInfo!)).toEqual({
+    type: "example.provider",
+    opaqueRef: { object: ["private", 7] },
+    thumbnail: receivedVideo.thumbnailResource,
+  });
+  expect(readFileSync((await right.files.resolve(receivedVideo.thumbnailResource!))!)).toEqual(
+    coverBytes
+  );
   const receivedFile = received.find(row => row.name === "original.txt")!;
   expect(readFileSync((await right.files.resolve(receivedFile.originalPath))!)).toEqual(bytes);
   expect(readFileSync((await right.files.resolve(receivedFile.markdownPath!))!)).toEqual(

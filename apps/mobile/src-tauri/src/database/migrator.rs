@@ -720,6 +720,13 @@ fn prepare_main_schema(
                     ("thumbnail_resource", "TEXT"),
                 ],
             ),
+            (
+                "calendar_event_recurrence",
+                vec![(
+                    "exclude_holidays",
+                    "INTEGER NOT NULL DEFAULT 0 CHECK(exclude_holidays IN (0,1))",
+                )],
+            ),
             ("video_notes", VIDEO_NOTE_META_COLUMNS.to_vec()),
             ("audio_note_sources", AUDIO_NOTE_META_COLUMNS.to_vec()),
             ("pdfs", PDF_META_COLUMNS.to_vec()),

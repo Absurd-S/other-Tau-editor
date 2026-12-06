@@ -15,6 +15,8 @@ import {
 } from "@/types/vibe-learning";
 import Operation from "./operation";
 import log from "electron-log";
+import { canonicalContractJson } from "@tau/db-schema/content-contracts";
+import { isOnlineVideoType, onlineVideoRef } from "@/types/online-video";
 
 interface VLResourceRecord {
   id: number;
@@ -47,6 +49,16 @@ export default class VibeLearningResourceTable {
         async (db: Database.Database, input: CreateVLResource) => {
           const prepared = await prepareReplicaLearningResource(db, input);
           return db.transaction(() => this.createResource(db, prepared))();
+        }
+      ),
+      "vl-ensure-online-video-resources": asynchronousDatabaseCommand(
+        async (db: Database.Database, inputs: CreateVLResource[]) => {
+          if (!Array.isArray(inputs) || !inputs.length || inputs.length > 500)
+            throw new Error("请选择有效的视频资料");
+          const prepared: CreateVLResource[] = [];
+          for (const input of inputs)
+            prepared.push(await prepareReplicaLearningResource(db, input));
+          return this.ensureOnlineVideoResources(db, prepared);
         }
       ),
       "vl-ensure-note-resource": this.ensureNoteResource.bind(this),
@@ -238,6 +250,46 @@ export default class VibeLearningResourceTable {
       throw new Error(`Failed to retrieve created resource: ${resourceId}`);
     }
     return resource;
+  }
+
+  static ensureOnlineVideoResources(
+    db: Database.Database,
+    inputs: CreateVLResource[]
+  ): VLResource[] {
+    if (!Array.isArray(inputs) || !inputs.length || inputs.length > 500)
+      throw new Error("请选择有效的视频资料");
+    const projectId = inputs[0].projectId;
+    const identity = (sourceType: unknown, sourceMetaInfo: string | null | undefined) => {
+      if (!isOnlineVideoType(sourceType) || !sourceMetaInfo) throw new Error("在线视频来源无效");
+      const meta = JSON.parse(sourceMetaInfo);
+      if (!meta || typeof meta !== "object" || Array.isArray(meta) || meta.type !== sourceType)
+        throw new Error("在线视频引用无效");
+      return canonicalContractJson([sourceType, onlineVideoRef(meta)]);
+    };
+    return db.transaction(() => {
+      const existing = new Map<string, VLResource>();
+      for (const resource of this.getResourcesByProjectId(db, projectId)) {
+        if (resource.resourceType !== "video" || !isOnlineVideoType(resource.sourceType)) continue;
+        try {
+          existing.set(identity(resource.sourceType, resource.sourceMetaInfo), resource);
+        } catch {
+          // 损坏的历史引用不参与来源去重。
+        }
+      }
+      const resources = inputs.map(input => {
+        if (input.projectId !== projectId || input.resourceType !== "video")
+          throw new Error("视频资料的目标项目无效");
+        const key = identity(input.sourceType, input.sourceMetaInfo);
+        const resource = existing.get(key) ?? this.createResource(db, input);
+        existing.set(key, resource);
+        return resource;
+      });
+      this.reorderResources(db, {
+        projectId,
+        orderedIds: [...new Set(resources.map(item => item.id))],
+      });
+      return resources;
+    })();
   }
 
   static getNoteResourcesByContentId(db: Database.Database, contentId: number): VLResource[] {

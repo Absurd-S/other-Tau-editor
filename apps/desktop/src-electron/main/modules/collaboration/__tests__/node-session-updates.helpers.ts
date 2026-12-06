@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Y from "yjs";
 import { createNodeDocument, NodeTree, type CollaborationSession } from "@tau/collaboration";
+import { createTestDocument } from "@tau/collaboration/src/testing/node-document";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { CollaborationLocalStore } from "../local-store";
 import { NodeSessionUpdates } from "../node-session-updates";
@@ -10,7 +11,7 @@ import { SqliteNodeSessionJournal } from "../../content-runtime/sqlite-node-sess
 import { ContentLocalState } from "../content-local-state";
 import type { RuntimeSession } from "../types";
 
-export async function setupNodeUpdates(cleanup: (() => void)[]) {
+export async function setupNodeUpdates(cleanup: (() => void)[], typing = false) {
   const directory = mkdtempSync(join(tmpdir(), "tau-node-updates-"));
   cleanup.push(() => rmSync(directory, { recursive: true, force: true }));
   const store = new CollaborationLocalStore(directory);
@@ -23,24 +24,37 @@ export async function setupNodeUpdates(cleanup: (() => void)[]) {
     isVoid: true,
     collaboration: { textFields: ["code"] },
   });
-  const doc = await createNodeDocument(
-    { documentId: "document", baselineId: "baseline", epoch: 0 },
-    {
-      title: "标题",
-      bannerBg: "",
-      bannerPosition: "center",
-      content: [
+  const doc = typing
+    ? await createTestDocument(
         {
-          type: "example.source",
-          collabId: "source",
-          tauContract: definition.id,
-          code: "原文",
-          children: [{ text: "" }],
+          title: "标题",
+          bannerBg: "",
+          bannerPosition: "center",
+          content: [
+            { type: "paragraph", collabId: "p1", children: [{ text: "原文" }] },
+            { type: "paragraph", collabId: "p2", children: [{ text: "旁边" }] },
+          ],
         },
-      ],
-    },
-    { [definition.id]: definition.contract }
-  );
+        { documentId: "document", baselineId: "baseline", epoch: 0 }
+      )
+    : await createNodeDocument(
+        { documentId: "document", baselineId: "baseline", epoch: 0 },
+        {
+          title: "标题",
+          bannerBg: "",
+          bannerPosition: "center",
+          content: [
+            {
+              type: "example.source",
+              collabId: "source",
+              tauContract: definition.id,
+              code: "原文",
+              children: [{ text: "" }],
+            },
+          ],
+        },
+        { [definition.id]: definition.contract }
+      );
   const peer = new NodeTree(new Y.Doc());
   Y.applyUpdate(peer.doc, Y.encodeStateAsUpdate(doc));
   cleanup.push(() => {
@@ -61,6 +75,17 @@ export async function setupNodeUpdates(cleanup: (() => void)[]) {
     pending: false,
     leaving: false,
     mode: "local",
+    ...(typing
+      ? {
+          source: {
+            databaseName: "library",
+            contentId: 7,
+            contentCreatedAt: 1,
+            librarySourceId: "library",
+            contentDocumentId: "content",
+          },
+        }
+      : {}),
   };
   store.create(info, doc);
   const session = { info, doc } as RuntimeSession;

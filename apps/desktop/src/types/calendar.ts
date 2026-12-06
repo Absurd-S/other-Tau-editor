@@ -58,6 +58,7 @@ export interface CalendarEventRecurrence {
   yearDay?: number | null;
   endDate?: number | null;
   maxOccurrences?: number | null;
+  excludeHolidays?: boolean;
 }
 
 export type CalendarRecurrenceScope = "this" | "following" | "all";

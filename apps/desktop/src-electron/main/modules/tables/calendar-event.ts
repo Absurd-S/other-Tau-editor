@@ -17,6 +17,7 @@ import {
   getRecurrenceByEventId,
   getVirtualCalendarEvent,
   upsertEventRecurrence,
+  prepareRecurringEventHolidays,
 } from "./calendar-event-recurrence";
 import { ProjectColorName } from "@/constants/project-colors";
 import Operation from "./operation";
@@ -646,6 +647,8 @@ export default class CalendarEventTable {
     const rows = stmt.all(...params) as SqliteRow[];
     const events = rows.map(row => this.parseCalendarEvent(row));
     annotateOverrideEvents(db, events);
+
+    await prepareRecurringEventHolidays(db, startDate, endDate);
 
     // 虚拟展开原生重复日程
     const recurringEvents = expandRecurringCalendarEvents(

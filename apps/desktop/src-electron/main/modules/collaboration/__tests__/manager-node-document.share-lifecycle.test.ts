@@ -516,17 +516,13 @@ it("自动同步库结束外部共享后沿原正文基线继续发布，活动�
   const { ReplicaStore } = await import("@tau/database-replication/store");
   const { ReplicaDriver } = await import("../../database-replication/driver");
   const { managedReplicaDatabase } = await import("../../database-replication/managed");
-  const { noteValidationPolicies } = await import("../../database-replication/content-validation");
+  const { auditMainReplicationCatalog } = await import("@tau/db-schema/main-replication");
   const { readReplicationCatalog } = await import("@tau/database-replication/catalog");
   const { mainReplicaStoreOptions } = await import("@tau/database-replication/main/storage");
   const { contentReplicaProjection } =
     await import("../../database-replication/content-projection");
   const { desktopReplicaCodecs } = await import("../../database-replication/codecs");
   const { ContentDocumentStateTable } = await import("../../tables/content-document-state");
-  const { collaborationBindingReplicationPolicy, whiteboardPageReplicationPolicy } =
-    await import("@tau/db-schema/schema/main/10_core.replication");
-  const { default: projectRules } =
-    await import("@tau/db-schema/schema/main/30_project.replication");
   let replica: Awaited<ReturnType<typeof ReplicaStore.open>> | undefined;
   const originalBytes = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOyoAAAAASUVORK5CYII=",
@@ -544,7 +540,7 @@ it("自动同步库结束外部共享后沿原正文基线继续发布，活动�
   };
   let replicaPolicies: Record<string, import("@tau/db-schema/replication").TablePolicy> = {};
   host.replicaTables.add("content_document_states");
-  const original = await setup(false, ["正文"], undefined, async database => {
+  const original = await setup(false, ["正文"], undefined, async (database, runtime) => {
     const image = await prepareContentContract("tau.image", {
       type: "image",
       dataVersion: 1,
@@ -576,13 +572,32 @@ it("自动同步库结束外部共享后沿原正文基线继续发布，活动�
       },
       { installDocument: true, count: 2, expectedRevision: original.revision }
     );
-    const policies = noteValidationPolicies(readReplicationCatalog(database), false, true);
-    policies.collaboration_bindings = collaborationBindingReplicationPolicy;
-    policies.project_item = projectRules.project_item.policy;
-    policies.white_board_contents = whiteboardPageReplicationPolicy;
+    host.resources.set(
+      "library",
+      new ReplicaResourceFiles(
+        {
+          driver: { db: database },
+          write: body => database.transaction(() => body(database))(),
+        },
+        join(host.dir, "replica-resources")
+      )
+    );
+    const prepared = await runtime.prepareContentPage(
+      { db: database, name: "library" },
+      {
+        after: 6,
+        limit: 1,
+        prepareResources: true,
+      }
+    );
+    expect(prepared.results).toEqual([
+      expect.objectContaining({ contentId: 7, status: "prepared", pending: false }),
+    ]);
+    const driver = new ReplicaDriver({}, database);
+    const policies = auditMainReplicationCatalog(readReplicationCatalog(database)).policies;
     replicaPolicies = policies;
     replica = await ReplicaStore.open(
-      new ReplicaDriver({}, database),
+      driver,
       { source: "shared-main", epoch: "epoch", actor: "owner" },
       policies,
       undefined,
@@ -594,6 +609,7 @@ it("自动同步库结束外部共享后沿原正文基线继续发布，活动�
       })
     );
     replica.reconcile();
+    for (const table of replica.profile.tables) host.replicaTables.add(table.name);
     host.resources.set(
       "library",
       new ReplicaResourceFiles(replica, join(host.dir, "replica-resources"), provider)
@@ -626,7 +642,7 @@ it("自动同步库结束外部共享后沿原正文基线继续发布，活动�
     baseline.destroy();
   }
   const { default: Database } = await import("better-sqlite3");
-  const { default: schema } = await import("@tau/db-schema/schema/main.sql?raw");
+  const { default: schema } = await import("@tau/db-schema/schema/main-replica.sql?raw");
   const raw = new Database(":memory:");
   raw.exec(schema);
   const receiver = await ReplicaStore.open(
@@ -683,6 +699,14 @@ it("自动同步库结束外部共享后沿原正文基线继续发布，活动�
     remote.destroy();
     current.destroy();
   }
+  const { collaborationImageStorage } =
+    await import("../../../services/collaboration-image-storage");
+  vi.spyOn(collaborationImageStorage, "save").mockImplementation(async file => {
+    const path = join(host.dir, "resources", "preserved-owner.png");
+    writeFileSync(path, file.bytes);
+    expect(readFileSync(path)).toEqual(originalBytes);
+    return path;
+  });
   await original.runtime.prepareLeave(session);
   expect(JSON.stringify(ContentDocumentTable.read(original.db, 7)?.content)).toContain(
     "共享增量正文"
@@ -692,6 +716,13 @@ it("自动同步库结束外部共享后沿原正文基线继续发布，活动�
   session.info.leaving = true;
   await original.runtime.finishLeave(session);
   expect(session.info.error).toBeUndefined();
+  const publication = await original.sessionRuntime.prepareContentPage(
+    { db: original.db, name: "library" },
+    { after: 6, limit: 1, prepareResources: true }
+  );
+  expect(publication.results).toEqual([
+    expect.objectContaining({ contentId: 7, status: "prepared", pending: false }),
+  ]);
   expect(original.db.prepare("SELECT count(*) FROM collaboration_bindings").pluck().get()).toBe(0);
   const final = ContentDocumentStateTable.read(original.db, 7);
   if (!final) throw new Error("结束共享丢失正文基线");

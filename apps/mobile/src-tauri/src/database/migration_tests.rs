@@ -1,6 +1,79 @@
 use super::*;
 
 #[test]
+fn calendar_holiday_upgrade_preserves_rule_and_queue_after_failure_and_retry() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
+    db.execute_batch("ALTER TABLE calendar_event_recurrence DROP COLUMN exclude_holidays;
+      INSERT INTO calendar_event_recurrence(id,event_id,type,interval,weekdays,create_time,update_time)
+        VALUES(7,41,'weekly',2,'[1,3]',9007199254740993,17);
+      INSERT INTO replica_inbox VALUES('holiday-queued',x'00FF80',NULL,'received',NULL);
+      INSERT INTO schema_meta VALUES('main_schema_version','51',1);
+      CREATE TRIGGER reject_holiday_upgrade BEFORE INSERT ON schema_meta
+        WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'holiday-upgrade-failure'); END;")
+        .unwrap();
+    let original = || {
+        db.query_row("SELECT id,event_id,type,interval,weekdays,create_time,update_time FROM calendar_event_recurrence", [], |r| {
+            Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, String>(2)?,r.get::<_, i64>(3)?,r.get::<_, String>(4)?,r.get::<_, i64>(5)?,r.get::<_, i64>(6)?))
+        }).unwrap()
+    };
+    let before = original();
+    assert!(ensure_main_schema(&db)
+        .unwrap_err()
+        .contains("holiday-upgrade-failure"));
+    assert!(db
+        .prepare("SELECT exclude_holidays FROM calendar_event_recurrence")
+        .is_err());
+    assert_eq!(original(), before);
+    assert_eq!(
+        get_meta(&db, "main_schema_version").unwrap().as_deref(),
+        Some("51")
+    );
+    db.execute_batch("DROP TRIGGER reject_holiday_upgrade")
+        .unwrap();
+    ensure_main_schema(&db).unwrap();
+    assert_eq!(original(), before);
+    assert_eq!(
+        db.query_row(
+            "SELECT exclude_holidays FROM calendar_event_recurrence",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute(
+        "UPDATE calendar_event_recurrence SET exclude_holidays=1",
+        [],
+    )
+    .unwrap();
+    ensure_main_schema(&db).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT exclude_holidays FROM calendar_event_recurrence",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT hex(payload) FROM replica_inbox WHERE encoding_id='holiday-queued'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "00FF80"
+    );
+    assert_eq!(
+        db.pragma_query_value(None, "integrity_check", |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+}
+
+#[test]
 fn pdf_annotation_upgrade_preserves_raw_values_and_unconfirmed_queue() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(MAIN_SCHEMA_SQL).unwrap();

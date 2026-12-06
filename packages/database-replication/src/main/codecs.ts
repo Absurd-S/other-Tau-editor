@@ -202,7 +202,7 @@ export const mainReplicaCodecs: ReplicaCodecs = {
         if (!path.value.startsWith(`${source}://`)) throw new Error("学习来源标签无效");
         return [];
       }
-      if (source !== "local" && /^https?:\/\//i.test(path.value)) return [];
+      if (source !== "local" && (path.value === "" || /^https?:\/\//i.test(path.value))) return [];
       resourceReferenceId(path.value);
       return [path.value];
     }),

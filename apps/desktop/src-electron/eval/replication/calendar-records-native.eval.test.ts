@@ -7,7 +7,10 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
-import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import REPLICA_SQL from "@tau/db-schema/schema/main-replica.sql?raw";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import {
   NativeReplicaEndpoint,
   nativePeerRequest,
@@ -63,7 +66,7 @@ it("Rust 持久端接收跨天历史日程与会话来源，修改后反向同�
     { source: "calendar-records", epoch: "epoch", actor: "native" },
     pc.policies,
     pc.store.checkpoint(),
-    standardReplicaCodecs,
+    desktopReplicaCodecs,
     { projector: calendarRecordProjection }
   );
   endpoints.push(phone);
@@ -125,7 +128,7 @@ it("Rust 持久端接收跨天历史日程与会话来源，修改后反向同�
     { source: "calendar-records", epoch: "epoch", actor: "native" },
     pc.policies,
     undefined,
-    standardReplicaCodecs,
+    desktopReplicaCodecs,
     { projector: calendarRecordProjection }
   );
   endpoints.push(phone);
@@ -146,24 +149,28 @@ it("Rust 持久端接收跨天历史日程与会话来源，修改后反向同�
   );
 });
 it("Rust 持久端安装规范记录与缓存不会重放来源触发器，双向用户日程及本机标记独立保留", async () => {
-  const pc = await calendarRecordReplica("pc");
-  manualEvent(pc);
+  const pc = await calendarRecordReplica("pc", undefined, ":memory:", { fullProfile: true });
+  const event = manualEvent(pc);
+  CalendarEventTable.updateEvent(pc.db, {
+    ...event,
+    recurrence: { type: "weekly", interval: 1, weekdays: [1, 3], excludeHolidays: true },
+  });
   marker(pc);
   const directory = mkdtempSync(join(tmpdir(), "tau-native-calendar-records-")),
     peer = await openRustReplicaPeer(
       directory,
-      MAIN_SQL + "INSERT INTO sqlite_sequence(name,seq)VALUES('calendar_event',10000);"
+      REPLICA_SQL + "INSERT INTO sqlite_sequence(name,seq)VALUES('calendar_event',10000);"
     );
   peers.push(peer);
   const configuration = { source: "calendar-records", epoch: "epoch", actor: "native" },
-    options = { projector: calendarRecordProjection };
+    options = mainReplicaStoreOptions(pc.policies, { content: contentReplicaProjection });
   let phone = await NativeReplicaEndpoint.open(
     peer.connection,
     { nativeBinding: binding },
     configuration,
     pc.policies,
     pc.store.checkpoint(),
-    standardReplicaCodecs,
+    desktopReplicaCodecs,
     options
   );
   endpoints.push(phone);
@@ -173,6 +180,9 @@ it("Rust 持久端安装规范记录与缓存不会重放来源触发器，双�
     { title: "manual" },
   ]);
   expect(await phone.rows("SELECT title FROM calendar_event")).toEqual([{ title: "manual" }]);
+  expect(
+    await phone.rows("SELECT type,weekdays,exclude_holidays FROM calendar_event_recurrence")
+  ).toEqual([{ type: "weekly", weekdays: "[1,3]", exclude_holidays: 1n }]);
   await phone.write(db =>
     db.exec(
       "INSERT INTO calendar_event(calendar_id,title,start_date,all_day,create_time,update_time)SELECT id,'native manual',0,1,1000,1000 FROM calendar WHERE title='record-calendar'"
@@ -225,7 +235,7 @@ it("Rust 持久端安装规范记录与缓存不会重放来源触发器，双�
     configuration,
     pc.policies,
     undefined,
-    standardReplicaCodecs,
+    desktopReplicaCodecs,
     options
   );
   endpoints.push(phone);
@@ -235,6 +245,16 @@ it("Rust 持久端安装规范记录与缓存不会重放来源触发器，双�
     { title: "native manual" },
     { title: "record-task" },
   ]);
+  await phone.write(db => db.exec("UPDATE calendar_event_recurrence SET exclude_holidays=0"));
+  for (const frame of (await phone.frames()).reverse()) {
+    await pc.store.receive(frame);
+    await pc.store.receive(frame);
+  }
+  pc.store.reconcile();
+  expect(
+    pc.db.prepare("SELECT type,weekdays,exclude_holidays FROM calendar_event_recurrence").all()
+  ).toEqual([{ type: "weekly", weekdays: "[1,3]", exclude_holidays: 0 }]);
+  expect(pc.db.pragma("foreign_key_check")).toEqual([]);
   expect(await nativePeerRequest(peer.connection, { command: "snapshot" })).toHaveProperty(
     "connectionGeneration",
     1

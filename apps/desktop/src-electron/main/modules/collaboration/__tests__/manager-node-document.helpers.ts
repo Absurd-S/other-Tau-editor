@@ -17,7 +17,7 @@ import { createDesktopContentServices } from "../../content-runtime/desktop-serv
 import { CollaborationLocalStore } from "../local-store";
 import type { ContentLocalState } from "../content-local-state";
 import { CollaborationAssetService } from "../asset-service";
-import type { CollaborationClient } from "../client";
+import { CollaborationClient } from "../client";
 import type { RuntimeSession } from "../types";
 import { ContentDocumentTable } from "../../tables/content-document";
 import { type ContentDocumentWrite } from "@tau/database-replication/main/content-document";
@@ -66,7 +66,8 @@ export async function setup(
   paragraphs?: readonly string[],
   document?: ContentDocumentWrite,
   configureDatabase?: (
-    db: Database.Database
+    db: Database.Database,
+    runtime: ContentSessionRuntime
   ) => Promise<{ database: Database.Database; dispose(): void }>
 ) {
   const root = mkdtempSync(join(tmpdir(), "tau-manager-flow-"));
@@ -88,54 +89,52 @@ export async function setup(
     host.serverUrl = await server.app.listen({ host: "127.0.0.1", port: 0 });
   }
   const owner = server.store.register("作者");
-  let losePublish = false;
-  let loseCommit = false;
-  let serverDate: number | undefined;
-  const client = {
-    identities: new Map([[host.serverUrl, owner]]),
-    hasIdentity: (url: string) => client.identities.has(url),
-    identity: async () => owner,
-    serverTime: () => {
-      if (serverDate === undefined) throw new Error("缺少服务端时间");
-      return serverDate;
-    },
-    request: async (
-      _url: string,
-      path: string,
-      method = "GET",
-      body?: unknown,
-      version?: number
-    ) => {
-      const response = await server.app.inject({
-        method: method as "GET" | "POST",
-        url: path,
-        headers: {
-          authorization: `Bearer ${owner.id}:${owner.secret}`,
-          ...(version ? { "x-tau-document-version": String(version) } : {}),
-        },
-        payload: body as Record<string, unknown>,
-      });
-      serverDate = Date.parse(String(response.headers.date));
-      const value = response.json();
-      if (response.statusCode >= 400)
-        throw Object.assign(new Error(value.message), {
-          code: value.code,
-          status: response.statusCode,
-        });
-      if (path.endsWith("/publish") && losePublish) {
-        losePublish = false;
-        throw new Error("模拟响应丢失");
-      }
-      if (path.endsWith("/commit") && loseCommit) {
-        loseCommit = false;
-        throw new Error("模拟提交响应丢失");
-      }
-      return value;
-    },
-  } as unknown as CollaborationClient;
   const directory = join(root, "collaboration");
   const store = new CollaborationLocalStore(directory);
   store.db.exec(agentSchema);
+  const client = new CollaborationClient(store);
+  client.identities.set(host.serverUrl, owner);
+  let losePublish = false;
+  let loseCommit = false;
+  let serverDate: number | undefined;
+  // 仅替换传输与服务端时钟，身份读取沿用真实客户端。
+  client.serverTime = () => {
+    if (serverDate === undefined) throw new Error("缺少服务端时间");
+    return serverDate;
+  };
+  client.request = async (
+    _url: string,
+    path: string,
+    method = "GET",
+    body?: unknown,
+    version?: number
+  ) => {
+    const response = await server.app.inject({
+      method: method as "GET" | "POST",
+      url: path,
+      headers: {
+        authorization: `Bearer ${owner.id}:${owner.secret}`,
+        ...(version ? { "x-tau-document-version": String(version) } : {}),
+      },
+      payload: body as Record<string, unknown>,
+    });
+    serverDate = Date.parse(String(response.headers.date));
+    const value = response.json();
+    if (response.statusCode >= 400)
+      throw Object.assign(new Error(value.message), {
+        code: value.code,
+        status: response.statusCode,
+      });
+    if (path.endsWith("/publish") && losePublish) {
+      losePublish = false;
+      throw new Error("模拟响应丢失");
+    }
+    if (path.endsWith("/commit") && loseCommit) {
+      loseCommit = false;
+      throw new Error("模拟提交响应丢失");
+    }
+    return value;
+  };
   const localDirectory = join(root, "local-content");
   const localStore = new CollaborationLocalStore(localDirectory, "content.db");
   localStore.db.exec(agentSchema);
@@ -219,7 +218,7 @@ export async function setup(
     }
   );
   if (configureDatabase) {
-    const configured = await configureDatabase(db);
+    const configured = await configureDatabase(db, local);
     db = configured.database;
     disposeDatabase = configured.dispose;
     host.databases.set("library", db);

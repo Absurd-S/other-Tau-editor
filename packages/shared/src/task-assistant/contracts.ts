@@ -131,7 +131,14 @@ export interface AssistantTask {
   readonlyReason?: string;
 }
 
+export interface CalendarEventSeriesRef {
+  masterId: string;
+  originalDate: string;
+  detached: boolean;
+}
+
 export interface AssistantCalendarEvent {
+  series?: CalendarEventSeriesRef;
   eventId: number;
   createdAt: number;
   revision: string;

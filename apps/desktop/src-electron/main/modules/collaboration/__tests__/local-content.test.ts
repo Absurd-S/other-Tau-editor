@@ -118,10 +118,10 @@ describe("通用内容和本地恢复", () => {
     );
     store.remove(documentId);
     rmSync(folder, { recursive: true, force: true });
-    const localPath = resolveLibraryResourcePath(value.content[0].url as string, {
+    const localPath = resolveLibraryResourcePath(String(value.content[0].url), {
       directory,
-      home: tmpdir(),
-      locationId: "fixture",
+      home: directory,
+      locationId: "test-library",
     });
     expect(existsSync(localPath)).toBe(true);
     expect(readFileSync(localPath, "utf8")).toBe("PNG-FIXTURE");
