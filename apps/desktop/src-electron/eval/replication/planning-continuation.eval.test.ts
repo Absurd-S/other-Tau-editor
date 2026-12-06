@@ -601,7 +601,18 @@ it("来源积压只转换一页时拒绝套入远端提交证明，原批次能�
   const f = await fixture(1);
   f.write("INSERT INTO facts VALUES(1,'first',0)");
   f.write("UPDATE facts SET score=1 WHERE id=1");
-  const result = await f.planner.convert();
+  // 实际大库曾因捕获回执展开完整基线而占用多GB；提交回执只需要本轮结果。
+  const exports = (["checkpoint", "frames"] as const).map(method =>
+    vi.spyOn(ReplicaStore.prototype, method).mockImplementation(() => {
+      throw new Error("capture receipt must not export the full library");
+    })
+  );
+  let result;
+  try {
+    result = await f.planner.convert();
+  } finally {
+    for (const exported of exports) exported.mockRestore();
+  }
   const snapshots = f.planner.diagnostics.snapshots;
   expect(result.status === "committed" && result.pending).toBe(true);
   expect(

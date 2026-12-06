@@ -27,6 +27,7 @@ import { encodeStoredKey, decodeStoredKey } from "@tau/database-replication/stor
 import type { LogicalRow } from "@tau/db-schema/replication";
 import { referenceKey } from "@tau/db-schema/replication";
 import { replicaRowsPageSql } from "@tau/database-replication/rows";
+import diaryWordCountSql from "@tau/db-schema/src/diary/word-count.sql?raw";
 import {
   REPLICA_STREAM_CHUNK_BYTES,
   type ReplicaChangesetRead,
@@ -501,6 +502,38 @@ it("Node与WASM的变化流跨字节边界保留原SQL类型，读取和COMMIT�
       source.close();
       target.close();
     }
+  }
+});
+
+it("WASM命名参数执行实际日记字数投影时仅重算目标，空范围与SQL类型保持和Node一致", async () => {
+  const runtime = await WasmReplicaRuntime.create();
+  const drivers = [new ReplicaDriver({}), runtime.open()];
+  try {
+    for (const driver of drivers) {
+      driver.db.exec(
+        "CREATE TABLE diary_entries(id INTEGER PRIMARY KEY,word_count INTEGER);CREATE TABLE diary_segments(diary_id INTEGER,content_id INTEGER);CREATE TABLE content_snapshots(id INTEGER PRIMARY KEY,count INTEGER);INSERT INTO diary_entries VALUES(1,0),(2,0);INSERT INTO diary_segments VALUES(1,10),(1,11),(2,12);INSERT INTO content_snapshots VALUES(10,3),(11,7),(12,5)"
+      );
+      expect(() => driver.db.prepare(diaryWordCountSql).run({})).toThrow();
+      expect(
+        driver.db.prepare("SELECT word_count FROM diary_entries ORDER BY id").pluck().all()
+      ).toEqual([0n, 0n]);
+      // 真实全库含日记时，投影的命名参数曾被WASM当作一个无效SQL值而拒绝升级。
+      driver.db.prepare(diaryWordCountSql).run({ id: 1 });
+      expect(
+        driver.db.prepare("SELECT word_count FROM diary_entries ORDER BY id").pluck().all()
+      ).toEqual([10n, 0n]);
+      driver.db.prepare(diaryWordCountSql).run({ id: null });
+      expect(
+        driver.db.prepare("SELECT word_count FROM diary_entries ORDER BY id").pluck().all()
+      ).toEqual([10n, 5n]);
+    }
+    const query = "SELECT typeof(@real) real_type,@real real_value,$wide wide,:bytes bytes";
+    const input = { real: 17, wide: 9007199254740993n, bytes: new Uint8Array([0, 255, 1]) };
+    expect(drivers[1].db.prepare(query).get(input)).toEqual(
+      drivers[0].db.prepare(query).get(input)
+    );
+  } finally {
+    for (const driver of drivers) driver.close();
   }
 });
 

@@ -7,6 +7,11 @@ import {
 } from "./diagnostics";
 import { Buffer } from "./bytes";
 import { LocalRows } from "./local-rows";
+import {
+  assertMaterializedScope,
+  assertStoredReplicaFacts,
+  normalizedMaterializedValues,
+} from "./materialized-audit";
 import { createHash, randomUUID } from "./crypto";
 import type Database from "better-sqlite3";
 import metadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
@@ -25,7 +30,6 @@ import {
   replicationTable,
   referenceKey,
   sqlValue,
-  normalizeJsonSql,
   UnsupportedReplicaProtocol,
   replicaMetadataPolicies,
   readReplicaPublicationGroup,
@@ -52,9 +56,6 @@ import { withReplicaInstallScope } from "./install-scope";
 import { ReplicaRows, ROW_STORAGE_FORMAT, LEGACY_ROW_STORAGE_FORMAT } from "./rows";
 import { compactReplicaMetadataPayloads } from "./metadata-maintenance";
 import { ReplicaProfileHistory } from "./profile-history";
-import { validateReplicaHierarchies } from "./hierarchy";
-import { validateReplicaSlotKeys } from "./slot-keys";
-import { validateReplicaUniqueKeys } from "./unique-keys";
 import { ReplicaProjections, type ReplicaProjectorFactory } from "./projections";
 import { CodecRowAdmissions, codecAdmissionChanges } from "./codec-admissions";
 import { ReplicaCascades } from "./cascade-install";
@@ -80,7 +81,6 @@ import {
   bindValue,
   persistBindings,
   PhysicalRows,
-  readBindings,
   standaloneImage,
   validateImplicitReferences,
   type IdentityBinding,
@@ -740,55 +740,24 @@ export class ReplicaStore {
   private assertMaterialized(
     driver: ReplicaDriver,
     rows: readonly LogicalRow[],
-    bindings: readonly IdentityBinding[],
-    partial = false
+    bindings: readonly IdentityBinding[]
   ): void {
-    if (
-      driver.db
-        .prepare("SELECT active FROM replica_install_context WHERE id='main'")
-        .pluck()
-        .get() !== 0n
-    )
-      throw new Error("复制安装作用域尚未结束，原资料保留");
-    validateReplicaHierarchies(driver.db, this.profile);
-    validateReplicaSlotKeys(driver.db, this.profile);
-    validateReplicaUniqueKeys(driver.db, this.profile);
-    if (!partial) new ChunkedBlobVerifier(driver.db, this.profile).validate(undefined, true);
+    assertMaterializedScope(driver, this.profile);
     const physical = new PhysicalRows(this.profile, rows, bindings, driver.db, this.codecs);
     const local = new LocalRows(driver.db, this.profile, this.codecs);
     for (const table of this.profile.tables) {
-      const normalizedValues = (input: readonly ReturnType<typeof sqlValue>[]) => {
-        const values = new Map(table.columns.map((column, index) => [column.name, input[index]]));
-        for (const field of table.fields) {
-          const normalize = field.codec ? this.codecs[field.codec]?.normalizeSql : undefined;
-          const before = field.columns.map(column => {
-            const value = values.get(column);
-            if (!value) throw new Error("复制审计列缺失");
-            return value;
-          });
-          const after = normalize ? normalize(before, Object.fromEntries(values)) : before;
-          for (const [index, column] of field.columns.entries()) {
-            const value = after[index];
-            if (!value) throw new Error("复制审计类型列数无效");
-            values.set(column, field.jsonReferences ? normalizeJsonSql(value) : value);
-          }
-        }
-        return canonicalJson(table.columns.map(column => values.get(column.name)));
-      };
-      const actual = (
-        partial
-          ? physical.bindings
-              .filter(binding => binding.ref.table === table.name)
-              .flatMap(binding => {
-                const row = driver.db
-                  .prepare(
-                    `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-                  )
-                  .get(...binding.local.map(bindValue));
-                return row ? [row] : [];
-              })
-          : driver.db.prepare(`SELECT * FROM ${quoteIdentifier(table.name)}`).all()
-      ) as Record<string, null | bigint | number | string | Buffer>[];
+      const normalizedValues = (input: readonly ReturnType<typeof sqlValue>[]) =>
+        normalizedMaterializedValues(table, this.codecs, input);
+      const actual = physical.bindings
+        .filter(binding => binding.ref.table === table.name)
+        .flatMap(binding => {
+          const row = driver.db
+            .prepare(
+              `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+            )
+            .get(...binding.local.map(bindValue));
+          return row ? [row] : [];
+        }) as Record<string, null | bigint | number | string | Buffer>[];
       const current = actual
         .filter(row => !local.isLocal(table, row))
         .map(row =>
@@ -1274,11 +1243,7 @@ export class ReplicaStore {
         this.#eventWindow?.clear();
         this.#factMirror?.close();
         this.#factMirror = undefined;
-        this.assertMaterialized(
-          this.driver,
-          this.rowStorage.all("current"),
-          readBindings(this.driver.db)
-        );
+        assertStoredReplicaFacts(this.driver, this.profile, this.rowStorage, this.codecs);
       }
       this.#factMirror ??= createFactMirror(this.driver, this.profile);
       const state = this.state();
@@ -1331,18 +1296,13 @@ export class ReplicaStore {
         inputs.incremental || inputs.window
           ? this.publicationsFor(inputs.decoded)
           : this.publications();
-      const relevant =
+      const relevant = this.rowStorage.relevant(
+        inputs.decoded,
         state.profile_hash !== this.profile.hash
-          ? {
-              baseline: this.rowStorage.all("baseline"),
-              current: this.rowStorage.all("current"),
-              bindings: readBindings(this.driver.db),
-            }
-          : this.rowStorage.relevant(
-              inputs.decoded,
-              inputs.window?.previousRows,
-              this.#admissions.readTables
-            );
+          ? this.rowStorage.modifiedRows()
+          : inputs.window?.previousRows,
+        this.#admissions.readOwners
+      );
       const current = new Map(relevant.current.map(row => [referenceKey(row.ref), row]));
       const deferredEvents = new Map<string, readonly string[]>();
       const applied = this.driver.db.prepare(
@@ -1581,8 +1541,11 @@ export class ReplicaStore {
           prepared.changeset,
           this.profile.tables.map(table => table.name)
         );
-        this.assertMaterialized(this.driver, prepared.plan.rows, prepared.bindings, true);
+        this.assertMaterialized(this.driver, prepared.plan.rows, prepared.bindings);
         persistBindings(this.driver.db, prepared.bindings, this.profile);
+        if (upgrading)
+          for (const page of this.rowStorage.currentPages(64))
+            this.rowStorage.save(page.filter(row => !prepared.scope.has(referenceKey(row.ref))));
         this.rowStorage.replace(prepared.plan.rows, prepared.scope);
         const apply = this.driver.db.prepare(
           "INSERT INTO replica_applications(event_id,status,detail) VALUES(?,?,?) ON CONFLICT(event_id) DO UPDATE SET status=excluded.status,detail=excluded.detail"

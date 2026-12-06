@@ -31,13 +31,13 @@ function rowRange(table: string, key?: string): readonly [string, string] {
 
 /** 先读取长度再取载荷，行数相同的大历史页不能突破原生传输预算。 */
 export function replicaRowsPageSql(
-  projection: "baseline" | "COALESCE(materialized,baseline)",
+  projection: "baseline" | "COALESCE(materialized,baseline)" | "materialized",
   size: number,
   after?: string,
   range?: readonly [string, string]
 ): string {
   if (
-    !["baseline", "COALESCE(materialized,baseline)"].includes(projection) ||
+    !["baseline", "COALESCE(materialized,baseline)", "materialized"].includes(projection) ||
     !Number.isSafeInteger(size) ||
     size < 1 ||
     size > 1000 ||
@@ -135,12 +135,15 @@ export class ReplicaRows {
   *currentPages(size = 500): Generator<LogicalRow[]> {
     yield* this.pages("COALESCE(materialized,baseline)", size);
   }
+  *modifiedRows(): Generator<LogicalRow> {
+    for (const page of this.pages("materialized", 64)) yield* page;
+  }
   *inTable(table: string): Generator<LogicalRow> {
     for (const page of this.pages("COALESCE(materialized,baseline)", 500, rowRange(table)))
       yield* page;
   }
   private *pages(
-    projection: "baseline" | "COALESCE(materialized,baseline)",
+    projection: "baseline" | "COALESCE(materialized,baseline)" | "materialized",
     size: number,
     range?: readonly [string, string]
   ): Generator<LogicalRow[]> {
@@ -235,8 +238,8 @@ export class ReplicaRows {
   }
   relevant(
     events: readonly ReplicaEvent[],
-    previousRows: readonly LogicalRow[] = [],
-    validationReads: ReadonlySet<string> = new Set()
+    previousRows: Iterable<LogicalRow> = [],
+    validationReads: ReadonlyMap<string, ReadonlySet<string>> = new Map()
   ): {
     baseline: LogicalRow[];
     current: LogicalRow[];
@@ -244,37 +247,20 @@ export class ReplicaRows {
   } {
     let validationBacklinks: Map<string, LogicalRow[]> | undefined;
     const validationOwners = (ref: RowReference) => {
-      if (!validationReads.has(ref.table)) return [];
+      if (![...validationReads.values()].some(reads => reads.has(ref.table))) return [];
       if (!validationBacklinks) {
         validationBacklinks = new Map();
-        const owners = this.profile.tables.filter(table =>
-          table.fields.some(
-            field =>
-              field.codecReferences?.some(
-                reference => reference.required && validationReads.has(reference.targetTable)
-              ) ||
-              (field.reference?.required !== false &&
-                (validationReads.has(field.reference?.table ?? "") ||
-                  Object.values(field.reference?.variants ?? {}).some(
-                    name => name !== null && validationReads.has(name)
-                  ))) ||
-              field.jsonReferences?.some(
-                reference =>
-                  reference.required !== false &&
-                  (validationReads.has(reference.targetTable) ||
-                    Object.values(reference.variants ?? {}).some(
-                      name => name !== null && name !== null && validationReads.has(name)
-                    ))
-              )
-          )
-        );
+        const owners = this.profile.tables.filter(table => validationReads.has(table.name));
         for (const table of owners)
           for (const row of this.inTable(table.name)) {
             if (row.deleted) continue;
             const targets = new Set<string>();
             for (const field of Object.values(row.fields))
               for (const reference of valueReferences(field.value))
-                if (reference.required && validationReads.has(reference.target.table))
+                if (
+                  reference.required &&
+                  validationReads.get(table.name)?.has(reference.target.table)
+                )
                   targets.add(referenceKey(reference.target));
             for (const key of targets) {
               const list = validationBacklinks.get(key) ?? [];

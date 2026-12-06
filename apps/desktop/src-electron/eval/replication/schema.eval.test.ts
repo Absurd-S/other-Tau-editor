@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -30,6 +31,7 @@ import mainSchema from "@tau/db-schema/schema/main.sql?raw";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { retainedReferenceCount } from "@tau/database-replication/main/retained-references";
 
 const digest = async (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -37,6 +39,111 @@ const fresh =
   "CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL DEFAULT 'VALUE',rating REAL DEFAULT 0.5,UNIQUE(label),CHECK(rating>=0))";
 const migrated =
   'CREATE TABLE "records"("rating" REAL DEFAULT (0.5), "label" TEXT DEFAULT \'VALUE\' NOT NULL, "id" INTEGER PRIMARY KEY AUTOINCREMENT, CHECK("rating">=0), UNIQUE("label"))';
+
+it.each(["node", "wasm"] as const)(
+  "%s旧规则升级保全未修改基线的新增字段与原发件，尾部未捕获写入仍拒绝覆盖",
+  async backend => {
+    const runtime = backend === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const driver = runtime?.open() ?? new ReplicaDriver();
+    driver.db.exec(
+      "CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL UNIQUE,payload BLOB,ratio REAL);WITH RECURSIVE n(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200) INSERT INTO records SELECT i,'original-'||i,CAST(i AS BLOB),i/2.0 FROM n"
+    );
+    const configuration = { source: "paged-upgrade", epoch: "epoch", actor: "original" };
+    let store: ReplicaStore | undefined;
+    try {
+      store = await ReplicaStore.open(driver, configuration);
+      store.write(db => db.exec("UPDATE records SET label='unconfirmed-edit' WHERE id=1"));
+      const previous = store.profile;
+      const originalFrames = store.frames();
+      const originalBaseline = driver.db
+        .prepare("SELECT row_key,baseline FROM replica_rows ORDER BY row_key")
+        .all();
+      const originalValues = driver.db
+        .prepare("SELECT id,label,payload,ratio FROM records ORDER BY id")
+        .all();
+      store.close({ keepDatabase: true });
+      driver.db.exec("ALTER TABLE records ADD COLUMN rank INTEGER NOT NULL DEFAULT 7");
+      const cache = () =>
+        driver.db.prepare("SELECT row_key,materialized FROM replica_rows ORDER BY row_key").all();
+      const originalCache = cache();
+      driver.db.exec(
+        "CREATE TEMP TRIGGER reject_paged_upgrade BEFORE UPDATE OF profile_hash ON replica_state BEGIN SELECT RAISE(ABORT,'paged-upgrade-fault');END"
+      );
+      await expect(
+        ReplicaStore.open(
+          driver,
+          configuration,
+          {},
+          undefined,
+          undefined,
+          {},
+          {
+            initialization: "resume",
+            previousProfiles: [previous],
+          }
+        )
+      ).rejects.toThrow("paged-upgrade-fault");
+      expect(cache()).toEqual(originalCache);
+      expect(driver.db.prepare("SELECT profile_hash FROM replica_state").pluck().get()).toBe(
+        previous.hash
+      );
+      expect(
+        driver.db.prepare("SELECT row_key,baseline FROM replica_rows ORDER BY row_key").all()
+      ).toEqual(originalBaseline);
+      driver.db.exec("DROP TRIGGER reject_paged_upgrade");
+      store = await ReplicaStore.open(
+        driver,
+        configuration,
+        {},
+        undefined,
+        undefined,
+        {},
+        {
+          initialization: "resume",
+          previousProfiles: [previous],
+        }
+      );
+      expect(
+        driver.db.prepare("SELECT id,label,payload,ratio FROM records ORDER BY id").all()
+      ).toEqual(originalValues);
+      expect(
+        driver.db.prepare("SELECT row_key,baseline FROM replica_rows ORDER BY row_key").all()
+      ).toEqual(originalBaseline);
+      const rank = store.profile.tables
+        .find(table => table.name === "records")
+        ?.fields.find(field => field.columns.includes("rank"));
+      if (!rank) throw new Error("upgraded rank field missing");
+      for (const row of store.logicalRows())
+        expect(row.fields[rank.id].value).toEqual({ kind: "values", values: [sqlValue(7n)] });
+      expect(store.frames()).toEqual(originalFrames);
+      const current = store.profile.hash;
+      store.close({ keepDatabase: true });
+      store = await ReplicaStore.open(
+        driver,
+        configuration,
+        {},
+        undefined,
+        undefined,
+        {},
+        {
+          initialization: "resume",
+          previousProfiles: [previous],
+        }
+      );
+      store.reconcile();
+      expect(store.profile.hash).toBe(current);
+      driver.db.exec("UPDATE records SET label='unmanaged-tail' WHERE id=200");
+      expect(() => store?.reconcile()).toThrow("检测到未进入复制事务的写入");
+      expect(driver.db.prepare("SELECT label FROM records WHERE id=200").pluck().get()).toBe(
+        "unmanaged-tail"
+      );
+      expect(store.frames()).toEqual(originalFrames);
+    } finally {
+      store?.close();
+      if (driver.db.open) driver.close();
+    }
+  }
+);
 
 it("只有类型明确声明网络值兼容时才升级旧编码，原检查点与未发事件值不变且原子组变化仍拒绝", async () => {
   const db = new Database(":memory:");

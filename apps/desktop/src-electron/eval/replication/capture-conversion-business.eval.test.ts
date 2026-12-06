@@ -11,12 +11,15 @@ import { readNodeDocument, type ContentNode } from "@tau/collaboration";
 import {
   canonicalJson,
   compileReplicationProfile,
+  decodeReplicaCheckpoint,
   replicaMetadataPolicies,
 } from "@tau/db-schema/replication";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaRows } from "@tau/database-replication/rows";
+import { readReplicaFramePage } from "@tau/database-replication/frame-pages";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
@@ -207,6 +210,13 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_BUSINESS === "1")(
       converted += result.converted;
       metadataBytes += result.metadataBytes;
       if (!receiver) {
+        const checkpoint = {
+          ...decodeReplicaCheckpoint(
+            db.prepare("SELECT checkpoint FROM replica_state").pluck().get() as Buffer,
+            profile
+          ),
+          rows: new ReplicaRows(db, profile).all("baseline"),
+        };
         for (const actor of ["body-receiver", "body-full-replay"]) {
           const driver = new ReplicaDriver({}, join(directory, `${actor}.db`));
           driver.db.exec(schema);
@@ -214,7 +224,7 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_BUSINESS === "1")(
             driver,
             { source: "library", epoch: configuration.epoch, actor },
             policies,
-            result.checkpoint,
+            checkpoint,
             undefined,
             desktopReplicaCodecs,
             {
@@ -227,10 +237,19 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_BUSINESS === "1")(
         [receiver, fullReplay] = stores;
       }
       if (!receiver || !fullReplay) throw new Error("body receivers absent");
-      for (const frame of [...result.frames].reverse()) {
-        await receiver.receive(frame);
-        await receiver.receive(frame);
-        await fullReplay.receive(frame);
+      let after: string | undefined;
+      for (;;) {
+        const page = await readReplicaFramePage(
+          async sql => db.prepare(sql).all() as Record<string, unknown>[],
+          after
+        );
+        for (const frame of [...page.frames].reverse()) {
+          await receiver.receive(frame);
+          await receiver.receive(frame);
+          await fullReplay.receive(frame);
+        }
+        if (!page.hasMore) break;
+        after = page.cursor;
       }
       receiver.reconcile();
       fullReplay.reconcile();

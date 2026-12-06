@@ -48,7 +48,7 @@ export function codecAdmissionChanges(
 
 /** 提交后登记读取依赖；纯校验只按输入与实际读取摘要复用，祖先改变仍重验引用者。 */
 export class CodecRowAdmissions {
-  readonly readTables: ReadonlySet<string>;
+  readonly readOwners: ReadonlyMap<string, ReadonlySet<string>>;
   private readonly checks = new Map<string, { address: ReplicaRowAddress; reads: Set<string> }>();
   private readonly dependents = new Map<string, Set<string>>();
   private initialized = false;
@@ -79,8 +79,11 @@ export class CodecRowAdmissions {
         return rules.length ? [[table.name, rules] as const] : [];
       })
     );
-    this.readTables = new Set(
-      [...this.validators.values()].flatMap(rules => rules.flatMap(rule => rule.reads))
+    this.readOwners = new Map(
+      [...this.validators].map(([owner, rules]) => [
+        owner,
+        new Set(rules.flatMap(rule => rule.reads)),
+      ])
     );
   }
   private read(address: ReplicaRowAddress) {

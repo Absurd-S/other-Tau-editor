@@ -152,6 +152,7 @@ export class WasmReplicaRuntime {
           throw new Error("WASM规划不能打开主机文件");
         return this.open(value instanceof Uint8Array ? value : undefined);
       },
+      scratch: () => this.open(),
       stamp: () => database.stamp(),
       readTables: () => {
         throw new Error("WASM规划不提供宿主查询依赖采集");
@@ -800,6 +801,11 @@ class WasmDatabase {
     if (!pointer) throw new Error("WASM语句已结束");
     this.check(this.capi.sqlite3_bind_double(pointer, index, value));
   }
+  parameterName(statement: PreparedStatement, index: number): string | null {
+    const pointer = statement.pointer;
+    if (!pointer) throw new Error("WASM语句已结束");
+    return this.capi.sqlite3_bind_parameter_name(pointer, index);
+  }
 }
 
 class WasmStatement {
@@ -866,8 +872,7 @@ class WasmStatement {
     const statement = this.database.handle.prepare(this.sql);
     try {
       const values = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
-      for (let index = 0; index < values.length; index++) {
-        const value: unknown = values[index];
+      const bind = (index: number, value: unknown) => {
         if (
           value !== null &&
           typeof value !== "string" &&
@@ -877,8 +882,19 @@ class WasmStatement {
         )
           throw new Error("WASM SQL绑定类型无效");
         // NativeScalar用bigint表达INTEGER，number即使无小数也必须保留REAL类型。
-        if (typeof value === "number") this.database.bindReal(statement, index + 1, value);
-        else statement.bind(index + 1, value as SqlValue);
+        if (typeof value === "number") this.database.bindReal(statement, index, value);
+        else statement.bind(index, value as SqlValue);
+      };
+      const named = values.length === 1 ? values[0] : undefined;
+      if (named !== null && typeof named === "object" && !(named instanceof Uint8Array)) {
+        for (let index = 1; index <= statement.parameterCount; index++) {
+          const name = this.database.parameterName(statement, index);
+          if (!name || !Object.hasOwn(named, name.slice(1)))
+            throw new Error("WASM SQL命名参数缺失");
+          bind(index, (named as Record<string, unknown>)[name.slice(1)]);
+        }
+      } else {
+        for (let index = 0; index < values.length; index++) bind(index + 1, values[index]);
       }
       return statement;
     } catch (error) {

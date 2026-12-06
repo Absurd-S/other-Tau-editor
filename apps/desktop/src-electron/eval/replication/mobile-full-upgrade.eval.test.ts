@@ -9,6 +9,8 @@ import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
 import { recoverMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import type { ReplicaRegistration } from "@tau/database-replication/registration";
 import { nativeResourcePort } from "./native-resource-port";
 
@@ -19,7 +21,7 @@ async function sha256(path: string) {
 }
 
 it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
-  "真实全库的旧格式与原发件经生产Worker文件升级保全，并先确认真实原生捕获",
+  "真实全库的既有发件经生产Worker文件升级保全，并先确认真实原生捕获",
   async () => {
     const source = resolve(process.env.TAU_MOBILE_FULL_UPGRADE_DB ?? "");
     const within = relative(resolve("../../output/replica-business"), source);
@@ -30,12 +32,17 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
     const file = join(root, "main.db");
     const originalHash = await sha256(source);
     const original = new Database(source, { readonly: true, fileMustExist: true });
+    const sourceCookie = Number(original.pragma("schema_version", { simple: true }));
     try {
       await original.backup(file);
     } finally {
       original.close();
     }
     const db = new Database(file);
+    db.pragma(`schema_version=${sourceCookie}`);
+    const existingBatches = Number(
+      db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()
+    );
     const state = db
       .prepare("SELECT source_id,epoch,actor_id,profile_hash FROM replica_state")
       .get() as {
@@ -68,6 +75,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       db.prepare("SELECT 1 FROM replica_capture_state").get()
     );
     if (!originalCaptureConfigured) {
+      if (existingBatches) throw new Error("original capture queue has no owner configuration");
       // 授权副本的旧发件来自此前验收，尚无移动捕获登记；本场景显式补足测试宿主配置。
       db.prepare("INSERT INTO replica_capture_state VALUES('main',?,?)").run(
         JSON.stringify(scope.configuration),
@@ -85,12 +93,14 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
     expect(old.outbox.length).toBeGreaterThan(0);
     const rows = Number(db.prepare("SELECT count(*) FROM replica_rows").pluck().get());
     expect(rows).toBeGreaterThan(600000);
+    const audit = auditMainReplicationCatalog(readReplicationCatalog(db));
+    expect(audit.issues).toEqual([]);
     const native = nativeResourcePort(root, join(root, "native.log"), {
       test: "database::capture::tests::native_capture_ports",
       environment: { TAU_NATIVE_CAPTURE_DB: file },
       marker: "TAU_NATIVE_CAPTURE_REPLY:",
     });
-    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    let browser: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
     let server: Awaited<ReturnType<typeof createServer>> | undefined;
     const commands: { command: string; part?: string; purpose?: string; bytes?: number }[] = [];
     const report: Record<string, unknown> = {
@@ -102,8 +112,9 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       baselineRows: rows,
       originalCaptureConfigured,
       originalOutbox: old.outbox.length,
+      originalNativeBatches: existingBatches,
       queueProvenance:
-        "previously constructed validation events; one actual native transaction added in this run",
+        "previous validation events and any retained capture batches preserved; one actual native transaction added in this run",
       platform: "production Chrome dedicated Worker/WASM and real Rust SQLite; not a phone process",
     };
     let processPeak = 0,
@@ -134,7 +145,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
         sql: "UPDATE contents SET update_time=update_time+1 WHERE id=(SELECT MIN(id) FROM contents)",
       });
       expect(Number(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get())).toBe(
-        1
+        existingBatches + 1
       );
       await db.backup(join(root, "before.db"));
       const site = join(root, "site");
@@ -200,14 +211,18 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       await server.listen();
       const address = server.httpServer?.address();
       if (!address || typeof address === "string") throw new Error("upgrade server absent");
-      browser = await chromium.launch({
+      browser = await chromium.launchPersistentContext(join(root, "browser-profile"), {
         headless: true,
         channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
       });
-      const page = await browser.newPage();
+      const page = browser.pages()[0] ?? (await browser.newPage());
       const errors: string[] = [];
       page.on("pageerror", error => errors.push(error.message));
       await page.goto(`http://127.0.0.1:${address.port}/validation/replication/index.html`);
+      report.browserStorage = {
+        context: "isolated persistent disk profile; default browser quota",
+        before: await page.evaluate(() => navigator.storage.estimate()),
+      };
       await page.waitForFunction(() => typeof window.runReplicationUpgrade === "function");
       const registration: ReplicaRegistration = {
         format: "tau-replica-registration",
@@ -227,6 +242,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       const started = performance.now();
       report.upgrade = await page.evaluate(input => window.runReplicationUpgrade(input), {
         registration,
+        policies: audit.policies,
         relayToken: "unused-upgrade-only",
         upgradeOnly: true as const,
       });
@@ -236,8 +252,8 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       expect(current.checkpoint).toEqual(old.checkpoint);
       for (const event of old.events) expect(current.events).toContainEqual(event);
       for (const event of old.outbox) expect(current.outbox).toContainEqual(event);
-      expect(current.events.length).toBe(old.events.length + 1);
-      expect(current.outbox.length).toBe(old.outbox.length + 1);
+      expect(current.events.length).toBe(old.events.length + existingBatches + 1);
+      expect(current.outbox.length).toBe(old.outbox.length + existingBatches + 1);
       expect(Number(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get())).toBe(
         0
       );
@@ -271,6 +287,11 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       report.peakAggregateRssBytes = aggregatePeak;
       report.memoryScope =
         "250ms sampled harness and descendants; aggregate RSS may double count shared pages";
+      if (browser && !browser.pages().every(page => page.isClosed()))
+        report.browserStorageAfter = await browser
+          .pages()[0]
+          ?.evaluate(() => navigator.storage.estimate())
+          .catch(() => undefined);
       await browser?.close();
       await server?.close();
       await native.close();

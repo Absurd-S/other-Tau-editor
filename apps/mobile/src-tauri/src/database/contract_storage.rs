@@ -170,7 +170,7 @@ fn upgrade_decks(conn: &Connection) -> Result<(), String> {
     for (date, raw) in rows {
         let items: Vec<Value> = serde_json::from_str(&raw).map_err(invalid)?;
         let mut entries = Vec::new();
-        for item in items {
+        for item in &items {
             let kind = item["ref"]["kind"].as_str().unwrap_or("");
             let id = item["ref"]["id"].as_i64().filter(|id| *id > 0);
             let reason = &item["reason"];
@@ -202,8 +202,8 @@ fn upgrade_decks(conn: &Connection) -> Result<(), String> {
             };
             entries.push(serde_json::json!({"ref":{"kind":kind,"id":id},"reason":stored_reason}));
         }
-        let encoded = serde_json::to_string(&entries).map_err(invalid)?;
-        if encoded != raw {
+        if entries != items {
+            let encoded = serde_json::to_string(&entries).map_err(invalid)?;
             conn.execute(
                 "UPDATE walk_daily_decks SET items=?1 WHERE date=?2",
                 params![encoded, date],
@@ -217,6 +217,28 @@ fn upgrade_decks(conn: &Connection) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compliant_walk_deck_preserves_original_json_bytes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE walk_daily_decks(date TEXT PRIMARY KEY,items TEXT)")
+            .unwrap();
+        // 全库升级曾只因对象键顺序不同而改写已合规牌堆。
+        let original =
+            r#"[ { "reason": {"type":"stale","days":3}, "ref": {"kind":"card","id":7} } ]"#;
+        conn.execute(
+            "INSERT INTO walk_daily_decks VALUES('2026-01-01',?1)",
+            [original],
+        )
+        .unwrap();
+        let before = conn.total_changes();
+        upgrade_decks(&conn).unwrap();
+        let current: String = conn
+            .query_row("SELECT items FROM walk_daily_decks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(current, original);
+        assert_eq!(conn.total_changes(), before);
+    }
 
     fn legacy() -> (Connection, Value) {
         let conn = Connection::open_in_memory().unwrap();

@@ -24,6 +24,7 @@ export interface ReplicaDriverRuntime {
   readonly database: Database.Database;
   command(name: string, input?: unknown): unknown;
   fork(input?: string | Uint8Array): ReplicaDriver;
+  scratch?(): ReplicaDriver;
   stamp(): string;
   readTables<T>(body: () => T): { value: T; tables: readonly string[] };
 }
@@ -40,6 +41,9 @@ export class ReplicaDriver {
   }
   fork(input?: string | Uint8Array): ReplicaDriver {
     return this.runtime.fork(input);
+  }
+  scratch(): ReplicaDriver {
+    return this.runtime.scratch?.() ?? this.fork();
   }
   private command(name: string, input?: unknown): unknown {
     return this.runtime.command(name, input);

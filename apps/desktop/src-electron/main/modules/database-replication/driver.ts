@@ -230,6 +230,7 @@ export class ReplicaDriver extends SharedReplicaDriver {
       command: (name, value) => nativeCommand(database, name, value),
       fork: value =>
         new ReplicaDriver(options, value instanceof Uint8Array ? Buffer.from(value) : value),
+      scratch: () => new ReplicaDriver(options, ""),
       stamp: () =>
         JSON.stringify(
           [

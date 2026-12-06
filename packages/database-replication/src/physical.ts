@@ -38,6 +38,7 @@ export interface IdentityBinding {
   readonly local: readonly SqlValue[];
 }
 export interface PhysicalLookup {
+  readonly existingOnly?: true;
   row(ref: RowReference): LogicalRow | undefined;
   binding(ref: RowReference): IdentityBinding | undefined;
 }
@@ -201,7 +202,7 @@ export class PhysicalRows {
     const sequences = reservations ?? new Map<string, bigint>();
     this.sequences = sequences;
     for (const table of profile.tables)
-      if (table.identity !== "natural" && integerAddress(table)) {
+      if (!lookup?.existingOnly && table.identity !== "natural" && integerAddress(table)) {
         const key = table.primaryKey[0];
         if (!key) throw new Error("复制整数主键缺失");
         const max = integerWatermark(
@@ -258,6 +259,7 @@ export class PhysicalRows {
       const reserve = (ref: RowReference) => {
         const table = replicationTable(profile, ref.table);
         if (table.identity !== "natural" && !this.knownBinding(ref)) {
+          if (this.lookup?.existingOnly) throw new Error("复制核验的本机身份缺失，原资料保留");
           if (!integerAddress(table)) {
             this.add({ ref, local: [{ kind: "text", value: randomUUID() }] });
             return;

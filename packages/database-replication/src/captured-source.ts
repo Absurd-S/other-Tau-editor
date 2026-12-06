@@ -8,7 +8,6 @@ import {
   REPLICA_METADATA,
   type ReplicaCodecs,
   type TablePolicy,
-  type ReplicaCheckpoint,
 } from "@tau/db-schema/replication";
 import type { ReplicaDriver } from "./driver";
 import { readReplicationCatalog } from "./catalog";
@@ -76,8 +75,6 @@ export type CapturedSourceResult =
       readonly converted: number;
       readonly pending: boolean;
       readonly metadataBytes: number;
-      readonly checkpoint: ReplicaCheckpoint;
-      readonly frames: readonly Uint8Array[];
       readonly eventCount: number;
       readonly continuation?: CapturedSourceCommit;
     };
@@ -451,9 +448,9 @@ export class CapturedSourcePlanner {
       this.check();
       if (bytes.length > 64 * 1024 * 1024)
         throw new Error("捕获转换元数据超过提交预算，原批次保留");
-      const checkpoint = store.checkpoint(),
-        frames = store.frames(),
-        eventCount = Number(driver.db.prepare("SELECT count(*) FROM replica_events").pluck().get());
+      const eventCount = Number(
+        driver.db.prepare("SELECT count(*) FROM replica_events").pluck().get()
+      );
       committing = true;
       const committed = await this.access.commit({ expected: observed.stamp, bytes, receipts });
       this.check();
@@ -489,11 +486,12 @@ export class CapturedSourcePlanner {
               sequences: proof.sequences,
             }
           : undefined;
-      // 元数据增长也受映像预算约束，超过时下一轮重新核验原生边界。
+      // 内存映像超过预算后重新核验边界；文件观察继续沿既有尾段证明接纳。
       if (
+        driver.db.memory &&
         Number(driver.db.pragma("page_count", { simple: true })) *
           Number(driver.db.pragma("page_size", { simple: true })) >
-        256 * 1024 * 1024
+          256 * 1024 * 1024
       )
         this.discard();
       return {
@@ -501,8 +499,6 @@ export class CapturedSourcePlanner {
         converted: receipts.length,
         pending,
         metadataBytes: bytes.length,
-        checkpoint,
-        frames,
         eventCount,
         continuation,
       };
