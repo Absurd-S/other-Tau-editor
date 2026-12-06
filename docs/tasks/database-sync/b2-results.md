@@ -3578,4 +3578,10 @@ task-calendar-combined/ee6398c9的独立只读SQLite对账未导入产品模型�
 
 修正后的生产回归通过，120.31秒；161笔原生本机依赖已全部确认并保留最终值，原三端HTTP、取消／故障、两次真实进程退出、原连接并发、完整重放及冷重开断言继续通过。日志stage3-capture-startup-limit-red.log与stage3-capture-startup-limit-green.log保留正确失败及通过对照，两端类型与移动前端生产构建通过。该结果锁定共同prepare行为，真实全库启动仍须沿3a9eb8ea剩余244笔队列复验，不能把小库结果当作全库成功。
 
+## 阶段3真实大库的空投影刷新
+
+2a8cd2e9轮沿3a9eb8ea的瘦身副本、244笔原队列及1285个提供方对象继续，启动整理已持续前进并越过原固定限额；该轮仍在完整资源传输中，尚未通过验收。固定C99代码中，每轮日历刷新虽然2130条日程及2130条来源关系原值均未变，却仍产生69字节的版本提交，单次原生安装约15秒。共用回执判断把临时replica_install_context开关的两次写入计为持久变化，刷新返回声明表名后又推进replica_state.revision。
+
+共用投影现在扣除安装开关本身的直接写入，只在独立刷新确有数据变化时返回失效回执；触发器效果、事实防越权、遗漏回执拒绝及原业务事务已有投影的通知保留。新增事故回归先复现版本2到4的错误推进，再在Node及真实SQLite WASM下验证空刷新保持版本、事件、事实与通知不变。projection文件11项、相邻规划／日历26项及两端类型检查通过，证据stage3-noop-projection-red.log、stage3-noop-projection-node-wasm.log、stage3-noop-projection-related.log。当前全库运行使用修复前固定构建，不能据此宣称修复后的规模成本已验证；下一轮须从保全材料续接。
+
 附加的立即关闭夹具曾在OPFS removeEntry返回NoModificationAllowedError，失败构建0ad1ea71与61c8e47f保留。本次队列回归沿同一prepare入口的reconcile验证持续整理，不将它算作立即关闭场景通过；该场景另留生命周期验收缺口，不吞错、重置资料或扩建恢复系统。真实副本后继网络、完整接收端、实际手机及其余业务组合仍是主线。

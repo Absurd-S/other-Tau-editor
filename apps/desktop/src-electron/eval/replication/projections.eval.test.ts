@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -5,6 +6,8 @@ import { tmpdir } from "node:os";
 import { canonicalJson, type ReplicaCheckpoint } from "@tau/db-schema/replication";
 import { peer, policies } from "./fixture";
 import type { ReplicaStore } from "@tau/database-replication/store";
+import { withReplicaInstallScope } from "@tau/database-replication/install-scope";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 
 const stores: ReplicaStore[] = [],
   directories: string[] = [];
@@ -306,6 +309,54 @@ it("本机读取上下文改变时显式刷新派生值，不改事实版本也�
   expect(store.driver.stamp()).toBe(before);
   expect(notices).toHaveLength(1);
 });
+
+it.each(["Node", "WASM"])(
+  "%s 派生刷新只重申既有读取行时不推进版本或发送提交通知",
+  async backend => {
+    const store = await peer(undefined, ":memory:", "actor", {
+      driver: backend === "WASM" ? (await WasmReplicaRuntime.create()).open() : undefined,
+      initialize: db =>
+        db.exec("CREATE TABLE presentation(id INTEGER PRIMARY KEY,title TEXT NOT NULL)"),
+      policies: { ...policies, presentation: { scope: "projection" } },
+      storeOptions: {
+        projector: db => ({
+          tables: ["presentation"],
+          apply: () => {
+            withReplicaInstallScope(
+              db,
+              () => {
+                db.prepare(
+                  "INSERT INTO presentation SELECT id,title FROM notes WHERE true ON CONFLICT(id) DO UPDATE SET title=excluded.title WHERE presentation.title IS NOT excluded.title"
+                ).run();
+              },
+              { required: true }
+            );
+            return ["presentation"];
+          },
+        }),
+      },
+    });
+    stores.push(store);
+    store.write(db => db.exec("INSERT INTO notes(title,body)VALUES('task','body')"));
+    const facts = canonicalJson(store.logicalRows()),
+      frames = store.frames();
+    const revision = store.driver.db.prepare("SELECT revision FROM replica_state").pluck().get();
+    const notices: unknown[] = [];
+    store.onCommitted(change => notices.push(change));
+    // 真实大库每轮均重申日历读取回执，曾把纯安装作用域切换误算成持久变更。
+    store.refreshProjections();
+    store.refreshProjections();
+    expect(store.driver.db.prepare("SELECT revision FROM replica_state").pluck().get()).toBe(
+      revision
+    );
+    expect(notices).toEqual([]);
+    expect(canonicalJson(store.logicalRows())).toBe(facts);
+    expect(store.frames()).toEqual(frames);
+    expect(store.driver.db.prepare("SELECT title FROM presentation").pluck().all()).toEqual([
+      "task",
+    ]);
+  }
+);
 
 it("事实表或没有主键的本机表不能冒充投影端口，遗漏回执使原业务回滚", async () => {
   await expect(

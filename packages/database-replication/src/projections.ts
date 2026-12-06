@@ -9,6 +9,7 @@ import {
 } from "@tau/db-schema/replication";
 import type { CapturedRow, ReplicaDriver } from "./driver";
 import { quoteIdentifier } from "./catalog";
+import { replicaDataChanges } from "./install-scope";
 
 export interface ReplicaProjector {
   readonly tables: readonly string[];
@@ -138,15 +139,16 @@ export class ReplicaProjections {
     if (!this.driver.db.inTransaction) throw new Error("复制派生更新必须在原事务内执行");
     let tables: readonly string[] = [];
     let missingReceipt = false;
+    let changed = false;
     const schema = this.driver.db.pragma("schema_version", { simple: true });
-    const changes = this.driver.db.prepare("SELECT total_changes()").pluck().get();
+    const changes = replicaDataChanges(this.driver.db);
     const apply = () => {
       const result = this.#projector?.apply(this.#pending ? undefined : changedFacts);
       if (!Array.isArray(result) || result.some(table => !this.tables.includes(table)))
         throw new Error("复制派生更新未返回声明内的变更表");
       if (this.driver.db.pragma("schema_version", { simple: true }) !== schema)
         throw new Error("复制派生更新不能改变结构");
-      const changed = this.driver.db.prepare("SELECT total_changes()").pluck().get() !== changes;
+      changed = replicaDataChanges(this.driver.db) !== changes;
       missingReceipt = changed && !result.length;
       // 原业务可能已经写好投影，仍须保留其读取失效回执。
       tables = [...new Set(result)].sort();
@@ -168,6 +170,6 @@ export class ReplicaProjections {
       }
     }
     if (missingReceipt) throw new Error("复制派生更新遗漏变更表回执");
-    return tables;
+    return before === undefined && !changed ? [] : tables;
   }
 }
