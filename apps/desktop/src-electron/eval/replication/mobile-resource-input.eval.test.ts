@@ -6,8 +6,9 @@ vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 import Database from "better-sqlite3";
 import * as Y from "yjs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 import {
   readFileSync,
   writeFileSync,
@@ -16,6 +17,7 @@ import {
   readdirSync,
   rmSync,
   existsSync,
+  copyFileSync,
 } from "node:fs";
 import { parseSessionFile, projectSessionMessages } from "@tau/ai/session";
 import { createHash, randomUUID } from "node:crypto";
@@ -1616,6 +1618,9 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_INPUT_PRESSURE === "1")(
         states: { hash: string; content: ContentNode[] }[];
       }[] = [],
       resources: { reference: string; hash: string }[] = [];
+    const originalResources = JSON.parse(
+      readFileSync(join(prior.path, "original-resources.json"), "utf8")
+    ) as { reference: string; file: string; hash: string }[];
     let writes = 0,
       rollbacks = 0,
       acks = 0,
@@ -1626,6 +1631,28 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_INPUT_PRESSURE === "1")(
         id,
       });
     try {
+      for (const resource of originalResources) {
+        const within = relative(resolve(prior.path), resolve(resource.file));
+        if (isAbsolute(within) || within.startsWith(".."))
+          throw new Error("原历史资源越出一致性副本");
+        expect(hash(readFileSync(resource.file))).toBe(resource.hash);
+        const id = resourceReferenceId(resource.reference);
+        if (!id) throw new Error("原历史资源身份无效");
+        const folder = join(directory, "resources", "source-originals", id);
+        mkdirSync(folder, { recursive: true });
+        const file = join(folder, basename(resource.file));
+        copyFileSync(resource.file, file);
+        const imported = await port.request<{ reference: string }>({
+          action: "import",
+          reference: file,
+        });
+        expect(imported.reference).toBe(resource.reference);
+        const stored = await port.request<string>({
+          action: "resolve",
+          reference: imported.reference,
+        });
+        expect(hash(readFileSync(stored))).toBe(resource.hash);
+      }
       for (let index = 0; index < 6; index++) {
         const sourceId = ids[index % ids.length];
         if (sourceId === undefined) throw new Error("actual source body absent");
@@ -1825,14 +1852,33 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_INPUT_PRESSURE === "1")(
           db.prepare("SELECT count(*) FROM content_history_versions").pluck().get()
         ),
         resources: resources.length,
+        originalResourceFilesImportedAndVerified: originalResources.length,
         samePathOriginalsKept: true,
         nativeBusinessWrites: true,
         eachVersionReplayed: true,
+        independentRawInputAudit: false,
         sourceUnchanged: true,
         samples,
         resourceRecords: resources,
         fullObjectiveComplete: false,
       };
+      writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));
+      const verified = spawnSync(
+        process.execPath,
+        [
+          resolve("src-electron/eval/replication/full-receiver-audit/run.mjs"),
+          "--native-resources",
+          directory,
+        ],
+        { cwd: resolve("../.."), encoding: "utf8", timeout: 120000 }
+      );
+      writeFileSync(
+        join(directory, "independent-audit.log"),
+        (verified.stdout ?? "") + (verified.stderr ?? "")
+      );
+      expect(verified.error).toBeUndefined();
+      expect(verified.status).toBe(0);
+      report.independentRawInputAudit = true;
       writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));
       writeFileSync(
         resolve("../../output/replica-business/mobile-resource-input-latest.json"),

@@ -14,6 +14,7 @@ import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import { calendarRecordProjection } from "@tau/database-replication/main/calendar-record-projection";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
@@ -210,6 +211,7 @@ it.runIf(process.env.TAU_MOBILE_BUSINESS_BROWSER === "1")(
         codecs,
         storeOptions
       );
+      if (fullProfile) baseline.write(db => rememberMainReplicaProfile(db, baseline.profile));
       const checkpoint = baseline.checkpoint();
       baseline.close();
       await db.backup(join(directory, "baseline.db"));

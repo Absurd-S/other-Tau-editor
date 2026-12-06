@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -12,12 +13,13 @@ const { build } = require("esbuild");
 const physicalOnly = process.argv[2] === "--physical";
 const negativeControls = process.argv[2] === "--negative-controls";
 const historyOnly = process.argv[2] === "--history";
+const nativeMode = ["--native-history", "--native-resources"].includes(process.argv[2]);
 const partial = physicalOnly || negativeControls || historyOnly;
-const args = process.argv.slice(partial ? 3 : 2).map(file => resolve(file));
+const args = process.argv.slice(partial || nativeMode ? 3 : 2).map(file => resolve(file));
 assert.equal(
   args.length,
   partial ? 3 : 1,
-  "Expected receiver root, or --physical/--history/--negative-controls source target output"
+  "Expected receiver root; --physical/--history/--negative-controls source target output; --native-history/--native-resources output"
 );
 const output = join(
   physicalOnly ? dirname(args[2]) : partial ? args[2] : args[0],
@@ -34,17 +36,72 @@ await build({
   format: "cjs",
   logLevel: "error",
 });
-const { auditDeclarations } = createRequire(import.meta.url)(support);
+const { auditDeclarations, compileReplicationProfile, decodeReplicaProfileMaterial } =
+  createRequire(import.meta.url)(support);
+const materials = { ...auditDeclarations, profiles: {} };
+const source =
+  physicalOnly || negativeControls
+    ? args[0]
+    : !partial && !nativeMode
+      ? JSON.parse(readFileSync(join(args[0], "summary.json"), "utf8")).source
+      : undefined;
+if (source) {
+  const Database = createRequire(join(repository, "apps/desktop/package.json"))("better-sqlite3");
+  const db = new Database(source, { readonly: true, fileMustExist: true });
+  try {
+    db.pragma("query_only=ON");
+    const { profile_hash: hash } = db.prepare("SELECT profile_hash FROM replica_state").get();
+    if (!db.prepare("SELECT 1 FROM schema_meta WHERE key=?").get(`replica:profile:${hash}`)) {
+      const definition = db
+        .prepare("SELECT value FROM schema_meta WHERE key=?")
+        .pluck()
+        .get(`replica:definition:${hash}`);
+      const compiled = db
+        .prepare("SELECT value FROM schema_meta WHERE key=?")
+        .pluck()
+        .get(`replica:compiled:${hash}`);
+      if (definition !== undefined) {
+        assert.equal(typeof definition, "string");
+        assert(Buffer.byteLength(definition) <= 64 * 1024 * 1024);
+        const input = JSON.parse(definition);
+        assert.equal(input.version, 1);
+        assert.deepEqual(Object.keys(input).sort(), ["catalog", "policies", "version"]);
+        const profile = await compileReplicationProfile(
+          input.catalog,
+          input.policies,
+          async bytes => createHash("sha256").update(bytes).digest("hex")
+        );
+        assert.equal(
+          profile.hash,
+          hash,
+          "Stored profile definition differs from the active fingerprint"
+        );
+        materials.profiles[hash] = profile;
+      } else {
+        assert.equal(
+          typeof compiled,
+          "string",
+          "Independent audit requires the stored profile witness"
+        );
+        materials.profiles[hash] = decodeReplicaProfileMaterial(Buffer.from(compiled), hash);
+      }
+    }
+  } finally {
+    db.close();
+  }
+}
 const declarations = join(output, "declarations.json");
-writeFileSync(declarations, JSON.stringify(auditDeclarations, null, 2) + "\n");
-const command = historyOnly
-  ? [join(directory, "history.cjs"), ...args, support]
-  : physicalOnly
-    ? [join(directory, "physical.py"), ...args, declarations]
-    : negativeControls
-      ? [join(directory, "negative_controls.py"), ...args, declarations]
-      : [join(directory, "audit.py"), args[0], declarations, support];
-const result = spawnSync(historyOnly ? process.execPath : "python3", command, {
+writeFileSync(declarations, JSON.stringify(materials, null, 2) + "\n");
+const command = nativeMode
+  ? [join(directory, "native-input.cjs"), process.argv[2], ...args, support]
+  : historyOnly
+    ? [join(directory, "history.cjs"), ...args, support]
+    : physicalOnly
+      ? [join(directory, "physical.py"), ...args, declarations]
+      : negativeControls
+        ? [join(directory, "negative_controls.py"), ...args, declarations]
+        : [join(directory, "audit.py"), args[0], declarations, support];
+const result = spawnSync(historyOnly || nativeMode ? process.execPath : "python3", command, {
   cwd: repository,
   env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
   stdio: "inherit",

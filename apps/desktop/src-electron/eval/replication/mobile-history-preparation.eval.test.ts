@@ -4,8 +4,8 @@ vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 import Database from "better-sqlite3";
 import * as Y from "yjs";
-import { join, resolve } from "node:path";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -51,11 +51,33 @@ it.runIf(process.env.TAU_MOBILE_HISTORY_PRESSURE === "1")(
     db.prepare(
       "INSERT INTO schema_meta(key,value,updated_at)VALUES('local_generation','mobile-pressure-generation',1)"
     ).run();
-    for (const row of source.prepare("SELECT * FROM resource_blobs").all() as {
+    const originalResources: { reference: string; file: string; hash: string }[] = [];
+    for (const row of source
+      .prepare(
+        "SELECT b.id,b.manifest,f.file_path FROM resource_blobs b LEFT JOIN resource_local_files f ON f.blob_id=b.id"
+      )
+      .all() as {
       id: string;
       manifest: string;
-    }[])
+      file_path: string | null;
+    }[]) {
       db.prepare("INSERT INTO resource_blobs VALUES(?,?)").run(row.id, row.manifest);
+      const manifest = JSON.parse(row.manifest) as { name: string };
+      if (
+        !/^[a-f0-9]{64}$/.test(row.id) ||
+        basename(manifest.name) !== manifest.name ||
+        !row.file_path
+      )
+        throw new Error("原历史资源需要可归属的原件");
+      const directory = join(path, "source-resources", row.id);
+      mkdirSync(directory, { recursive: true });
+      const file = join(directory, manifest.name),
+        digest = hash(readFileSync(row.file_path));
+      copyFileSync(row.file_path, file);
+      expect(hash(readFileSync(file))).toBe(digest);
+      originalResources.push({ reference: `tau-resource:${row.id}`, file, hash: digest });
+    }
+    writeFileSync(join(path, "original-resources.json"), JSON.stringify(originalResources));
     const docs: {
       contentId: number;
       createdAt: number;
@@ -175,9 +197,21 @@ it.runIf(process.env.TAU_MOBILE_HISTORY_PRESSURE === "1")(
     );
     const run = spawnSync(
       process.execPath,
-      [resolve("../../output/run-mobile-history-native.mjs"), path],
+      [
+        resolve("../mobile/scripts/run-native-validation.mjs"),
+        "test",
+        "--manifest-path",
+        "apps/mobile/src-tauri/Cargo.toml",
+        "--lib",
+        "history_preparation::tests::real_yjs_history_preparation_pressure_without_webview",
+        "--",
+        "--include-ignored",
+        "--nocapture",
+        "--test-threads=1",
+      ],
       {
         cwd: resolve("../.."),
+        env: { ...process.env, TAU_MOBILE_HISTORY_FIXTURE: path },
         encoding: "utf8",
         windowsHide: true,
         timeout: 300000,
@@ -234,8 +268,27 @@ it.runIf(process.env.TAU_MOBILE_HISTORY_PRESSURE === "1")(
         independentDesktopReplay: true,
         inventoryPreparedByDesktopVerifier: true,
         mobileResourceInventoryPending: true,
+        independentRawInputAudit: false,
+        sourceResourceFilesPreserved: originalResources.length,
         ...native,
       };
+    writeFileSync(join(path, "summary.json"), JSON.stringify(report, null, 2));
+    const verified = spawnSync(
+      process.execPath,
+      [
+        resolve("src-electron/eval/replication/full-receiver-audit/run.mjs"),
+        "--native-history",
+        path,
+      ],
+      { cwd: resolve("../.."), encoding: "utf8", timeout: 120000 }
+    );
+    writeFileSync(
+      join(path, "independent-audit.log"),
+      (verified.stdout ?? "") + (verified.stderr ?? "")
+    );
+    expect(verified.error).toBeUndefined();
+    expect(verified.status).toBe(0);
+    report.independentRawInputAudit = true;
     writeFileSync(join(path, "summary.json"), JSON.stringify(report, null, 2));
     writeFileSync(
       resolve("../../output/replica-business/mobile-history-preparation-latest.json"),

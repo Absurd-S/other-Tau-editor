@@ -12,6 +12,7 @@ import schema from "@tau/db-schema/schema/main.sql?raw";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import {
   mainReplicaCaptureTables,
   mainReplicaStoreOptions,
@@ -87,6 +88,7 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
       desktopReplicaCodecs,
       storeOptions
     );
+    if (fullProfile) baseline.write(db => rememberMainReplicaProfile(db, baseline.profile));
     const checkpoint = baseline.checkpoint(),
       configuration = {
         sourceId: "library",

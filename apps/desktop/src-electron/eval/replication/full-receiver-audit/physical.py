@@ -82,7 +82,10 @@ def inspect(source, target, declarations_path):
         d.execute('PRAGMA query_only=ON')
         d.execute('BEGIN')
     h = dbs[0].execute('SELECT profile_hash FROM replica_state').fetchone()[0]
-    profile = json.loads(dbs[0].execute('SELECT value FROM schema_meta WHERE key=?', ('replica:profile:' + h,)).fetchone()[0])
+    material = dbs[0].execute('SELECT value FROM schema_meta WHERE key=?', ('replica:profile:' + h,)).fetchone()
+    declarations = json.loads(Path(declarations_path).read_text())
+    profile = json.loads(material[0]) if material else declarations.get('profiles', {}).get(h)
+    assert profile and profile['hash'] == h, 'missing-or-mismatched-profile-witness'
     tables = {t['name']: t for t in profile['tables']}
     maps = []
     reverse = []
@@ -132,7 +135,6 @@ def inspect(source, target, declarations_path):
 
     def canonical(v):
         return json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-    declarations = json.loads(Path(declarations_path).read_text())
     contracts = declarations['codecs']
 
     def json_reference(side, definition, value, parent):

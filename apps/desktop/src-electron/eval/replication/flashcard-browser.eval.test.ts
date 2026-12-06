@@ -13,6 +13,7 @@ import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
@@ -120,6 +121,7 @@ it.runIf(process.env.TAU_FLASHCARD_BROWSER === "1")(
       desktopReplicaCodecs,
       storeOptions
     );
+    if (fullProfile) baseline.write(db => rememberMainReplicaProfile(db, baseline.profile));
     const checkpoint = baseline.checkpoint(),
       configuration = {
         sourceId: "library",

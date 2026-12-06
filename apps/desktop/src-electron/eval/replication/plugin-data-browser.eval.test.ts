@@ -21,6 +21,7 @@ import {
   type TablePolicy,
 } from "@tau/db-schema/replication";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import {
@@ -224,6 +225,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
         desktopReplicaCodecs,
         storeOptions
       );
+      if (fullProfile) baseline.write(db => rememberMainReplicaProfile(db, baseline.profile));
       const checkpoint = baseline.checkpoint();
       baseline.close();
       await db.backup(join(directory, "baseline.db"));
