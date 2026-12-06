@@ -3437,3 +3437,13 @@ Rust增加通用open／read／release三个受限命令，bootstrap／capture／
 保留原映像调用方的定向检查发现旧捕获压力夹具只接受local_key字符串；其绑定对账改经通用无损键解码，继续比较实际物理绑定和完整事件语义，不修改持久原件、队列或原断言范围。相关两端类型、前端生产构建、共享引擎类型、移动后台／通知7项行为及边界／文档按本批改动验证。首次引导的大changeset分片安装、升级文件路径与真实全库移动压力仍为下一项。
 
 开启原捕获保留／尾段压力复验通过：170次真实原生写入均转换，4次过期CAS、4次故障、2次崩溃、3次重开，逐历史事件／新业务保全／并发字段及HTTP与完整重放对账保持；18.09秒，报告output/replica-business/capture-tail/91258a4c-cded-447e-ba50-65bd8d1dd10e/summary.json。其原key字符串断言已按真实紧凑存储修正，没有删除原事件或引用断言。
+
+## 阶段3检查点后的master整合与Notebook PDF稳定引用
+
+在1baad1907检查点上固定合入本地master026544ba41781b4860b2d2bc06b8c43b460a7b44的三项提交：洞见行动、Notebook原件PDF阅读和白板正交箭头拐点。origin/master b0e7b49ee已包含在该固定本地master内。PDF文件读取保留连接作用域、Notebook备用路径及历史缺原件拒绝下载的规则；新增缩略图调用补齐来源见证。白板waypoints沿既有共同协同字段声明传播，洞见事务继续使用受管连接。没有新增按插件ID分支、归档表或旧材料恢复器。
+
+Notebook实际生产者新增source_meta_info.pdfId；补相邻JSON稳定引用声明，防止两端本机编号同号而关联错原件。声明语义变化以schema50记录显式规则路径，SQL表／索引数仍为155／164。共同旧规则升级仅允许在既有JSON引用列表末尾增加不重叠的可选路径；逐旧检查点／事件按新规则解码，缺失／空路径保留，无法证明归属的旧裸编号明确拒绝，不按本机编号猜测。原事件和未确认队列不改写。此为现有v1升级接线，不提供旧客户端读取新规则的v2能力，阶段4—5仍未开始。
+
+Notebook两端同号PDF创建、跨端关联及普通更新改绑，经实际表入口／HTTP／独立SQL连接目标核验和完整逻辑状态对账通过；JSON路径升级同时验证旧基线、未确认事件原字节及拒绝旧裸编号。共享升级契约19项、资源现有行为及新增Notebook契约5项通过／2项压力环境门控未运行。旧升级夹具对紧凑WITHOUT ROWID身份／行表的排序已改为实际主键，仍逐行比较全部原始值；标注迟到回执夹具对齐已存在的失效连接拒写规则，保留原编辑器／输入／选区及后继缓存隔离断言。
+
+两端类型、共享引擎类型、两端前端生产构建、schema build／check／prepare和AI Schema对账4项通过；新功能相关桌面行为43项、白板125项、官网5项通过；Rust现有迁移51项通过／2项真实资料门控未运行。日志output/replica-business/master-026544-{schema,replication,behavior,locale,whiteboard,desktop-types,mobile-types,desktop-build,mobile-build,native-migrations,website,schema-docs}.log。原生生成的无关通知权限文件恢复，原用户资料／output不入Git。下一项仍为阶段3移动首次引导大changeset分段安装与升级文件路径，再以586MB真实副本验普通全库／冷重开／整进程峰值；pending0、总门禁false保持。

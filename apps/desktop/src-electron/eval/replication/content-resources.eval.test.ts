@@ -839,6 +839,69 @@ it("普通闪卡写入口保全题面附件和自定义参考正文，失败回�
   expect(readFileSync(file)).toEqual(bytes);
 });
 
+it("Notebook 关联的 PDF 在两端同号创建后按稳定引用指向原件，普通改绑继续同步", async () => {
+  const path = resolve("../../output/replica-business/notebook-pdf-reference", randomUUID());
+  mkdirSync(path, { recursive: true });
+  const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
+  cleanup.push(() => relay.close());
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token),
+    extra = {
+      vibe_learning_resources: learningDeclarations.vibe_learning_resources.policy,
+      vibe_learning_project: vibeLearningProjectReplicationPolicy,
+    },
+    left = await peer(path, "left", provider, undefined, false, undefined, extra),
+    right = await peer(path, "right", provider, left.store.checkpoint(), false, undefined, extra);
+  for (const [endpoint, title] of [
+    [left, "original"],
+    [right, "independent"],
+  ] as const)
+    endpoint.db
+      .prepare(
+        "INSERT INTO pdfs(id,create_time,update_time,is_local,remote_url,title)VALUES(500,1,2,0,?,?)"
+      )
+      .run(`https://example.test/${title}.pdf`, title);
+  const project = VibeLearningProjectTable.create(left.db, { title: "PDF notebook" });
+  await VibeLearningResourceTable.getListenEvents()["vl-create-resource"](left.db, {
+    projectId: project.id,
+    name: "PDF source",
+    originalPath: "https://example.test/original.pdf",
+    resourceType: "pdf",
+    sourceType: "remote",
+    sourceMetaInfo: JSON.stringify({ pdfId: 500, linkedFrom: "library" }),
+  });
+  await left.sync.start();
+  await right.sync.start();
+  await left.sync.flush();
+  await right.sync.flush();
+  await left.sync.flush();
+  const linked = (endpoint: typeof left) =>
+    endpoint.db
+      .prepare(
+        "SELECT p.title FROM vibe_learning_resources r JOIN pdfs p ON p.id=json_extract(r.source_meta_info,'$.pdfId') WHERE r.name='PDF source'"
+      )
+      .pluck()
+      .get();
+  expect([linked(left), linked(right)]).toEqual(["original", "original"]);
+  const received = VibeLearningResourceTable.getAllResources(right.db).find(
+    row => row.name === "PDF source"
+  );
+  if (!received?.sourceMetaInfo) throw new Error("Notebook PDF 引用未收到");
+  expect(JSON.parse(received.sourceMetaInfo).pdfId).not.toBe(500);
+  const replacement = right.db
+    .prepare("SELECT id FROM pdfs WHERE title='independent'")
+    .pluck()
+    .get();
+  await VibeLearningResourceTable.getListenEvents()["vl-update-resource"](right.db, {
+    id: received.id,
+    sourceMetaInfo: JSON.stringify({ pdfId: replacement, linkedFrom: "library" }),
+  });
+  await right.sync.flush();
+  await left.sync.flush();
+  await right.sync.flush();
+  expect([linked(left), linked(right)]).toEqual(["independent", "independent"]);
+  expect(canonicalJson(left.store.logicalRows())).toBe(canonicalJson(right.store.logicalRows()));
+});
+
 it("学习普通写入口原子保全原件、转换文件和题面，来源重映射后释放持有且五种答案原样往返", async () => {
   const path = resolve("../../output/replica-business/learning-resources", randomUUID());
   mkdirSync(path, { recursive: true });

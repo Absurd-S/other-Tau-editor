@@ -65,7 +65,25 @@ function compatibleField(
     reference => !addedTables.has(reference.targetTable)
   );
   if (canonicalJson(beforeCodecs ?? []) !== canonicalJson(oldCodecs)) return false;
-  if ((beforeJson?.length ?? 0) !== (afterJson?.length ?? 0)) return false;
+  const appended = (afterJson ?? []).slice(beforeJson?.length ?? 0);
+  if (
+    (beforeJson?.length ?? 0) > (afterJson?.length ?? 0) ||
+    appended.some(reference => reference.required !== false)
+  )
+    return false;
+  // 新路径只能接纳原本为空的值；rows/event 的新规则解码会拒绝未证明归属的旧裸编号。
+  if (
+    appended.some((reference, index) =>
+      (afterJson ?? [])
+        .slice(0, (beforeJson?.length ?? 0) + index)
+        .some(other =>
+          reference.path
+            .slice(0, Math.min(reference.path.length, other.path.length))
+            .every((part, at) => part === "*" || other.path[at] === "*" || part === other.path[at])
+        )
+    )
+  )
+    return false;
   return (beforeJson ?? []).every((reference, index) => {
     const next = afterJson?.[index];
     if (!next) return false;

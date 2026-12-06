@@ -168,6 +168,77 @@ it("弱引用增加未知来源保留规则时原队列无损升级，改绑已�
   }
 });
 
+it("JSON 增加可选引用路径时保全旧队列，旧裸编号不能被猜成本机目标", async () => {
+  for (const unsafe of [false, true]) {
+    const driver = new ReplicaDriver({});
+    driver.db.exec(
+      "CREATE TABLE owners(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT);CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,payload TEXT);INSERT INTO owners VALUES(42,'owner');INSERT INTO records VALUES(1,'{\"owner\":42}')"
+    );
+    if (unsafe) driver.db.exec('UPDATE records SET payload=\'{"owner":42,"attachment":42}\'');
+    const reference = { path: ["owner"], targetTable: "owners", required: false };
+    const before = { records: { jsonReferences: { payload: [reference] } } },
+      after = {
+        records: {
+          jsonReferences: {
+            payload: [reference, { ...reference, path: ["attachment"] }],
+          },
+        },
+      },
+      configuration = { source: "json-path-upgrade", epoch: "epoch", actor: "a" };
+    let store = await ReplicaStore.open(driver, configuration, before);
+    try {
+      store.write(db =>
+        db
+          .prepare("UPDATE records SET payload=?")
+          .run(JSON.stringify({ owner: 42, label: "kept", ...(unsafe ? { attachment: 42 } : {}) }))
+      );
+      const previous = store.profile,
+        checkpoint = store.checkpoint(),
+        original = {
+          events: driver.db.prepare("SELECT * FROM replica_events ORDER BY id").all(),
+          outbox: driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all(),
+          rows: driver.db.prepare("SELECT * FROM records").all(),
+        },
+        next = await compileReplicationProfile(readReplicationCatalog(driver.db), after, digest),
+        upgrade = prepareReplicaProfileUpgrade(driver, previous, next);
+      const convert = () => upgrade.checkpoint(encodeReplicaCheckpoint(checkpoint));
+      if (unsafe) {
+        expect(convert).toThrow("复制对象无效");
+        for (const bytes of store.frames())
+          expect(() => upgrade.event(bytes, store.limits)).toThrow("复制对象无效");
+      } else {
+        expect(convert().rows).toEqual(checkpoint.rows);
+        for (const bytes of store.frames())
+          expect(upgrade.event(bytes, store.limits).mutations).toEqual(
+            decodeReplicaEvent(bytes, previous, store.limits).mutations
+          );
+        store.close({ keepDatabase: true });
+        store = await ReplicaStore.open(
+          driver,
+          configuration,
+          after,
+          undefined,
+          undefined,
+          undefined,
+          {
+            initialization: "resume",
+            previousProfiles: [previous],
+          }
+        );
+      }
+      expect(driver.db.prepare("SELECT * FROM records").all()).toEqual(original.rows);
+      expect(driver.db.prepare("SELECT * FROM replica_events ORDER BY id").all()).toEqual(
+        original.events
+      );
+      expect(driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all()).toEqual(
+        original.outbox
+      );
+    } finally {
+      store.close();
+    }
+  }
+});
+
 it("普通新表通过持有引用声明参与计数，移动与回滚遵循实际行关系且声明进入结构指纹", async () => {
   const db = new Database(":memory:");
   db.exec(
@@ -475,7 +546,9 @@ it("原库升级保留原事件与队列，语句或COMMIT失败回滚，旧端�
         .all(),
       events: store.driver.db.prepare("SELECT * FROM replica_events ORDER BY rowid").all(),
       outbox: store.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all(),
-      identities: store.driver.db.prepare("SELECT * FROM replica_identity ORDER BY rowid").all(),
+      identities: store.driver.db
+        .prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth")
+        .all(),
     });
     const rawA = originals(oldA);
     const migrateSql =
@@ -530,7 +603,17 @@ it("原库升级保留原事件与队列，语句或COMMIT失败回滚，旧端�
           "replica_applications",
         ].map(table => [
           table,
-          oldB.driver.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+          oldB.driver.db
+            .prepare(
+              `SELECT * FROM ${table} ORDER BY ${
+                table === "replica_identity"
+                  ? "table_name,global_key,birth"
+                  : table === "replica_rows"
+                    ? "row_key"
+                    : "rowid"
+              }`
+            )
+            .all(),
         ])
       );
     const beforeUpgrade = metadata();

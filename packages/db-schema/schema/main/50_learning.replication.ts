@@ -58,6 +58,7 @@ export const vibeLearningResourceReplicationPolicy = {
         variants: learningMaterialTargets,
         required: false,
       },
+      { path: ["pdfId"], targetTable: "pdfs", required: false },
     ],
   },
   atomicGroups: [
