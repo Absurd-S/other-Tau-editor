@@ -3,16 +3,29 @@ import { expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import {
+  constants,
+  appendFileSync,
+  copyFileSync,
+  createReadStream,
+  mkdirSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
-import { recoverMainReplicaProfile } from "@tau/database-replication/main/profile-material";
+import {
+  parseMainReplicaProfilePath,
+  recoverMainReplicaProfile,
+} from "@tau/database-replication/main/profile-material";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import type { ReplicaRegistration } from "@tau/database-replication/registration";
-import { nativeResourcePort } from "./native-resource-port";
+import { nativeResourceDirectory, nativeResourcePort } from "./native-resource-port";
+import { startLocalReplicaRelay } from "../../main/modules/database-replication/local-relay";
 
 async function sha256(path: string) {
   const hash = createHash("sha256");
@@ -24,6 +37,8 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
   "真实全库的既有发件经生产Worker文件升级保全，并先确认真实原生捕获",
   async () => {
     const source = resolve(process.env.TAU_MOBILE_FULL_UPGRADE_DB ?? "");
+    const fullNetwork = process.env.TAU_MOBILE_FULL_NETWORK === "1";
+    const resumedRelay = process.env.TAU_MOBILE_FULL_RELAY_DB;
     const within = relative(resolve("../../output/replica-business"), source);
     if (isAbsolute(within) || within.startsWith(".."))
       throw new Error("only authorized isolated validation input is allowed");
@@ -39,7 +54,14 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       original.close();
     }
     const db = new Database(file);
-    db.pragma(`schema_version=${sourceCookie}`);
+    // SQLite backup 为副本重建结构计数；这里只恢复同份快照的计数，不修改原捕获登记。
+    db.unsafeMode(true);
+    try {
+      db.pragma(`schema_version=${sourceCookie}`);
+    } finally {
+      db.unsafeMode(false);
+    }
+    expect(Number(db.pragma("schema_version", { simple: true }))).toBe(sourceCookie);
     const existingBatches = Number(
       db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()
     );
@@ -60,6 +82,26 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
     const revision = Number(
       db.prepare("SELECT value FROM schema_meta WHERE key='main_schema_version'").pluck().get()
     );
+    const pathMaterial = db
+      .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
+      .pluck()
+      .get() as string | undefined;
+    const origin = pathMaterial
+      ? (JSON.parse(pathMaterial).steps?.[0] as { profile: string; schemaRevision: number })
+      : { profile: state.profile_hash, schemaRevision: revision };
+    if (!origin) throw new Error("original fixture registration binding missing");
+    const originalPath = parseMainReplicaProfilePath(pathMaterial, {
+      sourceId: state.source_id,
+      epoch: state.epoch,
+      actor: state.actor_id,
+      generation,
+      profileHash: origin.profile,
+      schemaRevision: origin.schemaRevision,
+    });
+    expect(originalPath.steps.at(-1)).toEqual({
+      profile: state.profile_hash,
+      schemaRevision: revision,
+    });
     const scope = {
       database: "library",
       configuration: {
@@ -95,6 +137,43 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
     expect(rows).toBeGreaterThan(600000);
     const audit = auditMainReplicationCatalog(readReplicationCatalog(db));
     expect(audit.issues).toEqual([]);
+    if (fullNetwork) {
+      const isolated = (file: string) => {
+        const within = relative(resolve("../../output/replica-business"), file);
+        if (isAbsolute(within) || within.startsWith(".."))
+          throw new Error("full-library material is not an isolated validation copy");
+      };
+      const resources = join(nativeResourceDirectory(root, state.source_id), "blobs");
+      mkdirSync(resources, { recursive: true });
+      for (const row of db
+        .prepare("SELECT blob_id,file_path FROM resource_local_files")
+        .iterate() as Iterable<{ blob_id: string; file_path: string }>) {
+        if (!/^[a-f0-9]{64}$/.test(row.blob_id)) throw new Error("invalid resource identity");
+        isolated(row.file_path);
+        copyFileSync(
+          row.file_path,
+          join(resources, `${row.blob_id}.bin`),
+          constants.COPYFILE_FICLONE
+        );
+      }
+      const sessions = process.env.TAU_MOBILE_FULL_SESSION_DIRECTORY;
+      if (!sessions)
+        throw new Error("full-network validation requires isolated original session files");
+      isolated(resolve(sessions));
+      const target = join(root, "sessions", "library");
+      mkdirSync(target, { recursive: true });
+      for (const row of db.prepare("SELECT session_file FROM chat_session").iterate() as Iterable<{
+        session_file: string;
+      }>) {
+        if (basename(row.session_file) !== row.session_file || row.session_file.startsWith("."))
+          throw new Error("invalid original session file name");
+        copyFileSync(
+          join(sessions, row.session_file),
+          join(target, row.session_file),
+          constants.COPYFILE_FICLONE
+        );
+      }
+    }
     const native = nativeResourcePort(root, join(root, "native.log"), {
       test: "database::capture::tests::native_capture_ports",
       environment: { TAU_NATIVE_CAPTURE_DB: file },
@@ -102,12 +181,14 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
     });
     let browser: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
     let server: Awaited<ReturnType<typeof createServer>> | undefined;
+    let relay: Awaited<ReturnType<typeof startLocalReplicaRelay>> | undefined;
     const commands: { command: string; part?: string; purpose?: string; bytes?: number }[] = [];
     const report: Record<string, unknown> = {
       passed: false,
       source,
       root,
       sourceBytes: statSync(source).size,
+      fullNetwork,
       sourceSha256: originalHash,
       baselineRows: rows,
       originalCaptureConfigured,
@@ -147,6 +228,12 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       expect(Number(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get())).toBe(
         existingBatches + 1
       );
+      const { required: upgradeRequired } = await native.request<{ required: boolean }>({
+        action: "upgrade",
+        payload: { command: "observe" },
+      });
+      if (!fullNetwork) expect(upgradeRequired).toBe(true);
+      report.ordinaryUpgradeRequired = upgradeRequired;
       await db.backup(join(root, "before.db"));
       const site = join(root, "site");
       await build({
@@ -161,6 +248,22 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
           },
         },
       });
+      if (fullNetwork) {
+        const relayFile = join(root, "relay.db");
+        if (resumedRelay) {
+          const within = relative(resolve("../../output/replica-business"), resolve(resumedRelay));
+          if (isAbsolute(within) || within.startsWith(".."))
+            throw new Error("resumed relay is not an isolated validation copy");
+          const originalRelay = new Database(resumedRelay, { readonly: true, fileMustExist: true });
+          try {
+            await originalRelay.backup(relayFile);
+          } finally {
+            originalRelay.close();
+          }
+        }
+        relay = await startLocalReplicaRelay({ database: relayFile });
+        report.originalRemoteObjects = relay.objects();
+      }
       server = await createServer({
         configFile: false,
         root: site,
@@ -206,7 +309,11 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
             },
           },
         ],
-        server: { host: "127.0.0.1", port: 0 },
+        server: {
+          host: "127.0.0.1",
+          port: 0,
+          ...(relay ? { proxy: { "/objects": relay.url, "/changes": relay.url } } : {}),
+        },
       });
       await server.listen();
       const address = server.httpServer?.address();
@@ -218,6 +325,11 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       const page = browser.pages()[0] ?? (await browser.newPage());
       const errors: string[] = [];
       page.on("pageerror", error => errors.push(error.message));
+      page.on("console", message => {
+        const line = message.text();
+        if (line.startsWith("[replica:"))
+          appendFileSync(join(root, "worker-diagnostics.log"), line + "\n");
+      });
       await page.goto(`http://127.0.0.1:${address.port}/validation/replication/index.html`);
       report.browserStorage = {
         context: "isolated persistent disk profile; default browser quota",
@@ -231,8 +343,8 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
         generation,
         epoch: state.epoch,
         actor: state.actor_id,
-        profileHash: state.profile_hash,
-        schemaRevision: revision,
+        profileHash: origin.profile,
+        schemaRevision: origin.schemaRevision,
         providerId: "fixture.storage",
         initialization: "create",
         phase: "active",
@@ -243,17 +355,28 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       report.upgrade = await page.evaluate(input => window.runReplicationUpgrade(input), {
         registration,
         policies: audit.policies,
-        relayToken: "unused-upgrade-only",
-        upgradeOnly: true as const,
+        relayToken: relay?.token ?? "unused-upgrade-only",
+        ...(fullNetwork
+          ? { drainResources: true as const, resumeCurrent: true as const }
+          : { upgradeOnly: true as const }),
       });
       report.upgradeElapsedMs = performance.now() - started;
       expect(errors).toEqual([]);
       const current = immutable(db);
       expect(current.checkpoint).toEqual(old.checkpoint);
       for (const event of old.events) expect(current.events).toContainEqual(event);
-      for (const event of old.outbox) expect(current.outbox).toContainEqual(event);
-      expect(current.events.length).toBe(old.events.length + existingBatches + 1);
-      expect(current.outbox.length).toBe(old.outbox.length + existingBatches + 1);
+      if (fullNetwork) {
+        expect(current.outbox).toEqual([]);
+        expect(current.events.length).toBeGreaterThanOrEqual(
+          old.events.length + existingBatches + 2
+        );
+        expect((report.upgrade as { coldPuts: string[] }).coldPuts).toEqual([]);
+        report.remoteObjects = relay?.objects();
+      } else {
+        for (const event of old.outbox) expect(current.outbox).toContainEqual(event);
+        expect(current.events.length).toBe(old.events.length + existingBatches + 1);
+        expect(current.outbox.length).toBe(old.outbox.length + existingBatches + 1);
+      }
       expect(Number(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get())).toBe(
         0
       );
@@ -266,10 +389,10 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
         expect(readdirSync(file.replace(/\.db$/, "." + suffix))).toEqual([]);
       expect(
         commands.some(item => item.command === "snapshotOpen" && item.purpose === "upgrade")
-      ).toBe(true);
+      ).toBe(upgradeRequired);
       expect(
         commands.some(item => item.command === "bootstrapStream" && item.part === "commit")
-      ).toBe(true);
+      ).toBe(upgradeRequired);
       expect(
         commands.some(
           item => item.command === "upgrade" && ["preview", "commit"].includes(item.part ?? "")
@@ -294,6 +417,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
           .catch(() => undefined);
       await browser?.close();
       await server?.close();
+      await relay?.close();
       await native.close();
       if (db.open) {
         db.pragma("wal_checkpoint(TRUNCATE)");

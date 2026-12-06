@@ -40,8 +40,8 @@ export function applyAllocatorSequences(
     const exists = driver.db.prepare("SELECT 1 FROM sqlite_sequence WHERE name=?").get(table);
     if (exists)
       driver.db
-        .prepare("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name=?")
-        .run(BigInt(sequence), table);
+        .prepare("UPDATE sqlite_sequence SET seq=? WHERE name=? AND seq<?")
+        .run(BigInt(sequence), table, BigInt(sequence));
     else
       driver.db
         .prepare("INSERT INTO sqlite_sequence(name,seq)VALUES(?,?)")

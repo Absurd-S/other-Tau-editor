@@ -37,7 +37,11 @@ import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
-import { nativeResourcePort, nativeCaptureTail } from "./native-resource-port";
+import {
+  nativeResourceDirectory,
+  nativeResourcePort,
+  nativeCaptureTail,
+} from "./native-resource-port";
 
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 it.runIf(process.env.TAU_CAPTURE_RESOURCES === "1")(
@@ -263,7 +267,7 @@ it.runIf(process.env.TAU_CAPTURE_RESOURCES === "1")(
       ).toBe(0n);
       const sourceFiles = new ReplicaResourceFiles(
         sender,
-        join(directory, "resource-cache"),
+        nativeResourceDirectory(directory, configuration.sourceId),
         provider
       );
       let delay = true,

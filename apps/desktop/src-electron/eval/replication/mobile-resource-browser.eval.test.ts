@@ -37,7 +37,7 @@ import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
-import { nativeResourcePort } from "./native-resource-port";
+import { nativeResourceDirectory, nativeResourcePort } from "./native-resource-port";
 import type {} from "../../../../mobile/validation/replication/resources-entry";
 
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -140,6 +140,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         ? [...mainReplicaCaptureTables(policies)]
         : ["resource_blobs", "resource_local_files"],
     };
+    const resourceDirectory = nativeResourceDirectory(directory, configuration.sourceId);
     const scope = { database: "library", configuration };
     const resourceScope = {
       expectedDatabaseName: "library",
@@ -602,8 +603,8 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       const tail = manifest.chunks.at(-1);
       if (!tail) throw new Error("target tail absent");
       const forgetTarget = () => {
-        rmSync(join(directory, "resource-cache", "blobs", `${id}.bin`), { force: true });
-        rmSync(join(directory, "resource-cache", "chunks", `${tail.sha256}.part`), { force: true });
+        rmSync(join(resourceDirectory, "blobs", `${id}.bin`), { force: true });
+        rmSync(join(resourceDirectory, "chunks", `${tail.sha256}.part`), { force: true });
       };
       await page.evaluate(() => window.resourceBrowser.pause());
       forgetTarget();
@@ -617,16 +618,16 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         exited = Boolean(result.error);
       }
       expect(exited).toBe(true);
-      await page.evaluate(() => window.resourceBrowser.pause());
       await expect(port.close()).rejects.toThrow("exited 96");
       port = openNative();
+      await page.evaluate(() => window.resourceBrowser.pause());
       crashes++;
-      expect(
-        readFileSync(join(directory, "resource-cache", "chunks", `${tail.sha256}.part`)).length
-      ).toBe(tail.size);
+      expect(readFileSync(join(resourceDirectory, "chunks", `${tail.sha256}.part`)).length).toBe(
+        tail.size
+      );
       await settle();
       await page.evaluate(() => window.resourceBrowser.pause());
-      rmSync(join(directory, "resource-cache", "blobs", `${id}.bin`), { force: true });
+      rmSync(join(resourceDirectory, "blobs", `${id}.bin`), { force: true });
       await port.request({
         action: "unmanaged",
         sql: `DELETE FROM resource_local_files WHERE blob_id='${id}'`,
@@ -641,16 +642,14 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         receiptFailure = result.error;
       }
       expect(receiptFailure).toMatch(/native resource peer (exited 96|unavailable)/);
-      await page.evaluate(() => window.resourceBrowser.pause());
       await expect(port.close()).rejects.toThrow("exited 96");
       port = openNative();
+      await page.evaluate(() => window.resourceBrowser.pause());
       crashes++;
-      expect(hash(readFileSync(join(directory, "resource-cache", "blobs", `${id}.bin`)))).toBe(
-        target.hash
-      );
+      expect(hash(readFileSync(join(resourceDirectory, "blobs", `${id}.bin`)))).toBe(target.hash);
       expect(
         db.prepare("SELECT file_path FROM resource_local_files WHERE blob_id=?").pluck().get(id)
-      ).toBe(join(directory, "resource-cache", "blobs", `${id}.bin`));
+      ).toBe(join(resourceDirectory, "blobs", `${id}.bin`));
       await settle();
       await page.evaluate(() => window.resourceBrowser.pause());
       await page.evaluate(() => window.resourceBrowser.armBarrier());
@@ -662,7 +661,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       await settle();
       for (const record of records) {
         const value = record.reference.slice("tau-resource:".length);
-        const nativePath = join(directory, "resource-cache", "blobs", `${value}.bin`);
+        const nativePath = join(resourceDirectory, "blobs", `${value}.bin`);
         const desktopPath = await sourceFiles.resolve(record.reference);
         if (!desktopPath) throw new Error("desktop attachment unavailable");
         expect(hash(readFileSync(nativePath))).toBe(record.hash);

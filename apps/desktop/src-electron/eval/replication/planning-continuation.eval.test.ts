@@ -25,6 +25,7 @@ import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 const schema =
   "CREATE TABLE facts(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,score INTEGER NOT NULL);";
 const configuration = { source: "continuation", epoch: "epoch", actor: "source" };
+
 const metadata = REPLICA_METADATA.filter(
   name => !name.startsWith("replica_capture_") && name !== "replica_install_context"
 );
@@ -272,6 +273,17 @@ async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => 
     planner,
     endpoint,
     openEndpoint,
+    observationStamp: () => {
+      if (!observation) throw new Error("source observation absent");
+      return observation.stamp();
+    },
+    observationWatermark: () => {
+      if (!observation) throw new Error("source observation absent");
+      return observation.db
+        .prepare("SELECT seq FROM sqlite_sequence WHERE name='facts'")
+        .pluck()
+        .get();
+    },
     peer,
     write,
     replay,
@@ -301,6 +313,37 @@ async function fixture(maxBatches = 64, initialize?: (driver: ReplicaDriver) => 
     },
   };
 }
+
+// 真实大库重放相同分配水位曾误改观察戳，下一笔捕获因此重复核验旧事实。
+it("重复确认分配水位保持观察不变，较小水位不回退且已删编号不复用", async () => {
+  const f = await fixture();
+  f.write(
+    "INSERT INTO facts VALUES(1,'kept',0);INSERT INTO facts VALUES(17,'deleted',0);DELETE FROM facts WHERE id=17"
+  );
+  expect(await f.planner.convert()).toMatchObject({ status: "committed", pending: false });
+  const original = f.observationStamp();
+  const confirm = (sequence: string, expected = f.native.stamp()) =>
+    f.planner.advance({
+      expected,
+      token: f.native.stamp(),
+      bytes: new Uint8Array(),
+      sequences: { facts: sequence },
+    });
+  expect(await confirm("17")).toBe(true);
+  expect(f.observationStamp()).toBe(original);
+  expect(await confirm("13")).toBe(true);
+  expect(f.observationStamp()).toBe(original);
+  const expected = f.native.stamp();
+  f.native.db.prepare("UPDATE sqlite_sequence SET seq=19 WHERE name='facts'").run();
+  expect(await confirm("19", expected)).toBe(true);
+  expect(f.observationWatermark()).toBe(19n);
+  const advanced = f.observationStamp();
+  expect(await confirm("19")).toBe(true);
+  expect(f.observationStamp()).toBe(advanced);
+  await f.endpoint.write(db => db.exec("INSERT INTO facts(title,score)VALUES('next',1)"));
+  expect(f.native.db.prepare("SELECT id FROM facts WHERE title='next'").pluck().get()).toBe(20n);
+  await f.replay();
+});
 
 it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件重试保留离线修改", async () => {
   const f = await fixture(64, driver => driver.db.exec("INSERT INTO facts VALUES(1,'baseline',0)"));

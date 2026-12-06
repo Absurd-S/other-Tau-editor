@@ -820,11 +820,11 @@ fn native_capture_ports() {
             "importResource" => {
                 let scope: crate::library_resources::ResourceScope =
                     serde_json::from_value(input["scope"].clone()).map_err(|e| e.to_string())?;
-                let root = path
-                    .parent()
-                    .ok_or("fixture root missing")?
-                    .join("resource-cache");
                 let source = crate::library_resources::scope(&db, &scope)?;
+                let root = crate::library_resources::directory(
+                    path.parent().ok_or("fixture root missing")?,
+                    &source,
+                );
                 let manifest = crate::replica_resource_files::import(
                     &root,
                     std::path::Path::new(input["path"].as_str().ok_or("resource path missing")?),
@@ -851,10 +851,10 @@ fn native_capture_ports() {
                     return Err("DATABASE_REPLACED: resource fixture scope changed".into());
                 }
                 let source = library_resources::scope(&db, &request.scope)?;
-                let root = path
-                    .parent()
-                    .ok_or("fixture root missing")?
-                    .join("resource-cache");
+                let root = library_resources::directory(
+                    path.parent().ok_or("fixture root missing")?,
+                    &source,
+                );
                 if matches!(
                     request.action,
                     ResourceAction::Prepare

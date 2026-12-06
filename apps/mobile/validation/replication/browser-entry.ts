@@ -1476,6 +1476,8 @@ export async function runReplicationUpgrade(input: {
   policies?: Record<string, TablePolicy>;
   relayToken: string;
   upgradeOnly?: true;
+  drainResources?: true;
+  resumeCurrent?: true;
 }) {
   const native = async <T>(value: unknown): Promise<T> => {
     const response = await fetch("/replica-native", {
@@ -1503,6 +1505,10 @@ export async function runReplicationUpgrade(input: {
     };
     if (snapshots[command]) return native({ action: snapshots[command], payload: value });
     if (command === "replica_endpoint") return native({ action: "endpoint", payload: value });
+    if (command === "library_resource")
+      return native({ action: "libraryResource", payload: value });
+    if (command === "replica_pdf_sessions")
+      return native({ action: "pdfSessions", request: value });
     if (command === "replica_registration_observe")
       return native({ action: "registrationObserve", generation: value.generation });
     const action: Record<string, string> = {
@@ -1549,12 +1555,13 @@ export async function runReplicationUpgrade(input: {
   const before = await transport<{ required: boolean }>("replica_upgrade", {
     payload: { command: "observe" },
   });
-  assert(before.required, "old ordinary schema did not request an upgrade");
-  await prepareActiveMobileReplicaUpgrade({
-    transport,
-    registrations,
-    ...(input.policies ? { policies: () => input.policies as Record<string, TablePolicy> } : {}),
-  });
+  assert(before.required || input.resumeCurrent, "old ordinary schema did not request an upgrade");
+  if (before.required)
+    await prepareActiveMobileReplicaUpgrade({
+      transport,
+      registrations,
+      ...(input.policies ? { policies: () => input.policies as Record<string, TablePolicy> } : {}),
+    });
   assert(records.get(key) === old, "upgrade replaced the original secure registration");
   const after = await transport<{
     required: boolean;
@@ -1599,6 +1606,21 @@ export async function runReplicationUpgrade(input: {
   };
   try {
     await restore();
+    if (input.drainResources) {
+      let remainingRounds = (host?.status.resources?.pending ?? 0) + 32;
+      while (host?.status.resources?.pending) {
+        assert(
+          !host.status.resources.failed.length,
+          "full-library resources contain failed material"
+        );
+        assert(remainingRounds-- > 0, "full-library resource paging did not finish");
+        await host.resume();
+      }
+      assert(
+        host?.status.resources?.failed.length === 0,
+        "full-library resources did not finish cleanly"
+      );
+    }
     await native({
       action: "business",
       kind: "transaction",
@@ -1616,6 +1638,7 @@ export async function runReplicationUpgrade(input: {
       puts,
       profile: after.observation.capture.profileHash,
       origin: input.registration.profileHash,
+      coldPuts: puts.slice(cold),
     };
   } finally {
     await host?.close();

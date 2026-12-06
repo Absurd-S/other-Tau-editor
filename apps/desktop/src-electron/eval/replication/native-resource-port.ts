@@ -1,11 +1,15 @@
 import { spawn } from "node:child_process";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import type {
   CapturedSourceConfiguration,
   CapturedSourceReceipt,
   CapturedSourceTail,
 } from "@tau/database-replication/captured-source";
+
+export const nativeResourceDirectory = (directory: string, source: string) =>
+  join(directory, "replica-resources", createHash("sha256").update(source).digest("hex"));
 
 export async function nativeCaptureTail(
   port: { request<T>(input: unknown): Promise<T> },

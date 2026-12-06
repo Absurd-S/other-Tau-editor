@@ -160,13 +160,14 @@ export class PlannedReplicaEndpoint {
         driver.inspect(input.bytes).some(row => !metadata.includes(row.table))
       )
         throw new Error("已确认来源增量超出接收观察范围");
+      const previousStamp = driver.stamp();
       driver.db.transaction(() => {
         driver.db.pragma("defer_foreign_keys=ON");
         for (const bytes of input.batches) driver.applyCaptured(bytes);
-        driver.applyVerified(input.bytes, metadata);
+        if (input.bytes.length) driver.applyVerified(input.bytes, metadata);
         applyAllocatorSequences(driver, input.sequences, tables);
       })();
-      store.invalidatePlanning();
+      if (driver.stamp() !== previousStamp) store.invalidatePlanning();
       cache.token = input.token;
       this.#captures++;
       return true;

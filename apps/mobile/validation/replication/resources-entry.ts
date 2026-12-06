@@ -72,6 +72,14 @@ const transport: ReplicaInvoke = async <T>(
   args: { payload: unknown }
 ): Promise<T> => {
   nativeCalls++;
+  const snapshots: Record<string, string> = {
+    replica_snapshot_open: "snapshotOpen",
+    replica_snapshot_read: "snapshotRead",
+    replica_snapshot_release: "snapshotRelease",
+  };
+  if (snapshots[command]) return native<T>({ action: snapshots[command], payload: args.payload });
+  if (command === "replica_changeset_transfer")
+    return native<T>({ action: "bootstrapStream", payload: args.payload });
   if (command === "replica_registration_observe")
     return native<T>({
       action: "registrationObserve",

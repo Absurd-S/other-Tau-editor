@@ -356,12 +356,13 @@ export class CapturedSourcePlanner {
           driver.inspect(frozen.bytes).some(row => !tables.includes(row.table))
         )
           throw new Error("已确认安装超出来源观察范围");
+        const previousStamp = driver.stamp();
         driver.db.transaction(() => {
           driver.db.pragma("defer_foreign_keys=ON");
-          driver.applyVerified(frozen.bytes, tables);
+          if (frozen.bytes.length) driver.applyVerified(frozen.bytes, tables);
           applyAllocatorSequences(driver, frozen.sequences, this.options.configuration.tables);
         })();
-        store.invalidatePlanning();
+        if (driver.stamp() !== previousStamp) store.invalidatePlanning();
         observed.stamp = frozen.token;
         this.#installs++;
         return true;
