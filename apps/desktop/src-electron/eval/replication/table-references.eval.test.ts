@@ -12,6 +12,7 @@ import {
   decodeReplicaEvent,
   readReplicaPublicationFrame,
   type ReplicaCheckpoint,
+  type TablePolicy,
 } from "@tau/db-schema/replication";
 import { setImmediate } from "node:timers/promises";
 import DataTableTable from "../../main/modules/tables/data-table";
@@ -22,6 +23,11 @@ import { NativeReplicaEndpoint } from "../../main/modules/database-replication/n
 import { openRustReplicaPeer } from "./rust-peer-fixture";
 import { binding, exchange } from "./fixture";
 import schema from "@tau/db-schema/schema/main.sql?raw";
+import { dataTableReplicationPolicy } from "@tau/db-schema/schema/main/20_content.replication";
+import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
+import { captureLibraryHistory } from "../../main/modules/content-runtime/library-history";
+import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
+import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import {
   closeTableReferencePeers,
   createOwnedTable,
@@ -37,52 +43,81 @@ import {
 } from "./table-reference-fixture";
 afterEach(closeTableReferencePeers);
 
-it("普通关联内容字段跨端映射同号文章，删除目标后保留引用缓存且未改表格不再发布", async () => {
-  const left = await peer("left"),
-    right = await peer("right", left.checkpoint());
-  const a = await createBody(left, "来源文章正文"),
-    b = await createBody(right, "本机文章正文");
-  const source = left.write(db => ArticleTable.buildArticleFromContent(ordinary(db), a));
-  const local = right.write(db => ArticleTable.buildArticleFromContent(ordinary(db), b));
-  expect(source.id).toBe(local.id);
-  left.write(db =>
-    createOwnedTable(db, {
-      columns: [{ id: "link", title: "关联内容", type: "content-link" }],
-      rows: [{ id: "row", link: [{ kind: "article", id: source.id, title: "来源文章" }] }],
-    })
-  );
-  await exchange(left, right, true);
-  await exchange(right, left, true);
-  expect(right.outcomes().filter(outcome => outcome.status !== "applied")).toEqual([]);
-  const linked = table(right.driver.db).rows[0]!.link[0];
-  expect(linked.id).not.toBe(local.id);
-  expect(
-    bodyText(
-      right.driver.db,
-      ArticleTable.getArticleById(ordinary(right.driver.db), linked.id).contentId
-    )
-  ).toContain("来源文章正文");
-  expect(
-    bodyText(
-      right.driver.db,
-      ArticleTable.getArticleById(ordinary(right.driver.db), local.id).contentId
-    )
-  ).toContain("本机文章正文");
-  const frames = left.frames();
-  left.reconcile();
-  expect(left.frames()).toEqual(frames);
-  left.write(db => ArticleTable.deleteArticleById(ordinary(db), source.id));
-  await exchange(left, right, true);
-  await exchange(right, left, true);
-  expect(table(right.driver.db).rows[0]!.link).toEqual([
-    { kind: "article", id: linked.id, title: "来源文章" },
-  ]);
-  expect(
-    right.driver.db.prepare("SELECT 1 FROM articles WHERE id=?").get(linked.id)
-  ).toBeUndefined();
-  for (const store of [left, right]) assertHealthy(store);
-  expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
-});
+it.each([false, true])(
+  "完整声明=%s 普通关联内容字段跨端映射同号文章，删除目标后保留引用缓存且未改表格不再发布",
+  async fullProfile => {
+    const extra: Record<string, TablePolicy> = fullProfile
+      ? { data_tables: dataTableReplicationPolicy }
+      : {};
+    const left = await peer("left", undefined, ":memory:", { fail: false }, false, extra),
+      right = await peer("right", left.checkpoint(), ":memory:", { fail: false }, false, extra);
+    const a = await createBody(left, "来源文章正文"),
+      b = await createBody(right, "本机文章正文");
+    if (fullProfile) {
+      const cache = new CollaborationLocalStore(
+        resolve("../../output/replica-business/table-weak-history", randomUUID())
+      );
+      try {
+        for (const store of [left, right]) {
+          const db = ordinary(managedReplicaDatabase(store));
+          for (const row of db
+            .prepare(
+              "SELECT content_id,document_id,state_hash FROM content_documents JOIN content_document_states USING(content_id)"
+            )
+            .all() as { content_id: number; document_id: string; state_hash: string }[]) {
+            captureLibraryHistory(db, cache, row.document_id, false, undefined, {
+              contentId: row.content_id,
+              stateHash: row.state_hash,
+            });
+            expect(new HistoryResourceSets(db).prepare(row.document_id)).toBe(true);
+          }
+        }
+      } finally {
+        cache.db.close();
+      }
+    }
+    const source = left.write(db => ArticleTable.buildArticleFromContent(ordinary(db), a));
+    const local = right.write(db => ArticleTable.buildArticleFromContent(ordinary(db), b));
+    expect(source.id).toBe(local.id);
+    left.write(db =>
+      createOwnedTable(db, {
+        columns: [{ id: "link", title: "关联内容", type: "content-link" }],
+        rows: [{ id: "row", link: [{ kind: "article", id: source.id, title: "来源文章" }] }],
+      })
+    );
+    await exchange(left, right, true);
+    await exchange(right, left, true);
+    expect(right.outcomes().filter(outcome => outcome.status !== "applied")).toEqual([]);
+    const linked = table(right.driver.db).rows[0]!.link[0];
+    expect(linked.id).not.toBe(local.id);
+    expect(
+      bodyText(
+        right.driver.db,
+        ArticleTable.getArticleById(ordinary(right.driver.db), linked.id).contentId
+      )
+    ).toContain("来源文章正文");
+    expect(
+      bodyText(
+        right.driver.db,
+        ArticleTable.getArticleById(ordinary(right.driver.db), local.id).contentId
+      )
+    ).toContain("本机文章正文");
+    const frames = left.frames();
+    left.reconcile();
+    expect(left.frames()).toEqual(frames);
+    left.write(db => ArticleTable.deleteArticleById(ordinary(db), source.id));
+    await exchange(left, right, true);
+    await exchange(right, left, true);
+    expect(table(right.driver.db).rows[0]!.link).toEqual([
+      { kind: "article", id: linked.id, title: "来源文章" },
+    ]);
+    expect(
+      right.driver.db.prepare("SELECT 1 FROM articles WHERE id=?").get(linked.id)
+    ).toBeUndefined();
+    for (const store of [left, right]) assertHealthy(store);
+    expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
+  }
+);
 
 it("真实正文与表格在本机同号碰撞后按稳定身份寻址，替换及删行仍保留撤销所需正文", async () => {
   const path = resolve("../../output/replica-business/table-references-basic", randomUUID());
@@ -475,86 +510,92 @@ it.runIf(process.env.TAU_TABLE_REFERENCES_STRESS === "1")(
   240000
 );
 
-it("关联表和视图按跨端身份还原，远端查询修改推进本机修订并拒绝旧编辑", async () => {
-  const { default: Views } = await import("../../main/modules/tables/data-table-view");
-  const { default: Queries } = await import("../../main/modules/tables/data-table-query");
-  const left = await peer("left"),
-    right = await peer("right", left.checkpoint());
-  right.write(db => createOwnedTable(db, { columns: [], rows: [{ id: "collision" }] }));
-  let targetId = 0,
-    sourceId = 0,
-    queryId = 0;
-  left.write(db => {
-    targetId = createOwnedTable(db, {
-      columns: [{ id: "title", type: "text", title: "标题" }],
-      rows: [{ id: "target-row", title: "关联目标" }],
-    }).id;
-    sourceId = createOwnedTable(db, {
-      columns: [
-        { id: "related", type: "relation", title: "关联", config: { targetTableId: targetId } },
-      ],
-      rows: [{ id: "source-row", related: ["target-row"] }],
-    }).id;
-    queryId = createOwnedTable(db, { columns: [], rows: [] }).id;
-    Queries.attach(ordinary(db), queryId, {
-      version: 1,
-      language: "dsl",
-      code: "TABLE title FROM cards",
+it.each([false, true])(
+  "完整声明=%s 关联表和视图按跨端身份还原，远端查询修改推进本机修订并拒绝旧编辑",
+  async fullProfile => {
+    const { default: Views } = await import("../../main/modules/tables/data-table-view");
+    const { default: Queries } = await import("../../main/modules/tables/data-table-query");
+    const extra: Record<string, TablePolicy> = fullProfile
+      ? { data_tables: dataTableReplicationPolicy }
+      : {};
+    const left = await peer("left", undefined, ":memory:", { fail: false }, false, extra),
+      right = await peer("right", left.checkpoint(), ":memory:", { fail: false }, false, extra);
+    right.write(db => createOwnedTable(db, { columns: [], rows: [{ id: "collision" }] }));
+    let targetId = 0,
+      sourceId = 0,
+      queryId = 0;
+    left.write(db => {
+      targetId = createOwnedTable(db, {
+        columns: [{ id: "title", type: "text", title: "标题" }],
+        rows: [{ id: "target-row", title: "关联目标" }],
+      }).id;
+      sourceId = createOwnedTable(db, {
+        columns: [
+          { id: "related", type: "relation", title: "关联", config: { targetTableId: targetId } },
+        ],
+        rows: [{ id: "source-row", related: ["target-row"] }],
+      }).id;
+      queryId = createOwnedTable(db, { columns: [], rows: [] }).id;
+      Queries.attach(ordinary(db), queryId, {
+        version: 1,
+        language: "dsl",
+        code: "TABLE title FROM cards",
+      });
+      Views.create(ordinary(db), {
+        tableId: sourceId,
+        name: "自定视图",
+        order: 0,
+        type: "acme.view",
+        config: { rowOrder: ["source-row"], columnOrder: ["related"] },
+      });
     });
-    Views.create(ordinary(db), {
-      tableId: sourceId,
-      name: "自定视图",
-      order: 0,
-      type: "acme.view",
-      config: { rowOrder: ["source-row"], columnOrder: ["related"] },
-    });
-  });
-  await exchange(left, right, true);
-  const received = table(right.driver.db, "source-row"),
-    target = table(right.driver.db, "target-row");
-  expect(target.id).not.toBe(targetId);
-  expect(received.columns[0].config).toMatchObject({ targetTableId: target.id });
-  expect(received.rows[0].related).toEqual(["target-row"]);
-  const view = Views.listByTableId(ordinary(right.driver.db), received.id).find(
-    v => v.type === "acme.view"
-  );
-  expect(view?.config.rowOrder).toEqual(["source-row"]);
-  expect(view?.config.columnOrder).toEqual(["related"]);
-  const receivedQuery = right.driver.db
-    .prepare("SELECT table_id FROM data_table_queries")
-    .pluck()
-    .get() as bigint;
-  const before = Queries.get(ordinary(right.driver.db), Number(receivedQuery))!;
-  left.write(db =>
-    Queries.update(ordinary(db), {
-      tableId: queryId,
-      expectedRevision: 1,
-      definition: { version: 1, language: "dsl", code: "TABLE title FROM articles" },
-    })
-  );
-  await exchange(left, right, true);
-  expect(Queries.get(ordinary(right.driver.db), Number(receivedQuery))?.revision).toBeGreaterThan(
-    before.revision
-  );
-  const queue = right.frames();
-  expect(() =>
-    right.write(db =>
+    await exchange(left, right, true);
+    const received = table(right.driver.db, "source-row"),
+      target = table(right.driver.db, "target-row");
+    expect(target.id).not.toBe(targetId);
+    expect(received.columns[0].config).toMatchObject({ targetTableId: target.id });
+    expect(received.rows[0].related).toEqual(["target-row"]);
+    const view = Views.listByTableId(ordinary(right.driver.db), received.id).find(
+      v => v.type === "acme.view"
+    );
+    expect(view?.config.rowOrder).toEqual(["source-row"]);
+    expect(view?.config.columnOrder).toEqual(["related"]);
+    const receivedQuery = right.driver.db
+      .prepare("SELECT table_id FROM data_table_queries")
+      .pluck()
+      .get() as bigint;
+    const before = Queries.get(ordinary(right.driver.db), Number(receivedQuery))!;
+    left.write(db =>
       Queries.update(ordinary(db), {
-        tableId: Number(receivedQuery),
-        expectedRevision: before.revision,
-        definition: before.definition,
+        tableId: queryId,
+        expectedRevision: 1,
+        definition: { version: 1, language: "dsl", code: "TABLE title FROM articles" },
       })
-    )
-  ).toThrow("重新读取");
-  expect(right.frames()).toEqual(queue);
-  expect(Queries.get(ordinary(right.driver.db), Number(receivedQuery))?.definition.code).toBe(
-    "TABLE title FROM articles"
-  );
-  right.write(db => Views.remove(ordinary(db), { id: view!.id, tableId: received.id }));
-  await exchange(right, left, true);
-  expect(
-    Views.listByTableId(ordinary(left.driver.db), sourceId).some(v => v.type === "acme.view")
-  ).toBe(false);
-  assertHealthy(left);
-  assertHealthy(right);
-});
+    );
+    await exchange(left, right, true);
+    expect(Queries.get(ordinary(right.driver.db), Number(receivedQuery))?.revision).toBeGreaterThan(
+      before.revision
+    );
+    const queue = right.frames();
+    expect(() =>
+      right.write(db =>
+        Queries.update(ordinary(db), {
+          tableId: Number(receivedQuery),
+          expectedRevision: before.revision,
+          definition: before.definition,
+        })
+      )
+    ).toThrow("重新读取");
+    expect(right.frames()).toEqual(queue);
+    expect(Queries.get(ordinary(right.driver.db), Number(receivedQuery))?.definition.code).toBe(
+      "TABLE title FROM articles"
+    );
+    right.write(db => Views.remove(ordinary(db), { id: view!.id, tableId: received.id }));
+    await exchange(right, left, true);
+    expect(
+      Views.listByTableId(ordinary(left.driver.db), sourceId).some(v => v.type === "acme.view")
+    ).toBe(false);
+    assertHealthy(left);
+    assertHealthy(right);
+  }
+);

@@ -12,6 +12,7 @@ import { dataTableReplicationPolicy } from "@tau/db-schema/schema/main/20_conten
 import {
   canonicalJson,
   decodeReplicaEvent,
+  readReplicaPublicationFrame,
   type ReplicaCheckpoint,
   type TablePolicy,
 } from "@tau/db-schema/replication";
@@ -25,6 +26,13 @@ import { ReplicaStore } from "@tau/database-replication/store";
 import { NativeReplicaEndpoint } from "../../main/modules/database-replication/native-endpoint";
 import { openRustReplicaPeer } from "./rust-peer-fixture";
 import { binding, exchange } from "./fixture";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
+import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
+import { createOwnedTable } from "./table-reference-fixture";
+import { deriveTableRows, storedFieldModels } from "@tau/database/model";
+import Views from "../../main/modules/tables/data-table-view";
 
 const namespace = { source: "table-state", epoch: "epoch" };
 const cleanup: (() => void | Promise<void>)[] = [];
@@ -62,18 +70,28 @@ async function peer(
   actor: string,
   checkpoint?: ReplicaCheckpoint,
   path = ":memory:",
-  fullReplay = false
+  fullReplay = false,
+  fullProfile = false
 ) {
   const db = new Database(path);
-  db.exec(schema);
+  if (fullProfile) {
+    if (checkpoint) initializeReplicaMainSchema(db, actor);
+    else ensureMainSchema(db);
+  } else db.exec(schema);
+  const rules = fullProfile
+    ? auditMainReplicationCatalog(readReplicationCatalog(db)).policies
+    : policies(db);
   const store = await ReplicaStore.open(
     new ReplicaDriver({}, db),
     { ...namespace, actor },
-    policies(db),
+    rules,
     checkpoint,
     undefined,
-    standardReplicaCodecs,
-    { eventWindow: fullReplay ? false : undefined }
+    fullProfile ? desktopReplicaCodecs : standardReplicaCodecs,
+    {
+      ...(fullProfile ? desktopMainReplicaStoreOptions(rules) : {}),
+      eventWindow: fullReplay ? false : undefined,
+    }
   );
   cleanup.push(() => {
     if (store.driver.db.open) store.close();
@@ -81,16 +99,35 @@ async function peer(
   store.reconcile();
   return store;
 }
-function create(db: Database.Database, key = "base", count = 8) {
-  return DataTableTable.create(ordinary(db), {
-    columns,
+function create(db: Database.Database, key = "base", count = 8, fullProfile = false) {
+  const value = {
+    columns: fullProfile
+      ? [
+          ...columns,
+          {
+            id: "doubled",
+            title: "双倍",
+            type: "formula",
+            config: {
+              output: "number",
+              expr: {
+                kind: "binary",
+                op: "*",
+                left: { kind: "column", columnId: "amount" },
+                right: { kind: "literal", value: 2 },
+              },
+            },
+          },
+        ]
+      : columns,
     rows: Array.from({ length: count }, (_, at) => ({
       id: `${key}-${at}`,
       name: `原始${at}`,
       amount: at,
       flag: false,
     })),
-  });
+  };
+  return fullProfile ? createOwnedTable(db, value) : DataTableTable.create(ordinary(db), value);
 }
 function read(db: Database.Database, key = "base") {
   const id = Number(
@@ -125,70 +162,165 @@ function assertHealthy(store: ReplicaStore) {
   expect(store.driver.db.pragma("foreign_key_check")).toEqual([]);
 }
 
-it("正式表格方法的独立单元格、类型和排序在同号实体碰撞及删除旧编辑后正确合并", async () => {
-  const left = await peer("left"),
-    right = await peer("right", left.checkpoint());
-  left.write(db => create(db));
-  right.write(db => create(db, "collision"));
-  await exchange(left, right);
-  left.write(db => {
-    patch(db, "base", 1, "name", "左输入");
-    const table = read(db);
-    DataTableTable.applyChanges(ordinary(db), {
-      id: table.id,
-      rows: { upsert: [], remove: ["base-7"] },
+it.each([false, true])(
+  "完整声明=%s 正式表格方法的独立单元格、类型和排序在同号实体碰撞及删除旧编辑后正确合并",
+  async fullProfile => {
+    const left = await peer("left", undefined, ":memory:", false, fullProfile),
+      checkpoint = left.checkpoint(),
+      right = await peer("right", checkpoint, ":memory:", false, fullProfile);
+    left.write(db => create(db, "base", 8, fullProfile));
+    right.write(db => create(db, "collision", 8, fullProfile));
+    await exchange(left, right);
+    left.write(db => {
+      patch(db, "base", 1, "name", "左输入");
+      const table = read(db);
+      DataTableTable.applyChanges(ordinary(db), {
+        id: table.id,
+        rows: { upsert: [], remove: ["base-7"] },
+      });
     });
-  });
-  right.write(db => {
-    patch(db, "base", 1, "amount", 42);
-    patch(db, "base", 7, "name", "旧端不能复活");
-    const table = read(db);
-    DataTableTable.update(ordinary(db), { ...table, rows: [...table.rows].reverse() });
-  });
-  await exchange(right, left, true);
-  await exchange(left, right, true);
-  for (const store of [left, right]) {
-    const table = read(store.driver.db);
-    expect(table.rows.find(row => row.id === "base-1")).toEqual({
-      id: "base-1",
-      name: "左输入",
-      amount: 42,
-      flag: false,
+    right.write(db => {
+      patch(db, "base", 1, "amount", 42);
+      patch(db, "base", 7, "name", "旧端不能复活");
+      const table = read(db);
+      DataTableTable.update(ordinary(db), { ...table, rows: [...table.rows].reverse() });
     });
-    expect(table.rows.map(row => row.id)).toEqual([
-      "base-6",
-      "base-5",
-      "base-4",
-      "base-3",
-      "base-2",
-      "base-1",
-      "base-0",
-    ]);
-    expect(read(store.driver.db, "collision").rows[0]?.name).toBe("原始0");
-    assertHealthy(store);
+    await exchange(right, left, true);
+    await exchange(left, right, true);
+    for (const store of [left, right]) {
+      const table = read(store.driver.db);
+      expect(table.rows.find(row => row.id === "base-1")).toEqual({
+        id: "base-1",
+        name: "左输入",
+        amount: 42,
+        flag: false,
+      });
+      expect(table.rows.map(row => row.id)).toEqual([
+        "base-6",
+        "base-5",
+        "base-4",
+        "base-3",
+        "base-2",
+        "base-1",
+        "base-0",
+      ]);
+      expect(read(store.driver.db, "collision").rows[0]?.name).toBe("原始0");
+      assertHealthy(store);
+    }
+    expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
+    left.write(db => {
+      const table = read(db);
+      DataTableTable.update(ordinary(db), {
+        ...table,
+        columns: table.columns.map(column =>
+          column.id === "amount" ? { ...column, type: "text" } : column
+        ),
+        rows: table.rows.map(row => ({ ...row, amount: String(row.amount) })),
+      });
+    });
+    right.write(db => patch(db, "base", 1, "amount", 99));
+    await exchange(right, left, true);
+    await exchange(left, right, true);
+    for (const store of [left, right]) {
+      const table = read(store.driver.db);
+      expect(table.columns.find(column => column.id === "amount")?.type).toBe("text");
+      expect(table.rows.find(row => row.id === "base-1")?.amount).toBe("42");
+      assertHealthy(store);
+    }
+    expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
+    if (fullProfile) {
+      left.write(db => patch(db, "base", 0, "name", "left-same-cell"));
+      right.write(db => patch(db, "base", 0, "name", "right-same-cell"));
+      await exchange(right, left, true);
+      await exchange(left, right, true);
+      const winner = read(left.driver.db).rows.find(row => row.id === "base-0")?.name;
+      // 单元格遵循Yjs裁决，用户actor字典序不决定胜者。
+      expect(["left-same-cell", "right-same-cell"]).toContain(winner);
+      if (typeof winner !== "string") throw new Error("same-cell result absent");
+      for (const store of [left, right])
+        expect(read(store.driver.db).rows.find(row => row.id === "base-0")?.name).toBe(winner);
+      const filters = {
+        id: "group",
+        type: "group" as const,
+        logic: "and" as const,
+        children: [
+          {
+            id: "condition",
+            type: "condition" as const,
+            fieldId: "name",
+            operator: "equals",
+            value: winner,
+          },
+        ],
+      };
+      left.write(db => {
+        const current = read(db);
+        DataTableTable.applyChanges(ordinary(db), {
+          id: current.id,
+          columns: [
+            ...current.columns.filter(column => column.id !== "flag"),
+            { id: "left-only", title: "左新增", type: "text" },
+          ],
+          rows: { upsert: [{ id: "base-0", "left-only": "kept-left" }], remove: [] },
+        });
+      });
+      right.write(db => {
+        const current = read(db);
+        DataTableTable.applyChanges(ordinary(db), {
+          id: current.id,
+          columns: [...current.columns, { id: "right-only", title: "右新增", type: "number" }],
+          rows: { upsert: [{ id: "base-0", "right-only": 17, flag: true }], remove: [] },
+        });
+        const view = Views.listByTableId(ordinary(db), current.id)[0];
+        if (!view) throw new Error("full-profile view absent");
+        Views.update(ordinary(db), {
+          ...view,
+          tableId: current.id,
+          config: { ...view.config, filters },
+        });
+      });
+      await exchange(right, left, true);
+      await exchange(left, right, true);
+      for (const store of [left, right]) {
+        const current = read(store.driver.db),
+          row = current.rows.find(row => row.id === "base-0");
+        expect(current.columns.map(column => column.id)).toEqual(
+          expect.arrayContaining(["left-only", "right-only"])
+        );
+        expect(current.columns.some(column => column.id === "flag")).toBe(false);
+        expect(row).toMatchObject({ "left-only": "kept-left", "right-only": 17 });
+        expect(row).not.toHaveProperty("flag");
+        expect(
+          Views.listByTableId(ordinary(store.driver.db), current.id)[0]?.config.filters
+        ).toEqual(filters);
+        assertHealthy(store);
+      }
+      expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
+      const replay = await peer("replay", checkpoint, ":memory:", true, true);
+      for (const frame of [...left.frames(), ...right.frames()].toReversed()) {
+        await replay.receive(frame);
+        await replay.receive(frame);
+      }
+      replay.reconcile();
+      expect(canonicalJson(replay.logicalRows())).toBe(canonicalJson(left.logicalRows()));
+      const events = new Map<string, string>();
+      for (const store of [left, right])
+        for (const row of store.driver.db
+          .prepare("SELECT id,hex(payload) AS payload FROM replica_events")
+          .all() as { id: string; payload: string }[])
+          events.set(row.id, row.payload);
+      expect(
+        replay.driver.db
+          .prepare("SELECT id,hex(payload) AS payload FROM replica_events ORDER BY id")
+          .all()
+      ).toEqual(
+        [...events]
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([id, payload]) => ({ id, payload }))
+      );
+    }
   }
-  expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
-  left.write(db => {
-    const table = read(db);
-    DataTableTable.update(ordinary(db), {
-      ...table,
-      columns: table.columns.map(column =>
-        column.id === "amount" ? { ...column, type: "text" } : column
-      ),
-      rows: table.rows.map(row => ({ ...row, amount: String(row.amount) })),
-    });
-  });
-  right.write(db => patch(db, "base", 1, "amount", 99));
-  await exchange(right, left, true);
-  await exchange(left, right, true);
-  for (const store of [left, right]) {
-    const table = read(store.driver.db);
-    expect(table.columns.find(column => column.id === "amount")?.type).toBe("text");
-    expect(table.rows.find(row => row.id === "base-1")?.amount).toBe("42");
-    assertHealthy(store);
-  }
-  expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
-});
+);
 
 it("实际增量捕获保留两端首次创建同一稳定行列的独立单元格", async () => {
   const left = await peer("left"),
@@ -352,19 +484,22 @@ it("真实 Rust 持久存储双向合并表格单元格，提交前退出后重�
   }
 }, 90000);
 
-it.runIf(process.env.TAU_TABLE_STATE_STRESS === "1")(
+it.runIf(
+  process.env.TAU_TABLE_STATE_STRESS === "1" || process.env.TAU_STAGE3_BUSINESS_STRESS === "1"
+)(
   "多表离线并发、乱序缺包、重复、事务回滚和重开与完整重放一致",
   async () => {
     const path = resolve("../../output/replica-business/table-state-pressure", randomUUID());
     mkdirSync(path, { recursive: true });
-    const left = await peer("left", undefined, join(path, "left.db")),
+    const fullProfile = process.env.TAU_STAGE3_BUSINESS_STRESS === "1";
+    const left = await peer("left", undefined, join(path, "left.db"), false, fullProfile),
       checkpoint = left.checkpoint();
-    let right = await peer("right", checkpoint, join(path, "right.db"));
-    const third = await peer("third", checkpoint, join(path, "third.db")),
-      oracle = await peer("oracle", checkpoint, join(path, "oracle.db"), true);
+    let right = await peer("right", checkpoint, join(path, "right.db"), false, fullProfile);
+    const third = await peer("third", checkpoint, join(path, "third.db"), false, fullProfile),
+      oracle = await peer("oracle", checkpoint, join(path, "oracle.db"), true, fullProfile);
     const stores = [left, right, third];
     left.write(db => {
-      for (let at = 0; at < 8; at++) create(db, `table-${at}`, 32);
+      for (let at = 0; at < 8; at++) create(db, `table-${at}`, 32, fullProfile);
     });
     await exchange(left, right);
     await exchange(left, third);
@@ -449,7 +584,7 @@ it.runIf(process.env.TAU_TABLE_STATE_STRESS === "1")(
     for (const frame of frames) await oracle.receive(frame);
     oracle.reconcile();
     right.close();
-    right = await peer("right", undefined, join(path, "right.db"));
+    right = await peer("right", undefined, join(path, "right.db"), false, fullProfile);
     for (const store of [left, right, third, oracle]) {
       expect(canonicalJson(store.logicalRows())).toBe(canonicalJson(oracle.logicalRows()));
       expect(store.outcomes()).toEqual(oracle.outcomes());
@@ -464,26 +599,38 @@ it.runIf(process.env.TAU_TABLE_STATE_STRESS === "1")(
             amount: 1000 + round,
             flag: true,
           });
+        if (fullProfile) {
+          const derived = deriveTableRows(table.rows, table.columns, undefined, storedFieldModels);
+          for (const row of derived) expect(row.doubled).toEqual({ value: Number(row.amount) * 2 });
+          expect(table.rows.every(row => !("doubled" in row))).toBe(true);
+        }
       }
       assertHealthy(store);
     }
+    const decodeLimits = {
+      maxBytes: 16 * 1024 * 1024,
+      maxMutations: 100000,
+      maxDependencies: 100000,
+    };
     const payloads = frames.flatMap(frame =>
-      decodeReplicaEvent(frame, left.profile, {
-        maxBytes: 16 * 1024 * 1024,
-        maxMutations: 100000,
-        maxDependencies: 100000,
-      }).mutations.flatMap(mutation =>
-        mutation.kind === "delete"
-          ? []
-          : Object.values(mutation.fields).flatMap(field =>
-              field.kind === "values" && field.values[0]?.kind === "blob"
-                ? [field.values[0].value.length / 2]
-                : []
-            )
-      )
+      (
+        readReplicaPublicationFrame(frame, left.profile, decodeLimits)?.event ??
+        decodeReplicaEvent(frame, left.profile, decodeLimits)
+      ).mutations
+        .filter(mutation => mutation.row.table === "data_tables")
+        .flatMap(mutation =>
+          mutation.kind === "delete"
+            ? []
+            : Object.values(mutation.fields).flatMap(field =>
+                field.kind === "values" && field.values[0]?.kind === "blob"
+                  ? [field.values[0].value.length / 2]
+                  : []
+              )
+        )
     );
     const report = {
       path,
+      fullProfile,
       tables: 8,
       initialRows: 256,
       rounds: 24,
@@ -499,8 +646,9 @@ it.runIf(process.env.TAU_TABLE_STATE_STRESS === "1")(
       stateDeltaBytes: payloads.reduce((a, b) => a + b, 0),
       smallestStateDelta: Math.min(...payloads),
       largestStateDelta: Math.max(...payloads),
-      scope:
-        "production data-table methods and generic SQLite incremental capture; full references, resources and application activation remain gated",
+      scope: fullProfile
+        ? "complete main-library rules with actual owners, cell edits and formula projection; references, view concurrency and mobile remain separate"
+        : "production data-table methods and generic SQLite incremental capture; full references, resources and application activation remain gated",
       fullObjectiveComplete: false,
     };
     writeFileSync(join(path, "summary.json"), JSON.stringify(report, null, 2));
