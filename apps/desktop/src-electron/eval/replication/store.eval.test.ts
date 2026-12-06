@@ -28,6 +28,44 @@ import { decodeStoredKey } from "@tau/database-replication/stored-values";
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
 
+it("本机回执不产生全局事件，本机COMMIT及后续事实引用失败仍完整回滚", async () => {
+  const store = await peer(undefined, ":memory:", "local-receipts", {
+    initialize(db) {
+      db.exec(
+        "CREATE TABLE receipt_sources(id INTEGER PRIMARY KEY);CREATE TABLE local_receipts(id INTEGER PRIMARY KEY,parent_id INTEGER REFERENCES receipt_sources(id) DEFERRABLE INITIALLY DEFERRED,value TEXT);CREATE TABLE json_refs(id INTEGER PRIMARY KEY AUTOINCREMENT,payload TEXT NOT NULL);INSERT INTO receipt_sources VALUES(1);INSERT INTO local_receipts VALUES(1,1,'before');INSERT INTO notes(id,title,body)VALUES(1,'original','body');INSERT INTO json_refs VALUES(1,'{\"target\":1}')"
+      );
+    },
+    policies: {
+      ...policies,
+      receipt_sources: { scope: "local" },
+      local_receipts: { scope: "local" },
+      json_refs: {
+        jsonReferences: { payload: [{ path: ["target"], targetTable: "notes" }] },
+      },
+    },
+  });
+  owned.push(store);
+  const frames = store.frames();
+  store.write(db => db.exec("UPDATE local_receipts SET value='ready' WHERE id=1"));
+  const receipt = store.driver.db.prepare("SELECT * FROM local_receipts").get();
+  expect(receipt).toMatchObject({ value: "ready" });
+  expect(store.frames()).toEqual(frames);
+  expect(() =>
+    store.write(db => db.exec("UPDATE local_receipts SET parent_id=999 WHERE id=1"))
+  ).toThrow("FOREIGN KEY constraint failed");
+  expect(store.driver.db.prepare("SELECT * FROM local_receipts").get()).toEqual(receipt);
+  expect(() => store.write(db => db.exec("DELETE FROM notes WHERE id=1"))).toThrow(
+    "JSON 复制引用目标不存在"
+  );
+  expect(store.driver.db.prepare("SELECT title FROM notes WHERE id=1").pluck().get()).toBe(
+    "original"
+  );
+  expect(store.frames()).toEqual(frames);
+  store.write(db => db.exec("UPDATE notes SET title='after' WHERE id=1"));
+  expect(store.driver.db.prepare("SELECT title FROM notes WHERE id=1").pluck().get()).toBe("after");
+  expect(store.frames().length).toBe(frames.length + 1);
+});
+
 it("旧JSON元数据转换失败保留原包，重试保全全部逻辑版本及未确认队列", async () => {
   const store = await peer(undefined, ":memory:", "metadata-upgrade", {
     initialize(db) {

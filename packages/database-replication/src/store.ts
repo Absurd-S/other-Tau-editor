@@ -821,9 +821,9 @@ export class ReplicaStore {
           throw new Error("复制写事务不能等待异步工作");
         if (this.driver.db.pragma("schema_version", { simple: true }) !== schema)
           throw new Error("复制事务不能执行结构迁移");
-        validateImplicitReferences(this.driver.db, this.profile);
         const bytes = this.driver.take();
         const changes = this.driver.inspect(bytes);
+        if (changes.length) validateImplicitReferences(this.driver.db, this.profile);
         this.#chunkedBlobs.validate(changes, true);
         if (changes.length) {
           const captured = normalizeCapture(
