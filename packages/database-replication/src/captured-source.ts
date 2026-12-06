@@ -51,6 +51,7 @@ export interface CapturedSourceAccess {
   observe(): Promise<{ stamp: string; pending: boolean }>;
   tail(input: { expected: string; after: string }): Promise<CapturedSourceTail>;
   snapshot(): Promise<{ stamp: string; image: Uint8Array }>;
+  openSnapshot?(): Promise<{ stamp: string; driver: ReplicaDriver }>;
   inverse(receipt: CapturedSourceReceipt): Promise<Uint8Array>;
   commit(input: {
     expected: string;
@@ -161,13 +162,25 @@ async function openObservation(
   options: CapturedSourceOptions
 ): Promise<CapturedObservation | undefined> {
   access.check();
-  const snapshot = await access.snapshot();
-  access.check();
-  if (snapshot.image.byteLength > 256 * 1024 * 1024)
-    throw new Error("首次捕获规划映像超过预算，原批次保留");
-  const driver = options.createDriver(standaloneImage(Buffer.from(snapshot.image)));
+  let driver: ReplicaDriver;
+  let stamp: string;
+  if (access.openSnapshot) {
+    const opened = await access.openSnapshot();
+    driver = opened.driver;
+    stamp = opened.stamp;
+  } else {
+    const snapshot = await access.snapshot();
+    access.check();
+    if (snapshot.image.byteLength > 256 * 1024 * 1024)
+      throw new Error("首次捕获规划映像超过预算，原批次保留");
+    driver = options.createDriver(standaloneImage(Buffer.from(snapshot.image)));
+    stamp = snapshot.stamp;
+  }
   let store: ReplicaStore | undefined;
   try {
+    access.check();
+    if (typeof stamp !== "string" || !stamp || stamp.length > 1024)
+      throw new Error("REPLICA_SNAPSHOT_INVALID: 原观察水位无效");
     const configuration = options.configuration,
       batches = readBatches(driver, configuration);
     if (!batches.length) {
@@ -227,7 +240,7 @@ async function openObservation(
     access.check();
     const last = batches.at(-1);
     if (!last) throw new Error("原生捕获批次缺失");
-    return { driver, store, batches, after: last.id, stamp: snapshot.stamp, delta: true };
+    return { driver, store, batches, after: last.id, stamp, delta: true };
   } catch (error) {
     if (driver.db.open) {
       driver.stopDelta();
@@ -386,6 +399,9 @@ export class CapturedSourcePlanner {
             observe: () => this.access.observe(),
             tail: input => this.access.tail(input),
             snapshot: () => this.access.snapshot(),
+            ...(this.access.openSnapshot
+              ? { openSnapshot: this.access.openSnapshot.bind(this.access) }
+              : {}),
             inverse: receipt => this.access.inverse(receipt),
             commit: input => this.access.commit(input),
             check: () => this.check(),

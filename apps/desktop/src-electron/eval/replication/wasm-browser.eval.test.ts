@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { createReadStream, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { createServer, build } from "vite";
@@ -326,6 +326,11 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       };
       const result = await page.evaluate(value => window.runReplicationBrowser(value), fixture);
       expect(errors).toEqual([]);
+      expect(result.fileSnapshotCancellation).toEqual({
+        lateOpen: true,
+        interruptedRead: true,
+        watermarksPreserved: true,
+      });
       expect(result.writes).toBe(32);
       expect(result.faults).toBe(4);
       expect(result.nativeEvents).toBe("32");
@@ -363,9 +368,35 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       expect(result.lifecycle.connectionFailures).toBe(1);
       for (const peer of result.peerImages)
         writeFileSync(join(directory, `${peer.actor}.db`), Buffer.from(peer.image, "base64"));
+      const fileCalls = readFileSync(join(directory, "native.log"), "utf8")
+        .split("\n")
+        .flatMap(line => {
+          try {
+            const value = JSON.parse(line);
+            return Array.isArray(value.action) ? [value.action] : [];
+          } catch {
+            return [];
+          }
+        }) as (string | null)[][];
+      const actions = (name: string, purpose?: string) =>
+        fileCalls.filter(
+          action => action[0] === name && (purpose === undefined || action[1] === purpose)
+        ).length;
+      const fileSnapshots = {
+        capture: actions("snapshotOpen", "capture"),
+        receive: actions("snapshotOpen", "receive"),
+        reads: actions("snapshotRead"),
+        releases: actions("snapshotRelease"),
+        activeAfterClose: await port.request<number>({ action: "snapshotInventory" }),
+      };
+      expect(fileSnapshots.capture).toBeGreaterThan(0);
+      expect(fileSnapshots.receive).toBeGreaterThan(0);
+      expect(fileSnapshots.reads).toBeGreaterThan(fileSnapshots.capture + fileSnapshots.receive);
+      expect(fileSnapshots.activeAfterClose).toBe(0);
       const report = {
         directory,
         productionBuild,
+        fileSnapshots,
         ...Object.fromEntries(Object.entries(result).filter(([key]) => key !== "peerImages")),
       };
       writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));

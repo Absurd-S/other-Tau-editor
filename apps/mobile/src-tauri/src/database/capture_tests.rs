@@ -522,6 +522,34 @@ fn native_capture_ports() {
                 super::super::replica_commit::token(&db)
                     .map(|value| json!({"stamp":value,"pending":pending}))
             }
+            "snapshotInventory" => Ok(json!(super::super::replica_snapshot::active_count()?)),
+            "snapshotOpen" => {
+                if input["payload"]["scope"]["database"] != "library" {
+                    return Err("DATABASE_REPLACED".into());
+                }
+                let request =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                let value = super::super::replica_snapshot::open(
+                    &db,
+                    &request,
+                    &path.with_extension("planning-snapshots"),
+                )?;
+                super::super::replica_snapshot::seal(value)
+            }
+            "snapshotRead" => {
+                if input["payload"]["scope"]["database"] != "library" {
+                    return Err("DATABASE_REPLACED".into());
+                }
+                let request =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                super::super::replica_snapshot::read(&db, &request)
+            }
+            "snapshotRelease" => {
+                let request =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                super::super::replica_snapshot::release(&request)?;
+                Ok(json!(null))
+            }
             "snapshot" => {
                 let (stamp, image) = super::super::replica_commit::snapshot(&db)?;
                 Ok(json!({"stamp":stamp,"image":STANDARD.encode(image)}))

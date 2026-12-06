@@ -50,6 +50,7 @@ export interface PlannedReplicaCommit {
 export interface PlannedReplicaAccess {
   request(input: Readonly<Record<string, unknown>>): Promise<unknown>;
   createDriver(image: Uint8Array): ReplicaDriver;
+  openSnapshot?(): Promise<{ token: string; driver: ReplicaDriver }>;
   check(): void;
   prepare?(advance: (input: CapturedSourceCommit) => boolean): Promise<void>;
   committed?(input: PlannedReplicaCommit): Promise<void>;
@@ -202,14 +203,24 @@ export class PlannedReplicaEndpoint {
         try {
           let originalSequences: Record<string, string>;
           if (!this.#cache) {
-            const response = await this.access.request({ command: "snapshot" });
-            if (!response || typeof response !== "object") throw new Error("手机快照无效");
-            const token = Reflect.get(response, "token"),
-              encoded = Reflect.get(response, "image");
-            if (typeof token !== "string" || typeof encoded !== "string")
-              throw new Error("手机快照字段无效");
+            let token: string;
+            if (this.access.openSnapshot) {
+              const opened = await this.access.openSnapshot();
+              driver = opened.driver;
+              token = opened.token;
+            } else {
+              const response = await this.access.request({ command: "snapshot" });
+              if (!response || typeof response !== "object") throw new Error("手机快照无效");
+              const encoded = Reflect.get(response, "image");
+              token = Reflect.get(response, "token");
+              if (typeof token !== "string" || typeof encoded !== "string")
+                throw new Error("手机快照字段无效");
+              driver = this.access.createDriver(standaloneImage(Buffer.from(encoded, "base64")));
+            }
+            this.access.check();
+            if (typeof token !== "string" || !token || token.length > 1024)
+              throw new Error("REPLICA_SNAPSHOT_INVALID: 原观察水位无效");
             this.#snapshots++;
-            driver = this.access.createDriver(standaloneImage(Buffer.from(encoded, "base64")));
             originalSequences = allocatorSequences(driver, this.access.allocators);
             const tables = (
               driver.db

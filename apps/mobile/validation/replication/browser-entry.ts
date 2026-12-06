@@ -44,6 +44,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
   let readBarrier: { reached(): void; wait: Promise<void> } | undefined;
   let startupBarrier: { reached(): void; wait: Promise<void> } | undefined;
   let bootstrapBarrier: { reached(): void; wait: Promise<void> } | undefined;
+  let fileBarrier: { command: string; reached(): void; wait: Promise<void> } | undefined;
   let receiveFaults = 0,
     crashes = 0,
     notices = 0;
@@ -75,6 +76,21 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     command: string,
     args: { payload: unknown }
   ): Promise<T> => {
+    const snapshots: Record<string, string> = {
+      replica_snapshot_open: "snapshotOpen",
+      replica_snapshot_read: "snapshotRead",
+      replica_snapshot_release: "snapshotRelease",
+    };
+    if (snapshots[command]) {
+      const result = await native<T>({ action: snapshots[command], payload: args.payload });
+      if (fileBarrier?.command === command) {
+        const barrier = fileBarrier;
+        fileBarrier = undefined;
+        barrier.reached();
+        await barrier.wait;
+      }
+      return result;
+    }
     if (command === "replica_diagnostic_query")
       return native({ action: "diagnosticQuery", payload: args.payload });
     if (command === "replica_endpoint") {
@@ -247,6 +263,59 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     failurePreserved: true,
     canceledStartupDrained: true,
     activated: true,
+  };
+  const fileWatermark = () =>
+    native<{ token: string }>({
+      action: "endpoint",
+      payload: { scope, request: { command: "stamp" } },
+    });
+  for (const command of ["replica_snapshot_open", "replica_snapshot_read"]) {
+    let reached: () => void = () => undefined,
+      release: () => void = () => undefined;
+    const reading = new Promise<void>(resolve => {
+      reached = resolve;
+    });
+    const waiting = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const before = await fileWatermark();
+    fileBarrier = { command, reached, wait: waiting };
+    const controller = new AbortController();
+    const opening = createMobileReplicaWorker(
+      scope,
+      { policies: fixture.policies },
+      () => undefined,
+      transport,
+      controller.signal
+    ).then(
+      async value => {
+        await value.close();
+        throw new Error("canceled file snapshot unexpectedly opened");
+      },
+      error => {
+        assert(
+          error instanceof Error && error.message.includes("REPLICA_CLOSED"),
+          "file snapshot cancellation lost its original failure"
+        );
+      }
+    );
+    await reading;
+    controller.abort();
+    release();
+    await opening;
+    assert(
+      (await fileWatermark()).token === before.token,
+      "canceled file snapshot changed native facts or watermarks"
+    );
+    assert(
+      (await native<number>({ action: "snapshotInventory" })) === 0,
+      "canceled file snapshot retained its native file"
+    );
+  }
+  const fileSnapshotCancellation = {
+    lateOpen: true,
+    interruptedRead: true,
+    watermarksPreserved: true,
   };
   const { runtime, planner } = await createMobileCapturePlanner(
     scope,
@@ -1229,6 +1298,7 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     assert(heartbeatTicks > 0, "main thread did not continue while worker planned");
     return {
       bootstrap,
+      fileSnapshotCancellation,
       diagnosticExport: {
         pendingPreserved: true,
         readOnly: true,
@@ -1333,6 +1403,12 @@ export async function runReplicationUpgrade(input: {
   ): Promise<T> => {
     const value = args.payload as Record<string, unknown>;
     if (command === "replica_upgrade") return native({ action: "upgrade", payload: value });
+    const snapshots: Record<string, string> = {
+      replica_snapshot_open: "snapshotOpen",
+      replica_snapshot_read: "snapshotRead",
+      replica_snapshot_release: "snapshotRelease",
+    };
+    if (snapshots[command]) return native({ action: snapshots[command], payload: value });
     if (command === "replica_endpoint") return native({ action: "endpoint", payload: value });
     if (command === "replica_registration_observe")
       return native({ action: "registrationObserve", generation: value.generation });

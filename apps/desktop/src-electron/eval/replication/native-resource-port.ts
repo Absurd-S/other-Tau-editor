@@ -126,12 +126,17 @@ export function nativeResourcePort(
               reject(failure ?? new Error("native resource peer unavailable"));
               return;
             }
+            const purpose = (input as { payload?: { purpose?: unknown } }).payload?.purpose;
             current = {
               action: [
                 (input as { action?: unknown }).action,
                 (input as { request?: { request?: { action?: unknown }; action?: unknown } })
                   .request?.request?.action ??
-                  (input as { request?: { action?: unknown } }).request?.action,
+                  (input as { request?: { action?: unknown } }).request?.action ??
+                  (typeof purpose === "string" &&
+                  ["capture", "receive", "bootstrap"].includes(purpose)
+                    ? purpose
+                    : undefined),
               ],
               resolve: value => resolve(value as T),
               reject,

@@ -1,3 +1,4 @@
+import { replicaPlanningDirectory } from "../replica-file-snapshot";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
 import { mobileReplicaCodecs } from "../replica-codecs";
@@ -185,6 +186,10 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
         }
       );
     if (request.method === "bootstrap") return;
+    const planningRuntime = await WasmReplicaRuntime.create({
+      wasmUrl,
+      planningDirectory: replicaPlanningDirectory(scope),
+    });
     await prepareCaptureRegistration(scope.configuration, options.policies, {
       check: () => undefined,
       inspect: () => transport("replica_capture_registration", { payload: scope }),
@@ -194,7 +199,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
           { ...scope, configuration },
           capturedOptions,
           () => undefined,
-          transport
+          transport,
+          planningRuntime
         );
         return capture.planner;
       },
@@ -203,7 +209,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       scope,
       capturedOptions,
       () => undefined,
-      transport
+      transport,
+      planningRuntime
     );
     endpoint.endpoint.onCommitted(change => post({ type: "committed", change }));
     return { configuration: endpoint.endpoint.configuration, profile: endpoint.endpoint.profile };

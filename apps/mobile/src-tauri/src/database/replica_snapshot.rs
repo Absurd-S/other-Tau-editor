@@ -135,6 +135,10 @@ struct Snapshots {
     roots: HashSet<PathBuf>,
 }
 static SNAPSHOTS: OnceLock<Mutex<Snapshots>> = OnceLock::new();
+#[cfg(test)]
+pub(crate) fn active_count() -> Result<usize, String> {
+    Ok(snapshots()?.files.len())
+}
 fn snapshots() -> Result<std::sync::MutexGuard<'static, Snapshots>, String> {
     SNAPSHOTS
         .get_or_init(|| Mutex::new(Snapshots::default()))
@@ -185,7 +189,7 @@ fn validate_generation(db: &Connection, scope: &CaptureScope) -> Result<(), Stri
     }
     Ok(())
 }
-fn read(db: &Connection, input: &ReadRequest) -> Result<Value, String> {
+pub(crate) fn read(db: &Connection, input: &ReadRequest) -> Result<Value, String> {
     validate_generation(db, &input.scope)?;
     let file = {
         let state = snapshots()?;
@@ -203,7 +207,7 @@ fn read(db: &Connection, input: &ReadRequest) -> Result<Value, String> {
     Ok(json!({"offset":input.offset,"bytes":STANDARD.encode(bytes)}))
 }
 
-fn release(input: &ReleaseRequest) -> Result<(), String> {
+pub(crate) fn release(input: &ReleaseRequest) -> Result<(), String> {
     let mut state = snapshots()?;
     if let Some(id) = &input.id {
         if state
@@ -221,7 +225,11 @@ fn release(input: &ReleaseRequest) -> Result<(), String> {
     }
     Ok(())
 }
-fn open(db: &Connection, input: &OpenRequest, directory: &Path) -> Result<Value, String> {
+pub(crate) fn open(
+    db: &Connection,
+    input: &OpenRequest,
+    directory: &Path,
+) -> Result<Value, String> {
     validate_generation(db, &input.scope)?;
     let tx = db.unchecked_transaction().map_err(|_| FAILURE)?;
     match input.purpose {
@@ -269,7 +277,7 @@ fn open(db: &Connection, input: &OpenRequest, directory: &Path) -> Result<Value,
     );
     Ok(result)
 }
-fn seal(mut result: Value) -> Result<Value, String> {
+pub(crate) fn seal(mut result: Value) -> Result<Value, String> {
     if result["status"] == "ready" {
         return Ok(result);
     }

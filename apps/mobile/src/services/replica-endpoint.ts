@@ -1,3 +1,5 @@
+import type { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { openMobileReplicaFileSnapshot } from "./replica-file-snapshot";
 import { invoke } from "@tauri-apps/api/core";
 import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
 import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
@@ -13,7 +15,8 @@ export async function createMobileReplicaEndpoint(
   scope: MobileCaptureScope,
   options: Omit<CapturedSourceOptions, "configuration" | "createDriver">,
   check: () => void,
-  transport: ReplicaInvoke = invoke
+  transport: ReplicaInvoke = invoke,
+  planningRuntime?: WasmReplicaRuntime
 ) {
   const frozen = structuredClone(scope);
   let closed = false;
@@ -21,10 +24,30 @@ export async function createMobileReplicaEndpoint(
     if (closed) throw new Error("REPLICA_CLOSED: 复制端点已关闭");
     check();
   };
-  const capture = await createMobileCapturePlanner(frozen, options, active, transport);
+  const capture = await createMobileCapturePlanner(
+    frozen,
+    options,
+    active,
+    transport,
+    planningRuntime
+  );
   const endpoint = new PlannedReplicaEndpoint(
     {
       check: active,
+      ...(capture.runtime.planningPool
+        ? {
+            async openSnapshot() {
+              const opened = await openMobileReplicaFileSnapshot(
+                frozen,
+                "receive",
+                capture.runtime,
+                active,
+                transport
+              );
+              return { token: opened.stamp, driver: opened.driver };
+            },
+          }
+        : {}),
       createDriver: image => capture.runtime.open(image),
       allocators: frozen.configuration.tables,
       async committed(input) {

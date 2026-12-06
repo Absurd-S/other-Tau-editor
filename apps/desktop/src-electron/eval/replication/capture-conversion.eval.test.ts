@@ -1,3 +1,4 @@
+import { decodeStoredKey } from "@tau/database-replication/stored-values";
 // @vitest-environment node
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
@@ -204,9 +205,9 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_PRESSURE === "1")(
                   )
                   .pluck()
                   .get(row.table, row.key, row.birth);
-                if (typeof local !== "string")
+                if (local === undefined)
                   throw new Error("event reference lost its durable local binding");
-                return { table: row.table, local, birth: row.birth };
+                return { table: row.table, local: decodeStoredKey(local), birth: row.birth };
               }
               return value;
             }) as { mutations: unknown[] };

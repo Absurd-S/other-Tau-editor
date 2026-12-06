@@ -1,3 +1,4 @@
+import { replicaPlanningDirectory } from "../replica-file-snapshot";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { schemaHistoryObjectName } from "@tau/database-replication/transport";
 import { invoke } from "@tauri-apps/api/core";
@@ -17,7 +18,13 @@ import type {
   WorkerReplicaReply,
 } from "./protocol";
 
+const snapshotCommands = new Set([
+  "replica_snapshot_open",
+  "replica_snapshot_read",
+  "replica_snapshot_release",
+]);
 const nativeCommands = new Set([
+  ...snapshotCommands,
   "replica_upgrade",
   "replica_bootstrap_observe",
   "replica_bootstrap_commit",
@@ -68,6 +75,8 @@ async function createWorkerClient(
   let failure: Error | undefined;
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   const native = new Set<Promise<unknown>>();
+  const snapshotScopes = new Map<string, MobileCaptureScope>();
+  let closing: Promise<void> | undefined;
   const listeners = new Set<(change: ReplicaCommitted) => void>();
   const active = () => {
     if (closed) throw failure ?? new Error("REPLICA_CLOSED: 规划工作线程已关闭");
@@ -205,13 +214,15 @@ async function createWorkerClient(
           (data.command === "replica_upgrade" && mode !== "upgrade") ||
           (mode === "upgrade" &&
             data.command !== "replica_upgrade" &&
-            !data.command.startsWith("replica_capture_"))
+            !data.command.startsWith("replica_capture_") &&
+            !snapshotCommands.has(data.command))
         )
           throw new Error("REPLICA_REQUEST_INVALID: 升级线程不能执行其他宿主命令");
         if (
           mode === "bootstrap" &&
           data.command !== "replica_bootstrap_observe" &&
-          data.command !== "replica_bootstrap_commit"
+          data.command !== "replica_bootstrap_commit" &&
+          !snapshotCommands.has(data.command)
         )
           throw new Error("REPLICA_REQUEST_INVALID: 独立候选只允许基线观察与提交");
         const incoming = data.args.payload;
@@ -228,8 +239,39 @@ async function createWorkerClient(
           (frozenOptions.bootstrap === "join") !== Object.hasOwn(incoming, "join")
         )
           throw new Error("REPLICA_REQUEST_INVALID: 基线候选与登记模式不符");
+        let snapshotScope: MobileCaptureScope | undefined;
+        let snapshotPayload: unknown;
+        if (snapshotCommands.has(data.command)) {
+          const id = Reflect.get(incoming, "id");
+          if (data.command === "replica_snapshot_open") {
+            const purpose = Reflect.get(incoming, "purpose");
+            if (
+              !["bootstrap", "capture", "receive"].includes(purpose) ||
+              (purpose === "bootstrap" && !frozenOptions.bootstrap) ||
+              (mode === "bootstrap" && purpose !== "bootstrap") ||
+              (mode === "upgrade" && purpose !== "capture")
+            )
+              throw new Error("REPLICA_REQUEST_INVALID: 快照用途越出线程范围");
+            snapshotScope = purpose === "capture" ? captureScope : frozen;
+            snapshotPayload = { scope: snapshotScope, purpose };
+          } else {
+            if (typeof id !== "string" || !snapshotScopes.has(id))
+              throw new Error("REPLICA_REQUEST_INVALID: 快照不属于当前线程");
+            snapshotScope = snapshotScopes.get(id);
+            snapshotPayload =
+              data.command === "replica_snapshot_read"
+                ? {
+                    scope: snapshotScope,
+                    id,
+                    offset: Reflect.get(incoming, "offset"),
+                    length: Reflect.get(incoming, "length"),
+                  }
+                : { scope: snapshotScope, id };
+          }
+        }
         const payload =
-          data.command === "replica_upgrade"
+          snapshotPayload ??
+          (data.command === "replica_upgrade"
             ? Reflect.get(incoming, "command") === "preview"
               ? { command: "preview", scope: frozen }
               : Reflect.get(incoming, "command") === "commit" &&
@@ -258,11 +300,24 @@ async function createWorkerClient(
                           data.command === "replica_bootstrap_commit"
                             ? frozen
                             : captureScope,
-                      };
+                      });
         const value = await trackLibraryRequest(
           transport<unknown>(data.command, { payload }),
           data.command
         );
+        if (
+          data.command === "replica_snapshot_open" &&
+          snapshotScope &&
+          value &&
+          typeof value === "object" &&
+          Reflect.get(value, "status") === "snapshot"
+        ) {
+          const id = Reflect.get(value, "id");
+          if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id))
+            throw new Error("REPLICA_REPLY_INVALID: 快照身份无效");
+          snapshotScopes.set(id, structuredClone(snapshotScope));
+        } else if (data.command === "replica_snapshot_release")
+          snapshotScopes.delete(String(Reflect.get(incoming, "id")));
         active();
         if (data.command === "replica_capture_registration")
           captureScope = {
@@ -294,10 +349,33 @@ async function createWorkerClient(
         )
       );
   };
-  const close = async () => {
-    terminate(new Error("REPLICA_CLOSED: 规划工作线程已关闭"));
-    await Promise.allSettled([...native]);
-  };
+  const close = () =>
+    (closing ??= (async () => {
+      terminate(new Error("REPLICA_CLOSED: 规划工作线程已关闭"));
+      await Promise.allSettled([...native]);
+      const released = await Promise.allSettled(
+        [...snapshotScopes].map(([id, owner]) =>
+          trackLibraryRequest(
+            transport("replica_snapshot_release", { payload: { scope: owner, id } }),
+            "replica_snapshot_release"
+          )
+        )
+      );
+      for (const result of released) if (result.status === "rejected") throw result.reason;
+      snapshotScopes.clear();
+      if (
+        mode !== "upgrade" &&
+        typeof navigator !== "undefined" &&
+        navigator.storage?.getDirectory
+      ) {
+        try {
+          const root = await navigator.storage.getDirectory();
+          await root.removeEntry(replicaPlanningDirectory(frozen), { recursive: true });
+        } catch (error) {
+          if (!(error instanceof DOMException && error.name === "NotFoundError")) throw error;
+        }
+      }
+    })());
   return {
     request,
     close,

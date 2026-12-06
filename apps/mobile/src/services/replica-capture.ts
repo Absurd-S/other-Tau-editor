@@ -1,3 +1,4 @@
+import { openMobileReplicaFileSnapshot } from "./replica-file-snapshot";
 import { invoke } from "@tauri-apps/api/core";
 import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
 import { Buffer } from "@tau/database-replication/bytes";
@@ -22,7 +23,8 @@ export async function createMobileCapturePlanner(
   scope: MobileCaptureScope,
   options: Omit<CapturedSourceOptions, "configuration" | "createDriver">,
   check: () => void,
-  transport: ReplicaInvoke = invoke
+  transport: ReplicaInvoke = invoke,
+  planningRuntime?: WasmReplicaRuntime
 ) {
   const frozen = structuredClone(scope);
   const request = async <T>(command: string, payload: unknown): Promise<T> => {
@@ -31,10 +33,16 @@ export async function createMobileCapturePlanner(
     check();
     return result;
   };
-  const runtime = await WasmReplicaRuntime.create({ wasmUrl });
+  const runtime = planningRuntime ?? (await WasmReplicaRuntime.create({ wasmUrl }));
   check();
   const access: CapturedSourceAccess = {
     observe: () => request("replica_capture_observe", frozen),
+    ...(runtime.planningPool
+      ? {
+          openSnapshot: () =>
+            openMobileReplicaFileSnapshot(frozen, "capture", runtime, check, transport),
+        }
+      : {}),
     async snapshot() {
       const value = await request<{ stamp: string; image: string }>(
         "replica_capture_snapshot",
