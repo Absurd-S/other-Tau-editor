@@ -5,6 +5,8 @@ import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
+import { readReplicaFramePage } from "@tau/database-replication/frame-pages";
+import { bytesHash, type ReplicaObjectProvider } from "@tau/database-replication/transport";
 import type {
   ReplicaCheckpoint,
   ReplicaCheckpointSource,
@@ -66,6 +68,35 @@ export async function exchange(
   if (reverse) frames.reverse();
   for (const frame of frames) await target.receive(frame);
   target.reconcile();
+}
+export async function verifyPublishedFrames(
+  db: Database.Database,
+  provider: ReplicaObjectProvider,
+  eventsRoot: string
+): Promise<number> {
+  if (Number(db.prepare("SELECT count(*) FROM replica_publication_pending").pluck().get()))
+    throw new Error("source publication dependencies remain pending");
+  let cursor: string | undefined,
+    verified = 0;
+  while (true) {
+    const page = await readReplicaFramePage(
+      async sql => db.prepare(sql).all() as Record<string, unknown>[],
+      cursor
+    );
+    for (const frame of page.frames) {
+      const name = `${eventsRoot}${bytesHash(frame)}.bin`,
+        actual = await provider.get(name);
+      if (!actual || !Buffer.from(actual).equals(Buffer.from(frame)))
+        throw new Error("published source frame is absent or has different original bytes");
+      verified++;
+    }
+    if (!page.hasMore) break;
+    if (!page.frames.length || page.cursor === cursor)
+      throw new Error("source publication verification did not advance");
+    cursor = page.cursor;
+  }
+  if (!verified) throw new Error("source publication verification is empty");
+  return verified;
 }
 export const visible = (store: ReplicaStore) =>
   store

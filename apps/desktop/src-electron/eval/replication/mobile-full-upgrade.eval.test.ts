@@ -25,8 +25,13 @@ import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import type { ReplicaRegistration } from "@tau/database-replication/registration";
 import { nativeResourceDirectory, nativeResourcePort } from "./native-resource-port";
-import { startLocalReplicaRelay } from "../../main/modules/database-replication/local-relay";
+import {
+  startLocalReplicaRelay,
+  LoopbackReplicaProvider,
+} from "../../main/modules/database-replication/local-relay";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { libraryObjectRoot } from "@tau/database-replication/transport";
+import { verifyPublishedFrames } from "./fixture";
 
 const validationBudget = Number(process.env.TAU_MOBILE_FULL_UPGRADE_TIMEOUT_MS ?? 1800000);
 if (
@@ -42,11 +47,20 @@ async function sha256(path: string) {
   return hash.digest("hex");
 }
 
-it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
-  "真实全库的既有发件经生产Worker文件升级保全，并先确认真实原生捕获",
+const coldOnly = !!process.env.TAU_MOBILE_FULL_COLD_DB;
+if (coldOnly && process.env.TAU_MOBILE_FULL_UPGRADE_DB)
+  throw new Error("queue upgrade and confirmed cold recovery require separate runs");
+
+it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FULL_COLD_DB))(
+  coldOnly
+    ? "真实全库已确认来源以当前生产构建冷恢复，原状态与资源零重传"
+    : "真实全库的既有发件经生产Worker文件升级保全，并先确认真实原生捕获",
   async () => {
-    const source = resolve(process.env.TAU_MOBILE_FULL_UPGRADE_DB ?? "");
+    const source = resolve(
+      process.env.TAU_MOBILE_FULL_COLD_DB ?? process.env.TAU_MOBILE_FULL_UPGRADE_DB ?? ""
+    );
     const fullNetwork = process.env.TAU_MOBILE_FULL_NETWORK === "1";
+    if (coldOnly && !fullNetwork) throw new Error("cold recovery requires full network");
     const resumedRelay = process.env.TAU_MOBILE_FULL_RELAY_DB;
     const within = relative(resolve("../../output/replica-business"), source);
     if (isAbsolute(within) || within.startsWith(".."))
@@ -137,10 +151,16 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       checkpoint: database.prepare("SELECT hex(checkpoint) FROM replica_state").pluck().get(),
       events: database
         .prepare("SELECT id,hex(payload) payload FROM replica_events ORDER BY id")
-        .all(),
-      outbox: database.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all(),
+        .all() as { id: string; payload: string }[],
+      outbox: database.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all() as {
+        event_id: string;
+      }[],
     });
     const old = immutable(db);
+    if (coldOnly) {
+      expect(existingBatches).toBe(0);
+      expect(originalCaptureConfigured).toBe(true);
+    }
     expect(old.outbox.length).toBeGreaterThan(0);
     const rows = Number(db.prepare("SELECT count(*) FROM replica_rows").pluck().get());
     expect(rows).toBeGreaterThan(600000);
@@ -236,6 +256,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       root,
       sourceBytes: statSync(source).size,
       fullNetwork,
+      coldOnly,
       sourceSha256: originalHash,
       baselineRows: rows,
       originalCaptureConfigured,
@@ -243,8 +264,9 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       originalNativeBatches: existingBatches,
       originalBatchesPrivate,
       originalFactBatches,
-      queueProvenance:
-        "previous validation events and any retained capture batches preserved; one actual native transaction added in this run",
+      queueProvenance: coldOnly
+        ? "already confirmed validation source; no source business transaction added"
+        : "previous validation events and any retained capture batches preserved; one actual native transaction added in this run",
       platform: "production Chrome dedicated Worker/WASM and real Rust SQLite; not a phone process",
     };
     let processPeak = 0,
@@ -308,13 +330,14 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       });
     }, validationBudget);
     try {
-      await native.request({
-        action: "business",
-        kind: "transaction",
-        sql: "UPDATE contents SET update_time=update_time+1 WHERE id=(SELECT MIN(id) FROM contents)",
-      });
+      if (!coldOnly)
+        await native.request({
+          action: "business",
+          kind: "transaction",
+          sql: "UPDATE contents SET update_time=update_time+1 WHERE id=(SELECT MIN(id) FROM contents)",
+        });
       expect(Number(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get())).toBe(
-        existingBatches + 1
+        existingBatches + (coldOnly ? 0 : 1)
       );
       const { required: upgradeRequired } = await native.request<{ required: boolean }>({
         action: "upgrade",
@@ -342,7 +365,10 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
           const within = relative(resolve("../../output/replica-business"), resolve(resumedRelay));
           if (isAbsolute(within) || within.startsWith(".."))
             throw new Error("resumed relay is not an isolated validation copy");
-          const originalRelay = new Database(resumedRelay, { readonly: true, fileMustExist: true });
+          const originalRelay = new Database(resumedRelay, {
+            readonly: true,
+            fileMustExist: true,
+          });
           try {
             await originalRelay.backup(relayFile);
           } finally {
@@ -448,6 +474,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
         ...(fullNetwork
           ? { drainResources: true as const, resumeCurrent: true as const }
           : { upgradeOnly: true as const }),
+        ...(coldOnly ? { receiveOnly: true as const } : {}),
       });
       report.upgradeElapsedMs = performance.now() - started;
       expect(errors).toEqual([]);
@@ -455,13 +482,34 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       expect(current.checkpoint).toEqual(old.checkpoint);
       for (const event of old.events) expect(current.events).toContainEqual(event);
       if (fullNetwork) {
-        expect(current.outbox).toEqual([]);
-        if (originalBatchesPrivate) expect(current.events.length).toBe(old.events.length + 2);
+        // 来源索引随原事件保留，发布确认以提供方原字节和冷重开零PUT核验。
+        const previousEvents = new Set(old.events.map(event => event.id));
+        expect(current.outbox).toEqual(
+          [
+            ...old.outbox,
+            ...current.events
+              .filter(event => !previousEvents.has(event.id))
+              .map(event => ({ event_id: event.id })),
+          ].sort((left, right) =>
+            left.event_id < right.event_id ? -1 : left.event_id === right.event_id ? 0 : 1
+          )
+        );
+        if (coldOnly) {
+          expect(current.events).toEqual(old.events);
+          expect((report.upgrade as { puts: string[] }).puts).toEqual([]);
+        } else if (originalBatchesPrivate)
+          expect(current.events.length).toBe(old.events.length + 2);
         else
           expect(current.events.length).toBeGreaterThanOrEqual(
             old.events.length + originalFactBatches + 2
           );
         expect((report.upgrade as { coldPuts: string[] }).coldPuts).toEqual([]);
+        if (!relay) throw new Error("full network relay absent");
+        report.publishedFramesVerified = await verifyPublishedFrames(
+          db,
+          new LoopbackReplicaProvider(relay.url, relay.token),
+          `${libraryObjectRoot(state.source_id, state.epoch)}data/${origin.schemaRevision}/${origin.profile}/events/`
+        );
         report.remoteObjects = relay?.objects();
       } else {
         for (const event of old.outbox) expect(current.outbox).toContainEqual(event);
@@ -494,7 +542,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_UPGRADE_DB)(
       expect(db.pragma("foreign_key_check")).toEqual([]);
       expect(report.validationTimedOut).not.toBe(true);
       report.passed = true;
-      report.finalOutbox = current.outbox.length;
+      report.retainedSourceRecords = current.outbox.length;
     } finally {
       clearTimeout(deadline);
       clearInterval(sampling);

@@ -41,7 +41,8 @@ import {
 } from "@tau/database-replication/main/profile-material";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { ReplicaRows } from "@tau/database-replication/rows";
-import { bytesHash } from "@tau/database-replication/transport";
+import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
+import { verifyPublishedFrames } from "./fixture";
 
 it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
   "生产移动首次加入保留原目标、旧队列及失败原件，崩溃重开后原基线与新增修改分别接纳",
@@ -791,7 +792,6 @@ it.runIf(
     const audit = auditMainReplicationCatalog(readReplicationCatalog(source));
     expect(audit.issues).toEqual([]);
     expect(source.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);
-    expect(source.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(0);
     const stored = JSON.parse(
       source
         .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
@@ -832,6 +832,7 @@ it.runIf(
       relayInput,
       platform: "production Chrome Worker/WASM with real Rust SQLite; not an actual phone",
       sourceBytes: statSync(sourceFile).size,
+      retainedSourceRecords: source.prepare("SELECT count(*) FROM replica_outbox").pluck().get(),
       independentBusinessHistoryReplayPending: true,
     };
     const commands: { stage: string; action: string; command?: string }[] = [];
@@ -898,6 +899,11 @@ it.runIf(
       await current?.close();
     };
     try {
+      report.publishedSourceFrames = await verifyPublishedFrames(
+        source,
+        new LoopbackReplicaProvider(relay.url, relay.token),
+        `${libraryObjectRoot(state.source_id, state.epoch)}data/${first.schemaRevision}/${first.profile}/events/`
+      );
       const site = join(directory, "site");
       await build({
         configFile: false,
@@ -1089,9 +1095,22 @@ it.runIf(
         expect(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);
         let files = 0,
           bytes = 0;
+        const excluded = new Set(
+          source
+            .prepare(
+              "SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL"
+            )
+            .pluck()
+            .all() as string[]
+        );
+        let excludedFiles = 0;
         for (const row of source
           .prepare("SELECT blob_id,file_path FROM resource_local_files ORDER BY blob_id")
           .iterate() as Iterable<{ blob_id: string; file_path: string }>) {
+          if (excluded.has(row.blob_id)) {
+            excludedFiles++;
+            continue;
+          }
           const path = db
             .prepare("SELECT file_path FROM resource_local_files WHERE blob_id=?")
             .pluck()
@@ -1105,7 +1124,12 @@ it.runIf(
           files++;
         }
         expect(files).toBeGreaterThan(0);
-        report.resources = { files, bytes, rawBytesEqual: true };
+        report.resources = {
+          files,
+          bytes,
+          rawBytesEqual: true,
+          explicitlyExcludedSourceFiles: excludedFiles,
+        };
       } finally {
         db.close();
       }
