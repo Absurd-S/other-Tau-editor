@@ -6,13 +6,15 @@ import { mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import type { ReplicaCheckpoint, TablePolicy, TableDefinition } from "@tau/db-schema/replication";
-import { ensureMainSchema } from "../../main/modules/main-schema";
+import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import { ReplicaResourceFiles as ResourceFiles } from "../../main/modules/database-replication/resource-files";
@@ -81,7 +83,8 @@ export function completeProjectReferences(
 export function contentResourceFixture(
   host: ResourceRuntimeHost,
   cleanup: (() => void | Promise<void>)[],
-  includeHistory = false
+  includeHistory = false,
+  fullLibrary = false
 ) {
   const namespace = { source: "content-resources", epoch: "epoch" };
   const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -106,12 +109,15 @@ export function contentResourceFixture(
     const directory = join(root, actor);
     mkdirSync(join(directory, "resources"), { recursive: true });
     const database = new Database(join(directory, "main.db"));
-    ensureMainSchema(database);
+    if (fullLibrary && checkpoint) initializeReplicaMainSchema(database, `fixture-${actor}`);
+    else ensureMainSchema(database);
     if (!checkpoint && !database.prepare("SELECT 1 FROM replica_state").get())
       ContentIdentityTable.establishBaseline(database);
     seed?.(database);
     const declaration = {
-      ...noteValidationPolicies(readReplicationCatalog(database), includeHistory, true),
+      ...(fullLibrary
+        ? auditMainReplicationCatalog(readReplicationCatalog(database)).policies
+        : noteValidationPolicies(readReplicationCatalog(database), includeHistory, true)),
       ...additionalPolicies,
     };
     if (Object.keys(additionalPolicies).length)
@@ -128,9 +134,9 @@ export function contentResourceFixture(
       undefined,
       desktopReplicaCodecs,
       {
-        ...mainReplicaStoreOptions(declaration, {
-          content: contentReplicaProjection,
-        }),
+        ...(fullLibrary
+          ? desktopMainReplicaStoreOptions(declaration)
+          : mainReplicaStoreOptions(declaration, { content: contentReplicaProjection })),
         eventWindow: fullReplay ? false : undefined,
       }
     );
@@ -146,8 +152,12 @@ export function contentResourceFixture(
       throw new Error("local runtime requires no room identity");
     });
     const runtime = createLocalContentRuntime(cache, assets);
-    const sync = new AutomaticReplicaSync(store, provider, 1, 60000, check =>
-      files.sync(check, 16)
+    const sync = new AutomaticReplicaSync(
+      store,
+      provider,
+      fullLibrary ? SCHEMA_REVISION : 1,
+      60000,
+      check => files.sync(check, 16)
     );
     let closed = false;
     const close = async () => {

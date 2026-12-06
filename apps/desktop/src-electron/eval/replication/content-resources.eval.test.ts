@@ -97,10 +97,12 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 const includeHistory = process.env.TAU_CONTENT_RESOURCE_HISTORY === "1";
+const fullLibrary = process.env.TAU_CONTENT_RESOURCE_FULL_LIBRARY === "1";
 const { peer, create, documentId, localContent, hash } = contentResourceFixture(
   host,
   cleanup,
-  includeHistory
+  includeHistory,
+  fullLibrary
 );
 
 it("原正文队列保全资源后自动发布，附件迟到时保留原视图及引用，补齐后本机可读且继续合并", async () => {
@@ -903,11 +905,40 @@ it("Notebook 关联的 PDF 在两端同号创建后按稳定引用指向原件�
 });
 
 it("学习普通写入口原子保全原件、转换文件和题面，来源重映射后释放持有且五种答案原样往返", async () => {
+  const pressure = process.env.TAU_LEARNING_RESOURCE_PRESSURE === "1";
+  if (pressure && !fullLibrary) throw new Error("learning pressure requires full declarations");
   const path = resolve("../../output/replica-business/learning-resources", randomUUID());
   mkdirSync(path, { recursive: true });
   const relay = await startLocalReplicaRelay({ database: join(path, "relay.db") });
   cleanup.push(() => relay.close());
   const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  let offline = false,
+    loseAcknowledgement = false;
+  const checkNetwork = () => {
+    if (offline) throw new Error("quiz network offline");
+  };
+  const rightProvider: ReplicaObjectProvider = {
+    get(name) {
+      checkNetwork();
+      return provider.get(name);
+    },
+    list(...args) {
+      checkNetwork();
+      return provider.list(...args);
+    },
+    changes(...args) {
+      checkNetwork();
+      return provider.changes(...args);
+    },
+    async putImmutable(name, bytes) {
+      checkNetwork();
+      await provider.putImmutable(name, bytes);
+      if (loseAcknowledgement && name.includes("/events/")) {
+        loseAcknowledgement = false;
+        throw new Error("quiz uploaded acknowledgement lost");
+      }
+    },
+  };
   const policies = Object.fromEntries(
     ["vibe_learning_resources", "vl_note", "vl_quiz_set", "vl_quiz_item", "vl_quiz_record"].map(
       name => [name, learningDeclarations[name as keyof typeof learningDeclarations].policy]
@@ -918,7 +949,7 @@ it("学习普通写入口原子保全原件、转换文件和题面，来源重�
   const right = await peer(
     path,
     "right",
-    provider,
+    rightProvider,
     left.store.checkpoint(),
     false,
     undefined,
@@ -1056,8 +1087,13 @@ it("学习普通写入口原子保全原件、转换文件和题面，来源重�
     })),
   });
   expect(record.answers.map(answer => answer.userAnswer)).toEqual(answers);
-  const prepared = await left.runtime.preparePendingContent();
-  expect(prepared?.results.filter(result => result.status === "failed")).toEqual([]);
+  for (const side of [left, right]) {
+    const prepared = await side.runtime.prepareContentPage(
+      { db: side.db, name: side.name },
+      { pendingOnly: true, includeUnprepared: true, prepareResources: true }
+    );
+    expect(prepared.results.filter(result => result.status === "failed")).toEqual([]);
+  }
   await left.sync.start();
   await right.sync.start();
   await left.sync.flush();
@@ -1099,6 +1135,109 @@ it("学习普通写入口原子保全原件、转换文件和题面，来源重�
   VibeLearningResourceTable.getAllResources(left.db);
   VLQuizTable.listQuizItems(left.db, set.id);
   expect(left.store.frames()).toEqual(frames);
+  const expectedRecords = [{ score: 80, duration: 11, answers }];
+  let commitFaults = 0,
+    offlineFaults = 0,
+    lostAcknowledgements = 0;
+  if (pressure) {
+    const mapped = VLQuizTable.listQuizSets(right.db, receivedSource.projectId).find(
+      row => row.name === set.name
+    )!;
+    const targets = [
+      { side: left, set, questions: items },
+      { side: right, set: mapped, questions: VLQuizTable.listQuizItems(right.db, mapped.id) },
+    ];
+    for (let round = 0; round < 24; round++) {
+      for (const [actor, target] of targets.entries()) {
+        const score = round * 2 + actor,
+          duration = 100 + score;
+        const payload = {
+          quizSetId: target.set.id,
+          projectId: target.set.projectId,
+          score,
+          duration,
+          correctCount: 4,
+          totalCount: 5,
+          answers: kinds.map((type, index) => ({
+            itemId: target.questions.find(question => question.type === type)!.id,
+            userAnswer: answers[index],
+            isCorrect: index !== 3,
+            score: index === 3 ? 0 : 1,
+            duration: 2,
+          })),
+        };
+        const submit = () =>
+          executeDatabaseCommand(
+            target.side.db,
+            VLQuizTable.getListenEvents()["vl-quiz:create-record"],
+            target.side.db,
+            payload
+          );
+        if (actor === 1 && round % 6 === 0) {
+          const before = target.side.store.frames();
+          const count = target.side.db.prepare("SELECT count(*) FROM vl_quiz_record").pluck().get();
+          target.side.store.driver.db.exec(
+            "CREATE TEMP TRIGGER fail_quiz_commit BEFORE INSERT ON replica_events BEGIN SELECT RAISE(ABORT,'quiz commit fault');END"
+          );
+          expect(submit).toThrow("quiz commit fault");
+          expect(target.side.db.prepare("SELECT count(*) FROM vl_quiz_record").pluck().get()).toBe(
+            count
+          );
+          expect(target.side.store.frames()).toEqual(before);
+          target.side.store.driver.db.exec("DROP TRIGGER fail_quiz_commit");
+          commitFaults++;
+        }
+        submit();
+        expectedRecords.push({ score, duration, answers });
+      }
+      if (round % 8 === 0) {
+        offline = true;
+        await expect(right.sync.flush()).rejects.toThrow("quiz network offline");
+        offline = false;
+        offlineFaults++;
+      }
+      if (round % 8 === 3) {
+        loseAcknowledgement = true;
+        await expect(right.sync.flush()).rejects.toThrow("quiz uploaded acknowledgement lost");
+        lostAcknowledgements++;
+      }
+      await left.sync.flush();
+      await right.sync.flush();
+      await left.sync.flush();
+      expect(canonicalJson(left.store.logicalRows())).toBe(
+        canonicalJson(right.store.logicalRows())
+      );
+    }
+    executeDatabaseCommand(
+      left.db,
+      VLQuizTable.getListenEvents()["vl-quiz:delete-item"],
+      left.db,
+      items[0].id
+    );
+    const score = 73,
+      duration = 777;
+    executeDatabaseCommand(
+      right.db,
+      VLQuizTable.getListenEvents()["vl-quiz:create-record"],
+      right.db,
+      {
+        quizSetId: mapped.id,
+        projectId: mapped.projectId,
+        score,
+        duration,
+        correctCount: 4,
+        totalCount: 5,
+        answers: kinds.map((type, index) => ({
+          itemId: targets[1].questions.find(question => question.type === type)!.id,
+          userAnswer: answers[index],
+          isCorrect: index !== 3,
+          score: index === 3 ? 0 : 1,
+          duration: 2,
+        })),
+      }
+    );
+    expectedRecords.push({ score, duration, answers });
+  }
   executeDatabaseCommand(
     left.db,
     VLNoteTable.getListenEvents()["vl-note:delete"],
@@ -1126,4 +1265,44 @@ it("学习普通写入口原子保全原件、转换文件和题面，来源重�
   expect(
     left.db.prepare("SELECT ref_count FROM contents WHERE id=?").pluck().get(parent.contentId)
   ).toBe(1);
-});
+  if (pressure) {
+    for (const side of [left, right]) {
+      expect(side.db.pragma("integrity_check", { simple: true })).toBe("ok");
+      expect(side.db.pragma("foreign_key_check")).toEqual([]);
+      const results = VLQuizTable.listQuizRecords(side.db, {
+        projectId: side === left ? project.id : receivedSource.projectId,
+      }).map(record => ({
+        score: record.score,
+        duration: record.duration,
+        answers: record.answers.map(answer => answer.userAnswer),
+      }));
+      expect(results.sort((a, b) => a.duration - b.duration)).toEqual(
+        [...expectedRecords].sort((a, b) => a.duration - b.duration)
+      );
+    }
+    writeFileSync(
+      join(path, "summary.json"),
+      JSON.stringify(
+        {
+          fullDeclarations: true,
+          rounds: 24,
+          commitFaults,
+          offlineFaults,
+          lostAcknowledgements,
+          expectedRecords,
+          retiredItemType: kinds[0],
+          originalFiles: [
+            { file, hash: hash(bytes) },
+            { file: markdown, hash: hash(markdownBytes) },
+            { file: cover, hash: hash(coverBytes) },
+          ],
+          phoneProcess: false,
+          fullUserLibrary: false,
+        },
+        null,
+        2
+      )
+    );
+    console.info("[learning-resource-pressure]", path);
+  }
+}, 120000);
