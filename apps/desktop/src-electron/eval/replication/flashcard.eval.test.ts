@@ -16,10 +16,33 @@ import {
   prepareFlashcardQuestion as question,
 } from "./flashcard-fixture";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
+import { canonicalJson } from "@tau/db-schema/replication";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
+import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
+import {
+  AutomaticReplicaSync,
+  type ReplicaObjectProvider,
+} from "@tau/database-replication/transport";
+import {
+  LoopbackReplicaProvider,
+  startLocalReplicaRelay,
+} from "../../main/modules/database-replication/local-relay";
+import {
+  fsrsSchedule,
+  fsrsGradeOf,
+  fsrsElapsedDays,
+  fsrsIntervalMs,
+  fsrsStatusAfter,
+} from "@tau/shared/fsrs-schedule";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { resolve, join } from "node:path";
+import { randomUUID } from "node:crypto";
 
 const owned: ReplicaStore[] = [];
 afterEach(() => {
-  for (const store of owned.splice(0)) store.close();
+  for (const store of owned.splice(0)) if (store.driver.db.open) store.close();
   vi.useRealTimers();
 });
 const state = (store: ReplicaStore) =>
@@ -28,20 +51,37 @@ const state = (store: ReplicaStore) =>
       "SELECT due_time,last_review_time,review_count,memory_stability,memory_difficulty,status,suspended FROM flashcards ORDER BY id"
     )
     .all();
-async function open(actor: string, checkpoint?: ReplicaCheckpoint, seed?: string) {
-  const driver = new ReplicaDriver();
-  driver.db.exec(schema);
+async function open(
+  actor: string,
+  checkpoint?: ReplicaCheckpoint,
+  seed?: string,
+  options: { filename?: string; fullProfile?: boolean; fullReplay?: boolean } = {}
+) {
+  const driver = new ReplicaDriver({}, options.filename);
+  if (options.fullProfile) {
+    if (checkpoint) initializeReplicaMainSchema(driver.db, actor);
+    else ensureMainSchema(driver.db);
+  } else driver.db.exec(schema);
   if (seed) driver.db.exec(seed);
+  const policies = options.fullProfile
+    ? auditMainReplicationCatalog(readReplicationCatalog(driver.db)).policies
+    : flashcardPolicies(driver.db);
   const store = await ReplicaStore.open(
     driver,
     { source: "library", epoch: "flashcards", actor },
-    flashcardPolicies(driver.db),
+    policies,
     checkpoint,
     undefined,
     desktopReplicaCodecs,
-    { projector: flashcardProjection }
+    {
+      ...(options.fullProfile
+        ? desktopMainReplicaStoreOptions(policies)
+        : { projector: flashcardProjection }),
+      eventWindow: options.fullReplay ? false : undefined,
+    }
   );
   owned.push(store);
+  if (options.fullProfile) store.reconcile();
   return store;
 }
 async function exchange(left: ReplicaStore, right: ReplicaStore) {
@@ -333,3 +373,293 @@ it("并发改题型与题面按完整题目快照竞争，不拼出混合答案�
   expect(view(left)).toEqual(before);
   expect(left.frames()).toEqual(frames);
 });
+
+it.runIf(process.env.TAU_STAGE3_BUSINESS_STRESS === "1")(
+  "完整规则下并发评分及撤销经HTTP故障、真实COMMIT回滚与冷重开后按全部有效评分收敛",
+  async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(1700000000000);
+    const directory = resolve("../../output/replica-business/flashcard-combined", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const options = (name: string) => ({
+      fullProfile: true,
+      filename: join(directory, `${name}.db`),
+    });
+    const left = await open("a", undefined, undefined, options("left")),
+      checkpoint = left.checkpoint();
+    let right = await open("b", checkpoint, undefined, options("right"));
+    const oracle = await open("oracle", checkpoint, undefined, {
+      ...options("oracle"),
+      fullReplay: true,
+    });
+    const count = 32,
+      rounds = 3,
+      baseTime = 1700000000000;
+    const db = managedReplicaDatabase(left),
+      material = await question("full-profile");
+    db.transaction(() => {
+      const deck = FlashcardTable.createDeck(db, { name: "full-profile" });
+      for (let at = 0; at < count; at++)
+        FlashcardTable.createFlashcard(db, {
+          deckId: deck.id,
+          type: "qa",
+          ...material,
+          data: { answer: `answer-${at}` },
+        });
+    })();
+    await exchange(left, right);
+    const card = (store: ReplicaStore, at: number) => {
+      const row = store.driver.db
+        .prepare("SELECT id,deck_id FROM flashcards WHERE json_extract(data,'$.answer')=?")
+        .safeIntegers(false)
+        .get(`answer-${at}`) as { id: number; deck_id: number } | undefined;
+      if (!row) throw new Error("pressure card absent");
+      return row;
+    };
+    type Review = {
+      card: number;
+      notes: string;
+      rating: "normal" | "easy";
+      time: number;
+      clock: string;
+      actor: string;
+      sequence: string;
+      undone: boolean;
+    };
+    const reviews: Review[] = [];
+    const submit = (store: ReplicaStore, at: number, round: number, rating: Review["rating"]) => {
+      const local = card(store, at),
+        managed = managedReplicaDatabase(store);
+      const time = baseTime + (round + 1) * 86400000 + at * 10 + (store === left ? 0 : 5);
+      vi.setSystemTime(time);
+      const notes = `${store.configuration.actor}-${round}-${at}`;
+      const result = FlashcardTable.submitReview(managed, {
+        cardId: local.id,
+        deckId: local.deck_id,
+        rating,
+        notes,
+      });
+      if (!result) throw new Error("pressure review absent");
+      const stamp = store.driver.db
+        .prepare(
+          "SELECT lamport AS clock,actor,sequence FROM replica_events WHERE actor=? ORDER BY sequence DESC LIMIT 1"
+        )
+        .safeIntegers(true)
+        .get(store.configuration.actor) as { clock: bigint; actor: string; sequence: bigint };
+      const entry = {
+        card: at,
+        notes,
+        rating,
+        time,
+        clock: String(stamp.clock),
+        actor: stamp.actor,
+        sequence: String(stamp.sequence),
+        undone: false,
+      };
+      reviews.push(entry);
+      return { entry, undo: result.undo, managed };
+    };
+    const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
+    const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+    let offline = true,
+      loseAck = true,
+      puts = 0,
+      lostAcks = 0,
+      offlineFailures = 0,
+      validUndos = 0,
+      staleUndos = 0;
+    const flaky: ReplicaObjectProvider = {
+      get: name => provider.get(name),
+      async list(...args) {
+        const page = await provider.list(...args);
+        return { ...page, names: page.names.toReversed() };
+      },
+      async putImmutable(name, bytes) {
+        if (offline) {
+          offlineFailures++;
+          throw new Error("REPLICA_HTTP_503");
+        }
+        puts++;
+        await provider.putImmutable(name, bytes);
+        if (loseAck && name.includes("/events/")) {
+          loseAck = false;
+          lostAcks++;
+          throw new Error("REPLICA_UPLOAD_ACK_LOST");
+        }
+      },
+    };
+    const syncs = [
+      new AutomaticReplicaSync(left, flaky, 1, 600000),
+      new AutomaticReplicaSync(right, flaky, 1, 600000),
+    ];
+    const flush = async () => {
+      for (let pass = 0; pass < 3; pass++) for (const sync of syncs) await sync.flush();
+    };
+    try {
+      // 延迟外键在最外层COMMIT才失败，评分、排期、原件与发件必须一起回滚。
+      const beforeRows = canonicalJson(left.logicalRows()),
+        beforeFrames = left.frames();
+      left.driver.db.exec(
+        "CREATE TEMP TABLE fail_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE fail_child(id INTEGER REFERENCES fail_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_review_commit AFTER INSERT ON main.flashcard_reviews WHEN NEW.notes='commit-failure' BEGIN INSERT INTO fail_child VALUES(1);END"
+      );
+      const first = card(left, 0);
+      expect(() =>
+        FlashcardTable.submitReview(db, {
+          cardId: first.id,
+          deckId: first.deck_id,
+          rating: "normal",
+          notes: "commit-failure",
+        })
+      ).toThrow("FOREIGN KEY");
+      expect(canonicalJson(left.logicalRows())).toBe(beforeRows);
+      expect(left.frames()).toEqual(beforeFrames);
+      left.driver.db.exec(
+        "DROP TRIGGER fail_review_commit;DROP TABLE fail_child;DROP TABLE fail_parent"
+      );
+      for (let round = 0; round < rounds; round++) {
+        const stale = [];
+        for (let at = 0; at < count; at++) {
+          const own = submit(left, at, round, "normal");
+          if (at % 4 === 0) {
+            FlashcardTable.undoReview(own.managed, own.undo);
+            own.entry.undone = true;
+            validUndos++;
+          } else if (at % 4 === 1) stale.push(own);
+          if (round === rounds - 1 && at % 4 === 3)
+            FlashcardTable.updateFlashcard(db, { id: card(left, at).id, status: "suspended" });
+          submit(right, at, round, "easy");
+        }
+        if (round === 0) {
+          await expect(syncs[0].start()).rejects.toThrow("REPLICA_HTTP_503");
+          offline = false;
+          await expect(syncs[0].flush()).rejects.toThrow("REPLICA_UPLOAD_ACK_LOST");
+          await syncs[1].start();
+        }
+        await flush();
+        for (const own of stale) {
+          const before = canonicalJson(left.logicalRows()),
+            frames = left.frames();
+          expect(() => FlashcardTable.undoReview(own.managed, own.undo)).toThrow("评分记录已变化");
+          expect(canonicalJson(left.logicalRows())).toBe(before);
+          expect(left.frames()).toEqual(frames);
+          staleUndos++;
+        }
+      }
+      for (const sync of syncs) await sync.stop();
+      right.close();
+      right = await open("b", undefined, undefined, options("right"));
+      const cold = new AutomaticReplicaSync(right, flaky, 1, 600000),
+        beforePuts = puts;
+      syncs.push(cold);
+      await cold.start();
+      expect(puts).toBe(beforePuts);
+      await cold.stop();
+      const frames = [...left.frames(), ...right.frames()];
+      for (const frame of frames.toReversed()) {
+        await oracle.receive(frame);
+        await oracle.receive(frame);
+      }
+      oracle.reconcile();
+      const expected = Array.from({ length: count }, (_, at) => {
+        const ordered = reviews
+          .filter(review => review.card === at && !review.undone)
+          .sort((a, b) =>
+            BigInt(a.clock) < BigInt(b.clock)
+              ? -1
+              : BigInt(a.clock) > BigInt(b.clock)
+                ? 1
+                : a.actor.localeCompare(b.actor) || Number(BigInt(a.sequence) - BigInt(b.sequence))
+          );
+        let memory: { stability: number; difficulty: number } | null = null,
+          last: number | null = null,
+          due = 0,
+          status = "new";
+        for (const review of ordered) {
+          const next = fsrsSchedule(
+            memory,
+            fsrsElapsedDays(last, review.time),
+            fsrsGradeOf(review.rating)
+          );
+          memory = next;
+          last = review.time;
+          due = last + fsrsIntervalMs(next.intervalDays);
+          status = fsrsStatusAfter(next.intervalDays);
+        }
+        return {
+          answer: `answer-${at}`,
+          review_count: ordered.length,
+          due_time: due,
+          last_review_time: last,
+          memory_stability: memory?.stability,
+          memory_difficulty: memory?.difficulty,
+          status: at % 4 === 3 ? "suspended" : status,
+          suspended: at % 4 === 3 ? 1 : 0,
+        };
+      }).sort((a, b) => a.answer.localeCompare(b.answer));
+      for (const store of [left, right, oracle]) {
+        expect(
+          store.driver.db
+            .prepare(
+              "SELECT json_extract(data,'$.answer') AS answer,review_count,due_time,last_review_time,memory_stability,memory_difficulty,status,suspended FROM flashcards ORDER BY answer"
+            )
+            .safeIntegers(false)
+            .all()
+        ).toEqual(expected);
+        expect(
+          store.driver.db
+            .prepare("SELECT notes FROM flashcard_reviews ORDER BY notes")
+            .pluck()
+            .all()
+        ).toEqual(
+          reviews
+            .filter(review => !review.undone)
+            .map(review => review.notes)
+            .sort()
+        );
+        expect(store.backlog()).toEqual({
+          waiting: false,
+          conflict: false,
+          incompatible: false,
+          invalid: false,
+        });
+        expect(store.driver.db.pragma("integrity_check", { simple: true })).toBe("ok");
+        expect(store.driver.db.pragma("foreign_key_check")).toEqual([]);
+        expect(canonicalJson(store.logicalRows())).toBe(canonicalJson(left.logicalRows()));
+      }
+      expect(offlineFailures).toBeGreaterThan(0);
+      expect(lostAcks).toBe(1);
+      writeFileSync(
+        join(directory, "expectations.json"),
+        JSON.stringify({ reviews, schedules: expected }, null, 2)
+      );
+      writeFileSync(
+        join(directory, "summary.json"),
+        JSON.stringify(
+          {
+            passed: true,
+            fullProfile: true,
+            cards: count,
+            rounds,
+            submittedReviews: reviews.length,
+            retainedReviews: reviews.filter(review => !review.undone).length,
+            validUndos,
+            staleUndos,
+            commitRollbacks: 1,
+            offlineFailures,
+            lostAcks,
+            coldPuts: puts - beforePuts,
+            frames: left.frames().length,
+            reverseDuplicateReplay: true,
+          },
+          null,
+          2
+        )
+      );
+      console.info("[flashcard-combined]", directory);
+    } finally {
+      for (const sync of syncs) await sync.stop();
+      await relay.close();
+    }
+  },
+  180000
+);
