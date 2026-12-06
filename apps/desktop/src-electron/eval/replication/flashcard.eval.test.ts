@@ -5,6 +5,7 @@ vi.mock("../../main/modules/video-note-index-queue");
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
 import { prepareLegacyFlashcardSchedules } from "@tau/database-replication/main/flashcard-projection";
+import { flashcardReplicaProjection } from "@tau/database-replication/main/flashcard-projection";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
@@ -36,9 +37,13 @@ import {
   fsrsIntervalMs,
   fsrsStatusAfter,
 } from "@tau/shared/fsrs-schedule";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { resolve, join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync, createReadStream } from "node:fs";
+import { resolve, join, relative, isAbsolute } from "node:path";
+import { randomUUID, createHash } from "node:crypto";
+import Database from "better-sqlite3";
+import { recoverMainReplicaProfile } from "@tau/database-replication/main/profile-material";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import type { ReplicaDriver as SharedReplicaDriver } from "@tau/database-replication/driver";
 
 const owned: ReplicaStore[] = [];
 afterEach(() => {
@@ -55,9 +60,14 @@ async function open(
   actor: string,
   checkpoint?: ReplicaCheckpoint,
   seed?: string,
-  options: { filename?: string; fullProfile?: boolean; fullReplay?: boolean } = {}
+  options: {
+    filename?: string;
+    fullProfile?: boolean;
+    fullReplay?: boolean;
+    driver?: SharedReplicaDriver;
+  } = {}
 ) {
-  const driver = new ReplicaDriver({}, options.filename);
+  const driver = options.driver ?? new ReplicaDriver({}, options.filename);
   if (options.fullProfile) {
     if (checkpoint) initializeReplicaMainSchema(driver.db, actor);
     else ensureMainSchema(driver.db);
@@ -105,76 +115,82 @@ const current = (store: ReplicaStore) => {
   return { managed, card };
 };
 
-it("两端离线复习全部计入排期和统计，暂停与另一端评分并发后保持暂停且重放顺序不影响结果", async () => {
-  vi.useFakeTimers();
-  vi.setSystemTime(1700000000000);
-  const left = await open("a"),
-    right = await open("b", left.checkpoint()),
-    full = await open("full", left.checkpoint());
-  const db = managedReplicaDatabase(left);
-  const material = await question("question");
-  db.transaction(() => {
-    const deck = FlashcardTable.createDeck(db, { name: "deck" });
-    FlashcardTable.createFlashcard(db, {
-      deckId: deck.id,
-      type: "qa",
-      ...material,
-      data: { answer: "answer" },
-    });
-  })();
-  await exchange(left, right);
-  for (let round = 0; round < 3; round++) {
-    vi.setSystemTime(1700000000000 + round * 86400000);
-    for (const [store, rating] of [
-      [left, "normal"],
-      [right, "easy"],
-    ] as const) {
-      const { managed, card } = current(store);
-      managed.transaction(() =>
-        FlashcardTable.submitReview(managed, {
-          cardId: card.id,
-          deckId: card.deck_id,
-          rating,
-          notes: `${store.configuration.actor}-${round}`,
-        })
-      )();
-    }
-    if (round === 2) {
-      const { managed, card } = current(left);
-      managed.transaction(() =>
-        FlashcardTable.updateFlashcard(managed, { id: card.id, status: "suspended" })
-      )();
-    }
+it.each(["Node", "WASM"])(
+  "%s 两端离线复习全部计入排期和统计，暂停与另一端评分并发后保持暂停且重放顺序不影响结果",
+  async backend => {
+    const runtime = backend === "WASM" ? await WasmReplicaRuntime.create() : undefined;
+    const create = (actor: string, checkpoint?: ReplicaCheckpoint) =>
+      open(actor, checkpoint, undefined, { driver: runtime?.open() });
+    vi.useFakeTimers();
+    vi.setSystemTime(1700000000000);
+    const left = await create("a"),
+      right = await create("b", left.checkpoint()),
+      full = await create("full", left.checkpoint());
+    const db = managedReplicaDatabase(left);
+    const material = await question("question");
+    db.transaction(() => {
+      const deck = FlashcardTable.createDeck(db, { name: "deck" });
+      FlashcardTable.createFlashcard(db, {
+        deckId: deck.id,
+        type: "qa",
+        ...material,
+        data: { answer: "answer" },
+      });
+    })();
     await exchange(left, right);
-    for (const store of [left, right])
-      expect(store.driver.db.prepare("SELECT review_count FROM flashcards").pluck().get()).toBe(
-        BigInt((round + 1) * 2)
-      );
+    for (let round = 0; round < 3; round++) {
+      vi.setSystemTime(1700000000000 + round * 86400000);
+      for (const [store, rating] of [
+        [left, "normal"],
+        [right, "easy"],
+      ] as const) {
+        const { managed, card } = current(store);
+        managed.transaction(() =>
+          FlashcardTable.submitReview(managed, {
+            cardId: card.id,
+            deckId: card.deck_id,
+            rating,
+            notes: `${store.configuration.actor}-${round}`,
+          })
+        )();
+      }
+      if (round === 2) {
+        const { managed, card } = current(left);
+        managed.transaction(() =>
+          FlashcardTable.updateFlashcard(managed, { id: card.id, status: "suspended" })
+        )();
+      }
+      await exchange(left, right);
+      for (const store of [left, right])
+        expect(store.driver.db.prepare("SELECT review_count FROM flashcards").pluck().get()).toBe(
+          BigInt((round + 1) * 2)
+        );
+    }
+    expect(state(left)).toEqual(state(right));
+    expect(state(left)[0]).toMatchObject({ status: "suspended", suspended: 1n, review_count: 6n });
+    const { managed, card } = current(left);
+    managed.transaction(() =>
+      FlashcardTable.updateFlashcard(managed, { id: card.id, status: "review" })
+    )();
+    await exchange(left, right);
+    for (const frame of [...left.frames()].reverse()) await full.receive(frame);
+    full.reconcile();
+    expect(state(full)).toEqual(state(left));
+    expect(state(right)).toEqual(state(left));
+    expect(
+      left.driver.db.prepare("SELECT notes FROM flashcard_reviews ORDER BY notes").pluck().all()
+    ).toEqual(["a-0", "a-1", "a-2", "b-0", "b-1", "b-2"]);
+    expect(state(left)[0]).toMatchObject({ status: "review", suspended: 0n });
+    expect(
+      right
+        .diagnosticSummary()
+        .recent.some(
+          event =>
+            event.phase === "plan" && (event.fsrs ?? 0) >= 6 && event.tables?.includes("flashcards")
+        )
+    ).toBe(true);
   }
-  expect(state(left)).toEqual(state(right));
-  expect(state(left)[0]).toMatchObject({ status: "suspended", suspended: 1n, review_count: 6n });
-  const { managed, card } = current(left);
-  managed.transaction(() =>
-    FlashcardTable.updateFlashcard(managed, { id: card.id, status: "review" })
-  )();
-  await exchange(left, right);
-  for (const frame of [...left.frames()].reverse()) await full.receive(frame);
-  full.reconcile();
-  expect(state(full)).toEqual(state(left));
-  expect(state(right)).toEqual(state(left));
-  expect(
-    left.driver.db.prepare("SELECT notes FROM flashcard_reviews ORDER BY notes").pluck().all()
-  ).toEqual(["a-0", "a-1", "a-2", "b-0", "b-1", "b-2"]);
-  expect(state(left)[0]).toMatchObject({ status: "review", suspended: 0n });
-  expect(
-    right
-      .diagnosticSummary()
-      .recent.some(
-        event =>
-          event.phase === "plan" && (event.fsrs ?? 0) >= 6 && event.tables?.includes("flashcards")
-      )
-  ).toBe(true);
-});
+);
 it("撤销只移除本人最近一次评分，另一端评分到达后旧撤销凭据不能覆盖合并排期", async () => {
   const left = await open("a"),
     right = await open("b", left.checkpoint());
@@ -659,6 +675,86 @@ it.runIf(process.env.TAU_STAGE3_BUSINESS_STRESS === "1")(
     } finally {
       for (const sync of syncs) await sync.stop();
       await relay.close();
+    }
+  },
+  180000
+);
+
+it.runIf(Boolean(process.env.TAU_REPLICA_PROJECTION_SOURCE))(
+  "真实全库的重复闪卡投影保持原排期和发件，只测量对应业务刷新成本",
+  async () => {
+    const source = resolve(process.env.TAU_REPLICA_PROJECTION_SOURCE ?? "");
+    const within = relative(resolve("../../output/replica-business"), source);
+    if (isAbsolute(within) || within.startsWith(".."))
+      throw new Error("isolated validation source required");
+    const sha = async (path: string) => {
+      const hash = createHash("sha256");
+      for await (const part of createReadStream(path)) hash.update(part);
+      return hash.digest("hex");
+    };
+    const originalHash = await sha(source),
+      original = new Database(source, { readonly: true, fileMustExist: true });
+    const directory = resolve(
+      "../../output/replica-business/projection-binding-benchmark",
+      randomUUID()
+    );
+    mkdirSync(directory, { recursive: true });
+    try {
+      await original.backup(join(directory, "main.db"));
+    } finally {
+      original.close();
+    }
+    const db = new Database(join(directory, "main.db"));
+    try {
+      const profile = await recoverMainReplicaProfile(
+        db,
+        db.prepare("SELECT profile_hash FROM replica_state").pluck().get() as string
+      );
+      const hashRows = (sql: string) => {
+        const hash = createHash("sha256");
+        for (const row of db.prepare(sql).safeIntegers().raw().iterate())
+          hash.update(
+            JSON.stringify(row, (_key, value: unknown) =>
+              typeof value === "bigint" ? { integer: String(value) } : value
+            )
+          );
+        return hash.digest("hex");
+      };
+      const snapshot = () =>
+        [
+          "SELECT * FROM flashcards ORDER BY id",
+          "SELECT * FROM flashcard_reviews ORDER BY id",
+          "SELECT * FROM replica_state",
+          "SELECT * FROM replica_events ORDER BY id",
+          "SELECT * FROM replica_outbox ORDER BY event_id",
+        ].map(hashRows);
+      const before = snapshot(),
+        projection = flashcardReplicaProjection(db, profile),
+        durations: number[] = [];
+      for (let pass = 0; pass < 3; pass++) {
+        const started = performance.now();
+        const changed = db.transaction(() => projection.apply(undefined))();
+        durations.push(performance.now() - started);
+        expect(changed).toEqual([]);
+        expect(snapshot()).toEqual(before);
+      }
+      const report = {
+        passed: true,
+        label: process.env.TAU_REPLICA_PROJECTION_LABEL ?? "current",
+        durationsMs: durations,
+        identities: db.prepare("SELECT count(*) FROM replica_identity").pluck().get(),
+        flashcards: db.prepare("SELECT count(*) FROM flashcards").pluck().get(),
+        reviews: db.prepare("SELECT count(*) FROM flashcard_reviews").pluck().get(),
+        sourceUnchanged: (await sha(source)) === originalHash,
+        sqlStateHashes: before,
+        peakRssKiB: process.resourceUsage().maxRSS,
+        scope: "isolated Node projection benchmark; not mobile or whole-sync memory",
+      };
+      expect(report.sourceUnchanged).toBe(true);
+      writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));
+      console.info("[projection-binding-benchmark]", directory, durations);
+    } finally {
+      db.close();
     }
   },
   180000

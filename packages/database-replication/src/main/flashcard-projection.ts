@@ -17,7 +17,6 @@ import {
   fsrsSchedule,
   fsrsStatusAfter,
 } from "@tau/shared/fsrs-schedule";
-import { readBindings } from "../physical";
 import { ReplicaRows } from "../rows";
 import type { ReplicaProjector } from "../projections";
 
@@ -111,9 +110,7 @@ export function flashcardReplicaProjection(
       )
         return [];
       let recomputed = 0;
-      const bindings = new Map(
-        readBindings(db).map(binding => [referenceKey(binding.ref), binding.local])
-      );
+      const rows = new ReplicaRows(db, profile);
       const reviews = new Map<bigint, Review[]>();
       const definition = profile.tables.find(table => table.name === "flashcard_reviews");
       if (!definition) throw new Error("闪卡评分声明缺失");
@@ -122,9 +119,9 @@ export function flashcardReplicaProjection(
           "SELECT card_id,rating,review_time,schedule_version FROM flashcard_reviews WHERE id=?"
         )
         .safeIntegers(true);
-      for (const row of new ReplicaRows(db, profile).inTable("flashcard_reviews")) {
+      for (const row of rows.inTable("flashcard_reviews")) {
         if (row.deleted) continue;
-        const key = bindings.get(referenceKey(row.ref));
+        const key = rows.byReference(row.ref)?.local;
         if (!key || key.length !== 1) throw new Error("闪卡评分缺少稳定本机地址");
         const value = read.get(nativeValue(key[0])) as Omit<Review, "row"> | undefined;
         if (!value) throw new Error("闪卡评分事实未物化");
