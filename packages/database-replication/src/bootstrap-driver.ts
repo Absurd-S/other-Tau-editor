@@ -8,13 +8,19 @@ import {
   isBootstrapProfileMaterial,
   prepareReplicaBootstrap,
   type ReplicaBootstrapAccess,
+  type ReplicaBootstrapCommit,
 } from "./bootstrap";
 import type { CapturedSourceOptions } from "./captured-source";
 import { readReplicationCatalog, quoteIdentifier } from "./catalog";
 import { applyAllocatorSequences } from "./allocator-sequences";
 import { createHash } from "./crypto";
 import { replicaMaterialExists } from "./replica-material";
-import type { ReplicaDriver } from "./driver";
+import type { CapturedRow, ReplicaDriver } from "./driver";
+import {
+  applyVerifiedChanges,
+  type ReplicaChangesetSource,
+  type ReplicaChangesetSpool,
+} from "./changeset";
 
 const baseline = ["replica_state", "replica_identity", "replica_rows", "replica_capture_state"];
 
@@ -25,6 +31,7 @@ export async function prepareDriverReplicaJoin(
   access: Pick<ReplicaBootstrapAccess, "check" | "createDriver"> &
     Required<Pick<ReplicaBootstrapAccess, "checkpoint">> & {
       beforeCommit(): Promise<void>;
+      createChanges?(): ReplicaChangesetSpool;
     }
 ): Promise<void> {
   const configuration = structuredClone(options.configuration);
@@ -79,6 +86,55 @@ export async function prepareDriverReplicaJoin(
       throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 旧复制或捕获材料须显式接管");
     return false;
   };
+  const commit = async (
+    input: ReplicaBootstrapCommit & ({ bytes: Uint8Array } | { changes: ReplicaChangesetSource })
+  ) => {
+    await access.beforeCommit();
+    access.check();
+    const committed = driver.db
+      .transaction(() => {
+        if (ready()) return true;
+        if (driver.stamp() !== input.expected) return false;
+        const join = input.join;
+        if (
+          !join ||
+          ("bytes" in input && (!input.bytes.length || input.bytes.length > 64 * 1024 * 1024)) ||
+          createHash("sha256").update(join.profile).digest("hex") !== profile.hash ||
+          canonicalJson(join.tables) !== canonicalJson(facts)
+        )
+          throw new Error("REPLICA_BOOTSTRAP_INVALID: 加入范围或结构见证与原登记不符");
+        for (const table of facts)
+          if (driver.db.prepare(`SELECT 1 FROM ${quoteIdentifier(table)} LIMIT 1`).get())
+            throw new Error("REPLICA_BOOTSTRAP_NOT_EMPTY: 加入不能覆盖现有资料");
+        const validate = (row: CapturedRow) => {
+          if (
+            row.operation !== "insert" ||
+            (row.table === "schema_meta"
+              ? !isBootstrapProfileMaterial(row, configuration.profileHash)
+              : !baseline.includes(row.table) && !facts.includes(row.table))
+          )
+            throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线越出核验范围");
+        };
+        if ("changes" in input) {
+          if (!access.createChanges)
+            throw new Error("REPLICA_BOOTSTRAP_INVALID: 宿主未提供变化流存储");
+          applyVerifiedChanges(driver, input.changes, observed, access.createChanges, validate);
+        } else {
+          const rows = driver.inspect(input.bytes);
+          if (!rows.length) throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线没有事实");
+          rows.forEach(validate);
+          driver.runVerified(rows, observed, () => driver.apply(input.bytes));
+        }
+        applyAllocatorSequences(driver, join.sequences, configuration.tables);
+        if (!ready()) throw new Error("REPLICA_BOOTSTRAP_INVALID: 基线未完整安装");
+        if ((driver.db.pragma("foreign_key_check") as unknown[]).length)
+          throw new Error("REPLICA_BOOTSTRAP_INVALID: 基线未通过外键核验");
+        access.check();
+        return true;
+      })
+      .immediate();
+    return committed ? driver.stamp() : null;
+  };
   await prepareReplicaBootstrap(
     { ...options, configuration, policies },
     {
@@ -101,48 +157,8 @@ export async function prepareDriverReplicaJoin(
           })
           .deferred();
       },
-      async commit(input) {
-        await access.beforeCommit();
-        access.check();
-        const committed = driver.db
-          .transaction(() => {
-            if (ready()) return true;
-            if (driver.stamp() !== input.expected) return false;
-            const join = input.join;
-            if (
-              !join ||
-              !input.bytes.length ||
-              input.bytes.length > 64 * 1024 * 1024 ||
-              createHash("sha256").update(join.profile).digest("hex") !== profile.hash ||
-              canonicalJson(join.tables) !== canonicalJson(facts)
-            )
-              throw new Error("REPLICA_BOOTSTRAP_INVALID: 加入范围或结构见证与原登记不符");
-            for (const table of facts)
-              if (driver.db.prepare(`SELECT 1 FROM ${quoteIdentifier(table)} LIMIT 1`).get())
-                throw new Error("REPLICA_BOOTSTRAP_NOT_EMPTY: 加入不能覆盖现有资料");
-            const rows = driver.inspect(input.bytes);
-            if (
-              !rows.length ||
-              rows.some(
-                row =>
-                  row.operation !== "insert" ||
-                  (row.table === "schema_meta"
-                    ? !isBootstrapProfileMaterial(row, configuration.profileHash)
-                    : !baseline.includes(row.table) && !facts.includes(row.table))
-              )
-            )
-              throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线越出核验范围");
-            driver.runVerified(rows, observed, () => driver.apply(input.bytes));
-            applyAllocatorSequences(driver, join.sequences, configuration.tables);
-            if (!ready()) throw new Error("REPLICA_BOOTSTRAP_INVALID: 基线未完整安装");
-            if ((driver.db.pragma("foreign_key_check") as unknown[]).length)
-              throw new Error("REPLICA_BOOTSTRAP_INVALID: 基线未通过外键核验");
-            access.check();
-            return true;
-          })
-          .immediate();
-        return committed ? driver.stamp() : null;
-      },
+      commit,
+      ...(access.createChanges ? { changes: { create: access.createChanges, commit } } : {}),
     }
   );
 }

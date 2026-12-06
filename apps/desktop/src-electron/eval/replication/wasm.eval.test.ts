@@ -20,6 +20,8 @@ import {
 import { join, resolve, relative, isAbsolute } from "node:path";
 import REPLICA_SQL from "@tau/db-schema/schema/main-replica.sql?raw";
 import { standaloneImage } from "@tau/database-replication/physical";
+import { applyVerifiedChanges } from "@tau/database-replication/changeset";
+import { createReplicaChangesetFile } from "../../main/modules/database-replication/changeset-file";
 import {
   REPLICA_STREAM_CHUNK_BYTES,
   type ReplicaChangesetRead,
@@ -189,6 +191,8 @@ it.runIf(!!process.env.TAU_REPLICA_STREAM_LIBRARY)(
 
 it("Node与WASM的变化流跨字节边界保留原SQL类型，读取和COMMIT失败回滚后可重新回放", async () => {
   const runtime = await WasmReplicaRuntime.create();
+  const directory = resolve("../../output/replica-business/stream-verification", randomUUID());
+  mkdirSync(directory, { recursive: true });
   const schema =
     "CREATE TABLE facts(id INTEGER PRIMARY KEY,label TEXT,bytes BLOB,wide INTEGER,real_value REAL);INSERT INTO facts VALUES(1,'before',x'00',1,1.25),(2,'removed',NULL,NULL,NULL);CREATE TABLE parent(id INTEGER PRIMARY KEY);CREATE TABLE deferred(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)";
   const raw = (driver: SharedReplicaDriver) =>
@@ -279,7 +283,56 @@ it("Node与WASM的变化流跨字节边界保留原SQL类型，读取和COMMIT�
         target.db.transaction(() => target.applyChanges(capacity => new Uint8Array(capacity + 1)))()
       ).toThrow();
       expect(raw(target)).toEqual(before);
-      target.db.transaction(() => target.applyChanges(changesetReader(difference)))();
+      const spool = createReplicaChangesetFile(directory);
+      try {
+        for (const bytes of difference) spool.write(bytes);
+        const sourceChanges = spool.seal();
+        const apply = (changes = sourceChanges) =>
+          applyVerifiedChanges(
+            target,
+            changes,
+            ["facts", "parent"],
+            () => createReplicaChangesetFile(directory),
+            () => undefined
+          );
+        // 原生变化流接入正式bootstrap后仍须阻止触发器的意外写入与遍历间的材料损坏。
+        target.db.exec(
+          "CREATE TRIGGER rogue AFTER INSERT ON facts BEGIN INSERT INTO parent VALUES(NEW.id);END"
+        );
+        expect(() => target.db.transaction(() => apply())()).toThrow("未计划的事实副作用");
+        expect(raw(target)).toEqual(before);
+        expect(target.db.prepare("SELECT * FROM parent").all()).toEqual([]);
+        target.db.exec("DROP TRIGGER rogue");
+        let passes = 0;
+        const damaged = {
+          ...sourceChanges,
+          read(offset: number, capacity: number) {
+            if (offset === 0) passes++;
+            const bytes = Uint8Array.from(sourceChanges.read(offset, capacity));
+            if (passes === 2 && offset + bytes.length === sourceChanges.byteLength)
+              bytes[bytes.length - 1] ^= 1;
+            return bytes;
+          },
+        };
+        expect(() => target.db.transaction(() => apply(damaged))()).toThrow();
+        expect(passes).toBe(2);
+        expect(raw(target)).toEqual(before);
+        expect(() =>
+          target.db.transaction(() => {
+            apply();
+            target.db.exec("INSERT INTO deferred VALUES(999)");
+          })()
+        ).toThrow();
+        expect(raw(target)).toEqual(before);
+        expect(
+          target.db
+            .prepare("SELECT name FROM temp.sqlite_schema WHERE name GLOB 'replica_effects_*'")
+            .all()
+        ).toEqual([]);
+        target.db.transaction(() => apply())();
+      } finally {
+        spool.close();
+      }
       expect(raw(target)).toEqual([
         [1n, "text", "F08080", "00", 1n, "real", 1.25],
         [

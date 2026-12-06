@@ -19,6 +19,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { ReplicaDriver } from "../../modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../modules/database-replication/codecs";
+import { createReplicaChangesetFile } from "../../modules/database-replication/changeset-file";
 import {
   prepareDesktopReplicaLibrary,
   withPreparedDesktopReplicaLibrary,
@@ -108,6 +109,10 @@ export async function installDesktopReplicaLibrary(
             const filename = path.join(planningDirectory, randomUUID() + ".db");
             await fs.writeFile(filename, image, { flag: "wx", mode: 0o600 });
             return new ReplicaDriver({}, filename);
+          },
+          createChanges() {
+            if (!planningDirectory) throw new Error("REPLICA_BOOTSTRAP_INVALID: 规划目录未就绪");
+            return createReplicaChangesetFile(planningDirectory);
           },
           async checkpoint(profile) {
             await current();

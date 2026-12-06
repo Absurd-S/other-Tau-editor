@@ -14,24 +14,35 @@ import { standaloneImage } from "./physical";
 import { allocatorSequences } from "./allocator-sequences";
 import { readReplicationCatalog } from "./catalog";
 import { createHash } from "./crypto";
+import {
+  readVerifiedChanges,
+  type ReplicaChangesetSource,
+  type ReplicaChangesetSpool,
+} from "./changeset";
 
 export type ReplicaBootstrapObservation =
   | { readonly status: "ready" }
   | { readonly status: "snapshot"; readonly stamp: string; readonly image: Uint8Array };
+export interface ReplicaBootstrapCommit {
+  expected: string;
+  preparation?: string;
+  join?: {
+    tables: readonly string[];
+    sequences: Readonly<Record<string, string>>;
+    profile: string;
+  };
+}
 export interface ReplicaBootstrapAccess {
   observe(): Promise<ReplicaBootstrapObservation>;
   createDriver(image: Uint8Array): Promise<ReplicaDriver>;
   checkpoint?(profile: ReplicationProfile): Promise<ReplicaCheckpointSource>;
-  commit(input: {
-    expected: string;
-    bytes: Uint8Array;
-    preparation?: string;
-    join?: {
-      tables: readonly string[];
-      sequences: Readonly<Record<string, string>>;
-      profile: string;
-    };
-  }): Promise<string | null>;
+  commit(input: ReplicaBootstrapCommit & { bytes: Uint8Array }): Promise<string | null>;
+  readonly changes?: {
+    create(): ReplicaChangesetSpool;
+    commit(
+      input: ReplicaBootstrapCommit & { changes: ReplicaChangesetSource }
+    ): Promise<string | null>;
+  };
   readonly preparation?: {
     readonly kind: string;
     readonly tables: readonly string[];
@@ -66,139 +77,161 @@ export async function prepareReplicaBootstrap(
   const configuration = structuredClone(options.configuration);
   const policies = structuredClone(options.policies);
   for (let attempt = 0; attempt < 3; attempt++) {
-    access.check();
-    const observation = await access.observe();
-    access.check();
-    if (observation?.status === "ready") return;
-    if (
-      observation?.status !== "snapshot" ||
-      typeof observation.stamp !== "string" ||
-      !observation.stamp ||
-      observation.stamp.length > 1024 ||
-      !(observation.image instanceof Uint8Array) ||
-      !observation.image.length ||
-      observation.image.length > 256 * 1024 * 1024
-    )
-      throw new Error("REPLICA_REPLY_INVALID: 首次登记观察无效，原材料保留");
-    let driver: ReplicaDriver | undefined;
-    let store: ReplicaStore | undefined;
-    let bytes: Uint8Array;
-    let join:
-      | { tables: readonly string[]; sequences: Readonly<Record<string, string>>; profile: string }
-      | undefined;
+    let spool: ReplicaChangesetSpool | undefined;
     try {
-      driver = await access.createDriver(standaloneImage(observation.image));
       access.check();
-      const hasSchemaMeta = driver.db
-        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_meta'")
-        .get();
-      const preparedTables = !access.checkpoint ? (access.preparation?.tables ?? []) : [];
+      const observation = await access.observe();
+      access.check();
+      if (observation?.status === "ready") return;
       if (
-        preparedTables.some(
-          table => !configuration.tables.includes(table) && policies[table]?.scope !== "local"
-        )
+        observation?.status !== "snapshot" ||
+        typeof observation.stamp !== "string" ||
+        !observation.stamp ||
+        observation.stamp.length > 1024 ||
+        !(observation.image instanceof Uint8Array) ||
+        !observation.image.length ||
+        observation.image.length > 256 * 1024 * 1024
       )
-        throw new Error("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留");
-      driver.startDelta([
-        ...new Set([
-          ...configuration.tables,
-          ...preparedTables,
-          ...REPLICA_METADATA,
-          ...(hasSchemaMeta ? ["schema_meta"] : []),
-        ]),
-      ]);
-      if (access.preparation && !access.checkpoint) {
-        await access.preparation.run(driver.db, access.check, driver);
-        access.check();
-      }
-      let checkpoint: ReplicaCheckpointSource | undefined;
-      let profileMaterial: string | undefined;
-      if (access.checkpoint) {
-        const profile = await compileReplicationProfile(
-          readReplicationCatalog(driver.db),
-          { ...policies, ...replicaMetadataPolicies },
-          async bytes => {
-            profileMaterial = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-            return createHash("sha256").update(bytes).digest("hex");
+        throw new Error("REPLICA_REPLY_INVALID: 首次登记观察无效，原材料保留");
+      let driver: ReplicaDriver | undefined;
+      let store: ReplicaStore | undefined;
+      let bytes: Uint8Array | undefined;
+      let changes: ReplicaChangesetSource | undefined;
+      let join:
+        | {
+            tables: readonly string[];
+            sequences: Readonly<Record<string, string>>;
+            profile: string;
           }
+        | undefined;
+      try {
+        driver = await access.createDriver(standaloneImage(observation.image));
+        access.check();
+        const hasSchemaMeta = driver.db
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_meta'")
+          .get();
+        const preparedTables = !access.checkpoint ? (access.preparation?.tables ?? []) : [];
+        if (
+          preparedTables.some(
+            table => !configuration.tables.includes(table) && policies[table]?.scope !== "local"
+          )
+        )
+          throw new Error("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留");
+        driver.startDelta([
+          ...new Set([
+            ...configuration.tables,
+            ...preparedTables,
+            ...REPLICA_METADATA,
+            ...(hasSchemaMeta ? ["schema_meta"] : []),
+          ]),
+        ]);
+        if (access.preparation && !access.checkpoint) {
+          await access.preparation.run(driver.db, access.check, driver);
+          access.check();
+        }
+        let checkpoint: ReplicaCheckpointSource | undefined;
+        let profileMaterial: string | undefined;
+        if (access.checkpoint) {
+          const profile = await compileReplicationProfile(
+            readReplicationCatalog(driver.db),
+            { ...policies, ...replicaMetadataPolicies },
+            async bytes => {
+              profileMaterial = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+              return createHash("sha256").update(bytes).digest("hex");
+            }
+          );
+          access.check();
+          if (profile.hash !== configuration.profileHash)
+            throw new Error("REPLICA_PROFILE_CHANGED: 首次加入结构不匹配，原材料保留");
+          for (const table of profile.tables)
+            if (
+              driver.db.prepare(`SELECT 1 FROM "${table.name.replaceAll('"', '""')}" LIMIT 1`).get()
+            )
+              throw new Error("REPLICA_BOOTSTRAP_NOT_EMPTY: 加入不能覆盖现有资料");
+          checkpoint = await access.checkpoint(profile);
+          access.check();
+        }
+        store = await ReplicaStore.open(
+          driver,
+          {
+            source: configuration.sourceId,
+            epoch: configuration.epoch,
+            actor: configuration.actor,
+          },
+          policies,
+          checkpoint,
+          undefined,
+          options.codecs,
+          { ...options.storeOptions, initialization: "create" }
         );
         access.check();
-        if (profile.hash !== configuration.profileHash)
-          throw new Error("REPLICA_PROFILE_CHANGED: 首次加入结构不匹配，原材料保留");
-        for (const table of profile.tables)
-          if (
-            driver.db.prepare(`SELECT 1 FROM "${table.name.replaceAll('"', '""')}" LIMIT 1`).get()
+        if (store.profile.hash !== configuration.profileHash)
+          throw new Error("REPLICA_PROFILE_CHANGED: 首次登记结构不匹配，原材料保留");
+        if (store.profile.tables.some(table => !configuration.tables.includes(table.name)))
+          throw new Error("REPLICA_CAPTURE_MIGRATION_REQUIRED: 首次捕获范围未覆盖全部基线事实");
+        driver.db
+          .prepare(
+            "INSERT INTO replica_capture_state(id,configuration,schema_cookie) VALUES('main',?,?)"
           )
-            throw new Error("REPLICA_BOOTSTRAP_NOT_EMPTY: 加入不能覆盖现有资料");
-        checkpoint = await access.checkpoint(profile);
-        access.check();
-      }
-      store = await ReplicaStore.open(
-        driver,
-        {
-          source: configuration.sourceId,
-          epoch: configuration.epoch,
-          actor: configuration.actor,
-        },
-        policies,
-        checkpoint,
-        undefined,
-        options.codecs,
-        { ...options.storeOptions, initialization: "create" }
-      );
-      access.check();
-      if (store.profile.hash !== configuration.profileHash)
-        throw new Error("REPLICA_PROFILE_CHANGED: 首次登记结构不匹配，原材料保留");
-      if (store.profile.tables.some(table => !configuration.tables.includes(table.name)))
-        throw new Error("REPLICA_CAPTURE_MIGRATION_REQUIRED: 首次捕获范围未覆盖全部基线事实");
-      driver.db
-        .prepare(
-          "INSERT INTO replica_capture_state(id,configuration,schema_cookie) VALUES('main',?,?)"
-        )
-        .run(canonicalJson(configuration), driver.db.pragma("schema_version", { simple: true }));
-      bytes = driver.takeDelta();
-      if (checkpoint) {
-        if (profileMaterial === undefined)
-          throw new Error("REPLICA_BOOTSTRAP_INVALID: 加入缺少结构见证");
-        join = {
-          tables: store.profile.tables.map(table => table.name).sort(),
-          sequences: allocatorSequences(driver, configuration.tables),
-          profile: profileMaterial,
-        };
-      }
-      if (
-        !bytes.length ||
-        bytes.length > 64 * 1024 * 1024 ||
-        driver
-          .inspect(bytes)
-          .some(row =>
+          .run(canonicalJson(configuration), driver.db.pragma("schema_version", { simple: true }));
+        if (checkpoint) {
+          if (profileMaterial === undefined)
+            throw new Error("REPLICA_BOOTSTRAP_INVALID: 加入缺少结构见证");
+          join = {
+            tables: store.profile.tables.map(table => table.name).sort(),
+            sequences: allocatorSequences(driver, configuration.tables),
+            profile: profileMaterial,
+          };
+        }
+        const validate = (row: CapturedRow) => {
+          if (
             row.table === "schema_meta"
               ? !(join && isBootstrapProfileMaterial(row, configuration.profileHash))
               : !metadata.some(name => name === row.table) &&
                 !(join && configuration.tables.includes(row.table)) &&
                 !(!join && access.preparation?.tables.includes(row.table))
           )
-      )
-        throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线修改越出核验范围或超出预算");
-    } finally {
-      if (driver?.db.open) {
-        driver.stopDelta();
-        if (store) store.close();
-        else driver.close();
+            throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线修改越出核验范围");
+        };
+        if (access.changes) {
+          const output = access.changes.create();
+          spool = output;
+          driver.writeDelta(bytes => output.write(bytes));
+          changes = output.seal();
+          const current = driver;
+          readVerifiedChanges(changes, read => current.visitChanges(read, validate));
+        } else {
+          bytes = driver.takeDelta();
+          if (!bytes.length || bytes.length > 64 * 1024 * 1024)
+            throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线超出平面字节预算");
+          driver.inspect(bytes).forEach(validate);
+        }
+      } finally {
+        if (driver?.db.open) {
+          driver.stopDelta();
+          if (store) store.close();
+          else driver.close();
+        }
       }
-    }
-    access.check();
-    const committed = await access.commit({
-      expected: observation.stamp,
-      bytes,
-      ...(!join && access.preparation ? { preparation: access.preparation.kind } : {}),
-      ...(join ? { join } : {}),
-    });
-    access.check();
-    if (committed !== null) {
-      if (typeof committed !== "string" || !committed)
-        throw new Error("REPLICA_REPLY_INVALID: 首次登记提交回执无效");
-      return;
+      access.check();
+      const input: ReplicaBootstrapCommit = {
+        expected: observation.stamp,
+        ...(!join && access.preparation ? { preparation: access.preparation.kind } : {}),
+        ...(join ? { join } : {}),
+      };
+      if (!changes && !bytes) throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线缺少变化材料");
+      const committed =
+        changes && access.changes
+          ? await access.changes.commit({ ...input, changes })
+          : await access.commit({ ...input, bytes: bytes as Uint8Array });
+      access.check();
+      if (committed !== null) {
+        if (typeof committed !== "string" || !committed)
+          throw new Error("REPLICA_REPLY_INVALID: 首次登记提交回执无效");
+        return;
+      }
+    } finally {
+      spool?.close();
     }
   }
   throw new Error("REPLICA_BOOTSTRAP_CONFLICT: 首次登记期间资料持续变化，原资料保留，可重试");
