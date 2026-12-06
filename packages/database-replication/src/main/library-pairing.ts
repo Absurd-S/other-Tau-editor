@@ -1,3 +1,4 @@
+import { ReplicaDiagnostics, replicaDiagnosticId } from "../diagnostics";
 import { canonicalJson } from "@tau/db-schema/replication";
 import { readReplicaPairing, type ReplicaRegistrationPort } from "../registration";
 import { mainReplicaLibraryRequest } from "./registration";
@@ -84,6 +85,22 @@ function decode(raw: string): ReplicaLibraryPairingOperation {
 }
 
 /** 先耐久保存请求，再触及候选；已安装记录是重试不再初始化旧路径的边界。 */
+function diagnosePairing(operation: ReplicaLibraryPairingOperation, error?: unknown): void {
+  const pairing = readReplicaPairing(operation.request.pairing);
+  new ReplicaDiagnostics({
+    source: pairing.sourceId,
+    epoch: pairing.epoch,
+    actor: "unassigned",
+  }).emit(
+    "lifecycle",
+    "pair",
+    {
+      eventHash: replicaDiagnosticId(operation.request.id),
+      state: operation.retained ? "paused" : operation.phase,
+    },
+    error
+  );
+}
 export class ReplicaLibraryPairings {
   constructor(private readonly port: ReplicaRegistrationPort) {}
   async read(): Promise<ReplicaLibraryPairingOperation | undefined> {
@@ -91,53 +108,83 @@ export class ReplicaLibraryPairings {
     return raw === undefined ? undefined : decode(raw);
   }
   async begin(input: ReplicaLibraryPairingRequest): Promise<ReplicaLibraryPairingOperation> {
-    const normalized = request(input);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const raw = await this.port.read(key);
-      const current = raw === undefined ? undefined : decode(raw);
-      if (
-        current &&
-        (current.request.id === normalized.id ||
-          (current.phase !== "complete" && !current.retained))
-      ) {
-        if (canonicalJson(current.request) !== canonicalJson(normalized)) throw conflict();
-        return current;
-      }
-      if (current && raw !== undefined) {
-        const archiveKey = `${key}:${current.request.id}`;
-        const original = await this.port.read(archiveKey);
+    try {
+      const normalized = request(input);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const raw = await this.port.read(key);
+        const current = raw === undefined ? undefined : decode(raw);
         if (
-          original !== undefined &&
-          canonicalJson(decode(original).request) !== canonicalJson(current.request)
-        )
-          throw conflict();
-        if (!(await this.port.compare(archiveKey, original, raw))) throw conflict();
+          current &&
+          (current.request.id === normalized.id ||
+            (current.phase !== "complete" && !current.retained))
+        ) {
+          if (canonicalJson(current.request) !== canonicalJson(normalized)) throw conflict();
+          return current;
+        }
+        if (current && raw !== undefined) {
+          const archiveKey = `${key}:${current.request.id}`;
+          const original = await this.port.read(archiveKey);
+          if (
+            original !== undefined &&
+            canonicalJson(decode(original).request) !== canonicalJson(current.request)
+          )
+            throw conflict();
+          if (!(await this.port.compare(archiveKey, original, raw))) throw conflict();
+        }
+        const next: ReplicaLibraryPairingOperation = {
+          format: "tau-replica-library-pairing",
+          version: 1,
+          request: normalized,
+          phase: "requested",
+        };
+        if (await this.port.compare(key, raw, canonicalJson(next))) {
+          diagnosePairing(next);
+          return next;
+        }
       }
-      const next: ReplicaLibraryPairingOperation = {
-        format: "tau-replica-library-pairing",
-        version: 1,
-        request: normalized,
-        phase: "requested",
-      };
-      if (await this.port.compare(key, raw, canonicalJson(next))) return next;
+      throw conflict();
+    } catch (error) {
+      try {
+        diagnosePairing(
+          {
+            format: "tau-replica-library-pairing",
+            version: 1,
+            request: request(input),
+            phase: "requested",
+          },
+          error
+        );
+      } catch {
+        new ReplicaDiagnostics({
+          source: "pairing",
+          epoch: "unassigned",
+          actor: "unassigned",
+        }).emit("lifecycle", "pair", {}, error);
+      }
+      throw error;
     }
-    throw conflict();
   }
   async advance(
     expected: ReplicaLibraryPairingOperation,
     phase: Phase
   ): Promise<ReplicaLibraryPairingOperation> {
-    if (phases.indexOf(phase) !== phases.indexOf(expected.phase) + 1) throw conflict();
-    const raw = await this.port.read(key);
-    if (raw === undefined) throw conflict();
-    const current = decode(raw);
-    if (current.retained || expected.retained) throw conflict();
-    if (canonicalJson(current.request) !== canonicalJson(expected.request)) throw conflict();
-    if (phases.indexOf(current.phase) >= phases.indexOf(phase)) return current;
-    if (current.phase !== expected.phase) throw conflict();
-    const next = { ...current, phase };
-    if (!(await this.port.compare(key, raw, canonicalJson(next)))) throw conflict();
-    return next;
+    try {
+      if (phases.indexOf(phase) !== phases.indexOf(expected.phase) + 1) throw conflict();
+      const raw = await this.port.read(key);
+      if (raw === undefined) throw conflict();
+      const current = decode(raw);
+      if (current.retained || expected.retained) throw conflict();
+      if (canonicalJson(current.request) !== canonicalJson(expected.request)) throw conflict();
+      if (phases.indexOf(current.phase) >= phases.indexOf(phase)) return current;
+      if (current.phase !== expected.phase) throw conflict();
+      const next = { ...current, phase };
+      if (!(await this.port.compare(key, raw, canonicalJson(next)))) throw conflict();
+      diagnosePairing(next);
+      return next;
+    } catch (error) {
+      diagnosePairing(expected, error);
+      throw error;
+    }
   }
 
   async setRetained(id: string, retained: boolean): Promise<ReplicaLibraryPairingOperation> {
@@ -153,7 +200,12 @@ export class ReplicaLibraryPairings {
       phase: current.phase,
       ...(retained ? { retained: true as const } : {}),
     };
-    if (!(await this.port.compare(key, raw, canonicalJson(next)))) throw conflict();
+    if (!(await this.port.compare(key, raw, canonicalJson(next)))) {
+      const error = conflict();
+      diagnosePairing(current, error);
+      throw error;
+    }
+    diagnosePairing(next);
     return next;
   }
 }

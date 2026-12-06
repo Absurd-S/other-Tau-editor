@@ -1,3 +1,8 @@
+import {
+  ReplicaDiagnostics,
+  replicaDiagnosticId,
+  type ReplicaDiagnosticDetail,
+} from "./diagnostics";
 import { createHash } from "./crypto";
 import type Database from "better-sqlite3";
 import {
@@ -22,6 +27,7 @@ export interface ReplicaPublicationPolicy {
     current: (ref: RowReference) => LogicalRow | undefined
   ): readonly string[];
   ready(scope: string): boolean;
+  diagnosticScope?(scope: string): Pick<ReplicaDiagnosticDetail, "table" | "rowHash" | "reason">;
   receivable?(scope: string): boolean;
 }
 
@@ -123,7 +129,8 @@ export class ReplicaPublicationQueue {
   constructor(
     private readonly db: Database.Database,
     private readonly policy: ReplicaPublicationPolicy,
-    private readonly seal: (group: ReplicaPublicationGroup) => void
+    private readonly seal: (group: ReplicaPublicationGroup) => void,
+    private readonly diagnostics?: ReplicaDiagnostics
   ) {}
 
   capture(event: ReplicaEvent, current: (ref: RowReference) => LogicalRow | undefined) {
@@ -199,8 +206,22 @@ export class ReplicaPublicationQueue {
       for (const member of component.members) seen.add(member);
       if (!component.members.length) continue;
       try {
-        if (!component.scopes.every(scope => this.policy.ready(scope))) {
+        const blocked = component.scopes.find(scope => !this.policy.ready(scope));
+        if (blocked !== undefined) {
           waiting.push(...component.members);
+          let scopeDetail: ReplicaDiagnosticDetail = {};
+          try {
+            scopeDetail = this.policy.diagnosticScope?.(blocked) ?? {};
+          } catch {
+            /* 诊断不能改变封存结果。 */
+          }
+          this.diagnostics?.changed("capture", "publication", {
+            eventHash: replicaDiagnosticId(seed.event_id),
+            scopeHash: replicaDiagnosticId(blocked),
+            reason: "scope",
+            ...scopeDetail,
+            pending: component.members.length,
+          });
           continue;
         }
         const group: ReplicaPublicationGroup = {

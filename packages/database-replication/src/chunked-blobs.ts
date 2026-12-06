@@ -11,6 +11,7 @@ import { readRecoveryHeader, RECOVERY_HEADER_BYTES } from "@tau/db-schema/recove
 import type { CapturedRow, NativeScalar } from "./driver";
 import { quoteIdentifier as q } from "./catalog";
 import { referencedPublicationScopes, type ReplicaPublicationPolicy } from "./publication-queue";
+import { replicaDiagnosticId } from "./diagnostics";
 import { decodeStoredKey } from "./stored-values";
 
 export const CHUNKED_SCOPE_PREFIX = "chunked-blob:";
@@ -241,6 +242,14 @@ export function chunkedBlobPublicationPolicy(
       if (key.length !== 1) return invalid("发布清单本机映射无效");
       return verifier.verify(table, nativeValue(readSqlValue(key[0])), true);
     },
+    diagnosticScope(scope) {
+      const ref: unknown = JSON.parse(scope.slice(CHUNKED_SCOPE_PREFIX.length));
+      return {
+        table: Array.isArray(ref) ? ref[0] : undefined,
+        rowHash: replicaDiagnosticId(scope),
+        reason: "resource",
+      };
+    },
     receivable: () => true,
   };
 }
@@ -262,6 +271,9 @@ export function combineChunkedPublicationPolicy(
       ].sort(),
     ready: scope =>
       scope.startsWith(CHUNKED_SCOPE_PREFIX) ? automatic.ready(scope) : provided.ready(scope),
+    diagnosticScope: scope =>
+      (scope.startsWith(CHUNKED_SCOPE_PREFIX) ? automatic : provided).diagnosticScope?.(scope) ??
+      {},
     receivable: scope =>
       scope.startsWith(CHUNKED_SCOPE_PREFIX)
         ? automatic.receivable?.(scope) !== false

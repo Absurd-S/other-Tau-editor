@@ -77,6 +77,12 @@ it("原查询保持旧数据，接收期间的新提交在进行中的读取完�
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
+  const logs = vi.spyOn(console, "info").mockImplementation(() => undefined);
+  const diagnosticContext = {
+    library: "a".repeat(16),
+    actor: "b".repeat(16),
+    syncRound: "round-1",
+  };
   let reads = 0;
   let finish: ((value: string) => void) | undefined;
   const observer = new QueryObserver(client, {
@@ -103,12 +109,17 @@ it("原查询保持旧数据，接收期间的新提交在进行中的读取完�
       null,
       {},
       { database: "other", generation: "generation", tables: ["facts"] },
-      { database: "library", generation: "old", tables: ["facts"] },
+      { database: "library", generation: "old", tables: ["facts"], diagnosticContext },
     ])
       notice(payload);
     await Promise.resolve();
     expect(reads).toBe(1);
-    const committed = { database: "library", generation: "generation", tables: ["facts"] };
+    const committed = {
+      database: "library",
+      generation: "generation",
+      tables: ["facts"],
+      diagnosticContext,
+    };
     notice(committed);
     await vi.waitFor(() => expect(reads).toBe(2));
     expect(client.getQueryData(["facts"])).toBe("subscription recovered");
@@ -127,7 +138,21 @@ it("原查询保持旧数据，接收期间的新提交在进行中的读取完�
     notice(committed);
     await Promise.resolve();
     expect(reads).toBe(3);
+    const recorded = logs.mock.calls
+      .filter(call => call[0] === "[replica:apply]")
+      .map(call => JSON.parse(String(call[1])));
+    expect(recorded.some(event => event.action === "invalidate")).toBe(true);
+    for (const reason of ["generation", "closed"])
+      expect(
+        recorded.some(
+          event =>
+            event.action === "late" &&
+            event.reason === reason &&
+            event.library === diagnosticContext.library
+        )
+      ).toBe(true);
   } finally {
+    logs.mockRestore();
     stop();
     unsubscribe();
     client.clear();

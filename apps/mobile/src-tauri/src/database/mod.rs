@@ -100,6 +100,7 @@ mod reconcile;
 mod reminders;
 #[allow(dead_code)]
 mod replica_commit;
+mod replica_diagnostics;
 pub(crate) mod replica_exchange;
 #[allow(dead_code)]
 mod replica_native;

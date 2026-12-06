@@ -1,3 +1,7 @@
+import {
+  diagnoseReplicaDatabase,
+  replicaDiagnosticId,
+} from "@tau/database-replication/diagnostics";
 import type { InlineDocumentPreparation } from "@tau/database-replication/main/inline-documents";
 import type Database from "better-sqlite3";
 import {
@@ -325,6 +329,13 @@ export async function receiveMediaSessionLogs(
         throw new Error("PDF会话接收所属目录已变化，原文件保留");
     };
     const after = await projectSessionLog(row.id, log, before, row.cwd, {
+      onBranches: branches =>
+        diagnoseReplicaDatabase(db, "plan", "prepared", {
+          branches,
+          chat: 1,
+          scopeHash: replicaDiagnosticId(row.id),
+          tables: ["chat_session_records"],
+        }),
       read: input.read,
       check,
     });

@@ -126,6 +126,14 @@ it("两端离线复习全部计入排期和统计，暂停与另一端评分并�
     left.driver.db.prepare("SELECT notes FROM flashcard_reviews ORDER BY notes").pluck().all()
   ).toEqual(["a-0", "a-1", "a-2", "b-0", "b-1", "b-2"]);
   expect(state(left)[0]).toMatchObject({ status: "review", suspended: 0n });
+  expect(
+    right
+      .diagnosticSummary()
+      .recent.some(
+        event =>
+          event.phase === "plan" && (event.fsrs ?? 0) >= 6 && event.tables?.includes("flashcards")
+      )
+  ).toBe(true);
 });
 it("撤销只移除本人最近一次评分，另一端评分到达后旧撤销凭据不能覆盖合并排期", async () => {
   const left = await open("a"),

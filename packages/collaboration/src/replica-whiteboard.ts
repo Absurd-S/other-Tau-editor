@@ -123,6 +123,7 @@ export function whiteboardReplicaCodec(
     }
   };
   return {
+    diagnosticKind: "yjs",
     fromSql(values, previous) {
       const next: FieldValue = { kind: "values", values };
       const model = open(next);
@@ -201,6 +202,7 @@ export function whiteboardDocumentReplicaCodec(
     return { kind: "values", values: [field.values[0]!, epoch, hash] };
   };
   return {
+    diagnosticKind: "yjs",
     fromSql(values, previous, context) {
       const next = read({ kind: "values", values }),
         before = previous && read(previous);

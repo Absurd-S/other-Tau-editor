@@ -1,3 +1,4 @@
+import { ReplicaDiagnostics, replicaDiagnosticId } from "./diagnostics";
 import { canonicalJson, readObject } from "@tau/db-schema/replication";
 import type { ReplicaDataScope } from "./transport";
 import { encodeUtf8 } from "./bytes";
@@ -271,91 +272,141 @@ export class ReplicaRegistrations {
       readonly schemaHistory?: string;
     }
   ): Promise<ReplicaRegistration> {
-    const key = replicaRegistrationKey(library);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      await this.assertScope(library);
-      const raw = await this.port.read(key);
-      if (raw !== undefined) {
-        const existing = readReplicaRegistration(raw, library);
-        if (
-          existing.profileHash !== library.profileHash ||
-          existing.schemaRevision !== library.schemaRevision ||
-          (existing.phase === "active" && !library.hasReplicaMaterial)
-        )
-          throw migration();
-        if (
-          existing.providerId !== input.providerId ||
-          existing.initialization !== input.initialization ||
-          (input.epoch !== undefined && existing.epoch !== input.epoch) ||
-          !sameSchemaBinding(existing, input)
-        )
-          throw new Error("REPLICA_REGISTRATION_CONFLICT: 已有另一份登记，原绑定和队列保留");
-        await this.remember(existing);
-        return existing;
+    const diagnostic = new ReplicaDiagnostics({
+      source: library.sourceId,
+      epoch: input.epoch ?? "registration",
+      actor: "unassigned",
+    });
+    const scopeHash = replicaDiagnosticId(canonicalJson([library.sourceId, library.generation]));
+    try {
+      const key = replicaRegistrationKey(library);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await this.assertScope(library);
+        const raw = await this.port.read(key);
+        if (raw !== undefined) {
+          const existing = readReplicaRegistration(raw, library);
+          if (
+            existing.profileHash !== library.profileHash ||
+            existing.schemaRevision !== library.schemaRevision ||
+            (existing.phase === "active" && !library.hasReplicaMaterial)
+          )
+            throw migration();
+          if (
+            existing.providerId !== input.providerId ||
+            existing.initialization !== input.initialization ||
+            (input.epoch !== undefined && existing.epoch !== input.epoch) ||
+            !sameSchemaBinding(existing, input)
+          )
+            throw new Error("REPLICA_REGISTRATION_CONFLICT: 已有另一份登记，原绑定和队列保留");
+          await this.remember(existing);
+          return existing;
+        }
+        if (library.hasReplicaMaterial) throw migration();
+        if (input.initialization === "join" && !input.epoch) throw migration();
+        const next = readReplicaRegistration(
+          canonicalJson({
+            format: "tau-replica-registration",
+            version: 1,
+            sourceId: library.sourceId,
+            generation: library.generation,
+            actor: randomUUID(),
+            epoch: input.epoch ?? randomUUID(),
+            profileHash: library.profileHash,
+            schemaRevision: library.schemaRevision,
+            ...(input.dataScope ? { dataScope: input.dataScope } : {}),
+            ...(input.schemaHistory ? { schemaHistory: input.schemaHistory } : {}),
+            providerId: input.providerId,
+            initialization: input.initialization,
+            phase: "requested",
+            enabled: true,
+            intentId: randomUUID(),
+          }),
+          library
+        );
+        await this.remember(next);
+        if (await this.port.compare(key, undefined, canonicalJson(next))) {
+          new ReplicaDiagnostics({
+            source: next.sourceId,
+            epoch: next.epoch,
+            actor: next.actor,
+          }).emit("lifecycle", "register", {
+            scopeHash,
+            eventHash: replicaDiagnosticId(next.intentId),
+            state: next.phase,
+          });
+          return next;
+        }
       }
-      if (library.hasReplicaMaterial) throw migration();
-      if (input.initialization === "join" && !input.epoch) throw migration();
-      const next = readReplicaRegistration(
-        canonicalJson({
-          format: "tau-replica-registration",
-          version: 1,
-          sourceId: library.sourceId,
-          generation: library.generation,
-          actor: randomUUID(),
-          epoch: input.epoch ?? randomUUID(),
-          profileHash: library.profileHash,
-          schemaRevision: library.schemaRevision,
-          ...(input.dataScope ? { dataScope: input.dataScope } : {}),
-          ...(input.schemaHistory ? { schemaHistory: input.schemaHistory } : {}),
-          providerId: input.providerId,
-          initialization: input.initialization,
-          phase: "requested",
-          enabled: true,
-          intentId: randomUUID(),
-        }),
-        library
-      );
-      await this.remember(next);
-      if (await this.port.compare(key, undefined, canonicalJson(next))) return next;
+      throw new Error("REPLICA_REGISTRATION_CONFLICT: 登记同时变化，原材料保留，可重试");
+    } catch (error) {
+      diagnostic.emit("lifecycle", "register", { scopeHash }, error);
+      throw error;
     }
-    throw new Error("REPLICA_REGISTRATION_CONFLICT: 登记同时变化，原材料保留，可重试");
   }
+
   async update(
     expected: ReplicaRegistration,
     patch: { readonly phase?: "active"; readonly enabled?: boolean }
   ): Promise<ReplicaRegistration> {
-    const key = replicaRegistrationKey(expected);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      await this.assertScope(expected);
-      const raw = await this.port.read(key);
-      if (raw === undefined) throw migration();
-      const current = readReplicaRegistration(raw, expected);
-      if (!sameSchemaBinding(current, expected)) throw migration();
-      for (const field of fields.filter(field => !["phase", "enabled", "intentId"].includes(field)))
-        if (Reflect.get(current, field) !== Reflect.get(expected, field)) throw migration();
-      if (expected.phase === "active" && current.phase !== "active") throw migration();
-      if (
-        patch.enabled !== undefined &&
-        current.intentId !== expected.intentId &&
-        current.enabled !== patch.enabled
-      )
-        throw new Error("REPLICA_REGISTRATION_CONFLICT: 启停意图已变化，请读取当前登记后重试");
-      const next = readReplicaRegistration(
-        canonicalJson({
-          ...current,
-          ...patch,
-          intentId:
-            patch.enabled !== undefined && current.enabled !== patch.enabled
-              ? randomUUID()
-              : current.intentId,
-        }),
-        current
+    const diagnostic = new ReplicaDiagnostics({
+      source: expected.sourceId,
+      epoch: expected.epoch,
+      actor: expected.actor,
+    });
+    try {
+      const key = replicaRegistrationKey(expected);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await this.assertScope(expected);
+        const raw = await this.port.read(key);
+        if (raw === undefined) throw migration();
+        const current = readReplicaRegistration(raw, expected);
+        if (!sameSchemaBinding(current, expected)) throw migration();
+        for (const field of fields.filter(
+          field => !["phase", "enabled", "intentId"].includes(field)
+        ))
+          if (Reflect.get(current, field) !== Reflect.get(expected, field)) throw migration();
+        if (expected.phase === "active" && current.phase !== "active") throw migration();
+        if (
+          patch.enabled !== undefined &&
+          current.intentId !== expected.intentId &&
+          current.enabled !== patch.enabled
+        )
+          throw new Error("REPLICA_REGISTRATION_CONFLICT: 启停意图已变化，请读取当前登记后重试");
+        const next = readReplicaRegistration(
+          canonicalJson({
+            ...current,
+            ...patch,
+            intentId:
+              patch.enabled !== undefined && current.enabled !== patch.enabled
+                ? randomUUID()
+                : current.intentId,
+          }),
+          current
+        );
+        await this.remember(current);
+        if (canonicalJson(current) === canonicalJson(next)) return current;
+        if (await this.port.compare(key, raw, canonicalJson(next))) {
+          diagnostic.emit(
+            "lifecycle",
+            patch.enabled === undefined ? "register" : patch.enabled ? "resume" : "pause",
+            {
+              eventHash: replicaDiagnosticId(next.intentId),
+              state: patch.enabled === false ? "paused" : next.phase,
+            }
+          );
+          return next;
+        }
+      }
+      throw new Error("REPLICA_REGISTRATION_CONFLICT: 登记同时变化，原材料保留，可重试");
+    } catch (error) {
+      diagnostic.emit(
+        "lifecycle",
+        patch.enabled === undefined ? "register" : patch.enabled ? "resume" : "pause",
+        { eventHash: replicaDiagnosticId(expected.intentId) },
+        error
       );
-      await this.remember(current);
-      if (canonicalJson(current) === canonicalJson(next)) return current;
-      if (await this.port.compare(key, raw, canonicalJson(next))) return next;
+      throw error;
     }
-    throw new Error("REPLICA_REGISTRATION_CONFLICT: 登记同时变化，原材料保留，可重试");
   }
 }
 

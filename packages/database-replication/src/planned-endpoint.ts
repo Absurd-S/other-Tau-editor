@@ -1,4 +1,4 @@
-import { ReplicaDiagnostics } from "./diagnostics";
+import { ReplicaDiagnostics, replicaDiagnosticId } from "./diagnostics";
 import { Buffer } from "./bytes";
 import type Database from "better-sqlite3";
 import {
@@ -287,6 +287,8 @@ export class PlannedReplicaEndpoint {
           this.#trace.emit("commit", "installed", {
             bytes: delta.length,
             role: "source",
+            tables: [...new Set(notices.flatMap(change => change.tables))],
+            commitHash: replicaDiagnosticId(committedToken),
             durationMs: Date.now() - started,
           });
           this.#cache.token = committedToken;

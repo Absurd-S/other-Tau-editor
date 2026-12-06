@@ -1,4 +1,10 @@
-import { ReplicaDiagnostics, readReplicaDiagnosticState, replicaDiagnosticId } from "./diagnostics";
+import {
+  ReplicaDiagnostics,
+  readReplicaDiagnosticState,
+  replicaDiagnosticId,
+  bindReplicaDiagnostics,
+  replicaDiagnosticReason,
+} from "./diagnostics";
 import { Buffer } from "./bytes";
 import { LocalRows } from "./local-rows";
 import { createHash, randomUUID } from "./crypto";
@@ -97,6 +103,7 @@ export interface ReplicaConfiguration {
   readonly actor: string;
 }
 export interface ReplicaCommitted {
+  readonly diagnosticContext?: import("./diagnostics").ReplicaDiagnosticContext;
   readonly origin: "local" | "remote";
   readonly tables: readonly string[];
   readonly revision: string;
@@ -214,6 +221,7 @@ export class ReplicaStore {
   ) {
     this.diagnostics = options.diagnostics ?? new ReplicaDiagnostics(configuration);
     this.#diagnosticRole = options.diagnosticRole ?? "source";
+    bindReplicaDiagnostics(driver.db, this.diagnostics, this.#diagnosticRole);
     this.previousProfiles = options.previousProfiles ?? [];
     this.#schemaHistory = options.schemaHistory;
     this.#history = new ReplicaProfileHistory(
@@ -254,8 +262,11 @@ export class ReplicaStore {
     this.#publicationPolicy = publicationPolicy;
     this.#publicationQueue =
       publicationPolicy &&
-      new ReplicaPublicationQueue(driver.db, publicationPolicy, group =>
-        this.recordPublication(group)
+      new ReplicaPublicationQueue(
+        driver.db,
+        publicationPolicy,
+        group => this.recordPublication(group),
+        this.diagnostics
       );
     this.#eventWindow =
       options.eventWindow === false ? undefined : new ReplicaEventWindow(options.eventWindow);
@@ -380,6 +391,10 @@ export class ReplicaStore {
           );
         try {
           store.reconcile();
+          store.diagnostics.emit("lifecycle", "upgrade", {
+            eventHash: profile.hash,
+            role: store.#diagnosticRole,
+          });
         } catch (error) {
           store.close({ keepDatabase: true });
           throw error;
@@ -702,6 +717,7 @@ export class ReplicaStore {
   }
   private notify(origin: ReplicaCommitted["origin"], tables: readonly string[]): void {
     const change = {
+      diagnosticContext: this.diagnostics.context(),
       origin,
       tables: [...new Set(tables)].sort(),
       revision: String(this.state().revision),
@@ -924,6 +940,7 @@ export class ReplicaStore {
     if (event)
       this.diagnostics.emit("capture", "transaction", {
         role: this.#diagnosticRole,
+        tables: [...new Set(event.mutations.map(mutation => mutation.row.table))],
         count: event.mutations.length,
         eventHash: replicaDiagnosticId(event.id),
       });
@@ -1460,6 +1477,33 @@ export class ReplicaStore {
           waiting: plan.outcomes.filter(value => value.status === "waiting").length,
           conflicts: plan.outcomes.filter(value => value.status === "conflict").length,
         });
+      if (plan.outcomes.some(outcome => outcome.status === "conflict"))
+        for (const issue of planner.diagnosticIssues)
+          this.diagnostics.changed("conflict", "prepared", {
+            role: this.#diagnosticRole,
+            table: issue.table,
+            rowHash: issue.row ? replicaDiagnosticId(referenceKey(issue.row)) : undefined,
+            reason: replicaDiagnosticReason(issue.reason),
+            conflicts: 1,
+          });
+      for (const outcome of plan.outcomes.filter(value => value.status !== "applied").slice(0, 8)) {
+        const event = decoded.find(event => event.id === outcome.event);
+        const references = event?.mutations.slice(0, 4).map(mutation => mutation.row) ?? [];
+        for (const ref of references)
+          this.diagnostics.changed(
+            outcome.status === "conflict" ? "conflict" : "plan",
+            "prepared",
+            {
+              role: this.#diagnosticRole,
+              table: ref.table,
+              rowHash: replicaDiagnosticId(referenceKey(ref)),
+              eventHash: replicaDiagnosticId(outcome.event),
+              reason: replicaDiagnosticReason(outcome.reason),
+              waiting: outcome.status === "waiting" ? 1 : 0,
+              conflicts: outcome.status === "conflict" ? 1 : 0,
+            }
+          );
+      }
       return token;
     } catch (error) {
       if (window) throw new EventWindowFallback("尾段重建依据不能通过核验", { cause: error });
@@ -1483,6 +1527,7 @@ export class ReplicaStore {
     let changed = false;
     let projected: readonly string[] = [];
     let cascaded: readonly string[] = [];
+    let appliedTables: string[] = [];
     let confirmAdmission: (() => void) | undefined;
     let verifiedStamp: string | undefined;
     const materializedProfile = this.#materializedProfile;
@@ -1502,6 +1547,7 @@ export class ReplicaStore {
       if (!prepared.rowsChanged && !prepared.outcomesChanged && !upgrading) {
         if (this.#projections.pending) {
           projected = this.#projections.apply(undefined);
+          appliedTables = [...projected];
           if (projected.length) {
             this.driver.db
               .prepare("UPDATE replica_state SET revision=? WHERE id='main'")
@@ -1540,9 +1586,13 @@ export class ReplicaStore {
             .run(this.profile.hash);
           this.#materializedProfile = this.profile.hash;
         }
-        projected = this.#projections.apply(this.driver.inspect(prepared.changeset));
+        const factChanges = this.driver.inspect(prepared.changeset);
+        projected = this.#projections.apply(factChanges);
+        appliedTables = [
+          ...new Set([...factChanges.map(row => row.table), ...projected, ...cascaded]),
+        ];
         confirmAdmission = this.#admissions.prepare(
-          codecAdmissionChanges(this.profile, this.driver.inspect(prepared.changeset))
+          codecAdmissionChanges(this.profile, factChanges)
         );
         this.driver.db
           .prepare("UPDATE replica_state SET revision=? WHERE id='main'")
@@ -1583,15 +1633,11 @@ export class ReplicaStore {
       this.diagnostics.emit("commit", result === "stale" ? "stale" : "installed", {
         role: this.#diagnosticRole,
         outcome: result,
+        tables: appliedTables,
         bytes: prepared.changeset.length,
         count: prepared.plan.rows.length,
       });
-    if (changed)
-      this.notify("remote", [
-        ...this.driver.inspect(prepared.changeset).map(row => row.table),
-        ...projected,
-        ...cascaded,
-      ]);
+    if (changed) this.notify("remote", appliedTables);
     return result;
   }
   reconcile(): void {

@@ -39,6 +39,9 @@ it("诊断只允许公开计数和摘要，未知错误与工作线程伪造字�
       eventHash: secret,
       cursorHash: secret,
       revision: secret,
+      rowHash: 7 as unknown as string,
+      tables: [secret, "notes", "notes"],
+      reason: secret,
       ...({ path: secret, body: secret } as object),
     },
     new Error(secret)
@@ -61,9 +64,16 @@ it("诊断只允许公开计数和摘要，未知错误与工作线程伪造字�
   expect(text).not.toContain("private actor");
   expect(text).not.toContain(namespace.source);
   expect(events.at(-1)?.errorCode).toBe("REPLICA_HTTP_503");
+  expect(events.find(event => event.phase === "resource")?.tables).toEqual(["notes"]);
   expect(replicaDiagnosticError(new Error("REPLICA_PRIVATE_CREDENTIAL: " + secret))).toBe(
     "REPLICA_FAILURE"
   );
+  for (let round = 0; round < 2; round++) {
+    trace.setRound(`round-${round}`);
+    for (const rowHash of ["a".repeat(16), "b".repeat(16)])
+      trace.changed("conflict", "prepared", { table: "notes", rowHash, conflicts: 1 });
+  }
+  expect(events.filter(event => event.phase === "conflict")).toHaveLength(2);
   const throwing = new ReplicaDiagnostics({ ...namespace, actor: "private actor" }, () => {
     throw new Error(secret);
   });

@@ -255,12 +255,22 @@ export async function projectSessionLog(
   input: SessionLog,
   current: Uint8Array | undefined,
   cwd: string,
-  access: { read(reference: string): Promise<Uint8Array | undefined>; check(): void }
+  access: {
+    read(reference: string): Promise<Uint8Array | undefined>;
+    check(): void;
+    onBranches?(branches: number): void;
+  }
 ): Promise<Uint8Array | undefined> {
   const log = readSessionLog(input);
   if (Object.values(log).some(record => record.session !== session))
     throw new Error("会话接收材料属于另一会话");
   if (!Object.values(log).some(record => record.kind === "original")) return undefined;
+  const children = new Map<string | null, number>();
+  for (const record of Object.values(log))
+    if (record.kind === "entry")
+      children.set(record.parent, (children.get(record.parent) ?? 0) + 1);
+  const branches = [...children.values()].reduce((sum, count) => sum + Math.max(0, count - 1), 0);
+  if (branches) access.onBranches?.(branches);
   const raw = new Map<string, Uint8Array>();
   const nativeEntries = new Map<string, string[]>();
   for (const [id, record] of Object.entries(log)) {

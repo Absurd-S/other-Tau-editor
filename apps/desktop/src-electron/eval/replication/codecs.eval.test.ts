@@ -363,10 +363,13 @@ it.each(["native", "wasm"] as const)(
       throw new Error("接收原字节未就绪");
     };
     const check = () => undefined;
+    const branches: number[] = [];
     const received = await projectSessionLog("session", log, undefined, "/receiver/work", {
       read,
       check,
+      onBranches: count => branches.push(count),
     });
+    expect(branches.some(count => count > 0)).toBe(true);
     if (!received) throw new Error("接收SDK文件未生成");
     const sdkFile = join(directory, "received.jsonl");
     writeFileSync(sdkFile, received);

@@ -1,3 +1,4 @@
+import { ReplicaDiagnostics, replicaDiagnosticId } from "@tau/database-replication/diagnostics";
 import { Buffer } from "@tau/database-replication/bytes";
 import { bytesHash } from "@tau/database-replication/transport";
 import {
@@ -17,6 +18,7 @@ import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { trackLibraryRequest } from "./ipc-requests";
 
 interface Access {
+  diagnostics?: ReplicaDiagnostics;
   request<T>(request: object): Promise<T>;
   resource(reference: string): Promise<string>;
   check(): void;
@@ -25,7 +27,8 @@ interface Access {
 export function mobilePdfSessionSync(
   scope: MobileCaptureScope,
   check: () => void,
-  transport: ReplicaInvoke = invoke
+  transport: ReplicaInvoke = invoke,
+  diagnostics?: ReplicaDiagnostics
 ) {
   const captured = new Map<string, string>();
   const received = new Map<string, string>();
@@ -46,6 +49,7 @@ export function mobilePdfSessionSync(
     return result;
   };
   const access: Access = {
+    diagnostics,
     check,
     request: call,
     resource: reference =>
@@ -199,6 +203,13 @@ async function receiveMobilePdfSessions(
       if (cache.get(id) !== stamp(revision)) {
         const before = size === null ? undefined : await sessionBytes(access, id, revision, size);
         const bytes = await projectSessionLog(id, log, before, "", {
+          onBranches: branches =>
+            access.diagnostics?.emit("plan", "prepared", {
+              branches,
+              chat: 1,
+              scopeHash: replicaDiagnosticId(id),
+              tables: ["chat_session_records"],
+            }),
           check: access.check,
           read: reference => readSessionResource(access, reference),
         });

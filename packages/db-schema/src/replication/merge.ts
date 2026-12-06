@@ -168,9 +168,11 @@ function applyEvent(
     for (const [id, value] of Object.entries(mutation.fields)) {
       const definition = table.fields.find(field => field.id === id),
         previous = fields[id];
+      if (decisions && definition && definition.columns.length > 1) decisions.atomic++;
       if (definition?.codec) {
         if (decisions) decisions.codec++;
         const codec = codecs[definition.codec];
+        if (codec?.diagnosticKind && decisions) decisions[codec.diagnosticKind]++;
         if (!codec) throw new MergeConflict(`unsupported-codec:${definition.codec}`);
         try {
           const merged = withCodecValueReferences(
@@ -206,7 +208,9 @@ function applyEvent(
           throw new MergeConflict(`invalid-codec:${definition.codec}`);
         }
       } else if (!previous || compareStamp(event, previous.stamp) > 0) {
-        if (decisions) decisions.lww++;
+        if (decisions) {
+          decisions.lww++;
+        }
         fields[id] = { value, stamp, event: event.id };
       }
     }
@@ -351,7 +355,7 @@ export function reconcileReplicaEvents(
   deferredEvents: ReadonlyMap<string, readonly string[]> = new Map(),
   onAppliedUnit?: AppliedUnitObserver
 ): MergePlan {
-  const decisions: MergeDecisions = { codec: 0, lww: 0, deleteWins: 0 };
+  const decisions: MergeDecisions = { codec: 0, lww: 0, deleteWins: 0, atomic: 0, yjs: 0, chat: 0 };
   if (checkpoint.profile !== profile.hash) throw new Error("复制检查点 schema 不兼容");
   const baseline = new Map(checkpoint.rows.map(row => [referenceKey(row.ref), row]));
   if (baseline.size !== checkpoint.rows.length) throw new Error("复制检查点身份重复");

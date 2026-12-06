@@ -1,4 +1,8 @@
-import { ReplicaDiagnostics, type ReplicaDiagnosticPhase } from "./diagnostics";
+import {
+  ReplicaDiagnostics,
+  replicaDiagnosticId,
+  type ReplicaDiagnosticPhase,
+} from "./diagnostics";
 import { Buffer, decodeUtf8 } from "./bytes";
 import { canonicalJson, readObject } from "@tau/db-schema/replication";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
@@ -80,6 +84,8 @@ export class AutomaticReplicaSync {
   readonly dataScope: ReplicaDataScope;
   #round = 0;
   #activePhase: ReplicaDiagnosticPhase = "lifecycle";
+  #wake = { poll: 0, push: 0, local: 0 };
+  #known = 0;
   readonly #session = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   #status: ReplicationStatus = { phase: "stopped" };
   #running = false;
@@ -175,13 +181,20 @@ export class AutomaticReplicaSync {
     this.#running = true;
     this.diagnostics.emit("lifecycle", "start");
     this.#stopLocal = this.endpoint.onCommitted(change => {
-      if (change.origin === "local") this.schedule();
+      if (change.origin === "local") {
+        this.#wake.local++;
+        this.schedule();
+      }
     });
     this.#stopWatch = this.provider.watch?.(this.libraryRoot, () => {
+      this.#wake.push++;
       this.schedule();
     });
     this.#timer = setInterval(() => {
-      if (!this.#task) this.schedule();
+      if (!this.#task) {
+        this.#wake.poll++;
+        this.schedule();
+      }
     }, this.pollMilliseconds);
     this.#timer.unref?.();
     await this.flush();
@@ -393,6 +406,7 @@ export class AutomaticReplicaSync {
             if (!this.#published.has(name)) {
               if (!(await replicaObjectExists(this.provider, name))) {
                 await this.provider.putImmutable(name, frame);
+                this.diagnoseWake();
                 this.diagnostics.emit("transport", "upload", {
                   bytes: frame.byteLength,
                   eventHash: bytesHash(frame),
@@ -426,6 +440,11 @@ export class AutomaticReplicaSync {
         if (changes.hasMore && (!changes.names.length || cursors.has(changes.cursor)))
           throw new Error("同步变更游标没有前进");
         await this.receiveNames(eventsRoot, changes.names);
+        if (changes.names.length && this.#providerCursor !== changes.cursor)
+          this.diagnostics.emit("transport", "cursor", {
+            count: changes.names.length,
+            cursorHash: replicaDiagnosticId(changes.cursor),
+          });
         this.#providerCursor = changes.cursor;
         cursors.add(changes.cursor);
         more = changes.hasMore;
@@ -459,6 +478,16 @@ export class AutomaticReplicaSync {
     if (this.#resources?.failed.length)
       throw new Error(`部分附件等待重试: ${this.#resources.failed[0]?.error}`);
   }
+  private diagnoseWake(): void {
+    const count = this.#wake.push + this.#wake.poll + this.#wake.local;
+    if (!count) return;
+    this.diagnostics.emit(
+      "transport",
+      this.#wake.push ? "push" : this.#wake.poll ? "poll" : "state",
+      { count }
+    );
+    this.#wake = { poll: 0, push: 0, local: 0 };
+  }
   private async receiveNames(eventsRoot: string, names: readonly string[]): Promise<void> {
     const records = names.map(name => {
       if (!name.startsWith(eventsRoot)) throw new Error("同步对象越出资料库范围");
@@ -473,11 +502,16 @@ export class AutomaticReplicaSync {
     );
     const missing = candidates.filter(({ name, hash }) => {
       if (known.has(hash)) {
+        this.#known++;
         this.rememberPublished(name);
         return false;
       }
       return true;
     });
+    if (this.#known && (this.#round === 1 || missing.length)) {
+      this.diagnostics.emit("transport", "skip", { count: this.#known });
+      this.#known = 0;
+    }
     for (let offset = 0; offset < missing.length; offset += 4) {
       const batch = missing.slice(offset, offset + 4);
       const results = await Promise.allSettled(
@@ -501,6 +535,7 @@ export class AutomaticReplicaSync {
         this.#activePhase = "commit";
         const outcome = await this.endpoint.receive(result.value);
         this.#activePhase = "transport";
+        this.diagnoseWake();
         this.diagnostics.emit("transport", "download", {
           bytes: result.value.byteLength,
           eventHash: bytesHash(result.value),

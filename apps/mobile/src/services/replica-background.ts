@@ -114,6 +114,10 @@ function ownsContext(current: BackgroundOwner, context: ContentWriteContext) {
     (!current.context || current.context.generation === context.generation)
   );
 }
+export function mobileReplicaDiagnosticContext(context: ContentWriteContext) {
+  assertContentWriteContext(context);
+  return owner && ownsContext(owner, context) ? owner.diagnostics?.context() : undefined;
+}
 export function mobileReplicaBackgroundDiagnostics(context: ContentWriteContext) {
   assertContentWriteContext(context);
   return owner && ownsContext(owner, context) ? owner.diagnostics?.snapshot() : undefined;

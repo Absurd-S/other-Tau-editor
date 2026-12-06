@@ -8,6 +8,7 @@ import { Buffer } from "../bytes";
 import { NODE_DOCUMENT_MAX_BYTES } from "@tau/collaboration";
 import { collectNodeDocumentResources, isSafeResource } from "@tau/collaboration";
 import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
+import { replicaDiagnosticId } from "../diagnostics";
 import { decodeStoredKey } from "../stored-values";
 
 export const pendingContentHistorySql = `EXISTS(
@@ -112,7 +113,10 @@ export function createContentPublicationPolicy(read: ReadCheckpoint = readCheckp
         throw new Error("正文发布本机地址超过范围");
       return contentId;
     };
-    const ready = (contentId: number, baseline = false) => {
+    const readiness = (
+      contentId: number,
+      baseline = false
+    ): "document" | "history" | "resource" | undefined => {
       const content = database
         .prepare(
           "SELECT d.revision,d.format_version,EXISTS(SELECT 1 FROM collaboration_bindings b WHERE b.content_id=c.id) AS shared,EXISTS(SELECT 1 FROM content_document_intents i WHERE i.content_id=c.id) AS pending FROM contents c LEFT JOIN content_documents d ON d.content_id=c.id WHERE c.id=?"
@@ -125,14 +129,14 @@ export function createContentPublicationPolicy(read: ReadCheckpoint = readCheckp
             pending: number | bigint;
           }
         | undefined;
-      if (!content) return true;
-      if (content.shared) return baseline;
+      if (!content) return;
+      if (content.shared) return baseline ? undefined : "document";
       if (
         !content.revision ||
         ![4, 5].includes(Number(content.format_version)) ||
         Boolean(content.pending)
       )
-        return false;
+        return "document";
       if (
         histories &&
         (database
@@ -146,35 +150,37 @@ export function createContentPublicationPolicy(read: ReadCheckpoint = readCheckp
           AND json_extract(v.metadata,'$.sealed') IS NOT 1 LIMIT 1`)
             .get(contentId))
       )
-        return false;
+        return "history";
       const checkpoint = read(database, contentId);
-      return Boolean(
-        checkpoint &&
-        resourceReady(checkpoint.state) &&
-        (!historyResources ||
-          !database
-            .prepare(
-              `SELECT 1 FROM content_history_versions v JOIN content_documents d USING(document_id) LEFT JOIN content_history_resources r ON r.version_id=v.id WHERE d.content_id=? AND r.version_id IS NULL LIMIT 1`
-            )
-            .get(contentId)) &&
-        checkpoint.projectionRevision === content.revision &&
-        (!histories ||
-          (!baseline &&
-            profile &&
-            isReplicaFieldPublished(
-              database,
-              profile,
-              "content_document_states",
-              [sqlValue(BigInt(contentId))],
-              "state"
-            )) ||
-          database
-            .prepare(`
+      if (!checkpoint || checkpoint.projectionRevision !== content.revision) return "document";
+      if (!resourceReady(checkpoint.state)) return "resource";
+      if (
+        historyResources &&
+        database
+          .prepare(
+            `SELECT 1 FROM content_history_versions v JOIN content_documents d USING(document_id) LEFT JOIN content_history_resources r ON r.version_id=v.id WHERE d.content_id=? AND r.version_id IS NULL LIMIT 1`
+          )
+          .get(contentId)
+      )
+        return "resource";
+      return !histories ||
+        (!baseline &&
+          profile &&
+          isReplicaFieldPublished(
+            database,
+            profile,
+            "content_document_states",
+            [sqlValue(BigInt(contentId))],
+            "state"
+          )) ||
+        database
+          .prepare(`
         SELECT 1 FROM content_documents d WHERE d.content_id=?
         AND (EXISTS(SELECT 1 FROM content_document_history_receipts h WHERE h.content_id=d.content_id AND h.state_hash=?)
           ${historyResources ? "OR EXISTS(SELECT 1 FROM content_history_versions v JOIN content_history_resources r ON r.version_id=v.id WHERE v.document_id=d.document_id AND json_extract(r.data,'$.stateHash')=?)" : ""})`)
-            .get(contentId, checkpoint.hash, ...(historyResources ? [checkpoint.hash] : [])))
-      );
+          .get(contentId, checkpoint.hash, ...(historyResources ? [checkpoint.hash] : []))
+        ? undefined
+        : "history";
     };
     return {
       assertBaselineReady() {
@@ -182,7 +188,7 @@ export function createContentPublicationPolicy(read: ReadCheckpoint = readCheckp
           .prepare("SELECT id FROM contents ORDER BY id")
           .iterate() as Iterable<{ id: number | bigint }>) {
           const id = Number(row.id);
-          if (!Number.isSafeInteger(id) || id <= 0 || !ready(id, true))
+          if (!Number.isSafeInteger(id) || id <= 0 || readiness(id, true) !== undefined)
             throw new Error(
               `REPLICA_BASELINE_NOT_READY: 正文 ${row.id} 或历史尚未准备，原材料保留`
             );
@@ -192,7 +198,15 @@ export function createContentPublicationPolicy(read: ReadCheckpoint = readCheckp
       ready(scope) {
         const contentId = localContentId(scope);
         if (contentId === undefined) throw new Error("正文发布范围尚未映射到本机");
-        return ready(contentId);
+        return readiness(contentId) === undefined;
+      },
+      diagnosticScope(scope) {
+        const contentId = localContentId(scope);
+        return {
+          table: "contents",
+          rowHash: replicaDiagnosticId(scope),
+          reason: contentId === undefined ? "document" : readiness(contentId),
+        };
       },
       receivable(scope) {
         const id = localContentId(scope);

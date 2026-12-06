@@ -120,6 +120,7 @@ export class MobileReplicaHost {
         await this.session.sync.flush();
         return;
       }
+      this.diagnostics.emit("lifecycle", "resume");
       const controller = new AbortController();
       this.controller = controller;
       const check = () => {
@@ -166,7 +167,7 @@ export class MobileReplicaHost {
         const sessions = worker.endpoint.profile.tables.some(
           table => table.name === "chat_session_records"
         )
-          ? mobilePdfSessionSync(this.registration.scope, check, this.transport)
+          ? mobilePdfSessionSync(this.registration.scope, check, this.transport, this.diagnostics)
           : undefined;
         const sync = new AutomaticReplicaSync(
           worker.endpoint,
@@ -243,6 +244,7 @@ export class MobileReplicaHost {
       } finally {
         if (this.session === session) this.session = undefined;
         this.publish({ phase: "stopped" });
+        this.diagnostics.emit("lifecycle", "pause", { state: "paused" });
       }
     });
   }
@@ -250,6 +252,7 @@ export class MobileReplicaHost {
     this.closed = true;
     try {
       await this.pause();
+      this.diagnostics.emit("lifecycle", "stop", { state: "closed" });
     } finally {
       this.listeners.clear();
     }

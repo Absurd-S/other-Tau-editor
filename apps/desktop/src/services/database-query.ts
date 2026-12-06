@@ -1,7 +1,11 @@
+import {
+  rememberReplicaDiagnosticContext,
+  recordReplicaDiagnostic,
+} from "@tau/database-replication/diagnostics";
 import type { QueryClient, QueryFunctionContext, UseQueryOptions } from "@tanstack/react-query";
 import type { DatabaseConnection } from "@/types/database-connection";
 import type { DatabaseReadReceipt, DatabaseReplicaNotice } from "../../shared/database-reads";
-import { bindDatabaseCommands } from "./command-context";
+import { bindDatabaseCommands, getDatabaseConnection } from "./command-context";
 
 interface ReadState {
   readonly connection: DatabaseConnection;
@@ -43,6 +47,14 @@ class DatabaseQueryReads {
     return state;
   }
   async changed(notice: DatabaseReplicaNotice): Promise<void> {
+    rememberReplicaDiagnosticContext(notice.connectionId, notice.diagnosticContext);
+    const connection = getDatabaseConnection(notice.databaseName);
+    if (connection && connection.connectionId !== notice.connectionId)
+      recordReplicaDiagnostic(notice.diagnosticContext, "apply", "late", {
+        reason: "connection",
+        tables: notice.tables,
+        revision: notice.revision,
+      });
     const affected = new Set<string>();
     for (const [hash, state] of this.states) {
       if (!sameConnection(state.connection, notice)) continue;
@@ -55,8 +67,14 @@ class DatabaseQueryReads {
       )
         affected.add(hash);
     }
-    if (affected.size)
+    if (affected.size) {
+      recordReplicaDiagnostic(notice.diagnosticContext, "apply", "invalidate", {
+        count: affected.size,
+        tables: notice.tables,
+        revision: notice.revision,
+      });
       await this.client.invalidateQueries({ predicate: query => affected.has(query.queryHash) });
+    }
   }
 }
 

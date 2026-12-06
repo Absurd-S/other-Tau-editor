@@ -238,6 +238,17 @@ pub(crate) fn execute(db: &Connection, input: &ReplicaRequest) -> Result<Replica
         if committed.is_none() {
             tables.clear();
         }
+        if let Some(token) = committed.as_deref() {
+            super::replica_diagnostics::record(
+                &input.scope.configuration,
+                "commit",
+                "installed",
+                bytes.len(),
+                Some(token),
+                None,
+                &tables,
+            );
+        }
         return Ok(ReplicaReply {
             value: json!({"applied":committed.is_some(),"token":committed}),
             tables,
@@ -284,16 +295,14 @@ pub async fn replica_endpoint(
         let reply = execute(&db, &payload)?;
         drop(db);
         if !reply.tables.is_empty() {
-            if let Err(error) = super::reconcile::run_reconcile(&app, &payload.scope.database) {
-                crate::logger::error(format!(
-                    "[replica] 接收已提交，搜索缓存待重建: {error}"
-                ));
+            if super::reconcile::run_reconcile(&app, &payload.scope.database).is_err() {
+                super::replica_diagnostics::record(&payload.scope.configuration,"apply","invalidate",0,None,Some("REPLICA_PROJECTION_PENDING"),&reply.tables);
             }
-            if let Err(error) = app.emit(
+            if app.emit(
                 "database:replica-committed",
-                json!({"database":payload.scope.database,"generation":payload.scope.configuration.generation,"tables":reply.tables}),
-            ) {
-                eprintln!("复制已提交，发送查询通知失败: {error}");
+                json!({"database":payload.scope.database,"generation":payload.scope.configuration.generation,"tables":reply.tables,"diagnosticContext":super::replica_diagnostics::context(&payload.scope.configuration,reply.value["token"].as_str())}),
+            ).is_err() {
+                super::replica_diagnostics::record(&payload.scope.configuration,"apply","invalidate",0,None,Some("REPLICA_NOTICE_PENDING"),&reply.tables);
             }
         }
         Ok(reply.value)
@@ -325,7 +334,9 @@ pub(crate) fn diagnostic_query(
     if generation.is_empty() || !current {
         return Err("DATABASE_REPLACED: 诊断来源已变化".into());
     }
-    query(db, sql)
+    let mut value = query(db, sql)?;
+    value["recent"] = json!(super::replica_diagnostics::recent(db));
+    Ok(value)
 }
 
 #[tauri::command]

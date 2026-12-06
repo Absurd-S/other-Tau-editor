@@ -1,0 +1,169 @@
+use super::capture::CaptureConfiguration;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static RECENT: OnceLock<Mutex<VecDeque<Value>>> = OnceLock::new();
+fn hash(value: &[u8]) -> String {
+    crate::chunked_sync::hash(value)[..16].to_owned()
+}
+pub(super) fn context(configuration: &CaptureConfiguration, token: Option<&str>) -> Value {
+    let library =
+        serde_json::to_vec(&(&configuration.source_id, &configuration.epoch)).unwrap_or_default();
+    json!({"library":hash(&library),"actor":hash(configuration.actor.as_bytes()),"syncRound":token.map(|value|format!("native-{}",hash(value.as_bytes()))).unwrap_or_else(||"native".into())})
+}
+pub(super) fn record(
+    configuration: &CaptureConfiguration,
+    phase: &'static str,
+    action: &'static str,
+    bytes: usize,
+    event: Option<&str>,
+    error: Option<&'static str>,
+    tables: &[String],
+) {
+    let mut value = context(configuration, if phase == "commit" { event } else { None });
+    value["version"] = json!(1);
+    value["phase"] = json!(phase);
+    value["action"] = json!(action);
+    value["role"] = json!("source");
+    value["count"] = json!(1);
+    value["bytes"] = json!(bytes);
+    if !tables.is_empty() {
+        value["tables"] = json!(tables.iter().take(16).collect::<Vec<_>>());
+    }
+    if phase == "commit" {
+        if let Some(token) = event {
+            value["commitHash"] = json!(hash(token.as_bytes()));
+        }
+    }
+    value["time"] = json!(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64);
+    if let Some(event) = event {
+        if phase == "commit" {
+            value["eventHash"] = json!(hash(event.as_bytes()));
+        } else if event.len() == 64 && event.bytes().all(|value| value.is_ascii_hexdigit()) {
+            value["eventHash"] = json!(&event[..16]);
+        }
+    }
+    if let Some(error) = error {
+        value["errorCode"] = json!(error);
+    }
+    if let Ok(mut recent) = RECENT.get_or_init(|| Mutex::new(VecDeque::new())).lock() {
+        recent.push_back(value.clone());
+        if recent.len() > 128 {
+            recent.pop_front();
+        }
+    }
+    let _ = std::panic::catch_unwind(|| crate::logger::info(format!("[replica:{phase}] {value}")));
+}
+pub(super) fn recent(db: &Connection) -> Vec<Value> {
+    let identity = db.query_row(
+        "SELECT source_id,epoch,actor_id FROM replica_state WHERE id='main'",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    );
+    let (source, epoch, actor) = match identity {
+        Ok(identity) => identity,
+        Err(_) => {
+            let raw: Result<String, _> = db.query_row(
+                "SELECT configuration FROM replica_capture_state WHERE id='main'",
+                [],
+                |row| row.get(0),
+            );
+            let Some(configuration) = raw
+                .ok()
+                .and_then(|raw| serde_json::from_str::<CaptureConfiguration>(&raw).ok())
+            else {
+                return Vec::new();
+            };
+            (
+                configuration.source_id,
+                configuration.epoch,
+                configuration.actor,
+            )
+        }
+    };
+    let library = hash(&serde_json::to_vec(&(source, epoch)).unwrap_or_default());
+    let actor = hash(actor.as_bytes());
+    RECENT
+        .get_or_init(|| Mutex::new(VecDeque::new()))
+        .lock()
+        .map(|recent| {
+            recent
+                .iter()
+                .filter(|event| event["library"] == library && event["actor"] == actor)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) struct CaptureDiagnostic {
+    configuration: CaptureConfiguration,
+    bytes: usize,
+    hash: Option<String>,
+    complete: bool,
+    error: &'static str,
+}
+impl CaptureDiagnostic {
+    pub(super) fn new(configuration: CaptureConfiguration) -> Self {
+        Self {
+            configuration,
+            bytes: 0,
+            hash: None,
+            complete: false,
+            error: "REPLICA_TRANSACTION_ABORTED",
+        }
+    }
+    pub(super) fn captured(&mut self, bytes: usize, hash: String) {
+        self.bytes = bytes;
+        self.hash = Some(hash);
+    }
+    pub(super) fn finish(&mut self, result: &rusqlite::Result<()>) {
+        self.complete = result.is_ok();
+        if let Err(rusqlite::Error::SqliteFailure(code, _)) = result {
+            self.error = match code.extended_code & 255 {
+                rusqlite::ffi::SQLITE_BUSY => "SQLITE_BUSY",
+                rusqlite::ffi::SQLITE_LOCKED => "SQLITE_LOCKED",
+                rusqlite::ffi::SQLITE_FULL => "SQLITE_FULL",
+                rusqlite::ffi::SQLITE_READONLY => "SQLITE_READONLY",
+                rusqlite::ffi::SQLITE_CORRUPT => "SQLITE_CORRUPT",
+                rusqlite::ffi::SQLITE_CONSTRAINT => "SQLITE_CONSTRAINT",
+                _ => "REPLICA_TRANSACTION_ABORTED",
+            };
+        }
+    }
+}
+impl Drop for CaptureDiagnostic {
+    fn drop(&mut self) {
+        if !self.complete || self.bytes > 0 {
+            record(
+                &self.configuration,
+                "capture",
+                if self.complete {
+                    "transaction"
+                } else {
+                    "rollback"
+                },
+                self.bytes,
+                self.hash.as_deref(),
+                if self.complete {
+                    None
+                } else {
+                    Some(self.error)
+                },
+                &[],
+            );
+        }
+    }
+}

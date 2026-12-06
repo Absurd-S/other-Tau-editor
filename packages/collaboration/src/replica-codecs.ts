@@ -150,6 +150,7 @@ export const yjsTextReplicaCodec: ReplicaValueCodec = {
   },
 };
 export const yjsUpdateReplicaCodec: ReplicaValueCodec = {
+  diagnosticKind: "yjs",
   fromSql(values, previous) {
     const value: FieldValue = { kind: "values", values };
     const doc = document(value);
@@ -178,6 +179,7 @@ export const yjsUpdateReplicaCodec: ReplicaValueCodec = {
 
 /** 复制增量不能把另一个基线伪装成当前正文，即使可见 JSON 相同。 */
 export const nodeDocumentReplicaCodec: ReplicaValueCodec = {
+  diagnosticKind: "yjs",
   fromSql(values, previous, context) {
     const value: FieldValue = { kind: "values", values };
     nodeDocumentReplicaCodec.toSql(value);

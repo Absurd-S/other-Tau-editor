@@ -43,6 +43,7 @@ async function queued(checkpoint?: ReplicaCheckpoint, path = ":memory:", actor =
     storeOptions: {
       publicationPolicy: db => ({
         scopes: (event, current) => referencedPublicationScopes(event, current, "notes"),
+        diagnosticScope: () => ({ table: "notes", reason: "document" }),
         ready: scope =>
           Boolean(
             db.prepare("SELECT ready FROM preparation_ready WHERE scope=?").pluck().get(scope)
@@ -125,6 +126,17 @@ it("实际事务自动留下等待事件，新普通引用表沿声明归组，�
   source.write(db => db.exec("UPDATE notes SET title='prepared' WHERE id=7"));
   source.write(db => db.exec("INSERT INTO future_feature(note_id,value) VALUES(7,'new-feature')"));
   source.write(db => db.exec("INSERT INTO folders(title) VALUES('independent')"));
+  expect(
+    source
+      .diagnosticSummary()
+      .recent.some(
+        event =>
+          event.action === "publication" &&
+          event.table === "notes" &&
+          event.reason === "document" &&
+          /^[a-f0-9]{16}$/.test(event.scopeHash ?? "")
+      )
+  ).toBe(true);
   expect(
     source.driver.db
       .prepare("SELECT event_id FROM replica_publication_pending ORDER BY event_id")

@@ -1,6 +1,7 @@
 import log from "electron-log";
 import {
   ReplicaDiagnostics,
+  bindReplicaDiagnostics,
   readReplicaDiagnosticState,
 } from "@tau/database-replication/diagnostics";
 import type Database from "better-sqlite3";
@@ -154,7 +155,7 @@ export class DesktopReplicaHost {
     if (this.sessions.has(key(name)) || this.openings.has(key(name)))
       throw new Error("资料库复制已经登记到另一连接");
     const diagnostics = new ReplicaDiagnostics(registration.configuration, event =>
-      log.info("[replica]", JSON.stringify(event))
+      log.info(`[replica:${event.phase}]`, JSON.stringify(event))
     );
     diagnostics.emit("lifecycle", "open");
     const capture = prepareReplicaDatabaseConnection(database);
@@ -297,6 +298,11 @@ export class DesktopReplicaHost {
         wanted: false,
       };
       capture.complete(store);
+      store.diagnostics.emit("capture", "takeover", {
+        count: profile.tables.length,
+        tables: profile.tables.slice(0, 16).map(table => table.name),
+      });
+      bindReplicaDiagnostics(replicaDatabaseConnection(database), store.diagnostics);
       this.sessions.set(key(name), session);
       initialized = true;
       return replicaDatabaseConnection(database);
@@ -412,6 +418,7 @@ export class DesktopReplicaHost {
       try {
         session.release();
         session.store.close();
+        session.store.diagnostics.emit("lifecycle", "stop", { state: "closed" });
       } finally {
         this.sessions.delete(key(name));
       }

@@ -78,6 +78,7 @@ const immutable = immutableJsonValueReplicaCodec(readSessionLogRecord);
 /** 每条原字节独立寻址，追加不会重新捕获、编码或发布既有记录。 */
 export const sessionRecordReplicaCodec: ReplicaValueCodec = {
   ...immutable,
+  diagnosticKind: "chat",
   references(value) {
     const record = sqlRecord(immutable.toSql(value));
     return [

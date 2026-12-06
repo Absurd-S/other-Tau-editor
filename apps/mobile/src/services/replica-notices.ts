@@ -1,3 +1,4 @@
+import { recordReplicaDiagnostic } from "@tau/database-replication/diagnostics";
 import { listen } from "@tauri-apps/api/event";
 import type { QueryClient } from "@tanstack/react-query";
 import { getQueryClient } from "../router/query/PageQueryProvider";
@@ -7,27 +8,39 @@ import { MOBILE_AI_ENABLED } from "../config/aiFeature";
 
 export async function subscribeReplicaCommits(
   context: ContentWriteContext,
-  changed: (tables: readonly string[]) => void
+  changed: (tables: readonly string[], diagnosticContext?: unknown) => void
 ): Promise<() => void> {
   let closed = false;
   const stop = await listen<unknown>("database:replica-committed", ({ payload }) => {
-    if (closed || !payload || typeof payload !== "object") return;
+    if (!payload || typeof payload !== "object") return;
     const tables = Reflect.get(payload, "tables");
     if (
       Reflect.get(payload, "database") !== context.database ||
-      Reflect.get(payload, "generation") !== context.generation ||
       !Array.isArray(tables) ||
       !tables.length ||
       tables.length > 256 ||
       tables.some(table => typeof table !== "string")
     )
       return;
-    try {
-      assertContentWriteContext(context);
-    } catch {
+    if (closed || Reflect.get(payload, "generation") !== context.generation) {
+      recordReplicaDiagnostic(Reflect.get(payload, "diagnosticContext"), "apply", "late", {
+        reason: closed ? "closed" : "generation",
+      });
       return;
     }
-    changed(tables as string[]);
+    try {
+      assertContentWriteContext(context);
+    } catch (error) {
+      recordReplicaDiagnostic(
+        Reflect.get(payload, "diagnosticContext"),
+        "apply",
+        "late",
+        { reason: "generation" },
+        error
+      );
+      return;
+    }
+    changed(tables as string[], Reflect.get(payload, "diagnosticContext"));
   });
   return () => {
     closed = true;
@@ -43,6 +56,7 @@ export async function subscribeReplicaNotices(
   let closed = false,
     dirty = false,
     chatsDirty = true;
+  let diagnosticContext: unknown;
   let task: Promise<void> | undefined;
   let chatsTask: Promise<void> | undefined;
   const active = () => {
@@ -65,7 +79,7 @@ export async function subscribeReplicaNotices(
           });
       })
       .catch(error => {
-        if (active()) console.warn("[replica] 增量已提交，对话刷新暂未完成", error);
+        if (active()) recordReplicaDiagnostic(diagnosticContext, "apply", "invalidate", {}, error);
       })
       .finally(() => {
         chatsTask = undefined;
@@ -79,20 +93,22 @@ export async function subscribeReplicaNotices(
       .then(async () => {
         while (dirty && active()) {
           dirty = false;
+          recordReplicaDiagnostic(diagnosticContext, "apply", "invalidate");
           await client.invalidateQueries({ refetchType: "active" }, { cancelRefetch: false });
           refreshChats();
           if (active()) publishReminderChange();
         }
       })
       .catch(error => {
-        if (active()) console.warn("[replica] 增量已提交，查询刷新暂未完成", error);
+        if (active()) recordReplicaDiagnostic(diagnosticContext, "apply", "invalidate", {}, error);
       })
       .finally(() => {
         task = undefined;
         if (dirty && active()) refresh();
       });
   };
-  const stop = await subscribeReplicaCommits(context, tables => {
+  const stop = await subscribeReplicaCommits(context, (tables, trace) => {
+    diagnosticContext = trace;
     if (tables.some(table => table === "chat_session" || table === "chat_session_records"))
       chatsDirty = true;
     refresh();

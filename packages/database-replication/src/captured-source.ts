@@ -455,6 +455,12 @@ export class CapturedSourcePlanner {
       observed.batches.splice(0, receipts.length);
       observed.stamp = committed;
       const pending = observed.batches.length > 0;
+      if (!pending)
+        this.#trace.emit("capture", "drained", {
+          count: receipts.length,
+          eventHash: receipts[0]?.payloadHash,
+          role: "source",
+        });
       if (!pending) observed.sequences = undefined;
       observed.continuation = undefined;
       const continuation =

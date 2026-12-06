@@ -9,6 +9,7 @@ export interface DatabaseReadResponse<T> {
   readonly value: T;
 }
 export interface DatabaseReplicaNotice extends DatabaseConnection {
+  readonly diagnosticContext?: import("@tau/database-replication/diagnostics").ReplicaDiagnosticContext;
   readonly tables: readonly string[];
   readonly revision: string;
 }

@@ -1,3 +1,9 @@
+import {
+  recordReplicaDiagnostic,
+  replicaDiagnosticContext,
+  replicaDiagnosticId,
+} from "@tau/database-replication/diagnostics";
+import { getWindowDatabaseConnection } from "@/services/command-context";
 import { startTransition, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import * as Y from "yjs";
@@ -39,6 +45,13 @@ export default function useCollaborationDocument(
     setFrozen(false);
     if (!documentId) return;
     const id = documentId;
+    const diagnosticConnection = getWindowDatabaseConnection()?.connectionId ?? "";
+    const trace = (action: "in-place" | "late", bytes = 0) =>
+      recordReplicaDiagnostic(replicaDiagnosticContext(diagnosticConnection), "apply", action, {
+        rowHash: replicaDiagnosticId(id),
+        bytes,
+        reason: action === "late" ? "closed" : undefined,
+      });
     const local = mode === "local";
     const commands = local ? localContentCommands : collaborationCommands;
     const viewId = crypto.randomUUID();
@@ -172,8 +185,15 @@ export default function useCollaborationDocument(
     };
     const onUpdate = (_event: unknown, payload: { documentId: string; update: Uint8Array }) => {
       if (payload.documentId !== id) return;
+      if (disposed) {
+        trace("late");
+        return;
+      }
       if (!ready) updates.push(payload.update);
-      else applyRemoteDocumentUpdate(doc, new Uint8Array(payload.update), IPC_ORIGIN);
+      else {
+        applyRemoteDocumentUpdate(doc, new Uint8Array(payload.update), IPC_ORIGIN);
+        trace("in-place", payload.update.byteLength);
+      }
     };
     const onAwareness = (_event: unknown, payload: { documentId: string; update: Uint8Array }) => {
       if (payload.documentId !== id) return;

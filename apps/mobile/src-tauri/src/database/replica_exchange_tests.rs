@@ -240,6 +240,13 @@ fn diagnostic_reads_preserve_pending_capture_and_reject_writes_and_old_generatio
     let result = diagnostic_query(&db, "generation", "SELECT 'queue' kind,'capture' name,CAST(count(*) AS TEXT) value FROM replica_capture_batches UNION ALL SELECT 'state','sequence',CAST(next_sequence AS TEXT) FROM replica_state").unwrap();
     assert_eq!(result["rows"][0]["name"]["value"], "capture");
     assert!(!result.to_string().contains("private local draft"));
+    assert!(result["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["phase"] == "capture"
+            && event["action"] == "transaction"
+            && event["bytes"].as_u64().unwrap_or(0) > 0));
     assert!(diagnostic_query(&db, "generation", "DELETE FROM replica_capture_batches").is_err());
     assert!(diagnostic_query(&db, "generation", "PRAGMA query_only=ON").is_err());
     assert!(diagnostic_query(&db, "old-generation", "SELECT 1")

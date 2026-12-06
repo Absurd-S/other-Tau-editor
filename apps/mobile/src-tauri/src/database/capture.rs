@@ -224,7 +224,9 @@ pub(crate) fn configure(
         ));
     }
     tx.execute("INSERT INTO replica_capture_state(id,configuration,schema_cookie)VALUES('main',?1,?2) ON CONFLICT(id)DO UPDATE SET configuration=excluded.configuration,schema_cookie=excluded.schema_cookie",params![raw,schema])?;
-    tx.commit()
+    tx.commit()?;
+    super::replica_diagnostics::record(configuration, "capture", "takeover", 0, None, None, &[]);
+    Ok(())
 }
 
 struct Capture<'a> {
@@ -238,6 +240,7 @@ pub(crate) struct CapturedTransaction<'a> {
     database: &'a Connection,
     transaction: Transaction<'a>,
     capture: Option<Capture<'a>>,
+    diagnostic: Option<super::replica_diagnostics::CaptureDiagnostic>,
 }
 impl<'a> Deref for CapturedTransaction<'a> {
     type Target = Transaction<'a>;
@@ -271,6 +274,7 @@ pub(crate) fn transaction_with_behavior(
     } else {
         None
     };
+    let mut diagnostic = None;
     let capture = if let Some((raw, schema_cookie)) = configuration {
         let configuration: CaptureConfiguration = serde_json::from_str(&raw)
             .map_err(|e| failure(format!("REPLICA_CAPTURE_INVALID: {e}")))?;
@@ -282,6 +286,9 @@ pub(crate) fn transaction_with_behavior(
                 "REPLICA_CAPTURE_MIGRATION_REQUIRED: 捕获结构已变化，原队列保留",
             ));
         }
+        diagnostic = Some(super::replica_diagnostics::CaptureDiagnostic::new(
+            configuration.clone(),
+        ));
         let mut session = Session::new(db)?;
         for table in &configuration.tables {
             session.attach(Some(table.as_str()))?;
@@ -305,6 +312,7 @@ pub(crate) fn transaction_with_behavior(
         database: db,
         transaction,
         capture,
+        diagnostic,
     })
 }
 
@@ -370,6 +378,7 @@ impl CapturedTransaction<'_> {
             database,
             transaction,
             capture,
+            mut diagnostic,
         } = self;
         let last_insert = transaction.last_insert_rowid();
         let mut confirmation = None;
@@ -414,7 +423,11 @@ impl CapturedTransaction<'_> {
                     transaction
                         .execute("DELETE FROM replica_capture_batches WHERE id=?1", [batch])?;
                 } else {
-                    transaction.execute("UPDATE replica_capture_batches SET byte_length=?1,part_count=?2,payload_hash=?3 WHERE id=?4",params![sink.total as i64,sink.count as i64,format!("{:x}",sink.digest.finalize()),batch])?;
+                    let hash = format!("{:x}", sink.digest.finalize());
+                    transaction.execute("UPDATE replica_capture_batches SET byte_length=?1,part_count=?2,payload_hash=?3 WHERE id=?4",params![sink.total as i64,sink.count as i64,hash,batch])?;
+                    if let Some(diagnostic) = diagnostic.as_mut() {
+                        diagnostic.captured(sink.total, hash);
+                    }
                     if capture.metadata.is_empty() {
                         confirmation = Some(
                             capture
@@ -429,7 +442,11 @@ impl CapturedTransaction<'_> {
         }
         // 捕获元数据插入不能改变原业务在提交后读取的实体编号回执。
         unsafe { rusqlite::ffi::sqlite3_set_last_insert_rowid(transaction.handle(), last_insert) };
-        transaction.commit()?;
+        let committed = transaction.commit();
+        if let Some(diagnostic) = diagnostic.as_mut() {
+            diagnostic.finish(&committed);
+        }
+        committed?;
         if let Some(confirmation) = confirmation {
             confirmation.committed(database);
         }

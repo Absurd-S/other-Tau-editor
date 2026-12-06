@@ -1,3 +1,9 @@
+import {
+  recordReplicaDiagnostic,
+  replicaDiagnosticId,
+  type ReplicaDiagnosticContext,
+} from "@tau/database-replication/diagnostics";
+import { mobileReplicaDiagnosticContext } from "./replica-background";
 import * as Y from "yjs";
 import {
   base64ToBytes,
@@ -65,8 +71,20 @@ export class LocalContentCheckpoint {
   private receipt?: { snapshot: ContentSaveSnapshot; generation: number };
   private readonly initialMetadata: CheckpointAccess["initialMetadata"];
   private readonly pending = new Set<Promise<unknown>>();
-  private readonly changed = (_update: Uint8Array, origin: unknown) => {
+  private diagnosticContext?: ReplicaDiagnosticContext;
+  private readonly changed = (update: Uint8Array, origin: unknown) => {
     if (origin !== this) this.generation++;
+    else {
+      try {
+        this.diagnosticContext ??= mobileReplicaDiagnosticContext(this.context);
+      } catch {
+        /* 旧会话只使用原来源摘要。 */
+      }
+      recordReplicaDiagnostic(this.diagnosticContext, "apply", "in-place", {
+        bytes: update.byteLength,
+        rowHash: replicaDiagnosticId(this.head.documentId ?? ""),
+      });
+    }
   };
 
   constructor(
@@ -102,9 +120,22 @@ export class LocalContentCheckpoint {
   }
 
   private check() {
-    if (this.stopped || this.doc.isDestroyed)
+    if (this.stopped || this.doc.isDestroyed) {
+      recordReplicaDiagnostic(this.diagnosticContext, "apply", "late", { reason: "closed" });
       throw new Error("CONTENT_SESSION_CHANGED: 正文会话已结束");
-    this.access.assertActive();
+    }
+    try {
+      this.access.assertActive();
+    } catch (error) {
+      recordReplicaDiagnostic(
+        this.diagnosticContext,
+        "apply",
+        "late",
+        { reason: "generation" },
+        error
+      );
+      throw error;
+    }
   }
 
   private enqueue<T>(write: () => Promise<T>): Promise<T> {

@@ -55,7 +55,7 @@ vi.mock("../../app/plugins/content", () => ({
 vi.mock("@tau/editor-collab", () => ({
   createNodeTreeDocument: (tree: NodeTree) => {
     io.tree = tree;
-    return {};
+    return { flushInputs: () => undefined };
   },
 }));
 const toast = vi.hoisted(() => ({ error: vi.fn(), info: vi.fn() }));
@@ -234,7 +234,8 @@ it.each([
     expect(io.discard).toHaveBeenCalledWith(
       "local:library:body",
       "主库快照已变化，旧日志另行保全",
-      "cache"
+      "cache",
+      undefined
     );
     expect(JSON.stringify(io.tree!.read())).toContain("桌面同步过来的新内容");
     expect(io.write.mock.calls[0][0].metadata.source.projectionRevision).toBe("new-revision");

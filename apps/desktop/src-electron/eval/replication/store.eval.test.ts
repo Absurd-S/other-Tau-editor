@@ -308,6 +308,17 @@ it("声明式唯一关系在并发与相反到达顺序下给出同一裁决，�
   }
   expect(left.outcomes().filter(outcome => outcome.status === "conflict")).toHaveLength(1);
   expect(
+    left
+      .diagnosticSummary()
+      .recent.some(
+        event =>
+          event.phase === "conflict" &&
+          event.table === "notes" &&
+          /^[a-f0-9]{16}$/.test(event.rowHash ?? "") &&
+          event.reason === "declared-unique-constraint"
+      )
+  ).toBe(true);
+  expect(
     left.driver.db.prepare("SELECT title FROM folders WHERE title='independent'").pluck().get()
   ).toBe("independent");
   const before = left.frames();

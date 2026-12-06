@@ -1,3 +1,4 @@
+import { diagnoseReplicaDatabase } from "../diagnostics";
 import type Database from "better-sqlite3";
 import seedScheduleSql from "@tau/db-schema/src/flashcard-schedule-seed.sql?raw";
 import { mainReplicaMaterial } from "./registration";
@@ -109,6 +110,7 @@ export function flashcardReplicaProjection(
         )
       )
         return [];
+      let recomputed = 0;
       const bindings = new Map(
         readBindings(db).map(binding => [referenceKey(binding.ref), binding.local])
       );
@@ -164,6 +166,7 @@ export function flashcardReplicaProjection(
           if (!integer(time)) throw new Error("闪卡评分时间超过范围");
           if (!["hard", "struggle", "normal", "easy"].includes(review.rating))
             throw new Error("闪卡评分无效");
+          recomputed++;
           const next = fsrsSchedule(
             stability !== null && difficulty !== null ? { stability, difficulty } : null,
             fsrsElapsedDays(last, time),
@@ -200,6 +203,11 @@ export function flashcardReplicaProjection(
         ] as const;
         changed = Boolean(update.run(...state, card.id, ...state).changes) || changed;
       }
+      if (recomputed)
+        diagnoseReplicaDatabase(db, "plan", "prepared", {
+          fsrs: recomputed,
+          tables: ["flashcards"],
+        });
       return changed ? ["flashcards"] : [];
     },
   };

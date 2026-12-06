@@ -1,3 +1,9 @@
+import {
+  recordReplicaDiagnostic,
+  replicaDiagnosticContext,
+  replicaDiagnosticId,
+} from "@tau/database-replication/diagnostics";
+import { getDatabaseConnection } from "@/services/command-context";
 import * as Y from "yjs";
 import { WhiteboardModel } from "@tau/collaboration";
 import { logThrottled } from "@/utils/throttled-log";
@@ -138,11 +144,13 @@ export class WhiteboardDocumentClient {
   private stale = false;
   private drains = new Map<string, string>();
   private cleanup: (() => void)[] = [];
+  private readonly diagnosticConnection: string;
   constructor(
     readonly target: WhiteboardDocumentTarget,
     private readonly backend: WhiteboardDocumentBackend,
     private readonly outbox: WhiteboardOutbox
   ) {
+    this.diagnosticConnection = getDatabaseConnection(target.databaseName)?.connectionId ?? "";
     this.cleanup.push(
       backend.events(event => this.event(event)),
       backend.drains(event => {
@@ -322,8 +330,23 @@ export class WhiteboardDocumentClient {
       revision: snapshot.revision,
     });
   }
+  private traceApply(action: "late" | "in-place", event: WhiteboardDocumentEvent) {
+    recordReplicaDiagnostic(replicaDiagnosticContext(this.diagnosticConnection), "apply", action, {
+      tables: ["whiteboard_documents"],
+      rowHash: replicaDiagnosticId(event.documentId),
+      bytes: event.update?.byteLength,
+      reason: action === "late" ? "scope" : undefined,
+    });
+  }
   private event(event: WhiteboardDocumentEvent): void {
-    if (this.closed || this.stale || event.databaseName !== this.target.databaseName) return;
+    if (this.closed || this.stale || event.databaseName !== this.target.databaseName) {
+      if (
+        event.databaseName === this.target.databaseName &&
+        event.documentId === this.opened?.identity.documentId
+      )
+        this.traceApply("late", event);
+      return;
+    }
     if (!this.opened || !this.initialized) {
       this.incoming.push(event);
       return;
@@ -356,6 +379,7 @@ export class WhiteboardDocumentClient {
               throw new Error("白板增量缺少依赖，快照未能补齐");
           }
           this.observedRevision = Math.max(this.observedRevision, event.revision);
+          this.traceApply("in-place", event);
           console.info("[whiteboard-sync] 渲染端应用增量", {
             documentId: identity.documentId,
             revision: event.revision,

@@ -18,6 +18,7 @@ export function validateReplicaUniqueKeys(
       if (duplicate)
         throw Object.assign(new Error(`复制唯一约束失败: ${table.name}(${columns.join(",")})`), {
           code: "declared-unique-constraint",
+          table: table.name,
         });
     }
   }

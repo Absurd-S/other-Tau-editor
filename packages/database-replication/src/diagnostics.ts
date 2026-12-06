@@ -3,6 +3,8 @@ import { Buffer } from "./bytes";
 import { bytesHash } from "./objects";
 
 export type ReplicaDiagnosticPhase =
+  | "apply"
+  | "conflict"
   | "lifecycle"
   | "capture"
   | "plan"
@@ -10,6 +12,20 @@ export type ReplicaDiagnosticPhase =
   | "transport"
   | "resource";
 export type ReplicaDiagnosticAction =
+  | "invalidate"
+  | "in-place"
+  | "late"
+  | "skip"
+  | "push"
+  | "poll"
+  | "cursor"
+  | "register"
+  | "pair"
+  | "pause"
+  | "resume"
+  | "upgrade"
+  | "takeover"
+  | "drained"
   | "open"
   | "start"
   | "stop"
@@ -29,7 +45,33 @@ export type ReplicaDiagnosticAction =
   | "session-reset"
   | "apply"
   | "summary";
+export interface ReplicaDiagnosticContext {
+  readonly library: string;
+  readonly actor: string;
+  readonly syncRound: string;
+}
+
 export interface ReplicaDiagnosticDetail {
+  readonly table?: string;
+  readonly tables?: readonly string[];
+  readonly rowHash?: string;
+  readonly scopeHash?: string;
+  readonly commitHash?: string;
+  readonly reason?: string;
+  readonly state?:
+    | "requested"
+    | "active"
+    | "installed"
+    | "published"
+    | "complete"
+    | "enabled"
+    | "paused"
+    | "closed";
+  readonly atomic?: number;
+  readonly yjs?: number;
+  readonly chat?: number;
+  readonly branches?: number;
+  readonly fsrs?: number;
   readonly role?: "source" | "candidate";
   readonly codec?: number;
   readonly lww?: number;
@@ -67,6 +109,8 @@ export interface ReplicaDiagnosticEvent extends ReplicaDiagnosticDetail {
   readonly time: number;
 }
 const phases: readonly ReplicaDiagnosticPhase[] = [
+  "apply",
+  "conflict",
   "lifecycle",
   "capture",
   "plan",
@@ -75,6 +119,20 @@ const phases: readonly ReplicaDiagnosticPhase[] = [
   "resource",
 ];
 const actions: readonly ReplicaDiagnosticAction[] = [
+  "invalidate",
+  "in-place",
+  "late",
+  "skip",
+  "push",
+  "poll",
+  "cursor",
+  "register",
+  "pair",
+  "pause",
+  "resume",
+  "upgrade",
+  "takeover",
+  "drained",
   "open",
   "start",
   "stop",
@@ -99,12 +157,20 @@ export const replicaDiagnosticId = (value: string) => bytesHash(Buffer.from(valu
 const errorCodes = new Set([
   "RESOURCE_INVALID",
   "REPLICA_RESOURCES_INVALID",
+  "REPLICA_PAIRING_CONFLICT",
+  "REPLICA_PAIRING_DAMAGED",
+  "REPLICA_REGISTRATION_INCOMPLETE",
+  "REPLICA_CAPTURE_MIGRATION_REQUIRED",
+  "REPLICA_CAPTURE_CONFLICT",
+  "REPLICA_TRANSACTION_ABORTED",
   "REPLICA_FAILURE",
   "REPLICA_CANCELLED",
   "REPLICA_CAPACITY",
   "REPLICA_CLOSED",
   "REPLICA_WORKER_FAILED",
   "REPLICA_OBJECT_HASH_MISMATCH",
+  "REPLICA_PROJECTION_PENDING",
+  "REPLICA_NOTICE_PENDING",
   "REPLICA_INPUT_INVALID",
   "REPLICA_INPUT_INCOMPATIBLE",
   "REPLICA_IDENTITY_CHANGED",
@@ -151,9 +217,171 @@ export function replicaDiagnosticError(error: unknown): string {
   }
   return "REPLICA_FAILURE";
 }
+const reasons = new Set([
+  "constraint",
+  "declared-unique-constraint",
+  "SQLITE_CONSTRAINT_UNIQUE",
+  "SQLITE_CONSTRAINT_FOREIGNKEY",
+  "SQLITE_CONSTRAINT_CHECK",
+  "SQLITE_CONSTRAINT_TRIGGER",
+  "invalid-reference-or-value",
+  "identity-collision",
+  "append-only-collision",
+  "append-only-mutation",
+  "unknown-row",
+  "restore-required",
+  "unobserved-delete",
+  "incomplete-row",
+  "key-mutated",
+  "invalid-slot-key",
+  "unsupported-codec",
+  "invalid-codec",
+  "publication-dependency",
+  "publication-disputed",
+  "dependency",
+  "scope",
+  "document",
+  "history",
+  "resource",
+  "missing-resource",
+  "closed",
+  "connection",
+  "generation",
+]);
+export function replicaDiagnosticReason(value: unknown): string {
+  if (typeof value !== "string") return "constraint";
+  const head = value.split(":", 1)[0];
+  return reasons.has(head) ? head : "constraint";
+}
+const cloneEvent = (event: ReplicaDiagnosticEvent): ReplicaDiagnosticEvent => ({
+  ...event,
+  ...(event.tables ? { tables: [...event.tables] } : {}),
+});
+export function readReplicaDiagnosticEvent(value: unknown): ReplicaDiagnosticEvent | undefined {
+  if (!value || typeof value !== "object") return;
+  const event = value as ReplicaDiagnosticEvent;
+  if (
+    event.version !== 1 ||
+    typeof event.library !== "string" ||
+    typeof event.actor !== "string" ||
+    typeof event.syncRound !== "string" ||
+    !/^[a-f0-9]{16}$/.test(event.library) ||
+    !/^[a-f0-9]{16}$/.test(event.actor) ||
+    !/^[a-z0-9-]{1,64}$/.test(event.syncRound) ||
+    !phases.includes(event.phase) ||
+    !actions.includes(event.action) ||
+    !Number.isSafeInteger(event.time) ||
+    event.time < 0
+  )
+    return;
+  return {
+    ...detail(event),
+    version: 1,
+    library: event.library,
+    actor: event.actor,
+    syncRound: event.syncRound,
+    phase: event.phase,
+    action: event.action,
+    time: event.time,
+    ...(typeof event.errorCode === "string" && safeCode(event.errorCode)
+      ? { errorCode: event.errorCode }
+      : {}),
+  };
+}
+export function recordReplicaDiagnostic(
+  context: unknown,
+  phase: ReplicaDiagnosticPhase,
+  action: ReplicaDiagnosticAction,
+  input: ReplicaDiagnosticDetail = {},
+  error?: unknown
+): void {
+  if (!context || typeof context !== "object") return;
+  const { library, actor, syncRound } = context as ReplicaDiagnosticContext;
+  if (
+    typeof library !== "string" ||
+    typeof actor !== "string" ||
+    typeof syncRound !== "string" ||
+    !/^[a-f0-9]{16}$/.test(library) ||
+    !/^[a-f0-9]{16}$/.test(actor) ||
+    !/^[a-z0-9-]{1,64}$/.test(syncRound) ||
+    !phases.includes(phase) ||
+    !actions.includes(action)
+  )
+    return;
+  const event = {
+    ...detail(input),
+    version: 1,
+    library,
+    actor,
+    syncRound,
+    phase,
+    action,
+    ...(error === undefined ? {} : { errorCode: replicaDiagnosticError(error) }),
+    time: Date.now(),
+  };
+  try {
+    console.info(`[replica:${phase}]`, JSON.stringify(event));
+  } catch {
+    /* 诊断不能阻断用户操作。 */
+  }
+}
+const viewContexts = new Map<string, ReplicaDiagnosticContext>();
+export function rememberReplicaDiagnosticContext(key: string, value: unknown): void {
+  if (!key || !value || typeof value !== "object") return;
+  const context = value as ReplicaDiagnosticContext;
+  if (
+    typeof context.library !== "string" ||
+    typeof context.actor !== "string" ||
+    typeof context.syncRound !== "string" ||
+    !/^[a-f0-9]{16}$/.test(context.library) ||
+    !/^[a-f0-9]{16}$/.test(context.actor) ||
+    !/^[a-z0-9-]{1,64}$/.test(context.syncRound)
+  )
+    return;
+  viewContexts.delete(key);
+  viewContexts.set(key, {
+    library: context.library,
+    actor: context.actor,
+    syncRound: context.syncRound,
+  });
+  if (viewContexts.size > 64) {
+    const oldest = viewContexts.keys().next().value;
+    if (oldest !== undefined) viewContexts.delete(oldest);
+  }
+}
+export function replicaDiagnosticContext(key: string): ReplicaDiagnosticContext | undefined {
+  return viewContexts.get(key);
+}
+const databaseTraces = new WeakMap<
+  object,
+  { trace: ReplicaDiagnostics; role: "source" | "candidate" }
+>();
+export function bindReplicaDiagnostics(
+  database: object,
+  trace: ReplicaDiagnostics,
+  role: "source" | "candidate" = "source"
+): void {
+  databaseTraces.set(database, { trace, role });
+}
+export function diagnoseReplicaDatabase(
+  database: object,
+  phase: ReplicaDiagnosticPhase,
+  action: ReplicaDiagnosticAction,
+  input: ReplicaDiagnosticDetail = {},
+  error?: unknown
+): void {
+  const binding = databaseTraces.get(database);
+  binding?.trace.emit(phase, action, { ...input, role: binding.role }, error);
+}
 function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
-  const result: Record<string, number | string> = {};
+  if (!input || typeof input !== "object") return {};
+  const result: Record<string, number | string | readonly string[]> = {};
   for (const key of [
+    "atomic",
+    "yjs",
+    "chat",
+    "branches",
+    "fsrs",
     "codec",
     "lww",
     "deleteWins",
@@ -175,12 +403,33 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
     )
       result[key] = Math.round(value * 100) / 100;
   }
-  for (const key of ["eventHash", "cursorHash"] as const) {
+  for (const key of ["eventHash", "cursorHash", "rowHash", "scopeHash", "commitHash"] as const) {
     const value = input[key];
-    if (value && /^[a-f0-9]{16,64}$/.test(value)) result[key] = value.slice(0, 16);
+    if (typeof value === "string" && /^[a-f0-9]{16,64}$/.test(value))
+      result[key] = value.slice(0, 16);
   }
+  const tableName = (value: unknown): value is string =>
+    typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(value);
+  if (tableName(input.table)) result.table = input.table;
+  if (Array.isArray(input.tables))
+    result.tables = Object.freeze([...new Set(input.tables.filter(tableName))].slice(0, 16));
+  if (
+    input.state &&
+    [
+      "requested",
+      "active",
+      "installed",
+      "published",
+      "complete",
+      "enabled",
+      "paused",
+      "closed",
+    ].includes(input.state)
+  )
+    result.state = input.state;
+  if (input.reason && reasons.has(input.reason)) result.reason = input.reason;
   if (input.role === "source" || input.role === "candidate") result.role = input.role;
-  if (input.revision && /^(0|[1-9][0-9]{0,19})$/.test(input.revision))
+  if (typeof input.revision === "string" && /^(0|[1-9][0-9]{0,19})$/.test(input.revision))
     result.revision = input.revision;
   if (
     input.outcome &&
@@ -204,11 +453,14 @@ export class ReplicaDiagnostics {
   constructor(
     configuration: { source: string; epoch: string; actor: string },
     private readonly sink: (event: ReplicaDiagnosticEvent) => void = event =>
-      console.info("[replica]", JSON.stringify(event)),
+      console.info(`[replica:${event.phase}]`, JSON.stringify(event)),
     private readonly now = () => Date.now()
   ) {
     this.library = replicaDiagnosticId(JSON.stringify([configuration.source, configuration.epoch]));
     this.actor = replicaDiagnosticId(configuration.actor);
+  }
+  context(): ReplicaDiagnosticContext {
+    return { library: this.library, actor: this.actor, syncRound: this.#round };
   }
   setRound(round: string): void {
     if (/^[a-z0-9-]{1,64}$/.test(round)) this.#round = round;
@@ -234,7 +486,7 @@ export class ReplicaDiagnostics {
     this.#events.push(event);
     if (this.#events.length > 128) this.#events.shift();
     try {
-      this.sink({ ...event });
+      this.sink(cloneEvent(event));
     } catch {
       /* 诊断不能阻断原队列或事务。 */
     }
@@ -245,8 +497,16 @@ export class ReplicaDiagnostics {
     input: ReplicaDiagnosticDetail = {},
     error?: unknown
   ): void {
-    const key = `${phase}:${action}`;
     const stable = { ...detail(input), durationMs: undefined };
+    const key = JSON.stringify([
+      phase,
+      action,
+      stable.role,
+      stable.table,
+      stable.scopeHash,
+      stable.rowHash,
+      stable.eventHash,
+    ]);
     const value = JSON.stringify([
       stable,
       error === undefined ? null : replicaDiagnosticError(error),
@@ -256,6 +516,10 @@ export class ReplicaDiagnostics {
       return;
     }
     this.#states.set(key, value);
+    if (this.#states.size > 256) {
+      const oldest = this.#states.keys().next().value;
+      if (oldest !== undefined) this.#states.delete(oldest);
+    }
     this.emit(phase, action, input, error);
   }
   forward(input: ReplicaDiagnosticEvent): void {
@@ -275,7 +539,7 @@ export class ReplicaDiagnostics {
       library: this.library,
       actor: this.actor,
       suppressed: this.#suppressed,
-      recent: this.#events.map(event => ({ ...event })),
+      recent: this.#events.map(cloneEvent),
     };
   }
   run<T>(

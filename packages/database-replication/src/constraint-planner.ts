@@ -28,6 +28,7 @@ import {
 
 /** 规划只创建一次约束副本，每个候选事务失败时由 SQLite 保存点恢复。 */
 export class ReplicaConstraintPlanner {
+  readonly diagnosticIssues: { reason: string; table?: string; row?: LogicalRow["ref"] }[] = [];
   #initialized = false;
   #accepted = new Map<string, LogicalRow>();
   #bindings: readonly IdentityBinding[];
@@ -70,6 +71,9 @@ export class ReplicaConstraintPlanner {
     );
   }
   validate(rows: readonly LogicalRow[]): ValidationIssue | undefined {
+    let activeRow: LogicalRow["ref"] | undefined;
+    let activeTable: string | undefined;
+    let diagnosticReason: string | undefined;
     try {
       const physical =
         this.#physical ??
@@ -125,7 +129,11 @@ export class ReplicaConstraintPlanner {
       }
       const replacements = rows
         .filter(row => !row.deleted && dirty.has(referenceKey(row.ref)))
-        .map(row => ({ row, values: physical.values(row) }));
+        .map(row => {
+          activeRow = row.ref;
+          activeTable = row.ref.table;
+          return { row, values: physical.values(row) };
+        });
       const database = this.driver.db;
       const blobs = new ChunkedBlobVerifier(database, this.profile),
         changedBlobs: { table: string; key: NativeScalar }[] = [];
@@ -159,6 +167,8 @@ export class ReplicaConstraintPlanner {
             .run(...binding.local.map(bindValue));
         }
         for (const { row, values } of replacements) {
+          activeRow = row.ref;
+          activeTable = row.ref.table;
           const table = replicationTable(this.profile, row.ref.table);
           const ownerColumn = blobs.ownerColumn(table.name);
           if (ownerColumn) {
@@ -174,7 +184,13 @@ export class ReplicaConstraintPlanner {
             );
         }
         const foreignKeys = database.pragma("foreign_key_check") as Record<string, unknown>[];
-        if (foreignKeys.length) throw new Error("FOREIGN KEY constraint failed");
+        if (foreignKeys.length) {
+          diagnosticReason = "SQLITE_CONSTRAINT_FOREIGNKEY";
+          activeTable =
+            typeof foreignKeys[0]?.table === "string" ? foreignKeys[0].table : undefined;
+          activeRow = undefined;
+          throw new Error("FOREIGN KEY constraint failed");
+        }
         validateImplicitReferences(database, this.profile);
         blobs.validateOwners(changedBlobs, (table, key) =>
           incomplete.has(localKey(table.name, [sqlValue(key)]))
@@ -192,7 +208,23 @@ export class ReplicaConstraintPlanner {
       this.#initialized = true;
       return undefined;
     } catch (error) {
-      return validationIssue(error);
+      const issue = validationIssue(error);
+      const declaredTable =
+        error && typeof error === "object" ? Reflect.get(error, "table") : undefined;
+      if (
+        typeof declaredTable === "string" &&
+        this.profile.tables.some(table => table.name === declaredTable)
+      ) {
+        if (activeTable !== declaredTable) activeRow = undefined;
+        activeTable = declaredTable;
+      }
+      if (this.diagnosticIssues.length < 8)
+        this.diagnosticIssues.push({
+          reason: diagnosticReason ?? issue.code,
+          table: activeTable,
+          row: activeRow,
+        });
+      return issue;
     }
   }
   result(rows: readonly LogicalRow[]): {
