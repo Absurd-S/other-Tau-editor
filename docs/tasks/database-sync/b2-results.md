@@ -3280,3 +3280,13 @@ Node／WASM契约覆盖坏UTF8、BLOB、宽整数、跨表触发器替换、COMM
 材料位于output/replica-business/full-library-baseline/71430094-888a-4947-8ccf-00c49b86c501，含baseline-verification.json、independent-schema-originals.json和independent-full-baseline.json；日志为stage1-canonical-schema-{full-library-retry,paged-install,cold-baseline,independent-full}.log及stage1-legacy-schema-{original-audit,mobile-browser,final-data-contracts,native-all}.log。原先旧结构失败副本继续保留。冷重开报告的Node验收进程峰值4811136KiB不代表移动产品内存；含复制元数据的副本为2069737472字节，baseline载荷SQL合计982655058字节，正式bootstrap仍有256MiB观察／64MiB单份差量预算，实际正式宿主全库引导的容量与规划路径仍须核验，不能以本批ReplicaStore安装通过代替。
 
 本块收口旧结构和分页安装，pending仍为0、普通全库门禁关闭。下一项转向正式宿主真实全库引导／捕获容量；移动活动会话的旧资源准备、缺出生材料和插件独占资料范围仍在阶段1，阶段2—5未开始。
+
+## 真实全库的桌面正式宿主增量与原队列重开
+
+同一完整规则验收入口继续使用71430094隔离副本，先关闭直接内核并保留数据库连接，再调用普通restoreDesktopReplicaRegistration和DesktopReplicaHost.open接管原登记。安全存储确认active，actor／epoch不变，宿主挂在原物理连接；通过实际TodoGroupTable生产者创建、修改、删除测试分组，接收端逐次核对结果。新增事件的全部mutation仅指向本轮新对象，原632372条基线事实没有再次发布。关闭宿主及原连接后重新登记／开库，事件原包、未确认outbox、原检查点和删除状态全部保留，没有新事件。入口另保留既有事件分页续接，已知原包直接跳过，未完成应用仍由原回执恢复，不删队列。
+
+首轮159.62秒，第二轮141.16秒；第二轮分步测得正式接管0.22秒、第一次创建65.75秒、首次接收核验61.64秒，后续本机修改／删除各约0.24秒、接收各约1.68秒、冷重开0.73秒。第二轮Node验收进程峰值9545984KiB包含全库材料核验及两端内核，不能称为移动产品内存。冷核验成本仍是实际规模缺口，未以放宽校验换取通过。
+
+两轮各新增3个事件、2336字节；独立只读SQL另核对两轮全部6个事件原包、完整创建／修改／删除顺序、两端应用回执、全部未确认发件和删除身份，并验证所有mutation均不属于原基线。当前逻辑事实632374条（包含两个新增测试对象的墓碑）及全部102张物理事实表再次独立核对，原1111行留底的11377个单元格、3487份现存原件的528059184字节仍完整，冻结源SHA不变。结果在原目录baseline-verification.json、independent-formal-host.json、independent-full-baseline.json和independent-schema-originals.json，日志为stage1-formal-full-host{,-resume,-types,-independent-state,-independent-events,-independent-originals}.log。
+
+本项只验证桌面正式恢复、捕获及内核接收；未启动全库提供方传输，不冒充首次全新启用、移动引导或当前iPhone复验。桌面普通创建直接在原连接建立基线；256MiB映像／64MiB单份差量路径用于候选加入和移动bootstrap，共享本机捕获及规划也仍有整库映像预算。下一项集中核验并解决这些真实大库容量路径及首次冷核验成本；pending保持0、阶段1与总门禁保持，阶段2—5未开始。

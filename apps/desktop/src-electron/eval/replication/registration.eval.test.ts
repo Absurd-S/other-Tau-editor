@@ -3354,6 +3354,8 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
     const db = new Database(file),
       target = new Database(join(root, "full-target.db"));
     let store: ReplicaStore | undefined, received: ReplicaStore | undefined;
+    const formalHost = new DesktopReplicaHost(() => undefined);
+    let reopenedSource: Database.Database | undefined;
     let phase = "schema",
       runtime: ReturnType<typeof createLocalContentRuntime> | undefined;
     let cache: CollaborationLocalStore | undefined;
@@ -3625,6 +3627,29 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
         desktopReplicaCodecs,
         desktopMainReplicaStoreOptions(policies.policies)
       );
+      const receivingStore = received;
+      let cursor: string | undefined,
+        resumedEvents = 0;
+      for (;;) {
+        const page = await store.framesPage(cursor);
+        const known = new Set(receivingStore.knownEncodings(page.frames.map(digest)));
+        for (const frame of page.frames) {
+          if (known.has(digest(frame))) continue;
+          expect(await receivingStore.receive(frame)).toBe("known");
+          resumedEvents++;
+        }
+        if (!page.hasMore) break;
+        cursor = page.cursor;
+      }
+      if (
+        target
+          .prepare(
+            "SELECT 1 FROM replica_inbox WHERE status='received' AND event_id IS NOT NULL LIMIT 1"
+          )
+          .get()
+      )
+        receivingStore.reconcile();
+      report.resumedEventFrames = resumedEvents;
       phase = "independent-sql-audit";
       for (const table of names) {
         expect(rawRows(db, table, originalColumns[table]!)).toEqual(originalRows[table]);
@@ -3679,10 +3704,164 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
         }
       }
       expect(target.pragma("foreign_key_check")).toEqual([]);
-      report.passed = true;
       report.factTables = store.profile.tables.length;
       report.factTableNames = store.profile.tables.map(table => table.name);
       report.oldRows = Object.fromEntries(names.map(table => [table, originalRows[table].length]));
+      phase = "formal-host-capture";
+      save();
+      const timings: Record<string, number> = {};
+      report.formalHostTimingsMs = timings;
+      let stepStarted = performance.now();
+      const step = (name: string) => {
+        const now = performance.now();
+        timings[name] = now - stepStarted;
+        stepStarted = now;
+        save();
+      };
+      // 完整基线不能代替普通宿主登记确认、实际生产者捕获和冷重开。
+      store.close({ keepDatabase: true });
+      store = undefined;
+      const restore = async (database: Database.Database) => {
+        expect(
+          await restoreDesktopReplicaRegistration({
+            name: "full-source.db",
+            database,
+            generation: "isolated-full-source",
+            registrations: secrets.registrations,
+            host: formalHost,
+            policies: () => policies.policies,
+            resourceDirectory: join(root, "resources"),
+            assertCurrentSchema: () => assertCurrentMainSchema(database),
+            provider: async () => {
+              throw new Error("本项只验正式登记与捕获，不冒充全库传输");
+            },
+          })
+        ).toBe(true);
+        const managed = await formalHost.open("full-source.db", database, {
+          databaseName: "full-source.db",
+          connectionId: randomUUID(),
+        });
+        expect(formalHost.attached("full-source.db", database)).toBe(true);
+        sourceHost.databases.set("full-source.db", managed);
+        const active = await secrets.registrations.readGeneration("isolated-full-source");
+        expect(active).toMatchObject({
+          sourceId: registration.sourceId,
+          epoch: registration.epoch,
+          actor: registration.actor,
+          phase: "active",
+        });
+        return managed;
+      };
+      const events = (database: Database.Database) =>
+        database.prepare("SELECT id,hex(payload) AS payload FROM replica_events ORDER BY id").all();
+      const existing = new Set(
+        db.prepare("SELECT id FROM replica_events").pluck().all() as string[]
+      );
+      const initialCheckpoint = db.prepare("SELECT checkpoint FROM replica_state").pluck().get();
+      const managed = await restore(db);
+      step("attach");
+      const profile = replicaDatabaseProfile(managed);
+      if (!profile) throw new Error("正式全库捕获规则缺失");
+      const group = managed.transaction(() =>
+        TodoGroupTable.createGroup(managed, { title: "全库正式宿主增量验收" })
+      )();
+      if (!group) throw new Error("普通分组生产者未创建事实");
+      step("create");
+      const identity = managed
+        .prepare("SELECT global_key,birth FROM replica_identity WHERE table_name=? AND local_key=?")
+        .get("todo_group", JSON.stringify([{ kind: "integer", value: String(group.id) }])) as {
+        global_key: string;
+        birth: string;
+      };
+      const sent = new Set(existing);
+      let transferredEvents = 0,
+        transferredBytes = 0;
+      const transfer = async () => {
+        const pending = (
+          managed.prepare("SELECT id,payload FROM replica_events ORDER BY sequence").all() as {
+            id: string;
+            payload: Buffer;
+          }[]
+        ).filter(event => !sent.has(event.id));
+        expect(pending.length).toBeGreaterThan(0);
+        for (const event of pending) {
+          const decoded = decodeReplicaEvent(event.payload, profile, {
+            maxBytes: 64 * 1024 * 1024,
+            maxMutations: 100000,
+            maxDependencies: 100000,
+          });
+          expect(decoded.mutations.length).toBeGreaterThan(0);
+          for (const mutation of decoded.mutations)
+            expect(mutation.row).toEqual({
+              table: "todo_group",
+              key: identity.global_key,
+              birth: identity.birth,
+            });
+          expect(await receivingStore.receive(event.payload)).toBe("known");
+          sent.add(event.id);
+          transferredEvents++;
+          transferredBytes += event.payload.length;
+        }
+        receivingStore.reconcile();
+      };
+      await transfer();
+      step("receiveCreate");
+      const remoteKey = target
+        .prepare(
+          "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
+        )
+        .pluck()
+        .get("todo_group", identity.global_key, identity.birth) as string;
+      const remoteId = Number(JSON.parse(remoteKey)[0].value);
+      expect(TodoGroupTable.getGroupById(target, remoteId)?.title).toBe(group.title);
+      managed.transaction(() =>
+        TodoGroupTable.updateGroup(managed, { id: group.id, color: "orange" })
+      )();
+      step("update");
+      await transfer();
+      step("receiveUpdate");
+      expect(TodoGroupTable.getGroupById(target, remoteId)?.color).toBe("orange");
+      managed.transaction(() => TodoGroupTable.deleteGroup(managed, { id: group.id }))();
+      step("delete");
+      await transfer();
+      step("receiveDelete");
+      expect(TodoGroupTable.getGroupById(target, remoteId)).toBeNull();
+      expect(managed.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(
+        initialCheckpoint
+      );
+      const captured = events(managed);
+      const queued = managed
+        .prepare("SELECT event_id FROM replica_outbox ORDER BY event_id")
+        .pluck()
+        .all();
+      expect(queued.length).toBeGreaterThan(0);
+      phase = "formal-host-reopen";
+      save();
+      await formalHost.close("full-source.db");
+      reopenedSource = new Database(file);
+      const cold = await restore(reopenedSource);
+      expect(events(cold)).toEqual(captured);
+      expect(
+        cold.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").pluck().all()
+      ).toEqual(queued);
+      expect(cold.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(
+        initialCheckpoint
+      );
+      expect(TodoGroupTable.getGroupById(cold, group.id)).toBeNull();
+      step("coldReopen");
+      report.formalHost = {
+        registrationActivated: true,
+        sameConnectionAttached: true,
+        businessCreateUpdateDeleteReceived: true,
+        actorAndEpochPreserved: true,
+        originalFactsRepublished: 0,
+        coldReopenNewEvents: 0,
+        unacknowledgedQueuePreserved: true,
+        transferredEvents,
+        transferredBytes,
+        automaticWholeLibraryTransportTested: false,
+      };
+      report.passed = true;
     } catch (error) {
       report.failure = String(error);
       throw error;
@@ -3694,6 +3873,8 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       if (cache?.db.open) cache.db.close();
       if (received) received.close();
       else if (target.open) target.close();
+      await formalHost.close("full-source.db");
+      if (reopenedSource?.open) reopenedSource.close();
       if (store) store.close();
       else if (db.open) db.close();
       report.sourceUnchanged = digest(readFileSync(originalFile)) === originalHash;
