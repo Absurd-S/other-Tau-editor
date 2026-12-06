@@ -1501,6 +1501,7 @@ export async function runReplicationUpgrade(input: {
   resumeCurrent?: true;
   expectedProfileHash?: string;
   receiveOnly?: true;
+  coldSource?: true;
 }) {
   const native = async <T>(value: unknown): Promise<T> => {
     const response = await fetch("/replica-native", {
@@ -1646,8 +1647,21 @@ export async function runReplicationUpgrade(input: {
     );
   };
   try {
+    assert(
+      !input.coldSource || (input.receiveOnly && input.resumeCurrent && input.drainResources),
+      "cold source validation requires a receive-only current full-library host"
+    );
     const opened = await restore();
     if (input.drainResources) await drainResources(opened);
+    if (input.coldSource) {
+      assert(puts.length === 0, "cold source republished existing material");
+      return {
+        puts,
+        profile: after.observation.capture.profileHash,
+        origin: input.registration.profileHash,
+        coldPuts: puts,
+      };
+    }
     if (!input.receiveOnly)
       await native({
         action: "business",

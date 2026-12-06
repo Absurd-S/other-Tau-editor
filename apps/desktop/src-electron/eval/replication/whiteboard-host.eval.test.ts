@@ -14,6 +14,7 @@ import schema from "@tau/db-schema/schema/main.sql?raw";
 import replicaSchema from "@tau/db-schema/schema/main-replica.sql?raw";
 import { whiteboardReplicaProjection } from "@tau/database-replication/main/whiteboard-projection";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
+import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
 import { NativeReplicaEndpoint } from "../../main/modules/database-replication/native-endpoint";
 import { namespace, exchange, binding } from "./fixture";
 import { openRustReplicaPeer } from "./rust-peer-fixture";
@@ -155,7 +156,7 @@ it.runIf(process.env.TAU_REPLICA_MOBILE_PEER === "1")(
       f = await create(left.db),
       nativePath = join(path, "native");
     mkdirSync(nativePath);
-    const native = await openRustReplicaPeer(nativePath, schema);
+    const native = await openRustReplicaPeer(nativePath, fullLibrary ? replicaSchema : schema);
     let phone: NativeReplicaEndpoint | undefined;
     try {
       phone = await NativeReplicaEndpoint.open(
@@ -165,7 +166,9 @@ it.runIf(process.env.TAU_REPLICA_MOBILE_PEER === "1")(
         left.declaration,
         baseline,
         desktopReplicaCodecs,
-        { projector: whiteboardReplicaProjection }
+        fullLibrary
+          ? desktopMainReplicaStoreOptions(left.declaration)
+          : { projector: whiteboardReplicaProjection }
       );
       for (const frame of left.store.frames().reverse()) await phone.receive(frame);
       await phone.reconcile();

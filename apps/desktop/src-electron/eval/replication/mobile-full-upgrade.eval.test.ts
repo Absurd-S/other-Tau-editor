@@ -474,7 +474,7 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
         ...(fullNetwork
           ? { drainResources: true as const, resumeCurrent: true as const }
           : { upgradeOnly: true as const }),
-        ...(coldOnly ? { receiveOnly: true as const } : {}),
+        ...(coldOnly ? { receiveOnly: true as const, coldSource: true as const } : {}),
       });
       report.upgradeElapsedMs = performance.now() - started;
       expect(errors).toEqual([]);
