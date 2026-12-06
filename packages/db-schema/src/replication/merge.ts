@@ -1,3 +1,4 @@
+import type { MergeDecisions } from "./model";
 import type {
   EventOutcome,
   LogicalRow,
@@ -103,7 +104,8 @@ function applyEvent(
   profile: ReplicationProfile,
   state: ReadonlyMap<string, LogicalRow>,
   event: ReplicaEvent,
-  codecs: ReplicaCodecs
+  codecs: ReplicaCodecs,
+  decisions?: MergeDecisions
 ): Map<string, LogicalRow> {
   const next = new Map(state);
   const stamp: Stamp = { clock: event.clock, actor: event.actor, sequence: event.sequence };
@@ -155,8 +157,10 @@ function applyEvent(
     if (
       current?.deleted &&
       (!keyed || mutation.kind === "update" || compareStamp(event, current.lifecycle) <= 0)
-    )
+    ) {
+      if (decisions) decisions.deleteWins++;
       continue;
+    }
     const fields: Record<string, VersionedField> = Object.assign(
       Object.create(null),
       current?.fields
@@ -165,6 +169,7 @@ function applyEvent(
       const definition = table.fields.find(field => field.id === id),
         previous = fields[id];
       if (definition?.codec) {
+        if (decisions) decisions.codec++;
         const codec = codecs[definition.codec];
         if (!codec) throw new MergeConflict(`unsupported-codec:${definition.codec}`);
         try {
@@ -200,8 +205,10 @@ function applyEvent(
         } catch {
           throw new MergeConflict(`invalid-codec:${definition.codec}`);
         }
-      } else if (!previous || compareStamp(event, previous.stamp) > 0)
+      } else if (!previous || compareStamp(event, previous.stamp) > 0) {
+        if (decisions) decisions.lww++;
         fields[id] = { value, stamp, event: event.id };
+      }
     }
     const row: LogicalRow = {
       ref: mutation.row,
@@ -344,6 +351,7 @@ export function reconcileReplicaEvents(
   deferredEvents: ReadonlyMap<string, readonly string[]> = new Map(),
   onAppliedUnit?: AppliedUnitObserver
 ): MergePlan {
+  const decisions: MergeDecisions = { codec: 0, lww: 0, deleteWins: 0 };
   if (checkpoint.profile !== profile.hash) throw new Error("复制检查点 schema 不兼容");
   const baseline = new Map(checkpoint.rows.map(row => [referenceKey(row.ref), row]));
   if (baseline.size !== checkpoint.rows.length) throw new Error("复制检查点身份重复");
@@ -391,7 +399,8 @@ export function reconcileReplicaEvents(
       knownApplied,
       onApplied,
       deferredEvents,
-      onAppliedUnit
+      onAppliedUnit,
+      decisions
     );
   const ordered = [...events.values()].filter(event => !invalid.has(event.id)).sort(compareStamp);
   const outcomes = new Map<string, EventOutcome>();
@@ -437,7 +446,7 @@ export function reconcileReplicaEvents(
       continue;
     }
     try {
-      const candidate = applyEvent(profile, state, event, codecs);
+      const candidate = applyEvent(profile, state, event, codecs, decisions);
       const issue = validate(sortedRows(candidate));
       if (issue) throw new MergeConflict(issue.code);
       onApplied?.(event, state, candidate);
@@ -455,6 +464,7 @@ export function reconcileReplicaEvents(
     }
   }
   return {
+    decisions,
     rows: sortedRows(state),
     outcomes: [...outcomes.values()].sort((a, b) => compareText(a.event, b.event)),
   };
@@ -570,7 +580,8 @@ function reconcilePublications(
       ) => void)
     | undefined,
   deferredEvents: ReadonlyMap<string, readonly string[]>,
-  onAppliedUnit: AppliedUnitObserver | undefined
+  onAppliedUnit: AppliedUnitObserver | undefined,
+  decisions: MergeDecisions
 ): MergePlan {
   let pending = publicationUnits(events, groups, knownApplied);
   const outcomes = new Map<string, EventOutcome>();
@@ -641,7 +652,7 @@ function reconcilePublications(
           after: ReadonlyMap<string, LogicalRow>;
         }[] = [];
         for (const event of unit.events) {
-          const after = applyEvent(profile, candidate, event, codecs);
+          const after = applyEvent(profile, candidate, event, codecs, decisions);
           steps.push({ event, before: candidate, after });
           candidate = after;
         }
@@ -669,6 +680,7 @@ function reconcilePublications(
         dependencies: waitingFor(unit),
       });
   return {
+    decisions,
     rows: sortedRows(state),
     outcomes: [...outcomes.values()].sort((a, b) => compareText(a.event, b.event)),
   };

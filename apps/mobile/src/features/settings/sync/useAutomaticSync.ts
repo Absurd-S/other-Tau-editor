@@ -1,3 +1,4 @@
+import { readMobileReplicaDiagnostics } from "../../../services/replica-diagnostics";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useMemoizedFn } from "ahooks";
 import type { MainReplicaControlStatus } from "@tau/database-replication/main/registration";
@@ -112,7 +113,18 @@ export function useAutomaticSync(database: string | null) {
       }
     }
   );
+  const diagnostics = useMemoizedFn(async () => {
+    const current = owner.current;
+    if (!database || !current?.active || current.key !== key) throw new Error("DATABASE_REPLACED");
+    const check = () => {
+      if (!current.active || owner.current !== current) throw new Error("DATABASE_REPLACED");
+    };
+    const context = await captureContentWriteContext(database);
+    check();
+    return readMobileReplicaDiagnostics(context, check);
+  });
   return {
+    diagnostics,
     scopeKey: key,
     status,
     error,

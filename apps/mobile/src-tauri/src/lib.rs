@@ -248,6 +248,7 @@ pub fn run() {
             database::capture_exchange::replica_capture_inverse,
             database::capture_exchange::replica_capture_commit,
             database::replica_exchange::replica_endpoint,
+            database::replica_exchange::replica_diagnostic_query,
             history_preparation::prepare_content_history,
             history_resources::read_content_history_resources,
             history_resources::commit_content_history_resources,

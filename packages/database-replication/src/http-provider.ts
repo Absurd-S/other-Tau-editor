@@ -88,7 +88,8 @@ export class HttpReplicaProvider implements ReplicaObjectProvider {
     return this.request(`/objects/${encodeURIComponent(name)}`, {}, async response => {
       const bytes = await responseBytes(response, response.ok ? this.#maxBytes : 4096);
       if (response.status === 404) return undefined;
-      if (!response.ok) throw new Error(`同步读取失败: ${response.status}`);
+      if (!response.ok)
+        throw new Error(`REPLICA_HTTP_${response.status}: 同步读取失败: ${response.status}`);
       return bytes;
     });
   }
@@ -102,7 +103,8 @@ export class HttpReplicaProvider implements ReplicaObjectProvider {
       async response => {
         await responseBytes(response, 4096);
         if (response.status === 409) throw new Error("同步基线或不可变对象发生冲突，原对象未覆盖");
-        if (!response.ok) throw new Error(`同步写入失败: ${response.status}`);
+        if (!response.ok)
+          throw new Error(`REPLICA_HTTP_${response.status}: 同步写入失败: ${response.status}`);
       }
     );
   }
@@ -111,7 +113,8 @@ export class HttpReplicaProvider implements ReplicaObjectProvider {
     url.searchParams.set("prefix", prefix);
     if (after) url.searchParams.set("after", after);
     const value = await this.request(url.pathname + url.search, {}, async response => {
-      if (!response.ok) throw new Error(`同步列举失败: ${response.status}`);
+      if (!response.ok)
+        throw new Error(`REPLICA_HTTP_${response.status}: 同步列举失败: ${response.status}`);
       return responseJson(response);
     });
     if (!value || typeof value !== "object" || !Array.isArray(Reflect.get(value, "names")))
@@ -132,7 +135,8 @@ export class HttpReplicaProvider implements ReplicaObjectProvider {
     const value = await this.request(url.pathname + url.search, {}, async response => {
       if (response.status === 410)
         throw new ReplicaProviderCursorExpired("同步服务的变更游标已过期，重新补拉");
-      if (!response.ok) throw new Error(`同步变更读取失败: ${response.status}`);
+      if (!response.ok)
+        throw new Error(`REPLICA_HTTP_${response.status}: 同步变更读取失败: ${response.status}`);
       return responseJson(response);
     });
     if (!value || typeof value !== "object") throw new Error("同步变更回执无效");

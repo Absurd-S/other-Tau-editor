@@ -1,3 +1,8 @@
+import log from "electron-log";
+import {
+  ReplicaDiagnostics,
+  readReplicaDiagnosticState,
+} from "@tau/database-replication/diagnostics";
 import type Database from "better-sqlite3";
 import { desktopReplicaCodecs } from "./codecs";
 import {
@@ -125,6 +130,20 @@ export class DesktopReplicaHost {
       : { phase: "stopped" as const };
   }
 
+  diagnosticSummary(name: string, database: Database.Database) {
+    const session = this.sessions.get(key(name));
+    if (session && session.store.driver.db !== replicaDatabasePhysicalConnection(database))
+      throw new Error("DATABASE_CONNECTION_CHANGED: 原诊断资料库连接已变化");
+    return session
+      ? session.store.diagnosticSummary()
+      : {
+          version: 1 as const,
+          recent: [],
+          suppressed: 0,
+          state: readReplicaDiagnosticState(replicaDatabasePhysicalConnection(database)),
+        };
+  }
+
   async open(
     name: string,
     database: Database.Database,
@@ -134,6 +153,10 @@ export class DesktopReplicaHost {
     if (!registration) return replicaDatabaseConnection(database);
     if (this.sessions.has(key(name)) || this.openings.has(key(name)))
       throw new Error("资料库复制已经登记到另一连接");
+    const diagnostics = new ReplicaDiagnostics(registration.configuration, event =>
+      log.info("[replica]", JSON.stringify(event))
+    );
+    diagnostics.emit("lifecycle", "open");
     const capture = prepareReplicaDatabaseConnection(database);
     database = capture.database;
     const provider = new ReplicaProviderSession(signal => registration.provider(signal));
@@ -157,6 +180,7 @@ export class DesktopReplicaHost {
         registration.policies?.(readReplicationCatalog(database)) ??
         requireMainReplicationPolicies(readReplicationCatalog(database));
       const storeOptions = {
+        diagnostics,
         ...registration.storeOptions,
         ...(mainReplicaStorageTypes(policies).length
           ? (await import("./main-storage")).desktopMainReplicaStoreOptions(policies)
@@ -258,7 +282,8 @@ export class DesktopReplicaHost {
             }
             return progress;
           }),
-        registration.dataScope
+        registration.dataScope,
+        diagnostics
       );
       const session: Session = {
         store,
@@ -276,6 +301,7 @@ export class DesktopReplicaHost {
       initialized = true;
       return replicaDatabaseConnection(database);
     } catch (error) {
+      diagnostics.changed("lifecycle", "open", {}, error);
       try {
         await provider.close();
       } finally {

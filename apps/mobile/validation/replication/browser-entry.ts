@@ -1,3 +1,8 @@
+import {
+  ReplicaDiagnostics,
+  type ReplicaDiagnosticEvent,
+} from "@tau/database-replication/diagnostics";
+import { readMobileReplicaDiagnostics } from "../../src/services/replica-diagnostics";
 import { ReplicaStore } from "@tau/database-replication/store";
 import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
 import { createMobileCapturePlanner, type ReplicaInvoke } from "../../src/services/replica-capture";
@@ -56,10 +61,21 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
   };
   setActiveDatabase("library");
   const scope = { database: "library", configuration: fixture.configuration };
+  const diagnosticEvents: ReplicaDiagnosticEvent[] = [];
+  const diagnostics = new ReplicaDiagnostics(
+    {
+      source: scope.configuration.sourceId,
+      epoch: scope.configuration.epoch,
+      actor: scope.configuration.actor,
+    },
+    event => diagnosticEvents.push(event)
+  );
   const transport: ReplicaInvoke = async <T>(
     command: string,
     args: { payload: unknown }
   ): Promise<T> => {
+    if (command === "replica_diagnostic_query")
+      return native({ action: "diagnosticQuery", payload: args.payload });
     if (command === "replica_endpoint") {
       const payload = args.payload as { request: { command: string } };
       const fault = payload.request.command === "commit" ? injection : undefined;
@@ -370,7 +386,10 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         () => {
           if (closed) throw new Error("browser capture scope closed");
         },
-        transport
+        transport,
+        undefined,
+        undefined,
+        diagnostics
       );
       value.endpoint.onCommitted(() => {
         notices++;
@@ -590,7 +609,15 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     }
     staleCommits += (await mobile.diagnostics()).receive.staleCommits;
     assert(staleCommits >= 4, "native CAS races never rejected stale candidates");
-    const liveSync = new AutomaticReplicaSync(mobile.endpoint, provider, SCHEMA_REVISION, 60000);
+    const liveSync = new AutomaticReplicaSync(
+      mobile.endpoint,
+      provider,
+      SCHEMA_REVISION,
+      60000,
+      undefined,
+      undefined,
+      diagnostics
+    );
     const peerSync = new AutomaticReplicaSync(receiver, provider, SCHEMA_REVISION, 60000);
     syncs.push(liveSync, peerSync);
     await liveSync.start();
@@ -1130,6 +1157,45 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
       pending: boolean;
     }>({ action: "registration", scope });
     assert(beforeRegisteredReopen.pending, "paused input did not enter durable native capture");
+    assert(
+      diagnosticEvents.some(
+        event =>
+          event.phase === "commit" && event.action === "unconfirmed" && event.role === "source"
+      ),
+      "lost native acknowledgment was incorrectly reported as a confirmed rollback"
+    );
+    const diagnosticBefore = await native({ action: "observe", scope });
+    const diagnosticSummary = await readMobileReplicaDiagnostics(
+      {
+        database: "library",
+        generation: scope.configuration.generation,
+        version: databaseReplacementState("library").version,
+      },
+      () => undefined,
+      transport
+    );
+    const diagnosticAfter = await native({ action: "observe", scope });
+    assert(
+      canonicalJson(diagnosticBefore) === canonicalJson(diagnosticAfter),
+      "diagnostic export changed native pending input or its watermark"
+    );
+    assert(
+      BigInt(diagnosticSummary.state.queues.replica_capture_batches ?? "0") > 0n,
+      "paused diagnostic export omitted native unconfirmed input"
+    );
+    assert(
+      diagnosticEvents.some(
+        event =>
+          event.phase === "commit" && event.role === "candidate" && event.syncRound !== "local"
+      ),
+      "worker candidate diagnostics lost the transport round"
+    );
+    assert(
+      diagnosticEvents.some(
+        event => event.phase === "commit" && event.role === "source" && event.syncRound !== "local"
+      ),
+      "worker did not distinguish the actual native commit"
+    );
     await native({ action: "reopen" });
     host = await openRegistered();
     if (!host) throw new Error("reopened mobile registration absent");
@@ -1162,6 +1228,12 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
     assert(heartbeatTicks > 0, "main thread did not continue while worker planned");
     return {
       bootstrap,
+      diagnosticExport: {
+        pendingPreserved: true,
+        readOnly: true,
+        workerRoundCorrelated: true,
+        events: diagnosticEvents.length,
+      },
       registration: {
         completeGateRetained: true,
         missingIntentPreserved: true,

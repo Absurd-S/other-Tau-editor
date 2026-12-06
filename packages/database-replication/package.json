@@ -85,7 +85,8 @@
     "./main/whiteboard-repository": "./src/main/whiteboard-repository.ts",
     "./main/whiteboard-snapshot": "./src/main/whiteboard-snapshot.ts",
     "./main/whiteboard-projection": "./src/main/whiteboard-projection.ts",
-    "./main/whiteboard-types": "./src/main/whiteboard-types.ts"
+    "./main/whiteboard-types": "./src/main/whiteboard-types.ts",
+    "./diagnostics": "./src/diagnostics.ts"
   },
   "scripts": {
     "check": "tsc --noEmit"

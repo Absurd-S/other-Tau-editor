@@ -1,3 +1,4 @@
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { schemaHistoryObjectName } from "@tau/database-replication/transport";
 import { invoke } from "@tauri-apps/api/core";
 import { readCaptureRegistration } from "@tau/database-replication/capture-registration";
@@ -38,7 +39,12 @@ async function createWorkerClient(
   check: () => void,
   transport: ReplicaInvoke = invoke,
   signal?: AbortSignal,
-  checkpointProvider?: Pick<ReplicaObjectProvider, "get">
+  checkpointProvider?: Pick<ReplicaObjectProvider, "get">,
+  diagnostics = new ReplicaDiagnostics({
+    source: scope.configuration.sourceId,
+    epoch: scope.configuration.epoch,
+    actor: scope.configuration.actor,
+  })
 ) {
   check();
   if (signal?.aborted) throw new Error("REPLICA_CLOSED: 规划工作线程已取消");
@@ -114,6 +120,10 @@ async function createWorkerClient(
   worker.onmessageerror = () => terminate(new Error("REPLICA_WORKER_FAILED: 规划回执无法解码"));
   worker.onmessage = ({ data }: MessageEvent<WorkerReplicaReply>) => {
     if (closed) return;
+    if (data.type === "diagnostic") {
+      diagnostics.forward(data.event);
+      return;
+    }
     if (data.type === "reply") {
       const task = pending.get(data.id);
       if (!task) {
@@ -307,7 +317,12 @@ export async function createMobileReplicaWorker(
   check: () => void,
   transport: ReplicaInvoke = invoke,
   signal?: AbortSignal,
-  checkpointProvider?: Pick<ReplicaObjectProvider, "get">
+  checkpointProvider?: Pick<ReplicaObjectProvider, "get">,
+  diagnostics = new ReplicaDiagnostics({
+    source: scope.configuration.sourceId,
+    epoch: scope.configuration.epoch,
+    actor: scope.configuration.actor,
+  })
 ) {
   const client = await createWorkerClient(
     "open",
@@ -316,7 +331,8 @@ export async function createMobileReplicaWorker(
     check,
     transport,
     signal,
-    checkpointProvider
+    checkpointProvider,
+    diagnostics
   );
   const { request, close, active, listeners } = client;
   try {
@@ -346,6 +362,7 @@ export async function createMobileReplicaWorker(
       refreshProjections(): Promise<void>;
     } = {
       ...opened,
+      setDiagnosticRound: round => request("diagnosticRound", round),
       receive: bytes => request("receive", bytes),
       retryIncompatibleInputs: () => request("retryIncompatibleInputs", undefined),
       reconcile: () => request("reconcile", undefined),

@@ -27,6 +27,7 @@ export function replicaControlForWindow(
   check();
   return {
     read: () => database.readReplicaControl(name, check),
+    diagnostics: () => database.readReplicaDiagnostics(name, check),
     set: (request: MainReplicaControlRequest) => database.setReplicaControl(name, request, check),
   };
 }

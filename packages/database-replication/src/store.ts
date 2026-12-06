@@ -1,3 +1,4 @@
+import { ReplicaDiagnostics, readReplicaDiagnosticState, replicaDiagnosticId } from "./diagnostics";
 import { Buffer } from "./bytes";
 import { LocalRows } from "./local-rows";
 import { createHash, randomUUID } from "./crypto";
@@ -104,6 +105,8 @@ export interface PreparedReplicaPlan {
   readonly prepared: true;
 }
 export interface ReplicaStoreOptions {
+  readonly diagnostics?: ReplicaDiagnostics;
+  readonly diagnosticRole?: "candidate";
   readonly schemaHistory?: (
     database: Database.Database,
     profile: ReplicationProfile
@@ -151,6 +154,14 @@ const defaultLimits: ReplicaDecodeLimits = {
 };
 
 export class ReplicaStore {
+  readonly diagnostics: ReplicaDiagnostics;
+  readonly #diagnosticRole: "source" | "candidate";
+  diagnosticSummary() {
+    return { ...this.diagnostics.snapshot(), state: readReplicaDiagnosticState(this.driver.db) };
+  }
+  setDiagnosticRound(round: string) {
+    this.diagnostics.setRound(round);
+  }
   readonly #admissions: CodecRowAdmissions;
   readonly #projections: ReplicaProjections;
   readonly #cascades: ReplicaCascades;
@@ -201,6 +212,8 @@ export class ReplicaStore {
     policies: Readonly<Record<string, TablePolicy>>,
     historicalCodecs: ReplicaCodecs
   ) {
+    this.diagnostics = options.diagnostics ?? new ReplicaDiagnostics(configuration);
+    this.#diagnosticRole = options.diagnosticRole ?? "source";
     this.previousProfiles = options.previousProfiles ?? [];
     this.#schemaHistory = options.schemaHistory;
     this.#history = new ReplicaProfileHistory(
@@ -697,7 +710,7 @@ export class ReplicaStore {
       try {
         listener(change);
       } catch (error) {
-        console.error("复制提交订阅失败", error instanceof Error ? error.message : String(error));
+        this.diagnostics.changed("commit", "apply", { role: this.#diagnosticRole }, error);
       }
   }
   private assertMaterialized(
@@ -779,119 +792,116 @@ export class ReplicaStore {
       | { event: ReplicaEvent; before: readonly LogicalRow[]; settled: boolean }
       | undefined;
     const schema = this.driver.db.pragma("schema_version", { simple: true });
-    const result = this.driver.db
-      .transaction(() => {
-        if (this.#verifiedFactsStamp !== this.driver.stamp())
-          throw new Error("写入开始前数据库发生未核验变化，保留数据并重试");
-        if (this.driver.db.pragma("foreign_keys", { simple: true }) !== 1n)
-          throw new Error("复制事务要求启用外键");
-        const state = this.state();
-        const checkpoint = this.#history.checkpoint(state.checkpoint);
-        const canSettle = !this.driver.db
-          .prepare(
-            "SELECT 1 FROM replica_applications WHERE status IN ('waiting','conflict') LIMIT 1"
-          )
-          .get();
-        const sequence = increment(state.next_sequence),
-          clock = increment(state.lamport);
-        this.#depth++;
-        const previousMode = this.driver.mode;
-        this.driver.mode = 0;
-        this.driver.start(this.profile.tables.map(table => table.name));
-        try {
-          const value = body(this.driver.db);
-          if (
-            value &&
-            typeof value === "object" &&
-            typeof Reflect.get(value, "then") === "function"
-          )
-            throw new Error("复制写事务不能等待异步工作");
-          if (this.driver.db.pragma("schema_version", { simple: true }) !== schema)
-            throw new Error("复制事务不能执行结构迁移");
-          validateImplicitReferences(this.driver.db, this.profile);
-          const bytes = this.driver.take();
-          const changes = this.driver.inspect(bytes);
-          this.#chunkedBlobs.validate(changes, true);
-          if (changes.length) {
-            const captured = normalizeCapture(
-              this.driver,
-              this.profile,
-              changes,
-              [],
-              [],
-              {
-                protocol: 1,
-                source: state.source_id,
-                epoch: state.epoch,
-                profile: state.profile_hash,
-                actor: state.actor_id,
-                sequence: String(sequence),
-                clock: String(clock),
-                id: replicaEventId(state.actor_id, String(sequence)),
-              },
-              checkpoint.id,
-              this.codecs,
-              this.rowStorage
-            );
-            if (captured.event.mutations.length) {
-              event = decodeReplicaEvent(
-                encodeReplicaEvent(captured.event),
-                this.profile,
-                this.limits
-              );
-              const rows = appendLocalReplicaEvent(
-                this.profile,
-                captured.observedRows,
-                event,
-                this.codecs
-              );
-              windowEntry = { event, before: captured.observedRows, settled: canSettle };
-              const payload = Buffer.from(encodeReplicaEvent(event));
-              this.driver.db
-                .prepare(
-                  "INSERT INTO replica_events(id,actor,sequence,lamport,payload) VALUES(?,?,?,?,?)"
-                )
-                .run(event.id, event.actor, sequence, clock, payload);
-              this.driver.db.prepare("INSERT INTO replica_outbox VALUES(?)").run(event.id);
-              this.driver.db
-                .prepare("INSERT INTO replica_applications VALUES(?,'applied',?)")
-                .run(event.id, canonicalJson({ event: event.id, status: "applied" }));
-              persistBindings(this.driver.db, captured.bindings, this.profile);
-              this.rowStorage.save(rows);
-              const observed = new Map(
-                captured.observedRows.map(row => [referenceKey(row.ref), row])
-              );
-              this.#publicationQueue?.capture(
-                event,
-                ref => observed.get(referenceKey(ref)) ?? this.rowStorage.current(ref)
-              );
-              this.driver.db
-                .prepare(
-                  "UPDATE replica_state SET next_sequence=?,lamport=?,revision=?,materialized=? WHERE id='main'"
-                )
-                .run(sequence, clock, increment(state.revision), ROW_STORAGE_FORMAT);
-            }
-          }
-          projected = this.#projections.apply(changes, bytes);
-          confirmAdmission = this.#admissions.prepare(
-            codecAdmissionChanges(this.profile, this.driver.inspect(this.driver.take()))
+    const transaction = this.driver.db.transaction(() => {
+      if (this.#verifiedFactsStamp !== this.driver.stamp())
+        throw new Error("写入开始前数据库发生未核验变化，保留数据并重试");
+      if (this.driver.db.pragma("foreign_keys", { simple: true }) !== 1n)
+        throw new Error("复制事务要求启用外键");
+      const state = this.state();
+      const checkpoint = this.#history.checkpoint(state.checkpoint);
+      const canSettle = !this.driver.db
+        .prepare(
+          "SELECT 1 FROM replica_applications WHERE status IN ('waiting','conflict') LIMIT 1"
+        )
+        .get();
+      const sequence = increment(state.next_sequence),
+        clock = increment(state.lamport);
+      this.#depth++;
+      const previousMode = this.driver.mode;
+      this.driver.mode = 0;
+      this.driver.start(this.profile.tables.map(table => table.name));
+      try {
+        const value = body(this.driver.db);
+        if (value && typeof value === "object" && typeof Reflect.get(value, "then") === "function")
+          throw new Error("复制写事务不能等待异步工作");
+        if (this.driver.db.pragma("schema_version", { simple: true }) !== schema)
+          throw new Error("复制事务不能执行结构迁移");
+        validateImplicitReferences(this.driver.db, this.profile);
+        const bytes = this.driver.take();
+        const changes = this.driver.inspect(bytes);
+        this.#chunkedBlobs.validate(changes, true);
+        if (changes.length) {
+          const captured = normalizeCapture(
+            this.driver,
+            this.profile,
+            changes,
+            [],
+            [],
+            {
+              protocol: 1,
+              source: state.source_id,
+              epoch: state.epoch,
+              profile: state.profile_hash,
+              actor: state.actor_id,
+              sequence: String(sequence),
+              clock: String(clock),
+              id: replicaEventId(state.actor_id, String(sequence)),
+            },
+            checkpoint.id,
+            this.codecs,
+            this.rowStorage
           );
-          this.#publicationQueue?.flush();
-          if (projected.length && !event)
+          if (captured.event.mutations.length) {
+            event = decodeReplicaEvent(
+              encodeReplicaEvent(captured.event),
+              this.profile,
+              this.limits
+            );
+            const rows = appendLocalReplicaEvent(
+              this.profile,
+              captured.observedRows,
+              event,
+              this.codecs
+            );
+            windowEntry = { event, before: captured.observedRows, settled: canSettle };
+            const payload = Buffer.from(encodeReplicaEvent(event));
             this.driver.db
-              .prepare("UPDATE replica_state SET revision=? WHERE id='main'")
-              .run(increment(state.revision));
-          writtenStamp = this.driver.stamp();
-          committedChanges = this.driver.take();
-          if (canSettle) verifiedStamp = writtenStamp;
-          return value;
-        } finally {
-          this.driver.stop();
-          this.driver.mode = previousMode;
-          this.#depth--;
+              .prepare(
+                "INSERT INTO replica_events(id,actor,sequence,lamport,payload) VALUES(?,?,?,?,?)"
+              )
+              .run(event.id, event.actor, sequence, clock, payload);
+            this.driver.db.prepare("INSERT INTO replica_outbox VALUES(?)").run(event.id);
+            this.driver.db
+              .prepare("INSERT INTO replica_applications VALUES(?,'applied',?)")
+              .run(event.id, canonicalJson({ event: event.id, status: "applied" }));
+            persistBindings(this.driver.db, captured.bindings, this.profile);
+            this.rowStorage.save(rows);
+            const observed = new Map(
+              captured.observedRows.map(row => [referenceKey(row.ref), row])
+            );
+            this.#publicationQueue?.capture(
+              event,
+              ref => observed.get(referenceKey(ref)) ?? this.rowStorage.current(ref)
+            );
+            this.driver.db
+              .prepare(
+                "UPDATE replica_state SET next_sequence=?,lamport=?,revision=?,materialized=? WHERE id='main'"
+              )
+              .run(sequence, clock, increment(state.revision), ROW_STORAGE_FORMAT);
+          }
         }
-      })
-      .immediate();
+        projected = this.#projections.apply(changes, bytes);
+        confirmAdmission = this.#admissions.prepare(
+          codecAdmissionChanges(this.profile, this.driver.inspect(this.driver.take()))
+        );
+        this.#publicationQueue?.flush();
+        if (projected.length && !event)
+          this.driver.db
+            .prepare("UPDATE replica_state SET revision=? WHERE id='main'")
+            .run(increment(state.revision));
+        writtenStamp = this.driver.stamp();
+        committedChanges = this.driver.take();
+        if (canSettle) verifiedStamp = writtenStamp;
+        return value;
+      } finally {
+        this.driver.stop();
+        this.driver.mode = previousMode;
+        this.#depth--;
+      }
+    });
+    const result = this.diagnostics.run("capture", "transaction", () => transaction.immediate(), {
+      role: this.#diagnosticRole,
+    });
     this.#projections.complete();
     confirmAdmission?.();
     if (verifiedStamp) this.#reconciledStamp = verifiedStamp;
@@ -908,12 +918,15 @@ export class ReplicaStore {
           );
       } catch (error) {
         this.#eventWindow.clear();
-        console.warn(
-          "复制尾段缓存已失效，后续使用完整重算",
-          error instanceof Error ? error.message : String(error)
-        );
+        this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
       }
     }
+    if (event)
+      this.diagnostics.emit("capture", "transaction", {
+        role: this.#diagnosticRole,
+        count: event.mutations.length,
+        eventHash: replicaDiagnosticId(event.id),
+      });
     if (event || projected.length)
       this.notify("local", [
         ...(event?.mutations.map(mutation => mutation.row.table) ?? []),
@@ -1220,6 +1233,7 @@ export class ReplicaStore {
     }
   }
   private prepareOnce(allowWindow: boolean): PreparedReplicaPlan {
+    const started = Date.now();
     if (this.driver.db.inTransaction) throw new Error("复制规划不能在业务事务内执行");
     const before = this.driver.stamp();
     const data = this.driver.db.transaction(() => {
@@ -1435,6 +1449,17 @@ export class ReplicaStore {
         window: nextWindow,
         windowed: Boolean(window),
       });
+      if (plan.outcomes.length)
+        this.diagnostics.changed("plan", "prepared", {
+          ...plan.decisions,
+          durationMs: Date.now() - started,
+          role: this.#diagnosticRole,
+          count: plan.rows.length,
+          mode: this.#replay.mode,
+          applied: plan.outcomes.filter(value => value.status === "applied").length,
+          waiting: plan.outcomes.filter(value => value.status === "waiting").length,
+          conflicts: plan.outcomes.filter(value => value.status === "conflict").length,
+        });
       return token;
     } catch (error) {
       if (window) throw new EventWindowFallback("尾段重建依据不能通过核验", { cause: error });
@@ -1447,10 +1472,7 @@ export class ReplicaStore {
       } catch (error) {
         if (mirror.db.open) mirror.close();
         this.#factMirror = undefined;
-        console.error(
-          "复制规划缓存清理失败，已丢弃缓存，原资料未改动",
-          error instanceof Error ? error.message : String(error)
-        );
+        this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
       }
     }
   }
@@ -1534,7 +1556,9 @@ export class ReplicaStore {
     });
     let result: "applied" | "stale" | "unchanged";
     try {
-      result = transaction.immediate();
+      result = this.diagnostics.run("commit", "installed", () => transaction.immediate(), {
+        role: this.#diagnosticRole,
+      });
     } catch (error) {
       this.#materializedProfile = materializedProfile;
       throw error;
@@ -1555,6 +1579,13 @@ export class ReplicaStore {
       this.#reconciledStamp = verifiedStamp;
       this.#verifiedFactsStamp = verifiedStamp;
     }
+    if (result !== "unchanged")
+      this.diagnostics.emit("commit", result === "stale" ? "stale" : "installed", {
+        role: this.#diagnosticRole,
+        outcome: result,
+        bytes: prepared.changeset.length,
+        count: prepared.plan.rows.length,
+      });
     if (changed)
       this.notify("remote", [
         ...this.driver.inspect(prepared.changeset).map(row => row.table),
@@ -1625,10 +1656,7 @@ export class ReplicaStore {
     } catch (error) {
       mirror.close();
       this.#factMirror = undefined;
-      console.error(
-        "复制事实缓存失效，下轮从已提交数据重建",
-        error instanceof Error ? error.message : String(error)
-      );
+      this.diagnostics.changed("plan", "stale", { role: this.#diagnosticRole }, error);
     }
   }
 }

@@ -6,6 +6,8 @@ import type { LibraryFileScope } from "./contracts/library-storage";
 import type { ReplicaLibraryPairingRequest } from "@tau/database-replication/main/library-pairing";
 import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
 
+export const readReplicaDiagnostics = (scope: LibraryFileScope = { ...currentCommandScope() }) =>
+  withModule("setting", () => libraryStorageCommands.replicaDiagnostics.call(scope));
 export const readReplicaControl = (scope: LibraryFileScope = { ...currentCommandScope() }) =>
   withModule("setting", () => libraryStorageCommands.replicaStatus.call(scope));
 export const setReplicaControl = (

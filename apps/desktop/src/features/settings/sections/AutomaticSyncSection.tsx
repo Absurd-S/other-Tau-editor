@@ -1,6 +1,6 @@
 import type { MainReplicaControlStatus } from "@tau/database-replication/main/registration";
 import { useState } from "react";
-import { Button, Checkbox } from "@tau/ui";
+import { Button, Checkbox, toast } from "@tau/ui";
 import { SettingsGroup } from "../components/SettingsGroup";
 import { useSyncI18n } from "../sync/i18n";
 
@@ -12,6 +12,7 @@ export function AutomaticSyncSection({
   loading,
   onSet,
   onRead,
+  onDiagnostics,
 }: {
   status?: MainReplicaControlStatus;
   error?: unknown;
@@ -20,8 +21,10 @@ export function AutomaticSyncSection({
   loading: boolean;
   onSet: (enabled: boolean, localReadOnlyPlugins?: readonly string[]) => void;
   onRead: () => void;
+  onDiagnostics?: () => Promise<unknown>;
 }) {
   const { t } = useSyncI18n();
+  const [copying, setCopying] = useState(false);
   const registration = status?.registration;
   const pending = !registration ? (status?.pluginStorage?.undeclared ?? []) : [];
   const pendingKey = JSON.stringify(pending.map(item => [item.pluginId, item.total]));
@@ -109,6 +112,33 @@ export function AutomaticSyncSection({
         <Button disabled={busy || loading} onClick={onRead}>
           {t("automatic.refresh")}
         </Button>
+        {onDiagnostics && (
+          <Button
+            disabled={copying || loading || busy}
+            onClick={async () => {
+              setCopying(true);
+              try {
+                const text = Promise.resolve()
+                  .then(() => onDiagnostics())
+                  .then(summary => JSON.stringify(summary, null, 2));
+                if (typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
+                  await navigator.clipboard.write([
+                    new ClipboardItem({
+                      "text/plain": text.then(value => new Blob([value], { type: "text/plain" })),
+                    }),
+                  ]);
+                } else await navigator.clipboard.writeText(await text);
+                toast.success(t("automatic.diagnosticsCopied"));
+              } catch {
+                toast.error(t("automatic.diagnosticsFailed"));
+              } finally {
+                setCopying(false);
+              }
+            }}
+          >
+            {t("automatic.diagnostics")}
+          </Button>
+        )}
       </div>
     </SettingsGroup>
   );

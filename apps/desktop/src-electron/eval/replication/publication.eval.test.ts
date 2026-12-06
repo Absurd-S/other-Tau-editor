@@ -1,3 +1,4 @@
+import { encodeStoredKey } from "@tau/database-replication/stored-values";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   decodeReplicaEvent,
@@ -58,7 +59,7 @@ function noteScope(store: ReplicaStore, id: number) {
     .prepare(
       "SELECT global_key,birth FROM replica_identity WHERE table_name='notes' AND local_key=?"
     )
-    .get(canonicalJson([sqlValue(BigInt(id))])) as
+    .get(encodeStoredKey([sqlValue(BigInt(id))])) as
     | { global_key: string; birth: string }
     | undefined;
   if (!row) throw new Error("测试正文身份缺失");

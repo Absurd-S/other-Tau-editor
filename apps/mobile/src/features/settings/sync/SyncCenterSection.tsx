@@ -489,6 +489,7 @@ export function SyncCenterSection(props: SyncCenterProps) {
         automatic.set(enabled, provider?.id, localReadOnlyPlugins)
       }
       onRead={automatic.read}
+      onDiagnostics={automatic.diagnostics}
     />
   );
 

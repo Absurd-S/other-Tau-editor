@@ -198,5 +198,8 @@
   "placeholder.notDownloaded": "Not downloaded to this device yet",
   "automatic.pluginPreparation": "These plugins have older data that is not ready for automatic sync. Update or enable them on the Plugins page, then refresh.",
   "automatic.pluginLegacyCount": "{{pluginId}}: {{count}} older items",
-  "automatic.pluginLocalOnly": "Keep these items read-only on this device until the plugin migrates them"
+  "automatic.pluginLocalOnly": "Keep these items read-only on this device until the plugin migrates them",
+  "automatic.diagnostics": "Copy diagnostics",
+  "automatic.diagnosticsCopied": "Diagnostics copied",
+  "automatic.diagnosticsFailed": "Could not copy diagnostics. Try again."
 }

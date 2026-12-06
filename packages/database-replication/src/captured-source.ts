@@ -1,3 +1,4 @@
+import { ReplicaDiagnostics } from "./diagnostics";
 import { Buffer } from "./bytes";
 import { createHash } from "./crypto";
 import {
@@ -250,6 +251,7 @@ interface CapturedObservation {
 
 /** 当前业务可领先元数据；缓存只保留已证明的隔离观察，不是另一份权威库。 */
 export class CapturedSourcePlanner {
+  readonly #trace: ReplicaDiagnostics;
   #observation: CapturedObservation | undefined;
   #queue: Promise<unknown> = Promise.resolve();
   #closing = false;
@@ -265,8 +267,20 @@ export class CapturedSourcePlanner {
     private readonly access: CapturedSourceAccess,
     options: CapturedSourceOptions
   ) {
+    this.#trace =
+      options.storeOptions?.diagnostics ??
+      new ReplicaDiagnostics({
+        source: options.configuration.sourceId,
+        epoch: options.configuration.epoch,
+        actor: options.configuration.actor,
+      });
     this.options = {
       ...options,
+      storeOptions: {
+        ...options.storeOptions,
+        diagnostics: this.#trace,
+        diagnosticRole: "candidate",
+      },
       configuration: structuredClone(options.configuration),
       policies: structuredClone(options.policies),
     };
@@ -343,10 +357,7 @@ export class CapturedSourcePlanner {
         return true;
       } catch (error) {
         this.discard();
-        console.warn(
-          "已提交增量的来源观察失效，下轮重新核验主库",
-          error instanceof Error ? error.message : String(error)
-        );
+        this.#trace.changed("capture", "stale", { role: "candidate" }, error);
         return false;
       }
     });
@@ -354,6 +365,8 @@ export class CapturedSourcePlanner {
     return task;
   }
   private async run(): Promise<CapturedSourceResult> {
+    const started = Date.now();
+    let committing = false;
     try {
       this.check();
       const current = await this.access.observe();
@@ -425,12 +438,20 @@ export class CapturedSourcePlanner {
       const checkpoint = store.checkpoint(),
         frames = store.frames(),
         eventCount = Number(driver.db.prepare("SELECT count(*) FROM replica_events").pluck().get());
+      committing = true;
       const committed = await this.access.commit({ expected: observed.stamp, bytes, receipts });
       this.check();
       if (committed === null) {
+        this.#trace.emit("capture", "stale", { count: receipts.length });
         this.discard();
         return { status: "stale", converted: 0 };
       }
+      this.#trace.emit("capture", "converted", {
+        count: receipts.length,
+        bytes: bytes.length,
+        role: "source",
+        durationMs: Date.now() - started,
+      });
       observed.batches.splice(0, receipts.length);
       observed.stamp = committed;
       const pending = observed.batches.length > 0;
@@ -464,6 +485,12 @@ export class CapturedSourcePlanner {
         continuation,
       };
     } catch (error) {
+      this.#trace.changed(
+        "capture",
+        committing ? "unconfirmed" : "rollback",
+        { role: committing ? "source" : "candidate" },
+        error
+      );
       this.discard();
       throw error;
     }

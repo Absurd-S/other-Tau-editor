@@ -27,7 +27,11 @@ import { LargeFileConfirmDialog, type LargeFileDecision } from "./LargeFileConfi
 import { useResourceSyncModel, type FileFilter } from "./useResourceSyncModel";
 import { PairLibrarySection } from "./PairLibrarySection";
 import { AutomaticSyncSection } from "./AutomaticSyncSection";
-import { readReplicaControl, setReplicaControl } from "@/commands/library-storage";
+import {
+  readReplicaControl,
+  setReplicaControl,
+  readReplicaDiagnostics,
+} from "@/commands/library-storage";
 import {
   getWindowDatabaseConnection,
   subscribeDatabaseConnections,
@@ -502,6 +506,7 @@ export function SyncSection() {
             ready={isReady && !isAnySyncing && !resourceSync.isSyncing}
             error={(currentControl && control.error) || automatic.error || undefined}
             onRead={() => void automatic.refetch()}
+            onDiagnostics={activeControl ? () => readReplicaDiagnostics(controlScope) : undefined}
             onSet={setAutomatic}
           />
           <PairLibrarySection key={database.active} providerId={selectedId ?? ""} ready={isReady} />

@@ -1,0 +1,163 @@
+import { afterEach, expect, it } from "vitest";
+import { canonicalJson } from "@tau/db-schema/replication";
+import {
+  ReplicaDiagnostics,
+  readReplicaDiagnosticState,
+  replicaDiagnosticError,
+  type ReplicaDiagnosticEvent,
+} from "@tau/database-replication/diagnostics";
+import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import type { ReplicaStore } from "@tau/database-replication/store";
+import {
+  LoopbackReplicaProvider,
+  startLocalReplicaRelay,
+} from "../../main/modules/database-replication/local-relay";
+import { peer, namespace, exchange } from "./fixture";
+
+const stores: ReplicaStore[] = [];
+afterEach(() => stores.splice(0).forEach(store => store.close()));
+
+it("诊断只允许公开计数和摘要，未知错误与工作线程伪造字段不能泄露隐私或改变事务", async () => {
+  const events: ReplicaDiagnosticEvent[] = [];
+  const trace = new ReplicaDiagnostics(
+    { ...namespace, actor: "private actor" },
+    event => events.push(event),
+    () => 123
+  );
+  const store = await peer(undefined, ":memory:", "private actor", {
+    storeOptions: { diagnostics: trace },
+  });
+  stores.push(store);
+  const secret = "private正文聊天标题/Users/private/token=credential";
+  store.write(db => db.prepare("INSERT INTO folders VALUES(1,?)").run(secret));
+  const before = canonicalJson(store.logicalRows());
+  trace.emit(
+    "resource",
+    "apply",
+    {
+      count: 1,
+      eventHash: secret,
+      cursorHash: secret,
+      revision: secret,
+      ...({ path: secret, body: secret } as object),
+    },
+    new Error(secret)
+  );
+  trace.forward({
+    version: 1,
+    library: trace.library,
+    actor: trace.actor,
+    syncRound: "round-1",
+    phase: "transport",
+    action: "download",
+    count: 2,
+    ...({ credential: secret } as object),
+    errorCode: secret,
+    time: 0,
+  });
+  trace.emit("commit", "rollback", {}, new Error("REPLICA_HTTP_503: " + secret));
+  const text = JSON.stringify(trace.snapshot());
+  expect(text).not.toContain(secret);
+  expect(text).not.toContain("private actor");
+  expect(text).not.toContain(namespace.source);
+  expect(events.at(-1)?.errorCode).toBe("REPLICA_HTTP_503");
+  expect(replicaDiagnosticError(new Error("REPLICA_PRIVATE_CREDENTIAL: " + secret))).toBe(
+    "REPLICA_FAILURE"
+  );
+  const throwing = new ReplicaDiagnostics({ ...namespace, actor: "private actor" }, () => {
+    throw new Error(secret);
+  });
+  throwing.emit("commit", "installed", { count: 1 });
+  expect(canonicalJson(store.logicalRows())).toBe(before);
+});
+
+it("只读摘要保持当前水位、未确认原包和冲突原件，失败事务不记作已提交", async () => {
+  const events: ReplicaDiagnosticEvent[] = [];
+  const trace = new ReplicaDiagnostics({ ...namespace, actor: "left" }, event =>
+    events.push(event)
+  );
+  const store = await peer(undefined, ":memory:", "left", { storeOptions: { diagnostics: trace } });
+  stores.push(store);
+  store.write(db => db.exec("INSERT INTO folders VALUES(1,'private-folder')"));
+  const db = store.driver.db;
+  db.exec(
+    "CREATE TEMP TRIGGER reject_insert BEFORE INSERT ON folders BEGIN SELECT RAISE(ABORT,'private failure');END"
+  );
+  expect(() => store.write(db => db.exec("INSERT INTO folders VALUES(2,'private-new')"))).toThrow();
+  const stateBefore = db.prepare("SELECT * FROM replica_state").all();
+  const framesBefore = store.frames().map(frame => Buffer.from(frame).toString("hex"));
+  const summary = store.diagnosticSummary();
+  expect(summary.state.queues.replica_outbox).toBe("1");
+  expect(summary.state.sequence).toBe("1");
+  expect(summary.state.watermarks).toEqual([{ actor: trace.actor, sequence: "1" }]);
+  expect(JSON.stringify(summary)).not.toContain("private-");
+  expect(
+    events.filter(
+      event => event.phase === "capture" && event.action === "transaction" && event.count
+    )
+  ).toHaveLength(1);
+  expect(events.find(event => event.action === "rollback")?.errorCode).toBe(
+    "SQLITE_CONSTRAINT_TRIGGER"
+  );
+  expect(db.prepare("SELECT * FROM replica_state").all()).toEqual(stateBefore);
+  expect(store.frames().map(frame => Buffer.from(frame).toString("hex"))).toEqual(framesBefore);
+  db.exec("PRAGMA query_only=ON");
+  expect(readReplicaDiagnosticState(db)).toEqual(summary.state);
+});
+
+it("真实收发关联同一轮次，空闲轮询不刷日志，故障重试后恢复且摘要有界", async () => {
+  const events: ReplicaDiagnosticEvent[] = [];
+  const source = await peer();
+  stores.push(source);
+  const target = await peer(source.checkpoint());
+  stores.push(target);
+  const trace = new ReplicaDiagnostics(target.configuration, event => events.push(event));
+  const relay = await startLocalReplicaRelay({ database: ":memory:" });
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  let offline = false;
+  const sync = new AutomaticReplicaSync(
+    target,
+    {
+      get: name =>
+        offline ? Promise.reject(new Error("REPLICA_HTTP_503: private-url")) : provider.get(name),
+      list: provider.list.bind(provider),
+      putImmutable: provider.putImmutable.bind(provider),
+      changes: provider.changes.bind(provider),
+    },
+    1,
+    60000,
+    undefined,
+    undefined,
+    trace
+  );
+  try {
+    await sync.start();
+    const idle = events.length;
+    await sync.flush();
+    await sync.flush();
+    expect(events).toHaveLength(idle);
+    target.write(db => db.exec("INSERT INTO folders VALUES(1,'private-change')"));
+    await sync.flush();
+    const upload = events.find(event => event.action === "upload");
+    expect(upload?.bytes).toBeGreaterThan(0);
+    expect(upload?.syncRound).not.toBe("local");
+    offline = true;
+    await expect(sync.flush()).rejects.toThrow("REPLICA_HTTP_503");
+    const error = events.find(event => event.errorCode === "REPLICA_HTTP_503");
+    expect(error?.phase).toBe("transport");
+    const failed = events.length;
+    await expect(sync.flush()).rejects.toThrow();
+    expect(events).toHaveLength(failed);
+    offline = false;
+    await sync.flush();
+    expect(events.at(-1)?.outcome).toBe("idle");
+    await exchange(target, source);
+    expect(source.logicalRows()).toEqual(target.logicalRows());
+    for (let index = 0; index < 200; index++) trace.emit("capture", "converted", { count: index });
+    expect(trace.snapshot().recent.length).toBeLessThanOrEqual(128);
+    expect(JSON.stringify(trace.snapshot())).not.toContain("private-");
+  } finally {
+    await sync.stop();
+    await relay.close();
+  }
+});

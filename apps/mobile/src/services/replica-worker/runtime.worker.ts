@@ -1,3 +1,4 @@
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
 import { mobileReplicaCodecs } from "../replica-codecs";
 import { mobileContentReplicaProjection } from "../replica-content-projection";
@@ -27,6 +28,7 @@ import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { upgradeMobileReplica } from "./upgrade";
 import type { ReplicaStoreOptions } from "@tau/database-replication/store";
 
+let diagnostics: ReplicaDiagnostics | undefined;
 let endpoint: Awaited<ReturnType<typeof createMobileReplicaEndpoint>> | undefined;
 let queue: Promise<unknown> = Promise.resolve();
 let nativeId = 0,
@@ -62,6 +64,14 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
     if (typeof document !== "undefined")
       throw new Error("REPLICA_WORKER_REQUIRED: 规划只能运行于工作线程");
     const { scope, options } = request.input;
+    diagnostics = new ReplicaDiagnostics(
+      {
+        source: scope.configuration.sourceId,
+        epoch: scope.configuration.epoch,
+        actor: scope.configuration.actor,
+      },
+      event => post({ type: "diagnostic", event })
+    );
     const profileAnchor = options.profileAnchor;
     const resolveHistory: ReplicaStoreOptions["resolvePreviousProfiles"] = profileAnchor
       ? async (database, profile, checkpoint) =>
@@ -101,6 +111,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       maxBytes: options.maxBytes,
       codecs: mobileReplicaCodecs,
       storeOptions: {
+        diagnostics,
         eventWindow: options.eventWindow,
         schemaHistory,
         ...(resolveHistory
@@ -200,6 +211,9 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
   if (!endpoint) throw new Error("REPLICA_CLOSED: 工作线程尚未打开资料库");
   const value = endpoint.endpoint;
   switch (request.method) {
+    case "diagnosticRound":
+      diagnostics?.setRound(request.input);
+      return;
     case "receive":
       return value.receive(request.input);
     case "retryIncompatibleInputs":

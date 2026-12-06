@@ -122,7 +122,13 @@ export interface EventOutcome {
   readonly dependencies?: readonly string[];
   readonly conflictId?: string;
 }
+export interface MergeDecisions {
+  codec: number;
+  lww: number;
+  deleteWins: number;
+}
 export interface MergePlan {
+  readonly decisions?: Readonly<MergeDecisions>;
   readonly rows: readonly LogicalRow[];
   readonly outcomes: readonly EventOutcome[];
 }

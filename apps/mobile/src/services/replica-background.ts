@@ -1,3 +1,4 @@
+import type { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import type { RendererSyncRegistry } from "@tau/plugins/provider-host";
 import type { ReplicationStatus } from "@tau/database-replication/transport";
 import {
@@ -102,6 +103,7 @@ interface BackgroundOwner {
   readonly version: number;
   context?: ContentWriteContext;
   lease?: ReplicaBackgroundLease;
+  diagnostics?: ReplicaDiagnostics;
   status: ReplicationStatus;
 }
 let owner: BackgroundOwner | undefined;
@@ -111,6 +113,10 @@ function ownsContext(current: BackgroundOwner, context: ContentWriteContext) {
     current.version === context.version &&
     (!current.context || current.context.generation === context.generation)
   );
+}
+export function mobileReplicaBackgroundDiagnostics(context: ContentWriteContext) {
+  assertContentWriteContext(context);
+  return owner && ownsContext(owner, context) ? owner.diagnostics?.snapshot() : undefined;
 }
 export function mobileReplicaBackgroundStatus(context: ContentWriteContext): ReplicationStatus {
   assertContentWriteContext(context);
@@ -180,6 +186,7 @@ export function startMobileReplicaBackground(
         if (owner === currentOwner && !lease.closed) currentOwner.status = status;
       });
       currentOwner.status = host.status;
+      currentOwner.diagnostics = host.diagnostics;
       const stop = bindMobileReplicaLifecycle(host);
       return async () => {
         try {

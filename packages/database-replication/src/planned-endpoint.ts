@@ -1,3 +1,4 @@
+import { ReplicaDiagnostics } from "./diagnostics";
 import { Buffer } from "./bytes";
 import type Database from "better-sqlite3";
 import {
@@ -63,6 +64,10 @@ interface NativePlanningCache {
 
 /** 模拟 WebView 与原生存储的隔离：规划在副本进行，原生只持有短 CAS 写事务。 */
 export class PlannedReplicaEndpoint {
+  readonly #trace: ReplicaDiagnostics;
+  setDiagnosticRound(round: string) {
+    this.#trace.setRound(round);
+  }
   #queue: Promise<unknown> = Promise.resolve();
   #listeners = new Set<(change: ReplicaCommitted) => void>();
   profile!: ReplicationProfile;
@@ -79,7 +84,9 @@ export class PlannedReplicaEndpoint {
     readonly policies: Readonly<Record<string, TablePolicy>>,
     readonly codecs: ReplicaCodecs = {},
     readonly storeOptions: ReplicaStoreOptions = {}
-  ) {}
+  ) {
+    this.#trace = storeOptions.diagnostics ?? new ReplicaDiagnostics(configuration);
+  }
   async initialize(checkpoint?: ReplicaCheckpoint): Promise<void> {
     await this.mutate(async store => {
       this.profile = store.profile;
@@ -164,10 +171,7 @@ export class PlannedReplicaEndpoint {
       return true;
     } catch (error) {
       this.discardCache();
-      console.warn(
-        "已确认来源增量的接收观察失效，下轮重新核验主库",
-        error instanceof Error ? error.message : String(error)
-      );
+      this.#trace.changed("plan", "stale", { role: "candidate" }, error);
       return false;
     }
   };
@@ -178,6 +182,7 @@ export class PlannedReplicaEndpoint {
   ): Promise<T> {
     return this.exclusive(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
+        const started = Date.now();
         await this.access.prepare?.(this.advanceCaptured);
         this.access.check();
         const current = await this.access.request({ command: "stamp" });
@@ -192,6 +197,8 @@ export class PlannedReplicaEndpoint {
         let driver: ReplicaDriver | undefined = this.#cache?.driver;
         let stopNotices: (() => void) | undefined;
         let effects: PlannedReplicaEffects | undefined;
+        let attempted = false,
+          acknowledged = false;
         try {
           let originalSequences: Record<string, string>;
           if (!this.#cache) {
@@ -233,7 +240,7 @@ export class PlannedReplicaEndpoint {
               checkpoint,
               undefined,
               this.codecs,
-              this.storeOptions
+              { ...this.storeOptions, diagnostics: this.#trace, diagnosticRole: "candidate" }
             );
             this.#cache = { driver, store, token };
           } else {
@@ -258,6 +265,7 @@ export class PlannedReplicaEndpoint {
             effects?.publish();
             return result;
           }
+          attempted = true;
           const committed = await this.access.request({
             command: "commit",
             expected: token,
@@ -269,11 +277,18 @@ export class PlannedReplicaEndpoint {
           if (!committed || typeof committed !== "object") throw new Error("手机提交回执无效");
           if (Reflect.get(committed, "applied") !== true) {
             this.#staleCommits++;
+            this.#trace.emit("commit", "stale", { bytes: delta.length, role: "source" });
             this.discardCache();
             continue;
           }
           const committedToken = Reflect.get(committed, "token");
           if (typeof committedToken !== "string") throw new Error("手机提交缺少事务内核验水位");
+          acknowledged = true;
+          this.#trace.emit("commit", "installed", {
+            bytes: delta.length,
+            role: "source",
+            durationMs: Date.now() - started,
+          });
           this.#cache.token = committedToken;
           this.#deltaBytes += delta.length;
           await this.access.committed?.({
@@ -288,13 +303,16 @@ export class PlannedReplicaEndpoint {
               try {
                 listener(change);
               } catch (error) {
-                console.error(
-                  "手机提交订阅失败",
-                  error instanceof Error ? error.message : String(error)
-                );
+                this.#trace.changed("commit", "apply", { role: "source" }, error);
               }
           return result;
         } catch (error) {
+          this.#trace.changed(
+            "commit",
+            attempted ? (acknowledged ? "apply" : "unconfirmed") : "rollback",
+            { role: attempted ? "source" : "candidate" },
+            error
+          );
           if (this.#cache) this.discardCache();
           else if (driver?.db.open) driver.close();
           throw error;

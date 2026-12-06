@@ -1,3 +1,4 @@
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { invoke } from "@tauri-apps/api/core";
 import { Buffer } from "@tau/database-replication/bytes";
 import {
@@ -62,7 +63,12 @@ export class MobileReplicaResources {
     private readonly endpoint: ResourceEndpoint,
     private readonly provider: ReplicaObjectProvider,
     private readonly check: () => void,
-    private readonly transport: ReplicaInvoke = invoke
+    private readonly transport: ReplicaInvoke = invoke,
+    private readonly diagnostics = new ReplicaDiagnostics({
+      source: scope.configuration.sourceId,
+      epoch: scope.configuration.epoch,
+      actor: scope.configuration.actor,
+    })
   ) {
     this.scope = structuredClone(scope);
     this.root = `${libraryObjectRoot(scope.configuration.sourceId, scope.configuration.epoch)}resources/chunks/`;
@@ -135,19 +141,32 @@ export class MobileReplicaResources {
           )
             throw new Error("RESOURCE_INVALID: 资源分片内容校验失败，清单保留供重试");
           this.check();
-          if (!existing) await this.provider.putImmutable(`${this.root}${part.sha256}.bin`, bytes);
+          if (!existing) {
+            await this.provider.putImmutable(`${this.root}${part.sha256}.bin`, bytes);
+            this.diagnostics.emit("resource", "upload", {
+              bytes: bytes.length,
+              eventHash: part.sha256,
+            });
+          }
           this.check();
           this.rememberPublished(part.sha256);
         }
       } else {
         bytes = await this.provider.get(`${this.root}${part.sha256}.bin`);
         this.check();
-        if (!bytes) return false;
+        if (!bytes) {
+          this.diagnostics.changed("resource", "download", { eventHash: part.sha256, pending: 1 });
+          return false;
+        }
         if (bytes.length !== part.size || (await chunkHash(bytes)) !== part.sha256)
           throw new Error("RESOURCE_INVALID: 远端分片校验失败，原清单保留");
         this.check();
         const installed = await this.request<unknown>("installChunk", id, index, bytes);
         if (installed !== true) throw new Error("RESOURCE_INVALID: 原生分片未确认安装");
+        this.diagnostics.emit("resource", "download", {
+          bytes: bytes.length,
+          eventHash: part.sha256,
+        });
         this.rememberPublished(part.sha256);
       }
     }
@@ -155,6 +174,12 @@ export class MobileReplicaResources {
       typeof ready === "string" ? ready : await this.request<unknown>("resolve", id);
     if (assembled !== null && typeof assembled !== "string")
       throw new Error("RESOURCE_INVALID: 原生文件装配回执无效");
+    if (typeof ready !== "string" && typeof assembled === "string")
+      this.diagnostics.emit("resource", "apply", {
+        eventHash: id,
+        count: manifest.chunks.length,
+        bytes: manifest.chunks.reduce((total, part) => total + part.size, 0),
+      });
     return typeof assembled === "string";
   }
   async sync(limit = 4): Promise<ResourceProgress> {
@@ -206,6 +231,7 @@ export class MobileReplicaResources {
         else this.completed.delete(id);
         this.failures.delete(id);
       } catch (error) {
+        this.diagnostics.changed("resource", "apply", { eventHash: id }, error);
         this.check();
         this.completed.delete(id);
         this.failures.set(id, error instanceof Error ? error.message : String(error));

@@ -526,6 +526,19 @@ fn native_capture_ports() {
                 let (stamp, image) = super::super::replica_commit::snapshot(&db)?;
                 Ok(json!({"stamp":stamp,"image":STANDARD.encode(image)}))
             }
+            "diagnosticQuery" => {
+                let request: super::super::replica_exchange::DiagnosticRequest =
+                    serde_json::from_value(input["payload"].clone())
+                        .map_err(|error| error.to_string())?;
+                if request.database != "library" {
+                    return Err("DATABASE_REPLACED".into());
+                }
+                super::super::replica_exchange::diagnostic_query(
+                    &db,
+                    &request.generation,
+                    &request.sql,
+                )
+            }
             "endpoint" => {
                 let request =
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;

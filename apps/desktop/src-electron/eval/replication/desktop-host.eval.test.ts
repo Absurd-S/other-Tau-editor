@@ -1,3 +1,4 @@
+import { encodeStoredKey } from "@tau/database-replication/stored-values";
 // @vitest-environment node
 import Database from "better-sqlite3";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
@@ -449,8 +450,8 @@ it("离线连接失败仍可在原库编辑并持久重开，重新连接后只�
       )
       .pluck()
       .all(
-        JSON.stringify([{ kind: "text", value: "original-a" }]),
-        JSON.stringify([{ kind: "text", value: "original-b" }])
+        encodeStoredKey([{ kind: "text", value: "original-a" }]),
+        encodeStoredKey([{ kind: "text", value: "original-b" }])
       ) as string[]
   );
   expect(protectedKeys.size).toBe(2);

@@ -1,3 +1,4 @@
+import { ReplicaDiagnostics, type ReplicaDiagnosticPhase } from "./diagnostics";
 import { Buffer, decodeUtf8 } from "./bytes";
 import { canonicalJson, readObject } from "@tau/db-schema/replication";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
@@ -45,6 +46,7 @@ export interface ReplicaEndpoint {
   reconcile(): void | Promise<void>;
   refreshProjections?(): void | Promise<void>;
   backlog(): ReplicaBacklog | Promise<ReplicaBacklog>;
+  setDiagnosticRound?(round: string): void | Promise<void>;
   onCommitted(listener: (change: ReplicaCommitted) => void): () => void;
 }
 export interface ReplicaDataScope {
@@ -76,6 +78,9 @@ export class AutomaticReplicaSync {
   readonly libraryRoot: string;
   readonly dataRoot: string;
   readonly dataScope: ReplicaDataScope;
+  #round = 0;
+  #activePhase: ReplicaDiagnosticPhase = "lifecycle";
+  readonly #session = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   #status: ReplicationStatus = { phase: "stopped" };
   #running = false;
   #projectionDay: string | undefined;
@@ -101,7 +106,8 @@ export class AutomaticReplicaSync {
     private readonly syncResources?: (
       check: () => void
     ) => Promise<NonNullable<ReplicationStatus["resources"]>>,
-    dataScope?: ReplicaDataScope
+    dataScope?: ReplicaDataScope,
+    readonly diagnostics: ReplicaDiagnostics = new ReplicaDiagnostics(endpoint.configuration)
   ) {
     if (!Number.isSafeInteger(schemaRevision) || schemaRevision < 1)
       throw new Error("复制 schema 代次无效");
@@ -127,11 +133,23 @@ export class AutomaticReplicaSync {
   }
   private statusChanged(status: ReplicationStatus): void {
     this.#status = status;
+    if (status.phase !== "syncing")
+      this.diagnostics.changed(
+        "lifecycle",
+        "state",
+        {
+          outcome: status.phase,
+          waiting: status.backlog?.waiting ? 1 : 0,
+          conflicts: status.backlog?.conflict ? 1 : 0,
+          pending: status.resources?.pending ?? 0,
+        },
+        status.error === undefined ? undefined : new Error(status.error)
+      );
     for (const listener of this.#listeners)
       try {
         listener(status);
       } catch (error) {
-        console.error("同步状态订阅失败", error instanceof Error ? error.message : String(error));
+        this.diagnostics.changed("lifecycle", "summary", {}, error);
       }
   }
   private rememberPublished(name: string): void {
@@ -155,6 +173,7 @@ export class AutomaticReplicaSync {
   async start(): Promise<void> {
     if (this.#running) return this.flush();
     this.#running = true;
+    this.diagnostics.emit("lifecycle", "start");
     this.#stopLocal = this.endpoint.onCommitted(change => {
       if (change.origin === "local") this.schedule();
     });
@@ -199,9 +218,13 @@ export class AutomaticReplicaSync {
         this.#dirty = false;
         this.statusChanged({ phase: "syncing" });
         try {
+          const round = `${this.#session}-${++this.#round}`;
+          this.diagnostics.setRound(round);
+          await this.endpoint.setDiagnosticRound?.(round);
           await this.once();
         } catch (error) {
           if (error instanceof ReplicaProviderSessionChanged) {
+            this.diagnostics.emit("transport", "session-reset");
             this.resetTransfers();
             if (!rebound) {
               rebound = true;
@@ -209,6 +232,7 @@ export class AutomaticReplicaSync {
               continue;
             }
           }
+          this.diagnostics.changed(this.#activePhase, "unconfirmed", {}, error);
           throw error;
         }
       }
@@ -245,8 +269,15 @@ export class AutomaticReplicaSync {
       await this.endpoint.refreshProjections?.();
       this.#projectionDay = day;
     }
+    this.#activePhase = "capture";
     const preparation = await this.endpoint.flushPublications?.();
     this.#waitingForPreparation = Boolean(preparation?.pending);
+    if (preparation)
+      this.diagnostics.changed("capture", "publication", {
+        pending: preparation.pending ? 1 : 0,
+        failed: preparation.failed.length,
+      });
+    this.#activePhase = "transport";
     const descriptors = await this.names(`${this.libraryRoot}schema/`);
     for (const name of descriptors) {
       if (!name.startsWith(`${this.libraryRoot}schema/`))
@@ -332,7 +363,12 @@ export class AutomaticReplicaSync {
     const recovered = await this.endpoint.retryIncompatibleInputs?.();
     if (!this.#checkpointUploaded) {
       if (!checkpoint) throw new Error("检查点发布依据缺失");
+      const started = Date.now();
       await publishReplicaCheckpoint(this.provider, this.dataRoot, checkpoint);
+      this.diagnostics.emit("transport", "checkpoint", {
+        count: checkpoint.rowCount,
+        durationMs: Date.now() - started,
+      });
       this.#checkpointUploaded = true;
     }
     const eventsRoot = `${this.dataRoot}events/`;
@@ -355,8 +391,13 @@ export class AutomaticReplicaSync {
         const results = await Promise.allSettled(
           frames.slice(offset, offset + 4).map(async ({ name, frame }) => {
             if (!this.#published.has(name)) {
-              if (!(await replicaObjectExists(this.provider, name)))
+              if (!(await replicaObjectExists(this.provider, name))) {
                 await this.provider.putImmutable(name, frame);
+                this.diagnostics.emit("transport", "upload", {
+                  bytes: frame.byteLength,
+                  eventHash: bytesHash(frame),
+                });
+              }
               this.rememberPublished(name);
             }
           })
@@ -376,6 +417,7 @@ export class AutomaticReplicaSync {
         } catch (error) {
           if (!(error instanceof ReplicaProviderCursorExpired) || !this.#providerCursor)
             throw error;
+          this.diagnostics.emit("transport", "cursor-reset");
           this.resetTransfers();
           this.#dirty = true;
           cursors.clear();
@@ -389,12 +431,20 @@ export class AutomaticReplicaSync {
         more = changes.hasMore;
       }
     } else await this.receiveNames(eventsRoot, await this.names(eventsRoot));
+    this.#activePhase = "plan";
     await this.endpoint.reconcile();
     if (this.#running && this.syncResources) {
+      this.#activePhase = "resource";
       this.#resources = await this.syncResources(() => {
         if (!this.#running) throw new DOMException("资料库资源同步已停止", "AbortError");
       });
     }
+    if (this.#resources)
+      this.diagnostics.changed("resource", "apply", {
+        count: this.#resources.examined,
+        pending: this.#resources.pending,
+        failed: this.#resources.failed.length,
+      });
     this.#backlog = await this.endpoint.backlog();
     if (this.#backlog.incompatible && !this.#backlog.invalid && recovered) {
       this.#dirty = true;
@@ -434,13 +484,36 @@ export class AutomaticReplicaSync {
         batch.map(async ({ name, hash }) => {
           const frame = await this.provider.get(name);
           if (!frame) throw new Error("已列出的同步对象不可读取");
-          if (bytesHash(frame) !== hash) throw new Error("同步对象校验失败");
+          if (bytesHash(frame) !== hash) {
+            this.diagnostics.emit(
+              "transport",
+              "download",
+              { bytes: frame.byteLength, eventHash: hash },
+              new Error("REPLICA_OBJECT_HASH_MISMATCH")
+            );
+            throw new Error("REPLICA_OBJECT_HASH_MISMATCH: 同步对象校验失败");
+          }
           return frame;
         })
       );
       for (const [index, result] of results.entries()) {
         if (result.status === "rejected") throw result.reason;
-        await this.endpoint.receive(result.value);
+        this.#activePhase = "commit";
+        const outcome = await this.endpoint.receive(result.value);
+        this.#activePhase = "transport";
+        this.diagnostics.emit("transport", "download", {
+          bytes: result.value.byteLength,
+          eventHash: bytesHash(result.value),
+        });
+        if (outcome !== "known")
+          this.diagnostics.changed(
+            "commit",
+            "apply",
+            {},
+            new Error(
+              outcome === "invalid" ? "REPLICA_INPUT_INVALID" : "REPLICA_INPUT_INCOMPATIBLE"
+            )
+          );
         const name = batch[index]?.name;
         if (!name) throw new Error("同步接收分页丢失对象身份");
         this.rememberPublished(name);

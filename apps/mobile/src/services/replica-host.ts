@@ -1,3 +1,4 @@
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import {
   AutomaticReplicaSync,
   type ReplicaObjectProvider,
@@ -32,6 +33,7 @@ interface Session {
 
 /** 暂停释放隔离规划与网络会话，恢复只从原生耐久队列继续。 */
 export class MobileReplicaHost {
+  readonly diagnostics: ReplicaDiagnostics;
   private queue: Promise<unknown> = Promise.resolve();
   private session: Session | undefined;
   private controller: AbortController | undefined;
@@ -46,6 +48,11 @@ export class MobileReplicaHost {
     private readonly check: () => void,
     private readonly transport?: ReplicaInvoke
   ) {
+    this.diagnostics = new ReplicaDiagnostics({
+      source: registration.scope.configuration.sourceId,
+      epoch: registration.scope.configuration.epoch,
+      actor: registration.scope.configuration.actor,
+    });
     this.registration = {
       ...registration,
       scope: structuredClone(registration.scope),
@@ -73,7 +80,7 @@ export class MobileReplicaHost {
       try {
         listener(status);
       } catch (error) {
-        console.error("移动同步状态订阅失败", error);
+        this.diagnostics.changed("lifecycle", "summary", {}, error);
       }
   }
   private exclusive<T>(body: () => Promise<T>): Promise<T> {
@@ -95,6 +102,7 @@ export class MobileReplicaHost {
           return;
         }
       } catch (error) {
+        this.diagnostics.changed("lifecycle", "open", {}, error);
         await this.releaseSession();
         if (this.wanted && generation === this.generation)
           this.publish({
@@ -136,7 +144,8 @@ export class MobileReplicaHost {
           check,
           this.transport,
           controller.signal,
-          provider
+          provider,
+          this.diagnostics
         );
         check();
         await this.registration.ready?.();
@@ -150,7 +159,8 @@ export class MobileReplicaHost {
               worker.endpoint,
               provider,
               check,
-              this.transport
+              this.transport,
+              this.diagnostics
             )
           : undefined;
         const sessions = worker.endpoint.profile.tables.some(
@@ -170,7 +180,8 @@ export class MobileReplicaHost {
               await sessions?.receive();
               return progress;
             }),
-          this.registration.dataScope
+          this.registration.dataScope,
+          this.diagnostics
         );
         const unsubscribe = sync.onStatus(status => {
           if (!controller.signal.aborted && this.wanted && generation === this.generation)
@@ -179,12 +190,14 @@ export class MobileReplicaHost {
         this.session = { worker, provider, sync, unsubscribe };
         await sync.start();
       } catch (error) {
+        this.diagnostics.changed("lifecycle", "open", {}, error);
         const report = !controller.signal.aborted && this.wanted && generation === this.generation;
         if (!this.session) {
           controller.abort();
           const results = await Promise.allSettled([worker?.close(), provider?.close?.()]);
           for (const result of results)
-            if (result.status === "rejected") console.warn("移动同步启动清理失败", result.reason);
+            if (result.status === "rejected")
+              this.diagnostics.changed("lifecycle", "stop", {}, result.reason);
         }
         if (report)
           this.publish({
@@ -246,8 +259,9 @@ export class MobileReplicaHost {
 export function bindMobileReplicaLifecycle(host: MobileReplicaHost): () => Promise<void> {
   const resume = () => {
     if (document.visibilityState === "hidden")
-      void host.pause().catch(error => console.warn("移动同步暂停未完成", error));
-    else void host.resume().catch(error => console.warn("移动同步暂未完成，原队列保留", error));
+      void host.pause().catch(error => host.diagnostics.changed("lifecycle", "stop", {}, error));
+    else
+      void host.resume().catch(error => host.diagnostics.changed("lifecycle", "start", {}, error));
   };
   document.addEventListener("visibilitychange", resume);
   window.addEventListener("online", resume);

@@ -1,3 +1,4 @@
+import type { ReplicaDiagnosticSummary } from "@tau/database-replication/diagnostics";
 import type { ModelStorageKind } from "./model-storage";
 import { command } from "@tau/rpc";
 import type { LibraryResourceContext } from "@tau/shared/resource-path";
@@ -104,6 +105,9 @@ export interface LibraryFileScope {
 }
 
 export const libraryStorageCommands = {
+  replicaDiagnostics: command<[LibraryFileScope], ReplicaDiagnosticSummary>(
+    "library-storage:replica-diagnostics"
+  ),
   replicaStatus: command<[LibraryFileScope], MainReplicaControlStatus>(
     "library-storage:replica-status"
   ),

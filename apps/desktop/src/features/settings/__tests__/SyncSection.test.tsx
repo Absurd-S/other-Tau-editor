@@ -39,6 +39,7 @@ const mocks = vi.hoisted(() => ({
 const libraries = vi.hoisted(() => ({
   controlRead: vi.fn<(scope?: LibraryFileScope) => Promise<MainReplicaControlStatus>>(),
   controlSet: vi.fn(),
+  diagnostics: vi.fn(),
   pairingRead: vi.fn(async () => undefined as unknown),
   pairingContinue: vi.fn(),
   pairingFinish: vi.fn(),
@@ -52,6 +53,7 @@ const libraries = vi.hoisted(() => ({
 }));
 vi.mock("@/commands/library-storage", () => ({
   readReplicaControl: libraries.controlRead,
+  readReplicaDiagnostics: libraries.diagnostics,
   setReplicaControl: libraries.controlSet,
   readReplicaLibraryPairing: libraries.pairingRead,
   continueReplicaLibraryPairing: libraries.pairingContinue,
@@ -1026,4 +1028,58 @@ it("资源比对的任务级失败保留可见错误，不能当成全部已同�
   await vi.waitFor(() =>
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("资源清单读取失败")
   );
+});
+
+it("复制诊断先取得剪贴板用户手势，异步摘要完成后复制且不启动同步", async () => {
+  vi.useRealTimers();
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const order: string[] = [];
+  let finish!: (value: unknown) => void;
+  let payload: Promise<Blob> | undefined;
+  const summary = { version: 1, state: { sequence: "17", queues: { replica_outbox: "2" } } };
+  libraries.diagnostics.mockImplementation(() => {
+    order.push("read");
+    return new Promise(resolve => {
+      finish = resolve;
+    });
+  });
+  vi.stubGlobal(
+    "ClipboardItem",
+    class {
+      constructor(readonly data: Record<string, Promise<Blob>>) {}
+    }
+  );
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      write: async (items: { data: Record<string, Promise<Blob>> }[]) => {
+        order.push("write");
+        payload = items[0].data["text/plain"];
+        await payload;
+      },
+    },
+  });
+  try {
+    render();
+    await vi.waitFor(() =>
+      expect(button(syncTranslator.t("automatic.diagnostics")).disabled).toBe(false)
+    );
+    await act(async () => button(syncTranslator.t("automatic.diagnostics")).click());
+    expect(order).toEqual(["write", "read"]);
+    await act(async () => finish(summary));
+    if (!payload) throw new Error("没有产生诊断摘要");
+    const blob = await payload;
+    const copied = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = reject;
+      reader.readAsText(blob);
+    });
+    expect(JSON.parse(copied)).toEqual(summary);
+    expect(libraries.controlSet).not.toHaveBeenCalled();
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else Reflect.deleteProperty(navigator, "clipboard");
+    vi.unstubAllGlobals();
+  }
 });

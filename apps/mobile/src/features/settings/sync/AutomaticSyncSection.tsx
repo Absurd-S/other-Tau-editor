@@ -1,3 +1,4 @@
+import { toast } from "../../../components/toast";
 import type { MainReplicaControlStatus } from "@tau/database-replication/main/registration";
 import { useState } from "react";
 import { Checkbox } from "@tau/ui";
@@ -13,8 +14,10 @@ export function AutomaticSyncSection(props: {
   readonly ready: boolean;
   readonly onSet: (enabled: boolean, localReadOnlyPlugins?: readonly string[]) => void;
   readonly onRead: () => void;
+  readonly onDiagnostics?: () => Promise<unknown>;
 }) {
   useSyncI18n();
+  const [copying, setCopying] = useState(false);
   const registration = props.status?.registration;
   const pending = !registration ? (props.status?.pluginStorage?.undeclared ?? []) : [];
   const pendingKey = JSON.stringify(pending.map(item => [item.pluginId, item.total]));
@@ -115,6 +118,34 @@ export function AutomaticSyncSection(props: {
             label={syncTranslator.t("automatic.refresh")}
             onClick={props.onRead}
           />
+          {props.onDiagnostics && (
+            <ActionButton
+              emphasis={false}
+              busy={copying}
+              disabled={copying || props.loading || props.busy}
+              label={syncTranslator.t("automatic.diagnostics")}
+              onClick={async () => {
+                setCopying(true);
+                try {
+                  const text = Promise.resolve()
+                    .then(() => props.onDiagnostics?.())
+                    .then(summary => JSON.stringify(summary, null, 2));
+                  if (typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
+                    await navigator.clipboard.write([
+                      new ClipboardItem({
+                        "text/plain": text.then(value => new Blob([value], { type: "text/plain" })),
+                      }),
+                    ]);
+                  } else await navigator.clipboard.writeText(await text);
+                  toast.success(syncTranslator.t("automatic.diagnosticsCopied"));
+                } catch {
+                  toast.error(syncTranslator.t("automatic.diagnosticsFailed"));
+                } finally {
+                  setCopying(false);
+                }
+              }}
+            />
+          )}
         </div>
       </section>
     </>

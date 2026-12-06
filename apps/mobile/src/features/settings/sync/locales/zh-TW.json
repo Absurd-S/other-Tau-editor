@@ -198,5 +198,8 @@
   "placeholder.notDownloaded": "尚未下載到本機",
   "automatic.pluginPreparation": "以下外掛的舊資料尚未支援自動同步。請到外掛頁更新或啟用，再重新整理。",
   "automatic.pluginLegacyCount": "{{pluginId}}：{{count}} 項舊資料",
-  "automatic.pluginLocalOnly": "這些舊資料僅留本機唯讀，外掛完成遷移後再同步"
+  "automatic.pluginLocalOnly": "這些舊資料僅留本機唯讀，外掛完成遷移後再同步",
+  "automatic.diagnostics": "複製診斷摘要",
+  "automatic.diagnosticsCopied": "已複製診斷摘要",
+  "automatic.diagnosticsFailed": "無法複製診斷摘要，請重試"
 }

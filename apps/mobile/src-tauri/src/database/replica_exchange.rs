@@ -56,6 +56,8 @@ unsafe extern "C" fn query_authorizer(
                 | "like"
                 | "glob"
                 | "instr"
+                | "replace"
+                | "json_extract"
         ),
         _ => false,
     };
@@ -298,6 +300,50 @@ pub async fn replica_endpoint(
     })
     .await
     .map_err(|_| "REPLICA_INSTALL_FAILED: 接收安装任务中断，原输入保留".to_string())?
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiagnosticRequest {
+    pub database: String,
+    pub generation: String,
+    pub sql: String,
+}
+
+pub(crate) fn diagnostic_query(
+    db: &Connection,
+    generation: &str,
+    sql: &str,
+) -> Result<Value, String> {
+    let current: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key='local_generation' AND value=?1)",
+            [generation],
+            |row| row.get(0),
+        )
+        .map_err(|_| "DATABASE_REPLACED: 诊断来源未就绪".to_string())?;
+    if generation.is_empty() || !current {
+        return Err("DATABASE_REPLACED: 诊断来源已变化".into());
+    }
+    query(db, sql)
+}
+
+#[tauri::command]
+pub async fn replica_diagnostic_query(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: DiagnosticRequest,
+) -> Result<Value, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = super::open_active_database(&app)?;
+        if db.database_name() != payload.database {
+            return Err("DATABASE_REPLACED: 诊断资料库已切换".into());
+        }
+        diagnostic_query(&db, &payload.generation, &payload.sql)
+    })
+    .await
+    .map_err(|_| "REPLICA_DIAGNOSTICS_FAILED: 只读诊断中断".to_string())?
 }
 
 #[cfg(test)]

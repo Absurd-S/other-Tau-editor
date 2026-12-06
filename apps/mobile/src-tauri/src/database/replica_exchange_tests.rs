@@ -212,7 +212,55 @@ fn bounded_receiver_queries_preserve_native_types_and_reject_writes_without_chan
         );
     }
     assert!(execute(&db, &request("PRAGMA schema_version")).is_ok());
+    // 紧凑元数据分页用纯字符串转换读取ASCII长度，不能因只读白名单拒绝有效页。
+    let header = execute(&db, &request(r#"SELECT replace('123|','|','') AS header,json_extract('"页\u0027\u0000"','$') AS cursor"#)).unwrap();
+    assert_eq!(header.value["rows"][0]["header"]["value"], "123");
+    assert_eq!(header.value["rows"][0]["cursor"]["value"], "页'\0");
     assert_eq!(replica_commit::token(&db).unwrap(), before);
     db.execute("UPDATE facts SET label='callbacks restored'", [])
         .unwrap();
+}
+
+#[test]
+fn diagnostic_reads_preserve_pending_capture_and_reject_writes_and_old_generation() {
+    let (db, _scope) = fixture();
+    let local = capture::transaction(&db).unwrap();
+    local
+        .execute("UPDATE facts SET label='private local draft'", [])
+        .unwrap();
+    local.commit().unwrap();
+    assert!(
+        db.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+            > 0
+    );
+    let before = replica_commit::token(&db).unwrap();
+    let result = diagnostic_query(&db, "generation", "SELECT 'queue' kind,'capture' name,CAST(count(*) AS TEXT) value FROM replica_capture_batches UNION ALL SELECT 'state','sequence',CAST(next_sequence AS TEXT) FROM replica_state").unwrap();
+    assert_eq!(result["rows"][0]["name"]["value"], "capture");
+    assert!(!result.to_string().contains("private local draft"));
+    assert!(diagnostic_query(&db, "generation", "DELETE FROM replica_capture_batches").is_err());
+    assert!(diagnostic_query(&db, "generation", "PRAGMA query_only=ON").is_err());
+    assert!(diagnostic_query(&db, "old-generation", "SELECT 1")
+        .unwrap_err()
+        .contains("DATABASE_REPLACED"));
+    assert_eq!(replica_commit::token(&db).unwrap(), before);
+    let pending: i64 = db
+        .query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let resumed = capture::transaction(&db).unwrap();
+    resumed
+        .execute("UPDATE facts SET label='resumed writer'", [])
+        .unwrap();
+    resumed.commit().unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        pending + 1
+    );
 }

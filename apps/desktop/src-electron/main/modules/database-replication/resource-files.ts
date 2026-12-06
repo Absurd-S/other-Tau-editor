@@ -27,6 +27,7 @@ type Check = () => void;
 type ResourceStore = Pick<ReplicaStore, "write"> & {
   readonly driver: Pick<ReplicaStore["driver"], "db">;
   readonly configuration?: ReplicaStore["configuration"];
+  readonly diagnostics?: ReplicaStore["diagnostics"];
   readonly profile?: ReplicaStore["profile"];
 };
 export interface ReplicaResourceProgress {
@@ -200,7 +201,13 @@ export class ReplicaResourceFiles {
     try {
       for (const part of manifest.chunks) {
         const bytes = await this.chunk(part.sha256, part.size, check);
-        if (!bytes) return false;
+        if (!bytes) {
+          this.store.diagnostics?.changed("resource", "download", {
+            eventHash: part.sha256,
+            pending: 1,
+          });
+          return false;
+        }
         await file.writeFile(bytes);
       }
       await file.sync();
@@ -301,8 +308,14 @@ export class ReplicaResourceFiles {
           const existing = await provider.get(this.object(part.sha256));
           this.checked(check);
           if (existing && (existing.length !== part.size || digest(existing) !== part.sha256))
-            throw new Error("资源分片内容校验失败，清单保留供重试");
-          if (!existing) await provider.putImmutable(this.object(part.sha256), bytes);
+            throw new Error("REPLICA_RESOURCES_INVALID: 资源分片内容校验失败，清单保留供重试");
+          if (!existing) {
+            await provider.putImmutable(this.object(part.sha256), bytes);
+            this.store.diagnostics?.emit("resource", "upload", {
+              bytes: bytes.length,
+              eventHash: part.sha256,
+            });
+          }
           this.checked(check);
           this.rememberPublished(part.sha256);
         }
@@ -311,14 +324,24 @@ export class ReplicaResourceFiles {
         this.checked(check);
         if (!bytes) return false;
         if (bytes.length !== part.size || digest(bytes) !== part.sha256)
-          throw new Error("资源分片内容校验失败，清单保留供重试");
+          throw new Error("REPLICA_RESOURCES_INVALID: 资源分片内容校验失败，清单保留供重试");
         await this.atomic(this.chunkPath(part.sha256), bytes, check);
+        this.store.diagnostics?.emit("resource", "download", {
+          bytes: bytes.length,
+          eventHash: part.sha256,
+        });
         this.rememberPublished(part.sha256);
       }
       offset += part.size;
     }
     if (!ready && !(await this.assemble(manifest, check))) return false;
     this.remember(manifest, check);
+    if (!ready)
+      this.store.diagnostics?.emit("resource", "apply", {
+        bytes: offset,
+        count: manifest.chunks.length,
+        eventHash: id,
+      });
     return true;
   }
   async sync(check: Check = () => undefined, limit = 4): Promise<ReplicaResourceProgress> {
@@ -362,6 +385,7 @@ export class ReplicaResourceFiles {
       } catch (error) {
         this.checked(check);
         this.completed.delete(id);
+        this.store.diagnostics?.changed("resource", "apply", { eventHash: id }, error);
         this.failures.set(id, error instanceof Error ? error.message : String(error));
       }
       this.after = id;

@@ -1,3 +1,4 @@
+import type { ReplicaDiagnosticEvent } from "@tau/database-replication/diagnostics";
 import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
 import type {
   ReplicaCommitted,
@@ -27,6 +28,7 @@ export type WorkerReplicaDiagnostics = Awaited<
   ReturnType<typeof createMobileReplicaEndpoint>
 >["diagnostics"];
 export interface WorkerReplicaCalls {
+  diagnosticRound: { input: string; output: void };
   upgrade: {
     input: {
       scope: MobileCaptureScope;
@@ -81,4 +83,5 @@ export type WorkerReplicaReply =
   | ({ type: "reply"; id: number } & ({ ok: true; value: unknown } | { ok: false; error: string }))
   | { type: "native"; id: number; command: string; args: { payload: unknown } }
   | { type: "checkpoint"; id: number; name: string }
+  | { type: "diagnostic"; event: ReplicaDiagnosticEvent }
   | { type: "committed"; change: ReplicaCommitted };

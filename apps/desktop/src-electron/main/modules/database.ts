@@ -421,6 +421,13 @@ class DatabaseModule implements Module {
       host: this.replicaHost,
     };
   }
+  readReplicaDiagnostics(name: string, check: () => void) {
+    const context = this.replicaControlContext(name, check);
+    context.check();
+    const result = this.replicaHost.diagnosticSummary(name, context.database);
+    context.check();
+    return result;
+  }
   readReplicaControl(name: string, check: () => void) {
     return readDesktopReplicaControl(this.replicaControlContext(name, check));
   }
