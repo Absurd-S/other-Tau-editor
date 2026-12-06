@@ -215,6 +215,7 @@ export function chunkedBlobPublicationPolicy(
 ): ReplicaPublicationPolicy | undefined {
   if (!verifier.manifests.length) return;
   return {
+    localInputs: [],
     scopes(event, current) {
       return [
         ...new Set(
@@ -261,6 +262,10 @@ export function combineChunkedPublicationPolicy(
   if (!automatic) return provided;
   if (!provided) return automatic;
   return {
+    localInputs:
+      automatic.localInputs && provided.localInputs
+        ? [...new Set([...automatic.localInputs, ...provided.localInputs])]
+        : undefined,
     assertBaselineReady() {
       automatic.assertBaselineReady?.();
       provided.assertBaselineReady?.();

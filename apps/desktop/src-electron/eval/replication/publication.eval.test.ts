@@ -28,20 +28,32 @@ import { setImmediate } from "node:timers/promises";
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
 
-async function queued(checkpoint?: ReplicaCheckpoint, path = ":memory:", actor = "automatic") {
+async function queued(
+  checkpoint?: ReplicaCheckpoint,
+  path = ":memory:",
+  actor = "automatic",
+  declared?: boolean
+) {
   const store = await peer(checkpoint, path, actor, {
     initialize: db => {
       db.exec(
         "CREATE TABLE IF NOT EXISTS preparation_ready(scope TEXT PRIMARY KEY NOT NULL,ready INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS future_feature(id INTEGER PRIMARY KEY AUTOINCREMENT,note_id INTEGER NOT NULL REFERENCES notes(id),value TEXT NOT NULL)"
       );
+      if (declared !== undefined)
+        db.exec("CREATE TABLE IF NOT EXISTS unrelated_cache(id INTEGER PRIMARY KEY,value TEXT)");
       if (!checkpoint && !db.prepare("SELECT id FROM notes").get())
         db.exec(
           "INSERT INTO notes(id,title,body) VALUES(7,'original','original'),(8,'other','other')"
         );
     },
-    policies: { ...policies, preparation_ready: { scope: "local" } },
+    policies: {
+      ...policies,
+      preparation_ready: { scope: "local" },
+      ...(declared !== undefined ? { unrelated_cache: { scope: "local" as const } } : {}),
+    },
     storeOptions: {
       publicationPolicy: db => ({
+        localInputs: declared ? ["preparation_ready"] : undefined,
         scopes: (event, current) => referencedPublicationScopes(event, current, "notes"),
         diagnosticScope: () => ({ table: "notes", reason: "document" }),
         ready: scope =>
@@ -331,6 +343,49 @@ async function setup(invalid = false) {
     );
   return { store, checkpoint, events, first, last, independent, dependent, group, plan };
 }
+
+it.each([false, true])(
+  "本机输入声明为%s时，私有缓存不释放未封存输入，准确准备后才接纳远端修改",
+  async declared => {
+    const local = await queued(undefined, ":memory:", "local", declared);
+    const remote = await queued(local.checkpoint(), ":memory:", "remote", declared);
+    local.write(db => db.exec("UPDATE notes SET title='local-input' WHERE id=7"));
+    const remoteId = Number(
+      remote.driver.db.prepare("SELECT id FROM notes WHERE title='original'").pluck().get()
+    );
+    remote.write(db => db.prepare("UPDATE notes SET body='remote-input' WHERE id=?").run(remoteId));
+    ready(remote, noteScope(remote, remoteId));
+    for (const frame of remote.frames()) await local.receive(frame);
+    local.reconcile();
+    const change = (table: string, write: () => void) => {
+      const previousStamp = local.driver.stamp();
+      write();
+      local.invalidatePlanning({ previousStamp, changedTables: [table] });
+      local.flushPublications();
+      local.reconcile();
+    };
+    change("unrelated_cache", () =>
+      local.driver.db.exec("INSERT INTO unrelated_cache VALUES(1,'new')")
+    );
+    expect(local.driver.db.prepare("SELECT title,body FROM notes WHERE id=7").get()).toEqual({
+      title: "local-input",
+      body: "original",
+    });
+    change("preparation_ready", () =>
+      local.driver.db.prepare("INSERT INTO preparation_ready VALUES(?,1)").run(noteScope(local, 7))
+    );
+    expect(local.driver.db.prepare("SELECT title,body FROM notes WHERE id=7").get()).toEqual({
+      title: "local-input",
+      body: "remote-input",
+    });
+    expect(local.backlog()).toEqual({
+      waiting: false,
+      conflict: false,
+      invalid: false,
+      incompatible: false,
+    });
+  }
+);
 
 it("缺少发布组成员时保留等待，独立事实继续，补齐后只校验整组最终状态", async () => {
   const f = await setup();

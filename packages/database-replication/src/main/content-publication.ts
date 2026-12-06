@@ -11,6 +11,16 @@ import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/r
 import { replicaDiagnosticId } from "../diagnostics";
 import { decodeStoredKey } from "../stored-values";
 
+export const contentObservationTables = [
+  "collaboration_bindings",
+  "content_document_intents",
+  "content_document_cache_receipts",
+  "content_document_history_receipts",
+  "document_history_entries",
+  "document_history_payloads",
+  "task_assistant_content_pin",
+] as const;
+
 export const pendingContentHistorySql = `EXISTS(
   SELECT 1 FROM document_history_entries e WHERE e.document_id=d.document_id
   AND json_extract(e.metadata,'$.kind')!='baseline'
@@ -183,6 +193,7 @@ export function createContentPublicationPolicy(read: ReadCheckpoint = readCheckp
         : "history";
     };
     return {
+      localInputs: contentObservationTables,
       assertBaselineReady() {
         for (const row of database
           .prepare("SELECT id FROM contents ORDER BY id")

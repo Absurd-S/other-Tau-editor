@@ -2,6 +2,7 @@ import type { ReplicaProjectorFactory } from "../projections";
 
 /** 文件名是本机投影；原目录已有名称保留，跨端新会话使用稳定且安全的名称。 */
 export const chatSessionReplicaProjection: ReplicaProjectorFactory = db => ({
+  localInputs: [],
   tables: ["chat_session"],
   apply(changes) {
     if (changes?.every(change => change.table !== "chat_session")) return [];

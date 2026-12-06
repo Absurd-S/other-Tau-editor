@@ -13,6 +13,7 @@ export function tableReplicaProjection(
     key = table.columns.findIndex(column => column.name === "table_id");
   const advance = db.prepare("UPDATE data_table_queries SET revision=revision+1 WHERE table_id=?");
   return {
+    localInputs: [],
     tables: [table.name],
     apply(changes) {
       let updated = false;

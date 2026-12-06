@@ -86,6 +86,7 @@ export function calendarRecordProjection(
     }
   }
   return {
+    localInputs: [],
     tables: [
       "calendar_event",
       "calendar_event_origins",

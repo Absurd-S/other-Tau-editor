@@ -1679,9 +1679,26 @@ export class ReplicaStore {
       confirmed &&
       this.#verifiedFactsStamp === confirmed.previousStamp &&
       confirmed.changedTables.every(table => this.#localObservationTables.has(table));
+    const inputs = this.#publicationPolicy?.localInputs;
+    const publicationAffected =
+      this.#publicationPolicy &&
+      (inputs === undefined || confirmed?.changedTables.some(table => inputs.includes(table)));
+    if (
+      preserveFacts &&
+      this.#reconciledStamp === confirmed.previousStamp &&
+      !this.#projections.pending &&
+      !this.#publicationReplayRequired &&
+      !publicationAffected &&
+      !this.#projections.observesLocalTables(confirmed.changedTables)
+    ) {
+      this.#verifiedFactsStamp = this.driver.stamp();
+      this.#reconciledStamp = this.#verifiedFactsStamp;
+      this.updateFactMirror(new Uint8Array());
+      return;
+    }
     this.#reconciledStamp = undefined;
     this.#verifiedFactsStamp = preserveFacts ? this.driver.stamp() : undefined;
-    this.#publicationReplayRequired = true;
+    if (!preserveFacts || publicationAffected) this.#publicationReplayRequired = true;
     this.#eventWindow?.clear();
     if (preserveFacts) this.updateFactMirror(new Uint8Array());
     else {
@@ -1689,7 +1706,7 @@ export class ReplicaStore {
       this.#factMirror = undefined;
       this.#admissions.invalidate();
     }
-    this.#projections.invalidate();
+    this.#projections.invalidate(preserveFacts ? confirmed.changedTables : undefined);
   }
   private updateFactMirror(bytes: Uint8Array): void {
     const mirror = this.#factMirror;

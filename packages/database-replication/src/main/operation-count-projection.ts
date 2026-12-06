@@ -29,6 +29,7 @@ export function operationCountProjection(
   );
   const remove = db.prepare("DELETE FROM operation_daily_counts WHERE end_ms>? AND start_ms<=?");
   return {
+    localInputs: [],
     tables: ["operation_daily_counts"],
     apply(changes) {
       if (changes === undefined) {

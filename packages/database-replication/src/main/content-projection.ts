@@ -17,6 +17,7 @@ import {
 import { withReplicaInstallScope } from "../install-scope";
 import { historyReplicaProjection } from "./history-projection";
 import { diaryContentProjection } from "./diary-content-projection";
+import { contentObservationTables } from "./content-publication";
 
 /** 只有完整协同结构是正文事实；格式、摘要和可读正文在原提交中派生。 */
 export function contentReplicaProjection(
@@ -157,6 +158,7 @@ export function contentReplicaProjection(
     return [...ids];
   };
   return {
+    localInputs: contentObservationTables,
     tables,
     apply(changes) {
       let changed = false;

@@ -32,6 +32,7 @@ export function whiteboardReplicaProjection(
     "whiteboard_entity_relations",
   ];
   return {
+    localInputs: [],
     tables,
     apply(changes) {
       const ids = new Set<string>();

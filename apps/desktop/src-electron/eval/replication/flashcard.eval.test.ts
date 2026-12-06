@@ -41,7 +41,10 @@ import { mkdirSync, writeFileSync, createReadStream } from "node:fs";
 import { resolve, join, relative, isAbsolute } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import Database from "better-sqlite3";
-import { recoverMainReplicaProfile } from "@tau/database-replication/main/profile-material";
+import {
+  recoverMainReplicaProfile,
+  recoverMainReplicaProfilePath,
+} from "@tau/database-replication/main/profile-material";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import type { ReplicaDriver as SharedReplicaDriver } from "@tau/database-replication/driver";
 
@@ -681,7 +684,7 @@ it.runIf(process.env.TAU_STAGE3_BUSINESS_STRESS === "1")(
 );
 
 it.runIf(Boolean(process.env.TAU_REPLICA_PROJECTION_SOURCE))(
-  "真实全库的重复闪卡投影保持原排期和发件，只测量对应业务刷新成本",
+  "真实全库的重复投影保持原事实和发件，只测量选定业务的刷新成本",
   async () => {
     const source = resolve(process.env.TAU_REPLICA_PROJECTION_SOURCE ?? "");
     const within = relative(resolve("../../output/replica-business"), source);
@@ -705,6 +708,7 @@ it.runIf(Boolean(process.env.TAU_REPLICA_PROJECTION_SOURCE))(
       original.close();
     }
     const db = new Database(join(directory, "main.db"));
+    let observer: ReplicaStore | undefined;
     try {
       const profile = await recoverMainReplicaProfile(
         db,
@@ -722,40 +726,123 @@ it.runIf(Boolean(process.env.TAU_REPLICA_PROJECTION_SOURCE))(
       };
       const snapshot = () =>
         [
+          ...(cycle
+            ? profile.tables.map(table => {
+                const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
+                return `SELECT * FROM ${quote(table.name)} ORDER BY ${table.primaryKey.map(quote).join(",")}`;
+              })
+            : []),
           "SELECT * FROM flashcards ORDER BY id",
           "SELECT * FROM flashcard_reviews ORDER BY id",
           "SELECT * FROM replica_state",
           "SELECT * FROM replica_events ORDER BY id",
           "SELECT * FROM replica_outbox ORDER BY event_id",
         ].map(hashRows);
+      const all = process.env.TAU_REPLICA_PROJECTION_ALL === "1";
+      const cycle = process.env.TAU_REPLICA_PROJECTION_CYCLE === "1";
+      if (cycle) {
+        const policies = auditMainReplicationCatalog(readReplicationCatalog(db)).policies;
+        const options = { ...desktopMainReplicaStoreOptions(policies) };
+        if (process.env.TAU_REPLICA_PROJECTION_CONSERVATIVE === "1") {
+          const project = options.projector!;
+          const publication = options.publicationPolicy!;
+          options.projector = (db, profile) => ({
+            ...project(db, profile),
+            localInputs: undefined,
+          });
+          options.publicationPolicy = (db, profile) => ({
+            ...publication(db, profile),
+            localInputs: undefined,
+          });
+        }
+        const current = db.prepare("SELECT source_id,epoch,actor_id FROM replica_state").get() as {
+          source_id: string;
+          epoch: string;
+          actor_id: string;
+        };
+        const path = JSON.parse(
+          db
+            .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
+            .pluck()
+            .get() as string
+        );
+        const anchor = {
+          sourceId: current.source_id,
+          epoch: current.epoch,
+          actor: current.actor_id,
+          generation: path.generation,
+          schemaRevision: path.steps[0].schemaRevision,
+          profileHash: path.steps[0].profile,
+        };
+        const schemaRevision = Number(
+          db.prepare("SELECT value FROM schema_meta WHERE key='main_schema_version'").pluck().get()
+        );
+        observer = await ReplicaStore.open(
+          new ReplicaDriver({}, db),
+          {
+            source: current.source_id,
+            epoch: current.epoch,
+            actor: current.actor_id,
+          },
+          policies,
+          undefined,
+          undefined,
+          desktopReplicaCodecs,
+          {
+            ...options,
+            resolvePreviousProfiles: async (database, profile) =>
+              (await recoverMainReplicaProfilePath(database, anchor, profile, schemaRevision))
+                .previousProfiles,
+          }
+        );
+        observer.reconcile();
+      }
       const before = snapshot(),
-        projection = flashcardReplicaProjection(db, profile),
+        projection = all
+          ? desktopMainReplicaStoreOptions(
+              auditMainReplicationCatalog(readReplicationCatalog(db)).policies
+            ).projector!(db, profile)
+          : flashcardReplicaProjection(db, profile),
         durations: number[] = [];
       for (let pass = 0; pass < 3; pass++) {
         const started = performance.now();
-        const changed = db.transaction(() => projection.apply(undefined))();
+        if (observer) {
+          const previousStamp = observer.driver.stamp();
+          db.prepare(
+            "UPDATE resource_local_files SET file_path=file_path||'.benchmark' WHERE blob_id=(SELECT blob_id FROM resource_local_files ORDER BY blob_id LIMIT 1)"
+          ).run();
+          observer.invalidatePlanning({ previousStamp, changedTables: ["resource_local_files"] });
+          observer.reconcile();
+        } else {
+          db.exec("BEGIN");
+          const changed = projection.apply(undefined);
+          if (!all) expect(changed).toEqual([]);
+          db.exec("ROLLBACK");
+        }
         durations.push(performance.now() - started);
-        expect(changed).toEqual([]);
         expect(snapshot()).toEqual(before);
       }
       const report = {
         passed: true,
         label: process.env.TAU_REPLICA_PROJECTION_LABEL ?? "current",
+        cycle,
+        factTablesVerified: cycle ? profile.tables.length : undefined,
         durationsMs: durations,
-        identities: db.prepare("SELECT count(*) FROM replica_identity").pluck().get(),
-        flashcards: db.prepare("SELECT count(*) FROM flashcards").pluck().get(),
-        reviews: db.prepare("SELECT count(*) FROM flashcard_reviews").pluck().get(),
+        identities: Number(db.prepare("SELECT count(*) FROM replica_identity").pluck().get()),
+        flashcards: Number(db.prepare("SELECT count(*) FROM flashcards").pluck().get()),
+        reviews: Number(db.prepare("SELECT count(*) FROM flashcard_reviews").pluck().get()),
         sourceUnchanged: (await sha(source)) === originalHash,
         sqlStateHashes: before,
         peakRssKiB: process.resourceUsage().maxRSS,
-        scope: "isolated Node projection benchmark; not mobile or whole-sync memory",
+        scope: `isolated Node ${cycle ? "private observation" : all ? "all storage" : "flashcard"} benchmark; not mobile or whole-sync memory`,
       };
       expect(report.sourceUnchanged).toBe(true);
       writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));
       console.info("[projection-binding-benchmark]", directory, durations);
     } finally {
-      db.close();
+      if (observer?.driver.db.open) observer.close();
+      else if (db.open) db.close();
     }
   },
-  180000
+  process.env.TAU_REPLICA_PROJECTION_CYCLE === "1" ? 600000 : 180000
 );

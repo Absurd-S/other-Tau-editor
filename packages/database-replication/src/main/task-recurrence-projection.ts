@@ -320,6 +320,7 @@ export function taskRecurrenceProjection(
     return [...owners.values()];
   };
   return {
+    localInputs: [],
     tables: ["todo_recurrence", "todo_recurrence_completion", "todo_recurrence_projection_state"],
     apply(changes) {
       changed.clear();

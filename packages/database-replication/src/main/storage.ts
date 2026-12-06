@@ -8,7 +8,7 @@ import type { ReplicaProjectorFactory } from "../projections";
 import type { ReplicaStoreOptions } from "../store";
 import { calendarRecordProjection } from "./calendar-record-projection";
 import { flashcardReplicaProjection } from "./flashcard-projection";
-import { createContentPublicationPolicy } from "./content-publication";
+import { contentObservationTables, createContentPublicationPolicy } from "./content-publication";
 import { chatSessionReplicaProjection } from "./chat-session-projection";
 
 export interface MainReplicaStoragePorts {
@@ -45,6 +45,9 @@ export function mainReplicaStoreOptions(
           projector(database, profile) {
             const projections = factories.map(create => create(database, profile));
             return {
+              localInputs: projections.every(projection => projection.localInputs !== undefined)
+                ? [...new Set(projections.flatMap(projection => projection.localInputs ?? []))]
+                : undefined,
               tables: [...new Set(projections.flatMap(projection => projection.tables))],
               apply(changes) {
                 return [...new Set(projections.flatMap(projection => projection.apply(changes)))];
@@ -74,16 +77,7 @@ export function mainReplicaCaptureTables(
   if (policies.resource_blobs && (policies.resource_blobs.scope ?? "fact") === "fact")
     tables.add("resource_local_files");
   if (mainReplicaStorageTypes(policies).includes("content"))
-    for (const name of [
-      "collaboration_bindings",
-      "content_document_intents",
-      "content_document_cache_receipts",
-      "content_document_history_receipts",
-      "document_history_entries",
-      "document_history_payloads",
-      "task_assistant_content_pin",
-    ])
-      tables.add(name);
+    for (const name of contentObservationTables) tables.add(name);
   return [...tables].sort();
 }
 

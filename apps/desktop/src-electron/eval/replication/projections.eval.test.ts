@@ -358,6 +358,69 @@ it.each(["Node", "WASM"])(
   }
 );
 
+it.each(["Node", "WASM"])(
+  "%s 按本机输入声明恢复派生，未声明的处理器继续保守重建",
+  async backend => {
+    for (const declared of [false, true]) {
+      let fail = false;
+      const store = await peer(undefined, ":memory:", "actor", {
+        driver: backend === "WASM" ? (await WasmReplicaRuntime.create()).open() : undefined,
+        initialize: db =>
+          db.exec(
+            "CREATE TABLE presentation(id INTEGER PRIMARY KEY,title TEXT NOT NULL);" +
+              "CREATE TABLE local_input(id INTEGER PRIMARY KEY,value TEXT);INSERT INTO local_input VALUES(1,'one');" +
+              "CREATE TABLE unrelated(id INTEGER PRIMARY KEY,value TEXT);INSERT INTO unrelated VALUES(1,'old')"
+          ),
+        policies: {
+          ...policies,
+          presentation: { scope: "projection" },
+          local_input: { scope: "local" },
+          unrelated: { scope: "local" },
+        },
+        storeOptions: {
+          projector: db => ({
+            localInputs: declared ? ["local_input"] : undefined,
+            tables: ["presentation"],
+            apply() {
+              if (fail) throw new Error("projection blocked");
+              const result = db
+                .prepare(
+                  "INSERT INTO presentation SELECT notes.id,title||local_input.value FROM notes,local_input WHERE true ON CONFLICT(id) DO UPDATE SET title=excluded.title WHERE presentation.title IS NOT excluded.title"
+                )
+                .run();
+              return result.changes ? ["presentation"] : [];
+            },
+          }),
+        },
+      });
+      stores.push(store);
+      store.write(db => db.exec("INSERT INTO notes(title,body) VALUES('task','body')"));
+      const facts = canonicalJson(store.logicalRows()),
+        frames = store.frames();
+      let previousStamp = store.driver.stamp();
+      store.driver.db.exec("UPDATE unrelated SET value='new'");
+      store.invalidatePlanning({ previousStamp, changedTables: ["unrelated"] });
+      fail = true;
+      if (declared) expect(() => store.reconcile()).not.toThrow();
+      else expect(() => store.reconcile()).toThrow("projection blocked");
+      fail = false;
+      store.reconcile();
+      expect(store.driver.db.prepare("SELECT title FROM presentation").pluck().get()).toBe(
+        "taskone"
+      );
+      previousStamp = store.driver.stamp();
+      store.driver.db.exec("UPDATE local_input SET value='two'");
+      store.invalidatePlanning({ previousStamp, changedTables: ["local_input"] });
+      store.reconcile();
+      expect(store.driver.db.prepare("SELECT title FROM presentation").pluck().get()).toBe(
+        "tasktwo"
+      );
+      expect(canonicalJson(store.logicalRows())).toBe(facts);
+      expect(store.frames()).toEqual(frames);
+    }
+  }
+);
+
 it("事实表或没有主键的本机表不能冒充投影端口，遗漏回执使原业务回滚", async () => {
   await expect(
     peer(undefined, ":memory:", "bad", {

@@ -100,6 +100,7 @@ export function flashcardReplicaProjection(
     if (!profile.tables.some(table => table.name === name))
       throw new Error("闪卡排期投影缺少完整事实声明");
   return {
+    localInputs: [],
     tables: ["flashcards"],
     apply(changes) {
       if (

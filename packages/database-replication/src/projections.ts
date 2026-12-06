@@ -13,6 +13,8 @@ import { replicaDataChanges } from "./install-scope";
 
 export interface ReplicaProjector {
   readonly tables: readonly string[];
+  /** 本机表读取依赖；未声明时保守重建。 */
+  readonly localInputs?: readonly string[];
   apply(changedFacts: readonly CapturedRow[] | undefined): readonly string[];
 }
 export type ReplicaProjectorFactory = (
@@ -65,7 +67,15 @@ export class ReplicaProjections {
   complete() {
     this.#pending = false;
   }
-  invalidate() {
+  observesLocalTables(changedTables: readonly string[]): boolean {
+    const inputs = this.#projector?.localInputs;
+    return Boolean(
+      this.#projector &&
+      (inputs === undefined || changedTables.some(table => inputs.includes(table)))
+    );
+  }
+  invalidate(changedTables?: readonly string[]) {
+    if (changedTables && !this.observesLocalTables(changedTables)) return;
     this.#pending = Boolean(this.#projector);
   }
   private facts(bytes: Uint8Array): string {
