@@ -24,6 +24,7 @@ declare const __TAU_REPLICA_APPLICATION_URL__: string;
 declare const __TAU_REPLICA_APPLICATION_RECORDING__: boolean;
 declare const __TAU_REPLICA_APPLICATION_CAPTURE__: boolean;
 declare const __TAU_REPLICA_APPLICATION_MEDIA__: boolean;
+declare const __TAU_REPLICA_APPLICATION_CAPACITY__: boolean;
 const phaseKey = "tau-replica-application-phase";
 const marker = "普通移动应用自动同步正文";
 const peerMarker = "普通移动应用配对回传正文与搜索更新";
@@ -392,18 +393,25 @@ export async function validateReplicaApplication(
   database: string,
   sources: readonly PluginInstallSource[]
 ) {
-  const role = database === "source.db" ? "source" : "peer";
+  const role = __TAU_REPLICA_APPLICATION_CAPACITY__
+    ? "capacity"
+    : database === "source.db"
+      ? "source"
+      : "peer";
   const checks: string[] = [];
   const request = async (path: string, value?: unknown) => {
-    const response = await fetch(new URL(path, __TAU_REPLICA_APPLICATION_URL__), {
-      ...(value === undefined
-        ? {}
-        : {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(value),
-          }),
-    });
+    const response = await fetch(
+      new URL(path.replace(/^\//, ""), __TAU_REPLICA_APPLICATION_URL__),
+      {
+        ...(value === undefined
+          ? {}
+          : {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(value),
+            }),
+      }
+    );
     if (!response.ok) throw new Error(`验收控制通道失败：${response.status}`);
     return response.json();
   };
@@ -436,6 +444,11 @@ export async function validateReplicaApplication(
     if (!runtime.isPluginActive("validation.replica-bytes"))
       throw new Error("字节存储没有随普通插件会话启动");
     checks.push("普通插件包安装、校验与冷启动注册字节提供方");
+    if (__TAU_REPLICA_APPLICATION_CAPACITY__) {
+      const { validateReplicaCapacity } = await import("./replication-capacity");
+      await validateReplicaCapacity(runtime, navigator, database, __TAU_REPLICA_APPLICATION_URL__);
+      return;
+    }
     navigator.push("settingsModule", { module: "database" });
     if (database === "paired.db") {
       await until(async () => (await control()).runtime.phase === "idle");
