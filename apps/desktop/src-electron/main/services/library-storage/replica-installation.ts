@@ -13,6 +13,10 @@ import {
 } from "@tau/database-replication/main/profile-material";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { type ReplicaObjectProvider } from "@tau/database-replication/transport";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { ReplicaDriver } from "../../modules/database-replication/driver";
 import { desktopReplicaCodecs } from "../../modules/database-replication/codecs";
 import {
@@ -66,58 +70,66 @@ export async function installDesktopReplicaLibrary(
         ).desktopMainReplicaStoreOptions(policies)
       : {};
     await current();
-    await prepareDriverReplicaJoin(
-      new ReplicaDriver({}, db),
-      {
-        configuration,
-        policies,
-        codecs: desktopReplicaCodecs,
-        storeOptions: {
-          ...storeOptions,
-          resolvePreviousProfiles: async (database, profile, checkpoint) =>
-            checkpoint?.profileHistory
-              ? initializeMainReplicaProfileHistory(
-                  database,
-                  registration,
-                  profile,
-                  SCHEMA_REVISION,
-                  checkpoint
-                )
-              : (
-                  await recoverMainReplicaProfilePath(
+    let planningDirectory: string | undefined;
+    try {
+      await prepareDriverReplicaJoin(
+        new ReplicaDriver({}, db),
+        {
+          configuration,
+          policies,
+          codecs: desktopReplicaCodecs,
+          storeOptions: {
+            ...storeOptions,
+            resolvePreviousProfiles: async (database, profile, checkpoint) =>
+              checkpoint?.profileHistory
+                ? initializeMainReplicaProfileHistory(
                     database,
                     registration,
                     profile,
-                    SCHEMA_REVISION
+                    SCHEMA_REVISION,
+                    checkpoint
                   )
-                ).previousProfiles,
+                : (
+                    await recoverMainReplicaProfilePath(
+                      database,
+                      registration,
+                      profile,
+                      SCHEMA_REVISION
+                    )
+                  ).previousProfiles,
+          },
         },
-      },
-      {
-        check: validate,
-        beforeCommit: current,
-        async createDriver(image) {
-          await current();
-          return new ReplicaDriver({}, Buffer.from(image));
-        },
-        async checkpoint(profile) {
-          await current();
-          return readReplicaJoinCheckpoint(
-            {
-              async get(name) {
-                await current();
-                const value = await input.checkpointProvider.get(name);
-                await current();
-                return value;
+        {
+          check: validate,
+          beforeCommit: current,
+          async createDriver(image) {
+            await current();
+            planningDirectory ??= await fs.mkdtemp(path.join(os.tmpdir(), "tau-replica-plan-"));
+            const filename = path.join(planningDirectory, randomUUID() + ".db");
+            await fs.writeFile(filename, image, { flag: "wx", mode: 0o600 });
+            return new ReplicaDriver({}, filename);
+          },
+          async checkpoint(profile) {
+            await current();
+            return readReplicaJoinCheckpoint(
+              {
+                async get(name) {
+                  await current();
+                  const value = await input.checkpointProvider.get(name);
+                  await current();
+                  return value;
+                },
               },
-            },
-            registration,
-            profile,
-            SCHEMA_REVISION
-          );
-        },
-      }
-    );
+              registration,
+              profile,
+              SCHEMA_REVISION
+            );
+          },
+        }
+      );
+    } finally {
+      if (planningDirectory) await fs.rm(planningDirectory, { recursive: true, force: true });
+    }
     await current();
     if (!assertMainReplicaRegistration(db, registration))
       throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 候选基线未就绪，禁止发布");

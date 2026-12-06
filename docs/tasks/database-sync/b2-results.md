@@ -3290,3 +3290,13 @@ Node／WASM契约覆盖坏UTF8、BLOB、宽整数、跨表触发器替换、COMM
 两轮各新增3个事件、2336字节；独立只读SQL另核对两轮全部6个事件原包、完整创建／修改／删除顺序、两端应用回执、全部未确认发件和删除身份，并验证所有mutation均不属于原基线。当前逻辑事实632374条（包含两个新增测试对象的墓碑）及全部102张物理事实表再次独立核对，原1111行留底的11377个单元格、3487份现存原件的528059184字节仍完整，冻结源SHA不变。结果在原目录baseline-verification.json、independent-formal-host.json、independent-full-baseline.json和independent-schema-originals.json，日志为stage1-formal-full-host{,-resume,-types,-independent-state,-independent-events,-independent-originals}.log。
 
 本项只验证桌面正式恢复、捕获及内核接收；未启动全库提供方传输，不冒充首次全新启用、移动引导或当前iPhone复验。桌面普通创建直接在原连接建立基线；256MiB映像／64MiB单份差量路径用于候选加入和移动bootstrap，共享本机捕获及规划也仍有整库映像预算。下一项集中核验并解决这些真实大库容量路径及首次冷核验成本；pending保持0、阶段1与总门禁保持，阶段2—5未开始。
+
+## 真实全库候选与原生规划的容量边界
+
+在output内的独立容量探针中，以只读连接和现有ReplicaRows分页读取71430094的原基线，保留来源的6个未确认事件；为新候选调用生产共用prepareDriverReplicaJoin。原反序列化内存驱动在暂存分页时返回SQLITE_FULL，23.32秒、Node峰值2091840KiB，尚未调用原库commit，目标没有部分基线，来源SHA不变。磁盘当时仍有158GiB可用；所用SQLite源码的反序列化内存库默认增长上限为1GiB，不能把此错误当成资料损坏后清库。证据为full-library-capacity/2df4e485-7f3e-454a-8040-e8940f7e58fc/verification.json及stage1-full-candidate-capacity-memory.log；更早的只读宿主开库探针错误不作为容量证据。
+
+只替换探针的隔离驱动为独立文件后，完整632372行及捕获配置均已在规划库建立，文件2040680448字节、baseline原载荷SQL合计982655058字节；随后仍在最终提交前被共用bootstrap的单份差量核验拒绝。该次124.06秒、Node峰值9975600KiB，来源SHA不变、目标未安装基线。它是定位后续预算的诊断，不是全库候选成功。规划文件保留在full-library-capacity/03e2c246-fa28-41a5-ba3c-d1eae53e62f7，含verification.json；日志为stage1-full-candidate-capacity-file.log。
+
+再以该完整规划库的准确capture配置，通过真实Rust原生端点执行snapshot，实际收到REPLICA_INSTALL_CAPACITY。原生进程核验约0.03秒，含编译外壳10.47秒，前后事实／身份／事件／未确认队列／捕获批次的条数与配置不变。native-capacity.json明确fullLibraryNativeAcceptancePassed为false；这是生产拒绝边界的复现，不是移动全库验收通过。普通捕获snapshot同样有256MiB整库预算；小规模24轮资源套件的测试桥原始snapshot不含这个原生预算，后续规模验收必须使用真实生产边界。
+
+桌面候选宿主现改为调用内的私有临时文件规划，所有重规划驱动关闭后一起清理；不增加持久恢复状态、不改变候选归属或最终CAS核验。原有12类安装／中断／取消／暂停／旧队列／丢确认／语句与COMMIT失败／占用／并发／替换／损坏场景通过，28.10秒，17个实际临时规划目录全部清理；桌面类型检查通过，日志为stage1-file-planner-{candidate,types}.log，候选报告为desktop-candidate/e62a39ae-a5f6-496f-a6fb-c346ab31bffa/summary.json。单份差量与移动冷重开／捕获映像仍是同一主线的明确缺口，下一步沿现有分页、隔离规划与事务核验实现有界字节路径；不削减事实或清除队列。pending仍为0、门禁关闭、阶段1未完成。

@@ -4,7 +4,15 @@ vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, readFileSync, renameSync, copyFileSync } from "node:fs";
+import {
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  renameSync,
+  copyFileSync,
+  existsSync,
+} from "node:fs";
+import fs from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createServer, request as relayRequest } from "node:http";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
@@ -133,6 +141,13 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
       request.pipe(actual);
     });
     const results: unknown[] = [];
+    const temporaryPlans: string[] = [];
+    const createDirectory = fs.mkdtemp;
+    vi.spyOn(fs, "mkdtemp").mockImplementation(async (prefix, options) => {
+      const directory = await createDirectory(prefix, options);
+      temporaryPlans.push(String(directory));
+      return directory;
+    });
     try {
       await sync.start();
       await new Promise<void>(resolve => trace.listen(0, "127.0.0.1", resolve));
@@ -462,6 +477,7 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
           request => request.method !== "GET" || !request.path.startsWith("/objects/")
         )
       ).toEqual([]);
+      for (const directory of temporaryPlans) expect(existsSync(directory)).toBe(false);
       writeFileSync(
         join(directory, "summary.json"),
         JSON.stringify(
@@ -471,6 +487,7 @@ it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
             objectRequests,
             constructionOnly: true,
             fullObjectiveComplete: false,
+            temporaryPlansCleaned: temporaryPlans.length,
           },
           null,
           2
