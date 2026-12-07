@@ -8,6 +8,9 @@ import uuid
 
 repo = Path.cwd()
 source, target, root, declarations = [Path(value).resolve() for value in sys.argv[1:5]]
+manifest = json.loads((root / 'summary.json').read_text()) if (root / 'summary.json').exists() else {}
+originals = manifest.get('originals', [])
+target_original = manifest.get('originalSource') or (originals[1] if len(originals) > 1 else None)
 directory = root / 'audit-negative-controls' / str(uuid.uuid4())
 directory.mkdir(parents=True)
 copy = directory / 'owned-corrupted-copy.db'
@@ -36,7 +39,7 @@ def rejected(name, expected=None, marker=None):
     report = directory / (name + '.json')
     with (directory / (name + '.log')).open('w') as stream:
         result = subprocess.run(
-            ['python3', str(Path(__file__).with_name('physical.py')), str(source), str(copy), str(report), str(declarations)],
+            ['python3', str(Path(__file__).with_name('physical.py')), str(source), str(copy), str(report), str(declarations)] + ([str(target_original)] if target_original else []),
             cwd=repo, stdout=stream, stderr=subprocess.STDOUT, timeout=180,
         )
     assert result.returncode != 0, name + ' corruption escaped the independent physical audit'

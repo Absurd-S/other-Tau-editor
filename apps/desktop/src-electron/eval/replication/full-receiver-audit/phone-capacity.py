@@ -148,7 +148,7 @@ assert old_rows > 600000
 for row in old.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events'):
     assert left.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events WHERE id=?', (row[0].decode(),)).fetchone() == row, 'old-event-lost-or-rewritten'
 assert old.execute('SELECT event_id FROM replica_outbox ORDER BY event_id').fetchall() == right.execute('SELECT event_id FROM replica_outbox ORDER BY event_id').fetchall(), 'original-outbox-lost'
-physical = inspect(source, target, sys.argv[2])
+physical = inspect(source, target, sys.argv[2], target_original=original)
 assert not physical['missingPhysicalRows'] and not physical['scalarOrRequiredReferenceFailures']
 assert not physical['differences'] and not physical['codecAndWeakReferenceSemanticAuditPending']
 (root / 'independent-phone-physical-audit.json').write_text(json.dumps(physical, indent=2) + '\n')

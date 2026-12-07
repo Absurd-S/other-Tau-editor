@@ -76,9 +76,11 @@ def native(v):
     kind, value = v
     return value.decode() if kind == 'text' else struct.unpack('>d', value)[0] if kind == 'real' else value
 
-def inspect(source, target, declarations_path, source_subset=False):
+def inspect(source, target, declarations_path, source_subset=False, target_original=None):
     dbs = [sqlite3.connect(Path(p).resolve().as_uri() + '?mode=ro', uri=True) for p in [source, target]]
-    for d in dbs:
+    target_witness = sqlite3.connect(Path(target_original).resolve().as_uri() + '?mode=ro', uri=True) if target_original else None
+    connections = dbs + ([target_witness] if target_witness else [])
+    for d in connections:
         d.execute('PRAGMA query_only=ON')
         d.execute('BEGIN')
     h = dbs[0].execute('SELECT profile_hash FROM replica_state').fetchone()[0]
@@ -273,10 +275,13 @@ def inspect(source, target, declarations_path, source_subset=False):
             if row[idx[slot]] is None:
                 return values
             if codec == 'whiteboard-directory-value@1' and field['columns'] == ['snapshot']:
-                doc = dbs[side].execute('SELECT board_id FROM whiteboard_documents WHERE document_id=?', (row[idx[slot]],)).fetchone()
+                doc = dbs[side].execute('SELECT board_id,revision_hash FROM whiteboard_documents WHERE document_id=?', (row[idx[slot]],)).fetchone()
                 assert doc and doc[0] == row[idx['id']]
-                if side == 1:
-                    assert values == (('null', None),)
+                if side == 1 and values != (('null', None),):
+                    assert target_witness is not None, 'unwitnessed-whiteboard-directory-cache'
+                    before = target_witness.execute('SELECT b.snapshot,d.revision_hash FROM white_boards b JOIN whiteboard_documents d ON d.board_id=b.id WHERE d.document_id=?', (row[idx[slot]],)).fetchall()
+                    assert len(before) == 1 and typed(before[0][0]) == values[0] and before[0][1] == doc[1], 'unwitnessed-whiteboard-directory-cache'
+                    projection_checks['retainedDirectoryCacheWitnesses'] += 1
                 projection_checks['directorySnapshotsKeptLocal'] += 1
                 return ('canonical-whiteboard-cache', row[idx[slot]])
             if codec == 'whiteboard-page-value@1' and field['columns'] == ['data']:
@@ -367,6 +372,7 @@ def inspect(source, target, declarations_path, source_subset=False):
     checks = collections.Counter()
     failures = collections.Counter()
     unbound_rows = []
+    unbound_target_rows = []
     for name, t in tables.items():
         context_columns = ['page_key' if f.get('codec') == 'whiteboard-page-value@1' else 'document_id' for f in t['fields'] if f.get('codec') in ('whiteboard-page-value@1', 'whiteboard-directory-value@1')]
         cols = list(dict.fromkeys(t['primaryKey'] + [c for f in t['fields'] for c in f['columns']] + [f['reference']['discriminator'] for f in t['fields'] if f.get('reference', {}).get('discriminator')] + context_columns))
@@ -422,21 +428,28 @@ def inspect(source, target, declarations_path, source_subset=False):
                 b = sorted([normalized[c][1] for c in pair], key=repr)
                 if a != b:
                     failures[name + '.unordered:' + str(pair)] += 1
-        report[name] = {'boundRows': count, 'unboundSourceRows': unbound}
+        target_unbound = []
+        for row in dbs[1].execute('SELECT ' + ','.join(map(quote, pk)) + ' FROM ' + quote(name)):
+            local = tuple(typed(value) for value in row)
+            if local not in maps[1][name]:
+                target_unbound.append((name, local))
+        unbound_target_rows.extend(target_unbound)
+        report[name] = {'boundRows': count, 'unboundSourceRows': unbound, 'unboundTargetRows': len(target_unbound)}
         target_count = dbs[1].execute('SELECT count(*) FROM ' + quote(name)).fetchone()[0]
         if source_subset:
-            assert target_count >= count, (name, 'source physical rows missing')
+            assert target_count - len(target_unbound) >= count, (name, 'source physical rows missing')
             report[name]['additionalTargetRows'] = target_count - count
         else:
-            assert target_count == count, (name, 'unaccounted target physical rows')
+            assert target_count == count + len(target_unbound), (name, 'unaccounted target physical rows')
     local_scope = audit_local_rows(dbs[0], tables, unbound_rows, typed, native)
-    for d in dbs:
+    target_local_scope = audit_local_rows(dbs[1], tables, unbound_target_rows, typed, native)
+    for d in connections:
         d.rollback()
         d.close()
-    return {'tables': report, 'differences': dict(differences), 'scalarOrRequiredReferenceFailures': dict(failures), 'missingPhysicalRows': dict(missing), 'checks': dict(checks), 'projectionWitnessChecks': dict(projection_checks), 'localReadOnlyOriginals': local_scope, 'codecAndWeakReferenceSemanticAuditPending': bool(differences)}
+    return {'tables': report, 'differences': dict(differences), 'scalarOrRequiredReferenceFailures': dict(failures), 'missingPhysicalRows': dict(missing), 'checks': dict(checks), 'projectionWitnessChecks': dict(projection_checks), 'localReadOnlyOriginals': local_scope, 'targetLocalReadOnlyOriginals': target_local_scope, 'codecAndWeakReferenceSemanticAuditPending': bool(differences)}
 if __name__ == '__main__':
     started = time.monotonic()
-    report = inspect(*sys.argv[1:3], sys.argv[4])
+    report = inspect(*sys.argv[1:3], sys.argv[4], target_original=sys.argv[5] if len(sys.argv) > 5 else None)
     report['seconds'] = time.monotonic() - started
     Path(sys.argv[3]).write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps({k: v for k, v in report.items() if k != 'tables'}))

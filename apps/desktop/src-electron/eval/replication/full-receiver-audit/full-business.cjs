@@ -338,6 +338,7 @@ execFileSync(
     ...files,
     path.join(root, "independent-physical-sql-audit.json"),
     process.argv[3],
+    originals[1],
   ],
   { stdio: "inherit" }
 );
