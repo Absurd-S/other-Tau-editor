@@ -30,6 +30,26 @@ def open_db(file):
     assert not db.execute('PRAGMA foreign_key_check').fetchall()
     return db
 
+def captured_batches(db):
+    batches, parts, size = 0, 0, 0
+    for ident, length, count, digest in db.execute('SELECT id,byte_length,part_count,payload_hash FROM replica_capture_batches ORDER BY id'):
+        assert length > 0 and 0 < count <= length, 'invalid-offline-capture-size'
+        payload = hashlib.sha256()
+        actual_size, actual_parts = 0, 0
+        for index, raw, part_digest in db.execute('SELECT part,bytes,sha256 FROM replica_capture_parts WHERE batch_id=? ORDER BY part', (ident,)):
+            assert index == actual_parts, 'offline-capture-parts-not-contiguous'
+            assert hashlib.sha256(raw).hexdigest() == part_digest.decode(), 'offline-capture-part-checksum'
+            payload.update(raw)
+            actual_size += len(raw)
+            actual_parts += 1
+        assert actual_parts == count and actual_size == length, 'offline-capture-size-mismatch'
+        assert payload.hexdigest() == digest.decode(), 'offline-capture-payload-checksum'
+        batches += 1
+        parts += actual_parts
+        size += actual_size
+    assert db.execute('SELECT count(*) FROM replica_capture_parts').fetchone()[0] == parts, 'orphan-offline-capture-part'
+    return {'batches': batches, 'parts': parts, 'bytes': size}
+
 source, target, original, pristine = map(owned, [summary['source'], summary['target'], summary['originalSource'], summary['pristinePhone']])
 assert target.is_relative_to(root / 'receiver')
 capacity = Path(summary['capacityRoot']).resolve()
@@ -46,6 +66,24 @@ before = list(map(sha, [source, target, original, pristine]))
 assert before[0] == summary['sourceSha256'] and before[2] == fixture['sourceSha256']
 assert before[3] == summary['pristinePhoneHash']
 left, right, old, relay = map(open_db, [source, target, original, owned(root / 'relay.db')])
+offline_file = owned(json.loads((capacity / 'offline-phone-sql.json').read_text())['database'])
+assert offline_file.is_relative_to(Path(sequence['offlineSnapshot']).resolve() / 'audit')
+assert fixture['name'] in offline_file.parts, 'offline-snapshot-library-mismatch'
+offline_hash = sha(offline_file)
+offline = open_db(offline_file)
+offline_capture = captured_batches(offline)
+assert offline_capture['batches'] > 0, 'new-offline-input-lacks-durable-capture'
+marker = '容量验收新增正文 ' + fixture['id']
+assert offline.execute('SELECT count(*) FROM cards k JOIN contents c ON c.id=k.content_id WHERE instr(c.content,?)>0', (marker,)).fetchone()[0] == 1, 'offline-input-missing-or-duplicated'
+for row in offline.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events'):
+    assert left.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events WHERE id=?', (row[0],)).fetchone() == row, 'offline-event-prefix-lost-or-rewritten'
+offline_outbox = offline.execute('SELECT event_id FROM replica_outbox').fetchall()
+assert offline_outbox, 'existing-phone-outbox-scan-empty'
+for row in offline_outbox:
+    assert left.execute('SELECT event_id FROM replica_outbox WHERE event_id=?', row).fetchone() == row, 'existing-phone-outbox-lost'
+offline.rollback()
+offline.close()
+assert sha(offline_file) == offline_hash
 counts = {}
 input_document = None
 remote_events = []
@@ -152,6 +190,6 @@ input_file = root / 'expected-phone-document-inputs.json'
 # 此轮真实操作是新建正文；没有伪造一次编辑来制造归档历史。
 input_file.write_text(json.dumps([{'document': input_document, 'text': '容量验收新增正文 ' + fixture['id'], 'currentOnly': True}]) + '\n')
 subprocess.run(['node', str(Path(__file__).with_name('history.cjs')), str(source), str(target), str(root), sys.argv[3], str(input_file)], check=True, cwd=Path.cwd())
-result = {'passed': True, 'physicalPhoneSnapshot': True, 'independentReadOnlyAudit': True, 'counts': counts, 'preservedOriginalBaselines': old_rows, 'rawResourceFiles': files, 'rawResourceChunks': parts, 'rawResourceBytes': total, 'excludedResources': len(excluded), 'retainedUnavailableResources': len(unavailable), 'resourcesWithoutLocalOriginal': len(missing), 'sourceAndPristinePhoneUnchanged': True, 'actualOfflineInputPresentInBothReplicas': True, 'coldPuts': 0, 'fullObjectiveComplete': False, 'seconds': time.monotonic() - started}
+result = {'passed': True, 'physicalPhoneSnapshot': True, 'independentReadOnlyAudit': True, 'counts': counts, 'preservedOriginalBaselines': old_rows, 'offlineDurableCapture': offline_capture, 'preservedPhoneOutboxIndexes': len(offline_outbox), 'rawResourceFiles': files, 'rawResourceChunks': parts, 'rawResourceBytes': total, 'excludedResources': len(excluded), 'retainedUnavailableResources': len(unavailable), 'resourcesWithoutLocalOriginal': len(missing), 'sourceAndPristinePhoneUnchanged': True, 'actualOfflineInputPresentInBothReplicas': True, 'coldPuts': 0, 'fullObjectiveComplete': False, 'seconds': time.monotonic() - started}
 (root / 'independent-phone-capacity-audit.json').write_text(json.dumps(result, indent=2) + '\n')
 print(json.dumps(result))
