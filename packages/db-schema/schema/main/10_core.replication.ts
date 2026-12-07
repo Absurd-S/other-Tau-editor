@@ -317,6 +317,7 @@ export default {
     policy: whiteboardPageReplicationPolicy,
   },
   contents: {
+    localScope: { owned: true },
     policy: {
       columnScopes: { content: "projection", count: "projection", ref_count: "projection" },
       triggerRoles: {

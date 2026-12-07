@@ -17,6 +17,7 @@ import { ReplicaDriver, type NativeScalar } from "./driver";
 import { ChunkedBlobVerifier } from "./chunked-blobs";
 import { quoteIdentifier } from "./catalog";
 import { CodecRowAdmissions, type ReplicaRowAddress } from "./codec-admissions";
+import { LocalRows } from "./local-rows";
 import { ConstraintValidation } from "./constraint-validation";
 import {
   bindValue,
@@ -40,16 +41,33 @@ export class ReplicaConstraintPlanner {
   readonly #dependentColumns = new WeakMap<LogicalRow, readonly string[]>();
   readonly #admissions: CodecRowAdmissions;
   readonly #validation: ConstraintValidation;
+  readonly #globalAddresses = new Set<string>();
+  readonly #localScopeTables: ReadonlySet<string>;
   constructor(
     readonly driver: ReplicaDriver,
     readonly profile: ReplicationProfile,
     bindings: readonly IdentityBinding[],
     codecs: ReplicaCodecs,
     readonly incompleteManifests: ReadonlySet<string> = new Set(),
-    private readonly localDatabase = driver.db
+    private readonly localDatabase = driver.db,
+    ownedTables?: readonly string[]
   ) {
     this.#validation = new ConstraintValidation(driver, profile);
-    this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs);
+    const local = new LocalRows(driver.db, profile, codecs, undefined, { ownedTables });
+    this.#localScopeTables = new Set(
+      profile.tables
+        .filter(
+          table =>
+            local.tables.has(table.name) &&
+            table.fields.some(field => field.codec && codecs[field.codec]?.rowValidation)
+        )
+        .map(table => table.name)
+    );
+    this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs, {
+      ownedTables,
+      adoptedDatabase: localDatabase,
+      global: (table, key) => this.#globalAddresses.has(localKey(table, key.map(sqlValue))),
+    });
     this.#bindings = bindings;
     this.#bindingIndex = new Map(bindings.map(binding => [referenceKey(binding.ref), binding]));
     this.#original = new Set(bindings.map(binding => referenceKey(binding.ref)));
@@ -94,6 +112,10 @@ export class ReplicaConstraintPlanner {
       else this.#physical = physical;
       this.#bindings = physical.bindings;
       const next = new Map(rows.map(row => [referenceKey(row.ref), row]));
+      this.#globalAddresses.clear();
+      for (const binding of this.#bindings)
+        if (this.#localScopeTables.has(binding.ref.table) && next.has(referenceKey(binding.ref)))
+          this.#globalAddresses.add(localKey(binding.ref.table, binding.local));
       const dirty = new Set(
         [...this.#accepted.keys(), ...next.keys()].filter(
           key => this.#accepted.get(key) !== next.get(key)

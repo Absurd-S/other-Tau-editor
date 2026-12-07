@@ -97,13 +97,16 @@ export function prepareLegacyReferences(
     readonly source: string;
     readonly profile: ReplicationProfile;
     readonly codecs?: ReplicaCodecs;
+    readonly ownedTables?: readonly string[];
     readonly additional?: readonly LegacyReferenceRule[];
     readonly recoverable: (orphan: LegacyOrphan) => boolean;
     readonly check: () => void;
   }
 ): LegacyReferenceSummary {
   const db = driver.db;
-  const local = new LocalRows(db, input.profile, input.codecs ?? {});
+  const local = new LocalRows(db, input.profile, input.codecs ?? {}, undefined, {
+    ownedTables: input.ownedTables,
+  });
   const catalog = new Map(readReplicationCatalog(db).map(table => [table.name, table]));
   const rules: LegacyReferenceRule[] = input.profile.tables.flatMap(table =>
     table.fields.flatMap(field =>

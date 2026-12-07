@@ -14,6 +14,7 @@ export type MainReplicaStorage =
 export interface MainReplicationDeclaration {
   readonly storage?: MainReplicaStorage;
   readonly policy?: TablePolicy;
+  readonly localScope?: { readonly owned: true };
   readonly pending?: readonly string[];
   readonly legacyReferences?: readonly ForeignKeyDefinition[];
   readonly legacyCollections?: readonly { readonly column: string; readonly cursor?: string }[];
@@ -134,6 +135,20 @@ export function mainReplicaLegacyCollections(policies: Readonly<Record<string, T
     Object.entries(source.tables).flatMap(([table, declaration]) =>
       policies[table] && (policies[table].scope ?? "fact") === "fact"
         ? (declaration.legacyCollections ?? []).map(collection => ({ table, ...collection }))
+        : []
+    )
+  );
+}
+
+/** 本机范围声明不改变既有事件、检查点与未确认队列的协议身份。 */
+export function mainReplicaOwnedTables(policies: Readonly<Record<string, TablePolicy>>) {
+  const sources: readonly MainReplicationSource[] = mainReplicationSources;
+  return sources.flatMap(source =>
+    Object.entries(source.tables).flatMap(([table, declaration]) =>
+      declaration.localScope?.owned &&
+      policies[table] &&
+      (policies[table].scope ?? "fact") === "fact"
+        ? [table]
         : []
     )
   );

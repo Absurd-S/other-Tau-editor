@@ -9,6 +9,8 @@ import { NODE_DOCUMENT_MAX_BYTES } from "@tau/collaboration";
 import { collectNodeDocumentResources, isSafeResource } from "@tau/collaboration";
 import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
 import { replicaDiagnosticId } from "../diagnostics";
+import { LocalRows } from "../local-rows";
+import { mainReplicaCodecs } from "./codecs";
 import { decodeStoredKey } from "../stored-values";
 
 export const contentObservationTables = [
@@ -61,7 +63,10 @@ function readCheckpoint(
   return { projectionRevision: row.projection_revision, hash: row.state_hash, state: row.state };
 }
 
-export function createContentPublicationPolicy(read: ReadCheckpoint = readCheckpoint) {
+export function createContentPublicationPolicy(
+  read: ReadCheckpoint = readCheckpoint,
+  ownedTables?: readonly string[]
+) {
   return function contentPublicationPolicy(
     database: Database.Database,
     profile?: ReplicationProfile
@@ -195,9 +200,14 @@ export function createContentPublicationPolicy(read: ReadCheckpoint = readCheckp
     return {
       localInputs: contentObservationTables,
       assertBaselineReady() {
+        const contents = profile?.tables.find(table => table.name === "contents");
+        const local =
+          profile &&
+          new LocalRows(database, profile, mainReplicaCodecs, undefined, { ownedTables });
         for (const row of database
           .prepare("SELECT id FROM contents ORDER BY id")
           .iterate() as Iterable<{ id: number | bigint }>) {
+          if (contents && local?.isLocal(contents, row)) continue;
           const id = Number(row.id);
           if (!Number.isSafeInteger(id) || id <= 0 || readiness(id, true) !== undefined)
             throw new Error(

@@ -52,6 +52,7 @@ import PluginRecordTable from "../../main/modules/tables/plugin-records";
 import PluginLinkTable from "../../main/modules/tables/plugin-links";
 import PluginRefsTable from "../../main/modules/tables/plugin-refs";
 import PluginStorageTable, { pluginStorageSource } from "../../main/modules/tables/plugin-storage";
+import ContentTable from "../../main/modules/tables/content";
 import CardTable from "../../main/modules/tables/card";
 import CalendarTable from "../../main/modules/tables/calendar";
 import CalendarEventTable from "../../main/modules/tables/calendar-event";
@@ -66,6 +67,7 @@ import {
   ordinary,
   createBody,
   establishCreatedBody,
+  establishBodyCheckpoint,
   closeTableReferencePeers,
   assertHealthy,
   policies,
@@ -1666,3 +1668,176 @@ it.runIf(process.env.TAU_PLUGIN_NATIVE_RESTORE === "1")(
   },
   120000
 );
+
+it("只读旧拥有者的独占正文与历史留本机，共享失败保全并重试后完整提升，冷重开保持原队列", async () => {
+  const extra = {
+    plugin_entities: pluginEntityReplicationPolicy,
+    plugin_records: pluginRecordReplicationPolicy,
+    plugin_links: pluginLinkReplicationPolicy,
+  };
+  const root = resolve("../../output/replica-business/plugin-storage-contract", randomUUID());
+  mkdirSync(root, { recursive: true });
+  const cache = new CollaborationLocalStore(join(root, "history"));
+  caches.push(cache);
+  const paragraph = await prepareContentContract("host.paragraph", {
+    type: "paragraph",
+    dataVersion: 1,
+    kind: "block",
+    isVoid: false,
+  });
+  const body = {
+    content: [
+      {
+        type: "paragraph" as const,
+        tauContract: paragraph.id,
+        children: [{ type: "formatted" as const, text: "独占原始正文\ufeff" }],
+      },
+    ],
+    contracts: { [paragraph.id]: paragraph.contract },
+  };
+  const control = { fail: false };
+  let contentId = 0,
+    documentId = "";
+  let left = await peer(
+    "local-owned-left",
+    undefined,
+    join(root, "left.db"),
+    control,
+    false,
+    extra,
+    namespace,
+    async db => {
+      const connection = ordinary(db);
+      const scope = { databaseName: "left", pluginId: "old-owner" };
+      const id = PluginEntityTable.reserveId(connection, scope);
+      const entity = connection.transaction(() => {
+        PluginEntityTable.consumeReservation(connection, scope.pluginId, id);
+        return PluginEntityTable.insertResolved(
+          connection,
+          scope.pluginId,
+          {
+            kind: "note",
+            key: "private",
+            title: "仅本机",
+            meta: {},
+          },
+          body,
+          id
+        );
+      })();
+      contentId = entity.contentId;
+      await establishBodyCheckpoint(connection, contentId);
+      const stored = ContentTable.getContentById(connection, contentId)!;
+      const node = stored.content[0];
+      if (!node || !("type" in node) || node.type !== "paragraph")
+        throw new Error("初始正文缺少可编辑段落");
+      await ContentTable.writeContent(connection, contentId, {
+        contracts: stored.contracts,
+        expectedRevision: stored.revision,
+        content: [{ ...node, children: [{ type: "formatted", text: "本机真实编辑后的正文" }] }],
+      });
+      const state = connection
+        .prepare(
+          "SELECT document_id,state_hash FROM content_documents JOIN content_document_states USING(content_id) WHERE content_id=?"
+        )
+        .get(contentId) as { document_id: string; state_hash: string };
+      documentId = state.document_id;
+      captureLibraryHistory(connection, cache, documentId, false, undefined, {
+        contentId,
+        stateHash: state.state_hash,
+      });
+      expect(new HistoryResourceSets(connection).prepare(documentId)).toBe(true);
+      confirmPluginStorageReadOnly(connection, [scope.pluginId]);
+      const driver = new ReplicaDriver({}, db);
+      try {
+        await mainReplicaBootstrapPreparation(pluginStorageSource(db), policies(db, extra))!.run(
+          db,
+          () => {},
+          driver
+        );
+      } finally {
+        driver.stop();
+      }
+    }
+  );
+  const right = await peer(
+    "local-owned-right",
+    left.checkpoint(),
+    ":memory:",
+    { fail: false },
+    false,
+    extra
+  );
+  const a = ordinary(managedReplicaDatabase(left)),
+    b = ordinary(managedReplicaDatabase(right));
+  const originalState = a
+    .prepare("SELECT hex(state) FROM content_document_states WHERE content_id=?")
+    .pluck()
+    .get(contentId);
+  const originalHistory = a
+    .prepare(
+      "SELECT id,document_id,version_key,metadata,hex(state) AS state,payload_codec FROM content_history_versions WHERE document_id=? ORDER BY id"
+    )
+    .all(documentId);
+  expect(originalHistory.length).toBeGreaterThan(0);
+  expect(JSON.stringify(left.logicalRows())).not.toContain(documentId);
+  expect(
+    b.prepare("SELECT 1 FROM content_documents WHERE document_id=?").get(documentId)
+  ).toBeUndefined();
+  expect(
+    b.prepare("SELECT 1 FROM plugin_entities WHERE plugin_id='old-owner'").get()
+  ).toBeUndefined();
+  const queue = (db: Database.Database) =>
+    db
+      .prepare(
+        "SELECT o.event_id,e.payload FROM replica_outbox o JOIN replica_events e ON e.id=o.event_id ORDER BY o.event_id"
+      )
+      .all();
+  const before = queue(a);
+  control.fail = true;
+  expect(() => CardTable.buildCardFromContent(a, contentId)).toThrow("projection interrupted");
+  control.fail = false;
+  expect(queue(a)).toEqual(before);
+  expect(JSON.stringify(left.logicalRows())).not.toContain(documentId);
+  CardTable.buildCardFromContent(a, contentId);
+  await exchange(left, right, true);
+  expect(
+    b
+      .prepare(
+        "SELECT hex(state) FROM content_document_states JOIN content_documents USING(content_id) WHERE document_id=?"
+      )
+      .pluck()
+      .get(documentId)
+  ).toBe(originalState);
+  expect(
+    b
+      .prepare(
+        "SELECT id,document_id,version_key,metadata,hex(state) AS state,payload_codec FROM content_history_versions WHERE document_id=? ORDER BY id"
+      )
+      .all(documentId)
+  ).toEqual(originalHistory);
+  expect(
+    b.prepare("SELECT 1 FROM plugin_entities WHERE plugin_id='old-owner'").get()
+  ).toBeUndefined();
+  left.write(db => db.prepare("DELETE FROM cards WHERE content_id=?").run(contentId));
+  expect(
+    a
+      .prepare("SELECT hex(state) FROM content_document_states WHERE content_id=?")
+      .pluck()
+      .get(contentId)
+  ).toBe(originalState);
+  const pending = queue(a);
+  expect(pending.length).toBeGreaterThan(0);
+  left.close();
+  left = await peer("local-owned-left", undefined, join(root, "left.db"), control, false, extra);
+  const reopened = ordinary(managedReplicaDatabase(left));
+  expect(queue(reopened)).toEqual(pending);
+  expect(
+    reopened
+      .prepare("SELECT storage_contract FROM plugin_entities WHERE plugin_id='old-owner'")
+      .pluck()
+      .get()
+  ).toBeNull();
+  expect(JSON.stringify(left.logicalRows())).toContain(documentId);
+  for (const store of [left, right]) assertHealthy(store);
+});

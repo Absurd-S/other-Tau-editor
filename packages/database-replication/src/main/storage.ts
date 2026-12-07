@@ -2,7 +2,11 @@ import { taskRecurrenceProjection } from "./task-recurrence-projection";
 import { tableReplicaProjection } from "./table-projection";
 import { operationCountProjection } from "./operation-count-projection";
 import { whiteboardReplicaProjection } from "./whiteboard-projection";
-import { mainReplicaStorageTypes, type MainReplicaStorage } from "@tau/db-schema/main-replication";
+import {
+  mainReplicaStorageTypes,
+  mainReplicaOwnedTables,
+  type MainReplicaStorage,
+} from "@tau/db-schema/main-replication";
 import { REPLICA_METADATA, type TablePolicy } from "@tau/db-schema/replication";
 import type { ReplicaProjectorFactory } from "../projections";
 import type { ReplicaStoreOptions } from "../store";
@@ -21,7 +25,7 @@ export interface MainReplicaStoragePorts {
 export function mainReplicaStoreOptions(
   policies: Readonly<Record<string, TablePolicy>>,
   ports: MainReplicaStoragePorts
-): Pick<ReplicaStoreOptions, "projector" | "publicationPolicy"> {
+): Pick<ReplicaStoreOptions, "projector" | "publicationPolicy" | "localOwnedTables"> {
   const types = mainReplicaStorageTypes(policies);
   const handlers: Record<MainReplicaStorage, ReplicaProjectorFactory | undefined> = {
     content: ports.content,
@@ -40,6 +44,7 @@ export function mainReplicaStoreOptions(
     return factory;
   });
   return {
+    localOwnedTables: mainReplicaOwnedTables(policies),
     ...(factories.length
       ? {
           projector(database, profile) {
@@ -58,7 +63,10 @@ export function mainReplicaStoreOptions(
       : {}),
     ...(types.includes("content")
       ? {
-          publicationPolicy: createContentPublicationPolicy(ports.readContentCheckpoint),
+          publicationPolicy: createContentPublicationPolicy(
+            ports.readContentCheckpoint,
+            mainReplicaOwnedTables(policies)
+          ),
         }
       : {}),
   };

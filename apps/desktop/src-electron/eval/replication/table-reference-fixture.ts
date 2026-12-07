@@ -161,7 +161,14 @@ export async function establishCreatedBody(
   id: number,
   options?: { allowLocalResources?: boolean }
 ) {
-  const db = ordinary(managedReplicaDatabase(store));
+  return establishBodyCheckpoint(ordinary(managedReplicaDatabase(store)), id, options);
+}
+
+export async function establishBodyCheckpoint(
+  db: Database.Database,
+  id: number,
+  options?: { allowLocalResources?: boolean }
+) {
   const repository = new LocalContentSource(db, "library", id);
   // 只为本次新建且未建立检查点的正文确认空缓存，存量材料沿正式保全入口处理。
   expect(

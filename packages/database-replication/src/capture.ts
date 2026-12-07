@@ -73,7 +73,7 @@ function captureReader(driver: ReplicaDriver, table: ReplicationTable) {
   return { select, decode };
 }
 
-export function normalizeCapture(
+type CaptureInput = [
   driver: ReplicaDriver,
   profile: ReplicationProfile,
   changes: readonly CapturedRow[],
@@ -81,8 +81,29 @@ export function normalizeCapture(
   materialized: readonly LogicalRow[],
   header: Omit<ReplicaEvent, "dependencies" | "mutations">,
   checkpointId: string,
-  codecs: ReplicaCodecs = {},
-  lookupStored?: CaptureLookup
+  codecs?: ReplicaCodecs,
+  lookupStored?: CaptureLookup,
+  ownedTables?: readonly string[],
+];
+
+export function normalizeCapture(...input: CaptureInput): CapturedEvent {
+  return captureRows(input, false);
+}
+
+function captureRows(
+  [
+    driver,
+    profile,
+    changes,
+    existing,
+    materialized,
+    header,
+    checkpointId,
+    codecs = {},
+    lookupStored,
+    ownedTables,
+  ]: CaptureInput,
+  scoped: boolean
 ): CapturedEvent {
   const bindings = [...existing];
   const byLocal = new Map(
@@ -102,9 +123,18 @@ export function normalizeCapture(
     return row;
   };
   const inputs = new Map<string, CapturedInput>();
-  changes = scopeCapturedRows(driver.db, profile, codecs, changes, (table, key) =>
-    Boolean(knownBinding(table, key.map(sqlValue)))
-  );
+  if (!scoped)
+    changes = scopeCapturedRows(
+      driver.db,
+      profile,
+      codecs,
+      changes,
+      (table, key) => {
+        const binding = knownBinding(table, key.map(sqlValue));
+        return Boolean(binding && knownRow(binding.ref));
+      },
+      ownedTables
+    );
   const readers = new Map<string, ReturnType<typeof captureReader>>();
   for (const change of changes) {
     const table = replicationTable(profile, change.table);
@@ -505,9 +535,10 @@ export function bootstrapRows(
   driver: ReplicaDriver,
   profile: ReplicationProfile,
   checkpointId: string,
-  codecs: ReplicaCodecs = {}
+  codecs: ReplicaCodecs = {},
+  ownedTables?: readonly string[]
 ): { rows: LogicalRow[]; bindings: IdentityBinding[] } {
-  const local = new LocalRows(driver.db, profile, codecs);
+  const local = new LocalRows(driver.db, profile, codecs, undefined, { ownedTables });
   const changes: CapturedRow[] = profile.tables.flatMap(table => {
     const reader = captureReader(driver, table);
     const values = driver.db.prepare(reader.select).raw().all() as NativeScalar[][];
@@ -534,15 +565,9 @@ export function bootstrapRows(
     sequence: "0",
     clock: "0",
   };
-  const normalized = normalizeCapture(
-    driver,
-    profile,
-    changes,
-    [],
-    [],
-    header,
-    checkpointId,
-    codecs
+  const normalized = captureRows(
+    [driver, profile, changes, [], [], header, checkpointId, codecs, undefined, ownedTables],
+    true
   );
   const stamp = { clock: "0", actor: "seed", sequence: "0" };
   const rows = normalized.event.mutations.flatMap(mutation =>

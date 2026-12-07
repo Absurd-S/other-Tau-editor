@@ -1,12 +1,13 @@
 import { Buffer } from "./bytes";
-import type { ReplicationProfile } from "@tau/db-schema/replication";
+import type { ReplicationProfile, ReplicationTable } from "@tau/db-schema/replication";
 import type { ReplicaDriver, NativeScalar, CapturedRow } from "./driver";
 import { quoteIdentifier } from "./catalog";
 
 /** 只缓存事实表；复制元数据和历史版本不进入每轮规划的 SQLite 快照。 */
 export function createFactMirror(
   source: ReplicaDriver,
-  profile: ReplicationProfile
+  profile: ReplicationProfile,
+  local?: (table: ReplicationTable, values: readonly NativeScalar[]) => boolean
 ): ReplicaDriver {
   const mirror = source.fork();
   try {
@@ -24,10 +25,12 @@ export function createFactMirror(
           .prepare(`SELECT ${columns} FROM ${quoteIdentifier(table.name)}`)
           .raw()
           .iterate() as Iterable<NativeScalar[]>;
-        for (const values of rows)
+        for (const values of rows) {
+          if (local?.(table, values)) continue;
           write.run(
             ...values.map(value => (value instanceof Uint8Array ? Buffer.from(value) : value))
           );
+        }
       }
       syncFactSequences(source, mirror, profile);
     })();

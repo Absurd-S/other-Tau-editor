@@ -65,8 +65,9 @@ export function assertStoredReplicaFacts(
   driver: ReplicaDriver,
   profile: ReplicationProfile,
   rows: ReplicaRows,
-  codecs: ReplicaCodecs
-): void {
+  codecs: ReplicaCodecs,
+  ownedTables?: readonly string[]
+): LocalRows {
   assertMaterializedScope(driver, profile, true);
   const proof = driver.scratch();
   const mismatch = (table: string) =>
@@ -79,7 +80,7 @@ export function assertStoredReplicaFacts(
     const insert = proof.db.prepare("INSERT INTO expected VALUES(?,?) ON CONFLICT DO NOTHING");
     const counts = new Map<string, bigint>(),
       reads = new Map<string, Database.Statement>();
-    const local = new LocalRows(driver.db, profile, codecs);
+    const local = new LocalRows(driver.db, profile, codecs, undefined, { ownedTables });
     proof.db.transaction(() => {
       for (const page of rows.scanCurrentPages(64)) {
         const physical = new PhysicalRows(profile, page, [], driver.db, codecs, {
@@ -101,7 +102,7 @@ export function assertStoredReplicaFacts(
           const actual = read.get(...physical.binding(row.ref).local.map(bindValue)) as
             | Record<string, NativeScalar>
             | undefined;
-          if (!actual || local.isLocal(table, actual)) throw mismatch(table.name);
+          if (!actual || local.isLocal(table, actual, undefined, true)) throw mismatch(table.name);
           const expected = physical.values(row).map(sqlValue),
             actualValues = table.columns.map(column => sqlValue(actual[column.name] ?? null));
           const identical = expected.every((value, index) => {
@@ -124,22 +125,22 @@ export function assertStoredReplicaFacts(
         }
       }
       for (const table of profile.tables) {
-        let actual: bigint;
-        if (local.tables.has(table.name)) {
+        let actual = driver.db
+          .prepare(`SELECT count(*) FROM ${quoteIdentifier(table.name)}`)
+          .pluck()
+          .get() as bigint;
+        // 已证明事实主键单射；总数相等时无需再次遍历不可变流水。
+        if (actual !== (counts.get(table.name) ?? 0n) && local.tables.has(table.name)) {
           actual = 0n;
           for (const row of driver.db
             .prepare(`SELECT * FROM ${quoteIdentifier(table.name)}`)
             .iterate() as Iterable<Record<string, NativeScalar>>)
             if (!local.isLocal(table, row)) actual++;
-        } else {
-          actual = driver.db
-            .prepare(`SELECT count(*) FROM ${quoteIdentifier(table.name)}`)
-            .pluck()
-            .get() as bigint;
         }
         if (actual !== (counts.get(table.name) ?? 0n)) throw mismatch(table.name);
       }
     })();
+    return local;
   } finally {
     proof.close();
   }

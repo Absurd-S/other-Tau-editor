@@ -164,6 +164,7 @@ export interface ReplicaStoreOptions {
   readonly initialization?: "create" | "resume";
   /** 捕获排空只转换当前事务，整库旧表示留到独立升级通道。 */
   readonly compactMetadata?: false;
+  readonly localOwnedTables?: readonly string[];
   readonly projector?: ReplicaProjectorFactory;
   readonly eventWindow?: false | EventWindowLimits;
   readonly publicationPolicy?: (
@@ -209,6 +210,7 @@ export class ReplicaStore {
     this.diagnostics.setRound(round);
   }
   readonly #admissions: CodecRowAdmissions;
+  readonly #localOwnedTables: readonly string[];
   readonly #projections: ReplicaProjections;
   readonly #localObservationTables: ReadonlySet<string>;
   readonly #cascades: ReplicaCascades;
@@ -271,7 +273,10 @@ export class ReplicaStore {
       historicalCodecs
     );
     this.#materializedProfile = this.stateOrNull()?.profile_hash ?? profile.hash;
-    this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs);
+    this.#localOwnedTables = options.localOwnedTables ?? [];
+    this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs, {
+      ownedTables: this.#localOwnedTables,
+    });
     this.rowStorage = new ReplicaRows(
       driver.db,
       profile,
@@ -519,7 +524,7 @@ export class ReplicaStore {
         store.#publicationPolicy?.assertBaselineReady?.();
         store.#chunkedBlobs.validate();
         const id = randomUUID();
-        const seed = bootstrapRows(driver, profile, id, codecs);
+        const seed = bootstrapRows(driver, profile, id, codecs, options.localOwnedTables);
         const checkpoint: ReplicaCheckpoint = {
           protocol: 1,
           source: configuration.source,
@@ -792,7 +797,9 @@ export class ReplicaStore {
   ): void {
     assertMaterializedScope(driver, this.profile);
     const physical = new PhysicalRows(this.profile, rows, bindings, driver.db, this.codecs);
-    const local = new LocalRows(driver.db, this.profile, this.codecs);
+    const local = new LocalRows(driver.db, this.profile, this.codecs, undefined, {
+      ownedTables: this.#localOwnedTables,
+    });
     for (const table of this.profile.tables) {
       const normalizedValues = (input: readonly ReturnType<typeof sqlValue>[]) =>
         normalizedMaterializedValues(table, this.codecs, input);
@@ -807,7 +814,7 @@ export class ReplicaStore {
           return row ? [row] : [];
         }) as Record<string, null | bigint | number | string | Buffer>[];
       const current = actual
-        .filter(row => !local.isLocal(table, row))
+        .filter(row => !local.isLocal(table, row, undefined, true))
         .map(row =>
           normalizedValues(table.columns.map(column => sqlValue(row[column.name] ?? null)))
         )
@@ -881,7 +888,8 @@ export class ReplicaStore {
             },
             checkpoint.id,
             this.codecs,
-            this.rowStorage
+            this.rowStorage,
+            this.#localOwnedTables
           );
           if (captured.event.mutations.length) {
             event = decodeReplicaEvent(
@@ -1287,14 +1295,22 @@ export class ReplicaStore {
     if (this.driver.db.inTransaction) throw new Error("复制规划不能在业务事务内执行");
     const before = this.driver.stamp();
     const data = this.driver.db.transaction(() => {
-      if (this.#verifiedFactsStamp !== before) {
+      if (this.#verifiedFactsStamp !== before || !this.#factMirror) {
         this.#publicationReplayRequired = true;
         this.#eventWindow?.clear();
         this.#factMirror?.close();
         this.#factMirror = undefined;
-        assertStoredReplicaFacts(this.driver, this.profile, this.rowStorage, this.codecs);
+        const local = assertStoredReplicaFacts(
+          this.driver,
+          this.profile,
+          this.rowStorage,
+          this.codecs,
+          this.#localOwnedTables
+        );
+        this.#factMirror = createFactMirror(this.driver, this.profile, (table, values) =>
+          local.isKnownLocal(table, values)
+        );
       }
-      this.#factMirror ??= createFactMirror(this.driver, this.profile);
       const state = this.state();
       const hasPublications = Boolean(
         this.driver.db.prepare("SELECT 1 FROM replica_publications LIMIT 1").get()
@@ -1433,7 +1449,8 @@ export class ReplicaStore {
       bindings,
       this.codecs,
       incompleteManifests,
-      this.driver.db
+      this.driver.db,
+      this.#localOwnedTables
     );
     let capturing = false,
       saved = false;

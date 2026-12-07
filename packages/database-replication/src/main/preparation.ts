@@ -3,6 +3,7 @@ import {
   mainReplicaLegacyReferences,
   mainReplicaLegacyCollections,
   mainReplicaStorageTypes,
+  mainReplicaOwnedTables,
 } from "@tau/db-schema/main-replication";
 import { compileReplicationProfile, type TablePolicy } from "@tau/db-schema/replication";
 import type { ReplicaBootstrapAccess } from "../bootstrap";
@@ -25,6 +26,7 @@ export function mainReplicaBootstrapPreparation(
   policies: Readonly<Record<string, TablePolicy>>
 ): ReplicaBootstrapAccess["preparation"] {
   const types = mainReplicaStorageTypes(policies);
+  const ownedTables = mainReplicaOwnedTables(policies);
   const recurrence = types.includes("task-recurrence"),
     calendar = types.includes("calendar-records"),
     flashcards = types.includes("flashcards"),
@@ -80,7 +82,7 @@ export function mainReplicaBootstrapPreparation(
           )
         ) {
           assertPluginStorageReady(readPluginStorageReadiness(database));
-          preserveLocalRows(driver, { source, profile, codecs, check });
+          preserveLocalRows(driver, { source, profile, codecs, check, ownedTables });
         }
         if (types.includes("content")) {
           const result = prepareLegacyContentHeaders(database, { source, check });
@@ -91,6 +93,7 @@ export function mainReplicaBootstrapPreparation(
           source,
           profile,
           codecs,
+          ownedTables,
           check,
           additional: mainReplicaLegacyReferences(policies).map(({ table, reference }) => ({
             table,
