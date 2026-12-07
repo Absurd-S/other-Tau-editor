@@ -365,6 +365,22 @@ it.runIf(process.env.TAU_CAPTURE_CONVERSION_PRESSURE === "1")(
           }
           expect(planner.diagnostics.snapshots).toBe(current);
           expect(planner.diagnostics.tailBatches).toBeGreaterThanOrEqual(32);
+          const beforeRollback = db.prepare("SELECT * FROM capture_facts WHERE id=16").get();
+          await port.request({ action: "fail" });
+          await expect(write("UPDATE capture_facts SET score=999999 WHERE id=16")).rejects.toThrow(
+            "native capture fault"
+          );
+          expect(db.prepare("SELECT * FROM capture_facts WHERE id=16").get()).toEqual(
+            beforeRollback
+          );
+          await port.request({ action: "resume" });
+          faults++;
+          await write("UPDATE capture_facts SET score=200100 WHERE id=16");
+          await convert();
+          expect(planner.diagnostics.snapshots).toBe(current);
+          expect(db.prepare("SELECT score FROM capture_facts WHERE id=16").pluck().get()).toBe(
+            200100n
+          );
           await write("UPDATE capture_facts SET score=250000 WHERE id=16");
           lateAtCommit = true;
           expect((await convert()).status).toBe("stale");

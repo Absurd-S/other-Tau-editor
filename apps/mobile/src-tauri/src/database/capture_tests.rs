@@ -124,10 +124,16 @@ fn capture_write_or_final_commit_failure_rolls_back_business_and_retains_previou
     tx.execute("UPDATE facts SET label='accepted'", []).unwrap();
     tx.commit().unwrap();
     let original = batch(&db, 1);
+    let before_failed_commit = super::super::replica_commit::token(&db).unwrap();
     let tx = transaction(&db).unwrap();
     tx.execute("INSERT INTO related VALUES(1,999,'missing parent')", [])
         .unwrap();
     assert!(tx.commit().is_err());
+    assert!(continuation_batches(
+        &before_failed_commit,
+        &super::super::replica_commit::token(&db).unwrap()
+    )
+    .is_none());
     assert_eq!(count(&db), 1);
     assert_eq!(batch(&db, 1), original);
     assert!(!db

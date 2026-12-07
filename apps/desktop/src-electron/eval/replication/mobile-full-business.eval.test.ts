@@ -93,6 +93,13 @@ function binding(db: Database.Database) {
   return { configuration, anchor, dataScope: origin };
 }
 type Item = { id: string; revision: string; completed?: boolean };
+const fullBusinessTimeoutMs = Number(process.env.TAU_FULL_BUSINESS_TIMEOUT_MS ?? 7200000);
+if (
+  !Number.isSafeInteger(fullBusinessTimeoutMs) ||
+  fullBusinessTimeoutMs < 7200000 ||
+  fullBusinessTimeoutMs > 21600000
+)
+  throw new Error("完整全库压力时间预算须为2至6小时，轮次与故障范围保持");
 
 async function quickBody(text: string) {
   const paragraph = await prepareContentContract("test.full-library-body", {
@@ -815,5 +822,5 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
       }
     }
   },
-  7200000
+  fullBusinessTimeoutMs
 );

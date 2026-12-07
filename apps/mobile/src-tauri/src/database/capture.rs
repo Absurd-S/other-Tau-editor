@@ -381,65 +381,84 @@ impl CapturedTransaction<'_> {
             mut diagnostic,
         } = self;
         let last_insert = transaction.last_insert_rowid();
-        let mut confirmation = None;
-        if let Some(mut capture) = capture {
-            if !capture.session.is_empty() {
-                let expected: CaptureConfiguration = serde_json::from_str(&capture.configuration)
-                    .map_err(|e| failure(e.to_string()))?;
-                validate(&transaction, &expected)?;
-                let current: String = transaction.query_row(
-                    "SELECT configuration FROM replica_capture_state WHERE id='main'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if current != capture.configuration {
-                    return Err(failure("REPLICA_CAPTURE_CONFLICT: 捕获配置在事务内变化"));
-                }
-                let schema: i64 =
-                    transaction.pragma_query_value(None, "schema_version", |row| row.get(0))?;
-                if schema != capture.schema_cookie {
-                    return Err(failure(
-                        "REPLICA_CAPTURE_MIGRATION_REQUIRED: 业务事务改变了捕获结构",
-                    ));
-                }
-                transaction.execute("INSERT INTO replica_capture_batches(transaction_id,configuration,byte_length,part_count,payload_hash)VALUES(?1,?2,0,0,?3)",params![uuid::Uuid::new_v4().to_string(),capture.configuration,"0".repeat(64)])?;
-                let batch = transaction.last_insert_rowid();
-                let mut sink = Parts {
-                    db: &transaction,
-                    batch,
-                    buffer: Vec::with_capacity(PART_BYTES),
-                    count: 0,
-                    total: 0,
-                    digest: Sha256::new(),
-                    error: None,
-                };
-                let result = capture.session.changeset_strm(&mut sink);
-                if let Some(error) = sink.error.take() {
-                    return Err(error);
-                }
-                result?;
-                sink.finish_part()?;
-                if sink.total == 0 {
-                    transaction
-                        .execute("DELETE FROM replica_capture_batches WHERE id=?1", [batch])?;
-                } else {
-                    let hash = format!("{:x}", sink.digest.finalize());
-                    transaction.execute("UPDATE replica_capture_batches SET byte_length=?1,part_count=?2,payload_hash=?3 WHERE id=?4",params![sink.total as i64,sink.count as i64,hash,batch])?;
-                    if let Some(diagnostic) = diagnostic.as_mut() {
-                        diagnostic.captured(sink.total, hash);
+        let rollback = capture.as_ref().map(|capture| capture.observation.clone());
+        let prepared = (|| {
+            let mut confirmation = None;
+            if let Some(mut capture) = capture {
+                if !capture.session.is_empty() {
+                    let expected: CaptureConfiguration =
+                        serde_json::from_str(&capture.configuration)
+                            .map_err(|e| failure(e.to_string()))?;
+                    validate(&transaction, &expected)?;
+                    let current: String = transaction.query_row(
+                        "SELECT configuration FROM replica_capture_state WHERE id='main'",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    if current != capture.configuration {
+                        return Err(failure("REPLICA_CAPTURE_CONFLICT: 捕获配置在事务内变化"));
                     }
-                    if capture.metadata.is_empty() {
-                        confirmation = Some(
-                            capture
-                                .observation
-                                .prepare(&transaction, batch)
-                                .map_err(failure)?,
-                        );
+                    let schema: i64 =
+                        transaction.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+                    if schema != capture.schema_cookie {
+                        return Err(failure(
+                            "REPLICA_CAPTURE_MIGRATION_REQUIRED: 业务事务改变了捕获结构",
+                        ));
+                    }
+                    transaction.execute("INSERT INTO replica_capture_batches(transaction_id,configuration,byte_length,part_count,payload_hash)VALUES(?1,?2,0,0,?3)",params![uuid::Uuid::new_v4().to_string(),capture.configuration,"0".repeat(64)])?;
+                    let batch = transaction.last_insert_rowid();
+                    let mut sink = Parts {
+                        db: &transaction,
+                        batch,
+                        buffer: Vec::with_capacity(PART_BYTES),
+                        count: 0,
+                        total: 0,
+                        digest: Sha256::new(),
+                        error: None,
+                    };
+                    let result = capture.session.changeset_strm(&mut sink);
+                    if let Some(error) = sink.error.take() {
+                        return Err(error);
+                    }
+                    result?;
+                    sink.finish_part()?;
+                    if sink.total == 0 {
+                        transaction
+                            .execute("DELETE FROM replica_capture_batches WHERE id=?1", [batch])?;
+                    } else {
+                        let hash = format!("{:x}", sink.digest.finalize());
+                        transaction.execute("UPDATE replica_capture_batches SET byte_length=?1,part_count=?2,payload_hash=?3 WHERE id=?4",params![sink.total as i64,sink.count as i64,hash,batch])?;
+                        if let Some(diagnostic) = diagnostic.as_mut() {
+                            diagnostic.captured(sink.total, hash);
+                        }
+                        if capture.metadata.is_empty() {
+                            confirmation = Some(
+                                capture
+                                    .observation
+                                    .prepare(&transaction, batch)
+                                    .map_err(failure)?,
+                            );
+                        }
                     }
                 }
+                drop(capture);
             }
-            drop(capture);
-        }
+            Ok(confirmation)
+        })();
+        let confirmation = match prepared {
+            Ok(confirmation) => confirmation,
+            Err(error) => {
+                let failed = Err(error);
+                if let Some(diagnostic) = diagnostic.as_mut() {
+                    diagnostic.finish(&failed);
+                }
+                transaction.rollback()?;
+                if let Some(rollback) = rollback {
+                    rollback.rolled_back(database);
+                }
+                return failed;
+            }
+        };
         // 捕获元数据插入不能改变原业务在提交后读取的实体编号回执。
         unsafe { rusqlite::ffi::sqlite3_set_last_insert_rowid(transaction.handle(), last_insert) };
         let committed = transaction.commit();
@@ -455,12 +474,18 @@ impl CapturedTransaction<'_> {
     #[cfg(test)]
     pub fn rollback(self) -> rusqlite::Result<()> {
         let Self {
+            database,
             transaction,
             capture,
             ..
         } = self;
+        let rollback = capture.as_ref().map(|capture| capture.observation.clone());
         drop(capture);
-        transaction.rollback()
+        transaction.rollback()?;
+        if let Some(rollback) = rollback {
+            rollback.rolled_back(database);
+        }
+        Ok(())
     }
 }
 

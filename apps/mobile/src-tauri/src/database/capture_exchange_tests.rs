@@ -186,7 +186,84 @@ fn snapshot_tokens_reject_reopened_connections_even_when_sqlite_counters_repeat(
 }
 
 #[test]
-fn continuation_proves_only_successful_capture_chain_and_rejects_rollback_or_unmanaged_gaps() {
+fn capture_preparation_rollback_keeps_the_next_successful_capture_continuation() {
+    let (db, scope, first) = fixture();
+    db.execute_batch("CREATE TEMP TRIGGER fail_capture_tail BEFORE INSERT ON main.replica_capture_parts BEGIN SELECT RAISE(ABORT,'capture rollback proof');END").unwrap();
+    let expected = replica_commit::token(&db).unwrap();
+    let tx = capture::transaction(&db).unwrap();
+    tx.execute("UPDATE facts SET label='failed input'", [])
+        .unwrap();
+    assert!(tx
+        .commit()
+        .unwrap_err()
+        .to_string()
+        .contains("capture rollback proof"));
+    db.execute_batch("DROP TRIGGER fail_capture_tail").unwrap();
+    assert_eq!(
+        db.query_row("SELECT label FROM facts", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "after"
+    );
+    let tx = capture::transaction(&db).unwrap();
+    tx.execute("UPDATE facts SET label='accepted retry'", [])
+        .unwrap();
+    tx.commit().unwrap();
+    let continuation = tail(
+        &db,
+        &CaptureTailRequest {
+            scope,
+            expected,
+            after: first.id,
+        },
+    )
+    .unwrap();
+    let CaptureTail::Ready { batches, .. } = continuation else {
+        panic!("confirmed pre-COMMIT rollback forced a full snapshot");
+    };
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        db.query_row("SELECT label FROM facts", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "accepted retry"
+    );
+}
+
+#[test]
+fn unconfirmed_transaction_drop_still_requires_a_snapshot_after_a_successful_retry() {
+    let (db, scope, first) = fixture();
+    let expected = replica_commit::token(&db).unwrap();
+    {
+        let tx = capture::transaction(&db).unwrap();
+        tx.execute("UPDATE facts SET label='unconfirmed drop'", [])
+            .unwrap();
+    }
+    let tx = capture::transaction(&db).unwrap();
+    tx.execute("UPDATE facts SET label='accepted after drop'", [])
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(matches!(
+        tail(
+            &db,
+            &CaptureTailRequest {
+                scope,
+                expected,
+                after: first.id
+            }
+        )
+        .unwrap(),
+        CaptureTail::SnapshotRequired
+    ));
+}
+
+#[test]
+fn continuation_proves_confirmed_rollback_and_captures_but_rejects_unmanaged_gaps() {
     let (db, scope, first) = fixture();
     let expected = replica_commit::token(&db).unwrap();
     let tx = capture::transaction(&db).unwrap();
@@ -229,18 +306,19 @@ fn continuation_proves_only_successful_capture_chain_and_rejects_rollback_or_unm
     tx.execute("UPDATE facts SET label='after rollback'", [])
         .unwrap();
     tx.commit().unwrap();
-    assert!(matches!(
-        tail(
-            &db,
-            &CaptureTailRequest {
-                scope: scope.clone(),
-                expected: stamp,
-                after: id
-            }
-        )
-        .unwrap(),
-        CaptureTail::SnapshotRequired
-    ));
+    let continuation = tail(
+        &db,
+        &CaptureTailRequest {
+            scope: scope.clone(),
+            expected: stamp,
+            after: id,
+        },
+    )
+    .unwrap();
+    let CaptureTail::Ready { batches, .. } = continuation else {
+        panic!("explicit successful rollback lost the following capture");
+    };
+    assert_eq!(batches.len(), 1);
     let expected = replica_commit::token(&db).unwrap();
     let after = db
         .query_row("SELECT max(id) FROM replica_capture_batches", [], |row| {

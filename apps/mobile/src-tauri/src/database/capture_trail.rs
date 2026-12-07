@@ -10,10 +10,11 @@ type Registry = Mutex<VecDeque<(String, Weak<Links>)>>;
 
 #[derive(Clone)]
 struct Link {
-    batch: i64,
+    batch: Option<i64>,
     before: String,
     after: String,
 }
+#[derive(Clone)]
 pub(super) struct Observation {
     before: String,
     links: Arc<Links>,
@@ -73,12 +74,35 @@ impl Observation {
     pub(super) fn prepare(&self, db: &Connection, batch: i64) -> Result<Confirmation, String> {
         Ok(Confirmation {
             link: Link {
-                batch,
+                batch: Some(batch),
                 before: self.before.clone(),
                 after: replica_commit::token(db)?,
             },
             links: self.links.clone(),
         })
+    }
+    pub(super) fn rolled_back(self, db: &Connection) {
+        if !db.is_autocommit() {
+            return;
+        }
+        let Ok(after) = replica_commit::token(db) else {
+            return;
+        };
+        if self.before == after
+            || self.before.rsplit_once(':').map(|value| value.0)
+                != after.rsplit_once(':').map(|value| value.0)
+        {
+            return;
+        }
+        Confirmation {
+            link: Link {
+                batch: None,
+                before: self.before,
+                after,
+            },
+            links: self.links,
+        }
+        .committed(db);
     }
 }
 impl Confirmation {
@@ -110,7 +134,9 @@ pub(super) fn chain(before: &str, after: &str) -> Option<Vec<i64>> {
         if link.before != expected {
             return None;
         }
-        batches.push(link.batch);
+        if let Some(batch) = link.batch {
+            batches.push(batch);
+        }
         if link.after == after {
             return Some(batches);
         }
