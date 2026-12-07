@@ -8,12 +8,18 @@ import {
   readPluginStorageDeclaration,
 } from "@tau/db-schema/plugin-storage";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { resolve, join } from "node:path";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import { ensureMainSchema } from "../../main/modules/main-schema";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
+import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
+import {
+  startLocalReplicaRelay,
+  LoopbackReplicaProvider,
+} from "../../main/modules/database-replication/local-relay";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import {
   confirmPluginStorageReadOnly,
@@ -52,6 +58,7 @@ import PluginRecordTable from "../../main/modules/tables/plugin-records";
 import PluginLinkTable from "../../main/modules/tables/plugin-links";
 import PluginRefsTable from "../../main/modules/tables/plugin-refs";
 import PluginStorageTable, { pluginStorageSource } from "../../main/modules/tables/plugin-storage";
+import databaseModule from "../../main/modules/database";
 import ContentTable from "../../main/modules/tables/content";
 import CardTable from "../../main/modules/tables/card";
 import CalendarTable from "../../main/modules/tables/calendar";
@@ -76,7 +83,9 @@ import {
 
 const caches: CollaborationLocalStore[] = [];
 const hosts: PluginHost[] = [];
+const closeResources: (() => Promise<void>)[] = [];
 afterEach(async () => {
+  for (const close of closeResources.splice(0)) await close();
   for (const host of hosts.splice(0)) await host.dispose();
   for (const cache of caches.splice(0)) cache.db.close();
   await closeTableReferencePeers();
@@ -1669,7 +1678,7 @@ it.runIf(process.env.TAU_PLUGIN_NATIVE_RESTORE === "1")(
   120000
 );
 
-it("只读旧拥有者的独占正文与历史留本机，共享失败保全并重试后完整提升，冷重开保持原队列", async () => {
+it("只读旧拥有者的正文、历史专属附件留本机，已有全局正文共享资源与正文提升可重试并保留原队列", async () => {
   const extra = {
     plugin_entities: pluginEntityReplicationPolicy,
     plugin_records: pluginRecordReplicationPolicy,
@@ -1685,19 +1694,54 @@ it("只读旧拥有者的独占正文与历史留本机，共享失败保全并�
     kind: "block",
     isVoid: false,
   });
-  const body = {
-    content: [
-      {
-        type: "paragraph" as const,
-        tauContract: paragraph.id,
-        children: [{ type: "formatted" as const, text: "独占原始正文\ufeff" }],
-      },
-    ],
-    contracts: { [paragraph.id]: paragraph.contract },
+  const image = await prepareContentContract("tau.image", {
+    type: "image",
+    dataVersion: 1,
+    kind: "block",
+    isVoid: true,
+    resources: [{ path: "url", kind: "image" }],
+  });
+  const relay = await startLocalReplicaRelay({ database: join(root, "relay.db") });
+  closeResources.push(() => relay.close());
+  const baseProvider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const requests: { method: string; name: string }[] = [];
+  const provider: ReplicaObjectProvider = {
+    get: async name => {
+      requests.push({ method: "GET", name });
+      return baseProvider.get(name);
+    },
+    putImmutable: async (name, bytes) => {
+      requests.push({ method: "PUT", name });
+      return baseProvider.putImmutable(name, bytes);
+    },
+    list: baseProvider.list.bind(baseProvider),
+  };
+  const assets = new Map<string, { reference: string; bytes: Buffer; file: string }>();
+  const paragraphNode = {
+    type: "paragraph" as const,
+    tauContract: paragraph.id,
+    children: [{ type: "formatted" as const, text: "独占原始正文\ufeff" }],
+  };
+  const body: {
+    content: (
+      | typeof paragraphNode
+      | {
+          type: "image";
+          tauContract: string;
+          url: string;
+          children: { type: "formatted"; text: string }[];
+        }
+    )[];
+    contracts: Record<string, typeof paragraph.contract>;
+  } = {
+    content: [paragraphNode],
+    contracts: { [paragraph.id]: paragraph.contract, [image.id]: image.contract },
   };
   const control = { fail: false };
   let contentId = 0,
-    documentId = "";
+    documentId = "",
+    sharedBody = 0,
+    sharedDocumentId = "";
   let left = await peer(
     "local-owned-left",
     undefined,
@@ -1708,6 +1752,24 @@ it("只读旧拥有者的独占正文与历史留本机，共享失败保全并�
     namespace,
     async db => {
       const connection = ordinary(db);
+      const input = new ReplicaResourceFiles(
+        { driver: { db }, write: run => db.transaction(() => run(db))() },
+        join(root, "source-files")
+      );
+      for (const name of ["past", "current", "shared"]) {
+        const bytes = Buffer.from([0, 128, 255, name.charCodeAt(0)]),
+          file = join(root, `${name}.bin`);
+        writeFileSync(file, bytes);
+        assets.set(name, { reference: await input.importFile(file), bytes, file });
+      }
+      body.content.push(
+        ...["past", "shared"].map(name => ({
+          type: "image" as const,
+          tauContract: image.id,
+          url: assets.get(name)!.reference,
+          children: [{ type: "formatted" as const, text: "" }],
+        }))
+      );
       const scope = { databaseName: "left", pluginId: "old-owner" };
       const id = PluginEntityTable.reserveId(connection, scope);
       const entity = connection.transaction(() => {
@@ -1726,7 +1788,7 @@ it("只读旧拥有者的独占正文与历史留本机，共享失败保全并�
         );
       })();
       contentId = entity.contentId;
-      await establishBodyCheckpoint(connection, contentId);
+      await establishBodyCheckpoint(connection, contentId, { allowLocalResources: true });
       const stored = ContentTable.getContentById(connection, contentId)!;
       const node = stored.content[0];
       if (!node || !("type" in node) || node.type !== "paragraph")
@@ -1734,7 +1796,18 @@ it("只读旧拥有者的独占正文与历史留本机，共享失败保全并�
       await ContentTable.writeContent(connection, contentId, {
         contracts: stored.contracts,
         expectedRevision: stored.revision,
-        content: [{ ...node, children: [{ type: "formatted", text: "本机真实编辑后的正文" }] }],
+        content: [
+          { ...node, children: [{ type: "formatted", text: "本机真实编辑后的正文" }] },
+          ...stored.content
+            .slice(1)
+            .map(value =>
+              "type" in value &&
+              value.type === "image" &&
+              value.url === assets.get("past")!.reference
+                ? { ...value, url: assets.get("current")!.reference }
+                : value
+            ),
+        ],
       });
       const state = connection
         .prepare(
@@ -1747,6 +1820,30 @@ it("只读旧拥有者的独占正文与历史留本机，共享失败保全并�
         stateHash: state.state_hash,
       });
       expect(new HistoryResourceSets(connection).prepare(documentId)).toBe(true);
+      const sharedNode = {
+        type: "image" as const,
+        tauContract: image.id,
+        url: assets.get("shared")!.reference,
+        children: [{ type: "formatted" as const, text: "" }],
+      };
+      const shared = ContentTable.createPendingContent(connection, {
+        content: [sharedNode],
+        contracts: body.contracts,
+      });
+      CardTable.buildCardFromContent(connection, shared);
+      await establishBodyCheckpoint(connection, shared, { allowLocalResources: true });
+      const sharedState = connection
+        .prepare(
+          "SELECT document_id,state_hash FROM content_documents JOIN content_document_states USING(content_id) WHERE content_id=?"
+        )
+        .get(shared) as { document_id: string; state_hash: string };
+      sharedBody = shared;
+      sharedDocumentId = sharedState.document_id;
+      captureLibraryHistory(connection, cache, sharedDocumentId, false, undefined, {
+        contentId: shared,
+        stateHash: sharedState.state_hash,
+      });
+      expect(new HistoryResourceSets(connection).prepare(sharedDocumentId)).toBe(true);
       confirmPluginStorageReadOnly(connection, [scope.pluginId]);
       const driver = new ReplicaDriver({}, db);
       try {
@@ -1763,13 +1860,64 @@ it("只读旧拥有者的独占正文与历史留本机，共享失败保全并�
   const right = await peer(
     "local-owned-right",
     left.checkpoint(),
-    ":memory:",
+    join(root, "right.db"),
     { fail: false },
     false,
     extra
   );
   const a = ordinary(managedReplicaDatabase(left)),
     b = ordinary(managedReplicaDatabase(right));
+  const sourceFiles = new ReplicaResourceFiles(left, join(root, "source-files"), provider);
+  const targetFiles = new ReplicaResourceFiles(right, join(root, "target-files"), provider);
+  const libraryName = `typed-owned-${randomUUID()}`;
+  databaseModule.databases.set(libraryName, a);
+  const context = vi.spyOn(databaseModule, "replicaResourceContext").mockImplementation(name => {
+    if (name !== libraryName) throw new Error("夹具不能访问其他资料库");
+    return { directory: root, home: root, locationId: libraryName, historicalDirectories: [] };
+  });
+  closeResources.push(async () => {
+    context.mockRestore();
+    if (databaseModule.databases.get(libraryName) === a)
+      databaseModule.databases.delete(libraryName);
+  });
+  const asset = (name: string) => assets.get(name)!;
+  const id = (name: string) => asset(name).reference.slice("tau-resource:".length);
+  const visibleResources = (store: typeof left) =>
+    store
+      .logicalRows()
+      .filter(row => row.ref.table === "resource_blobs")
+      .map(row => row.fields.id?.value)
+      .map(value =>
+        value?.kind === "values" && value.values[0]?.kind === "text" ? value.values[0].value : ""
+      );
+  expect(visibleResources(left)).toEqual([id("shared")]);
+  expect(visibleResources(right)).toEqual([id("shared")]);
+  expect(
+    String(a.prepare("SELECT content FROM contents WHERE id=?").pluck().get(contentId))
+  ).not.toContain(asset("past").reference);
+  expect(
+    String(
+      a
+        .prepare(
+          "SELECT group_concat(data) FROM content_history_resources JOIN content_history_versions ON version_id=content_history_versions.id WHERE document_id=?"
+        )
+        .pluck()
+        .get(documentId)
+    )
+  ).toContain(id("past"));
+  expect((await sourceFiles.sync(() => undefined, 8)).pending).toBe(0);
+  expect((await targetFiles.sync(() => undefined, 8)).pending).toBe(0);
+  for (const name of ["past", "current"]) {
+    expect(await sourceFiles.transfer(asset(name).reference)).toBe(false);
+    expect(
+      requests.some(request =>
+        request.name.includes(createHash("sha256").update(asset(name).bytes).digest("hex"))
+      )
+    ).toBe(false);
+  }
+  await left.driver.db.backup(join(root, "private-left.db"));
+  await right.driver.db.backup(join(root, "private-right.db"));
+  writeFileSync(join(root, "private-requests.json"), JSON.stringify(requests, null, 2));
   const originalState = a
     .prepare("SELECT hex(state) FROM content_document_states WHERE content_id=?")
     .pluck()
@@ -1793,14 +1941,69 @@ it("只读旧拥有者的独占正文与历史留本机，共享失败保全并�
         "SELECT o.event_id,e.payload FROM replica_outbox o JOIN replica_events e ON e.id=o.event_id ORDER BY o.event_id"
       )
       .all();
+  const sharedValue = ContentTable.getContentById(a, sharedBody)!;
+  await ContentTable.writeContent(a, sharedBody, {
+    expectedRevision: sharedValue.revision,
+    contracts: sharedValue.contracts,
+    content: sharedValue.content.map(value =>
+      "type" in value && value.type === "image"
+        ? { ...value, url: asset("current").reference }
+        : value
+    ),
+  });
+  const sharedState = a
+    .prepare("SELECT state_hash FROM content_document_states WHERE content_id=?")
+    .pluck()
+    .get(sharedBody) as string;
+  captureLibraryHistory(a, cache, sharedDocumentId, false, undefined, {
+    contentId: sharedBody,
+    stateHash: sharedState,
+  });
+  expect(new HistoryResourceSets(a).prepare(sharedDocumentId)).toBe(true);
+  await exchange(left, right, true);
+  expect(visibleResources(right).sort()).toEqual([id("current"), id("shared")].sort());
+  expect(JSON.stringify(right.logicalRows())).not.toContain(documentId);
+  expect(await sourceFiles.transfer(asset("current").reference)).toBe(true);
+  for (let page = 0; page < assets.size; page++) await targetFiles.sync(() => undefined, 8);
+  expect(readFileSync((await targetFiles.resolve(asset("current").reference))!)).toEqual(
+    asset("current").bytes
+  );
+  expect(
+    requests.some(request =>
+      request.name.includes(createHash("sha256").update(asset("past").bytes).digest("hex"))
+    )
+  ).toBe(false);
   const before = queue(a);
+  expect(before.length).toBeGreaterThan(0);
+  await left.driver.db.backup(join(root, "before-rollback.db"));
+  const events = () =>
+    (
+      a.prepare("SELECT payload FROM replica_events ORDER BY id").all() as { payload: Buffer }[]
+    ).map(row => decodeReplicaEvent(row.payload, left.profile, left.limits));
+  const oldEvents = new Set(events().map(event => event.id));
   control.fail = true;
   expect(() => CardTable.buildCardFromContent(a, contentId)).toThrow("projection interrupted");
   control.fail = false;
   expect(queue(a)).toEqual(before);
   expect(JSON.stringify(left.logicalRows())).not.toContain(documentId);
   CardTable.buildCardFromContent(a, contentId);
+  const newResources = events()
+    .filter(event => !oldEvents.has(event.id))
+    .flatMap(event =>
+      event.mutations
+        .filter(mutation => mutation.row.table === "resource_blobs")
+        .map(mutation => mutation.row.key)
+    );
+  expect(newResources).toHaveLength(1);
+  expect(newResources[0]).toContain(id("past"));
   await exchange(left, right, true);
+  expect(visibleResources(right).sort()).toEqual([...assets.keys()].map(id).sort());
+  expect(await sourceFiles.transfer(asset("past").reference)).toBe(true);
+  for (let page = 0; page < assets.size; page++) await targetFiles.sync(() => undefined, 8);
+  for (const value of assets.values()) {
+    expect(readFileSync(value.file)).toEqual(value.bytes);
+    expect(readFileSync((await targetFiles.resolve(value.reference))!)).toEqual(value.bytes);
+  }
   expect(
     b
       .prepare(
@@ -1840,4 +2043,34 @@ it("只读旧拥有者的独占正文与历史留本机，共享失败保全并�
   ).toBeNull();
   expect(JSON.stringify(left.logicalRows())).toContain(documentId);
   for (const store of [left, right]) assertHealthy(store);
+  writeFileSync(
+    join(root, "acceptance.json"),
+    JSON.stringify(
+      {
+        passed: true,
+        directory: root,
+        documentId,
+        contentId,
+        sharedDocumentId,
+        assets: [...assets].map(([name, value]) => ({
+          name,
+          reference: value.reference,
+          bytesHex: value.bytes.toString("hex"),
+          originalFile: value.file,
+          receivedFile: join(
+            root,
+            "target-files",
+            "blobs",
+            `${value.reference.slice("tau-resource:".length)}.bin`
+          ),
+        })),
+        originalQueueBeforeRollback: before.map(row => (row as { event_id: string }).event_id),
+        reopenedQueue: pending.map(row => (row as { event_id: string }).event_id),
+        fullTwelveRoundAcceptance: false,
+      },
+      null,
+      2
+    )
+  );
+  console.info("TAU_LOCAL_OWNED_RESOURCES", JSON.stringify({ directory: root }));
 });

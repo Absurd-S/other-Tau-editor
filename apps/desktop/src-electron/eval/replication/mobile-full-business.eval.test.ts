@@ -31,6 +31,7 @@ import { ReplicaStore } from "@tau/database-replication/store";
 import { AutomaticReplicaSync, type ReplicaDataScope } from "@tau/database-replication/transport";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
+import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import {
@@ -94,13 +95,7 @@ function binding(db: Database.Database) {
   return { configuration, anchor, dataScope: origin };
 }
 type Item = { id: string; revision: string; completed?: boolean };
-const fullBusinessTimeoutMs = Number(process.env.TAU_FULL_BUSINESS_TIMEOUT_MS ?? 7200000);
-if (
-  !Number.isSafeInteger(fullBusinessTimeoutMs) ||
-  fullBusinessTimeoutMs < 7200000 ||
-  fullBusinessTimeoutMs > 21600000
-)
-  throw new Error("完整全库压力时间预算须为2至6小时，轮次与故障范围保持");
+const fullBusinessTimeoutMs = 7200000;
 
 async function quickBody(text: string) {
   const paragraph = await prepareContentContract("test.full-library-body", {
@@ -227,6 +222,60 @@ it.runIf(!!process.env.TAU_FULL_BUSINESS_PLAN_BENCHMARK)(
       };
       writeFileSync(join(directory, "summary.json"), JSON.stringify(summary, null, 2));
       console.info("TAU_FULL_BUSINESS_PLAN_BENCHMARK", JSON.stringify({ directory, ...summary }));
+      if (process.env.TAU_FULL_BUSINESS_RESOURCE_BENCHMARK) {
+        // 保留写前只读对账副本，热路径验证不覆盖冷重放证据。
+        await driver.db.backup(join(directory, "cold.db"));
+        const relay = await startLocalReplicaRelay({
+          database: join(directory, "resource-relay.db"),
+        });
+        const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+        const files = new ReplicaResourceFiles(store, join(directory, "resource-hot"), provider);
+        const input = join(directory, "new-resource.bin"),
+          bytes = Buffer.from(`resource-hot-${randomUUID()}`);
+        writeFileSync(input, bytes);
+        try {
+          const beginImport = performance.now();
+          const reference = await files.importFile(input);
+          const importMs = performance.now() - beginImport;
+          const afterImport = driver.db
+            .prepare("SELECT id,payload FROM replica_events ORDER BY id")
+            .all();
+          const beginTransfer = performance.now();
+          expect(await files.transfer(reference)).toBe(true);
+          const transferAndReceiptMs = performance.now() - beginTransfer;
+          expect(readFileSync((await files.resolve(reference))!)).toEqual(bytes);
+          expect(
+            driver.db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()
+          ).toEqual(afterImport);
+          for (const row of retained) expect(afterImport).toContainEqual(row);
+          const afterOutbox = driver.db
+            .prepare("SELECT event_id FROM replica_outbox ORDER BY event_id")
+            .all();
+          for (const row of outbox) expect(afterOutbox).toContainEqual(row);
+          expect(driver.db.pragma("integrity_check", { simple: true })).toBe("ok");
+          expect(driver.db.pragma("foreign_key_check")).toEqual([]);
+          expect(await sha256(source)).toBe(before);
+          const hot = {
+            passed: true,
+            reference,
+            importMs,
+            transferAndReceiptMs,
+            maximumResidentSetBytes: process.resourceUsage().maxRSS * 1024,
+            coldAuditDatabase: join(directory, "cold.db"),
+            originalEventsRetained: retained.length,
+            originalOutboxRetained: outbox.length,
+            receiptAddsNoEvents: true,
+            fullTwelveRoundAcceptance: false,
+          };
+          writeFileSync(join(directory, "resource-hot-summary.json"), JSON.stringify(hot, null, 2));
+          console.info(
+            "TAU_FULL_BUSINESS_RESOURCE_BENCHMARK",
+            JSON.stringify({ directory, ...hot })
+          );
+        } finally {
+          await relay.close();
+        }
+      }
     } finally {
       if (store) store.close();
       else driver.close();

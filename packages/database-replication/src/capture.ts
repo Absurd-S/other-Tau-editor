@@ -11,9 +11,8 @@ import {
   isEmptyReplicationReference,
   canonicalJson,
   valueReferences,
-  withCodecValueReferences,
   encodeJsonReferences,
-  encodeCodecSqlReferences,
+  encodeSqlFieldValue,
 } from "@tau/db-schema/replication";
 import type {
   FieldValue,
@@ -24,7 +23,6 @@ import type {
   ReplicationProfile,
   RowReference,
   SqlValue,
-  ValueReference,
   ReplicationTable,
 } from "@tau/db-schema/replication";
 import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
@@ -349,50 +347,30 @@ function captureRows(
         return value;
       });
       if (!field.reference || isEmptyReplicationReference(field, values.map(sqlValue))) {
-        let sql = values.map(sqlValue);
-        let references: readonly ValueReference[] | undefined;
-        if (field.jsonReferences) {
-          const value = sql[0];
-          if (sql.length !== 1 || !value) throw new Error("JSON 引用列数无效");
-          const encoded = encodeJsonReferences(value, field.jsonReferences, resolveJsonReference);
-          sql = [encoded.value];
-          references = encoded.references;
-        }
-        if (field.codec) {
-          const codec = codecs[field.codec];
-          if (!codec) throw new Error(`复制合并类型未装配: ${field.codec}`);
-          if (codec.prepareSql) sql = [...codec.prepareSql(sql, row)];
-          if (codec.sqlReferences)
-            sql = [...encodeCodecSqlReferences(field, codec, sql, resolveJsonReference)];
-          const known = knownBinding(table.name, input.key);
-          const previous = known ? knownRow(known.ref)?.fields[field.id]?.value : undefined;
-          const encoded = codec.fromSql(sql, previous, {
+        const known = field.codec ? knownBinding(table.name, input.key) : undefined;
+        const previous = known ? knownRow(known.ref)?.fields[field.id]?.value : undefined;
+        const value = encodeSqlFieldValue(
+          field,
+          values.map(sqlValue),
+          codecs,
+          {
             actor: header.actor,
             event: header.id,
             clock: header.clock,
             sequence: header.sequence,
             row,
-          });
-          const merged = previous ? codec.merge(previous, encoded) : encoded;
-          if (field.codecReferences) {
-            const complete = withCodecValueReferences(field, merged, codecs);
-            references = complete.kind === "values" ? complete.references : undefined;
-            for (const reference of references ?? []) {
-              const target = knownRow(reference.target);
-              if (target)
-                for (const event of rowDependencies(target))
-                  if (event !== checkpointId) dependencies.add(event);
-            }
+          },
+          resolveJsonReference,
+          previous
+        );
+        fields[field.id] = value;
+        if (field.codecReferences && value.kind === "values")
+          for (const reference of value.references ?? []) {
+            const target = knownRow(reference.target);
+            if (target)
+              for (const event of rowDependencies(target))
+                if (event !== checkpointId) dependencies.add(event);
           }
-          if (
-            canonicalJson(codec.toSql(merged)) !==
-            canonicalJson(codec.normalizeSql ? codec.normalizeSql(sql, row) : sql)
-          )
-            throw new Error(`合并类型不能还原本机写入，保留原状态: ${table.name}.${field.id}`);
-          if (encoded.kind !== "values") throw new Error("合并类型不能返回整列引用");
-          fields[field.id] = { ...encoded, ...(references ? { references } : {}) };
-        } else
-          fields[field.id] = { kind: "values", values: sql, ...(references ? { references } : {}) };
         continue;
       }
       let targetName = field.reference.table;

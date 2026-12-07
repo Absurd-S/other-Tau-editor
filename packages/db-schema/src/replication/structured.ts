@@ -307,6 +307,43 @@ export function encodeCodecSqlReferences(
   return result;
 }
 
+/** 捕获与本机范围读取沿同一条声明转换，保持完整合并状态的引用。 */
+export function encodeSqlFieldValue(
+  field: ReplicationField,
+  input: readonly SqlValue[],
+  codecs: ReplicaCodecs,
+  context: Parameters<ReplicaValueCodec["fromSql"]>[2],
+  resolve: Parameters<typeof encodeJsonReferences>[2],
+  previous?: FieldValue
+): FieldValue {
+  let sql = [...input];
+  let references: readonly ValueReference[] | undefined;
+  if (field.jsonReferences) {
+    if (sql.length !== 1 || !sql[0]) throw new Error("JSON 引用列数无效");
+    const encoded = encodeJsonReferences(sql[0], field.jsonReferences, resolve);
+    sql = [encoded.value];
+    references = encoded.references;
+  }
+  if (!field.codec) return { kind: "values", values: sql, ...(references ? { references } : {}) };
+  const codec = codecs[field.codec];
+  if (!codec) throw new Error(`复制合并类型未装配: ${field.codec}`);
+  if (codec.prepareSql) sql = [...codec.prepareSql(sql, context.row)];
+  if (codec.sqlReferences) sql = [...encodeCodecSqlReferences(field, codec, sql, resolve)];
+  const encoded = codec.fromSql(sql, previous, context);
+  const merged = previous ? codec.merge(previous, encoded) : encoded;
+  if (field.codecReferences) {
+    const complete = withCodecValueReferences(field, merged, codecs);
+    references = complete.kind === "values" ? complete.references : undefined;
+  }
+  if (
+    canonicalJson(codec.toSql(merged)) !==
+    canonicalJson(codec.normalizeSql ? codec.normalizeSql(sql, context.row) : sql)
+  )
+    throw new Error(`合并类型不能还原本机写入，保留原状态: ${field.id}`);
+  if (encoded.kind !== "values") throw new Error("合并类型不能返回整列引用");
+  return { ...encoded, ...(references ? { references } : {}) };
+}
+
 export function decodeCodecSqlReferences(
   field: ReplicationField,
   codec: ReplicaValueCodec,
