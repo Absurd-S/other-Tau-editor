@@ -2,8 +2,13 @@ import type Database from "better-sqlite3";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
 import { quoteIdentifier } from "./catalog";
 
-export function validateReplicaSlotKeys(db: Database.Database, profile: ReplicationProfile): void {
+export function validateReplicaSlotKeys(
+  db: Database.Database,
+  profile: ReplicationProfile,
+  tables?: ReadonlySet<string>
+): void {
   for (const table of profile.tables) {
+    if (tables && !tables.has(table.name)) continue;
     if (!table.slotKey) continue;
     const name = quoteIdentifier(table.name),
       column = quoteIdentifier(table.slotKey);

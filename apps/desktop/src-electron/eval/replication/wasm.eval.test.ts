@@ -138,6 +138,15 @@ it("私有行和身份紧凑编码保留旧逻辑版本与SQL类型，损坏字�
   const oversized = Buffer.from(payload);
   oversized.write("9999999999", 4, "ascii");
   expect(() => decodeStoredRow({ ...record, payload: oversized }, () => dictionary)).toThrow();
+  const logicalEnd = payload.indexOf(124, 4);
+  const wrongLogicalLength = Buffer.concat([
+    payload.subarray(0, 4),
+    Buffer.from(String(Number(payload.subarray(4, logicalEnd).toString("ascii")) + 1) + "|"),
+    payload.subarray(logicalEnd + 1),
+  ]);
+  expect(() =>
+    decodeStoredRow({ ...record, payload: wrongLogicalLength }, () => dictionary)
+  ).toThrow();
   const runtime = await WasmReplicaRuntime.create();
   const utf16 = ["UTF-16le", "UTF-16be"].map(encoding => {
     const driver = new ReplicaDriver({});

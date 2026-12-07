@@ -546,12 +546,15 @@ export function validationIssue(error: unknown): ValidationIssue {
 
 export function validateImplicitReferences(
   db: Database.Database,
-  profile: ReplicationProfile
+  profile: ReplicationProfile,
+  tables?: ReadonlySet<string>,
+  changedRows?: ReadonlyMap<string, readonly (readonly SqlValue[])[]>
 ): void {
-  if (!db.inTransaction) return db.transaction(() => validateImplicitReferences(db, profile))();
-  validateReplicaHierarchies(db, profile);
-  validateReplicaSlotKeys(db, profile);
-  validateReplicaUniqueKeys(db, profile);
+  if (!db.inTransaction)
+    return db.transaction(() => validateImplicitReferences(db, profile, tables, changedRows))();
+  validateReplicaHierarchies(db, profile, tables);
+  validateReplicaSlotKeys(db, profile, tables);
+  validateReplicaUniqueKeys(db, profile, tables);
   const targets = new Map<string, Database.Statement>(),
     relations = new Map<string, Database.Statement>(),
     verified = new Map<string, number>();
@@ -580,56 +583,62 @@ export function validateImplicitReferences(
   };
   for (const table of profile.tables)
     for (const field of table.fields) {
+      if (tables && !tables.has(table.name)) continue;
       if (!field.jsonReferences) continue;
       const column = field.columns[0];
       if (!column) throw new Error("JSON 引用列缺失");
-      for (const row of db
-        .prepare(
-          `SELECT ${quoteIdentifier(column)} AS payload,${quoteIdentifier(table.primaryKey[0] ?? "")} AS owner FROM ${quoteIdentifier(table.name)} WHERE ${quoteIdentifier(column)} IS NOT NULL`
-        )
-        .iterate() as Iterable<{ payload: NativeScalar; owner: NativeScalar }>)
-        encodeJsonReferences(sqlValue(row.payload), field.jsonReferences, (value, definition) => {
-          const target = replicationTable(profile, definition.targetTable),
-            key = target.primaryKey[0];
-          if (!key) throw new Error("JSON 引用目标主键缺失");
-          let targetExists = targets.get(target.name);
-          if (definition.required !== false && !targetExists) {
-            targetExists = db.prepare(
-              `SELECT 1 FROM ${quoteIdentifier(target.name)} WHERE ${quoteIdentifier(key)} IS ?`
-            );
-            targets.set(target.name, targetExists);
-          }
-          if (
-            definition.required !== false &&
-            !exists(canonicalJson(["target", target.name, key, typeof value, value]), () =>
-              targetExists?.get(typeof value === "number" ? BigInt(value) : value)
+      const selected = changedRows?.get(table.name);
+      const read = db.prepare(
+        `SELECT ${quoteIdentifier(column)} AS payload,${quoteIdentifier(table.primaryKey[0] ?? "")} AS owner FROM ${quoteIdentifier(table.name)} WHERE ${quoteIdentifier(column)} IS NOT NULL${selected ? ` AND ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}` : ""}`
+      );
+      for (const key of selected ?? [undefined])
+        for (const row of read.iterate(...(key?.map(bindValue) ?? [])) as Iterable<{
+          payload: NativeScalar;
+          owner: NativeScalar;
+        }>)
+          encodeJsonReferences(sqlValue(row.payload), field.jsonReferences, (value, definition) => {
+            const target = replicationTable(profile, definition.targetTable),
+              key = target.primaryKey[0];
+            if (!key) throw new Error("JSON 引用目标主键缺失");
+            let targetExists = targets.get(target.name);
+            if (definition.required !== false && !targetExists) {
+              targetExists = db.prepare(
+                `SELECT 1 FROM ${quoteIdentifier(target.name)} WHERE ${quoteIdentifier(key)} IS ?`
+              );
+              targets.set(target.name, targetExists);
+            }
+            if (
+              definition.required !== false &&
+              !exists(canonicalJson(["target", target.name, key, typeof value, value]), () =>
+                targetExists?.get(typeof value === "number" ? BigInt(value) : value)
+              )
             )
-          )
-            throw new Error(`JSON 复制引用目标不存在: ${table.name}.${field.id}`);
-          const relation = definition.relation;
-          const relationKey =
-            relation && canonicalJson([relation.table, relation.owner, relation.target]);
-          let relationExists = relationKey ? relations.get(relationKey) : undefined;
-          if (relation && relationKey && !relationExists) {
-            relationExists = db.prepare(
-              `SELECT 1 FROM ${quoteIdentifier(relation.table)} WHERE ${quoteIdentifier(relation.owner)} IS ? AND ${quoteIdentifier(relation.target)} IS ? LIMIT 1`
-            );
-            relations.set(relationKey, relationExists);
-          }
-          if (
-            relation &&
-            !exists(
-              canonicalJson(["relation", relationKey, sqlValue(row.owner), typeof value, value]),
-              () =>
-                relationExists?.get(row.owner, typeof value === "number" ? BigInt(value) : value)
+              throw new Error(`JSON 复制引用目标不存在: ${table.name}.${field.id}`);
+            const relation = definition.relation;
+            const relationKey =
+              relation && canonicalJson([relation.table, relation.owner, relation.target]);
+            let relationExists = relationKey ? relations.get(relationKey) : undefined;
+            if (relation && relationKey && !relationExists) {
+              relationExists = db.prepare(
+                `SELECT 1 FROM ${quoteIdentifier(relation.table)} WHERE ${quoteIdentifier(relation.owner)} IS ? AND ${quoteIdentifier(relation.target)} IS ? LIMIT 1`
+              );
+              relations.set(relationKey, relationExists);
+            }
+            if (
+              relation &&
+              !exists(
+                canonicalJson(["relation", relationKey, sqlValue(row.owner), typeof value, value]),
+                () =>
+                  relationExists?.get(row.owner, typeof value === "number" ? BigInt(value) : value)
+              )
             )
-          )
-            throw new Error(`JSON 复制引用不属于当前拥有者: ${table.name}.${field.id}`);
-          return { table: target.name, key: "validation", birth: "validation" };
-        });
+              throw new Error(`JSON 复制引用不属于当前拥有者: ${table.name}.${field.id}`);
+            return { table: target.name, key: "validation", birth: "validation" };
+          });
     }
   for (const table of profile.tables)
     for (const field of table.fields) {
+      if (tables && !tables.has(table.name)) continue;
       const reference = field.reference;
       if (
         !reference ||
@@ -649,6 +658,7 @@ export function validateImplicitReferences(
           )
         : [[undefined, reference.table]];
       for (const [kind, target] of variants) {
+        const selected = changedRows?.get(table.name);
         const arguments_: ReturnType<typeof bindValue>[] = [];
         const present = field.columns.map(column => `child.${quoteIdentifier(column)} IS NOT NULL`);
         if (kind !== undefined && reference.discriminator) {
@@ -673,12 +683,12 @@ export function validateImplicitReferences(
               `parent.${quoteIdentifier(column)} IS child.${quoteIdentifier(field.columns[index] ?? "")}`
           )
           .join(" AND ");
-        const invalid = db
-          .prepare(
-            `SELECT 1 FROM ${quoteIdentifier(table.name)} AS child WHERE ${present.join(" AND ")} AND NOT EXISTS(SELECT 1 FROM ${quoteIdentifier(target)} AS parent WHERE ${match}) LIMIT 1`
-          )
-          .get(...arguments_);
-        if (invalid) throw new Error(`复制引用目标不存在: ${table.name}.${field.id}`);
+        const read = db.prepare(
+          `SELECT 1 FROM ${quoteIdentifier(table.name)} AS child WHERE ${present.join(" AND ")}${selected ? ` AND ${table.primaryKey.map(column => `child.${quoteIdentifier(column)} IS ?`).join(" AND ")}` : ""} AND NOT EXISTS(SELECT 1 FROM ${quoteIdentifier(target)} AS parent WHERE ${match}) LIMIT 1`
+        );
+        for (const key of selected ?? [undefined])
+          if (read.get(...arguments_, ...(key?.map(bindValue) ?? [])))
+            throw new Error(`复制引用目标不存在: ${table.name}.${field.id}`);
       }
     }
 }

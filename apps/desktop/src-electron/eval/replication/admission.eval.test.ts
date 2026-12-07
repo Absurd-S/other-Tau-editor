@@ -14,6 +14,8 @@ import {
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { CodecRowAdmissions } from "@tau/database-replication/codec-admissions";
+import { readBindings } from "@tau/database-replication/physical";
+import { canonicalJson } from "@tau/db-schema/replication";
 import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { peer, exchange, visible, binding, policies } from "./fixture";
@@ -346,6 +348,47 @@ it.each(["当前连接", "独立连接"])("已核验的库仍保留并阻止覆�
   expect(store.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("必须保留");
   expect(store.frames()).toHaveLength(0);
 });
+
+it.each(["字段改变", "物理缺行", "多出原行", "身份别名抵消行数"])(
+  "冷核验逐条保全并拒绝%s，不能只凭相同行数放行",
+  async damage => {
+    const store = await create();
+    store.write(db => db.exec("INSERT INTO opaque(id,wide)VALUES(1,7),(2,7)"));
+    store.reconcile();
+    const events = store.frames();
+    if (damage === "字段改变") store.driver.db.exec("UPDATE opaque SET wide=8 WHERE id=2");
+    else if (damage === "物理缺行") store.driver.db.exec("DELETE FROM opaque WHERE id=2");
+    else if (damage === "多出原行") store.driver.db.exec("INSERT INTO opaque(id,wide)VALUES(3,7)");
+    else {
+      const bindings = readBindings(store.driver.db).filter(
+        binding => binding.ref.table === "opaque"
+      );
+      const first = bindings.find(
+        binding => canonicalJson(binding.local) === canonicalJson([sqlValue(1n)])
+      );
+      const second = bindings.find(
+        binding => canonicalJson(binding.local) === canonicalJson([sqlValue(2n)])
+      );
+      if (!first || !second) throw new Error("missing opaque identities");
+      // 旧JSON键与新二进制键能绕过字节唯一性，核验仍须检查实际物理主键单射。
+      store.driver.db
+        .prepare(
+          "UPDATE replica_identity SET local_key=? WHERE table_name=? AND global_key=? AND birth=?"
+        )
+        .run(
+          Buffer.from(canonicalJson(first.local)),
+          second.ref.table,
+          second.ref.key,
+          second.ref.birth
+        );
+      store.driver.db.exec("DELETE FROM opaque WHERE id=2;INSERT INTO opaque(id,wide)VALUES(3,7)");
+    }
+    const original = store.driver.db.prepare("SELECT * FROM opaque ORDER BY id").all();
+    expect(() => store.reconcile()).toThrow("未进入复制事务");
+    expect(store.driver.db.prepare("SELECT * FROM opaque ORDER BY id").all()).toEqual(original);
+    expect(store.frames()).toEqual(events);
+  }
+);
 
 it("相同事件身份的不同载荷整体隔离且依赖状态不受先到版本影响", async () => {
   const source = await create(),

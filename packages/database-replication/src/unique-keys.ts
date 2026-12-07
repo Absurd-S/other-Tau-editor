@@ -5,9 +5,11 @@ import { quoteIdentifier } from "./catalog";
 /** 在事务最终状态核验逻辑唯一性，不要求改写含未决旧材料的物理表。 */
 export function validateReplicaUniqueKeys(
   db: Database.Database,
-  profile: ReplicationProfile
+  profile: ReplicationProfile,
+  tables?: ReadonlySet<string>
 ): void {
   for (const table of profile.tables) {
+    if (tables && !tables.has(table.name)) continue;
     for (const columns of table.unique ?? []) {
       const names = columns.map(quoteIdentifier);
       const duplicate = db

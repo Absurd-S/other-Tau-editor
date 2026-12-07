@@ -6,9 +6,11 @@ import type { NativeScalar } from "./driver";
 /** 在最终候选上核验父链；同一事务可同时迁移完整子树。 */
 export function validateReplicaHierarchies(
   db: Database.Database,
-  profile: ReplicationProfile
+  profile: ReplicationProfile,
+  tables?: ReadonlySet<string>
 ): void {
   for (const table of profile.tables) {
+    if (tables && !tables.has(table.name)) continue;
     const hierarchy = table.hierarchy;
     if (!hierarchy) continue;
     const primary = table.primaryKey[0];

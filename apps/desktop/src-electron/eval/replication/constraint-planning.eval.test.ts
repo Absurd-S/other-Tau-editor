@@ -1,0 +1,209 @@
+// @vitest-environment node
+import { afterEach, expect, it } from "vitest";
+import {
+  canonicalJson,
+  referenceKey,
+  sqlValue,
+  type LogicalRow,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import { ReplicaConstraintPlanner } from "@tau/database-replication/constraint-planner";
+import { createFactMirror } from "@tau/database-replication/fact-mirror";
+import { readBindings } from "@tau/database-replication/physical";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import type { ReplicaDriver as SharedDriver } from "@tau/database-replication/driver";
+
+const owned: (() => void)[] = [];
+afterEach(() => {
+  for (const close of owned.splice(0).reverse()) close();
+});
+async function fixture() {
+  const driver = new ReplicaDriver();
+  driver.db.exec(`
+    CREATE TABLE parents(id INTEGER PRIMARY KEY AUTOINCREMENT,code TEXT NOT NULL UNIQUE);
+    CREATE TABLE children(id INTEGER PRIMARY KEY AUTOINCREMENT,parent_id INTEGER REFERENCES parents(id));
+    CREATE TABLE aliases(id INTEGER PRIMARY KEY AUTOINCREMENT,code TEXT NOT NULL);
+    CREATE TABLE documents(id INTEGER PRIMARY KEY AUTOINCREMENT,payload TEXT NOT NULL);
+    CREATE TABLE holds(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER NOT NULL,target_id INTEGER NOT NULL);
+    CREATE TABLE independent(id INTEGER PRIMARY KEY AUTOINCREMENT,value TEXT NOT NULL);
+    INSERT INTO parents VALUES(1,'a'),(2,'b');
+    INSERT INTO children VALUES(1,1);
+    INSERT INTO aliases VALUES(1,'a');
+    INSERT INTO documents VALUES(1,'{"target":2}');
+    INSERT INTO holds VALUES(1,1,2);
+    INSERT INTO independent VALUES(1,'original');
+  `);
+  const policies: Record<string, TablePolicy> = {
+    aliases: {
+      references: [{ columns: ["code"], targetTable: "parents", targetColumns: ["code"] }],
+    },
+    holds: {
+      references: [
+        { columns: ["owner_id"], targetTable: "documents", targetColumns: ["id"] },
+        { columns: ["target_id"], targetTable: "parents", targetColumns: ["id"] },
+      ],
+    },
+    documents: {
+      jsonReferences: {
+        payload: [
+          {
+            path: ["target"],
+            targetTable: "parents",
+            relation: { table: "holds", owner: "owner_id", target: "target_id" },
+          },
+        ],
+      },
+    },
+  };
+  const store = await ReplicaStore.open(
+    driver,
+    { source: "constraint-planning", epoch: "epoch", actor: "source" },
+    policies
+  );
+  owned.push(() => store.close());
+  const mirror = createFactMirror(driver, store.profile);
+  owned.push(() => mirror.close());
+  mirror.db.pragma("foreign_keys=OFF");
+  const bindings = readBindings(driver.db),
+    rows = store.logicalRows();
+  const planner = new ReplicaConstraintPlanner(mirror, store.profile, bindings, {});
+  function edit(table: string, id: number, change: (row: LogicalRow) => LogicalRow, input = rows) {
+    const binding = bindings.find(
+      binding =>
+        binding.ref.table === table &&
+        canonicalJson(binding.local) === canonicalJson([sqlValue(BigInt(id))])
+    );
+    if (!binding) throw new Error("missing fixture binding");
+    return input.map(row =>
+      referenceKey(row.ref) === referenceKey(binding.ref) ? change(row) : row
+    );
+  }
+  const field = (row: LogicalRow, name: string, value: string): LogicalRow => {
+    const previous = row.fields[name];
+    if (!previous) throw new Error("missing fixture field");
+    return {
+      ...row,
+      fields: {
+        ...row.fields,
+        [name]: { ...previous, value: { kind: "values", values: [sqlValue(value)] } },
+      },
+    };
+  };
+  return { mirror, rows, planner, edit, field };
+}
+const physical = (mirror: SharedDriver) =>
+  mirror.db
+    .prepare(
+      "SELECT 'parent' AS kind,id,code AS value FROM parents UNION ALL SELECT 'child',id,parent_id FROM children UNION ALL SELECT 'independent',id,value FROM independent ORDER BY kind,id"
+    )
+    .all();
+
+it.each([1, 2])("只改父表删除%d时仍检查未改写的SQL或JSON引用，失败后可继续接纳", async id => {
+  const { mirror, rows, planner, edit, field } = await fixture();
+  expect(planner.validate(rows)).toBeUndefined();
+  const before = physical(mirror);
+  expect(planner.validate(edit("parents", id, row => ({ ...row, deleted: true })))).toEqual(
+    expect.objectContaining({ code: expect.any(String) })
+  );
+  expect(physical(mirror)).toEqual(before);
+  const next = edit("independent", 1, row => field(row, "value", "continued"));
+  expect(planner.validate(next)).toBeUndefined();
+  expect(mirror.db.prepare("SELECT value FROM independent").pluck().get()).toBe("continued");
+  expect(mirror.db.pragma("foreign_key_check")).toEqual([]);
+});
+
+it("只删除JSON归属关系时仍检查未改写的正文，原候选原子保全", async () => {
+  const { mirror, rows, planner, edit } = await fixture();
+  expect(planner.validate(rows)).toBeUndefined();
+  expect(planner.validate(edit("holds", 1, row => ({ ...row, deleted: true })))).toEqual(
+    expect.objectContaining({ code: expect.any(String) })
+  );
+  expect(mirror.db.prepare("SELECT owner_id,target_id FROM holds").get()).toEqual({
+    owner_id: 1n,
+    target_id: 2n,
+  });
+  expect(planner.validate(rows)).toBeUndefined();
+});
+
+it("引用非主键的目标值改变时重建未改写的引用者", async () => {
+  const { mirror, rows, planner, edit, field } = await fixture();
+  expect(planner.validate(rows)).toBeUndefined();
+  expect(
+    planner.validate(edit("parents", 1, row => field(row, "code", "renamed")))
+  ).toBeUndefined();
+  expect(mirror.db.prepare("SELECT code FROM aliases").pluck().get()).toBe("renamed");
+});
+
+it("外层保存点撤销后不能沿用已撤销的约束证明", async () => {
+  const { mirror, rows, planner, edit, field } = await fixture();
+  mirror.db.exec("SAVEPOINT previous");
+  expect(planner.validate(rows)).toBeUndefined();
+  const next = edit("independent", 1, row => field(row, "value", "restored"));
+  expect(planner.validate(next)).toBeUndefined();
+  mirror.db.exec("ROLLBACK TO previous; RELEASE previous");
+  expect(mirror.db.prepare("SELECT value FROM independent").pluck().get()).toBe("original");
+  expect(planner.validate(next)).toBeUndefined();
+  expect(mirror.db.prepare("SELECT value FROM independent").pluck().get()).toBe("restored");
+});
+
+it("计划外写入使证明失效，不漏掉未触及表的外键损坏", async () => {
+  const { mirror, rows, planner, edit, field } = await fixture();
+  expect(planner.validate(rows)).toBeUndefined();
+  mirror.db.exec("INSERT INTO children VALUES(99,999)");
+  expect(planner.validate(edit("independent", 1, row => field(row, "value", "rejected")))).toEqual(
+    expect.objectContaining({ code: expect.any(String) })
+  );
+  expect(mirror.db.prepare("SELECT value FROM independent").pluck().get()).toBe("original");
+  expect(mirror.db.prepare("SELECT parent_id FROM children WHERE id=99").pluck().get()).toBe(999n);
+});
+
+it("带新增身份的候选失败后，废弃的预留身份不阻止下一候选", async () => {
+  const { mirror, rows, planner, edit, field } = await fixture();
+  expect(planner.validate(rows)).toBeUndefined();
+  const template = rows.find(row => row.ref.table === "independent");
+  if (!template) throw new Error("missing independent row");
+  const created = {
+    ...template,
+    ref: { ...template.ref, key: "new-failed-identity", birth: "new-failed-birth" },
+  };
+  expect(
+    planner.validate([...edit("parents", 1, row => ({ ...row, deleted: true })), created])
+  ).toEqual(expect.objectContaining({ code: expect.any(String) }));
+  const next = edit("independent", 1, row => field(row, "value", "continued"));
+  expect(planner.validate(next)).toBeUndefined();
+  expect(mirror.db.prepare("SELECT value FROM independent").pluck().all()).toEqual(["continued"]);
+});
+
+it("事实表新增外键后持续使用完整核验，不沿用旧结构的依赖图", async () => {
+  const { mirror, rows, planner, edit } = await fixture();
+  expect(planner.validate(rows)).toBeUndefined();
+  mirror.db.exec(
+    "ALTER TABLE independent ADD COLUMN owner INTEGER REFERENCES parents(id);INSERT INTO independent(id,value,owner)VALUES(99,'outside',2)"
+  );
+  expect(planner.validate(rows)).toBeUndefined();
+  let next = rows;
+  for (const [table, id] of [
+    ["parents", 2],
+    ["documents", 1],
+    ["holds", 1],
+  ] as const)
+    next = edit(table, id, row => ({ ...row, deleted: true }), next);
+  expect(planner.validate(next)).toEqual(expect.objectContaining({ code: expect.any(String) }));
+  expect(mirror.db.prepare("SELECT owner FROM independent WHERE id=99").pluck().get()).toBe(2n);
+  expect(mirror.db.prepare("SELECT code FROM parents WHERE id=2").pluck().get()).toBe("b");
+});
+
+it.each(["", "TEMP"])("%s触发器写到本轮之外的表时保留全量检查及失败回滚", async temporary => {
+  const { mirror, rows, planner, edit, field } = await fixture();
+  expect(planner.validate(rows)).toBeUndefined();
+  mirror.db.exec(
+    `CREATE ${temporary} TRIGGER corrupt AFTER INSERT ON independent BEGIN INSERT INTO children VALUES(99,999); END`
+  );
+  const next = edit("independent", 1, row => field(row, "value", "after-trigger"));
+  expect(planner.validate(next)).toEqual(expect.objectContaining({ code: expect.any(String) }));
+  expect(mirror.db.prepare("SELECT 1 FROM children WHERE id=99").get()).toBeUndefined();
+  mirror.db.exec("DROP TRIGGER corrupt");
+  expect(planner.validate(next)).toBeUndefined();
+  expect(mirror.db.prepare("SELECT value FROM independent").pluck().get()).toBe("after-trigger");
+});

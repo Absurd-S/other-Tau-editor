@@ -17,6 +17,7 @@ import { ReplicaDriver, type NativeScalar } from "./driver";
 import { ChunkedBlobVerifier } from "./chunked-blobs";
 import { quoteIdentifier } from "./catalog";
 import { CodecRowAdmissions, type ReplicaRowAddress } from "./codec-admissions";
+import { ConstraintValidation } from "./constraint-validation";
 import {
   bindValue,
   PhysicalRows,
@@ -38,6 +39,7 @@ export class ReplicaConstraintPlanner {
   readonly #bindingIndex: ReadonlyMap<string, IdentityBinding>;
   readonly #dependentColumns = new WeakMap<LogicalRow, readonly string[]>();
   readonly #admissions: CodecRowAdmissions;
+  readonly #validation: ConstraintValidation;
   constructor(
     readonly driver: ReplicaDriver,
     readonly profile: ReplicationProfile,
@@ -46,6 +48,7 @@ export class ReplicaConstraintPlanner {
     readonly incompleteManifests: ReadonlySet<string> = new Set(),
     private readonly localDatabase = driver.db
   ) {
+    this.#validation = new ConstraintValidation(driver, profile);
     this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs);
     this.#bindings = bindings;
     this.#bindingIndex = new Map(bindings.map(binding => [referenceKey(binding.ref), binding]));
@@ -96,8 +99,12 @@ export class ReplicaConstraintPlanner {
           key => this.#accepted.get(key) !== next.get(key)
         )
       );
-      if (!this.#initialized)
-        for (const binding of this.#bindings) dirty.add(referenceKey(binding.ref));
+      const current = this.#validation.current();
+      if (!current)
+        for (const binding of this.#bindings) {
+          const key = referenceKey(binding.ref);
+          if (this.#original.has(key) || this.#accepted.has(key) || next.has(key)) dirty.add(key);
+        }
       let extended = true;
       while (extended) {
         extended = false;
@@ -143,7 +150,16 @@ export class ReplicaConstraintPlanner {
           .map(binding => localKey(binding.ref.table, binding.local))
       );
       let confirmAdmission: (() => void) | undefined;
+      let confirmValidation: (() => void) | undefined;
+      const addresses: ReplicaRowAddress[] = [];
+      for (const key of dirty) {
+        const row = next.get(key) ?? this.#accepted.get(key),
+          binding = row ? physical.binding(row.ref) : this.#bindingIndex.get(key);
+        if (binding) addresses.push({ table: binding.ref.table, key: binding.local });
+      }
       database.transaction(() => {
+        const scope = this.#validation.scope(addresses),
+          tables = scope?.tables;
         for (const key of dirty) {
           const row = next.get(key) ?? this.#accepted.get(key);
           const original = row ? undefined : this.#bindingIndex.get(key);
@@ -183,7 +199,17 @@ export class ReplicaConstraintPlanner {
               ...values.map(value => (value instanceof Uint8Array ? Buffer.from(value) : value))
             );
         }
-        const foreignKeys = database.pragma("foreign_key_check") as Record<string, unknown>[];
+        const foreignKeys = (
+          tables
+            ? [...tables].flatMap(
+                table =>
+                  database.pragma(`foreign_key_check(${quoteIdentifier(table)})`) as Record<
+                    string,
+                    unknown
+                  >[]
+              )
+            : database.pragma("foreign_key_check")
+        ) as Record<string, unknown>[];
         if (foreignKeys.length) {
           diagnosticReason = "SQLITE_CONSTRAINT_FOREIGNKEY";
           activeTable =
@@ -191,19 +217,15 @@ export class ReplicaConstraintPlanner {
           activeRow = undefined;
           throw new Error("FOREIGN KEY constraint failed");
         }
-        validateImplicitReferences(database, this.profile);
+        validateImplicitReferences(database, this.profile, tables, scope?.rows);
         blobs.validateOwners(changedBlobs, (table, key) =>
           incomplete.has(localKey(table.name, [sqlValue(key)]))
         );
-        const addresses: ReplicaRowAddress[] = [];
-        for (const key of dirty) {
-          const row = next.get(key) ?? this.#accepted.get(key),
-            binding = row ? physical.binding(row.ref) : this.#bindingIndex.get(key);
-          if (binding) addresses.push({ table: binding.ref.table, key: binding.local });
-        }
-        confirmAdmission = this.#admissions.prepare(addresses);
+        confirmAdmission = this.#admissions.prepare(tables ? addresses : undefined);
+        confirmValidation = this.#validation.prepare();
       })();
       confirmAdmission?.();
+      confirmValidation?.();
       this.#accepted = next;
       this.#initialized = true;
       return undefined;

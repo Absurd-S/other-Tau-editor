@@ -4,6 +4,7 @@ vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
+import { Session } from "node:inspector/promises";
 import {
   constants,
   appendFileSync,
@@ -148,6 +149,91 @@ async function editNativeBody(
     },
   });
 }
+
+it.runIf(!!process.env.TAU_FULL_BUSINESS_PLAN_BENCHMARK)(
+  "同一真实全库隔离现场测量冷重放规划，保留原事件和发件索引",
+  async () => {
+    const source = isolated(process.env.TAU_FULL_BUSINESS_PLAN_BENCHMARK ?? "");
+    const before = await sha256(source);
+    const directory = resolve(
+      "../../output/replica-business/full-business-plan-benchmark",
+      randomUUID()
+    );
+    mkdirSync(directory, { recursive: true });
+    const file = join(directory, "main.db");
+    await backup(source, file);
+    const driver = new ReplicaDriver({}, file),
+      { configuration, anchor } = binding(driver.db),
+      audit = auditMainReplicationCatalog(readReplicationCatalog(driver.db));
+    expect(audit.issues).toEqual([]);
+    const retained = driver.db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all(),
+      outbox = driver.db.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all();
+    const started = performance.now();
+    let store: ReplicaStore | undefined;
+    try {
+      store = await ReplicaStore.open(
+        driver,
+        { source: configuration.sourceId, epoch: configuration.epoch, actor: configuration.actor },
+        audit.policies,
+        undefined,
+        undefined,
+        desktopReplicaCodecs,
+        {
+          ...mainReplicaStoreOptions(audit.policies, { content: contentReplicaProjection }),
+          initialization: "resume",
+          eventWindow: false,
+          resolvePreviousProfiles: async (database, profile) =>
+            (await recoverMainReplicaProfilePath(database, anchor, profile, SCHEMA_REVISION))
+              .previousProfiles,
+          schemaHistory: async (database, profile) =>
+            (await describeMainReplicaSchemaHistory(database, anchor, profile, SCHEMA_REVISION))
+              ?.bytes,
+        }
+      );
+      const profiler = process.env.TAU_FULL_BUSINESS_PLAN_PROFILE ? new Session() : undefined;
+      profiler?.connect();
+      if (profiler) {
+        await profiler.post("Profiler.enable");
+        await profiler.post("Profiler.start");
+      }
+      try {
+        store.reconcile();
+      } finally {
+        if (profiler) {
+          const { profile } = await profiler.post("Profiler.stop");
+          writeFileSync(join(directory, "planning.cpuprofile"), JSON.stringify(profile));
+          profiler.disconnect();
+        }
+      }
+      const elapsedMs = performance.now() - started;
+      expect(driver.db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+        retained
+      );
+      expect(
+        driver.db.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all()
+      ).toEqual(outbox);
+      expect(driver.db.pragma("integrity_check", { simple: true })).toBe("ok");
+      expect(driver.db.pragma("foreign_key_check")).toEqual([]);
+      expect(await sha256(source)).toBe(before);
+      const summary = {
+        passed: true,
+        source,
+        sourceSha256: before,
+        elapsedMs,
+        maximumResidentSetBytes: process.resourceUsage().maxRSS * 1024,
+        retainedEvents: retained.length,
+        retainedOutbox: outbox.length,
+        fullTwelveRoundAcceptance: false,
+      };
+      writeFileSync(join(directory, "summary.json"), JSON.stringify(summary, null, 2));
+      console.info("TAU_FULL_BUSINESS_PLAN_BENCHMARK", JSON.stringify({ directory, ...summary }));
+    } finally {
+      if (store) store.close();
+      else driver.close();
+    }
+  },
+  180000
+);
 
 it.runIf(!!process.env.TAU_FULL_BUSINESS_BODY_PREFLIGHT)(
   "全库故障现场的隔离副本可通过正文契约创建并编辑新卡片，保留原队列",

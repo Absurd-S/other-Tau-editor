@@ -177,7 +177,8 @@ export function decodeStoredRow(
     lifecycleEvent: lifecycle.event,
     fields: Object.fromEntries(fields),
   };
-  if (encodeUtf8(canonicalJson(row)).length !== bytes.logicalByteLength)
+  // 解码结果只有明确的JSON值，键序不影响UTF-8长度，无需为长度核验再排序整行。
+  if (Buffer.byteLength(JSON.stringify(row), "utf8") !== bytes.logicalByteLength)
     throw damagedReplicaStorage();
   return row;
 }

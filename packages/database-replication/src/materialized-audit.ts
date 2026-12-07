@@ -7,14 +7,14 @@ import {
   type ReplicationTable,
   type SqlValue,
 } from "@tau/db-schema/replication";
-import { Buffer } from "./bytes";
+import type Database from "better-sqlite3";
 import { quoteIdentifier } from "./catalog";
 import { ChunkedBlobVerifier } from "./chunked-blobs";
-import { createHash } from "./crypto";
 import type { NativeScalar, ReplicaDriver } from "./driver";
 import { validateReplicaHierarchies } from "./hierarchy";
 import { LocalRows } from "./local-rows";
-import { PhysicalRows } from "./physical";
+import { bindValue, PhysicalRows } from "./physical";
+import { encodeStoredKey } from "./stored-values";
 import type { ReplicaRows } from "./rows";
 import { validateReplicaSlotKeys } from "./slot-keys";
 import { validateReplicaUniqueKeys } from "./unique-keys";
@@ -60,7 +60,7 @@ export function normalizedMaterializedValues(
   return canonicalJson(table.columns.map(column => values.get(column.name)));
 }
 
-/** 完整冷核验逐页检查，摘要多重集存于同后端私有临时库，不展开全库逻辑行。 */
+/** 逐行原值核对，加上物理主键单射与全范围计数，证明全部事实恰好一一对应。 */
 export function assertStoredReplicaFacts(
   driver: ReplicaDriver,
   profile: ReplicationProfile,
@@ -71,24 +71,15 @@ export function assertStoredReplicaFacts(
   const proof = driver.scratch();
   const mismatch = (table: string) =>
     new Error(`检测到未进入复制事务的写入，保留本机数据并暂停覆盖: ${table}`);
-  const digest = (table: ReplicationTable, values: readonly SqlValue[]) =>
-    Buffer.from(
-      createHash("sha256")
-        .update(normalizedMaterializedValues(table, codecs, values))
-        .digest("hex"),
-      "hex"
-    );
   try {
     proof.db.exec(
-      "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-8192;CREATE TABLE expected(table_name TEXT NOT NULL,digest BLOB NOT NULL,remaining INTEGER NOT NULL,PRIMARY KEY(table_name,digest)) WITHOUT ROWID"
+      "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-8192;CREATE TABLE expected(table_name TEXT NOT NULL,local_key BLOB NOT NULL,PRIMARY KEY(table_name,local_key)) WITHOUT ROWID"
     );
     const tables = new Map(profile.tables.map(table => [table.name, table]));
-    const insert = proof.db.prepare(
-      "INSERT INTO expected VALUES(?,?,1) ON CONFLICT(table_name,digest) DO UPDATE SET remaining=remaining+1"
-    );
-    const remove = proof.db.prepare(
-      "UPDATE expected SET remaining=remaining-1 WHERE table_name=? AND digest=? AND remaining>0"
-    );
+    const insert = proof.db.prepare("INSERT INTO expected VALUES(?,?) ON CONFLICT DO NOTHING");
+    const counts = new Map<string, bigint>(),
+      reads = new Map<string, Database.Statement>();
+    const local = new LocalRows(driver.db, profile, codecs);
     proof.db.transaction(() => {
       for (const page of rows.currentPages(64)) {
         const physical = new PhysicalRows(profile, page, [], driver.db, codecs, {
@@ -100,24 +91,54 @@ export function assertStoredReplicaFacts(
           if (row.deleted) continue;
           const table = tables.get(row.ref.table);
           if (!table) throw new Error("复制核验事实表缺失");
-          insert.run(table.name, digest(table, physical.values(row).map(sqlValue)));
+          let read = reads.get(table.name);
+          if (!read) {
+            read = driver.db.prepare(
+              `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+            );
+            reads.set(table.name, read);
+          }
+          const actual = read.get(...physical.binding(row.ref).local.map(bindValue)) as
+            | Record<string, NativeScalar>
+            | undefined;
+          if (!actual || local.isLocal(table, actual)) throw mismatch(table.name);
+          const expected = physical.values(row).map(sqlValue),
+            actualValues = table.columns.map(column => sqlValue(actual[column.name] ?? null)),
+            normalized = normalizedMaterializedValues(table, codecs, expected);
+          const identical = expected.every((value, index) => {
+            const other = actualValues[index];
+            return (
+              other?.kind === value.kind &&
+              (value.kind === "null" || (other.kind !== "null" && value.value === other.value))
+            );
+          });
+          if (
+            !identical &&
+            normalized !== normalizedMaterializedValues(table, codecs, actualValues)
+          )
+            throw mismatch(table.name);
+          const key = table.primaryKey.map(column => sqlValue(actual[column] ?? null));
+          if (insert.run(table.name, encodeStoredKey(key)).changes !== 1)
+            throw mismatch(table.name);
+          counts.set(table.name, (counts.get(table.name) ?? 0n) + 1n);
         }
       }
-      const local = new LocalRows(driver.db, profile, codecs);
-      for (const table of profile.tables)
-        for (const row of driver.db
-          .prepare(`SELECT * FROM ${quoteIdentifier(table.name)}`)
-          .iterate() as Iterable<Record<string, NativeScalar>>) {
-          if (local.isLocal(table, row)) continue;
-          const values = table.columns.map(column => sqlValue(row[column.name] ?? null));
-          if (remove.run(table.name, digest(table, values)).changes !== 1)
-            throw mismatch(table.name);
+      for (const table of profile.tables) {
+        let actual: bigint;
+        if (local.tables.has(table.name)) {
+          actual = 0n;
+          for (const row of driver.db
+            .prepare(`SELECT * FROM ${quoteIdentifier(table.name)}`)
+            .iterate() as Iterable<Record<string, NativeScalar>>)
+            if (!local.isLocal(table, row)) actual++;
+        } else {
+          actual = driver.db
+            .prepare(`SELECT count(*) FROM ${quoteIdentifier(table.name)}`)
+            .pluck()
+            .get() as bigint;
         }
-      const missing = proof.db
-        .prepare("SELECT table_name FROM expected WHERE remaining<>0 LIMIT 1")
-        .pluck()
-        .get();
-      if (typeof missing === "string") throw mismatch(missing);
+        if (actual !== (counts.get(table.name) ?? 0n)) throw mismatch(table.name);
+      }
     })();
   } finally {
     proof.close();
