@@ -4009,3 +4009,11 @@ TAU_PLUGIN_SDK_APP=1、TAU_PLUGIN_SDK_SIMULATOR指定专用模拟器的完整组
 修正后在同一停机快照与同一桌面对端重跑独立核验通过；原控制器exit 1及两次核验失败日志保留，没有重跑手机窗口或桌面接收来掩盖结果。实际损坏副本的常规字段／必需引用／过期投影三项、正文输入一项、离线分片五项、原事件／发件四项、目标本机原件两项及缓存见证两项，共17项负控全部准确拒绝；原文件不变，成功负控的损坏副本已退役。证据包括independent-phone-capacity-audit.json、independent-full-history-audit.json、independent-target-local-scope-negative-audit.json、independent-retained-cache-negative-audit.json及capacity-cf41ad98/static-cold-negative-supervisor.json。
 
 真实成本：本次手机冷重开到同步／资源就绪为5322746毫秒（88分42.746秒），窗口有4368 GET／4370 HEAD／0 PUT，不能把零发布写成零读取或低成本启动。r4在新窗口前启动，快照确认专用应用已停后主动结束，10274次有效观测的专用应用进程组聚合physFootprint峰值809509520字节；原初装与断电时段的缺口保持，wholeRunPeakVerified=false，不声称完整首次加入峰值。指标见controlled-cold-window-metrics.json。主机f49460dbd的12轮真实全库故障压力仍待终态，阶段3尚未完成，阶段4—6未开始，总门禁false。
+
+## 阶段3主机12轮后的最终冷核验超时保全
+
+冻结f49460dbd的第6轮主机命令在mobile-full-business/3f802b9b-755c-4380-aa82-17dd7f94bb09执行完12轮业务／故障及最后一组正文新建、编辑和重开，进入verifying-retained-facts；移动最终冷恢复已到idle，桌面最终冷恢复仍在规划／提交时触发14400000毫秒的原定测试上限。命令实际14478.17秒、exit 1，终态summary与requests没有写出，独立全轮验收未启动；不能计为完整12轮通过或最终冷窗口0 PUT通过。没有中途改变预算、减少轮数或弱化断言。
+
+进程全部退出后，原现场直接按只读SQLite一致视图核验：两端均632541条逻辑行／95事件，捕获和发布待办均0；各自原632374份基线／物化载荷、原事件字节及原发件索引无丢失或改写，当前发件79／16条正常保留，原来源SHA不变，完整性／外键通过。timeout-preservation-audit.json只证明失败现场保全，不替代全业务语义／历史／资源终态验收。1秒采样的所属命令树单进程／聚合RSS观测峰值为4676042752／8376696832字节，包含原生编译、Node和Chrome，共享页可能重复计数，且不证明采样间隔内或手机峰值。
+
+本批失败现场与日志保留，阶段3继续未完成。先按既定检查点合入固定master b91d6be94并验证，再保留全部12轮、故障和断言进行完整复验；运行预算依据本次真实冷核验成本使用既有入口支持的6小时上限，不重建空库、删除队列或使用旧2GB材料换跑。
