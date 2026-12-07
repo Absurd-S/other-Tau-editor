@@ -5,7 +5,7 @@ import sqlite3InitModule, {
   type SAHPoolUtil,
 } from "@sqlite.org/sqlite-wasm";
 import type Database from "better-sqlite3";
-import { Buffer } from "./bytes";
+import { Buffer, decodeUtf8 } from "./bytes";
 import {
   ReplicaDriver,
   REPLICA_STREAM_CHUNK_BYTES,
@@ -449,7 +449,7 @@ class WasmDatabase {
       case this.capi.SQLITE_TEXT: {
         const data = (this.wasm.exports as RawText).sqlite3_value_text(pointer),
           length = this.capi.sqlite3_value_bytes(pointer);
-        return new TextDecoder().decode(this.wasm.heap8u().subarray(data, data + length));
+        return decodeUtf8(this.wasm.heap8u().subarray(data, data + length));
       }
       default:
         throw new Error("WASM changeset值类型无效");
@@ -810,7 +810,7 @@ class WasmDatabase {
       case this.capi.SQLITE_TEXT: {
         const data = (this.wasm.exports as RawText).sqlite3_column_text(pointer, index),
           length = this.capi.sqlite3_column_bytes(pointer, index);
-        return new TextDecoder().decode(this.wasm.heap8u().subarray(data, data + length));
+        return decodeUtf8(this.wasm.heap8u().subarray(data, data + length));
       }
       default:
         throw new Error("WASM列类型无效");

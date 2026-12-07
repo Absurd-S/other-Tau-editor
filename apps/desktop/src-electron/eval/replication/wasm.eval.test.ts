@@ -621,9 +621,10 @@ it("真实WASM的事务、类型、原始捕获和原生端口往返保留同一
     for (const driver of [node, wasm]) driver.db.exec(schema);
     wasm.start(["facts", "refs"]);
     wasm.db.transaction(() => {
+      // SQL列中的前导U+FEFF是用户内容，不能当作字节流标头丢弃。
       wasm.db
         .prepare("INSERT INTO facts(label,bytes,wide,real_value)VALUES(?,?,?,?)")
-        .run("正文\0😀", Buffer.from([0, 255, 1]), 9007199254740993n, 1.25);
+        .run("\ufeff正文\0😀", Buffer.from([0, 255, 1]), 9007199254740993n, 1.25);
       wasm.db.prepare("INSERT INTO refs VALUES(1,1)").run();
       try {
         wasm.db.transaction(() => {
