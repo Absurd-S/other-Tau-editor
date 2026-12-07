@@ -744,6 +744,15 @@ fn native_capture_ports() {
                         )?;
                         Ok(json!(true))
                     }
+                    "pluginReserve" => {
+                        super::super::plugin_entities::next_id(&db).map(|id| json!(id.to_string()))
+                    }
+                    "readPluginEntity" => super::super::plugin_entities::read(
+                        &db,
+                        input["pluginId"].as_str().unwrap_or("capture-business"),
+                        &input["request"],
+                        "capture-fixture",
+                    ),
                     "pluginOwn" => {
                         let plugin = input["pluginId"].as_str().unwrap_or("capture-business");
                         let request = &input["request"];

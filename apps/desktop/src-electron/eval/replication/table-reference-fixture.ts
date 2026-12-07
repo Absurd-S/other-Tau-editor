@@ -156,7 +156,11 @@ export async function createBody(
   return id;
 }
 
-export async function establishCreatedBody(store: ReplicaStore, id: number) {
+export async function establishCreatedBody(
+  store: ReplicaStore,
+  id: number,
+  options?: { allowLocalResources?: boolean }
+) {
   const db = ordinary(managedReplicaDatabase(store));
   const repository = new LocalContentSource(db, "library", id);
   // 只为本次新建且未建立检查点的正文确认空缓存，存量材料沿正式保全入口处理。
@@ -170,7 +174,8 @@ export async function establishCreatedBody(store: ReplicaStore, id: number) {
   const doc = await createInitialNodeDocument(
     { sourceId: head.librarySourceId, documentId: stored.documentId, revision: stored.revision },
     { title: "", content: stored.content, bannerBg: "", bannerPosition: "center" },
-    stored.contracts
+    stored.contracts,
+    options
   );
   try {
     repository.commitCheckpoint({

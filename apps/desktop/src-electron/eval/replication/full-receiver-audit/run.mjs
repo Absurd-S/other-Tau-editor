@@ -13,14 +13,20 @@ const { build } = require("esbuild");
 const physicalOnly = process.argv[2] === "--physical";
 const negativeControls = process.argv[2] === "--negative-controls";
 const historyOnly = process.argv[2] === "--history";
-const nativeMode = ["--native-history", "--native-resources"].includes(process.argv[2]);
+const nativeMode = ["--native-history", "--native-resources", "--typed-plugin"].includes(
+  process.argv[2]
+);
+const typedPlugin = process.argv[2] === "--typed-plugin";
 const legacyMetadata = process.argv[2] === "--legacy-metadata";
+const fullBusiness = process.argv[2] === "--full-business";
 const partial = physicalOnly || negativeControls || historyOnly || legacyMetadata;
-const args = process.argv.slice(partial || nativeMode ? 3 : 2).map(file => resolve(file));
+const args = process.argv
+  .slice(partial || nativeMode || fullBusiness ? 3 : 2)
+  .map(file => resolve(file));
 assert.equal(
   args.length,
   partial ? 3 : 1,
-  "Expected receiver root; --physical/--history/--negative-controls/--legacy-metadata source target output; --native-history/--native-resources output"
+  "Expected receiver root; --physical/--history/--negative-controls/--legacy-metadata source target output; --native-history/--native-resources/--typed-plugin/--full-business output"
 );
 const output = join(
   physicalOnly || legacyMetadata ? dirname(args[2]) : partial ? args[2] : args[0],
@@ -41,11 +47,13 @@ const { auditDeclarations, compileReplicationProfile, decodeReplicaProfileMateri
   createRequire(import.meta.url)(support);
 const materials = { ...auditDeclarations, profiles: {} };
 const source =
-  physicalOnly || negativeControls
-    ? args[0]
-    : !partial && !nativeMode
-      ? JSON.parse(readFileSync(join(args[0], "summary.json"), "utf8")).source
-      : undefined;
+  fullBusiness || typedPlugin
+    ? join(args[0], "final-native.db")
+    : physicalOnly || negativeControls
+      ? args[0]
+      : !partial && !nativeMode
+        ? JSON.parse(readFileSync(join(args[0], "summary.json"), "utf8")).source
+        : undefined;
 if (source) {
   const Database = createRequire(join(repository, "apps/desktop/package.json"))("better-sqlite3");
   const db = new Database(source, { readonly: true, fileMustExist: true });
@@ -93,22 +101,44 @@ if (source) {
 }
 const declarations = join(output, "declarations.json");
 writeFileSync(declarations, JSON.stringify(materials, null, 2) + "\n");
-const command = nativeMode
-  ? [join(directory, "native-input.cjs"), process.argv[2], ...args, support]
-  : legacyMetadata
-    ? [join(directory, "legacy_metadata.py"), ...args]
-    : historyOnly
-      ? [join(directory, "history.cjs"), ...args, support]
-      : physicalOnly
-        ? [join(directory, "physical.py"), ...args, declarations]
-        : negativeControls
-          ? [join(directory, "negative_controls.py"), ...args, declarations]
-          : [join(directory, "audit.py"), args[0], declarations, support];
-const result = spawnSync(historyOnly || nativeMode ? process.execPath : "python3", command, {
-  cwd: repository,
-  env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
-  stdio: "inherit",
-});
+const command = fullBusiness
+  ? [join(directory, "full-business.cjs"), args[0], declarations, support]
+  : nativeMode
+    ? [join(directory, "native-input.cjs"), process.argv[2], ...args, support]
+    : legacyMetadata
+      ? [join(directory, "legacy_metadata.py"), ...args]
+      : historyOnly
+        ? [join(directory, "history.cjs"), ...args, support]
+        : physicalOnly
+          ? [join(directory, "physical.py"), ...args, declarations]
+          : negativeControls
+            ? [join(directory, "negative_controls.py"), ...args, declarations]
+            : [join(directory, "audit.py"), args[0], declarations, support];
+const result = spawnSync(
+  historyOnly || nativeMode || fullBusiness ? process.execPath : "python3",
+  command,
+  {
+    cwd: repository,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    stdio: "inherit",
+  }
+);
 if (result.error) throw result.error;
 assert.equal(result.signal, null, "Independent audit was interrupted");
 process.exitCode = result.status ?? 1;
+if (typedPlugin && result.status === 0) {
+  const physical = spawnSync(
+    "python3",
+    [
+      join(directory, "physical.py"),
+      join(args[0], "final-native.db"),
+      join(args[0], "desktop.db"),
+      join(args[0], "independent-typed-plugin-physical-audit.json"),
+      declarations,
+    ],
+    { cwd: repository, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }, stdio: "inherit" }
+  );
+  if (physical.error) throw physical.error;
+  assert.equal(physical.signal, null, "Typed plugin physical audit was interrupted");
+  process.exitCode = physical.status ?? 1;
+}

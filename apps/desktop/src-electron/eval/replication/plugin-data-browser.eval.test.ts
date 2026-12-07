@@ -4,7 +4,7 @@ vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
@@ -37,11 +37,13 @@ import PluginKvTable from "../../main/modules/tables/plugin-kv";
 import PluginRecordTable from "../../main/modules/tables/plugin-records";
 import PluginEntityTable from "../../main/modules/tables/plugin-entity";
 import PluginElementResourcesTable from "../../main/modules/tables/plugin-element-resources";
+import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
 import { nativeResourcePort } from "./native-resource-port";
+import { pluginTypedInputs } from "./plugin-typed-input";
 import type {} from "../../../../mobile/validation/replication/business-entry";
 
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -77,6 +79,9 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
   "插件持久值与内部记录按SDK整值契约双向同步，停用和回滚不传授权，旧编辑不复活删除记录",
   async () => {
     const fullProfile = process.env.TAU_STAGE3_BUSINESS_STRESS === "1";
+    const typedProfile = process.env.TAU_PLUGIN_TYPED_BROWSER === "1";
+    if (typedProfile && !fullProfile)
+      throw new Error("Typed plugin inputs require the full declared profile");
     const material = JSON.parse(
       readFileSync(
         resolve("../../output/replica-business/mobile-resource-input-latest.json"),
@@ -94,6 +99,29 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
     const db = new Database(file);
     ensureMainSchema(db);
     db.pragma("foreign_keys=ON");
+    const typedResources: { reference: string; file: string; copy: string; hash: string }[] = [];
+    if (typedProfile) {
+      const files = join(directory, "original-resources");
+      mkdirSync(files);
+      for (const row of db.prepare("SELECT blob_id,file_path FROM resource_local_files").all() as {
+        blob_id: string;
+        file_path: string;
+      }[]) {
+        const target = join(files, row.blob_id);
+        copyFileSync(row.file_path, target);
+        expect(hash(readFileSync(target))).toBe(hash(readFileSync(row.file_path)));
+        typedResources.push({
+          reference: `tau-resource:${row.blob_id}`,
+          file: row.file_path,
+          copy: target,
+          hash: hash(readFileSync(row.file_path)),
+        });
+        db.prepare("UPDATE resource_local_files SET file_path=? WHERE blob_id=?").run(
+          target,
+          row.blob_id
+        );
+      }
+    }
     db.prepare("INSERT INTO plugin_kv VALUES(?,?,?,1)").run(
       "legacy-plugin",
       "legacy",
@@ -135,6 +163,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
       full: ReplicaStore | undefined,
       sync: AutomaticReplicaSync | undefined,
       browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    let typed: Awaited<ReturnType<typeof pluginTypedInputs>> | undefined;
     const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
     const site = join(directory, "site");
     await build({
@@ -216,6 +245,18 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
         request: { method: "record.get", collection: "states", id },
       });
     try {
+      for (const resource of typedResources) {
+        const reference = await port.request<string>({
+          action: "importResource",
+          path: resource.copy,
+          scope: {
+            expectedDatabaseName: "library",
+            expectedGeneration: "generation",
+            expectedSourceId: "library",
+          },
+        });
+        expect(reference).toBe(resource.reference);
+      }
       await port.request({ action: "configure", configuration });
       const baseline = await ReplicaStore.open(
         new ReplicaDriver({}, file),
@@ -261,11 +302,16 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
         grantsDesktop = store.driver.db
           .prepare("SELECT * FROM plugin_ref_grants ORDER BY 1,2,3")
           .all();
+      const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+      const resourceFiles = typedProfile
+        ? new ReplicaResourceFiles(store, join(directory, "desktop-files"), provider)
+        : undefined;
       sync = new AutomaticReplicaSync(
         store,
-        new LoopbackReplicaProvider(relay.url, relay.token),
+        provider,
         1,
-        60000
+        60000,
+        resourceFiles && (check => resourceFiles.sync(check))
       );
       await sync.start();
       await server.listen();
@@ -284,12 +330,33 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
         scope,
         options: { policies, maxBatches: 31 },
         relayToken: relay.token,
+        synchronizeResources: typedProfile,
       });
       const flush = async () => {
         await page.evaluate(() => window.mobileBusiness.flush());
         await sync?.flush();
         await page.evaluate(() => window.mobileBusiness.flush());
       };
+      if (typedProfile) {
+        const resource = db
+          .prepare(
+            "SELECT blob_id FROM resource_local_files f WHERE NOT EXISTS(SELECT 1 FROM resource_sync_blacklist b WHERE b.resource_id=f.blob_id) ORDER BY blob_id LIMIT 1"
+          )
+          .pluck()
+          .get() as string | undefined;
+        if (!resource) throw new Error("Typed plugin resources absent");
+        typed = await pluginTypedInputs({
+          directory,
+          native: db,
+          desktop: store,
+          request: value => {
+            if (value.action === "business" && value.kind !== "readPluginEntity") calls++;
+            return port.request(value);
+          },
+          flush,
+          resource: `tau-resource:${resource}`,
+        });
+      }
       const deleted: string[] = [];
       for (let round = 0; round < 24; round++) {
         const id = `mobile-record-${round}`,
@@ -495,6 +562,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
           reopens++;
           await flush();
         }
+        await typed?.step(round);
         expect(facts(db)).toEqual(facts(store.driver.db));
         expect(logical(db)).toEqual(logical(store.driver.db));
         expect(db.prepare("SELECT * FROM plugin_ref_grants ORDER BY 1,2,3").all()).toEqual(
@@ -528,10 +596,12 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
       const diagnostics = await page.evaluate(() => window.mobileBusiness.diagnostics());
       await page.evaluate(() => window.mobileBusiness.close());
       await db.backup(join(directory, "final-native.db"));
+      const typedResult = typed?.summary();
       const report = {
         directory,
         sourceFile,
         sourceHash,
+        sourceUnchanged: true,
         rounds: 24,
         calls,
         faults,
@@ -548,6 +618,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
         opaqueValuesKept: true,
         nativeDesktopAndFullReplayEqual: true,
         fullObjectiveComplete: false,
+        typedPluginInputs: typedResult && { ...typedResult, resourceRecords: typedResources },
       };
       writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));
       writeFileSync(
@@ -563,6 +634,7 @@ it.runIf(process.env.TAU_PLUGIN_DATA_BROWSER === "1")(
       desktop?.close();
       full?.close();
       if (db.open) db.close();
+      typed?.close();
     }
   },
   900000

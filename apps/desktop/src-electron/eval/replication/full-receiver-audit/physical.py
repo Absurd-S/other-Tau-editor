@@ -140,6 +140,29 @@ def inspect(source, target, declarations_path):
     def json_reference(side, definition, value, parent):
         if value is None or value in definition.get('emptyValues', []):
             return value
+        if definition.get('pluginKind'):
+            kind = definition['pluginKind']
+            if kind == 'entity':
+                assert isinstance(value, dict) and 'kind' in value and 'id' in value
+                return {**value, 'id': json_reference(side, {'pluginKind': value['kind']}, value['id'], None)}
+            address, prefix, suffix = value, '', ''
+            if kind == 'material':
+                match = re.fullmatch(r'(excerpt|pdf-annotation|web-clip):([1-9][0-9]*)', str(value))
+                assert match, 'invalid-plugin-material-reference'
+                kind, address = match.groups(); prefix = kind + ':'
+            elif kind in ('todo', 'event', 'content'):
+                pattern = r'(todo|document):([1-9][0-9]*):([0-9]+)(:[^@]+)?(@\d{4}-\d{2}-\d{2})?' if kind == 'todo' else r'([1-9][0-9]*):([0-9]+)(@\d{4}-\d{2}-\d{2})?'
+                match = re.fullmatch(pattern, str(value)); assert match, 'invalid-plugin-birth-reference'
+                if kind == 'todo':
+                    target, address = match.group(1), match.group(2); prefix = target + ':'
+                    assert (target == 'document') == bool(match.group(4))
+                    kind = 'content' if target == 'document' else 'todo'
+                else: address = match.group(1)
+                suffix = str(value)[len(prefix) + len(address):]
+            table = declarations['pluginReferenceTables'][kind]
+            normalized = json_reference(side, {'targetTable': table, 'required': False}, address, None)
+            projection_checks['pluginDeclaredReferences'] += 1
+            return {'address': normalized, 'prefix': prefix, 'suffix': suffix, 'number': isinstance(value, (int, float))}
         table = definition['targetTable']
         kind = None
         if definition.get('keyPrefix'):
@@ -177,10 +200,48 @@ def inspect(source, target, declarations_path):
         return {k: visit(side, x, tail, definition, value) if k == head else x for k, x in value.items()}
     projection_checks = collections.Counter()
 
+    def snapshot_row(side, name, value):
+        assert name in tables and isinstance(value, dict)
+        table = tables[name]
+        columns = list(value); indices = {column: i for i, column in enumerate(columns)}
+        row = tuple(value[column] for column in columns)
+        identity = maps[side][name].get(tuple(typed(value[column]) for column in table['primaryKey']))
+        assert identity is not None, ('unmapped-snapshot-row', name)
+        remaining = set(columns) - set(table['primaryKey']); fields = []
+        for field in table['fields']:
+            if not all(column in value for column in field['columns']): continue
+            values = tuple(typed(value[column]) for column in field['columns'])
+            normalized = reference(side, field['reference'], values, row, indices) if field.get('reference') else scalar(side, values, field, row, indices)
+            fields.append((field['id'], normalized)); remaining.difference_update(field['columns'])
+        projection_checks['sqlSnapshotRows'] += 1
+        return (name, identity, tuple(fields), tuple((column, typed(value[column])) for column in sorted(remaining)))
+
     def scalar(side, values, field, row, idx):
         if not field.get('codec') and (not field.get('jsonReferences')):
             return values
         codec = field.get('codec')
+        if codec in ('plugin-entity-meta@1', 'plugin-record-value@1'):
+            value_index, declaration_index = (0, 1) if codec == 'plugin-entity-meta@1' else (2, 5)
+            if values[declaration_index][0] == 'null': return values
+            declaration = json.loads(native(values[declaration_index]))
+            value = json.loads(native(values[value_index]))
+            for rule in declaration.get('references', []):
+                value = visit(side, value, rule['path'], {'pluginKind': rule['kind']})
+            result = list(values)
+            result[value_index] = ('plugin-value', canonical(value))
+            result[declaration_index] = ('plugin-declaration', canonical(declaration))
+            return tuple(result)
+        if codec == 'plugin-operation-snapshot@1':
+            entity, ident, raw = [native(value) for value in values]
+            table = declarations['pluginReferenceTables'][entity]
+            payload = json.loads(raw)
+            result = dict(payload)
+            if payload.get('row'): result['row'] = snapshot_row(side, table, payload['row'])
+            if payload.get('links'): result['links'] = [snapshot_row(side, 'plugin_links', link) for link in payload['links']]
+            if payload.get('restoredRow'):
+                result['restoredRow'] = {**payload['restoredRow'], 'id': json_reference(side, {'targetTable': table, 'required': False}, payload['restoredRow']['id'], None)}
+            target = json_reference(side, {'pluginKind': entity}, ident, None)
+            return ('plugin-operation', entity, target, result)
         if codec == 'history-payload@1':
             assert len(values) == 2 and values[1][0] == 'text'
             encoding = native(values[1])

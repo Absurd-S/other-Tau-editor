@@ -1,19 +1,30 @@
 import { mainReplicaStorageTypes } from "@tau/db-schema/main-replication";
+import {
+  createInitialNodeDocument,
+  readDocumentIdentity,
+  type ContentNode,
+} from "@tau/collaboration";
 import { createMobileReplicaWorker } from "../../src/services/replica-worker/endpoint";
 import type { WorkerReplicaOptions } from "../../src/services/replica-worker/protocol";
 import type { MobileCaptureScope, ReplicaInvoke } from "../../src/services/replica-capture";
-import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import { AutomaticReplicaSync, type ReplicaDataScope } from "@tau/database-replication/transport";
 import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
+import { MobileReplicaResources } from "../../src/services/replica-resources";
+import { prepareContentHistoryWithAccess } from "../../src/services/content-history-preparation";
 import {
-  prepareContentHistoryWithAccess,
-  type HistoryPreparationHead,
-  type HistoryPreparationState,
-} from "../../src/services/content-history-preparation";
+  ContentSaveSnapshot,
+  normalizeContentStateRead,
+  type ContentStateReadResponse,
+} from "../../src/services/content-document-state";
+import { databaseReplacementState } from "../../src/services/database-runtime";
+import type { ContentDetailResponse } from "../../src/types";
 
 export interface BusinessBrowserFixture {
   scope: MobileCaptureScope;
   options: WorkerReplicaOptions;
   relayToken: string;
+  transport?: { schemaRevision: number; dataScope: ReplicaDataScope };
+  synchronizeResources?: boolean;
 }
 let session: Awaited<ReturnType<typeof createMobileReplicaWorker>> | undefined;
 let sync: AutomaticReplicaSync | undefined;
@@ -57,16 +68,103 @@ function prepareHistoryPage() {
     });
     check();
     for (const id of page.contentIds) {
-      const current = await native<{
-        detail: HistoryPreparationHead;
-        state: HistoryPreparationState | null;
-      }>({ action: "readContent", id });
+      const read = () =>
+        native<{ detail: ContentDetailResponse; state: ContentStateReadResponse | null }>({
+          action: "readContent",
+          id,
+        });
+      let current = await read();
+      check();
+      if (!current.detail.documentId || !current.detail.librarySourceId)
+        throw new Error("content preparation identity is absent");
+      const base = await normalizeContentStateRead(current.state, {
+        sourceId: current.detail.librarySourceId,
+        documentId: current.detail.documentId,
+      });
+      check();
+      if (
+        !base ||
+        !current.detail.stateHash ||
+        base.initial ||
+        base.intents?.length ||
+        base.projectionRevision !== current.detail.revision
+      ) {
+        const context = {
+          database: scope.database,
+          generation: scope.configuration.generation,
+          version: databaseReplacementState(scope.database).version,
+        };
+        let snapshot: ContentSaveSnapshot;
+        if (base) snapshot = await ContentSaveSnapshot.reconcile(current.detail, context, base);
+        else {
+          const head = current.detail;
+          if (!head.documentId || !head.librarySourceId || !head.revision || !head.contracts)
+            throw new Error("content preparation projection is incomplete");
+          if (head.stateHash || head.stateIntent)
+            throw new Error("content preparation checkpoint is absent");
+          const cached = await native({
+            action: "readHistoryCache",
+            id: `local:${head.librarySourceId}:${head.documentId}:${context.generation}`,
+          });
+          check();
+          if (cached) throw new Error("content fixture must preserve and prepare existing cache");
+          const doc = await createInitialNodeDocument(
+            {
+              sourceId: head.librarySourceId,
+              documentId: head.documentId,
+              revision: head.revision,
+            },
+            {
+              title: head.documentTitle ?? "",
+              content: head.content as ContentNode[],
+              bannerBg: "",
+              bannerPosition: "center",
+            },
+            head.contracts,
+            { allowLocalResources: true }
+          );
+          try {
+            const identity = readDocumentIdentity(doc);
+            snapshot = ContentSaveSnapshot.capture(doc, head, context, {
+              initialMetadata: {
+                baselineId: identity.baselineId,
+                epoch: identity.epoch,
+                source: {
+                  databaseName: context.database,
+                  contentId: head.contentId,
+                  contentCreatedAt: head.createTime,
+                  librarySourceId: head.librarySourceId,
+                  contentDocumentId: head.documentId,
+                  projectionRevision: head.revision,
+                },
+              },
+            });
+          } finally {
+            doc.destroy();
+          }
+        }
+        const prepared = await snapshot.prepare();
+        check();
+        await native({
+          action: "updateContent",
+          payload: {
+            ...prepared,
+            expectedDatabaseName: scope.database,
+            expectedGeneration: scope.configuration.generation,
+            count: current.detail.count,
+          },
+        });
+        check();
+        current = await read();
+        check();
+        await snapshot.assertCommitted(current.detail);
+      }
       check();
       const result = await prepareContentHistoryWithAccess(
         current.detail,
         { database: scope.database, generation: scope.configuration.generation },
         {
-          readState: async () => current.state,
+          readState: async () => (current.state && "state" in current.state ? current.state : null),
           readCache: id => native({ action: "readHistoryCache", id }),
           prepare: payload => native({ action: "prepareHistory", payload }),
           readResources: resourceScope =>
@@ -167,11 +265,25 @@ const mobileBusiness = {
     session.endpoint.onCommitted(() => {
       notices++;
     });
+    const provider = new HttpReplicaProvider(location.origin, fixture.relayToken);
+    const resources = fixture.synchronizeResources
+      ? new MobileReplicaResources(
+          fixture.scope,
+          session.endpoint,
+          provider,
+          () => {
+            if (closed) throw new Error("business resources closed");
+          },
+          transport
+        )
+      : undefined;
     sync = new AutomaticReplicaSync(
       session.endpoint,
-      new HttpReplicaProvider(location.origin, fixture.relayToken),
-      1,
-      600000
+      provider,
+      fixture.transport?.schemaRevision ?? 1,
+      600000,
+      resources && (() => resources.sync()),
+      fixture.transport?.dataScope
     );
     await sync.start();
   },

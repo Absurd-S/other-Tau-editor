@@ -9,6 +9,17 @@ const { Y, readNodeDocument, collectNodeDocumentResources } = require(
   path.resolve(process.argv[5])
 );
 const directory = path.resolve(process.argv[4]);
+const expectedInputs = process.argv[6]
+  ? new Map(
+      JSON.parse(fs.readFileSync(path.resolve(process.argv[6]), "utf8")).map(row => [
+        row.document,
+        row,
+      ])
+    )
+  : new Map();
+if (process.argv[6]) assert(expectedInputs.size, "expected-document-input-scan-empty");
+const text = node =>
+  typeof node.text === "string" ? node.text : (node.children ?? []).map(text).join("");
 const sha = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
 function fileSha(file) {
   const stream = fs.openSync(file, "r");
@@ -43,6 +54,9 @@ for (const file of names) {
   db.exec("BEGIN");
   const resources = new Set(db.prepare("SELECT id FROM resource_blobs").pluck().all());
   const current = new Map();
+  const matchedCurrentInputs = new Set(),
+    matchedHistoricalInputs = new Set(),
+    matchedInitialInputs = new Set();
   let currentNodes = 0,
     currentManagedReferences = 0;
   for (const row of db
@@ -56,6 +70,14 @@ for (const file of names) {
       Y.applyUpdate(doc, row.state);
       assert(!doc.store.pendingStructs && !doc.store.pendingDs);
       const value = readNodeDocument(doc);
+      if (expectedInputs.has(row.document_id)) {
+        assert.equal(
+          value.content.map(text).join(""),
+          expectedInputs.get(row.document_id).text,
+          "expected-current-document-input-differs"
+        );
+        matchedCurrentInputs.add(row.document_id);
+      }
       currentNodes += value.content.length;
       for (const reference of collectNodeDocumentResources(doc)) {
         if (!reference.startsWith("tau-resource:")) continue;
@@ -120,7 +142,17 @@ for (const file of names) {
         assert(!doc.store.pendingStructs && !doc.store.pendingDs);
       }
       assert.equal(sha(Y.encodeStateAsUpdate(doc)), data.stateHash);
-      readNodeDocument(doc);
+      const value = readNodeDocument(doc);
+      if (
+        expectedInputs.has(version.document_id) &&
+        value.content.map(text).join("") === expectedInputs.get(version.document_id).text
+      )
+        matchedHistoricalInputs.add(version.document_id);
+      if (
+        expectedInputs.has(version.document_id) &&
+        value.content.map(text).join("") === expectedInputs.get(version.document_id).initialText
+      )
+        matchedInitialInputs.add(version.document_id);
       const references = collectNodeDocumentResources(doc);
       const managed = [
         ...new Set(
@@ -146,6 +178,21 @@ for (const file of names) {
   }
   db.exec("ROLLBACK");
   db.close();
+  assert.equal(
+    matchedCurrentInputs.size,
+    expectedInputs.size,
+    "missing-expected-current-document-input"
+  );
+  assert.equal(
+    matchedHistoricalInputs.size,
+    expectedInputs.size,
+    "missing-expected-historical-document-input"
+  );
+  assert.equal(
+    matchedInitialInputs.size,
+    [...expectedInputs.values()].filter(input => input.initialText !== undefined).length,
+    "missing-expected-initial-document-input"
+  );
   reports.push({
     current,
     history,
@@ -154,6 +201,9 @@ for (const file of names) {
     managedReferences,
     unresolvedMaterials,
     operations: operations.size,
+    expectedInputDocuments: matchedCurrentInputs.size,
+    expectedHistoricalInputDocuments: matchedHistoricalInputs.size,
+    expectedInitialInputDocuments: matchedInitialInputs.size,
   });
 }
 assert.deepEqual(reports[0], reports[1]);
@@ -162,7 +212,9 @@ const report = {
   passed: true,
   readOnlyIndependentAudit: true,
   sourceOnly: false,
-  scope: "current Yjs states and all existing archived versions; no new user operations generated",
+  scope: expectedInputs.size
+    ? "current Yjs states, archived versions and independent new document input expectations"
+    : "current Yjs states and all existing archived versions; no new user operations generated",
   currentDocumentsPerReplica: reports[0].current.size,
   currentTopLevelNodesPerReplica: reports[0].currentNodes,
   currentManagedReferencesPerReplica: reports[0].currentManagedReferences,
@@ -175,6 +227,9 @@ const report = {
   inputFilesUnchanged: true,
   sourceAndReceiverCompared: true,
   physicalPhone: false,
+  expectedNewDocumentInputsPerReplica: reports[0].expectedInputDocuments,
+  expectedNewArchivedDocumentInputsPerReplica: reports[0].expectedHistoricalInputDocuments,
+  expectedNewInitialDocumentInputsPerReplica: reports[0].expectedInitialInputDocuments,
 };
 fs.writeFileSync(
   path.join(directory, "independent-full-history-audit.json"),
