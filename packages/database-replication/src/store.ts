@@ -8,6 +8,7 @@ import {
 } from "./diagnostics";
 import { Buffer } from "./bytes";
 import { LocalRows } from "./local-rows";
+import { findLocalAdoption, stageLocalOriginals, type LocalAdoption } from "./local-adoption";
 import {
   assertMaterializedScope,
   assertStoredReplicaFacts,
@@ -53,7 +54,7 @@ import type {
 } from "@tau/db-schema/replication";
 import { normalizeCapture, bootstrapRows } from "./capture";
 import { quoteIdentifier, readReplicationCatalog } from "./catalog";
-import { ReplicaDriver, type CapturedRow } from "./driver";
+import { ReplicaDriver, type CapturedRow, type NativeScalar } from "./driver";
 import { applyAllocatorSequences } from "./allocator-sequences";
 import { withReplicaInstallScope } from "./install-scope";
 import { ReplicaRows, ROW_STORAGE_FORMAT, LEGACY_ROW_STORAGE_FORMAT } from "./rows";
@@ -82,6 +83,7 @@ import {
 import {
   buildDesiredDatabase,
   bindValue,
+  localKey,
   persistBindings,
   PhysicalRows,
   standaloneImage,
@@ -175,6 +177,11 @@ export interface ReplicaStoreOptions {
   ) => ReplicaPublicationPolicy;
 }
 class EventWindowFallback extends Error {}
+class LocalAdoptionRequired extends Error {
+  constructor(readonly adoption: LocalAdoption) {
+    super("复制规划需要先核验本机原行接管");
+  }
+}
 class PublicationConflict extends Error {}
 interface PreparedData {
   readonly stamp: string;
@@ -187,6 +194,7 @@ interface PreparedData {
   readonly scope: ReadonlySet<string>;
   readonly window?: ReplicaEventWindow;
   readonly windowed: boolean;
+  readonly adoption?: LocalAdoption;
 }
 
 const digest = async (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -837,6 +845,7 @@ export class ReplicaStore {
     let verifiedStamp: string | undefined;
     let writtenStamp: string | undefined;
     let committedChanges: Buffer | undefined;
+    let retainedBindings: readonly IdentityBinding[] = [];
     let confirmAdmission: (() => void) | undefined;
     let projected: readonly string[] = [];
     let windowEntry:
@@ -901,6 +910,7 @@ export class ReplicaStore {
             this.#localScope
           );
           if (captured.event.mutations.length) {
+            retainedBindings = captured.retainedBindings;
             event = decodeReplicaEvent(
               encodeReplicaEvent(captured.event),
               this.profile,
@@ -972,7 +982,7 @@ export class ReplicaStore {
     confirmAdmission?.();
     if (verifiedStamp) this.#reconciledStamp = verifiedStamp;
     if (writtenStamp) this.#verifiedFactsStamp = writtenStamp;
-    if (committedChanges) this.updateFactMirror(committedChanges);
+    if (committedChanges) this.updateFactMirror(committedChanges, [], undefined, retainedBindings);
     if (windowEntry && this.#eventWindow) {
       try {
         if (!windowEntry.settled) this.#eventWindow.clear();
@@ -1296,16 +1306,25 @@ export class ReplicaStore {
     return recovered;
   }
   prepare(): PreparedReplicaPlan {
+    const prepare = () => {
+      try {
+        return this.prepareOnce(true);
+      } catch (error) {
+        if (!(error instanceof EventWindowFallback)) throw error;
+        this.#eventWindow?.clear();
+        this.#replay.fallbacks++;
+        return this.prepareOnce(false);
+      }
+    };
     try {
-      return this.prepareOnce(true);
+      return prepare();
     } catch (error) {
-      if (!(error instanceof EventWindowFallback)) throw error;
+      if (!(error instanceof LocalAdoptionRequired)) throw error;
       this.#eventWindow?.clear();
-      this.#replay.fallbacks++;
-      return this.prepareOnce(false);
+      return this.prepareOnce(false, error.adoption);
     }
   }
-  private prepareOnce(allowWindow: boolean): PreparedReplicaPlan {
+  private prepareOnce(allowWindow: boolean, adoption?: LocalAdoption): PreparedReplicaPlan {
     const started = Date.now();
     if (this.driver.db.inTransaction) throw new Error("复制规划不能在业务事务内执行");
     const before = this.driver.stamp();
@@ -1465,12 +1484,17 @@ export class ReplicaStore {
       this.codecs,
       incompleteManifests,
       this.driver.db,
-      this.#localScope
+      this.#localScope,
+      adoption?.bindings
     );
     let capturing = false,
       saved = false;
     try {
       mirror.db.pragma("foreign_keys=OFF");
+      if (adoption) {
+        mirror.db.exec("SAVEPOINT tau_replica_local_adoption");
+        stageLocalOriginals(mirror, this.profile, adoption.rows);
+      }
       mirror.start(this.profile.tables.map(table => table.name));
       capturing = true;
       mirror.db.exec("SAVEPOINT tau_replica_plan");
@@ -1503,7 +1527,65 @@ export class ReplicaStore {
         if (window) throw new EventWindowFallback("尾段存在冲突或依赖等待");
       }
       const result = planner.result(plan.rows);
+      if (!adoption) {
+        const incoming = new Set(
+          decoded.flatMap(event =>
+            event.mutations
+              .filter(
+                mutation =>
+                  mutation.kind !== "delete" &&
+                  mutation.kind !== "update" &&
+                  !this.rowStorage.byReference(mutation.row)
+              )
+              .map(mutation => referenceKey(mutation.row))
+          )
+        );
+        const local = incoming.size
+          ? findLocalAdoption(
+              this.driver,
+              this.profile,
+              plan.rows,
+              incoming,
+              {
+                existingOnly: true,
+                row: ref => this.rowStorage.current(ref),
+                binding: ref => this.rowStorage.byReference(ref),
+              },
+              this.codecs,
+              this.#localScope,
+              this.configuration
+            )
+          : undefined;
+        if (local) throw new LocalAdoptionRequired(local);
+      }
       const changeset = result.driver.take();
+      const adoptedKeys = new Set(adoption?.bindings.map(binding => binding.ref.key));
+      const acceptedAdoptions = new Set(
+        adoption
+          ? result.bindings
+              .filter(binding => adoptedKeys.has(binding.ref.key))
+              .map(binding => referenceKey(binding.ref))
+          : []
+      );
+      const adoptedAddresses = new Set(
+        adoption?.bindings
+          .filter(binding => acceptedAdoptions.has(referenceKey(binding.ref)))
+          .map(binding => localKey(binding.ref.table, binding.local))
+      );
+      const cacheAdoption = adoption && {
+        ...adoption,
+        rows: adoption.rows.filter(row => {
+          const table = replicationTable(this.profile, row.table);
+          return adoptedAddresses.has(
+            localKey(
+              row.table,
+              table.primaryKey.map(column =>
+                sqlValue(row.values[table.columns.findIndex(item => item.name === column)]!)
+              )
+            )
+          );
+        }),
+      };
       const token: PreparedReplicaPlan = Object.freeze({ prepared: true });
       const outcome = this.driver.db
         .prepare("SELECT detail FROM replica_applications WHERE event_id=?")
@@ -1521,6 +1603,7 @@ export class ReplicaStore {
         scope: new Set([...current, ...plan.rows].map(row => referenceKey(row.ref))),
         window: nextWindow,
         windowed: Boolean(window),
+        adoption: cacheAdoption,
       });
       if (plan.outcomes.length)
         this.diagnostics.changed("plan", "prepared", {
@@ -1562,12 +1645,17 @@ export class ReplicaStore {
       }
       return token;
     } catch (error) {
-      if (window) throw new EventWindowFallback("尾段重建依据不能通过核验", { cause: error });
+      if (window && !(error instanceof LocalAdoptionRequired))
+        throw new EventWindowFallback("尾段重建依据不能通过核验", { cause: error });
       throw error;
     } finally {
       try {
         if (capturing) mirror.stop();
         if (saved) mirror.db.exec("ROLLBACK TO tau_replica_plan; RELEASE tau_replica_plan");
+        if (adoption)
+          mirror.db.exec(
+            "ROLLBACK TO tau_replica_local_adoption; RELEASE tau_replica_local_adoption"
+          );
         mirror.db.pragma("foreign_keys=ON");
       } catch (error) {
         if (mirror.db.open) mirror.close();
@@ -1674,7 +1762,7 @@ export class ReplicaStore {
     }
     if (changed) {
       confirmAdmission?.();
-      this.updateFactMirror(prepared.changeset);
+      this.updateFactMirror(prepared.changeset, [], prepared.adoption);
       if (this.#projections.changeset) this.updateFactMirror(this.#projections.changeset);
     }
     if (result === "stale") this.#eventWindow?.clear();
@@ -1869,12 +1957,65 @@ export class ReplicaStore {
     }
     this.#projections.invalidate(preserveFacts ? changedTables : undefined);
   }
-  private updateFactMirror(bytes: Uint8Array, projections: readonly CapturedRow[] = []): void {
+  private updateFactMirror(
+    bytes: Uint8Array,
+    projections: readonly CapturedRow[] = [],
+    adoption?: LocalAdoption,
+    retained: readonly IdentityBinding[] = []
+  ): void {
     const mirror = this.#factMirror;
     if (!mirror) return;
     try {
       mirror.db.transaction(() => {
-        if (bytes.length) mirror.apply(bytes);
+        if (adoption) {
+          mirror.db.pragma("defer_foreign_keys=ON");
+          stageLocalOriginals(mirror, this.profile, adoption.rows);
+        }
+        if (retained.length) {
+          const addresses = new Map(
+            retained.map(binding => [
+              localKey(binding.ref.table, binding.local),
+              { table: binding.ref.table, key: binding.local },
+            ])
+          );
+          for (const change of this.driver.inspect(bytes)) {
+            const table = replicationTable(this.profile, change.table);
+            for (const values of [change.oldValues, change.newValues]) {
+              const key = table.primaryKey.map(column => {
+                const index = table.columns.findIndex(item => item.name === column);
+                return values[index] === undefined ? change.oldValues[index] : values[index];
+              });
+              if (key.some(value => value === undefined)) continue;
+              const sql = key.map(value => sqlValue(value!));
+              addresses.set(localKey(table.name, sql), { table: table.name, key: sql });
+            }
+          }
+          mirror.db.pragma("defer_foreign_keys=ON");
+          for (const address of addresses.values()) {
+            const table = replicationTable(this.profile, address.table);
+            mirror.db
+              .prepare(
+                `DELETE FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+              )
+              .run(...address.key.map(bindValue));
+          }
+          for (const address of addresses.values()) {
+            const table = replicationTable(this.profile, address.table),
+              binding = this.rowStorage.binding(table.name, address.key);
+            if (!binding || this.rowStorage.current(binding.ref)?.deleted !== false) continue;
+            const row = this.driver.db
+              .prepare(
+                `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+              )
+              .get(...address.key.map(bindValue)) as Record<string, NativeScalar> | undefined;
+            if (row)
+              mirror.db
+                .prepare(
+                  `INSERT INTO ${quoteIdentifier(table.name)}(${table.columns.map(column => quoteIdentifier(column.name)).join(",")}) VALUES(${table.columns.map(() => "?").join(",")})`
+                )
+                .run(...table.columns.map(column => row[column.name]!));
+          }
+        } else if (bytes.length) mirror.apply(bytes);
         syncFactProjections(mirror, this.profile, projections);
         syncFactSequences(this.driver, mirror, this.profile);
       })();

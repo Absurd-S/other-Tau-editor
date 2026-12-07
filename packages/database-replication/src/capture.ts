@@ -30,11 +30,13 @@ import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
 import { bindValue, localKey, type IdentityBinding } from "./physical";
 import { quoteIdentifier } from "./catalog";
 import { LocalRows, scopeCapturedRows } from "./local-rows";
+import { retainedRowKey } from "./retained-identity";
 
 export interface CapturedEvent {
   readonly event: ReplicaEvent;
   readonly bindings: readonly IdentityBinding[];
   readonly observedRows: readonly LogicalRow[];
+  readonly retainedBindings: readonly IdentityBinding[];
 }
 export interface CaptureLookup {
   binding(table: string, key: readonly SqlValue[]): IdentityBinding | undefined;
@@ -219,7 +221,14 @@ function captureRows(
     if (input.change.operation === "insert" && table.identity === "allocated" && slot === null) {
       const previous = restoring.get(localKey(table.name, input.key));
       add({
-        ref: { table: table.name, key: previous?.ref.key ?? randomUUID(), birth: header.id },
+        ref: {
+          table: table.name,
+          key:
+            previous?.ref.key ??
+            (input.change.retained ? retainedRowKey(header, table, input.key) : undefined) ??
+            randomUUID(),
+          birth: header.id,
+        },
         local: input.key,
       });
     }
@@ -507,6 +516,13 @@ function captureRows(
     event: { ...header, dependencies: [...dependencies].sort(), mutations },
     bindings,
     observedRows: [...rows.values()],
+    retainedBindings: [...inputs.values()]
+      .filter(input => input.change.retained)
+      .map(input => {
+        const binding = knownBinding(input.change.table, input.key);
+        if (!binding) throw new Error("本机原行接管缺少身份");
+        return binding;
+      }),
   };
 }
 

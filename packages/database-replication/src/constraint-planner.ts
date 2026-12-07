@@ -51,7 +51,8 @@ export class ReplicaConstraintPlanner {
     codecs: ReplicaCodecs,
     readonly incompleteManifests: ReadonlySet<string> = new Set(),
     private readonly localDatabase = driver.db,
-    localScope?: ReplicaLocalScope
+    localScope?: ReplicaLocalScope,
+    localAdoptions: readonly IdentityBinding[] = []
   ) {
     this.#validation = new ConstraintValidation(driver, profile);
     const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
@@ -69,8 +70,10 @@ export class ReplicaConstraintPlanner {
       adoptedDatabase: localDatabase,
       global: (table, key) => this.#globalAddresses.has(localKey(table, key.map(sqlValue))),
     });
-    this.#bindings = bindings;
-    this.#bindingIndex = new Map(bindings.map(binding => [referenceKey(binding.ref), binding]));
+    this.#bindings = [...bindings, ...localAdoptions];
+    this.#bindingIndex = new Map(
+      this.#bindings.map(binding => [referenceKey(binding.ref), binding])
+    );
     this.#original = new Set(bindings.map(binding => referenceKey(binding.ref)));
     this.codecs = Object.fromEntries(
       Object.entries(codecs).map(([id, codec]) => {

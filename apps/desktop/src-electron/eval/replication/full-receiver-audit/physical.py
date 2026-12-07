@@ -382,13 +382,15 @@ def inspect(source, target, declarations_path, source_subset=False, target_origi
         find = sql + ' WHERE ' + ' AND '.join((quote(c) + ' IS ?' for c in pk))
         count = 0
         unbound = 0
-        for row in dbs[0].execute(sql):
-            local = tuple((typed(row[idx[c]]) for c in pk))
+        for address in dbs[0].execute('SELECT ' + ','.join(map(quote, pk)) + ' FROM ' + quote(name)):
+            local = tuple(typed(value) for value in address)
             global_id = maps[0][name].get(local)
             if global_id is None:
                 unbound += 1
                 unbound_rows.append((name, local))
                 continue
+            row = dbs[0].execute(find, address).fetchone()
+            assert row is not None, (name, 'source physical row missing')
             targetkey = reverse[1][name].get(global_id)
             assert targetkey is not None, (name, 'missing binding')
             other = dbs[1].execute(find, tuple((native(v) for v in targetkey))).fetchone()

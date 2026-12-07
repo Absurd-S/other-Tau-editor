@@ -7,6 +7,7 @@ export type NativeScalar = null | bigint | number | string | Uint8Array;
 export type ReplicaChangesetRead = (capacity: number) => Uint8Array;
 export const REPLICA_STREAM_CHUNK_BYTES = 512 * 1024;
 export interface CapturedRow {
+  readonly retained?: true;
   readonly table: string;
   readonly operation: "insert" | "update" | "delete";
   readonly indirect: boolean;

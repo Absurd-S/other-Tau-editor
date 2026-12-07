@@ -16,6 +16,7 @@ import {
   type RowReference,
   type FieldValue,
   type ValueReference,
+  type SqlValue,
 } from "@tau/db-schema/replication";
 import { quoteIdentifier } from "./catalog";
 import type { CapturedRow, NativeScalar } from "./driver";
@@ -141,6 +142,14 @@ export class LocalRows {
         )
       )
     );
+  }
+  *knownAddresses(): Iterable<{ table: ReplicationTable; key: readonly NativeScalar[] }> {
+    for (const id of this.#local) {
+      const [name, key] = JSON.parse(id) as [string, SqlValue[]];
+      const table = this.profile.tables.find(table => table.name === name);
+      if (!table) throw new Error("本机范围地址缺少声明");
+      yield { table, key: key.map(bindValue) };
+    }
   }
   private matching(
     table: ReplicationTable,
@@ -447,7 +456,10 @@ export class LocalRows {
       if (!owner || owner.primaryKey.length !== 1 || table.primaryKey.length !== 1)
         throw new Error("本机范围拥有者关系要求单列主键");
       const relation = rule.relation;
-      return this.db
+      const database = this.profile.tables.some(table => table.name === relation.table)
+        ? this.db
+        : (this.options.adoptedDatabase ?? this.db);
+      return database
         .prepare(
           `SELECT ${quoteIdentifier(relation.owner)} FROM ${quoteIdentifier(relation.table)} WHERE ${quoteIdentifier(relation.target)} IS ?`
         )
@@ -808,7 +820,7 @@ export function scopeCapturedRows(
     included.add(id);
     if (wasLocal && current) {
       if (bound(table.name, key)) throw new Error("REPLICA_LOCAL_SCOPE: 本机材料已有事实映射");
-      result.push(insert(table, current));
+      result.push({ ...insert(table, current), retained: true });
       promoted = true;
     } else result.push(change);
   }
@@ -823,7 +835,8 @@ export function scopeCapturedRows(
         const id = localKey(table.name, key.map(sqlValue));
         if (included.has(id) || bound(table.name, key) || after.isLocal(table, row)) continue;
         const original = before.read(table, key);
-        if (original && before.isLocal(table, original)) result.push(insert(table, row));
+        if (original && before.isLocal(table, original))
+          result.push({ ...insert(table, row), retained: true });
       }
     }
   return result;

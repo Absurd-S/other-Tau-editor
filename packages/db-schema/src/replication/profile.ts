@@ -158,6 +158,8 @@ export interface ReplicationTable extends TableDefinition {
 /** 仅决定来源SQL的本机范围，不参与网络profile身份。 */
 export interface ReplicaScopeAlias {
   readonly column: string;
+  /** 已存在的不可变、非空SQL唯一键，可在尚无复制编号时证明同一别名。 */
+  readonly identity?: readonly string[];
   readonly matches?: Readonly<Record<string, string>>;
   readonly when?: Readonly<Record<string, SqlValue>>;
 }

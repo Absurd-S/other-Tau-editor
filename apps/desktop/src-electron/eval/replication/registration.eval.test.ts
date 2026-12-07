@@ -225,11 +225,17 @@ import { prepareFlashcardQuestion } from "./flashcard-fixture";
 import pdfIndexDBManager from "../../main/modules/pdf-index-db";
 import { projectSessionLog } from "@tau/database-replication/main/session-log";
 import type { DatabaseReplicaNotice } from "../../../shared/database-reads";
+import PluginEntityTable from "../../main/modules/tables/plugin-entity";
+import { confirmPluginStorageReadOnly } from "@tau/database-replication/main/plugin-storage-values";
+import { ordinary, establishBodyCheckpoint } from "./table-reference-fixture";
+import { captureLibraryHistory } from "../../main/modules/content-runtime/library-history";
+import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
 
 const stores: LocalSecrets[] = [],
   directories: string[] = [];
 const hosts: { host: DesktopReplicaHost; name: string }[] = [];
 const relays: Awaited<ReturnType<typeof startLocalReplicaRelay>>[] = [];
+const recoveryCleanups: (() => void)[] = [];
 afterEach(async () => {
   sourceHost.databases.clear();
   sourceHost.runtimes.clear();
@@ -237,6 +243,7 @@ afterEach(async () => {
   sourceHost.download = undefined;
   sourceHost.whiteboards.clear();
   for (const { host, name } of hosts.splice(0)) await host.close(name);
+  for (const close of recoveryCleanups.splice(0)) close();
   for (const relay of relays.splice(0)) await relay.close();
   for (const store of stores.splice(0)) store.close();
   for (const directory of directories.splice(0))
@@ -2478,194 +2485,348 @@ it("不可解密、损坏或结构不匹配的登记与无登记旧日志都拒�
   expect(bytes()).toEqual(corrupt);
 });
 
-it("普通登记恢复旧快照并接收自身后续原包后，新写入越过远端序号且原队列不变", async () => {
-  const directory = resolve(
-    "../../output/replica-business/registration-restore-watermark",
-    randomUUID()
-  );
-  mkdirSync(directory, { recursive: true });
-  const f = fixture(directory),
-    secrets = f.open(),
-    file = join(directory, "source.db"),
-    backup = join(directory, "old-snapshot.db");
-  const database = new Database(file);
-  ensureMainSchema(database);
-  database.exec(
-    "INSERT INTO library_identity VALUES(1,'restore-watermark','restore-baseline',NULL,1);INSERT INTO schema_meta VALUES('local_generation','restore-generation',1);INSERT INTO home_panel_layout VALUES('original',0,0,1)"
-  );
-  const policies = (catalog: readonly TableDefinition[]) =>
-    Object.fromEntries(
-      catalog.map(table => [
-        table.name,
-        table.name === "home_panel_layout" ? {} : { scope: "local" },
-      ])
-    ) as Record<string, TablePolicy>;
-  const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
-  relays.push(relay);
-  const actual = new LoopbackReplicaProvider(relay.url, relay.token),
-    puts: string[] = [];
-  const provider = {
-    get: actual.get.bind(actual),
-    list: actual.list.bind(actual),
-    changes: actual.changes.bind(actual),
-    async putImmutable(name: string, bytes: Uint8Array) {
-      puts.push(name);
-      await actual.putImmutable(name, bytes);
-    },
-  };
-  const requested = await requestDesktopReplicaRegistration({
-    database,
-    generation: "restore-generation",
-    registrations: secrets.registrations,
-    enrollment: { initialization: "create", providerId: request.providerId },
-    policies,
-    check: () => undefined,
-  });
-  const originalHost = new DesktopReplicaHost(() => undefined),
-    restoredHost = new DesktopReplicaHost(() => undefined);
-  hosts.push(
-    { host: originalHost, name: "source.db" },
-    { host: restoredHost, name: "restored.db" }
-  );
-  const restore = (name: string, database: Database.Database, host: DesktopReplicaHost) =>
-    restoreDesktopReplicaRegistration({
-      name,
+it.each(["普通事实", "独占正文"])(
+  "%s：普通登记恢复旧快照并接收自身后续原包后，新写入越过远端序号且原队列不变",
+  async kind => {
+    const directory = resolve(
+      "../../output/replica-business/registration-restore-watermark",
+      randomUUID()
+    );
+    mkdirSync(directory, { recursive: true });
+    const f = fixture(directory),
+      secrets = f.open(),
+      file = join(directory, "source.db"),
+      backup = join(directory, "old-snapshot.db");
+    const database = new Database(file);
+    ensureMainSchema(database);
+    database.exec(
+      "INSERT INTO library_identity VALUES(1,'restore-watermark','restore-baseline',NULL,1);INSERT INTO schema_meta VALUES('local_generation','restore-generation',1);INSERT INTO home_panel_layout VALUES('original',0,0,1)"
+    );
+    let privateContentId: number | undefined,
+      privateDocumentId: string | undefined,
+      privateState: unknown;
+    if (kind === "独占正文") {
+      const connection = ordinary(database),
+        pluginId = "read-only-owner",
+        paragraph = await prepareContentContract("host.paragraph", {
+          type: "paragraph",
+          dataVersion: 1,
+          kind: "block",
+        }),
+        id = PluginEntityTable.reserveId(connection, { databaseName: "source", pluginId });
+      const node = {
+        type: "paragraph" as const,
+        tauContract: paragraph.id,
+        children: [{ type: "formatted" as const, text: "旧快照原正文" }],
+      };
+      const entity = connection.transaction(() => {
+        PluginEntityTable.consumeReservation(connection, pluginId, id);
+        return PluginEntityTable.insertResolved(
+          connection,
+          pluginId,
+          { kind: "note", key: "private", title: "旧私有正文", meta: {} },
+          {
+            content: [node],
+            contracts: { [paragraph.id]: paragraph.contract },
+          },
+          id
+        );
+      })();
+      privateContentId = entity.contentId;
+      await establishBodyCheckpoint(connection, privateContentId);
+      const state = connection
+        .prepare(
+          "SELECT document_id,state_hash,state FROM content_documents JOIN content_document_states USING(content_id) WHERE content_id=?"
+        )
+        .get(privateContentId) as { document_id: string; state_hash: string; state: Buffer };
+      privateDocumentId = state.document_id;
+      privateState = state.state;
+      const cache = new CollaborationLocalStore(join(directory, "private-history"));
+      captureLibraryHistory(connection, cache, state.document_id, false, undefined, {
+        contentId: privateContentId,
+        stateHash: state.state_hash,
+      });
+      expect(new HistoryResourceSets(connection).prepare(state.document_id)).toBe(true);
+      cache.db.exec(agentSchema);
+      const assets = new CollaborationAssetService(cache, directory, async () => {
+          throw new Error("恢复夹具不需要远端凭据");
+        }),
+        runtime = createLocalContentRuntime(cache, assets);
+      sourceHost.runtimes.set("source.db", runtime);
+      recoveryCleanups.push(() => {
+        runtime.shutdown();
+        if (cache.db.open) cache.db.close();
+      });
+      connection.exec(
+        "INSERT INTO operation(operation_time,operation_id,operation_content_type,operation_action,subject) SELECT operation_time,operation_id,operation_content_type,operation_action,subject FROM operation ORDER BY id LIMIT 1"
+      );
+      connection.exec("UPDATE plugin_entities SET meta=CAST(X'FFFE' AS TEXT)");
+      confirmPluginStorageReadOnly(connection, [pluginId]);
+    }
+    const policies = (catalog: readonly TableDefinition[]) =>
+      kind === "独占正文"
+        ? auditMainReplicationCatalog(catalog).policies
+        : (Object.fromEntries(
+            catalog.map(table => [
+              table.name,
+              table.name === "home_panel_layout" ? {} : { scope: "local" },
+            ])
+          ) as Record<string, TablePolicy>);
+    const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
+    relays.push(relay);
+    const actual = new LoopbackReplicaProvider(relay.url, relay.token),
+      puts: string[] = [];
+    const provider = {
+      get: actual.get.bind(actual),
+      list: actual.list.bind(actual),
+      changes: actual.changes.bind(actual),
+      async putImmutable(name: string, bytes: Uint8Array) {
+        puts.push(name);
+        await actual.putImmutable(name, bytes);
+      },
+    };
+    sourceHost.databases.set("source.db", database);
+    const requested = await requestDesktopReplicaRegistration({
       database,
       generation: "restore-generation",
       registrations: secrets.registrations,
-      host,
+      enrollment: { initialization: "create", providerId: request.providerId },
       policies,
-      resourceDirectory: join(directory, "resources"),
-      assertCurrentSchema: () => assertCurrentMainSchema(database),
-      provider: async () => provider,
+      check: () => undefined,
     });
-  let restored: Database.Database | undefined;
-  try {
-    await restore("source.db", database, originalHost);
-    const local = await originalHost.open("source.db", database, {
-      databaseName: "source.db",
-      connectionId: "original",
-    });
-    await originalHost.pause("source.db");
-    local.prepare("UPDATE home_panel_layout SET hidden=1 WHERE panel_id='original'").run();
-    const oldEvents = database.prepare("SELECT id,payload FROM replica_events ORDER BY id").all(),
-      oldOutbox = database.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all();
-    expect(oldEvents.length).toBeGreaterThan(0);
-    expect(oldOutbox.length).toBeGreaterThan(0);
-    await database.backup(backup);
-    local.prepare("UPDATE home_panel_layout SET hidden=0 WHERE panel_id='original'").run();
-    await originalHost.start("source.db");
-    const future = database
-      .prepare("SELECT CAST(max(sequence) AS TEXT) FROM replica_events WHERE actor=?")
-      .pluck()
-      .get(requested.actor) as string;
-    const published = database.prepare("SELECT id,payload FROM replica_events ORDER BY id").all();
-    await originalHost.close("source.db");
-    restored = new Database(backup);
-    puts.length = 0;
-    await restore("restored.db", restored, restoredHost);
-    let resumed = await restoredHost.open("restored.db", restored, {
-      databaseName: "restored.db",
-      connectionId: "restored",
-    });
-    const beforeReceive = restored
-      .prepare("SELECT id,payload FROM replica_events ORDER BY id")
-      .all();
-    const oldSequence = restored
-      .prepare("SELECT CAST(next_sequence AS TEXT) FROM replica_state")
-      .pluck()
-      .get() as string;
-    restored.exec(
-      "CREATE TEMP TABLE restore_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE restore_child(parent INTEGER REFERENCES restore_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_own_counter AFTER UPDATE OF next_sequence ON main.replica_state WHEN NEW.next_sequence>OLD.next_sequence BEGIN INSERT INTO restore_child VALUES(-1);END"
+    const originalHost = new DesktopReplicaHost(() => undefined),
+      restoredHost = new DesktopReplicaHost(() => undefined);
+    hosts.push(
+      { host: originalHost, name: "source.db" },
+      { host: restoredHost, name: "restored.db" }
     );
-    await expect(restoredHost.start("restored.db")).rejects.toThrow(
-      "FOREIGN KEY constraint failed"
-    );
-    expect(restored.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
-      beforeReceive
-    );
-    expect(
-      restored.prepare("SELECT CAST(next_sequence AS TEXT) FROM replica_state").pluck().get()
-    ).toBe(oldSequence);
-    expect(restored.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all()).toEqual(
-      oldOutbox
-    );
-    restored.exec(
-      "DROP TRIGGER fail_own_counter;DROP TABLE restore_child;DROP TABLE restore_parent"
-    );
-    await restoredHost.start("restored.db");
-    expect(
-      Number(
-        resumed
-          .prepare("SELECT hidden FROM home_panel_layout WHERE panel_id='original'")
-          .pluck()
-          .get()
-      )
-    ).toBe(0);
-    expect(restored.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
-      published
-    );
-    expect(puts).toEqual([]);
-    expect(
-      restored.prepare("SELECT CAST(next_sequence AS TEXT) FROM replica_state").pluck().get()
-    ).toBe(future);
-    await restoredHost.close("restored.db");
-    restored = new Database(backup);
-    // 旧构建曾保留自身后续事件却没有推进计数；离线重开仍须避开已经存在的编号。
-    restored
-      .prepare("UPDATE replica_state SET next_sequence=? WHERE id='main'")
-      .run(BigInt(oldSequence));
-    await restore("restored.db", restored, restoredHost);
-    resumed = await restoredHost.open("restored.db", restored, {
-      databaseName: "restored.db",
-      connectionId: "legacy-counter",
-    });
-    resumed.prepare("UPDATE home_panel_layout SET hidden=1 WHERE panel_id='original'").run();
-    const next = restored
-      .prepare("SELECT CAST(max(sequence) AS TEXT) FROM replica_events WHERE actor=?")
-      .pluck()
-      .get(requested.actor) as string;
-    expect(BigInt(next)).toBe(BigInt(future) + 1n);
-    const events = restored.prepare("SELECT id,payload FROM replica_events ORDER BY id").all(),
-      outbox = restored.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all();
-    for (const value of oldEvents) expect(events).toContainEqual(value);
-    for (const value of oldOutbox) expect(outbox).toContainEqual(value);
-    expect(
-      Number(
-        restored.prepare("SELECT count(*) FROM replica_events WHERE equivocated<>0").pluck().get()
-      )
-    ).toBe(0);
-    await restoredHost.start("restored.db");
-    expect((await secrets.registrations.read(requested))?.actor).toBe(requested.actor);
-    writeFileSync(
-      join(directory, "summary.json"),
-      JSON.stringify(
-        {
-          passed: true,
-          directory,
-          actor: requested.actor,
-          oldEvents: oldEvents.length,
-          oldOutbox: oldOutbox.length,
-          receivedMaximum: future,
-          newMaximum: next,
-          coldPuts: 0,
-          receiveCommitFailures: 1,
-          legacyKnownCounterRecovery: true,
-          formalRegistrationRestore: true,
-          privateMaterialAdoptionCovered: false,
-        },
-        null,
-        2
-      )
-    );
-    console.info("TAU_REGISTRATION_RESTORE_WATERMARK", JSON.stringify({ directory }));
-  } finally {
-    await originalHost.close("source.db");
-    await restoredHost.close("restored.db");
-    if (restored?.open) restored.close();
-    if (database.open) database.close();
+    const restore = (name: string, database: Database.Database, host: DesktopReplicaHost) => {
+      sourceHost.databases.set(name, database);
+      const runtime = sourceHost.runtimes.get("source.db");
+      if (runtime) sourceHost.runtimes.set(name, runtime);
+      return restoreDesktopReplicaRegistration({
+        name,
+        database,
+        generation: "restore-generation",
+        registrations: secrets.registrations,
+        host,
+        policies,
+        resourceDirectory: join(directory, "resources"),
+        assertCurrentSchema: () => assertCurrentMainSchema(database),
+        provider: async () => provider,
+      });
+    };
+    let restored: Database.Database | undefined, reopenedSource: Database.Database | undefined;
+    try {
+      await restore("source.db", database, originalHost);
+      const local = await originalHost.open("source.db", database, {
+        databaseName: "source.db",
+        connectionId: "original",
+      });
+      await originalHost.pause("source.db");
+      local.prepare("UPDATE home_panel_layout SET hidden=1 WHERE panel_id='original'").run();
+      const oldEvents = database.prepare("SELECT id,payload FROM replica_events ORDER BY id").all(),
+        oldOutbox = database.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all();
+      expect(oldEvents.length).toBeGreaterThan(0);
+      expect(oldOutbox.length).toBeGreaterThan(0);
+      await database.backup(backup);
+      local.prepare("UPDATE home_panel_layout SET hidden=0 WHERE panel_id='original'").run();
+      if (privateContentId !== undefined)
+        CardTable.buildCardFromContent(ordinary(local), privateContentId);
+      await originalHost.start("source.db");
+      const future = database
+        .prepare("SELECT CAST(max(sequence) AS TEXT) FROM replica_events WHERE actor=?")
+        .pluck()
+        .get(requested.actor) as string;
+      const published = database.prepare("SELECT id,payload FROM replica_events ORDER BY id").all();
+      const publishedOperations = database
+        .prepare(
+          "SELECT operation_time,operation_id,operation_content_type,operation_action,subject FROM operation ORDER BY operation_time,id"
+        )
+        .all();
+      await originalHost.close("source.db");
+      restored = new Database(backup);
+      puts.length = 0;
+      await restore("restored.db", restored, restoredHost);
+      let resumed = await restoredHost.open("restored.db", restored, {
+        databaseName: "restored.db",
+        connectionId: "restored",
+      });
+      const beforeReceive = restored
+        .prepare("SELECT id,payload FROM replica_events ORDER BY id")
+        .all();
+      const oldSequence = restored
+        .prepare("SELECT CAST(next_sequence AS TEXT) FROM replica_state")
+        .pluck()
+        .get() as string;
+      restored.exec(
+        "CREATE TEMP TABLE restore_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE restore_child(parent INTEGER REFERENCES restore_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_own_counter AFTER UPDATE OF next_sequence ON main.replica_state WHEN NEW.next_sequence>OLD.next_sequence BEGIN INSERT INTO restore_child VALUES(-1);END"
+      );
+      await expect(restoredHost.start("restored.db")).rejects.toThrow(
+        "FOREIGN KEY constraint failed"
+      );
+      expect(restored.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+        beforeReceive
+      );
+      expect(
+        restored.prepare("SELECT CAST(next_sequence AS TEXT) FROM replica_state").pluck().get()
+      ).toBe(oldSequence);
+      expect(
+        restored.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all()
+      ).toEqual(oldOutbox);
+      restored.exec(
+        "DROP TRIGGER fail_own_counter;DROP TABLE restore_child;DROP TABLE restore_parent"
+      );
+      if (privateContentId !== undefined) {
+        const identities = restored
+          .prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth")
+          .all();
+        restored.exec(
+          "CREATE TEMP TABLE restore_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE restore_child(parent INTEGER REFERENCES restore_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_private_install AFTER INSERT ON main.replica_identity WHEN NEW.table_name='contents' BEGIN INSERT INTO restore_child VALUES(-1);END"
+        );
+        await expect(restoredHost.start("restored.db")).rejects.toThrow(
+          "FOREIGN KEY constraint failed"
+        );
+        expect(
+          restored
+            .prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth")
+            .all()
+        ).toEqual(identities);
+        expect(restored.prepare("SELECT count(*) FROM cards").pluck().get()).toBe(0n);
+        expect(
+          restored
+            .prepare("SELECT state FROM content_document_states WHERE content_id=?")
+            .pluck()
+            .get(privateContentId)
+        ).toEqual(privateState);
+        restored.exec(
+          "DROP TRIGGER fail_private_install;DROP TABLE restore_child;DROP TABLE restore_parent"
+        );
+      }
+      await restoredHost.start("restored.db");
+      if (privateContentId !== undefined) {
+        expect(
+          ordinary(restored)
+            .prepare("SELECT content_id FROM content_documents WHERE document_id=?")
+            .pluck()
+            .get(privateDocumentId)
+        ).toBe(privateContentId);
+        expect(
+          restored
+            .prepare("SELECT state FROM content_document_states WHERE content_id=?")
+            .pluck()
+            .get(privateContentId)
+        ).toEqual(privateState);
+        expect(ordinary(restored).prepare("SELECT content_id FROM cards").pluck().all()).toEqual([
+          privateContentId,
+        ]);
+        expect(restored.prepare("SELECT count(*) FROM plugin_entities").pluck().get()).toBe(1n);
+        expect(
+          restored.prepare("SELECT hex(CAST(meta AS BLOB)) FROM plugin_entities").pluck().get()
+        ).toBe("FFFE");
+        const operations = restored
+          .prepare(
+            "SELECT operation_time,operation_id,operation_content_type,operation_action,subject FROM operation ORDER BY operation_time,id"
+          )
+          .all() as { subject: string }[];
+        expect(operations.map(row => ({ ...row, subject: JSON.parse(row.subject) }))).toEqual(
+          (publishedOperations as { subject: string }[]).map(row => ({
+            ...row,
+            subject: JSON.parse(row.subject),
+          }))
+        );
+      }
+      expect(
+        Number(
+          resumed
+            .prepare("SELECT hidden FROM home_panel_layout WHERE panel_id='original'")
+            .pluck()
+            .get()
+        )
+      ).toBe(0);
+      expect(restored.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+        published
+      );
+      expect(puts).toEqual([]);
+      expect(
+        restored.prepare("SELECT CAST(next_sequence AS TEXT) FROM replica_state").pluck().get()
+      ).toBe(future);
+      await restoredHost.close("restored.db");
+      restored = new Database(backup);
+      // 旧构建曾保留自身后续事件却没有推进计数；离线重开仍须避开已经存在的编号。
+      restored
+        .prepare("UPDATE replica_state SET next_sequence=? WHERE id='main'")
+        .run(BigInt(oldSequence));
+      await restore("restored.db", restored, restoredHost);
+      resumed = await restoredHost.open("restored.db", restored, {
+        databaseName: "restored.db",
+        connectionId: "legacy-counter",
+      });
+      resumed.prepare("UPDATE home_panel_layout SET hidden=1 WHERE panel_id='original'").run();
+      const next = restored
+        .prepare("SELECT CAST(max(sequence) AS TEXT) FROM replica_events WHERE actor=?")
+        .pluck()
+        .get(requested.actor) as string;
+      expect(BigInt(next)).toBe(BigInt(future) + 1n);
+      const events = restored.prepare("SELECT id,payload FROM replica_events ORDER BY id").all(),
+        outbox = restored.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all();
+      for (const value of oldEvents) expect(events).toContainEqual(value);
+      for (const value of oldOutbox) expect(outbox).toContainEqual(value);
+      expect(
+        Number(
+          restored.prepare("SELECT count(*) FROM replica_events WHERE equivocated<>0").pluck().get()
+        )
+      ).toBe(0);
+      await restoredHost.start("restored.db");
+      expect((await secrets.registrations.read(requested))?.actor).toBe(requested.actor);
+      await restoredHost.close("restored.db");
+      restored = new Database(backup);
+      reopenedSource = new Database(file);
+      puts.length = 0;
+      await restore("source.db", reopenedSource, originalHost);
+      await originalHost.open("source.db", reopenedSource, {
+        databaseName: "source.db",
+        connectionId: "return-receive",
+      });
+      await originalHost.start("source.db");
+      expect(
+        reopenedSource.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()
+      ).toEqual(restored.prepare("SELECT id,payload FROM replica_events ORDER BY id").all());
+      expect(puts).toEqual([]);
+      writeFileSync(
+        join(directory, "summary.json"),
+        JSON.stringify(
+          {
+            passed: true,
+            directory,
+            actor: requested.actor,
+            oldEvents: oldEvents.length,
+            oldOutbox: oldOutbox.length,
+            receivedMaximum: future,
+            newMaximum: next,
+            coldPuts: 0,
+            sourceReopenPuts: 0,
+            receiveCommitFailures: 1,
+            legacyKnownCounterRecovery: true,
+            formalRegistrationRestore: true,
+            privateMaterialAdoptionCovered: privateContentId !== undefined,
+            adoptionCommitFailures: privateContentId !== undefined ? 1 : 0,
+            immutableDuplicateRowsPreserved: privateContentId !== undefined,
+          },
+          null,
+          2
+        )
+      );
+      console.info("TAU_REGISTRATION_RESTORE_WATERMARK", JSON.stringify({ directory }));
+    } finally {
+      await originalHost.close("source.db");
+      await restoredHost.close("restored.db");
+      if (restored?.open) restored.close();
+      if (reopenedSource?.open) reopenedSource.close();
+      if (database.open) database.close();
+    }
   }
-});
+);
 
 it.runIf(process.env.TAU_REPLICA_REGISTRATION_STRESS === "1")(
   "多进程登记竞争、提交后丢确认与事务中崩溃后保留同一身份和准确暂停意图",

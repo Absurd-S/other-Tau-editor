@@ -65,6 +65,7 @@ export default {
     policy: libraryIdentityReplicationPolicy,
   },
   content_documents: {
+    localScope: { aliases: [{ column: "content_id", identity: ["document_id"] }] },
     policy: contentDocumentReplicationPolicy,
   },
   content_document_states: {

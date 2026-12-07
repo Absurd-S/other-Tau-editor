@@ -69,6 +69,7 @@ import databaseModule from "../../main/modules/database";
 import ContentTable from "../../main/modules/tables/content";
 import CardTable from "../../main/modules/tables/card";
 import DataTableTable from "../../main/modules/tables/data-table";
+import DataTableViewTable from "../../main/modules/tables/data-table-view";
 import WhiteboardTable, {
   emptyWhiteboardPage,
 } from "../../main/modules/tables/white-board-content";
@@ -2097,6 +2098,7 @@ it("旧本机正文与表格详情互相引用时，内嵌表格和独立白板�
     plugin_links: pluginLinkReplicationPolicy,
   };
   let contentId = 0,
+    originalViewId = 0,
     documentId = "",
     tableId = 0,
     pageId = 0,
@@ -2153,6 +2155,20 @@ it("旧本机正文与表格详情互相引用时，内嵌表格和独立白板�
         rows: [{ id: "one", name: "私有表格行", detailContentId: contentId }],
       });
       tableId = table.id;
+      const firstView = DataTableViewTable.listByTableId(connection, tableId)[0]!;
+      originalViewId = firstView.id;
+      const secondView = DataTableViewTable.create(connection, {
+        tableId,
+        name: firstView.name,
+        type: firstView.type,
+        config: firstView.config,
+        order: firstView.order,
+      });
+      connection
+        .prepare(
+          "UPDATE data_table_views SET create_time=(SELECT create_time FROM data_table_views WHERE id=?),update_time=(SELECT update_time FROM data_table_views WHERE id=?) WHERE id=?"
+        )
+        .run(firstView.id, firstView.id, secondView.id);
       const page = WhiteboardTable.createPending(connection, {
         ...emptyWhiteboardPage("私有画板"),
         imgUrl: "",
@@ -2201,6 +2217,7 @@ it("旧本机正文与表格详情互相引用时，内嵌表格和独立白板�
         stateHash: state.state_hash,
       });
       expect(new HistoryResourceSets(connection).prepare(documentId)).toBe(true);
+      connection.exec("UPDATE plugin_entities SET meta=CAST(X'FFFE' AS TEXT)");
       confirmPluginStorageReadOnly(connection, [pluginId]);
       const driver = new ReplicaDriver({}, db);
       try {
@@ -2271,8 +2288,10 @@ it("旧本机正文与表格详情互相引用时，内嵌表格和独立白板�
     cold.close();
   }
   const mobile = await openMobile(join(root, "private-right.db"), right.configuration);
+  const restoredMobile = await openMobile(join(root, "private-left.db"), left.configuration);
   closeResources.push(async () => {
     mobile.close();
+    restoredMobile.close();
   });
   mobile.reconcile();
   CalendarTable.createCalendar(a, {
@@ -2291,10 +2310,52 @@ it("旧本机正文与表格详情互相引用时，内嵌表格和独立白板�
     .all();
   expect(before.length).toBeGreaterThan(0);
   CardTable.buildCardFromContent(a, contentId);
+  const editedView = DataTableViewTable.getById(a, originalViewId)!;
+  DataTableViewTable.update(a, {
+    id: originalViewId,
+    tableId,
+    name: "只修改原视图",
+    type: editedView.type,
+    config: editedView.config,
+    order: editedView.order,
+  });
   await exchange(left, right, true);
   await exchange(left, mobile, true);
+  await exchange(left, restoredMobile, true);
   expect(canonicalJson(mobile.logicalRows())).toBe(canonicalJson(left.logicalRows()));
+  expect(canonicalJson(restoredMobile.logicalRows())).toBe(canonicalJson(left.logicalRows()));
+  expect(
+    ordinary(restoredMobile.driver.db)
+      .prepare("SELECT content_id FROM content_documents WHERE document_id=?")
+      .pluck()
+      .get(documentId)
+  ).toBe(contentId);
+  expect(restoredMobile.driver.db.prepare("SELECT count(*) FROM contents").pluck().get()).toBe(1n);
+  expect(
+    restoredMobile.driver.db
+      .prepare("SELECT hex(CAST(meta AS BLOB)) FROM plugin_entities")
+      .pluck()
+      .get()
+  ).toBe("FFFE");
+  expect(
+    ordinary(restoredMobile.driver.db)
+      .prepare("SELECT id,name,create_time FROM data_table_views WHERE table_id=? ORDER BY id")
+      .all(tableId)
+  ).toEqual(
+    a
+      .prepare("SELECT id,name,create_time FROM data_table_views WHERE table_id=? ORDER BY id")
+      .all(tableId)
+  );
   writeFileSync(join(root, "mobile.db"), mobile.driver.db.serialize());
+  writeFileSync(join(root, "restored-mobile.db"), restoredMobile.driver.db.serialize());
+  const restoredCold = await openMobile(join(root, "restored-mobile.db"), left.configuration);
+  try {
+    restoredCold.reconcile();
+    expect(canonicalJson(restoredCold.logicalRows())).toBe(canonicalJson(left.logicalRows()));
+    writeFileSync(join(root, "restored-mobile-cold.db"), restoredCold.driver.db.serialize());
+  } finally {
+    restoredCold.close();
+  }
   const readTable = (value: unknown) => {
     const row = value as { columns: string; rows: string; create_time: number };
     return { ...row, columns: JSON.parse(row.columns), rows: JSON.parse(row.rows) };
