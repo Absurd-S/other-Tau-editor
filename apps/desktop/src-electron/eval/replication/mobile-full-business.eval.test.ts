@@ -330,17 +330,21 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
         2
       )
     );
-    const progress = (phase: string) =>
-      writeFileSync(
-        join(directory, "progress.json"),
-        JSON.stringify({ phase, elapsedMs: performance.now() - started })
-      );
     const started = performance.now();
     const activity = (phase: string, detail: Record<string, unknown> = {}) =>
       appendFileSync(
         join(directory, "activity.jsonl"),
         JSON.stringify({ phase, elapsedMs: performance.now() - started, ...detail }) + "\n"
       );
+    let currentPhase = "initializing";
+    const progress = (phase: string) => {
+      currentPhase = phase;
+      writeFileSync(
+        join(directory, "progress.json"),
+        JSON.stringify({ phase, elapsedMs: performance.now() - started })
+      );
+      activity(phase, { requestCount: requests.length });
+    };
     const openNative = () =>
       nativeResourcePort(directory, join(directory, "native.log"), {
         test: "database::capture::tests::native_capture_ports",
@@ -448,11 +452,16 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
                     headers: { authorization: `Bearer ${relay.token}` },
                     ...(request.method === "PUT" ? { body } : {}),
                   });
-                  requests.push({
+                  const received = {
                     method: request.method ?? "GET",
                     path: request.url ?? "",
                     status: result.status,
-                  });
+                  };
+                  appendFileSync(
+                    join(directory, "requests.jsonl"),
+                    JSON.stringify({ at: Date.now(), phase: currentPhase, ...received }) + "\n"
+                  );
+                  requests.push(received);
                   response.writeHead(result.status, {
                     "content-type":
                       result.headers.get("content-type") ?? "application/octet-stream",
@@ -719,6 +728,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
       await page.evaluate(() => window.mobileBusiness.close());
       await sync?.stop();
       const putsBeforeCold = requests.filter(item => item.method === "PUT").length;
+      progress("final-cold-start");
       await port.close();
       port = openNative();
       store.close();

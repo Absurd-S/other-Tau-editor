@@ -4025,3 +4025,9 @@ TAU_PLUGIN_SDK_APP=1、TAU_PLUGIN_SDK_SIMULATOR指定专用模拟器的完整组
 桌面相关行为83项及chat-ui 5项通过，10项既有平台用例跳过；Android本机Robolectric的14项后台／锁屏契约全过，不冒充真机。官网74项与发布链路5项通过。两端直接调用当前锁定TypeScript检查通过；桌面renderer／main／preload与移动Vite生产构建、生产启动fixture、schema prepare、文档资源对账及文档检查通过。未重签／重装iPhone，Windows实际CUDA与Android真机仍未验证；普通应用启动的额外--application模式因原Tau占用24678未重跑，原应用保持运行。
 
 首次并行pnpm命令触发依赖自动安装，安装阶段出现bin生成／SQLite重建竞态，原日志保留；随后在安装进程结束后串行确认工具链，同一默认SQLite绑定在Node与Electron的真实捕获、BLOB／64位值、接收触发器隔离及提交回调烟雾通过，再用锁定编译器复核类型，没有把postinstall软失败当成功。记录stage3-master-b91-validation.json及相应日志。阶段3未结束；下一轮仍验证完整真实规模、12轮全部故障与独立对账，阶段4—6未开始。
+
+## 阶段3完整压力的持续请求证据
+
+第6轮超时没有执行finally，原内存请求清单未写出。现完整压力把提供方响应的method／对象路径／status、时间及阶段逐条追加到requests.jsonl，不记录请求正文或授权头；每次业务阶段与最终冷窗口的准确请求序号同时追加到activity.jsonl。原终态requests.json、12轮故障及全部业务断言保持，独立验收另核对流水与终态清单完全一致、冷窗口边界及0 PUT。该流水用于失败保全，不能把未完成的运行改判为通过。
+
+锁定TypeScript、脚本语法与格式检查通过；合并后原生端在第6轮失败库的一致副本上完成正文新建／编辑，95份原事件与原发件索引保全、来源SHA不变，见full-business-body-preflight/2808c161-83d6-4ec9-b0ed-892fdfdd9406。预检25.74秒通过，不计完整12轮。已确认最近失败完整现场3f802b9b保全后，将前一ebe1a92b的重复库／资源退役为日志和清单，并移除已完成真机对端的临时库及旧损坏探针副本；实际可用空间增加4167241728字节，旧ebe1a92b路径不再完整重放，最终手机来源／对端和原授权材料保持。清理证据output/agent-audit/stage3-obsolete-material-retirement-20261207.json。下一轮使用同一正式入口和既有6小时预算，不缩减范围。

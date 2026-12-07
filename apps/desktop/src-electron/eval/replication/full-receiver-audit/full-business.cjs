@@ -314,6 +314,42 @@ try {
   }
 }
 const requests = JSON.parse(fs.readFileSync(path.join(root, "requests.json"), "utf8"));
+const streamedRequests = fs.readFileSync(path.join(root, "requests.jsonl"), "utf8").trimEnd();
+assert(streamedRequests.length > 0, "request-evidence-stream-empty");
+const requestStream = streamedRequests.split("\n").map(line => JSON.parse(line));
+assert(
+  requestStream.every(row => Number.isSafeInteger(row.at) && typeof row.phase === "string"),
+  "request-evidence-correlation-missing"
+);
+assert.deepEqual(
+  requestStream.map(({ method, path, status }) => ({ method, path, status })),
+  requests,
+  "request-evidence-stream-differs-from-terminal-records"
+);
+const coldStarts = fs
+  .readFileSync(path.join(root, "activity.jsonl"), "utf8")
+  .trimEnd()
+  .split("\n")
+  .map(line => JSON.parse(line))
+  .filter(row => row.phase === "final-cold-start");
+assert.equal(coldStarts.length, 1, "final-cold-evidence-boundary-missing");
+const coldStart = coldStarts[0].requestCount;
+assert(Number.isSafeInteger(coldStart) && coldStart >= 0 && coldStart <= requestStream.length);
+assert(
+  requestStream.slice(0, coldStart).every(row => row.phase !== "final-cold-start"),
+  "final-cold-evidence-boundary-differs"
+);
+assert(
+  requestStream.slice(coldStart).every(row => row.phase === "final-cold-start"),
+  "final-cold-request-correlation-differs"
+);
+assert.equal(
+  requestStream.slice(coldStart).filter(row => row.method === "PUT").length,
+  0,
+  "final-cold-object-republished"
+);
+report.requestStreamRows = requestStream.length;
+report.finalColdPuts = 0;
 const originalRelay = new Database(summary.originals[2], { readonly: true, fileMustExist: true });
 try {
   const originalNames = new Set(originalRelay.prepare("SELECT name FROM objects").pluck().all());
