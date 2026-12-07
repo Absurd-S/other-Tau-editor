@@ -50,6 +50,17 @@ def captured_batches(db):
     assert db.execute('SELECT count(*) FROM replica_capture_parts').fetchone()[0] == parts, 'orphan-offline-capture-part'
     return {'batches': batches, 'parts': parts, 'bytes': size}
 
+def preserved_phone_queue(before, after):
+    events, indexes = 0, 0
+    for row in before.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events'):
+        assert after.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events WHERE id=?', (row[0].decode(),)).fetchone() == row, 'offline-event-prefix-lost-or-rewritten'
+        events += 1
+    for row in before.execute('SELECT event_id FROM replica_outbox'):
+        assert after.execute('SELECT event_id FROM replica_outbox WHERE event_id=?', (row[0].decode(),)).fetchone() == row, 'existing-phone-outbox-lost'
+        indexes += 1
+    assert events and indexes, 'existing-phone-queue-scan-empty'
+    return {'events': events, 'outboxIndexes': indexes}
+
 source, target, original, pristine = map(owned, [summary['source'], summary['target'], summary['originalSource'], summary['pristinePhone']])
 assert target.is_relative_to(root / 'receiver')
 capacity = Path(summary['capacityRoot']).resolve()
@@ -75,12 +86,7 @@ offline_capture = captured_batches(offline)
 assert offline_capture['batches'] > 0, 'new-offline-input-lacks-durable-capture'
 marker = '容量验收新增正文 ' + fixture['id']
 assert offline.execute('SELECT count(*) FROM cards k JOIN contents c ON c.id=k.content_id WHERE instr(c.content,?)>0', (marker,)).fetchone()[0] == 1, 'offline-input-missing-or-duplicated'
-for row in offline.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events'):
-    assert left.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events WHERE id=?', (row[0],)).fetchone() == row, 'offline-event-prefix-lost-or-rewritten'
-offline_outbox = offline.execute('SELECT event_id FROM replica_outbox').fetchall()
-assert offline_outbox, 'existing-phone-outbox-scan-empty'
-for row in offline_outbox:
-    assert left.execute('SELECT event_id FROM replica_outbox WHERE event_id=?', row).fetchone() == row, 'existing-phone-outbox-lost'
+offline_queue = preserved_phone_queue(offline, left)
 offline.rollback()
 offline.close()
 assert sha(offline_file) == offline_hash
@@ -136,11 +142,11 @@ for db in [left, right]:
         assert expected_frame in remote_events, 'unconfirmed-outbox-payload-or-group'
 old_rows = 0
 for row in old.execute('SELECT row_key,table_name,global_key,birth,baseline FROM replica_rows ORDER BY row_key'):
-    assert left.execute('SELECT row_key,table_name,global_key,birth,baseline FROM replica_rows WHERE row_key=?', (row[0],)).fetchone() == row, 'old-baseline-lost-or-rewritten'
+    assert left.execute('SELECT row_key,table_name,global_key,birth,baseline FROM replica_rows WHERE row_key=?', (row[0].decode(),)).fetchone() == row, 'old-baseline-lost-or-rewritten'
     old_rows += 1
 assert old_rows > 600000
 for row in old.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events'):
-    assert left.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events WHERE id=?', (row[0],)).fetchone() == row, 'old-event-lost-or-rewritten'
+    assert left.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events WHERE id=?', (row[0].decode(),)).fetchone() == row, 'old-event-lost-or-rewritten'
 assert old.execute('SELECT event_id FROM replica_outbox ORDER BY event_id').fetchall() == right.execute('SELECT event_id FROM replica_outbox ORDER BY event_id').fetchall(), 'original-outbox-lost'
 physical = inspect(source, target, sys.argv[2])
 assert not physical['missingPhysicalRows'] and not physical['scalarOrRequiredReferenceFailures']
@@ -190,6 +196,6 @@ input_file = root / 'expected-phone-document-inputs.json'
 # 此轮真实操作是新建正文；没有伪造一次编辑来制造归档历史。
 input_file.write_text(json.dumps([{'document': input_document, 'text': '容量验收新增正文 ' + fixture['id'], 'currentOnly': True}]) + '\n')
 subprocess.run(['node', str(Path(__file__).with_name('history.cjs')), str(source), str(target), str(root), sys.argv[3], str(input_file)], check=True, cwd=Path.cwd())
-result = {'passed': True, 'physicalPhoneSnapshot': True, 'independentReadOnlyAudit': True, 'counts': counts, 'preservedOriginalBaselines': old_rows, 'offlineDurableCapture': offline_capture, 'preservedPhoneOutboxIndexes': len(offline_outbox), 'rawResourceFiles': files, 'rawResourceChunks': parts, 'rawResourceBytes': total, 'excludedResources': len(excluded), 'retainedUnavailableResources': len(unavailable), 'resourcesWithoutLocalOriginal': len(missing), 'sourceAndPristinePhoneUnchanged': True, 'actualOfflineInputPresentInBothReplicas': True, 'coldPuts': 0, 'fullObjectiveComplete': False, 'seconds': time.monotonic() - started}
+result = {'passed': True, 'physicalPhoneSnapshot': True, 'independentReadOnlyAudit': True, 'counts': counts, 'preservedOriginalBaselines': old_rows, 'offlineDurableCapture': offline_capture, 'preservedPhoneQueue': offline_queue, 'rawResourceFiles': files, 'rawResourceChunks': parts, 'rawResourceBytes': total, 'excludedResources': len(excluded), 'retainedUnavailableResources': len(unavailable), 'resourcesWithoutLocalOriginal': len(missing), 'sourceAndPristinePhoneUnchanged': True, 'actualOfflineInputPresentInBothReplicas': True, 'coldPuts': 0, 'fullObjectiveComplete': False, 'seconds': time.monotonic() - started}
 (root / 'independent-phone-capacity-audit.json').write_text(json.dumps(result, indent=2) + '\n')
 print(json.dumps(result))
