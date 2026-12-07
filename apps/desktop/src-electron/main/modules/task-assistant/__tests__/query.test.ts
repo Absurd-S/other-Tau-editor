@@ -86,7 +86,7 @@ describe("统一只读查询", () => {
     expect(result.items.every(item => !item.writable && !!item.occurrence)).toBe(true);
     expect(db.prepare("SELECT count(*) n FROM calendar_event").get()).toEqual(before);
   });
-  it("原生重复展开实例只读，持久主日程的查询身份仍可修改和删除", async () => {
+  it("原生重复展开实例只读，持久主日程的查询身份可按整个系列修改和删除", async () => {
     const calendar = CalendarTable.createCalendar(db, {
       title: "工作日历",
       color: "blue",
@@ -135,6 +135,7 @@ describe("统一只读查询", () => {
         "update_calendar_event",
         {
           requestId: "rename-master",
+          scope: "all",
           eventId: target.eventId,
           createdAt: target.createdAt,
           revision: target.revision,
@@ -155,6 +156,7 @@ describe("统一只读查询", () => {
         "delete_calendar_event",
         {
           requestId: "delete-master",
+          scope: "all",
           eventId: fresh.eventId,
           createdAt: fresh.createdAt,
           revision: fresh.revision,

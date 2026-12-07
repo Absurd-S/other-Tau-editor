@@ -49,7 +49,10 @@ import {
   readRecurrenceChange,
   readOccurrencePatch,
 } from "./todo-contract";
+import { readCalendarRecurrenceRule, readCalendarRecurrenceScope } from "./calendar-contract";
 import type {
+  PluginCalendarRecurrenceScope,
+  PluginCalendarWriteOptions,
   PluginTodoCompletionOptions,
   PluginTodoRecurrenceChange,
   PluginTodoOccurrencePatch,
@@ -381,6 +384,7 @@ export type ContentAccessOwner = ContentOwnerEntity | "calendar-event" | "todo";
 export interface ScheduleDataAdapter {
   readonly supportsLocations?: boolean;
   readonly supportsTimeZones?: boolean;
+  readonly supportsRecurrence?: boolean;
   get(
     context: PluginContext,
     entity: "todo" | "event" | "todo-list" | "calendar",
@@ -555,8 +559,19 @@ export type CalendarWrite =
       requestHash?: string;
       requestValue?: unknown;
     }
-  | { action: "update"; id: string; patch: PluginCalendarPatch; expectedRevision: string }
-  | { action: "delete"; id: string; expectedRevision: string };
+  | {
+      action: "update";
+      id: string;
+      patch: PluginCalendarPatch;
+      expectedRevision: string;
+      scope?: PluginCalendarRecurrenceScope;
+    }
+  | {
+      action: "delete";
+      id: string;
+      expectedRevision: string;
+      scope?: PluginCalendarRecurrenceScope;
+    };
 
 /** 插件实体的存取：只读写本插件的实体；参数已校验，返回值由 PluginHost 复制后交给插件。 */
 /** 校验后的实体查询；kind 的索引声明已代入条件与排序 */
@@ -1177,6 +1192,7 @@ function readId(id: unknown): string {
 /** 字段规则：数字为非空字符串的最大长度，对象形式可允许空串；meta 为插件自有内容的 meta */
 type FieldRule =
   | "event-location"
+  | "calendar-recurrence"
   | "parent-id"
   | "todo-priority"
   | "todo-tags"
@@ -1215,6 +1231,8 @@ function readFields<T>(
       )
         throw new Error("日程地点无效");
       result[key] = item;
+    } else if (rule === "calendar-recurrence") {
+      result[key] = readCalendarRecurrenceRule(item);
     } else if (rule === "parent-id") result[key] = item === null ? null : readTodoParentId(item);
     else if (rule === "todo-priority") {
       if (!isTodoPriority(item)) throw new Error("待办优先级无效");
@@ -2357,7 +2375,7 @@ export class PluginHost {
    * todos/calendar 写接口的同构模板：readFields → readRevision → guard → write(action
    * 载荷) → deliver / assertActive。query 各有专属校验，不进模板。
    */
-  private makeResourceCrud<W, E>(
+  private makeResourceCrud<W, E, O extends PluginWriteOptions = PluginWriteOptions>(
     deps: ContextDeps,
     spec: {
       createFields: Record<string, FieldRule>;
@@ -2365,12 +2383,13 @@ export class PluginHost {
       updateFields: Record<string, FieldRule>;
       writePermission: PluginPermission;
       deletePermission: PluginPermission;
+      readWriteExtra?: (options: O) => Record<string, unknown>;
       write(write: W): Promise<unknown>;
     }
   ): {
     create(input: unknown, options?: PluginCreateOptions): Promise<E>;
-    update(id: string, patch: unknown, options: PluginWriteOptions): Promise<E>;
-    delete(id: string, options: PluginWriteOptions): Promise<void>;
+    update(id: string, patch: unknown, options: O): Promise<E>;
+    delete(id: string, options: O): Promise<void>;
   } {
     const { entry, activation, guard, deliver } = deps;
     return {
@@ -2397,6 +2416,7 @@ export class PluginHost {
       update: async (id, patch, options) => {
         const value = readFields(patch, spec.updateFields);
         const expectedRevision = readRevision(options);
+        const extra = spec.readWriteExtra?.(options) ?? {};
         await guard(spec.writePermission);
         return deliver<E>(
           await spec.write({
@@ -2404,13 +2424,15 @@ export class PluginHost {
             id: readId(id),
             patch: value,
             expectedRevision,
+            ...extra,
           } as W)
         );
       },
       delete: async (id, options) => {
         const expectedRevision = readRevision(options);
+        const extra = spec.readWriteExtra?.(options) ?? {};
         await guard(spec.deletePermission);
-        await spec.write({ action: "delete", id: readId(id), expectedRevision } as W);
+        await spec.write({ action: "delete", id: readId(id), expectedRevision, ...extra } as W);
         this.assertActive(entry, activation);
       },
     };
@@ -3963,9 +3985,14 @@ export class PluginHost {
 
   private buildCalendarContext(deps: ContextDeps): PluginContext["data"]["calendar"] {
     const { context, guard, dataAdapter, deliver } = deps;
-    const crud = this.makeResourceCrud<CalendarWrite, PluginCalendarEvent>(deps, {
+    const crud = this.makeResourceCrud<
+      CalendarWrite,
+      PluginCalendarEvent,
+      PluginCalendarWriteOptions
+    >(deps, {
       createFields: {
         location: "event-location",
+        recurrence: "calendar-recurrence",
         title: MAX_TITLE,
         start: 64,
         end: 64,
@@ -3979,6 +4006,7 @@ export class PluginHost {
       createRequired: ["title", "start", "end", "allDay"],
       updateFields: {
         location: "event-location",
+        recurrence: "calendar-recurrence",
         title: MAX_TITLE,
         start: 64,
         end: 64,
@@ -3990,6 +4018,10 @@ export class PluginHost {
       },
       writePermission: "calendar:write",
       deletePermission: "calendar:delete",
+      readWriteExtra: options => {
+        const scope = readCalendarRecurrenceScope(options);
+        return scope === undefined ? {} : { scope };
+      },
       write: write => {
         const fields =
           write.action === "create" ? write.input : write.action === "update" ? write.patch : {};
@@ -4001,6 +4033,14 @@ export class PluginHost {
           !adapter.schedule?.supportsTimeZones
         )
           throw new Error("请升级 Tau 后再写入带时区的日程");
+        if ("recurrence" in fields && !adapter.schedule?.supportsRecurrence)
+          throw new Error("请升级 Tau 后再写入重复日程");
+        if (
+          (write.action === "update" || write.action === "delete") &&
+          (write.scope !== undefined || /@\d{4}-\d{2}-\d{2}$/.test(write.id)) &&
+          !adapter.schedule?.supportsRecurrence
+        )
+          throw new Error("请升级 Tau 后再按作用域修改或删除重复日程");
         if (
           ("reminders" in fields ||
             "notes" in fields ||
@@ -4014,25 +4054,30 @@ export class PluginHost {
     return Object.freeze({
       supportsLocations: this.options.data?.schedule?.supportsLocations === true,
       supportsTimeZones: this.options.data?.schedule?.supportsTimeZones === true,
+      supportsRecurrence: this.options.data?.schedule?.supportsRecurrence === true,
       ensureNotes: async (id: string, options: PluginWriteOptions) => {
         const expectedRevision = readRevision(options);
+        const target = readId(id);
+        if (/@\d{4}-\d{2}-\d{2}$/.test(target))
+          throw new Error("请对日程本体或拆出的例外日程建立备注");
         await guard("calendar:write");
         if (!dataAdapter().schedule) throw new Error("当前宿主不支持日程备注");
         return deliver<PluginCalendarEvent>(
           await dataAdapter().writeCalendar(context, {
             action: "notes",
-            id: readId(id),
+            id: target,
             expectedRevision,
           })
         );
       },
       get: async (id: string) => {
+        const target = readId(id);
         await guard("calendar:read");
         const schedule = dataAdapter().schedule;
         if (!schedule) throw new Error("当前宿主不支持按 ID 读取日程");
-        return deliver<PluginCalendarEvent | null>(
-          await schedule.get(context, "event", readId(id))
-        );
+        if (/@\d{4}-\d{2}-\d{2}$/.test(target) && !schedule.supportsRecurrence)
+          throw new Error("请升级 Tau 后再按实例 ID 读取重复日程");
+        return deliver<PluginCalendarEvent | null>(await schedule.get(context, "event", target));
       },
       create: crud.create,
       update: crud.update,
