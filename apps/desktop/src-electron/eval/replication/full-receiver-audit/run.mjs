@@ -14,15 +14,16 @@ const physicalOnly = process.argv[2] === "--physical";
 const negativeControls = process.argv[2] === "--negative-controls";
 const historyOnly = process.argv[2] === "--history";
 const nativeMode = ["--native-history", "--native-resources"].includes(process.argv[2]);
-const partial = physicalOnly || negativeControls || historyOnly;
+const legacyMetadata = process.argv[2] === "--legacy-metadata";
+const partial = physicalOnly || negativeControls || historyOnly || legacyMetadata;
 const args = process.argv.slice(partial || nativeMode ? 3 : 2).map(file => resolve(file));
 assert.equal(
   args.length,
   partial ? 3 : 1,
-  "Expected receiver root; --physical/--history/--negative-controls source target output; --native-history/--native-resources output"
+  "Expected receiver root; --physical/--history/--negative-controls/--legacy-metadata source target output; --native-history/--native-resources output"
 );
 const output = join(
-  physicalOnly ? dirname(args[2]) : partial ? args[2] : args[0],
+  physicalOnly || legacyMetadata ? dirname(args[2]) : partial ? args[2] : args[0],
   "independent-audit-tools"
 );
 mkdirSync(output, { recursive: true });
@@ -94,13 +95,15 @@ const declarations = join(output, "declarations.json");
 writeFileSync(declarations, JSON.stringify(materials, null, 2) + "\n");
 const command = nativeMode
   ? [join(directory, "native-input.cjs"), process.argv[2], ...args, support]
-  : historyOnly
-    ? [join(directory, "history.cjs"), ...args, support]
-    : physicalOnly
-      ? [join(directory, "physical.py"), ...args, declarations]
-      : negativeControls
-        ? [join(directory, "negative_controls.py"), ...args, declarations]
-        : [join(directory, "audit.py"), args[0], declarations, support];
+  : legacyMetadata
+    ? [join(directory, "legacy_metadata.py"), ...args]
+    : historyOnly
+      ? [join(directory, "history.cjs"), ...args, support]
+      : physicalOnly
+        ? [join(directory, "physical.py"), ...args, declarations]
+        : negativeControls
+          ? [join(directory, "negative_controls.py"), ...args, declarations]
+          : [join(directory, "audit.py"), args[0], declarations, support];
 const result = spawnSync(historyOnly || nativeMode ? process.execPath : "python3", command, {
   cwd: repository,
   env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
