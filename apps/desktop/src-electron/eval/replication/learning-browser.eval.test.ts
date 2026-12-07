@@ -12,7 +12,10 @@ import { chromium } from "@playwright/test";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import {
+  mainReplicaCaptureTables,
+  mainReplicaStoreOptions,
+} from "@tau/database-replication/main/storage";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
@@ -116,16 +119,18 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
         epoch: "learning",
         actor: "mobile",
         profileHash: baseline.profile.hash,
-        tables: [
-          ...new Set([
-            ...Object.entries(policies)
-              .filter(([, policy]) => policy.scope !== "local")
-              .map(([name]) => name),
-            "project",
-          ]),
-        ]
-          .filter(name => !name.startsWith("replica_"))
-          .sort(),
+        tables: fullProfile
+          ? mainReplicaCaptureTables(policies)
+          : [
+              ...new Set([
+                ...Object.entries(policies)
+                  .filter(([, policy]) => policy.scope !== "local")
+                  .map(([name]) => name),
+                "project",
+              ]),
+            ]
+              .filter(name => !name.startsWith("replica_"))
+              .sort(),
       };
     baseline.close();
     const savedState = db.prepare("SELECT * FROM replica_state").get() as Record<string, unknown>;
@@ -186,6 +191,7 @@ it.runIf(process.env.TAU_LEARNING_BROWSER === "1")(
         },
       ],
       server: {
+        hmr: false,
         host: "127.0.0.1",
         port: 0,
         proxy: { "/objects": relay.url, "/changes": relay.url },

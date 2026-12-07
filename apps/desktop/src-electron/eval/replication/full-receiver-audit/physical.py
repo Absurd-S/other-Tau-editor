@@ -1,4 +1,4 @@
-import collections, json, re, sqlite3, struct, sys, time
+import collections, hashlib, json, re, sqlite3, struct, sys, time, zlib
 from pathlib import Path
 from local_rows import audit_local_rows
 
@@ -181,6 +181,32 @@ def inspect(source, target, declarations_path):
         if not field.get('codec') and (not field.get('jsonReferences')):
             return values
         codec = field.get('codec')
+        if codec == 'history-payload@1':
+            assert len(values) == 2 and values[1][0] == 'text'
+            encoding = native(values[1])
+            assert encoding in ['raw', 'gzip-v1']
+            if values[0][0] == 'null':
+                return ('history-original', ('null', None))
+            assert values[0][0] == 'blob'
+            data = values[0][1]
+            assert 0 < len(data) <= 8 * 1024 * 1024
+            if encoding == 'gzip-v1':
+                assert len(data) >= 54
+                size = struct.unpack('<I', data[:4])[0]
+                assert 0 < size <= 8 * 1024 * 1024
+                remaining, original = data[36:], bytearray()
+                while remaining:
+                    member = zlib.decompressobj(31)
+                    part = member.decompress(remaining, size - len(original) + 1)
+                    original.extend(part)
+                    assert len(original) <= size and member.eof and not member.unconsumed_tail, 'history-payload-length'
+                    assert len(member.unused_data) < len(remaining)
+                    remaining = member.unused_data
+                assert len(original) == size, 'history-payload-length'
+                assert hashlib.sha256(original).digest() == data[4:36], 'history-payload-digest'
+                data = bytes(original)
+                projection_checks['compressedHistoryOriginalsDecoded'] += 1
+            return ('history-original', ('blob', data))
         if codec in ('whiteboard-page-value@1', 'whiteboard-directory-value@1'):
             slot = 'page_key' if codec == 'whiteboard-page-value@1' else 'document_id'
             if row[idx[slot]] is None:

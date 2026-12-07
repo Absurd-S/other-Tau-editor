@@ -23,6 +23,8 @@ import { managedReplicaDatabase } from "../../main/modules/database-replication/
 import { ensureMainSchema, initializeReplicaMainSchema } from "../../main/modules/main-schema";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
+import CardTable from "../../main/modules/tables/card";
+import ContentTable from "../../main/modules/tables/content";
 import {
   startLocalReplicaRelay,
   LoopbackReplicaProvider,
@@ -79,6 +81,19 @@ it.runIf(process.env.TAU_MOBILE_BUSINESS_BROWSER === "1")(
     const db = new Database(file);
     ensureMainSchema(db);
     db.pragma("foreign_keys=ON");
+    if (fullProfile)
+      db.transaction(() => {
+        const drafts = db
+          .prepare(
+            "SELECT id,ref_count FROM contents WHERE NOT EXISTS(SELECT 1 FROM cards WHERE content_id=contents.id)"
+          )
+          .all() as { id: number; ref_count: number }[];
+        for (const draft of drafts) {
+          if (draft.ref_count !== 1) throw new Error("原生冷写夹具需要单份临时正文持有");
+          CardTable.buildCardFromContent(db, draft.id);
+          ContentTable.releaseDeferred(db, draft.id);
+        }
+      })();
     const retainedTables = [
       "contents",
       "content_documents",
@@ -86,6 +101,7 @@ it.runIf(process.env.TAU_MOBILE_BUSINESS_BROWSER === "1")(
       "content_history_versions",
       "content_history_resources",
       "resource_blobs",
+      ...(fullProfile ? ["cards"] : []),
     ];
     const retained = (connection: Database.Database) =>
       retainedTables.map(table => ({
@@ -188,6 +204,7 @@ it.runIf(process.env.TAU_MOBILE_BUSINESS_BROWSER === "1")(
         },
       ],
       server: {
+        hmr: false,
         host: "127.0.0.1",
         port: 0,
         proxy: { "/objects": relay.url, "/changes": relay.url },

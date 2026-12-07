@@ -167,6 +167,7 @@ it.runIf(process.env.TAU_WEB_LINEAGE_BROWSER === "1")(
         },
       ],
       server: {
+        hmr: false,
         host: "127.0.0.1",
         port: 0,
         proxy: { "/objects": relay.url, "/changes": relay.url },

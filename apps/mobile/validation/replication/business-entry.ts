@@ -91,6 +91,16 @@ const transport: ReplicaInvoke = async <T>(
   args: { payload: unknown }
 ): Promise<T> => {
   const value = args.payload as Record<string, unknown>;
+  const snapshots: Record<string, string> = {
+    replica_snapshot_open: "snapshotOpen",
+    replica_snapshot_read: "snapshotRead",
+    replica_snapshot_release: "snapshotRelease",
+  };
+  if (snapshots[command]) return native({ action: snapshots[command], payload: value });
+  if (command === "replica_changeset_transfer")
+    return native({ action: "bootstrapStream", payload: value });
+  if (command === "library_resource") return native({ action: "libraryResource", payload: value });
+  if (command === "replica_pdf_sessions") return native({ action: "pdfSessions", request: value });
   if (command === "replica_capture_observe") await prepareHistoryPage();
   if (command === "replica_endpoint") {
     const request = value.request as { command: string };
@@ -125,7 +135,7 @@ const transport: ReplicaInvoke = async <T>(
     replica_capture_commit: "convert",
   };
   const action = names[command];
-  if (!action) throw new Error("unexpected business capture command");
+  if (!action) throw new Error(`unexpected business capture command: ${command}`);
   return native<T>(
     action === "tail"
       ? { action, request: value }
