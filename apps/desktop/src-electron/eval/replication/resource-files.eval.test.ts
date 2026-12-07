@@ -20,6 +20,7 @@ import {
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
@@ -389,7 +390,7 @@ it("旧 PDF 先保全原行与文件，再从原库登记；重开重试不重�
     recovered: 0,
   });
   expect(db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get()).toEqual(annotation);
-  await expect(files.transfer(item.reference)).rejects.toThrow("尚未登记");
+  expect(await files.transfer(item.reference)).toBe(false);
   const bookmark =
     '{"title":"legacy","target":{"type":"destination","destination":{"pageIndex":0,"view":[]}},"children":[],"legacy":{"uninterpreted":true}}';
   db.prepare("INSERT INTO pdf_bookmarks VALUES(10,1,2,7,?)").run(bookmark);
@@ -440,7 +441,7 @@ it("旧 PDF 先保全原行与文件，再从原库登记；重开重试不重�
           join(path, "left-files")
         ),
       })
-    ).toEqual({ prepared: [], hasMore: false });
+    ).toEqual({ prepared: [], unavailable: [], hasMore: false });
   } finally {
     reopened.close();
   }
@@ -541,7 +542,7 @@ it("旧 PDF 下载、并发改写和业务提交失败保留原行，未知未�
   ensureMainSchema(db);
   const source = ContentIdentityTable.establishBaseline(db).sourceId;
   db.exec(
-    "INSERT INTO pdfs(id,create_time,update_time,is_local,remote_url,tags)VALUES(3,1,2,0,'https://example.test/original.pdf','[]')"
+    "INSERT INTO pdfs(id,create_time,update_time,is_local,file_path,remote_url,tags)VALUES(3,1,2,1,'https://example.test/snapshot.pdf','https://example.test/original.pdf','[]')"
   );
   const before = db.prepare("SELECT * FROM pdfs").get(),
     files = new ReplicaResourceFiles(
@@ -565,14 +566,18 @@ it("旧 PDF 下载、并发改写和业务提交失败保留原行，未知未�
     return new Response("current bytes");
   };
   await expect(prepareLegacyPdfSources(db, input)).rejects.toThrow("原行已变化");
-  expect(db.prepare("SELECT file_path FROM pdfs").pluck().get()).toBeNull();
+  expect(db.prepare("SELECT file_path FROM pdfs").pluck().get()).toBe(
+    "https://example.test/snapshot.pdf"
+  );
   input.download = async () => new Response("current bytes");
   db.exec(
     "CREATE TEMP TRIGGER fail_pdf_source BEFORE UPDATE OF file_path ON pdfs BEGIN SELECT RAISE(ABORT,'pdf source commit failed'); END"
   );
   await expect(prepareLegacyPdfSources(db, input)).rejects.toThrow("pdf source commit failed");
   expect(db.prepare("SELECT count(*) FROM recovery_records").pluck().get()).toBe(0);
-  expect(db.prepare("SELECT file_path FROM pdfs").pluck().get()).toBeNull();
+  expect(db.prepare("SELECT file_path FROM pdfs").pluck().get()).toBe(
+    "https://example.test/snapshot.pdf"
+  );
   db.exec("DROP TRIGGER fail_pdf_source");
   const ready = await prepareLegacyPdfSources(db, input);
   expect(ready.prepared.map(row => row.id)).toEqual(["3"]);
@@ -968,6 +973,12 @@ it.runIf(process.env.TAU_RESOURCE_FILES_STRESS === "1")(
       if (at % 6 === 0) delayed.add(manifest.chunks[1].sha256);
       if (at % 6 === 1) corrupt.add(manifest.chunks[1].sha256);
     }
+    const uploads: string[] = [];
+    const put = provider.putImmutable.bind(provider);
+    provider.putImmutable = async (name, bytes) => {
+      uploads.push(name);
+      return put(name, bytes);
+    };
     const faultedProvider: ReplicaObjectProvider = {
       ...provider,
       get: async name => {
@@ -999,11 +1010,14 @@ it.runIf(process.env.TAU_RESOURCE_FILES_STRESS === "1")(
     expect(right.driver.db.prepare("SELECT count(*) FROM resource_local_files").pluck().get()).toBe(
       16n
     );
+    expect(uploads).toEqual([]);
     right.close();
     right = await peer(join(path, "right.db"), "right");
     delayed.clear();
     corrupt.clear();
     receiving = new ReplicaResourceFiles(right, join(path, "right-files"), faultedProvider);
+    // 新连接重新核实提供方可见性，随后复用同一份共享片见证；冷恢复仍不得 PUT。
+    expect(await receiving.transfer(records[0]!.reference)).toBe(true);
     const commonReads = reads.filter(name => name.includes(hash(common))).length;
     const thirdFiles = new ReplicaResourceFiles(third, join(path, "third-files"), provider);
     for (const record of records) {
@@ -1021,6 +1035,7 @@ it.runIf(process.env.TAU_RESOURCE_FILES_STRESS === "1")(
       progress = await receiving.sync(() => undefined, 4);
     expect(progress.pending).toBe(0);
     expect((await receiving.sync(() => undefined, 4)).pending).toBe(0);
+    expect(uploads).toEqual([]);
     for (const store of [left, right, third, oracle]) {
       expect(canonicalJson(store.logicalRows())).toBe(canonicalJson(oracle.logicalRows()));
       expect(store.outcomes().every(outcome => outcome.status === "applied")).toBe(true);
@@ -1038,6 +1053,7 @@ it.runIf(process.env.TAU_RESOURCE_FILES_STRESS === "1")(
       independentFilesCompleted: 16,
       reopened: true,
       commonChunkReusedAfterReopen: true,
+      coldReopenPutRequests: uploads.length,
       peers: 3,
       completeReplayOracle: true,
       fullObjectiveComplete: false,
@@ -1226,7 +1242,7 @@ it("移动资源调度按规范排除身份跳过字节，恢复后重新进入�
   const path = directory("mobile-resource-exclusion"),
     db = new Database(join(path, "main.db"));
   cleanup.push(() => {
-    db.close();
+    if (db.open) db.close();
   });
   ensureMainSchema(db);
   const files = new ReplicaResourceFiles(
@@ -1237,6 +1253,17 @@ it("移动资源调度按规范排除身份跳过字节，恢复后重新进入�
   writeFileSync(file, Buffer.from([0, 255, 128, 9]));
   const reference = await files.importFile(file),
     id = resourceReferenceId(reference);
+  const store = await ReplicaStore.open(
+    new ReplicaDriver({}, db),
+    { ...config, actor: "actor" },
+    catalogPolicies(readReplicationCatalog(db)),
+    undefined,
+    undefined,
+    desktopReplicaCodecs
+  );
+  cleanup.push(() => {
+    if (db.open) store.close();
+  });
   db.prepare(
     "INSERT INTO resource_sync_blacklist(file_name,resource_id,create_time,update_time)VALUES('original.bin',?,1,1)"
   ).run(id);
@@ -1266,3 +1293,81 @@ it("移动资源调度按规范排除身份跳过字节，恢复后重新进入�
   expect(progress.pending).toBe(1);
   expect(progress.failed).toEqual([{ id, error: "native transport unavailable" }]);
 });
+
+it.each(["node", "wasm"])(
+  "%s：物理清单尚未接管为事实时两端均不读取或发送原件，正式基线接管后正常传输",
+  async backend => {
+    const path = directory("resource-fact-scope"),
+      driver =
+        backend === "wasm" ? (await WasmReplicaRuntime.create()).open() : new ReplicaDriver({}),
+      db = driver.db,
+      remote = memoryProvider();
+    db.exec(schema);
+    cleanup.push(() => {
+      if (db.open) driver.close();
+    });
+    const configuration = { ...config, actor: "left" };
+    const local = new ReplicaResourceFiles(
+      {
+        driver: { db },
+        configuration,
+        write: body => db.transaction(() => body(db))(),
+      },
+      join(path, "files"),
+      remote.provider
+    );
+    const input = join(path, "original.bin"),
+      bytes = Buffer.from([0, 128, 255, 7, 19]);
+    writeFileSync(input, bytes);
+    const reference = await local.importFile(input),
+      id = resourceReferenceId(reference);
+    const raw = db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(id);
+    const native: string[] = [];
+    const mobile = new MobileReplicaResources(
+      {
+        database: "main.db",
+        configuration: {
+          sourceId: config.source,
+          epoch: config.epoch,
+          actor: "mobile",
+          generation: "generation",
+          profileHash: "profile",
+          tables: ["resource_blobs", "resource_local_files"],
+        },
+      },
+      { rows: async sql => db.prepare(sql).all() as Record<string, unknown>[] },
+      remote.provider,
+      () => undefined,
+      async command => {
+        native.push(command);
+        throw new Error("本机原件不能发起原生网络准备");
+      }
+    );
+    expect(await local.transfer(reference)).toBe(false);
+    expect(await local.sync()).toMatchObject({ examined: 0, pending: 0, failed: [] });
+    expect(await mobile.sync()).toMatchObject({ examined: 0, pending: 0, failed: [] });
+    expect(remote.reads).toEqual([]);
+    expect(remote.writes).toEqual([]);
+    expect(native).toEqual([]);
+    expect(readFileSync(input)).toEqual(bytes);
+    expect(db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(id)).toBe(raw);
+    const store = await ReplicaStore.open(
+      driver,
+      configuration,
+      catalogPolicies(readReplicationCatalog(db)),
+      undefined,
+      undefined,
+      desktopReplicaCodecs
+    );
+    cleanup.push(() => {
+      if (db.open) store.close();
+    });
+    const shared = new ReplicaResourceFiles(store, join(path, "files"), remote.provider);
+    expect(await shared.transfer(reference)).toBe(true);
+    expect(remote.writes.length).toBeGreaterThan(0);
+    expect(remote.objects.size).toBeGreaterThan(0);
+    expect(readFileSync((await shared.resolve(reference))!)).toEqual(bytes);
+    expect((await shared.sync()).pending).toBe(0);
+    expect(db.pragma("foreign_key_check")).toEqual([]);
+  }
+);

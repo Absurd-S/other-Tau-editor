@@ -8,6 +8,7 @@ import {
   readResourceMaterial,
   isUnavailableResource,
   resourceReferenceId,
+  replicaResourceFactSql,
   RESOURCE_REFERENCE_PREFIX,
 } from "@tau/db-schema/replication";
 import {
@@ -284,8 +285,9 @@ export class ReplicaResourceFiles {
     return this.filePath(id);
   }
   async transfer(reference: string, check: Check = () => undefined): Promise<boolean> {
-    const id = resourceReferenceId(reference),
-      manifest = this.manifest(id);
+    const id = resourceReferenceId(reference);
+    if (!this.db.prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?")}`).get(id)) return false;
+    const manifest = this.manifest(id);
     if (!manifest) return false;
     if (isUnavailableResource(manifest)) return true;
     const provider = this.provider;
@@ -363,13 +365,17 @@ export class ReplicaResourceFiles {
       this.failures.delete(id);
     }
     let rows = this.db
-      .prepare("SELECT id FROM resource_blobs WHERE id>? ORDER BY id LIMIT ?")
+      .prepare(
+        `SELECT id FROM resource_blobs WHERE id>? AND ${replicaResourceFactSql("resource_blobs.id")} ORDER BY id LIMIT ?`
+      )
       .pluck()
       .all(this.after, limit) as string[];
     if (!rows.length && this.after) {
       this.after = "";
       rows = this.db
-        .prepare("SELECT id FROM resource_blobs ORDER BY id LIMIT ?")
+        .prepare(
+          `SELECT id FROM resource_blobs WHERE ${replicaResourceFactSql("resource_blobs.id")} ORDER BY id LIMIT ?`
+        )
         .pluck()
         .all(limit) as string[];
     }
@@ -390,18 +396,19 @@ export class ReplicaResourceFiles {
       }
       this.after = id;
     }
-    const total =
-      Number(this.db.prepare("SELECT count(*) FROM resource_blobs").pluck().get()) -
-      (excluded.size
-        ? Number(
-            this.db
-              .prepare(
-                "SELECT count(DISTINCT x.resource_id) FROM resource_sync_blacklist x JOIN resource_blobs b ON b.id=x.resource_id"
-              )
-              .pluck()
-              .get()
-          )
-        : 0);
+    const blacklist = this.store.profile?.tables.some(
+      table => table.name === "resource_sync_blacklist"
+    )
+      ? " AND id NOT IN (SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL)"
+      : "";
+    const total = Number(
+      this.db
+        .prepare(
+          `SELECT count(*) FROM resource_blobs WHERE ${replicaResourceFactSql("resource_blobs.id")}${blacklist}`
+        )
+        .pluck()
+        .get()
+    );
     return {
       examined: rows.length,
       pending: Math.max(0, total - this.completed.size),

@@ -11,6 +11,7 @@ import {
   readResourceMaterial,
   isUnavailableResource,
   resourceReferenceId,
+  replicaResourceFactSql,
 } from "@tau/db-schema/replication";
 import type { ChunkManifest } from "@tau/db-schema/sync-protocol";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
@@ -202,7 +203,7 @@ export class MobileReplicaResources {
     }
     const read = () =>
       this.endpoint.rows(
-        `SELECT id FROM resource_blobs WHERE id>'${this.after}' ORDER BY id LIMIT ${limit}`
+        `SELECT id FROM resource_blobs WHERE id>'${this.after}' AND ${replicaResourceFactSql("resource_blobs.id")} ORDER BY id LIMIT ${limit}`
       );
     let rows = await read();
     this.check();
@@ -239,10 +240,12 @@ export class MobileReplicaResources {
       this.after = id;
     }
     const exclusionWhere = this.scope.configuration.tables.includes("resource_sync_blacklist")
-      ? " WHERE id NOT IN (SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL)"
+      ? " AND id NOT IN (SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL)"
       : "";
     const total = (
-      await this.endpoint.rows(`SELECT count(*) AS total FROM resource_blobs${exclusionWhere}`)
+      await this.endpoint.rows(
+        `SELECT count(*) AS total FROM resource_blobs WHERE ${replicaResourceFactSql("resource_blobs.id")}${exclusionWhere}`
+      )
     )[0]?.total;
     this.check();
     const count = Number(total);

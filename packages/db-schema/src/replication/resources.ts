@@ -39,6 +39,14 @@ export function resourceValueReference(reference: string): ValueReference {
   };
 }
 
+/** 同一清单身份须已进入事实，物理表里的本机原件不授予网络传输资格。 */
+export function replicaResourceFactSql(idSql: string): string {
+  const value = `json_object('kind','text','value',${idSql})`,
+    field = `json_object('kind','values','values',json_array(${value}))`,
+    key = `json_array(json_array('id',${field}))`;
+  return `EXISTS(SELECT 1 FROM replica_rows WHERE row_key=json_array('resource_blobs',(''||${key}),'keyed'))`;
+}
+
 /** 资源身份按分片长度和摘要决定，名称与本机路径不参与共同材料。 */
 export function readResourceManifest(
   input: unknown,
