@@ -3,7 +3,9 @@ import type { Navigator } from "@/router/navigatorTypes";
 import {
   applyPendingMobilePlugins,
   installMobilePlugin,
+  readMobilePlugins,
   setMobilePluginEnabled,
+  verifyMobilePlugin,
   type PluginInstallSource,
 } from "@/services/plugins";
 import {
@@ -429,7 +431,28 @@ export async function validateReplicaApplication(
     if ((await getIdentifier()) !== "com.txiong.tau-replica-acceptance")
       throw new Error("普通同步验收只能运行于专用应用");
     const installation = JSON.stringify(sources);
-    if (localStorage.getItem(phaseKey) !== installation) {
+    if (__TAU_REPLICA_APPLICATION_CAPACITY__) {
+      if (sources.length !== 1 || sources[0].id !== "validation.replica-bytes")
+        throw new Error("容量验收需要已核验的隔离字节存储包");
+      const installed = (await readMobilePlugins()).packages.find(
+        item => item.id === sources[0].id
+      );
+      if (
+        !installed?.artifact ||
+        !installed.enabled ||
+        installed.pending ||
+        installed.blocked ||
+        installed.error ||
+        installed.currentVersion !== sources[0].version
+      )
+        throw new Error("容量验收的预置字节存储包缺失或未就绪");
+      await verifyMobilePlugin(
+        installed.artifact,
+        runtime.environment.getSnapshot(),
+        runtime.appVersion
+      );
+      checks.push("预置字节存储包完整性、普通冷启动加载；不计下载安装验收");
+    } else if (localStorage.getItem(phaseKey) !== installation) {
       if (sources.length !== 1 || sources[0].id !== "validation.replica-bytes")
         throw new Error("完整应用验收需要隔离字节存储包");
       for (const source of sources) {
@@ -443,7 +466,11 @@ export async function validateReplicaApplication(
     }
     if (!runtime.isPluginActive("validation.replica-bytes"))
       throw new Error("字节存储没有随普通插件会话启动");
-    checks.push("普通插件包安装、校验与冷启动注册字节提供方");
+    checks.push(
+      __TAU_REPLICA_APPLICATION_CAPACITY__
+        ? "已安装插件会话冷启动注册字节提供方"
+        : "普通插件包安装、校验与冷启动注册字节提供方"
+    );
     if (__TAU_REPLICA_APPLICATION_CAPACITY__) {
       const { validateReplicaCapacity } = await import("./replication-capacity");
       await validateReplicaCapacity(runtime, navigator, database, __TAU_REPLICA_APPLICATION_URL__);
