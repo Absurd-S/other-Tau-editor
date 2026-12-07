@@ -55,9 +55,14 @@ for name, digest, raw in relay.execute("SELECT name,hash,bytes FROM objects WHER
     frame = json.loads(raw)
     if frame.get('kind') == 'publication':
         assert frame['protocol'] == 2 and frame['event']['id'] in frame['group']['events']
-        remote_events.append((frame['event'], frame['group']))
+        text = raw.decode()
+        prefix = '{"event":'
+        assert text.startswith(prefix), 'noncanonical-publication-frame'
+        event, end = json.JSONDecoder().raw_decode(text, len(prefix))
+        assert event == frame['event']
+        remote_events.append((text[len(prefix):end].encode(), frame['group']))
     else:
-        remote_events.append((frame, None))
+        remote_events.append((raw, None))
 assert remote_events, 'empty-provider-event-scan'
 
 def compare(sql, name):
@@ -89,7 +94,7 @@ for db in [left, right]:
         input_document = documents[0][0].decode()
     assert documents[0][0].decode() == input_document
     for payload, manifest in db.execute('SELECT e.payload,p.manifest FROM replica_outbox o JOIN replica_events e ON e.id=o.event_id LEFT JOIN replica_publication_members m ON m.event_id=e.id LEFT JOIN replica_publications p ON p.id=m.publication_id'):
-        expected_frame = (json.loads(payload), json.loads(manifest) if manifest else None)
+        expected_frame = (payload, json.loads(manifest) if manifest else None)
         assert expected_frame in remote_events, 'unconfirmed-outbox-payload-or-group'
 old_rows = 0
 for row in old.execute('SELECT row_key,table_name,global_key,birth,baseline FROM replica_rows ORDER BY row_key'):
@@ -103,16 +108,26 @@ physical = inspect(source, target, sys.argv[2])
 assert not physical['missingPhysicalRows'] and not physical['scalarOrRequiredReferenceFailures']
 assert not physical['differences'] and not physical['codecAndWeakReferenceSemanticAuditPending']
 (root / 'independent-phone-physical-audit.json').write_text(json.dumps(physical, indent=2) + '\n')
+original_physical = inspect(original, source, sys.argv[2], source_subset=True)
+assert not original_physical['missingPhysicalRows'] and not original_physical['scalarOrRequiredReferenceFailures']
+assert not original_physical['differences'] and not original_physical['codecAndWeakReferenceSemanticAuditPending']
+(root / 'independent-original-phone-physical-audit.json').write_text(json.dumps(original_physical, indent=2) + '\n')
 manifests = {key: json.loads(raw) for key, raw in old.execute('SELECT id,manifest FROM resource_blobs')}
 assert manifests == {key: json.loads(raw) for key, raw in left.execute('SELECT id,manifest FROM resource_blobs')}
 excluded = {key for key, in old.execute('SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL')}
-expected = {key: owned(path.decode()) for key, path in old.execute('SELECT blob_id,file_path FROM resource_local_files') if key not in excluded}
+original_files = {key: owned(path.decode()) for key, path in old.execute('SELECT blob_id,file_path FROM resource_local_files')}
+expected = {key: file for key, file in original_files.items() if key not in excluded}
 missing = manifests.keys() - expected.keys()
 unavailable = {key for key in missing if manifests[key].get('format') == 'tau-resource-unavailable' and manifests[key].get('version') == 1 and manifests[key].get('reason') in ['legacy-original-missing', 'legacy-source-unresolved']}
 assert missing <= unavailable | excluded, 'unexplained-missing-original'
 files, parts, total = 0, 0, 0
 for db in [left, right]:
-    actual = {key: owned(path.decode()) for key, path in db.execute('SELECT blob_id,file_path FROM resource_local_files')}
+    all_local = {key: owned(path.decode()) for key, path in db.execute('SELECT blob_id,file_path FROM resource_local_files')}
+    local_excluded = all_local.keys() & excluded
+    assert local_excluded == (set() if db is left else original_files.keys() & excluded), 'excluded-original-crossed-device-or-was-lost'
+    for key in local_excluded:
+        assert sha(all_local[key]) == sha(original_files[key]), 'excluded-local-original-changed'
+    actual = {key: file for key, file in all_local.items() if key not in excluded}
     assert actual.keys() == expected.keys(), 'resource-local-inventory-differs'
     for key, original_file in expected.items():
         file = actual[key]

@@ -21,6 +21,7 @@ import { readMobileReplicaControl } from "@/services/replica-control";
 import { describeMobileReplicaLibrary } from "@/services/replica-registration";
 import { getIdentifier } from "@tauri-apps/api/app";
 import { pendingRecordings, recordingDocumentKey } from "@/services/recording";
+import { fetchValidationControl } from "./control";
 
 declare const __TAU_REPLICA_APPLICATION_URL__: string;
 declare const __TAU_REPLICA_APPLICATION_RECORDING__: boolean;
@@ -402,7 +403,7 @@ export async function validateReplicaApplication(
       : "peer";
   const checks: string[] = [];
   const request = async (path: string, value?: unknown) => {
-    const response = await fetch(
+    const response = await fetchValidationControl(
       new URL(path.replace(/^\//, ""), __TAU_REPLICA_APPLICATION_URL__),
       {
         ...(value === undefined

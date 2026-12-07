@@ -76,7 +76,7 @@ def native(v):
     kind, value = v
     return value.decode() if kind == 'text' else struct.unpack('>d', value)[0] if kind == 'real' else value
 
-def inspect(source, target, declarations_path):
+def inspect(source, target, declarations_path, source_subset=False):
     dbs = [sqlite3.connect(Path(p).resolve().as_uri() + '?mode=ro', uri=True) for p in [source, target]]
     for d in dbs:
         d.execute('PRAGMA query_only=ON')
@@ -424,7 +424,11 @@ def inspect(source, target, declarations_path):
                     failures[name + '.unordered:' + str(pair)] += 1
         report[name] = {'boundRows': count, 'unboundSourceRows': unbound}
         target_count = dbs[1].execute('SELECT count(*) FROM ' + quote(name)).fetchone()[0]
-        assert target_count == count, (name, 'unaccounted target physical rows')
+        if source_subset:
+            assert target_count >= count, (name, 'source physical rows missing')
+            report[name]['additionalTargetRows'] = target_count - count
+        else:
+            assert target_count == count, (name, 'unaccounted target physical rows')
     local_scope = audit_local_rows(dbs[0], tables, unbound_rows, typed, native)
     for d in dbs:
         d.rollback()

@@ -18,6 +18,7 @@ import {
 } from "@/services/tauri";
 import { emitDatabaseChange } from "@/hooks/useDatabaseChangeEffect";
 import { mobileMarkdown } from "@/services/editorMarkdown";
+import { fetchValidationControl } from "./control";
 
 interface CapacityFixture {
   id: string;
@@ -36,7 +37,7 @@ export async function validateReplicaCapacity(
 ) {
   const started = performance.now();
   const request = async (path: string, value?: unknown) => {
-    const response = await fetch(
+    const response = await fetchValidationControl(
       new URL(path.replace(/^\//, ""), origin),
       value === undefined
         ? undefined

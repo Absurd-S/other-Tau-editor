@@ -177,6 +177,12 @@ export async function validateMobileHost(
     localStorage.setItem(key, "complete");
     await report("passed");
   } catch (error) {
+    if (__TAU_PLUGIN_VALIDATION_SUITE__ === "replication-application") {
+      console.error("[replica-validation] failed outside report channel", {
+        errorClass: error instanceof Error ? error.name : "unknown",
+      });
+      return;
+    }
     await report("failed", error);
   }
 }
