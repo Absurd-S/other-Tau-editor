@@ -18,6 +18,7 @@ import { build, createServer } from "vite";
 import { chromium } from "@playwright/test";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import {
   describeMainReplicaSchemaHistory,
@@ -92,6 +93,129 @@ function binding(db: Database.Database) {
   return { configuration, anchor, dataScope: origin };
 }
 type Item = { id: string; revision: string; completed?: boolean };
+
+async function quickBody(text: string) {
+  const paragraph = await prepareContentContract("test.full-library-body", {
+    type: "paragraph",
+    dataVersion: 1,
+    kind: "block",
+    isVoid: false,
+  });
+  return {
+    content: [
+      { type: "paragraph", tauContract: paragraph.id, children: [{ type: "formatted", text }] },
+    ],
+    contracts: { [paragraph.id]: paragraph.contract },
+    count: text.length,
+  };
+}
+
+async function editNativeBody(
+  port: ReturnType<typeof nativeResourcePort>,
+  contentId: number,
+  configuration: CapturedSourceConfiguration,
+  text: string
+) {
+  const { detail } = await port.request<{ detail: ContentDetailResponse }>({
+    action: "readContent",
+    id: contentId,
+  });
+  const content = structuredClone(detail.content),
+    paragraph = content[0];
+  if (!paragraph || !("children" in paragraph)) throw new Error("new paragraph absent");
+  const leaf = paragraph.children[0];
+  if (!leaf || !("text" in leaf)) throw new Error("new paragraph text absent");
+  leaf.text = text;
+  await port.request({
+    action: "updateContent",
+    payload: {
+      contentId,
+      content,
+      contracts: detail.contracts,
+      expectedRevision: detail.revision,
+      expectedDocumentId: detail.documentId,
+      expectedSourceId: detail.librarySourceId,
+      expectedDatabaseName: "library",
+      expectedGeneration: configuration.generation,
+      count: text.length,
+    },
+  });
+}
+
+it.runIf(!!process.env.TAU_FULL_BUSINESS_BODY_PREFLIGHT)(
+  "全库故障现场的隔离副本可通过正文契约创建并编辑新卡片，保留原队列",
+  async () => {
+    const source = isolated(process.env.TAU_FULL_BUSINESS_BODY_PREFLIGHT!);
+    const before = await sha256(source);
+    const directory = resolve(
+      "../../output/replica-business/full-business-body-preflight",
+      randomUUID()
+    );
+    mkdirSync(directory, { recursive: true });
+    const file = join(directory, "main.db");
+    await backup(source, file);
+    const db = new Database(file, { readonly: true, fileMustExist: true });
+    const { configuration } = binding(db);
+    const retained = db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all();
+    const outbox = db.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all();
+    const port = nativeResourcePort(directory, join(directory, "native.log"), {
+      test: "database::capture::tests::native_capture_ports",
+      environment: { TAU_NATIVE_CAPTURE_DB: file },
+      marker: "TAU_NATIVE_CAPTURE_REPLY:",
+    });
+    try {
+      const initial = "全库故障后新建正文",
+        edited = initial + " 已编辑";
+      const card = await port.request<{ contentId: number }>({
+        action: "business",
+        kind: "quickCard",
+        request: await quickBody(initial),
+      });
+      const created = await port.request<{ detail: ContentDetailResponse }>({
+        action: "readContent",
+        id: card.contentId,
+      });
+      expect(JSON.stringify(created.detail.content)).toContain(initial);
+      if (!created.detail.contracts) throw new Error("新正文没有返回契约");
+      expect(Object.keys(created.detail.contracts)).not.toHaveLength(0);
+      await editNativeBody(port, card.contentId, configuration, edited);
+      const updated = await port.request<{ detail: ContentDetailResponse }>({
+        action: "readContent",
+        id: card.contentId,
+      });
+      expect(JSON.stringify(updated.detail.content)).toContain(edited);
+      expect(db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+        retained
+      );
+      expect(db.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all()).toEqual(
+        outbox
+      );
+      expect(
+        db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()
+      ).toBeGreaterThan(0);
+      expect(await sha256(source)).toBe(before);
+      writeFileSync(
+        join(directory, "summary.json"),
+        JSON.stringify(
+          {
+            passed: true,
+            source,
+            originalUnchanged: true,
+            oldEventsAndOutboxRetained: true,
+            newContentId: card.contentId,
+            fullTwelveRoundAcceptance: false,
+          },
+          null,
+          2
+        )
+      );
+    } finally {
+      await port.close();
+      db.close();
+    }
+  },
+  180000
+);
 
 it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
   "既有真实全库配对在保留身份和原队列的情况下接纳新增正文、任务与日历，故障后旧事实零重发",
@@ -569,35 +693,12 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
           ).toBeUndefined();
         }
         if (round % 4 === 3) {
-          const card = await call<{ contentId: number }>("quickCard", {
-            content: [{ type: "paragraph", children: [{ text: `全库新增正文 ${round}` }] }],
-            count: 10,
-          });
+          const card = await call<{ contentId: number }>(
+            "quickCard",
+            await quickBody(`全库新增正文 ${round}`)
+          );
           await flush();
-          const { detail } = await port.request<{ detail: ContentDetailResponse }>({
-            action: "readContent",
-            id: card.contentId,
-          });
-          const content = structuredClone(detail.content),
-            paragraph = content[0];
-          if (!paragraph || !("children" in paragraph)) throw new Error("new paragraph absent");
-          const leaf = paragraph.children[0];
-          if (!leaf || !("text" in leaf)) throw new Error("new paragraph text absent");
-          leaf.text = `全库新增正文 ${round} 已编辑`;
-          await port.request({
-            action: "updateContent",
-            payload: {
-              contentId: card.contentId,
-              content,
-              contracts: detail.contracts,
-              expectedRevision: detail.revision,
-              expectedDocumentId: detail.documentId,
-              expectedSourceId: detail.librarySourceId,
-              expectedDatabaseName: "library",
-              expectedGeneration: configuration.generation,
-              count: leaf.text.length,
-            },
-          });
+          await editNativeBody(port, card.contentId, configuration, `全库新增正文 ${round} 已编辑`);
           actions++;
           await flush();
           await page.evaluate(() => window.mobileBusiness.close());
