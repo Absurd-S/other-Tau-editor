@@ -855,7 +855,13 @@ export class ReplicaStore {
           "SELECT 1 FROM replica_applications WHERE status IN ('waiting','conflict') LIMIT 1"
         )
         .get();
-      const sequence = increment(state.next_sequence),
+      const knownSequence = this.driver.db
+        .prepare("SELECT COALESCE(MAX(sequence),0) FROM replica_events WHERE actor=?")
+        .pluck()
+        .get(state.actor_id) as bigint;
+      const sequence = increment(
+          knownSequence > state.next_sequence ? knownSequence : state.next_sequence
+        ),
         clock = increment(state.lamport);
       this.#depth++;
       const previousMode = this.driver.mode;
@@ -1238,10 +1244,16 @@ export class ReplicaStore {
           this.driver.db
             .prepare("UPDATE replica_inbox SET status='received' WHERE encoding_id=?")
             .run(encoding);
-        if (changed || BigInt(event.clock) > state.lamport)
+        const ownSequence =
+          event.actor === state.actor_id ? BigInt(event.sequence) : state.next_sequence;
+        const nextSequence = ownSequence > state.next_sequence ? ownSequence : state.next_sequence;
+        if (changed || BigInt(event.clock) > state.lamport || nextSequence > state.next_sequence)
           this.driver.db
-            .prepare("UPDATE replica_state SET lamport=?,revision=? WHERE id='main'")
+            .prepare(
+              "UPDATE replica_state SET next_sequence=?,lamport=?,revision=? WHERE id='main'"
+            )
             .run(
+              nextSequence,
               BigInt(event.clock) > state.lamport ? BigInt(event.clock) : state.lamport,
               increment(state.revision)
             );

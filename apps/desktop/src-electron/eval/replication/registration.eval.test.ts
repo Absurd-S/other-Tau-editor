@@ -2478,6 +2478,195 @@ it("不可解密、损坏或结构不匹配的登记与无登记旧日志都拒�
   expect(bytes()).toEqual(corrupt);
 });
 
+it("普通登记恢复旧快照并接收自身后续原包后，新写入越过远端序号且原队列不变", async () => {
+  const directory = resolve(
+    "../../output/replica-business/registration-restore-watermark",
+    randomUUID()
+  );
+  mkdirSync(directory, { recursive: true });
+  const f = fixture(directory),
+    secrets = f.open(),
+    file = join(directory, "source.db"),
+    backup = join(directory, "old-snapshot.db");
+  const database = new Database(file);
+  ensureMainSchema(database);
+  database.exec(
+    "INSERT INTO library_identity VALUES(1,'restore-watermark','restore-baseline',NULL,1);INSERT INTO schema_meta VALUES('local_generation','restore-generation',1);INSERT INTO home_panel_layout VALUES('original',0,0,1)"
+  );
+  const policies = (catalog: readonly TableDefinition[]) =>
+    Object.fromEntries(
+      catalog.map(table => [
+        table.name,
+        table.name === "home_panel_layout" ? {} : { scope: "local" },
+      ])
+    ) as Record<string, TablePolicy>;
+  const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
+  relays.push(relay);
+  const actual = new LoopbackReplicaProvider(relay.url, relay.token),
+    puts: string[] = [];
+  const provider = {
+    get: actual.get.bind(actual),
+    list: actual.list.bind(actual),
+    changes: actual.changes.bind(actual),
+    async putImmutable(name: string, bytes: Uint8Array) {
+      puts.push(name);
+      await actual.putImmutable(name, bytes);
+    },
+  };
+  const requested = await requestDesktopReplicaRegistration({
+    database,
+    generation: "restore-generation",
+    registrations: secrets.registrations,
+    enrollment: { initialization: "create", providerId: request.providerId },
+    policies,
+    check: () => undefined,
+  });
+  const originalHost = new DesktopReplicaHost(() => undefined),
+    restoredHost = new DesktopReplicaHost(() => undefined);
+  hosts.push(
+    { host: originalHost, name: "source.db" },
+    { host: restoredHost, name: "restored.db" }
+  );
+  const restore = (name: string, database: Database.Database, host: DesktopReplicaHost) =>
+    restoreDesktopReplicaRegistration({
+      name,
+      database,
+      generation: "restore-generation",
+      registrations: secrets.registrations,
+      host,
+      policies,
+      resourceDirectory: join(directory, "resources"),
+      assertCurrentSchema: () => assertCurrentMainSchema(database),
+      provider: async () => provider,
+    });
+  let restored: Database.Database | undefined;
+  try {
+    await restore("source.db", database, originalHost);
+    const local = await originalHost.open("source.db", database, {
+      databaseName: "source.db",
+      connectionId: "original",
+    });
+    await originalHost.pause("source.db");
+    local.prepare("UPDATE home_panel_layout SET hidden=1 WHERE panel_id='original'").run();
+    const oldEvents = database.prepare("SELECT id,payload FROM replica_events ORDER BY id").all(),
+      oldOutbox = database.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all();
+    expect(oldEvents.length).toBeGreaterThan(0);
+    expect(oldOutbox.length).toBeGreaterThan(0);
+    await database.backup(backup);
+    local.prepare("UPDATE home_panel_layout SET hidden=0 WHERE panel_id='original'").run();
+    await originalHost.start("source.db");
+    const future = database
+      .prepare("SELECT CAST(max(sequence) AS TEXT) FROM replica_events WHERE actor=?")
+      .pluck()
+      .get(requested.actor) as string;
+    const published = database.prepare("SELECT id,payload FROM replica_events ORDER BY id").all();
+    await originalHost.close("source.db");
+    restored = new Database(backup);
+    puts.length = 0;
+    await restore("restored.db", restored, restoredHost);
+    let resumed = await restoredHost.open("restored.db", restored, {
+      databaseName: "restored.db",
+      connectionId: "restored",
+    });
+    const beforeReceive = restored
+      .prepare("SELECT id,payload FROM replica_events ORDER BY id")
+      .all();
+    const oldSequence = restored
+      .prepare("SELECT CAST(next_sequence AS TEXT) FROM replica_state")
+      .pluck()
+      .get() as string;
+    restored.exec(
+      "CREATE TEMP TABLE restore_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE restore_child(parent INTEGER REFERENCES restore_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_own_counter AFTER UPDATE OF next_sequence ON main.replica_state WHEN NEW.next_sequence>OLD.next_sequence BEGIN INSERT INTO restore_child VALUES(-1);END"
+    );
+    await expect(restoredHost.start("restored.db")).rejects.toThrow(
+      "FOREIGN KEY constraint failed"
+    );
+    expect(restored.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+      beforeReceive
+    );
+    expect(
+      restored.prepare("SELECT CAST(next_sequence AS TEXT) FROM replica_state").pluck().get()
+    ).toBe(oldSequence);
+    expect(restored.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all()).toEqual(
+      oldOutbox
+    );
+    restored.exec(
+      "DROP TRIGGER fail_own_counter;DROP TABLE restore_child;DROP TABLE restore_parent"
+    );
+    await restoredHost.start("restored.db");
+    expect(
+      Number(
+        resumed
+          .prepare("SELECT hidden FROM home_panel_layout WHERE panel_id='original'")
+          .pluck()
+          .get()
+      )
+    ).toBe(0);
+    expect(restored.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+      published
+    );
+    expect(puts).toEqual([]);
+    expect(
+      restored.prepare("SELECT CAST(next_sequence AS TEXT) FROM replica_state").pluck().get()
+    ).toBe(future);
+    await restoredHost.close("restored.db");
+    restored = new Database(backup);
+    // 旧构建曾保留自身后续事件却没有推进计数；离线重开仍须避开已经存在的编号。
+    restored
+      .prepare("UPDATE replica_state SET next_sequence=? WHERE id='main'")
+      .run(BigInt(oldSequence));
+    await restore("restored.db", restored, restoredHost);
+    resumed = await restoredHost.open("restored.db", restored, {
+      databaseName: "restored.db",
+      connectionId: "legacy-counter",
+    });
+    resumed.prepare("UPDATE home_panel_layout SET hidden=1 WHERE panel_id='original'").run();
+    const next = restored
+      .prepare("SELECT CAST(max(sequence) AS TEXT) FROM replica_events WHERE actor=?")
+      .pluck()
+      .get(requested.actor) as string;
+    expect(BigInt(next)).toBe(BigInt(future) + 1n);
+    const events = restored.prepare("SELECT id,payload FROM replica_events ORDER BY id").all(),
+      outbox = restored.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all();
+    for (const value of oldEvents) expect(events).toContainEqual(value);
+    for (const value of oldOutbox) expect(outbox).toContainEqual(value);
+    expect(
+      Number(
+        restored.prepare("SELECT count(*) FROM replica_events WHERE equivocated<>0").pluck().get()
+      )
+    ).toBe(0);
+    await restoredHost.start("restored.db");
+    expect((await secrets.registrations.read(requested))?.actor).toBe(requested.actor);
+    writeFileSync(
+      join(directory, "summary.json"),
+      JSON.stringify(
+        {
+          passed: true,
+          directory,
+          actor: requested.actor,
+          oldEvents: oldEvents.length,
+          oldOutbox: oldOutbox.length,
+          receivedMaximum: future,
+          newMaximum: next,
+          coldPuts: 0,
+          receiveCommitFailures: 1,
+          legacyKnownCounterRecovery: true,
+          formalRegistrationRestore: true,
+          privateMaterialAdoptionCovered: false,
+        },
+        null,
+        2
+      )
+    );
+    console.info("TAU_REGISTRATION_RESTORE_WATERMARK", JSON.stringify({ directory }));
+  } finally {
+    await originalHost.close("source.db");
+    await restoredHost.close("restored.db");
+    if (restored?.open) restored.close();
+    if (database.open) database.close();
+  }
+});
+
 it.runIf(process.env.TAU_REPLICA_REGISTRATION_STRESS === "1")(
   "多进程登记竞争、提交后丢确认与事务中崩溃后保留同一身份和准确暂停意图",
   async () => {

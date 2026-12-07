@@ -708,6 +708,65 @@ it("真实WASM的事务、类型、原始捕获和原生端口往返保留同一
   }
 });
 
+it("WASM旧映像接收自身后续原包时推进本机序号，其他actor的高序号不占用本机编号", async () => {
+  const runtime = await WasmReplicaRuntime.create(),
+    driver = runtime.open();
+  driver.db.exec(
+    "CREATE TABLE facts(id TEXT PRIMARY KEY NOT NULL,value INTEGER NOT NULL);INSERT INTO facts VALUES('one',0)"
+  );
+  const configuration = { source: "restored-wasm", epoch: "epoch", actor: "original" },
+    original = await ReplicaStore.open(driver, configuration);
+  const image = driver.db.serialize(),
+    otherDriver = runtime.open();
+  otherDriver.db.exec("CREATE TABLE facts(id TEXT PRIMARY KEY NOT NULL,value INTEGER NOT NULL)");
+  const other = await ReplicaStore.open(
+    otherDriver,
+    { ...configuration, actor: "other" },
+    {},
+    original.checkpoint()
+  );
+  let restored: ReplicaStore | undefined;
+  try {
+    original.write(db => db.exec("UPDATE facts SET value=1"));
+    other.write(db => db.exec("UPDATE facts SET value=2"));
+    other.write(db => db.exec("UPDATE facts SET value=3"));
+    restored = await ReplicaStore.open(runtime.open(image), configuration);
+    const own = original.frames(),
+      foreign = other.frames();
+    for (const frame of [...foreign, ...own, ...own].reverse()) await restored.receive(frame);
+    restored.reconcile();
+    expect(
+      restored.driver.db.prepare("SELECT next_sequence FROM replica_state").pluck().get()
+    ).toBe(1n);
+    restored.write(db => db.exec("UPDATE facts SET value=4"));
+    expect(
+      restored.driver.db
+        .prepare("SELECT sequence FROM replica_events WHERE actor=? ORDER BY sequence")
+        .pluck()
+        .all(configuration.actor)
+    ).toEqual([1n, 2n]);
+    expect(
+      restored.driver.db
+        .prepare("SELECT count(*) FROM replica_events WHERE equivocated<>0")
+        .pluck()
+        .get()
+    ).toBe(0n);
+    for (const frame of own) {
+      const id = original.driver.db
+        .prepare("SELECT id FROM replica_events WHERE payload=?")
+        .pluck()
+        .get(Buffer.from(frame));
+      expect(
+        restored.driver.db.prepare("SELECT payload FROM replica_events WHERE id=?").pluck().get(id)
+      ).toEqual(Buffer.from(frame));
+    }
+  } finally {
+    restored?.close();
+    original.close();
+    other.close();
+  }
+});
+
 it("WASM与Node共用复制引擎交换并发字段、乱序引用与删除并在映像重开后收敛", async () => {
   const runtime = await WasmReplicaRuntime.create(),
     driver = runtime.open();
