@@ -441,8 +441,8 @@ def inspect(source, target, declarations_path, source_subset=False, target_origi
             report[name]['additionalTargetRows'] = target_count - count
         else:
             assert target_count == count + len(target_unbound), (name, 'unaccounted target physical rows')
-    local_scope = audit_local_rows(dbs[0], tables, unbound_rows, typed, native)
-    target_local_scope = audit_local_rows(dbs[1], tables, unbound_target_rows, typed, native)
+    local_scope = audit_local_rows(dbs[0], tables, unbound_rows, typed, native, declarations_path)
+    target_local_scope = audit_local_rows(dbs[1], tables, unbound_target_rows, typed, native, declarations_path)
     for d in connections:
         d.rollback()
         d.close()

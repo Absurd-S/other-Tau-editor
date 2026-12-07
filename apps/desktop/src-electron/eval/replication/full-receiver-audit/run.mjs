@@ -12,6 +12,7 @@ const require = createRequire(join(repository, "apps/mobile/package.json"));
 const { build } = require("esbuild");
 const physicalOnly = process.argv[2] === "--physical";
 const negativeControls = process.argv[2] === "--negative-controls";
+const localScopeControls = process.argv[2] === "--local-scope-controls";
 const historyOnly = process.argv[2] === "--history";
 const nativeMode = ["--native-history", "--native-resources", "--typed-plugin"].includes(
   process.argv[2]
@@ -22,14 +23,15 @@ const fullBusiness = process.argv[2] === "--full-business";
 const phoneCapacity = process.argv[2] === "--phone-capacity";
 const pluginSdk = process.argv[2] === "--plugin-sdk";
 const chatSession = process.argv[2] === "--chat-session";
-const partial = physicalOnly || negativeControls || historyOnly || legacyMetadata;
+const partial =
+  physicalOnly || negativeControls || localScopeControls || historyOnly || legacyMetadata;
 const args = process.argv
   .slice(partial || nativeMode || fullBusiness || phoneCapacity || pluginSdk || chatSession ? 3 : 2)
   .map(file => resolve(file));
 assert.equal(
   args.length,
   partial ? 3 : 1,
-  "Expected receiver root; --physical/--history/--negative-controls/--legacy-metadata source target output; --native-history/--native-resources/--typed-plugin/--full-business/--phone-capacity/--plugin-sdk/--chat-session output"
+  "Expected receiver root; --physical/--history/--negative-controls/--local-scope-controls/--legacy-metadata source target output; --native-history/--native-resources/--typed-plugin/--full-business/--phone-capacity/--plugin-sdk/--chat-session output"
 );
 const output = join(
   physicalOnly || legacyMetadata ? dirname(args[2]) : partial ? args[2] : args[0],
@@ -48,12 +50,20 @@ await build({
 });
 const { auditDeclarations, compileReplicationProfile, decodeReplicaProfileMaterial } =
   createRequire(import.meta.url)(support);
-const materials = { ...auditDeclarations, profiles: {} };
+const materials = {
+  ...auditDeclarations,
+  profiles: {},
+  localScopeDecoder: {
+    node: process.execPath,
+    script: join(directory, "local-scope.cjs"),
+    support,
+  },
+};
 const source = chatSession
   ? JSON.parse(readFileSync(join(args[0], "summary.json"), "utf8")).native
   : fullBusiness || typedPlugin
     ? join(args[0], "final-native.db")
-    : physicalOnly || negativeControls
+    : physicalOnly || negativeControls || localScopeControls
       ? args[0]
       : !partial && !nativeMode && !chatSession
         ? JSON.parse(readFileSync(join(args[0], "summary.json"), "utf8")).source
@@ -121,8 +131,13 @@ const command = chatSession
               ? [join(directory, "history.cjs"), ...args, support]
               : physicalOnly
                 ? [join(directory, "physical.py"), ...args, declarations]
-                : negativeControls
-                  ? [join(directory, "negative_controls.py"), ...args, declarations]
+                : negativeControls || localScopeControls
+                  ? [
+                      join(directory, "negative_controls.py"),
+                      ...args,
+                      declarations,
+                      ...(localScopeControls ? ["--local-scope"] : []),
+                    ]
                   : [join(directory, "audit.py"), args[0], declarations, support];
 const result = spawnSync(
   historyOnly || nativeMode || fullBusiness ? process.execPath : "python3",

@@ -50,6 +50,68 @@ def rejected(name, expected=None, marker=None):
         assert marker in (directory / (name + '.log')).read_text()
     cases.append({'case': name, 'rejected': True, 'specificContract': expected or marker})
 
+if sys.argv[5:] == ['--local-scope']:
+    from local_rows import audit_scope_graph
+    from physical import key, typed, native
+    material = json.loads(declarations.read_text())
+    profile_hash = db.execute('SELECT profile_hash FROM replica_state').fetchone()[0]
+    profile = material['profiles'].get(profile_hash)
+    if not profile:
+        profile = json.loads(db.execute('SELECT value FROM schema_meta WHERE key=?', ('replica:profile:' + profile_hash,)).fetchone()[0])
+    tables = {table['name']: table for table in profile['tables']}
+    bindings = {(table, key(raw)) for table, raw in db.execute('SELECT table_name,local_key FROM replica_identity')}
+    rows, roots = {}, set()
+    for table, definition in tables.items():
+        columns = [row[1] for row in db.execute('PRAGMA table_xinfo("' + table + '")')]
+        for values in db.execute('SELECT * FROM "' + table + '"'):
+            row = dict(zip(columns, values))
+            location = (table, tuple(typed(row[column]) for column in definition['primaryKey']))
+            if location not in bindings:
+                rows[location] = row
+                if row.get('storage_contract', '') is None and any(field.get('codec') in ('plugin-entity-meta@1', 'plugin-record-value@1') for field in definition['fields']):
+                    roots.add(location)
+    assert roots and rows
+    def check(kept=rows, seeds=roots):
+        return audit_scope_graph(db, tables, kept, seeds, typed, native, declarations)
+    positive = check()
+    opaque = db.execute("SELECT id,CAST(meta AS BLOB),typeof(meta) FROM plugin_entities WHERE storage_contract IS NULL").fetchall()
+    assert opaque and all(kind == 'text' for _, _, kind in opaque)
+    db.execute("UPDATE plugin_entities SET meta=CAST(x'FF00' AS TEXT) WHERE storage_contract IS NULL"); db.commit()
+    try:
+        assert check() == positive
+    finally:
+        for ident, original, _ in opaque:
+            db.execute('UPDATE plugin_entities SET meta=CAST(? AS TEXT) WHERE id=?', (original, ident))
+        db.commit()
+    def scope_rejected(name, task, marker):
+        try:
+            task()
+        except AssertionError as error:
+            assert marker in str(error), (name, str(error))
+            cases.append({'case': name, 'rejected': True, 'specificContract': marker})
+        else:
+            raise AssertionError(name + ' escaped the owner cut proof')
+    content = next(native(location[1][0]) for location in rows if location[0] == 'contents')
+    db.execute('SAVEPOINT shared_owner')
+    db.execute('INSERT INTO cards(content_id,create_time,update_time)VALUES(?,1,1)', (content,))
+    scope_rejected('external-sql-holder', check, 'unbound material has a global holder')
+    db.execute('ROLLBACK TO shared_owner'); db.execute('RELEASE shared_owner')
+    db.execute('SAVEPOINT stale_alias')
+    assert db.execute("UPDATE entity_identities SET created_at=created_at+1 WHERE entity_kind='data-table'").rowcount > 0
+    scope_rejected('different-birth-alias', check, 'unbound owned material has no declared holder')
+    db.execute('ROLLBACK TO stale_alias'); db.execute('RELEASE stale_alias')
+    outside = {location: row for location, row in rows.items() if not any(field.get('codec') == 'node-document@3' for field in tables[location[0]]['fields'])}
+    assert len(outside) < len(rows)
+    scope_rejected('external-retained-node-holder', lambda: check(outside), 'unbound material has a global holder')
+    scope_rejected('unanchored-owner-cycle', lambda: check(seeds=set()), 'unbound facts do not follow')
+    db.close()
+    assert sha(source) == before
+    summary = {'passed': True, 'scope': 'private owner cut contracts in an isolated consistent copy', 'positive': positive, 'opaqueUndeclaredBytesNotDecoded': True, 'cases': cases, 'originalSourceUnchanged': True, 'liveReceiverWritten': False}
+    (directory / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    (root / 'auditor-negative-controls-latest.json').write_text(json.dumps({'directory': str(directory), **summary}, indent=2) + '\n')
+    print(json.dumps(summary))
+    sys.exit(0)
+
 primary = [row[1] for row in db.execute('PRAGMA table_info(home_panel_layout)') if row[5]]
 assert len(primary) == 1
 key_column = '"' + primary[0].replace('"', '""') + '"'

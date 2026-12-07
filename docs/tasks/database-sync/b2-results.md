@@ -4128,3 +4128,15 @@ full-receiver-audit/run.mjs --physical分别对桌面与WASM接收端检查全�
 同一full-receiver-audit/run.mjs新增--chat-session入口，独立只读SQL／JSONL／资源解析不导入产品会话投影器。三端186条逻辑状态、167份原事件、91条不可变记录逐项一致；逐份重放全部91个记录创建事件，核对28次实际用户输入、4份图片、全部父子链及267个三端投影条目，91个资源根持有完整。273份文件／分片原字节、共1969917字节与清单摘要通过，两份完整物理声明核验无差异、缺行或未解释引用，三库SHA不变。篡改输入、投影父链和资源字节的三个隔离负控均在对应语义断言拒绝；完整报告independent-chat-session-audit.json，负控报告negative-controls/summary.json，日志stage3-mobile-chat-independent.log。复跑使用TAU_MOBILE_CHAT_SESSION_PRESSURE=1及chat-session-pressure.eval.test.ts，独立核验使用run.mjs --chat-session <本轮目录>。
 
 原生会话Store15项、原生查询5项与捕获5项、既有旧会话保全回归1项通过；捕获原生端口的一项环境门控由本轮实际启动，不把单独快回归中的ignored计作通过。桌面类型、双端生产bundle、数据库／插件边界及定向lint通过。此处为Node承载的真实Rust持久端口及WASM，未刷新iPhone；不是93MB全库12轮终态验收。私有间接图的独立判据、陈旧同actor副本的正式恢复、真实全库混合、当前构建真机与其他平台缺口保持，阶段3唯一进行中，总门禁false，阶段4—6未开始。后继不以延长到6小时或删减轮次／故障换取通过。
+
+## 阶段3私有拥有者图的独立核验
+
+补齐full-receiver-audit此前只能沿SQL正向引用推演本机范围的缺口。核验器直接读取相邻声明中的owned／aliases／holders、编译profile的SQL和JSON引用，以及原始Yjs保留池；不调用产品LocalRows、复制codec或投影收集器作为裁判。独占资料先检查所有持有者均在本机原件割集内，再验证整张图可回到显式选择的未声明存储根；正文↔表格的互相持有不会凭循环自行取得本机资格。别名必须同时满足未退役与出生绑定，白板目录／页关系按声明读取。无声明业务meta保持不解释；范围判据只读所需列，损坏的未知UTF-8材料不会因额外解码阻塞拥有者证明。遇到未实现的codec或未知文档版本明确拒绝，不默认算作已核验。
+
+同一embedded现场9490b718-3f8b-45c0-901d-0af98ef3427c的private-left.db→private-mobile.db沿run.mjs --physical通过，双方各19份原行包和19条未接管事实逐类型／原字节一致；1个明确本机根、18条依赖事实、4份独占业务资料、5条持有边及2个从原始保留池读取的实体槽全部有依据。报告private-owner-proof/physical.json；先前失败stage3-private-owner-proof-before.log仍保留，没有删除未解释行或弱化原件断言。
+
+类型化附件的旧隔离现场41d96688-ee6a-4db3-98a0-b82cc96bc905额外通过相同physical.py核心：12份本机原行材料、3份独占资料、4条持有边完整，其中2个原资源根仍只随私有正文／历史留本机，共享资源维持原同步范围。这个早期夹具的私有快照没有独立登记profile材料，保留run.mjs拒绝日志；核心核验显式使用上述已核验同指纹profile见证，不改旧库。结果private-owner-asset-proof.json，不将缺少见证的原命令写成通过。
+
+--local-scope-controls复用既有negative_controls.py及一致性副本，四项负控分别验证新增SQL共同持有、出生时间不匹配、保留节点的引用者在本机割集外、以及失去根的循环都在具体范围断言拒绝；另以不合法UTF-8的未声明meta验证范围证明不解码插件业务材料。报告private-owner-proof-controls/auditor-negative-controls-latest.json，原库SHA保持。已接管后的桌面与WASM两份完整物理核验，以及4166960d0的三端聊天历史／原件独立核验均通过新核验器回归；没有重跑其已通过的业务长测。
+
+本批只改独立核验工具，桌面类型与定向lint、数据库／插件／白板边界及文档检查通过；生产bundle与原生执行代码均未改变。所述内嵌图及类型化附件补齐独立依据，真实全库及其他非空codec形状仍须在完整组合中验证；陈旧同actor快照的正式恢复入口、完整93MB的12轮终态与当前构建真机仍未完成。阶段3唯一进行中，后继阶段和总门禁保持原状态。
