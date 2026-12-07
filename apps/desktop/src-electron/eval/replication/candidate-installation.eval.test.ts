@@ -45,6 +45,74 @@ import {
 import { prepareDesktopReplicaLibrary } from "../../main/services/library-storage/replica-creation";
 import { installDesktopReplicaLibrary } from "../../main/services/library-storage/replica-installation";
 
+it("规划结构和加入端保全已发布的规则见证，等价SQL布局不会制造新的冷恢复上传", async () => {
+  // 真实全库加入后，本机重建的列序和SQL格式曾制造第二份同指纹的公开见证。
+  const source = new Database(":memory:"),
+    target = new Database(":memory:");
+  const metadata =
+    "CREATE TABLE schema_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at INTEGER NOT NULL)";
+  const policies: Record<string, TablePolicy> = { schema_meta: { scope: "local" }, facts: {} };
+  const compile = (db: Database.Database) =>
+    compileReplicationProfile(readReplicationCatalog(db), policies, async bytes =>
+      bytesHash(bytes)
+    );
+  try {
+    source.exec(metadata + ";CREATE TABLE facts(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)");
+    const previous = await compile(source);
+    rememberMainReplicaProfile(source, previous);
+    const anchor = {
+      sourceId: "source",
+      generation: "generation",
+      epoch: "epoch",
+      actor: "actor",
+      schemaRevision: SCHEMA_REVISION - 1,
+      profileHash: previous.hash,
+    };
+    source.exec("ALTER TABLE facts ADD COLUMN score INTEGER");
+    const current = await compile(source);
+    rememberMainReplicaProfileStep(source, anchor, current, SCHEMA_REVISION);
+    const original = await describeMainReplicaSchemaHistory(
+      source,
+      anchor,
+      current,
+      SCHEMA_REVISION
+    );
+    if (!original) throw new Error("fixture profile history missing");
+    target.exec(
+      metadata +
+        ";CREATE TABLE facts(id INTEGER PRIMARY KEY AUTOINCREMENT,score INTEGER,title TEXT)"
+    );
+    const projected = await compile(target);
+    expect(projected.hash).toBe(current.hash);
+    const insert = target.prepare("INSERT INTO schema_meta VALUES(?,?,?)");
+    for (const row of source.prepare("SELECT key,value,updated_at FROM schema_meta").all() as {
+      key: string;
+      value: string;
+      updated_at: number;
+    }[]) {
+      if (row.key !== `replica:definition:${current.hash}`)
+        insert.run(row.key, row.value, row.updated_at);
+    }
+    rememberMainReplicaProfile(target, projected);
+    const material = JSON.parse(Buffer.from(original.bytes).toString()).steps.at(-1).material;
+    insert.run(`replica:compiled:${current.hash}`, JSON.stringify(material), 1);
+    const before = target.serialize();
+    expect(
+      (await describeMainReplicaSchemaHistory(target, anchor, projected, SCHEMA_REVISION))?.bytes
+    ).toEqual(original.bytes);
+    expect(target.serialize()).toEqual(before);
+    target
+      .prepare("UPDATE schema_meta SET value='{}' WHERE key=?")
+      .run(`replica:compiled:${current.hash}`);
+    await expect(
+      describeMainReplicaSchemaHistory(target, anchor, projected, SCHEMA_REVISION)
+    ).rejects.toThrow("REPLICA_PROFILE_MATERIAL_DAMAGED");
+  } finally {
+    target.close();
+    source.close();
+  }
+});
+
 it.runIf(process.env.TAU_DESKTOP_CANDIDATE === "1")(
   "桌面独立候选安装失败保全原文件及队列，重开接续同一基线且不发布旧事实",
   async () => {

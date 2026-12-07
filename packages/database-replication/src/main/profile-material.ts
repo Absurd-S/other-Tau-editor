@@ -170,7 +170,7 @@ export async function recoverMainReplicaProfilePath(
   const profileHistory: ReplicaSchemaStep[] = [];
   let remaining = 64 * 1024 * 1024;
   for (const step of path.steps.slice(0, -1)) {
-    const value = await readMainReplicaProfileMaterial(db, step.profile, remaining);
+    const value = await readMainReplicaProfileMaterial(db, step.profile, remaining, true);
     remaining -= value.byteLength;
     previousProfiles.push(value.profile);
     profileHistory.push({
@@ -179,7 +179,17 @@ export async function recoverMainReplicaProfilePath(
       material: value.material,
     });
   }
-  profileHistory.push({ schemaRevision: last.schemaRevision, profile: current });
+  const savedCurrent = db
+    .prepare("SELECT 1 FROM schema_meta WHERE key IN (?,?)")
+    .get(key(current.hash), `replica:compiled:${current.hash}`);
+  const currentMaterial = savedCurrent
+    ? await readMainReplicaProfileMaterial(db, current.hash, remaining, true)
+    : { profile: current, material: undefined };
+  profileHistory.push({
+    schemaRevision: last.schemaRevision,
+    profile: currentMaterial.profile,
+    material: currentMaterial.material,
+  });
   return {
     previousProfiles,
     profileHistory,
@@ -224,9 +234,8 @@ export async function assembleMainReplicaSchemaHistory(
     epoch: anchor.epoch,
     steps: path.steps.map((step, index) => {
       const value =
-        step.profile === current.hash
-          ? { profile: current }
-          : profiles.find(value => value.profile.hash === step.profile);
+        profiles.find(value => value.profile.hash === step.profile) ??
+        (step.profile === current.hash ? { profile: current } : undefined);
       if (!value) throw new Error("REPLICA_PROFILE_MATERIAL_MISSING: 旧规则见证缺失，原材料保留");
       return {
         ...value,
@@ -356,7 +365,8 @@ export interface StoredReplicaProfileMaterial {
 async function readMainReplicaProfileMaterial(
   db: Database.Database,
   hash: string,
-  maxBytes: number
+  maxBytes: number,
+  preferCompiled = false
 ) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw damaged();
   const name = key(hash);
@@ -367,7 +377,9 @@ async function readMainReplicaProfileMaterial(
         .prepare(
           "SELECT key,length(CAST(value AS BLOB)) AS bytes FROM schema_meta WHERE key IN (?,?) ORDER BY CASE key WHEN ? THEN 0 ELSE 1 END LIMIT 1"
         )
-        .get(name, compiled, name) as { key: string; bytes: number | bigint } | undefined;
+        .get(name, compiled, preferCompiled ? compiled : name) as
+        | { key: string; bytes: number | bigint }
+        | undefined;
       if (!row)
         throw new Error("REPLICA_PROFILE_MATERIAL_MISSING: 旧结构与声明见证缺失，原队列保留");
       if (BigInt(row.bytes) < 1n || BigInt(row.bytes) > BigInt(maxBytes))

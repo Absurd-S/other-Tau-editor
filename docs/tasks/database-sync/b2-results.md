@@ -3889,3 +3889,9 @@ web-lineage-browser/227f8527-00f6-490e-adbd-e40b67ccea96完成完整155表模式
 旧库升级核验已加入统一入口`full-receiver-audit/run.mjs --legacy-metadata 来源库 升级库 报告文件`：用独立Python格式解码核对既有JSON→TR载荷和紧凑地址，没有调用生产存储解码器或合并器。实际schema47→52的125条完整逻辑载荷（含全部字段时钟／事件来源）、125条身份绑定、3份旧规则见证及142张旧物理表原行的SQLite类型／字节保全通过，只有新增系统收件箱带来新的业务行。5份原就绪资源原字节一致，输入文件SHA不变；额外副本以合法旧JSON格式篡改生命周期时钟被明确拒绝。报告stage3-old-phone-legacy-metadata-audit.json、stage3-old-phone-legacy-metadata-negative-control.json和stage3-old-phone-upgrade-resource-audit.json；原时钟损坏副本保留。此项关闭该真实旧库的存储表示／旧队列保全核验，不代替其他旧缓存格式或全部历史回放。阶段6保持仅登记。
 
 PyMobileDevice3 11.70.0已取得15秒基线后段的真实设备样本，按专用应用启动PID3541对应OS coalition1943归属，排除正式Tau：原生进程physFootprint峰值65292272字节，WebContent909380840、GPU18253880、Networking8996488；对应RSS另存报告。各进程峰值之和1001923480仅是该窗口上界，不是同刻聚合或完整启动／同步峰值。首版连续采样器把每进程时间戳误作批次，只有原生样本，已明确标记覆盖不全并停用；以保留原始样本的stage3-sysmon-native-coalition-summary.json为准。持续曲线仍缺，当前内存验收不通过。
+
+## 阶段3全库冷恢复的公开规则见证复用
+
+新增真实全库混合压力直接从既有配对两库及原提供方做只读备份，保留632374条逻辑行、原身份、19份既有事件和发件索引；没有清队列或重建空库。第一份夹具审查发现闭库后取诊断的顺序错误，主动终止专属测试进程并保留材料，不计通过。修正后mobile-full-business/dd95ccd1-31ab-4c30-998a-f07833656ab8在首个冷恢复0 PUT断言失败：只产生1次schema-history上传，尚未执行新增业务。桌面冷启动约106秒，整条失败命令623.51秒；原命令、请求日志、材料与失败均保留，不将其算作混合验收。
+
+原因为加入端／规划副本的物理列序、SQL格式和本机结构名集合与来源不同；共同规则指纹相同，但重新编码当前规则时没有复用已保存的公开见证，生成第二份同义结构路径。共同路径恢复现优先校验并复用保存的compiled材料，当前步骤也保留原材料；原定义恢复入口不改，缺失或损坏见证不靠覆盖原件解决。小型事故回归先在见证字节不一致处失败，修复后连同原结构／未确认队列保全、普通开库升级及COMMIT失败保护共3项通过；故意损坏compiled材料仍以REPLICA_PROFILE_MATERIAL_DAMAGED拒绝。证据stage3-schema-witness-cold-red-2与stage3-schema-witness-focused日志；首次夹具缺分配器与负控错误码预期的失败也保留。真实全库0 PUT与新增混合仍待重跑，不算阶段3完成，阶段4—6未启动。
