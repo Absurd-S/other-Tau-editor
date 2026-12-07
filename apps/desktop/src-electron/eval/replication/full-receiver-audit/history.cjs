@@ -145,6 +145,7 @@ for (const file of names) {
       const value = readNodeDocument(doc);
       if (
         expectedInputs.has(version.document_id) &&
+        !expectedInputs.get(version.document_id).currentOnly &&
         value.content.map(text).join("") === expectedInputs.get(version.document_id).text
       )
         matchedHistoricalInputs.add(version.document_id);
@@ -185,7 +186,7 @@ for (const file of names) {
   );
   assert.equal(
     matchedHistoricalInputs.size,
-    expectedInputs.size,
+    [...expectedInputs.values()].filter(input => !input.currentOnly).length,
     "missing-expected-historical-document-input"
   );
   assert.equal(
@@ -213,7 +214,7 @@ const report = {
   readOnlyIndependentAudit: true,
   sourceOnly: false,
   scope: expectedInputs.size
-    ? "current Yjs states, archived versions and independent new document input expectations"
+    ? "current Yjs states, all archived versions and independent creation or edit input expectations"
     : "current Yjs states and all existing archived versions; no new user operations generated",
   currentDocumentsPerReplica: reports[0].current.size,
   currentTopLevelNodesPerReplica: reports[0].currentNodes,
