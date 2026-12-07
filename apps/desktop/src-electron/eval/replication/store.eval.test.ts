@@ -30,127 +30,140 @@ import { standardReplicaCodecs } from "@tau/collaboration/replication";
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
 
-it("同一原生前值的已核验增量交接不重读未变化事实，篡改、外来见证和本机旁写不能沿用核验", async () => {
-  let sentinelReads = 0;
-  let sentinelValidations = 0;
-  const json = standardReplicaCodecs["json-value@1"];
-  if (!json?.normalizeSql) throw new Error("JSON codec normalization missing");
-  const normalize = json.normalizeSql;
-  const codecs = {
-    ...standardReplicaCodecs,
-    "json-value@1": {
-      ...json,
-      normalizeSql(...args: Parameters<typeof normalize>) {
-        if (args[0][0]?.kind === "text" && args[0][0].value.includes("unchanged-sentinel"))
-          sentinelReads++;
-        return normalize(...args);
-      },
-      rowValidation: {
-        reads: [],
-        validate(row: import("@tau/db-schema/replication").ReplicaSqlRow) {
-          if (row.body?.kind !== "text") throw new Error("expected JSON text");
-          if (JSON.parse(row.body.value) === "unchanged-sentinel") sentinelValidations++;
+it.each(["Node", "WASM"] as const)(
+  "%s同一原生前值的已核验增量交接不重读未变化事实，篡改、外来见证和本机旁写不能沿用核验",
+  async engine => {
+    const runtime = engine === "WASM" ? await WasmReplicaRuntime.create() : undefined;
+    const driver = (image?: Uint8Array) =>
+      runtime
+        ? runtime.open(image)
+        : new ReplicaDriver({ nativeBinding: binding }, image ? Buffer.from(image) : ":memory:");
+    let sentinelReads = 0;
+    let sentinelValidations = 0;
+    const json = standardReplicaCodecs["json-value@1"];
+    if (!json?.normalizeSql) throw new Error("JSON codec normalization missing");
+    const normalize = json.normalizeSql;
+    const codecs = {
+      ...standardReplicaCodecs,
+      "json-value@1": {
+        ...json,
+        normalizeSql(...args: Parameters<typeof normalize>) {
+          if (args[0][0]?.kind === "text" && args[0][0].value.includes("unchanged-sentinel"))
+            sentinelReads++;
+          return normalize(...args);
+        },
+        rowValidation: {
+          reads: [],
+          validate(row: import("@tau/db-schema/replication").ReplicaSqlRow) {
+            if (row.body?.kind !== "text") throw new Error("expected JSON text");
+            if (JSON.parse(row.body.value) === "unchanged-sentinel") sentinelValidations++;
+          },
         },
       },
-    },
-  };
-  const rules = { ...policies, notes: { ...policies.notes, codecs: { body: "json-value@1" } } };
-  const source = await peer(undefined, ":memory:", "handoff", {
-    policies: rules,
-    codecs,
-    initialize(db) {
-      db.exec(
-        "INSERT INTO notes(id,title,body)VALUES(1,'untouched','\"unchanged-sentinel\"'),(2,'before','\"edited\"')"
-      );
-    },
-  });
-  owned.push(source);
-  const image = standaloneImage(source.driver.db.serialize());
-  const observer = await peer(undefined, ":memory:", "handoff", {
-    driver: new ReplicaDriver({ nativeBinding: binding }, image),
-    policies: rules,
-    codecs,
-    storeOptions: { initialization: "resume" },
-  });
-  owned.push(observer);
-  observer.write(() => undefined);
-  const captured = await peer(undefined, ":memory:", "handoff", {
-    driver: new ReplicaDriver({ nativeBinding: binding }, image),
-    policies: rules,
-    codecs,
-    storeOptions: { initialization: "resume" },
-  });
-  owned.push(captured);
-  captured.write(() => undefined);
-  expect(sentinelReads).toBeGreaterThan(0);
-  const tables = [...source.profile.tables.map(table => table.name), ...REPLICA_METADATA];
-  source.driver.startDelta(tables);
-  source.write(db => db.exec("UPDATE notes SET title='after' WHERE id=2"));
-  const bytes = source.driver.takeDelta();
-  source.driver.stopDelta();
-  const input = {
-    expected: "same-native-before-token",
-    bytes,
-    sequences: {},
-  };
-  const verification = source.verifyCommitMaterial(input);
-  if (!verification) throw new Error("verified source did not issue commit verification");
-  const original = observer.driver.db.serialize();
-  const corrupted = Buffer.from(bytes);
-  const lastByte = corrupted.at(-1);
-  if (lastByte === undefined) throw new Error("business changeset is empty");
-  corrupted[corrupted.length - 1] = lastByte ^ 1;
-  expect(observer.installVerifiedCommit({ ...input, bytes: corrupted }, verification, tables)).toBe(
-    false
-  );
-  expect(
-    observer.installVerifiedCommit(
-      { ...input, expected: "other-before-token" },
-      verification,
-      tables
-    )
-  ).toBe(false);
-  expect(observer.installVerifiedCommit(input, structuredClone(verification), tables)).toBe(false);
-  expect(observer.driver.db.serialize()).toEqual(original);
-  const foreign = await peer(undefined, ":memory:", "other-actor", { codecs, policies: rules });
-  owned.push(foreign);
-  expect(foreign.installVerifiedCommit(input, verification, tables)).toBe(false);
-  sentinelReads = 0;
-  sentinelValidations = 0;
-  expect(observer.installVerifiedCommit(input, verification, tables)).toBe(true);
-  expect(sentinelValidations).toBe(0);
-  observer.reconcile();
-  expect(sentinelReads).toBe(0);
-  expect(observer.driver.db.prepare("SELECT id,title,body FROM notes ORDER BY id").all()).toEqual([
-    { id: 1n, title: "untouched", body: '"unchanged-sentinel"' },
-    { id: 2n, title: "after", body: '"edited"' },
-  ]);
-  expect(observer.logicalRows()).toEqual(source.logicalRows());
-  expect(observer.frames()).toEqual(source.frames());
-  const capturedInput = {
-    expected: input.expected,
-    batches: [
-      source.driver.diff(
-        image,
-        source.profile.tables.map(table => table.name)
-      ),
-    ],
-    bytes: source.driver.diff(image, REPLICA_METADATA),
-    sequences: {},
-  };
-  const capturedVerification = source.verifyCommitMaterial(capturedInput);
-  sentinelReads = 0;
-  sentinelValidations = 0;
-  expect(captured.installVerifiedCommit(capturedInput, capturedVerification, tables)).toBe(true);
-  expect(sentinelValidations).toBe(0);
-  captured.reconcile();
-  expect(sentinelReads).toBe(0);
-  expect(captured.logicalRows()).toEqual(source.logicalRows());
-  expect(captured.frames()).toEqual(source.frames());
-  observer.driver.db.exec("UPDATE notes SET title='untracked' WHERE id=1");
-  expect(observer.installVerifiedCommit(input, verification, tables)).toBe(false);
-  expect(() => observer.reconcile()).toThrow("检测到未进入复制事务的写入");
-});
+    };
+    const rules = { ...policies, notes: { ...policies.notes, codecs: { body: "json-value@1" } } };
+    const source = await peer(undefined, ":memory:", "handoff", {
+      driver: driver(),
+      policies: rules,
+      codecs,
+      initialize(db) {
+        db.exec(
+          "INSERT INTO notes(id,title,body)VALUES(1,'untouched','\"unchanged-sentinel\"'),(2,'before','\"edited\"')"
+        );
+      },
+    });
+    owned.push(source);
+    const image = standaloneImage(source.driver.db.serialize());
+    const observer = await peer(undefined, ":memory:", "handoff", {
+      driver: driver(image),
+      policies: rules,
+      codecs,
+      storeOptions: { initialization: "resume" },
+    });
+    owned.push(observer);
+    observer.write(() => undefined);
+    const captured = await peer(undefined, ":memory:", "handoff", {
+      driver: driver(image),
+      policies: rules,
+      codecs,
+      storeOptions: { initialization: "resume" },
+    });
+    owned.push(captured);
+    captured.write(() => undefined);
+    expect(sentinelReads).toBeGreaterThan(0);
+    const tables = [...source.profile.tables.map(table => table.name), ...REPLICA_METADATA];
+    source.driver.startDelta(tables);
+    source.write(db => db.exec("UPDATE notes SET title='after' WHERE id=2"));
+    const bytes = source.driver.takeDelta();
+    source.driver.stopDelta();
+    const input = {
+      expected: "same-native-before-token",
+      bytes,
+      sequences: {},
+    };
+    const verification = source.verifyCommitMaterial(input);
+    if (!verification) throw new Error("verified source did not issue commit verification");
+    const original = observer.driver.db.serialize();
+    const corrupted = Buffer.from(bytes);
+    const lastByte = corrupted.at(-1);
+    if (lastByte === undefined) throw new Error("business changeset is empty");
+    corrupted[corrupted.length - 1] = lastByte ^ 1;
+    expect(
+      observer.installVerifiedCommit({ ...input, bytes: corrupted }, verification, tables)
+    ).toBe(false);
+    expect(
+      observer.installVerifiedCommit(
+        { ...input, expected: "other-before-token" },
+        verification,
+        tables
+      )
+    ).toBe(false);
+    expect(observer.installVerifiedCommit(input, structuredClone(verification), tables)).toBe(
+      false
+    );
+    expect(observer.driver.db.serialize()).toEqual(original);
+    const foreign = await peer(undefined, ":memory:", "other-actor", { codecs, policies: rules });
+    owned.push(foreign);
+    expect(foreign.installVerifiedCommit(input, verification, tables)).toBe(false);
+    sentinelReads = 0;
+    sentinelValidations = 0;
+    expect(observer.installVerifiedCommit(input, verification, tables)).toBe(true);
+    expect(sentinelValidations).toBe(0);
+    observer.reconcile();
+    expect(sentinelReads).toBe(0);
+    expect(observer.driver.db.prepare("SELECT id,title,body FROM notes ORDER BY id").all()).toEqual(
+      [
+        { id: 1n, title: "untouched", body: '"unchanged-sentinel"' },
+        { id: 2n, title: "after", body: '"edited"' },
+      ]
+    );
+    expect(observer.logicalRows()).toEqual(source.logicalRows());
+    expect(observer.frames()).toEqual(source.frames());
+    const capturedInput = {
+      expected: input.expected,
+      batches: [
+        source.driver.diff(
+          image,
+          source.profile.tables.map(table => table.name)
+        ),
+      ],
+      bytes: source.driver.diff(image, REPLICA_METADATA),
+      sequences: {},
+    };
+    const capturedVerification = source.verifyCommitMaterial(capturedInput);
+    sentinelReads = 0;
+    sentinelValidations = 0;
+    expect(captured.installVerifiedCommit(capturedInput, capturedVerification, tables)).toBe(true);
+    expect(sentinelValidations).toBe(0);
+    captured.reconcile();
+    expect(sentinelReads).toBe(0);
+    expect(captured.logicalRows()).toEqual(source.logicalRows());
+    expect(captured.frames()).toEqual(source.frames());
+    observer.driver.db.exec("UPDATE notes SET title='untracked' WHERE id=1");
+    expect(observer.installVerifiedCommit(input, verification, tables)).toBe(false);
+    expect(() => observer.reconcile()).toThrow("检测到未进入复制事务的写入");
+  }
+);
 
 it("已核验交接仍逐项拒绝接收侧额外写入并完整回滚，恢复后可沿原输入重试", async () => {
   let inject = false;

@@ -64,7 +64,12 @@ export function nativeResourcePort(
     }
   );
   let current:
-      | { action: unknown; resolve: (value: unknown) => void; reject: (error: Error) => void }
+      | {
+          action: unknown;
+          startedAt: number;
+          resolve: (value: unknown) => void;
+          reject: (error: Error) => void;
+        }
       | undefined,
     closed = false;
   let fragments: Buffer[] = [],
@@ -98,8 +103,13 @@ export function nativeResourcePort(
       if (!waiting) throw new Error("unexpected native resource reply");
       appendFileSync(
         log,
-        JSON.stringify({ action: waiting.action, replyBytes: line.length, error: value.error }) +
-          "\n"
+        JSON.stringify({
+          action: waiting.action,
+          at: Date.now(),
+          durationMs: Date.now() - waiting.startedAt,
+          replyBytes: line.length,
+          error: value.error,
+        }) + "\n"
       );
       if (value.error) waiting.reject(new Error(value.error));
       else waiting.resolve(value.ok);
@@ -136,6 +146,7 @@ export function nativeResourcePort(
             const purpose = (input as { payload?: { purpose?: unknown } }).payload?.purpose;
             const streamCommand = (input as { payload?: { command?: unknown } }).payload?.command;
             current = {
+              startedAt: Date.now(),
               action: [
                 (input as { action?: unknown }).action,
                 (input as { request?: { request?: { action?: unknown }; action?: unknown } })

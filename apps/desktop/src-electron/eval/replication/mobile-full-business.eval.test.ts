@@ -6,6 +6,7 @@ import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import {
   constants,
+  appendFileSync,
   copyFileSync,
   createReadStream,
   mkdirSync,
@@ -204,6 +205,11 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
         JSON.stringify({ phase, elapsedMs: performance.now() - started })
       );
     const started = performance.now();
+    const activity = (phase: string, detail: Record<string, unknown> = {}) =>
+      appendFileSync(
+        join(directory, "activity.jsonl"),
+        JSON.stringify({ phase, elapsedMs: performance.now() - started, ...detail }) + "\n"
+      );
     const openNative = () =>
       nativeResourcePort(directory, join(directory, "native.log"), {
         test: "database::capture::tests::native_capture_ports",
@@ -360,6 +366,19 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
       const page = await browser.newPage(),
         errors: string[] = [];
       page.on("pageerror", error => errors.push(error.message));
+      page.on("console", message => {
+        if (/^\[replica:[a-z-]+\] /.test(message.text()))
+          appendFileSync(join(directory, "mobile-diagnostics.log"), message.text() + "\n");
+      });
+      page.on("crash", () => activity("browser-page-crashed"));
+      page.on("close", () => activity("browser-page-closed"));
+      page.on("framenavigated", frame => {
+        if (frame === page.mainFrame()) {
+          const url = new URL(frame.url());
+          activity("browser-navigation", { path: url.pathname });
+        }
+      });
+      browser.on("disconnected", () => activity("browser-disconnected"));
       const fixture: BusinessBrowserFixture = {
         scope: { database: "library", configuration },
         options: { policies, maxBatches: 31, profileAnchor: nativeBinding.anchor },
@@ -374,9 +393,13 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
       progress("opening-mobile");
       await openMobile();
       const flush = async () => {
+        activity("flush-mobile-first-start");
         await page.evaluate(() => window.mobileBusiness.flush());
+        activity("flush-desktop-start");
         await sync?.flush();
+        activity("flush-mobile-last-start");
         await page.evaluate(() => window.mobileBusiness.flush());
+        activity("flush-complete");
       };
       await flush();
       expect(requests.filter(item => item.method === "PUT")).toEqual([]);
