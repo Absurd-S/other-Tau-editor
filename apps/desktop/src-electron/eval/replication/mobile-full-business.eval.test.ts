@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { build, createServer } from "vite";
+import { build, preview } from "vite";
 import { chromium } from "@playwright/test";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
@@ -440,7 +440,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
     let port = openNative();
     let desktop: ReplicaStore | undefined, sync: AutomaticReplicaSync | undefined;
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
-    let server: Awaited<ReturnType<typeof createServer>> | undefined;
+    let server: Awaited<ReturnType<typeof preview>> | undefined;
     const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") });
     const originalObjects = new Set((relay.objects() as { name: string }[]).map(row => row.name));
     const requests: { method: string; path: string; status: number }[] = [];
@@ -501,14 +501,15 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
           rolldownOptions: { input: resolve("../mobile/validation/replication/business.html") },
         },
       });
-      server = await createServer({
+      server = await preview({
         configFile: false,
-        root: site,
+        root: resolve("../mobile"),
         logLevel: "error",
+        build: { outDir: site },
         plugins: [
           {
             name: "full-business-native-and-byte-transport",
-            configureServer(current) {
+            configurePreviewServer(current) {
               current.middlewares.use((request, response, next) => {
                 if (
                   request.url !== "/replica-native" &&
@@ -565,9 +566,8 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
             },
           },
         ],
-        server: { hmr: false, host: "127.0.0.1", port: 0 },
+        preview: { host: "127.0.0.1", port: 0 },
       });
-      await server.listen();
       const address = server.httpServer?.address();
       if (!address || typeof address === "string") throw new Error("full business server absent");
       const url = `http://127.0.0.1:${address.port}`;
@@ -591,6 +591,15 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
       });
       const page = await browser.newPage(),
         errors: string[] = [];
+      const navigation = await page.context().newCDPSession(page);
+      await navigation.send("Page.enable");
+      navigation.on("Page.frameScheduledNavigation", event => {
+        if (event.frameId && event.url)
+          activity("browser-scheduled-navigation", {
+            reason: event.reason,
+            path: new URL(event.url).pathname,
+          });
+      });
       page.on("pageerror", error => errors.push(error.message));
       page.on("console", message => {
         if (/^\[replica:[a-z-]+\] /.test(message.text()))
@@ -612,7 +621,10 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
         transport: { schemaRevision: SCHEMA_REVISION, dataScope: nativeBinding.dataScope },
       };
       const openMobile = async () => {
-        await page.goto(`${url}/validation/replication/business.html`);
+        const response = await page.goto(`${url}/validation/replication/business.html`);
+        expect(await response?.text()).toBe(
+          readFileSync(join(site, "validation/replication/business.html"), "utf8")
+        );
         await page.waitForFunction(() => Boolean(window.mobileBusiness));
         await page.evaluate(value => window.mobileBusiness.open(value), fixture);
       };

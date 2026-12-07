@@ -26,7 +26,7 @@ import { encodeStoredRow, decodeStoredRow } from "@tau/database-replication/row-
 import { encodeStoredKey, decodeStoredKey } from "@tau/database-replication/stored-values";
 import type { LogicalRow } from "@tau/db-schema/replication";
 import { referenceKey } from "@tau/db-schema/replication";
-import { replicaRowsPageSql } from "@tau/database-replication/rows";
+import { ReplicaRows, replicaRowsPageSql } from "@tau/database-replication/rows";
 import diaryWordCountSql from "@tau/db-schema/src/diary/word-count.sql?raw";
 import {
   REPLICA_STREAM_CHUNK_BYTES,
@@ -546,6 +546,71 @@ it("WASM命名参数执行实际日记字数投影时仅重算目标，空范围
   }
 });
 
+it("WASM重复和重入读取保持独立游标，提前结束后不残留参数或读锁", async () => {
+  const runtime = await WasmReplicaRuntime.create(),
+    driver = runtime.open(),
+    db = driver.db;
+  try {
+    db.exec(
+      "CREATE TABLE facts(id INTEGER PRIMARY KEY,label TEXT);INSERT INTO facts VALUES(1,'甲'),(2,'乙')"
+    );
+    const select = db.prepare("SELECT id,label FROM facts WHERE id>=? ORDER BY id"),
+      outer = select.iterate(1n);
+    try {
+      expect(outer.next().value).toEqual({ id: 1n, label: "甲" });
+      expect(select.get(2n)).toEqual({ id: 2n, label: "乙" });
+      expect(outer.next().value).toEqual({ id: 2n, label: "乙" });
+    } finally {
+      outer.return?.();
+    }
+    const values = db.prepare("SELECT ?,?").raw();
+    expect(values.get("旧参数", 7n)).toEqual(["旧参数", 7n]);
+    expect(values.get("新参数")).toEqual(["新参数", null]);
+    expect(() => values.get({ invalid: true })).toThrow("命名参数缺失");
+    expect(values.get(null, Buffer.from([0, 255]))).toEqual([null, Buffer.from([0, 255])]);
+    db.exec(
+      "DROP TABLE facts;CREATE TABLE facts(id INTEGER PRIMARY KEY,label TEXT,extra BLOB);INSERT INTO facts VALUES(3,'新结构',x'00ff')"
+    );
+    expect(select.get(3n)).toEqual({ id: 3n, label: "新结构" });
+    const all = db.prepare("SELECT * FROM facts");
+    expect(all.get()).toEqual({ id: 3n, label: "新结构", extra: Buffer.from([0, 255]) });
+    db.exec("ALTER TABLE facts ADD COLUMN added TEXT DEFAULT '新增'");
+    expect(all.get()).toEqual({
+      id: 3n,
+      label: "新结构",
+      extra: Buffer.from([0, 255]),
+      added: "新增",
+    });
+  } finally {
+    driver.close();
+  }
+});
+
+it("WASM语句失败与延迟约束COMMIT回滚后保持原行，并允许同一写入安全重试", async () => {
+  const runtime = await WasmReplicaRuntime.create(),
+    driver = runtime.open(),
+    db = driver.db;
+  try {
+    db.exec(
+      "CREATE TABLE parents(id INTEGER PRIMARY KEY);CREATE TABLE facts(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED);INSERT INTO parents VALUES(1)"
+    );
+    const insert = db.prepare("INSERT INTO facts VALUES(?,?)");
+    insert.run(1n, 1n);
+    expect(() => insert.run(1n, 1n)).toThrow();
+    expect(() => db.transaction(() => insert.run(2n, 2n))()).toThrow();
+    expect(db.prepare("SELECT * FROM facts ORDER BY id").all()).toEqual([{ id: 1n, parent: 1n }]);
+    db.exec("INSERT INTO parents VALUES(2)");
+    db.transaction(() => insert.run(2n, 2n))();
+    expect(db.prepare("SELECT * FROM facts ORDER BY id").all()).toEqual([
+      { id: 1n, parent: 1n },
+      { id: 2n, parent: 2n },
+    ]);
+    expect(db.pragma("foreign_key_check")).toEqual([]);
+  } finally {
+    driver.close();
+  }
+});
+
 it("真实WASM的事务、类型、原始捕获和原生端口往返保留同一SQL观察", async () => {
   const runtime = await WasmReplicaRuntime.create(),
     wasm = runtime.open(),
@@ -708,6 +773,16 @@ it("WASM与Node共用复制引擎交换并发字段、乱序引用与删除并�
     expect(
       left.driver.db.prepare("SELECT count(*) FROM facts WHERE label='created'").pluck().get()
     ).toBe(0n);
+    for (const store of [left, right]) {
+      const scanned = [...new ReplicaRows(store.driver.db, store.profile).scanCurrentPages(2)]
+        .flat()
+        .sort((a, b) => referenceKey(a.ref).localeCompare(referenceKey(b.ref)));
+      expect(scanned).toEqual(
+        [...store.logicalRows()].sort((a, b) =>
+          referenceKey(a.ref).localeCompare(referenceKey(b.ref))
+        )
+      );
+    }
     const image = left.driver.db.serialize();
     const reopened = await ReplicaStore.open(runtime.open(image), {
       source: "wasm",

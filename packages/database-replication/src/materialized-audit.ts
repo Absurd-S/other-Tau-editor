@@ -73,7 +73,7 @@ export function assertStoredReplicaFacts(
     new Error(`检测到未进入复制事务的写入，保留本机数据并暂停覆盖: ${table}`);
   try {
     proof.db.exec(
-      "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-8192;CREATE TABLE expected(table_name TEXT NOT NULL,local_key BLOB NOT NULL,PRIMARY KEY(table_name,local_key)) WITHOUT ROWID"
+      "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-24576;CREATE TABLE expected(table_name TEXT NOT NULL,local_key BLOB NOT NULL,PRIMARY KEY(table_name,local_key)) WITHOUT ROWID"
     );
     const tables = new Map(profile.tables.map(table => [table.name, table]));
     const insert = proof.db.prepare("INSERT INTO expected VALUES(?,?) ON CONFLICT DO NOTHING");
@@ -81,7 +81,7 @@ export function assertStoredReplicaFacts(
       reads = new Map<string, Database.Statement>();
     const local = new LocalRows(driver.db, profile, codecs);
     proof.db.transaction(() => {
-      for (const page of rows.currentPages(64)) {
+      for (const page of rows.scanCurrentPages(64)) {
         const physical = new PhysicalRows(profile, page, [], driver.db, codecs, {
           existingOnly: true,
           row: ref => rows.current(ref),
@@ -103,8 +103,7 @@ export function assertStoredReplicaFacts(
             | undefined;
           if (!actual || local.isLocal(table, actual)) throw mismatch(table.name);
           const expected = physical.values(row).map(sqlValue),
-            actualValues = table.columns.map(column => sqlValue(actual[column.name] ?? null)),
-            normalized = normalizedMaterializedValues(table, codecs, expected);
+            actualValues = table.columns.map(column => sqlValue(actual[column.name] ?? null));
           const identical = expected.every((value, index) => {
             const other = actualValues[index];
             return (
@@ -114,7 +113,8 @@ export function assertStoredReplicaFacts(
           });
           if (
             !identical &&
-            normalized !== normalizedMaterializedValues(table, codecs, actualValues)
+            normalizedMaterializedValues(table, codecs, expected) !==
+              normalizedMaterializedValues(table, codecs, actualValues)
           )
             throw mismatch(table.name);
           const key = table.primaryKey.map(column => sqlValue(actual[column] ?? null));

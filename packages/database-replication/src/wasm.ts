@@ -172,6 +172,7 @@ class WasmDatabase {
   private session = 0;
   private delta = 0;
   private streaming = false;
+  private readonly idleStatements = new Map<string, PreparedStatement>();
   constructor(
     private readonly runtime: WasmReplicaRuntime,
     image?: Uint8Array,
@@ -258,6 +259,34 @@ class WasmDatabase {
   prepare(sql: string): Database.Statement {
     this.assertAvailable();
     return new WasmStatement(this, sql, this.safe) as Database.Statement;
+  }
+  acquireStatement(sql: string): PreparedStatement {
+    this.assertAvailable();
+    const statement = this.idleStatements.get(sql);
+    this.idleStatements.delete(sql);
+    return statement ?? this.handle.prepare(sql);
+  }
+  releaseStatement(sql: string, statement: PreparedStatement): void {
+    if (!statement.pointer) return;
+    try {
+      statement.reset(true);
+    } catch (error) {
+      statement.finalize();
+      throw error;
+    }
+    // 只复用空闲短语句；重入查询持有自己的游标，动态SQL不能使缓存无界增长。
+    if (sql.length > 16384 || this.idleStatements.has(sql)) {
+      statement.finalize();
+      return;
+    }
+    this.idleStatements.set(sql, statement);
+    if (this.idleStatements.size > 128) {
+      const oldest = this.idleStatements.keys().next().value;
+      if (oldest !== undefined) {
+        this.idleStatements.get(oldest)?.finalize();
+        this.idleStatements.delete(oldest);
+      }
+    }
   }
   pragma(sql: string, options?: { simple?: boolean }): unknown {
     // 官方构建省略UTF-16，encoding pragma无行；输入映像已明确核验为UTF-8。
@@ -755,6 +784,8 @@ class WasmDatabase {
     if (!this.open) return this;
     this.command("stop");
     this.command("stopDelta");
+    for (const statement of this.idleStatements.values()) statement.finalize();
+    this.idleStatements.clear();
     this.handle.close();
     if (!this.memory) this.runtime.releaseFile(this.name);
     return this;
@@ -869,7 +900,7 @@ class WasmStatement {
     return this;
   }
   private prepared(args: unknown[]): PreparedStatement {
-    const statement = this.database.handle.prepare(this.sql);
+    const statement = this.database.acquireStatement(this.sql);
     try {
       const values = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
       const bind = (index: number, value: unknown) => {
@@ -917,8 +948,11 @@ class WasmStatement {
             ? values
             : Object.fromEntries(names.map((name, index) => [name, values[index]]));
       }
-    } finally {
+    } catch (error) {
       statement.finalize();
+      throw error;
+    } finally {
+      this.database.releaseStatement(this.sql, statement);
     }
   }
   all(...args: unknown[]): unknown[] {
@@ -944,8 +978,11 @@ class WasmStatement {
           ? this.database.lastInsert()
           : Number(this.database.lastInsert()),
       };
-    } finally {
+    } catch (error) {
       statement.finalize();
+      throw error;
+    } finally {
+      this.database.releaseStatement(this.sql, statement);
     }
   }
 }

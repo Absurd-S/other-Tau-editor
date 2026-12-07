@@ -135,6 +135,28 @@ export class ReplicaRows {
   *currentPages(size = 500): Generator<LogicalRow[]> {
     yield* this.pages("COALESCE(materialized,baseline)", size);
   }
+  /** 全范围只读核验不依赖引用排序，连续读取避免每页重新查询逻辑索引。 */
+  *scanCurrentPages(size = 500): Generator<LogicalRow[]> {
+    if (!Number.isSafeInteger(size) || size < 1 || size > 1000) throw new Error("复制分页大小无效");
+    const projection = "COALESCE(materialized,baseline)",
+      records = this.statement(
+        `SELECT ${rowColumns},${projection} AS payload,${storedPayloadSizeSql(projection)} AS bytes FROM replica_rows WHERE ${projection} IS NOT NULL`
+      ).iterate() as Iterable<StoredReplicaRow & { bytes: bigint }>;
+    let page: LogicalRow[] = [],
+      bytes = 0;
+    for (const record of records) {
+      const length = Number(record.bytes);
+      if (!Number.isSafeInteger(length) || length < 1) throw new Error("复制行长度无效");
+      if (page.length && (page.length === size || bytes + length + 1 > 4 * 1024 * 1024 - 1)) {
+        yield page;
+        page = [];
+        bytes = 0;
+      }
+      page.push(this.decode(record));
+      bytes += length + 1;
+    }
+    if (page.length) yield page;
+  }
   *modifiedRows(): Generator<LogicalRow> {
     for (const page of this.pages("materialized", 64)) yield* page;
   }

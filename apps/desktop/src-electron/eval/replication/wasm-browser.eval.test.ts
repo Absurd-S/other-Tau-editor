@@ -1,7 +1,14 @@
 // @vitest-environment node
 import { expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { createReadStream, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  createReadStream,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { createServer, build } from "vite";
@@ -76,6 +83,17 @@ it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
       ),
     }));
     const foreignKeys = source.pragma("foreign_key_check");
+    const coldExpected =
+      process.env.TAU_WASM_FILE_COLD_REPLAY === "1"
+        ? {
+            retainedEvents: Number(
+              source.prepare("SELECT count(*) FROM replica_events").pluck().get()
+            ),
+            retainedOutbox: Number(
+              source.prepare("SELECT count(*) FROM replica_outbox").pluck().get()
+            ),
+          }
+        : undefined;
     source.close();
     const site = join(directory, "site");
     await build({
@@ -110,7 +128,7 @@ it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
           },
         },
       ],
-      server: { host: "127.0.0.1", port: 0 },
+      server: { host: "127.0.0.1", port: 0, watch: null, hmr: false },
     });
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     try {
@@ -122,12 +140,21 @@ it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
         channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
       });
       const page = await browser.newPage();
+      page.on("console", message => {
+        const prefix = "[replica-file-planning:phase] ";
+        if (message.text().startsWith(prefix))
+          appendFileSync(
+            join(directory, "phases.jsonl"),
+            message.text().slice(prefix.length) + "\n"
+          );
+      });
       await page.goto(`http://127.0.0.1:${address.port}/validation/replication/index.html`);
       await page.waitForFunction(() => typeof window.runReplicaFilePlanning === "function");
       const result = (await page.evaluate(input => window.runReplicaFilePlanning(input), {
         bytes,
         sha256,
         tables,
+        coldReplay: process.env.TAU_WASM_FILE_COLD_REPLAY === "1",
       })) as {
         counts: typeof counts;
         integrity: string;
@@ -136,12 +163,14 @@ it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
         filesAfterClose: number;
         wasmHeapAllocatedBytes: number;
         elapsedMs: number;
+        coldReplay?: { elapsedMs: number; retainedEvents: number; retainedOutbox: number };
       };
       expect(result.counts).toEqual(counts);
       expect(result.integrity).toBe("ok");
       expect(result.foreignKeys).toEqual(foreignKeys);
       expect(result.corruptRejected).toBe(true);
       expect(result.filesAfterClose).toBe(0);
+      if (coldExpected) expect(result.coldReplay).toMatchObject(coldExpected);
       expect(await digest()).toBe(sha256);
       writeFileSync(
         join(directory, "summary.json"),
