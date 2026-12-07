@@ -72,6 +72,55 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn published_old_layout_reaches_explicit_upgrade_without_changing_queues_or_identity_guards() {
+    let fixture = Fixture::new();
+    publish(&fixture.0, &fixture.1).unwrap();
+    let path = fixture.destination().join("data.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP INDEX idx_pdf_annotation_key;ALTER TABLE pdf_annotations DROP COLUMN annotation_key;UPDATE schema_meta SET value='45' WHERE key='main_schema_version'",
+    )
+    .unwrap();
+    assert!(super::super::replica_upgrade::required(&db).unwrap());
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    // 已发布旧库必须能进入原队列的显式升级，而非被候选的初始化保护提前拦住。
+    let error = match schema::ensure_main_file(&fixture.0, "paired.db") {
+        Ok(_) => panic!("old replicated layout must require explicit upgrade"),
+        Err(error) => error,
+    };
+    assert!(error.starts_with("REPLICA_UPGRADE_REQUIRED:"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let db = Connection::open(&path).unwrap();
+    validate_existing(&fixture.0, "paired.db", &db).unwrap();
+    assert_eq!(
+        db.query_row("SELECT hex(payload) FROM replica_events WHERE id='unconfirmed' AND EXISTS(SELECT 1 FROM replica_outbox WHERE event_id='unconfirmed')", [], |row| row.get::<_, String>(0)).unwrap(),
+        "00FFCAFEBABE"
+    );
+    db.execute(
+        "UPDATE schema_meta SET value='another-generation' WHERE key='local_generation'",
+        [],
+    )
+    .unwrap();
+    assert!(validate_existing(&fixture.0, "paired.db", &db)
+        .unwrap_err()
+        .starts_with("DATABASE_REPLACED:"));
+    db.execute(
+        "UPDATE schema_meta SET value=?1 WHERE key='local_generation'",
+        [&fixture.1.candidate.id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE library_identity SET source_id='another-source' WHERE id=1",
+        [],
+    )
+    .unwrap();
+    assert!(validate_existing(&fixture.0, "paired.db", &db)
+        .unwrap_err()
+        .starts_with("DATABASE_REPLACED:"));
+}
+
+#[test]
 fn ordinary_ai_catalog_uses_published_main_and_preserves_shadow_file_and_old_queue() {
     use crate::ai::store::{CreateSession, Store};
     for managed in [false, true] {

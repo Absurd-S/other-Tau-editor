@@ -205,6 +205,10 @@ pub(super) fn verify_initialized(db: &Connection, id: &str) -> Result<(), String
             "REPLICA_CANDIDATE_MIGRATION_REQUIRED: 原候选须显式升级，不能重新初始化".into(),
         );
     }
+    verify_generation(db, id)
+}
+
+pub(super) fn verify_generation(db: &Connection, id: &str) -> Result<(), String> {
     let generation: Option<String> = db
         .query_row(
             "SELECT value FROM schema_meta WHERE key='local_generation'",

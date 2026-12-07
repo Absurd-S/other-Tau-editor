@@ -185,7 +185,7 @@ pub(super) fn assert_candidate_unpublished(
 
 pub(crate) fn validate_existing(root: &Path, name: &str, db: &Connection) -> Result<(), String> {
     if let Some(publication) = reservation(root, name)? {
-        replica_library::verify_initialized(db, &publication.request.id)?;
+        replica_library::verify_generation(db, &publication.request.id)?;
         let source: String = db
             .query_row(
                 "SELECT source_id FROM library_identity WHERE id=1",
