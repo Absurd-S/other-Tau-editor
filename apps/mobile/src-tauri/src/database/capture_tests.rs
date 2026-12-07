@@ -335,40 +335,137 @@ fn native_capture_ports() {
                     &request,
                 )
             }
+            "aiLease" => {
+                use crate::ai::lifecycle;
+                let lease = input["leaseId"].as_str().unwrap_or("");
+                match input["method"].as_str() {
+                    Some("acquire") => serde_json::to_value(lifecycle::acquire("library.db")?)
+                        .map_err(|e| e.to_string()),
+                    Some("assert") => lifecycle::with_lease(lease, |value| {
+                        serde_json::to_value(value).map_err(|e| e.to_string())
+                    }),
+                    Some("release") => {
+                        lifecycle::release(lease)?;
+                        Ok(json!(null))
+                    }
+                    _ => Err("fixture AI lease method missing".into()),
+                }
+            }
             "aiSession" => {
                 let store = crate::ai::store::Store {
                     root: path.parent().ok_or("fixture root missing")?.into(),
                     database: "library.db".into(),
                 };
-                store.recover()?;
-                let info = match input["method"].as_str() {
-                    Some("create") => store.create(
-                        serde_json::from_value(input["input"].clone())
-                            .map_err(|e| e.to_string())?,
-                    )?,
-                    Some("commit") => store.commit(
-                        serde_json::from_value(input["input"].clone())
-                            .map_err(|e| e.to_string())?,
-                    )?,
-                    Some("info") => store.info(input["id"].as_str().ok_or("session missing")?)?,
-                    Some("remove") => {
-                        store.remove(
+                let method = input["method"]
+                    .as_str()
+                    .ok_or("fixture AI method missing")?;
+                let apply = || {
+                    store.recover()?;
+                    let info = match method {
+                        "create" => store.create(
+                            serde_json::from_value(input["input"].clone())
+                                .map_err(|e| e.to_string())?,
+                        )?,
+                        "commit" => store.commit(
+                            serde_json::from_value(input["input"].clone())
+                                .map_err(|e| e.to_string())?,
+                        )?,
+                        "info" => store.info(input["id"].as_str().ok_or("session missing")?)?,
+                        "read" => {
+                            return serde_json::to_value(store.read(
+                                input["id"].as_str().ok_or("session missing")?,
+                                input["offset"].as_u64().unwrap_or(0),
+                            )?)
+                            .map_err(|e| e.to_string())
+                        }
+                        "patch" => store.patch(
                             input["id"].as_str().ok_or("session missing")?,
                             input["revision"].as_str().ok_or("revision missing")?,
-                        )?;
-                        return Ok(json!(true));
-                    }
-                    _ => return Err("fixture AI method missing".into()),
+                            input["patch"].clone(),
+                        )?,
+                        "list" => {
+                            return store.list(
+                                input["scope"].as_str(),
+                                input["domainRef"].as_str(),
+                                input["filterDomain"].as_bool().unwrap_or(false),
+                                input["includeArchived"].as_bool().unwrap_or(false),
+                                input["offset"].as_u64().unwrap_or(0),
+                                input["limit"].as_u64().unwrap_or(30),
+                            )
+                        }
+                        "remove" => {
+                            store.remove(
+                                input["id"].as_str().ok_or("session missing")?,
+                                input["revision"].as_str().ok_or("revision missing")?,
+                            )?;
+                            return Ok(json!(true));
+                        }
+                        _ => return Err("fixture AI method missing".into()),
+                    };
+                    serde_json::to_value(info).map_err(|e| e.to_string())
                 };
-                serde_json::to_value(info).map_err(|e| e.to_string())
+                if let Some(lease) = input["leaseId"].as_str() {
+                    if matches!(method, "read" | "info" | "list") {
+                        crate::ai::lifecycle::with_lease(lease, |_| apply())
+                    } else {
+                        let id = input["id"]
+                            .as_str()
+                            .or(input["input"]["id"].as_str())
+                            .or(input["input"]["sessionId"].as_str())
+                            .ok_or("session missing")?;
+                        crate::ai::lifecycle::with_session(lease, id, method == "commit", |_| {
+                            apply()
+                        })
+                    }
+                } else {
+                    apply()
+                }
+            }
+            "aiStage" => {
+                let root = path.parent().ok_or("fixture root missing")?;
+                let lease = input["leaseId"].as_str().ok_or("lease missing")?;
+                let id = input["id"].as_str().unwrap_or("");
+                match input["method"].as_str() {
+                    Some("open") => Ok(json!(crate::ai::stage_open(root, lease)?)),
+                    Some("write") => {
+                        crate::ai::stage_write(
+                            lease,
+                            id,
+                            input["offset"].as_u64().ok_or("offset missing")? as usize,
+                            input["data"].as_str().ok_or("data missing")?,
+                        )?;
+                        Ok(json!(null))
+                    }
+                    Some("finish") => crate::ai::with_staged_upload(lease, id, |file| {
+                        if input["discard"] == true {
+                            return Ok(json!(null));
+                        }
+                        let request: crate::ai::store::CommitSession = serde_json::from_reader(
+                            std::fs::File::open(file).map_err(|e| e.to_string())?,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let session = request.session_id.clone();
+                        crate::ai::lifecycle::with_session(lease, &session, true, |_| {
+                            let store = crate::ai::store::Store {
+                                root: root.into(),
+                                database: "library.db".into(),
+                            };
+                            store.recover()?;
+                            serde_json::to_value(store.commit(request)?).map_err(|e| e.to_string())
+                        })
+                    }),
+                    _ => Err("fixture AI stage method missing".into()),
+                }
             }
             "aiRun" => {
                 crate::ai::set_run_active(
                     path.parent().ok_or("fixture root missing")?,
                     input["leaseId"].as_str().ok_or("lease missing")?,
-                    "receive-validation",
+                    input["runId"].as_str().unwrap_or("receive-validation"),
                     input["active"].as_bool().ok_or("run state missing")?,
-                    Some("live-pdf"),
+                    input["sessionId"]
+                        .as_str()
+                        .or_else(|| input["runId"].is_null().then_some("live-pdf")),
                 )?;
                 Ok(json!(true))
             }

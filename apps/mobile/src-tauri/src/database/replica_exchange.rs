@@ -58,6 +58,8 @@ unsafe extern "C" fn query_authorizer(
                 | "instr"
                 | "replace"
                 | "json_extract"
+                | "json_array"
+                | "json_object"
         ),
         _ => false,
     };

@@ -21,14 +21,15 @@ const legacyMetadata = process.argv[2] === "--legacy-metadata";
 const fullBusiness = process.argv[2] === "--full-business";
 const phoneCapacity = process.argv[2] === "--phone-capacity";
 const pluginSdk = process.argv[2] === "--plugin-sdk";
+const chatSession = process.argv[2] === "--chat-session";
 const partial = physicalOnly || negativeControls || historyOnly || legacyMetadata;
 const args = process.argv
-  .slice(partial || nativeMode || fullBusiness || phoneCapacity || pluginSdk ? 3 : 2)
+  .slice(partial || nativeMode || fullBusiness || phoneCapacity || pluginSdk || chatSession ? 3 : 2)
   .map(file => resolve(file));
 assert.equal(
   args.length,
   partial ? 3 : 1,
-  "Expected receiver root; --physical/--history/--negative-controls/--legacy-metadata source target output; --native-history/--native-resources/--typed-plugin/--full-business/--phone-capacity/--plugin-sdk output"
+  "Expected receiver root; --physical/--history/--negative-controls/--legacy-metadata source target output; --native-history/--native-resources/--typed-plugin/--full-business/--phone-capacity/--plugin-sdk/--chat-session output"
 );
 const output = join(
   physicalOnly || legacyMetadata ? dirname(args[2]) : partial ? args[2] : args[0],
@@ -48,12 +49,13 @@ await build({
 const { auditDeclarations, compileReplicationProfile, decodeReplicaProfileMaterial } =
   createRequire(import.meta.url)(support);
 const materials = { ...auditDeclarations, profiles: {} };
-const source =
-  fullBusiness || typedPlugin
+const source = chatSession
+  ? JSON.parse(readFileSync(join(args[0], "summary.json"), "utf8")).native
+  : fullBusiness || typedPlugin
     ? join(args[0], "final-native.db")
     : physicalOnly || negativeControls
       ? args[0]
-      : !partial && !nativeMode
+      : !partial && !nativeMode && !chatSession
         ? JSON.parse(readFileSync(join(args[0], "summary.json"), "utf8")).source
         : undefined;
 if (source) {
@@ -103,23 +105,25 @@ if (source) {
 }
 const declarations = join(output, "declarations.json");
 writeFileSync(declarations, JSON.stringify(materials, null, 2) + "\n");
-const command = fullBusiness
-  ? [join(directory, "full-business.cjs"), args[0], declarations, support]
-  : phoneCapacity
-    ? [join(directory, "phone-capacity.py"), args[0], declarations, support]
-    : pluginSdk
-      ? [join(directory, "plugin-sdk.py"), args[0], declarations, support]
-      : nativeMode
-        ? [join(directory, "native-input.cjs"), process.argv[2], ...args, support]
-        : legacyMetadata
-          ? [join(directory, "legacy_metadata.py"), ...args]
-          : historyOnly
-            ? [join(directory, "history.cjs"), ...args, support]
-            : physicalOnly
-              ? [join(directory, "physical.py"), ...args, declarations]
-              : negativeControls
-                ? [join(directory, "negative_controls.py"), ...args, declarations]
-                : [join(directory, "audit.py"), args[0], declarations, support];
+const command = chatSession
+  ? [join(directory, "chat-session.py"), args[0], declarations]
+  : fullBusiness
+    ? [join(directory, "full-business.cjs"), args[0], declarations, support]
+    : phoneCapacity
+      ? [join(directory, "phone-capacity.py"), args[0], declarations, support]
+      : pluginSdk
+        ? [join(directory, "plugin-sdk.py"), args[0], declarations, support]
+        : nativeMode
+          ? [join(directory, "native-input.cjs"), process.argv[2], ...args, support]
+          : legacyMetadata
+            ? [join(directory, "legacy_metadata.py"), ...args]
+            : historyOnly
+              ? [join(directory, "history.cjs"), ...args, support]
+              : physicalOnly
+                ? [join(directory, "physical.py"), ...args, declarations]
+                : negativeControls
+                  ? [join(directory, "negative_controls.py"), ...args, declarations]
+                  : [join(directory, "audit.py"), args[0], declarations, support];
 const result = spawnSync(
   historyOnly || nativeMode || fullBusiness ? process.execPath : "python3",
   command,

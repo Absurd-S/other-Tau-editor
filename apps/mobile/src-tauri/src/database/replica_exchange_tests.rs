@@ -216,6 +216,10 @@ fn bounded_receiver_queries_preserve_native_types_and_reject_writes_without_chan
     let header = execute(&db, &request(r#"SELECT replace('123|','|','') AS header,json_extract('"页\u0027\u0000"','$') AS cursor"#)).unwrap();
     assert_eq!(header.value["rows"][0]["header"]["value"], "123");
     assert_eq!(header.value["rows"][0]["cursor"]["value"], "页'\0");
+    // 正式资源分页按逻辑身份构造JSON；只读端口须支持无损构造，仍拒绝上面的写入与扩展加载。
+    let identity = execute(&db, &request("SELECT json_extract(json_object('text','nul'||char(0)||'中文','ids',json_array(9007199254740993,NULL)),'$.text') AS label,json_extract(json_array(9007199254740993,NULL),'$[0]') AS id")).unwrap();
+    assert_eq!(identity.value["rows"][0]["label"]["value"], "nul\0中文");
+    assert_eq!(identity.value["rows"][0]["id"]["value"], "9007199254740993");
     assert_eq!(replica_commit::token(&db).unwrap(), before);
     db.execute("UPDATE facts SET label='callbacks restored'", [])
         .unwrap();

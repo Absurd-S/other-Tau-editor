@@ -165,7 +165,8 @@ async function prepareMediaSessionLogs(
         if (
           cache &&
           (error as NodeJS.ErrnoException).code === "ENOENT" &&
-          db.prepare("SELECT 1 FROM chat_session_records WHERE session_id=? LIMIT 1").get(id)
+          (!sessionIds ||
+            db.prepare("SELECT 1 FROM chat_session_records WHERE session_id=? LIMIT 1").get(id))
         ) {
           after = id;
           continue;
