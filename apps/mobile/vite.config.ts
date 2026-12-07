@@ -39,6 +39,8 @@ export default defineConfig(async ({ mode }) => {
         replicaApplication && process.env.TAU_REPLICA_APPLICATION_MEDIA === "1",
       __TAU_REPLICA_APPLICATION_CAPACITY__:
         replicaApplication && process.env.TAU_REPLICA_APPLICATION_CAPACITY === "1",
+      __TAU_REPLICA_APPLICATION_PLUGIN_SDK__:
+        replicaApplication && process.env.TAU_REPLICA_APPLICATION_PLUGIN_SDK === "1",
       __TAU_PLUGIN_VALIDATION_SUITE__: JSON.stringify(
         mode === "plugin-validation" ? (process.env.TAU_PLUGIN_VALIDATION_SUITE ?? "basic") : ""
       ),

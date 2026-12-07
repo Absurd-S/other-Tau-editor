@@ -37,8 +37,9 @@ import { contentReplicaProjection } from "../../main/modules/database-replicatio
 import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
 import { captureLibraryHistory } from "../../main/modules/content-runtime/library-history";
 import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
-import type { PluginContext, PluginRecord, PluginStorageDefinition } from "@tau/plugins";
-import { PluginHost, createMemoryStorage } from "@tau/plugins/host";
+import type { PluginStorageDefinition } from "@tau/plugins";
+import type { PluginHost } from "@tau/plugins/host";
+import { createPluginRecordSdkHost } from "./plugin-record-sdk";
 import {
   pluginEntityReplicationPolicy,
   pluginRecordReplicationPolicy,
@@ -859,93 +860,9 @@ it("未安装和旧版插件无损接收，SDK插件迁移失败保全并重试�
   mkdirSync(directory, { recursive: true });
   await left.driver.db.backup(join(directory, "before.db"));
   const openPlugin = (db: Database.Database, storage?: PluginStorageDefinition) => {
-    let context!: PluginContext;
-    const toRecord = (row: NonNullable<ReturnType<typeof PluginRecordTable.get>>) =>
-      row as PluginRecord;
-    const recordScope = (context: PluginContext, collection: string) => ({
-      databaseName: scope.databaseName,
-      pluginId: context.pluginId,
-      collection,
-    });
-    const host = new PluginHost({
-      workspaceId: scope.databaseName,
-      storage: createMemoryStorage(),
-      storageValues: {
-        async pending(context, scope, version) {
-          return PluginStorageTable.pending(db, {
-            databaseName: ":memory:",
-            pluginId: context.pluginId,
-            scope,
-            version,
-          });
-        },
-        async commit(context, scope, declaration, updates) {
-          await PluginStorageTable.commit(db, {
-            databaseName: ":memory:",
-            pluginId: context.pluginId,
-            scope,
-            declaration,
-            updates,
-          });
-        },
-      },
-      records: {
-        async insert(context, collection, record, indexes) {
-          return toRecord(
-            PluginRecordTable.insert(db, {
-              ...recordScope(context, collection),
-              ...record,
-              indexes,
-            })
-          );
-        },
-        async get(context, collection, id) {
-          const row = PluginRecordTable.get(db, { ...recordScope(context, collection), id });
-          return row ? toRecord(row) : null;
-        },
-        async query(context, collection, query) {
-          const page = PluginRecordTable.query(db, { ...recordScope(context, collection), query });
-          return { ...page, items: page.items.map(toRecord) };
-        },
-        async count(context, collection, where) {
-          return PluginRecordTable.count(db, { ...recordScope(context, collection), where });
-        },
-        async update(context, collection, id, data, expectedRevision, indexes, storage) {
-          return toRecord(
-            PluginRecordTable.update(db, {
-              ...recordScope(context, collection),
-              id,
-              data,
-              expectedRevision,
-              indexes,
-              storage,
-            })
-          );
-        },
-        async delete(context, collection, id, expectedRevision, storage) {
-          PluginRecordTable.remove(db, {
-            ...recordScope(context, collection),
-            id,
-            expectedRevision,
-            storage,
-          });
-        },
-      },
-    });
-    hosts.push(host);
-    host.registerTrusted({
-      id: scope.pluginId,
-      name: "Opaque storage fixture",
-      version: `${storage?.version ?? 0}.0.0`,
-      apiVersion: 1,
-      create: () => ({
-        activate(active) {
-          context = active;
-          active.records.registerCollection({ name: collection, ...(storage ? { storage } : {}) });
-        },
-      }),
-    });
-    return { host, context: () => context };
+    const plugin = createPluginRecordSdkHost(db, scope, collection, storage);
+    hosts.push(plugin.host);
+    return plugin;
   };
   const sourcePlugin = openPlugin(a, { version: 1 });
   await sourcePlugin.host.enable(scope.pluginId);

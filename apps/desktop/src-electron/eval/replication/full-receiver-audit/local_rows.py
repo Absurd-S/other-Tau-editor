@@ -4,10 +4,7 @@ import json
 import struct
 
 
-def audit_local_rows(db, tables, unbound, typed, native):
-    quote = lambda name: '"' + name.replace('"', '""') + '"'
-    records = {}
-    packet_counts = collections.Counter()
+def read_local_packets(db, typed):
     for ident, table, reason, length, count in db.execute(
         'SELECT id,table_name,reason_code,byte_length,part_count FROM local_recovery_records'
     ):
@@ -22,7 +19,8 @@ def audit_local_rows(db, tables, unbound, typed, native):
         size = struct.unpack('>I', raw[8:12])[0]
         header = json.loads(raw[12:12 + size])
         assert header['format'] == 'tau/sqlite-row' and header['version'] == 1
-        assert header['table'] == table and header['reason'] == reason == 'local-storage-undeclared'
+        assert header['table'] == table and header['reason'] == reason
+        assert reason in ('local-storage-undeclared', 'plugin-storage-version')
         assert header['encoding'] == 'UTF-8'
         offset = 12 + size
         cells = {}
@@ -40,9 +38,21 @@ def audit_local_rows(db, tables, unbound, typed, native):
                 keys.append((column['primaryKey'], typed(value)))
         assert offset == len(raw) and keys
         key = tuple(value for _, value in sorted(keys))
+        yield ident, table, reason, key, cells
+
+
+def audit_local_rows(db, tables, unbound, typed, native):
+    quote = lambda name: '"' + name.replace('"', '""') + '"'
+    records = {}
+    packet_counts = collections.Counter()
+    migration_packets = 0
+    for ident, table, reason, key, cells in read_local_packets(db, typed):
+        packet_counts[table] += 1
+        if reason == 'plugin-storage-version':
+            migration_packets += 1
+            continue
         assert (table, key) not in records
         records[(table, key)] = cells
-        packet_counts[table] += 1
 
     choice = db.execute("SELECT value FROM schema_meta WHERE key='replica_plugin_local_readonly'").fetchone()
     selected = set(json.loads(choice[0])) if choice else set()
@@ -130,6 +140,7 @@ def audit_local_rows(db, tables, unbound, typed, native):
     assert proved == set(unbound), 'unbound facts do not follow the explicit local readonly scope'
     return {
         'preservedRawPacketsVerified': sum(packet_counts.values()),
+        'pluginVersionOriginalPacketsVerified': migration_packets,
         'unboundOriginalRowsByteVerified': len(unbound),
         'explicitReadOnlyPluginChoices': len(selected),
         'undeclaredStorageRoots': len(roots),

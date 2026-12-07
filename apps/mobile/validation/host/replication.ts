@@ -28,6 +28,7 @@ declare const __TAU_REPLICA_APPLICATION_RECORDING__: boolean;
 declare const __TAU_REPLICA_APPLICATION_CAPTURE__: boolean;
 declare const __TAU_REPLICA_APPLICATION_MEDIA__: boolean;
 declare const __TAU_REPLICA_APPLICATION_CAPACITY__: boolean;
+declare const __TAU_REPLICA_APPLICATION_PLUGIN_SDK__: boolean;
 const phaseKey = "tau-replica-application-phase";
 const marker = "普通移动应用自动同步正文";
 const peerMarker = "普通移动应用配对回传正文与搜索更新";
@@ -472,7 +473,7 @@ export async function validateReplicaApplication(
         ? "已安装插件会话冷启动注册字节提供方"
         : "普通插件包安装、校验与冷启动注册字节提供方"
     );
-    if (__TAU_REPLICA_APPLICATION_CAPACITY__) {
+    if (__TAU_REPLICA_APPLICATION_CAPACITY__ || __TAU_REPLICA_APPLICATION_PLUGIN_SDK__) {
       const { validateReplicaCapacity } = await import("./replication-capacity");
       await validateReplicaCapacity(runtime, navigator, database, __TAU_REPLICA_APPLICATION_URL__);
       return;

@@ -20,6 +20,8 @@ import { emitDatabaseChange } from "@/hooks/useDatabaseChangeEffect";
 import { mobileMarkdown } from "@/services/editorMarkdown";
 import { fetchValidationControl } from "./control";
 
+declare const __TAU_REPLICA_APPLICATION_PLUGIN_SDK__: boolean;
+
 interface CapacityFixture {
   id: string;
   name: string;
@@ -131,6 +133,11 @@ export async function validateReplicaCapacity(
     throw new Error("容量验收超时，保留原登记、候选和未确认输入");
   };
   await wait(async () => (await control()).runtime.phase === "idle");
+  if (__TAU_REPLICA_APPLICATION_PLUGIN_SDK__) {
+    const { validateReplicaPluginSdk } = await import("./replication-plugin-sdk");
+    await validateReplicaPluginSdk(runtime, database, origin);
+    return;
+  }
   const overview = await getCardsOverview({ page: 1, pageSize: 1 });
   if (overview.total < fixture.minimumCards) throw new Error("实际卡片数量小于全库来源");
   const diagnostics = await readMobileReplicaDiagnostics(context, check);

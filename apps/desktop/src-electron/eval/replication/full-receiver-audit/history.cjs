@@ -17,6 +17,8 @@ const expectedInputs = process.argv[6]
       ])
     )
   : new Map();
+const explicitInputsOnly = process.argv[7] === "--explicit-input-only";
+assert(!process.argv[7] || explicitInputsOnly, "unknown-history-audit-scope");
 if (process.argv[6]) assert(expectedInputs.size, "expected-document-input-scan-empty");
 const text = node =>
   typeof node.text === "string" ? node.text : (node.children ?? []).map(text).join("");
@@ -89,7 +91,10 @@ for (const file of names) {
       doc.destroy();
     }
   }
-  assert(current.size > 4000);
+  if (explicitInputsOnly) {
+    assert(expectedInputs.size > 0, "explicit-document-input-scan-empty");
+    assert.equal(current.size, expectedInputs.size, "unaccounted-constructed-document");
+  } else assert(current.size > 4000);
   const versions = new Map(
     db
       .prepare("SELECT * FROM content_history_versions ORDER BY id")
@@ -102,7 +107,10 @@ for (const file of names) {
       .all()
       .map(row => [row.version_id, JSON.parse(row.data)])
   );
-  assert(versions.size && versions.size === inventories.size);
+  assert.equal(versions.size, inventories.size);
+  if (explicitInputsOnly && versions.size === 0)
+    assert([...expectedInputs.values()].every(input => input.currentOnly === true));
+  else assert(versions.size > 0);
   const history = new Map();
   let managedReferences = 0,
     unresolvedMaterials = 0;
@@ -211,6 +219,7 @@ assert.deepEqual(reports[0], reports[1]);
 assert.deepEqual(names.map(fileSha), originalHashes);
 const report = {
   passed: true,
+  fullLibraryScaleRequired: !explicitInputsOnly,
   readOnlyIndependentAudit: true,
   sourceOnly: false,
   scope: expectedInputs.size
