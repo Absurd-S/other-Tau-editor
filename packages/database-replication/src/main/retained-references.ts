@@ -1,3 +1,4 @@
+import type { ReplicaProjectionScope } from "../projections";
 import type Database from "better-sqlite3";
 import { nativeValue, readSqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
 import { quoteIdentifier } from "../catalog";
@@ -89,7 +90,8 @@ export function readCodecRetentions(
 
 export function entityRetentionProjection(
   database: Database.Database,
-  profile: ReplicationProfile
+  profile: ReplicationProfile,
+  scope?: ReplicaProjectionScope
 ) {
   const targets = ["data_tables", "white_board_contents"].filter(name =>
     profile.tables.some(
@@ -131,6 +133,7 @@ export function entityRetentionProjection(
         const id = Number(raw);
         if (!Number.isSafeInteger(id) || id <= 0 || String(id) !== String(raw))
           throw new Error("实体持有地址超过本机业务范围");
+        if (scope?.isLocal(table, [id])) continue;
         const count =
           owners(id) + Number(relations.get(kind, id, kind, id)) + Number(pages?.get(id, id) ?? 0);
         if (!Number.isSafeInteger(count) || count < 0) throw new Error("实体持有计数无效");

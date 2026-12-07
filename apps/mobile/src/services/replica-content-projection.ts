@@ -16,5 +16,10 @@ const documents = createContentDocumentTable({
   },
 });
 const metrics = createContentMetrics(editorMetricRules);
-export const mobileContentReplicaProjection: ReplicaProjectorFactory = (db, profile) =>
-  contentReplicaProjection(db, profile, { documents, count: content => metrics.count(content) });
+export const mobileContentReplicaProjection: ReplicaProjectorFactory = (db, profile, scope) =>
+  contentReplicaProjection(
+    db,
+    profile,
+    { documents, count: content => metrics.count(content) },
+    scope
+  );

@@ -1,3 +1,4 @@
+import type { ReplicaLocalScope } from "@tau/db-schema/replication";
 import {
   canonicalJson,
   sqlValue,
@@ -97,7 +98,7 @@ export function prepareLegacyReferences(
     readonly source: string;
     readonly profile: ReplicationProfile;
     readonly codecs?: ReplicaCodecs;
-    readonly ownedTables?: readonly string[];
+    readonly localScope?: ReplicaLocalScope;
     readonly additional?: readonly LegacyReferenceRule[];
     readonly recoverable: (orphan: LegacyOrphan) => boolean;
     readonly check: () => void;
@@ -105,7 +106,7 @@ export function prepareLegacyReferences(
 ): LegacyReferenceSummary {
   const db = driver.db;
   const local = new LocalRows(db, input.profile, input.codecs ?? {}, undefined, {
-    ownedTables: input.ownedTables,
+    ...input.localScope,
   });
   const catalog = new Map(readReplicationCatalog(db).map(table => [table.name, table]));
   const rules: LegacyReferenceRule[] = input.profile.tables.flatMap(table =>

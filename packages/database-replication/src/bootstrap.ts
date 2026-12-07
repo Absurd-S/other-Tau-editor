@@ -6,6 +6,7 @@ import {
   REPLICA_METADATA,
   type ReplicaCheckpointSource,
   type ReplicationProfile,
+  type ReplicaCodecs,
 } from "@tau/db-schema/replication";
 import type { CapturedSourceOptions } from "./captured-source";
 import type { CapturedRow, ReplicaDriver } from "./driver";
@@ -54,7 +55,8 @@ export interface ReplicaBootstrapAccess {
     run(
       database: Database.Database,
       check: () => void,
-      driver: ReplicaDriver
+      driver: ReplicaDriver,
+      codecs?: ReplicaCodecs
     ): void | Promise<void>;
   };
   check(): void;
@@ -140,7 +142,7 @@ export async function prepareReplicaBootstrap(
           ]),
         ]);
         if (access.preparation && !access.checkpoint) {
-          await access.preparation.run(driver.db, access.check, driver);
+          await access.preparation.run(driver.db, access.check, driver, options.codecs);
           access.check();
         }
         let checkpoint: ReplicaCheckpointSource | undefined;

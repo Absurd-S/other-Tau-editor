@@ -36,9 +36,16 @@ import {
   type CapturedSourceAccess,
 } from "@tau/database-replication/captured-source";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { mobileReplicaCodecs } from "../../../../mobile/src/services/replica-codecs";
+import { mobileContentReplicaProjection } from "../../../../mobile/src/services/replica-content-projection";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { nativeResourcePort, nativeCaptureTail } from "./native-resource-port";
-import { recoverMainReplicaProfile } from "@tau/database-replication/main/profile-material";
+import {
+  recoverMainReplicaProfile,
+  rememberMainReplicaProfile,
+} from "@tau/database-replication/main/profile-material";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
 import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
 import { captureLibraryHistory } from "../../main/modules/content-runtime/library-history";
@@ -61,6 +68,10 @@ import PluginStorageTable, { pluginStorageSource } from "../../main/modules/tabl
 import databaseModule from "../../main/modules/database";
 import ContentTable from "../../main/modules/tables/content";
 import CardTable from "../../main/modules/tables/card";
+import DataTableTable from "../../main/modules/tables/data-table";
+import WhiteboardTable, {
+  emptyWhiteboardPage,
+} from "../../main/modules/tables/white-board-content";
 import CalendarTable from "../../main/modules/tables/calendar";
 import CalendarEventTable from "../../main/modules/tables/calendar-event";
 import PluginCreateReceiptTable from "../../main/modules/tables/plugin-create-receipts";
@@ -2073,4 +2084,270 @@ it("只读旧拥有者的正文、历史专属附件留本机，已有全局正�
     )
   );
   console.info("TAU_LOCAL_OWNED_RESOURCES", JSON.stringify({ directory: root }));
+});
+
+it("旧本机正文与表格详情互相引用时，内嵌表格和独立白板留本机，共享后按原身份完整接管", async () => {
+  const root = resolve("../../output/replica-business/plugin-storage-contract", randomUUID());
+  mkdirSync(root, { recursive: true });
+  const cache = new CollaborationLocalStore(join(root, "history"));
+  caches.push(cache);
+  const extra = {
+    plugin_entities: pluginEntityReplicationPolicy,
+    plugin_records: pluginRecordReplicationPolicy,
+    plugin_links: pluginLinkReplicationPolicy,
+  };
+  let contentId = 0,
+    documentId = "",
+    tableId = 0,
+    pageId = 0,
+    boardDocumentId = "";
+  const left = await peer(
+    "embedded-left",
+    undefined,
+    join(root, "left.db"),
+    { fail: false },
+    false,
+    extra,
+    namespace,
+    async db => {
+      const connection = ordinary(db),
+        pluginId = "local-embedded-owner";
+      const paragraph = await prepareContentContract("host.paragraph", {
+        type: "paragraph",
+        dataVersion: 1,
+        kind: "block",
+      });
+      const tableContract = await prepareContentContract("host.database", {
+        type: "database",
+        dataVersion: 1,
+        kind: "block",
+        isVoid: true,
+      });
+      const boardContract = await prepareContentContract("host.whiteboard", {
+        type: "whiteboard",
+        dataVersion: 1,
+        kind: "block",
+        isVoid: true,
+      });
+      const node = {
+        type: "paragraph" as const,
+        tauContract: paragraph.id,
+        children: [{ type: "formatted" as const, text: "本机互相持有的正文" }],
+      };
+      const scope = { databaseName: "left", pluginId },
+        id = PluginEntityTable.reserveId(connection, scope);
+      const entity = connection.transaction(() => {
+        PluginEntityTable.consumeReservation(connection, pluginId, id);
+        return PluginEntityTable.insertResolved(
+          connection,
+          pluginId,
+          { kind: "note", key: "private", title: "本机正文", meta: {} },
+          { content: [node], contracts: { [paragraph.id]: paragraph.contract } },
+          id
+        );
+      })();
+      contentId = entity.contentId;
+      await establishBodyCheckpoint(connection, contentId);
+      const table = DataTableTable.create(connection, {
+        columns: [{ id: "name", title: "文本", type: "text" }],
+        rows: [{ id: "one", name: "私有表格行", detailContentId: contentId }],
+      });
+      tableId = table.id;
+      const page = WhiteboardTable.createPending(connection, {
+        ...emptyWhiteboardPage("私有画板"),
+        imgUrl: "",
+      });
+      pageId = page.content.id;
+      boardDocumentId = connection
+        .prepare("SELECT document_id FROM whiteboard_document_pages WHERE content_id=?")
+        .pluck()
+        .get(pageId) as string;
+      const tableNode = {
+        collabId: randomUUID(),
+        type: "database" as const,
+        id: String(tableId),
+        height: 300,
+        tauContract: tableContract.id,
+        entityRef: ContentIdentityTable.reference(connection, "data-table", tableId),
+        children: [{ type: "formatted" as const, text: "" }],
+      };
+      const boardNode = {
+        collabId: randomUUID(),
+        type: "whiteboard" as const,
+        id: String(pageId),
+        height: 300,
+        tauContract: boardContract.id,
+        entityRef: page.reference,
+        children: [{ type: "formatted" as const, text: "" }],
+      };
+      const stored = ContentTable.getContentById(connection, contentId)!;
+      await ContentTable.writeContent(connection, contentId, {
+        expectedRevision: stored.revision,
+        content: [...stored.content, tableNode, boardNode],
+        contracts: {
+          [paragraph.id]: paragraph.contract,
+          [tableContract.id]: tableContract.contract,
+          [boardContract.id]: boardContract.contract,
+        },
+      });
+      const state = connection
+        .prepare(
+          "SELECT document_id,state_hash FROM content_documents JOIN content_document_states USING(content_id) WHERE content_id=?"
+        )
+        .get(contentId) as { document_id: string; state_hash: string };
+      documentId = state.document_id;
+      captureLibraryHistory(connection, cache, documentId, false, undefined, {
+        contentId,
+        stateHash: state.state_hash,
+      });
+      expect(new HistoryResourceSets(connection).prepare(documentId)).toBe(true);
+      confirmPluginStorageReadOnly(connection, [pluginId]);
+      const driver = new ReplicaDriver({}, db);
+      try {
+        await mainReplicaBootstrapPreparation(pluginStorageSource(db), policies(db, extra))!.run(
+          db,
+          () => {},
+          driver,
+          desktopReplicaCodecs
+        );
+      } finally {
+        driver.stop();
+      }
+    }
+  );
+  const right = await peer(
+    "embedded-right",
+    left.checkpoint(),
+    join(root, "right.db"),
+    { fail: false },
+    false,
+    extra
+  );
+  const a = ordinary(managedReplicaDatabase(left)),
+    b = ordinary(managedReplicaDatabase(right));
+  left.write(db => rememberMainReplicaProfile(db, left.profile));
+  expect(a.prepare("SELECT ref_count FROM contents WHERE id=?").pluck().get(contentId)).toBe(2);
+  expect(
+    left
+      .logicalRows()
+      .some(row =>
+        ["data_tables", "white_board_contents", "whiteboard_documents"].includes(row.ref.table)
+      )
+  ).toBe(false);
+  for (const name of ["data_tables", "white_board_contents", "whiteboard_documents"])
+    expect(b.prepare(`SELECT count(*) FROM ${name}`).pluck().get()).toBe(0);
+  const original = {
+    table: a.prepare("SELECT columns,rows,create_time FROM data_tables WHERE id=?").get(tableId),
+    page: a
+      .prepare("SELECT name,data,create_time FROM white_board_contents WHERE id=?")
+      .get(pageId),
+    board: a
+      .prepare("SELECT hex(state) FROM whiteboard_documents WHERE document_id=?")
+      .pluck()
+      .get(boardDocumentId),
+  };
+  await left.driver.db.backup(join(root, "private-left.db"));
+  await right.driver.db.backup(join(root, "private-right.db"));
+  const runtime = await WasmReplicaRuntime.create();
+  const openMobile = (file: string, configuration: typeof left.configuration) => {
+    const driver = runtime.open(readFileSync(file)),
+      declaration = policies(driver.db, extra);
+    return ReplicaStore.open(
+      driver,
+      configuration,
+      declaration,
+      undefined,
+      undefined,
+      mobileReplicaCodecs,
+      mainReplicaStoreOptions(declaration, { content: mobileContentReplicaProjection })
+    );
+  };
+  const cold = await openMobile(join(root, "private-left.db"), left.configuration);
+  try {
+    cold.reconcile();
+    expect(canonicalJson(cold.logicalRows())).toBe(canonicalJson(left.logicalRows()));
+    writeFileSync(join(root, "private-mobile.db"), cold.driver.db.serialize());
+  } finally {
+    cold.close();
+  }
+  const mobile = await openMobile(join(root, "private-right.db"), right.configuration);
+  closeResources.push(async () => {
+    mobile.close();
+  });
+  mobile.reconcile();
+  CalendarTable.createCalendar(a, {
+    title: "保留旧队列",
+    color: "blue",
+    descriptionContentId: 0,
+    archived: false,
+    pinned: false,
+    visible: true,
+    orderIndex: 0,
+  });
+  const before = a
+    .prepare(
+      "SELECT o.event_id,e.payload FROM replica_outbox o JOIN replica_events e ON e.id=o.event_id ORDER BY event_id"
+    )
+    .all();
+  expect(before.length).toBeGreaterThan(0);
+  CardTable.buildCardFromContent(a, contentId);
+  await exchange(left, right, true);
+  await exchange(left, mobile, true);
+  expect(canonicalJson(mobile.logicalRows())).toBe(canonicalJson(left.logicalRows()));
+  writeFileSync(join(root, "mobile.db"), mobile.driver.db.serialize());
+  const readTable = (value: unknown) => {
+    const row = value as { columns: string; rows: string; create_time: number };
+    return { ...row, columns: JSON.parse(row.columns), rows: JSON.parse(row.rows) };
+  };
+  expect(readTable(b.prepare("SELECT columns,rows,create_time FROM data_tables").get())).toEqual(
+    readTable(original.table)
+  );
+  const page = b.prepare("SELECT name,data,create_time FROM white_board_contents").get() as {
+    name: string;
+    data: string;
+    create_time: number;
+  };
+  const originalPage = original.page as typeof page;
+  const { revision: localRevision, ...pageData } = JSON.parse(page.data);
+  const { revision: _originalRevision, ...originalData } = JSON.parse(originalPage.data);
+  expect({ ...page, data: pageData }).toEqual({ ...originalPage, data: originalData });
+  expect(localRevision).toBe(
+    b
+      .prepare("SELECT revision FROM whiteboard_documents WHERE document_id=?")
+      .pluck()
+      .get(boardDocumentId)
+  );
+  expect(
+    b
+      .prepare("SELECT hex(state) FROM whiteboard_documents WHERE document_id=?")
+      .pluck()
+      .get(boardDocumentId)
+  ).toBe(original.board);
+  expect(b.prepare("SELECT count(*) FROM plugin_entities").pluck().get()).toBe(0);
+  const events = a
+    .prepare(
+      "SELECT o.event_id,e.payload FROM replica_outbox o JOIN replica_events e ON e.id=o.event_id ORDER BY event_id"
+    )
+    .all();
+  for (const row of before) expect(events).toContainEqual(row);
+  for (const store of [left, right]) assertHealthy(store);
+  writeFileSync(
+    join(root, "embedded-acceptance.json"),
+    JSON.stringify(
+      {
+        passed: true,
+        directory: root,
+        contentId,
+        documentId,
+        tableId,
+        pageId,
+        boardDocumentId,
+        originalOutbox: before.length,
+        fullTwelveRoundAcceptance: false,
+      },
+      null,
+      2
+    )
+  );
+  console.info("TAU_LOCAL_EMBEDDED_RESOURCES", JSON.stringify({ directory: root }));
 });

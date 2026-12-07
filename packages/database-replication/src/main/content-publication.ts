@@ -1,3 +1,4 @@
+import type { ReplicaLocalScope, ReplicaCodecs } from "@tau/db-schema/replication";
 import type Database from "better-sqlite3";
 import { readSqlValue, sqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
 import type { ReplicaPublicationPolicy } from "../publication-queue";
@@ -65,11 +66,12 @@ function readCheckpoint(
 
 export function createContentPublicationPolicy(
   read: ReadCheckpoint = readCheckpoint,
-  ownedTables?: readonly string[]
+  localScope?: ReplicaLocalScope
 ) {
   return function contentPublicationPolicy(
     database: Database.Database,
-    profile?: ReplicationProfile
+    profile?: ReplicationProfile,
+    codecs: ReplicaCodecs = mainReplicaCodecs
   ): ReplicaPublicationPolicy {
     const histories = Boolean(
       profile?.tables.some(table => table.name === "content_history_versions")
@@ -201,9 +203,7 @@ export function createContentPublicationPolicy(
       localInputs: contentObservationTables,
       assertBaselineReady() {
         const contents = profile?.tables.find(table => table.name === "contents");
-        const local =
-          profile &&
-          new LocalRows(database, profile, mainReplicaCodecs, undefined, { ownedTables });
+        const local = profile && new LocalRows(database, profile, codecs, undefined, localScope);
         for (const row of database
           .prepare("SELECT id FROM contents ORDER BY id")
           .iterate() as Iterable<{ id: number | bigint }>) {

@@ -8,7 +8,7 @@ import type { ContentContractDictionary } from "@tau/db-schema/content-contracts
 import { canonicalJson, sqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
 import type { createContentDocumentTable } from "./content-document";
 import type { CapturedRow } from "../driver";
-import type { ReplicaProjector } from "../projections";
+import type { ReplicaProjector, ReplicaProjectionScope } from "../projections";
 import {
   retainedReferenceCount,
   readCodecRetentions,
@@ -26,11 +26,12 @@ export function contentReplicaProjection(
   access: {
     documents: ReturnType<typeof createContentDocumentTable>;
     count(content: ContentNode[]): number;
-  }
+  },
+  scope?: ReplicaProjectionScope
 ): ReplicaProjector {
   const referenceCount = retainedReferenceCount(db, profile, "contents");
   const shared = db.prepare("SELECT 1 FROM collaboration_bindings WHERE content_id=?");
-  const entities = entityRetentionProjection(db, profile);
+  const entities = entityRetentionProjection(db, profile, scope);
   const localPins = db
     .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_assistant_content_pin'")
     .get()
@@ -169,6 +170,7 @@ export function contentReplicaProjection(
       if (changes?.some(change => retentions.tables.has(change.table)))
         for (const id of retentions.addresses) affected.add(id);
       for (const contentId of affected) {
+        if (scope?.isLocal("contents", [contentId])) continue;
         const references =
           referenceCount(contentId) +
           (retentions.counts.get(contentId) ?? 0) +

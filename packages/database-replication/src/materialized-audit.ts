@@ -1,3 +1,4 @@
+import type { ReplicaLocalScope } from "@tau/db-schema/replication";
 import {
   canonicalJson,
   normalizeJsonSql,
@@ -66,7 +67,7 @@ export function assertStoredReplicaFacts(
   profile: ReplicationProfile,
   rows: ReplicaRows,
   codecs: ReplicaCodecs,
-  ownedTables?: readonly string[]
+  localScope?: ReplicaLocalScope
 ): LocalRows {
   assertMaterializedScope(driver, profile, true);
   const proof = driver.scratch();
@@ -80,7 +81,7 @@ export function assertStoredReplicaFacts(
     const insert = proof.db.prepare("INSERT INTO expected VALUES(?,?) ON CONFLICT DO NOTHING");
     const counts = new Map<string, bigint>(),
       reads = new Map<string, Database.Statement>();
-    const local = new LocalRows(driver.db, profile, codecs, undefined, { ownedTables });
+    const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
     proof.db.transaction(() => {
       for (const page of rows.scanCurrentPages(64)) {
         const physical = new PhysicalRows(profile, page, [], driver.db, codecs, {

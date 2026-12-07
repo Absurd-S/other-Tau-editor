@@ -107,8 +107,8 @@ export async function peer(
     {
       eventWindow: fullReplay ? false : undefined,
       ...mainReplicaStoreOptions(policies(db, extra), {
-        content(database, profile) {
-          const projection = contentReplicaProjection(database, profile);
+        content(database, profile, scope) {
+          const projection = contentReplicaProjection(database, profile, scope);
           return {
             tables: projection.tables,
             apply(changes) {

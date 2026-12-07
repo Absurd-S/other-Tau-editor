@@ -750,8 +750,8 @@ it.runIf(Boolean(process.env.TAU_REPLICA_PROJECTION_SOURCE))(
             ...project(db, profile),
             localInputs: undefined,
           });
-          options.publicationPolicy = (db, profile) => ({
-            ...publication(db, profile),
+          options.publicationPolicy = (db, profile, codecs) => ({
+            ...publication(db, profile, codecs),
             localInputs: undefined,
           });
         }

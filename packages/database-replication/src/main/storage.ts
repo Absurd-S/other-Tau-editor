@@ -4,7 +4,7 @@ import { operationCountProjection } from "./operation-count-projection";
 import { whiteboardReplicaProjection } from "./whiteboard-projection";
 import {
   mainReplicaStorageTypes,
-  mainReplicaOwnedTables,
+  mainReplicaLocalScope,
   type MainReplicaStorage,
 } from "@tau/db-schema/main-replication";
 import { REPLICA_METADATA, type TablePolicy } from "@tau/db-schema/replication";
@@ -25,8 +25,9 @@ export interface MainReplicaStoragePorts {
 export function mainReplicaStoreOptions(
   policies: Readonly<Record<string, TablePolicy>>,
   ports: MainReplicaStoragePorts
-): Pick<ReplicaStoreOptions, "projector" | "publicationPolicy" | "localOwnedTables"> {
-  const types = mainReplicaStorageTypes(policies);
+): Pick<ReplicaStoreOptions, "projector" | "publicationPolicy" | "localScope"> {
+  const types = mainReplicaStorageTypes(policies),
+    localScope = mainReplicaLocalScope(policies);
   const handlers: Record<MainReplicaStorage, ReplicaProjectorFactory | undefined> = {
     content: ports.content,
     whiteboard: whiteboardReplicaProjection,
@@ -44,11 +45,11 @@ export function mainReplicaStoreOptions(
     return factory;
   });
   return {
-    localOwnedTables: mainReplicaOwnedTables(policies),
+    localScope,
     ...(factories.length
       ? {
-          projector(database, profile) {
-            const projections = factories.map(create => create(database, profile));
+          projector(database, profile, scope) {
+            const projections = factories.map(create => create(database, profile, scope));
             return {
               localInputs: projections.every(projection => projection.localInputs !== undefined)
                 ? [...new Set(projections.flatMap(projection => projection.localInputs ?? []))]
@@ -65,7 +66,7 @@ export function mainReplicaStoreOptions(
       ? {
           publicationPolicy: createContentPublicationPolicy(
             ports.readContentCheckpoint,
-            mainReplicaOwnedTables(policies)
+            localScope
           ),
         }
       : {}),

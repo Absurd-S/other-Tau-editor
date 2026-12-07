@@ -39,6 +39,7 @@ import {
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
 import TodoItemTable from "../../main/modules/tables/todo-item";
+import DataTableTable from "../../main/modules/tables/data-table";
 import CalendarEventTable from "../../main/modules/tables/calendar-event";
 import { nativeResourceDirectory, nativeResourcePort } from "./native-resource-port";
 import type { BusinessBrowserFixture } from "../../../../mobile/validation/replication/business-entry";
@@ -255,8 +256,34 @@ it.runIf(!!process.env.TAU_FULL_BUSINESS_PLAN_BENCHMARK)(
           expect(driver.db.pragma("integrity_check", { simple: true })).toBe("ok");
           expect(driver.db.pragma("foreign_key_check")).toEqual([]);
           expect(await sha256(source)).toBe(before);
+          const beginTable = performance.now();
+          const createdTable = store.write(db =>
+            DataTableTable.create(
+              new Proxy(db, {
+                get(target, key) {
+                  if (key === "prepare")
+                    return (sql: string) => target.prepare(sql).safeIntegers(false);
+                  const value: unknown = Reflect.get(target, key, target);
+                  return typeof value === "function" ? value.bind(target) : value;
+                },
+              }),
+              {
+                columns: [{ id: "name", title: "文本", type: "text" }],
+                rows: [{ id: "row", name: "新建表格热路径" }],
+              }
+            )
+          );
+          const createTableMs = performance.now() - beginTable;
+          expect(
+            driver.db
+              .prepare("SELECT rows FROM data_tables WHERE id=?")
+              .pluck()
+              .get(createdTable.id)
+          ).toContain("新建表格热路径");
           const hot = {
             passed: true,
+            createTableMs,
+            createdTableId: createdTable.id,
             reference,
             importMs,
             transferAndReceiptMs,

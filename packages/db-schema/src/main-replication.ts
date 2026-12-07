@@ -1,4 +1,11 @@
-import type { ForeignKeyDefinition, TableDefinition, TablePolicy } from "./replication/profile";
+import type {
+  ForeignKeyDefinition,
+  TableDefinition,
+  TablePolicy,
+  ReplicaLocalScope,
+  ReplicaScopeAlias,
+  ReplicaScopeHolder,
+} from "./replication/profile";
 import { mainReplicationSources } from "./main-replication-sources.generated";
 
 export type MainReplicaStorage =
@@ -14,7 +21,11 @@ export type MainReplicaStorage =
 export interface MainReplicationDeclaration {
   readonly storage?: MainReplicaStorage;
   readonly policy?: TablePolicy;
-  readonly localScope?: { readonly owned: true };
+  readonly localScope?: {
+    readonly owned?: true;
+    readonly aliases?: readonly ReplicaScopeAlias[];
+    readonly holders?: readonly ReplicaScopeHolder[];
+  };
   readonly pending?: readonly string[];
   readonly legacyReferences?: readonly ForeignKeyDefinition[];
   readonly legacyCollections?: readonly { readonly column: string; readonly cursor?: string }[];
@@ -141,15 +152,19 @@ export function mainReplicaLegacyCollections(policies: Readonly<Record<string, T
 }
 
 /** 本机范围声明不改变既有事件、检查点与未确认队列的协议身份。 */
-export function mainReplicaOwnedTables(policies: Readonly<Record<string, TablePolicy>>) {
+export function mainReplicaLocalScope(
+  policies: Readonly<Record<string, TablePolicy>>
+): ReplicaLocalScope {
   const sources: readonly MainReplicationSource[] = mainReplicationSources;
-  return sources.flatMap(source =>
-    Object.entries(source.tables).flatMap(([table, declaration]) =>
-      declaration.localScope?.owned &&
-      policies[table] &&
-      (policies[table].scope ?? "fact") === "fact"
-        ? [table]
-        : []
-    )
-  );
+  const ownedTables: string[] = [],
+    aliases: Record<string, readonly ReplicaScopeAlias[]> = {},
+    holders: Record<string, readonly ReplicaScopeHolder[]> = {};
+  for (const source of sources)
+    for (const [table, declaration] of Object.entries(source.tables)) {
+      if (!policies[table] || (policies[table].scope ?? "fact") !== "fact") continue;
+      if (declaration.localScope?.owned) ownedTables.push(table);
+      if (declaration.localScope?.aliases) aliases[table] = declaration.localScope.aliases;
+      if (declaration.localScope?.holders) holders[table] = declaration.localScope.holders;
+    }
+  return { ownedTables, aliases, holders };
 }

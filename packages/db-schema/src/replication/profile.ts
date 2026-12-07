@@ -155,6 +155,23 @@ export interface ReplicationTable extends TableDefinition {
   readonly columnScopes: NonNullable<TablePolicy["columnScopes"]>;
   readonly columnDefaults: NonNullable<TablePolicy["columnDefaults"]>;
 }
+/** 仅决定来源SQL的本机范围，不参与网络profile身份。 */
+export interface ReplicaScopeAlias {
+  readonly column: string;
+  readonly matches?: Readonly<Record<string, string>>;
+  readonly when?: Readonly<Record<string, SqlValue>>;
+}
+export interface ReplicaScopeHolder {
+  readonly table: string;
+  readonly column?: string;
+  readonly relation?: { readonly table: string; readonly owner: string; readonly target: string };
+}
+export interface ReplicaLocalScope {
+  readonly ownedTables?: readonly string[];
+  readonly aliases?: Readonly<Record<string, readonly ReplicaScopeAlias[]>>;
+  readonly holders?: Readonly<Record<string, readonly ReplicaScopeHolder[]>>;
+}
+
 export interface ReplicationProfile {
   readonly version: 1;
   readonly hash: string;

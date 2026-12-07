@@ -1,3 +1,4 @@
+import type { ReplicaLocalScope } from "@tau/db-schema/replication";
 import {
   ReplicaDiagnostics,
   readReplicaDiagnosticState,
@@ -164,12 +165,13 @@ export interface ReplicaStoreOptions {
   readonly initialization?: "create" | "resume";
   /** 捕获排空只转换当前事务，整库旧表示留到独立升级通道。 */
   readonly compactMetadata?: false;
-  readonly localOwnedTables?: readonly string[];
+  readonly localScope?: ReplicaLocalScope;
   readonly projector?: ReplicaProjectorFactory;
   readonly eventWindow?: false | EventWindowLimits;
   readonly publicationPolicy?: (
     database: Database.Database,
-    profile: ReplicationProfile
+    profile: ReplicationProfile,
+    codecs: ReplicaCodecs
   ) => ReplicaPublicationPolicy;
 }
 class EventWindowFallback extends Error {}
@@ -210,7 +212,7 @@ export class ReplicaStore {
     this.diagnostics.setRound(round);
   }
   readonly #admissions: CodecRowAdmissions;
-  readonly #localOwnedTables: readonly string[];
+  readonly #localScope: ReplicaLocalScope;
   readonly #projections: ReplicaProjections;
   readonly #localObservationTables: ReadonlySet<string>;
   readonly #cascades: ReplicaCascades;
@@ -273,9 +275,9 @@ export class ReplicaStore {
       historicalCodecs
     );
     this.#materializedProfile = this.stateOrNull()?.profile_hash ?? profile.hash;
-    this.#localOwnedTables = options.localOwnedTables ?? [];
+    this.#localScope = options.localScope ?? {};
     this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs, {
-      ownedTables: this.#localOwnedTables,
+      ...this.#localScope,
     });
     this.rowStorage = new ReplicaRows(
       driver.db,
@@ -296,7 +298,8 @@ export class ReplicaStore {
       profile,
       policies,
       options.projector,
-      codecs
+      codecs,
+      this.#localScope
     );
     const protectedTables = new Set<string>([
       ...profile.tables.map(table => table.name),
@@ -312,7 +315,7 @@ export class ReplicaStore {
     this.#chunkedBlobs = new ChunkedBlobVerifier(driver.db, profile);
     const publicationPolicy = combineChunkedPublicationPolicy(
       chunkedBlobPublicationPolicy(driver.db, this.#chunkedBlobs),
-      options.publicationPolicy?.(driver.db, profile)
+      options.publicationPolicy?.(driver.db, profile, codecs)
     );
     this.#publicationPolicy = publicationPolicy;
     this.#publicationQueue =
@@ -524,7 +527,7 @@ export class ReplicaStore {
         store.#publicationPolicy?.assertBaselineReady?.();
         store.#chunkedBlobs.validate();
         const id = randomUUID();
-        const seed = bootstrapRows(driver, profile, id, codecs, options.localOwnedTables);
+        const seed = bootstrapRows(driver, profile, id, codecs, options.localScope);
         const checkpoint: ReplicaCheckpoint = {
           protocol: 1,
           source: configuration.source,
@@ -798,7 +801,7 @@ export class ReplicaStore {
     assertMaterializedScope(driver, this.profile);
     const physical = new PhysicalRows(this.profile, rows, bindings, driver.db, this.codecs);
     const local = new LocalRows(driver.db, this.profile, this.codecs, undefined, {
-      ownedTables: this.#localOwnedTables,
+      ...this.#localScope,
     });
     for (const table of this.profile.tables) {
       const normalizedValues = (input: readonly ReturnType<typeof sqlValue>[]) =>
@@ -889,7 +892,7 @@ export class ReplicaStore {
             checkpoint.id,
             this.codecs,
             this.rowStorage,
-            this.#localOwnedTables
+            this.#localScope
           );
           if (captured.event.mutations.length) {
             event = decodeReplicaEvent(
@@ -1305,7 +1308,7 @@ export class ReplicaStore {
           this.profile,
           this.rowStorage,
           this.codecs,
-          this.#localOwnedTables
+          this.#localScope
         );
         this.#factMirror = createFactMirror(this.driver, this.profile, (table, values) =>
           local.isKnownLocal(table, values)
@@ -1450,7 +1453,7 @@ export class ReplicaStore {
       this.codecs,
       incompleteManifests,
       this.driver.db,
-      this.#localOwnedTables
+      this.#localScope
     );
     let capturing = false,
       saved = false;

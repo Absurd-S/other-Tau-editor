@@ -314,6 +314,7 @@ export const diarySegmentReplicationPolicy = {
 
 export default {
   white_board_contents: {
+    localScope: { owned: true },
     policy: whiteboardPageReplicationPolicy,
   },
   contents: {

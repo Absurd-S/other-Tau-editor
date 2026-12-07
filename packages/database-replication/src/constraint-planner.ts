@@ -1,3 +1,4 @@
+import type { ReplicaLocalScope } from "@tau/db-schema/replication";
 import { Buffer } from "./bytes";
 import {
   referenceKey,
@@ -50,10 +51,10 @@ export class ReplicaConstraintPlanner {
     codecs: ReplicaCodecs,
     readonly incompleteManifests: ReadonlySet<string> = new Set(),
     private readonly localDatabase = driver.db,
-    ownedTables?: readonly string[]
+    localScope?: ReplicaLocalScope
   ) {
     this.#validation = new ConstraintValidation(driver, profile);
-    const local = new LocalRows(driver.db, profile, codecs, undefined, { ownedTables });
+    const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
     this.#localScopeTables = new Set(
       profile.tables
         .filter(
@@ -64,7 +65,7 @@ export class ReplicaConstraintPlanner {
         .map(table => table.name)
     );
     this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs, {
-      ownedTables,
+      ...localScope,
       adoptedDatabase: localDatabase,
       global: (table, key) => this.#globalAddresses.has(localKey(table, key.map(sqlValue))),
     });

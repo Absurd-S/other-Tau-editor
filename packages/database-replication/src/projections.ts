@@ -6,8 +6,10 @@ import {
   type ReplicationProfile,
   type TablePolicy,
   type ReplicaCodecs,
+  type ReplicaLocalScope,
 } from "@tau/db-schema/replication";
-import type { CapturedRow, ReplicaDriver } from "./driver";
+import { LocalRows } from "./local-rows";
+import type { CapturedRow, ReplicaDriver, NativeScalar } from "./driver";
 import { quoteIdentifier } from "./catalog";
 import { replicaDataChanges } from "./install-scope";
 
@@ -17,9 +19,13 @@ export interface ReplicaProjector {
   readonly localInputs?: readonly string[];
   apply(changedFacts: readonly CapturedRow[] | undefined): readonly string[];
 }
+export interface ReplicaProjectionScope {
+  isLocal(table: string, key: readonly NativeScalar[]): boolean;
+}
 export type ReplicaProjectorFactory = (
   db: Database.Database,
-  profile: ReplicationProfile
+  profile: ReplicationProfile,
+  scope?: ReplicaProjectionScope
 ) => ReplicaProjector;
 
 /** 派生表只在事实提交的原事务内重建，不成为另一份可竞争的用户事实。 */
@@ -27,15 +33,25 @@ export class ReplicaProjections {
   readonly tables: readonly string[];
   readonly #projector: ReplicaProjector | undefined;
   #pending: boolean;
+  #local: LocalRows | undefined;
   changeset: Buffer | undefined;
   constructor(
     private readonly driver: ReplicaDriver,
     private readonly profile: ReplicationProfile,
     policies: Readonly<Record<string, TablePolicy>>,
     create: ReplicaProjectorFactory | undefined,
-    private readonly codecs: ReplicaCodecs = {}
+    private readonly codecs: ReplicaCodecs = {},
+    localScope: ReplicaLocalScope = {}
   ) {
-    this.#projector = create?.(driver.db, profile);
+    this.#projector = create?.(driver.db, profile, {
+      isLocal: (name, key) => {
+        const table = profile.tables.find(table => table.name === name);
+        if (!table) return false;
+        this.#local ??= new LocalRows(driver.db, profile, codecs, undefined, localScope);
+        const row = this.#local.read(table, key);
+        return row !== undefined && this.#local.isLocal(table, row);
+      },
+    });
     this.#pending = Boolean(this.#projector);
     const tables = this.#projector?.tables ?? [];
     if (
@@ -162,6 +178,7 @@ export class ReplicaProjections {
   }
   apply(changedFacts: readonly CapturedRow[] | undefined, before?: Uint8Array): readonly string[] {
     this.changeset = undefined;
+    this.#local = undefined;
     if (!this.#projector || (!this.#pending && changedFacts?.length === 0)) return [];
     if (!this.driver.db.inTransaction) throw new Error("复制派生更新必须在原事务内执行");
     let tables: readonly string[] = [];

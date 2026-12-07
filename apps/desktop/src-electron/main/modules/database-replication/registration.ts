@@ -127,7 +127,7 @@ export async function requestDesktopReplicaRegistration(input: {
       if (preparation) {
         const driver = new ReplicaDriver({}, database);
         try {
-          await preparation.run(database, check, driver);
+          await preparation.run(database, check, driver, desktopReplicaCodecs);
         } finally {
           driver.stop();
           database.defaultSafeIntegers(false);

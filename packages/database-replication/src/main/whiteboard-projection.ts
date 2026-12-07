@@ -5,11 +5,12 @@ import { WhiteboardModel } from "@tau/collaboration";
 import { validateContentContractsSync } from "./content-contracts";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
 import { WhiteboardDocumentRepository } from "./whiteboard-repository";
-import type { ReplicaProjector } from "../projections";
+import type { ReplicaProjector, ReplicaProjectionScope } from "../projections";
 
 export function whiteboardReplicaProjection(
   database: Database.Database,
-  profile: ReplicationProfile
+  profile: ReplicationProfile,
+  scope?: ReplicaProjectionScope
 ): ReplicaProjector {
   const db = new Proxy(database, {
     get(target, key) {
@@ -18,7 +19,7 @@ export function whiteboardReplicaProjection(
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  const entities = entityRetentionProjection(db, profile);
+  const entities = entityRetentionProjection(db, profile, scope);
   const repository = new WhiteboardDocumentRepository(db, ""),
     table = profile.tables.find(table => table.name === "whiteboard_documents");
   const documentIndex = table?.columns.findIndex(column => column.name === "document_id") ?? -1;
@@ -94,6 +95,7 @@ export function whiteboardReplicaProjection(
         }
       let changed = false;
       for (const id of ids) {
+        if (scope?.isLocal("whiteboard_documents", [id])) continue;
         const state = db
           .prepare("SELECT state FROM whiteboard_documents WHERE document_id=?")
           .pluck()

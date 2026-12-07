@@ -30,6 +30,20 @@ export const whiteboardDocumentReplicationPolicy = {
 
 export default {
   whiteboard_documents: {
+    localScope: {
+      owned: true,
+      holders: [
+        { table: "white_boards", column: "document_id" },
+        {
+          table: "white_board_contents",
+          relation: {
+            table: "whiteboard_document_pages",
+            owner: "content_id",
+            target: "document_id",
+          },
+        },
+      ],
+    },
     storage: "whiteboard",
     policy: whiteboardDocumentReplicationPolicy,
   },

@@ -1,3 +1,4 @@
+import type { ReplicaLocalScope } from "@tau/db-schema/replication";
 import { Buffer } from "./bytes";
 import { randomUUID } from "./crypto";
 import {
@@ -81,7 +82,7 @@ type CaptureInput = [
   checkpointId: string,
   codecs?: ReplicaCodecs,
   lookupStored?: CaptureLookup,
-  ownedTables?: readonly string[],
+  localScope?: ReplicaLocalScope,
 ];
 
 export function normalizeCapture(...input: CaptureInput): CapturedEvent {
@@ -99,7 +100,7 @@ function captureRows(
     checkpointId,
     codecs = {},
     lookupStored,
-    ownedTables,
+    localScope,
   ]: CaptureInput,
   scoped: boolean
 ): CapturedEvent {
@@ -131,7 +132,7 @@ function captureRows(
         const binding = knownBinding(table, key.map(sqlValue));
         return Boolean(binding && knownRow(binding.ref));
       },
-      ownedTables
+      localScope
     );
   const readers = new Map<string, ReturnType<typeof captureReader>>();
   for (const change of changes) {
@@ -514,9 +515,9 @@ export function bootstrapRows(
   profile: ReplicationProfile,
   checkpointId: string,
   codecs: ReplicaCodecs = {},
-  ownedTables?: readonly string[]
+  localScope?: ReplicaLocalScope
 ): { rows: LogicalRow[]; bindings: IdentityBinding[] } {
-  const local = new LocalRows(driver.db, profile, codecs, undefined, { ownedTables });
+  const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
   const changes: CapturedRow[] = profile.tables.flatMap(table => {
     const reader = captureReader(driver, table);
     const values = driver.db.prepare(reader.select).raw().all() as NativeScalar[][];
@@ -544,7 +545,7 @@ export function bootstrapRows(
     clock: "0",
   };
   const normalized = captureRows(
-    [driver, profile, changes, [], [], header, checkpointId, codecs, undefined, ownedTables],
+    [driver, profile, changes, [], [], header, checkpointId, codecs, undefined, localScope],
     true
   );
   const stamp = { clock: "0", actor: "seed", sequence: "0" };

@@ -99,7 +99,7 @@ export default {
     policy: { identity: "natural", appendOnly: true },
   },
   content_links: { policy: contentLinkReplicationPolicy },
-  data_tables: { policy: dataTableReplicationPolicy },
+  data_tables: { localScope: { owned: true }, policy: dataTableReplicationPolicy },
   data_table_views: {
     policy: {
       references: [{ columns: ["table_id"], targetTable: "data_tables", targetColumns: ["id"] }],

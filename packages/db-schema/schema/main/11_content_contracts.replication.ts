@@ -72,6 +72,15 @@ export default {
     policy: contentStateReplicationPolicy,
   },
   entity_identities: {
+    localScope: {
+      aliases: [
+        {
+          column: "local_id",
+          matches: { created_at: "create_time" },
+          when: { retired_at: sqlValue(null) },
+        },
+      ],
+    },
     policy: entityIdentityReplicationPolicy,
   },
   content_entity_relations: {

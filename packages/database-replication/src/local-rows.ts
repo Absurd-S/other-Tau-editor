@@ -9,22 +9,26 @@ import {
   valueReferences,
   referenceKey,
   type ReplicaCodecs,
+  type ReplicaLocalScope,
   type ReplicationProfile,
   type ReplicationTable,
   type ReplicationField,
   type RowReference,
   type FieldValue,
+  type ValueReference,
 } from "@tau/db-schema/replication";
 import { quoteIdentifier } from "./catalog";
 import type { CapturedRow, NativeScalar } from "./driver";
 import { bindValue, localKey, PhysicalRows } from "./physical";
+import { ReplicaRows } from "./rows";
 import { RecoveryRowStore } from "./recovery-rows";
 import { storedKeyCandidates, decodeStoredKey } from "./stored-values";
 import type { ReplicaDriver } from "./driver";
 
 type SqlRow = Readonly<Record<string, NativeScalar>>;
-export interface LocalRowsOptions {
-  readonly ownedTables?: readonly string[];
+type ScopeAddress = { table: ReplicationTable; key: readonly NativeScalar[] };
+type ScopeReference = ScopeAddress & { required: boolean; sql: boolean };
+export interface LocalRowsOptions extends ReplicaLocalScope {
   readonly adoptedDatabase?: Database.Database;
   readonly observed?: ReadonlySet<string>;
   readonly global?: (table: string, key: readonly NativeScalar[]) => boolean;
@@ -39,9 +43,11 @@ export class LocalRows {
   readonly #global = new Set<string>();
   readonly #owned: ReadonlySet<string>;
   #addresses: PhysicalRows | undefined;
-  #typedOwners:
-    | Map<string, Map<string, { table: ReplicationTable; key: readonly NativeScalar[] }>>
-    | undefined;
+  readonly #rows: ReplicaRows | undefined;
+  readonly #typedOwners = new Map<
+    string,
+    Map<string, Map<string, { table: ReplicationTable; key: readonly NativeScalar[] }>>
+  >();
   readonly #adopted:
     | {
         readonly identity: Database.Statement;
@@ -79,12 +85,16 @@ export class LocalRows {
             .pluck(),
         }
       : undefined;
+    this.#rows = this.#adopted ? new ReplicaRows(adopted, profile) : undefined;
     for (const table of profile.tables)
       if (table.fields.some(field => field.codec && codecs[field.codec]?.localSql)) {
         this.tables.add(table.name);
         this.#directTables.add(table.name);
       }
-    if (this.tables.size) for (const name of this.#owned) this.tables.add(name);
+    if (this.tables.size) {
+      for (const name of this.#owned) this.tables.add(name);
+      for (const name of Object.keys(options.aliases ?? {})) this.tables.add(name);
+    }
     let previous: number;
     do {
       previous = this.tables.size;
@@ -188,25 +198,45 @@ export class LocalRows {
       })
     );
   }
-  private hasHoldingField(field: ReplicationField): boolean {
+  private aliasHolds(name: string, target?: string): boolean {
+    const table = this.profile.tables.find(table => table.name === name);
     return Boolean(
-      field.codecReferences?.some(ref => ref.required && this.#owned.has(ref.targetTable)) ||
+      table &&
+      this.options.aliases?.[name]?.some(rule => {
+        const ref = table.fields.find(field => field.columns.includes(rule.column))?.reference;
+        return (
+          ref &&
+          [ref.table, ...Object.values(ref.variants ?? {})].some(
+            name => name !== null && this.#owned.has(name) && (!target || target === name)
+          )
+        );
+      })
+    );
+  }
+  private hasAlias(field: ReplicationField, target?: string): boolean {
+    return [
+      ...(field.codecReferences ?? []).map(ref => ref.targetTable),
+      ...(field.jsonReferences ?? []).flatMap(ref => [
+        ref.targetTable,
+        ...Object.values(ref.variants ?? {}),
+      ]),
+    ].some(name => name !== null && this.aliasHolds(name, target));
+  }
+  private hasHoldingField(field: ReplicationField, target?: string): boolean {
+    const owned = (name: string | null) =>
+      name !== null && this.#owned.has(name) && (!target || target === name);
+    return Boolean(
+      field.codecReferences?.some(ref => ref.required && owned(ref.targetTable)) ||
       field.jsonReferences?.some(
         ref =>
           ref.required !== false &&
-          [ref.targetTable, ...Object.values(ref.variants ?? {})].some(
-            name => name !== null && this.#owned.has(name)
-          )
-      )
+          [ref.targetTable, ...Object.values(ref.variants ?? {})].some(owned)
+      ) ||
+      this.hasAlias(field, target)
     );
   }
   private fieldReferences(row: SqlRow, fields: readonly ReplicationField[]) {
-    const result: {
-      table: ReplicationTable;
-      key: readonly NativeScalar[];
-      required: boolean;
-      sql: boolean;
-    }[] = [];
+    const result: ScopeReference[] = [];
     const sql = Object.fromEntries(
       Object.entries(row).map(([column, value]) => [column, sqlValue(value)])
     );
@@ -269,60 +299,122 @@ export class LocalRows {
         },
         resolve
       );
-      for (const ref of valueReferences(value)) {
-        const target = this.profile.tables.find(item => item.name === ref.target.table);
-        if (!target || !this.tables.has(target.name)) continue;
-        let address = local.get(referenceKey(ref.target));
-        const sqlAddress = address !== undefined;
-        if (!address) {
-          this.#addresses ??= new PhysicalRows(this.profile, [], [], this.db, this.codecs, {
-            existingOnly: true,
-            row: () => undefined,
-            binding: ref => {
-              const raw = this.#adopted?.address.get(ref.table, ref.key, ref.birth);
-              return raw === undefined ? undefined : { ref, local: decodeStoredKey(raw) };
-            },
+      result.push(...this.referenceAddresses(valueReferences(value), local));
+    }
+    return result;
+  }
+  private referenceAddresses(
+    references: readonly ValueReference[],
+    local: ReadonlyMap<string, ScopeAddress> = new Map()
+  ): ScopeReference[] {
+    const result: ScopeReference[] = [];
+    for (const ref of references) {
+      const target = this.profile.tables.find(item => item.name === ref.target.table);
+      if (!target || !this.tables.has(target.name)) continue;
+      let address = local.get(referenceKey(ref.target));
+      const sqlAddress = address !== undefined;
+      if (!address) {
+        this.#addresses ??= new PhysicalRows(this.profile, [], [], this.db, this.codecs, {
+          existingOnly: true,
+          row: () => undefined,
+          binding: ref => {
+            const raw = this.#adopted?.address.get(ref.table, ref.key, ref.birth);
+            return raw === undefined ? undefined : { ref, local: decodeStoredKey(raw) };
+          },
+        });
+        address = {
+          table: target,
+          key: this.#addresses.binding(ref.target).local.map(bindValue),
+        };
+      }
+      result.push({ ...address, required: ref.required, sql: sqlAddress });
+      const aliases = this.options.aliases?.[target.name];
+      const alias = aliases?.length ? this.read(target, address.key) : undefined;
+      if (!alias) continue;
+      for (const rule of aliases ?? []) {
+        if (
+          Object.entries(rule.when ?? {}).some(
+            ([column, value]) => canonicalJson(sqlValue(alias[column]!)) !== canonicalJson(value)
+          )
+        )
+          continue;
+        const field = target.fields.find(field => field.columns.includes(rule.column)),
+          reference = field?.reference;
+        if (!field || !reference) throw new Error("本机范围别名必须指向声明的SQL引用");
+        const columns = field.columns.map(column => sqlValue(alias[column]!));
+        if (isEmptyReplicationReference(field, columns)) continue;
+        const name = reference.discriminator
+          ? selectSqlReferenceTarget(reference, sqlValue(alias[reference.discriminator]!))
+          : reference.table;
+        const owned = this.profile.tables.find(table => table.name === name);
+        if (!owned || !this.#owned.has(owned.name)) continue;
+        for (const row of this.matching(owned, reference.columns, columns.map(bindValue))) {
+          if (
+            Object.entries(rule.matches ?? {}).some(
+              ([column, targetColumn]) =>
+                canonicalJson(sqlValue(alias[column]!)) !==
+                canonicalJson(sqlValue(row[targetColumn]!))
+            )
+          )
+            continue;
+          result.push({
+            table: owned,
+            key: owned.primaryKey.map(column => row[column]!),
+            required: true,
+            sql: false,
           });
-          address = {
-            table: target,
-            key: this.#addresses.binding(ref.target).local.map(bindValue),
-          };
         }
-        result.push({ ...address, required: ref.required, sql: sqlAddress });
       }
     }
     return result;
   }
-  private typedOwners() {
-    if (this.#typedOwners) return this.#typedOwners;
-    const owners = new Map<
-      string,
-      Map<string, { table: ReplicationTable; key: readonly NativeScalar[] }>
-    >();
-    this.#typedOwners = owners;
+  private typedOwners(target: string) {
+    const cached = this.#typedOwners.get(target);
+    if (cached) return cached;
+    const owners = new Map<string, Map<string, ScopeAddress>>();
+    this.#typedOwners.set(target, owners);
     for (const table of this.profile.tables) {
-      const fields = table.fields.filter(field => this.hasHoldingField(field));
+      const fields = table.fields.filter(field => this.hasHoldingField(field, target));
       if (!fields.length) continue;
-      // 未改写的既有强引用者，其目标必已接管；只读地址见证，无需解码全部旧Yjs状态。
       const adopted = new Set(
         (this.#adopted?.keys.all(table.name) ?? []).map(key =>
           localKey(table.name, decodeStoredKey(key))
         )
       );
       const seen = new Set<string>();
+      const retain = (key: readonly NativeScalar[], references: readonly ScopeReference[]) => {
+        const id = localKey(table.name, key.map(sqlValue));
+        seen.add(id);
+        for (const ref of references) {
+          if (!ref.required || ref.table.name !== target) continue;
+          const address = localKey(ref.table.name, ref.key.map(sqlValue));
+          const holding = owners.get(address) ?? new Map();
+          holding.set(id, { table, key });
+          owners.set(address, holding);
+        }
+      };
+      // 既有事实已有完整引用清单；读取它而非再次解码原Yjs正文，仍保留删除节点的引用。
+      if (fields.some(field => this.hasAlias(field, target)))
+        for (const row of this.#rows?.inTable(table.name) ?? []) {
+          if (row.deleted) continue;
+          const key = this.#rows?.byReference(row.ref)?.local.map(bindValue);
+          if (!key) throw new Error("既有持有者缺少本机地址");
+          const id = localKey(table.name, key.map(sqlValue));
+          if (this.options.observed?.has(id)) continue;
+          retain(
+            key,
+            this.referenceAddresses(
+              fields.flatMap(field =>
+                valueReferences(row.fields[field.id]?.value ?? { kind: "values", values: [] })
+              )
+            )
+          );
+        }
       const add = (row: SqlRow | undefined) => {
         if (!row) return;
         const key = table.primaryKey.map(column => row[column]!);
         const id = localKey(table.name, key.map(sqlValue));
-        if (seen.has(id)) return;
-        seen.add(id);
-        for (const ref of this.fieldReferences(row, fields)) {
-          if (!ref.required || !this.#owned.has(ref.table.name)) continue;
-          const target = localKey(ref.table.name, ref.key.map(sqlValue));
-          const holding = owners.get(target) ?? new Map();
-          holding.set(id, { table, key });
-          owners.set(target, holding);
-        }
+        if (!seen.has(id)) retain(key, this.fieldReferences(row, fields));
       };
       for (const raw of this.db
         .prepare(
@@ -330,8 +422,8 @@ export class LocalRows {
         )
         .safeIntegers(true)
         .iterate() as Iterable<SqlRow>) {
-        const key = table.primaryKey.map(column => raw[column]!);
-        const id = localKey(table.name, key.map(sqlValue));
+        const key = table.primaryKey.map(column => raw[column]!),
+          id = localKey(table.name, key.map(sqlValue));
         if (adopted.has(id) && !this.options.observed?.has(id)) continue;
         add(this.read(table, key));
       }
@@ -340,13 +432,42 @@ export class LocalRows {
     }
     return owners;
   }
+  private holdingSql(owner: ReplicationTable, field: ReplicationField, target: string): boolean {
+    return Boolean(
+      field.reference?.retains ||
+      this.options.holders?.[target]?.some(
+        rule => rule.table === owner.name && rule.column && field.columns.includes(rule.column)
+      )
+    );
+  }
+  private relationOwners(table: ReplicationTable, row: SqlRow) {
+    return (this.options.holders?.[table.name] ?? []).flatMap(rule => {
+      if (!rule.relation) return [];
+      const owner = this.profile.tables.find(table => table.name === rule.table);
+      if (!owner || owner.primaryKey.length !== 1 || table.primaryKey.length !== 1)
+        throw new Error("本机范围拥有者关系要求单列主键");
+      const relation = rule.relation;
+      return this.db
+        .prepare(
+          `SELECT ${quoteIdentifier(relation.owner)} FROM ${quoteIdentifier(relation.table)} WHERE ${quoteIdentifier(relation.target)} IS ?`
+        )
+        .safeIntegers(true)
+        .pluck()
+        .all(row[table.primaryKey[0]!]!)
+        .flatMap(key => {
+          const candidate = this.read(owner, [key as NativeScalar]);
+          return candidate ? [{ table: owner, row: candidate }] : [];
+        });
+    });
+  }
   private exclusivelyLocal(table: ReplicationTable, row: SqlRow, path: Set<string>): boolean {
     let local = false;
     for (const owner of this.profile.tables)
       for (const field of owner.fields) {
         const ref = field.reference;
         if (
-          !ref?.retains ||
+          !ref ||
+          !this.holdingSql(owner, field, table.name) ||
           ![ref.table, ...Object.values(ref.variants ?? {})].includes(table.name)
         )
           continue;
@@ -368,10 +489,14 @@ export class LocalRows {
       table.name,
       table.primaryKey.map(column => sqlValue(row[column]!))
     );
-    for (const owner of this.typedOwners().get(id)?.values() ?? []) {
+    for (const owner of this.typedOwners(table.name).get(id)?.values() ?? []) {
       const candidate = this.read(owner.table, owner.key);
       if (!candidate) continue;
       if (!this.isLocal(owner.table, candidate, path)) return false;
+      local = true;
+    }
+    for (const owner of this.relationOwners(table, row)) {
+      if (!this.isLocal(owner.table, owner.row, path)) return false;
       local = true;
     }
     return local;
@@ -428,7 +553,8 @@ export class LocalRows {
         const discriminator = values[reference.discriminator];
         targetName = selectSqlReferenceTarget(reference, discriminator) ?? null;
       }
-      if (reference.retains && targetName && this.#owned.has(targetName)) continue;
+      if (targetName && this.#owned.has(targetName) && this.holdingSql(table, field, targetName))
+        continue;
       const target = this.profile.tables.find(item => item.name === targetName);
       if (!target || !this.tables.has(target.name)) continue;
       const found = this.db
@@ -488,7 +614,7 @@ export class LocalRows {
       const sharesSql = table.fields.some(field => {
         const ref = field.reference;
         if (
-          !ref?.retains ||
+          !ref ||
           (change.operation === "update" &&
             !field.columns.some(column => {
               const at = table.columns.findIndex(item => item.name === column);
@@ -500,7 +626,8 @@ export class LocalRows {
           ? selectSqlReferenceTarget(ref, sqlValue(row[ref.discriminator]!))
           : ref.table;
         const target = this.profile.tables.find(table => table.name === name);
-        if (!target || !this.#owned.has(target.name)) return false;
+        if (!target || !this.#owned.has(target.name) || !this.holdingSql(table, field, target.name))
+          return false;
         return before
           .matching(
             target,
@@ -541,7 +668,7 @@ export function preserveLocalRows(
     readonly profile: ReplicationProfile;
     readonly codecs: ReplicaCodecs;
     readonly check: () => void;
-    readonly ownedTables?: readonly string[];
+    readonly localScope?: ReplicaLocalScope;
   }
 ): Readonly<Record<string, number>> {
   const db = driver.db;
@@ -555,7 +682,7 @@ export function preserveLocalRows(
       )
         throw new Error("REPLICA_LOCAL_SCOPE: 本机原材料须在首次基线前确认");
       const scope = new LocalRows(db, input.profile, input.codecs, undefined, {
-        ownedTables: input.ownedTables,
+        ...input.localScope,
       });
       const originals = new RecoveryRowStore(db, input.source, scope.tables, "local");
       const preserved: Record<string, number> = {};
@@ -596,7 +723,7 @@ export function scopeCapturedRows(
   codecs: ReplicaCodecs,
   changes: readonly CapturedRow[],
   bound: (table: string, key: readonly NativeScalar[]) => boolean,
-  ownedTables?: readonly string[]
+  localScope?: ReplicaLocalScope
 ): readonly CapturedRow[] {
   const observed = new Set(
     changes.map(change => {
@@ -613,7 +740,7 @@ export function scopeCapturedRows(
     })
   );
   const after = new LocalRows(db, profile, codecs, undefined, {
-    ownedTables,
+    ...localScope,
     global: bound,
     observed,
   });
@@ -642,7 +769,7 @@ export function scopeCapturedRows(
     );
   }
   const before = new LocalRows(db, profile, codecs, originals, {
-    ownedTables,
+    ...localScope,
     global: bound,
     observed,
   });

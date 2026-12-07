@@ -3,7 +3,7 @@ import {
   mainReplicaLegacyReferences,
   mainReplicaLegacyCollections,
   mainReplicaStorageTypes,
-  mainReplicaOwnedTables,
+  mainReplicaLocalScope,
 } from "@tau/db-schema/main-replication";
 import { compileReplicationProfile, type TablePolicy } from "@tau/db-schema/replication";
 import type { ReplicaBootstrapAccess } from "../bootstrap";
@@ -26,7 +26,7 @@ export function mainReplicaBootstrapPreparation(
   policies: Readonly<Record<string, TablePolicy>>
 ): ReplicaBootstrapAccess["preparation"] {
   const types = mainReplicaStorageTypes(policies);
-  const ownedTables = mainReplicaOwnedTables(policies);
+  const localScope = mainReplicaLocalScope(policies);
   const recurrence = types.includes("task-recurrence"),
     calendar = types.includes("calendar-records"),
     flashcards = types.includes("flashcards"),
@@ -61,7 +61,7 @@ export function mainReplicaBootstrapPreparation(
         )
       ),
     ],
-    async run(database, check, driver) {
+    async run(database, check, driver, availableCodecs = mainReplicaCodecs) {
       const prepareReferences = async () => {
         if (!references) return;
         const profile = await compileReplicationProfile(
@@ -71,9 +71,9 @@ export function mainReplicaBootstrapPreparation(
         );
         check();
         const codecs = Object.fromEntries(
-          Object.entries(mainReplicaCodecs).map(([id, codec]) => [
+          Object.entries(availableCodecs).map(([id, codec]) => [
             id,
-            codec.forProfile?.(profile, mainReplicaCodecs) ?? codec,
+            codec.forProfile?.(profile, availableCodecs) ?? codec,
           ])
         );
         if (
@@ -82,7 +82,7 @@ export function mainReplicaBootstrapPreparation(
           )
         ) {
           assertPluginStorageReady(readPluginStorageReadiness(database));
-          preserveLocalRows(driver, { source, profile, codecs, check, ownedTables });
+          preserveLocalRows(driver, { source, profile, codecs, check, localScope });
         }
         if (types.includes("content")) {
           const result = prepareLegacyContentHeaders(database, { source, check });
@@ -93,7 +93,7 @@ export function mainReplicaBootstrapPreparation(
           source,
           profile,
           codecs,
-          ownedTables,
+          localScope,
           check,
           additional: mainReplicaLegacyReferences(policies).map(({ table, reference }) => ({
             table,
