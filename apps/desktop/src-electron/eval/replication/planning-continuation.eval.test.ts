@@ -394,14 +394,18 @@ it("已确认的本机资料及纯投影列尾段不重读无关事实，真正�
   for (const frame of frames) await remote.receive(frame as Buffer);
   remote.reconcile();
   remote.write(db => db.exec("UPDATE facts SET score=4 WHERE title='\"kept\"'"));
+  const unrelatedBeforeReceive = unrelatedNormalized;
   for (const frame of remote.frames()) await f.endpoint.receive(frame);
   await f.endpoint.reconcile();
+  expect(unrelatedNormalized).toBe(unrelatedBeforeReceive);
   expect(f.native.db.prepare("SELECT score,cached_path FROM facts WHERE id=1").get()).toEqual({
     score: 4n,
     cached_path: "local-file",
   });
+  const unrelatedBeforeCapture = unrelatedNormalized;
   f.write("UPDATE facts SET title='\"changed\"' WHERE id=1");
   await f.endpoint.reconcile();
+  expect(unrelatedNormalized).toBe(unrelatedBeforeCapture);
   expect(normalized).toBeGreaterThan(before);
   expect(f.native.db.prepare("SELECT title FROM facts").pluck().get()).toBe('"changed"');
   await f.replay();

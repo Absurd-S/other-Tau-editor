@@ -356,12 +356,15 @@ export class CapturedSourcePlanner {
         if (!changes || changes.some(row => !tables.includes(row.table)))
           throw new Error("已确认安装超出来源观察范围");
         const previousStamp = driver.stamp();
-        driver.db.transaction(() => {
-          driver.db.pragma("defer_foreign_keys=ON");
-          if (frozen.bytes.length) driver.applyVerified(frozen.bytes, tables);
-          applyAllocatorSequences(driver, frozen.sequences, this.options.configuration.tables);
-        })();
-        if (driver.stamp() !== previousStamp) store.invalidatePlanning({ previousStamp, changes });
+        if (!store.installVerifiedCommit(frozen, frozen.verification, tables)) {
+          driver.db.transaction(() => {
+            driver.db.pragma("defer_foreign_keys=ON");
+            if (frozen.bytes.length) driver.applyVerified(frozen.bytes, tables);
+            applyAllocatorSequences(driver, frozen.sequences, this.options.configuration.tables);
+          })();
+          if (driver.stamp() !== previousStamp)
+            store.invalidatePlanning({ previousStamp, changes });
+        }
         observed.stamp = frozen.token;
         this.#installs++;
         return true;
@@ -438,9 +441,12 @@ export class CapturedSourcePlanner {
       const proof = observed.continuation;
       if (receipts.length === batches.length && observed.sequences) {
         const sequences = observed.sequences;
+        const previousStamp = driver.stamp();
         driver.db.transaction(() =>
           applyAllocatorSequences(driver, sequences, this.options.configuration.tables)
         )();
+        if (driver.stamp() !== previousStamp)
+          store.invalidatePlanning({ previousStamp, changes: [] });
       }
       const bytes = driver.takeDelta();
       driver.stopDelta();
@@ -452,6 +458,11 @@ export class CapturedSourcePlanner {
         driver.db.prepare("SELECT count(*) FROM replica_events").pluck().get()
       );
       committing = true;
+      const continuationMaterial =
+        receipts.length === batches.length && proof
+          ? { expected: proof.expected, bytes, batches: raw, sequences: proof.sequences }
+          : undefined;
+      const verification = continuationMaterial && store.verifyCommitMaterial(continuationMaterial);
       const committed = await this.access.commit({ expected: observed.stamp, bytes, receipts });
       this.check();
       if (committed === null) {
@@ -484,6 +495,7 @@ export class CapturedSourcePlanner {
               bytes,
               batches: raw,
               sequences: proof.sequences,
+              verification,
             }
           : undefined;
       // 内存映像超过预算后重新核验边界；文件观察继续沿既有尾段证明接纳。

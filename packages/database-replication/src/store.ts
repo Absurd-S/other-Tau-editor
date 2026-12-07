@@ -53,6 +53,7 @@ import type {
 import { normalizeCapture, bootstrapRows } from "./capture";
 import { quoteIdentifier, readReplicationCatalog } from "./catalog";
 import { ReplicaDriver, type CapturedRow } from "./driver";
+import { applyAllocatorSequences } from "./allocator-sequences";
 import { withReplicaInstallScope } from "./install-scope";
 import { ReplicaRows, ROW_STORAGE_FORMAT, LEGACY_ROW_STORAGE_FORMAT } from "./rows";
 import { compactReplicaMetadataPayloads } from "./metadata-maintenance";
@@ -97,6 +98,41 @@ interface LocalState {
   revision: bigint;
   checkpoint: Buffer;
   materialized: Buffer;
+}
+
+export interface ReplicaCommitMaterial {
+  readonly expected: string;
+  readonly bytes: Uint8Array;
+  readonly batches?: readonly Uint8Array[];
+  readonly sequences: Readonly<Record<string, string>>;
+}
+const verificationBrand = Symbol("replica-commit-verification");
+export interface ReplicaCommitVerification {
+  readonly [verificationBrand]: true;
+}
+const commitVerifications = new WeakMap<
+  ReplicaCommitVerification,
+  {
+    scope: string;
+    digest: string;
+    replayRequired: boolean;
+  }
+>();
+function commitMaterialDigest(input: ReplicaCommitMaterial): string {
+  const part = (bytes: Uint8Array) => [
+    bytes.length,
+    createHash("sha256").update(bytes).digest("hex"),
+  ];
+  return createHash("sha256")
+    .update(
+      canonicalJson({
+        expected: input.expected,
+        batches: (input.batches ?? []).map(part),
+        metadata: part(input.bytes),
+        sequences: input.sequences,
+      })
+    )
+    .digest("hex");
 }
 export interface ReplicaConfiguration {
   readonly source: string;
@@ -1668,6 +1704,98 @@ export class ReplicaStore {
     this.#listeners.clear();
     this.#factMirror?.close();
     if (!options.keepDatabase) this.driver.close();
+  }
+  /** 只在当前事实已核验时签发进程内见证；原生确认仍由原CAS边界完成。 */
+  verifyCommitMaterial(input: ReplicaCommitMaterial): ReplicaCommitVerification | undefined {
+    if (
+      this.#depth ||
+      this.driver.db.inTransaction ||
+      this.#verifiedFactsStamp !== this.driver.stamp()
+    )
+      return;
+    const state = this.state();
+    if (
+      state.source_id !== this.configuration.source ||
+      state.epoch !== this.configuration.epoch ||
+      state.actor_id !== this.configuration.actor ||
+      state.profile_hash !== this.profile.hash
+    )
+      return;
+    const verification: ReplicaCommitVerification = Object.freeze({
+      [verificationBrand]: true as const,
+    });
+    commitVerifications.set(verification, {
+      scope: canonicalJson([this.configuration, this.profile.hash]),
+      digest: commitMaterialDigest(input),
+      replayRequired: this.#publicationReplayRequired,
+    });
+    return verification;
+  }
+  /** 同一原生前值上的精确回放可沿用另一规划观察已完成的事实核验。 */
+  installVerifiedCommit(
+    input: ReplicaCommitMaterial,
+    verification: ReplicaCommitVerification | undefined,
+    tables: readonly string[]
+  ): boolean {
+    if (
+      !verification ||
+      this.#depth ||
+      this.driver.db.inTransaction ||
+      this.#verifiedFactsStamp !== this.driver.stamp()
+    )
+      return false;
+    const proof = commitVerifications.get(verification);
+    if (
+      !proof ||
+      proof.scope !== canonicalJson([this.configuration, this.profile.hash]) ||
+      proof.digest !== commitMaterialDigest(input)
+    )
+      return false;
+    const state = this.state();
+    if (
+      state.source_id !== this.configuration.source ||
+      state.epoch !== this.configuration.epoch ||
+      state.actor_id !== this.configuration.actor ||
+      state.profile_hash !== this.profile.hash
+    )
+      return false;
+    const driver = this.driver;
+    const previousStamp = driver.stamp();
+    const changes = [...(input.batches ?? []), input.bytes].flatMap(bytes => driver.inspect(bytes));
+    let facts: Uint8Array = new Uint8Array();
+    let confirmAdmission: (() => void) | undefined;
+    driver.startDelta(this.profile.tables.map(table => table.name));
+    try {
+      driver.db.transaction(() => {
+        driver.db.pragma("defer_foreign_keys=ON");
+        for (const bytes of input.batches ?? [])
+          driver.runVerified(driver.inspect(bytes), tables, () => driver.applyCaptured(bytes));
+        if (input.bytes.length) driver.applyVerified(input.bytes, tables);
+        applyAllocatorSequences(driver, input.sequences, tables);
+        facts = driver.takeDelta();
+        confirmAdmission = this.#admissions.prepare(
+          codecAdmissionChanges(this.profile, driver.inspect(facts))
+        );
+      })();
+    } finally {
+      driver.stopDelta();
+    }
+    confirmAdmission?.();
+    if (
+      this.#projections.preservesFacts(
+        changes.filter(row => !this.#localObservationTables.has(row.table))
+      )
+    ) {
+      this.invalidatePlanning({ previousStamp, changes });
+      return true;
+    }
+    this.#verifiedFactsStamp = driver.stamp();
+    this.#reconciledStamp = undefined;
+    this.#publicationReplayRequired ||= proof.replayRequired;
+    this.#eventWindow?.clear();
+    this.#projections.invalidate();
+    this.updateFactMirror(facts);
+    return true;
   }
   /** 本机私有表及纯投影更新不改变已核验事实，派生读取依赖仍需重新计算。 */
   invalidatePlanning(confirmed?: { previousStamp: string; changes: readonly CapturedRow[] }): void {

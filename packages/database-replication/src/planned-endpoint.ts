@@ -24,6 +24,7 @@ import {
   type ReplicaCommitted,
   type ReplicaConfiguration,
   type ReplicaStoreOptions,
+  type ReplicaCommitVerification,
 } from "./store";
 import type { CapturedRow, ReplicaDriver } from "./driver";
 import { standaloneImage } from "./physical";
@@ -46,6 +47,7 @@ export interface PlannedReplicaCommit {
   readonly token: string;
   readonly bytes: Uint8Array;
   readonly sequences: Readonly<Record<string, string>>;
+  readonly verification?: ReplicaCommitVerification;
 }
 export interface PlannedReplicaAccess {
   request(input: Readonly<Record<string, unknown>>): Promise<unknown>;
@@ -165,13 +167,15 @@ export class PlannedReplicaEndpoint {
       )
         throw new Error("已确认来源增量超出接收观察范围");
       const previousStamp = driver.stamp();
-      driver.db.transaction(() => {
-        driver.db.pragma("defer_foreign_keys=ON");
-        for (const bytes of input.batches) driver.applyCaptured(bytes);
-        if (input.bytes.length) driver.applyVerified(input.bytes, metadata);
-        applyAllocatorSequences(driver, input.sequences, tables);
-      })();
-      if (driver.stamp() !== previousStamp) store.invalidatePlanning({ previousStamp, changes });
+      if (!store.installVerifiedCommit(input, input.verification, [...tables, ...metadata])) {
+        driver.db.transaction(() => {
+          driver.db.pragma("defer_foreign_keys=ON");
+          for (const bytes of input.batches) driver.applyCaptured(bytes);
+          if (input.bytes.length) driver.applyVerified(input.bytes, metadata);
+          applyAllocatorSequences(driver, input.sequences, tables);
+        })();
+        if (driver.stamp() !== previousStamp) store.invalidatePlanning({ previousStamp, changes });
+      }
       cache.token = input.token;
       this.#captures++;
       return true;
@@ -282,6 +286,11 @@ export class PlannedReplicaEndpoint {
             return result;
           }
           attempted = true;
+          const verification = store.verifyCommitMaterial({
+            expected: token,
+            bytes: delta,
+            sequences,
+          });
           const committed = await this.access.request({
             command: "commit",
             expected: token,
@@ -314,6 +323,7 @@ export class PlannedReplicaEndpoint {
             token: committedToken,
             bytes: delta,
             sequences,
+            verification,
           });
           effects?.publish();
           for (const change of notices)
