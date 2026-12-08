@@ -91,7 +91,7 @@ function checkpoint(value: unknown): ReplicaCheckpoint {
     return invalid();
   return header;
 }
-function readManifest(
+export function decodeReplicaRollupManifest(
   bytes: Uint8Array,
   expected: { id: string; source: string; epoch: string; protocolEpoch: number }
 ): ReplicaRollupManifest {
@@ -222,7 +222,7 @@ export async function publishReplicaRollup(
   source.check();
   const bytes = encodeUtf8(canonicalJson({ ...source.header, parts })),
     id = bytesHash(bytes);
-  const manifest = readManifest(bytes, {
+  const manifest = decodeReplicaRollupManifest(bytes, {
     id,
     source: source.header.source,
     epoch: source.header.epoch,
@@ -238,7 +238,7 @@ export async function readReplicaRollup(
   digest(expected.id);
   const bytes = await provider.get(`${root(expected)}manifests/${expected.id}.json`);
   if (!bytes) return invalid();
-  return verified(provider, expected.id, readManifest(bytes, expected));
+  return verified(provider, expected.id, decodeReplicaRollupManifest(bytes, expected));
 }
 function verified(
   provider: ReplicaObjectProvider,

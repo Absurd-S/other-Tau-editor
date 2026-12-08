@@ -7,6 +7,7 @@ import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/trans
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { standaloneImage } from "@tau/database-replication/physical";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import replicaMetadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
 
 const sql =
   "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);CREATE TABLE fail_parent(id INTEGER PRIMARY KEY);CREATE TABLE fail_child(id INTEGER REFERENCES fail_parent(id) DEFERRABLE INITIALLY DEFERRED)";
@@ -418,11 +419,12 @@ for (const platform of ["node", "wasm"] as const)
     const { prepareReplicaRollupSource } = await import("@tau/database-replication/rollup-state");
     const { publishReplicaRollup } = await import("@tau/database-replication/rollup-transfer");
     const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
-    const drivers = Array.from({ length: 5 }, () =>
+    const drivers = Array.from({ length: 6 }, () =>
       runtime ? runtime.open() : new ReplicaDriver()
     );
-    const [writer, offline, replay, candidate, naive] = drivers;
-    if (!writer || !offline || !replay || !candidate || !naive) throw new Error("隔离副本缺失");
+    const [writer, offline, replay, candidate, naive, formal] = drivers;
+    if (!writer || !offline || !replay || !candidate || !naive || !formal)
+      throw new Error("隔离副本缺失");
     const schema = `CREATE TABLE parents(id INTEGER PRIMARY KEY AUTOINCREMENT,bytes BLOB,ratio REAL);
 CREATE TABLE children(id INTEGER PRIMARY KEY AUTOINCREMENT,parent INTEGER NOT NULL REFERENCES parents(id),created INTEGER NOT NULL,caption TEXT NOT NULL,bytes BLOB NOT NULL);
 CREATE TABLE commit_parent(id INTEGER PRIMARY KEY);
@@ -434,6 +436,7 @@ CREATE TABLE commit_child(id INTEGER REFERENCES commit_parent(id) DEFERRABLE INI
       commit_child: { scope: "local" as const },
     };
     for (const driver of drivers) driver.db.exec(schema);
+    formal.db.exec(replicaMetadataSql);
     writer.db.exec("INSERT INTO parents VALUES(1,x'00FF80',1.25)");
     candidate.db.exec("INSERT INTO commit_parent VALUES(7)");
     const configuration = { source: `rollup-replay-${platform}`, epoch: "epoch", actor: "right" };
@@ -509,6 +512,57 @@ CREATE TABLE commit_child(id INTEGER REFERENCES commit_parent(id) DEFERRABLE INI
         schemaRevision: 1,
         rollup,
       };
+      const { prepareDriverReplicaJoin } =
+        await import("@tau/database-replication/bootstrap-driver");
+      const captured = {
+        sourceId: configuration.source,
+        generation: "candidate",
+        epoch: configuration.epoch,
+        actor: "formal",
+        profileHash: a.profile.hash,
+        tables: ["children", "parents"],
+      };
+      let rejectFinal = true;
+      const joinAccess = {
+        check: () => undefined,
+        async beforeCommit() {
+          if (rejectFinal) {
+            rejectFinal = false;
+            throw new Error("final installation interrupted");
+          }
+        },
+        async createDriver(image: Uint8Array) {
+          return formal.fork(image);
+        },
+        async checkpoint() {
+          return { rollup, schemaRevision: 1 };
+        },
+      };
+      const joinOptions = { configuration: captured, policies: rules, storeOptions: epoch2 };
+      await expect(prepareDriverReplicaJoin(formal, joinOptions, joinAccess)).rejects.toThrow(
+        "final installation interrupted"
+      );
+      expect(formal.db.prepare("SELECT * FROM replica_state").all()).toEqual([]);
+      expect(formal.db.prepare("SELECT * FROM replica_events").all()).toEqual([]);
+      expect(formal.db.prepare("SELECT * FROM children").all()).toEqual([]);
+      await prepareDriverReplicaJoin(formal, joinOptions, joinAccess);
+      expect(formal.db.prepare("SELECT * FROM children").all()).toEqual(
+        writer.db.prepare("SELECT * FROM children").all()
+      );
+      expect(
+        formal.db.prepare("SELECT id,hex(payload) AS bytes FROM replica_events ORDER BY id").all()
+      ).toEqual(before.events);
+      expect(formal.db.prepare("SELECT manifest_hash FROM replica_rollup_state").get()).toEqual({
+        manifest_hash: rollup.id,
+      });
+      expect(formal.db.prepare("SELECT actor_id FROM replica_state").get()).toEqual({
+        actor_id: "formal",
+      });
+      const capture = formal.db
+        .prepare("SELECT configuration,schema_cookie FROM replica_capture_state")
+        .get() as { configuration: string; schema_cookie: bigint };
+      expect(JSON.parse(capture.configuration)).toEqual(captured);
+      expect(capture.schema_cookie).toBe(formal.db.pragma("schema_version", { simple: true }));
       const exec = candidate.db.exec.bind(candidate.db);
       let failCommit = true;
       candidate.db.exec = text => {
@@ -615,6 +669,7 @@ CREATE TABLE commit_child(id INTEGER REFERENCES commit_parent(id) DEFERRABLE INI
         ["replay", replay],
         ["joined", candidate],
         ["current-only", naive],
+        ["formal", formal],
       ] as const)
         writeFileSync(resolve(directory, `${name}.db`), standaloneImage(driver.db.serialize()));
       writeFileSync(resolve(directory, "manifest.json"), JSON.stringify(rollup.manifest, null, 2));

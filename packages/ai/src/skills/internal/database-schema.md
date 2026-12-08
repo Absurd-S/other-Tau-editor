@@ -2031,6 +2031,14 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `last_access` | `INTEGER NOT NULL CHECK(last_access>=0)`              |
 | `evicted`     | `INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN(0,1))`   |
 
+### `replica_rollup_state`
+
+| 字段            | SQLite 定义                                     |
+| --------------- | ----------------------------------------------- |
+| `id`            | `TEXT PRIMARY KEY NOT NULL CHECK(id='main')`    |
+| `manifest_hash` | `TEXT NOT NULL CHECK(length(manifest_hash)=64)` |
+| `manifest`      | `BLOB NOT NULL`                                 |
+
 ### `content_document_intents`
 
 | 字段         | SQLite 定义                                                                   |

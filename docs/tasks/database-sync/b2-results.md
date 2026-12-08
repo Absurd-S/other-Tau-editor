@@ -4276,3 +4276,13 @@ rollup专项7项通过（stage5-rollup-final-contracts.log），包含既有Node
 Python独立只读SQLite审计stage5-rollup-independent.json通过：Node与WASM共10份隔离库，核对上述手算终态、反例负控、原事件逐字节并集、原检查点SHA、完整回放的行版本载荷、离线outbox、BLOB原字节、i64与REAL实际SQLite类型，以及完整性／外键／读取前后文件SHA。现场路径记录在报告中，均为小型构造材料，不代表真实全库或真机成本验收。
 
 共享引擎与桌面／移动类型、数据库边界通过；无SQL表／字段／索引变化，schema仍52／162表／171命名索引。下一项继续正式候选装配与原包补齐、安全裁剪屏障及自动re-seed；正式protocolEpoch仍1，mainReplicationReleaseReady仍false，阶段5第二期不算完成，阶段6继续等待。
+
+## 阶段5第二期：共同候选的滚动安装与原生边界
+
+共同bootstrap与直连最终CAS已接纳滚动来源，包含原始事件／发布组和接纳清单。新增本机replica_rollup_state保存清单BLOB及摘要；仅持有效滚动见证的首次加入许可插入限定协议元数据，普通首次基线保持原范围。最终事务复核原基线、当前规则、清单原字节、连续应用水位、行数与无待发／未知状态；原生边界还核验实际原包身份／来源／序号／时钟及当前编译代次。正式配置仍为1，不能把以明确参数2验证的原生凭据契约当作生产epoch2已经启用。
+
+rollup7项通过（stage5-rollup-install-contracts.log），新增覆盖Node／WASM共同候选在最终安装前中断、目标仍空、重试成功；事实、原事件、清单和目标actor的捕获配置一同提交，schema_cookie与最终目标一致。新增无待接纳收件检查后定向重跑2项均通过（stage5-rollup-install-final-contracts.log），其余5项未计作本次重跑。原生既有bootstrap5项和新增滚动凭据1项通过；新增用例验证明确代次、实际原基线及缺失接纳原件的拒绝与保全。没有运行630MB或真机长测。
+
+独立Python只读SQL核验12份隔离SQLite（stage5-rollup-install-independent.json）：正式候选的实际业务值／行版本／原包与来源一致，i64／BLOB／REAL逐类型逐字节正确；捕获身份为目标formal，未确认离线left#1仍保留，清单SHA与规范原字节相符。迟到输入与原基线完整回放仍一致，当前快照负控仍显示错误结果；全部完整性／外键及读取前后SHA通过。
+
+schema52现163表／171命名索引，新增表由中央本机元数据规则分类，业务profile仍a1fc279a…且兼容分类unchanged。schema build／check／prepare、AI Schema4项、共享引擎及两端类型、数据库边界与项目约定Clippy通过。普通应用的滚动发现与调度、安全裁剪屏障、原包补齐及退役重新加入仍待接通，阶段5第二期继续进行，mainReplicationReleaseReady保持false。

@@ -1,0 +1,347 @@
+use super::capture::CaptureConfiguration;
+use rusqlite::Connection;
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const INSTALL_METADATA: &[&str] = &[
+    "replica_events",
+    "replica_inbox",
+    "replica_applications",
+    "replica_publications",
+    "replica_publication_members",
+    "replica_publication_links",
+    "replica_rollup_state",
+];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollupWitness {
+    pub id: String,
+    pub manifest: String,
+}
+fn invalid() -> String {
+    "REPLICA_ROLLUP_INVALID: 滚动见证与实际安装不符，原材料保留".into()
+}
+fn hash(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+}
+fn counter(value: &Value) -> Result<i64, String> {
+    let text = value.as_str().ok_or_else(invalid)?;
+    let number = text.parse::<i64>().map_err(|_| invalid())?;
+    if number < 0 || number.to_string() != text {
+        return Err(invalid());
+    }
+    Ok(number)
+}
+fn manifest(
+    witness: &RollupWitness,
+    configuration: &CaptureConfiguration,
+    protocol_epoch: u64,
+) -> Result<Value, String> {
+    if witness.manifest.len() > 4 * 1024 * 1024
+        || !hash(&witness.id)
+        || format!("{:x}", Sha256::digest(witness.manifest.as_bytes())) != witness.id
+    {
+        return Err(invalid());
+    }
+    let value: Value = serde_json::from_str(&witness.manifest).map_err(|_| invalid())?;
+    if value.as_object().is_none_or(|value| value.len() != 14)
+        || value.to_string() != witness.manifest
+        || value["format"] != "tau-replica-rollup"
+        || value["version"] != 1
+        || protocol_epoch < 2
+        || value["protocolEpoch"].as_u64() != Some(protocol_epoch)
+        || value["schemaRevision"].as_u64().is_none_or(|v| v == 0)
+        || value["source"] != configuration.source_id
+        || value["epoch"] != configuration.epoch
+    {
+        return Err(invalid());
+    }
+    let profiles = value["profiles"].as_array().ok_or_else(invalid)?;
+    let mut unique = BTreeSet::new();
+    for item in profiles {
+        let profile = item.as_str().ok_or_else(invalid)?;
+        if !hash(profile) || !unique.insert(profile) {
+            return Err(invalid());
+        }
+    }
+    if profiles.last().and_then(Value::as_str) != Some(configuration.profile_hash.as_str())
+        || !profiles.contains(&value["original"]["profile"])
+    {
+        return Err(invalid());
+    }
+    for header in [&value["original"], &value["current"]] {
+        if header.as_object().is_none_or(|value| value.len() != 6)
+            || header["protocol"] != 1
+            || header["source"] != configuration.source_id
+            || header["epoch"] != configuration.epoch
+            || header["id"].as_str().is_none_or(str::is_empty)
+            || header["rows"]
+                .as_array()
+                .is_none_or(|rows| !rows.is_empty())
+        {
+            return Err(invalid());
+        }
+    }
+    if value["original"]["id"] != value["current"]["id"]
+        || value["current"]["profile"] != configuration.profile_hash
+    {
+        return Err(invalid());
+    }
+    counter(&value["clock"])?;
+    for field in ["baselineRowCount", "currentRowCount"] {
+        if value[field]
+            .as_u64()
+            .is_none_or(|v| v > 9_007_199_254_740_991)
+        {
+            return Err(invalid());
+        }
+    }
+    let mut counts = BTreeMap::<&str, u64>::new();
+    let mut parts = BTreeSet::new();
+    for part in value["parts"].as_array().ok_or_else(invalid)? {
+        if part.as_object().is_none_or(|value| value.len() != 5) {
+            return Err(invalid());
+        }
+        let kind = part["kind"].as_str().ok_or_else(invalid)?;
+        let digest = part["hash"].as_str().ok_or_else(invalid)?;
+        if ![
+            "anchor", "profiles", "current", "origins", "metadata", "frames",
+        ]
+        .contains(&kind)
+            || !hash(digest)
+            || !parts.insert((kind, digest))
+        {
+            return Err(invalid());
+        }
+        let items = part["items"]
+            .as_u64()
+            .filter(|v| *v > 0 && *v <= 1000)
+            .ok_or_else(invalid)?;
+        if part["rawBytes"]
+            .as_u64()
+            .is_none_or(|v| v == 0 || v > 65 * 1024 * 1024)
+            || part["bytes"]
+                .as_u64()
+                .is_none_or(|v| v == 0 || v > 128 * 1024 * 1024)
+        {
+            return Err(invalid());
+        }
+        *counts.entry(kind).or_default() += items;
+    }
+    if counts.get("anchor") != Some(&1)
+        || counts.get("profiles").copied().unwrap_or(0) != profiles.len() as u64
+        || counts.get("current").copied().unwrap_or(0)
+            != value["currentRowCount"].as_u64().ok_or_else(invalid)?
+    {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+pub(super) fn verify(
+    db: &Connection,
+    witness: &RollupWitness,
+    configuration: &CaptureConfiguration,
+) -> Result<(), String> {
+    let version: Value = serde_json::from_str(include_str!(
+        "../../../../../packages/db-schema/schema/replication-version.json"
+    ))
+    .map_err(|_| invalid())?;
+    verify_for_epoch(
+        db,
+        witness,
+        configuration,
+        version["protocolEpoch"].as_u64().ok_or_else(invalid)?,
+    )
+}
+fn verify_for_epoch(
+    db: &Connection,
+    witness: &RollupWitness,
+    configuration: &CaptureConfiguration,
+    protocol_epoch: u64,
+) -> Result<(), String> {
+    let material = manifest(witness, configuration, protocol_epoch)?;
+    let (saved_hash, saved): (String, Vec<u8>) = db
+        .query_row(
+            "SELECT manifest_hash,manifest FROM replica_rollup_state WHERE id='main'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| invalid())?;
+    if saved_hash != witness.id || saved != witness.manifest.as_bytes() {
+        return Err(invalid());
+    }
+    let (checkpoint, clock, sequence, actor): (Vec<u8>, i64, i64, String) = db
+        .query_row(
+            "SELECT checkpoint,lamport,next_sequence,actor_id FROM replica_state WHERE id='main'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|_| invalid())?;
+    if serde_json::from_slice::<Value>(&checkpoint).map_err(|_| invalid())? != material["original"]
+        || clock != counter(&material["clock"])?
+        || actor != configuration.actor
+    {
+        return Err(invalid());
+    }
+    let (rows, baseline): (u64, u64) = db
+        .query_row(
+            "SELECT count(*),count(baseline) FROM replica_rows",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| invalid())?;
+    if Some(rows) != material["currentRowCount"].as_u64()
+        || Some(baseline) != material["baselineRowCount"].as_u64()
+    {
+        return Err(invalid());
+    }
+    for table in [
+        "replica_outbox",
+        "replica_capture_batches",
+        "replica_publication_pending",
+        "replica_publication_links",
+        "replica_publication_disputes",
+        "replica_unknown_state",
+    ] {
+        if db
+            .prepare(&format!("SELECT 1 FROM {table} LIMIT 1"))
+            .map_err(|_| invalid())?
+            .exists([])
+            .map_err(|_| invalid())?
+        {
+            return Err(invalid());
+        }
+    }
+    let covered = material["covered"].as_object().ok_or_else(invalid)?;
+    if db.prepare("SELECT 1 FROM replica_inbox i WHERE status<>'known' OR detail IS NOT NULL OR event_id IS NULL OR NOT EXISTS(SELECT 1 FROM replica_events e WHERE e.id=i.event_id) LIMIT 1").map_err(|_|invalid())?.exists([]).map_err(|_|invalid())? {return Err(invalid());}
+    let mut expected = BTreeMap::new();
+    for (actor, value) in covered {
+        if actor.is_empty() || actor.len() > 256 || actor.contains('#') {
+            return Err(invalid());
+        }
+        expected.insert(actor.clone(), counter(value)?);
+    }
+    let mut query=db.prepare("SELECT e.actor,e.sequence,e.lamport,e.id,e.payload,e.equivocated,a.status FROM replica_events e LEFT JOIN replica_applications a ON a.event_id=e.id ORDER BY e.actor,e.sequence").map_err(|_|invalid())?;
+    let mut rows = query.query([]).map_err(|_| invalid())?;
+    let mut actual = BTreeMap::<String, i64>::new();
+    while let Some(row) = rows.next().map_err(|_| invalid())? {
+        let actor: String = row.get(0).map_err(|_| invalid())?;
+        let sequence: i64 = row.get(1).map_err(|_| invalid())?;
+        let lamport: i64 = row.get(2).map_err(|_| invalid())?;
+        let id: String = row.get(3).map_err(|_| invalid())?;
+        let payload: Vec<u8> = row.get(4).map_err(|_| invalid())?;
+        let equivocated: i64 = row.get(5).map_err(|_| invalid())?;
+        let status: Option<String> = row.get(6).map_err(|_| invalid())?;
+        let event: Value = serde_json::from_slice(&payload).map_err(|_| invalid())?;
+        let next = actual
+            .get(&actor)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(invalid)?;
+        if sequence != next
+            || equivocated != 0
+            || status.as_deref() != Some("applied")
+            || id != format!("{actor}#{sequence}")
+            || event["id"] != id
+            || event["actor"] != actor
+            || event["source"] != configuration.source_id
+            || event["epoch"] != configuration.epoch
+            || counter(&event["sequence"])? != sequence
+            || counter(&event["clock"])? != lamport
+            || lamport <= 0
+            || lamport > clock
+            || !material["profiles"]
+                .as_array()
+                .ok_or_else(invalid)?
+                .contains(&event["profile"])
+        {
+            return Err(invalid());
+        }
+        actual.insert(actor, sequence);
+    }
+    if actual
+        .iter()
+        .any(|(actor, sequence)| expected.get(actor).copied().unwrap_or(0) != *sequence)
+        || expected
+            .iter()
+            .any(|(actor, sequence)| actual.get(actor).copied().unwrap_or(0) != *sequence)
+        || actual.get(&configuration.actor).copied().unwrap_or(0) != sequence
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    #[test]
+    fn rollup_witness_requires_explicit_epoch_and_exact_installed_originals() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main/54_replication.sql"
+        ))
+        .unwrap();
+        let configuration = CaptureConfiguration {
+            source_id: "library".into(),
+            generation: "generation".into(),
+            epoch: "epoch".into(),
+            actor: "joined".into(),
+            profile_hash: "a".repeat(64),
+            tables: vec!["facts".into()],
+        };
+        let header = serde_json::json!({"protocol":1,"source":"library","epoch":"epoch","profile":configuration.profile_hash,"id":"original-baseline","rows":[]});
+        let material = serde_json::json!({"format":"tau-replica-rollup","version":1,"protocolEpoch":2,"source":"library","epoch":"epoch","schemaRevision":52,"original":header,"current":header,"baselineRowCount":0,"currentRowCount":0,"profiles":[configuration.profile_hash],"covered":{},"clock":"0","parts":[{"kind":"anchor","hash":"b".repeat(64),"items":1,"rawBytes":10,"bytes":10},{"kind":"profiles","hash":"c".repeat(64),"items":1,"rawBytes":10,"bytes":10}]});
+        let text = material.to_string();
+        let witness = RollupWitness {
+            id: format!("{:x}", Sha256::digest(text.as_bytes())),
+            manifest: text,
+        };
+        db.execute(
+            "INSERT INTO replica_rollup_state VALUES('main',?1,?2)",
+            params![witness.id, witness.manifest.as_bytes()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO replica_state VALUES('main','library','epoch',?1,'joined',0,0,0,?2,x'01')",
+            params![configuration.profile_hash, header.to_string().as_bytes()],
+        )
+        .unwrap();
+        verify_for_epoch(&db, &witness, &configuration, 2).unwrap();
+        assert!(verify_for_epoch(&db, &witness, &configuration, 1)
+            .unwrap_err()
+            .contains("ROLLUP_INVALID"));
+        let before: Vec<u8> = db
+            .query_row("SELECT checkpoint FROM replica_state", [], |row| row.get(0))
+            .unwrap();
+        db.execute_batch("SAVEPOINT damage;UPDATE replica_state SET checkpoint=x'7B7D'")
+            .unwrap();
+        assert!(verify_for_epoch(&db, &witness, &configuration, 2)
+            .unwrap_err()
+            .contains("ROLLUP_INVALID"));
+        db.execute_batch("ROLLBACK TO damage;RELEASE damage")
+            .unwrap();
+        assert_eq!(
+            db.query_row("SELECT checkpoint FROM replica_state", [], |row| row
+                .get::<_, Vec<u8>>(0))
+                .unwrap(),
+            before
+        );
+        verify_for_epoch(&db, &witness, &configuration, 2).unwrap();
+        db.execute_batch("DELETE FROM replica_rollup_state")
+            .unwrap();
+        assert!(verify_for_epoch(&db, &witness, &configuration, 2)
+            .unwrap_err()
+            .contains("ROLLUP_INVALID"));
+    }
+}

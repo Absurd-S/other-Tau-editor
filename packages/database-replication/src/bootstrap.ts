@@ -16,6 +16,9 @@ import { allocatorSequences } from "./allocator-sequences";
 import { readReplicationCatalog } from "./catalog";
 import { createHash } from "./crypto";
 import { packReplicaMetadata } from "./metadata-maintenance";
+import { importReplicaRollup } from "./rollup-import";
+import type { VerifiedReplicaRollup } from "./rollup-transfer";
+import { REPLICA_ROLLUP_INSTALL_METADATA, type ReplicaRollupWitness } from "./rollup-installation";
 import {
   readVerifiedChanges,
   type ReplicaChangesetSource,
@@ -32,8 +35,16 @@ export interface ReplicaBootstrapCommit {
     tables: readonly string[];
     sequences: Readonly<Record<string, string>>;
     profile: string;
+    rollup?: ReplicaRollupWitness;
   };
 }
+export type ReplicaBootstrapJoinSource =
+  | ReplicaCheckpointSource
+  | {
+      readonly rollup: VerifiedReplicaRollup;
+      readonly schemaRevision: number;
+      readonly profileHistory?: ReplicaCheckpointSource["profileHistory"];
+    };
 export interface ReplicaBootstrapAccess {
   observe(): Promise<ReplicaBootstrapObservation>;
   createDriver(image: Uint8Array): Promise<ReplicaDriver>;
@@ -41,7 +52,7 @@ export interface ReplicaBootstrapAccess {
     | { readonly status: "ready" }
     | { readonly status: "snapshot"; readonly stamp: string; readonly driver: ReplicaDriver }
   >;
-  checkpoint?(profile: ReplicationProfile): Promise<ReplicaCheckpointSource>;
+  checkpoint?(profile: ReplicationProfile): Promise<ReplicaBootstrapJoinSource>;
   commit(input: ReplicaBootstrapCommit & { bytes: Uint8Array }): Promise<string | null>;
   readonly changes?: {
     create(): ReplicaChangesetSpool | Promise<ReplicaChangesetSpool>;
@@ -97,13 +108,7 @@ export async function prepareReplicaBootstrap(
       let store: ReplicaStore | undefined;
       let bytes: Uint8Array | undefined;
       let changes: ReplicaChangesetSource | undefined;
-      let join:
-        | {
-            tables: readonly string[];
-            sequences: Readonly<Record<string, string>>;
-            profile: string;
-          }
-        | undefined;
+      let join: ReplicaBootstrapCommit["join"];
       try {
         access.check();
         if (observation?.status === "ready") return;
@@ -145,7 +150,7 @@ export async function prepareReplicaBootstrap(
           await access.preparation.run(driver.db, access.check, driver, options.codecs);
           access.check();
         }
-        let checkpoint: ReplicaCheckpointSource | undefined;
+        let checkpoint: ReplicaBootstrapJoinSource | undefined;
         let profileMaterial: string | undefined;
         if (access.checkpoint) {
           const profile = await compileReplicationProfile(
@@ -167,19 +172,32 @@ export async function prepareReplicaBootstrap(
           checkpoint = await access.checkpoint(profile);
           access.check();
         }
-        store = await ReplicaStore.open(
-          driver,
-          {
-            source: configuration.sourceId,
-            epoch: configuration.epoch,
-            actor: configuration.actor,
-          },
-          policies,
-          checkpoint,
-          undefined,
-          options.codecs,
-          { ...options.storeOptions, initialization: "create" }
-        );
+        const identity = {
+          source: configuration.sourceId,
+          epoch: configuration.epoch,
+          actor: configuration.actor,
+        };
+        store =
+          checkpoint && "rollup" in checkpoint
+            ? await importReplicaRollup({
+                driver,
+                configuration: identity,
+                policies,
+                rollup: checkpoint.rollup,
+                schemaRevision: checkpoint.schemaRevision,
+                profileHistory: checkpoint.profileHistory,
+                codecs: options.codecs,
+                options: { ...options.storeOptions, initialization: "create" },
+              })
+            : await ReplicaStore.open(
+                driver,
+                identity,
+                policies,
+                checkpoint,
+                undefined,
+                options.codecs,
+                { ...options.storeOptions, initialization: "create" }
+              );
         access.check();
         if (store.profile.hash !== configuration.profileHash)
           throw new Error("REPLICA_PROFILE_CHANGED: 首次登记结构不匹配，原材料保留");
@@ -197,15 +215,25 @@ export async function prepareReplicaBootstrap(
             tables: store.profile.tables.map(table => table.name).sort(),
             sequences: allocatorSequences(driver, configuration.tables),
             profile: profileMaterial,
+            ...("rollup" in checkpoint
+              ? {
+                  rollup: {
+                    id: checkpoint.rollup.id,
+                    manifest: canonicalJson(checkpoint.rollup.manifest),
+                  },
+                }
+              : {}),
           };
         }
         const validate = (row: CapturedRow) => {
           if (
             row.table === "schema_meta"
               ? !(join && isBootstrapProfileMaterial(row, configuration.profileHash))
-              : !metadata.some(name => name === row.table) &&
-                !(join && configuration.tables.includes(row.table)) &&
-                !(!join && access.preparation?.tables.includes(row.table))
+              : (join && row.operation !== "insert") ||
+                (!metadata.some(name => name === row.table) &&
+                  !(join?.rollup && REPLICA_ROLLUP_INSTALL_METADATA.includes(row.table)) &&
+                  !(join && configuration.tables.includes(row.table)) &&
+                  !(!join && access.preparation?.tables.includes(row.table)))
           )
             throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线修改越出核验范围");
         };

@@ -166,3 +166,9 @@ CREATE TABLE IF NOT EXISTS replica_resource_cache (
   last_access INTEGER NOT NULL CHECK(last_access>=0),
   evicted INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN(0,1))
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS replica_rollup_state (
+  id TEXT PRIMARY KEY NOT NULL CHECK(id='main'),
+  manifest_hash TEXT NOT NULL CHECK(length(manifest_hash)=64),
+  manifest BLOB NOT NULL
+);

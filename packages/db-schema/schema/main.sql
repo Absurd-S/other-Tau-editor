@@ -2230,6 +2230,12 @@ CREATE TABLE IF NOT EXISTS replica_resource_cache (
   evicted INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN(0,1))
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS replica_rollup_state (
+  id TEXT PRIMARY KEY NOT NULL CHECK(id='main'),
+  manifest_hash TEXT NOT NULL CHECK(length(manifest_hash)=64),
+  manifest BLOB NOT NULL
+);
+
 -- 原生标量写入与协同检查点之间的耐久屏障；处理完成前不发布旧状态。
 CREATE TABLE IF NOT EXISTS content_document_intents (
   sequence INTEGER PRIMARY KEY AUTOINCREMENT,

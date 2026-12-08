@@ -24,6 +24,7 @@ export const REPLICA_METADATA = [
   "replica_peer_records",
   "replica_peer_counter",
   "replica_resource_cache",
+  "replica_rollup_state",
 ] as const;
 
 export const replicaMetadataPolicies: Readonly<Record<string, TablePolicy>> = Object.fromEntries(

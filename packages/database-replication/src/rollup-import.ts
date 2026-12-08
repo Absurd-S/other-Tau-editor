@@ -28,6 +28,7 @@ import { decodeReplicaProfileMaterial } from "./schema-history";
 import { ReplicaStore, type ReplicaConfiguration, type ReplicaStoreOptions } from "./store";
 import { readReplicaAppliedHorizon } from "./applied-horizon";
 import { REPLICA_ROLLUP_METADATA } from "./rollup-state";
+import { assertReplicaRollupInstallation } from "./rollup-installation";
 import {
   REPLICA_ROLLUP_SECTIONS,
   readReplicaRollupPage,
@@ -365,6 +366,11 @@ export async function importReplicaRollup(input: {
         "UPDATE replica_state SET checkpoint=?,lamport=?,next_sequence=?,revision=revision+1 WHERE id='main'"
       )
       .run(Buffer.from(anchor), BigInt(manifest.clock), own);
+    const witness = { id: rollup.id, manifest: canonicalJson(manifest) };
+    driver.db
+      .prepare("INSERT INTO replica_rollup_state VALUES('main',?,?)")
+      .run(witness.id, Buffer.from(witness.manifest));
+    assertReplicaRollupInstallation(driver.db, witness, manifest);
     if ((driver.db.pragma("foreign_key_check") as unknown[]).length) invalid();
     store.close({ keepDatabase: true });
     store = undefined;

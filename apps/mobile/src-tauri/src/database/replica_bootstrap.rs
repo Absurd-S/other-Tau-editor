@@ -22,6 +22,8 @@ pub struct JoinBootstrap {
     pub tables: Vec<String>,
     pub sequences: BTreeMap<String, String>,
     pub profile: String,
+    #[serde(default)]
+    pub rollup: Option<super::replica_rollup::RollupWitness>,
 }
 
 pub(crate) fn join_tables(
@@ -344,6 +346,8 @@ fn commit_changes(
                     }))
             } else {
                 !BASELINE_METADATA.contains(&row.table())
+                    && !(join.is_some_and(|join| join.rollup.is_some())
+                        && super::replica_rollup::INSTALL_METADATA.contains(&row.table()))
                     && !prepared_tables.iter().any(|table| table == row.table())
                     && !(join.is_some()
                         && configuration
@@ -352,7 +356,7 @@ fn commit_changes(
                             .any(|table| table == row.table()))
             }
         };
-        if outside {
+        if outside || (join.is_some() && row.operation() != "insert") {
             return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线越出核验范围".into());
         }
         Ok(())
@@ -426,6 +430,9 @@ fn commit_changes(
             return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线身份不匹配，原资料保留".into());
         }
         capture::verify_configuration(db, configuration)?;
+        if let Some(witness) = join.and_then(|join| join.rollup.as_ref()) {
+            super::replica_rollup::verify(db, witness, configuration)?;
+        }
         before_commit()
     };
     match changes {
@@ -687,6 +694,7 @@ mod tests {
             tables: vec!["facts".into()],
             sequences: BTreeMap::new(),
             profile,
+            rollup: None,
         };
         assert!(commit_join(&db, &configuration, &stamp, &bytes, &join)
             .unwrap_err()
@@ -736,6 +744,7 @@ mod tests {
             tables: vec!["library_identity".into()],
             sequences: BTreeMap::new(),
             profile,
+            rollup: None,
         };
         assert!(commit_join(&db, &configuration, &stamp, &bytes, &join)
             .unwrap_err()
@@ -777,6 +786,7 @@ mod tests {
             tables: vec!["facts".into()],
             sequences: BTreeMap::new(),
             profile,
+            rollup: None,
         };
         for sql in [
             "UPDATE schema_meta SET value='foreign' WHERE key='local_generation'",

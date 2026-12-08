@@ -16,6 +16,11 @@ import { applyAllocatorSequences } from "./allocator-sequences";
 import { createHash } from "./crypto";
 import { replicaMaterialExists } from "./replica-material";
 import { packReplicaMetadata } from "./metadata-maintenance";
+import {
+  assertReplicaRollupInstallation,
+  readReplicaRollupWitness,
+  REPLICA_ROLLUP_INSTALL_METADATA,
+} from "./rollup-installation";
 import type { CapturedRow, ReplicaDriver } from "./driver";
 import {
   applyVerifiedChanges,
@@ -108,12 +113,22 @@ export async function prepareDriverReplicaJoin(
         for (const table of facts)
           if (driver.db.prepare(`SELECT 1 FROM ${quoteIdentifier(table)} LIMIT 1`).get())
             throw new Error("REPLICA_BOOTSTRAP_NOT_EMPTY: 加入不能覆盖现有资料");
+        const rollup = join.rollup
+          ? readReplicaRollupWitness(join.rollup, {
+              source: configuration.sourceId,
+              epoch: configuration.epoch,
+              profile: configuration.profileHash,
+              protocolEpoch: options.storeOptions?.protocolEpoch,
+            })
+          : undefined;
         const validate = (row: CapturedRow) => {
           if (
             row.operation !== "insert" ||
             (row.table === "schema_meta"
               ? !isBootstrapProfileMaterial(row, configuration.profileHash)
-              : !baseline.includes(row.table) && !facts.includes(row.table))
+              : !baseline.includes(row.table) &&
+                !facts.includes(row.table) &&
+                !(rollup && REPLICA_ROLLUP_INSTALL_METADATA.includes(row.table)))
           )
             throw new Error("REPLICA_BOOTSTRAP_INVALID: 首次基线越出核验范围");
         };
@@ -129,6 +144,7 @@ export async function prepareDriverReplicaJoin(
         }
         applyAllocatorSequences(driver, join.sequences, configuration.tables);
         if (!ready()) throw new Error("REPLICA_BOOTSTRAP_INVALID: 基线未完整安装");
+        if (rollup && join.rollup) assertReplicaRollupInstallation(driver.db, join.rollup, rollup);
         if ((driver.db.pragma("foreign_key_check") as unknown[]).length)
           throw new Error("REPLICA_BOOTSTRAP_INVALID: 基线未通过外键核验");
         access.check();

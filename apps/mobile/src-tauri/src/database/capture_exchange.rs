@@ -31,6 +31,7 @@ pub(crate) const METADATA: &[&str] = &[
     "replica_peer_records",
     "replica_peer_counter",
     "replica_resource_cache",
+    "replica_rollup_state",
 ];
 
 #[derive(Debug, Clone, Deserialize)]

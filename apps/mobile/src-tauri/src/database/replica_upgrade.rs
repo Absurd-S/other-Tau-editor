@@ -261,6 +261,7 @@ fn commit_changes(
             tables: tables.clone(),
             sequences: BTreeMap::new(),
             profile: request.witness.clone(),
+            rollup: None,
         },
         next,
     )?;
