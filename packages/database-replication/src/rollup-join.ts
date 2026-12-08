@@ -83,8 +83,7 @@ export async function readReplicaJoinSource(
       throw new Error("REPLICA_PROFILE_CHANGED: 滚动状态要求更新软件");
     if (manifest.schemaRevision === schemaRevision && manifest.current.profile !== current.hash)
       throw new Error("REPLICA_PROFILE_CHANGED: 当前结构版本的滚动规则与本机不符");
-    if (manifest.current.profile !== current.hash || manifest.schemaRevision !== schemaRevision)
-      continue;
+    if (manifest.current.profile !== current.hash) continue;
     if (
       baseline.profileHistory &&
       canonicalJson(baseline.profileHistory.map(step => step.profile.hash)) !==

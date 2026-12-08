@@ -239,7 +239,7 @@ export async function importReplicaRollup(input: {
     manifest.source !== configuration.source ||
     manifest.epoch !== configuration.epoch ||
     manifest.protocolEpoch !== options.protocolEpoch ||
-    manifest.schemaRevision !== input.schemaRevision
+    manifest.schemaRevision > input.schemaRevision
   )
     invalid();
   for (const name of [

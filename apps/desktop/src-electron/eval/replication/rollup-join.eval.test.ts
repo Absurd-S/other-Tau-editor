@@ -102,6 +102,9 @@ it("普通加入不把并发滚动状态任选其一；完整合并水位出现�
     if (!("rollup" in selected)) throw new Error("没有选择完整滚动材料");
     expect(selected.rollup.id).toBe(joined.id);
     expect(selected.rollup.manifest.covered).toEqual({ left: "1", right: "1" });
+    const metadataUpgrade = await readReplicaJoinSource(merged, origin, a.profile, 2, 2);
+    if (!("rollup" in metadataUpgrade)) throw new Error("本机元数据升级不能绕过已有滚动原件");
+    expect(metadataUpgrade.rollup.id).toBe(joined.id);
     const legacy = await readReplicaJoinSource(
       {
         get: merged.get,
@@ -296,7 +299,7 @@ for (const platform of ["node", "wasm"] as const)
         configuration: { ...configuration, actor: "joined" },
         policies,
         options: { ...options, previousProfiles: [previous] },
-        schemaRevision: 3,
+        schemaRevision: 4,
         rollup,
       });
       expect(
