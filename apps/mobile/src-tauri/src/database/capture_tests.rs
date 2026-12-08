@@ -308,6 +308,22 @@ fn native_capture_ports() {
                 serde_json::to_value(super::super::actor_replacement::observe(&db, &scope)?)
                     .map_err(|e| e.to_string())
             }
+            "resourceGc" => {
+                use super::super::replica_resource_gc as gc;
+                let request: gc::ResourceGcRequest =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                let plan = gc::PreparedPlan::parse(&request)?;
+                let root = crate::library_resources::directory(
+                    path.parent().ok_or("fixture root missing")?,
+                    &request.witness.scope.configuration.source_id,
+                );
+                let state = crate::replica_resource_cache::pins(&root)?;
+                let pinned = state.lock().map_err(|e| e.to_string())?;
+                let _cache = crate::collaboration::CACHE_WRITE_LOCK
+                    .lock()
+                    .map_err(|e| e.to_string())?;
+                gc::install(&db, &request, &plan, &pinned)
+            }
             "actorReplace" => {
                 let request =
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
@@ -666,12 +682,44 @@ fn native_capture_ports() {
                 }
                 let request =
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
-                let value = super::super::replica_snapshot::open(
-                    &db,
-                    &request,
-                    &path.with_extension("planning-snapshots"),
-                )?;
+                let value = if input["payload"]["purpose"] == "retention" {
+                    let _cache = crate::collaboration::CACHE_WRITE_LOCK
+                        .lock()
+                        .map_err(|e| e.to_string())?;
+                    let cache = Connection::open(
+                        path.parent()
+                            .ok_or("fixture root missing")?
+                            .join("history-cache.db"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    cache
+                        .execute_batch(include_str!(
+                            "../../../../../packages/db-schema/schema/collaboration.sql"
+                        ))
+                        .map_err(|e| e.to_string())?;
+                    crate::content_history::prepare(&cache).map_err(|e| e.to_string())?;
+                    super::super::replica_snapshot::open_material(
+                        &db,
+                        &request,
+                        &path.with_extension("planning-snapshots"),
+                        Some(cache),
+                    )?
+                } else {
+                    super::super::replica_snapshot::open(
+                        &db,
+                        &request,
+                        &path.with_extension("planning-snapshots"),
+                    )?
+                };
                 super::super::replica_snapshot::seal(value)
+            }
+            "snapshotCheck" => {
+                let request =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                let _cache = crate::collaboration::CACHE_WRITE_LOCK
+                    .lock()
+                    .map_err(|e| e.to_string())?;
+                super::super::replica_snapshot::check_retention(&db, &request)
             }
             "snapshotRead" => {
                 if input["payload"]["scope"]["database"] != "library" {

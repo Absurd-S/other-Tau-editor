@@ -1,4 +1,4 @@
-import { DocumentHistoryStore } from "@tau/collaboration";
+import { mobileReplicaHistoryDocuments } from "./replica-retention-history";
 import { canonicalJson, type TablePolicy } from "@tau/db-schema/replication";
 import { mainReplicaStorageTypes } from "@tau/db-schema/main-replication";
 import { mainReplicaRootContributor } from "@tau/database-replication/main/retention-roots";
@@ -60,15 +60,12 @@ export async function prepareMobileReplicaRetention(
       return waiting();
     }
     const { db } = driver;
-    const history = new DocumentHistoryStore({
-      exec() {
-        throw new Error("REPLICA_ROOTS_READONLY");
-      },
-      all: <Row>(sql: string, ...values: (string | number | Uint8Array)[]) =>
-        db.prepare(sql).all(...values) as Row[],
-    });
     const cached = readContentCacheRoots(
-      { db, history, load: id => readContentCacheDocument(db, id) },
+      {
+        db,
+        historyDocuments: mobileReplicaHistoryDocuments(db),
+        load: id => readContentCacheDocument(db, id),
+      },
       []
     );
     const local = mainReplicaRootContributor(mainReplicaStorageTypes(policies), {

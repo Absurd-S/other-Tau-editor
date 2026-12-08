@@ -50,6 +50,7 @@ unsafe extern "C" fn query_authorizer(
                 | "coalesce"
                 | "length"
                 | "hex"
+                | "lower"
                 | "substr"
                 | "typeof"
                 | "char"

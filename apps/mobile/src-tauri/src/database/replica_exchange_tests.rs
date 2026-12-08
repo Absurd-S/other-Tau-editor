@@ -310,10 +310,13 @@ fn bounded_receiver_queries_preserve_native_types_and_reject_writes_without_chan
     );
     db.execute(
         "INSERT INTO replica_resource_gc_fences VALUES(?1,x'FF')",
-        [[7u8; 32].as_slice()],
+        [[0xabu8; 32].as_slice()],
     )
     .unwrap();
     let held = replica_commit::token(&db).unwrap();
+    // 真Worker回收分页曾被纯读取函数白名单拒绝，导致附件调度报错。
+    let page = execute(&db, &request("SELECT lower(hex(f.plan_hash)) AS id,f.plan AS bytes,COALESCE(r.phase,'held') AS phase FROM replica_resource_gc_fences f LEFT JOIN replica_resource_gc_releases r USING(plan_hash) WHERE f.plan_hash>x'' ORDER BY f.plan_hash LIMIT 1")).unwrap();
+    assert_eq!(page.value["rows"][0]["id"]["value"], "ab".repeat(32));
     assert_eq!(
         execute(&db, &request(sql)).unwrap().value["rows"][0]["held"]["value"],
         "1"

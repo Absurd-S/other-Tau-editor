@@ -30,6 +30,7 @@ let missingParts = 0,
   corruptParts = 0,
   lostUploads = 0;
 let nativeChunkReads = 0;
+let publishedObjects = 0;
 let barrier: { reached(): void; wait: Promise<void> } | undefined;
 let barrierReached: Promise<void> | undefined;
 let releaseBarrier: (() => void) | undefined;
@@ -76,6 +77,7 @@ const transport: ReplicaInvoke = async <T>(
     replica_snapshot_open: "snapshotOpen",
     replica_snapshot_read: "snapshotRead",
     replica_snapshot_release: "snapshotRelease",
+    replica_snapshot_check: "snapshotCheck",
   };
   if (snapshots[command]) return native<T>({ action: snapshots[command], payload: args.payload });
   if (command === "replica_changeset_transfer")
@@ -125,6 +127,8 @@ const transport: ReplicaInvoke = async <T>(
   }
   if (command === "replica_endpoint")
     return native<T>({ action: "endpoint", payload: args.payload });
+  if (command === "replica_resource_gc")
+    return native<T>({ action: "resourceGc", payload: args.payload });
   const names: Record<string, string> = {
     replica_bootstrap_observe: "bootstrapObserve",
     replica_bootstrap_commit: "bootstrapCommit",
@@ -402,6 +406,7 @@ const resourceBrowser = {
           putImmutable: async (name, bytes) => {
             check();
             await actual.putImmutable(name, bytes);
+            publishedObjects++;
             check();
             if (name.includes("/resources/chunks/")) {
               uploadedBytes += bytes.length;
@@ -497,6 +502,7 @@ const resourceBrowser = {
   async diagnostics() {
     return {
       reads,
+      publishedObjects,
       uploadedBytes,
       downloadedBytes,
       faults,

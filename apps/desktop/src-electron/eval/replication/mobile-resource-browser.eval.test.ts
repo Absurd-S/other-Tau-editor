@@ -39,25 +39,30 @@ import {
 } from "../../main/modules/database-replication/local-relay";
 import { nativeResourceDirectory, nativeResourcePort } from "./native-resource-port";
 import type {} from "../../../../mobile/validation/replication/resources-entry";
+import { verifyWorkerResourceGc } from "./resource-gc-worker";
 
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
   "实际移动自动宿主分页传输真实附件，坏片缺片及提交后退出重开仍逐字节收敛",
   async () => {
-    const fullLibrary = process.env.TAU_MOBILE_FULL_LIBRARY === "1";
+    const resourceGc = process.env.TAU_RESOURCE_GC_WORKER === "1";
+    const fullLibrary = resourceGc || process.env.TAU_MOBILE_FULL_LIBRARY === "1";
     const schemaRevision = fullLibrary ? SCHEMA_REVISION : 1;
-    const originals = (
-      JSON.parse(
-        readFileSync(
-          resolve(
-            process.env.TAU_REPLICA_RESOURCE_ORIGINALS ??
-              "../../output/replica-business/capture-resources-latest.json"
-          ),
-          "utf8"
-        )
-      ) as { originals: { file: string; hash: string }[] }
-    ).originals;
-    if (originals.length !== 4) throw new Error("four actual read-only resources required");
+    const originals = resourceGc
+      ? []
+      : (
+          JSON.parse(
+            readFileSync(
+              resolve(
+                process.env.TAU_REPLICA_RESOURCE_ORIGINALS ??
+                  "../../output/replica-business/capture-resources-latest.json"
+              ),
+              "utf8"
+            )
+          ) as { originals: { file: string; hash: string }[] }
+        ).originals;
+    if (!resourceGc && originals.length !== 4)
+      throw new Error("four actual read-only resources required");
     for (const original of originals) expect(hash(readFileSync(original.file))).toBe(original.hash);
     const directory = resolve(
       "../../output/replica-business/mobile-resource-browser",
@@ -73,7 +78,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1)"
     );
     const baselineBodies: string[] = [];
-    if (fullLibrary) {
+    if (fullLibrary && !resourceGc) {
       const paragraph = await prepareContentContract("tau.paragraph", {
         type: "paragraph",
         dataVersion: 1,
@@ -254,7 +259,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       return browserPage;
     };
     try {
-      if (fullLibrary) {
+      if (fullLibrary && !resourceGc) {
         const unprepared = new ReplicaDriver({}, file);
         try {
           await expect(
@@ -362,6 +367,15 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         configuration.actor = saved.actor;
         configuration.epoch = saved.epoch;
       }
+      if (resourceGc) {
+        const page = await startBrowser();
+        const saved = await page.evaluate(input => window.resourceBrowser.enroll(input), {
+          scope,
+          options: { policies },
+        });
+        configuration.actor = saved.actor;
+        configuration.epoch = saved.epoch;
+      }
       await port.request({ action: "configure", configuration });
       const baseline = await ReplicaStore.open(
         new ReplicaDriver({}, file),
@@ -407,6 +421,23 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         schemaRevision,
         ordinaryRegistration: fullLibrary,
       });
+      if (resourceGc) {
+        await sync.stop();
+        const report = await verifyWorkerResourceGc({
+          page,
+          db,
+          desktop,
+          policies,
+          provider,
+          directory,
+          schemaRevision,
+          importResource: path =>
+            port.request<string>({ action: "importResource", scope: resourceScope, path }),
+        });
+        writeFileSync(join(directory, "resource-gc.json"), JSON.stringify(report, null, 2));
+        console.info("[resource-gc-worker]", directory);
+        return;
+      }
       for (const connection of [db, desktop.driver.db, full.driver.db]) {
         const bodies = (
           connection
@@ -778,5 +809,5 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       if (db.open) db.close();
     }
   },
-  900000
+  process.env.TAU_RESOURCE_GC_WORKER === "1" ? 120000 : 900000
 );

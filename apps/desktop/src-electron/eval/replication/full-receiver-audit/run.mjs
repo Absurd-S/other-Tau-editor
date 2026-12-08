@@ -101,12 +101,19 @@ if (source) {
         );
         materials.profiles[hash] = profile;
       } else {
-        assert.equal(
-          typeof compiled,
-          "string",
-          "Independent audit requires the stored profile witness"
-        );
-        materials.profiles[hash] = decodeReplicaProfileMaterial(Buffer.from(compiled), hash);
+        const announced = db
+          .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_schema_versions'"
+          )
+          .get()
+          ? db
+              .prepare("SELECT material FROM replica_schema_versions WHERE profile_hash=?")
+              .pluck()
+              .get(hash)
+          : undefined;
+        const witness = typeof compiled === "string" ? Buffer.from(compiled) : announced;
+        assert(Buffer.isBuffer(witness), "Independent audit requires the stored profile witness");
+        materials.profiles[hash] = decodeReplicaProfileMaterial(witness, hash);
       }
     }
   } finally {

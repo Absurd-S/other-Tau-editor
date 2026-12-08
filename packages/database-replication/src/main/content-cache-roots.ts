@@ -43,8 +43,10 @@ export function readContentCacheRoots(
   store: {
     readonly db: Database.Database;
     load(id: string): { doc: Y.Doc };
-    readonly history: Pick<DocumentHistoryReader, "replay">;
-  },
+  } & (
+    | { readonly history: Pick<DocumentHistoryReader, "replay"> }
+    | { readonly historyDocuments: Iterable<Y.Doc> }
+  ),
   active: Iterable<{ readonly doc: Y.Doc; readonly complete: boolean }>
 ) {
   const db = store.db,
@@ -87,19 +89,23 @@ export function readContentCacheRoots(
           doc.destroy();
         }
       }
-      const versions = db
-        .prepare(
-          "SELECT document_id,sequence,revision FROM document_history_entries ORDER BY document_id,sequence"
-        )
-        .iterate() as Iterable<{ document_id: string; sequence: number; revision: string }>;
-      for (const version of versions) {
-        const doc = store.history.replay(version.document_id, version.sequence);
-        try {
-          if (bytesHash(Y.encodeStateAsUpdate(doc)) !== version.revision)
-            throw new Error("REPLICA_ROOTS_INVALID: 历史摘要不符");
-          collect(doc);
-        } finally {
-          doc.destroy();
+      if ("historyDocuments" in store) {
+        for (const doc of store.historyDocuments) collect(doc);
+      } else {
+        const versions = db
+          .prepare(
+            "SELECT document_id,sequence,revision FROM document_history_entries ORDER BY document_id,sequence"
+          )
+          .iterate() as Iterable<{ document_id: string; sequence: number; revision: string }>;
+        for (const version of versions) {
+          const doc = store.history.replay(version.document_id, version.sequence);
+          try {
+            if (bytesHash(Y.encodeStateAsUpdate(doc)) !== version.revision)
+              throw new Error("REPLICA_ROOTS_INVALID: 历史摘要不符");
+            collect(doc);
+          } finally {
+            doc.destroy();
+          }
         }
       }
       for (const session of active) {

@@ -257,7 +257,7 @@ pub(crate) fn open(
 ) -> Result<Value, String> {
     open_material(db, input, directory, None)
 }
-fn open_material(
+pub(crate) fn open_material(
     db: &Connection,
     input: &OpenRequest,
     directory: &Path,
