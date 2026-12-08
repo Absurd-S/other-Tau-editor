@@ -491,6 +491,7 @@ export function SyncCenterSection(props: SyncCenterProps) {
       onRead={automatic.read}
       onDiagnostics={automatic.diagnostics}
       onRetire={automatic.retire}
+      onCancelCollection={automatic.cancelCollection}
     />
   );
 

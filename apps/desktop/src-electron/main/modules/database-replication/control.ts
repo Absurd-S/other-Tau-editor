@@ -3,6 +3,7 @@ import { acquireDatabaseSyncLock, assertDatabaseSyncLockOwned } from "@tau/db-sc
 import {
   assertMainReplicaRegistration,
   mainReplicaSource,
+  isReplicaCollectionRequest,
   type MainReplicaControlRequest,
   type MainReplicaControlStatus,
 } from "@tau/database-replication/main/registration";
@@ -102,16 +103,23 @@ export async function setDesktopReplicaControl(
   try {
     let saved = await registration({ ...input, check });
     if (saved?.intentId !== request.intentId) throw conflict();
-    if (request.retireActor !== undefined) {
+    if (request.retireActor !== undefined || request.collection !== undefined) {
       if (
         !request.enabled ||
         !saved?.enabled ||
         saved.phase !== "active" ||
         request.providerId !== saved.providerId ||
-        request.localReadOnlyPlugins !== undefined
+        request.localReadOnlyPlugins !== undefined ||
+        (request.collection !== undefined &&
+          (!isReplicaCollectionRequest(request.collection) || request.retireActor !== undefined))
       )
         throw conflict();
-      await input.host.retireDevice(input.name, request.retireActor, check);
+      if (request.collection?.action === "cancel")
+        await input.host.cancelResourceCollection(input.name, request.collection.id, check);
+      else if (request.collection)
+        await input.host.beginResourceCollection(input.name, request.collection, check);
+      else if (request.retireActor !== undefined)
+        await input.host.retireDevice(input.name, request.retireActor, check);
       check();
       return readDesktopReplicaControl(input);
     }

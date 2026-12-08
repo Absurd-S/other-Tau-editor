@@ -72,7 +72,17 @@ export class ReplicaResourceGcChannel {
     private readonly intervalMs = 15000
   ) {}
   get status(): readonly ReplicaResourceGcProgress[] {
-    return [...this.progress.values()];
+    const plans = [...this.progress.values()];
+    const recent = new Set(plans.slice(-20).map(plan => plan.id));
+    return plans.filter(
+      plan => recent.has(plan.id) || ["waiting", "quarantine"].includes(plan.phase)
+    );
+  }
+  get canPlan(): boolean {
+    return Boolean(this.ports.candidates);
+  }
+  get canExecute(): boolean {
+    return this.canPlan && Boolean(this.provider.deleteObjects);
   }
   private report(
     probe: ReplicaResourceGcMaterial<ReplicaResourceGcProbe>,
@@ -125,9 +135,37 @@ export class ReplicaResourceGcChannel {
     const bytes = await this.provider.get(replicaResourceGcProbeName(this.ports.scope, id));
     check();
     if (!bytes) return invalid();
-    readReplicaResourceGcProbe(bytes, this.ports.scope, id);
+    const probe = readReplicaResourceGcProbe(bytes, this.ports.scope, id);
     await this.abort(id, "cancelled", check);
+    this.report(probe, "aborted");
     this.next = 0;
+  }
+  async execute(context: ReplicaMaintenanceContext, id: string) {
+    const bytes = await this.provider.get(replicaResourceGcProbeName(this.ports.scope, id));
+    context.check();
+    if (!bytes) return invalid();
+    const probe = readReplicaResourceGcProbe(bytes, this.ports.scope, id),
+      records = await readReplicaResourceGcControls(
+        this.provider,
+        this.ports.scope,
+        id,
+        context.check
+      );
+    if (
+      probe.value.mode !== "dry-run" ||
+      this.aborted(records) ||
+      !records.some(
+        ({ value }) =>
+          value.kind === "done" && value.issuer === probe.value.issuer && value.round === id
+      ) ||
+      !replicaResourceGcReplies(records, "probe", probe.value.actors, probe.value.horizon)
+    )
+      return invalid();
+    return this.begin(
+      context,
+      "execute",
+      probe.value.objects.map(object => object.name)
+    );
   }
   async begin(
     context: ReplicaMaintenanceContext,

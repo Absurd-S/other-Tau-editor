@@ -1,7 +1,10 @@
 import { readMobileReplicaDiagnostics } from "../../../services/replica-diagnostics";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useMemoizedFn } from "ahooks";
-import type { MainReplicaControlStatus } from "@tau/database-replication/main/registration";
+import type {
+  MainReplicaControlRequest,
+  MainReplicaControlStatus,
+} from "@tau/database-replication/main/registration";
 import {
   assertContentWriteContext,
   captureContentWriteContext,
@@ -78,7 +81,8 @@ export function useAutomaticSync(database: string | null) {
       enabled: boolean,
       providerId?: string,
       localReadOnlyPlugins?: readonly string[],
-      retireActor?: string
+      retireActor?: string,
+      collection?: MainReplicaControlRequest["collection"]
     ) => {
       const current = owner.current;
       if (!database || !status || !current?.active || current.key !== key || current.changing)
@@ -104,6 +108,7 @@ export function useAutomaticSync(database: string | null) {
             intentId: status.registration?.intentId,
             ...(localReadOnlyPlugins !== undefined ? { localReadOnlyPlugins } : {}),
             ...(retireActor !== undefined ? { retireActor } : {}),
+            ...(collection ? { collection } : {}),
           },
         });
         check();
@@ -140,6 +145,11 @@ export function useAutomaticSync(database: string | null) {
     read: () => void read(),
     set: (enabled: boolean, providerId?: string, localReadOnlyPlugins?: readonly string[]) =>
       void set(enabled, providerId, localReadOnlyPlugins),
+    cancelCollection: (id: string) =>
+      void set(true, status?.registration?.providerId, undefined, undefined, {
+        action: "cancel",
+        id,
+      }),
     retire: (actor: string) => void set(true, status?.registration?.providerId, undefined, actor),
   };
 }

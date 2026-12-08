@@ -79,7 +79,37 @@ export class MobileReplicaHost {
       throw new Error("复制轮询间隔无效");
   }
   get status() {
-    return this.state;
+    const collection = this.session?.collection;
+    return {
+      ...this.state,
+      ...(collection
+        ? {
+            collection: {
+              canPlan: false,
+              canExecute: false,
+              plans: collection.status,
+            },
+          }
+        : {}),
+    };
+  }
+  cancelResourceCollection(id: string, check: () => void = () => undefined): Promise<void> {
+    return this.exclusive(async () => {
+      this.check();
+      const session = this.session;
+      const collection = session?.collection;
+      if (!session || !collection || session.closing || !this.wanted)
+        throw new Error("REPLICA_RESOURCE_GC_UNAVAILABLE");
+      await session.sync.maintain(context =>
+        collection.cancel(id, () => {
+          context.check();
+          check();
+          this.check();
+          if (this.session !== session || !this.wanted || session.closing)
+            throw new Error("REPLICA_CLOSED");
+        })
+      );
+    });
   }
   retireDevice(actor: string, check: () => void = () => undefined): Promise<void> {
     return this.exclusive(async () => {

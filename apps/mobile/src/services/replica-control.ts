@@ -1,5 +1,6 @@
 import {
   inspectMainReplicaRegistrationObservation,
+  isReplicaCollectionRequest,
   type MainReplicaControlRequest,
   type MainReplicaControlStatus,
 } from "@tau/database-replication/main/registration";
@@ -13,6 +14,7 @@ import {
   mobileReplicaBackgroundStatus,
   stopMobileReplicaBackground,
   retireMobileReplicaDevice,
+  cancelMobileReplicaCollection,
 } from "./replica-background";
 import {
   prepareMobileReplicaRegistration,
@@ -86,16 +88,23 @@ export async function setMobileReplicaControl(
   let saved = await registrations.readGeneration(input.context.generation);
   check();
   if (saved?.intentId !== request.intentId) throw conflict();
-  if (request.retireActor !== undefined) {
+  if (request.retireActor !== undefined || request.collection !== undefined) {
     if (
       !request.enabled ||
       !saved?.enabled ||
       saved.phase !== "active" ||
       request.providerId !== saved.providerId ||
-      request.localReadOnlyPlugins !== undefined
+      request.localReadOnlyPlugins !== undefined ||
+      (request.collection !== undefined &&
+        (!isReplicaCollectionRequest(request.collection) ||
+          request.collection.action !== "cancel" ||
+          request.retireActor !== undefined))
     )
       throw conflict();
-    await retireMobileReplicaDevice(input.context, request.retireActor);
+    if (request.collection?.action === "cancel")
+      await cancelMobileReplicaCollection(input.context, request.collection.id);
+    else if (request.retireActor !== undefined)
+      await retireMobileReplicaDevice(input.context, request.retireActor);
     check();
     return readMobileReplicaControl(input);
   }

@@ -1,7 +1,11 @@
-import type { MainReplicaControlStatus } from "@tau/database-replication/main/registration";
+import type {
+  MainReplicaControlStatus,
+  ReplicaCollectionRequest,
+} from "@tau/database-replication/main/registration";
 import { useState } from "react";
 import { Button, Checkbox, ConfirmDialog, toast } from "@tau/ui";
 import { SettingsGroup } from "../components/SettingsGroup";
+import { formatSyncFileSize } from "../sync/format";
 import { useSyncI18n } from "../sync/i18n";
 
 export function AutomaticSyncSection({
@@ -14,6 +18,7 @@ export function AutomaticSyncSection({
   onRead,
   onDiagnostics,
   onRetire,
+  onCollection,
 }: {
   status?: MainReplicaControlStatus;
   error?: unknown;
@@ -24,14 +29,21 @@ export function AutomaticSyncSection({
   onRead: () => void;
   onDiagnostics?: () => Promise<unknown>;
   onRetire?: (actor: string) => void;
+  onCollection?: (request: ReplicaCollectionRequest) => void;
 }) {
-  const { t } = useSyncI18n();
+  const { t, locale } = useSyncI18n();
   const [copying, setCopying] = useState(false);
   const [retiring, setRetiring] = useState<string>();
   const deviceToRemove = status?.runtime.peers?.devices.find(
     device => device.actor === retiring && !device.current && device.state !== "retired"
   );
   const registration = status?.registration;
+  const collection = status?.runtime.collection;
+  const collecting = collection?.plans.some(
+    plan => plan.phase === "waiting" || plan.phase === "quarantine"
+  );
+  const collectionDisabled = busy || loading || !ready || !registration?.enabled;
+
   const pending = !registration ? (status?.pluginStorage?.undeclared ?? []) : [];
   const pendingKey = JSON.stringify(pending.map(item => [item.pluginId, item.total]));
   const [consent, setConsent] = useState<string>();
@@ -96,6 +108,48 @@ export function AutomaticSyncSection({
           </ul>
         </div>
       ) : null}
+      {collection && onCollection && (
+        <div className="mt-3 space-y-2">
+          <p className="text-tau-body text-ink-1">{t("automatic.collection.title")}</p>
+          <p className="text-tau-meta text-ink-2">{t("automatic.collection.description")}</p>
+          {collection.canPlan && (
+            <Button
+              disabled={collectionDisabled || collecting}
+              onClick={() => onCollection({ action: "dry-run" })}
+            >
+              {t("automatic.collection.inspect")}
+            </Button>
+          )}
+          <ul className="text-tau-meta text-ink-2 space-y-2">
+            {[...collection.plans].reverse().map(plan => (
+              <li key={plan.id}>
+                <p role="status">
+                  {t(`automatic.collection.${plan.phase}`, {
+                    count: plan.objects,
+                    size: formatSyncFileSize(plan.declaredBytes, locale),
+                  })}
+                </p>
+                {plan.phase === "dry-run" && collection.canExecute && (
+                  <Button
+                    disabled={collectionDisabled || collecting}
+                    onClick={() => onCollection({ action: "execute", id: plan.id })}
+                  >
+                    {t("automatic.collection.execute")}
+                  </Button>
+                )}
+                {(plan.phase === "waiting" || plan.phase === "quarantine") && (
+                  <Button
+                    disabled={collectionDisabled}
+                    onClick={() => onCollection({ action: "cancel", id: plan.id })}
+                  >
+                    {t("automatic.collection.cancel")}
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <ConfirmDialog
         open={Boolean(deviceToRemove)}
         onOpenChange={open => {

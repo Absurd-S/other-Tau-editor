@@ -209,5 +209,16 @@
   "automatic.device.active": "Participating",
   "automatic.device.retired": "Removed",
   "automatic.device.unconfirmed": "Awaiting confirmation",
-  "automatic.device.noTime": "No sync time yet"
+  "automatic.device.noTime": "No sync time yet",
+  "automatic.collection.title": "Clean up cloud attachments",
+  "automatic.collection.description": "Check for unused attachment chunks, then clean up the checked batch. Deletion waits for every participating device to confirm, including offline devices. Check again for another batch.",
+  "automatic.collection.mobile": "Start a check or cleanup on a computer. This device confirms automatically and can stop an ongoing cleanup.",
+  "automatic.collection.inspect": "Check reclaimable space",
+  "automatic.collection.execute": "Clean up these chunks",
+  "automatic.collection.cancel": "Stop cleanup",
+  "automatic.collection.waiting": "Waiting for devices ({{count}} chunks · {{size}})",
+  "automatic.collection.dry-run": "This batch can reclaim {{count}} chunks · {{size}}",
+  "automatic.collection.quarantine": "Confirming and cleaning up ({{count}} chunks · {{size}})",
+  "automatic.collection.done": "Batch cleanup complete ({{count}} chunks · {{size}})",
+  "automatic.collection.aborted": "Batch cleanup stopped ({{count}} chunks · {{size}})"
 }

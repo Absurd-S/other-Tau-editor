@@ -206,5 +206,16 @@
   "automatic.device.active": "参与同步",
   "automatic.device.retired": "已移除",
   "automatic.device.unconfirmed": "等待确认",
-  "automatic.device.noTime": "尚无同步时间"
+  "automatic.device.noTime": "尚无同步时间",
+  "automatic.collection.title": "整理云端附件",
+  "automatic.collection.description": "先检查未被使用的附件分片，再按检查结果整理。所有参与同步的设备确认后才会删除；离线设备会让整理等待。每次检查一批分片，可重复检查。",
+  "automatic.collection.mobile": "可在电脑上发起检查和整理。此设备会自动参与确认，也可以中止正在进行的整理。",
+  "automatic.collection.inspect": "检查可回收空间",
+  "automatic.collection.execute": "整理这些分片",
+  "automatic.collection.cancel": "中止整理",
+  "automatic.collection.waiting": "等待各设备确认（{{count}} 个分片 · {{size}}）",
+  "automatic.collection.dry-run": "本批可整理 {{count}} 个分片 · {{size}}",
+  "automatic.collection.quarantine": "正在确认并整理（{{count}} 个分片 · {{size}}）",
+  "automatic.collection.done": "本批整理完成（{{count}} 个分片 · {{size}}）",
+  "automatic.collection.aborted": "本批整理已中止（{{count}} 个分片 · {{size}}）"
 }

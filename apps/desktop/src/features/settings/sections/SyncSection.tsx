@@ -134,7 +134,8 @@ export function SyncSection() {
   const setAutomatic = (
     enabled: boolean,
     localReadOnlyPlugins?: readonly string[],
-    retireActor?: string
+    retireActor?: string,
+    collection?: MainReplicaControlRequest["collection"]
   ) => {
     if (inFlight.current.has(controlOwner)) return;
     inFlight.current.add(controlOwner);
@@ -148,6 +149,7 @@ export function SyncSection() {
         intentId: automatic.data?.registration?.intentId,
         ...(localReadOnlyPlugins !== undefined ? { localReadOnlyPlugins } : {}),
         ...(retireActor !== undefined ? { retireActor } : {}),
+        ...(collection ? { collection } : {}),
       },
     });
   };
@@ -514,6 +516,7 @@ export function SyncSection() {
             onDiagnostics={activeControl ? () => readReplicaDiagnostics(controlScope) : undefined}
             onSet={setAutomatic}
             onRetire={actor => setAutomatic(true, undefined, actor)}
+            onCollection={request => setAutomatic(true, undefined, undefined, request)}
           />
           <PairLibrarySection key={database.active} providerId={selectedId ?? ""} ready={isReady} />
           {legacyAllowed && (

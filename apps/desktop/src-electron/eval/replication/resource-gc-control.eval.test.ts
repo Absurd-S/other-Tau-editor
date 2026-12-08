@@ -255,13 +255,20 @@ for (const platform of ["node", "wasm"] as const)
       for (let i = 0; i < names.length; i++) await actual.putImmutable(names[i]!, originals[i]!);
       const before = stores.map(store => store.driver.db.serialize());
       const dry = await channels[0]!.begin(context(0), "dry-run", [names[0]!]);
+      await expect(channels[0]!.execute(context(0), dry.id)).rejects.toThrow(
+        "REPLICA_RESOURCE_GC_INVALID"
+      );
       await run(0);
       await run(1);
       await run(0);
       expect(channels[0]!.status.find(item => item.id === dry.id)?.phase).toBe("dry-run");
       expect(deletions).toEqual([]);
       expect(stores.map(store => store.driver.db.serialize())).toEqual(before);
-      const veto = await channels[0]!.begin(context(0), "execute", [names[0]!]);
+      const veto = await channels[0]!.execute(context(0), dry.id);
+      expect(veto.value.objects).toEqual(dry.value.objects);
+      await expect(channels[0]!.execute(context(0), veto.id)).rejects.toThrow(
+        "REPLICA_RESOURCE_GC_INVALID"
+      );
       await run(0);
       await run(0);
       expect(deletions).toEqual([]);
@@ -310,6 +317,7 @@ for (const platform of ["node", "wasm"] as const)
       await run(0);
       expect(stores[0]!.resourceCollectionHeld()).toBe(true);
       await channels[1]!.cancel(manual.id, context(1).check);
+      expect(channels[1]!.status.find(plan => plan.id === manual.id)?.phase).toBe("aborted");
       await run(0);
       await run(1);
       expect(stores.every(store => !store.resourceCollectionHeld())).toBe(true);

@@ -60,11 +60,28 @@ export interface MainReplicaControlStatus {
   readonly runtime: ReplicationStatus;
 }
 export interface MainReplicaControlRequest {
+  readonly collection?: ReplicaCollectionRequest;
   readonly retireActor?: string;
   readonly localReadOnlyPlugins?: readonly string[];
   readonly enabled: boolean;
   readonly providerId?: string;
   readonly intentId?: string;
+}
+export type ReplicaCollectionRequest =
+  | { readonly action: "dry-run" }
+  | { readonly action: "execute"; readonly id: string }
+  | { readonly action: "cancel"; readonly id: string };
+
+export function isReplicaCollectionRequest(value: unknown): value is ReplicaCollectionRequest {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const request = value as Record<string, unknown>;
+  if (request.action === "dry-run") return Object.keys(request).length === 1;
+  return (
+    (request.action === "execute" || request.action === "cancel") &&
+    typeof request.id === "string" &&
+    /^[a-f0-9]{64}$/.test(request.id) &&
+    Object.keys(request).length === 2
+  );
 }
 export interface MainReplicaRegistrationObservation {
   readonly pluginStorage?: PluginStorageReadiness;

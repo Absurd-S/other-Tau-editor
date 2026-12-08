@@ -27,6 +27,7 @@ import { replicaReadProtocolEpochs } from "./protocol-epochs";
 import type { ReplicaRollupEndpoint, ReplicaRollupWitness } from "./rollup-installation";
 import { listReplicaRollupManifests, selectReplicaRollup } from "./rollup-join";
 import { receiveReplicaRollup } from "./rollup-receive";
+import type { ReplicaResourceGcProgress } from "./resource-gc-channel";
 
 export interface ReplicaObjectChanges {
   readonly names: readonly string[];
@@ -91,6 +92,11 @@ function readDataScope(input: unknown): ReplicaDataScope {
   return { schemaRevision: Number(value.schemaRevision), profile: value.profile };
 }
 export type ReplicationStatus = {
+  readonly collection?: {
+    readonly canPlan: boolean;
+    readonly canExecute: boolean;
+    readonly plans: readonly ReplicaResourceGcProgress[];
+  };
   readonly peers?: ReplicaPeerView;
   readonly phase: "stopped" | "idle" | "syncing" | "waiting" | "error";
   readonly error?: string;

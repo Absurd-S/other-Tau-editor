@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Checkbox } from "@tau/ui";
 import { GroupLabel } from "../../../components/GroupLabel";
 import { ActionButton } from "../storage/fields";
+import { formatSyncFileSize } from "./format";
 import { syncTranslator, useSyncI18n } from "./i18n";
 import { MobileConfirmDialog } from "../../../components/MobileConfirmDialog";
 
@@ -17,8 +18,9 @@ export function AutomaticSyncSection(props: {
   readonly onRead: () => void;
   readonly onDiagnostics?: () => Promise<unknown>;
   readonly onRetire?: (actor: string) => void;
+  readonly onCancelCollection?: (id: string) => void;
 }) {
-  useSyncI18n();
+  const { locale } = useSyncI18n();
   const [copying, setCopying] = useState(false);
   const [retiring, setRetiring] = useState<string>();
   const deviceToRemove = props.status?.runtime.peers?.devices.find(
@@ -94,6 +96,39 @@ export function AutomaticSyncSection(props: {
             </ul>
           </div>
         ) : null}
+        {props.status?.runtime.collection && (
+          <div className="space-y-2">
+            <p className="text-tau-body text-ink-1">
+              {syncTranslator.t("automatic.collection.title")}
+            </p>
+            <p className="text-tau-sm text-ink-2">
+              {syncTranslator.t("automatic.collection.mobile")}
+            </p>
+            <ul className="text-tau-sm text-ink-2 space-y-2">
+              {[...props.status.runtime.collection.plans].reverse().map(plan => (
+                <li key={plan.id}>
+                  <p role="status">
+                    {syncTranslator.t(`automatic.collection.${plan.phase}`, {
+                      count: plan.objects,
+                      size: formatSyncFileSize(plan.declaredBytes, locale),
+                    })}
+                  </p>
+                  {props.onCancelCollection &&
+                    (plan.phase === "waiting" || plan.phase === "quarantine") && (
+                      <ActionButton
+                        emphasis={false}
+                        disabled={
+                          props.busy || props.loading || !props.ready || !registration?.enabled
+                        }
+                        label={syncTranslator.t("automatic.collection.cancel")}
+                        onClick={() => props.onCancelCollection?.(plan.id)}
+                      />
+                    )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <MobileConfirmDialog
           open={Boolean(deviceToRemove)}
           title={syncTranslator.t("automatic.removeDevice")}

@@ -126,7 +126,9 @@ export function mobileReplicaBackgroundDiagnostics(context: ContentWriteContext)
 }
 export function mobileReplicaBackgroundStatus(context: ContentWriteContext): ReplicationStatus {
   assertContentWriteContext(context);
-  return owner && ownsContext(owner, context) ? owner.status : { phase: "stopped" };
+  return owner && ownsContext(owner, context)
+    ? (owner.host?.status ?? owner.status)
+    : { phase: "stopped" };
 }
 export async function resolveMobileReplicaResource(
   context: ContentWriteContext,
@@ -152,6 +154,18 @@ export async function retireMobileReplicaDevice(context: ContentWriteContext, ac
   if (!current || !ownsContext(current, context) || current.lease?.closed || !current.host)
     throw new Error("REPLICA_PEER_UNAVAILABLE");
   await current.host.retireDevice(actor, () => {
+    assertContentWriteContext(context);
+    if (owner !== current || current.lease?.closed) throw new Error("DATABASE_REPLACED");
+  });
+  assertContentWriteContext(context);
+  if (owner !== current || current.lease?.closed) throw new Error("DATABASE_REPLACED");
+}
+export async function cancelMobileReplicaCollection(context: ContentWriteContext, id: string) {
+  assertContentWriteContext(context);
+  const current = owner;
+  if (!current || !ownsContext(current, context) || current.lease?.closed || !current.host)
+    throw new Error("REPLICA_RESOURCE_GC_UNAVAILABLE");
+  await current.host.cancelResourceCollection(id, () => {
     assertContentWriteContext(context);
     if (owner !== current || current.lease?.closed) throw new Error("DATABASE_REPLACED");
   });

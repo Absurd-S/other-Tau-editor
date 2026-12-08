@@ -151,6 +151,15 @@ export class DesktopReplicaHost {
     return session
       ? {
           ...session.sync.status,
+          ...(session.collection
+            ? {
+                collection: {
+                  canPlan: session.wanted && !session.closing && session.collection.canPlan,
+                  canExecute: session.wanted && !session.closing && session.collection.canExecute,
+                  plans: session.collection.status,
+                },
+              }
+            : {}),
           ...(session.recoveryError
             ? { phase: "error" as const, error: session.recoveryError }
             : {}),
@@ -244,25 +253,28 @@ export class DesktopReplicaHost {
   }
   async beginResourceCollection(
     name: string,
-    mode: "dry-run" | "execute",
+    request: { readonly action: "dry-run" } | { readonly action: "execute"; readonly id: string },
     check: () => void = () => undefined
   ) {
     const session = this.sessions.get(key(name)),
       collection = session?.collection;
     if (!session || !collection || session.closing || !session.wanted)
       throw new Error("REPLICA_RESOURCE_GC_UNAVAILABLE");
-    return session.sync.maintain(context =>
-      collection.begin(
-        {
-          ...context,
-          check: () => {
-            context.check();
-            check();
-          },
+    return session.sync.maintain(context => {
+      const scoped = {
+        ...context,
+        check: () => {
+          context.check();
+          check();
+          if (this.sessions.get(key(name)) !== session || session.closing || !session.wanted)
+            throw new Error("REPLICA_CLOSED");
         },
-        mode
-      )
-    );
+      };
+      scoped.check();
+      return request.action === "execute"
+        ? collection.execute(scoped, request.id)
+        : collection.begin(scoped, "dry-run");
+    });
   }
   async cancelResourceCollection(name: string, id: string, check: () => void = () => undefined) {
     const session = this.sessions.get(key(name)),
@@ -273,6 +285,8 @@ export class DesktopReplicaHost {
       collection.cancel(id, () => {
         context.check();
         check();
+        if (this.sessions.get(key(name)) !== session || session.closing || !session.wanted)
+          throw new Error("REPLICA_CLOSED");
       })
     );
   }

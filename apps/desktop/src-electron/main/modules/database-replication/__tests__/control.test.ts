@@ -262,6 +262,38 @@ it("普通启用在离线时交付原连接，暂停继续捕获，恢复沿原�
   const resumed = await input.registrations.readGeneration(input.generation);
   expect(resumed?.actor).toBe(saved.actor);
   expect(resumed?.epoch).toBe(saved.epoch);
+  if (!resumed) throw new Error("resumed registration missing");
+  const maintenance = {
+    enabled: true,
+    providerId: resumed.providerId,
+    intentId: resumed.intentId,
+    collection: { action: "dry-run" as const },
+  };
+  // 整理不能顺带启用、切换服务或复用旧页面意图。
+  for (const request of [
+    { ...maintenance, enabled: false },
+    { ...maintenance, providerId: "another-provider" },
+    { ...maintenance, intentId: enabled.registration?.intentId },
+    { ...maintenance, retireActor: "another-actor" },
+    { ...maintenance, localReadOnlyPlugins: [] },
+    { ...maintenance, collection: { action: "execute" as const, id: "../foreign" } },
+  ])
+    await expect(setDesktopReplicaControl({ ...input, request })).rejects.toThrow(
+      "REPLICA_REGISTRATION_CONFLICT"
+    );
+  await expect(
+    setDesktopReplicaControl({
+      ...input,
+      request: {
+        ...maintenance,
+        collection: { action: "execute", id: "f".repeat(64) },
+      },
+    })
+  ).rejects.toThrow("REPLICA_RESOURCE_GC");
+  expect(await input.registrations.readGeneration(input.generation)).toEqual(resumed);
+  expect(f.raw.prepare("SELECT id,payload FROM replica_events WHERE sequence=1").all()).toEqual(
+    originalEvents
+  );
   const target = new Database(":memory:");
   target.exec(MAIN_SQL);
   if (evidence) await target.backup(join(f.directory, "receiver-before.db"));
