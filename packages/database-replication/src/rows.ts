@@ -143,8 +143,12 @@ export class ReplicaRows {
   *baselinePages(size = 500): Generator<LogicalRow[]> {
     yield* this.pages("baseline", size);
   }
-  *currentPages(size = 500): Generator<LogicalRow[]> {
-    yield* this.pages("COALESCE(materialized,baseline)", size);
+  *currentPages(size = 500, table?: string): Generator<LogicalRow[]> {
+    yield* this.pages(
+      "COALESCE(materialized,baseline)",
+      size,
+      table === undefined ? undefined : rowRange(table)
+    );
   }
   /** 全范围只读核验不依赖引用排序，连续读取避免每页重新查询逻辑索引。 */
   *scanCurrentPages(size = 500): Generator<LogicalRow[]> {

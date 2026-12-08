@@ -842,8 +842,13 @@ export class ReplicaStore {
       })(),
     };
   }
-  *logicalRowPages(): Generator<LogicalRow[]> {
-    yield* this.rowStorage.currentPages();
+  *logicalRowPages(table?: string): Generator<LogicalRow[]> {
+    if (table !== undefined && !this.profile.tables.some(item => item.name === table))
+      throw new Error("REPLICA_QUERY_INVALID");
+    yield* this.rowStorage.currentPages(500, table);
+  }
+  logicalRow(ref: LogicalRow["ref"]): LogicalRow | undefined {
+    return this.rowStorage.current(ref);
   }
   logicalRows(): LogicalRow[] {
     return this.rowStorage.all("current");

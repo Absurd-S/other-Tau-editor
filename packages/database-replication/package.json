@@ -100,7 +100,8 @@
     "./rollup-installation": "./src/rollup-installation.ts",
     "./rollup-join": "./src/rollup-join.ts",
     "./rollup-receive": "./src/rollup-receive.ts",
-    "./rollup-maintenance": "./src/rollup-maintenance.ts"
+    "./rollup-maintenance": "./src/rollup-maintenance.ts",
+    "./retention-roots": "./src/retention-roots.ts"
   },
   "scripts": {
     "check": "tsc --noEmit"
