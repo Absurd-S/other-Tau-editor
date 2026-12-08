@@ -185,11 +185,13 @@ pub(crate) fn install(
         return Err(invalid());
     }
     if matches!(input.action, ResourceGcAction::Hold) {
-        let schema: Option<(i64, i64)> = tx.query_row("SELECT protocol_epoch,schema_revision FROM replica_schema_versions WHERE profile_hash=?1", [&c.profile_hash], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(|e| e.to_string())?;
+        let version: Value = serde_json::from_str(include_str!(
+            "../../../../../packages/db-schema/schema/replication-version.json"
+        ))
+        .map_err(|_| invalid())?;
         if scope["profile"] != c.profile_hash
-            || schema.is_none_or(|(epoch, revision)| {
-                scope["protocolEpoch"] != epoch || scope["schemaRevision"] != revision
-            })
+            || scope["protocolEpoch"] != version["protocolEpoch"]
+            || scope["schemaRevision"] != super::migrator::main_schema_version()
             || !plan.value["participants"]
                 .as_array()
                 .is_some_and(|members| {

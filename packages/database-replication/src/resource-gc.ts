@@ -12,6 +12,7 @@ import type { ReplicaPeerPosition, ReplicaPeerView } from "./peers";
 import type { ReplicaRetentionRoots } from "./retention-roots";
 import { bytesHash, libraryObjectRoot } from "./objects";
 import { Buffer } from "./bytes";
+import type { ReplicaResourceLifecycle } from "./resource-gc-lifecycle";
 
 export interface ReplicaResourceGcScope {
   readonly source: string;
@@ -65,6 +66,7 @@ export function planReplicaResourceGc(input: {
   readonly observations: readonly ReplicaResourceRootObservation[];
   readonly materials: Iterable<{ readonly id: string; readonly manifest: unknown }>;
   readonly names: readonly string[];
+  readonly lifecycle?: ReplicaResourceLifecycle;
 }) {
   if (input.names.length > 256)
     throw new Error("REPLICA_RESOURCE_GC_CAPACITY: 试算对象批次超过预算");
@@ -153,20 +155,39 @@ export function planReplicaResourceGc(input: {
   } catch {
     blockers.add("roots-unconfirmed");
   }
-  const prefix = `${libraryObjectRoot(scope.source, scope.epoch)}resources/chunks/`;
-  const listed = new Map<string, { name: string; size?: number; held: boolean; known: boolean }>();
+  const resourceRoot = `${libraryObjectRoot(scope.source, scope.epoch)}resources/`,
+    prefix = `${resourceRoot}chunks/`;
+  const listed = new Map<
+    string,
+    { name: string; sha256: string; size?: number; held: boolean; known: boolean }
+  >();
+  const byHash = new Map<
+    string,
+    Array<{ name: string; sha256: string; size?: number; held: boolean; known: boolean }>
+  >();
   let unknownObjects = 0,
     unavailableMaterials = 0;
   if (new Set(input.names).size !== input.names.length) blockers.add("invalid-inventory");
   for (const name of input.names) {
-    const hash = name.startsWith(prefix)
+    let hash = name.startsWith(prefix)
       ? name.slice(prefix.length).match(/^([a-f0-9]{64})\.bin$/)?.[1]
       : undefined;
+    if (!hash && input.lifecycle && name.startsWith(`${resourceRoot}incarnations/`)) {
+      const parts = /^([a-f0-9]{64})\/([a-f0-9]{64})\.bin$/.exec(
+        name.slice(`${resourceRoot}incarnations/`.length)
+      );
+      if (parts?.[2] && input.lifecycle.object(parts[2]) === name) hash = parts[2];
+    }
+    if (hash && input.lifecycle?.retired(name)) hash = undefined;
     if (!hash) {
       unknownObjects++;
       continue;
     }
-    listed.set(hash, { name, held: false, known: false });
+    const item = { name, sha256: hash, held: false, known: false };
+    listed.set(name, item);
+    const same = byHash.get(hash) ?? [];
+    same.push(item);
+    byHash.set(hash, same);
   }
   const missingRoots = new Set(retained);
   try {
@@ -179,13 +200,13 @@ export function planReplicaResourceGc(input: {
         continue;
       }
       for (const chunk of material.chunks) {
-        const candidate = listed.get(chunk.sha256);
-        if (!candidate) continue;
-        if (candidate.size !== undefined && candidate.size !== chunk.size)
-          throw new Error("inconsistent chunk size");
-        candidate.size = chunk.size;
-        candidate.known = true;
-        candidate.held ||= retained.has(item.id);
+        for (const candidate of byHash.get(chunk.sha256) ?? []) {
+          if (candidate.size !== undefined && candidate.size !== chunk.size)
+            throw new Error("inconsistent chunk size");
+          candidate.size = chunk.size;
+          candidate.known = true;
+          candidate.held ||= retained.has(item.id);
+        }
       }
     }
     if (missingRoots.size) blockers.add("invalid-material");
@@ -198,7 +219,7 @@ export function planReplicaResourceGc(input: {
     : [...listed]
         .filter(([, item]) => item.known && !item.held)
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([sha256, item]) => ({ name: item.name, sha256, declaredBytes: item.size! }));
+        .map(([, item]) => ({ name: item.name, sha256: item.sha256, declaredBytes: item.size! }));
   const result = {
     mode: "dry-run" as const,
     scope,

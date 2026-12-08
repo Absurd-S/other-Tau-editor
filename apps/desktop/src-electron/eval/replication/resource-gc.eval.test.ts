@@ -236,6 +236,10 @@ for (const platform of ["node", "wasm"] as const)
         const revived = lifecycle.object(hash);
         expect(lifecycle.retired(original)).toBe(true);
         expect(revived).not.toBe(original);
+        expect(run({ names: [revived] }).candidates).toEqual([]);
+        expect(run({ names: [original, revived], lifecycle }).candidates).toEqual([
+          { name: revived, sha256: hash, declaredBytes: 1 },
+        ]);
         // 旧删除在重新引用的原件上传后才抵达，新的物理名字仍完整可读。
         await provider.putImmutable(revived, originalBytes);
         await provider.deleteObjects([original]);

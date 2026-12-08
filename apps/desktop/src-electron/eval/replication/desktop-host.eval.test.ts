@@ -30,6 +30,10 @@ import type { DatabaseReplicaNotice } from "../../../shared/database-reads";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
+import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { publishReplicaResourceGcMark } from "@tau/database-replication/resource-gc-lifecycle";
 
 const databases: Database.Database[] = [],
   hosts: DesktopReplicaHost[] = [],
@@ -53,6 +57,126 @@ const policies = (catalog: readonly TableDefinition[]): Record<string, TablePoli
   Object.fromEntries(
     catalog.map(table => [table.name, table.name === "home_panel_layout" ? {} : { scope: "local" }])
   );
+
+it("正式宿主参与期间保留原连接与本机输入，原片补到新路径后才释放，关闭撤销迟到租约", async () => {
+  const relay = await startLocalReplicaRelay({ database: ":memory:" });
+  relays.push(relay);
+  const source = database(),
+    host = new DesktopReplicaHost(() => undefined);
+  hosts.push(host);
+  const bytes = Uint8Array.of(0, 255, 128),
+    hash = bytesHash(bytes);
+  const manifest = {
+    format: STORAGE_PROTOCOL.format,
+    version: STORAGE_PROTOCOL.version,
+    name: "resource",
+    size: bytes.length,
+    chunks: [{ size: bytes.length, sha256: hash }],
+    rootHash: "",
+  };
+  manifest.rootHash = bytesHash(rootPayload(manifest));
+  source
+    .prepare("INSERT INTO resource_blobs VALUES(?,?)")
+    .run(manifest.rootHash, canonicalJson(manifest));
+  source.exec(
+    "CREATE TABLE gc_holders(id TEXT PRIMARY KEY NOT NULL,blob_id TEXT NOT NULL REFERENCES resource_blobs(id))"
+  );
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token),
+    directory = resolve("../../output/replica-business/host-resource-participation", randomUUID());
+  mkdirSync(directory, { recursive: true });
+  const preparation: { wait?: Promise<void> } = {};
+  host.register("data.db", {
+    configuration: { source: "host-control", epoch: "epoch", actor: "a" },
+    schemaRevision: 52,
+    join: false,
+    provider: async () => provider,
+    resourceDirectory: directory,
+    storeOptions: { protocolEpoch: 2, localRoots: { read: () => ({ complete: true, roots: [] }) } },
+    prepareRetention: () => preparation.wait ?? Promise.resolve(),
+    policies(catalog) {
+      const audit = auditMainReplicationCatalog(catalog);
+      return Object.fromEntries(
+        catalog.map(table => [
+          table.name,
+          table.name === "resource_blobs"
+            ? audit.policies[table.name]!
+            : table.name === "gc_holders"
+              ? { identity: "natural" as const }
+              : { scope: "local" as const },
+        ])
+      );
+    },
+  });
+  const connection = await host.open("data.db", source, {
+      databaseName: "data.db",
+      connectionId: "control",
+    }),
+    roots = await host.retentionRoots("data.db", "resource_blobs"),
+    state = source.prepare("SELECT profile_hash,checkpoint FROM replica_state").get() as {
+      profile_hash: string;
+      checkpoint: Buffer;
+    },
+    scope = {
+      source: "host-control",
+      epoch: "epoch",
+      profile: state.profile_hash,
+      checkpoint: JSON.parse(state.checkpoint.toString()).id,
+      protocolEpoch: 2,
+      schemaRevision: 52,
+    },
+    name = `${libraryObjectRoot(scope.source, scope.epoch)}resources/chunks/${hash}.bin`,
+    plan = Buffer.from(
+      canonicalJson({
+        format: "tau-replica-resource-gc",
+        version: 1,
+        kind: "mark",
+        nonce: randomUUID(),
+        scope,
+        horizon: {},
+        participants: [{ actor: "a", roots: roots.digest }],
+        objects: [{ name, sha256: hash, declaredBytes: bytes.length }],
+      })
+    );
+  expect(roots.blockers).toEqual([]);
+  expect(
+    (await host.resourceGcParticipation("data.db", { action: "inspect", plan })).inspection
+  ).toMatchObject({ ready: true, initial: true, resources: [] });
+  expect(
+    (await host.resourceGcParticipation("data.db", { action: "hold", plan })).transition
+  ).toMatchObject({ applied: true, held: true });
+  connection.prepare("INSERT INTO gc_holders VALUES('input',?)").run(manifest.rootHash);
+  const inspected = await host.resourceGcParticipation("data.db", { action: "inspect", plan });
+  expect(inspected.inspection.resources).toHaveLength(1);
+  expect(source.open).toBe(true);
+  await publishReplicaResourceGcMark(provider, scope, plan, () => undefined);
+  expect(await host.prepareGcRelease("data.db", inspected.inspection, () => undefined)).toBe(false);
+  await provider.putImmutable(name, bytes);
+  expect(await host.prepareGcRelease("data.db", inspected.inspection, () => undefined)).toBe(true);
+  expect(await provider.get(inspected.inspection.resources[0]!.name)).toEqual(bytes);
+  expect(
+    (
+      await host.resourceGcParticipation("data.db", {
+        action: "release",
+        plan,
+        verified: {
+          roots: inspected.inspection.roots,
+          resources: inspected.inspection.resourcesDigest,
+        },
+      })
+    ).transition
+  ).toMatchObject({ applied: true, held: false });
+  expect(connection.prepare("SELECT blob_id FROM gc_holders WHERE id='input'").pluck().get()).toBe(
+    manifest.rootHash
+  );
+  let release!: () => void;
+  preparation.wait = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const pending = host.resourceGcParticipation("data.db", { action: "inspect", plan });
+  await host.close("data.db");
+  release();
+  await expect(pending).rejects.toThrow("REPLICA_CLOSED");
+});
 
 it("正式宿主接管原连接，普通业务写入自动传输，接收通知携带稳定连接身份", async () => {
   const relay = await startLocalReplicaRelay({ database: ":memory:" });

@@ -6,6 +6,7 @@ import {
 } from "./resource-gc-lifecycle";
 import type { ReplicaObjectProvider } from "./transport";
 import type { ReplicaLocalResourceGcPlan } from "./resource-gc-fence";
+import type { ReplicaResourceGcInspection } from "./resource-gc-participant";
 
 interface Part {
   readonly sha256: string;
@@ -57,6 +58,45 @@ export class ReplicaResourceObjects {
       bytesHash(bytes) !== part.sha256
     )
       return invalid();
+  }
+  async prepareGcRelease(
+    inspection: ReplicaResourceGcInspection,
+    local: (part: Part) => Promise<Uint8Array | undefined>,
+    check: () => void
+  ): Promise<boolean> {
+    check();
+    const lifecycle = this.current(),
+      plan = lifecycle.marks.find(item => item.id === inspection.id);
+    if (!plan || lifecycle.digest !== inspection.lifecycle) return false;
+    for (const object of inspection.resources) {
+      const part = { sha256: object.sha256, size: object.declaredBytes };
+      if (
+        object.name !== lifecycle.object(part.sha256) ||
+        !plan.mark.objects.some(
+          item => item.sha256 === part.sha256 && item.declaredBytes === part.size
+        )
+      )
+        return invalid();
+      check();
+      let saved = await this.provider.get(object.name);
+      check();
+      if (!saved) {
+        const bytes = (await local(part)) ?? (await this.read(part, check))?.bytes;
+        check();
+        if (!bytes) return false;
+        this.verify(part, bytes);
+        if (this.current().digest !== lifecycle.digest) return false;
+        await this.provider.putImmutable(object.name, bytes);
+        check();
+        saved = await this.provider.get(object.name);
+        check();
+      }
+      if (!saved) return false;
+      this.verify(part, saved);
+      if (this.current().digest !== lifecycle.digest) return false;
+    }
+    check();
+    return this.current().digest === lifecycle.digest;
   }
   async read(
     part: Part,

@@ -32,6 +32,7 @@ const snapshotCommands = new Set([
 ]);
 const nativeCommands = new Set([
   ...snapshotCommands,
+  "replica_resource_gc",
   "replica_upgrade",
   "replica_bootstrap_observe",
   "replica_bootstrap_commit",
@@ -350,6 +351,24 @@ async function createWorkerClient(
         }
         let snapshotScope: MobileCaptureScope | undefined;
         let snapshotPayload: unknown;
+        if (data.command === "replica_resource_gc") {
+          const witness = Reflect.get(incoming, "witness"),
+            id = witness && typeof witness === "object" ? Reflect.get(witness, "id") : undefined;
+          if (mode !== "open" || typeof id !== "string" || !snapshotScopes.has(id))
+            throw new Error("REPLICA_REQUEST_INVALID: 回收见证不属于当前线程");
+          snapshotPayload = {
+            witness: {
+              scope: snapshotScopes.get(id),
+              id,
+              stamp: Reflect.get(witness, "stamp"),
+              mainStamp: Reflect.get(witness, "mainStamp"),
+            },
+            action: Reflect.get(incoming, "action"),
+            plan: Reflect.get(incoming, "plan"),
+            roots: Reflect.get(incoming, "roots"),
+            pins: Reflect.get(incoming, "pins"),
+          };
+        }
         if (snapshotCommands.has(data.command)) {
           const id = Reflect.get(incoming, "id");
           if (data.command === "replica_snapshot_open") {
@@ -592,6 +611,9 @@ export async function createMobileReplicaWorker(
       retentionRoots(
         target: string
       ): Promise<import("@tau/database-replication/retention-roots").ReplicaRetentionRoots>;
+      resourceGcParticipation(
+        input: WorkerReplicaCalls["resourceGcParticipation"]["input"]
+      ): Promise<WorkerReplicaCalls["resourceGcParticipation"]["output"]>;
     } = {
       ...opened,
       setDiagnosticRound: round => request("diagnosticRound", round),
@@ -599,6 +621,7 @@ export async function createMobileReplicaWorker(
       retryIncompatibleInputs: () => request("retryIncompatibleInputs", undefined),
       reconcile: () => request("reconcile", undefined),
       retentionRoots: target => request("retentionRoots", target),
+      resourceGcParticipation: input => request("resourceGcParticipation", input),
       resourceCollectionHeld: () => request("resourceCollectionHeld", undefined),
       prepareReferenceTarget: target => request("prepareReferenceTarget", target),
       frames: () => request("frames", undefined),

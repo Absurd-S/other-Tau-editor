@@ -28,6 +28,7 @@ import {
   replicaLocalResourceGcPlans,
 } from "@tau/database-replication/resource-gc-fence";
 import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
+import type { ReplicaResourceGcInspection } from "@tau/database-replication/resource-gc-participant";
 
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 type Check = () => void;
@@ -95,6 +96,14 @@ export class ReplicaResourceFiles {
       complete: this.cacheUse.active === 0 && !this.cacheUse.eviction,
       ids: [...this.cacheUse.pinned].sort(),
     };
+  }
+  async prepareGcRelease(inspection: ReplicaResourceGcInspection, check: Check): Promise<boolean> {
+    await this.refreshObjects(check);
+    return this.objects!.prepareGcRelease(
+      inspection,
+      part => this.chunk(part.sha256, part.size, check),
+      check
+    );
   }
   private checked(check: Check) {
     check();

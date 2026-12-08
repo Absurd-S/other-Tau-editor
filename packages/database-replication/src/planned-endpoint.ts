@@ -43,6 +43,14 @@ import type { ReplicaRollupPart } from "./rollup-transfer";
 import type { ReplicaRootContributor } from "./retention-roots";
 import { bytesHash } from "./objects";
 import {
+  inspectReplicaResourceGc,
+  canTransitionReplicaResourceGc,
+  type ReplicaResourceGcRequest,
+  type ReplicaResourceGcTransition,
+  type ReplicaResourceGcTransitionResult,
+  type ReplicaResourceGcParticipation,
+} from "./resource-gc-participant";
+import {
   replicaResourceGcHeldSql,
   readReplicaResourceCollectionHeld,
   replicaLocalResourceGcPlanPages,
@@ -52,6 +60,7 @@ export interface PlannedReplicaRetention {
   readonly local: ReplicaRootContributor;
   valid(): Promise<boolean>;
   close(): Promise<void>;
+  transition?(input: ReplicaResourceGcTransition): Promise<ReplicaResourceGcTransitionResult>;
 }
 
 export interface PlannedReplicaEffects {
@@ -507,6 +516,44 @@ export class PlannedReplicaEndpoint {
         changed.complete = false;
         changed.blockers = [...new Set([...changed.blockers, "source-changed" as const])].sort();
         return { ...changed, digest: bytesHash(Buffer.from(canonicalJson(changed))) };
+      } finally {
+        await proof?.close();
+      }
+    });
+  }
+  resourceGcParticipation(
+    input: ReplicaResourceGcRequest,
+    schemaRevision: number
+  ): Promise<ReplicaResourceGcParticipation> {
+    const frozen = structuredClone(input);
+    return this.mutate(async store => {
+      const proof = await this.access.retention?.(this.#cache!.token);
+      try {
+        const inspection = inspectReplicaResourceGc(
+          store,
+          frozen.plan,
+          schemaRevision,
+          proof?.local ?? { read: () => ({ complete: false, roots: [] }) }
+        );
+        if (frozen.action === "inspect")
+          return {
+            inspection,
+            transition: { applied: false as const },
+            valid: Boolean(proof && (await proof.valid())),
+          };
+        if (
+          !proof?.transition ||
+          !canTransitionReplicaResourceGc(frozen, inspection) ||
+          (frozen.action !== "remember" && !(await proof.valid()))
+        )
+          return { inspection, transition: { applied: false as const }, valid: false };
+        const transition = await proof.transition({
+          action: frozen.action,
+          plan: frozen.plan,
+          roots: inspection.roots,
+        });
+        this.access.check();
+        return { inspection, transition, valid: transition.applied };
       } finally {
         await proof?.close();
       }

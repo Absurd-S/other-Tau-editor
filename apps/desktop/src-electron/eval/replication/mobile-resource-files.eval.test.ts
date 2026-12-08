@@ -33,6 +33,7 @@ import {
   loadReplicaResourceLifecycle,
 } from "@tau/database-replication/resource-gc-lifecycle";
 import { resourceReferenceId, replicaResourceFactSql } from "@tau/db-schema/replication";
+import { inspectReplicaResourceGc } from "@tau/database-replication/resource-gc-participant";
 const hash = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 
 for (const backend of ["desktop", "mobile"] as const)
@@ -224,6 +225,10 @@ for (const backend of ["desktop", "mobile"] as const)
         files = client();
         expect(await files.sync()).toMatchObject({ pending: 1, failed: [] });
         expect(writes.length).toBe(writesBefore);
+        const releaseInspection = inspectReplicaResourceGc(current, mark, 52);
+        expect(await files.prepareGcRelease(releaseInspection, () => undefined)).toBe(true);
+        expect(current.resourceCollectionHeld()).toBe(true);
+        expect(await provider.get(nextName)).toEqual(Uint8Array.from(original));
         db.prepare("INSERT INTO replica_resource_gc_releases VALUES(?,'released')").run(
           Buffer.from(saved.id, "hex")
         );

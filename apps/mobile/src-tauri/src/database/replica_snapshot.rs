@@ -972,11 +972,6 @@ mod tests {
         )
         .unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON;CREATE TEMP TABLE gc_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE gc_child(id INTEGER REFERENCES gc_parent(id) DEFERRABLE INITIALLY DEFERRED)").unwrap();
-        db.execute(
-            "INSERT INTO replica_schema_versions VALUES(?1,2,52,x'CAFE')",
-            [&scope.configuration.profile_hash],
-        )
-        .unwrap();
         db.execute_batch("INSERT INTO replica_events VALUES('old-packet','offline',1,1,x'00FF80',0);INSERT INTO replica_outbox VALUES('old-packet')").unwrap();
         let base = std::env::var_os("TAU_RESOURCE_CONTROL_OUTPUT")
             .map(PathBuf::from)

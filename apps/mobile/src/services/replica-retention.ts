@@ -8,6 +8,8 @@ import {
 } from "@tau/database-replication/main/content-cache-roots";
 import type { PlannedReplicaRetention } from "@tau/database-replication/planned-endpoint";
 import type { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { bytesHash } from "@tau/database-replication/transport";
+import { Buffer } from "@tau/database-replication/bytes";
 import { observeMobileReplicaFileSnapshot } from "./replica-file-snapshot";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import type { MobileReplicaLiveRoots, MobileReplicaResourcePins } from "./replica-worker/protocol";
@@ -31,7 +33,7 @@ export async function prepareMobileReplicaRetention(
   });
   const pins = await ports.pins(),
     live = await ports.live();
-  if (!pins.complete || pins.stamp !== expected || !live.complete) return waiting();
+  if (!pins.complete || pins.stamp !== expected) return waiting();
   const opened = await observeMobileReplicaFileSnapshot(
     scope,
     "retention",
@@ -72,12 +74,17 @@ export async function prepareMobileReplicaRetention(
     const local = mainReplicaRootContributor(mainReplicaStorageTypes(policies), {
       resources: () => pins,
       content: {
-        read: () => ({ complete: cached.complete, roots: [...cached.roots, ...live.roots] }),
+        read: () => ({
+          complete: cached.complete && live.complete,
+          roots: [...cached.roots, ...live.roots],
+        }),
       },
     });
     return {
       local,
       close,
+      transition: input =>
+        retention.transition(input, bytesHash(Buffer.from(canonicalJson([...pins.ids].sort())))),
       async valid() {
         const current = await ports.live(),
           latest = await ports.pins();

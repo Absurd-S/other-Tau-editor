@@ -46,6 +46,13 @@ import { ReplicaProviderSession } from "@tau/database-replication/provider-sessi
 import { ReplicaRollupMaintenance } from "@tau/database-replication/rollup-maintenance";
 import { openDesktopReplicaRollupSnapshot } from "./rollup-snapshot";
 import type { ReplicaRootContributor } from "@tau/database-replication/retention-roots";
+import {
+  inspectReplicaResourceGc,
+  transitionReplicaResourceGc,
+  type ReplicaResourceGcRequest,
+  type ReplicaResourceGcInspection,
+  type ReplicaResourceGcParticipation,
+} from "@tau/database-replication/resource-gc-participant";
 
 export interface DesktopReplicaRegistration {
   readonly configuration: ReplicaConfiguration;
@@ -180,6 +187,59 @@ export class DesktopReplicaHost {
     )
       throw new Error("REPLICA_CLOSED");
     return session.store.retentionRoots(target);
+  }
+
+  async resourceGcParticipation(
+    name: string,
+    input: ReplicaResourceGcRequest,
+    check: () => void = () => undefined
+  ): Promise<ReplicaResourceGcParticipation> {
+    const session = this.sessions.get(key(name)),
+      registration = this.registrations.get(key(name)),
+      frozen = structuredClone(input);
+    if (!session || !registration || session.closing) throw new Error("REPLICA_CLOSED");
+    const generation = session.generation;
+    await registration.prepareRetention?.();
+    check();
+    if (
+      this.sessions.get(key(name)) !== session ||
+      this.registrations.get(key(name)) !== registration ||
+      session.closing ||
+      session.generation !== generation
+    )
+      throw new Error("REPLICA_CLOSED");
+    const inspection = inspectReplicaResourceGc(
+      session.store,
+      frozen.plan,
+      registration.schemaRevision
+    );
+    return {
+      inspection,
+      valid: true,
+      transition:
+        frozen.action === "inspect"
+          ? { applied: false }
+          : transitionReplicaResourceGc(session.store, frozen, registration.schemaRevision),
+    };
+  }
+
+  async prepareGcRelease(
+    name: string,
+    inspection: ReplicaResourceGcInspection,
+    check: () => void
+  ): Promise<boolean> {
+    const session = this.sessions.get(key(name));
+    if (!session?.resources || session.closing) throw new Error("REPLICA_CLOSED");
+    const generation = session.generation;
+    return session.resources.prepareGcRelease(inspection, () => {
+      check();
+      if (
+        this.sessions.get(key(name)) !== session ||
+        session.closing ||
+        session.generation !== generation
+      )
+        throw new Error("REPLICA_CLOSED");
+    });
   }
 
   diagnosticSummary(name: string, database: Database.Database) {

@@ -179,7 +179,10 @@ class ResourceLifecycleBuilder {
     string,
     { readonly mark: string; readonly sha256: string; readonly declaredBytes: number }
   >();
-  constructor(readonly scope: LibraryScope) {}
+  readonly scope: LibraryScope;
+  constructor(scope: LibraryScope) {
+    this.scope = { source: scope.source, epoch: scope.epoch };
+  }
   add(id: string, bytes: Uint8Array) {
     const verified = decodeReplicaResourceGcMark(bytes, { ...this.scope, id });
     if (this.marks.has(id)) return invalid();

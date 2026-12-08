@@ -2,6 +2,10 @@ import type { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { replicaDiagnosticId } from "@tau/database-replication/diagnostics";
 import { Buffer } from "@tau/database-replication/bytes";
 import type { ReplicaDriver } from "@tau/database-replication/driver";
+import type {
+  ReplicaResourceGcTransition,
+  ReplicaResourceGcTransitionResult,
+} from "@tau/database-replication/resource-gc-participant";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { trackLibraryRequest } from "./ipc-requests";
 
@@ -33,7 +37,15 @@ export async function observeMobileReplicaFileSnapshot(
       status: "snapshot";
       stamp: string;
       driver: ReplicaDriver;
-      retention?: { mainStamp: string; valid(): Promise<boolean>; release(): Promise<unknown> };
+      retention?: {
+        mainStamp: string;
+        valid(): Promise<boolean>;
+        release(): Promise<unknown>;
+        transition(
+          input: ReplicaResourceGcTransition,
+          pins: string
+        ): Promise<ReplicaResourceGcTransitionResult>;
+      };
     }
 > {
   const frozen = structuredClone(scope);
@@ -143,6 +155,34 @@ export async function observeMobileReplicaFileSnapshot(
             retention: {
               mainStamp: result.mainStamp!,
               release,
+              async transition(input: ReplicaResourceGcTransition, pins: string) {
+                const reply = await request<ReplicaResourceGcTransitionResult>(
+                  "replica_resource_gc",
+                  {
+                    witness: {
+                      scope: frozen,
+                      id: result.id,
+                      stamp: result.stamp,
+                      mainStamp: result.mainStamp,
+                    },
+                    action: input.action,
+                    plan: Buffer.from(input.plan).toString("base64"),
+                    roots: input.roots,
+                    pins,
+                  }
+                );
+                if (
+                  !reply ||
+                  typeof reply.applied !== "boolean" ||
+                  (reply.applied &&
+                    (!["observed", "held", "released"].includes(reply.phase) ||
+                      typeof reply.held !== "boolean" ||
+                      typeof reply.token !== "string" ||
+                      !reply.token))
+                )
+                  throw new Error("REPLICA_RESOURCE_GC_INVALID: 原生参与回执无效");
+                return reply;
+              },
               async valid() {
                 return (
                   (

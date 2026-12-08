@@ -17,6 +17,10 @@ import type { ReplicaPeerEndpoint } from "@tau/database-replication/peers";
 import type { ReplicaRollupEndpoint } from "@tau/database-replication/rollup-installation";
 import type { RowReference } from "@tau/db-schema/replication";
 import type { ReplicaRetentionRoots } from "@tau/database-replication/retention-roots";
+import type {
+  ReplicaResourceGcRequest,
+  ReplicaResourceGcParticipation,
+} from "@tau/database-replication/resource-gc-participant";
 export interface MobileReplicaLiveRoots {
   readonly complete: boolean;
   readonly roots: readonly RowReference[];
@@ -82,6 +86,10 @@ export interface WorkerReplicaCalls extends PeerCalls {
   retryIncompatibleInputs: { input: undefined; output: number };
   reconcile: { input: undefined; output: void };
   retentionRoots: { input: string; output: ReplicaRetentionRoots };
+  resourceGcParticipation: {
+    input: ReplicaResourceGcRequest;
+    output: ReplicaResourceGcParticipation;
+  };
   resourceCollectionHeld: { input: undefined; output: boolean };
   prepareReferenceTarget: { input: string; output: void };
   frames: { input: undefined; output: readonly Uint8Array[] };

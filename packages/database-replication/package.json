@@ -106,6 +106,7 @@
     "./main/content-cache-roots": "./src/main/content-cache-roots.ts",
     "./resource-gc": "./src/resource-gc.ts",
     "./resource-gc-fence": "./src/resource-gc-fence.ts",
+    "./resource-gc-participant": "./src/resource-gc-participant.ts",
     "./resource-gc-lifecycle": "./src/resource-gc-lifecycle.ts",
     "./resource-objects": "./src/resource-objects.ts"
   },
