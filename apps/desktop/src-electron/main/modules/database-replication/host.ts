@@ -48,11 +48,16 @@ import { openDesktopReplicaRollupSnapshot } from "./rollup-snapshot";
 import type { ReplicaRootContributor } from "@tau/database-replication/retention-roots";
 import {
   inspectReplicaResourceGc,
+  inspectReplicaResourceGcProbe,
+  inspectReplicaResourceGcCandidates,
   transitionReplicaResourceGc,
   type ReplicaResourceGcRequest,
   type ReplicaResourceGcInspection,
   type ReplicaResourceGcParticipation,
 } from "@tau/database-replication/resource-gc-participant";
+import { ReplicaResourceGcChannel } from "@tau/database-replication/resource-gc-channel";
+import { replicaLocalResourceGcPlans } from "@tau/database-replication/resource-gc-fence";
+import type { ReplicaResourceLifecycle } from "@tau/database-replication/resource-gc-lifecycle";
 
 export interface DesktopReplicaRegistration {
   readonly configuration: ReplicaConfiguration;
@@ -84,6 +89,7 @@ interface Session {
   release: () => void;
   validationTables?: readonly string[];
   resources?: ReplicaResourceFiles;
+  readonly collection?: ReplicaResourceGcChannel;
   closing?: Promise<void>;
   lifecycle: Promise<void>;
   generation: number;
@@ -173,30 +179,13 @@ export class DesktopReplicaHost {
     });
   }
 
-  async retentionRoots(name: string, target: string) {
+  private async withRetention<T>(
+    name: string,
+    check: () => void,
+    operation: (session: Session, registration: DesktopReplicaRegistration) => T
+  ): Promise<T> {
     const session = this.sessions.get(key(name)),
       registration = this.registrations.get(key(name));
-    if (!session || !registration || session.closing) throw new Error("REPLICA_CLOSED");
-    const generation = session.generation;
-    await registration.prepareRetention?.();
-    if (
-      this.sessions.get(key(name)) !== session ||
-      this.registrations.get(key(name)) !== registration ||
-      session.closing ||
-      session.generation !== generation
-    )
-      throw new Error("REPLICA_CLOSED");
-    return session.store.retentionRoots(target);
-  }
-
-  async resourceGcParticipation(
-    name: string,
-    input: ReplicaResourceGcRequest,
-    check: () => void = () => undefined
-  ): Promise<ReplicaResourceGcParticipation> {
-    const session = this.sessions.get(key(name)),
-      registration = this.registrations.get(key(name)),
-      frozen = structuredClone(input);
     if (!session || !registration || session.closing) throw new Error("REPLICA_CLOSED");
     const generation = session.generation;
     await registration.prepareRetention?.();
@@ -208,19 +197,84 @@ export class DesktopReplicaHost {
       session.generation !== generation
     )
       throw new Error("REPLICA_CLOSED");
-    const inspection = inspectReplicaResourceGc(
-      session.store,
-      frozen.plan,
-      registration.schemaRevision
+    return operation(session, registration);
+  }
+  retentionRoots(name: string, target: string) {
+    return this.withRetention(
+      name,
+      () => undefined,
+      session => session.store.retentionRoots(target)
     );
-    return {
-      inspection,
+  }
+  resourceGcParticipation(
+    name: string,
+    input: ReplicaResourceGcRequest,
+    check: () => void = () => undefined
+  ): Promise<ReplicaResourceGcParticipation> {
+    const frozen = structuredClone(input);
+    return this.withRetention(name, check, (session, registration) => ({
+      inspection: inspectReplicaResourceGc(session.store, frozen.plan, registration.schemaRevision),
       valid: true,
       transition:
         frozen.action === "inspect"
           ? { applied: false }
           : transitionReplicaResourceGc(session.store, frozen, registration.schemaRevision),
-    };
+    }));
+  }
+  resourceGcProbe(name: string, bytes: Uint8Array, check: () => void) {
+    const frozen = Uint8Array.from(bytes);
+    return this.withRetention(name, check, (session, registration) =>
+      inspectReplicaResourceGcProbe(session.store, frozen, registration.schemaRevision)
+    );
+  }
+  resourceGcCandidates(
+    name: string,
+    names: readonly string[],
+    lifecycle: ReplicaResourceLifecycle,
+    check: () => void
+  ) {
+    return this.withRetention(name, check, (session, registration) =>
+      inspectReplicaResourceGcCandidates(
+        session.store,
+        names,
+        lifecycle,
+        registration.schemaRevision
+      )
+    );
+  }
+  async beginResourceCollection(
+    name: string,
+    mode: "dry-run" | "execute",
+    check: () => void = () => undefined
+  ) {
+    const session = this.sessions.get(key(name)),
+      collection = session?.collection;
+    if (!session || !collection || session.closing || !session.wanted)
+      throw new Error("REPLICA_RESOURCE_GC_UNAVAILABLE");
+    return session.sync.maintain(context =>
+      collection.begin(
+        {
+          ...context,
+          check: () => {
+            context.check();
+            check();
+          },
+        },
+        mode
+      )
+    );
+  }
+  async cancelResourceCollection(name: string, id: string, check: () => void = () => undefined) {
+    const session = this.sessions.get(key(name)),
+      collection = session?.collection;
+    if (!session || !collection || session.closing || !session.wanted)
+      throw new Error("REPLICA_RESOURCE_GC_UNAVAILABLE");
+    await session.sync.maintain(context =>
+      collection.cancel(id, () => {
+        context.check();
+        check();
+      })
+    );
   }
 
   async prepareGcRelease(
@@ -377,6 +431,7 @@ export class DesktopReplicaHost {
       const receivedSessions = new Map<string, string>();
       const captureSessions = profile.tables.some(table => table.name === "chat_session_records");
       const activeStore = store;
+      let collection: ReplicaResourceGcChannel | undefined;
       const createSync = () => {
         const maintenance = new ReplicaRollupMaintenance(
           activeStore,
@@ -386,6 +441,37 @@ export class DesktopReplicaHost {
           storeOptions,
           check => openDesktopReplicaRollupSnapshot(activeStore, policies, storeOptions, check)
         );
+        const current = () => {
+          const session = this.sessions.get(key(name));
+          if (!session || session.store !== activeStore || !session.wanted || session.closing)
+            throw new Error("REPLICA_CLOSED");
+        };
+        const gc =
+          resources && (activeStore.protocolEpoch ?? 0) >= 2
+            ? new ReplicaResourceGcChannel(provider, {
+                scope: {
+                  source: activeStore.configuration.source,
+                  epoch: activeStore.configuration.epoch,
+                  profile: activeStore.profile.hash,
+                  checkpoint: activeStore.publicationCheckpointSource().header.id,
+                  protocolEpoch: activeStore.protocolEpoch ?? 0,
+                  schemaRevision: registration.schemaRevision,
+                },
+                actor: activeStore.configuration.actor,
+                local: () =>
+                  replicaLocalResourceGcPlans(activeStore.driver.db, activeStore.configuration),
+                probe: bytes => this.resourceGcProbe(name, bytes, current),
+                participate: request => this.resourceGcParticipation(name, request, current),
+                prepareRelease: (inspection, check) =>
+                  this.prepareGcRelease(name, inspection, () => {
+                    current();
+                    check();
+                  }),
+                candidates: (names, lifecycle) =>
+                  this.resourceGcCandidates(name, names, lifecycle, current),
+              })
+            : undefined;
+        collection = gc;
         return new AutomaticReplicaSync(
           activeStore,
           provider,
@@ -424,7 +510,8 @@ export class DesktopReplicaHost {
             }),
           registration.dataScope,
           diagnostics,
-          context => maintenance.run(context)
+          context => maintenance.run(context),
+          gc && (context => gc.run(context))
         );
       };
       const sync = createSync();
@@ -435,6 +522,9 @@ export class DesktopReplicaHost {
         release: connectReplicaQueryNotifications(store, connection, this.notify),
         validationTables: registration.validationTables,
         resources,
+        get collection() {
+          return collection;
+        },
         lifecycle: Promise.resolve(),
         generation: 0,
         wanted: false,

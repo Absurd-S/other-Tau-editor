@@ -42,7 +42,11 @@ const chunkName = (scope: LibraryScope, sha256: string) =>
   `${root(scope)}chunks/${hash(sha256)}.bin`;
 const successor = (scope: LibraryScope, mark: string, sha256: string) =>
   `${root(scope)}incarnations/${hash(mark)}/${hash(sha256)}.bin`;
-function incarnation(scope: LibraryScope, name: string, sha256: string): string | undefined {
+export function replicaResourceIncarnation(
+  scope: LibraryScope,
+  name: string,
+  sha256: string
+): string | undefined {
   if (name === chunkName(scope, sha256)) return;
   const prefix = `${root(scope)}incarnations/`;
   const parts = name.startsWith(prefix)
@@ -92,7 +96,7 @@ function readMark(value: unknown, library: LibraryScope): ReplicaResourceGcMark 
       item.declaredBytes > CHUNK_BYTES
     )
       return invalid();
-    incarnation(scope, item.name, sha256);
+    replicaResourceIncarnation(scope, item.name, sha256);
     return { name: item.name, sha256, declaredBytes: item.declaredBytes };
   });
   if (
@@ -207,7 +211,7 @@ class ResourceLifecycleBuilder {
   finish(): ReplicaResourceLifecycle {
     for (const { mark } of this.marks.values())
       for (const object of mark.objects) {
-        const prior = incarnation(this.scope, object.name, object.sha256);
+        const prior = replicaResourceIncarnation(this.scope, object.name, object.sha256);
         if (
           prior &&
           !this.marks

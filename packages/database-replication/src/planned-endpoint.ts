@@ -41,9 +41,11 @@ import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import type { ReplicaRollupWitness } from "./rollup-installation";
 import type { ReplicaRollupPart } from "./rollup-transfer";
 import type { ReplicaRootContributor } from "./retention-roots";
+import type { ReplicaResourceGcScope } from "./resource-gc";
 import { bytesHash } from "./objects";
 import {
   inspectReplicaResourceGc,
+  inspectReplicaResourceGcProbe,
   canTransitionReplicaResourceGc,
   type ReplicaResourceGcRequest,
   type ReplicaResourceGcTransition,
@@ -558,6 +560,33 @@ export class PlannedReplicaEndpoint {
         await proof?.close();
       }
     });
+  }
+  resourceGcProbe(bytes: Uint8Array, schemaRevision: number) {
+    const frozen = Uint8Array.from(bytes);
+    return this.mutate(async store => {
+      const proof = await this.access.retention?.(this.#cache!.token);
+      try {
+        const result = inspectReplicaResourceGcProbe(
+          store,
+          frozen,
+          schemaRevision,
+          proof?.local ?? { read: () => ({ complete: false, roots: [] }) }
+        );
+        return { ...result, ready: result.ready && Boolean(proof && (await proof.valid())) };
+      } finally {
+        await proof?.close();
+      }
+    });
+  }
+  resourceGcScope(schemaRevision: number): Promise<ReplicaResourceGcScope> {
+    return this.mutate(store => ({
+      source: store.configuration.source,
+      epoch: store.configuration.epoch,
+      profile: store.profile.hash,
+      checkpoint: store.publicationCheckpointSource().header.id,
+      protocolEpoch: store.protocolEpoch ?? 0,
+      schemaRevision,
+    }));
   }
   async resourceCollectionHeld(): Promise<boolean> {
     const rows = await this.query(replicaResourceGcHeldSql);

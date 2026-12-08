@@ -11,6 +11,8 @@ import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { MobileReplicaResources } from "./replica-resources";
 import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
 import { mobilePdfSessionSync } from "./replica-session-preparation";
+import { ReplicaResourceGcChannel } from "@tau/database-replication/resource-gc-channel";
+import { replicaLocalResourceGcPlanPages } from "@tau/database-replication/resource-gc-fence";
 
 type MobileReplicaProvider = ReplicaObjectProvider & { close?(): Promise<void> };
 export interface MobileReplicaRegistration {
@@ -35,6 +37,7 @@ interface Session {
   readonly provider: ReplicaProviderSession;
   readonly unsubscribe: () => void;
   readonly resources?: MobileReplicaResources;
+  readonly collection?: ReplicaResourceGcChannel;
   closing?: Promise<void>;
 }
 
@@ -290,6 +293,22 @@ export class MobileReplicaHost {
         )
           ? mobilePdfSessionSync(this.registration.scope, check, this.transport, this.diagnostics)
           : undefined;
+        const endpoint = worker.endpoint;
+        const collection =
+          resources && (endpoint.protocolEpoch ?? 0) >= 2
+            ? new ReplicaResourceGcChannel(provider, {
+                scope: await endpoint.resourceGcScope(),
+                actor: endpoint.configuration.actor,
+                local: () =>
+                  replicaLocalResourceGcPlanPages(
+                    sql => endpoint.rows(sql),
+                    endpoint.configuration
+                  ),
+                probe: bytes => endpoint.resourceGcProbe(bytes),
+                participate: request => endpoint.resourceGcParticipation(request),
+                prepareRelease: inspection => resources.prepareGcRelease(inspection),
+              })
+            : undefined;
         const sync = new AutomaticReplicaSync(
           worker.endpoint,
           provider,
@@ -303,7 +322,9 @@ export class MobileReplicaHost {
               return progress;
             }),
           this.registration.dataScope,
-          this.diagnostics
+          this.diagnostics,
+          undefined,
+          collection && (context => collection.run(context))
         );
         const unsubscribe = sync.onStatus(status => {
           if (!controller.signal.aborted && this.wanted && generation === this.generation) {
@@ -322,7 +343,7 @@ export class MobileReplicaHost {
             }
           }
         });
-        this.session = { worker, provider, sync, unsubscribe, resources };
+        this.session = { worker, provider, sync, unsubscribe, resources, collection };
         await sync.start();
         this.needsRecovery = false;
       } catch (error) {

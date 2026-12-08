@@ -9,7 +9,14 @@ import { Buffer } from "./bytes";
 import { bytesHash } from "./objects";
 import { decodeReplicaResourceGcMark, readReplicaResourceLifecycle } from "./resource-gc-lifecycle";
 import { replicaLocalResourceGcPlans } from "./resource-gc-fence";
-import type { ReplicaResourceGcCandidate } from "./resource-gc";
+import {
+  inspectReplicaResourceGcInventory,
+  type ReplicaResourceGcCandidate,
+  type ReplicaResourceGcScope,
+} from "./resource-gc";
+import { readReplicaResourceGcProbe } from "./resource-gc-control";
+import type { ReplicaRetentionRoots } from "./retention-roots";
+import type { ReplicaResourceLifecycle } from "./resource-gc-lifecycle";
 import type { ReplicaRootContributor } from "./retention-roots";
 import type { ReplicaStore } from "./store";
 
@@ -38,18 +45,93 @@ const invalid = (): never => {
 };
 const digest = (value: unknown) => bytesHash(Buffer.from(canonicalJson(value)));
 
+function resourceRootId(ref: ReplicaRetentionRoots["roots"][number]): string {
+  const key = JSON.parse(ref.key),
+    id = key?.[0]?.[1]?.values?.[0]?.value;
+  if (
+    canonicalJson(resourceValueReference(`tau-resource:${String(id)}`).target) !==
+    canonicalJson(ref)
+  )
+    return invalid();
+  return String(id);
+}
+function inspectResourceFacts(
+  store: ReplicaStore,
+  material: {
+    readonly scope: ReplicaResourceGcScope;
+    readonly horizon: Readonly<Record<string, string>>;
+    readonly objects: readonly ReplicaResourceGcCandidate[];
+  },
+  schemaRevision: number,
+  local?: ReplicaRootContributor
+) {
+  const stamp = store.driver.stamp(),
+    roots = store.retentionRoots("resource_blobs", local),
+    position = store.peerPosition(),
+    { db } = store.driver;
+  if (material.scope.checkpoint !== store.publicationCheckpointSource().header.id) return invalid();
+  const wanted = new Map(material.objects.map(item => [item.sha256, item])),
+    needed = new Map<string, ReplicaResourceGcCandidate>();
+  let materialComplete = true;
+  try {
+    for (const ref of roots.roots) {
+      const id = resourceRootId(ref),
+        raw = db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(id);
+      if (typeof raw !== "string") return invalid();
+      const value = readResourceMaterial(JSON.parse(raw), bytesHash);
+      if (value.rootHash !== id) return invalid();
+      if (isUnavailableResource(value)) continue;
+      for (const part of value.chunks) {
+        const object = wanted.get(part.sha256);
+        if (!object) continue;
+        if (object.declaredBytes !== part.size) return invalid();
+        needed.set(part.sha256, object);
+      }
+    }
+  } catch {
+    materialComplete = false;
+  }
+  if (!roots.complete || !materialComplete)
+    for (const object of material.objects) needed.set(object.sha256, object);
+  return {
+    roots: roots.digest,
+    position,
+    resources: [...needed.values()],
+    ready:
+      material.scope.profile === store.profile.hash &&
+      material.scope.protocolEpoch === store.protocolEpoch &&
+      material.scope.schemaRevision === schemaRevision &&
+      store.driver.stamp() === stamp &&
+      roots.complete &&
+      materialComplete &&
+      position.settled &&
+      replicaVectorCovers(position.applied, material.horizon) &&
+      !needed.size,
+  };
+}
+
 /** 私有根只在本机求交；对端只能得到摘要、候选交集和就绪状态。 */
+export function inspectReplicaResourceGcProbe(
+  store: ReplicaStore,
+  bytes: Uint8Array,
+  schemaRevision: number,
+  local?: ReplicaRootContributor
+) {
+  const { id, value } = readReplicaResourceGcProbe(bytes, store.configuration),
+    facts = inspectResourceFacts(store, value, schemaRevision, local);
+  return { id, roots: facts.roots, ready: facts.ready, position: facts.position };
+}
+export type ReplicaResourceGcProbeInspection = ReturnType<typeof inspectReplicaResourceGcProbe>;
+
 export function inspectReplicaResourceGc(
   store: ReplicaStore,
   bytes: Uint8Array,
   schemaRevision: number,
   local?: ReplicaRootContributor
 ) {
-  const stamp = store.driver.stamp();
   const id = bytesHash(bytes),
     { mark } = decodeReplicaResourceGcMark(bytes, { ...store.configuration, id }),
-    roots = store.retentionRoots("resource_blobs", local),
-    position = store.peerPosition(),
+    facts = inspectResourceFacts(store, mark, schemaRevision, local),
     { db } = store.driver;
   const saved = db
     .prepare(
@@ -63,65 +145,66 @@ export function inspectReplicaResourceGc(
       !["observed", "held", "released"].includes(saved.phase))
   )
     return invalid();
-  const checkpoint = store.publicationCheckpointSource().header.id;
-  if (mark.scope.checkpoint !== checkpoint) return invalid();
   const plans = [...replicaLocalResourceGcPlans(db, store.configuration)];
   if (!plans.some(plan => plan.id === id)) plans.push({ id, bytes });
-  const lifecycle = readReplicaResourceLifecycle(store.configuration, plans);
-  const wanted = new Map(mark.objects.map(item => [item.sha256, item])),
-    needed = new Map<string, ReplicaResourceGcCandidate>();
-  let materialComplete = true;
-  try {
-    for (const ref of roots.roots) {
-      const key = JSON.parse(ref.key),
-        value = key?.[0]?.[1]?.values?.[0]?.value,
-        target = resourceValueReference(`tau-resource:${String(value)}`).target;
-      if (canonicalJson(target) !== canonicalJson(ref)) return invalid();
-      const raw = db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(value);
-      if (typeof raw !== "string") return invalid();
-      const material = readResourceMaterial(JSON.parse(raw), bytesHash);
-      if (material.rootHash !== value) return invalid();
-      if (isUnavailableResource(material)) continue;
-      for (const part of material.chunks) {
-        const object = wanted.get(part.sha256);
-        if (!object) continue;
-        if (object.declaredBytes !== part.size) return invalid();
-        needed.set(part.sha256, object);
-      }
-    }
-  } catch {
-    materialComplete = false;
-  }
-  // 未封口的本机输入不能证明零引用；解除时保守核验整批新路径。
-  if (!roots.complete || !materialComplete)
-    for (const object of mark.objects) needed.set(object.sha256, object);
-  const resources = [...needed.values()]
-    .map(object => ({ ...object, name: lifecycle.object(object.sha256) }))
-    .sort((a, b) => (a.sha256 < b.sha256 ? -1 : a.sha256 > b.sha256 ? 1 : 0));
-  const current =
-    mark.scope.profile === store.profile.hash &&
-    mark.scope.protocolEpoch === store.protocolEpoch &&
-    mark.scope.schemaRevision === schemaRevision;
+  const lifecycle = readReplicaResourceLifecycle(store.configuration, plans),
+    resources = facts.resources
+      .map(object => ({ ...object, name: lifecycle.object(object.sha256) }))
+      .sort((a, b) => (a.sha256 < b.sha256 ? -1 : a.sha256 > b.sha256 ? 1 : 0));
   return {
     id,
     phase: (saved?.phase ?? "absent") as ReplicaResourceGcPhase,
-    roots: roots.digest,
+    roots: facts.roots,
     lifecycle: lifecycle.digest,
     resources,
-    resourcesDigest: digest({ id, roots: roots.digest, lifecycle: lifecycle.digest, resources }),
-    position,
-    ready:
-      current &&
-      store.driver.stamp() === stamp &&
-      roots.complete &&
-      materialComplete &&
-      position.settled &&
-      replicaVectorCovers(position.applied, mark.horizon) &&
-      !resources.length,
+    resourcesDigest: digest({ id, roots: facts.roots, lifecycle: lifecycle.digest, resources }),
+    position: facts.position,
+    ready: facts.ready,
     initial: mark.participants.some(
       participant =>
-        participant.actor === store.configuration.actor && participant.roots === roots.digest
+        participant.actor === store.configuration.actor && participant.roots === facts.roots
     ),
+  };
+}
+
+/** 只在显式整理时流式读取清单；不把其他设备的根伪装成本机观察。 */
+export function inspectReplicaResourceGcCandidates(
+  store: ReplicaStore,
+  names: readonly string[],
+  lifecycle: ReplicaResourceLifecycle,
+  schemaRevision: number,
+  local?: ReplicaRootContributor
+) {
+  const stamp = store.driver.stamp(),
+    roots = store.retentionRoots("resource_blobs", local),
+    scope: ReplicaResourceGcScope = {
+      source: store.configuration.source,
+      epoch: store.configuration.epoch,
+      profile: store.profile.hash,
+      checkpoint: store.publicationCheckpointSource().header.id,
+      protocolEpoch: store.protocolEpoch ?? 0,
+      schemaRevision,
+    };
+  const materials = (function* () {
+    for (const row of store.driver.db
+      .prepare("SELECT id,manifest FROM resource_blobs ORDER BY id")
+      .iterate() as Iterable<{ id: string; manifest: string }>)
+      yield { id: row.id, manifest: JSON.parse(row.manifest) };
+  })();
+  const result = inspectReplicaResourceGcInventory({
+      scope,
+      retained: roots.roots.map(resourceRootId),
+      materials,
+      names,
+      lifecycle,
+    }),
+    complete = result.complete && roots.complete && store.driver.stamp() === stamp;
+  return {
+    ...result,
+    scope,
+    complete,
+    candidates: complete ? result.candidates : [],
+    declaredBytes: complete ? result.declaredBytes : 0,
   };
 }
 export type ReplicaResourceGcInspection = ReturnType<typeof inspectReplicaResourceGc>;

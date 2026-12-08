@@ -1340,10 +1340,28 @@ it("回收参与状态保留旧队列和新编辑，冷重开继续零发布，�
   const queued = source.driver.db
     .prepare("SELECT event_id FROM replica_outbox ORDER BY event_id")
     .all();
-  let sync = new AutomaticReplicaSync(source, remote.provider, 1, 60000);
+  let controlsWhileHeld = 0;
+  const control = async (
+    context: import("@tau/database-replication/transport").ReplicaMaintenanceContext
+  ) => {
+    context.check();
+    if (source.resourceCollectionHeld()) controlsWhileHeld++;
+  };
+  let sync = new AutomaticReplicaSync(
+    source,
+    remote.provider,
+    1,
+    60000,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    control
+  );
   syncs.push(sync);
   await sync.start();
   expect(sync.status.phase).toBe("waiting");
+  expect(controlsWhileHeld).toBeGreaterThan(0);
   expect(remote.writes).toEqual([]);
   source.write(db => db.exec("INSERT INTO notes(title,body)VALUES('second','new input kept')"));
   await sync.flush();
@@ -1359,13 +1377,28 @@ it("回收参与状态保留旧队列和新编辑，冷重开继续零发布，�
       .prepare("SELECT event_id FROM replica_outbox WHERE event_id=?")
       .get((queued[0] as { event_id: string }).event_id)
   ).toEqual(queued[0]);
+  const oldControl = await sync.maintain(async context => context);
+  await sync.stop();
+  expect(() => oldControl.check()).toThrow("资料库维护已停止");
+  await sync.start();
+  expect(() => oldControl.check()).toThrow("资料库维护已更换");
   await sync.stop();
   source.close();
   source = await peer(undefined, file, "fenced-source", options);
   stores.push(source);
   expect(source.resourceCollectionHeld()).toBe(true);
   expect(source.frames().map(bytes => Buffer.from(bytes))).toEqual(packets);
-  sync = new AutomaticReplicaSync(source, remote.provider, 1, 60000);
+  sync = new AutomaticReplicaSync(
+    source,
+    remote.provider,
+    1,
+    60000,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    control
+  );
   syncs.push(sync);
   await sync.start();
   expect(remote.writes).toEqual([]);

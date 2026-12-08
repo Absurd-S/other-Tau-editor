@@ -17,6 +17,8 @@ import type { ReplicaPeerEndpoint } from "@tau/database-replication/peers";
 import type { ReplicaRollupEndpoint } from "@tau/database-replication/rollup-installation";
 import type { RowReference } from "@tau/db-schema/replication";
 import type { ReplicaRetentionRoots } from "@tau/database-replication/retention-roots";
+import type { ReplicaResourceGcScope } from "@tau/database-replication/resource-gc";
+import type { ReplicaResourceGcProbeInspection } from "@tau/database-replication/resource-gc-participant";
 import type {
   ReplicaResourceGcRequest,
   ReplicaResourceGcParticipation,
@@ -86,6 +88,8 @@ export interface WorkerReplicaCalls extends PeerCalls {
   retryIncompatibleInputs: { input: undefined; output: number };
   reconcile: { input: undefined; output: void };
   retentionRoots: { input: string; output: ReplicaRetentionRoots };
+  resourceGcScope: { input: undefined; output: ReplicaResourceGcScope };
+  resourceGcProbe: { input: Uint8Array; output: ReplicaResourceGcProbeInspection };
   resourceGcParticipation: {
     input: ReplicaResourceGcRequest;
     output: ReplicaResourceGcParticipation;

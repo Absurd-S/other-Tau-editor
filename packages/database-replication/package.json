@@ -107,6 +107,8 @@
     "./resource-gc": "./src/resource-gc.ts",
     "./resource-gc-fence": "./src/resource-gc-fence.ts",
     "./resource-gc-participant": "./src/resource-gc-participant.ts",
+    "./resource-gc-control": "./src/resource-gc-control.ts",
+    "./resource-gc-channel": "./src/resource-gc-channel.ts",
     "./resource-gc-lifecycle": "./src/resource-gc-lifecycle.ts",
     "./resource-objects": "./src/resource-objects.ts"
   },

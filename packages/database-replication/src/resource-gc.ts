@@ -59,6 +59,97 @@ export type ReplicaResourceGcBlocker =
   | "invalid-material"
   | "invalid-inventory";
 
+export function inspectReplicaResourceGcInventory(input: {
+  readonly scope: ReplicaResourceGcScope;
+  readonly retained: Iterable<string>;
+  readonly materials: Iterable<{ readonly id: string; readonly manifest: unknown }>;
+  readonly names: readonly string[];
+  readonly lifecycle?: ReplicaResourceLifecycle;
+}) {
+  if (input.names.length > 256)
+    throw new Error("REPLICA_RESOURCE_GC_CAPACITY: 试算对象批次超过预算");
+  const scope = readReplicaResourceGcScope(input.scope),
+    retained = new Set(input.retained),
+    blockers = new Set<ReplicaResourceGcBlocker>();
+  const resourceRoot = `${libraryObjectRoot(scope.source, scope.epoch)}resources/`,
+    prefix = `${resourceRoot}chunks/`;
+  const listed = new Map<
+    string,
+    { name: string; sha256: string; size?: number; held: boolean; known: boolean }
+  >();
+  const byHash = new Map<
+    string,
+    Array<{ name: string; sha256: string; size?: number; held: boolean; known: boolean }>
+  >();
+  let unknownObjects = 0,
+    unavailableMaterials = 0;
+  if (new Set(input.names).size !== input.names.length) blockers.add("invalid-inventory");
+  for (const name of input.names) {
+    let hash = name.startsWith(prefix)
+      ? name.slice(prefix.length).match(/^([a-f0-9]{64})\.bin$/)?.[1]
+      : undefined;
+    if (!hash && input.lifecycle && name.startsWith(`${resourceRoot}incarnations/`)) {
+      const parts = /^([a-f0-9]{64})\/([a-f0-9]{64})\.bin$/.exec(
+        name.slice(`${resourceRoot}incarnations/`.length)
+      );
+      if (
+        parts?.[2] &&
+        (input.lifecycle.object(parts[2]) === name || input.lifecycle.retired(name))
+      )
+        hash = parts[2];
+    }
+    if (!hash) {
+      unknownObjects++;
+      continue;
+    }
+    const item = { name, sha256: hash, held: false, known: false };
+    listed.set(name, item);
+    const same = byHash.get(hash) ?? [];
+    same.push(item);
+    byHash.set(hash, same);
+  }
+  const missingRoots = new Set(retained);
+  try {
+    for (const item of input.materials) {
+      const material: ResourceMaterial = readResourceMaterial(item.manifest, bytesHash);
+      if (material.rootHash !== item.id) throw new Error("invalid resource identity");
+      missingRoots.delete(item.id);
+      if (isUnavailableResource(material)) {
+        unavailableMaterials++;
+        continue;
+      }
+      for (const chunk of material.chunks) {
+        for (const candidate of byHash.get(chunk.sha256) ?? []) {
+          if (candidate.size !== undefined && candidate.size !== chunk.size)
+            throw new Error("inconsistent chunk size");
+          candidate.size = chunk.size;
+          candidate.known = true;
+          candidate.held ||= retained.has(item.id);
+        }
+      }
+    }
+    if (missingRoots.size) blockers.add("invalid-material");
+  } catch {
+    blockers.add("invalid-material");
+  }
+  unknownObjects += [...listed.values()].filter(candidate => !candidate.known).length;
+  const candidates: ReplicaResourceGcCandidate[] = blockers.size
+    ? []
+    : [...listed]
+        .filter(([, item]) => item.known && !item.held)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([, item]) => ({ name: item.name, sha256: item.sha256, declaredBytes: item.size! }));
+  return {
+    complete: blockers.size === 0,
+    blockers: [...blockers].sort(),
+    candidates,
+    declaredBytes: candidates.reduce((sum, item) => sum + item.declaredBytes, 0),
+    retainedObjects: [...listed.values()].filter(item => item.held).length,
+    unknownObjects,
+    unavailableMaterials,
+  };
+}
+
 /** 只读试算不授予删除资格；共享分片按全部清单的持有并集保护，未知原件不猜归属。 */
 export function planReplicaResourceGc(input: {
   readonly scope: ReplicaResourceGcScope;
@@ -155,71 +246,9 @@ export function planReplicaResourceGc(input: {
   } catch {
     blockers.add("roots-unconfirmed");
   }
-  const resourceRoot = `${libraryObjectRoot(scope.source, scope.epoch)}resources/`,
-    prefix = `${resourceRoot}chunks/`;
-  const listed = new Map<
-    string,
-    { name: string; sha256: string; size?: number; held: boolean; known: boolean }
-  >();
-  const byHash = new Map<
-    string,
-    Array<{ name: string; sha256: string; size?: number; held: boolean; known: boolean }>
-  >();
-  let unknownObjects = 0,
-    unavailableMaterials = 0;
-  if (new Set(input.names).size !== input.names.length) blockers.add("invalid-inventory");
-  for (const name of input.names) {
-    let hash = name.startsWith(prefix)
-      ? name.slice(prefix.length).match(/^([a-f0-9]{64})\.bin$/)?.[1]
-      : undefined;
-    if (!hash && input.lifecycle && name.startsWith(`${resourceRoot}incarnations/`)) {
-      const parts = /^([a-f0-9]{64})\/([a-f0-9]{64})\.bin$/.exec(
-        name.slice(`${resourceRoot}incarnations/`.length)
-      );
-      if (parts?.[2] && input.lifecycle.object(parts[2]) === name) hash = parts[2];
-    }
-    if (hash && input.lifecycle?.retired(name)) hash = undefined;
-    if (!hash) {
-      unknownObjects++;
-      continue;
-    }
-    const item = { name, sha256: hash, held: false, known: false };
-    listed.set(name, item);
-    const same = byHash.get(hash) ?? [];
-    same.push(item);
-    byHash.set(hash, same);
-  }
-  const missingRoots = new Set(retained);
-  try {
-    for (const item of input.materials) {
-      const material: ResourceMaterial = readResourceMaterial(item.manifest, bytesHash);
-      if (material.rootHash !== item.id) throw new Error("invalid resource identity");
-      missingRoots.delete(item.id);
-      if (isUnavailableResource(material)) {
-        unavailableMaterials++;
-        continue;
-      }
-      for (const chunk of material.chunks) {
-        for (const candidate of byHash.get(chunk.sha256) ?? []) {
-          if (candidate.size !== undefined && candidate.size !== chunk.size)
-            throw new Error("inconsistent chunk size");
-          candidate.size = chunk.size;
-          candidate.known = true;
-          candidate.held ||= retained.has(item.id);
-        }
-      }
-    }
-    if (missingRoots.size) blockers.add("invalid-material");
-  } catch {
-    blockers.add("invalid-material");
-  }
-  unknownObjects += [...listed.values()].filter(candidate => !candidate.known).length;
-  const candidates: ReplicaResourceGcCandidate[] = blockers.size
-    ? []
-    : [...listed]
-        .filter(([, item]) => item.known && !item.held)
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([, item]) => ({ name: item.name, sha256: item.sha256, declaredBytes: item.size! }));
+  const inventory = inspectReplicaResourceGcInventory({ ...input, retained });
+  for (const blocker of inventory.blockers) blockers.add(blocker);
+  const candidates = blockers.size ? [] : inventory.candidates;
   const result = {
     mode: "dry-run" as const,
     scope,
@@ -234,9 +263,9 @@ export function planReplicaResourceGc(input: {
       .sort((a, b) => (a.actor < b.actor ? -1 : a.actor > b.actor ? 1 : 0)),
     candidates,
     declaredBytes: candidates.reduce((sum, item) => sum + item.declaredBytes, 0),
-    retainedObjects: [...listed.values()].filter(item => item.held).length,
-    unknownObjects,
-    unavailableMaterials,
+    retainedObjects: inventory.retainedObjects,
+    unknownObjects: inventory.unknownObjects,
+    unavailableMaterials: inventory.unavailableMaterials,
   };
   return { ...result, digest: digest(result) };
 }

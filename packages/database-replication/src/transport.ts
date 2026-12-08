@@ -118,6 +118,7 @@ export class AutomaticReplicaSync {
   readonly #session = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   #status: ReplicationStatus = { phase: "stopped" };
   #running = false;
+  #lifecycleGeneration = 0;
   #projectionDay: string | undefined;
   #checkpointUploaded = false;
   #schemaHistoryUploaded = false;
@@ -147,7 +148,8 @@ export class AutomaticReplicaSync {
     ) => Promise<NonNullable<ReplicationStatus["resources"]>>,
     dataScope?: ReplicaDataScope,
     readonly diagnostics: ReplicaDiagnostics = new ReplicaDiagnostics(endpoint.configuration),
-    private readonly maintenance?: (context: ReplicaMaintenanceContext) => Promise<void>
+    private readonly maintenance?: (context: ReplicaMaintenanceContext) => Promise<void>,
+    private readonly control?: (context: ReplicaMaintenanceContext) => Promise<void>
   ) {
     if (!Number.isSafeInteger(schemaRevision) || schemaRevision < 1)
       throw new Error("复制 schema 代次无效");
@@ -197,6 +199,35 @@ export class AutomaticReplicaSync {
   }
   get status(): ReplicationStatus {
     return this.#status;
+  }
+  private maintenanceContext(): ReplicaMaintenanceContext {
+    const generation = this.#providerGeneration;
+    const lifecycle = this.#lifecycleGeneration;
+    const check = () => {
+      if (!this.#running) throw new DOMException("资料库维护已停止", "AbortError");
+      if (this.#lifecycleGeneration !== lifecycle)
+        throw new DOMException("资料库维护已更换", "AbortError");
+      if (this.#providerGeneration !== generation)
+        throw new ReplicaProviderSessionChanged("资料库提供方已改变");
+    };
+    return {
+      generation,
+      dataRoot: this.dataRoot,
+      eventRoots: this.#readEventRoots,
+      check,
+      peers: async () => {
+        check();
+        if (!this.#peers) throw new Error("REPLICA_PEER_UNAVAILABLE");
+        await this.#peers.before();
+        check();
+        return this.#peers.view();
+      },
+    };
+  }
+  async maintain<T>(operation: (context: ReplicaMaintenanceContext) => Promise<T>): Promise<T> {
+    const context = this.maintenanceContext();
+    context.check();
+    return operation(context);
   }
   onStatus(listener: (status: ReplicationStatus) => void): () => void {
     this.#listeners.add(listener);
@@ -255,6 +286,7 @@ export class AutomaticReplicaSync {
   async start(): Promise<void> {
     if (this.#running) return this.flush();
     this.#running = true;
+    this.#lifecycleGeneration++;
     this.diagnostics.emit("lifecycle", "start");
     this.#stopLocal = this.endpoint.onCommitted(change => {
       if (change.origin === "local") {
@@ -370,6 +402,18 @@ export class AutomaticReplicaSync {
     this.#activePhase = "capture";
     const preparation = await this.endpoint.flushPublications?.();
     this.#waitingForPreparation = Boolean(preparation?.pending);
+    if (this.control && this.#running && this.#peers && (this.endpoint.protocolEpoch ?? 0) >= 2) {
+      try {
+        await this.control(this.maintenanceContext());
+      } catch (error) {
+        if (
+          error instanceof ReplicaProviderSessionChanged ||
+          (error instanceof DOMException && error.name === "AbortError")
+        )
+          throw error;
+        this.diagnostics.changed("resource", "unconfirmed", {}, error);
+      }
+    }
     if (await this.endpoint.resourceCollectionHeld?.()) {
       this.#waitingForPreparation = true;
       this.#backlog = await this.endpoint.backlog();
@@ -613,19 +657,7 @@ export class AutomaticReplicaSync {
       this.endpoint.protocolEpoch !== undefined &&
       this.endpoint.protocolEpoch >= 2
     )
-      await this.maintenance?.({
-        generation: this.#providerGeneration,
-        dataRoot: this.dataRoot,
-        eventRoots: this.#readEventRoots,
-        check: () => {
-          if (!this.#running) throw new DOMException("资料库维护已停止", "AbortError");
-        },
-        peers: async () => {
-          if (!this.#peers) throw new Error("REPLICA_PEER_UNAVAILABLE");
-          await this.#peers.before();
-          return this.#peers.view();
-        },
-      });
+      await this.maintenance?.(this.maintenanceContext());
   }
   private async acceptCompatibleSchemas(descriptors: readonly string[]): Promise<void> {
     const epoch = this.endpoint.protocolEpoch,

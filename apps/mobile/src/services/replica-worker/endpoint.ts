@@ -614,6 +614,8 @@ export async function createMobileReplicaWorker(
       resourceGcParticipation(
         input: WorkerReplicaCalls["resourceGcParticipation"]["input"]
       ): Promise<WorkerReplicaCalls["resourceGcParticipation"]["output"]>;
+      resourceGcScope(): Promise<WorkerReplicaCalls["resourceGcScope"]["output"]>;
+      resourceGcProbe(bytes: Uint8Array): Promise<WorkerReplicaCalls["resourceGcProbe"]["output"]>;
     } = {
       ...opened,
       setDiagnosticRound: round => request("diagnosticRound", round),
@@ -622,6 +624,8 @@ export async function createMobileReplicaWorker(
       reconcile: () => request("reconcile", undefined),
       retentionRoots: target => request("retentionRoots", target),
       resourceGcParticipation: input => request("resourceGcParticipation", input),
+      resourceGcScope: () => request("resourceGcScope", undefined),
+      resourceGcProbe: bytes => request("resourceGcProbe", bytes),
       resourceCollectionHeld: () => request("resourceCollectionHeld", undefined),
       prepareReferenceTarget: target => request("prepareReferenceTarget", target),
       frames: () => request("frames", undefined),
