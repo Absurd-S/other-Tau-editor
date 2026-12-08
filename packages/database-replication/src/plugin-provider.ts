@@ -1,8 +1,9 @@
 import { bytesHash } from "./transport";
 import type { ReplicaObjectProvider } from "./transport";
+import { replicaDeletionNames, readReplicaDeletedObjects } from "./object-deletion";
 
 type Call = (
-  method: "fileExists" | "downloadFile" | "listFiles" | "createFileIfAbsent",
+  method: "fileExists" | "downloadFile" | "listFiles" | "createFileIfAbsent" | "deleteObjects",
   args: unknown[]
 ) => Promise<unknown>;
 
@@ -94,6 +95,12 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
     }
     // 现有 SDK 在插件内完成分页；这里不把完整列举伪装成远端增量游标。
     return { names: [...seen].filter(name => after === undefined || name > after).sort() };
+  }
+  async deleteObjects(input: readonly string[]) {
+    const names = replicaDeletionNames(input);
+    names.forEach(name => this.name(name));
+    if (!names.length) return { deleted: [] };
+    return readReplicaDeletedObjects(await this.request("deleteObjects", [names]), names);
   }
   close(): Promise<void> {
     this.#closed = true;

@@ -73,6 +73,20 @@ export class RendererSyncRegistry {
     const operation = (async () => {
       const { provider } = session,
         [name, data] = request.args;
+      if (request.method === "deleteObjects") {
+        if (
+          !Array.isArray(name) ||
+          name.length > 256 ||
+          name.some(
+            value =>
+              typeof value !== "string" || !value || value.length > 4096 || value.includes("\0")
+          ) ||
+          new Set(name).size !== name.length
+        )
+          throw new Error("同步删除对象清单无效");
+        if (!provider.deleteObjects) throw new Error("REPLICA_DELETE_UNSUPPORTED");
+        return provider.deleteObjects([...name]);
+      }
       if (request.method === "listFiles" && (name === undefined || typeof name === "string"))
         return provider.listFiles(name);
       if (typeof name !== "string") throw new Error("同步文件名无效");
@@ -104,6 +118,18 @@ export class RendererSyncRegistry {
         throw new Error("同步插件必须返回文件字节");
       if (request.method === "listFiles" && !Array.isArray(result))
         throw new Error("同步插件必须返回文件列表");
+      if (request.method === "deleteObjects") {
+        const names = request.args[0] as string[];
+        if (!result || typeof result !== "object" || !Array.isArray(Reflect.get(result, "deleted")))
+          throw new Error("同步删除回执无效");
+        const deleted: unknown[] = Reflect.get(result, "deleted");
+        if (
+          deleted.length > names.length ||
+          new Set(deleted).size !== deleted.length ||
+          deleted.some(name => typeof name !== "string" || !names.includes(name))
+        )
+          throw new Error("同步删除回执越出请求范围");
+      }
       return result;
     } finally {
       session.pending.delete(operation);

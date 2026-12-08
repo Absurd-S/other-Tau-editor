@@ -1,5 +1,6 @@
 import type { ReplicaObjectProvider } from "./transport";
 import { ReplicaProviderSessionChanged } from "./transport";
+import { replicaDeletionNames, readReplicaDeletedObjects } from "./object-deletion";
 
 type Provider = ReplicaObjectProvider & {
   close?(): Promise<void>;
@@ -158,6 +159,17 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
             if (!changes) throw new Error("复制提供方的增量游标能力已变化");
             return changes.call(provider, prefix, cursor);
           })
+      : undefined;
+  }
+  get deleteObjects(): ReplicaObjectProvider["deleteObjects"] {
+    return this.provider?.deleteObjects
+      ? names => {
+          const requested = replicaDeletionNames(names);
+          return this.request(async provider => {
+            if (!provider.deleteObjects) throw new Error("REPLICA_DELETE_UNSUPPORTED");
+            return readReplicaDeletedObjects(await provider.deleteObjects(requested), requested);
+          });
+        }
       : undefined;
   }
   watch(prefix: string, changed: () => void): () => void {

@@ -1290,3 +1290,31 @@ it("服务端只发送响应头和半个正文时仍受请求期限约束，超�
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
+
+it("可选删除幂等保留未指定对象，裁剪最高变更后游标不回退且同名重建仍可补拉", async () => {
+  const relay = await startLocalReplicaRelay({ database: ":memory:" });
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  try {
+    const first = "deletion/keep.bin",
+      last = "deletion/obsolete.bin";
+    await provider.putImmutable(first, new Uint8Array([0, 1]));
+    await provider.putImmutable(last, new Uint8Array([255, 128]));
+    const initial = await provider.changes("deletion/");
+    expect(initial.names).toEqual([first, last]);
+    expect(await provider.deleteObjects([last])).toEqual({ deleted: [last] });
+    expect(await provider.deleteObjects([last])).toEqual({ deleted: [last] });
+    expect(await provider.get(last)).toBeUndefined();
+    expect(await provider.get(first)).toEqual(new Uint8Array([0, 1]));
+    expect(await provider.changes("deletion/", initial.cursor)).toMatchObject({
+      names: [],
+      hasMore: false,
+    });
+    await provider.putImmutable(last, new Uint8Array([255, 128]));
+    const recreated = await provider.changes("deletion/", initial.cursor);
+    expect(recreated.names).toEqual([last]);
+    expect(recreated.cursor).not.toBe(initial.cursor);
+    expect(await provider.get(last)).toEqual(new Uint8Array([255, 128]));
+  } finally {
+    await relay.close();
+  }
+});

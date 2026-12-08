@@ -22,6 +22,7 @@ import { decodeReplicaSchemaHistory } from "./schema-history";
 import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 import type { ReplicaPeerEndpoint, ReplicaPeerView } from "./peers";
 import { ReplicaPeerChannel, supportsReplicaPeers } from "./peer-transport";
+import type { ReplicaDeletedObjects } from "./object-deletion";
 
 export interface ReplicaObjectChanges {
   readonly names: readonly string[];
@@ -37,6 +38,7 @@ export interface ReplicaObjectProvider {
   list(prefix: string, after?: string): Promise<{ names: readonly string[]; next?: string }>;
   changes?(prefix: string, cursor?: string): Promise<ReplicaObjectChanges>;
   watch?(prefix: string, changed: () => void): () => void;
+  deleteObjects?(names: readonly string[]): Promise<ReplicaDeletedObjects>;
 }
 export interface ReplicaEndpoint extends Partial<ReplicaPeerEndpoint> {
   readonly protocolEpoch?: number;

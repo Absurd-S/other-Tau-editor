@@ -3,6 +3,7 @@ import {
   type ReplicaObjectProvider,
   type ReplicaObjectChanges,
 } from "./transport";
+import { replicaDeletionNames, readReplicaDeletedObjects } from "./object-deletion";
 async function responseBytes(response: Response, limit: number): Promise<Uint8Array> {
   if (!response.body) return new Uint8Array();
   const reader = response.body.getReader(),
@@ -153,5 +154,23 @@ export class HttpReplicaProvider implements ReplicaObjectProvider {
     )
       throw new Error("同步变更游标无效");
     return { names, cursor: next, hasMore };
+  }
+  async deleteObjects(input: readonly string[]) {
+    const names = replicaDeletionNames(input);
+    if (!names.length) return { deleted: [] };
+    return this.request(
+      "/objects/delete",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ names }),
+      },
+      async response => {
+        if (response.status === 404 || response.status === 405)
+          throw new Error("REPLICA_DELETE_UNSUPPORTED");
+        if (!response.ok) throw new Error(`REPLICA_HTTP_${response.status}: 同步删除未确认`);
+        return readReplicaDeletedObjects(await responseJson(response), names);
+      }
+    );
   }
 }

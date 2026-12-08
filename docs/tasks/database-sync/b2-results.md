@@ -4252,3 +4252,9 @@ Python独立只读SQL核验六份数据库，分别验证解包前未知字段�
 定向验证：资源文件10项通过／4项环境门控未运行（stage5-cache-node-final.log），含真实HTTP普通宿主、断片／坏片／事务失败及新增容量契约；移动正式MobileReplicaResources经真实Rust端口的小型缓存回收／占用保护／按需取回通过（stage5-cache-mobile-contracts.log，约24秒，含工具链构建，不是真机测试；原真实资源压力1项未运行）。原生缓存COMMIT失败、在用保护与清单保全1项通过；移动后台及请求生命周期24项通过。独立Python只读SQL／原文件／清单身份／事件与未确认队列审计stage5-cache-independent.json通过，桌面3份／移动2份合成资源原字节完整，integrity_check及foreign_key_check通过。桌面样例回收12字节，保留18字节在用／未上传材料；这是契约样例，不作为真实规模收益。
 
 共享引擎、桌面、移动类型通过；schema build／check／prepare、项目约定原生Clippy及两端Vite生产构建通过。构建未签名、未部署、未安装到iPhone；Windows／Android真机与最终真实规模仍在阶段6。生产构建保留既有分块／动态导入／sourcemap警告，不因警告扩展无关重构。实际验收目录为resource-cache/4f1216e8-97d7-424d-9d32-616bfbdcc4b2及mobile-resource-cache/5702b462-c90d-4c97-81fc-62ca782785d2，均为合成隔离材料，无用户资料。
+
+## 阶段5第二期：可选字节删除端口
+
+第二期进行中，尚未完成滚动检查点／re-seed，也未运行任何生产远端裁剪。共用提供方、插件SDK／渲染会话、可重绑提供方会话及HTTP端口增加可选deleteObjects；旧插件继续收发，对不支持的删除明确拒绝。请求最多256个明确无重复名称，插件适配器先核验全部名称属于当前资料库，删除回执不得越出请求。提供方不认识业务表、水位或GC策略；删除资格和实际缺失由后续维护执行器核验。
+
+隔离relay的幂等删除先清除对应变更条目，再删除对象；保留SQLite持久自增高水位，裁剪最高变更后旧游标仍不回退，同名原字节重新发布会产生新的可拉取位置。delete-contracts定向4项通过，覆盖旧插件继续工作／拒绝删除、越库及畸形回执、幂等删除、不触碰未指定对象、游标连续性及原有服务换代恢复；其余32项未选中，不计重跑。插件宿主既有5项及共享引擎／桌面／移动类型通过。日志为stage5-delete-contracts.log与stage5-delete-sdk.log，所有删除仅针对自动创建的隔离测试存储。mainReplicationReleaseReady保持false。

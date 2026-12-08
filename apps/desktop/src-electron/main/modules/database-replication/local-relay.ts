@@ -5,6 +5,7 @@ import Database from "better-sqlite3";
 import { transferableAbortController } from "node:util";
 import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
 import { bytesHash } from "@tau/database-replication/transport";
+import { replicaDeletionNames } from "@tau/database-replication/object-deletion";
 
 export interface LocalRelayOptions {
   readonly database: string;
@@ -76,6 +77,31 @@ export async function startLocalReplicaRelay(options: LocalRelayOptions) {
       return;
     }
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    if (url.pathname === "/objects/delete" && request.method === "POST") {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const value of request) {
+        const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
+        size += chunk.length;
+        if (size > 2 * 1024 * 1024) throw new Error("delete request too large");
+        chunks.push(chunk);
+      }
+      const value: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const names = replicaDeletionNames(
+        value && typeof value === "object" ? Reflect.get(value, "names") : undefined
+      );
+      db.transaction(() => {
+        const changes = db.prepare("DELETE FROM object_changes WHERE name=?"),
+          objects = db.prepare("DELETE FROM objects WHERE name=?");
+        for (const name of names) {
+          changes.run(name);
+          objects.run(name);
+        }
+      })();
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ deleted: names }));
+      return;
+    }
     if (url.pathname === "/changes" && request.method === "GET") {
       const prefix = url.searchParams.get("prefix") ?? "",
         previous = url.searchParams.get("cursor");
@@ -83,7 +109,9 @@ export async function startLocalReplicaRelay(options: LocalRelayOptions) {
       let after = "0";
       const high = String(
         db
-          .prepare("SELECT COALESCE(MAX(sequence),0) FROM object_changes")
+          .prepare(
+            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='object_changes'),0)"
+          )
           .safeIntegers()
           .pluck()
           .get()

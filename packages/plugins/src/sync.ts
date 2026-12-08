@@ -22,6 +22,7 @@ export interface SyncProvider {
   fileExists(objectName: string): Promise<boolean>;
   listFiles(prefix?: string): Promise<RemoteFileInfo[]>;
   createFileIfAbsent(objectName: string, content: Uint8Array): Promise<boolean>;
+  deleteObjects?(names: readonly string[]): Promise<{ deleted: readonly string[] }>;
 }
 
 export interface SyncProviderDefinition {

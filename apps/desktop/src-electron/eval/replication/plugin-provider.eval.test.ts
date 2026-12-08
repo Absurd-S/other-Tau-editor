@@ -147,6 +147,40 @@ it("真实插件会话并发发布不同内容时拒绝覆盖，重复和丢确�
   expect(await provider.get(`${root}data/failed.bin`)).toBeUndefined();
 });
 
+it("可选删除只处理明确命名的本库对象，旧插件仍可读写且不伪造删除能力", async () => {
+  const legacy = await plugin(new ObjectStorage());
+  const names = [`${root}data/obsolete.bin`, `${root}data/kept.bin`];
+  const obsolete = names[0],
+    kept = names[1];
+  if (!obsolete || !kept) throw new Error("缺少对象材料");
+  await legacy.provider.putImmutable(kept, new Uint8Array([9]));
+  await expect(legacy.provider.deleteObjects([obsolete])).rejects.toThrow(
+    "REPLICA_DELETE_UNSUPPORTED"
+  );
+  expect(await legacy.provider.get(kept)).toEqual(new Uint8Array([9]));
+  class DeletableStorage extends ObjectStorage {
+    invalidReply = false;
+    async deleteObjects(requested: readonly string[]) {
+      for (const name of requested) this.objects.delete(name);
+      return { deleted: this.invalidReply ? [`${root}data/not-requested.bin`] : [...requested] };
+    }
+  }
+  const storage = new DeletableStorage(),
+    { provider } = await plugin(storage, 20);
+  for (const name of names) await provider.putImmutable(name, new Uint8Array([1, 0, 255]));
+  await expect(provider.deleteObjects([obsolete, "other-library/data/file.bin"])).rejects.toThrow(
+    "越出"
+  );
+  await expect(provider.deleteObjects([obsolete, obsolete])).rejects.toThrow("删除对象清单无效");
+  expect(await provider.get(obsolete)).toEqual(new Uint8Array([1, 0, 255]));
+  expect(await provider.deleteObjects([obsolete])).toEqual({ deleted: [obsolete] });
+  expect(await provider.deleteObjects([obsolete])).toEqual({ deleted: [obsolete] });
+  expect(await provider.get(obsolete)).toBeUndefined();
+  expect(await provider.get(kept)).toEqual(new Uint8Array([1, 0, 255]));
+  storage.invalidReply = true;
+  await expect(provider.deleteObjects([kept])).rejects.toThrow("回执越出");
+});
+
 it("按完整对象路径补拉，排序与续读不混淆不同目录的同名文件", async () => {
   const storage = new ObjectStorage(),
     { provider } = await plugin(storage);
