@@ -144,7 +144,13 @@ export async function prepareDriverReplicaJoin(
         }
         applyAllocatorSequences(driver, join.sequences, configuration.tables);
         if (!ready()) throw new Error("REPLICA_BOOTSTRAP_INVALID: 基线未完整安装");
-        if (rollup && join.rollup) assertReplicaRollupInstallation(driver.db, join.rollup, rollup);
+        if (rollup && join.rollup)
+          assertReplicaRollupInstallation(
+            driver.db,
+            join.rollup,
+            rollup,
+            options.storeOptions?.compatibleReadEpochs
+          );
         if ((driver.db.pragma("foreign_key_check") as unknown[]).length)
           throw new Error("REPLICA_BOOTSTRAP_INVALID: 基线未通过外键核验");
         access.check();

@@ -4304,3 +4304,11 @@ schema52现163表／171命名索引，新增表由中央本机元数据规则分
 两端各新增一组真实三版本契约：在公开材料INSERT上触发真实延迟外键COMMIT失败，整笔回滚，原包此时仍被拒为incompatible，证明没有泄漏解码许可；移除故障后重试原包、填入精确i64／文本默认值、保留BLOB及本机离线事件，冷重开重复接收后完整逻辑状态保持。加法、滚动及既有结构／规则升级共36项通过（stage5-additive-skip-final-contracts.log），共享引擎及两端类型通过。
 
 Python独立只读SQL核验Node／WASM共4份隔离库（stage5-additive-skip-independent.json）：B原事件逐字节相同、公开规则fingerprint摘要一致、两端离线outbox各自保留、原检查点字节一致、最终BLOB／SQLite i64类型正确、全部输入applied、未知盒为空及完整性／外键／前后SHA保持。本批没有刷新发行包或运行真实全库／真机长测，阶段5第二期继续原包补齐／接纳回执主线，mainReplicationReleaseReady仍false。
+
+## 阶段5第二期：滚动原包的规则依赖闭包
+
+三版本场景继续进入实际滚动接纳时，Node／WASM再次共同暴露原件不完整：静态路径A→C没有包含迟到B原包使用的公开规则。现在滚动材料复用既有协议元数据管道保全replica_schema_versions全部原登记，原protocol_epoch／schema_revision及材料BLOB不改写；接纳先核验实际规则指纹和允许代次，再检查原事件，冷恢复仍有未知／等待状态则不封口。没有新增数据库表。协议材料导出按真实SQL主键分页，覆盖WITHOUT ROWID与复合主键，不按表名区分存储。
+
+Node及WASM均验证完整原件→空目标安装→关闭重开→继续接纳B的第二条离线事件；C独有字段先由真实生产者改成非默认值，B后继写入没有覆盖它，原BLOB保持。实际来源／中间端／接收端6份SQLite的独立只读SQL审计通过（stage5-rollup-schema-independent.json）：规则原件和代次／修订逐项相同，原包为完整并集，未确认middle#1／#2仍在来源outbox，当前独有字段、原检查点、接纳清单SHA、全部应用回执、完整性／外键及读取前后SHA正确。相关加法及滚动18项通过，原生2项验证规则指纹的JavaScript数字／UTF16顺序、未知代次／坏规则原件拒绝，类型与项目约定Clippy通过。
+
+本批没有改SQL或普通发布门禁，没有运行真实全库／真机长测。正式protocolEpoch仍1，mainReplicationReleaseReady仍false；阶段5第二期继续既有端原包补齐、接纳回执和裁剪屏障，尚不执行生产远端删除。

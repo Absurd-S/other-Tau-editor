@@ -28,7 +28,7 @@ import { decodeReplicaProfileMaterial } from "./schema-history";
 import { ReplicaStore, type ReplicaConfiguration, type ReplicaStoreOptions } from "./store";
 import { readReplicaAppliedHorizon } from "./applied-horizon";
 import { REPLICA_ROLLUP_METADATA } from "./rollup-state";
-import { assertReplicaRollupInstallation } from "./rollup-installation";
+import { assertReplicaRollupInstallation, readReplicaRollupSchemas } from "./rollup-installation";
 import {
   REPLICA_ROLLUP_SECTIONS,
   readReplicaRollupPage,
@@ -350,7 +350,18 @@ export async function importReplicaRollup(input: {
     );
     restoreOrigins(driver, pages, original, manifest.original.id, spool.db);
     restoreMetadata(driver, pages);
-    verifyOriginals(store, profiles, pages, manifest.covered, manifest.clock);
+    const schemas = readReplicaRollupSchemas(
+      driver.db,
+      manifest.protocolEpoch,
+      options.compatibleReadEpochs
+    );
+    verifyOriginals(
+      store,
+      [...new Map([...profiles, ...schemas].map(profile => [profile.hash, profile])).values()],
+      pages,
+      manifest.covered,
+      manifest.clock
+    );
     const rows = new ReplicaRows(driver.db, original);
     if (
       rows.baselineCount() !== manifest.baselineRowCount ||
@@ -370,7 +381,7 @@ export async function importReplicaRollup(input: {
     driver.db
       .prepare("INSERT INTO replica_rollup_state VALUES('main',?,?)")
       .run(witness.id, Buffer.from(witness.manifest));
-    assertReplicaRollupInstallation(driver.db, witness, manifest);
+    assertReplicaRollupInstallation(driver.db, witness, manifest, options.compatibleReadEpochs);
     if ((driver.db.pragma("foreign_key_check") as unknown[]).length) invalid();
     store.close({ keepDatabase: true });
     store = undefined;
@@ -383,6 +394,7 @@ export async function importReplicaRollup(input: {
       input.codecs,
       { ...openOptions, initialization: "resume" }
     );
+    if (!store.peerPosition().settled) invalid();
     driver.db.exec("RELEASE replica_rollup_import");
     active = false;
     return store;

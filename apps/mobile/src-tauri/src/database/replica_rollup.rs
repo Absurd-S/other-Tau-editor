@@ -12,6 +12,7 @@ pub(super) const INSTALL_METADATA: &[&str] = &[
     "replica_publications",
     "replica_publication_members",
     "replica_publication_links",
+    "replica_schema_versions",
     "replica_rollup_state",
 ];
 
@@ -37,6 +38,107 @@ fn counter(value: &Value) -> Result<i64, String> {
         return Err(invalid());
     }
     Ok(number)
+}
+fn fingerprint_hash(value: &Value) -> Result<String, String> {
+    fn write(value: &Value, digest: &mut Sha256) -> Result<(), String> {
+        match value {
+            Value::Number(number) => {
+                let value = number
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(invalid)?;
+                if value == 0.0 {
+                    digest.update(b"0");
+                } else {
+                    digest.update(ryu_js::Buffer::new().format_finite(value).as_bytes());
+                }
+            }
+            Value::Array(values) => {
+                digest.update(b"[");
+                for (index, value) in values.iter().enumerate() {
+                    if index > 0 {
+                        digest.update(b",");
+                    }
+                    write(value, digest)?;
+                }
+                digest.update(b"]");
+            }
+            Value::Object(values) => {
+                let mut keys = values.keys().collect::<Vec<_>>();
+                keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+                digest.update(b"{");
+                for (index, key) in keys.into_iter().enumerate() {
+                    if index > 0 {
+                        digest.update(b",");
+                    }
+                    digest.update(
+                        serde_json::to_string(key)
+                            .map_err(|_| invalid())?
+                            .as_bytes(),
+                    );
+                    digest.update(b":");
+                    write(&values[key], digest)?;
+                }
+                digest.update(b"}");
+            }
+            _ => digest.update(value.to_string().as_bytes()),
+        }
+        Ok(())
+    }
+    let mut digest = Sha256::new();
+    write(value, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn known_profiles(
+    db: &Connection,
+    material: &Value,
+    protocol_epoch: u64,
+) -> Result<BTreeSet<String>, String> {
+    let mut profiles = material["profiles"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned).ok_or_else(invalid))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let version: Value = serde_json::from_str(include_str!(
+        "../../../../../packages/db-schema/schema/replication-version.json"
+    ))
+    .map_err(|_| invalid())?;
+    let mut epochs = BTreeSet::from([protocol_epoch]);
+    for epoch in version["compatibleReadEpochs"]
+        .as_array()
+        .ok_or_else(invalid)?
+    {
+        epochs.insert(epoch.as_u64().ok_or_else(invalid)?);
+    }
+    let mut query=db.prepare("SELECT profile_hash,protocol_epoch,schema_revision,material FROM replica_schema_versions").map_err(|_|invalid())?;
+    let mut rows = query.query([]).map_err(|_| invalid())?;
+    while let Some(row) = rows.next().map_err(|_| invalid())? {
+        let hash: String = row.get(0).map_err(|_| invalid())?;
+        let epoch: i64 = row.get(1).map_err(|_| invalid())?;
+        let revision: i64 = row.get(2).map_err(|_| invalid())?;
+        let bytes: Vec<u8> = row.get(3).map_err(|_| invalid())?;
+        if epoch <= 0
+            || !epochs.contains(&(epoch as u64))
+            || revision <= 0
+            || bytes.len() > 64 * 1024 * 1024
+        {
+            return Err(invalid());
+        }
+        let saved: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if saved.as_object().is_none_or(|value| value.len() != 4)
+            || saved["version"] != 1
+            || !saved["tables"].is_array()
+            || !saved["schemaNames"].is_array()
+            || saved["fingerprint"]["version"] != 1
+            || fingerprint_hash(&saved["fingerprint"])? != hash
+        {
+            return Err(invalid());
+        }
+        profiles.insert(hash);
+    }
+    Ok(profiles)
 }
 fn manifest(
     witness: &RollupWitness,
@@ -167,6 +269,7 @@ fn verify_for_epoch(
     protocol_epoch: u64,
 ) -> Result<(), String> {
     let material = manifest(witness, configuration, protocol_epoch)?;
+    let profiles = known_profiles(db, &material, protocol_epoch)?;
     let (saved_hash, saved): (String, Vec<u8>) = db
         .query_row(
             "SELECT manifest_hash,manifest FROM replica_rollup_state WHERE id='main'",
@@ -258,10 +361,7 @@ fn verify_for_epoch(
             || counter(&event["clock"])? != lamport
             || lamport <= 0
             || lamport > clock
-            || !material["profiles"]
-                .as_array()
-                .ok_or_else(invalid)?
-                .contains(&event["profile"])
+            || !profiles.contains(event["profile"].as_str().ok_or_else(invalid)?)
         {
             return Err(invalid());
         }
@@ -284,6 +384,19 @@ fn verify_for_epoch(
 mod tests {
     use super::*;
     use rusqlite::params;
+
+    #[test]
+    fn schema_fingerprint_matches_javascript_numeric_and_utf16_key_order() {
+        let value: Value = serde_json::from_str(
+            "{\"\u{e000}\":2,\"😀\":1,\"z\":1e21,\"a\":0.000001,\"zero\":-0.0}",
+        )
+        .unwrap();
+        let expected = "{\"a\":0.000001,\"z\":1e+21,\"zero\":0,\"😀\":1,\"\u{e000}\":2}";
+        assert_eq!(
+            fingerprint_hash(&value).unwrap(),
+            format!("{:x}", Sha256::digest(expected.as_bytes()))
+        );
+    }
 
     #[test]
     fn rollup_witness_requires_explicit_epoch_and_exact_installed_originals() {
@@ -318,6 +431,34 @@ mod tests {
         )
         .unwrap();
         verify_for_epoch(&db, &witness, &configuration, 2).unwrap();
+        let fingerprint = serde_json::json!({"version":1,"tables":[]});
+        let profile_hash = fingerprint_hash(&fingerprint).unwrap();
+        let public =
+            serde_json::json!({"version":1,"tables":[],"schemaNames":[],"fingerprint":fingerprint});
+        db.execute(
+            "INSERT INTO replica_schema_versions VALUES(?1,2,2,?2)",
+            params![profile_hash, public.to_string().as_bytes()],
+        )
+        .unwrap();
+        verify_for_epoch(&db, &witness, &configuration, 2).unwrap();
+        db.execute_batch(
+            "SAVEPOINT unsupported_material;UPDATE replica_schema_versions SET protocol_epoch=3",
+        )
+        .unwrap();
+        assert!(verify_for_epoch(&db, &witness, &configuration, 2)
+            .unwrap_err()
+            .contains("ROLLUP_INVALID"));
+        db.execute_batch("ROLLBACK TO unsupported_material;RELEASE unsupported_material")
+            .unwrap();
+        db.execute_batch(
+            "SAVEPOINT damaged_material;UPDATE replica_schema_versions SET material=x'7B7D'",
+        )
+        .unwrap();
+        assert!(verify_for_epoch(&db, &witness, &configuration, 2)
+            .unwrap_err()
+            .contains("ROLLUP_INVALID"));
+        db.execute_batch("ROLLBACK TO damaged_material;RELEASE damaged_material")
+            .unwrap();
         assert!(verify_for_epoch(&db, &witness, &configuration, 1)
             .unwrap_err()
             .contains("ROLLUP_INVALID"));

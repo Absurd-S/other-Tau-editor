@@ -4,6 +4,8 @@ import { readReplicaAppliedHorizon } from "./applied-horizon";
 import { decodeUtf8, encodeUtf8 } from "./bytes";
 import { decodeReplicaRollupManifest, type ReplicaRollupManifest } from "./rollup-transfer";
 import { REPLICA_ROLLUP_METADATA } from "./rollup-state";
+import { decodeReplicaProfileMaterial } from "./schema-history";
+import { replicaReadProtocolEpochs } from "./protocol-epochs";
 
 export interface ReplicaRollupWitness {
   readonly id: string;
@@ -15,6 +17,28 @@ export const REPLICA_ROLLUP_INSTALL_METADATA: readonly string[] = [
 ];
 function invalid(): never {
   throw new Error("REPLICA_ROLLUP_INVALID: 滚动接纳与实际安装不符");
+}
+export function readReplicaRollupSchemas(
+  db: Database.Database,
+  protocolEpoch: number,
+  compatibleReadEpochs: readonly number[] = []
+) {
+  const epochs = replicaReadProtocolEpochs(protocolEpoch, compatibleReadEpochs);
+  const rows = db
+    .prepare(
+      "SELECT profile_hash,protocol_epoch,schema_revision,material FROM replica_schema_versions"
+    )
+    .all() as {
+    profile_hash: string;
+    protocol_epoch: bigint;
+    schema_revision: bigint;
+    material: Uint8Array;
+  }[];
+  return rows.map(row => {
+    if (!epochs.some(epoch => BigInt(epoch) === row.protocol_epoch) || row.schema_revision < 1n)
+      invalid();
+    return decodeReplicaProfileMaterial(row.material, row.profile_hash);
+  });
 }
 export function readReplicaRollupWitness(
   witness: ReplicaRollupWitness,
@@ -35,8 +59,10 @@ export function readReplicaRollupWitness(
 export function assertReplicaRollupInstallation(
   db: Database.Database,
   witness: ReplicaRollupWitness,
-  manifest: ReplicaRollupManifest
+  manifest: ReplicaRollupManifest,
+  compatibleReadEpochs: readonly number[] = []
 ): void {
+  readReplicaRollupSchemas(db, manifest.protocolEpoch, compatibleReadEpochs);
   const saved = db
     .prepare("SELECT manifest_hash,manifest FROM replica_rollup_state WHERE id='main'")
     .get() as { manifest_hash: string; manifest: Uint8Array } | undefined;

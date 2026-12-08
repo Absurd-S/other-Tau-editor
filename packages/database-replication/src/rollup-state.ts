@@ -24,6 +24,7 @@ export const REPLICA_ROLLUP_METADATA = [
   "replica_publications",
   "replica_publication_members",
   "replica_publication_links",
+  "replica_schema_versions",
 ] as const;
 type Scalar = null | bigint | number | string | Uint8Array;
 
@@ -84,18 +85,28 @@ function* metadata(db: Database.Database): Generator<Uint8Array> {
   for (const table of REPLICA_ROLLUP_METADATA) {
     const columns = db.prepare(`PRAGMA table_info(${quoteIdentifier(table)})`).all() as {
       name: string;
+      pk: bigint;
     }[];
-    let after = 0n;
+    const keys = columns
+      .filter(column => column.pk > 0n)
+      .sort((a, b) => (a.pk < b.pk ? -1 : a.pk > b.pk ? 1 : 0))
+      .map(column => column.name);
+    if (!keys.length) throw new Error("REPLICA_ROLLUP_INVALID: 协议材料缺少持久主键");
+    const order = keys.map(quoteIdentifier).join(",");
+    let after: Scalar[] | undefined;
     for (;;) {
       const rows = db
         .prepare(
-          `SELECT rowid AS rollup_position,* FROM ${quoteIdentifier(table)} WHERE rowid>? ORDER BY rowid LIMIT 64`
+          `SELECT * FROM ${quoteIdentifier(table)} ${after ? `WHERE (${order})>(${keys.map(() => "?").join(",")})` : ""} ORDER BY ${order} LIMIT 64`
         )
-        .all(after) as Record<string, Scalar>[];
+        .all(...(after ?? [])) as Record<string, Scalar>[];
       if (!rows.length) break;
       for (const row of rows) {
-        if (typeof row.rollup_position !== "bigint") throw new Error("REPLICA_ROLLUP_INVALID");
-        after = row.rollup_position;
+        after = keys.map(key => {
+          const value = row[key];
+          if (value === undefined || value === null) throw new Error("REPLICA_ROLLUP_INVALID");
+          return value;
+        });
         const values = columns.map(column => {
           const value = row[column.name];
           if (value === undefined) throw new Error("REPLICA_ROLLUP_INVALID");
