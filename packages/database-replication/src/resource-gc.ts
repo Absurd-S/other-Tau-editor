@@ -1,5 +1,6 @@
 import {
   canonicalJson,
+  readObject,
   isUnavailableResource,
   readReplicaAppliedVector,
   readResourceMaterial,
@@ -19,6 +20,27 @@ export interface ReplicaResourceGcScope {
   readonly checkpoint: string;
   readonly protocolEpoch: number;
   readonly schemaRevision: number;
+}
+export function readReplicaResourceGcScope(input: unknown): ReplicaResourceGcScope {
+  const { source, epoch, profile, checkpoint, protocolEpoch, schemaRevision } = readObject(input);
+  if (
+    typeof source !== "string" ||
+    typeof epoch !== "string" ||
+    typeof checkpoint !== "string" ||
+    [source, epoch, checkpoint].some(
+      value => !value || value.length > 4096 || value.includes("\0")
+    ) ||
+    typeof profile !== "string" ||
+    !/^[a-f0-9]{64}$/.test(profile) ||
+    typeof protocolEpoch !== "number" ||
+    !Number.isSafeInteger(protocolEpoch) ||
+    protocolEpoch < 2 ||
+    typeof schemaRevision !== "number" ||
+    !Number.isSafeInteger(schemaRevision) ||
+    schemaRevision < 1
+  )
+    throw new Error("REPLICA_RESOURCE_GC_INVALID: 回收范围无效，原材料保留");
+  return { source, epoch, profile, checkpoint, protocolEpoch, schemaRevision };
 }
 export interface ReplicaResourceRootObservation {
   readonly roots: ReplicaRetentionRoots;
@@ -52,6 +74,7 @@ export function planReplicaResourceGc(input: {
     blockers = new Set<ReplicaResourceGcBlocker>();
   const retained = new Set<string>(),
     observations = new Map<string, ReplicaResourceRootObservation>();
+  const horizon: Record<string, string> = Object.create(null);
   const active = peers.devices.filter(device => device.state === "active");
   const digest = (value: unknown) => bytesHash(Buffer.from(canonicalJson(value)));
   if (
@@ -62,20 +85,7 @@ export function planReplicaResourceGc(input: {
   )
     blockers.add("peer-unconfirmed");
   try {
-    if (
-      !scope.source ||
-      !scope.epoch ||
-      !/^[a-f0-9]{64}$/.test(scope.profile) ||
-      typeof scope.checkpoint !== "string" ||
-      !scope.checkpoint ||
-      scope.checkpoint.length > 4096 ||
-      scope.checkpoint.includes("\0") ||
-      !Number.isSafeInteger(scope.protocolEpoch) ||
-      scope.protocolEpoch < 2 ||
-      !Number.isSafeInteger(scope.schemaRevision) ||
-      scope.schemaRevision < 1
-    )
-      throw new Error("invalid scope");
+    readReplicaResourceGcScope(scope);
     for (const observation of input.observations) {
       const { roots } = observation,
         { digest: hash, ...body } = roots;
@@ -93,7 +103,6 @@ export function planReplicaResourceGc(input: {
         blockers.add("roots-unconfirmed");
       observations.set(roots.actor, observation);
     }
-    const horizon: Record<string, string> = Object.create(null);
     for (const device of active) {
       const watermark = device.watermark,
         observation = observations.get(device.actor);
@@ -193,6 +202,7 @@ export function planReplicaResourceGc(input: {
   const result = {
     mode: "dry-run" as const,
     scope,
+    horizon,
     complete: blockers.size === 0,
     blockers: [...blockers].sort(),
     observations: active

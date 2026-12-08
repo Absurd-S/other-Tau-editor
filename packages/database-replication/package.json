@@ -105,7 +105,8 @@
     "./main/retention-roots": "./src/main/retention-roots.ts",
     "./main/content-cache-roots": "./src/main/content-cache-roots.ts",
     "./resource-gc": "./src/resource-gc.ts",
-    "./resource-gc-fence": "./src/resource-gc-fence.ts"
+    "./resource-gc-fence": "./src/resource-gc-fence.ts",
+    "./resource-gc-lifecycle": "./src/resource-gc-lifecycle.ts"
   },
   "scripts": {
     "check": "tsc --noEmit"
