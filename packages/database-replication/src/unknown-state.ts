@@ -83,7 +83,7 @@ export class ReplicaUnknownState {
           "REPLICA_PROTOCOL_EPOCH_MIGRATION_REQUIRED: 原规则和队列保留"
         );
       const profile = decodeReplicaProfileMaterial(version.material, version.profile_hash);
-      history.registerFuture(profile);
+      history.registerSchema(profile);
     }
   }
 
@@ -99,10 +99,7 @@ export class ReplicaUnknownState {
     if (!Number.isSafeInteger(input.schemaRevision) || input.schemaRevision < 1)
       throw new Error("REPLICA_SCHEMA_REVISION_INVALID");
     const profile = decodeReplicaProfileMaterial(input.material, input.profileHash);
-    if (
-      !this.history.accepts(profile.hash) &&
-      classifyReplicaSchemaChange(this.current, profile).kind !== "additive"
-    )
+    if (!this.history.canReadSchema(profile))
       throw new UnsupportedReplicaProtocol(
         "REPLICA_PROTOCOL_EPOCH_REQUIRED: 新规则改变既有存储契约"
       );
@@ -141,7 +138,7 @@ export class ReplicaUnknownState {
           );
       })
       .immediate();
-    this.history.registerFuture(profile);
+    this.history.registerSchema(profile);
   }
 
   retain(event: ReplicaEvent): void {

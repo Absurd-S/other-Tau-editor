@@ -17,16 +17,20 @@ import { decodeUtf8 } from "./bytes";
 import type { ReplicaDriver } from "./driver";
 import { prepareReplicaProfileUpgrade } from "./profile-upgrade";
 
-/** 显式顺序的历史规则只生成派生视图，原检查点及事件仍作为发件原件保留。 */
+/** 历史路径与可证明纯新增的旧规则只产生派生视图，原检查点及事件继续保留。 */
 export class ReplicaProfileHistory {
   private readonly future = new Map<string, ReplicationProfile>();
+  private readonly prior = new Map<
+    string,
+    { profile: ReplicationProfile; upgrade: ReturnType<typeof prepareReplicaProfileUpgrade> }
+  >();
   private readonly profiles: readonly ReplicationProfile[];
   private readonly upgrades: readonly ReturnType<typeof prepareReplicaProfileUpgrade>[];
   constructor(
-    driver: ReplicaDriver,
+    private readonly driver: ReplicaDriver,
     private readonly current: ReplicationProfile,
     previous: readonly ReplicationProfile[],
-    codecs: ReplicaCodecs
+    private readonly codecs: ReplicaCodecs
   ) {
     this.profiles = [...previous, current];
     if (new Set(this.profiles.map(profile => profile.hash)).size !== this.profiles.length)
@@ -54,26 +58,58 @@ export class ReplicaProfileHistory {
   get hasFutureSchema(): boolean {
     return this.future.size > 0;
   }
-  registerFuture(profile: ReplicationProfile): void {
-    if (this.accepts(profile.hash)) return;
-    if (classifyReplicaSchemaChange(this.current, profile).kind !== "additive")
+  private schemaDirection(profile: ReplicationProfile) {
+    if (this.accepts(profile.hash) || this.future.has(profile.hash) || this.prior.has(profile.hash))
+      return "known";
+    const forward = classifyReplicaSchemaChange(this.current, profile).kind;
+    if (forward === "additive") return "future";
+    if (
+      forward === "unchanged" ||
+      classifyReplicaSchemaChange(profile, this.current).kind === "additive"
+    )
+      return "prior";
+    return "incompatible";
+  }
+  canReadSchema(profile: ReplicationProfile): boolean {
+    return this.schemaDirection(profile) !== "incompatible";
+  }
+  registerSchema(profile: ReplicationProfile): void {
+    const direction = this.schemaDirection(profile);
+    if (direction === "known") return;
+    if (direction === "incompatible")
       throw new UnsupportedReplicaProtocol(
         "REPLICA_PROTOCOL_EPOCH_REQUIRED: 新规则改变既有存储契约"
       );
-    this.future.set(profile.hash, profile);
+    if (direction === "future") this.future.set(profile.hash, profile);
+    else {
+      const bound = Object.fromEntries(
+        Object.entries(this.codecs).map(([name, codec]) => [
+          name,
+          codec.forProfile?.(this.current, this.codecs) ?? codec,
+        ])
+      );
+      this.prior.set(profile.hash, {
+        profile,
+        upgrade: prepareReplicaProfileUpgrade(this.driver, profile, this.current, bound),
+      });
+    }
   }
   frameProfile(bytes: Uint8Array): ReplicationProfile {
-    if (!this.upgrades.length && !this.future.size) return this.current;
+    if (!this.upgrades.length && !this.future.size && !this.prior.size) return this.current;
     const value = readObject(JSON.parse(decodeUtf8(bytes)));
     const event = value.kind === "publication" ? readObject(value.event) : value;
     const future = this.future.get(String(event.profile));
     if (future) return future;
+    const prior = this.prior.get(String(event.profile));
+    if (prior) return prior.profile;
     const profile = this.profiles[this.index(event.profile)];
     if (!profile) throw new UnsupportedReplicaProtocol("复制schema缺失");
     return profile;
   }
   checkpoint(bytes: Uint8Array) {
     const first = this.frameProfile(bytes);
+    const prior = this.prior.get(first.hash);
+    if (prior) return prior.upgrade.checkpoint(bytes);
     let checkpoint = decodeReplicaCheckpoint(bytes, first);
     for (let index = this.index(first.hash); index < this.upgrades.length; index++) {
       const upgrade = this.upgrades[index];
@@ -83,6 +119,8 @@ export class ReplicaProfileHistory {
     return checkpoint;
   }
   rows(input: unknown, hash: string, checkpoint: string) {
+    const prior = this.prior.get(hash);
+    if (prior) return prior.upgrade.rows(input, checkpoint);
     const index = this.index(hash);
     const profile = this.profiles[index];
     if (!profile) throw new UnsupportedReplicaProtocol("复制schema缺失");
@@ -91,6 +129,14 @@ export class ReplicaProfileHistory {
     return rows;
   }
   convert(event: ReplicaEvent, limits: ReplicaDecodeLimits): ReplicaEvent {
+    const prior = this.prior.get(event.profile);
+    if (prior) {
+      const bytes = encodeReplicaEvent(event);
+      return prior.upgrade.event(bytes, {
+        ...limits,
+        maxBytes: Math.max(limits.maxBytes, bytes.byteLength),
+      });
+    }
     if (this.future.has(event.profile)) {
       return {
         ...event,

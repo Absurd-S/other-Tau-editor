@@ -21,6 +21,153 @@ const policies: Record<string, TablePolicy> = {
 const options = { protocolEpoch: 1 };
 
 for (const platform of ["node", "wasm"] as const)
+  it(`${platform}跳过中间版本后接纳迟到纯新增规则，COMMIT失败不泄漏解码许可并在冷重开后保全原包`, async () => {
+    const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const left = runtime ? runtime.open() : new ReplicaDriver(),
+      right = runtime ? runtime.open() : new ReplicaDriver();
+    left.db.exec(base);
+    right.db.exec(base);
+    right.db.exec("DELETE FROM entries");
+    const configuration = { source: `additive-skip-${platform}`, epoch: "epoch", actor: "middle" },
+      compatibility = { protocolEpoch: 2, compatibleReadEpochs: [1] };
+    let middle = await ReplicaStore.open(
+      left,
+      configuration,
+      policies,
+      undefined,
+      undefined,
+      {},
+      compatibility
+    );
+    const previous = middle.profile,
+      checkpoint = middle.checkpoint();
+    let latest = await ReplicaStore.open(
+      right,
+      { ...configuration, actor: "latest" },
+      policies,
+      checkpoint,
+      undefined,
+      {},
+      compatibility
+    );
+    middle.close({ keepDatabase: true });
+    latest.close({ keepDatabase: true });
+    left.db.exec("ALTER TABLE entries ADD COLUMN payload BLOB");
+    right.db.exec(
+      "ALTER TABLE entries ADD COLUMN payload BLOB;ALTER TABLE entries ADD COLUMN flag TEXT NOT NULL DEFAULT 'new-default';ALTER TABLE entries ADD COLUMN ordinal INTEGER NOT NULL DEFAULT 9223372036854775806"
+    );
+    const reopen = {
+      ...compatibility,
+      previousProfiles: [previous],
+      initialization: "resume" as const,
+    };
+    middle = await ReplicaStore.open(
+      left,
+      configuration,
+      policies,
+      undefined,
+      undefined,
+      {},
+      reopen
+    );
+    latest = await ReplicaStore.open(
+      right,
+      { ...configuration, actor: "latest" },
+      policies,
+      undefined,
+      undefined,
+      {},
+      reopen
+    );
+    try {
+      middle.write(db =>
+        db.exec("INSERT INTO entries(title,payload)VALUES('中间端离线',x'00FF80')")
+      );
+      latest.write(db => db.exec("INSERT INTO entries(title,payload)VALUES('最新端离线',x'00AA')"));
+      const [frame] = middle.frames();
+      if (!frame) throw new Error("中间端离线原件缺失");
+      const announcement = {
+        protocolEpoch: 2,
+        schemaRevision: 2,
+        profileHash: middle.profile.hash,
+        material: await middle.schemaMaterial(),
+      };
+      const originals = () => ({
+        checkpoint: right.db.prepare("SELECT hex(checkpoint) AS bytes FROM replica_state").get(),
+        outbox: right.db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all(),
+        events: right.db
+          .prepare(
+            "SELECT id,hex(payload) AS bytes FROM replica_events WHERE actor='latest' ORDER BY id"
+          )
+          .all(),
+      });
+      const before = originals();
+      right.db.exec(
+        "CREATE TRIGGER fail_intermediate_material AFTER INSERT ON replica_schema_versions BEGIN INSERT INTO guard_child VALUES(909);END"
+      );
+      expect(() => latest.acceptSchema(announcement)).toThrow(/FOREIGN KEY|787/i);
+      expect(right.db.prepare("SELECT * FROM replica_schema_versions").all()).toEqual([]);
+      expect(await latest.receive(frame)).toBe("incompatible");
+      expect(originals()).toEqual(before);
+      right.db.exec("DROP TRIGGER fail_intermediate_material");
+      latest.acceptSchema(announcement);
+      expect(await latest.retryIncompatibleInputs()).toBe(1);
+      latest.reconcile();
+      const expected = [
+        {
+          title: "中间端离线",
+          payload: "00FF80",
+          flag: "new-default",
+          ordinal: 9223372036854775806n,
+          storage: "integer",
+        },
+        {
+          title: "最新端离线",
+          payload: "00AA",
+          flag: "new-default",
+          ordinal: 9223372036854775806n,
+          storage: "integer",
+        },
+      ];
+      const values = () =>
+        right.db
+          .prepare(
+            "SELECT title,hex(payload) AS payload,flag,ordinal,typeof(ordinal) AS storage FROM entries WHERE title<>'original' ORDER BY title"
+          )
+          .all();
+      expect(values()).toEqual(expected);
+      expect(latest.peerPosition().settled).toBe(true);
+      expect(right.db.prepare("SELECT * FROM replica_unknown_state").all()).toEqual([]);
+      expect(originals()).toEqual(before);
+      const logical = latest.logicalRows();
+      latest.close({ keepDatabase: true });
+      latest = await ReplicaStore.open(
+        right,
+        { ...configuration, actor: "latest" },
+        policies,
+        undefined,
+        undefined,
+        {},
+        reopen
+      );
+      expect(await latest.receive(frame)).toBe("known");
+      latest.reconcile();
+      expect(values()).toEqual(expected);
+      expect(latest.logicalRows()).toEqual(logical);
+      expect(originals()).toEqual(before);
+      expect(right.db.pragma("foreign_key_check")).toEqual([]);
+      const directory = resolve("../../output/replica-business/additive-skip", randomUUID());
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(resolve(directory, "middle.db"), standaloneImage(left.db.serialize()));
+      writeFileSync(resolve(directory, "latest.db"), standaloneImage(right.db.serialize()));
+      console.log(`[additive-skip] ${directory}`);
+    } finally {
+      middle.close();
+      latest.close();
+    }
+  });
+
+for (const platform of ["node", "wasm"] as const)
   it(`${platform}混合版本实时双向保全未知列与表，COMMIT失败完整回滚并在升级后无损解包`, async () => {
     const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
     const left = runtime ? runtime.open() : new ReplicaDriver();
