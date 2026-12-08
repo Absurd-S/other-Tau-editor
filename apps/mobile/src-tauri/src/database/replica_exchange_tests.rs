@@ -195,7 +195,7 @@ fn receive_rejects_unplanned_configured_effects_and_never_admits_capture_or_fore
     assert!(execute(
         &db,
         &ReplicaRequest {
-            scope,
+            scope: scope.clone(),
             request: ReplicaCommand::Commit {
                 expected: replica_commit::token(&db).unwrap(),
                 bytes: STANDARD.encode(bytes),
@@ -208,6 +208,40 @@ fn receive_rejects_unplanned_configured_effects_and_never_admits_capture_or_fore
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM replica_resource_gc_fences",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    let mut released = Session::new(&source).unwrap();
+    released
+        .attach(Some("replica_resource_gc_releases"))
+        .unwrap();
+    source
+        .execute(
+            "INSERT INTO replica_resource_gc_releases VALUES(?1,'released')",
+            [[7u8; 32].as_slice()],
+        )
+        .unwrap();
+    let mut bytes = Vec::new();
+    released.changeset_strm(&mut bytes).unwrap();
+    assert!(execute(
+        &db,
+        &ReplicaRequest {
+            scope,
+            request: ReplicaCommand::Commit {
+                expected: replica_commit::token(&db).unwrap(),
+                bytes: STANDARD.encode(bytes),
+                sequences: BTreeMap::new()
+            }
+        }
+    )
+    .unwrap_err()
+    .contains("超出已核验"));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM replica_resource_gc_releases",
             [],
             |row| row.get::<_, i64>(0)
         )

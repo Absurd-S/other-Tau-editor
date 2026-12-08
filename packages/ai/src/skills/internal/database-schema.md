@@ -2064,7 +2064,16 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `plan_hash` | `BLOB PRIMARY KEY NOT NULL CHECK(length(plan_hash)=32)`   |
 | `plan`      | `BLOB NOT NULL CHECK(length(plan) BETWEEN 1 AND 1048576)` |
 
-`WITHOUT ROWID`；仅本机回收参与状态，存续时暂缓普通发布与缓存淘汰。
+`WITHOUT ROWID`；计划原件耐久保留，没有观察／释放回执时暂缓普通发布与缓存淘汰。
+
+### `replica_resource_gc_releases`
+
+| 字段        | SQLite 定义                                                                                                                 |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `plan_hash` | `BLOB PRIMARY KEY NOT NULL CHECK(length(plan_hash)=32) REFERENCES replica_resource_gc_fences(plan_hash) ON DELETE RESTRICT` |
+| `phase`     | `TEXT NOT NULL CHECK(phase IN('observed','released'))`                                                                      |
+
+`WITHOUT ROWID`；释放本机参与后保留原计划作为退役见证，不授予远端删除资格。
 
 ### `content_document_intents`
 

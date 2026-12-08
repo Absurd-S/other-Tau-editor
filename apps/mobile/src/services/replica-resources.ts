@@ -20,6 +20,7 @@ import { trimReplicaResourceCache } from "@tau/database-replication/resource-cac
 import {
   replicaResourceGcHeldSql,
   readReplicaResourceCollectionHeld,
+  replicaLocalResourceGcPlanPages,
 } from "@tau/database-replication/resource-gc-fence";
 import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
 
@@ -88,7 +89,12 @@ export class MobileReplicaResources {
     this.objects = new ReplicaResourceObjects(
       { source: scope.configuration.sourceId, epoch: scope.configuration.epoch },
       provider,
-      () => this.collectionHeld()
+      () => this.collectionHeld(),
+      () =>
+        replicaLocalResourceGcPlanPages(sql => this.endpoint.rows(sql), {
+          source: scope.configuration.sourceId,
+          epoch: scope.configuration.epoch,
+        })
     );
     if (
       !["resource_blobs", "resource_local_files"].every(table =>

@@ -28,6 +28,7 @@ export const REPLICA_METADATA = [
   "replica_rollup_state",
   "replica_rollup_frames",
   "replica_resource_gc_fences",
+  "replica_resource_gc_releases",
 ] as const;
 
 export const replicaMetadataPolicies: Readonly<Record<string, TablePolicy>> = Object.fromEntries(

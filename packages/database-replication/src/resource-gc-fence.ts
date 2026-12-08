@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import held from "@tau/db-schema/schema/replica-resource-gc-held.sql?raw";
+import { decodeReplicaResourceGcMark } from "./resource-gc-lifecycle";
 
 export const replicaResourceGcHeldSql = held.trim();
 export function readReplicaResourceCollectionHeld(
@@ -12,4 +13,56 @@ export function readReplicaResourceCollectionHeld(
 }
 export function replicaResourceCollectionHeld(db: Database.Database): boolean {
   return Boolean(db.prepare(replicaResourceGcHeldSql).pluck().get());
+}
+export interface ReplicaLocalResourceGcPlan {
+  readonly id: string;
+  readonly bytes: Uint8Array;
+}
+export function replicaLocalResourceGcPlanSql(after = ""): string {
+  if (after && !/^[a-f0-9]{64}$/.test(after))
+    throw new Error("REPLICA_RESOURCE_GC_INVALID: 本机计划游标无效");
+  return `SELECT lower(hex(plan_hash)) AS id,plan AS bytes FROM replica_resource_gc_fences WHERE plan_hash>x'${after}' ORDER BY plan_hash LIMIT 1`;
+}
+export function readReplicaLocalResourceGcPlan(
+  rows: readonly Record<string, unknown>[],
+  scope: { source: string; epoch: string }
+): ReplicaLocalResourceGcPlan | undefined {
+  if (!rows.length) return;
+  const row = rows[0];
+  if (rows.length !== 1 || !row || typeof row.id !== "string" || !(row.bytes instanceof Uint8Array))
+    throw new Error("REPLICA_RESOURCE_GC_INVALID: 本机退役见证无效");
+  decodeReplicaResourceGcMark(row.bytes, { ...scope, id: row.id });
+  return { id: row.id, bytes: row.bytes };
+}
+export function* replicaLocalResourceGcPlans(
+  db: Database.Database,
+  scope: { source: string; epoch: string }
+): Generator<ReplicaLocalResourceGcPlan> {
+  let after = "";
+  for (;;) {
+    const value = readReplicaLocalResourceGcPlan(
+      db.prepare(replicaLocalResourceGcPlanSql(after)).all() as Record<string, unknown>[],
+      scope
+    );
+    if (!value) return;
+    if (value.id <= after) throw new Error("REPLICA_RESOURCE_GC_INVALID: 本机计划游标未前进");
+    after = value.id;
+    yield value;
+  }
+}
+export async function* replicaLocalResourceGcPlanPages(
+  query: (sql: string) => Promise<Record<string, unknown>[]>,
+  scope: { source: string; epoch: string }
+): AsyncGenerator<ReplicaLocalResourceGcPlan> {
+  let after = "";
+  for (;;) {
+    const value = readReplicaLocalResourceGcPlan(
+      await query(replicaLocalResourceGcPlanSql(after)),
+      scope
+    );
+    if (!value) return;
+    if (value.id <= after) throw new Error("REPLICA_RESOURCE_GC_INVALID: 本机计划游标未前进");
+    after = value.id;
+    yield value;
+  }
 }

@@ -42,7 +42,11 @@ import type { ReplicaRollupWitness } from "./rollup-installation";
 import type { ReplicaRollupPart } from "./rollup-transfer";
 import type { ReplicaRootContributor } from "./retention-roots";
 import { bytesHash } from "./objects";
-import { replicaResourceGcHeldSql, readReplicaResourceCollectionHeld } from "./resource-gc-fence";
+import {
+  replicaResourceGcHeldSql,
+  readReplicaResourceCollectionHeld,
+  replicaLocalResourceGcPlanPages,
+} from "./resource-gc-fence";
 
 export interface PlannedReplicaRetention {
   readonly local: ReplicaRootContributor;
@@ -509,6 +513,13 @@ export class PlannedReplicaEndpoint {
     });
   }
   async resourceCollectionHeld(): Promise<boolean> {
+    const rows = await this.query(replicaResourceGcHeldSql);
+    if (readReplicaResourceCollectionHeld(rows)) return true;
+    if (rows[0]?.plans === 0n || rows[0]?.plans === 0) return false;
+    const retained = replicaLocalResourceGcPlanPages(sql => this.query(sql), this.configuration);
+    while (!(await retained.next()).done) {
+      /* 所有本机退役见证通过后才解除普通发布阻断。 */
+    }
     return readReplicaResourceCollectionHeld(await this.query(replicaResourceGcHeldSql));
   }
   async backlog(): Promise<ReplicaBacklog> {

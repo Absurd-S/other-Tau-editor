@@ -5,6 +5,7 @@ import {
   type ReplicaResourceLifecycle,
 } from "./resource-gc-lifecycle";
 import type { ReplicaObjectProvider } from "./transport";
+import type { ReplicaLocalResourceGcPlan } from "./resource-gc-fence";
 
 interface Part {
   readonly sha256: string;
@@ -20,10 +21,13 @@ export class ReplicaResourceObjects {
   constructor(
     private readonly scope: { readonly source: string; readonly epoch: string },
     private readonly provider: ReplicaObjectProvider,
-    private readonly held: () => boolean | Promise<boolean>
+    private readonly held: () => boolean | Promise<boolean>,
+    private readonly local: () =>
+      | Iterable<ReplicaLocalResourceGcPlan>
+      | AsyncIterable<ReplicaLocalResourceGcPlan> = () => []
   ) {}
   async refresh(check: () => void): Promise<boolean> {
-    const next = await loadReplicaResourceLifecycle(this.provider, this.scope, check);
+    const next = await loadReplicaResourceLifecycle(this.provider, this.scope, check, this.local());
     const known = new Set(next.marks.map(item => item.id));
     if (this.lifecycle?.marks.some(item => !known.has(item.id)))
       throw new Error("REPLICA_RESOURCE_GC_INVALID: 已知退役标记缺失，保留原件等待恢复");

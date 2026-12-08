@@ -289,11 +289,22 @@ export async function publishReplicaResourceGcMark(
 export async function loadReplicaResourceLifecycle(
   provider: ReplicaObjectProvider,
   scope: LibraryScope,
-  check: () => void
+  check: () => void,
+  local:
+    | Iterable<{ readonly id: string; readonly bytes: Uint8Array }>
+    | AsyncIterable<{ readonly id: string; readonly bytes: Uint8Array }> = []
 ): Promise<ReplicaResourceLifecycle> {
   const builder = new ResourceLifecycleBuilder(scope),
     prefix = markRoot(scope),
-    cursors = new Set<string>();
+    cursors = new Set<string>(),
+    known = new Map<string, Uint8Array>(),
+    seen = new Set<string>();
+  for await (const item of local) {
+    check();
+    decodeReplicaResourceGcMark(item.bytes, { ...scope, id: item.id });
+    if (known.has(item.id)) return invalid();
+    known.set(item.id, item.bytes);
+  }
   let after: string | undefined;
   do {
     check();
@@ -311,13 +322,24 @@ export async function loadReplicaResourceLifecycle(
     for (const name of page.names) {
       const parts = /^([a-f0-9]{64})\.json$/.exec(name.slice(prefix.length));
       if (!parts?.[1]) return invalid();
-      const bytes = await provider.get(name);
+      let bytes = await provider.get(name);
       check();
+      const retained = known.get(parts[1]);
+      if (!bytes && retained) {
+        await publishReplicaResourceGcMark(provider, scope, retained, check);
+        bytes = retained;
+      }
       if (!bytes) return invalid();
       builder.add(parts[1], bytes);
+      seen.add(parts[1]);
     }
     after = page.next || undefined;
     if (after) cursors.add(after);
   } while (after);
+  for (const [id, bytes] of known)
+    if (!seen.has(id)) {
+      await publishReplicaResourceGcMark(provider, scope, bytes, check);
+      builder.add(id, bytes);
+    }
   return builder.finish();
 }

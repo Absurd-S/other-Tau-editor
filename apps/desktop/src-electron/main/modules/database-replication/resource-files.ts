@@ -23,7 +23,10 @@ import type { ReplicaObjectProvider } from "@tau/database-replication/transport"
 import { libraryObjectRoot } from "@tau/database-replication/transport";
 import type { ReplicaStore } from "@tau/database-replication/store";
 import { trimReplicaResourceCache } from "@tau/database-replication/resource-cache";
-import { replicaResourceCollectionHeld } from "@tau/database-replication/resource-gc-fence";
+import {
+  replicaResourceCollectionHeld,
+  replicaLocalResourceGcPlans,
+} from "@tau/database-replication/resource-gc-fence";
 import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
 
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -68,10 +71,14 @@ export class ReplicaResourceFiles {
   ) {
     if (!isAbsolute(directory)) throw new Error("资源缓存目录必须是绝对路径");
     if (store.configuration) {
+      const configuration = store.configuration;
       this.root = `${libraryObjectRoot(store.configuration.source, store.configuration.epoch)}resources/`;
       if (provider)
-        this.objects = new ReplicaResourceObjects(store.configuration, provider, () =>
-          replicaResourceCollectionHeld(this.db)
+        this.objects = new ReplicaResourceObjects(
+          configuration,
+          provider,
+          () => replicaResourceCollectionHeld(this.db),
+          () => replicaLocalResourceGcPlans(this.db, configuration)
         );
     }
     let uses = cacheUses.get(this.db);

@@ -109,6 +109,7 @@ mod replica_diagnostics;
 pub(crate) mod replica_exchange;
 #[allow(dead_code)]
 mod replica_native;
+pub(crate) mod replica_resource_gc;
 pub(crate) mod replica_snapshot;
 mod schema;
 mod search;

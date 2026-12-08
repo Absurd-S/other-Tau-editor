@@ -904,7 +904,12 @@ mod tests {
             .unwrap();
             assert!(required(&db).unwrap());
             // 同结构版本新增本机控制表也须经原队列保全与原子升级，不能绕开SQL指纹。
-            db.execute_batch("DROP TABLE replica_resource_gc_fences;DROP TABLE replica_reference_targets;UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)")
+            db.execute(
+                "INSERT INTO replica_resource_gc_fences VALUES(?1,x'FF')",
+                [[7u8; 32].as_slice()],
+            )
+            .unwrap();
+            db.execute_batch("DROP TABLE replica_resource_gc_releases;UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)")
                 .unwrap();
             let before_refresh = material(&db);
             let mut refresh = request(
@@ -925,12 +930,36 @@ mod tests {
                 ffi::sqlite3_set_authorizer(db.handle(), None, std::ptr::null_mut());
             }
             assert_eq!(material(&db), before_refresh);
-            assert!(!db.table_exists(None, "replica_resource_gc_fences").unwrap());
-            assert!(!db.table_exists(None, "replica_reference_targets").unwrap());
+            assert!(!db
+                .table_exists(None, "replica_resource_gc_releases")
+                .unwrap());
+            assert_eq!(
+                db.query_row(
+                    "SELECT hex(plan) FROM replica_resource_gc_fences",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+                "FF"
+            );
             refresh.expected = replica_commit::token(&db).unwrap();
             install(&db, &refresh).unwrap();
             assert!(db.table_exists(None, "replica_resource_gc_fences").unwrap());
             assert!(db.table_exists(None, "replica_reference_targets").unwrap());
+            assert!(db
+                .table_exists(None, "replica_resource_gc_releases")
+                .unwrap());
+            assert_eq!(
+                db.query_row(
+                    include_str!(
+                        "../../../../../packages/db-schema/schema/replica-resource-gc-held.sql"
+                    ),
+                    [],
+                    |row| row.get::<_, bool>(0)
+                )
+                .unwrap(),
+                true
+            );
             assert!(!required(&db).unwrap());
             capture::verify_configuration(&db, &input.next).unwrap();
             assert_eq!(db.query_row("SELECT hex(checkpoint)||':'||next_sequence||':'||hex(payload) FROM replica_state CROSS JOIN replica_events",[],|row|row.get::<_,String>(0)).unwrap(),"CAFE:1:00FFCAFEBABE");

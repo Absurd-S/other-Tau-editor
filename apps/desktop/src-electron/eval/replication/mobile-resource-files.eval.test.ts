@@ -224,7 +224,7 @@ for (const backend of ["desktop", "mobile"] as const)
         files = client();
         expect(await files.sync()).toMatchObject({ pending: 1, failed: [] });
         expect(writes.length).toBe(writesBefore);
-        db.prepare("DELETE FROM replica_resource_gc_fences WHERE plan_hash=?").run(
+        db.prepare("INSERT INTO replica_resource_gc_releases VALUES(?,'released')").run(
           Buffer.from(saved.id, "hex")
         );
         expect(await files.sync()).toMatchObject({ pending: 0, failed: [] });
@@ -273,9 +273,21 @@ for (const backend of ["desktop", "mobile"] as const)
         const image = db.serialize(),
           markName = `${libraryObjectRoot("library", "epoch")}resources/gc/marks/${saved.id}.json`;
         await provider.deleteObjects([markName]);
-        await expect(trim.trimCache()).rejects.toThrow("REPLICA_RESOURCE_GC_INVALID");
+        const repairWrites = writes.length;
+        expect(await client(0).trimCache()).toMatchObject({ reclaimedBytes: 0 });
+        expect(writes.slice(repairWrites)).toEqual([markName]);
+        expect(await provider.get(markName)).toEqual(Uint8Array.from(mark));
         expect(db.serialize()).toEqual(image);
-        await provider.putImmutable(markName, mark);
+        expect(current.resourceCollectionHeld()).toBe(false);
+        db.prepare("UPDATE replica_resource_gc_fences SET plan=x'FF' WHERE plan_hash=?").run(
+          Buffer.from(saved.id, "hex")
+        );
+        expect(() => current.resourceCollectionHeld()).toThrow("REPLICA_RESOURCE_GC_INVALID");
+        db.prepare("UPDATE replica_resource_gc_fences SET plan=? WHERE plan_hash=?").run(
+          mark,
+          Buffer.from(saved.id, "hex")
+        );
+        expect(current.resourceCollectionHeld()).toBe(false);
         expect(db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(id)).toBe(
           originalManifest
         );

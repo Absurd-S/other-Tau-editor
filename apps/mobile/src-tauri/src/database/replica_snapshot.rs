@@ -195,10 +195,10 @@ pub struct ReleaseRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CheckRequest {
-    scope: CaptureScope,
+    pub(crate) scope: CaptureScope,
     id: String,
     stamp: String,
-    main_stamp: String,
+    pub(crate) main_stamp: String,
 }
 
 fn validate_generation(db: &Connection, scope: &CaptureScope) -> Result<(), String> {
@@ -960,6 +960,206 @@ mod tests {
         );
         fs::remove_dir_all(directory).unwrap();
     }
+    #[test]
+    fn resource_participation_rechecks_cache_pins_and_commit_then_preserves_retired_material_on_cold_open(
+    ) {
+        use super::super::replica_resource_gc as gc;
+        let _registry = REGISTRY_TEST.lock().unwrap();
+        let (db, scope) = scope_fixture();
+        db.execute(
+            "UPDATE replica_state SET checkpoint=?1",
+            [br#"{"id":"anchor"}"#.as_slice()],
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;CREATE TEMP TABLE gc_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE gc_child(id INTEGER REFERENCES gc_parent(id) DEFERRABLE INITIALLY DEFERRED)").unwrap();
+        db.execute(
+            "INSERT INTO replica_schema_versions VALUES(?1,2,52,x'CAFE')",
+            [&scope.configuration.profile_hash],
+        )
+        .unwrap();
+        db.execute_batch("INSERT INTO replica_events VALUES('old-packet','offline',1,1,x'00FF80',0);INSERT INTO replica_outbox VALUES('old-packet')").unwrap();
+        let base = std::env::var_os("TAU_RESOURCE_CONTROL_OUTPUT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let directory = base.join(format!("native-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let cache_path = directory.join("cache.db");
+        let cache = Connection::open(&cache_path).unwrap();
+        cache.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE original(id INTEGER PRIMARY KEY,bytes BLOB);INSERT INTO original VALUES(1,x'00FF80')").unwrap();
+        drop(cache);
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let library = sha(br#"["source","epoch"]"#);
+        let plan = serde_json::to_vec(&json!({"format":"tau-replica-resource-gc","version":1,"kind":"mark","nonce":"native-retention-plan","scope":{"source":"source","epoch":"epoch","profile":scope.configuration.profile_hash,"checkpoint":"anchor","protocolEpoch":2,"schemaRevision":52},"horizon":{},"participants":[{"actor":"native","roots":"1".repeat(64)}],"objects":[{"name":format!("tau-replica-v1/{library}/resources/chunks/{}.bin",sha(b"original")),"sha256":sha(b"original"),"declaredBytes":8}]})).unwrap();
+        let request = |action: &str| -> gc::ResourceGcRequest {
+            release(&ReleaseRequest {
+                scope: scope.clone(),
+                id: None,
+            })
+            .unwrap();
+            let opened = seal(
+                open_material(
+                    &db,
+                    &OpenRequest {
+                        scope: scope.clone(),
+                        purpose: SnapshotPurpose::Retention,
+                    },
+                    &directory.join("snapshots"),
+                    Some(Connection::open(&cache_path).unwrap()),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            serde_json::from_value(json!({"witness":{"scope":{"database":scope.database,"configuration":scope.configuration},"id":opened["id"],"stamp":opened["stamp"],"mainStamp":opened["mainStamp"]},"action":action,"plan":STANDARD.encode(&plan),"roots":"1".repeat(64),"pins":sha(b"[]")})).unwrap()
+        };
+        let apply = |input: &gc::ResourceGcRequest, pins: &HashSet<String>| {
+            let prepared = gc::PreparedPlan::parse(input)?;
+            gc::install(&db, input, &prepared, pins)
+        };
+        let empty = HashSet::new();
+        let input = request("hold");
+        let mut pinned = HashSet::new();
+        pinned.insert(sha(b"original"));
+        assert_eq!(apply(&input, &pinned).unwrap()["applied"], false);
+        let external = Connection::open(&cache_path).unwrap();
+        external
+            .execute("INSERT INTO original VALUES(2,x'80FF00')", [])
+            .unwrap();
+        assert_eq!(apply(&input, &empty).unwrap()["applied"], false);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM replica_resource_gc_fences",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        let mut foreign = request("hold");
+        foreign.witness.scope.configuration.generation = "foreign".into();
+        assert!(apply(&foreign, &empty).is_err());
+        let mut roots = request("hold");
+        roots.roots = "0".repeat(64);
+        assert!(apply(&roots, &empty).is_err());
+        let input = request("hold");
+        db.execute_batch("CREATE TEMP TRIGGER gc_hold_failed AFTER INSERT ON replica_resource_gc_fences BEGIN INSERT INTO gc_child VALUES(404);END").unwrap();
+        assert!(apply(&input, &empty).is_err());
+        db.execute_batch("DROP TRIGGER gc_hold_failed").unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM replica_resource_gc_fences",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        let observed = apply(&request("remember"), &empty).unwrap();
+        assert_eq!(observed["held"], false);
+        assert_eq!(observed["phase"], "observed");
+        let input = request("hold");
+        let acquired = apply(&input, &empty).unwrap();
+        assert_eq!(acquired["held"], true);
+        assert_eq!(acquired["phase"], "held");
+        assert_eq!(apply(&input, &empty).unwrap()["applied"], false);
+        assert_eq!(apply(&request("remember"), &empty).unwrap()["held"], true);
+        let input = request("release");
+        db.execute_batch("CREATE TEMP TRIGGER gc_release_failed AFTER INSERT ON replica_resource_gc_releases BEGIN INSERT INTO gc_child VALUES(404);END").unwrap();
+        assert!(apply(&input, &empty).is_err());
+        db.execute_batch("DROP TRIGGER gc_release_failed").unwrap();
+        assert_eq!(
+            db.query_row(
+                include_str!(
+                    "../../../../../packages/db-schema/schema/replica-resource-gc-held.sql"
+                ),
+                [],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap(),
+            true
+        );
+        let released = apply(&request("release"), &empty).unwrap();
+        assert_eq!(released["held"], false);
+        assert_eq!(released["phase"], "released");
+        assert_eq!(apply(&request("hold"), &empty).unwrap()["held"], false);
+        assert_eq!(
+            db.query_row("SELECT plan FROM replica_resource_gc_fences", [], |row| row
+                .get::<_, Vec<u8>>(0))
+                .unwrap(),
+            plan
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT phase FROM replica_resource_gc_releases",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "released"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT hex(payload) FROM replica_events WHERE id='old-packet'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "00FF80"
+        );
+        assert_eq!(
+            db.query_row("SELECT event_id FROM replica_outbox", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            "old-packet"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+            0
+        );
+        release(&ReleaseRequest {
+            scope: scope.clone(),
+            id: None,
+        })
+        .unwrap();
+        db.execute(
+            "VACUUM INTO ?1",
+            [directory.join("cold.db").to_str().unwrap()],
+        )
+        .unwrap();
+        let cold = Connection::open(directory.join("cold.db")).unwrap();
+        assert_eq!(
+            cold.query_row(
+                include_str!(
+                    "../../../../../packages/db-schema/schema/replica-resource-gc-held.sql"
+                ),
+                [],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap(),
+            false
+        );
+        assert_eq!(
+            cold.query_row("SELECT plan FROM replica_resource_gc_fences", [], |row| row
+                .get::<_, Vec<u8>>(0))
+                .unwrap(),
+            plan
+        );
+        assert_eq!(
+            cold.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert!(!cold
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        fs::write(directory.join("plan.json"), &plan).unwrap();
+        println!("[resource-control-native] {}", directory.display());
+    }
+
     #[test]
     fn missing_read_transaction_and_unwritable_destination_never_change_source() {
         let source = Connection::open_in_memory().unwrap();

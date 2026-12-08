@@ -187,3 +187,9 @@ CREATE TABLE IF NOT EXISTS replica_resource_gc_fences (
   plan_hash BLOB PRIMARY KEY NOT NULL CHECK(length(plan_hash)=32),
   plan BLOB NOT NULL CHECK(length(plan) BETWEEN 1 AND 1048576)
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS replica_resource_gc_releases (
+  plan_hash BLOB PRIMARY KEY NOT NULL CHECK(length(plan_hash)=32)
+    REFERENCES replica_resource_gc_fences(plan_hash) ON DELETE RESTRICT,
+  phase TEXT NOT NULL CHECK(phase IN('observed','released'))
+) WITHOUT ROWID;

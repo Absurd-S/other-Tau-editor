@@ -80,7 +80,12 @@ import {
 } from "./rollup-transfer";
 import { bytesHash } from "./objects";
 import { readReplicaRetentionRoots, type ReplicaRootContributor } from "./retention-roots";
-import { replicaResourceCollectionHeld } from "./resource-gc-fence";
+import {
+  replicaResourceCollectionHeld,
+  replicaResourceGcHeldSql,
+  readReplicaResourceCollectionHeld,
+  replicaLocalResourceGcPlans,
+} from "./resource-gc-fence";
 import {
   replicaActorRetirement,
   replaceReplicaActor,
@@ -872,6 +877,16 @@ export class ReplicaStore {
     if (owned) this.#verifiedFactsStamp = this.driver.stamp();
   }
   resourceCollectionHeld(): boolean {
+    const rows = this.driver.db.prepare(replicaResourceGcHeldSql).all() as Record<
+      string,
+      unknown
+    >[];
+    if (readReplicaResourceCollectionHeld(rows)) return true;
+    if (rows[0]?.plans === 0n || rows[0]?.plans === 0) return false;
+    const retained = replicaLocalResourceGcPlans(this.driver.db, this.configuration);
+    while (!retained.next().done) {
+      /* 分页读取会核验每份释放后的原字节。 */
+    }
     return replicaResourceCollectionHeld(this.driver.db);
   }
   logicalRows(): LogicalRow[] {
