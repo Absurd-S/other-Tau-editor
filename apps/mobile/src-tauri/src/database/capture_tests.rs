@@ -1035,6 +1035,9 @@ fn native_capture_ports() {
                 if matches!(request.action, ResourceAction::CacheInventory) {
                     return crate::replica_resource_cache::inventory(&db, &root, &pinned);
                 }
+                if matches!(request.action, ResourceAction::RetentionPins) {
+                    return crate::replica_resource_cache::retention_pins(&db, &pinned);
+                }
                 let manifest = library_resources::read_manifest(&db, &request.reference)?
                     .ok_or("RESOURCE_PENDING: fixture manifest absent")?;
                 let check = || Ok(());
@@ -1102,6 +1105,7 @@ fn native_capture_ports() {
                     ResourceAction::Prepare
                     | ResourceAction::Archive
                     | ResourceAction::ArchiveLegacy
+                    | ResourceAction::RetentionPins
                     | ResourceAction::CacheInventory => {
                         Err("fixture imports use managed resource preparation".into())
                     }

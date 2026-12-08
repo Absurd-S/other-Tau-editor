@@ -19,6 +19,7 @@ export interface ReplicaLocalRoots {
 }
 export interface ReplicaRootContributor {
   read(database: Database.Database): ReplicaLocalRoots;
+  contains?(database: Database.Database, root: RowReference): boolean;
 }
 export type ReplicaRootBlocker =
   | "pending-input"
@@ -79,7 +80,7 @@ export function readReplicaRetentionRoots(input: {
     const key = referenceKey(ref);
     if (roots.has(key)) return;
     const row = store.logicalRow(ref);
-    if (!row || row.deleted) blockers.add("missing-target");
+    if ((!row || row.deleted) && !input.local?.contains?.(db, ref)) blockers.add("missing-target");
     roots.set(key, ref);
   };
   try {

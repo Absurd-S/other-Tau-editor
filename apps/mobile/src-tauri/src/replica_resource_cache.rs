@@ -22,6 +22,12 @@ pub(crate) fn touch(db: &Connection, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn retention_pins(db: &Connection, pinned: &HashSet<String>) -> Result<Value, String> {
+    let mut ids: Vec<_> = pinned.iter().cloned().collect();
+    ids.sort();
+    Ok(json!({"stamp":crate::database::replica_commit::token(db)?,"ids":ids,"complete":true}))
+}
+
 pub(crate) fn inventory(
     db: &Connection,
     root: &Path,

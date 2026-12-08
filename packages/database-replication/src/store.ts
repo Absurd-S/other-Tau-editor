@@ -79,6 +79,7 @@ import {
   type ReplicaRollupPart,
 } from "./rollup-transfer";
 import { bytesHash } from "./objects";
+import { readReplicaRetentionRoots, type ReplicaRootContributor } from "./retention-roots";
 import {
   replicaActorRetirement,
   replaceReplicaActor,
@@ -176,6 +177,7 @@ export interface PreparedReplicaPlan {
   readonly prepared: true;
 }
 export interface ReplicaStoreOptions {
+  readonly localRoots?: ReplicaRootContributor;
   readonly deviceName?: string;
   readonly protocolEpoch?: number;
   readonly compatibleReadEpochs?: readonly number[];
@@ -295,6 +297,8 @@ export class ReplicaStore {
     };
   }
   private readonly rowStorage: ReplicaRows;
+  readonly #rootPolicies: Readonly<Record<string, TablePolicy>>;
+  readonly #localRoots: ReplicaRootContributor | undefined;
   readonly previousProfiles: readonly ReplicationProfile[];
   readonly #schemaHistory: ReplicaStoreOptions["schemaHistory"];
   readonly #history: ReplicaProfileHistory;
@@ -312,6 +316,8 @@ export class ReplicaStore {
     historicalCodecs: ReplicaCodecs
   ) {
     this.#configuration = structuredClone(configuration);
+    this.#rootPolicies = structuredClone(policies);
+    this.#localRoots = options.localRoots;
     this.diagnostics = options.diagnostics ?? new ReplicaDiagnostics(configuration);
     this.#diagnosticRole = options.diagnosticRole ?? "source";
     bindReplicaDiagnostics(driver.db, this.diagnostics, this.#diagnosticRole);
@@ -849,6 +855,14 @@ export class ReplicaStore {
   }
   logicalRow(ref: LogicalRow["ref"]): LogicalRow | undefined {
     return this.rowStorage.current(ref);
+  }
+  retentionRoots(target: string) {
+    return readReplicaRetentionRoots({
+      store: this,
+      target,
+      policies: this.#rootPolicies,
+      local: this.#localRoots,
+    });
   }
   logicalRows(): LogicalRow[] {
     return this.rowStorage.all("current");

@@ -85,14 +85,21 @@ export class MobileReplicaResources {
       throw new Error("REPLICA_RESOURCES_INVALID: 资源捕获范围不完整");
   }
   private async request<T>(
-    action: "resolve" | "readChunk" | "installChunk" | "cacheInventory" | "evictCache",
+    action:
+      | "resolve"
+      | "readChunk"
+      | "installChunk"
+      | "cacheInventory"
+      | "evictCache"
+      | "retentionPins",
     id = "",
     part?: number,
     bytes?: Uint8Array,
     foreground = false
   ): Promise<T> {
     this.check();
-    if (action !== "cacheInventory") resourceReferenceId(`tau-resource:${id}`);
+    if (action !== "cacheInventory" && action !== "retentionPins")
+      resourceReferenceId(`tau-resource:${id}`);
     const result = await trackLibraryRequest(
       this.transport<T>("library_resource", {
         payload: {
@@ -225,6 +232,9 @@ export class MobileReplicaResources {
       this.quotaBytes,
       this.check
     );
+  }
+  retentionPins(): Promise<{ complete: boolean; stamp: string; ids: readonly string[] }> {
+    return this.request("retentionPins");
   }
   async sync(limit = 4): Promise<ResourceProgress> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32)

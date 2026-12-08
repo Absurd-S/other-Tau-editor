@@ -73,6 +73,12 @@ export class ReplicaResourceFiles {
   private get db(): Database.Database {
     return this.store.driver.db;
   }
+  retentionPins(): { complete: boolean; ids: readonly string[] } {
+    return {
+      complete: this.cacheUse.active === 0 && !this.cacheUse.eviction,
+      ids: [...this.cacheUse.pinned].sort(),
+    };
+  }
   private checked(check: Check) {
     check();
     if (!this.db.open) throw new Error("资源所属资料库已关闭");

@@ -1,0 +1,240 @@
+import { expect, it } from "vitest";
+import * as Y from "yjs";
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { createInitialNodeDocument } from "@tau/collaboration";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import {
+  canonicalJson,
+  resourceValueReference,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import schema from "@tau/db-schema/schema/main.sql?raw";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { bytesHash } from "@tau/database-replication/transport";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { mainReplicaRootContributor } from "@tau/database-replication/main/retention-roots";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import Database from "better-sqlite3";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const definitions = (() => {
+  const db = new Database(":memory:");
+  db.exec(schema);
+  try {
+    return [
+      "resource_blobs",
+      "resource_local_files",
+      "contents",
+      "content_documents",
+      "content_document_states",
+      "content_document_intents",
+      "document_history_entries",
+      "content_history_versions",
+      "local_recovery_records",
+      "local_recovery_record_parts",
+    ]
+      .map(name => {
+        const sql = db
+          .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?")
+          .pluck()
+          .get(name);
+        if (typeof sql !== "string") throw new Error("存储夹具缺少正式定义");
+        return sql;
+      })
+      .join(";\n");
+  } finally {
+    db.close();
+  }
+})();
+
+function material(byte: number) {
+  const value = {
+    format: STORAGE_PROTOCOL.format,
+    version: STORAGE_PROTOCOL.version,
+    name: "resource",
+    size: 1,
+    chunks: [{ size: 1, sha256: bytesHash(Uint8Array.of(byte)) }],
+    rootHash: "",
+  };
+  value.rootHash = bytesHash(rootPayload(value));
+  return value;
+}
+async function fixture(platform: "node" | "wasm") {
+  const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+  const driver = runtime ? runtime.open() : new ReplicaDriver();
+  driver.db.exec(definitions);
+  const blobs = {
+    cached: material(1),
+    body: material(2),
+    pinned: material(3),
+    hot: material(4),
+    private: material(5),
+  };
+  for (const name of ["cached", "body", "pinned", "hot"] as const)
+    driver.db
+      .prepare("INSERT INTO resource_blobs VALUES(?,?)")
+      .run(blobs[name].rootHash, canonicalJson(blobs[name]));
+  driver.db
+    .prepare("INSERT INTO resource_local_files VALUES(?,?)")
+    .run(blobs.cached.rootHash, "private-materialized-cache");
+  driver.db.exec(
+    "INSERT INTO contents(id,create_time,update_time)VALUES(1,1,1);INSERT INTO content_documents(content_id,document_id,format_version,contract_ids,revision)VALUES(1,'private-document',4,'[]','private-revision')"
+  );
+  const paragraph = await prepareContentContract("roots.paragraph", {
+    type: "paragraph",
+    dataVersion: 1,
+    kind: "block",
+    isVoid: false,
+  });
+  const doc = await createInitialNodeDocument(
+    { sourceId: "private-materials", documentId: "private-document", revision: "private-revision" },
+    {
+      title: "",
+      bannerBg: `tau-resource:${blobs.body.rootHash}`,
+      bannerPosition: "center",
+      content: [
+        {
+          type: "paragraph",
+          collabId: "p",
+          tauContract: paragraph.id,
+          children: [{ text: "私有正文" }],
+        },
+      ],
+    },
+    { [paragraph.id]: paragraph.contract },
+    { allowLocalResources: true }
+  );
+  const state = Y.encodeStateAsUpdate(doc);
+  doc.destroy();
+  driver.db
+    .prepare("INSERT INTO content_document_states VALUES(1,'private-revision',?,?)")
+    .run(bytesHash(state), state);
+  const declared = auditMainReplicationCatalog(readReplicationCatalog(driver.db)).policies;
+  const policies: Record<string, TablePolicy> = Object.fromEntries(
+    Object.entries(declared).map(([table, policy]) => [table, { ...policy, scope: "local" }])
+  );
+  policies.resource_blobs = declared.resource_blobs!;
+  let hotComplete = false,
+    resourcesComplete = true;
+  const contributor = mainReplicaRootContributor(["content"], {
+    resources: () => ({ complete: resourcesComplete, ids: [blobs.pinned.rootHash] }),
+    content: {
+      read: () => ({
+        complete: hotComplete,
+        roots: [resourceValueReference(`tau-resource:${blobs.hot.rootHash}`).target],
+      }),
+    },
+  });
+  const configuration = { source: "private-materials", epoch: "epoch", actor: platform };
+  const store = await ReplicaStore.open(
+    driver,
+    configuration,
+    policies,
+    undefined,
+    undefined,
+    standardReplicaCodecs,
+    { protocolEpoch: 2, compatibleReadEpochs: [1], localRoots: contributor }
+  );
+  return {
+    driver,
+    store,
+    blobs,
+    setHot: (value: boolean) => {
+      hotComplete = value;
+    },
+    setResources: (value: boolean) => {
+      resourcesComplete = value;
+    },
+    read: () => store.retentionRoots("resource_blobs"),
+  };
+}
+const ids = (roots: ReturnType<ReplicaStore["retentionRoots"]>) =>
+  roots.roots.map(ref => JSON.parse(ref.key)[0][1].values[0].value).sort();
+
+for (const platform of ["node", "wasm"] as const) {
+  it(`${platform}本机缓存、私有正文与热缓存及打开的资源共同持有，未采用的本机原件无需伪造同步行`, async () => {
+    const f = await fixture(platform);
+    try {
+      expect(f.read()).toMatchObject({
+        complete: false,
+        blockers: expect.arrayContaining(["local-roots-unconfirmed"]),
+      });
+      f.setHot(true);
+      expect(f.read().complete).toBe(true);
+      expect(ids(f.read())).toEqual(
+        Object.entries(f.blobs)
+          .filter(([name]) => name !== "private")
+          .map(([, value]) => value.rootHash)
+          .sort()
+      );
+      // 旧私有材料没有复制身份，检查不能为了持有而补造一条同步事实。
+      f.driver.db
+        .prepare("INSERT INTO resource_blobs VALUES(?,?)")
+        .run(f.blobs.private.rootHash, canonicalJson(f.blobs.private));
+      const privateRef = resourceValueReference(`tau-resource:${f.blobs.private.rootHash}`).target;
+      expect(f.store.logicalRow(privateRef)).toBeUndefined();
+      const before = f.driver.db.serialize(),
+        result = f.read();
+      expect(result.complete).toBe(true);
+      expect(ids(result)).toEqual(
+        Object.values(f.blobs)
+          .map(value => value.rootHash)
+          .sort()
+      );
+      expect(f.driver.db.serialize()).toEqual(before);
+      const directory = resolve("../../output/replica-business/main-retention-roots", randomUUID());
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, `${platform}.sqlite`), before);
+      writeFileSync(join(directory, "roots.json"), canonicalJson(result));
+      writeFileSync(
+        join(directory, "witness.json"),
+        canonicalJson({
+          pinned: f.blobs.pinned.rootHash,
+          hot: f.blobs.hot.rootHash,
+          private: f.blobs.private.rootHash,
+        })
+      );
+      console.info("[main-retention-roots]", directory);
+      f.setResources(false);
+      expect(f.read().complete).toBe(false);
+    } finally {
+      f.store.close();
+    }
+  });
+  it(`${platform}私有旧恢复包或损坏的正文原件不能被完整见证掩盖，检查保留原值`, async () => {
+    const f = await fixture(platform);
+    try {
+      f.setHot(true);
+      f.driver.db.exec(
+        "INSERT INTO local_recovery_records VALUES('original','source','private','retained','private-table',1,1);INSERT INTO local_recovery_record_parts VALUES('original',0,x'FF')"
+      );
+      const before = f.driver.db.serialize();
+      expect(f.read()).toMatchObject({
+        complete: false,
+        blockers: expect.arrayContaining(["opaque-material"]),
+      });
+      expect(f.driver.db.serialize()).toEqual(before);
+      f.driver.db.exec("UPDATE content_document_states SET state_hash='mismatch'");
+      const mismatched = f.driver.db.serialize();
+      expect(f.read()).toMatchObject({
+        complete: false,
+        blockers: expect.arrayContaining(["inspection-failed"]),
+      });
+      expect(f.driver.db.serialize()).toEqual(mismatched);
+      f.driver.db.exec("UPDATE content_document_states SET state=x'FF'");
+      const damaged = f.driver.db.serialize();
+      expect(f.read()).toMatchObject({
+        complete: false,
+        blockers: expect.arrayContaining(["inspection-failed"]),
+      });
+      expect(f.driver.db.serialize()).toEqual(damaged);
+    } finally {
+      f.store.close();
+    }
+  });
+}

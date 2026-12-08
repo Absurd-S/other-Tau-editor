@@ -1391,10 +1391,15 @@ it("容量回收只淘汰远端原字节已确认的冷副本，保留在用与�
     Buffer.from([254, 0, 9, 10]),
   ];
   const references: string[] = [];
+  let importWasUnconfirmed = false;
   for (const [index, bytes] of originals.entries()) {
     const file = join(path, `original-${index}.bin`);
     writeFileSync(file, bytes);
-    references.push(await files.importFile(file));
+    references.push(
+      await files.importFile(file, () => {
+        importWasUnconfirmed ||= !files.retentionPins().complete;
+      })
+    );
   }
   const [hot, cold, unconfirmed] = references;
   const coldBytes = originals[1];
@@ -1403,6 +1408,8 @@ it("容量回收只淘汰远端原字节已确认的冷副本，保留在用与�
   await files.transfer(cold);
   const hotPath = await files.resolve(hot);
   if (!hotPath) throw new Error("在用文件未就绪");
+  expect(importWasUnconfirmed).toBe(true);
+  expect(files.retentionPins()).toEqual({ complete: true, ids: [resourceReferenceId(hot)] });
   const packets = store.driver.db
     .prepare("SELECT id,hex(payload) AS payload FROM replica_events ORDER BY id")
     .all();

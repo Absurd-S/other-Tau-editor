@@ -15,11 +15,13 @@ import { flashcardReplicaProjection } from "./flashcard-projection";
 import { contentObservationTables, createContentPublicationPolicy } from "./content-publication";
 import { chatSessionReplicaProjection } from "./chat-session-projection";
 import replicaVersion from "@tau/db-schema/schema/replication-version.json";
+import { mainReplicaRootContributor, type MainReplicaRootPorts } from "./retention-roots";
 
 export interface MainReplicaStoragePorts {
   readonly taskDay?: () => string;
   readonly content?: ReplicaProjectorFactory;
   readonly readContentCheckpoint?: Parameters<typeof createContentPublicationPolicy>[0];
+  readonly retention?: MainReplicaRootPorts;
 }
 
 /** 同一存储类型的投影与发布屏障必须配套，提供方只负责字节。 */
@@ -28,7 +30,12 @@ export function mainReplicaStoreOptions(
   ports: MainReplicaStoragePorts
 ): Pick<
   ReplicaStoreOptions,
-  "projector" | "publicationPolicy" | "localScope" | "protocolEpoch" | "compatibleReadEpochs"
+  | "projector"
+  | "publicationPolicy"
+  | "localScope"
+  | "protocolEpoch"
+  | "compatibleReadEpochs"
+  | "localRoots"
 > {
   const types = mainReplicaStorageTypes(policies),
     localScope = mainReplicaLocalScope(policies);
@@ -49,6 +56,7 @@ export function mainReplicaStoreOptions(
     return factory;
   });
   return {
+    localRoots: mainReplicaRootContributor(types, ports.retention ?? {}),
     protocolEpoch: replicaVersion.protocolEpoch,
     compatibleReadEpochs: replicaVersion.compatibleReadEpochs,
     localScope,

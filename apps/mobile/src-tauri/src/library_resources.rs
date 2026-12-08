@@ -24,6 +24,7 @@ pub enum ResourceAction {
     ReadChunk,
     InstallChunk,
     CacheInventory,
+    RetentionPins,
     EvictCache,
 }
 #[derive(Debug, Deserialize)]
@@ -560,6 +561,11 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
             crate::replica_resource_cache::inventory(db, &root, &pinned)
         });
     }
+    if matches!(request.action, ResourceAction::RetentionPins) {
+        return with_active(app, &request.scope, &source, token, |db| {
+            crate::replica_resource_cache::retention_pins(db, &pinned)
+        });
+    }
     let manifest = with_active(app, &request.scope, &source, token, |db| {
         read_manifest(db, &request.reference)
     })?;
@@ -635,6 +641,7 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
         ResourceAction::Prepare
         | ResourceAction::Archive
         | ResourceAction::ArchiveLegacy
+        | ResourceAction::RetentionPins
         | ResourceAction::CacheInventory => {
             unreachable!()
         }

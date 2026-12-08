@@ -75,16 +75,6 @@ async function fixture(platform: "node" | "wasm") {
     },
     old_packet_parts: { scope: "local" },
   };
-  const store = await ReplicaStore.open(
-    driver,
-    { source: "root-contract", epoch: "epoch", actor: platform },
-    policies,
-    undefined,
-    undefined,
-    standardReplicaCodecs,
-    { protocolEpoch: 2, compatibleReadEpochs: [1] }
-  );
-  store.write(db => db.exec("DELETE FROM current_owners WHERE id=2"));
   const local = {
     read: () => ({
       complete: true,
@@ -96,11 +86,21 @@ async function fixture(platform: "node" | "wasm") {
       ).map(ref),
     }),
   };
+  const store = await ReplicaStore.open(
+    driver,
+    { source: "root-contract", epoch: "epoch", actor: platform },
+    policies,
+    undefined,
+    undefined,
+    standardReplicaCodecs,
+    { protocolEpoch: 2, compatibleReadEpochs: [1], localRoots: local }
+  );
+  store.write(db => db.exec("DELETE FROM current_owners WHERE id=2"));
   return {
     store,
     driver,
     policies,
-    read: () => readReplicaRetentionRoots({ store, target, policies, local }),
+    read: () => store.retentionRoots(target),
     local,
   };
 }

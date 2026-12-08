@@ -44,6 +44,11 @@ fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refe
     )
     .unwrap();
     let pinned = HashSet::from([manifest.root_hash.clone()]);
+    let before = crate::database::replica_commit::token(&db).unwrap();
+    let roots = cache::retention_pins(&db, &pinned).unwrap();
+    assert_eq!(roots["ids"], json!([manifest.root_hash]));
+    assert_eq!(roots["stamp"], before);
+    assert_eq!(crate::database::replica_commit::token(&db).unwrap(), before);
     assert_eq!(
         cache::inventory(&db, &root, &pinned).unwrap()["candidates"],
         json!([])
