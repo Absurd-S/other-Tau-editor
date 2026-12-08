@@ -14,6 +14,7 @@ import { calendarRecordProjection } from "./calendar-record-projection";
 import { flashcardReplicaProjection } from "./flashcard-projection";
 import { contentObservationTables, createContentPublicationPolicy } from "./content-publication";
 import { chatSessionReplicaProjection } from "./chat-session-projection";
+import replicaVersion from "@tau/db-schema/schema/replication-version.json";
 
 export interface MainReplicaStoragePorts {
   readonly taskDay?: () => string;
@@ -25,7 +26,7 @@ export interface MainReplicaStoragePorts {
 export function mainReplicaStoreOptions(
   policies: Readonly<Record<string, TablePolicy>>,
   ports: MainReplicaStoragePorts
-): Pick<ReplicaStoreOptions, "projector" | "publicationPolicy" | "localScope"> {
+): Pick<ReplicaStoreOptions, "projector" | "publicationPolicy" | "localScope" | "protocolEpoch"> {
   const types = mainReplicaStorageTypes(policies),
     localScope = mainReplicaLocalScope(policies);
   const handlers: Record<MainReplicaStorage, ReplicaProjectorFactory | undefined> = {
@@ -45,6 +46,7 @@ export function mainReplicaStoreOptions(
     return factory;
   });
   return {
+    protocolEpoch: replicaVersion.protocolEpoch,
     localScope,
     ...(factories.length
       ? {

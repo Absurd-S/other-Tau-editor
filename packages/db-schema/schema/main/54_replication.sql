@@ -131,3 +131,15 @@ CREATE TABLE IF NOT EXISTS replica_unknown_state (
   PRIMARY KEY(table_name,global_key,birth,field_id,event_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_replica_unknown_state_event ON replica_unknown_state(event_id);
+
+CREATE TABLE IF NOT EXISTS replica_reference_index (
+  owner_key TEXT NOT NULL,
+  target_key TEXT NOT NULL,
+  PRIMARY KEY(owner_key,target_key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_replica_reference_index_target ON replica_reference_index(target_key,owner_key);
+CREATE TABLE IF NOT EXISTS replica_reference_index_state (
+  id TEXT PRIMARY KEY NOT NULL CHECK(id='main'),
+  profile_hash TEXT NOT NULL,
+  forward_schema INTEGER NOT NULL CHECK(forward_schema IN(0,1))
+);

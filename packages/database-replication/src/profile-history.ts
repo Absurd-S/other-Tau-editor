@@ -51,6 +51,9 @@ export class ReplicaProfileHistory {
   accepts(hash: string): boolean {
     return this.profiles.some(profile => profile.hash === hash);
   }
+  get hasFutureSchema(): boolean {
+    return this.future.size > 0;
+  }
   registerFuture(profile: ReplicationProfile): void {
     if (this.accepts(profile.hash)) return;
     if (classifyReplicaSchemaChange(this.current, profile).kind !== "additive")

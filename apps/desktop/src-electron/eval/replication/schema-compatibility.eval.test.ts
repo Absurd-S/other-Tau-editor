@@ -29,7 +29,7 @@ const base =
 it("新增可空列、常量默认值列和独立表不切断既有版本的轨道", async () => {
   const old = await profile(base);
   const next = await profile(
-    base.replace(")", ", extra BLOB, rank INTEGER NOT NULL DEFAULT 7)") +
+    base.replace(")", ", extra BLOB, CamelCase TEXT, rank INTEGER NOT NULL DEFAULT 7)") +
       ";CREATE TABLE details(id TEXT PRIMARY KEY NOT NULL, payload BLOB)"
   );
   expect(classifyReplicaSchemaChange(old, next)).toEqual({ kind: "additive", reasons: [] });

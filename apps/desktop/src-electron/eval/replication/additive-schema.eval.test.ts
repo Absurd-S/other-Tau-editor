@@ -177,6 +177,9 @@ for (const platform of ["node", "wasm"] as const)
       expect(await older.receive(frame)).toBe("known");
       older.reconcile();
       const unknownImage = standaloneImage(right.db.serialize());
+      const originalReferenceState = right.db
+        .prepare("SELECT * FROM replica_reference_index_state")
+        .all();
       older.close({ keepDatabase: true });
       right.db.exec(addition);
       right.db.exec(
@@ -199,6 +202,9 @@ for (const platform of ["node", "wasm"] as const)
           .all()
       ).toEqual(unknownBefore);
       expect(right.db.prepare("SELECT * FROM details").all()).toEqual([]);
+      expect(right.db.prepare("SELECT * FROM replica_reference_index_state").all()).toEqual(
+        originalReferenceState
+      );
       expect(right.db.prepare("SELECT profile_hash FROM replica_state").get()).toEqual({
         profile_hash: previous.hash,
       });
@@ -475,6 +481,102 @@ it("旧端删除未知子表的父行后升级，按相同约束重新收敛并�
     expect(right.db.prepare("SELECT count(*) AS n FROM replica_unknown_state").get()).toEqual({
       n: 0n,
     });
+  } finally {
+    a.close();
+    b.close();
+  }
+});
+
+it("旧版自动资源调度延后仅被未知业务持有的新附件，已知共享持有出现后立即接管且保留基线原件", async () => {
+  const { replicaResourceFactSql } = await import("@tau/db-schema/replication");
+  const left = new ReplicaDriver(),
+    right = new ReplicaDriver();
+  const initial = `CREATE TABLE resource_blobs(id TEXT PRIMARY KEY NOT NULL,manifest TEXT);
+CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,attachment TEXT REFERENCES resource_blobs(id));
+INSERT INTO resource_blobs VALUES('${"a".repeat(64)}','baseline');INSERT INTO entries VALUES(1,NULL)`;
+  left.db.exec(initial);
+  right.db.exec(initial);
+  right.db.exec("DELETE FROM entries;DELETE FROM resource_blobs");
+  const configuration = { source: "unknown-resources", epoch: "epoch", actor: "new" };
+  let a = await ReplicaStore.open(left, configuration, {}, undefined, undefined, {}, options);
+  const previous = a.profile;
+  let b = await ReplicaStore.open(
+    right,
+    { ...configuration, actor: "old" },
+    {},
+    a.checkpoint(),
+    undefined,
+    {},
+    options
+  );
+  const newTable =
+    "CREATE TABLE details(id INTEGER PRIMARY KEY AUTOINCREMENT,attachment TEXT NOT NULL REFERENCES resource_blobs(id))";
+  const eligible = (id: string) =>
+    Boolean(right.db.prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?")}`).get(id));
+  const deliver = async () => {
+    for (const frame of a.frames()) expect(await b.receive(frame)).toBe("known");
+    b.reconcile();
+  };
+  try {
+    a.close({ keepDatabase: true });
+    left.db.exec(newTable);
+    a = await ReplicaStore.open(
+      left,
+      configuration,
+      {},
+      undefined,
+      undefined,
+      {},
+      { ...options, previousProfiles: [previous], initialization: "resume" }
+    );
+    b.acceptSchema({
+      protocolEpoch: 1,
+      schemaRevision: 2,
+      profileHash: a.profile.hash,
+      material: await a.schemaMaterial(),
+    });
+    a.write(db =>
+      db.exec(
+        `INSERT INTO resource_blobs VALUES('${"b".repeat(64)}','future');INSERT INTO details(attachment)VALUES('${"b".repeat(64)}')`
+      )
+    );
+    await deliver();
+    expect(eligible("a".repeat(64))).toBe(true);
+    expect(eligible("b".repeat(64))).toBe(false);
+    a.write(db =>
+      db.exec(`INSERT INTO resource_blobs VALUES('${"c".repeat(64)}','arrived-before-owner')`)
+    );
+    await deliver();
+    expect(eligible("c".repeat(64))).toBe(false);
+    a.write(db => db.exec(`UPDATE entries SET attachment='${"c".repeat(64)}'`));
+    await deliver();
+    expect(eligible("c".repeat(64))).toBe(true);
+    expect(eligible("b".repeat(64))).toBe(false);
+    a.write(db => db.exec(`UPDATE entries SET attachment='${"b".repeat(64)}'`));
+    await deliver();
+    expect(eligible("b".repeat(64))).toBe(true);
+    expect(right.db.prepare("SELECT count(*) AS n FROM replica_unknown_state").get()).toEqual({
+      n: 1n,
+    });
+    b.close({ keepDatabase: true });
+    right.db.exec(newTable);
+    b = await ReplicaStore.open(
+      right,
+      { ...configuration, actor: "old" },
+      {},
+      undefined,
+      undefined,
+      {},
+      { ...options, previousProfiles: [previous], initialization: "resume" }
+    );
+    expect(eligible("b".repeat(64))).toBe(true);
+    expect(right.db.prepare("SELECT count(*) AS n FROM replica_reference_index").get()).toEqual({
+      n: 0n,
+    });
+    expect(right.db.prepare("SELECT count(*) AS n FROM replica_unknown_state").get()).toEqual({
+      n: 0n,
+    });
+    expect(canonicalJson(b.logicalRows())).toBe(canonicalJson(a.logicalRows()));
   } finally {
     a.close();
     b.close();

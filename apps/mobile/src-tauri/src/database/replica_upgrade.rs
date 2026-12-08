@@ -162,6 +162,8 @@ pub(crate) fn materials(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpgradeCommit {
+    #[serde(default)]
+    pub protocol_epoch: Option<u64>,
     pub scope: CaptureScope,
     pub next: capture::CaptureConfiguration,
     pub expected: String,
@@ -173,6 +175,8 @@ pub struct UpgradeCommit {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpgradePlan {
+    #[serde(rename = "protocolEpoch", default)]
+    pub protocol_epoch: Option<u64>,
     pub next: capture::CaptureConfiguration,
     pub profile: Value,
     pub witness: String,
@@ -197,6 +201,7 @@ pub(crate) fn commit_stream(
     changes: &mut replica_native::ChangesetSource<'_>,
 ) -> Result<String, String> {
     let request = UpgradeCommit {
+        protocol_epoch: plan.protocol_epoch,
         scope: scope.clone(),
         expected: expected.into(),
         bytes: String::new(),
@@ -253,13 +258,29 @@ fn commit_changes(
     }
     replica_bootstrap::join_tables(
         &replica_bootstrap::JoinBootstrap {
-            tables,
+            tables: tables.clone(),
             sequences: BTreeMap::new(),
             profile: request.witness.clone(),
         },
         next,
     )?;
     let mut column_names = BTreeMap::new();
+    let epoch: Value = serde_json::from_str(include_str!(
+        "../../../../../packages/db-schema/schema/replication-version.json"
+    ))
+    .map_err(|e| e.to_string())?;
+    let has_unknown: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='replica_unknown_state')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let materializing_unknown = request.protocol_epoch == epoch["protocolEpoch"].as_u64()
+        && request.protocol_epoch.is_some()
+        && has_unknown
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM replica_unknown_state) AND NOT EXISTS(SELECT 1 FROM replica_schema_versions WHERE protocol_epoch<>?1)", [request.protocol_epoch], |row| row.get::<_, bool>(0))
+            .map_err(|e| e.to_string())?;
     let legacy:bool=db.query_row("SELECT materialized=CAST('replica-rows-v1' AS BLOB) FROM replica_state WHERE id='main'",[],|row|row.get(0)).map_err(|e|e.to_string())?;
     let dictionary = if legacy {
         let checkpoint: Vec<u8> = db
@@ -281,6 +302,10 @@ fn commit_changes(
     };
     let mut validate = |row: replica_native::RowChange| {
         let table = row.table();
+        // 未知输入已由旧端按同代次核验；完整重放可按新表约束重新裁决旧操作。
+        if materializing_unknown && tables.iter().any(|name| name == table) {
+            return Ok(());
+        }
         if ![
             "replica_state",
             "replica_rows",
@@ -288,6 +313,9 @@ fn commit_changes(
             "replica_identity",
             "replica_applications",
             "schema_meta",
+            "replica_unknown_state",
+            "replica_reference_index",
+            "replica_reference_index_state",
         ]
         .contains(&table)
         {
@@ -316,7 +344,12 @@ fn commit_changes(
         let allowed = match table {
             "replica_state" => updates_only(&["profile_hash", "revision", "materialized"]),
             "replica_rows" => {
-                if updates_only(&["materialized"]) {
+                if materializing_unknown && row.operation() == "insert" {
+                    columns
+                        .iter()
+                        .position(|name| name == "baseline")
+                        .is_some_and(|index| row.new_is_null(index))
+                } else if updates_only(&["materialized"]) {
                     true
                 } else if legacy && updates_only(&["baseline", "materialized"]) {
                     let baseline = columns
@@ -346,6 +379,8 @@ fn commit_changes(
             }
             "replica_inbox" => updates_only(&["event_id", "status", "detail"]),
             "replica_identity" | "replica_applications" => true,
+            "replica_unknown_state" => materializing_unknown && row.operation() == "delete",
+            "replica_reference_index" | "replica_reference_index_state" => true,
             "schema_meta" => {
                 row.operation() != "delete"
                     && row.text_key(0).is_some_and(|key| {
@@ -626,6 +661,7 @@ mod tests {
         let mut bytes = Vec::new();
         session.changeset_strm(&mut bytes).unwrap();
         UpgradeCommit {
+            protocol_epoch: None,
             scope,
             next,
             expected: replica_commit::token(db).unwrap(),
@@ -633,6 +669,133 @@ mod tests {
             profile: json!({"version":1,"hash":hash,"tables":[{"name":"home_panel_layout"}]}),
             witness,
         }
+    }
+    #[test]
+    fn additive_unknown_materialization_is_atomic_and_never_rewrites_original_packets() {
+        let (db, scope) = fixture(true);
+        let mut input = request(&db, scope);
+        let (plan, _) = fixture(false);
+        let version: Value = serde_json::from_str(include_str!(
+            "../../../../../packages/db-schema/schema/replication-version.json"
+        ))
+        .unwrap();
+        let epoch = version["protocolEpoch"].as_u64().unwrap();
+        for connection in [&db, &plan] {
+            connection
+                .execute(
+                    "INSERT INTO replica_schema_versions VALUES(?1,?2,52,x'CAFE')",
+                    params![input.next.profile_hash, epoch],
+                )
+                .unwrap();
+            connection.execute("INSERT INTO replica_unknown_state VALUES('future','key','birth','*','unconfirmed',?1,x'7B7D')", [&input.next.profile_hash]).unwrap();
+        }
+        let mut session = Session::new(&plan).unwrap();
+        for table in [
+            "replica_state",
+            "replica_rows",
+            "replica_unknown_state",
+            "home_panel_layout",
+        ] {
+            session.attach(Some(table)).unwrap();
+        }
+        plan.execute(
+            "UPDATE replica_state SET profile_hash=?1,revision=revision+1",
+            [&input.next.profile_hash],
+        )
+        .unwrap();
+        plan.execute_batch("UPDATE replica_rows SET materialized=x'FF00';UPDATE home_panel_layout SET hidden=1;DELETE FROM replica_unknown_state").unwrap();
+        let mut bytes = Vec::new();
+        session.changeset_strm(&mut bytes).unwrap();
+        input.bytes = STANDARD.encode(bytes);
+        input.expected = replica_commit::token(&db).unwrap();
+        let original = material(&db);
+        let install = |input: &UpgradeCommit| {
+            let bytes = STANDARD.decode(&input.bytes).unwrap();
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            let mut reader = std::io::Cursor::new(bytes);
+            let size = reader.get_ref().len() as u64;
+            let mut changes =
+                replica_native::ChangesetSource::new(&mut reader, size, &hash).unwrap();
+            commit_stream(
+                &db,
+                &input.scope,
+                &input.expected,
+                &UpgradePlan {
+                    protocol_epoch: input.protocol_epoch,
+                    next: input.next.clone(),
+                    profile: input.profile.clone(),
+                    witness: input.witness.clone(),
+                },
+                &mut changes,
+            )
+        };
+        assert!(install(&input)
+            .unwrap_err()
+            .contains("REPLICA_UPGRADE_INVALID"));
+        input.protocol_epoch = Some(epoch + 1);
+        assert!(install(&input)
+            .unwrap_err()
+            .contains("REPLICA_UPGRADE_INVALID"));
+        assert_eq!(material(&db), original);
+        input.protocol_epoch = Some(epoch);
+        unsafe {
+            ffi::sqlite3_set_authorizer(db.handle(), Some(deny_commit), std::ptr::null_mut());
+        }
+        assert!(install(&input).unwrap_err().contains("not authorized"));
+        unsafe {
+            ffi::sqlite3_set_authorizer(db.handle(), None, std::ptr::null_mut());
+        }
+        assert_eq!(material(&db), original);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM replica_unknown_state", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            1
+        );
+        assert!(!has_new_column(&db));
+        input.expected = replica_commit::token(&db).unwrap();
+        install(&input).unwrap();
+        assert!(has_new_column(&db));
+        assert_eq!(
+            db.query_row("SELECT hidden FROM home_panel_layout", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM replica_unknown_state", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT hex(baseline) FROM replica_rows", [], |row| row
+                .get::<_, String>(
+                0
+            ))
+            .unwrap(),
+            "0001FF"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT hex(payload) FROM replica_events WHERE id='unconfirmed'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "00FFCAFEBABE"
+        );
+        assert_eq!(
+            db.query_row("SELECT event_id FROM replica_outbox", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            "unconfirmed"
+        );
+        capture::verify_configuration(&db, &input.next).unwrap();
     }
     #[test]
     fn queued_capture_is_preserved_before_any_schema_upgrade() {
@@ -687,6 +850,7 @@ mod tests {
                     &input.scope,
                     &input.expected,
                     &UpgradePlan {
+                        protocol_epoch: None,
                         next: input.next.clone(),
                         profile: input.profile.clone(),
                         witness: input.witness.clone(),

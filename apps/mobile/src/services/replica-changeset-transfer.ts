@@ -123,6 +123,7 @@ export type MobileChangesetTarget =
         next: MobileCaptureScope["configuration"];
         profile: import("@tau/db-schema/replication").ReplicationProfile;
         witness: string;
+        protocolEpoch?: number;
       };
     };
 

@@ -28,6 +28,7 @@ import {
 } from "@tau/db-schema/replication";
 import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import REPLICA_VERSION from "@tau/db-schema/schema/replication-version.json";
 import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
 import { createMobileCapturePlanner, type ReplicaInvoke } from "../replica-capture";
 import { mobileReplicaCodecs } from "../replica-codecs";
@@ -82,7 +83,11 @@ export async function upgradeMobileReplica(
       {
         policies: previous.definition.policies,
         codecs: mobileReplicaCodecs,
-        storeOptions: { initialization: "resume", previousProfiles: history.previousProfiles },
+        storeOptions: {
+          initialization: "resume",
+          previousProfiles: history.previousProfiles,
+          protocolEpoch: REPLICA_VERSION.protocolEpoch,
+        },
       },
       () => undefined,
       transport,
@@ -123,7 +128,11 @@ export async function upgradeMobileReplica(
         profile.hash === previous.hash
           ? history.previousProfiles
           : [...history.previousProfiles, previous];
-      driver.startDelta([...REPLICA_METADATA, "schema_meta"]);
+      driver.startDelta([
+        ...profile.tables.map(table => table.name),
+        ...REPLICA_METADATA,
+        "schema_meta",
+      ]);
       rememberMainReplicaProfileStep(driver.db, anchor, profile, SCHEMA_REVISION);
       store = await ReplicaStore.open(
         driver,
@@ -135,6 +144,7 @@ export async function upgradeMobileReplica(
         {
           initialization: "resume",
           previousProfiles,
+          protocolEpoch: REPLICA_VERSION.protocolEpoch,
           ...mainReplicaStoreOptions(policies, { content: mobileContentReplicaProjection }),
         }
       );
@@ -154,7 +164,10 @@ export async function upgradeMobileReplica(
         {
           expected: prepared.stamp,
           changes,
-          target: { kind: "upgrade", plan: { next, profile, witness } },
+          target: {
+            kind: "upgrade",
+            plan: { next, profile, witness, protocolEpoch: REPLICA_VERSION.protocolEpoch },
+          },
         },
         transport
       );

@@ -1988,6 +1988,21 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `profile_hash` | `TEXT NOT NULL REFERENCES replica_schema_versions(profile_hash) ON DELETE RESTRICT` |
 | `payload`      | `BLOB NOT NULL`                                                                     |
 
+### `replica_reference_index`
+
+| 字段         | SQLite 定义     |
+| ------------ | --------------- |
+| `owner_key`  | `TEXT NOT NULL` |
+| `target_key` | `TEXT NOT NULL` |
+
+### `replica_reference_index_state`
+
+| 字段             | SQLite 定义                                      |
+| ---------------- | ------------------------------------------------ |
+| `id`             | `TEXT PRIMARY KEY NOT NULL CHECK(id='main')`     |
+| `profile_hash`   | `TEXT NOT NULL`                                  |
+| `forward_schema` | `INTEGER NOT NULL CHECK(forward_schema IN(0,1))` |
+
 ### `content_document_intents`
 
 | 字段         | SQLite 定义                                                                   |

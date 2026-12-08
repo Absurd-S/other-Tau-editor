@@ -66,6 +66,7 @@ import {
   type ReplicaSchemaAnnouncement,
 } from "./unknown-state";
 import { encodeReplicaProfileMaterial } from "./schema-history";
+import { ReplicaReferenceIndex } from "./reference-index";
 import { ReplicaProjections, type ReplicaProjectorFactory } from "./projections";
 import { CodecRowAdmissions, codecAdmissionChanges } from "./codec-admissions";
 import { ReplicaCascades } from "./cascade-install";
@@ -220,6 +221,7 @@ const defaultLimits: ReplicaDecodeLimits = {
 export class ReplicaStore {
   readonly protocolEpoch: number | undefined;
   readonly #unknownState: ReplicaUnknownState | undefined;
+  readonly #referenceIndex: ReplicaReferenceIndex | undefined;
   readonly diagnostics: ReplicaDiagnostics;
   readonly #diagnosticRole: "source" | "candidate";
   diagnosticSummary() {
@@ -292,6 +294,10 @@ export class ReplicaStore {
       historicalCodecs
     );
     this.protocolEpoch = options.protocolEpoch;
+    this.#referenceIndex =
+      options.protocolEpoch === undefined
+        ? undefined
+        : new ReplicaReferenceIndex(driver.db, profile.hash);
     this.#unknownState =
       options.protocolEpoch === undefined
         ? undefined
@@ -949,6 +955,7 @@ export class ReplicaStore {
               .run(event.id, canonicalJson({ event: event.id, status: "applied" }));
             persistBindings(this.driver.db, captured.bindings, this.profile);
             this.rowStorage.save(rows);
+            this.#referenceIndex?.update(rows);
             const observed = new Map(
               captured.observedRows.map(row => [referenceKey(row.ref), row])
             );
@@ -1333,6 +1340,14 @@ export class ReplicaStore {
     return recovered;
   }
   prepare(): PreparedReplicaPlan {
+    if (this.#referenceIndex && this.state().profile_hash === this.profile.hash) {
+      const owned = this.#verifiedFactsStamp === this.driver.stamp();
+      this.#referenceIndex.ensure(
+        () => this.rowStorage.currentPages(500),
+        this.#history.hasFutureSchema
+      );
+      if (owned) this.#verifiedFactsStamp = this.driver.stamp();
+    }
     const prepare = () => {
       try {
         return this.prepareOnce(true);
@@ -1775,6 +1790,12 @@ export class ReplicaStore {
             .run(this.profile.hash);
           this.#materializedProfile = this.profile.hash;
         }
+        if (upgrading)
+          this.#referenceIndex?.ensure(
+            () => this.rowStorage.currentPages(500),
+            this.#history.hasFutureSchema
+          );
+        this.#referenceIndex?.update(prepared.plan.rows, prepared.scope);
         const factChanges = this.driver.inspect(prepared.changeset);
         projected = this.#projections.apply(factChanges);
         appliedTables = [

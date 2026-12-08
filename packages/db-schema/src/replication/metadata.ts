@@ -19,6 +19,8 @@ export const REPLICA_METADATA = [
   "replica_capture_parts",
   "replica_schema_versions",
   "replica_unknown_state",
+  "replica_reference_index",
+  "replica_reference_index_state",
 ] as const;
 
 export const replicaMetadataPolicies: Readonly<Record<string, TablePolicy>> = Object.fromEntries(

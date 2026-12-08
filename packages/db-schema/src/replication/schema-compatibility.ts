@@ -69,16 +69,19 @@ export function classifyReplicaSchemaChange(
       };
     const before = shape(old),
       after = shape(next);
-    const declarations = after.declarations.filter(item => !added.has(item[0] ?? ""));
+    const sqlName = (value: string) =>
+      value.replace(/[A-Z]/g, character => character.toLowerCase());
+    const addedSql = new Set([...added].map(sqlName));
+    const declarations = after.declarations.filter(item => !addedSql.has(item[0] ?? ""));
     if (!equal(before, { ...after, declarations })) reject("sql-constraints");
     for (const column of next.columns.filter(column => added.has(column.name))) {
-      const declaration = after.declarations.find(item => item[0] === column.name);
+      const declaration = after.declarations.find(item => item[0] === sqlName(column.name));
       if (
         column.primaryKey ||
         (column.defaultValue !== null && !isReplicaConstantDefault(column.defaultValue)) ||
         (column.notNull &&
           (column.defaultValue === null || /^\(*\s*NULL\s*\)*$/i.test(column.defaultValue))) ||
-        !equal(declaration ?? null, [column.name, ...canonicalSql(column.type)])
+        !equal(declaration ?? null, [sqlName(column.name), ...canonicalSql(column.type)])
       )
         reject(`unsafe-addition:${column.name}`);
     }

@@ -114,6 +114,9 @@ impl SqlValue {
     }
 }
 impl RowChange {
+    pub(crate) fn new_is_null(&self, column: usize) -> bool {
+        matches!(self.new_values.get(column), Some(SqlValue::Null))
+    }
     pub(crate) fn text_key(&self, column: usize) -> Option<&str> {
         if self.primary_key.get(column) != Some(&true) {
             return None;

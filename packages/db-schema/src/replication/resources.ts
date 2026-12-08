@@ -44,7 +44,7 @@ export function replicaResourceFactSql(idSql: string): string {
   const value = `json_object('kind','text','value',${idSql})`,
     field = `json_object('kind','values','values',json_array(${value}))`,
     key = `json_array(json_array('id',${field}))`;
-  return `EXISTS(SELECT 1 FROM replica_rows WHERE row_key=json_array('resource_blobs',(''||${key}),'keyed'))`;
+  return `EXISTS(SELECT 1 FROM replica_rows AS resource_fact WHERE row_key=json_array('resource_blobs',(''||${key}),'keyed') AND (baseline IS NOT NULL OR NOT EXISTS(SELECT 1 FROM replica_reference_index_state WHERE forward_schema=1) OR EXISTS(SELECT 1 FROM replica_reference_index WHERE target_key=resource_fact.row_key)))`;
 }
 
 /** 资源身份按分片长度和摘要决定，名称与本机路径不参与共同材料。 */
