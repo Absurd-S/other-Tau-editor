@@ -178,3 +178,8 @@ CREATE TABLE IF NOT EXISTS replica_rollup_frames (
   encoding_hash BLOB NOT NULL CHECK(length(encoding_hash)=32),
   PRIMARY KEY(manifest_hash,encoding_hash)
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS replica_resource_gc_fences (
+  plan_hash BLOB PRIMARY KEY NOT NULL CHECK(length(plan_hash)=32),
+  plan BLOB NOT NULL CHECK(length(plan) BETWEEN 1 AND 1048576)
+) WITHOUT ROWID;

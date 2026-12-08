@@ -42,6 +42,7 @@ import type { ReplicaRollupWitness } from "./rollup-installation";
 import type { ReplicaRollupPart } from "./rollup-transfer";
 import type { ReplicaRootContributor } from "./retention-roots";
 import { bytesHash } from "./objects";
+import { replicaResourceGcHeldSql, readReplicaResourceCollectionHeld } from "./resource-gc-fence";
 
 export interface PlannedReplicaRetention {
   readonly local: ReplicaRootContributor;
@@ -503,6 +504,9 @@ export class PlannedReplicaEndpoint {
         await proof?.close();
       }
     });
+  }
+  async resourceCollectionHeld(): Promise<boolean> {
+    return readReplicaResourceCollectionHeld(await this.query(replicaResourceGcHeldSql));
   }
   async backlog(): Promise<ReplicaBacklog> {
     return readReplicaBacklog((await this.query(replicaBacklogSql))[0]);

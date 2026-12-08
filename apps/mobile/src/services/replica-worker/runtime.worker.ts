@@ -280,6 +280,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.reconcile();
     case "retentionRoots":
       return value.retentionRoots(request.input);
+    case "resourceCollectionHeld":
+      return value.resourceCollectionHeld();
     case "frames":
       return value.frames();
     case "schemaHistory":

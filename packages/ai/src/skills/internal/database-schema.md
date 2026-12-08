@@ -2048,6 +2048,15 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 主键：`(manifest_hash,encoding_hash)`；`WITHOUT ROWID`。
 
+### `replica_resource_gc_fences`
+
+| 字段        | SQLite 定义                                               |
+| ----------- | --------------------------------------------------------- |
+| `plan_hash` | `BLOB PRIMARY KEY NOT NULL CHECK(length(plan_hash)=32)`   |
+| `plan`      | `BLOB NOT NULL CHECK(length(plan) BETWEEN 1 AND 1048576)` |
+
+`WITHOUT ROWID`；仅本机回收参与状态，存续时暂缓普通发布与缓存淘汰。
+
 ### `content_document_intents`
 
 | 字段         | SQLite 定义                                                                   |

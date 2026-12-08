@@ -78,7 +78,14 @@ pub(crate) fn evict(
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<u64, String> {
     check()?;
-    if pinned.contains(&manifest.root_hash) {
+    let held: bool = db
+        .query_row(
+            include_str!("../../../../packages/db-schema/schema/replica-resource-gc-held.sql"),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if held || pinned.contains(&manifest.root_hash) {
         return Ok(0);
     }
     safe_root(root)?;

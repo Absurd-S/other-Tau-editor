@@ -17,6 +17,10 @@ import type { ChunkManifest } from "@tau/db-schema/sync-protocol";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { trackLibraryRequest } from "./ipc-requests";
 import { trimReplicaResourceCache } from "@tau/database-replication/resource-cache";
+import {
+  replicaResourceGcHeldSql,
+  readReplicaResourceCollectionHeld,
+} from "@tau/database-replication/resource-gc-fence";
 
 type ResourceProgress = NonNullable<ReplicationStatus["resources"]>;
 interface ResourceEndpoint {
@@ -224,6 +228,11 @@ export class MobileReplicaResources {
   trimCache() {
     return trimReplicaResourceCache(
       {
+        collectionHeld: async () => {
+          return readReplicaResourceCollectionHeld(
+            await this.endpoint.rows(replicaResourceGcHeldSql)
+          );
+        },
         inventory: () => this.request("cacheInventory"),
         evict: id => this.request("evictCache", id),
       },

@@ -23,6 +23,7 @@ import type { ReplicaObjectProvider } from "@tau/database-replication/transport"
 import { libraryObjectRoot } from "@tau/database-replication/transport";
 import type { ReplicaStore } from "@tau/database-replication/store";
 import { trimReplicaResourceCache } from "@tau/database-replication/resource-cache";
+import { replicaResourceCollectionHeld } from "@tau/database-replication/resource-gc-fence";
 
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 type Check = () => void;
@@ -427,6 +428,7 @@ export class ReplicaResourceFiles {
     if (!this.provider || !this.root) return;
     return trimReplicaResourceCache(
       {
+        collectionHeld: () => replicaResourceCollectionHeld(this.db),
         inventory: async () => {
           await this.directories(check);
           let usedBytes = 0;
@@ -455,7 +457,12 @@ export class ReplicaResourceFiles {
           const previous = this.cacheUse.eviction ?? Promise.resolve(0);
           const task = previous.then(async () => {
             await this.directories(check);
-            if (this.cacheUse.active || this.cacheUse.pinned.has(id)) return 0;
+            if (
+              this.cacheUse.active ||
+              this.cacheUse.pinned.has(id) ||
+              replicaResourceCollectionHeld(this.db)
+            )
+              return 0;
             const manifest = this.manifest(id);
             if (!manifest || isUnavailableResource(manifest)) return 0;
             this.store.write(db => {

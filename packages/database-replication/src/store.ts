@@ -80,6 +80,7 @@ import {
 } from "./rollup-transfer";
 import { bytesHash } from "./objects";
 import { readReplicaRetentionRoots, type ReplicaRootContributor } from "./retention-roots";
+import { replicaResourceCollectionHeld } from "./resource-gc-fence";
 import {
   replicaActorRetirement,
   replaceReplicaActor,
@@ -863,6 +864,9 @@ export class ReplicaStore {
       policies: this.#rootPolicies,
       local,
     });
+  }
+  resourceCollectionHeld(): boolean {
+    return replicaResourceCollectionHeld(this.driver.db);
   }
   logicalRows(): LogicalRow[] {
     return this.rowStorage.all("current");

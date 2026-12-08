@@ -1414,6 +1414,23 @@ it("容量回收只淘汰远端原字节已确认的冷副本，保留在用与�
     .prepare("SELECT id,hex(payload) AS payload FROM replica_events ORDER BY id")
     .all();
   const objects = new Map([...remote.objects].map(([name, bytes]) => [name, Buffer.from(bytes)]));
+  const fence = Buffer.alloc(32, 7);
+  store.driver.db.prepare("INSERT INTO replica_resource_gc_fences VALUES(?,x'FF')").run(fence);
+  const fencedColdPath = store.driver.db
+    .prepare("SELECT file_path FROM resource_local_files WHERE blob_id=?")
+    .pluck()
+    .get(resourceReferenceId(cold)) as string;
+  const reads = remote.reads.length;
+  expect((await files.trimCache())?.reclaimedBytes).toBe(0);
+  expect(remote.reads.length).toBe(reads);
+  expect(readFileSync(fencedColdPath)).toEqual(coldBytes);
+  writeFileSync(join(path, "held.sqlite"), store.driver.db.serialize());
+  expect(
+    store.driver.db
+      .prepare("SELECT id,hex(payload) AS payload FROM replica_events ORDER BY id")
+      .all()
+  ).toEqual(packets);
+  store.driver.db.prepare("DELETE FROM replica_resource_gc_fences WHERE plan_hash=?").run(fence);
   const result = await files.trimCache();
   expect(result?.reclaimedBytes).toBe(coldBytes.length * 2);
   expect(result?.blocked).toBe(1);

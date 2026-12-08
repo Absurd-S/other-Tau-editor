@@ -63,6 +63,7 @@ export interface ReplicaEndpoint
   receive(bytes: Uint8Array): Promise<"known" | "incompatible" | "invalid">;
   reconcile(): void | Promise<void>;
   refreshProjections?(): void | Promise<void>;
+  resourceCollectionHeld?(): boolean | Promise<boolean>;
   backlog(): ReplicaBacklog | Promise<ReplicaBacklog>;
   setDiagnosticRound?(round: string): void | Promise<void>;
   onCommitted(listener: (change: ReplicaCommitted) => void): () => void;
@@ -369,6 +370,11 @@ export class AutomaticReplicaSync {
     this.#activePhase = "capture";
     const preparation = await this.endpoint.flushPublications?.();
     this.#waitingForPreparation = Boolean(preparation?.pending);
+    if (await this.endpoint.resourceCollectionHeld?.()) {
+      this.#waitingForPreparation = true;
+      this.#backlog = await this.endpoint.backlog();
+      return;
+    }
     if (preparation)
       this.diagnostics.changed("capture", "publication", {
         pending: preparation.pending ? 1 : 0,

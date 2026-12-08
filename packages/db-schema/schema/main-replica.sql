@@ -2240,6 +2240,11 @@ CREATE TABLE IF NOT EXISTS replica_rollup_frames (
   PRIMARY KEY(manifest_hash,encoding_hash)
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS replica_resource_gc_fences (
+  plan_hash BLOB PRIMARY KEY NOT NULL CHECK(length(plan_hash)=32),
+  plan BLOB NOT NULL CHECK(length(plan) BETWEEN 1 AND 1048576)
+) WITHOUT ROWID;
+
 -- 原生标量写入与协同检查点之间的耐久屏障；处理完成前不发布旧状态。
 CREATE TABLE IF NOT EXISTS content_document_intents (
   sequence INTEGER PRIMARY KEY AUTOINCREMENT,

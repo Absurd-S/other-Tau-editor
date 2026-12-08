@@ -598,6 +598,7 @@ export async function createMobileReplicaWorker(
       retryIncompatibleInputs: () => request("retryIncompatibleInputs", undefined),
       reconcile: () => request("reconcile", undefined),
       retentionRoots: target => request("retentionRoots", target),
+      resourceCollectionHeld: () => request("resourceCollectionHeld", undefined),
       frames: () => request("frames", undefined),
       framesPage: after => request("framesPage", after),
       schemaHistory: () => request("schemaHistory", undefined),

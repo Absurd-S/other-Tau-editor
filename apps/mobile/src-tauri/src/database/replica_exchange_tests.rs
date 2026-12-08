@@ -156,6 +156,30 @@ fn receive_rejects_unplanned_configured_effects_and_never_admits_capture_or_fore
     assert!(execute(
         &db,
         &ReplicaRequest {
+            scope: scope.clone(),
+            request: ReplicaCommand::Commit {
+                expected: replica_commit::token(&db).unwrap(),
+                bytes: STANDARD.encode(bytes),
+                sequences: BTreeMap::new()
+            }
+        }
+    )
+    .unwrap_err()
+    .contains("超出已核验"));
+    let (source, _) = fixture();
+    let mut session = Session::new(&source).unwrap();
+    session.attach(Some("replica_resource_gc_fences")).unwrap();
+    source
+        .execute(
+            "INSERT INTO replica_resource_gc_fences VALUES(?1,x'FF')",
+            [[7u8; 32].as_slice()],
+        )
+        .unwrap();
+    let mut bytes = Vec::new();
+    session.changeset_strm(&mut bytes).unwrap();
+    assert!(execute(
+        &db,
+        &ReplicaRequest {
             scope,
             request: ReplicaCommand::Commit {
                 expected: replica_commit::token(&db).unwrap(),
@@ -166,6 +190,15 @@ fn receive_rejects_unplanned_configured_effects_and_never_admits_capture_or_fore
     )
     .unwrap_err()
     .contains("超出已核验"));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM replica_resource_gc_fences",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -221,6 +254,22 @@ fn bounded_receiver_queries_preserve_native_types_and_reject_writes_without_chan
     assert_eq!(identity.value["rows"][0]["label"]["value"], "nul\0中文");
     assert_eq!(identity.value["rows"][0]["id"]["value"], "9007199254740993");
     assert_eq!(replica_commit::token(&db).unwrap(), before);
+    let sql = include_str!("../../../../../packages/db-schema/schema/replica-resource-gc-held.sql");
+    assert_eq!(
+        execute(&db, &request(sql)).unwrap().value["rows"][0]["held"]["value"],
+        "0"
+    );
+    db.execute(
+        "INSERT INTO replica_resource_gc_fences VALUES(?1,x'FF')",
+        [[7u8; 32].as_slice()],
+    )
+    .unwrap();
+    let held = replica_commit::token(&db).unwrap();
+    assert_eq!(
+        execute(&db, &request(sql)).unwrap().value["rows"][0]["held"]["value"],
+        "1"
+    );
+    assert_eq!(replica_commit::token(&db).unwrap(), held);
     db.execute("UPDATE facts SET label='callbacks restored'", [])
         .unwrap();
 }

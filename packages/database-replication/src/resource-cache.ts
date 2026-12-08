@@ -3,6 +3,7 @@ import { bytesHash } from "./objects";
 import type { ReplicaObjectProvider } from "./transport";
 
 export interface ReplicaResourceCachePort {
+  collectionHeld?(): boolean | Promise<boolean>;
   inventory(): Promise<{
     usedBytes: number;
     candidates: readonly { id: string; manifest: string }[];
@@ -32,6 +33,8 @@ export async function trimReplicaResourceCache(
     blocked = 0;
   if (!Number.isSafeInteger(usedBytes) || usedBytes < 0 || inventory.candidates.length > 16)
     throw new Error("RESOURCE_CACHE_INVALID");
+  if (await port.collectionHeld?.())
+    return { usedBytes, reclaimedBytes: 0, blocked: inventory.candidates.length };
   for (const candidate of inventory.candidates) {
     check();
     if (usedBytes <= quotaBytes) break;

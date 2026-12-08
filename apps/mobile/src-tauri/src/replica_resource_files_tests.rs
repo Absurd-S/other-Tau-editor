@@ -58,6 +58,30 @@ fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refe
         0
     );
     assert!(verify(&root, &manifest, &check).unwrap());
+    let fence = [7u8; 32];
+    db.execute(
+        "INSERT INTO replica_resource_gc_fences VALUES(?1,x'FF')",
+        [fence.as_slice()],
+    )
+    .unwrap();
+    assert_eq!(
+        cache::evict(&mut db, &root, &manifest, &HashSet::new(), &check).unwrap(),
+        0
+    );
+    assert!(verify(&root, &manifest, &check).unwrap());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM resource_local_files", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        1
+    );
+    db.execute(
+        "DELETE FROM replica_resource_gc_fences WHERE plan_hash=?1",
+        [fence.as_slice()],
+    )
+    .unwrap();
     db.execute_batch("CREATE TABLE cache_parent(id INTEGER PRIMARY KEY);CREATE TABLE cache_child(id INTEGER REFERENCES cache_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER cache_commit_failure AFTER INSERT ON replica_resource_cache BEGIN INSERT INTO cache_child VALUES(404);END").unwrap();
     assert!(
         cache::evict(&mut db, &root, &manifest, &HashSet::new(), &check)

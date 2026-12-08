@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createServer } from "node:http";
 import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
 import {
@@ -1317,4 +1317,92 @@ it("可选删除幂等保留未指定对象，裁剪最高变更后游标不回�
   } finally {
     await relay.close();
   }
+});
+
+it("回收参与状态保留旧队列和新编辑，冷重开继续零发布，释放回滚不放行原件", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tau-resource-fence-"));
+  directories.push(directory);
+  const file = join(directory, "source.db"),
+    remote = memoryObjects();
+  const options = { storeOptions: { protocolEpoch: 2, compatibleReadEpochs: [1] } };
+  let source = await peer(undefined, file, "fenced-source", options);
+  source.write(db => db.exec("INSERT INTO notes(title,body)VALUES('first','retained first')"));
+  const first = source.frames().map(bytes => Buffer.from(bytes));
+  // 模拟尚未添加本机GC元数据的已启用库，不删除原事件和未确认队列。
+  source.driver.db.exec("DROP TABLE replica_resource_gc_fences");
+  source.close();
+  source = await peer(undefined, file, "fenced-source", options);
+  stores.push(source);
+  expect(source.resourceCollectionHeld()).toBe(false);
+  expect(source.frames().map(bytes => Buffer.from(bytes))).toEqual(first);
+  const fence = Buffer.alloc(32, 7);
+  source.driver.db.prepare("INSERT INTO replica_resource_gc_fences VALUES(?,x'FF')").run(fence);
+  const queued = source.driver.db
+    .prepare("SELECT event_id FROM replica_outbox ORDER BY event_id")
+    .all();
+  let sync = new AutomaticReplicaSync(source, remote.provider, 1, 60000);
+  syncs.push(sync);
+  await sync.start();
+  expect(sync.status.phase).toBe("waiting");
+  expect(remote.writes).toEqual([]);
+  source.write(db => db.exec("INSERT INTO notes(title,body)VALUES('second','new input kept')"));
+  await sync.flush();
+  expect(remote.writes).toEqual([]);
+  expect(source.driver.db.prepare("SELECT body FROM notes ORDER BY id").pluck().all()).toEqual([
+    "retained first",
+    "new input kept",
+  ]);
+  const packets = source.frames().map(bytes => Buffer.from(bytes));
+  expect(packets.slice(0, first.length)).toEqual(first);
+  expect(
+    source.driver.db
+      .prepare("SELECT event_id FROM replica_outbox WHERE event_id=?")
+      .get((queued[0] as { event_id: string }).event_id)
+  ).toEqual(queued[0]);
+  await sync.stop();
+  source.close();
+  source = await peer(undefined, file, "fenced-source", options);
+  stores.push(source);
+  expect(source.resourceCollectionHeld()).toBe(true);
+  expect(source.frames().map(bytes => Buffer.from(bytes))).toEqual(packets);
+  sync = new AutomaticReplicaSync(source, remote.provider, 1, 60000);
+  syncs.push(sync);
+  await sync.start();
+  expect(remote.writes).toEqual([]);
+  const output = resolve("../../output/replica-business/resource-fence", randomUUID());
+  mkdirSync(output, { recursive: true });
+  writeFileSync(join(output, "held.sqlite"), source.driver.db.serialize());
+  source.driver.db.exec(
+    "CREATE TEMP TABLE gc_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE gc_child(id INTEGER REFERENCES gc_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER gc_release_failed AFTER DELETE ON replica_resource_gc_fences BEGIN INSERT INTO gc_child VALUES(404);END"
+  );
+  expect(() =>
+    source.driver.db.transaction(() =>
+      source.driver.db
+        .prepare("DELETE FROM replica_resource_gc_fences WHERE plan_hash=?")
+        .run(fence)
+    )()
+  ).toThrow("FOREIGN KEY");
+  expect(source.resourceCollectionHeld()).toBe(true);
+  await sync.flush();
+  expect(remote.writes).toEqual([]);
+  source.driver.db.exec("DROP TRIGGER gc_release_failed");
+  // 后续控制器完成终态与新物理路径确认后才调用此本机解除边界。
+  source.driver.db.prepare("DELETE FROM replica_resource_gc_fences WHERE plan_hash=?").run(fence);
+  await sync.flush();
+  expect(remote.writes.some(name => name.includes("/events/"))).toBe(true);
+  const target = await peer(
+    await readReplicaCheckpoint(remote.provider, sync.dataRoot, source.profile),
+    ":memory:",
+    "fenced-target",
+    options
+  );
+  stores.push(target);
+  const receiving = new AutomaticReplicaSync(target, remote.provider, 1, 60000);
+  syncs.push(receiving);
+  await receiving.start();
+  expect(visible(target)).toEqual(visible(source));
+  expect(source.frames().map(bytes => Buffer.from(bytes))).toEqual(packets);
+  writeFileSync(join(output, "source.sqlite"), source.driver.db.serialize());
+  writeFileSync(join(output, "target.sqlite"), target.driver.db.serialize());
+  console.info("[resource-fence]", output);
 });

@@ -856,3 +856,21 @@ it("规划端只有本机完整根仍不能授权，原生见证失效或读取�
   expect(open.size).toBe(0);
   expect(f.native.db.serialize()).toEqual(original);
 });
+
+it("规划端查询当前原生参与状态，捕获新输入时继续保留栅栏且不依赖旧候选缓存", async () => {
+  const f = await fixture();
+  expect(await f.endpoint.resourceCollectionHeld()).toBe(false);
+  const fence = Buffer.alloc(32, 7);
+  f.native.db.prepare("INSERT INTO replica_resource_gc_fences VALUES(?,x'FF')").run(fence);
+  expect(await f.endpoint.resourceCollectionHeld()).toBe(true);
+  f.write("INSERT INTO facts(title,score)VALUES('input while held',7)");
+  expect(await f.endpoint.resourceCollectionHeld()).toBe(true);
+  expect(f.native.db.prepare("SELECT title,score FROM facts").get()).toEqual({
+    title: "input while held",
+    score: 7n,
+  });
+  expect(f.native.db.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(1n);
+  f.native.db.prepare("DELETE FROM replica_resource_gc_fences WHERE plan_hash=?").run(fence);
+  expect(await f.endpoint.resourceCollectionHeld()).toBe(false);
+  expect(f.native.db.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(1n);
+});
