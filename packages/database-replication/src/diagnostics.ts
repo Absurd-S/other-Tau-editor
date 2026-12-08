@@ -39,6 +39,8 @@ export type ReplicaDiagnosticAction =
   | "stale"
   | "publication"
   | "checkpoint"
+  | "rollup"
+  | "prune"
   | "upload"
   | "download"
   | "cursor-reset"
@@ -146,6 +148,8 @@ const actions: readonly ReplicaDiagnosticAction[] = [
   "stale",
   "publication",
   "checkpoint",
+  "rollup",
+  "prune",
   "upload",
   "download",
   "cursor-reset",
@@ -198,6 +202,13 @@ const errorCodes = new Set([
   "REPLICA_PEER_UNAVAILABLE",
   "REPLICA_DELETE_INVALID",
   "REPLICA_DELETE_UNSUPPORTED",
+  "REPLICA_DELETE_UNCONFIRMED",
+  "REPLICA_ROLLUP_INVALID",
+  "REPLICA_ROLLUP_WAITING",
+  "REPLICA_ROLLUP_SOURCE_CHANGED",
+  "REPLICA_ROLLUP_CAPACITY",
+  "REPLICA_ROLLUP_DISCOVERY_UNAVAILABLE",
+  "REPLICA_ROLLUP_TARGET_NOT_EMPTY",
   "REPLICA_PROTOCOL_EPOCH_MIGRATION_REQUIRED",
   "REPLICA_PROTOCOL_EPOCH_UNSUPPORTED",
   "REPLICA_SCHEMA_REVISION_INVALID",

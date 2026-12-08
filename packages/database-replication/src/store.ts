@@ -1603,9 +1603,13 @@ export class ReplicaStore {
       return this.prepareOnce(false, error.adoption);
     }
   }
-  private prepareOnce(allowWindow: boolean, adoption?: LocalAdoption): PreparedReplicaPlan {
+  private prepareOnce(
+    allowWindow: boolean,
+    adoption?: LocalAdoption,
+    forceFull = false
+  ): PreparedReplicaPlan {
     const started = Date.now();
-    if (this.driver.db.inTransaction) throw new Error("复制规划不能在业务事务内执行");
+    if (this.driver.db.inTransaction && !forceFull) throw new Error("复制规划不能在业务事务内执行");
     const before = this.driver.stamp();
     const data = this.driver.db.transaction(() => {
       if (this.#verifiedFactsStamp !== before || !this.#factMirror) {
@@ -1650,7 +1654,8 @@ export class ReplicaStore {
                 : undefined;
             }
           : undefined,
-        state.profile_hash !== this.profile.hash ||
+        forceFull ||
+          state.profile_hash !== this.profile.hash ||
           (hasPublications && this.#publicationReplayRequired),
         this.#verifiedFactsStamp === before
           ? id => {
@@ -2094,6 +2099,13 @@ export class ReplicaStore {
         return;
       }
     throw new Error("复制数据持续变化，原输入已保留，请稍后重试");
+  }
+  assertOriginalReplay(): void {
+    const token = this.prepareOnce(false, undefined, true),
+      prepared = this.#prepared.get(token);
+    this.#prepared.delete(token);
+    if (!prepared || prepared.rowsChanged || prepared.outcomesChanged)
+      throw new Error("REPLICA_ROLLUP_INVALID: 当前状态与原基线完整重放不符，原材料保留");
   }
   refreshProjections(): void {
     this.reconcile();

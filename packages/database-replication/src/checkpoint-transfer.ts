@@ -88,6 +88,20 @@ export async function readReplicaCheckpointHeader(
   return { header, rowCount: manifest.rowCount };
 }
 
+export async function readReplicaCheckpointPartNames(
+  provider: Pick<ReplicaObjectProvider, "get">,
+  prefix: string,
+  header: ReplicaCheckpointSource["header"],
+  rowCount: number
+): Promise<readonly string[]> {
+  const bytes = await provider.get(`${prefix}checkpoint.json`);
+  if (!bytes) throw new Error("检查点身份锚点缺失，原材料保留");
+  const manifest = readManifest(bytes);
+  if (canonicalJson(manifest.header) !== canonicalJson(header) || manifest.rowCount !== rowCount)
+    throw new Error("REPLICA_ROLLUP_INVALID: 原基线分片范围不符");
+  return manifest.parts.map(part => `${prefix}checkpoint-parts/${part.hash}.bin`);
+}
+
 function readManifest(bytes: Uint8Array) {
   if (bytes.length > MAX_MANIFEST_BYTES) throw new Error("检查点清单超出接纳预算");
   const value = readObject(JSON.parse(decodeUtf8(bytes)));

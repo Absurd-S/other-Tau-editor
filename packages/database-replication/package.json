@@ -98,7 +98,8 @@
     "./rollup-import": "./src/rollup-import.ts",
     "./rollup-installation": "./src/rollup-installation.ts",
     "./rollup-join": "./src/rollup-join.ts",
-    "./rollup-receive": "./src/rollup-receive.ts"
+    "./rollup-receive": "./src/rollup-receive.ts",
+    "./rollup-maintenance": "./src/rollup-maintenance.ts"
   },
   "scripts": {
     "check": "tsc --noEmit"

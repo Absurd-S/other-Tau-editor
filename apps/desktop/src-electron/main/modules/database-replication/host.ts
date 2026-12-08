@@ -43,6 +43,8 @@ import { importReplicaRollup } from "@tau/database-replication/rollup-import";
 import { connectReplicaQueryNotifications } from "./live";
 import { ReplicaResourceFiles } from "./resource-files";
 import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
+import { ReplicaRollupMaintenance } from "@tau/database-replication/rollup-maintenance";
+import { openDesktopReplicaRollupSnapshot } from "./rollup-snapshot";
 
 export interface DesktopReplicaRegistration {
   readonly configuration: ReplicaConfiguration;
@@ -257,6 +259,15 @@ export class DesktopReplicaHost {
       const sessionFiles = new Map<string, string>();
       const receivedSessions = new Map<string, string>();
       const captureSessions = profile.tables.some(table => table.name === "chat_session_records");
+      const activeStore = store;
+      const maintenance = new ReplicaRollupMaintenance(
+        activeStore,
+        provider,
+        registration.schemaRevision,
+        policies,
+        storeOptions,
+        check => openDesktopReplicaRollupSnapshot(activeStore, policies, storeOptions, check)
+      );
       const sync = new AutomaticReplicaSync(
         store,
         provider,
@@ -294,7 +305,8 @@ export class DesktopReplicaHost {
             return progress;
           }),
         registration.dataScope,
-        diagnostics
+        diagnostics,
+        context => maintenance.run(context)
       );
       const session: Session = {
         store,

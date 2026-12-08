@@ -395,6 +395,7 @@ export async function importReplicaRollup(input: {
       { ...openOptions, initialization: "resume" }
     );
     if (!store.peerPosition().settled) invalid();
+    store.assertOriginalReplay();
     driver.db.exec("RELEASE replica_rollup_import");
     active = false;
     return store;

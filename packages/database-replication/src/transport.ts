@@ -71,6 +71,13 @@ export interface ReplicaDataScope {
   readonly schemaRevision: number;
   readonly profile: string;
 }
+export interface ReplicaMaintenanceContext {
+  readonly generation: number;
+  readonly dataRoot: string;
+  readonly eventRoots: readonly string[];
+  check(): void;
+  peers(): Promise<ReplicaPeerView>;
+}
 function readDataScope(input: unknown): ReplicaDataScope {
   const value = readObject(input);
   if (
@@ -116,6 +123,7 @@ export class AutomaticReplicaSync {
   #rollupNames: string | undefined;
   #rollupArchive: ReplicaRollupWitness | undefined;
   #rollupPending: ReplicaRollupWitness | undefined;
+  #providerGeneration = 0;
   #waitingForPreparation = false;
   #backlog: ReplicaBacklog | undefined;
   #frameCursor: string | undefined;
@@ -137,7 +145,8 @@ export class AutomaticReplicaSync {
       check: () => void
     ) => Promise<NonNullable<ReplicationStatus["resources"]>>,
     dataScope?: ReplicaDataScope,
-    readonly diagnostics: ReplicaDiagnostics = new ReplicaDiagnostics(endpoint.configuration)
+    readonly diagnostics: ReplicaDiagnostics = new ReplicaDiagnostics(endpoint.configuration),
+    private readonly maintenance?: (context: ReplicaMaintenanceContext) => Promise<void>
   ) {
     if (!Number.isSafeInteger(schemaRevision) || schemaRevision < 1)
       throw new Error("复制 schema 代次无效");
@@ -302,7 +311,7 @@ export class AutomaticReplicaSync {
         } catch (error) {
           if (error instanceof ReplicaProviderSessionChanged) {
             this.diagnostics.emit("transport", "session-reset");
-            this.resetTransfers();
+            this.resetTransfers(true);
             if (!rebound) {
               rebound = true;
               this.#dirty = true;
@@ -334,7 +343,12 @@ export class AutomaticReplicaSync {
         });
     }
   }
-  private resetTransfers(): void {
+  private resetTransfers(providerChanged = false): void {
+    this.#providerGeneration++;
+    if (providerChanged) {
+      this.#schemaHistoryUploaded = false;
+      this.#schemas.clear();
+    }
     this.#providerCursor = undefined;
     this.#frameCursor = undefined;
     this.#published.clear();
@@ -585,6 +599,25 @@ export class AutomaticReplicaSync {
       throw new Error(`部分数据等待准备，原修改已保留: ${preparation.failed[0]?.error}`);
     if (this.#resources?.failed.length)
       throw new Error(`部分附件等待重试: ${this.#resources.failed[0]?.error}`);
+    if (
+      this.#running &&
+      this.#peers &&
+      this.endpoint.protocolEpoch !== undefined &&
+      this.endpoint.protocolEpoch >= 2
+    )
+      await this.maintenance?.({
+        generation: this.#providerGeneration,
+        dataRoot: this.dataRoot,
+        eventRoots: this.#readEventRoots,
+        check: () => {
+          if (!this.#running) throw new DOMException("资料库维护已停止", "AbortError");
+        },
+        peers: async () => {
+          if (!this.#peers) throw new Error("REPLICA_PEER_UNAVAILABLE");
+          await this.#peers.before();
+          return this.#peers.view();
+        },
+      });
   }
   private async acceptCompatibleSchemas(descriptors: readonly string[]): Promise<void> {
     const epoch = this.endpoint.protocolEpoch,

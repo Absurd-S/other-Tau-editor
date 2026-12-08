@@ -189,7 +189,8 @@ async function put(provider: ReplicaObjectProvider, name: string, bytes: Uint8Ar
 /** 状态页与原始输入分别封口；来源变化时不发布可见清单，重复发布复用原字节。 */
 export async function publishReplicaRollup(
   provider: ReplicaObjectProvider,
-  source: ReplicaRollupSource
+  source: ReplicaRollupSource,
+  beforeSeal?: (rollup: VerifiedReplicaRollup) => Promise<void>
 ): Promise<VerifiedReplicaRollup> {
   source.check();
   if (source.header.protocolEpoch < 2) throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
@@ -229,6 +230,8 @@ export async function publishReplicaRollup(
     epoch: source.header.epoch,
     protocolEpoch: source.header.protocolEpoch,
   });
+  await beforeSeal?.(verified(provider, id, manifest));
+  source.check();
   await put(provider, `${prefix}manifests/${id}.json`, bytes);
   return verified(provider, id, manifest);
 }
