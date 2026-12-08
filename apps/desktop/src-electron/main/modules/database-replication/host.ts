@@ -34,15 +34,12 @@ import {
 import {
   AutomaticReplicaSync,
   bytesHash,
-  libraryObjectRoot,
   type ReplicaObjectProvider,
   type ReplicaDataScope,
 } from "@tau/database-replication/transport";
-import {
-  readReplicaCheckpoint,
-  readReplicaJoinCheckpoint,
-  type ReplicaJoinOrigin,
-} from "@tau/database-replication/checkpoint-transfer";
+import type { ReplicaJoinOrigin } from "@tau/database-replication/checkpoint-transfer";
+import { readReplicaJoinSource } from "@tau/database-replication/rollup-join";
+import { importReplicaRollup } from "@tau/database-replication/rollup-import";
 import { connectReplicaQueryNotifications } from "./live";
 import { ReplicaResourceFiles } from "./resource-files";
 import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
@@ -201,30 +198,43 @@ export class DesktopReplicaHost {
         throw new Error("资料库资源宿主目录尚未配置");
       const checkpoint =
         registration.join && !database.prepare("SELECT 1 FROM replica_state LIMIT 1").get()
-          ? registration.joinOrigin
-            ? await readReplicaJoinCheckpoint(
-                provider,
-                registration.joinOrigin,
-                profile,
-                registration.schemaRevision
-              )
-            : await readReplicaCheckpoint(
-                provider,
-                `${libraryObjectRoot(registration.configuration.source, registration.configuration.epoch)}data/${registration.schemaRevision}/${profile.hash}/`,
-                profile
-              )
+          ? await readReplicaJoinSource(
+              provider,
+              registration.joinOrigin ?? {
+                sourceId: registration.configuration.source,
+                epoch: registration.configuration.epoch,
+                profileHash: profile.hash,
+                schemaRevision: registration.schemaRevision,
+              },
+              profile,
+              registration.schemaRevision,
+              storeOptions.protocolEpoch
+            )
           : undefined;
       check();
       initializing = true;
-      store = await ReplicaStore.open(
-        driver,
-        registration.configuration,
-        policies,
-        checkpoint,
-        undefined,
-        { ...desktopReplicaCodecs, ...registration.codecs },
-        storeOptions
-      );
+      const codecs = { ...desktopReplicaCodecs, ...registration.codecs };
+      store =
+        checkpoint && "rollup" in checkpoint
+          ? await importReplicaRollup({
+              driver,
+              configuration: registration.configuration,
+              policies,
+              rollup: checkpoint.rollup,
+              schemaRevision: registration.schemaRevision,
+              profileHistory: checkpoint.profileHistory,
+              codecs,
+              options: storeOptions,
+            })
+          : await ReplicaStore.open(
+              driver,
+              registration.configuration,
+              policies,
+              checkpoint,
+              undefined,
+              codecs,
+              storeOptions
+            );
       check();
       await registration.ready?.();
       check();

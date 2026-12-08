@@ -15,11 +15,8 @@ import type { LogicalRow } from "@tau/db-schema/replication";
 import { createMobileReplicaEndpoint } from "../replica-endpoint";
 import { createMobileCapturePlanner } from "../replica-capture";
 import { prepareCaptureRegistration } from "@tau/database-replication/capture-registration";
-import {
-  readReplicaCheckpoint,
-  readReplicaJoinCheckpoint,
-} from "@tau/database-replication/checkpoint-transfer";
-import { libraryObjectRoot } from "@tau/database-replication/transport";
+import { readReplicaJoinSource } from "@tau/database-replication/rollup-join";
+import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
 import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
 import type { ReplicaBootstrapObservation } from "@tau/database-replication/bootstrap";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
@@ -166,32 +163,42 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
             ...(options.bootstrap === "join"
               ? {
                   checkpoint: (profile: import("@tau/db-schema/replication").ReplicationProfile) =>
-                    profileAnchor
-                      ? readReplicaJoinCheckpoint(
-                          {
-                            get: name =>
-                              boundary<Uint8Array | undefined>(id => ({
-                                type: "checkpoint",
-                                id,
-                                name,
-                              })),
-                          },
-                          profileAnchor,
-                          profile,
-                          options.schemaRevision
-                        )
-                      : readReplicaCheckpoint(
-                          {
-                            get: name =>
-                              boundary<Uint8Array | undefined>(id => ({
-                                type: "checkpoint",
-                                id,
-                                name,
-                              })),
-                          },
-                          `${libraryObjectRoot(scope.configuration.sourceId, scope.configuration.epoch)}data/${options.schemaRevision}/${profile.hash}/`,
-                          profile
-                        ),
+                    readReplicaJoinSource(
+                      {
+                        get: name =>
+                          boundary<Uint8Array | undefined>(id => ({
+                            type: "checkpoint",
+                            id,
+                            name,
+                          })),
+                        async list(prefix, after) {
+                          const protocolEpoch = capturedOptions.storeOptions.protocolEpoch;
+                          if (
+                            protocolEpoch === undefined ||
+                            protocolEpoch < 2 ||
+                            after ||
+                            prefix !==
+                              `${replicaRollupObjectRoot({ source: scope.configuration.sourceId, epoch: scope.configuration.epoch, protocolEpoch })}manifests/`
+                          )
+                            throw new Error("REPLICA_REQUEST_INVALID: 滚动列举越出候选范围");
+                          return {
+                            names: await boundary<readonly string[]>(id => ({
+                              type: "rollups",
+                              id,
+                            })),
+                          };
+                        },
+                      },
+                      profileAnchor ?? {
+                        sourceId: scope.configuration.sourceId,
+                        epoch: scope.configuration.epoch,
+                        profileHash: scope.configuration.profileHash,
+                        schemaRevision: options.schemaRevision,
+                      },
+                      profile,
+                      options.schemaRevision,
+                      capturedOptions.storeOptions.protocolEpoch
+                    ),
                 }
               : {}),
             async observe() {

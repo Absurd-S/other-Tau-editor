@@ -1,6 +1,15 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { createMobileReplicaWorker } from "../replica-worker/endpoint";
+import {
+  createMobileReplicaWorker,
+  bootstrapMobileReplicaWorker,
+} from "../replica-worker/endpoint";
+import type {
+  WorkerReplicaCall,
+  WorkerReplicaReply,
+  WorkerNativeReply,
+} from "../replica-worker/protocol";
+import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
 import { contentStateReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import { settleLibraryRequests } from "../ipc-requests";
 import { recordingDocumentKey, recoverRecording } from "../recording";
@@ -398,6 +407,101 @@ it("未观察正文准备回执的旧捕获配置拒绝启动规划，等待显�
     )
   ).rejects.toThrow("REPLICA_CAPTURE_MIGRATION_REQUIRED");
 });
+
+it.each([1, 2])(
+  "移动候选按实际代次%d限制滚动列举与读取，越库或其他代次不接触提供方",
+  async protocolEpoch => {
+    const scope = {
+      database: "library",
+      configuration: {
+        sourceId: "source",
+        generation: "generation",
+        epoch: "epoch",
+        actor: "actor",
+        profileHash: "a".repeat(64),
+        tables: ["entries"],
+      },
+    };
+    const root = replicaRollupObjectRoot({ source: "source", epoch: "epoch", protocolEpoch: 2 });
+    const manifest = `${root}manifests/${"b".repeat(64)}.json`,
+      part = `${root}parts/${"c".repeat(64)}.bin`;
+    const reads: string[] = [],
+      lists: string[] = [],
+      results: WorkerNativeReply[] = [];
+    let receiver: ((event: MessageEvent<WorkerReplicaReply>) => void) | undefined;
+    let sequence = 0;
+    const pending = new Map<number, (reply: WorkerNativeReply) => void>();
+    async function send(
+      message: Omit<Extract<WorkerReplicaReply, { type: "checkpoint" }>, "id"> | { type: "rollups" }
+    ) {
+      const id = ++sequence;
+      const promise = new Promise<WorkerNativeReply>(resolve => pending.set(id, resolve));
+      if (!receiver) throw new Error("工作线程边界未安装");
+      receiver({ data: { ...message, id } } as MessageEvent<WorkerReplicaReply>);
+      const result = await promise;
+      results.push(result);
+      return result;
+    }
+    class ProtocolWorker {
+      set onmessage(value: (event: MessageEvent<WorkerReplicaReply>) => void) {
+        receiver = value;
+      }
+      postMessage(value: WorkerReplicaCall | WorkerNativeReply) {
+        if (value.type === "nativeReply") {
+          pending.get(value.id)?.(value);
+          pending.delete(value.id);
+          return;
+        }
+        void (async () => {
+          await send({ type: "rollups" });
+          for (const name of [
+            part,
+            manifest,
+            part.replace("epoch-2", "epoch-3"),
+            part.replace("epoch-2", "epoch-1"),
+            part.replace("tau-replica-v1/", "other-library/"),
+          ])
+            await send({ type: "checkpoint", name });
+          receiver?.({
+            data: { type: "reply", id: value.id, ok: true, value: undefined },
+          } as MessageEvent<WorkerReplicaReply>);
+        })();
+      }
+      terminate() {
+        receiver = undefined;
+      }
+    }
+    vi.stubGlobal("Worker", ProtocolWorker);
+    vi.mocked(invoke).mockImplementation(async () => undefined);
+    try {
+      await bootstrapMobileReplicaWorker(
+        scope,
+        { bootstrap: "join", schemaRevision: 1, protocolEpoch, policies: { entries: {} } },
+        () => undefined,
+        invoke,
+        {
+          async get(name) {
+            reads.push(name);
+            return Uint8Array.of(0, 255);
+          },
+          async list(prefix) {
+            lists.push(prefix);
+            return { names: [manifest] };
+          },
+        }
+      );
+      expect(results.map(reply => reply.ok)).toEqual(
+        protocolEpoch === 2
+          ? [true, true, true, false, false, false]
+          : [false, false, false, false, false, false]
+      );
+      expect(reads).toEqual(protocolEpoch === 2 ? [part, manifest] : []);
+      expect(lists).toEqual(protocolEpoch === 2 ? [`${root}manifests/`] : []);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }
+);
 
 it("普通切库先保存输入并排空旧请求，切换期间所有业务前缀命令均不能落入新库", async () => {
   setActiveDatabase("switch-first");

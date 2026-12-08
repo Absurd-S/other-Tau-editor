@@ -2,13 +2,18 @@ import { replicaPlanningDirectory } from "../replica-file-snapshot";
 import { replicaChangesDirectory } from "../replica-changeset-transfer";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { schemaHistoryObjectName } from "@tau/database-replication/transport";
+import {
+  listReplicaRollupManifests,
+  type ReplicaJoinObjectProvider,
+} from "@tau/database-replication/rollup-join";
+import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
 import { invoke } from "@tauri-apps/api/core";
 import { readCaptureRegistration } from "@tau/database-replication/capture-registration";
 import { assertMainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import type { ReplicaCheckpointSource } from "@tau/db-schema/replication";
 import type { ReplicaCommitted } from "@tau/database-replication/store";
 import type { ReplicaEndpoint } from "@tau/database-replication/transport";
-import { libraryObjectRoot, type ReplicaObjectProvider } from "@tau/database-replication/transport";
+import { libraryObjectRoot } from "@tau/database-replication/transport";
 import type { MobileCaptureScope, ReplicaInvoke } from "../replica-capture";
 import { trackLibraryRequest } from "../ipc-requests";
 import type {
@@ -48,7 +53,7 @@ async function createWorkerClient(
   check: () => void,
   transport: ReplicaInvoke = invoke,
   signal?: AbortSignal,
-  checkpointProvider?: Pick<ReplicaObjectProvider, "get">,
+  checkpointProvider?: ReplicaJoinObjectProvider,
   diagnostics = new ReplicaDiagnostics({
     source: scope.configuration.sourceId,
     epoch: scope.configuration.epoch,
@@ -169,6 +174,26 @@ async function createWorkerClient(
     const operation = (async () => {
       try {
         active();
+        if (data.type === "rollups") {
+          if (
+            frozenOptions.bootstrap !== "join" ||
+            !checkpointProvider ||
+            frozenOptions.protocolEpoch === undefined ||
+            frozenOptions.protocolEpoch < 2
+          )
+            throw new Error("REPLICA_REQUEST_INVALID: 工作线程未登记滚动读取");
+          const value = await trackLibraryRequest(
+            listReplicaRollupManifests(checkpointProvider, {
+              source: frozen.configuration.sourceId,
+              epoch: frozen.configuration.epoch,
+              protocolEpoch: frozenOptions.protocolEpoch,
+            }),
+            "replica_rollup_list"
+          );
+          active();
+          reply({ type: "nativeReply", id: data.id, ok: true, value });
+          return;
+        }
         if (data.type === "checkpoint") {
           if (
             frozenOptions.bootstrap !== "join" ||
@@ -191,8 +216,25 @@ async function createWorkerClient(
                 frozen.configuration.epoch,
                 anchor.schemaHistory
               );
+          const rollupPrefix =
+            frozenOptions.protocolEpoch !== undefined && frozenOptions.protocolEpoch >= 2
+              ? replicaRollupObjectRoot({
+                  source: frozen.configuration.sourceId,
+                  epoch: frozen.configuration.epoch,
+                  protocolEpoch: frozenOptions.protocolEpoch,
+                })
+              : undefined;
+          const rollup =
+            rollupPrefix && data.name.startsWith(rollupPrefix)
+              ? data.name.slice(rollupPrefix.length)
+              : undefined;
+          const rollupManifest =
+            rollup !== undefined && /^manifests\/[a-f0-9]{64}\.json$/.test(rollup);
+          const rollupPart = rollup !== undefined && /^parts\/[a-f0-9]{64}\.bin$/.test(rollup);
           if (
             !history &&
+            !rollupManifest &&
+            !rollupPart &&
             tail !== "checkpoint.json" &&
             !/^checkpoint-parts\/[a-f0-9]{64}\.bin$/.test(tail)
           )
@@ -205,7 +247,16 @@ async function createWorkerClient(
           if (
             value !== undefined &&
             (!(value instanceof Uint8Array) ||
-              value.byteLength > (history ? 64 : tail === "checkpoint.json" ? 4 : 16) * 1024 * 1024)
+              value.byteLength >
+                (history
+                  ? 64
+                  : rollupPart
+                    ? 128
+                    : rollupManifest || tail === "checkpoint.json"
+                      ? 4
+                      : 16) *
+                  1024 *
+                  1024)
           )
             throw new Error("REPLICA_CAPACITY: 检查点字节超过预算或格式无效");
           reply({ type: "nativeReply", id: data.id, ok: true, value });
@@ -461,7 +512,7 @@ export async function createMobileReplicaWorker(
   check: () => void,
   transport: ReplicaInvoke = invoke,
   signal?: AbortSignal,
-  checkpointProvider?: Pick<ReplicaObjectProvider, "get">,
+  checkpointProvider?: ReplicaJoinObjectProvider,
   diagnostics = new ReplicaDiagnostics({
     source: scope.configuration.sourceId,
     epoch: scope.configuration.epoch,
@@ -557,7 +608,7 @@ export async function bootstrapMobileReplicaWorker(
   options: Extract<WorkerReplicaOptions, { bootstrap: "join" }>,
   check: () => void,
   transport: ReplicaInvoke,
-  checkpointProvider: Pick<ReplicaObjectProvider, "get">,
+  checkpointProvider: ReplicaJoinObjectProvider,
   signal?: AbortSignal
 ): Promise<void> {
   const client = await createWorkerClient(

@@ -6,13 +6,15 @@ import {
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-driver";
 import { requireCurrentReplicaRegistration } from "@tau/database-replication/registration";
-import { readReplicaJoinCheckpoint } from "@tau/database-replication/checkpoint-transfer";
+import {
+  readReplicaJoinSource,
+  type ReplicaJoinObjectProvider,
+} from "@tau/database-replication/rollup-join";
 import {
   initializeMainReplicaProfileHistory,
   recoverMainReplicaProfilePath,
 } from "@tau/database-replication/main/profile-material";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
-import { type ReplicaObjectProvider } from "@tau/database-replication/transport";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -27,7 +29,7 @@ import {
 
 export async function installDesktopReplicaLibrary(
   input: Parameters<typeof prepareDesktopReplicaLibrary>[0] & {
-    readonly checkpointProvider: Pick<ReplicaObjectProvider, "get">;
+    readonly checkpointProvider: ReplicaJoinObjectProvider;
     readonly signal?: AbortSignal;
   }
 ) {
@@ -116,7 +118,8 @@ export async function installDesktopReplicaLibrary(
           },
           async checkpoint(profile) {
             await current();
-            return readReplicaJoinCheckpoint(
+            const list = input.checkpointProvider.list?.bind(input.checkpointProvider);
+            return readReplicaJoinSource(
               {
                 async get(name) {
                   await current();
@@ -124,10 +127,21 @@ export async function installDesktopReplicaLibrary(
                   await current();
                   return value;
                 },
+                ...(list
+                  ? {
+                      async list(prefix: string, after?: string) {
+                        await current();
+                        const page = await list(prefix, after);
+                        await current();
+                        return page;
+                      },
+                    }
+                  : {}),
               },
               registration,
               profile,
-              SCHEMA_REVISION
+              SCHEMA_REVISION,
+              storeOptions.protocolEpoch
             );
           },
         }

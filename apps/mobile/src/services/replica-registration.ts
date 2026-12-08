@@ -683,7 +683,8 @@ export async function prepareMobileReplicaLibrary(input: {
 
 export async function installMobileReplicaLibrary(
   input: Parameters<typeof prepareMobileReplicaLibrary>[0] & {
-    readonly checkpointProvider: Pick<ReplicaObjectProvider, "get">;
+    readonly checkpointProvider: Pick<ReplicaObjectProvider, "get"> &
+      Partial<Pick<ReplicaObjectProvider, "list">>;
     readonly signal?: AbortSignal;
   }
 ) {

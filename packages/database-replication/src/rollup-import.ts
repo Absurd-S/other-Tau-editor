@@ -221,7 +221,7 @@ function verifyOriginals(
     invalid();
 }
 
-/** 只向空的隔离规划候选接纳；当前状态、原基线差异及原包在同一事务封口。 */
+/** 只向未登记的空目标接纳；正式配对在隔离候选内规划，当前状态与原包同事务封口。 */
 export async function importReplicaRollup(input: {
   readonly driver: ReplicaDriver;
   readonly configuration: ReplicaConfiguration;

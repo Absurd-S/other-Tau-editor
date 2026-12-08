@@ -96,7 +96,8 @@
     "./rollup-transfer": "./src/rollup-transfer.ts",
     "./rollup-state": "./src/rollup-state.ts",
     "./rollup-import": "./src/rollup-import.ts",
-    "./rollup-installation": "./src/rollup-installation.ts"
+    "./rollup-installation": "./src/rollup-installation.ts",
+    "./rollup-join": "./src/rollup-join.ts"
   },
   "scripts": {
     "check": "tsc --noEmit"

@@ -514,6 +514,9 @@ CREATE TABLE commit_child(id INTEGER REFERENCES commit_parent(id) DEFERRABLE INI
       };
       const { prepareDriverReplicaJoin } =
         await import("@tau/database-replication/bootstrap-driver");
+      const { readReplicaJoinSource } = await import("@tau/database-replication/rollup-join");
+      for (const name of objects.keys())
+        if (name.includes("/checkpoint-parts/")) objects.delete(name);
       const captured = {
         sourceId: configuration.source,
         generation: "candidate",
@@ -534,8 +537,19 @@ CREATE TABLE commit_child(id INTEGER REFERENCES commit_parent(id) DEFERRABLE INI
         async createDriver(image: Uint8Array) {
           return formal.fork(image);
         },
-        async checkpoint() {
-          return { rollup, schemaRevision: 1 };
+        async checkpoint(profile: import("@tau/db-schema/replication").ReplicationProfile) {
+          return readReplicaJoinSource(
+            provider,
+            {
+              sourceId: configuration.source,
+              epoch: configuration.epoch,
+              profileHash: profile.hash,
+              schemaRevision: 1,
+            },
+            profile,
+            1,
+            2
+          );
         },
       };
       const joinOptions = { configuration: captured, policies: rules, storeOptions: epoch2 };

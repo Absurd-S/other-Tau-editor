@@ -175,6 +175,7 @@ export function decodeReplicaRollupManifest(
 }
 const root = (header: Pick<ReplicaRollupHeader, "source" | "epoch" | "protocolEpoch">) =>
   `${libraryObjectRoot(header.source, header.epoch)}data/epoch-${header.protocolEpoch}/rollups/`;
+export const replicaRollupObjectRoot = root;
 async function put(provider: ReplicaObjectProvider, name: string, bytes: Uint8Array) {
   let saved = await provider.get(name);
   if (!saved) {
@@ -232,7 +233,7 @@ export async function publishReplicaRollup(
   return verified(provider, id, manifest);
 }
 export async function readReplicaRollup(
-  provider: ReplicaObjectProvider,
+  provider: Pick<ReplicaObjectProvider, "get">,
   expected: { id: string; source: string; epoch: string; protocolEpoch: number }
 ): Promise<VerifiedReplicaRollup> {
   digest(expected.id);
@@ -241,7 +242,7 @@ export async function readReplicaRollup(
   return verified(provider, expected.id, decodeReplicaRollupManifest(bytes, expected));
 }
 function verified(
-  provider: ReplicaObjectProvider,
+  provider: Pick<ReplicaObjectProvider, "get">,
   id: string,
   manifest: ReplicaRollupManifest
 ): VerifiedReplicaRollup {

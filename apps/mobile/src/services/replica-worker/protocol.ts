@@ -102,5 +102,6 @@ export type WorkerReplicaReply =
   | ({ type: "reply"; id: number } & ({ ok: true; value: unknown } | { ok: false; error: string }))
   | { type: "native"; id: number; command: string; args: { payload: unknown } }
   | { type: "checkpoint"; id: number; name: string }
+  | { type: "rollups"; id: number }
   | { type: "diagnostic"; event: ReplicaDiagnosticEvent }
   | { type: "committed"; change: ReplicaCommitted };
