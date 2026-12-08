@@ -4,6 +4,7 @@ export * from "./src/replication/model";
 export * from "./src/replication/profile";
 export * from "./src/replication/profile-upgrade";
 export * from "./src/replication/schema-compatibility";
+export * from "./src/replication/peers";
 export { canonicalReplicationTable, referencedSchemaNames } from "./src/replication/schema-shape";
 export * from "./src/replication/codec";
 export * from "./src/replication/merge";

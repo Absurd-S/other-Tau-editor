@@ -67,6 +67,8 @@ import {
 } from "./unknown-state";
 import { encodeReplicaProfileMaterial } from "./schema-history";
 import { ReplicaReferenceIndex } from "./reference-index";
+import { ReplicaPeers, type ReplicaPeerPosition, type ReplicaPeerView } from "./peers";
+import { readReplicaAppliedHorizon } from "./applied-horizon";
 import { ReplicaProjections, type ReplicaProjectorFactory } from "./projections";
 import { CodecRowAdmissions, codecAdmissionChanges } from "./codec-admissions";
 import { ReplicaCascades } from "./cascade-install";
@@ -159,6 +161,7 @@ export interface PreparedReplicaPlan {
   readonly prepared: true;
 }
 export interface ReplicaStoreOptions {
+  readonly deviceName?: string;
   readonly protocolEpoch?: number;
   readonly diagnostics?: ReplicaDiagnostics;
   readonly diagnosticRole?: "candidate";
@@ -222,6 +225,11 @@ export class ReplicaStore {
   readonly protocolEpoch: number | undefined;
   readonly #unknownState: ReplicaUnknownState | undefined;
   readonly #referenceIndex: ReplicaReferenceIndex | undefined;
+  readonly #peers: ReplicaPeers | undefined;
+  readonly #deviceName: string;
+  #peerHorizon:
+    | { revision: bigint; profile: string; value: ReturnType<typeof readReplicaAppliedHorizon> }
+    | undefined;
   readonly diagnostics: ReplicaDiagnostics;
   readonly #diagnosticRole: "source" | "candidate";
   diagnosticSummary() {
@@ -294,6 +302,9 @@ export class ReplicaStore {
       historicalCodecs
     );
     this.protocolEpoch = options.protocolEpoch;
+    this.#deviceName = options.deviceName ?? "Tau";
+    this.#peers =
+      options.protocolEpoch === undefined ? undefined : new ReplicaPeers(driver.db, configuration);
     this.#referenceIndex =
       options.protocolEpoch === undefined
         ? undefined
@@ -1299,6 +1310,85 @@ export class ReplicaStore {
   }
   schemaMaterial(): Promise<Uint8Array> {
     return encodeReplicaProfileMaterial(this.profile);
+  }
+  private peerStore(): ReplicaPeers {
+    if (!this.#peers) throw new Error("REPLICA_PEER_UNAVAILABLE");
+    return this.#peers;
+  }
+  private peerMutation<T>(body: () => T): T {
+    const owned = this.#verifiedFactsStamp === this.driver.stamp();
+    const result = body();
+    if (owned) this.#verifiedFactsStamp = this.driver.stamp();
+    return result;
+  }
+  peerPosition(): ReplicaPeerPosition {
+    const state = this.state();
+    if (
+      this.#peerHorizon?.revision !== state.revision ||
+      this.#peerHorizon.profile !== state.profile_hash
+    )
+      this.#peerHorizon = {
+        revision: state.revision,
+        profile: state.profile_hash,
+        value: readReplicaAppliedHorizon(this.driver.db),
+      };
+    const { applied, complete } = this.#peerHorizon.value;
+    const backlog = this.backlog();
+    const pending = this.driver.db
+      .prepare(
+        "SELECT EXISTS(SELECT 1 FROM replica_capture_batches) OR EXISTS(SELECT 1 FROM replica_publication_pending) OR EXISTS(SELECT 1 FROM replica_unknown_state)"
+      )
+      .pluck()
+      .get();
+    return {
+      localSequence: state.next_sequence.toString(),
+      applied: { ...applied, [this.configuration.actor]: applied[this.configuration.actor] ?? "0" },
+      settled:
+        complete &&
+        !pending &&
+        !this.#history.hasFutureSchema &&
+        !Object.values(backlog).some(Boolean) &&
+        state.next_sequence.toString() === (applied[this.configuration.actor] ?? "0"),
+    };
+  }
+  preparePeerWatermark(input: {
+    schemaRevision: number;
+    publishedSequence?: string;
+    now: number;
+  }): Uint8Array {
+    const position = this.peerPosition();
+    return this.peerMutation(() =>
+      this.peerStore().watermark(
+        {
+          name: this.#deviceName,
+          protocolEpoch: this.protocolEpoch ?? 0,
+          schemaRevision: input.schemaRevision,
+          profile: this.profile.hash,
+          checkpoint: this.originalCheckpointIdentity().id,
+          applied: position.applied,
+          settled: position.settled && input.publishedSequence === position.localSequence,
+        },
+        input.now
+      )
+    );
+  }
+  peerView(): ReplicaPeerView {
+    return this.peerStore().view();
+  }
+  peerRecords(): readonly Uint8Array[] {
+    return this.peerStore().outgoing();
+  }
+  knownPeerRecords(hashes: readonly string[]) {
+    return this.peerStore().known(hashes);
+  }
+  receivePeer(bytes: Uint8Array): "known" | "invalid" {
+    return this.peerMutation(() => this.peerStore().receive(bytes));
+  }
+  confirmPeer(digest: string): void {
+    this.peerMutation(() => this.peerStore().confirm(digest));
+  }
+  retirePeer(actor: string): Uint8Array {
+    return this.peerMutation(() => this.peerStore().retire(actor, Date.now()));
   }
   acceptSchema(input: ReplicaSchemaAnnouncement): void {
     if (!this.#unknownState)

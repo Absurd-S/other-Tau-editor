@@ -20,6 +20,8 @@ import type { PublicationFlushResult } from "./publication-queue";
 import type { ReplicaBacklog } from "./backlog";
 import { decodeReplicaSchemaHistory } from "./schema-history";
 import type { ReplicaSchemaAnnouncement } from "./unknown-state";
+import type { ReplicaPeerEndpoint, ReplicaPeerView } from "./peers";
+import { ReplicaPeerChannel, supportsReplicaPeers } from "./peer-transport";
 
 export interface ReplicaObjectChanges {
   readonly names: readonly string[];
@@ -36,7 +38,7 @@ export interface ReplicaObjectProvider {
   changes?(prefix: string, cursor?: string): Promise<ReplicaObjectChanges>;
   watch?(prefix: string, changed: () => void): () => void;
 }
-export interface ReplicaEndpoint {
+export interface ReplicaEndpoint extends Partial<ReplicaPeerEndpoint> {
   readonly protocolEpoch?: number;
   schemaMaterial?(): Promise<Uint8Array>;
   acceptSchema?(input: ReplicaSchemaAnnouncement): void | Promise<void>;
@@ -73,6 +75,7 @@ function readDataScope(input: unknown): ReplicaDataScope {
   return { schemaRevision: Number(value.schemaRevision), profile: value.profile };
 }
 export type ReplicationStatus = {
+  readonly peers?: ReplicaPeerView;
   readonly phase: "stopped" | "idle" | "syncing" | "waiting" | "error";
   readonly error?: string;
   readonly backlog?: ReplicaBacklog;
@@ -83,6 +86,8 @@ export type ReplicationStatus = {
   };
 };
 export class AutomaticReplicaSync {
+  readonly #peers: ReplicaPeerChannel | undefined;
+  #peerView: ReplicaPeerView | undefined;
   readonly libraryRoot: string;
   readonly dataRoot: string;
   readonly dataScope: ReplicaDataScope;
@@ -147,6 +152,16 @@ export class AutomaticReplicaSync {
       endpoint.protocolEpoch === undefined
         ? `${this.dataRoot}events/`
         : `${this.libraryRoot}data/epoch-${endpoint.protocolEpoch}/events/`;
+    this.#peers =
+      endpoint.protocolEpoch !== undefined && supportsReplicaPeers(endpoint)
+        ? new ReplicaPeerChannel(
+            endpoint,
+            provider,
+            this.libraryRoot,
+            prefix => this.names(prefix),
+            schemaRevision
+          )
+        : undefined;
   }
   get status(): ReplicationStatus {
     return this.#status;
@@ -156,6 +171,7 @@ export class AutomaticReplicaSync {
     return () => this.#listeners.delete(listener);
   }
   private statusChanged(status: ReplicationStatus): void {
+    if (this.#peerView) status = { ...status, peers: this.#peerView };
     this.#status = status;
     if (status.phase !== "syncing")
       this.diagnostics.changed(
@@ -175,6 +191,14 @@ export class AutomaticReplicaSync {
       } catch (error) {
         this.diagnostics.changed("lifecycle", "summary", {}, error);
       }
+  }
+  async retireDevice(actor: string): Promise<void> {
+    if (!this.#running || !this.#peers) throw new Error("REPLICA_PEER_UNAVAILABLE");
+    await this.flush();
+    if (!this.#running) throw new Error("REPLICA_CLOSED");
+    this.#peerView = await this.#peers.retire(actor);
+    this.statusChanged(this.#status);
+    this.schedule();
   }
   private rememberPublished(name: string): void {
     this.#published.delete(name);
@@ -278,6 +302,7 @@ export class AutomaticReplicaSync {
         });
     } catch (error) {
       this.#dirty = false;
+      if (this.#peers) this.#peerView = await this.#peers.view().catch(() => undefined);
       if (this.#running)
         this.statusChanged({
           phase: "error",
@@ -416,6 +441,8 @@ export class AutomaticReplicaSync {
       });
       this.#checkpointUploaded = true;
     }
+    const peerRound = await this.#peers?.before();
+    this.#waitingForPreparation ||= peerRound?.canPublish === false;
     const eventsRoot = this.eventsRoot;
     let page: ReplicaFramePage;
     do {
@@ -432,7 +459,7 @@ export class AutomaticReplicaSync {
           })
         ).values(),
       ];
-      for (let offset = 0; offset < frames.length; offset += 4) {
+      for (let offset = 0; offset < frames.length && peerRound?.canPublish !== false; offset += 4) {
         const results = await Promise.allSettled(
           frames.slice(offset, offset + 4).map(async ({ name, frame }) => {
             if (!this.#published.has(name)) {
@@ -460,8 +487,8 @@ export class AutomaticReplicaSync {
         const failed = results.find(result => result.status === "rejected");
         if (failed?.status === "rejected") throw failed.reason;
       }
-      this.#frameCursor = page.cursor;
-    } while (page.hasMore && this.#running);
+      if (peerRound?.canPublish !== false) this.#frameCursor = page.cursor;
+    } while (page.hasMore && this.#running && peerRound?.canPublish !== false);
     if (this.endpoint.protocolEpoch === 1) {
       const legacy = `${this.dataRoot}events/`;
       await this.receiveNames(legacy, await this.names(legacy));
@@ -510,6 +537,10 @@ export class AutomaticReplicaSync {
         failed: this.#resources.failed.length,
       });
     this.#backlog = await this.endpoint.backlog();
+    if (this.#peers)
+      this.#peerView = await this.#peers.after(
+        peerRound?.canPublish ? peerRound.publishedSequence : undefined
+      );
     if (this.#backlog.incompatible && !this.#backlog.invalid && recovered) {
       this.#dirty = true;
       return;

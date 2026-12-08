@@ -143,3 +143,20 @@ CREATE TABLE IF NOT EXISTS replica_reference_index_state (
   profile_hash TEXT NOT NULL,
   forward_schema INTEGER NOT NULL CHECK(forward_schema IN(0,1))
 );
+
+CREATE TABLE IF NOT EXISTS replica_peer_records (
+  digest TEXT PRIMARY KEY NOT NULL CHECK(length(digest)=64),
+  payload BLOB NOT NULL,
+  status TEXT NOT NULL CHECK(status IN('known','invalid')),
+  actor_id TEXT,
+  issuer_id TEXT,
+  sequence INTEGER,
+  kind TEXT,
+  published INTEGER NOT NULL DEFAULT 0 CHECK(published IN(0,1)),
+  CHECK(status='invalid' OR (actor_id IS NOT NULL AND issuer_id IS NOT NULL AND sequence>0 AND kind IN('watermark','retirement')))
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_replica_peer_records_issuer ON replica_peer_records(issuer_id,sequence) WHERE status='known';
+CREATE TABLE IF NOT EXISTS replica_peer_counter (
+  id TEXT PRIMARY KEY NOT NULL CHECK(id='main'),
+  sequence INTEGER NOT NULL CHECK(sequence>=0)
+);

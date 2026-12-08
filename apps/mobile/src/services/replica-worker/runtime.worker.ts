@@ -270,6 +270,22 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.schemaMaterial();
     case "acceptSchema":
       return value.acceptSchema(request.input);
+    case "peerPosition":
+      return value.peerPosition();
+    case "preparePeerWatermark":
+      return value.preparePeerWatermark(request.input);
+    case "peerView":
+      return value.peerView();
+    case "peerRecords":
+      return value.peerRecords();
+    case "knownPeerRecords":
+      return value.knownPeerRecords(request.input);
+    case "receivePeer":
+      return value.receivePeer(request.input);
+    case "confirmPeer":
+      return value.confirmPeer(request.input);
+    case "retirePeer":
+      return value.retirePeer(request.input);
     case "framesPage":
       return value.framesPage(request.input);
     case "knownEncodings":

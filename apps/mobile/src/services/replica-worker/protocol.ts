@@ -13,6 +13,14 @@ import type { MobileCaptureScope } from "../replica-capture";
 import type { createMobileReplicaEndpoint } from "../replica-endpoint";
 import type { ProfileAnchor } from "@tau/database-replication/main/profile-material";
 import type { ReplicaSchemaAnnouncement } from "@tau/database-replication/unknown-state";
+import type { ReplicaPeerEndpoint } from "@tau/database-replication/peers";
+
+type PeerCalls = {
+  [K in keyof ReplicaPeerEndpoint]: {
+    input: Parameters<ReplicaPeerEndpoint[K]>[0];
+    output: Awaited<ReturnType<ReplicaPeerEndpoint[K]>>;
+  };
+};
 
 export type WorkerReplicaOptions = Pick<
   CapturedSourceOptions,
@@ -28,7 +36,7 @@ export type WorkerReplicaOptions = Pick<
 export type WorkerReplicaDiagnostics = Awaited<
   ReturnType<typeof createMobileReplicaEndpoint>
 >["diagnostics"];
-export interface WorkerReplicaCalls {
+export interface WorkerReplicaCalls extends PeerCalls {
   diagnosticRound: { input: string; output: void };
   upgrade: {
     input: {

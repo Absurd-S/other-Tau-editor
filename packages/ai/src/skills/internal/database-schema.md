@@ -2003,6 +2003,26 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `profile_hash`   | `TEXT NOT NULL`                                  |
 | `forward_schema` | `INTEGER NOT NULL CHECK(forward_schema IN(0,1))` |
 
+### `replica_peer_records`
+
+| 字段        | SQLite 定义                                           |
+| ----------- | ----------------------------------------------------- |
+| `digest`    | `TEXT PRIMARY KEY NOT NULL CHECK(length(digest)=64)`  |
+| `payload`   | `BLOB NOT NULL`                                       |
+| `status`    | `TEXT NOT NULL CHECK(status IN('known','invalid'))`   |
+| `actor_id`  | `TEXT`                                                |
+| `issuer_id` | `TEXT`                                                |
+| `sequence`  | `INTEGER`                                             |
+| `kind`      | `TEXT`                                                |
+| `published` | `INTEGER NOT NULL DEFAULT 0 CHECK(published IN(0,1))` |
+
+### `replica_peer_counter`
+
+| 字段       | SQLite 定义                                  |
+| ---------- | -------------------------------------------- |
+| `id`       | `TEXT PRIMARY KEY NOT NULL CHECK(id='main')` |
+| `sequence` | `INTEGER NOT NULL CHECK(sequence>=0)`        |
+
 ### `content_document_intents`
 
 | 字段         | SQLite 定义                                                                   |

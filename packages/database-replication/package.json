@@ -38,6 +38,8 @@
     "./stored-values": "./src/stored-values.ts",
     "./schema-history": "./src/schema-history.ts",
     "./unknown-state": "./src/unknown-state.ts",
+    "./applied-horizon": "./src/applied-horizon.ts",
+    "./peers": "./src/peers.ts",
     "./slot-keys": "./src/slot-keys.ts",
     "./store": "./src/store.ts",
     "./transport": "./src/transport.ts",

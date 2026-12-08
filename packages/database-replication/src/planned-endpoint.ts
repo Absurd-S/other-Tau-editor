@@ -427,6 +427,30 @@ export class PlannedReplicaEndpoint {
     const frozen = structuredClone(input);
     return this.mutate(store => store.acceptSchema(frozen));
   }
+  peerPosition() {
+    return this.mutate(store => store.peerPosition());
+  }
+  preparePeerWatermark(input: { schemaRevision: number; publishedSequence?: string; now: number }) {
+    return this.mutate(store => store.preparePeerWatermark(input));
+  }
+  peerView() {
+    return this.mutate(store => store.peerView());
+  }
+  peerRecords() {
+    return this.mutate(store => store.peerRecords());
+  }
+  knownPeerRecords(hashes: readonly string[]) {
+    return this.mutate(store => store.knownPeerRecords(hashes));
+  }
+  receivePeer(bytes: Uint8Array) {
+    return this.mutate(store => store.receivePeer(bytes));
+  }
+  confirmPeer(digest: string) {
+    return this.mutate(store => store.confirmPeer(digest));
+  }
+  retirePeer(actor: string) {
+    return this.mutate(store => store.retirePeer(actor));
+  }
   reconcile(): Promise<void> {
     return this.mutate(store => store.reconcile());
   }
