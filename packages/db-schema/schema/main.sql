@@ -2236,6 +2236,12 @@ CREATE TABLE IF NOT EXISTS replica_rollup_state (
   manifest BLOB NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS replica_rollup_frames (
+  manifest_hash BLOB NOT NULL CHECK(length(manifest_hash)=32),
+  encoding_hash BLOB NOT NULL CHECK(length(encoding_hash)=32),
+  PRIMARY KEY(manifest_hash,encoding_hash)
+) WITHOUT ROWID;
+
 -- 原生标量写入与协同检查点之间的耐久屏障；处理完成前不发布旧状态。
 CREATE TABLE IF NOT EXISTS content_document_intents (
   sequence INTEGER PRIMARY KEY AUTOINCREMENT,

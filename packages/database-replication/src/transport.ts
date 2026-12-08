@@ -6,7 +6,7 @@ import {
 import { Buffer, decodeUtf8 } from "./bytes";
 import { canonicalJson, readObject } from "@tau/db-schema/replication";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
-import { publishReplicaCheckpoint } from "./checkpoint-transfer";
+import { publishReplicaCheckpoint, readReplicaCheckpointHeader } from "./checkpoint-transfer";
 import {
   replicaObjectExists,
   bytesHash,
@@ -24,7 +24,7 @@ import type { ReplicaPeerEndpoint, ReplicaPeerView } from "./peers";
 import { ReplicaPeerChannel, supportsReplicaPeers } from "./peer-transport";
 import type { ReplicaDeletedObjects } from "./object-deletion";
 import { replicaReadProtocolEpochs } from "./protocol-epochs";
-import type { ReplicaRollupEndpoint } from "./rollup-installation";
+import type { ReplicaRollupEndpoint, ReplicaRollupWitness } from "./rollup-installation";
 import { listReplicaRollupManifests, selectReplicaRollup } from "./rollup-join";
 import { receiveReplicaRollup } from "./rollup-receive";
 
@@ -114,6 +114,8 @@ export class AutomaticReplicaSync {
   #checkpointUploaded = false;
   #schemaHistoryUploaded = false;
   #rollupNames: string | undefined;
+  #rollupArchive: ReplicaRollupWitness | undefined;
+  #rollupPending: ReplicaRollupWitness | undefined;
   #waitingForPreparation = false;
   #backlog: ReplicaBacklog | undefined;
   #frameCursor: string | undefined;
@@ -338,6 +340,8 @@ export class AutomaticReplicaSync {
     this.#published.clear();
     this.#checkpointUploaded = false;
     this.#rollupNames = undefined;
+    this.#rollupArchive = undefined;
+    this.#rollupPending = undefined;
   }
   private async once(): Promise<void> {
     const now = new Date();
@@ -452,19 +456,26 @@ export class AutomaticReplicaSync {
     )
       throw new Error("REPLICA_DATA_SCOPE_CONFLICT: 远端原数据命名空间不同，原队列保留");
     const recovered = await this.endpoint.retryIncompatibleInputs?.();
+    const peerRound = await this.#peers?.before();
+    this.#waitingForPreparation ||= peerRound?.canPublish === false;
+    if (peerRound?.canPublish !== false) await this.receiveRollups();
     if (!this.#checkpointUploaded) {
       if (!checkpoint) throw new Error("检查点发布依据缺失");
       const started = Date.now();
-      await publishReplicaCheckpoint(this.provider, this.dataRoot, checkpoint);
+      if (this.#rollupArchive) {
+        const anchor = await readReplicaCheckpointHeader(this.provider, this.dataRoot);
+        if (
+          canonicalJson(anchor.header) !== canonicalJson(checkpoint.header) ||
+          anchor.rowCount !== checkpoint.rowCount
+        )
+          throw new Error("REPLICA_ROLLUP_INVALID: 远端原基线锚点不符，原材料保留");
+      } else await publishReplicaCheckpoint(this.provider, this.dataRoot, checkpoint);
       this.diagnostics.emit("transport", "checkpoint", {
         count: checkpoint.rowCount,
         durationMs: Date.now() - started,
       });
       this.#checkpointUploaded = true;
     }
-    const peerRound = await this.#peers?.before();
-    this.#waitingForPreparation ||= peerRound?.canPublish === false;
-    if (peerRound?.canPublish !== false) await this.receiveRollups();
     const eventsRoot = this.eventsRoot;
     let page: ReplicaFramePage;
     do {
@@ -481,11 +492,20 @@ export class AutomaticReplicaSync {
           })
         ).values(),
       ];
+      const archived = new Set<string>();
+      if (this.#rollupArchive && this.endpoint.archivedEncodings)
+        for (let offset = 0; offset < frames.length; offset += 512)
+          for (const hash of await this.endpoint.archivedEncodings({
+            id: this.#rollupArchive.id,
+            hashes: frames.slice(offset, offset + 512).map(item => bytesHash(item.frame)),
+          }))
+            archived.add(hash);
       for (let offset = 0; offset < frames.length && peerRound?.canPublish !== false; offset += 4) {
         const results = await Promise.allSettled(
           frames.slice(offset, offset + 4).map(async ({ name, frame }) => {
             if (!this.#published.has(name)) {
               if (
+                !archived.has(bytesHash(frame)) &&
                 !(await replicaObjectExists(this.provider, name)) &&
                 !(await this.publishedInPreviousTrack(frame))
               ) {
@@ -620,13 +640,29 @@ export class AutomaticReplicaSync {
       endpoint.protocolEpoch === undefined ||
       endpoint.protocolEpoch < 2 ||
       !endpoint.rollupReceipt ||
-      !endpoint.adoptRollup
+      !endpoint.adoptRollup ||
+      !endpoint.indexRollupPart ||
+      !endpoint.archivedEncodings
     )
       return;
     const scope = { ...endpoint.configuration, protocolEpoch: endpoint.protocolEpoch };
     const names = await listReplicaRollupManifests(this.provider, scope),
       stamp = canonicalJson(names);
-    if (stamp === this.#rollupNames) return;
+    if (stamp === this.#rollupNames) {
+      if (this.#rollupPending) {
+        try {
+          await endpoint.adoptRollup({
+            witness: this.#rollupPending,
+            schemaRevision: this.schemaRevision,
+          });
+          this.#rollupPending = undefined;
+        } catch (error) {
+          if (!(error instanceof Error) || !error.message.startsWith("REPLICA_ROLLUP_WAITING"))
+            throw error;
+        }
+      }
+      return;
+    }
     const baseline = await (endpoint.publicationCheckpointSource?.() ??
       endpoint.checkpointSource());
     const rollup = await selectReplicaRollup(this.provider, names, {
@@ -635,15 +671,21 @@ export class AutomaticReplicaSync {
       schemaRevision: this.schemaRevision,
       original: baseline.header,
     });
-    if (rollup)
-      await receiveReplicaRollup(
-        endpoint as ReplicaEndpoint & ReplicaRollupEndpoint,
-        rollup,
-        this.schemaRevision,
-        () => {
-          if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
-        }
-      );
+    const received = rollup
+      ? await receiveReplicaRollup(
+          endpoint as ReplicaEndpoint & ReplicaRollupEndpoint,
+          rollup,
+          this.schemaRevision,
+          () => {
+            if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
+          }
+        )
+      : undefined;
+    this.#rollupArchive = received?.witness;
+    this.#rollupPending =
+      received && !received.adopted && rollup?.manifest.current.profile === endpoint.profile.hash
+        ? received.witness
+        : undefined;
     this.#rollupNames = stamp;
   }
   private async publishedInPreviousTrack(frame: Uint8Array): Promise<boolean> {

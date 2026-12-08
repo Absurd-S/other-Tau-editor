@@ -32,7 +32,7 @@ function* batches(items: Iterable<Uint8Array>): Generator<Uint8Array[]> {
   let page: Uint8Array[] = [],
     bytes = 0;
   for (const item of items) {
-    if (page.length && (page.length >= 64 || bytes + item.byteLength > 4 * 1024 * 1024)) {
+    if (page.length && (page.length >= 1000 || bytes + item.byteLength > 4 * 1024 * 1024)) {
       yield page;
       page = [];
       bytes = 0;
@@ -97,7 +97,7 @@ function* metadata(db: Database.Database): Generator<Uint8Array> {
     for (;;) {
       const rows = db
         .prepare(
-          `SELECT * FROM ${quoteIdentifier(table)} ${after ? `WHERE (${order})>(${keys.map(() => "?").join(",")})` : ""} ORDER BY ${order} LIMIT 64`
+          `SELECT * FROM ${quoteIdentifier(table)} ${after ? `WHERE (${order})>(${keys.map(() => "?").join(",")})` : ""} ORDER BY ${order} LIMIT 1`
         )
         .all(...(after ?? [])) as Record<string, Scalar>[];
       if (!rows.length) break;
@@ -207,6 +207,8 @@ export async function prepareReplicaRollupSource(
           seen.db.exec("CREATE TABLE seen(hash TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID");
           const remember = seen.db.prepare("INSERT OR IGNORE INTO seen VALUES(?)");
           let cursor: string | undefined;
+          let pending: Uint8Array[] = [],
+            bytes = 0;
           for (;;) {
             check();
             const page = await readReplicaFramePage(
@@ -216,11 +218,23 @@ export async function prepareReplicaRollupSource(
               1
             );
             check();
-            for (const frame of page.frames)
-              if (remember.run(bytesHash(frame)).changes) yield [frame];
+            for (const frame of page.frames) {
+              if (!remember.run(bytesHash(frame)).changes) continue;
+              if (
+                pending.length &&
+                (pending.length >= 1000 || bytes + frame.byteLength > 4 * 1024 * 1024)
+              ) {
+                yield pending;
+                pending = [];
+                bytes = 0;
+              }
+              pending.push(frame);
+              bytes += frame.byteLength;
+            }
             if (!page.hasMore) break;
             cursor = page.cursor;
           }
+          if (pending.length) yield pending;
         } finally {
           seen.close();
         }

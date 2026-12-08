@@ -2039,6 +2039,15 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `manifest_hash` | `TEXT NOT NULL CHECK(length(manifest_hash)=64)` |
 | `manifest`      | `BLOB NOT NULL`                                 |
 
+### `replica_rollup_frames`
+
+| 字段            | SQLite 定义                                     |
+| --------------- | ----------------------------------------------- |
+| `manifest_hash` | `BLOB NOT NULL CHECK(length(manifest_hash)=32)` |
+| `encoding_hash` | `BLOB NOT NULL CHECK(length(encoding_hash)=32)` |
+
+主键：`(manifest_hash,encoding_hash)`；`WITHOUT ROWID`。
+
 ### `content_document_intents`
 
 | 字段         | SQLite 定义                                                                   |

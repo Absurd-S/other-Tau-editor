@@ -2,7 +2,11 @@ import type Database from "better-sqlite3";
 import { canonicalJson, replicaVectorCovers } from "@tau/db-schema/replication";
 import { readReplicaAppliedHorizon } from "./applied-horizon";
 import { decodeUtf8, encodeUtf8 } from "./bytes";
-import { decodeReplicaRollupManifest, type ReplicaRollupManifest } from "./rollup-transfer";
+import {
+  decodeReplicaRollupManifest,
+  type ReplicaRollupManifest,
+  type ReplicaRollupPart,
+} from "./rollup-transfer";
 import { REPLICA_ROLLUP_METADATA } from "./rollup-state";
 import { decodeReplicaProfileMaterial } from "./schema-history";
 import { replicaReadProtocolEpochs } from "./protocol-epochs";
@@ -19,6 +23,15 @@ export interface ReplicaRollupEndpoint {
     witness: ReplicaRollupWitness;
     schemaRevision: number;
   }): void | Promise<void>;
+  indexRollupPart(input: {
+    witness: ReplicaRollupWitness;
+    part: ReplicaRollupPart;
+    bytes: Uint8Array;
+  }): void | Promise<void>;
+  archivedEncodings(input: {
+    id: string;
+    hashes: readonly string[];
+  }): readonly string[] | Promise<readonly string[]>;
 }
 
 /** 接纳回执只证明已应用原包；删除执行器仍须独立核验完整可恢复材料。 */

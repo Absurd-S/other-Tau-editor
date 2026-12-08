@@ -5,6 +5,7 @@ import {
   decodeReplicaCheckpoint,
   readLogicalRows,
   readObject,
+  readReplicaCheckpointIdentity,
 } from "@tau/db-schema/replication";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
 import type { ReplicaObjectProvider } from "./transport";
@@ -74,6 +75,18 @@ const MAX_PART_BYTES = 16 * 1024 * 1024;
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const encode = (value: unknown) => encodeUtf8(canonicalJson(value));
 type Part = { hash: string; rows: number; bytes: number };
+
+export async function readReplicaCheckpointHeader(
+  provider: Pick<ReplicaObjectProvider, "get">,
+  prefix: string
+) {
+  const bytes = await provider.get(`${prefix}checkpoint.json`);
+  if (!bytes) throw new Error("检查点清单缺失，原材料保留");
+  const manifest = readManifest(bytes),
+    header = { ...readReplicaCheckpointIdentity(encode(manifest.header)), rows: [] };
+  if (canonicalJson(header) !== canonicalJson(manifest.header)) throw new Error("检查点清单头无效");
+  return { header, rowCount: manifest.rowCount };
+}
 
 function readManifest(bytes: Uint8Array) {
   if (bytes.length > MAX_MANIFEST_BYTES) throw new Error("检查点清单超出接纳预算");

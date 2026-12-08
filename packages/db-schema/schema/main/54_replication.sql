@@ -172,3 +172,9 @@ CREATE TABLE IF NOT EXISTS replica_rollup_state (
   manifest_hash TEXT NOT NULL CHECK(length(manifest_hash)=64),
   manifest BLOB NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS replica_rollup_frames (
+  manifest_hash BLOB NOT NULL CHECK(length(manifest_hash)=32),
+  encoding_hash BLOB NOT NULL CHECK(length(encoding_hash)=32),
+  PRIMARY KEY(manifest_hash,encoding_hash)
+) WITHOUT ROWID;

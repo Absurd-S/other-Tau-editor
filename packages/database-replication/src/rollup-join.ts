@@ -117,7 +117,7 @@ export async function selectReplicaRollup(
       manifest.current.profile !== scope.profile
     )
       throw new Error("REPLICA_PROFILE_CHANGED: 当前结构版本的滚动规则与本机不符");
-    if (manifest.current.profile !== scope.profile) continue;
+    if (scope.joining && manifest.current.profile !== scope.profile) continue;
     if (scope.profiles && canonicalJson(scope.profiles) !== canonicalJson(manifest.profiles))
       throw new Error("REPLICA_SCHEMA_HISTORY_INVALID: 滚动规则路径与配对见证不符");
     eligible = true;

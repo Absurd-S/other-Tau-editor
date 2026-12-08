@@ -287,6 +287,10 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.rollupReceipt();
     case "adoptRollup":
       return value.adoptRollup(request.input);
+    case "indexRollupPart":
+      return value.indexRollupPart(request.input);
+    case "archivedEncodings":
+      return value.archivedEncodings(request.input);
     case "preparePeerWatermark":
       return value.preparePeerWatermark(request.input);
     case "peerView":

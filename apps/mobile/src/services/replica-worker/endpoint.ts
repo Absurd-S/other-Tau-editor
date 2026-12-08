@@ -569,6 +569,8 @@ export async function createMobileReplicaWorker(
       peerPosition: () => request("peerPosition", undefined),
       rollupReceipt: () => request("rollupReceipt", undefined),
       adoptRollup: input => request("adoptRollup", input),
+      indexRollupPart: input => request("indexRollupPart", input),
+      archivedEncodings: input => request("archivedEncodings", input),
       preparePeerWatermark: input => request("preparePeerWatermark", input),
       peerView: () => request("peerView", undefined),
       peerRecords: () => request("peerRecords", undefined),

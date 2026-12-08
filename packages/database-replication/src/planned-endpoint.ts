@@ -39,6 +39,7 @@ import { ReplicaProfileHistory } from "./profile-history";
 import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import type { ReplicaRollupWitness } from "./rollup-installation";
+import type { ReplicaRollupPart } from "./rollup-transfer";
 
 export interface PlannedReplicaEffects {
   publish(): void;
@@ -436,6 +437,17 @@ export class PlannedReplicaEndpoint {
   }
   rollupReceipt() {
     return this.mutate(store => store.rollupReceipt());
+  }
+  indexRollupPart(input: {
+    witness: ReplicaRollupWitness;
+    part: ReplicaRollupPart;
+    bytes: Uint8Array;
+  }) {
+    const frozen = structuredClone(input);
+    return this.mutate(store => store.indexRollupPart(frozen));
+  }
+  archivedEncodings(input: { id: string; hashes: readonly string[] }) {
+    return this.mutate(store => store.archivedEncodings(input));
   }
   adoptRollup(input: { witness: ReplicaRollupWitness; schemaRevision: number }) {
     const frozen = structuredClone(input);

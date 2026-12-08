@@ -73,7 +73,12 @@ import { ReplicaPeers, type ReplicaPeerPosition, type ReplicaPeerView } from "./
 import { readReplicaAppliedHorizon } from "./applied-horizon";
 import { replicaReadProtocolEpochs } from "./protocol-epochs";
 import { readReplicaRollupWitness, type ReplicaRollupWitness } from "./rollup-installation";
-import { decodeReplicaRollupManifest } from "./rollup-transfer";
+import {
+  decodeReplicaRollupManifest,
+  readReplicaRollupPage,
+  type ReplicaRollupPart,
+} from "./rollup-transfer";
+import { bytesHash } from "./objects";
 import { ReplicaProjections, type ReplicaProjectorFactory } from "./projections";
 import { CodecRowAdmissions, codecAdmissionChanges } from "./codec-admissions";
 import { ReplicaCascades } from "./cascade-install";
@@ -1355,6 +1360,55 @@ export class ReplicaStore {
       throw new Error("REPLICA_ROLLUP_INVALID: 本机接纳原基线不符，原材料保留");
     return { id: saved.manifest_hash, manifest: decodeUtf8(saved.manifest) };
   }
+  indexRollupPart(input: {
+    witness: ReplicaRollupWitness;
+    part: ReplicaRollupPart;
+    bytes: Uint8Array;
+  }): void {
+    const manifest = decodeReplicaRollupManifest(encodeUtf8(input.witness.manifest), {
+      ...this.configuration,
+      protocolEpoch: this.protocolEpoch ?? 0,
+      id: input.witness.id,
+    });
+    if (
+      input.part.kind !== "frames" ||
+      !manifest.parts.some(part => canonicalJson(part) === canonicalJson(input.part))
+    )
+      throw new Error("REPLICA_ROLLUP_INVALID: 原包页不属于清单");
+    const hashes = readReplicaRollupPage(input.bytes, input.part).map(bytes =>
+      Buffer.from(bytesHash(bytes), "hex")
+    );
+    this.peerMutation(() =>
+      this.driver.db
+        .transaction(() => {
+          const insert = this.driver.db.prepare(
+              "INSERT OR IGNORE INTO replica_rollup_frames VALUES(?,?)"
+            ),
+            id = Buffer.from(input.witness.id, "hex");
+          for (const hash of hashes) insert.run(id, hash);
+        })
+        .immediate()
+    );
+  }
+  archivedEncodings(input: { id: string; hashes: readonly string[] }): readonly string[] {
+    if (
+      !/^[a-f0-9]{64}$/.test(input.id) ||
+      input.hashes.length > 512 ||
+      input.hashes.some(hash => !/^[a-f0-9]{64}$/.test(hash))
+    )
+      throw new Error("REPLICA_ROLLUP_INVALID: 原包查询范围无效");
+    if (!input.hashes.length) return [];
+    return (
+      this.driver.db
+        .prepare(
+          `SELECT hex(encoding_hash) AS hash FROM replica_rollup_frames WHERE manifest_hash=? AND encoding_hash IN(${input.hashes.map(() => "?").join(",")})`
+        )
+        .all(
+          Buffer.from(input.id, "hex"),
+          ...input.hashes.map(hash => Buffer.from(hash, "hex"))
+        ) as { hash: string }[]
+    ).map(row => row.hash.toLowerCase());
+  }
   adoptRollup(input: { witness: ReplicaRollupWitness; schemaRevision: number }): void {
     const { witness, schemaRevision } = input;
     const manifest = readReplicaRollupWitness(witness, {
@@ -1392,6 +1446,9 @@ export class ReplicaStore {
               "INSERT INTO replica_rollup_state VALUES('main',?,?) ON CONFLICT(id) DO UPDATE SET manifest_hash=excluded.manifest_hash,manifest=excluded.manifest"
             )
             .run(witness.id, Buffer.from(witness.manifest));
+          this.driver.db
+            .prepare("DELETE FROM replica_rollup_frames WHERE manifest_hash<>?")
+            .run(Buffer.from(witness.id, "hex"));
         })
         .immediate()
     );
