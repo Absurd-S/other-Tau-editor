@@ -1,0 +1,241 @@
+import {
+  canonicalJson,
+  nativeValue,
+  replicaVectorCovers,
+  sqlValue,
+} from "@tau/db-schema/replication";
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import * as Y from "yjs";
+import { encodeUtf8 } from "../bytes";
+import { bytesHash } from "../objects";
+import type { ReplicaStore } from "../store";
+import type { ReplicaPeerPosition, ReplicaPeerView } from "../peers";
+import type { ReplicaResourceGcScope } from "../resource-gc";
+import { replicaResourceGcMembership } from "../resource-gc-control";
+
+interface HistoryPayload {
+  readonly id: string;
+  readonly document: string;
+  readonly previous: string | null;
+  readonly target: string | null;
+  readonly checkpoint: boolean;
+  readonly retired: boolean;
+  readonly marked: boolean;
+  readonly metadata: string;
+  readonly payload: string | null;
+  readonly physicalBytes: number;
+}
+export interface ReplicaHistoryGcObservation {
+  readonly scope: ReplicaResourceGcScope;
+  readonly actor: string;
+  readonly stamp: string;
+  readonly position: ReplicaPeerPosition;
+  readonly inventory: string;
+  readonly roots: readonly string[];
+  readonly blockers: readonly string[];
+  readonly versions: readonly HistoryPayload[];
+}
+const digest = (value: unknown) => bytesHash(encodeUtf8(canonicalJson(value)));
+
+/** 只读取既有退役事实；本机缓存、草稿与恢复持有必须由所属存储端口明确确认。 */
+export function observeReplicaHistoryGc(
+  store: ReplicaStore,
+  schemaRevision: number,
+  local?: { readonly complete: boolean; readonly versions: Iterable<string> }
+): ReplicaHistoryGcObservation {
+  const { db } = store.driver;
+  if (db.inTransaction) throw new Error("REPLICA_TRANSACTION_ACTIVE");
+  const stamp = store.driver.stamp();
+  const readiness = store.retentionRoots("content_history_versions", {
+    read: () => ({ complete: local?.complete === true, roots: [] }),
+  });
+  const blockers = new Set<string>(readiness.blockers),
+    versions: HistoryPayload[] = [];
+  let roots: string[] = [];
+  const readOnly = Boolean(db.pragma("query_only", { simple: true }));
+  try {
+    if (!readOnly) db.pragma("query_only=ON");
+    roots = [...new Set(local?.versions ?? [])].sort();
+    db.transaction(() => {
+      for (const row of db
+        .prepare(
+          `SELECT v.*,EXISTS(SELECT 1 FROM content_history_retirements r WHERE r.version_id=v.id) AS marked FROM content_history_versions v ORDER BY v.id`
+        )
+        .iterate() as Iterable<{
+        id: string;
+        document_id: string;
+        version_key: string;
+        previous_id: string | null;
+        target_id: string | null;
+        checkpoint: number | bigint;
+        retired: number | bigint;
+        marked: number | bigint;
+        metadata: string;
+        state: Uint8Array | null;
+        payload_codec: string;
+      }>) {
+        if (
+          row.id !== canonicalJson([row.document_id, row.version_key]) ||
+          ![0, 1].includes(Number(row.checkpoint)) ||
+          ![0, 1].includes(Number(row.retired))
+        )
+          throw new Error("REPLICA_HISTORY_GC_INVALID");
+        const values = standardReplicaCodecs["history-payload@1"]!.normalizeSql!([
+          sqlValue(row.state),
+          sqlValue(row.payload_codec),
+        ]);
+        const payload = nativeValue(values[0]!);
+        if (payload !== null && !(payload instanceof Uint8Array))
+          throw new Error("REPLICA_HISTORY_GC_INVALID");
+        if (payload) Y.decodeUpdate(payload);
+        const metadata = JSON.parse(row.metadata);
+        if (!metadata || typeof metadata !== "object" || Array.isArray(metadata))
+          throw new Error("REPLICA_HISTORY_GC_INVALID");
+        if (metadata.kind === "edit" && metadata.sealed !== true) blockers.add("pending-input");
+        versions.push({
+          id: row.id,
+          document: row.document_id,
+          previous: row.previous_id,
+          target: row.target_id,
+          checkpoint: Boolean(row.checkpoint),
+          retired: Boolean(row.retired),
+          marked: Boolean(row.marked),
+          metadata: row.metadata,
+          payload: payload === null ? null : bytesHash(payload),
+          physicalBytes: row.state?.length ?? 0,
+        });
+      }
+    })();
+  } catch {
+    blockers.add("invalid-material");
+  } finally {
+    if (!readOnly) db.pragma("query_only=OFF");
+  }
+  const position = store.peerPosition();
+  if (store.driver.stamp() !== stamp) blockers.add("source-changed");
+  return {
+    scope: {
+      source: store.configuration.source,
+      epoch: store.configuration.epoch,
+      profile: store.profile.hash,
+      checkpoint: store.publicationCheckpointSource().header.id,
+      protocolEpoch: store.protocolEpoch ?? 0,
+      schemaRevision,
+    },
+    actor: store.configuration.actor,
+    stamp,
+    position,
+    inventory: digest(versions.map(({ physicalBytes: _bytes, ...version }) => version)),
+    roots,
+    blockers: [...blockers].sort(),
+    versions,
+  };
+}
+
+/** 试算没有安装或删除端口；水位与祖先证明不能替代之后的跨端写入屏障。 */
+export function planReplicaHistoryGc(input: {
+  readonly scope: ReplicaResourceGcScope;
+  readonly peers: ReplicaPeerView;
+  readonly observations: readonly ReplicaHistoryGcObservation[];
+}) {
+  const membership = replicaResourceGcMembership(input.peers, input.scope);
+  const blockers = new Set<string>();
+  if (!Number.isSafeInteger(input.scope.protocolEpoch) || input.scope.protocolEpoch < 2)
+    blockers.add("protocol-unavailable");
+  if (!membership) blockers.add("peer-unconfirmed");
+  const observations = new Map(input.observations.map(item => [item.actor, item]));
+  if (
+    !membership ||
+    observations.size !== input.observations.length ||
+    observations.size !== membership.actors.length ||
+    membership.actors.some(actor => !observations.has(actor))
+  )
+    blockers.add("observations-incomplete");
+  const first = input.observations[0];
+  for (const item of input.observations) {
+    if (
+      canonicalJson(item.scope) !== canonicalJson(input.scope) ||
+      item.inventory !== first?.inventory
+    )
+      blockers.add("state-not-converged");
+    if (item.blockers.length) blockers.add("roots-unconfirmed");
+    if (
+      !item.position.settled ||
+      !membership ||
+      !replicaVectorCovers(item.position.applied, membership.horizon) ||
+      !replicaVectorCovers(membership.horizon, item.position.applied)
+    )
+      blockers.add("state-not-converged");
+  }
+  const versions = new Map(first?.versions.map(item => [item.id, item]));
+  const roots = new Set(input.observations.flatMap(item => item.roots));
+  const checked = new Set<string>();
+  for (const row of versions.values()) {
+    if (!row.marked) roots.add(row.id);
+    if (!row.marked && row.target) roots.add(row.target);
+    if (
+      (!row.previous && !row.checkpoint) ||
+      (row.target && versions.get(row.target)?.document !== row.document)
+    )
+      blockers.add("invalid-history-chain");
+    const seen = new Set<string>();
+    let at: HistoryPayload | undefined = row;
+    while (at && !checked.has(at.id)) {
+      if (seen.has(at.id)) {
+        blockers.add("invalid-history-chain");
+        break;
+      }
+      seen.add(at.id);
+      if (!at.previous) break;
+      const previous = versions.get(at.previous);
+      if (!previous || previous.document !== at.document) {
+        blockers.add("invalid-history-chain");
+        break;
+      }
+      at = previous;
+    }
+    for (const id of seen) checked.add(id);
+  }
+  const needed = new Set<string>();
+  const keep = (id: string) => {
+    let row = versions.get(id);
+    while (row && !needed.has(row.id)) {
+      needed.add(row.id);
+      if (!row.payload) blockers.add("required-payload-missing");
+      if (row.checkpoint || !row.previous) return;
+      row = versions.get(row.previous);
+    }
+    if (!row) blockers.add("invalid-history-chain");
+  };
+  for (const id of roots) {
+    const target = versions.get(id)?.target;
+    if (target) roots.add(target);
+    keep(id);
+    const previous = versions.get(id)?.previous;
+    if (previous) keep(previous);
+  }
+  const eligible = [...versions.values()].filter(
+    row => row.marked && row.payload && !needed.has(row.id)
+  );
+  const candidates = blockers.size
+    ? []
+    : eligible.slice(0, 256).map(row => ({ id: row.id, payload: row.payload! }));
+  const selected = new Set(candidates.map(item => item.id));
+  return {
+    scope: input.scope,
+    horizon: membership?.horizon ?? {},
+    blockers: [...blockers].sort(),
+    complete: blockers.size === 0,
+    candidates,
+    hasMore: blockers.size === 0 && eligible.length > candidates.length,
+    physicalBytes: Object.fromEntries(
+      input.observations.map(item => [
+        item.actor,
+        item.versions
+          .filter(row => selected.has(row.id))
+          .reduce((total, row) => total + row.physicalBytes, 0),
+      ])
+    ),
+    inventory: first?.inventory,
+  };
+}

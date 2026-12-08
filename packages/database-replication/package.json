@@ -56,6 +56,7 @@
     "./main/flashcard-projection": "./src/main/flashcard-projection.ts",
     "./main/content-contract-store": "./src/main/content-contract-store.ts",
     "./main/history-projection": "./src/main/history-projection.ts",
+    "./main/history-gc": "./src/main/history-gc.ts",
     "./main/retained-references": "./src/main/retained-references.ts",
     "./main/content-document": "./src/main/content-document.ts",
     "./main/content-projection": "./src/main/content-projection.ts",
