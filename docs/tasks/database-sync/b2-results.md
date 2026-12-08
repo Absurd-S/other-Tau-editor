@@ -4532,3 +4532,13 @@ Node／WASM原件契约2项通过，约4.99秒：实际修改后再清空当前�
 独立只读SQL核验6份原件夹具，逐类型确认当前NULL与新列、完整旧基线、原事件字节、2条未确认outbox及损坏材料原样保留；另核验4份历史夹具、16份候选原件见证与物理原载荷摘要。全部通过，文件读前后SHA不变，外键／完整性通过。证据为output/replica-business/stage5-field-original-{trial,history,rollup}.log、stage5-field-original-independent.json及stage5-field-original-history-independent.json。引擎／双端类型、双端Vite生产bundle及数据库边界通过；没有运行多小时全库或真机。
 
 这一步关闭回收前原件定位证明，尚未关闭C类正式跨端隔离、物理载荷释放及迟到分支续接，继续复用既有参与屏障／原生短CAS／水合捕获。schema52／167表／171索引及mainReplicationReleaseReady=false不变；阶段5第三期唯一进行中，阶段6仍等待本期完整验收提交。
+
+## 阶段5第三期：迟到历史分支的原件水合
+
+history-gc共用祖先／撤销依赖计算，restoreReplicaHistoryGcAncestors仅把仍被依赖的NULL载荷从既有原基线／原事件水合，经普通Store.write捕获和一次事务提交；不新建归档或恢复引擎。准备时核对所属行／字段、逻辑与原载荷双摘要及Yjs格式，缺任一必需原件不写，坏见证或来源变化拒绝；不覆盖非空载荷、metadata、时间、版本身份或退役事实。私有根未确认时保守要求所有版本，不把空私有列表当作完整证明。
+
+Node／WASM各两端故障注入：一端先有退休候选，另一端离线实际新增依赖旧祖先的分支，再通过正常事件收发接受对抗性NULL清空。原公共历史read.sql确实无法回放该分支，水合两项必要祖先后完整回放；没有新引用的另一项退役载荷继续为NULL。这里的无保护清空是测试故障注入，不是正式GC入口，也不称为现有线上事故。缺全部／部分原件、错误行身份及坏摘要零写；真实延迟外键使COMMIT失败，两端完整回滚原状态／事件／队列后可重试。随后两轮重复收件、冷重开和重复恢复均保持完整回放，原metadata字符串字节不变。原试算2项保持通过，新增祖先恢复2项通过；首次夹具对read.sql使用位置参数导致绑定错误，已按真实消费者使用命名参数修正，没有放宽缺载荷断言。
+
+独立只读SQL核验12份缺载荷／失败／终态数据库，原3份事件字节始终保留，只有各端恢复事件正常追加，终态两端各5事件、来源outbox3条／对端2条均保留；检查所需祖先原字节、未使用载荷仍NULL、原metadata、外键及完整性。另一独立进程按物理前驱／检查点逐版回放4份终态库，共20次，与手写操作结果一致；文件读前后SHA不变。结果为output/replica-business/stage5-history-gc-recovery-independent.json及stage5-history-gc-recovery-replay.json，运行日志为stage5-history-gc-recovery-ancestors.log。引擎／两端类型与数据库边界通过；本轮未改应用装配、原生或生产入口，未重跑先前双端构建、实际Worker或真实全库／真机长测。
+
+C类正式跨端参与、物理回收与释放仍待装配，尤其需要把本次水合接到参与期间的新输入与释放前核验，不能以手动调用恢复函数冒充正式端到端执行通过。阶段5第三期仍唯一进行中，阶段6等待，mainReplicationReleaseReady保持false。

@@ -1,0 +1,305 @@
+import { expect, it } from "vitest";
+import * as Y from "yjs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { join, resolve } from "node:path";
+import { canonicalJson } from "@tau/db-schema/replication";
+import readHistory from "@tau/db-schema/src/history-archive/read.sql?raw";
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { historyReplicaProjection } from "@tau/database-replication/main/history-projection";
+import {
+  observeReplicaHistoryGc,
+  planReplicaHistoryGc,
+  restoreReplicaHistoryGcAncestors,
+} from "@tau/database-replication/main/history-gc";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { historyGcSql, historyGcPolicies, historyGcPeers } from "./history-gc-fixture";
+
+for (const backend of ["node", "wasm"] as const)
+  it(`${backend}迟到历史分支从原件恢复被清空祖先，坏见证与COMMIT失败保留原队列，重复收件和重开仍能回放`, async () => {
+    const directory = resolve("../../output/replica-business/history-gc-recovery", randomUUID());
+    mkdirSync(directory, { recursive: true });
+    const runtime = backend === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const drivers = [new ReplicaDriver(), runtime ? runtime.open() : new ReplicaDriver()];
+    const rules = {
+      ...historyGcPolicies,
+      guard_parent: { scope: "local" as const },
+      guard_child: { scope: "local" as const },
+    };
+    for (const driver of drivers)
+      driver.db.exec(
+        historyGcSql +
+          "CREATE TABLE guard_parent(id INTEGER PRIMARY KEY);CREATE TABLE guard_child(id INTEGER REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED)"
+      );
+    const source = drivers[0]!,
+      peer = drivers[1]!;
+    const id = (key: string) => canonicalJson(["document", key]);
+    const doc = new Y.Doc({ gc: false });
+    const states: Uint8Array[] = [];
+    let previous: Uint8Array | undefined;
+    for (const [at, text] of ["起点", "旧编辑", "检查点", "当前编辑"].entries()) {
+      doc.getText("text").insert(doc.getText("text").length, text);
+      states.push(Y.encodeStateAsUpdate(doc, at % 2 === 0 ? undefined : previous));
+      previous = Y.encodeStateVector(doc);
+      source.db
+        .prepare("INSERT INTO content_history_versions VALUES(?,?,?,?,?,NULL,?,?,?,'raw',0)")
+        .run(
+          id(`v${at}`),
+          "document",
+          `v${at}`,
+          at,
+          at ? id(`v${at - 1}`) : null,
+          at % 2 === 0 ? 1 : 0,
+          canonicalJson({
+            kind: at ? "edit" : "baseline",
+            time: at + 10,
+            sealed: true,
+            operationId: `operation-${at}`,
+            detail: { original: "元数据完整保留" },
+          }),
+          states[at]
+        );
+    }
+    doc.destroy();
+    source.db
+      .prepare(
+        "INSERT INTO content_history_versions VALUES(?,'document','unused',4,NULL,NULL,1,?,?,'raw',0)"
+      )
+      .run(
+        id("unused"),
+        canonicalJson({ kind: "baseline", time: 9, detail: "没有迟到引用的退役载荷" }),
+        states[0]
+      );
+    const late = new Y.Doc({ gc: false });
+    Y.applyUpdate(late, states[0]!);
+    Y.applyUpdate(late, states[1]!);
+    const vector = Y.encodeStateVector(late);
+    late.getText("text").insert(late.getText("text").length, "迟到分支");
+    const lateState = Y.encodeStateAsUpdate(late, vector),
+      expected = late.getText("text").toString();
+    late.destroy();
+    const options = { protocolEpoch: 2, projector: historyReplicaProjection };
+    const stores: ReplicaStore[] = [];
+    const configuration = { source: "history-gc-recovery", epoch: "epoch", actor: "a" };
+    const local = { complete: true, versions: [] as string[] };
+    try {
+      stores.push(
+        await ReplicaStore.open(
+          source,
+          configuration,
+          rules,
+          undefined,
+          undefined,
+          standardReplicaCodecs,
+          options
+        )
+      );
+      stores.push(
+        await ReplicaStore.open(
+          peer,
+          { ...configuration, actor: "b" },
+          rules,
+          stores[0]!.checkpoint(),
+          undefined,
+          standardReplicaCodecs,
+          options
+        )
+      );
+      stores[0]!.write(db => {
+        for (const key of ["v0", "v1", "v2", "unused"])
+          db.prepare("INSERT INTO content_history_retirements VALUES(?,'document',?)").run(
+            id(key),
+            key
+          );
+      });
+      for (const bytes of stores[0]!.frames())
+        expect(await stores[1]!.receive(bytes)).toBe("known");
+      stores[1]!.reconcile();
+      const observations = stores.map(store => observeReplicaHistoryGc(store, 52, local));
+      const plan = planReplicaHistoryGc({
+        scope: observations[0]!.scope,
+        peers: historyGcPeers(observations),
+        observations,
+      });
+      expect(plan.candidates.map(row => row.id)).toEqual([id("unused"), id("v0"), id("v1")]);
+      writeFileSync(
+        join(directory, "plan.json"),
+        canonicalJson({
+          plan,
+          backend,
+          expected,
+          states: states.map(state => Buffer.from(state).toString("hex")),
+          lateState: Buffer.from(lateState).toString("hex"),
+        })
+      );
+      const metadata = source.db
+        .prepare("SELECT id,metadata FROM content_history_versions ORDER BY id")
+        .all();
+
+      // 复现没有跨端屏障的清空竞态，不把这次故障注入当作正式GC执行。
+      stores[1]!.write(db =>
+        db
+          .prepare(
+            "INSERT INTO content_history_versions VALUES(?,'document','late',-1,?,NULL,0,?,?,'raw',0)"
+          )
+          .run(
+            id("late"),
+            id("v1"),
+            canonicalJson({ kind: "edit", time: 99, sealed: true, operationId: "late-operation" }),
+            lateState
+          )
+      );
+      stores[0]!.write(db => {
+        for (const candidate of plan.candidates)
+          db.prepare(
+            "UPDATE content_history_versions SET state=NULL,payload_codec='raw',retired=1 WHERE id=?"
+          ).run(candidate.id);
+      });
+      for (const bytes of stores[0]!.frames())
+        expect(await stores[1]!.receive(bytes)).toBe("known");
+      for (const bytes of stores[1]!.frames())
+        expect(await stores[0]!.receive(bytes)).toBe("known");
+      for (const store of stores) store.reconcile();
+      const replay = (driver: typeof source) => {
+        const sequence = driver.db
+          .prepare("SELECT sequence FROM content_history_versions WHERE version_key='late'")
+          .pluck()
+          .get();
+        const rows = driver.db
+          .prepare(readHistory.replaceAll("?1", "@document").replaceAll("?2", "@sequence"))
+          .all({ document: "document", sequence }) as {
+          state: Uint8Array | null;
+        }[];
+        const result = new Y.Doc({ gc: false });
+        try {
+          for (const row of rows) {
+            if (!row.state) throw new Error("required-history-payload-missing");
+            Y.applyUpdate(result, row.state);
+          }
+          if (result.store.pendingStructs || result.store.pendingDs)
+            throw new Error("unresolved-history-dependency");
+          return result.getText("text").toString();
+        } finally {
+          result.destroy();
+        }
+      };
+      for (let at = 0; at < stores.length; at++) {
+        const store = stores[at]!,
+          driver = drivers[at]!;
+        expect(() => replay(driver)).toThrow("required-history-payload-missing");
+        writeFileSync(join(directory, `missing-${at}.db`), driver.db.serialize());
+        const before = driver.db.serialize();
+        expect(restoreReplicaHistoryGcAncestors(store, 52, [], local)).toEqual({
+          restored: [],
+          pending: [id("v0"), id("v1")],
+        });
+        expect(
+          restoreReplicaHistoryGcAncestors(
+            store,
+            52,
+            plan.candidates.filter(candidate => candidate.id === id("v0")),
+            local
+          )
+        ).toEqual({ restored: [], pending: [id("v1")] });
+        expect(() =>
+          restoreReplicaHistoryGcAncestors(
+            store,
+            52,
+            plan.candidates.map(candidate =>
+              candidate.id === id("v0")
+                ? {
+                    ...candidate,
+                    original: plan.candidates.find(item => item.id === id("unused"))!.original,
+                  }
+                : candidate
+            ),
+            local
+          )
+        ).toThrow("REPLICA_HISTORY_GC_INVALID");
+        expect(() =>
+          restoreReplicaHistoryGcAncestors(
+            store,
+            52,
+            plan.candidates.map(candidate => ({
+              ...candidate,
+              original: { ...candidate.original, sha256: "0".repeat(64) },
+            })),
+            local
+          )
+        ).toThrow("REPLICA_FIELD_ORIGINAL_INVALID");
+        expect(driver.db.serialize()).toEqual(before);
+        driver.db.exec(
+          "CREATE TRIGGER fail_history_hydration AFTER UPDATE OF state ON content_history_versions WHEN old.state IS NULL AND new.state IS NOT NULL BEGIN INSERT INTO guard_child VALUES(404);END"
+        );
+        const failed = driver.db.serialize();
+        expect(() => restoreReplicaHistoryGcAncestors(store, 52, plan.candidates, local)).toThrow(
+          /FOREIGN KEY|787/i
+        );
+        expect(driver.db.serialize()).toEqual(failed);
+        writeFileSync(join(directory, `failed-${at}.db`), driver.db.serialize());
+        driver.db.exec("DROP TRIGGER fail_history_hydration");
+        expect(restoreReplicaHistoryGcAncestors(store, 52, plan.candidates, local)).toEqual({
+          restored: [id("v0"), id("v1")],
+          pending: [],
+        });
+        expect(replay(driver)).toBe(expected);
+        expect(
+          driver.db
+            .prepare("SELECT state FROM content_history_versions WHERE version_key='unused'")
+            .pluck()
+            .get()
+        ).toBeNull();
+        expect(
+          driver.db
+            .prepare(
+              "SELECT id,metadata FROM content_history_versions WHERE version_key<>'late' ORDER BY id"
+            )
+            .all()
+        ).toEqual(metadata);
+        expect(restoreReplicaHistoryGcAncestors(store, 52, plan.candidates, local)).toEqual({
+          restored: [],
+          pending: [],
+        });
+        const completeState = driver.db.serialize();
+        expect(
+          restoreReplicaHistoryGcAncestors(
+            store,
+            52,
+            plan.candidates.filter(candidate => candidate.id !== id("unused")),
+            { complete: false, versions: [] }
+          )
+        ).toEqual({ restored: [], pending: [id("unused")] });
+        expect(driver.db.serialize()).toEqual(completeState);
+      }
+      for (let round = 0; round < 2; round++) {
+        for (const bytes of stores[0]!.frames())
+          expect(await stores[1]!.receive(bytes)).toBe("known");
+        for (const bytes of stores[1]!.frames())
+          expect(await stores[0]!.receive(bytes)).toBe("known");
+        for (const store of stores) store.reconcile();
+      }
+      for (let at = 0; at < stores.length; at++) {
+        stores[at]!.close({ keepDatabase: true });
+        stores[at] = await ReplicaStore.open(
+          drivers[at]!,
+          { ...configuration, actor: at ? "b" : "a" },
+          rules,
+          undefined,
+          undefined,
+          standardReplicaCodecs,
+          { ...options, initialization: "resume" }
+        );
+        expect(replay(drivers[at]!)).toBe(expected);
+        expect(restoreReplicaHistoryGcAncestors(stores[at]!, 52, plan.candidates, local)).toEqual({
+          restored: [],
+          pending: [],
+        });
+        writeFileSync(join(directory, `final-${at}.db`), drivers[at]!.db.serialize());
+      }
+      console.info("[history-gc-recovery]", directory);
+    } finally {
+      for (const store of stores) store.close();
+    }
+  });

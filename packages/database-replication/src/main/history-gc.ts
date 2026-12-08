@@ -183,6 +183,59 @@ export function observeReplicaHistoryGc(
   };
 }
 
+function historyDependencies(
+  versions: ReadonlyMap<string, HistoryPayload>,
+  privateRoots: Iterable<string>
+) {
+  const roots = new Set(privateRoots);
+  const blockers = new Set<string>();
+  const checked = new Set<string>();
+  for (const row of versions.values()) {
+    if (!row.marked) roots.add(row.id);
+    if (!row.marked && row.target) roots.add(row.target);
+    if (
+      (!row.previous && !row.checkpoint) ||
+      (row.target && versions.get(row.target)?.document !== row.document)
+    )
+      blockers.add("invalid-history-chain");
+    const seen = new Set<string>();
+    let at: HistoryPayload | undefined = row;
+    while (at && !checked.has(at.id)) {
+      if (seen.has(at.id)) {
+        blockers.add("invalid-history-chain");
+        break;
+      }
+      seen.add(at.id);
+      if (!at.previous) break;
+      const previous = versions.get(at.previous);
+      if (!previous || previous.document !== at.document) {
+        blockers.add("invalid-history-chain");
+        break;
+      }
+      at = previous;
+    }
+    for (const id of seen) checked.add(id);
+  }
+  const needed = new Set<string>();
+  const keep = (id: string) => {
+    let row = versions.get(id);
+    while (row && !needed.has(row.id)) {
+      needed.add(row.id);
+      if (row.checkpoint || !row.previous) return;
+      row = versions.get(row.previous);
+    }
+    if (!row) blockers.add("invalid-history-chain");
+  };
+  for (const id of roots) {
+    const target = versions.get(id)?.target;
+    if (target) roots.add(target);
+    keep(id);
+    const previous = versions.get(id)?.previous;
+    if (previous) keep(previous);
+  }
+  return { needed, blockers };
+}
+
 /** 试算没有安装或删除端口；水位与祖先证明不能替代之后的跨端写入屏障。 */
 export function planReplicaHistoryGc(input: {
   readonly scope: ReplicaResourceGcScope;
@@ -219,52 +272,12 @@ export function planReplicaHistoryGc(input: {
       blockers.add("state-not-converged");
   }
   const versions = new Map(first?.versions.map(item => [item.id, item]));
-  const roots = new Set(input.observations.flatMap(item => item.roots));
-  const checked = new Set<string>();
-  for (const row of versions.values()) {
-    if (!row.marked) roots.add(row.id);
-    if (!row.marked && row.target) roots.add(row.target);
-    if (
-      (!row.previous && !row.checkpoint) ||
-      (row.target && versions.get(row.target)?.document !== row.document)
-    )
-      blockers.add("invalid-history-chain");
-    const seen = new Set<string>();
-    let at: HistoryPayload | undefined = row;
-    while (at && !checked.has(at.id)) {
-      if (seen.has(at.id)) {
-        blockers.add("invalid-history-chain");
-        break;
-      }
-      seen.add(at.id);
-      if (!at.previous) break;
-      const previous = versions.get(at.previous);
-      if (!previous || previous.document !== at.document) {
-        blockers.add("invalid-history-chain");
-        break;
-      }
-      at = previous;
-    }
-    for (const id of seen) checked.add(id);
-  }
-  const needed = new Set<string>();
-  const keep = (id: string) => {
-    let row = versions.get(id);
-    while (row && !needed.has(row.id)) {
-      needed.add(row.id);
-      if (!row.payload) blockers.add("required-payload-missing");
-      if (row.checkpoint || !row.previous) return;
-      row = versions.get(row.previous);
-    }
-    if (!row) blockers.add("invalid-history-chain");
-  };
-  for (const id of roots) {
-    const target = versions.get(id)?.target;
-    if (target) roots.add(target);
-    keep(id);
-    const previous = versions.get(id)?.previous;
-    if (previous) keep(previous);
-  }
+  const { needed, blockers: dependencies } = historyDependencies(
+    versions,
+    input.observations.flatMap(item => item.roots)
+  );
+  for (const blocker of dependencies) blockers.add(blocker);
+  if ([...needed].some(id => !versions.get(id)?.payload)) blockers.add("required-payload-missing");
   const eligible = [...versions.values()].filter(
     row => row.marked && row.payload && row.original && !needed.has(row.id)
   );
@@ -291,4 +304,93 @@ export function planReplicaHistoryGc(input: {
     ),
     inventory: first?.inventory,
   };
+}
+
+/** 只水合仍被依赖的空载荷，原输入先全部校验，再通过普通捕获一次提交。 */
+export function restoreReplicaHistoryGcAncestors(
+  store: ReplicaStore,
+  schemaRevision: number,
+  originals: Iterable<{
+    readonly id: string;
+    readonly payload: string;
+    readonly original: ReplicaFieldOriginalRequest;
+  }>,
+  local?: { readonly complete: boolean; readonly versions: Iterable<string> }
+) {
+  const stamp = store.driver.stamp(),
+    observation = observeReplicaHistoryGc(store, schemaRevision, local),
+    versions = new Map(observation.versions.map(version => [version.id, version]));
+  if (
+    observation.blockers.includes("invalid-material") ||
+    observation.blockers.includes("source-changed")
+  )
+    throw new Error("REPLICA_HISTORY_GC_INVALID: 历史材料无法核对，原输入保留");
+  const { needed, blockers } = historyDependencies(
+    versions,
+    local?.complete ? observation.roots : versions.keys()
+  );
+  if (blockers.size) throw new Error("REPLICA_HISTORY_GC_INVALID: 历史依赖不完整，原输入保留");
+  const witnesses = new Map<
+    string,
+    {
+      readonly id: string;
+      readonly payload: string;
+      readonly original: ReplicaFieldOriginalRequest;
+    }
+  >();
+  for (const witness of originals) {
+    const previous = witnesses.get(witness.id);
+    if (previous && canonicalJson(previous) !== canonicalJson(witness))
+      throw new Error("REPLICA_HISTORY_GC_INVALID: 同一历史原件分叉，材料保留");
+    witnesses.set(witness.id, witness);
+  }
+  const pending: string[] = [],
+    prepared: { id: string; bytes: Buffer }[] = [];
+  const table = store.profile.tables.find(table => table.name === "content_history_versions"),
+    identity = table?.fields.find(field => field.columns.length === 1 && field.columns[0] === "id"),
+    payloadField = table?.fields.find(field => field.codec === "history-payload@1");
+  if (!table || !identity || !payloadField) throw new Error("REPLICA_HISTORY_GC_INVALID");
+  for (const id of [...needed].sort()) {
+    if (versions.get(id)?.payload) continue;
+    const witness = witnesses.get(id);
+    if (!witness) {
+      pending.push(id);
+      continue;
+    }
+    const row = store.logicalRow(witness.original.row),
+      identityValue = row?.fields[identity.id]?.value;
+    if (
+      witness.original.row.table !== table.name ||
+      witness.original.field !== payloadField.id ||
+      identityValue?.kind !== "values" ||
+      identityValue.values.length !== 1 ||
+      identityValue.values[0]?.kind !== "text" ||
+      identityValue.values[0].value !== id
+    )
+      throw new Error("REPLICA_HISTORY_GC_INVALID: 原件身份不符，材料保留");
+    const original = store.fieldOriginal(witness.original);
+    if (!original) {
+      pending.push(id);
+      continue;
+    }
+    const value = standardReplicaCodecs["history-payload@1"]!.toSql(original.field.value)[0];
+    if (value?.kind !== "blob") throw new Error("REPLICA_HISTORY_GC_INVALID");
+    const bytes = Buffer.from(value.value, "hex");
+    if (bytesHash(bytes) !== witness.payload)
+      throw new Error("REPLICA_HISTORY_GC_INVALID: 原载荷摘要不符");
+    Y.decodeUpdate(bytes);
+    prepared.push({ id, bytes });
+  }
+  if (store.driver.stamp() !== stamp) throw new Error("REPLICA_HISTORY_GC_STALE");
+  if (pending.length || !prepared.length) return { restored: [] as string[], pending };
+  store.write(db => {
+    if (store.driver.stamp() !== stamp) throw new Error("REPLICA_HISTORY_GC_STALE");
+    const update = db.prepare(
+      "UPDATE content_history_versions SET state=?,payload_codec='raw' WHERE id=? AND state IS NULL"
+    );
+    for (const item of prepared)
+      if (update.run(item.bytes, item.id).changes !== 1)
+        throw new Error("REPLICA_HISTORY_GC_STALE");
+  });
+  return { restored: prepared.map(item => item.id), pending };
 }
