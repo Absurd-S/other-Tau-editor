@@ -16,6 +16,7 @@ import {
 import type { ChunkManifest } from "@tau/db-schema/sync-protocol";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { trackLibraryRequest } from "./ipc-requests";
+import { trimReplicaResourceCache } from "@tau/database-replication/resource-cache";
 
 type ResourceProgress = NonNullable<ReplicationStatus["resources"]>;
 interface ResourceEndpoint {
@@ -59,6 +60,8 @@ export class MobileReplicaResources {
   private published = new Set<string>();
   private readonly scope: MobileCaptureScope;
   private readonly root: string;
+  private cacheRounds = 0;
+  private cacheBytes = 0;
   constructor(
     scope: MobileCaptureScope,
     private readonly endpoint: ResourceEndpoint,
@@ -69,7 +72,8 @@ export class MobileReplicaResources {
       source: scope.configuration.sourceId,
       epoch: scope.configuration.epoch,
       actor: scope.configuration.actor,
-    })
+    }),
+    private readonly quotaBytes = 256 * 1024 * 1024
   ) {
     this.scope = structuredClone(scope);
     this.root = `${libraryObjectRoot(scope.configuration.sourceId, scope.configuration.epoch)}resources/chunks/`;
@@ -81,13 +85,14 @@ export class MobileReplicaResources {
       throw new Error("REPLICA_RESOURCES_INVALID: 资源捕获范围不完整");
   }
   private async request<T>(
-    action: "resolve" | "readChunk" | "installChunk",
-    id: string,
+    action: "resolve" | "readChunk" | "installChunk" | "cacheInventory" | "evictCache",
+    id = "",
     part?: number,
-    bytes?: Uint8Array
+    bytes?: Uint8Array,
+    foreground = false
   ): Promise<T> {
     this.check();
-    resourceReferenceId(`tau-resource:${id}`);
+    if (action !== "cacheInventory") resourceReferenceId(`tau-resource:${id}`);
     const result = await trackLibraryRequest(
       this.transport<T>("library_resource", {
         payload: {
@@ -98,6 +103,7 @@ export class MobileReplicaResources {
           },
           action,
           reference: `tau-resource:${id}`,
+          background: !foreground,
           ...(part === undefined ? {} : { chunk: part }),
           ...(bytes ? { bytes: Buffer.from(bytes).toString("base64") } : {}),
         },
@@ -115,7 +121,16 @@ export class MobileReplicaResources {
       if (first) this.published.delete(first);
     }
   }
-  private async transfer(id: string, manifest: ChunkManifest): Promise<boolean> {
+  private async transfer(id: string, manifest: ChunkManifest, requested = false): Promise<boolean> {
+    if (
+      !requested &&
+      (
+        await this.endpoint.rows(
+          `SELECT 1 FROM replica_resource_cache WHERE blob_id='${id}' AND evicted=1`
+        )
+      ).length
+    )
+      return true;
     const ready = await this.request<unknown>("resolve", id);
     if (ready !== null && typeof ready !== "string")
       throw new Error("RESOURCE_INVALID: 原生资源就绪回执无效");
@@ -183,6 +198,34 @@ export class MobileReplicaResources {
       });
     return typeof assembled === "string";
   }
+  async resolve(reference: string): Promise<string | undefined> {
+    const id = resourceReferenceId(reference);
+    const ready = await this.request<unknown>("resolve", id, undefined, undefined, true);
+    if (typeof ready === "string") return ready;
+    if (ready !== null) throw new Error("RESOURCE_INVALID");
+    const raw = (
+      await this.endpoint.rows(`SELECT manifest FROM resource_blobs WHERE id='${id}'`)
+    )[0]?.manifest;
+    if (typeof raw !== "string") return;
+    const manifest = readResourceMaterial(JSON.parse(raw), bytesHash);
+    if (manifest.rootHash !== id || isUnavailableResource(manifest)) return;
+    if (!(await this.transfer(id, manifest, true))) return;
+    const path = await this.request<unknown>("resolve", id, undefined, undefined, true);
+    if (typeof path !== "string") throw new Error("RESOURCE_INVALID");
+    return path;
+  }
+  trimCache() {
+    return trimReplicaResourceCache(
+      {
+        inventory: () => this.request("cacheInventory"),
+        evict: id => this.request("evictCache", id),
+      },
+      this.provider,
+      this.root.slice(0, -"chunks/".length),
+      this.quotaBytes,
+      this.check
+    );
+  }
   async sync(limit = 4): Promise<ResourceProgress> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32)
       throw new Error("RESOURCE_INVALID: 资源同步分页超过预算");
@@ -212,6 +255,7 @@ export class MobileReplicaResources {
       rows = await read();
       this.check();
     }
+    let cacheChanged = false;
     for (const row of rows) {
       if (typeof row.id !== "string") throw new Error("RESOURCE_INVALID: 资源分页身份无效");
       const id = resourceReferenceId(`tau-resource:${row.id}`);
@@ -227,9 +271,13 @@ export class MobileReplicaResources {
         if (typeof raw !== "string") throw new Error("RESOURCE_INVALID: 资源清单不是文本");
         const manifest = readResourceMaterial(JSON.parse(raw), bytesHash);
         if (manifest.rootHash !== id) throw new Error("RESOURCE_INVALID: 资源身份与清单不同");
-        if (isUnavailableResource(manifest) || (await this.transfer(id, manifest)))
+        if (isUnavailableResource(manifest) || (await this.transfer(id, manifest))) {
+          if (!isUnavailableResource(manifest) && !this.completed.has(id)) {
+            this.cacheBytes += manifest.size * 2;
+            cacheChanged = true;
+          }
           this.completed.add(id);
-        else this.completed.delete(id);
+        } else this.completed.delete(id);
         this.failures.delete(id);
       } catch (error) {
         this.diagnostics.changed("resource", "apply", { eventHash: id }, error);
@@ -255,6 +303,10 @@ export class MobileReplicaResources {
       count < 0
     )
       throw new Error("RESOURCE_INVALID: 资源数量回执无效");
+    if (this.cacheBytes > this.quotaBytes && (cacheChanged || ++this.cacheRounds % 32 === 0)) {
+      const result = await this.trimCache();
+      this.cacheBytes = Math.max(0, this.cacheBytes - result.reclaimedBytes);
+    }
     return {
       examined: rows.length,
       pending: Math.max(0, count - this.completed.size),

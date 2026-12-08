@@ -90,7 +90,8 @@
     "./main/whiteboard-snapshot": "./src/main/whiteboard-snapshot.ts",
     "./main/whiteboard-projection": "./src/main/whiteboard-projection.ts",
     "./main/whiteboard-types": "./src/main/whiteboard-types.ts",
-    "./diagnostics": "./src/diagnostics.ts"
+    "./diagnostics": "./src/diagnostics.ts",
+    "./resource-cache": "./src/resource-cache.ts"
   },
   "scripts": {
     "check": "tsc --noEmit"

@@ -28,6 +28,7 @@ interface Session {
   readonly sync: AutomaticReplicaSync;
   readonly provider: ReplicaProviderSession;
   readonly unsubscribe: () => void;
+  readonly resources?: MobileReplicaResources;
   closing?: Promise<void>;
 }
 
@@ -67,6 +68,15 @@ export class MobileReplicaHost {
   }
   get status() {
     return this.state;
+  }
+  async resolveResource(reference: string) {
+    this.check();
+    const session = this.session;
+    if (!session?.resources) return;
+    const path = await session.resources.resolve(reference);
+    this.check();
+    if (this.session !== session || session.closing) throw new Error("DATABASE_REPLACED");
+    return path;
   }
   onStatus(listener: (status: ReplicationStatus) => void) {
     this.listeners.add(listener);
@@ -188,7 +198,7 @@ export class MobileReplicaHost {
           if (!controller.signal.aborted && this.wanted && generation === this.generation)
             this.publish(status);
         });
-        this.session = { worker, provider, sync, unsubscribe };
+        this.session = { worker, provider, sync, unsubscribe, resources };
         await sync.start();
       } catch (error) {
         this.diagnostics.changed("lifecycle", "open", {}, error);

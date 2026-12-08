@@ -23,6 +23,8 @@ pub enum ResourceAction {
     Resolve,
     ReadChunk,
     InstallChunk,
+    CacheInventory,
+    EvictCache,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +34,8 @@ pub struct ResourceRequest {
     pub reference: String,
     pub chunk: Option<usize>,
     pub bytes: Option<String>,
+    #[serde(default)]
+    pub background: bool,
 }
 
 fn generation(db: &Connection, scope: &ResourceScope) -> Result<(), String> {
@@ -317,6 +321,7 @@ pub(crate) fn remember_checked(
         return Err("RESOURCE_CONFLICT: 同一资源清单矛盾或已移除".into());
     }
     tx.execute("INSERT INTO resource_local_files(blob_id,file_path)VALUES(?1,?2) ON CONFLICT(blob_id)DO UPDATE SET file_path=excluded.file_path WHERE file_path<>excluded.file_path",params![manifest.root_hash,path.to_string_lossy()]).map_err(|e|e.to_string())?;
+    tx.execute("INSERT INTO replica_resource_cache SELECT ?1,0,0 WHERE EXISTS(SELECT 1 FROM replica_state) ON CONFLICT(blob_id)DO UPDATE SET evicted=0 WHERE evicted<>0", [&manifest.root_hash]).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -486,6 +491,8 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
     let source = active_source(app, &request.scope, token)?;
     let app_root = crate::setting::resolve_app_dir(app)?;
     let root = directory(&app_root, &source);
+    let cache = crate::replica_resource_cache::pins(&root)?;
+    let mut pinned = cache.lock().map_err(|_| "RESOURCE_CACHE_INVALID")?;
     let check = || {
         if active_source(app, &request.scope, token)? != source {
             return Err("CONTENT_SOURCE_CONFLICT: 资源资料库来源已变化".into());
@@ -548,6 +555,11 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
         })?;
         return Ok(json!(format!("tau-resource:{}", manifest.root_hash)));
     }
+    if matches!(request.action, ResourceAction::CacheInventory) {
+        return with_active(app, &request.scope, &source, token, |db| {
+            crate::replica_resource_cache::inventory(db, &root, &pinned)
+        });
+    }
     let manifest = with_active(app, &request.scope, &source, token, |db| {
         read_manifest(db, &request.reference)
     })?;
@@ -556,6 +568,12 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
     };
     match request.action {
         ResourceAction::Resolve => {
+            if !request.background {
+                pinned.insert(manifest.root_hash.clone());
+                with_active(app, &request.scope, &source, token, |db| {
+                    crate::replica_resource_cache::touch(db, &manifest.root_hash)
+                })?;
+            }
             if !files::assemble(&root, &manifest, &check)? {
                 check()?;
                 with_active(app, &request.scope, &source, token, |db| {
@@ -574,6 +592,15 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
                 remember(db, &request.scope, &source, &manifest, &path, false)
             })?;
             Ok(json!(path.to_string_lossy()))
+        }
+        ResourceAction::EvictCache => {
+            if pinned.contains(&manifest.root_hash) {
+                return Ok(json!(0));
+            }
+            with_active(app, &request.scope, &source, token, |db| {
+                crate::replica_resource_cache::evict(db, &root, &manifest, &pinned, &|| Ok(()))
+            })
+            .map(|freed| json!(freed))
         }
         ResourceAction::ReadChunk | ResourceAction::InstallChunk => {
             let chunk = manifest
@@ -605,7 +632,10 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
                 }
             }
         }
-        ResourceAction::Prepare | ResourceAction::Archive | ResourceAction::ArchiveLegacy => {
+        ResourceAction::Prepare
+        | ResourceAction::Archive
+        | ResourceAction::ArchiveLegacy
+        | ResourceAction::CacheInventory => {
             unreachable!()
         }
     }
@@ -735,6 +765,7 @@ pub async fn plugin_library_resource(
                 reference,
                 chunk: None,
                 bytes: None,
+                background: true,
             },
             Some(&token),
         )?;

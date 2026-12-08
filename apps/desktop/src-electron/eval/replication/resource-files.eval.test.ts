@@ -613,13 +613,21 @@ it("分片上传中断、坏片与晚到补片后从原文件继续，只有完�
   const before = left.frames();
   expect(await source.importFile(input)).toBe(reference);
   expect(left.frames()).toEqual(before);
-  const changes = left.driver.db.prepare("SELECT total_changes()").pluck().get();
+  const durable = () =>
+    [
+      "replica_rows",
+      "replica_events",
+      "replica_outbox",
+      "resource_blobs",
+      "resource_local_files",
+    ].map(table => left.driver.db.prepare(`SELECT * FROM ${table}`).all());
+  const unchanged = durable();
   for (let read = 0; read < 3; read++) {
     const resolved = await source.resolve(reference);
     if (!resolved) throw new Error("已保全原件没有就绪");
     expect(hash(readFileSync(resolved))).toBe(hash(bytes));
   }
-  expect(left.driver.db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
+  expect(durable()).toEqual(unchanged);
   await exchange(left, right, true);
   const id = resourceReferenceId(reference),
     manifest = JSON.parse(
@@ -639,14 +647,14 @@ it("分片上传中断、坏片与晚到补片后从原文件继续，只有完�
   await expect(source.transfer(reference)).rejects.toThrow("upload interrupted");
   let receiver = new ReplicaResourceFiles(right, join(path, "right-files"), remote.provider);
   expect(await receiver.transfer(reference)).toBe(false);
-  expect(await receiver.resolve(reference)).toBeUndefined();
+  expect(await receiver.resolve(reference, undefined, false)).toBeUndefined();
   const retained = join(path, "right-files", "chunks", `${manifest.chunks[0].sha256}.part`);
   expect(hash(readFileSync(retained))).toBe(hash(bytes.subarray(0, CHUNK_BYTES)));
   const chunkTwo = `${libraryObjectRoot(config.source, config.epoch)}resources/chunks/${manifest.chunks[1].sha256}.bin`;
   remote.objects.set(chunkTwo, new Uint8Array(CHUNK_BYTES).fill(44));
   receiver = new ReplicaResourceFiles(right, join(path, "right-files"), remote.provider);
   await expect(receiver.transfer(reference)).rejects.toThrow("校验失败");
-  expect(await receiver.resolve(reference)).toBeUndefined();
+  expect(await receiver.resolve(reference, undefined, false)).toBeUndefined();
   remote.objects.delete(chunkTwo);
   fail = false;
   await source.transfer(reference);
@@ -659,7 +667,7 @@ it("分片上传中断、坏片与晚到补片后从原文件继续，只有完�
   if (!restored) throw new Error("资源仍未就绪");
   expect(hash(readFileSync(restored))).toBe(hash(bytes));
   writeFileSync(restored, Buffer.alloc(bytes.length, 55));
-  expect(await receiver.resolve(reference)).toBeUndefined();
+  expect(await receiver.resolve(reference, undefined, false)).toBeUndefined();
   expect(await receiver.transfer(reference)).toBe(true);
   expect(hash(readFileSync(restored))).toBe(hash(bytes));
   expect(canonicalJson(left.logicalRows())).toBe(canonicalJson(right.logicalRows()));
@@ -1371,3 +1379,81 @@ it.each(["node", "wasm"])(
     expect(db.pragma("foreign_key_check")).toEqual([]);
   }
 );
+
+it("容量回收只淘汰远端原字节已确认的冷副本，保留在用与未上传原件并能按需取回", async () => {
+  const path = directory("resource-cache"),
+    store = await peer(join(path, "main.db"), "cache"),
+    remote = memoryProvider();
+  const files = new ReplicaResourceFiles(store, join(path, "files"), remote.provider, undefined, 0);
+  const originals = [
+    Buffer.from([0, 255, 1, 2, 3]),
+    Buffer.from([128, 0, 4, 5, 6, 7]),
+    Buffer.from([254, 0, 9, 10]),
+  ];
+  const references: string[] = [];
+  for (const [index, bytes] of originals.entries()) {
+    const file = join(path, `original-${index}.bin`);
+    writeFileSync(file, bytes);
+    references.push(await files.importFile(file));
+  }
+  const [hot, cold, unconfirmed] = references;
+  const coldBytes = originals[1];
+  if (!hot || !cold || !unconfirmed || !coldBytes) throw new Error("缺少缓存契约材料");
+  await files.transfer(hot);
+  await files.transfer(cold);
+  const hotPath = await files.resolve(hot);
+  if (!hotPath) throw new Error("在用文件未就绪");
+  const packets = store.driver.db
+    .prepare("SELECT id,hex(payload) AS payload FROM replica_events ORDER BY id")
+    .all();
+  const objects = new Map([...remote.objects].map(([name, bytes]) => [name, Buffer.from(bytes)]));
+  const result = await files.trimCache();
+  expect(result?.reclaimedBytes).toBe(coldBytes.length * 2);
+  expect(result?.blocked).toBe(1);
+  expect(readFileSync(hotPath)).toEqual(originals[0]);
+  expect(
+    store.driver.db
+      .prepare("SELECT evicted FROM replica_resource_cache WHERE blob_id=?")
+      .get(resourceReferenceId(cold))
+  ).toEqual({ evicted: 1n });
+  const coldPath = join(path, "files", "blobs", `${resourceReferenceId(cold)}.bin`);
+  expect(readdirSync(join(path, "files", "blobs"))).not.toContain(
+    `${resourceReferenceId(cold)}.bin`
+  );
+  expect(await files.transfer(cold)).toBe(true);
+  expect(readdirSync(join(path, "files", "blobs"))).not.toContain(
+    `${resourceReferenceId(cold)}.bin`
+  );
+  const retrieved = await files.resolve(cold);
+  expect(retrieved).toBe(coldPath);
+  expect(readFileSync(coldPath)).toEqual(originals[1]);
+  expect(
+    readFileSync(join(path, "files", "blobs", `${resourceReferenceId(unconfirmed)}.bin`))
+  ).toEqual(originals[2]);
+  for (const [index, bytes] of originals.entries())
+    expect(readFileSync(join(path, `original-${index}.bin`))).toEqual(bytes);
+  expect(new Map([...remote.objects].map(([name, bytes]) => [name, Buffer.from(bytes)]))).toEqual(
+    objects
+  );
+  expect(
+    store.driver.db
+      .prepare("SELECT id,hex(payload) AS payload FROM replica_events ORDER BY id")
+      .all()
+  ).toEqual(packets);
+  expect(await files.trimCache()).toMatchObject({ reclaimedBytes: 0, blocked: 1 });
+  writeFileSync(
+    join(path, "expected.json"),
+    JSON.stringify(
+      {
+        references,
+        originals: originals.map(bytes => hash(bytes)),
+        packets,
+        reclamation: result,
+        remote: Object.fromEntries([...objects].map(([name, bytes]) => [name, hash(bytes)])),
+      },
+      null,
+      2
+    )
+  );
+  console.info(`[stage5-desktop-cache] ${path}`);
+});

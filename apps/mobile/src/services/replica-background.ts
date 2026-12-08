@@ -1,6 +1,7 @@
 import type { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import type { RendererSyncRegistry } from "@tau/plugins/provider-host";
 import type { ReplicationStatus } from "@tau/database-replication/transport";
+import type { MobileReplicaHost } from "./replica-host";
 import {
   assertContentWriteContext,
   captureContentWriteContext,
@@ -104,6 +105,7 @@ interface BackgroundOwner {
   context?: ContentWriteContext;
   lease?: ReplicaBackgroundLease;
   diagnostics?: ReplicaDiagnostics;
+  host?: MobileReplicaHost;
   status: ReplicationStatus;
 }
 let owner: BackgroundOwner | undefined;
@@ -125,6 +127,18 @@ export function mobileReplicaBackgroundDiagnostics(context: ContentWriteContext)
 export function mobileReplicaBackgroundStatus(context: ContentWriteContext): ReplicationStatus {
   assertContentWriteContext(context);
   return owner && ownsContext(owner, context) ? owner.status : { phase: "stopped" };
+}
+export async function resolveMobileReplicaResource(
+  context: ContentWriteContext,
+  reference: string
+) {
+  assertContentWriteContext(context);
+  const current = owner;
+  if (!current || !ownsContext(current, context) || current.lease?.closed) return;
+  const path = await current.host?.resolveResource(reference);
+  assertContentWriteContext(context);
+  if (owner !== current || current.lease?.closed) throw new Error("DATABASE_REPLACED");
+  return path;
 }
 export async function stopMobileReplicaBackground(context: ContentWriteContext) {
   assertContentWriteContext(context);
@@ -191,6 +205,7 @@ export function startMobileReplicaBackground(
       });
       currentOwner.status = host.status;
       currentOwner.diagnostics = host.diagnostics;
+      currentOwner.host = host;
       const stop = bindMobileReplicaLifecycle(host);
       return async () => {
         try {

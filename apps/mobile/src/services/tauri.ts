@@ -434,7 +434,7 @@ export async function resolveLibraryResource(
 ) {
   const context = scope?.context ?? (await captureContentWriteContext());
   assertContentWriteContext(context);
-  const path = await trackedInvoke<string | null>("library_resource", {
+  let path = await trackedInvoke<string | null>("library_resource", {
     payload: {
       scope: {
         expectedDatabaseName: context.database,
@@ -446,6 +446,11 @@ export async function resolveLibraryResource(
     },
   });
   assertContentWriteContext(context);
+  if (!path) {
+    const { resolveMobileReplicaResource } = await import("./replica-background");
+    path = (await resolveMobileReplicaResource(context, reference)) ?? null;
+    assertContentWriteContext(context);
+  }
   if (!path) throw new Error("RESOURCE_PENDING: 附件尚未完整接收");
   return path;
 }

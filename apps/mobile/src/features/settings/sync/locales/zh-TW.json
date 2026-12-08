@@ -201,5 +201,11 @@
   "automatic.pluginLocalOnly": "這些舊資料僅留本機唯讀，外掛完成遷移後再同步",
   "automatic.diagnostics": "複製診斷摘要",
   "automatic.diagnosticsCopied": "已複製診斷摘要",
-  "automatic.diagnosticsFailed": "無法複製診斷摘要，請重試"
+  "automatic.diagnosticsFailed": "無法複製診斷摘要，請重試",
+  "automatic.devices": "已同步裝置",
+  "automatic.thisDevice": "本機",
+  "automatic.device.active": "參與同步",
+  "automatic.device.retired": "已移除",
+  "automatic.device.unconfirmed": "等待確認",
+  "automatic.device.noTime": "尚無同步時間"
 }

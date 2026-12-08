@@ -439,6 +439,7 @@ async fn prepare(
                 reference: reference.into(),
                 chunk: None,
                 bytes: None,
+                background: false,
             },
         )
         .await?;

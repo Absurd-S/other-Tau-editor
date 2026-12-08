@@ -254,3 +254,144 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_FILES_PRESSURE === "1")(
   },
   300000
 );
+
+it.runIf(process.env.TAU_MOBILE_RESOURCE_CACHE === "1")(
+  "移动正式资源编排经真实Rust端口回收冷副本、保护在用原件并按需取回相同原字节",
+  async () => {
+    const { MobileReplicaResources } =
+      await import("../../../../mobile/src/services/replica-resources");
+    const directory = resolve("../../output/replica-business/mobile-resource-cache", randomUUID());
+    mkdirSync(join(directory, "resources"), { recursive: true });
+    const db = new Database(join(directory, "main.db"));
+    db.exec(schema);
+    db.exec(
+      "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1)"
+    );
+    const native = nativeResourcePort(directory, join(directory, "native.log"));
+    let store: ReplicaStore | undefined;
+    try {
+      const originals = [Buffer.from([0, 255, 128, 2]), Buffer.from([1, 0, 254, 3, 4])],
+        references: string[] = [];
+      for (const [index, bytes] of originals.entries()) {
+        const path = join(directory, "resources", `original-${index}.bin`);
+        writeFileSync(path, bytes);
+        const saved = await native.request<{ reference: string }>({
+          action: "import",
+          reference: path,
+        });
+        references.push(saved.reference);
+      }
+      const catalog = readReplicationCatalog(db),
+        audit = auditMainReplicationCatalog(catalog);
+      store = await ReplicaStore.open(
+        new ReplicaDriver({}, db),
+        { source: "library", epoch: "epoch", actor: "mobile" },
+        Object.fromEntries(
+          catalog.map(table => [
+            table.name,
+            table.name === "resource_blobs" ? audit.policies[table.name] : { scope: "local" },
+          ])
+        ),
+        undefined,
+        undefined,
+        desktopReplicaCodecs
+      );
+      const objects = new Map<string, Uint8Array>();
+      const provider = {
+        async get(name: string) {
+          return objects.get(name)?.slice();
+        },
+        async putImmutable(name: string, bytes: Uint8Array) {
+          objects.set(name, bytes.slice());
+        },
+        async list(prefix: string) {
+          return { names: [...objects.keys()].filter(name => name.startsWith(prefix)) };
+        },
+      };
+      const mobile = new MobileReplicaResources(
+        {
+          database: "library",
+          configuration: {
+            sourceId: "library",
+            epoch: "epoch",
+            actor: "mobile",
+            generation: "generation",
+            profileHash: store.profile.hash,
+            tables: ["resource_blobs", "resource_local_files"],
+          },
+        },
+        { rows: async sql => db.prepare(sql).all() as Record<string, unknown>[] },
+        provider,
+        () => undefined,
+        async <T>(_command: string, args: { payload: unknown }): Promise<T> => {
+          const value = args.payload as {
+            action: string;
+            reference: string;
+            chunk?: number;
+            bytes?: string;
+            background: boolean;
+          };
+          return native.request<T>({
+            action:
+              value.action === "readChunk"
+                ? "read"
+                : value.action === "installChunk"
+                  ? "install"
+                  : value.action,
+            reference: value.reference,
+            index: value.chunk,
+            bytes: value.bytes,
+            background: value.background,
+          });
+        },
+        undefined,
+        0
+      );
+      const hot = references[0],
+        cold = references[1];
+      if (!hot || !cold) throw new Error("缺少实际原生资源");
+      const hotPath = await mobile.resolve(hot);
+      if (!hotPath) throw new Error("在用文件未就绪");
+      const originalFacts = db.prepare("SELECT * FROM resource_blobs ORDER BY id").all();
+      expect(await mobile.sync()).toMatchObject({ pending: 0, failed: [] });
+      expect(readFileSync(hotPath)).toEqual(originals[0]);
+      expect(
+        await native.request({ action: "resolve", reference: cold, background: true })
+      ).toBeNull();
+      expect(await mobile.sync()).toMatchObject({ pending: 0, failed: [] });
+      expect(
+        await native.request({ action: "resolve", reference: cold, background: true })
+      ).toBeNull();
+      const remote = new Map([...objects].map(([name, bytes]) => [name, hash(bytes)]));
+      const coldPath = await mobile.resolve(cold);
+      if (!coldPath) throw new Error("冷副本按需取回失败");
+      expect(readFileSync(coldPath)).toEqual(originals[1]);
+      expect(new Map([...objects].map(([name, bytes]) => [name, hash(bytes)]))).toEqual(remote);
+      expect(db.prepare("SELECT * FROM resource_blobs ORDER BY id").all()).toEqual(originalFacts);
+      expect(db.prepare("SELECT count(*) AS total FROM replica_events").get()).toEqual({
+        total: 0n,
+      });
+      expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+      writeFileSync(
+        join(directory, "expected.json"),
+        JSON.stringify(
+          {
+            references,
+            originals: originals.map(bytes => hash(bytes)),
+            remote: Object.fromEntries(remote),
+            passed: true,
+          },
+          null,
+          2
+        )
+      );
+      console.info(`[stage5-mobile-cache] ${directory}`);
+    } finally {
+      await native.close();
+      if (store) store.close();
+      else db.close();
+    }
+  },
+  120000
+);

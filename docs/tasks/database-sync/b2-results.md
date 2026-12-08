@@ -4242,3 +4242,13 @@ Python独立只读SQL核验六份数据库，分别验证解包前未知字段�
 定向peer6项与阶段4加法兼容5项共11项通过（stage5-peer-final.log）：包括序号缺口／接收与应用区别、覆盖前缀、格式round-trip、不可逆退役／离线原包保全、损坏／分叉保全、真实自动传输及稳定重开0 PUT。独立Python只读SQLite审计stage5-peer-independent.json通过，逐包SHA-256及投影一致、两端实际业务行、未发送phone#事件原字节、退役原件、integrity_check与foreign_key_check均核验；合成隔离材料位于stage5-peers/23cf5f9e-4a12-42ef-bea5-990348485080，不含用户资料。
 
 当前schema52增加两张本机设备元数据表至161表／171命名索引；业务profile仍为a1fc279a…且兼容分类unchanged。schema build／check／prepare、共享引擎及桌面／移动类型检查、AI Schema文档4项对账及项目约定Clippy（-A clippy::all -D warnings）通过。额外尝试不豁免Clippy风格项的命令暴露存量136项告警，未因此扩展无关修复；原确认捕获批次清理由既有准确回执事务执行，本批不另建清理器。剩余第一期事项继续在执行台账保持进行中。
+
+## 阶段5第一期：本机缓存与设备列表收口
+
+第一期本机清理和水位准备已完成。复用既有准确回执同事务清除capture批次／分片；97ae7315b接通设备水位与不可逆退役原件，本批补入两端普通同步设置的实际设备列表、缓存预算／LRU与所属提供方按需取回。显式移除操作的普通界面及保全原队列的自动重新加入属于第二期，不把现有退役停推保全计为re-seed完成。本期没有远端物理删除；mainReplicationReleaseReady保持false。
+
+共享策略不解释业务：以资源清单逐片重新读取并核验远端原字节后才淘汰私有副本，清单／原导入文件／事件／未确认队列保留。桌面512MiB、移动256MiB是缓存预算，在用或不能证明远端完整的原件保守保留，可能超额；实际盘点blobs与chunks文件。前台访问按所属会话恢复，后台保留淘汰标记避免反复下载。新增一张本机台账，schema52为162表／171命名索引，事实profile保持unchanged。发现首次启用前写台账会误触旧资料保护，已改为有复制登记后才写；旧PDF准备／失败重试的原契约通过。
+
+定向验证：资源文件10项通过／4项环境门控未运行（stage5-cache-node-final.log），含真实HTTP普通宿主、断片／坏片／事务失败及新增容量契约；移动正式MobileReplicaResources经真实Rust端口的小型缓存回收／占用保护／按需取回通过（stage5-cache-mobile-contracts.log，约24秒，含工具链构建，不是真机测试；原真实资源压力1项未运行）。原生缓存COMMIT失败、在用保护与清单保全1项通过；移动后台及请求生命周期24项通过。独立Python只读SQL／原文件／清单身份／事件与未确认队列审计stage5-cache-independent.json通过，桌面3份／移动2份合成资源原字节完整，integrity_check及foreign_key_check通过。桌面样例回收12字节，保留18字节在用／未上传材料；这是契约样例，不作为真实规模收益。
+
+共享引擎、桌面、移动类型通过；schema build／check／prepare、项目约定原生Clippy及两端Vite生产构建通过。构建未签名、未部署、未安装到iPhone；Windows／Android真机与最终真实规模仍在阶段6。生产构建保留既有分块／动态导入／sourcemap警告，不因警告扩展无关重构。实际验收目录为resource-cache/4f1216e8-97d7-424d-9d32-616bfbdcc4b2及mobile-resource-cache/5702b462-c90d-4c97-81fc-62ca782785d2，均为合成隔离材料，无用户资料。

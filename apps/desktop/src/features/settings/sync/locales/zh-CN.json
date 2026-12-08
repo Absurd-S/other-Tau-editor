@@ -198,5 +198,11 @@
   "automatic.pluginLocalOnly": "这些旧资料仅留本机只读，插件完成迁移后再同步",
   "automatic.diagnostics": "复制诊断摘要",
   "automatic.diagnosticsCopied": "已复制诊断摘要",
-  "automatic.diagnosticsFailed": "无法复制诊断摘要，请重试"
+  "automatic.diagnosticsFailed": "无法复制诊断摘要，请重试",
+  "automatic.devices": "已同步设备",
+  "automatic.thisDevice": "本机",
+  "automatic.device.active": "参与同步",
+  "automatic.device.retired": "已移除",
+  "automatic.device.unconfirmed": "等待确认",
+  "automatic.device.noTime": "尚无同步时间"
 }

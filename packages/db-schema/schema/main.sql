@@ -2224,6 +2224,12 @@ CREATE TABLE IF NOT EXISTS replica_peer_counter (
   sequence INTEGER NOT NULL CHECK(sequence>=0)
 );
 
+CREATE TABLE IF NOT EXISTS replica_resource_cache (
+  blob_id TEXT PRIMARY KEY NOT NULL CHECK(length(blob_id)=64),
+  last_access INTEGER NOT NULL CHECK(last_access>=0),
+  evicted INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN(0,1))
+) WITHOUT ROWID;
+
 -- 原生标量写入与协同检查点之间的耐久屏障；处理完成前不发布旧状态。
 CREATE TABLE IF NOT EXISTS content_document_intents (
   sequence INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -208,5 +208,11 @@
   "automatic.pluginLocalOnly": "Keep these items read-only on this device until the plugin migrates them",
   "automatic.diagnostics": "Copy diagnostics",
   "automatic.diagnosticsCopied": "Diagnostics copied",
-  "automatic.diagnosticsFailed": "Could not copy diagnostics. Try again."
+  "automatic.diagnosticsFailed": "Could not copy diagnostics. Try again.",
+  "automatic.devices": "Synced devices",
+  "automatic.thisDevice": "This device",
+  "automatic.device.active": "Participating",
+  "automatic.device.retired": "Removed",
+  "automatic.device.unconfirmed": "Awaiting confirmation",
+  "automatic.device.noTime": "No sync time yet"
 }

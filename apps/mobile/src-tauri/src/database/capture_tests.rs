@@ -1011,11 +1011,20 @@ fn native_capture_ports() {
                     )?;
                     return Ok(json!(format!("tau-resource:{}", manifest.root_hash)));
                 }
+                let cache = crate::replica_resource_cache::pins(&root)?;
+                let mut pinned = cache.lock().map_err(|_| "cache fixture poisoned")?;
+                if matches!(request.action, ResourceAction::CacheInventory) {
+                    return crate::replica_resource_cache::inventory(&db, &root, &pinned);
+                }
                 let manifest = library_resources::read_manifest(&db, &request.reference)?
                     .ok_or("RESOURCE_PENDING: fixture manifest absent")?;
                 let check = || Ok(());
                 match request.action {
                     ResourceAction::Resolve => {
+                        if !request.background {
+                            pinned.insert(manifest.root_hash.clone());
+                            crate::replica_resource_cache::touch(&db, &manifest.root_hash)?;
+                        }
                         if !crate::replica_resource_files::assemble(&root, &manifest, &check)? {
                             db.execute(
                                 "DELETE FROM resource_local_files WHERE blob_id=?1",
@@ -1062,9 +1071,19 @@ fn native_capture_ports() {
                         }
                         Ok(json!(true))
                     }
+                    ResourceAction::EvictCache => {
+                        if pinned.contains(&manifest.root_hash) {
+                            return Ok(json!(0));
+                        }
+                        crate::replica_resource_cache::evict(
+                            &mut db, &root, &manifest, &pinned, &check,
+                        )
+                        .map(|freed| json!(freed))
+                    }
                     ResourceAction::Prepare
                     | ResourceAction::Archive
-                    | ResourceAction::ArchiveLegacy => {
+                    | ResourceAction::ArchiveLegacy
+                    | ResourceAction::CacheInventory => {
                         Err("fixture imports use managed resource preparation".into())
                     }
                 }

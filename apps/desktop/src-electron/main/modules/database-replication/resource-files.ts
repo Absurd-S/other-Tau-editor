@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { open, mkdir, lstat, readFile, rename, rm } from "node:fs/promises";
+import { open, mkdir, lstat, readFile, rename, rm, readdir } from "node:fs/promises";
 import { join, isAbsolute } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -22,9 +22,16 @@ import { readLocalFileSlice } from "../../services/chunked-sync";
 import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
 import { libraryObjectRoot } from "@tau/database-replication/transport";
 import type { ReplicaStore } from "@tau/database-replication/store";
+import { trimReplicaResourceCache } from "@tau/database-replication/resource-cache";
 
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 type Check = () => void;
+interface CacheUse {
+  readonly pinned: Set<string>;
+  active: number;
+  eviction?: Promise<number>;
+}
+const cacheUses = new WeakMap<Database.Database, Map<string, CacheUse>>();
 type ResourceStore = Pick<ReplicaStore, "write"> & {
   readonly driver: Pick<ReplicaStore["driver"], "db">;
   readonly configuration?: ReplicaStore["configuration"];
@@ -44,15 +51,24 @@ export class ReplicaResourceFiles {
   private readonly published = new Set<string>();
   private readonly completed = new Set<string>();
   private readonly failures = new Map<string, string>();
+  private cacheRounds = 0;
+  private cacheBytes = 0;
+  private readonly cacheUse: CacheUse;
   constructor(
     private readonly store: ResourceStore,
     readonly directory: string,
     private readonly provider?: ReplicaObjectProvider,
-    private readonly localChanged?: () => void
+    private readonly localChanged?: () => void,
+    private readonly quotaBytes = 512 * 1024 * 1024
   ) {
     if (!isAbsolute(directory)) throw new Error("资源缓存目录必须是绝对路径");
     if (store.configuration)
       this.root = `${libraryObjectRoot(store.configuration.source, store.configuration.epoch)}resources/`;
+    let uses = cacheUses.get(this.db);
+    if (!uses) cacheUses.set(this.db, (uses = new Map()));
+    const use = uses.get(directory) ?? { pinned: new Set<string>(), active: 0 };
+    uses.set(directory, use);
+    this.cacheUse = use;
   }
   private get db(): Database.Database {
     return this.store.driver.db;
@@ -153,6 +169,10 @@ export class ReplicaResourceFiles {
       db.prepare(
         "INSERT INTO resource_local_files(blob_id,file_path)VALUES(?,?) ON CONFLICT(blob_id)DO UPDATE SET file_path=excluded.file_path WHERE file_path IS NOT excluded.file_path"
       ).run(manifest.rootHash, this.filePath(manifest.rootHash));
+      if (this.store.configuration)
+        db.prepare(
+          "INSERT INTO replica_resource_cache VALUES(?,0,0) ON CONFLICT(blob_id)DO UPDATE SET evicted=0 WHERE evicted<>0"
+        ).run(manifest.rootHash);
     });
     this.localChanged?.();
   }
@@ -222,6 +242,15 @@ export class ReplicaResourceFiles {
     }
   }
   async importFile(path: string, check: Check = () => undefined): Promise<string> {
+    await this.cacheUse.eviction;
+    this.cacheUse.active++;
+    try {
+      return await this.importSourceFile(path, check);
+    } finally {
+      this.cacheUse.active--;
+    }
+  }
+  private async importSourceFile(path: string, check: Check): Promise<string> {
     if (this.db.inTransaction) throw new Error("资源读取不能持有业务写锁");
     if (!isAbsolute(path)) throw new Error("导入资源必须使用明确的本机绝对路径");
     await this.directories(check);
@@ -270,30 +299,72 @@ export class ReplicaResourceFiles {
       await file.close();
     }
   }
-  async resolve(reference: string, check: Check = () => undefined): Promise<string | undefined> {
+  async resolve(
+    reference: string,
+    check: Check = () => undefined,
+    foreground = true
+  ): Promise<string | undefined> {
     const id = resourceReferenceId(reference),
       manifest = this.manifest(id);
     if (!manifest) return;
     if (isUnavailableResource(manifest))
       throw new Error("RESOURCE_ORIGINAL_UNAVAILABLE: 历史资源原件暂不可用，旧引用已保留");
+    if (foreground) {
+      this.cacheUse.pinned.add(id);
+      await this.cacheUse.eviction;
+      this.checked(check);
+      if (this.store.configuration)
+        this.store.write(db =>
+          db
+            .prepare(
+              "INSERT INTO replica_resource_cache VALUES(?,?,0) ON CONFLICT(blob_id)DO UPDATE SET last_access=excluded.last_access,evicted=0"
+            )
+            .run(id, Date.now())
+        );
+    }
     await this.directories(check);
     if (!(await this.verifyFile(manifest, check))) {
       this.forget(id, check);
+      if (foreground && this.provider && (await this.transfer(reference, check, true)))
+        return this.filePath(id);
       return;
     }
     this.remember(manifest, check);
     return this.filePath(id);
   }
-  async transfer(reference: string, check: Check = () => undefined): Promise<boolean> {
+  async transfer(
+    reference: string,
+    check: Check = () => undefined,
+    requested = false
+  ): Promise<boolean> {
+    await this.cacheUse.eviction;
+    this.cacheUse.active++;
+    try {
+      return await this.transferFile(reference, check, requested);
+    } finally {
+      this.cacheUse.active--;
+    }
+  }
+  private async transferFile(
+    reference: string,
+    check: Check,
+    requested: boolean
+  ): Promise<boolean> {
     const id = resourceReferenceId(reference);
-    if (!this.db.prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?")}`).get(id)) return false;
+    if (
+      !requested &&
+      this.db.prepare("SELECT 1 FROM replica_resource_cache WHERE blob_id=? AND evicted=1").get(id)
+    )
+      return true;
+    if (!requested && !this.db.prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?")}`).get(id))
+      return false;
     const manifest = this.manifest(id);
     if (!manifest) return false;
     if (isUnavailableResource(manifest)) return true;
     const provider = this.provider;
     if (!provider || !this.root) throw new Error("资源尚未登记同步来源，原文件保留");
     await this.directories(check);
-    const ready = await this.resolve(reference, check);
+    const ready = await this.resolve(reference, check, false);
     let offset = 0;
     for (const part of manifest.chunks) {
       this.checked(check);
@@ -346,6 +417,77 @@ export class ReplicaResourceFiles {
       });
     return true;
   }
+  async trimCache(check: Check = () => undefined) {
+    if (!this.provider || !this.root) return;
+    return trimReplicaResourceCache(
+      {
+        inventory: async () => {
+          await this.directories(check);
+          let usedBytes = 0;
+          for (const folder of ["blobs", "chunks"])
+            for (const name of await readdir(join(this.directory, folder))) {
+              this.checked(check);
+              const info = await lstat(join(this.directory, folder, name));
+              if (info.isFile() && !info.isSymbolicLink()) usedBytes += info.size;
+            }
+          const candidates = (
+            this.db
+              .prepare(
+                "SELECT b.id,b.manifest FROM resource_local_files f JOIN resource_blobs b ON b.id=f.blob_id LEFT JOIN replica_resource_cache c ON c.blob_id=b.id ORDER BY COALESCE(c.last_access,0),b.id"
+              )
+              .all() as { id: string; manifest: string }[]
+          )
+            .filter(row => {
+              if (this.cacheUse.pinned.has(row.id)) return false;
+              const material = this.manifest(row.id);
+              return material !== undefined && !isUnavailableResource(material);
+            })
+            .slice(0, 16);
+          return { usedBytes, candidates };
+        },
+        evict: id => {
+          const previous = this.cacheUse.eviction ?? Promise.resolve(0);
+          const task = previous.then(async () => {
+            await this.directories(check);
+            if (this.cacheUse.active || this.cacheUse.pinned.has(id)) return 0;
+            const manifest = this.manifest(id);
+            if (!manifest || isUnavailableResource(manifest)) return 0;
+            this.store.write(db => {
+              db.prepare(
+                "INSERT INTO replica_resource_cache VALUES(?,0,1) ON CONFLICT(blob_id)DO UPDATE SET evicted=1"
+              ).run(id);
+              db.prepare("DELETE FROM resource_local_files WHERE blob_id=?").run(id);
+            });
+            let freed = 0;
+            for (const path of [
+              this.filePath(id),
+              ...manifest.chunks.map(part => this.chunkPath(part.sha256)),
+            ]) {
+              this.checked(check);
+              try {
+                const info = await lstat(path);
+                if (!info.isFile() || info.isSymbolicLink()) continue;
+                await rm(path);
+                freed += info.size;
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+              }
+            }
+            this.localChanged?.();
+            return freed;
+          });
+          this.cacheUse.eviction = task;
+          return task.finally(() => {
+            if (this.cacheUse.eviction === task) this.cacheUse.eviction = undefined;
+          });
+        },
+      },
+      this.provider,
+      this.root,
+      this.quotaBytes,
+      check
+    );
+  }
   async sync(check: Check = () => undefined, limit = 4): Promise<ReplicaResourceProgress> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32)
       throw new Error("资源同步分页超过预算");
@@ -379,14 +521,23 @@ export class ReplicaResourceFiles {
         .pluck()
         .all(limit) as string[];
     }
+    let cacheChanged = false;
     for (const id of rows) {
       if (excluded.has(id)) {
         this.after = id;
         continue;
       }
       try {
-        if (await this.transfer(RESOURCE_REFERENCE_PREFIX + id, check)) this.completed.add(id);
-        else this.completed.delete(id);
+        if (await this.transfer(RESOURCE_REFERENCE_PREFIX + id, check)) {
+          if (!this.completed.has(id)) {
+            const manifest = this.manifest(id);
+            if (manifest && !isUnavailableResource(manifest)) {
+              this.cacheBytes += manifest.size * 2;
+              cacheChanged = true;
+            }
+          }
+          this.completed.add(id);
+        } else this.completed.delete(id);
         this.failures.delete(id);
       } catch (error) {
         this.checked(check);
@@ -409,6 +560,10 @@ export class ReplicaResourceFiles {
         .pluck()
         .get()
     );
+    if (this.cacheBytes > this.quotaBytes && (cacheChanged || ++this.cacheRounds % 32 === 0)) {
+      const result = await this.trimCache(check);
+      this.cacheBytes = Math.max(0, this.cacheBytes - (result?.reclaimedBytes ?? 0));
+    }
     return {
       examined: rows.length,
       pending: Math.max(0, total - this.completed.size),

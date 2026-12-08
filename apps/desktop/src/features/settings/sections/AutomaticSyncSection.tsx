@@ -58,6 +58,30 @@ export function AutomaticSyncSection({
           {failure instanceof Error ? failure.message : String(failure)}
         </p>
       )}
+      {status?.runtime.peers?.devices.length ? (
+        <div className="mt-3 space-y-2">
+          <p className="text-tau-body text-ink-1">{t("automatic.devices")}</p>
+          <ul className="text-tau-meta text-ink-2 space-y-2">
+            {status.runtime.peers.devices.map(device => {
+              const at = new Date(device.watermark?.updatedAt ?? NaN);
+              return (
+                <li key={device.actor}>
+                  <p>
+                    {device.name} · {device.actor.slice(0, 8)}
+                    {device.current ? ` · ${t("automatic.thisDevice")}` : ""}
+                  </p>
+                  <p>
+                    {t(`automatic.device.${device.state}`)} ·{" "}
+                    {Number.isFinite(at.getTime())
+                      ? at.toLocaleString()
+                      : t("automatic.device.noTime")}
+                  </p>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
       {pending.length > 0 && (
         <div className="mt-3 space-y-2">
           <p className="text-tau-meta text-ink-2">{t("automatic.pluginPreparation")}</p>

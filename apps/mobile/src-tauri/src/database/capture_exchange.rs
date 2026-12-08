@@ -30,6 +30,7 @@ pub(crate) const METADATA: &[&str] = &[
     "replica_reference_index_state",
     "replica_peer_records",
     "replica_peer_counter",
+    "replica_resource_cache",
 ];
 
 #[derive(Debug, Clone, Deserialize)]

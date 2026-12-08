@@ -2023,6 +2023,14 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `id`       | `TEXT PRIMARY KEY NOT NULL CHECK(id='main')` |
 | `sequence` | `INTEGER NOT NULL CHECK(sequence>=0)`        |
 
+### `replica_resource_cache`
+
+| 字段          | SQLite 定义                                           |
+| ------------- | ----------------------------------------------------- |
+| `blob_id`     | `TEXT PRIMARY KEY NOT NULL CHECK(length(blob_id)=64)` |
+| `last_access` | `INTEGER NOT NULL CHECK(last_access>=0)`              |
+| `evicted`     | `INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN(0,1))`   |
+
 ### `content_document_intents`
 
 | 字段         | SQLite 定义                                                                   |

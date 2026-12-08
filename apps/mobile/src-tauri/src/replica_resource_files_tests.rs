@@ -23,6 +23,95 @@ fn check() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refetch() {
+    use crate::replica_resource_cache as cache;
+    use std::collections::HashSet;
+    let directory = Directory::new();
+    let root = directory.0.join("cache");
+    let input = directory.0.join("resources/original.bin");
+    let bytes = [0, 255, 128, 9, 7];
+    fs::write(&input, bytes).unwrap();
+    let manifest = import(&root, &input, &check).unwrap();
+    let (mut db, scope) = db();
+    library_resources::remember(
+        &mut db,
+        &scope,
+        "library",
+        &manifest,
+        &file_path(&root, &manifest),
+        true,
+    )
+    .unwrap();
+    let pinned = HashSet::from([manifest.root_hash.clone()]);
+    assert_eq!(
+        cache::inventory(&db, &root, &pinned).unwrap()["candidates"],
+        json!([])
+    );
+    assert_eq!(
+        cache::evict(&mut db, &root, &manifest, &pinned, &check).unwrap(),
+        0
+    );
+    assert!(verify(&root, &manifest, &check).unwrap());
+    db.execute_batch("CREATE TABLE cache_parent(id INTEGER PRIMARY KEY);CREATE TABLE cache_child(id INTEGER REFERENCES cache_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER cache_commit_failure AFTER INSERT ON replica_resource_cache BEGIN INSERT INTO cache_child VALUES(404);END").unwrap();
+    assert!(
+        cache::evict(&mut db, &root, &manifest, &HashSet::new(), &check)
+            .unwrap_err()
+            .contains("FOREIGN KEY")
+    );
+    assert!(verify(&root, &manifest, &check).unwrap());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM resource_local_files", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_resource_cache", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER cache_commit_failure")
+        .unwrap();
+    assert_eq!(
+        cache::evict(&mut db, &root, &manifest, &HashSet::new(), &check).unwrap(),
+        bytes.len() as u64 * 2
+    );
+    assert_eq!(
+        library_resources::read_manifest(&db, &format!("tau-resource:{}", manifest.root_hash))
+            .unwrap()
+            .unwrap()
+            .root_hash,
+        manifest.root_hash
+    );
+    assert_eq!(
+        db.query_row("SELECT evicted FROM replica_resource_cache", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM resource_local_files", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        0
+    );
+    assert_eq!(fs::read(input).unwrap(), bytes);
+    assert!(!file_path(&root, &manifest).exists());
+    for part in &manifest.chunks {
+        install_chunk(&root, part, &bytes, &check).unwrap();
+    }
+    assert!(assemble(&root, &manifest, &check).unwrap());
+    assert_eq!(fs::read(file_path(&root, &manifest)).unwrap(), bytes);
+}
+
 #[tokio::test]
 async fn remote_source_preserves_complete_bytes_and_discards_truncated_or_cancelled_inputs() {
     use std::io::{Read, Write};
@@ -717,6 +806,11 @@ fn native_resource_ports() {
                 return Ok(json!(true));
             }
             library_resources::scope(&db, &scope)?;
+            let cache = crate::replica_resource_cache::pins(&root)?;
+            let mut pinned = cache.lock().map_err(|_| "cache fixture poisoned")?;
+            if input["action"] == "cacheInventory" {
+                return crate::replica_resource_cache::inventory(&db, &root, &pinned);
+            }
             let reference = input["reference"]
                 .as_str()
                 .ok_or("fixture reference missing")?;
@@ -740,6 +834,10 @@ fn native_resource_ports() {
             };
             match input["action"].as_str().unwrap() {
                 "resolve" => {
+                    if input["background"] != true {
+                        pinned.insert(manifest.root_hash.clone());
+                        crate::replica_resource_cache::touch(&db, &manifest.root_hash)?;
+                    }
                     if !assemble(&root, &manifest, &check)? {
                         return Ok(serde_json::Value::Null);
                     }
@@ -748,6 +846,10 @@ fn native_resource_ports() {
                         &mut db, &scope, "library", &manifest, &path, false,
                     )?;
                     Ok(json!(path.to_string_lossy()))
+                }
+                "evictCache" => {
+                    crate::replica_resource_cache::evict(&mut db, &root, &manifest, &pinned, &check)
+                        .map(|freed| json!(freed))
                 }
                 "read" => Ok(recover_chunk(
                     &root,

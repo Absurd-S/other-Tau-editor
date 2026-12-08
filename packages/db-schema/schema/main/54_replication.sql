@@ -160,3 +160,9 @@ CREATE TABLE IF NOT EXISTS replica_peer_counter (
   id TEXT PRIMARY KEY NOT NULL CHECK(id='main'),
   sequence INTEGER NOT NULL CHECK(sequence>=0)
 );
+
+CREATE TABLE IF NOT EXISTS replica_resource_cache (
+  blob_id TEXT PRIMARY KEY NOT NULL CHECK(length(blob_id)=64),
+  last_access INTEGER NOT NULL CHECK(last_access>=0),
+  evicted INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN(0,1))
+) WITHOUT ROWID;

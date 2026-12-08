@@ -1,0 +1,119 @@
+use crate::chunked_sync::Manifest;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+type Pins = Arc<Mutex<HashSet<String>>>;
+static USES: OnceLock<Mutex<HashMap<PathBuf, Pins>>> = OnceLock::new();
+
+pub(crate) fn pins(root: &Path) -> Result<Pins, String> {
+    let mut uses = USES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map_err(|_| "RESOURCE_CACHE_INVALID")?;
+    Ok(uses.entry(root.to_owned()).or_default().clone())
+}
+
+pub(crate) fn touch(db: &Connection, id: &str) -> Result<(), String> {
+    db.execute("INSERT INTO replica_resource_cache SELECT ?1,CAST(unixepoch('subsec')*1000 AS INTEGER),0 WHERE EXISTS(SELECT 1 FROM replica_state) ON CONFLICT(blob_id)DO UPDATE SET last_access=excluded.last_access,evicted=0", [id]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn inventory(
+    db: &Connection,
+    root: &Path,
+    pinned: &HashSet<String>,
+) -> Result<Value, String> {
+    safe_root(root)?;
+    let mut used = 0u64;
+    for folder in ["blobs", "chunks"] {
+        let entries = match fs::read_dir(root.join(folder)) {
+            Ok(value) => value,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        for entry in entries {
+            let info = entry
+                .map_err(|e| e.to_string())?
+                .path()
+                .symlink_metadata()
+                .map_err(|e| e.to_string())?;
+            if info.is_file() && !info.file_type().is_symlink() {
+                used += info.len();
+            }
+        }
+    }
+    let mut statement = db.prepare("SELECT b.id,b.manifest FROM resource_local_files f JOIN resource_blobs b ON b.id=f.blob_id LEFT JOIN replica_resource_cache c ON c.blob_id=b.id ORDER BY COALESCE(c.last_access,0),b.id").map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        let (id, raw) = row.map_err(|e| e.to_string())?;
+        if pinned.contains(&id) || crate::replica_resource_files::unavailable(&raw, &id)? {
+            continue;
+        }
+        candidates.push(json!({ "id": id, "manifest": raw }));
+        if candidates.len() == 16 {
+            break;
+        }
+    }
+    Ok(json!({"usedBytes": used, "candidates": candidates}))
+}
+
+pub(crate) fn evict(
+    db: &mut Connection,
+    root: &Path,
+    manifest: &Manifest,
+    pinned: &HashSet<String>,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<u64, String> {
+    check()?;
+    if pinned.contains(&manifest.root_hash) {
+        return Ok(0);
+    }
+    safe_root(root)?;
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    tx.execute("INSERT INTO replica_resource_cache VALUES(?1,0,1) ON CONFLICT(blob_id)DO UPDATE SET evicted=1", [&manifest.root_hash]).map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM resource_local_files WHERE blob_id=?1",
+        [&manifest.root_hash],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    let paths = std::iter::once(crate::replica_resource_files::file_path(root, manifest)).chain(
+        manifest
+            .chunks
+            .iter()
+            .map(|part| root.join("chunks").join(format!("{}.part", part.sha256))),
+    );
+    let mut freed = 0;
+    for path in paths {
+        check()?;
+        let info = match fs::symlink_metadata(&path) {
+            Ok(info) => info,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        if !info.is_file() || info.file_type().is_symlink() {
+            continue;
+        }
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+        freed += info.len();
+    }
+    Ok(freed)
+}
+
+fn safe_root(root: &Path) -> Result<(), String> {
+    for path in [root.to_owned(), root.join("blobs"), root.join("chunks")] {
+        match fs::symlink_metadata(path) {
+            Ok(info) if info.is_dir() && !info.file_type().is_symlink() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("RESOURCE_CACHE_INVALID: 缓存目录不是普通目录".into()),
+        }
+    }
+    Ok(())
+}

@@ -38,6 +38,7 @@ mod provider_settings;
 mod reading_font;
 mod recording;
 mod remote_resource_cache;
+mod replica_resource_cache;
 mod replica_resource_files;
 mod resource_upload;
 mod setting;
