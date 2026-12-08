@@ -79,6 +79,11 @@ import {
   type ReplicaRollupPart,
 } from "./rollup-transfer";
 import { bytesHash } from "./objects";
+import {
+  replicaActorRetirement,
+  replaceReplicaActor,
+  type ReplicaActorReplacement,
+} from "./actor-replacement";
 import { ReplicaProjections, type ReplicaProjectorFactory } from "./projections";
 import { CodecRowAdmissions, codecAdmissionChanges } from "./codec-admissions";
 import { ReplicaCascades } from "./cascade-install";
@@ -237,7 +242,11 @@ export class ReplicaStore {
   readonly compatibleReadEpochs: readonly number[];
   readonly #unknownState: ReplicaUnknownState | undefined;
   readonly #referenceIndex: ReplicaReferenceIndex | undefined;
-  readonly #peers: ReplicaPeers | undefined;
+  #peers: ReplicaPeers | undefined;
+  #configuration: ReplicaConfiguration;
+  get configuration(): ReplicaConfiguration {
+    return this.#configuration;
+  }
   readonly #deviceName: string;
   #peerHorizon:
     | { revision: bigint; profile: string; value: ReturnType<typeof readReplicaAppliedHorizon> }
@@ -295,13 +304,14 @@ export class ReplicaStore {
   private constructor(
     readonly driver: ReplicaDriver,
     readonly profile: ReplicationProfile,
-    readonly configuration: ReplicaConfiguration,
+    configuration: ReplicaConfiguration,
     readonly limits: ReplicaDecodeLimits,
     readonly codecs: ReplicaCodecs,
     options: ReplicaStoreOptions,
     policies: Readonly<Record<string, TablePolicy>>,
     historicalCodecs: ReplicaCodecs
   ) {
+    this.#configuration = structuredClone(configuration);
     this.diagnostics = options.diagnostics ?? new ReplicaDiagnostics(configuration);
     this.#diagnosticRole = options.diagnosticRole ?? "source";
     bindReplicaDiagnostics(driver.db, this.diagnostics, this.#diagnosticRole);
@@ -320,7 +330,9 @@ export class ReplicaStore {
     ).filter(epoch => epoch !== options.protocolEpoch);
     this.#deviceName = options.deviceName ?? "Tau";
     this.#peers =
-      options.protocolEpoch === undefined ? undefined : new ReplicaPeers(driver.db, configuration);
+      options.protocolEpoch === undefined
+        ? undefined
+        : new ReplicaPeers(driver.db, this.configuration);
     this.#referenceIndex =
       options.protocolEpoch === undefined
         ? undefined
@@ -1341,6 +1353,29 @@ export class ReplicaStore {
     const owned = this.#verifiedFactsStamp === this.driver.stamp();
     const result = body();
     if (owned) this.#verifiedFactsStamp = this.driver.stamp();
+    return result;
+  }
+  retirement(): string | undefined {
+    return replicaActorRetirement(this.driver.db, this.configuration);
+  }
+  replaceActor(input: { intent: ReplicaActorReplacement; expected: string; generation: string }) {
+    const result = this.peerMutation(() =>
+      replaceReplicaActor(
+        this.driver,
+        {
+          ...this.configuration,
+          profile: this.profile.hash,
+          generation: input.generation,
+          protocolEpoch: this.protocolEpoch ?? 0,
+        },
+        input
+      )
+    );
+    if (result !== "stale" && this.configuration.actor !== input.intent.actor) {
+      this.#configuration = { ...this.configuration, actor: input.intent.actor };
+      this.#peers = new ReplicaPeers(this.driver.db, this.configuration);
+      this.diagnostics.setActor(input.intent.actor);
+    }
     return result;
   }
   rollupReceipt(): ReplicaRollupWitness | undefined {

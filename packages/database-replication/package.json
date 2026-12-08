@@ -32,6 +32,7 @@
     "./plugin-provider": "./src/plugin-provider.ts",
     "./provider-session": "./src/provider-session.ts",
     "./registration": "./src/registration.ts",
+    "./actor-replacement": "./src/actor-replacement.ts",
     "./rows": "./src/rows.ts",
     "./row-encoding": "./src/row-encoding.ts",
     "./metadata-maintenance": "./src/metadata-maintenance.ts",

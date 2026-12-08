@@ -3,6 +3,11 @@ import { canonicalJson, readObject } from "@tau/db-schema/replication";
 import type { ReplicaDataScope } from "./transport";
 import { encodeUtf8 } from "./bytes";
 import { createHash, randomUUID } from "./crypto";
+import {
+  replicaActorReplacementKey,
+  readReplicaActorReplacement,
+  type ReplicaActorReplacement,
+} from "./actor-replacement";
 
 export interface ReplicaRegistrationScope {
   readonly sourceId: string;
@@ -407,6 +412,107 @@ export class ReplicaRegistrations {
       );
       throw error;
     }
+  }
+  async actorReplacement(
+    scope: ReplicaRegistrationScope
+  ): Promise<ReplicaActorReplacement | undefined> {
+    await this.assertScope(scope);
+    const raw = await this.port.read(replicaActorReplacementKey(scope));
+    if (raw === undefined) return;
+    const intent = readReplicaActorReplacement(raw, scope);
+    return intent.phase === "pending" ? intent : undefined;
+  }
+  async requestActorReplacement(
+    expected: ReplicaRegistration,
+    retirement: string
+  ): Promise<ReplicaActorReplacement> {
+    if (!/^[a-f0-9]{64}$/.test(retirement) || expected.phase !== "active") throw migration();
+    const key = replicaActorReplacementKey(expected);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const current = await this.read(expected);
+      if (!current || current.epoch !== expected.epoch || current.phase !== "active")
+        throw migration();
+      const raw = await this.port.read(key),
+        known = raw === undefined ? undefined : readReplicaActorReplacement(raw, expected);
+      if (
+        known?.epoch === current.epoch &&
+        known.previousActor === expected.actor &&
+        (current.actor === known.actor ||
+          (known.phase === "pending" && current.actor === known.previousActor))
+      )
+        return known;
+      if (known?.phase === "complete" && known.previousActor === current.actor) continue;
+      if (current.actor !== expected.actor || known?.phase === "pending") throw migration();
+      const intent = readReplicaActorReplacement(
+        canonicalJson({
+          format: "tau-replica-actor-replacement",
+          version: 1,
+          sourceId: current.sourceId,
+          generation: current.generation,
+          epoch: current.epoch,
+          previousActor: current.actor,
+          actor: randomUUID(),
+          retirement,
+          id: randomUUID(),
+          phase: "pending",
+        }),
+        current
+      );
+      if (await this.port.compare(key, raw, canonicalJson(intent))) return intent;
+    }
+    throw new Error("REPLICA_REGISTRATION_CONFLICT: 重新加入意图同时变化，原材料保留");
+  }
+  async completeActorReplacement(
+    intent: ReplicaActorReplacement,
+    installedActor: string
+  ): Promise<ReplicaRegistration> {
+    if (installedActor !== intent.actor) throw migration();
+    const key = replicaRegistrationKey(intent),
+      intentKey = replicaActorReplacementKey(intent);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await this.assertScope(intent);
+      const raw = await this.port.read(key);
+      if (raw === undefined) throw migration();
+      const current = readReplicaRegistration(raw, intent);
+      if (
+        current.epoch !== intent.epoch ||
+        current.phase !== "active" ||
+        ![intent.previousActor, intent.actor].includes(current.actor)
+      )
+        throw migration();
+      const pending = await this.port.read(intentKey);
+      if (pending === undefined) throw migration();
+      const saved = readReplicaActorReplacement(pending, intent);
+      if (saved.id !== intent.id) {
+        if (current.actor !== intent.actor || saved.previousActor !== intent.actor)
+          throw migration();
+        return current;
+      }
+      if (
+        canonicalJson({ ...saved, phase: "pending" }) !==
+        canonicalJson({ ...intent, phase: "pending" })
+      )
+        throw migration();
+      const next = readReplicaRegistration(
+        canonicalJson({ ...current, actor: intent.actor }),
+        intent
+      );
+      if (
+        current.actor !== intent.actor &&
+        !(await this.port.compare(key, raw, canonicalJson(next)))
+      )
+        continue;
+      if (
+        saved.phase === "complete" ||
+        (await this.port.compare(
+          intentKey,
+          pending,
+          canonicalJson({ ...saved, phase: "complete" })
+        ))
+      )
+        return next;
+    }
+    throw new Error("REPLICA_REGISTRATION_CONFLICT: 重新加入确认同时变化，原意图保留");
   }
 }
 

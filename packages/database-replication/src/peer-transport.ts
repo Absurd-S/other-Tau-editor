@@ -114,9 +114,14 @@ export class ReplicaPeerChannel {
         }
       }
     }
-    for (const record of await this.endpoint.peerRecords()) await this.publish(record);
+    let retired = false;
+    for (const record of await this.endpoint.peerRecords()) {
+      await this.publish(record);
+      const value = decodeReplicaPeerRecord(record);
+      retired ||= value.kind === "retirement" && value.actor === this.endpoint.configuration.actor;
+    }
     let current = (await this.endpoint.peerView()).devices.find(device => device.current);
-    if (current?.state === "retired")
+    if (retired || current?.state === "retired")
       throw new Error("REPLICA_DEVICE_RETIRED: 本机离线修改已保留，须重新加入");
     if (!current?.watermark && !this.ownUnconfirmed) {
       await this.publish(

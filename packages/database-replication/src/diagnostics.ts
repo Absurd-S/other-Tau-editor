@@ -197,6 +197,8 @@ const errorCodes = new Set([
   "REPLICA_PROTOCOL_EPOCH_INVALID",
   "REPLICA_PROTOCOL_EPOCH_REQUIRED",
   "REPLICA_DEVICE_RETIRED",
+  "REPLICA_ACTOR_REPLACEMENT_INVALID",
+  "REPLICA_ACTOR_REPLACEMENT_WAITING",
   "REPLICA_PEER_INVALID",
   "REPLICA_PEER_CAPACITY",
   "REPLICA_PEER_UNAVAILABLE",
@@ -480,7 +482,10 @@ function detail(input: ReplicaDiagnosticDetail): ReplicaDiagnosticDetail {
 /** 只接受封闭字段；日志失败不能改变业务事务，轮询重复状态不落盘。 */
 export class ReplicaDiagnostics {
   readonly library: string;
-  readonly actor: string;
+  #actor: string;
+  get actor(): string {
+    return this.#actor;
+  }
   #round = "local";
   #events: ReplicaDiagnosticEvent[] = [];
   #states = new Map<string, string>();
@@ -492,7 +497,11 @@ export class ReplicaDiagnostics {
     private readonly now = () => Date.now()
   ) {
     this.library = replicaDiagnosticId(JSON.stringify([configuration.source, configuration.epoch]));
-    this.actor = replicaDiagnosticId(configuration.actor);
+    this.#actor = replicaDiagnosticId(configuration.actor);
+  }
+  setActor(actor: string): void {
+    this.#actor = replicaDiagnosticId(actor);
+    this.#states.clear();
   }
   context(): ReplicaDiagnosticContext {
     return { library: this.library, actor: this.actor, syncRound: this.#round };

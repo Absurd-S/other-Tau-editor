@@ -1,0 +1,354 @@
+use super::{capture, capture_exchange::CaptureScope, replica_commit};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, WebviewWindow};
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActorReplacement {
+    format: String,
+    version: u8,
+    source_id: String,
+    generation: String,
+    epoch: String,
+    previous_actor: String,
+    actor: String,
+    retirement: String,
+    id: String,
+    phase: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActorReplacementRequest {
+    scope: CaptureScope,
+    intent: ActorReplacement,
+    expected: String,
+}
+// 退役载荷只有标量；字段顺序保持规范JSON键序，避免依赖Map的序列化配置。
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Retirement {
+    actor: String,
+    epoch: String,
+    format: String,
+    issuer: String,
+    kind: String,
+    sequence: String,
+    source: String,
+    updated_at: u64,
+    version: u8,
+}
+fn invalid() -> String {
+    "REPLICA_ACTOR_REPLACEMENT_INVALID: 重新加入身份或退役原件不符，原材料保留".into()
+}
+fn identifier(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && !value.contains('\0')
+}
+fn verify_retirement(db: &Connection, request: &ActorReplacementRequest) -> Result<(), String> {
+    let intent = &request.intent;
+    let saved = db.query_row("SELECT payload,status,actor_id,issuer_id,sequence,kind,published FROM replica_peer_records WHERE digest=?1",[&intent.retirement],|row|Ok((row.get::<_,Vec<u8>>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?,row.get::<_,String>(5)?,row.get::<_,i64>(6)?))).optional().map_err(|_|invalid())?.ok_or_else(invalid)?;
+    let record: Retirement = serde_json::from_slice(&saved.0).map_err(|_| invalid())?;
+    let sequence = record.sequence.parse::<i64>().map_err(|_| invalid())?;
+    if saved.1 != "known"
+        || saved.6 != 1
+        || record.format != "tau-replica-peer"
+        || record.version != 1
+        || record.kind != "retirement"
+        || record.source != intent.source_id
+        || record.epoch != intent.epoch
+        || record.actor != intent.previous_actor
+        || !identifier(&record.issuer)
+        || record.issuer.contains('#')
+        || sequence < 1
+        || sequence.to_string() != record.sequence
+        || record.updated_at > 9_007_199_254_740_991
+        || saved.2 != record.actor
+        || saved.3 != record.issuer
+        || saved.4 != sequence
+        || saved.5 != record.kind
+        || format!("{:x}", Sha256::digest(&saved.0)) != intent.retirement
+        || serde_json::to_vec(&record).map_err(|_| invalid())? != saved.0
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+fn replace_at_epoch(
+    db: &Connection,
+    request: &ActorReplacementRequest,
+    protocol_epoch: u64,
+) -> Result<Option<String>, String> {
+    if protocol_epoch < 2 {
+        return Err("REPLICA_PROTOCOL_EPOCH_REQUIRED".into());
+    }
+    let intent = &request.intent;
+    let configuration = &request.scope.configuration;
+    if intent.format != "tau-replica-actor-replacement"
+        || intent.version != 1
+        || !["pending", "complete"].contains(&intent.phase.as_str())
+        || [
+            &intent.source_id,
+            &intent.generation,
+            &intent.epoch,
+            &intent.previous_actor,
+            &intent.actor,
+            &intent.id,
+        ]
+        .iter()
+        .any(|value| !identifier(value))
+        || intent.previous_actor == intent.actor
+        || intent.previous_actor.contains('#')
+        || intent.actor.contains('#')
+        || intent.retirement.len() != 64
+        || !intent
+            .retirement
+            .bytes()
+            .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+        || intent.source_id != configuration.source_id
+        || intent.generation != configuration.generation
+        || intent.epoch != configuration.epoch
+        || ![intent.previous_actor.as_str(), intent.actor.as_str()]
+            .contains(&configuration.actor.as_str())
+    {
+        return Err(invalid());
+    }
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let state=tx.query_row("SELECT source_id,epoch,profile_hash,actor_id,revision FROM replica_state WHERE id='main'",[],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?))).map_err(|_|invalid())?;
+    if state.0 != intent.source_id
+        || state.1 != intent.epoch
+        || state.2 != configuration.profile_hash
+        || ![intent.previous_actor.as_str(), intent.actor.as_str()].contains(&state.3.as_str())
+    {
+        return Err(invalid());
+    }
+    let mut current = configuration.clone();
+    current.actor = state.3.clone();
+    capture::verify_configuration(&tx, &current)?;
+    verify_retirement(&tx, request)?;
+    if state.3 == intent.actor {
+        return Ok(Some(replica_commit::token(&tx)?));
+    }
+    if replica_commit::token(&tx)? != request.expected {
+        return Ok(None);
+    }
+    let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM replica_capture_batches) OR EXISTS(SELECT 1 FROM replica_capture_parts) OR EXISTS(SELECT 1 FROM replica_publication_pending)",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+    if pending {
+        return Err("REPLICA_ACTOR_REPLACEMENT_WAITING: 原增量尚未封口，原配置和队列保留".into());
+    }
+    let occupied:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM replica_events WHERE actor=?1) OR EXISTS(SELECT 1 FROM replica_peer_records WHERE actor_id=?1 OR issuer_id=?1)",[&intent.actor],|row|row.get(0)).map_err(|e|e.to_string())?;
+    if occupied {
+        return Err(invalid());
+    }
+    let revision = state.4.checked_add(1).ok_or("REPLICA_CAPACITY")?;
+    current.actor = intent.actor.clone();
+    tx.execute(
+        "UPDATE replica_state SET actor_id=?1,next_sequence=0,revision=?2 WHERE id='main'",
+        params![intent.actor, revision],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE replica_capture_state SET configuration=?1 WHERE id='main'",
+        [serde_json::to_string(&current).map_err(|_| invalid())?],
+    )
+    .map_err(|e| e.to_string())?;
+    let token = replica_commit::token(&tx)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Some(token))
+}
+
+#[tauri::command]
+pub async fn replica_actor_replace(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: ActorReplacementRequest,
+) -> Result<Option<String>, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = super::schema::open_active_replica_database(&app)?;
+        if db.database_name() != payload.scope.database {
+            return Err("DATABASE_REPLACED".into());
+        }
+        let version: Value = serde_json::from_str(include_str!(
+            "../../../../../packages/db-schema/schema/replication-version.json"
+        ))
+        .map_err(|_| invalid())?;
+        replace_at_epoch(
+            &db,
+            &payload,
+            version["protocolEpoch"].as_u64().ok_or_else(invalid)?,
+        )
+    })
+    .await
+    .map_err(|_| "REPLICA_ACTOR_REPLACEMENT_INVALID: 身份切换中断，原材料保留".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (Connection, ActorReplacementRequest) {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!(
+            "../../../../../packages/db-schema/schema/main.sql"
+        ))
+        .unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;INSERT INTO library_identity VALUES(1,'source','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1);CREATE TABLE facts(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT);INSERT INTO facts VALUES(1,'原件');CREATE TABLE fail_parent(id INTEGER PRIMARY KEY);CREATE TABLE fail_child(id INTEGER REFERENCES fail_parent(id) DEFERRABLE INITIALLY DEFERRED)").unwrap();
+        let configuration = capture::CaptureConfiguration {
+            source_id: "source".into(),
+            generation: "generation".into(),
+            epoch: "epoch".into(),
+            actor: "old".into(),
+            profile_hash: "a".repeat(64),
+            tables: vec!["facts".into()],
+        };
+        capture::configure(&mut db, &configuration).unwrap();
+        db.execute("INSERT INTO replica_state VALUES('main','source','epoch',?1,'old',2,9,3,x'00FF',x'00')",[&configuration.profile_hash]).unwrap();
+        db.execute_batch("INSERT INTO replica_events(id,actor,sequence,lamport,payload)VALUES('old#1','old',1,8,x'0080FF');INSERT INTO replica_outbox VALUES('old#1')").unwrap();
+        let raw = serde_json::to_vec(&Retirement {
+            actor: "old".into(),
+            epoch: "epoch".into(),
+            format: "tau-replica-peer".into(),
+            issuer: "other".into(),
+            kind: "retirement".into(),
+            sequence: "1".into(),
+            source: "source".into(),
+            updated_at: 1,
+            version: 1,
+        })
+        .unwrap();
+        let digest = format!("{:x}", Sha256::digest(&raw));
+        db.execute(
+            "INSERT INTO replica_peer_records VALUES(?1,?2,'known','old','other',1,'retirement',1)",
+            params![digest, raw],
+        )
+        .unwrap();
+        let expected = replica_commit::token(&db).unwrap();
+        (
+            db,
+            ActorReplacementRequest {
+                scope: CaptureScope {
+                    database: "data".into(),
+                    configuration,
+                },
+                intent: ActorReplacement {
+                    format: "tau-replica-actor-replacement".into(),
+                    version: 1,
+                    source_id: "source".into(),
+                    generation: "generation".into(),
+                    epoch: "epoch".into(),
+                    previous_actor: "old".into(),
+                    actor: "new".into(),
+                    retirement: digest,
+                    id: "intent".into(),
+                    phase: "pending".into(),
+                },
+                expected,
+            },
+        )
+    }
+    fn originals(db: &Connection) -> (Vec<u8>, Vec<u8>, String) {
+        (
+            db.query_row(
+                "SELECT payload FROM replica_events WHERE id='old#1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            db.query_row("SELECT checkpoint FROM replica_state", [], |r| r.get(0))
+                .unwrap(),
+            db.query_row("SELECT event_id FROM replica_outbox", [], |r| r.get(0))
+                .unwrap(),
+        )
+    }
+    #[test]
+    fn failed_commit_retry_and_duplicate_keep_originals_and_new_actor_sequence() {
+        let (db, mut request) = fixture();
+        let before = originals(&db);
+        assert!(replace_at_epoch(&db, &request, 1)
+            .unwrap_err()
+            .contains("EPOCH_REQUIRED"));
+        db.execute_batch("CREATE TEMP TRIGGER fail_actor AFTER UPDATE OF actor_id ON replica_state BEGIN INSERT INTO fail_child VALUES(404);END").unwrap();
+        request.expected = replica_commit::token(&db).unwrap();
+        assert!(replace_at_epoch(&db, &request, 2).is_err());
+        assert_eq!(originals(&db), before);
+        assert_eq!(
+            db.query_row("SELECT actor_id FROM replica_state", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "old"
+        );
+        capture::verify_configuration(&db, &request.scope.configuration).unwrap();
+        db.execute_batch("DROP TRIGGER fail_actor").unwrap();
+        request.expected = "stale".into();
+        assert!(replace_at_epoch(&db, &request, 2).unwrap().is_none());
+        request.expected = replica_commit::token(&db).unwrap();
+        assert!(replace_at_epoch(&db, &request, 2).unwrap().is_some());
+        assert_eq!(originals(&db), before);
+        assert_eq!(
+            db.query_row(
+                "SELECT actor_id,next_sequence,lamport FROM replica_state",
+                [],
+                |r| Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?
+                ))
+            )
+            .unwrap(),
+            ("new".into(), 0, 9)
+        );
+        let mut next = request.scope.configuration.clone();
+        next.actor = "new".into();
+        capture::verify_configuration(&db, &next).unwrap();
+        db.execute_batch("INSERT INTO replica_events(id,actor,sequence,lamport,payload)VALUES('new#1','new',1,10,x'FF8000');UPDATE replica_state SET next_sequence=1,lamport=10").unwrap();
+        assert!(replace_at_epoch(&db, &request, 2).unwrap().is_some());
+        assert_eq!(
+            db.query_row("SELECT next_sequence,lamport FROM replica_state", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .unwrap(),
+            (1, 10)
+        );
+        assert_eq!(originals(&db), before);
+    }
+    #[test]
+    fn actual_pending_capture_and_wrong_retirement_never_change_actor() {
+        let (db, mut request) = fixture();
+        let tx = capture::transaction(&db).unwrap();
+        tx.execute("UPDATE facts SET label='未确认输入'", [])
+            .unwrap();
+        tx.commit().unwrap();
+        let batches = db
+            .query_row("SELECT count(*) FROM replica_capture_batches", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert!(batches > 0);
+        request.expected = replica_commit::token(&db).unwrap();
+        assert!(replace_at_epoch(&db, &request, 2)
+            .unwrap_err()
+            .contains("REPLACEMENT_WAITING"));
+        request.intent.retirement = "b".repeat(64);
+        assert!(replace_at_epoch(&db, &request, 2).is_err());
+        assert_eq!(
+            db.query_row("SELECT actor_id FROM replica_state", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "old"
+        );
+        assert_eq!(
+            db.query_row("SELECT label FROM facts", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "未确认输入"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM replica_capture_batches", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            batches
+        );
+        capture::verify_configuration(&db, &request.scope.configuration).unwrap();
+    }
+}

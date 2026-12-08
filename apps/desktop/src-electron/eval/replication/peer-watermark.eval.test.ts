@@ -317,6 +317,13 @@ it("正式自动传输发布设备水位，稳定重开0 PUT，退役来源的�
       .all();
     await syncA.retireDevice("phone");
     await syncA.flush();
+    const watermark = b
+      .peerRecords()
+      .map(decodeReplicaPeerRecord)
+      .find(record => record.kind === "watermark" && record.actor === "phone");
+    if (!watermark) throw new Error("手机水位原件缺失");
+    b.receivePeer(encodeReplicaPeerRecord({ ...watermark, updatedAt: watermark.updatedAt + 1 }));
+    expect(b.peerView().devices.find(device => device.current)?.state).toBe("unconfirmed");
     puts.length = 0;
     syncB = new AutomaticReplicaSync(b, provider, 1, 600000);
     await expect(syncB.start()).rejects.toThrow("REPLICA_DEVICE_RETIRED");
