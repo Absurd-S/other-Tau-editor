@@ -1,0 +1,214 @@
+import { expect, it } from "vitest";
+import {
+  canonicalJson,
+  resourceValueReference,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import { rootPayload, STORAGE_PROTOCOL, CHUNK_BYTES } from "@tau/db-schema/sync-protocol";
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import {
+  planReplicaResourceGc,
+  type ReplicaResourceGcScope,
+} from "@tau/database-replication/resource-gc";
+import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+
+const material = (parts: readonly number[]) => {
+  const chunks = parts.map(byte => {
+    const bytes = byte === 1 ? new Uint8Array(CHUNK_BYTES).fill(byte) : Uint8Array.of(byte);
+    return { size: bytes.length, sha256: bytesHash(bytes) };
+  });
+  const value = {
+    format: STORAGE_PROTOCOL.format,
+    version: STORAGE_PROTOCOL.version,
+    name: "resource",
+    size: chunks.reduce((size, part) => size + part.size, 0),
+    chunks,
+    rootHash: "",
+  };
+  value.rootHash = bytesHash(rootPayload(value));
+  return value;
+};
+for (const platform of ["node", "wasm"] as const)
+  it(`${platform}全活跃端的正文历史与私有根保护共享分片，试算不猜孤立原件且缺见证不出候选`, async () => {
+    const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const left = new ReplicaDriver(),
+      right = runtime ? runtime.open() : new ReplicaDriver();
+    const sql = `CREATE TABLE resource_blobs(id TEXT PRIMARY KEY NOT NULL,manifest TEXT NOT NULL);
+    CREATE TABLE holders(id TEXT PRIMARY KEY NOT NULL,blob_id TEXT REFERENCES resource_blobs(id));
+    CREATE TABLE retained_history(id TEXT PRIMARY KEY NOT NULL,blob_id TEXT REFERENCES resource_blobs(id),retired INTEGER);
+    CREATE TABLE private_pins(id TEXT PRIMARY KEY NOT NULL,blob_id TEXT REFERENCES resource_blobs(id))`;
+    left.db.exec(sql);
+    right.db.exec(sql);
+    const manifests = {
+      current: material([1]),
+      private: material([2]),
+      unheld: material([1, 3]),
+      history: material([4]),
+    };
+    for (const value of Object.values(manifests))
+      left.db
+        .prepare("INSERT INTO resource_blobs VALUES(?,?)")
+        .run(value.rootHash, canonicalJson(value));
+    left.db.prepare("INSERT INTO holders VALUES('current',?)").run(manifests.current.rootHash);
+    left.db
+      .prepare("INSERT INTO retained_history VALUES('old',?,1)")
+      .run(manifests.history.rootHash);
+    const declared = auditMainReplicationCatalog(readReplicationCatalog(left.db)).policies
+      .resource_blobs!;
+    const policies: Record<string, TablePolicy> = {
+      resource_blobs: declared,
+      holders: { identity: "natural" },
+      retained_history: { identity: "natural", appendOnly: true },
+      private_pins: { scope: "local" },
+    };
+    const complete = [true, true],
+      configuration = { source: "gc-dry-run", epoch: "epoch", actor: "desktop" };
+    const local = (driver: Pick<typeof left, "db">, index: number) => ({
+      read: () => ({
+        complete: complete[index]!,
+        roots: (
+          driver.db.prepare("SELECT blob_id FROM private_pins").pluck().all() as string[]
+        ).map(id => resourceValueReference(`tau-resource:${id}`).target),
+      }),
+    });
+    const a = await ReplicaStore.open(
+      left,
+      configuration,
+      policies,
+      undefined,
+      undefined,
+      standardReplicaCodecs,
+      { protocolEpoch: 2, localRoots: local(left, 0) }
+    );
+    const b = await ReplicaStore.open(
+      right,
+      { ...configuration, actor: "phone" },
+      policies,
+      a.checkpoint(),
+      undefined,
+      standardReplicaCodecs,
+      { protocolEpoch: 2, localRoots: local(right, 1) }
+    );
+    try {
+      right.db
+        .prepare("INSERT INTO private_pins VALUES('private',?)")
+        .run(manifests.private.rootHash);
+      const records = [
+        a.preparePeerWatermark({ schemaRevision: 52, now: 1, publishedSequence: "0" }),
+        b.preparePeerWatermark({ schemaRevision: 52, now: 1, publishedSequence: "0" }),
+      ];
+      for (const store of [a, b]) for (const bytes of records) store.receivePeer(bytes);
+      const peers = a.peerView(),
+        watermark = peers.devices.find(device => device.current)!.watermark!;
+      const scope: ReplicaResourceGcScope = {
+        source: configuration.source,
+        epoch: configuration.epoch,
+        profile: a.profile.hash,
+        checkpoint: watermark.checkpoint,
+        protocolEpoch: 2,
+        schemaRevision: 52,
+      };
+      const prefix = `${libraryObjectRoot(configuration.source, configuration.epoch)}resources/chunks/`;
+      const chunk = (byte: number) =>
+        `${prefix}${bytesHash(byte === 1 ? new Uint8Array(CHUNK_BYTES).fill(byte) : Uint8Array.of(byte))}.bin`;
+      const names = [1, 2, 3, 4, 5].map(chunk).concat(`${prefix}unidentified-backup.bin`);
+      const observations = () =>
+        [a, b].map(store => ({
+          roots: store.retentionRoots("resource_blobs"),
+          position: store.peerPosition(),
+        }));
+      const materials = () =>
+        (function* () {
+          for (const row of left.db
+            .prepare("SELECT id,manifest FROM resource_blobs ORDER BY id")
+            .iterate() as Iterable<{ id: string; manifest: string }>)
+            yield { id: row.id, manifest: JSON.parse(row.manifest) };
+        })();
+      const run = (overrides: Partial<Parameters<typeof planReplicaResourceGc>[0]> = {}) =>
+        planReplicaResourceGc({
+          scope,
+          peers,
+          observations: observations(),
+          materials: materials(),
+          names,
+          ...overrides,
+        });
+      const before = [left.db.serialize(), right.db.serialize()],
+        result = run();
+      expect(result.blockers).toEqual([]);
+      expect(result.complete).toBe(true);
+      expect(result.candidates).toEqual([
+        { name: chunk(3), sha256: bytesHash(Uint8Array.of(3)), declaredBytes: 1 },
+      ]);
+      expect(result).toMatchObject({ declaredBytes: 1, retainedObjects: 3, unknownObjects: 2 });
+      expect([left.db.serialize(), right.db.serialize()]).toEqual(before);
+      const output = resolve("../../output/replica-business/resource-dry-run", randomUUID());
+      mkdirSync(output, { recursive: true });
+      writeFileSync(join(output, `${platform}-desktop.sqlite`), before[0]!);
+      writeFileSync(join(output, `${platform}-phone.sqlite`), before[1]!);
+      writeFileSync(join(output, "dry-run.json"), canonicalJson(result));
+      writeFileSync(join(output, "inventory.json"), JSON.stringify(names));
+      writeFileSync(join(output, "candidate.bin"), Uint8Array.of(3));
+      console.info("[resource-dry-run]", output);
+      expect(run({ observations: observations().slice(0, 1) })).toMatchObject({
+        complete: false,
+        candidates: [],
+      });
+      expect(run({ peers: { ...peers, verified: false } })).toMatchObject({
+        complete: false,
+        candidates: [],
+      });
+      const late = {
+        ...peers,
+        devices: peers.devices.map(device =>
+          device.actor === "phone"
+            ? { ...device, watermark: { ...device.watermark!, applied: { desktop: "1" } } }
+            : device
+        ),
+      };
+      expect(run({ peers: late })).toMatchObject({
+        complete: false,
+        blockers: expect.arrayContaining(["state-not-converged"]),
+        candidates: [],
+      });
+      complete[1] = false;
+      expect(run()).toMatchObject({
+        complete: false,
+        blockers: expect.arrayContaining(["roots-unconfirmed"]),
+        candidates: [],
+      });
+      complete[1] = true;
+      const bad = [...materials()];
+      bad[0]!.id = "0".repeat(64);
+      expect(run({ materials: bad })).toMatchObject({
+        complete: false,
+        blockers: expect.arrayContaining(["invalid-material"]),
+        candidates: [],
+      });
+      expect(run({ names: [names[0]!, names[0]!] })).toMatchObject({
+        complete: false,
+        blockers: expect.arrayContaining(["invalid-inventory"]),
+        candidates: [],
+      });
+      expect(() =>
+        run({
+          names: Array.from(
+            { length: 257 },
+            (_, index) => `${prefix}${index.toString(16).padStart(64, "0")}.bin`
+          ),
+        })
+      ).toThrow("REPLICA_RESOURCE_GC_CAPACITY");
+      expect([left.db.serialize(), right.db.serialize()]).toEqual(before);
+    } finally {
+      a.close();
+      b.close();
+    }
+  });

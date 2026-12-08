@@ -103,7 +103,8 @@
     "./rollup-maintenance": "./src/rollup-maintenance.ts",
     "./retention-roots": "./src/retention-roots.ts",
     "./main/retention-roots": "./src/main/retention-roots.ts",
-    "./main/content-cache-roots": "./src/main/content-cache-roots.ts"
+    "./main/content-cache-roots": "./src/main/content-cache-roots.ts",
+    "./resource-gc": "./src/resource-gc.ts"
   },
   "scripts": {
     "check": "tsc --noEmit"

@@ -1,0 +1,211 @@
+import {
+  canonicalJson,
+  isUnavailableResource,
+  readReplicaAppliedVector,
+  readResourceMaterial,
+  replicaVectorCovers,
+  resourceValueReference,
+  type ResourceMaterial,
+} from "@tau/db-schema/replication";
+import type { ReplicaPeerPosition, ReplicaPeerView } from "./peers";
+import type { ReplicaRetentionRoots } from "./retention-roots";
+import { bytesHash, libraryObjectRoot } from "./objects";
+import { Buffer } from "./bytes";
+
+export interface ReplicaResourceGcScope {
+  readonly source: string;
+  readonly epoch: string;
+  readonly profile: string;
+  readonly checkpoint: string;
+  readonly protocolEpoch: number;
+  readonly schemaRevision: number;
+}
+export interface ReplicaResourceRootObservation {
+  readonly roots: ReplicaRetentionRoots;
+  readonly position: ReplicaPeerPosition;
+}
+export interface ReplicaResourceGcCandidate {
+  readonly name: string;
+  readonly sha256: string;
+  readonly declaredBytes: number;
+}
+export type ReplicaResourceGcBlocker =
+  | "peer-unconfirmed"
+  | "roots-unconfirmed"
+  | "state-not-converged"
+  | "invalid-material"
+  | "invalid-inventory";
+
+/** 只读试算不授予删除资格；共享分片按全部清单的持有并集保护，未知原件不猜归属。 */
+export function planReplicaResourceGc(input: {
+  readonly scope: ReplicaResourceGcScope;
+  readonly peers: ReplicaPeerView;
+  readonly observations: readonly ReplicaResourceRootObservation[];
+  readonly materials: Iterable<{ readonly id: string; readonly manifest: unknown }>;
+  readonly names: readonly string[];
+}) {
+  if (input.names.length > 256)
+    throw new Error("REPLICA_RESOURCE_GC_CAPACITY: 试算对象批次超过预算");
+  const { source, epoch, profile, checkpoint, protocolEpoch, schemaRevision } = input.scope;
+  const scope = { source, epoch, profile, checkpoint, protocolEpoch, schemaRevision },
+    peers = input.peers,
+    blockers = new Set<ReplicaResourceGcBlocker>();
+  const retained = new Set<string>(),
+    observations = new Map<string, ReplicaResourceRootObservation>();
+  const active = peers.devices.filter(device => device.state === "active");
+  const digest = (value: unknown) => bytesHash(Buffer.from(canonicalJson(value)));
+  if (
+    !peers.verified ||
+    !active.some(device => device.current) ||
+    peers.devices.some(device => device.state === "unconfirmed") ||
+    new Set(peers.devices.map(device => device.actor)).size !== peers.devices.length
+  )
+    blockers.add("peer-unconfirmed");
+  try {
+    if (
+      !scope.source ||
+      !scope.epoch ||
+      !/^[a-f0-9]{64}$/.test(scope.profile) ||
+      typeof scope.checkpoint !== "string" ||
+      !scope.checkpoint ||
+      scope.checkpoint.length > 4096 ||
+      scope.checkpoint.includes("\0") ||
+      !Number.isSafeInteger(scope.protocolEpoch) ||
+      scope.protocolEpoch < 2 ||
+      !Number.isSafeInteger(scope.schemaRevision) ||
+      scope.schemaRevision < 1
+    )
+      throw new Error("invalid scope");
+    for (const observation of input.observations) {
+      const { roots } = observation,
+        { digest: hash, ...body } = roots;
+      if (
+        observations.has(roots.actor) ||
+        hash !== digest(body) ||
+        !roots.complete ||
+        roots.blockers.length ||
+        roots.target !== "resource_blobs" ||
+        roots.source !== scope.source ||
+        roots.epoch !== scope.epoch ||
+        roots.profile !== scope.profile ||
+        !observation.position.settled
+      )
+        blockers.add("roots-unconfirmed");
+      observations.set(roots.actor, observation);
+    }
+    const horizon: Record<string, string> = Object.create(null);
+    for (const device of active) {
+      const watermark = device.watermark,
+        observation = observations.get(device.actor);
+      if (
+        !watermark ||
+        watermark.source !== scope.source ||
+        watermark.epoch !== scope.epoch ||
+        watermark.protocolEpoch !== scope.protocolEpoch ||
+        watermark.schemaRevision !== scope.schemaRevision ||
+        watermark.profile !== scope.profile ||
+        watermark.checkpoint !== scope.checkpoint ||
+        !watermark.settled
+      ) {
+        blockers.add("peer-unconfirmed");
+        continue;
+      }
+      const applied = readReplicaAppliedVector(watermark.applied);
+      for (const [actor, sequence] of Object.entries(applied))
+        if (BigInt(sequence) > BigInt(horizon[actor] ?? "0")) horizon[actor] = sequence;
+      if (
+        !observation ||
+        canonicalJson(readReplicaAppliedVector(observation.position.applied)) !==
+          canonicalJson(applied) ||
+        BigInt(observation.position.localSequence) !==
+          BigInt(Object.hasOwn(applied, device.actor) ? applied[device.actor]! : "0")
+      )
+        blockers.add("state-not-converged");
+    }
+    for (const device of active) {
+      const observation = observations.get(device.actor);
+      if (!observation) {
+        blockers.add("roots-unconfirmed");
+        continue;
+      }
+      if (!replicaVectorCovers(observation.position.applied, horizon))
+        blockers.add("state-not-converged");
+      for (const ref of observation.roots.roots) {
+        const key = JSON.parse(ref.key),
+          id = key?.[0]?.[1]?.values?.[0]?.value;
+        if (
+          canonicalJson(ref) !==
+          canonicalJson(resourceValueReference(`tau-resource:${String(id)}`).target)
+        )
+          throw new Error("invalid resource root");
+        retained.add(String(id));
+      }
+    }
+  } catch {
+    blockers.add("roots-unconfirmed");
+  }
+  const prefix = `${libraryObjectRoot(scope.source, scope.epoch)}resources/chunks/`;
+  const listed = new Map<string, { name: string; size?: number; held: boolean; known: boolean }>();
+  let unknownObjects = 0,
+    unavailableMaterials = 0;
+  if (new Set(input.names).size !== input.names.length) blockers.add("invalid-inventory");
+  for (const name of input.names) {
+    const hash = name.startsWith(prefix)
+      ? name.slice(prefix.length).match(/^([a-f0-9]{64})\.bin$/)?.[1]
+      : undefined;
+    if (!hash) {
+      unknownObjects++;
+      continue;
+    }
+    listed.set(hash, { name, held: false, known: false });
+  }
+  const missingRoots = new Set(retained);
+  try {
+    for (const item of input.materials) {
+      const material: ResourceMaterial = readResourceMaterial(item.manifest, bytesHash);
+      if (material.rootHash !== item.id) throw new Error("invalid resource identity");
+      missingRoots.delete(item.id);
+      if (isUnavailableResource(material)) {
+        unavailableMaterials++;
+        continue;
+      }
+      for (const chunk of material.chunks) {
+        const candidate = listed.get(chunk.sha256);
+        if (!candidate) continue;
+        if (candidate.size !== undefined && candidate.size !== chunk.size)
+          throw new Error("inconsistent chunk size");
+        candidate.size = chunk.size;
+        candidate.known = true;
+        candidate.held ||= retained.has(item.id);
+      }
+    }
+    if (missingRoots.size) blockers.add("invalid-material");
+  } catch {
+    blockers.add("invalid-material");
+  }
+  unknownObjects += [...listed.values()].filter(candidate => !candidate.known).length;
+  const candidates: ReplicaResourceGcCandidate[] = blockers.size
+    ? []
+    : [...listed]
+        .filter(([, item]) => item.known && !item.held)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([sha256, item]) => ({ name: item.name, sha256, declaredBytes: item.size! }));
+  const result = {
+    mode: "dry-run" as const,
+    scope,
+    complete: blockers.size === 0,
+    blockers: [...blockers].sort(),
+    observations: active
+      .map(device => ({
+        actor: device.actor,
+        roots: observations.get(device.actor)?.roots.digest ?? null,
+      }))
+      .sort((a, b) => (a.actor < b.actor ? -1 : a.actor > b.actor ? 1 : 0)),
+    candidates,
+    declaredBytes: candidates.reduce((sum, item) => sum + item.declaredBytes, 0),
+    retainedObjects: [...listed.values()].filter(item => item.held).length,
+    unknownObjects,
+    unavailableMaterials,
+  };
+  return { ...result, digest: digest(result) };
+}
