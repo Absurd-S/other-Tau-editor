@@ -74,7 +74,12 @@ export function useAutomaticSync(database: string | null) {
   const error =
     failure?.key === key ? failure.error : readFailure?.key === key ? readFailure.error : undefined;
   const set = useMemoizedFn(
-    async (enabled: boolean, providerId?: string, localReadOnlyPlugins?: readonly string[]) => {
+    async (
+      enabled: boolean,
+      providerId?: string,
+      localReadOnlyPlugins?: readonly string[],
+      retireActor?: string
+    ) => {
       const current = owner.current;
       if (!database || !status || !current?.active || current.key !== key || current.changing)
         return;
@@ -98,6 +103,7 @@ export function useAutomaticSync(database: string | null) {
             providerId,
             intentId: status.registration?.intentId,
             ...(localReadOnlyPlugins !== undefined ? { localReadOnlyPlugins } : {}),
+            ...(retireActor !== undefined ? { retireActor } : {}),
           },
         });
         check();
@@ -134,5 +140,6 @@ export function useAutomaticSync(database: string | null) {
     read: () => void read(),
     set: (enabled: boolean, providerId?: string, localReadOnlyPlugins?: readonly string[]) =>
       void set(enabled, providerId, localReadOnlyPlugins),
+    retire: (actor: string) => void set(true, status?.registration?.providerId, undefined, actor),
   };
 }

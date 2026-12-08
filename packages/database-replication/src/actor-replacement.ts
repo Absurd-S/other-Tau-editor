@@ -83,6 +83,7 @@ function retirement(
     .prepare(
       "SELECT payload,status,actor_id,issuer_id,sequence,kind,published FROM replica_peer_records WHERE digest=?"
     )
+    .safeIntegers(true)
     .get(digest) as
     | {
         payload: Uint8Array;
@@ -127,7 +128,7 @@ export function replicaActorRetirement(
 
 /** 只切换本机写入身份；原事件、队列、事实和逻辑时钟均留在原处。 */
 export function replaceReplicaActor(
-  driver: ReplicaDriver,
+  driver: Pick<ReplicaDriver, "db" | "stamp">,
   scope: {
     source: string;
     epoch: string;
@@ -136,7 +137,11 @@ export function replaceReplicaActor(
     generation: string;
     protocolEpoch: number;
   },
-  input: { intent: ReplicaActorReplacement; expected: string }
+  input: {
+    intent: ReplicaActorReplacement;
+    expected: string;
+    rebind?: (database: Database.Database, currentActor: string) => void;
+  }
 ): "applied" | "known" | "stale" {
   const intent = readReplicaActorReplacement(canonicalJson(input.intent), {
     sourceId: scope.source,
@@ -152,6 +157,7 @@ export function replaceReplicaActor(
         .prepare(
           "SELECT source_id,epoch,actor_id,profile_hash,revision FROM replica_state WHERE id='main'"
         )
+        .safeIntegers(true)
         .get() as
         | {
             source_id: string;
@@ -172,6 +178,7 @@ export function replaceReplicaActor(
       retirement(driver.db, intent.retirement, scope, intent.previousActor);
       const capture = driver.db
         .prepare("SELECT configuration,schema_cookie FROM replica_capture_state WHERE id='main'")
+        .safeIntegers(true)
         .get() as { configuration: string; schema_cookie: bigint } | undefined;
       let configuration: Record<string, unknown> | undefined;
       if (capture) {
@@ -187,7 +194,10 @@ export function replaceReplicaActor(
         )
           throw new Error("REPLICA_CAPTURE_CONFLICT");
       }
-      if (state.actor_id === intent.actor) return "known" as const;
+      if (state.actor_id === intent.actor) {
+        input.rebind?.(driver.db, state.actor_id);
+        return "known" as const;
+      }
       if (driver.stamp() !== input.expected) return "stale" as const;
       for (const table of [
         "replica_capture_batches",
@@ -205,6 +215,7 @@ export function replaceReplicaActor(
       )
         throw new Error("REPLICA_ACTOR_REPLACEMENT_INVALID: 新身份已被使用");
       if (state.revision >= MAX_COUNTER) throw new Error("REPLICA_CAPACITY");
+      input.rebind?.(driver.db, state.actor_id);
       driver.db
         .prepare(
           "UPDATE replica_state SET actor_id=?,next_sequence=0,revision=revision+1 WHERE id='main'"

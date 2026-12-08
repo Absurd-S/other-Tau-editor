@@ -10,6 +10,7 @@ import type { ReplicaInvoke } from "./replica-capture";
 import { upgradeMobileReplicaWorker } from "./replica-worker/endpoint";
 import { trackLibraryRequest } from "./ipc-requests";
 import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
+import { confirmMobileReplicaActor } from "./replica-actor-replacement";
 
 /** 启动升级只准备本机材料；网络仍由普通宿主按原启停意图恢复。 */
 export async function prepareActiveMobileReplicaUpgrade(
@@ -28,6 +29,13 @@ export async function prepareActiveMobileReplicaUpgrade(
     "replica_upgrade"
   );
   const capture = observation.capture;
+  await confirmMobileReplicaActor({
+    database,
+    observation,
+    registrations,
+    transport,
+    check: () => undefined,
+  });
   const registration = observation.sourceId
     ? await registrations.read({
         sourceId: observation.sourceId,

@@ -1358,7 +1358,12 @@ export class ReplicaStore {
   retirement(): string | undefined {
     return replicaActorRetirement(this.driver.db, this.configuration);
   }
-  replaceActor(input: { intent: ReplicaActorReplacement; expected: string; generation: string }) {
+  replaceActor(input: {
+    intent: ReplicaActorReplacement;
+    expected: string;
+    generation: string;
+    rebind?: (database: Database.Database, currentActor: string) => void;
+  }) {
     const result = this.peerMutation(() =>
       replaceReplicaActor(
         this.driver,

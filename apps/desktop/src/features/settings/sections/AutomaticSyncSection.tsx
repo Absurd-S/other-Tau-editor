@@ -1,6 +1,6 @@
 import type { MainReplicaControlStatus } from "@tau/database-replication/main/registration";
 import { useState } from "react";
-import { Button, Checkbox, toast } from "@tau/ui";
+import { Button, Checkbox, ConfirmDialog, toast } from "@tau/ui";
 import { SettingsGroup } from "../components/SettingsGroup";
 import { useSyncI18n } from "../sync/i18n";
 
@@ -13,6 +13,7 @@ export function AutomaticSyncSection({
   onSet,
   onRead,
   onDiagnostics,
+  onRetire,
 }: {
   status?: MainReplicaControlStatus;
   error?: unknown;
@@ -22,9 +23,14 @@ export function AutomaticSyncSection({
   onSet: (enabled: boolean, localReadOnlyPlugins?: readonly string[]) => void;
   onRead: () => void;
   onDiagnostics?: () => Promise<unknown>;
+  onRetire?: (actor: string) => void;
 }) {
   const { t } = useSyncI18n();
   const [copying, setCopying] = useState(false);
+  const [retiring, setRetiring] = useState<string>();
+  const deviceToRemove = status?.runtime.peers?.devices.find(
+    device => device.actor === retiring && !device.current && device.state !== "retired"
+  );
   const registration = status?.registration;
   const pending = !registration ? (status?.pluginStorage?.undeclared ?? []) : [];
   const pendingKey = JSON.stringify(pending.map(item => [item.pluginId, item.total]));
@@ -76,12 +82,37 @@ export function AutomaticSyncSection({
                       ? at.toLocaleString()
                       : t("automatic.device.noTime")}
                   </p>
+                  {onRetire && !device.current && device.state !== "retired" && (
+                    <Button
+                      disabled={busy || loading || !ready || !registration?.enabled}
+                      onClick={() => setRetiring(device.actor)}
+                    >
+                      {t("automatic.removeDevice")}
+                    </Button>
+                  )}
                 </li>
               );
             })}
           </ul>
         </div>
       ) : null}
+      <ConfirmDialog
+        open={Boolean(deviceToRemove)}
+        onOpenChange={open => {
+          if (!open) setRetiring(undefined);
+        }}
+        title={t("automatic.removeDevice")}
+        context={deviceToRemove?.name}
+        description={t("automatic.removeDeviceDescription")}
+        confirmText={t("automatic.removeDevice")}
+        confirmDisabled={busy || loading || !ready || !registration?.enabled || !deviceToRemove}
+        onConfirm={() => {
+          if (deviceToRemove && registration?.enabled && !busy && !loading && ready) {
+            onRetire?.(deviceToRemove.actor);
+            setRetiring(undefined);
+          }
+        }}
+      />
       {pending.length > 0 && (
         <div className="mt-3 space-y-2">
           <p className="text-tau-meta text-ink-2">{t("automatic.pluginPreparation")}</p>

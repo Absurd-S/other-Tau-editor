@@ -65,6 +65,7 @@ export interface DesktopReplicaRegistration {
   readonly resourceDirectory?: string;
   readonly ready?: () => Promise<void>;
   readonly enabled?: () => Promise<boolean>;
+  readonly rejoin?: (store: ReplicaStore, check: () => void) => Promise<void>;
 }
 interface Session {
   store: ReplicaStore;
@@ -77,6 +78,12 @@ interface Session {
   lifecycle: Promise<void>;
   generation: number;
   wanted: boolean;
+  createSync: () => AutomaticReplicaSync;
+  stopStatus: () => void;
+  recovering?: Promise<void>;
+  needsRecovery?: boolean;
+  recoveryError?: string;
+  recoveryTimer?: ReturnType<typeof setTimeout>;
 }
 interface Opening {
   readonly provider: ReplicaProviderSession;
@@ -126,8 +133,34 @@ export class DesktopReplicaHost {
   status(name: string) {
     const session = this.sessions.get(key(name));
     return session
-      ? { ...session.sync.status, validationTables: session.validationTables }
+      ? {
+          ...session.sync.status,
+          ...(session.recoveryError
+            ? { phase: "error" as const, error: session.recoveryError }
+            : {}),
+          validationTables: session.validationTables,
+        }
       : { phase: "stopped" as const };
+  }
+
+  async retireDevice(
+    name: string,
+    actor: string,
+    check: () => void = () => undefined
+  ): Promise<void> {
+    const session = this.sessions.get(key(name));
+    if (
+      !session ||
+      session.closing ||
+      !session.wanted ||
+      actor === session.store.configuration.actor
+    )
+      throw new Error("REPLICA_PEER_UNAVAILABLE");
+    await session.sync.retireDevice(actor, () => {
+      check();
+      if (this.sessions.get(key(name)) !== session || session.closing || !session.wanted)
+        throw new Error("REPLICA_CLOSED");
+    });
   }
 
   diagnosticSummary(name: string, database: Database.Database) {
@@ -260,54 +293,57 @@ export class DesktopReplicaHost {
       const receivedSessions = new Map<string, string>();
       const captureSessions = profile.tables.some(table => table.name === "chat_session_records");
       const activeStore = store;
-      const maintenance = new ReplicaRollupMaintenance(
-        activeStore,
-        provider,
-        registration.schemaRevision,
-        policies,
-        storeOptions,
-        check => openDesktopReplicaRollupSnapshot(activeStore, policies, storeOptions, check)
-      );
-      const sync = new AutomaticReplicaSync(
-        store,
-        provider,
-        registration.schemaRevision,
-        1000,
-        resources &&
-          (async check => {
-            const progress = await resources.sync(check);
-            if (captureSessions) {
-              const { captureMediaSessionLogs, receiveMediaSessionLogs, readSessionResource } =
-                await import("./prepare-pdf-sources");
-              const { replicaFilePreparation } =
-                await import("../content-runtime/file-source-input");
-              const current = replicaDatabaseConnection(database);
-              const preparation = replicaFilePreparation(current, check);
-              await captureMediaSessionLogs(
-                current,
-                {
-                  ...preparation,
+      const createSync = () => {
+        const maintenance = new ReplicaRollupMaintenance(
+          activeStore,
+          provider,
+          registration.schemaRevision,
+          policies,
+          storeOptions,
+          check => openDesktopReplicaRollupSnapshot(activeStore, policies, storeOptions, check)
+        );
+        return new AutomaticReplicaSync(
+          activeStore,
+          provider,
+          registration.schemaRevision,
+          1000,
+          resources &&
+            (async check => {
+              const progress = await resources.sync(check);
+              if (captureSessions) {
+                const { captureMediaSessionLogs, receiveMediaSessionLogs, readSessionResource } =
+                  await import("./prepare-pdf-sources");
+                const { replicaFilePreparation } =
+                  await import("../content-runtime/file-source-input");
+                const current = replicaDatabaseConnection(database);
+                const preparation = replicaFilePreparation(current, check);
+                await captureMediaSessionLogs(
+                  current,
+                  {
+                    ...preparation,
+                    source: registration.configuration.source,
+                  },
+                  sessionFiles
+                );
+                await receiveMediaSessionLogs(current, {
+                  check: preparation.check,
                   source: registration.configuration.source,
-                },
-                sessionFiles
-              );
-              await receiveMediaSessionLogs(current, {
-                check: preparation.check,
-                source: registration.configuration.source,
-                cache: receivedSessions,
-                read: reference => readSessionResource(resources, reference, preparation.check),
-                install: async (path, before, after, currentCheck) => {
-                  const { default: sessions } = await import("../pi-session-host");
-                  return sessions.receiveSessionFile(path, before, after, currentCheck);
-                },
-              });
-            }
-            return progress;
-          }),
-        registration.dataScope,
-        diagnostics,
-        context => maintenance.run(context)
-      );
+                  cache: receivedSessions,
+                  read: reference => readSessionResource(resources, reference, preparation.check),
+                  install: async (path, before, after, currentCheck) => {
+                    const { default: sessions } = await import("../pi-session-host");
+                    return sessions.receiveSessionFile(path, before, after, currentCheck);
+                  },
+                });
+              }
+              return progress;
+            }),
+          registration.dataScope,
+          diagnostics,
+          context => maintenance.run(context)
+        );
+      };
+      const sync = createSync();
       const session: Session = {
         store,
         sync,
@@ -318,6 +354,8 @@ export class DesktopReplicaHost {
         lifecycle: Promise.resolve(),
         generation: 0,
         wanted: false,
+        createSync,
+        stopStatus: () => undefined,
       };
       capture.complete(store);
       store.diagnostics.emit("capture", "takeover", {
@@ -326,6 +364,7 @@ export class DesktopReplicaHost {
       });
       bindReplicaDiagnostics(replicaDatabaseConnection(database), store.diagnostics);
       this.sessions.set(key(name), session);
+      this.bindRecovery(name, session);
       initialized = true;
       return replicaDatabaseConnection(database);
     } catch (error) {
@@ -351,6 +390,10 @@ export class DesktopReplicaHost {
     const generation = ++session.generation;
     const wanted = () => session.wanted && session.generation === generation && !session.closing;
     const registration = this.registrations.get(key(name));
+    if (registration?.rejoin && (session.needsRecovery || session.store.retirement())) {
+      await this.recover(name, session);
+      return;
+    }
     if (registration?.enabled && !(await registration.enabled())) {
       if (wanted()) await this.pause(name);
       return;
@@ -372,7 +415,97 @@ export class DesktopReplicaHost {
         await session.sync.start();
       });
     session.lifecycle = task;
-    await task;
+    try {
+      await task;
+    } catch (error) {
+      if (registration?.rejoin && String(error).includes("REPLICA_DEVICE_RETIRED"))
+        await this.recover(name, session);
+      else throw error;
+    }
+  }
+
+  private bindRecovery(name: string, session: Session): void {
+    session.stopStatus();
+    session.stopStatus = session.sync.onStatus(status => {
+      if (status.phase !== "error" || !status.error?.includes("REPLICA_DEVICE_RETIRED")) return;
+      if (!this.registrations.get(key(name))?.rejoin) return;
+      session.needsRecovery = true;
+      queueMicrotask(() => {
+        void this.recover(name, session).catch(error =>
+          session.store.diagnostics.changed("lifecycle", "resume", {}, error)
+        );
+      });
+    });
+  }
+
+  private recover(name: string, session: Session): Promise<void> {
+    if (session.recovering) return session.recovering;
+    const registration = this.registrations.get(key(name));
+    if (!registration?.rejoin) return Promise.reject(new Error("REPLICA_DEVICE_RETIRED"));
+    session.needsRecovery = true;
+    clearTimeout(session.recoveryTimer);
+    session.recoveryTimer = undefined;
+    const generation = session.generation;
+    const check = () => {
+      if (
+        session.closing ||
+        !session.wanted ||
+        session.generation !== generation ||
+        this.sessions.get(key(name)) !== session
+      )
+        throw new DOMException("重新加入所属会话已暂停", "AbortError");
+    };
+    const task = session.lifecycle
+      .catch(() => undefined)
+      .then(async () => {
+        check();
+        await session.sync.stop();
+        check();
+        await registration.rejoin!(session.store, check);
+        check();
+        session.sync = session.createSync();
+        this.bindRecovery(name, session);
+        this.registrations.set(key(name), {
+          ...registration,
+          configuration: session.store.configuration,
+        });
+        session.needsRecovery = false;
+        session.recoveryError = undefined;
+        if (registration.enabled && !(await registration.enabled())) {
+          session.wanted = false;
+          await session.provider.pause();
+          return;
+        }
+        check();
+        await session.provider.resume();
+        check();
+        await session.sync.start();
+      });
+    session.lifecycle = task;
+    const recovering = task
+      .catch(error => {
+        if (
+          session.needsRecovery &&
+          session.wanted &&
+          !session.closing &&
+          generation === session.generation
+        ) {
+          session.recoveryError = error instanceof Error ? error.message : String(error);
+          session.recoveryTimer = setTimeout(() => {
+            session.recoveryTimer = undefined;
+            void this.start(name).catch(error =>
+              session.store.diagnostics.changed("lifecycle", "resume", {}, error)
+            );
+          }, 1000);
+          session.recoveryTimer.unref?.();
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (session.recovering === recovering) session.recovering = undefined;
+      });
+    session.recovering = recovering;
+    return recovering;
   }
 
   async pause(name: string): Promise<void> {
@@ -386,6 +519,9 @@ export class DesktopReplicaHost {
     const session = this.sessions.get(key(name));
     if (!session) return;
     session.wanted = false;
+    clearTimeout(session.recoveryTimer);
+    session.recoveryTimer = undefined;
+    session.recoveryError = undefined;
     session.generation++;
     const prior = session.lifecycle;
     const task = Promise.all([
@@ -435,9 +571,11 @@ export class DesktopReplicaHost {
     const session = this.sessions.get(key(name));
     if (!session) return;
     return (session.closing ??= (async () => {
+      clearTimeout(session.recoveryTimer);
       const results = await Promise.allSettled([session.sync.stop(), session.provider.close()]);
       await session.lifecycle.catch(() => undefined);
       try {
+        session.stopStatus();
         session.release();
         session.store.close();
         session.store.diagnostics.emit("lifecycle", "stop", { state: "closed" });

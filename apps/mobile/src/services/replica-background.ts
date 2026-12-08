@@ -146,6 +146,18 @@ export async function stopMobileReplicaBackground(context: ContentWriteContext) 
   if (current && ownsContext(current, context)) await current.lease?.close();
   assertContentWriteContext(context);
 }
+export async function retireMobileReplicaDevice(context: ContentWriteContext, actor: string) {
+  assertContentWriteContext(context);
+  const current = owner;
+  if (!current || !ownsContext(current, context) || current.lease?.closed || !current.host)
+    throw new Error("REPLICA_PEER_UNAVAILABLE");
+  await current.host.retireDevice(actor, () => {
+    assertContentWriteContext(context);
+    if (owner !== current || current.lease?.closed) throw new Error("DATABASE_REPLACED");
+  });
+  assertContentWriteContext(context);
+  if (owner !== current || current.lease?.closed) throw new Error("DATABASE_REPLACED");
+}
 export function startMobileReplicaBackground(
   database: string,
   registry?: RendererSyncRegistry

@@ -8,6 +8,7 @@ import {
   recoverMainReplicaProfilePath,
   describeMainReplicaSchemaHistory,
   initializeMainReplicaProfileHistory,
+  rebindMainReplicaProfileActor,
 } from "@tau/database-replication/main/profile-material";
 import { prepareLegacyTableResources } from "../content-runtime/table-input";
 import { prepareAssistantOrigin } from "../task-assistant/ownership";
@@ -64,6 +65,81 @@ import { setImmediate } from "node:timers/promises";
 import { withLegacyResourcePreparation } from "../content-runtime/legacy-resources";
 import { prepareLegacySchema } from "@tau/database-replication/main/legacy-schema";
 import replicaSchema from "@tau/db-schema/schema/main-replica.sql?raw";
+import replicaVersion from "@tau/db-schema/schema/replication-version.json";
+import { replaceReplicaActor } from "@tau/database-replication/actor-replacement";
+
+export async function confirmDesktopReplicaActor(input: {
+  database: Database.Database;
+  generation: string;
+  registrations: ReplicaRegistrations;
+}): Promise<void> {
+  const saved = await input.registrations.readGeneration(input.generation);
+  if (!saved) return;
+  const intent = await input.registrations.actorReplacement(saved);
+  if (!intent) return;
+  const database = replicaDatabasePhysicalConnection(input.database);
+  const state = database
+    .prepare("SELECT source_id,epoch,actor_id,profile_hash FROM replica_state WHERE id='main'")
+    .get() as
+    | { source_id: string; epoch: string; actor_id: string; profile_hash: string }
+    | undefined;
+  if (!state || state.actor_id !== intent.actor) return;
+  const result = replaceReplicaActor(
+    { db: database, stamp: () => "" },
+    {
+      source: saved.sourceId,
+      epoch: saved.epoch,
+      actor: saved.actor,
+      profile: state.profile_hash,
+      generation: saved.generation,
+      protocolEpoch: replicaVersion.protocolEpoch,
+    },
+    {
+      intent,
+      expected: "installed",
+      rebind: (db, actor) => rebindMainReplicaProfileActor(db, { ...saved, actor }, intent.actor),
+    }
+  );
+  if (result !== "known")
+    throw new Error("REPLICA_ACTOR_REPLACEMENT_WAITING: 已安装身份在确认期间变化");
+  await input.registrations.completeActorReplacement(intent, state.actor_id);
+}
+
+export async function rejoinDesktopReplicaActor(
+  input: {
+    registrations: ReplicaRegistrations;
+    generation: string;
+  },
+  registration: ReplicaRegistration,
+  store: ReplicaStore,
+  check: () => void
+): Promise<ReplicaRegistration> {
+  check();
+  const pending = await input.registrations.actorReplacement(registration);
+  check();
+  const digest = pending?.retirement ?? store.retirement();
+  if (!digest)
+    return requireCurrentReplicaRegistration(input.registrations, {
+      ...registration,
+      actor: store.configuration.actor,
+    });
+  const intent =
+    pending ??
+    (await input.registrations.requestActorReplacement(
+      await requireCurrentReplicaRegistration(input.registrations, registration),
+      digest
+    ));
+  check();
+  const result = store.replaceActor({
+    intent,
+    expected: store.driver.stamp(),
+    generation: input.generation,
+    rebind: (db, actor) =>
+      rebindMainReplicaProfileActor(db, { ...registration, actor }, intent.actor),
+  });
+  if (result === "stale") throw new Error("REPLICA_ACTOR_REPLACEMENT_WAITING: 本机原增量已变化");
+  return input.registrations.completeActorReplacement(intent, store.configuration.actor);
+}
 
 export async function requestDesktopReplicaRegistration(input: {
   readonly database: Database.Database;
@@ -446,6 +522,7 @@ export async function restoreDesktopReplicaRegistration(input: {
 }): Promise<boolean> {
   const database = replicaDatabasePhysicalConnection(input.database);
   packReplicaMetadata(database);
+  await confirmDesktopReplicaActor(input);
   await upgradeDesktopReplicaRegistration(input);
   const inspected = await inspectMainReplicaRegistration(
     database,
@@ -502,6 +579,10 @@ export async function restoreDesktopReplicaRegistration(input: {
       registration = await input.registrations.update(registration, { phase: "active" });
     },
     enabled: async () => (await current()).enabled,
+    async rejoin(store, check) {
+      registration = await rejoinDesktopReplicaActor(input, registration, store, check);
+      check();
+    },
     async provider(signal) {
       const saved = await current();
       signal.throwIfAborted();

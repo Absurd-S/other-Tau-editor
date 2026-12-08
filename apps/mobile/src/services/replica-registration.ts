@@ -54,6 +54,7 @@ import {
 } from "@tau/database-replication/main/pdf-annotations";
 import { mediaSourceLocation, isResourceAppearanceLiteral } from "@tau/collaboration/replication";
 import { prepareMobilePdfSessions } from "./replica-session-preparation";
+import { confirmMobileReplicaActor, rejoinMobileReplicaActor } from "./replica-actor-replacement";
 
 export type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservation, "catalog"> & {
   readonly catalog: readonly ReplicationCatalogTable[];
@@ -919,6 +920,13 @@ export async function restoreMobileReplicaRegistration(input: {
   };
   const observe = () => observeMobileReplicaRegistration(input);
   const observation = await observe();
+  await confirmMobileReplicaActor({
+    database: input.context.database,
+    observation,
+    registrations: input.registrations,
+    transport: input.transport,
+    check,
+  });
   const inspected = await inspectMainReplicaRegistrationObservation(
     observation,
     input.registrations,
@@ -978,6 +986,57 @@ export async function restoreMobileReplicaRegistration(input: {
       schemaRevision: inspected.library.schemaRevision,
       dataScope: inspected.dataScope,
       enabled: async () => (await current()).enabled,
+      async refreshScope() {
+        const lineage = await input.registrations.actorReplacement(registration, true);
+        check();
+        if (lineage && (lineage.phase === "pending" || lineage.actor !== registration.actor)) {
+          const completed = await confirmMobileReplicaActor({
+            database: input.context.database,
+            observation: await observe(),
+            registrations: input.registrations,
+            transport: input.transport,
+            check,
+          });
+          if (completed) registration = completed;
+        }
+        return {
+          database: input.context.database,
+          configuration: captureConfiguration(
+            registration,
+            inspected.policies,
+            captured,
+            inspected.profile.hash
+          ),
+        };
+      },
+      async rejoin(endpoint, close, active) {
+        registration = await rejoinMobileReplicaActor({
+          registration,
+          registrations: input.registrations,
+          scope: {
+            database: input.context.database,
+            configuration: captureConfiguration(
+              registration,
+              inspected.policies,
+              captured,
+              inspected.profile.hash
+            ),
+          },
+          endpoint,
+          close,
+          check: active,
+          transport: input.transport,
+        });
+        return {
+          database: input.context.database,
+          configuration: captureConfiguration(
+            registration,
+            inspected.policies,
+            captured,
+            inspected.profile.hash
+          ),
+        };
+      },
       async ready() {
         if (
           !assertObservedMainReplicaRegistration(await observe(), {

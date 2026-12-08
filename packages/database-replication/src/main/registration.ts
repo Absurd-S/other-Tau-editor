@@ -60,6 +60,7 @@ export interface MainReplicaControlStatus {
   readonly runtime: ReplicationStatus;
 }
 export interface MainReplicaControlRequest {
+  readonly retireActor?: string;
   readonly localReadOnlyPlugins?: readonly string[];
   readonly enabled: boolean;
   readonly providerId?: string;

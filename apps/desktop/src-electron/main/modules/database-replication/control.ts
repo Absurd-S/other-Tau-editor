@@ -16,6 +16,7 @@ import {
 import {
   requestDesktopReplicaRegistration,
   restoreDesktopReplicaRegistration,
+  confirmDesktopReplicaActor,
 } from "./registration";
 import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
 
@@ -81,6 +82,11 @@ export async function setDesktopReplicaControl(
     !request ||
     typeof request.enabled !== "boolean" ||
     (request.intentId !== undefined && typeof request.intentId !== "string") ||
+    (request.retireActor !== undefined &&
+      (typeof request.retireActor !== "string" ||
+        !request.retireActor ||
+        new TextEncoder().encode(request.retireActor).length > 256 ||
+        /[#\0]/.test(request.retireActor))) ||
     (request.providerId !== undefined && typeof request.providerId !== "string")
   )
     throw conflict();
@@ -96,6 +102,19 @@ export async function setDesktopReplicaControl(
   try {
     let saved = await registration({ ...input, check });
     if (saved?.intentId !== request.intentId) throw conflict();
+    if (request.retireActor !== undefined) {
+      if (
+        !request.enabled ||
+        !saved?.enabled ||
+        saved.phase !== "active" ||
+        request.providerId !== saved.providerId ||
+        request.localReadOnlyPlugins !== undefined
+      )
+        throw conflict();
+      await input.host.retireDevice(input.name, request.retireActor, check);
+      check();
+      return readDesktopReplicaControl(input);
+    }
     if (request.enabled) {
       if (request.localReadOnlyPlugins !== undefined) {
         if (saved) throw conflict();
@@ -106,6 +125,8 @@ export async function setDesktopReplicaControl(
       }
       if (!request.providerId || (saved && saved.providerId !== request.providerId))
         throw new Error("REPLICA_PROVIDER_CHANGED: 请使用原同步服务继续，原登记与队列保留");
+      await confirmDesktopReplicaActor(input);
+      saved = await registration({ ...input, check });
       if (saved)
         assertMainReplicaRegistration(replicaDatabasePhysicalConnection(input.database), saved);
       saved ??= await requestDesktopReplicaRegistration({

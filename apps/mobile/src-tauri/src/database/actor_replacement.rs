@@ -46,9 +46,14 @@ fn invalid() -> String {
 fn identifier(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && !value.contains('\0')
 }
-fn verify_retirement(db: &Connection, request: &ActorReplacementRequest) -> Result<(), String> {
-    let intent = &request.intent;
-    let saved = db.query_row("SELECT payload,status,actor_id,issuer_id,sequence,kind,published FROM replica_peer_records WHERE digest=?1",[&intent.retirement],|row|Ok((row.get::<_,Vec<u8>>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?,row.get::<_,String>(5)?,row.get::<_,i64>(6)?))).optional().map_err(|_|invalid())?.ok_or_else(invalid)?;
+fn verify_retirement(
+    db: &Connection,
+    digest: &str,
+    source: &str,
+    epoch: &str,
+    actor: &str,
+) -> Result<(), String> {
+    let saved = db.query_row("SELECT payload,status,actor_id,issuer_id,sequence,kind,published FROM replica_peer_records WHERE digest=?1",[digest],|row|Ok((row.get::<_,Vec<u8>>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?,row.get::<_,String>(5)?,row.get::<_,i64>(6)?))).optional().map_err(|_|invalid())?.ok_or_else(invalid)?;
     let record: Retirement = serde_json::from_slice(&saved.0).map_err(|_| invalid())?;
     let sequence = record.sequence.parse::<i64>().map_err(|_| invalid())?;
     if saved.1 != "known"
@@ -56,9 +61,9 @@ fn verify_retirement(db: &Connection, request: &ActorReplacementRequest) -> Resu
         || record.format != "tau-replica-peer"
         || record.version != 1
         || record.kind != "retirement"
-        || record.source != intent.source_id
-        || record.epoch != intent.epoch
-        || record.actor != intent.previous_actor
+        || record.source != source
+        || record.epoch != epoch
+        || record.actor != actor
         || !identifier(&record.issuer)
         || record.issuer.contains('#')
         || sequence < 1
@@ -68,14 +73,144 @@ fn verify_retirement(db: &Connection, request: &ActorReplacementRequest) -> Resu
         || saved.3 != record.issuer
         || saved.4 != sequence
         || saved.5 != record.kind
-        || format!("{:x}", Sha256::digest(&saved.0)) != intent.retirement
+        || format!("{:x}", Sha256::digest(&saved.0)) != digest
         || serde_json::to_vec(&record).map_err(|_| invalid())? != saved.0
     {
         return Err(invalid());
     }
     Ok(())
 }
-fn replace_at_epoch(
+
+fn rebind_profile_path(
+    db: &Connection,
+    request: &ActorReplacementRequest,
+    current: &str,
+) -> Result<(), String> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='replica:profile-path'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| invalid())?;
+    let Some(raw) = raw else { return Ok(()) };
+    if raw.len() > 65536 {
+        return Err(invalid());
+    }
+    let mut path: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    let intent = &request.intent;
+    let fields = [
+        "version",
+        "sourceId",
+        "generation",
+        "epoch",
+        "actor",
+        "steps",
+    ];
+    let object = path.as_object().ok_or_else(invalid)?;
+    if object.len() != fields.len()
+        || fields.iter().any(|key| !object.contains_key(*key))
+        || path["version"] != 1
+        || path["sourceId"] != intent.source_id
+        || path["generation"] != intent.generation
+        || path["epoch"] != intent.epoch
+        || path["actor"] != current
+    {
+        return Err(invalid());
+    }
+    let steps = path["steps"]
+        .as_array()
+        .filter(|steps| !steps.is_empty())
+        .ok_or_else(invalid)?;
+    let mut revision = 0;
+    let mut hashes = std::collections::HashSet::new();
+    for step in steps {
+        let object = step
+            .as_object()
+            .filter(|value| value.len() == 2)
+            .ok_or_else(invalid)?;
+        let next = object
+            .get("schemaRevision")
+            .and_then(Value::as_u64)
+            .filter(|value| *value > revision && *value <= 9_007_199_254_740_991)
+            .ok_or_else(invalid)?;
+        let hash = object
+            .get("profile")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+            })
+            .ok_or_else(invalid)?;
+        if !hashes.insert(hash) {
+            return Err(invalid());
+        }
+        revision = next;
+    }
+    if steps.last().and_then(|step| step["profile"].as_str())
+        != Some(request.scope.configuration.profile_hash.as_str())
+    {
+        return Err(invalid());
+    }
+    if current != intent.actor {
+        path["actor"] = Value::String(intent.actor.clone());
+        db.execute(
+            "UPDATE schema_meta SET value=?1 WHERE key='replica:profile-path'",
+            [serde_json::to_string(&path).map_err(|_| invalid())?],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActorObservation {
+    actor: String,
+    stamp: String,
+    retirement: Option<String>,
+}
+pub(crate) fn observe(db: &Connection, scope: &CaptureScope) -> Result<ActorObservation, String> {
+    let tx =
+        Transaction::new_unchecked(db, TransactionBehavior::Deferred).map_err(|e| e.to_string())?;
+    capture::verify_configuration(&tx, &scope.configuration)?;
+    let cfg = &scope.configuration;
+    let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)",params![cfg.source_id,cfg.epoch,cfg.actor,cfg.profile_hash],|row|row.get(0)).map_err(|_|invalid())?;
+    if !valid {
+        return Err(invalid());
+    }
+    let digest:Option<String>=tx.query_row("SELECT digest FROM replica_peer_records WHERE actor_id=?1 AND kind='retirement' AND status='known' AND published=1 ORDER BY issuer_id,sequence,digest LIMIT 1",[&cfg.actor],|row|row.get(0)).optional().map_err(|_|invalid())?;
+    if let Some(ref digest) = digest {
+        verify_retirement(&tx, digest, &cfg.source_id, &cfg.epoch, &cfg.actor)?;
+    }
+    Ok(ActorObservation {
+        actor: cfg.actor.clone(),
+        stamp: replica_commit::token(&tx)?,
+        retirement: digest,
+    })
+}
+
+#[tauri::command]
+pub async fn replica_actor_observe(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: CaptureScope,
+) -> Result<ActorObservation, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = super::schema::open_active_replica_database(&app)?;
+        if db.database_name() != payload.database {
+            return Err("DATABASE_REPLACED".into());
+        }
+        observe(&db, &payload)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+pub(crate) fn replace_at_epoch(
     db: &Connection,
     request: &ActorReplacementRequest,
     protocol_epoch: u64,
@@ -127,8 +262,15 @@ fn replace_at_epoch(
     let mut current = configuration.clone();
     current.actor = state.3.clone();
     capture::verify_configuration(&tx, &current)?;
-    verify_retirement(&tx, request)?;
+    verify_retirement(
+        &tx,
+        &intent.retirement,
+        &intent.source_id,
+        &intent.epoch,
+        &intent.previous_actor,
+    )?;
     if state.3 == intent.actor {
+        rebind_profile_path(&tx, request, &state.3)?;
         return Ok(Some(replica_commit::token(&tx)?));
     }
     if replica_commit::token(&tx)? != request.expected {
@@ -143,6 +285,7 @@ fn replace_at_epoch(
         return Err(invalid());
     }
     let revision = state.4.checked_add(1).ok_or("REPLICA_CAPACITY")?;
+    rebind_profile_path(&tx, request, &state.3)?;
     current.actor = intent.actor.clone();
     tx.execute(
         "UPDATE replica_state SET actor_id=?1,next_sequence=0,revision=?2 WHERE id='main'",
@@ -224,6 +367,7 @@ mod tests {
             params![digest, raw],
         )
         .unwrap();
+        db.execute("INSERT INTO schema_meta(key,value,updated_at) VALUES('replica:profile-path',?1,0)",[serde_json::json!({"version":1,"sourceId":"source","generation":"generation","epoch":"epoch","actor":"old","steps":[{"schemaRevision":1,"profile":configuration.profile_hash}]}).to_string()]).unwrap();
         let expected = replica_commit::token(&db).unwrap();
         (
             db,
@@ -266,6 +410,19 @@ mod tests {
     fn failed_commit_retry_and_duplicate_keep_originals_and_new_actor_sequence() {
         let (db, mut request) = fixture();
         let before = originals(&db);
+        let path: String = db
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key='replica:profile-path'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let observation = observe(&db, &request.scope).unwrap();
+        assert_eq!(observation.actor, "old");
+        assert_eq!(
+            observation.retirement.as_deref(),
+            Some(request.intent.retirement.as_str())
+        );
         assert!(replace_at_epoch(&db, &request, 1)
             .unwrap_err()
             .contains("EPOCH_REQUIRED"));
@@ -280,6 +437,15 @@ mod tests {
             "old"
         );
         capture::verify_configuration(&db, &request.scope.configuration).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT value FROM schema_meta WHERE key='replica:profile-path'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            path
+        );
         db.execute_batch("DROP TRIGGER fail_actor").unwrap();
         request.expected = "stale".into();
         assert!(replace_at_epoch(&db, &request, 2).unwrap().is_none());
@@ -302,6 +468,28 @@ mod tests {
         let mut next = request.scope.configuration.clone();
         next.actor = "new".into();
         capture::verify_configuration(&db, &next).unwrap();
+        let actual: Value = serde_json::from_str(
+            &db.query_row(
+                "SELECT value FROM schema_meta WHERE key='replica:profile-path'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut expected: Value = serde_json::from_str(&path).unwrap();
+        expected["actor"] = Value::String("new".into());
+        assert_eq!(actual, expected);
+        assert!(observe(
+            &db,
+            &CaptureScope {
+                database: "data".into(),
+                configuration: next
+            }
+        )
+        .unwrap()
+        .retirement
+        .is_none());
         db.execute_batch("INSERT INTO replica_events(id,actor,sequence,lamport,payload)VALUES('new#1','new',1,10,x'FF8000');UPDATE replica_state SET next_sequence=1,lamport=10").unwrap();
         assert!(replace_at_epoch(&db, &request, 2).unwrap().is_some());
         assert_eq!(

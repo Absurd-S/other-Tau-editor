@@ -202,6 +202,8 @@
   "automatic.diagnostics": "複製診斷摘要",
   "automatic.diagnosticsCopied": "已複製診斷摘要",
   "automatic.diagnosticsFailed": "無法複製診斷摘要，請重試",
+  "automatic.removeDevice": "移除裝置",
+  "automatic.removeDeviceDescription": "移除後不再等待這台裝置。它再次連線時會以新身分加入，離線修改會保留並繼續同步。",
   "automatic.devices": "已同步裝置",
   "automatic.thisDevice": "本機",
   "automatic.device.active": "參與同步",

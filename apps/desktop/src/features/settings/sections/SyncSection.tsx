@@ -131,7 +131,11 @@ export function SyncSection() {
       setControlPending(new Set(inFlight.current));
     },
   });
-  const setAutomatic = (enabled: boolean, localReadOnlyPlugins?: readonly string[]) => {
+  const setAutomatic = (
+    enabled: boolean,
+    localReadOnlyPlugins?: readonly string[],
+    retireActor?: string
+  ) => {
     if (inFlight.current.has(controlOwner)) return;
     inFlight.current.add(controlOwner);
     setControlPending(new Set(inFlight.current));
@@ -143,6 +147,7 @@ export function SyncSection() {
         providerId: selectedId,
         intentId: automatic.data?.registration?.intentId,
         ...(localReadOnlyPlugins !== undefined ? { localReadOnlyPlugins } : {}),
+        ...(retireActor !== undefined ? { retireActor } : {}),
       },
     });
   };
@@ -508,6 +513,7 @@ export function SyncSection() {
             onRead={() => void automatic.refetch()}
             onDiagnostics={activeControl ? () => readReplicaDiagnostics(controlScope) : undefined}
             onSet={setAutomatic}
+            onRetire={actor => setAutomatic(true, undefined, actor)}
           />
           <PairLibrarySection key={database.active} providerId={selectedId ?? ""} ready={isReady} />
           {legacyAllowed && (

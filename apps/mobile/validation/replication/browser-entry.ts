@@ -1,4 +1,5 @@
 import type { FilePlanningFixture } from "./file-planning.worker";
+import "./actor-rejoin-entry";
 import {
   ReplicaDiagnostics,
   type ReplicaDiagnosticEvent,

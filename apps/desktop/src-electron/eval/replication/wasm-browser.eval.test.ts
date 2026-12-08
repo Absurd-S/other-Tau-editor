@@ -363,6 +363,22 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
         schema: ownedSchema,
         relayToken: relay.token,
       };
+      if (process.env.TAU_REPLICA_ACTOR_REJOIN === "1") {
+        const result = await page.evaluate(
+          value => window.runReplicationActorRejoin(value),
+          fixture
+        );
+        expect(result.switches).toBe(1);
+        expect(result.coldPuts).toBe(0);
+        expect(errors).toEqual([]);
+        writeFileSync(join(directory, "receiver.db"), Buffer.from(result.receiver, "base64"));
+        writeFileSync(
+          join(directory, "actor-rejoin.json"),
+          JSON.stringify({ ...result, receiver: undefined }, null, 2)
+        );
+        console.info("[actor-rejoin-worker]", directory);
+        return;
+      }
       const result = await page.evaluate(value => window.runReplicationBrowser(value), fixture);
       expect(errors).toEqual([]);
       expect(result.fileSnapshotCancellation).toEqual({

@@ -121,6 +121,20 @@ export function parseMainReplicaProfilePath(
   }
 }
 
+export function rebindMainReplicaProfileActor(
+  db: Database.Database,
+  anchor: ProfileAnchor,
+  actor: string
+): void {
+  if (!db.inTransaction) throw new Error("REPLICA_TRANSACTION_ACTIVE");
+  const previous = readMainReplicaProfilePath(db, anchor);
+  if (previous.actor === actor) return;
+  db.prepare("UPDATE schema_meta SET value=? WHERE key=?").run(
+    canonicalJson({ ...previous, actor }),
+    pathKey
+  );
+}
+
 export function rememberMainReplicaProfileStep(
   db: Database.Database,
   anchor: ProfileAnchor,

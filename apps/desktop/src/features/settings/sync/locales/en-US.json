@@ -202,6 +202,8 @@
   "automatic.diagnostics": "Copy diagnostics",
   "automatic.diagnosticsCopied": "Diagnostics copied",
   "automatic.diagnosticsFailed": "Could not copy diagnostics. Try again.",
+  "automatic.removeDevice": "Remove device",
+  "automatic.removeDeviceDescription": "Sync will no longer wait for this device. If it connects again, it will rejoin with a new identity and keep syncing its preserved offline changes.",
   "automatic.devices": "Synced devices",
   "automatic.thisDevice": "This device",
   "automatic.device.active": "Participating",

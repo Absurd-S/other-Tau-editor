@@ -22,6 +22,12 @@ export interface MobileReplicaRegistration {
   readonly provider: (signal: AbortSignal) => Promise<MobileReplicaProvider>;
   readonly enabled?: () => Promise<boolean>;
   readonly ready?: () => Promise<void>;
+  readonly refreshScope?: () => Promise<MobileCaptureScope>;
+  readonly rejoin?: (
+    endpoint: Awaited<ReturnType<typeof createMobileReplicaWorker>>["endpoint"],
+    close: () => Promise<void>,
+    check: () => void
+  ) => Promise<MobileCaptureScope>;
 }
 interface Session {
   readonly worker: Awaited<ReturnType<typeof createMobileReplicaWorker>>;
@@ -43,7 +49,10 @@ export class MobileReplicaHost {
   private generation = 0;
   private state: ReplicationStatus = { phase: "stopped" };
   private listeners = new Set<(status: ReplicationStatus) => void>();
-  private readonly registration: MobileReplicaRegistration;
+  private registration: MobileReplicaRegistration;
+  private recovering?: Promise<void>;
+  private needsRecovery = false;
+  private recoveryTimer?: ReturnType<typeof setTimeout>;
   constructor(
     registration: MobileReplicaRegistration,
     private readonly check: () => void,
@@ -68,6 +77,26 @@ export class MobileReplicaHost {
   }
   get status() {
     return this.state;
+  }
+  retireDevice(actor: string, check: () => void = () => undefined): Promise<void> {
+    return this.exclusive(async () => {
+      this.check();
+      const session = this.session;
+      if (
+        !session ||
+        session.closing ||
+        !this.wanted ||
+        actor === this.registration.scope.configuration.actor
+      )
+        throw new Error("REPLICA_PEER_UNAVAILABLE");
+      await session.sync.retireDevice(actor, () => {
+        check();
+        this.check();
+        if (this.session !== session || !this.wanted || session.closing)
+          throw new Error("REPLICA_CLOSED");
+      });
+      this.check();
+    });
   }
   async resolveResource(reference: string) {
     this.check();
@@ -98,7 +127,82 @@ export class MobileReplicaHost {
     this.queue = task.catch(() => undefined);
     return task;
   }
+  private updateScope(scope: MobileCaptureScope): void {
+    this.registration = {
+      ...this.registration,
+      scope: structuredClone(scope),
+      options: {
+        ...this.registration.options,
+        ...(this.registration.options.profileAnchor
+          ? {
+              profileAnchor: {
+                ...this.registration.options.profileAnchor,
+                actor: scope.configuration.actor,
+              },
+            }
+          : {}),
+      },
+    };
+    this.diagnostics.setActor(scope.configuration.actor);
+  }
+  private recover(): Promise<void> {
+    if (this.recovering) return this.recovering;
+    this.needsRecovery = true;
+    const generation = this.generation;
+    const check = () => {
+      if (!this.wanted || this.closed || generation !== this.generation)
+        throw new Error("REPLICA_CLOSED");
+      this.check();
+    };
+    const task = this.exclusive(async () => {
+      check();
+      const session = this.session;
+      if (!session || !this.registration.rejoin) return;
+      await session.sync.stop();
+      check();
+      const scope = await this.registration.rejoin(
+        session.worker.endpoint,
+        async () => {
+          await this.retire(session);
+          if (this.session === session) this.session = undefined;
+        },
+        check
+      );
+      check();
+      this.updateScope(scope);
+      this.needsRecovery = false;
+    }).then(async () => {
+      check();
+      await this.openSession(false);
+    });
+    const recovering = task
+      .catch(error => {
+        if (this.wanted && !this.closed && generation === this.generation) {
+          this.publish({
+            phase: "error",
+            error: error instanceof Error ? error.message : String(error),
+          });
+          clearTimeout(this.recoveryTimer);
+          this.recoveryTimer = setTimeout(() => {
+            this.recoveryTimer = undefined;
+            void this.resume().catch(error =>
+              this.diagnostics.changed("lifecycle", "resume", {}, error)
+            );
+          }, this.registration.pollMilliseconds ?? 1000);
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (this.recovering === recovering) this.recovering = undefined;
+      });
+    this.recovering = recovering;
+    return recovering;
+  }
   resume(): Promise<void> {
+    if (this.needsRecovery && this.session && this.registration.rejoin) return this.recover();
+    return this.openSession(true);
+  }
+  private openSession(allowRecovery: boolean): Promise<void> {
     if (this.closed) return Promise.reject(new Error("REPLICA_CLOSED: 移动同步宿主已关闭"));
     this.wanted = true;
     const generation = this.generation;
@@ -106,6 +210,13 @@ export class MobileReplicaHost {
       if (!this.wanted || this.closed || generation !== this.generation) return;
       try {
         this.check();
+        if (this.registration.refreshScope) {
+          const scope = await this.registration.refreshScope();
+          if (scope.configuration.actor !== this.registration.scope.configuration.actor) {
+            await this.releaseSession();
+            this.updateScope(scope);
+          }
+        }
         if (this.registration.enabled && !(await this.registration.enabled())) {
           await this.releaseSession();
           if (this.wanted && generation === this.generation) this.publish({ phase: "stopped" });
@@ -195,11 +306,25 @@ export class MobileReplicaHost {
           this.diagnostics
         );
         const unsubscribe = sync.onStatus(status => {
-          if (!controller.signal.aborted && this.wanted && generation === this.generation)
+          if (!controller.signal.aborted && this.wanted && generation === this.generation) {
             this.publish(status);
+            if (
+              allowRecovery &&
+              this.registration.rejoin &&
+              status.error?.includes("REPLICA_DEVICE_RETIRED")
+            ) {
+              this.needsRecovery = true;
+              queueMicrotask(() => {
+                void this.recover().catch(error =>
+                  this.diagnostics.changed("lifecycle", "resume", {}, error)
+                );
+              });
+            }
+          }
         });
         this.session = { worker, provider, sync, unsubscribe, resources };
         await sync.start();
+        this.needsRecovery = false;
       } catch (error) {
         this.diagnostics.changed("lifecycle", "open", {}, error);
         const report = !controller.signal.aborted && this.wanted && generation === this.generation;
@@ -218,6 +343,14 @@ export class MobileReplicaHost {
         if (!this.wanted || this.closed || generation !== this.generation) return;
         throw error;
       }
+    }).catch(async error => {
+      if (
+        allowRecovery &&
+        this.registration.rejoin &&
+        String(error).includes("REPLICA_DEVICE_RETIRED")
+      )
+        await this.recover();
+      else throw error;
     });
   }
   private retire(session: Session): Promise<void> {
@@ -242,6 +375,8 @@ export class MobileReplicaHost {
     }
   }
   pause(): Promise<void> {
+    clearTimeout(this.recoveryTimer);
+    this.recoveryTimer = undefined;
     this.wanted = false;
     this.generation++;
     this.controller?.abort();

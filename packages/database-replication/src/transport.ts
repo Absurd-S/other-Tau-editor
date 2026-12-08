@@ -223,9 +223,11 @@ export class AutomaticReplicaSync {
         this.diagnostics.changed("lifecycle", "summary", {}, error);
       }
   }
-  async retireDevice(actor: string): Promise<void> {
+  async retireDevice(actor: string, check: () => void = () => undefined): Promise<void> {
+    check();
     if (!this.#running || !this.#peers) throw new Error("REPLICA_PEER_UNAVAILABLE");
     await this.flush();
+    check();
     if (!this.#running) throw new Error("REPLICA_CLOSED");
     this.#peerView = await this.#peers.retire(actor);
     this.statusChanged(this.#status);

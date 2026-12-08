@@ -9,13 +9,18 @@ import {
 } from "@tau/database-replication/registration";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
 import { notifyReplicaIntent } from "./database-runtime";
-import { mobileReplicaBackgroundStatus, stopMobileReplicaBackground } from "./replica-background";
+import {
+  mobileReplicaBackgroundStatus,
+  stopMobileReplicaBackground,
+  retireMobileReplicaDevice,
+} from "./replica-background";
 import {
   prepareMobileReplicaRegistration,
   observeMobileReplicaRegistration,
   requestMobileReplicaRegistration,
 } from "./replica-registration";
 import { mobileReplicaRegistrations } from "./replica-registration-storage";
+import { confirmMobileReplicaActor } from "./replica-actor-replacement";
 
 interface ControlInput {
   readonly context: ContentWriteContext;
@@ -64,6 +69,11 @@ export async function setMobileReplicaControl(
     !request ||
     typeof request.enabled !== "boolean" ||
     (request.intentId !== undefined && typeof request.intentId !== "string") ||
+    (request.retireActor !== undefined &&
+      (typeof request.retireActor !== "string" ||
+        !request.retireActor ||
+        new TextEncoder().encode(request.retireActor).length > 256 ||
+        /[#\0]/.test(request.retireActor))) ||
     (request.providerId !== undefined && typeof request.providerId !== "string")
   )
     throw conflict();
@@ -76,14 +86,37 @@ export async function setMobileReplicaControl(
   let saved = await registrations.readGeneration(input.context.generation);
   check();
   if (saved?.intentId !== request.intentId) throw conflict();
+  if (request.retireActor !== undefined) {
+    if (
+      !request.enabled ||
+      !saved?.enabled ||
+      saved.phase !== "active" ||
+      request.providerId !== saved.providerId ||
+      request.localReadOnlyPlugins !== undefined
+    )
+      throw conflict();
+    await retireMobileReplicaDevice(input.context, request.retireActor);
+    check();
+    return readMobileReplicaControl(input);
+  }
   let changed = false;
   try {
     if (request.enabled) {
       if (!request.providerId || (saved && saved.providerId !== request.providerId))
         throw new Error("REPLICA_PROVIDER_CHANGED: 请使用原同步服务继续，原登记与队列保留");
       if (saved) {
+        const observation = await observeMobileReplicaRegistration({ ...input, check });
+        await confirmMobileReplicaActor({
+          database: input.context.database,
+          observation,
+          registrations,
+          transport: input.transport,
+          check,
+        });
+        saved = await registrations.readGeneration(input.context.generation);
+        if (!saved) throw conflict();
         const inspected = await inspectMainReplicaRegistrationObservation(
-          await observeMobileReplicaRegistration({ ...input, check }),
+          observation,
           registrations,
           input.policies
         );

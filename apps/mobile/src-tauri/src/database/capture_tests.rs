@@ -302,6 +302,25 @@ fn native_capture_ports() {
                 )?)
                 .map_err(|e| e.to_string())
             }
+            "actorObserve" => {
+                let scope =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                serde_json::to_value(super::super::actor_replacement::observe(&db, &scope)?)
+                    .map_err(|e| e.to_string())
+            }
+            "actorReplace" => {
+                let request =
+                    serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
+                let version: serde_json::Value = serde_json::from_str(include_str!(
+                    "../../../../../packages/db-schema/schema/replication-version.json"
+                ))
+                .map_err(|e| e.to_string())?;
+                Ok(json!(super::super::actor_replacement::replace_at_epoch(
+                    &db,
+                    &request,
+                    version["protocolEpoch"].as_u64().ok_or("epoch missing")?
+                )?))
+            }
             "fileSources" => {
                 let request: super::super::file_source_preparation::Request =
                     serde_json::from_value(input["request"].clone()).map_err(|e| e.to_string())?;

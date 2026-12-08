@@ -12,11 +12,13 @@ import {
   validateNoteConnection,
 } from "../../main/modules/database-replication/content-validation";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
-import type { TableDefinition, TablePolicy } from "@tau/db-schema/replication";
+import { canonicalJson, type TableDefinition, type TablePolicy } from "@tau/db-schema/replication";
 import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
 import {
   requestDesktopReplicaRegistration,
   restoreDesktopReplicaRegistration,
+  rejoinDesktopReplicaActor,
+  confirmDesktopReplicaActor,
 } from "../../main/modules/database-replication/registration";
 import { ReplicaRegistrations } from "@tau/database-replication/registration";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
@@ -91,6 +93,207 @@ it("正式宿主接管原连接，普通业务写入自动传输，接收通知�
   expect(source.open && target.open).toBe(true);
   await left.close("data.db");
   expect(source.open).toBe(false);
+});
+
+it("退役来源自动保全离线原包并原位重新加入，登记丢确认重试后原缓存语句继续捕获", async () => {
+  const relay = await startLocalReplicaRelay({ database: ":memory:" });
+  relays.push(relay);
+  const source = database(),
+    target = database(),
+    values = new Map<string, string>();
+  for (const db of [source, target])
+    db.exec(
+      "PRAGMA foreign_keys=ON;CREATE TABLE guard_parent(id INTEGER PRIMARY KEY);CREATE TABLE guard_child(id INTEGER REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED)"
+    );
+  ContentIdentityTable.establishBaseline(source);
+  let lose = false;
+  const registrations = new ReplicaRegistrations({
+    read: async key => values.get(key),
+    async compare(key, expected, next) {
+      if (values.get(key) !== expected) return false;
+      values.set(key, next);
+      if (
+        lose &&
+        JSON.parse(next).format === "tau-replica-registration" &&
+        JSON.parse(next).actor !== original.actor
+      ) {
+        lose = false;
+        throw new Error("lost actor registration acknowledgement");
+      }
+      return true;
+    },
+  });
+  let registration = await requestDesktopReplicaRegistration({
+    database: source,
+    generation: "rejoin",
+    registrations,
+    enrollment: { initialization: "create", providerId: "bytes" },
+    policies,
+    check: () => undefined,
+  });
+  registration = await registrations.update(registration, { phase: "active" });
+  const original = registration;
+  const left = new DesktopReplicaHost(() => undefined),
+    right = new DesktopReplicaHost(() => undefined);
+  hosts.push(left, right);
+  const config = {
+    source: registration.sourceId,
+    epoch: registration.epoch,
+    actor: registration.actor,
+  };
+  left.register("data.db", {
+    configuration: config,
+    schemaRevision: registration.schemaRevision,
+    join: false,
+    policies,
+    storeOptions: { protocolEpoch: 2, compatibleReadEpochs: [1] },
+    provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
+    enabled: async () => (await registrations.read(original))!.enabled,
+    async rejoin(store, check) {
+      registration = await rejoinDesktopReplicaActor(
+        { registrations, generation: "rejoin" },
+        registration,
+        store,
+        check
+      );
+    },
+  });
+  const connection = { databaseName: "data.db", connectionId: "rejoin-source" };
+  const a = await left.open("data.db", source, connection);
+  source
+    .prepare("INSERT INTO schema_meta(key,value,updated_at)VALUES('replica:profile-path',?,0)")
+    .run(
+      canonicalJson({
+        version: 1,
+        sourceId: registration.sourceId,
+        generation: registration.generation,
+        epoch: registration.epoch,
+        actor: registration.actor,
+        steps: [{ schemaRevision: registration.schemaRevision, profile: registration.profileHash }],
+      })
+    );
+  const pathBefore = JSON.parse(
+    source
+      .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
+      .pluck()
+      .get() as string
+  );
+  const insert = a.prepare("INSERT INTO home_panel_layout VALUES(?,0,0,1)");
+  await left.start("data.db");
+  right.register("data.db", {
+    configuration: { ...config, actor: "other" },
+    schemaRevision: registration.schemaRevision,
+    join: true,
+    policies,
+    storeOptions: { protocolEpoch: 2, compatibleReadEpochs: [1] },
+    provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
+  });
+  const b = await right.open("data.db", target, {
+    databaseName: "data.db",
+    connectionId: "rejoin-target",
+  });
+  await right.start("data.db");
+  await left.start("data.db");
+  await left.pause("data.db");
+  insert.run("offline-original");
+  const packet = source.prepare("SELECT id,payload FROM replica_events ORDER BY id").all();
+  await right.retireDevice("data.db", config.actor);
+  source.exec(
+    "CREATE TEMP TRIGGER fail_actor AFTER UPDATE OF actor_id ON replica_state BEGIN INSERT INTO guard_child VALUES(404);END"
+  );
+  await expect(left.start("data.db")).rejects.toThrow(/FOREIGN KEY/i);
+  expect(
+    JSON.parse(
+      source
+        .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
+        .pluck()
+        .get() as string
+    )
+  ).toEqual(pathBefore);
+  expect(source.prepare("SELECT actor_id FROM replica_state").pluck().get()).toBe(original.actor);
+  expect(source.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(packet);
+  source.exec("DROP TRIGGER fail_actor");
+  lose = true;
+  await expect(left.start("data.db")).rejects.toThrow("lost actor registration acknowledgement");
+  expect(await registrations.actorReplacement(original)).toMatchObject({
+    phase: "pending",
+    previousActor: original.actor,
+  });
+  const reopened = new Database(source.serialize()),
+    recoveredValues = new Map(values);
+  databases.push(reopened);
+  const reopenedRegistrations = new ReplicaRegistrations({
+    read: async key => recoveredValues.get(key),
+    compare: async (key, expected, value) => {
+      if (recoveredValues.get(key) !== expected) return false;
+      recoveredValues.set(key, value);
+      return true;
+    },
+  });
+  await confirmDesktopReplicaActor({
+    database: reopened,
+    generation: original.generation,
+    registrations: reopenedRegistrations,
+  });
+  expect(await reopenedRegistrations.actorReplacement(original)).toBeUndefined();
+  expect((await reopenedRegistrations.read(original))?.actor).toBe(
+    reopened.prepare("SELECT actor_id FROM replica_state").pluck().get()
+  );
+  expect(reopened.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
+    packet
+  );
+  await left.start("data.db");
+  expect(registration.actor).not.toBe(original.actor);
+  expect(await registrations.actorReplacement(original)).toBeUndefined();
+  expect(
+    JSON.parse(
+      source
+        .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
+        .pluck()
+        .get() as string
+    )
+  ).toEqual({ ...pathBefore, actor: registration.actor });
+  expect(
+    source
+      .prepare("SELECT id,payload FROM replica_events WHERE actor=? ORDER BY id")
+      .all(original.actor)
+  ).toEqual(packet);
+  insert.run("after-rejoin");
+  await vi.waitFor(async () => {
+    await right.start("data.db");
+    expect(
+      b.prepare("SELECT panel_id FROM home_panel_layout ORDER BY panel_id").pluck().all()
+    ).toEqual(["after-rejoin", "offline-original"]);
+  });
+  expect(
+    source
+      .prepare("SELECT actor,sequence,lamport FROM replica_events ORDER BY lamport")
+      .safeIntegers(true)
+      .all()
+  ).toEqual([
+    { actor: original.actor, sequence: 1n, lamport: 1n },
+    { actor: registration.actor, sequence: 1n, lamport: 2n },
+  ]);
+  expect(
+    source.prepare("SELECT count(*) FROM replica_outbox").safeIntegers(true).pluck().get()
+  ).toBe(2n);
+  expect(left.attached("data.db", a)).toBe(true);
+  expect(source.open).toBe(true);
+  const directory = resolve("../../output/replica-business/actor-rejoin-desktop", randomUUID());
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, "source.sqlite"), source.serialize());
+  writeFileSync(join(directory, "receiver.sqlite"), target.serialize());
+  writeFileSync(
+    join(directory, "scope.json"),
+    JSON.stringify({
+      previousActor: original.actor,
+      actor: registration.actor,
+      source: registration.sourceId,
+      generation: registration.generation,
+      epoch: registration.epoch,
+    })
+  );
+  console.info("[actor-rejoin-desktop]", directory);
 });
 
 it("普通主库未通过范围门禁时不创建提供方，不登记复制状态或替换连接", async () => {

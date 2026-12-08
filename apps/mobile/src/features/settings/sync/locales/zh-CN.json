@@ -202,6 +202,8 @@
   "automatic.diagnostics": "复制诊断摘要",
   "automatic.diagnosticsCopied": "已复制诊断摘要",
   "automatic.diagnosticsFailed": "无法复制诊断摘要，请重试",
+  "automatic.removeDevice": "移除设备",
+  "automatic.removeDeviceDescription": "移除后不再等待这台设备。它再次联网时会以新身份加入，离线修改会保留并继续同步。",
   "automatic.devices": "已同步设备",
   "automatic.thisDevice": "本机",
   "automatic.device.active": "参与同步",

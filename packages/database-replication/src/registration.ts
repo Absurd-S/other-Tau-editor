@@ -414,13 +414,14 @@ export class ReplicaRegistrations {
     }
   }
   async actorReplacement(
-    scope: ReplicaRegistrationScope
+    scope: ReplicaRegistrationScope,
+    includeCompleted = false
   ): Promise<ReplicaActorReplacement | undefined> {
     await this.assertScope(scope);
     const raw = await this.port.read(replicaActorReplacementKey(scope));
     if (raw === undefined) return;
     const intent = readReplicaActorReplacement(raw, scope);
-    return intent.phase === "pending" ? intent : undefined;
+    return intent.phase === "pending" || includeCompleted ? intent : undefined;
   }
   async requestActorReplacement(
     expected: ReplicaRegistration,

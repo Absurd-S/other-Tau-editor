@@ -5,6 +5,7 @@ import { Checkbox } from "@tau/ui";
 import { GroupLabel } from "../../../components/GroupLabel";
 import { ActionButton } from "../storage/fields";
 import { syncTranslator, useSyncI18n } from "./i18n";
+import { MobileConfirmDialog } from "../../../components/MobileConfirmDialog";
 
 export function AutomaticSyncSection(props: {
   readonly status?: MainReplicaControlStatus;
@@ -15,9 +16,14 @@ export function AutomaticSyncSection(props: {
   readonly onSet: (enabled: boolean, localReadOnlyPlugins?: readonly string[]) => void;
   readonly onRead: () => void;
   readonly onDiagnostics?: () => Promise<unknown>;
+  readonly onRetire?: (actor: string) => void;
 }) {
   useSyncI18n();
   const [copying, setCopying] = useState(false);
+  const [retiring, setRetiring] = useState<string>();
+  const deviceToRemove = props.status?.runtime.peers?.devices.find(
+    device => device.actor === retiring && !device.current && device.state !== "retired"
+  );
   const registration = props.status?.registration;
   const pending = !registration ? (props.status?.pluginStorage?.undeclared ?? []) : [];
   const pendingKey = JSON.stringify(pending.map(item => [item.pluginId, item.total]));
@@ -72,12 +78,42 @@ export function AutomaticSyncSection(props: {
                         ? at.toLocaleString()
                         : syncTranslator.t("automatic.device.noTime")}
                     </p>
+                    {props.onRetire && !device.current && device.state !== "retired" && (
+                      <ActionButton
+                        emphasis={false}
+                        disabled={
+                          props.busy || props.loading || !props.ready || !registration?.enabled
+                        }
+                        label={syncTranslator.t("automatic.removeDevice")}
+                        onClick={() => setRetiring(device.actor)}
+                      />
+                    )}
                   </li>
                 );
               })}
             </ul>
           </div>
         ) : null}
+        <MobileConfirmDialog
+          open={Boolean(deviceToRemove)}
+          title={syncTranslator.t("automatic.removeDevice")}
+          description={syncTranslator.t("automatic.removeDeviceDescription")}
+          confirmText={syncTranslator.t("automatic.removeDevice")}
+          loading={props.busy || props.loading || !props.ready || !registration?.enabled}
+          onCancel={() => setRetiring(undefined)}
+          onConfirm={() => {
+            if (
+              deviceToRemove &&
+              registration?.enabled &&
+              !props.busy &&
+              !props.loading &&
+              props.ready
+            ) {
+              props.onRetire?.(deviceToRemove.actor);
+              setRetiring(undefined);
+            }
+          }}
+        />
         {pending.length > 0 && (
           <div className="space-y-2">
             <p className="text-ink-2 text-tau-sm">
