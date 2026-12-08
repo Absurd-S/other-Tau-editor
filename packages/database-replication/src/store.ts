@@ -32,6 +32,7 @@ import {
   replicaEventId,
   replicationTable,
   referenceKey,
+  readReference,
   sqlValue,
   UnsupportedReplicaProtocol,
   replicaMetadataPolicies,
@@ -104,6 +105,8 @@ import {
 } from "./chunked-blobs";
 import { readReplicaInputs } from "./inputs";
 import { readReplicaFramePage, type ReplicaFramePage } from "./frame-pages";
+import type { ReplicaFieldOriginal, ReplicaFieldOriginalRequest } from "./field-original";
+import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { readReplicaBacklog, replicaBacklogSql, type ReplicaBacklog } from "./backlog";
 import { ReplicaEventWindow, type EventWindowLimits } from "./event-window";
 import {
@@ -861,6 +864,108 @@ export class ReplicaStore {
   }
   logicalRow(ref: LogicalRow["ref"]): LogicalRow | undefined {
     return this.rowStorage.current(ref);
+  }
+  /** 只从已保留原件点查；摘要不符时不能用当前物理值猜测旧值。 */
+  fieldOriginal(input: ReplicaFieldOriginalRequest): ReplicaFieldOriginal | undefined {
+    const invalid = (): never => {
+      throw new Error("REPLICA_FIELD_ORIGINAL_INVALID: 字段来源或摘要不符，原材料保留");
+    };
+    if (
+      input?.source !== this.configuration.source ||
+      input.epoch !== this.configuration.epoch ||
+      typeof input.field !== "string" ||
+      typeof input.sha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(input.sha256) ||
+      !input.origin ||
+      !["baseline", "event"].includes(input.origin.kind)
+    )
+      invalid();
+    const ref = readReference(input.row),
+      definition = this.profile.tables
+        .find(table => table.name === ref.table)
+        ?.fields.find(field => field.id === input.field);
+    if (!definition) invalid();
+    return this.driver.db.transaction(() => {
+      let result: ReplicaFieldOriginal | undefined;
+      if (input.origin.kind === "baseline") {
+        const original = this.originalCheckpointIdentity();
+        if (input.origin.checkpoint !== original.id) invalid();
+        const profile = this.#history.frameProfile(this.state().checkpoint);
+        if (
+          !profile.tables
+            .find(table => table.name === ref.table)
+            ?.fields.some(field => field.id === input.field)
+        )
+          return;
+        const key = referenceKey(ref),
+          budget = Math.min(0xffffffff, this.limits.maxBytes * 4),
+          size = this.driver.db
+            .prepare(
+              "SELECT length(baseline) FROM replica_rows WHERE row_key=? AND baseline IS NOT NULL"
+            )
+            .pluck()
+            .get(key);
+        if (size === undefined) return;
+        if (!Number.isSafeInteger(Number(size)) || Number(size) < 1 || Number(size) > budget)
+          invalid();
+        const record = this.driver.db
+          .prepare(
+            "SELECT row_key,table_name,global_key,birth,baseline AS payload FROM replica_rows WHERE row_key=?"
+          )
+          .get(key) as StoredReplicaRow;
+        const row = readLogicalRows(
+          [decodeStoredRow(record, () => encodeUtf8(original.id), budget)],
+          profile
+        )[0];
+        const field = row?.fields[input.field];
+        if (field) result = { originalProfile: original.profile, field };
+      } else {
+        if (typeof input.origin.id !== "string" || !input.origin.id) invalid();
+        const header = this.driver.db
+          .prepare("SELECT length(payload) AS bytes,equivocated FROM replica_events WHERE id=?")
+          .get(input.origin.id) as
+          | { bytes: number | bigint; equivocated: number | bigint }
+          | undefined;
+        if (!header) return;
+        const size = Number(header.bytes);
+        if (
+          !Number.isSafeInteger(size) ||
+          size < 1 ||
+          size > this.limits.maxBytes ||
+          Number(header.equivocated) !== 0
+        )
+          invalid();
+        const bytes = this.driver.db
+          .prepare("SELECT payload FROM replica_events WHERE id=?")
+          .pluck()
+          .get(input.origin.id);
+        if (!(bytes instanceof Uint8Array) || bytes.length !== size) return invalid();
+        const profile = this.#history.frameProfile(bytes),
+          event = decodeReplicaEvent(bytes, profile, this.limits);
+        if (
+          event.source !== input.source ||
+          event.epoch !== input.epoch ||
+          event.id !== input.origin.id
+        )
+          invalid();
+        const mutation = event.mutations.find(
+          mutation => referenceKey(mutation.row) === referenceKey(ref)
+        );
+        const value = mutation?.kind === "delete" ? undefined : mutation?.fields[input.field];
+        if (value)
+          result = {
+            originalProfile: profile.hash,
+            field: {
+              value,
+              event: event.id,
+              stamp: { actor: event.actor, clock: event.clock, sequence: event.sequence },
+            },
+          };
+      }
+      if (result && bytesHash(encodeUtf8(canonicalJson(result.field.value))) !== input.sha256)
+        invalid();
+      return result;
+    })();
   }
   retentionRoots(target: string, local = this.#localRoots) {
     return readReplicaRetentionRoots({

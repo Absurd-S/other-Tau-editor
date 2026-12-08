@@ -8,6 +8,7 @@ import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { standaloneImage } from "@tau/database-replication/physical";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import replicaMetadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
+import { canonicalJson } from "@tau/db-schema/replication";
 
 const sql =
   "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);CREATE TABLE fail_parent(id INTEGER PRIMARY KEY);CREATE TABLE fail_child(id INTEGER REFERENCES fail_parent(id) DEFERRABLE INITIALLY DEFERRED)";
@@ -598,6 +599,20 @@ CREATE TABLE commit_child(id INTEGER REFERENCES commit_parent(id) DEFERRABLE INI
       expect(sourceOriginals()).toEqual(before);
       receiver = await importReplicaRollup(input);
       expect(receiver.checkpoint()).toEqual(original);
+      const beforeOriginalReads = candidate.db.serialize();
+      for (const row of original.rows)
+        for (const [field, value] of Object.entries(row.fields))
+          expect(
+            receiver.fieldOriginal({
+              source: configuration.source,
+              epoch: configuration.epoch,
+              row: row.ref,
+              field,
+              origin: { kind: "baseline", checkpoint: original.id },
+              sha256: bytesHash(new TextEncoder().encode(canonicalJson(value.value))),
+            })
+          ).toEqual({ originalProfile: original.profile, field: value });
+      expect(candidate.db.serialize()).toEqual(beforeOriginalReads);
       expect(
         candidate.db
           .prepare(

@@ -30,6 +30,7 @@ import type { CapturedRow, ReplicaDriver } from "./driver";
 import { standaloneImage } from "./physical";
 import { readReplicaFramePage, type ReplicaFramePage } from "./frame-pages";
 import type { PublicationFlushResult } from "./publication-queue";
+import type { ReplicaFieldOriginalRequest } from "./field-original";
 import { replicaCascadeTables } from "./cascade-install";
 import { readReplicaBacklog, replicaBacklogSql, type ReplicaBacklog } from "./backlog";
 import { allocatorSequences, applyAllocatorSequences } from "./allocator-sequences";
@@ -522,6 +523,10 @@ export class PlannedReplicaEndpoint {
         await proof?.close();
       }
     });
+  }
+  fieldOriginal(input: ReplicaFieldOriginalRequest) {
+    const frozen = structuredClone(input);
+    return this.mutate(store => store.fieldOriginal(frozen));
   }
   resourceGcParticipation(
     input: ReplicaResourceGcRequest,

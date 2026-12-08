@@ -615,6 +615,9 @@ export async function createMobileReplicaWorker(
         input: WorkerReplicaCalls["resourceGcParticipation"]["input"]
       ): Promise<WorkerReplicaCalls["resourceGcParticipation"]["output"]>;
       resourceGcScope(): Promise<WorkerReplicaCalls["resourceGcScope"]["output"]>;
+      fieldOriginal(
+        input: WorkerReplicaCalls["fieldOriginal"]["input"]
+      ): Promise<WorkerReplicaCalls["fieldOriginal"]["output"]>;
       resourceGcProbe(bytes: Uint8Array): Promise<WorkerReplicaCalls["resourceGcProbe"]["output"]>;
     } = {
       ...opened,
@@ -623,6 +626,7 @@ export async function createMobileReplicaWorker(
       retryIncompatibleInputs: () => request("retryIncompatibleInputs", undefined),
       reconcile: () => request("reconcile", undefined),
       retentionRoots: target => request("retentionRoots", target),
+      fieldOriginal: input => request("fieldOriginal", input),
       resourceGcParticipation: input => request("resourceGcParticipation", input),
       resourceGcScope: () => request("resourceGcScope", undefined),
       resourceGcProbe: bytes => request("resourceGcProbe", bytes),

@@ -7,6 +7,10 @@ import type {
 } from "@tau/database-replication/store";
 import type { ReplicaBacklog } from "@tau/database-replication/backlog";
 import type { ReplicaFramePage } from "@tau/database-replication/frame-pages";
+import type {
+  ReplicaFieldOriginal,
+  ReplicaFieldOriginalRequest,
+} from "@tau/database-replication/field-original";
 import type { PublicationFlushResult } from "@tau/database-replication/publication-queue";
 import type { LogicalRow, ReplicaCheckpoint, ReplicationProfile } from "@tau/db-schema/replication";
 import type { MobileCaptureScope } from "../replica-capture";
@@ -88,6 +92,7 @@ export interface WorkerReplicaCalls extends PeerCalls {
   retryIncompatibleInputs: { input: undefined; output: number };
   reconcile: { input: undefined; output: void };
   retentionRoots: { input: string; output: ReplicaRetentionRoots };
+  fieldOriginal: { input: ReplicaFieldOriginalRequest; output: ReplicaFieldOriginal | undefined };
   resourceGcScope: { input: undefined; output: ReplicaResourceGcScope };
   resourceGcProbe: { input: Uint8Array; output: ReplicaResourceGcProbeInspection };
   resourceGcParticipation: {

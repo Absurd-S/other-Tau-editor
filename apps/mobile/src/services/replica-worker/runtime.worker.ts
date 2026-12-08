@@ -280,6 +280,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.reconcile();
     case "retentionRoots":
       return value.retentionRoots(request.input);
+    case "fieldOriginal":
+      return value.fieldOriginal(request.input);
     case "resourceGcScope":
       return value.resourceGcScope(SCHEMA_REVISION);
     case "resourceGcProbe":

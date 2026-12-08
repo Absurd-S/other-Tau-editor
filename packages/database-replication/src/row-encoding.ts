@@ -119,7 +119,8 @@ export function encodeStoredRow(row: LogicalRow, dictionary?: Uint8Array): Buffe
 /** 身份由已有SQL主键及其分解列共同核对，载荷不再重复一份同样的引用。 */
 export function decodeStoredRow(
   record: StoredReplicaRow,
-  dictionary: () => Uint8Array | undefined
+  dictionary: () => Uint8Array | undefined,
+  maxBytes = 0xffffffff
 ): unknown {
   const ref = readReference({
     table: record.table_name,
@@ -127,8 +128,9 @@ export function decodeStoredRow(
     birth: record.birth,
   });
   if (referenceKey(ref) !== record.row_key) throw damagedReplicaStorage();
-  const bytes = decodeStoredPayload(record.payload, dictionary);
+  const bytes = decodeStoredPayload(record.payload, dictionary, maxBytes);
   if (!bytes) {
+    if (record.payload.length > maxBytes) throw damagedReplicaStorage();
     const row: unknown = JSON.parse(decodeUtf8(record.payload));
     if (
       !row ||
