@@ -588,6 +588,7 @@ export async function createMobileReplicaWorker(
     const endpoint: ReplicaEndpoint & {
       rows(sql: string): Promise<Record<string, unknown>[]>;
       refreshProjections(): Promise<void>;
+      prepareReferenceTarget(target: string): Promise<void>;
       retentionRoots(
         target: string
       ): Promise<import("@tau/database-replication/retention-roots").ReplicaRetentionRoots>;
@@ -599,6 +600,7 @@ export async function createMobileReplicaWorker(
       reconcile: () => request("reconcile", undefined),
       retentionRoots: target => request("retentionRoots", target),
       resourceCollectionHeld: () => request("resourceCollectionHeld", undefined),
+      prepareReferenceTarget: target => request("prepareReferenceTarget", target),
       frames: () => request("frames", undefined),
       framesPage: after => request("framesPage", after),
       schemaHistory: () => request("schemaHistory", undefined),

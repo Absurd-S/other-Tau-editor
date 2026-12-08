@@ -22,7 +22,8 @@ export async function trimReplicaResourceCache(
   provider: ReplicaObjectProvider,
   resourcesRoot: string,
   quotaBytes: number,
-  check: () => void
+  check: () => void,
+  objectName: (sha256: string) => string = sha256 => `${resourcesRoot}chunks/${sha256}.bin`
 ): Promise<ReplicaResourceCacheResult> {
   if (!Number.isSafeInteger(quotaBytes) || quotaBytes < 0)
     throw new Error("RESOURCE_CACHE_INVALID");
@@ -42,7 +43,7 @@ export async function trimReplicaResourceCache(
     if (manifest.rootHash !== candidate.id) throw new Error("RESOURCE_CACHE_INVALID");
     let verified = true;
     for (const part of manifest.chunks) {
-      const bytes = await provider.get(`${resourcesRoot}chunks/${part.sha256}.bin`);
+      const bytes = await provider.get(objectName(part.sha256));
       check();
       if (!bytes || bytes.byteLength !== part.size || bytesHash(bytes) !== part.sha256) {
         verified = false;

@@ -32,7 +32,13 @@ fn delta() -> Vec<u8> {
     let mut session = Session::new(&db).unwrap();
     session.attach(Some("facts")).unwrap();
     session.attach(Some("replica_inbox")).unwrap();
+    session.attach(Some("replica_reference_targets")).unwrap();
     db.execute_batch("UPDATE facts SET label='remote accepted';INSERT INTO replica_inbox VALUES('remote',x'CAFE',NULL,'received',NULL)").unwrap();
+    db.execute(
+        "INSERT INTO replica_reference_targets VALUES('facts',?1)",
+        ["a".repeat(64)],
+    )
+    .unwrap();
     let mut bytes = Vec::new();
     session.changeset_strm(&mut bytes).unwrap();
     bytes
@@ -74,6 +80,15 @@ fn native_receiver_commits_fact_inbox_and_notification_only_after_success_withou
     let stamp = replica_commit::token(&db).unwrap();
     let reply = install(&db, &scope, &stamp).unwrap();
     assert_eq!(reply.value["applied"], true);
+    assert_eq!(
+        db.query_row(
+            "SELECT target_table FROM replica_reference_targets",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "facts"
+    );
     assert_eq!(reply.tables, vec!["facts".to_string()]);
     assert_eq!(
         db.query_row("SELECT label FROM facts", [], |row| row.get::<_, String>(0))

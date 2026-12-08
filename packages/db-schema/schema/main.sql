@@ -2206,6 +2206,10 @@ CREATE TABLE IF NOT EXISTS replica_reference_index_state (
   profile_hash TEXT NOT NULL,
   forward_schema INTEGER NOT NULL CHECK(forward_schema IN(0,1))
 );
+CREATE TABLE IF NOT EXISTS replica_reference_targets (
+  target_table TEXT PRIMARY KEY NOT NULL,
+  profile_hash TEXT NOT NULL
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS replica_peer_records (
   digest TEXT PRIMARY KEY NOT NULL CHECK(length(digest)=64),

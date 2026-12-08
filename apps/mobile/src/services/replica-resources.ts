@@ -21,10 +21,12 @@ import {
   replicaResourceGcHeldSql,
   readReplicaResourceCollectionHeld,
 } from "@tau/database-replication/resource-gc-fence";
+import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
 
 type ResourceProgress = NonNullable<ReplicationStatus["resources"]>;
 interface ResourceEndpoint {
   rows(sql: string): Promise<Record<string, unknown>[]>;
+  prepareReferenceTarget?(target: string): Promise<void>;
 }
 const chunkHash = async (bytes: Uint8Array) =>
   Buffer.from(await crypto.subtle.digest("SHA-256", Uint8Array.from(bytes).buffer)).toString("hex");
@@ -64,6 +66,8 @@ export class MobileReplicaResources {
   private published = new Set<string>();
   private readonly scope: MobileCaptureScope;
   private readonly root: string;
+  private readonly objects: ReplicaResourceObjects;
+  private referencesPrepared = false;
   private cacheRounds = 0;
   private cacheBytes = 0;
   constructor(
@@ -81,6 +85,11 @@ export class MobileReplicaResources {
   ) {
     this.scope = structuredClone(scope);
     this.root = `${libraryObjectRoot(scope.configuration.sourceId, scope.configuration.epoch)}resources/chunks/`;
+    this.objects = new ReplicaResourceObjects(
+      { source: scope.configuration.sourceId, epoch: scope.configuration.epoch },
+      provider,
+      () => this.collectionHeld()
+    );
     if (
       !["resource_blobs", "resource_local_files"].every(table =>
         scope.configuration.tables.includes(table)
@@ -132,7 +141,23 @@ export class MobileReplicaResources {
       if (first) this.published.delete(first);
     }
   }
-  private async transfer(id: string, manifest: ChunkManifest, requested = false): Promise<boolean> {
+  private async collectionHeld() {
+    return readReplicaResourceCollectionHeld(await this.endpoint.rows(replicaResourceGcHeldSql));
+  }
+  private async refreshObjects() {
+    if (await this.objects.refresh(this.check)) {
+      this.published.clear();
+      this.completed.clear();
+      this.failures.clear();
+      this.after = "";
+    }
+  }
+  private async transfer(
+    id: string,
+    manifest: ChunkManifest,
+    requested = false,
+    refresh = () => this.refreshObjects()
+  ): Promise<boolean> {
     if (
       !requested &&
       (
@@ -142,6 +167,24 @@ export class MobileReplicaResources {
       ).length
     )
       return true;
+    await refresh();
+    if (!requested && manifest.chunks.some(part => this.objects.marked(part.sha256))) {
+      if (!this.referencesPrepared) {
+        if (!this.endpoint.prepareReferenceTarget)
+          throw new Error("REPLICA_RESOURCE_GC_INVALID: 缺少目标引用索引端口");
+        await this.endpoint.prepareReferenceTarget("resource_blobs");
+        this.referencesPrepared = true;
+      }
+      if (
+        !(
+          await this.endpoint.rows(
+            `SELECT 1 WHERE ${replicaResourceFactSql(`'${id}'`, { requireReference: true })}`
+          )
+        ).length
+      )
+        return true;
+    }
+    this.check();
     const ready = await this.request<unknown>("resolve", id);
     if (ready !== null && typeof ready !== "string")
       throw new Error("RESOURCE_INVALID: 原生资源就绪回执无效");
@@ -149,7 +192,7 @@ export class MobileReplicaResources {
       this.check();
       const part = manifest.chunks[index];
       if (!part) throw new Error("RESOURCE_INVALID: 分片位置缺失");
-      if (typeof ready === "string" && this.published.has(part.sha256)) continue;
+      if (typeof ready === "string" && this.published.has(this.objects.name(part.sha256))) continue;
       const encoded = await this.request<unknown>("readChunk", id, index);
       let bytes: Uint8Array | undefined;
       if (encoded !== null) {
@@ -159,34 +202,30 @@ export class MobileReplicaResources {
         if (bytes.length !== part.size || (await chunkHash(bytes)) !== part.sha256)
           throw new Error("RESOURCE_INVALID: 原生分片回执校验失败");
         this.check();
-        if (!this.published.has(part.sha256)) {
-          const existing = await this.provider.get(`${this.root}${part.sha256}.bin`);
-          this.check();
-          if (
-            existing &&
-            (existing.length !== part.size || (await chunkHash(existing)) !== part.sha256)
-          )
-            throw new Error("RESOURCE_INVALID: 资源分片内容校验失败，清单保留供重试");
-          this.check();
-          if (!existing) {
-            await this.provider.putImmutable(`${this.root}${part.sha256}.bin`, bytes);
+        if (!this.published.has(this.objects.name(part.sha256))) {
+          const published = await this.objects.publish(part, bytes, this.check);
+          if (!published.available) return false;
+          if (published.uploaded) {
             this.diagnostics.emit("resource", "upload", {
               bytes: bytes.length,
               eventHash: part.sha256,
             });
           }
           this.check();
-          this.rememberPublished(part.sha256);
+          this.rememberPublished(published.name);
         }
       } else {
-        bytes = await this.provider.get(`${this.root}${part.sha256}.bin`);
+        const source = await this.objects.read(part, this.check);
         this.check();
-        if (!bytes) {
+        if (!source) {
           this.diagnostics.changed("resource", "download", { eventHash: part.sha256, pending: 1 });
           return false;
         }
-        if (bytes.length !== part.size || (await chunkHash(bytes)) !== part.sha256)
-          throw new Error("RESOURCE_INVALID: 远端分片校验失败，原清单保留");
+        bytes = source.bytes;
+        const published =
+          source.name === this.objects.name(part.sha256)
+            ? { name: source.name, available: true }
+            : await this.objects.publish(part, bytes, this.check);
         this.check();
         const installed = await this.request<unknown>("installChunk", id, index, bytes);
         if (installed !== true) throw new Error("RESOURCE_INVALID: 原生分片未确认安装");
@@ -194,7 +233,7 @@ export class MobileReplicaResources {
           bytes: bytes.length,
           eventHash: part.sha256,
         });
-        this.rememberPublished(part.sha256);
+        if (published.available) this.rememberPublished(published.name);
       }
     }
     const assembled =
@@ -225,21 +264,19 @@ export class MobileReplicaResources {
     if (typeof path !== "string") throw new Error("RESOURCE_INVALID");
     return path;
   }
-  trimCache() {
+  async trimCache() {
+    if (!(await this.collectionHeld())) await this.refreshObjects();
     return trimReplicaResourceCache(
       {
-        collectionHeld: async () => {
-          return readReplicaResourceCollectionHeld(
-            await this.endpoint.rows(replicaResourceGcHeldSql)
-          );
-        },
+        collectionHeld: () => this.collectionHeld(),
         inventory: () => this.request("cacheInventory"),
         evict: id => this.request("evictCache", id),
       },
       this.provider,
       this.root.slice(0, -"chunks/".length),
       this.quotaBytes,
-      this.check
+      this.check,
+      sha256 => this.objects.name(sha256)
     );
   }
   retentionPins(): Promise<{ complete: boolean; stamp: string; ids: readonly string[] }> {
@@ -275,6 +312,12 @@ export class MobileReplicaResources {
       this.check();
     }
     let cacheChanged = false;
+    let refreshed = false;
+    const refresh = async () => {
+      if (refreshed) return;
+      await this.refreshObjects();
+      refreshed = true;
+    };
     for (const row of rows) {
       if (typeof row.id !== "string") throw new Error("RESOURCE_INVALID: 资源分页身份无效");
       const id = resourceReferenceId(`tau-resource:${row.id}`);
@@ -290,7 +333,10 @@ export class MobileReplicaResources {
         if (typeof raw !== "string") throw new Error("RESOURCE_INVALID: 资源清单不是文本");
         const manifest = readResourceMaterial(JSON.parse(raw), bytesHash);
         if (manifest.rootHash !== id) throw new Error("RESOURCE_INVALID: 资源身份与清单不同");
-        if (isUnavailableResource(manifest) || (await this.transfer(id, manifest))) {
+        if (
+          isUnavailableResource(manifest) ||
+          (await this.transfer(id, manifest, false, refresh))
+        ) {
           if (!isUnavailableResource(manifest) && !this.completed.has(id)) {
             this.cacheBytes += manifest.size * 2;
             cacheChanged = true;

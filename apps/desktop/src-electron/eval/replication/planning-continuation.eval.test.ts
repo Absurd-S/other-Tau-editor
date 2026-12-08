@@ -859,6 +859,24 @@ it("规划端只有本机完整根仍不能授权，原生见证失效或读取�
 
 it("规划端查询当前原生参与状态，捕获新输入时继续保留栅栏且不依赖旧候选缓存", async () => {
   const f = await fixture();
+  const indexed = await f.openEndpoint({ protocolEpoch: 2 });
+  f.native.db.exec(
+    "CREATE TEMP TABLE index_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE index_child(id INTEGER REFERENCES index_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER index_target_failed AFTER INSERT ON replica_reference_targets BEGIN INSERT INTO index_child VALUES(404);END"
+  );
+  const original = f.native.db.serialize();
+  await expect(indexed.prepareReferenceTarget("facts")).rejects.toThrow();
+  expect(f.native.db.serialize()).toEqual(original);
+  expect(f.native.db.prepare("SELECT target_table FROM replica_reference_targets").all()).toEqual(
+    []
+  );
+  f.native.db.exec("DROP TRIGGER index_target_failed");
+  await indexed.prepareReferenceTarget("facts");
+  expect(f.native.db.prepare("SELECT target_table FROM replica_reference_targets").all()).toEqual([
+    { target_table: "facts" },
+  ]);
+  await expect(indexed.prepareReferenceTarget("foreign")).rejects.toThrow(
+    "REPLICA_REFERENCE_INVALID"
+  );
   expect(await f.endpoint.resourceCollectionHeld()).toBe(false);
   const fence = Buffer.alloc(32, 7);
   f.native.db.prepare("INSERT INTO replica_resource_gc_fences VALUES(?,x'FF')").run(fence);

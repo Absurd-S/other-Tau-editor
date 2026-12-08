@@ -282,6 +282,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.retentionRoots(request.input);
     case "resourceCollectionHeld":
       return value.resourceCollectionHeld();
+    case "prepareReferenceTarget":
+      return value.prepareReferenceTarget(request.input);
     case "frames":
       return value.frames();
     case "schemaHistory":

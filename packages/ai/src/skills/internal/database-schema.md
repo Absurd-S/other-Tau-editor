@@ -2003,6 +2003,15 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `profile_hash`   | `TEXT NOT NULL`                                  |
 | `forward_schema` | `INTEGER NOT NULL CHECK(forward_schema IN(0,1))` |
 
+### `replica_reference_targets`
+
+| 字段           | SQLite 定义                 |
+| -------------- | --------------------------- |
+| `target_table` | `TEXT PRIMARY KEY NOT NULL` |
+| `profile_hash` | `TEXT NOT NULL`             |
+
+`WITHOUT ROWID`；按公开目标建立引用索引的完整性见证，不保存业务行载荷。
+
 ### `replica_peer_records`
 
 | 字段        | SQLite 定义                                           |

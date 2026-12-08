@@ -445,6 +445,9 @@ export class PlannedReplicaEndpoint {
   peerPosition() {
     return this.mutate(store => store.peerPosition());
   }
+  prepareReferenceTarget(target: string) {
+    return this.mutate(store => store.prepareReferenceTarget(target));
+  }
   rollupReceipt() {
     return this.mutate(store => store.rollupReceipt());
   }

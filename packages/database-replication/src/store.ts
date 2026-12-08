@@ -343,7 +343,7 @@ export class ReplicaStore {
     this.#referenceIndex =
       options.protocolEpoch === undefined
         ? undefined
-        : new ReplicaReferenceIndex(driver.db, profile.hash);
+        : new ReplicaReferenceIndex(driver.db, profile);
     this.#unknownState =
       options.protocolEpoch === undefined
         ? undefined
@@ -864,6 +864,12 @@ export class ReplicaStore {
       policies: this.#rootPolicies,
       local,
     });
+  }
+  prepareReferenceTarget(target: string): void {
+    if (!this.#referenceIndex) throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
+    const owned = this.#verifiedFactsStamp === this.driver.stamp();
+    this.#referenceIndex.ensureTarget(target, table => this.logicalRowPages(table));
+    if (owned) this.#verifiedFactsStamp = this.driver.stamp();
   }
   resourceCollectionHeld(): boolean {
     return replicaResourceCollectionHeld(this.driver.db);

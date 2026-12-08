@@ -28,7 +28,286 @@ import {
 } from "../../main/modules/database-replication/local-relay";
 import { libraryObjectRoot } from "@tau/database-replication/transport";
 import { nativeResourcePort } from "./native-resource-port";
+import {
+  publishReplicaResourceGcMark,
+  loadReplicaResourceLifecycle,
+} from "@tau/database-replication/resource-gc-lifecycle";
+import { resourceReferenceId, replicaResourceFactSql } from "@tau/db-schema/replication";
 const hash = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
+
+for (const backend of ["desktop", "mobile"] as const)
+  it.runIf(process.env.TAU_RESOURCE_GC_ROUTES === "1")(
+    `${backend}正式资源读写跟随退役路径，孤立基线不回填，持有和冷重开保全原件并核验新路径后淘汰`,
+    async () => {
+      const { MobileReplicaResources } =
+        await import("../../../../mobile/src/services/replica-resources");
+      const directory = resolve(
+        "../../output/replica-business/resource-routes",
+        `${backend}-${randomUUID()}`
+      );
+      mkdirSync(join(directory, "resources"), { recursive: true });
+      const db = new Database(join(directory, "main.db"));
+      db.exec(schema);
+      db.exec(
+        "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1)"
+      );
+      const catalog = readReplicationCatalog(db),
+        audit = auditMainReplicationCatalog(catalog);
+      db.exec(
+        "CREATE TABLE gc_holders(id TEXT PRIMARY KEY NOT NULL,blob_id TEXT NOT NULL REFERENCES resource_blobs(id))"
+      );
+      const original = Buffer.from([0, 255, 128, 3, 7]),
+        input = join(directory, "resources", "original.bin");
+      writeFileSync(input, original);
+      const native =
+        backend === "mobile"
+          ? nativeResourcePort(directory, join(directory, "native.log"))
+          : undefined;
+      let store: ReplicaStore | undefined;
+      const relay = await startLocalReplicaRelay({ database: join(directory, "provider.sqlite") });
+      try {
+        const reference = native
+          ? (await native.request<{ reference: string }>({ action: "import", reference: input }))
+              .reference
+          : await new ReplicaResourceFiles(
+              { driver: { db }, write: body => db.transaction(() => body(db))() },
+              join(directory, "files")
+            ).importFile(input);
+        const id = resourceReferenceId(reference),
+          manifest = readResourceManifest(
+            JSON.parse(
+              db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(id) as string
+            ),
+            bytes => hash(bytes)
+          );
+        store = await ReplicaStore.open(
+          new ReplicaDriver({}, db),
+          { source: "library", epoch: "epoch", actor: "device" },
+          {
+            ...Object.fromEntries(
+              catalog.map(table => [
+                table.name,
+                table.name === "resource_blobs" ? audit.policies[table.name] : { scope: "local" },
+              ])
+            ),
+            gc_holders: { identity: "natural" },
+          },
+          undefined,
+          undefined,
+          desktopReplicaCodecs,
+          { protocolEpoch: 2 }
+        );
+        const provider = new LoopbackReplicaProvider(relay.url, relay.token),
+          writes: string[] = [];
+        const transport = {
+          get: provider.get.bind(provider),
+          list: provider.list.bind(provider),
+          async putImmutable(name: string, bytes: Uint8Array) {
+            writes.push(name);
+            await provider.putImmutable(name, bytes);
+          },
+        };
+        const current = store;
+        const client = (quota = 1024 * 1024) =>
+          backend === "desktop"
+            ? new ReplicaResourceFiles(
+                current,
+                join(directory, "files"),
+                transport,
+                undefined,
+                quota
+              )
+            : new MobileReplicaResources(
+                {
+                  database: "library",
+                  configuration: {
+                    sourceId: "library",
+                    epoch: "epoch",
+                    actor: "device",
+                    generation: "generation",
+                    profileHash: current.profile.hash,
+                    tables: ["resource_blobs", "resource_local_files"],
+                  },
+                },
+                {
+                  rows: async sql => db.prepare(sql).all() as Record<string, unknown>[],
+                  prepareReferenceTarget: async target => current.prepareReferenceTarget(target),
+                },
+                transport,
+                () => undefined,
+                async <T>(_command: string, args: { payload: unknown }): Promise<T> => {
+                  if (!native) throw new Error("缺少原生端口");
+                  const value = args.payload as {
+                    action: string;
+                    reference: string;
+                    chunk?: number;
+                    bytes?: string;
+                    background: boolean;
+                  };
+                  return native.request<T>({
+                    action:
+                      value.action === "readChunk"
+                        ? "read"
+                        : value.action === "installChunk"
+                          ? "install"
+                          : value.action,
+                    reference: value.reference,
+                    index: value.chunk,
+                    bytes: value.bytes,
+                    background: value.background,
+                  });
+                },
+                undefined,
+                quota
+              );
+        let files = client();
+        expect(await files.sync()).toMatchObject({ pending: 0, failed: [] });
+        const originalManifest = db
+          .prepare("SELECT manifest FROM resource_blobs WHERE id=?")
+          .pluck()
+          .get(id);
+        const part = manifest.chunks[0];
+        if (!part) throw new Error("缺少原片");
+        const oldName = `${libraryObjectRoot("library", "epoch")}resources/chunks/${part.sha256}.bin`;
+        // 此处只验证控制材料的传输消费者，计划不代表已通过全设备回收授权。
+        const mark = Buffer.from(
+          canonicalJson({
+            format: "tau-replica-resource-gc",
+            version: 1,
+            kind: "mark",
+            nonce: randomUUID(),
+            scope: {
+              source: "library",
+              epoch: "epoch",
+              profile: current.profile.hash,
+              checkpoint: current.publicationCheckpointSource().header.id,
+              protocolEpoch: 2,
+              schemaRevision: 52,
+            },
+            horizon: {},
+            participants: [{ actor: "device", roots: hash("retention-fixture") }],
+            objects: [{ name: oldName, sha256: part.sha256, declaredBytes: part.size }],
+          })
+        );
+        const saved = await publishReplicaResourceGcMark(
+          transport,
+          { source: "library", epoch: "epoch" },
+          mark,
+          () => undefined
+        );
+        const nextName = (
+          await loadReplicaResourceLifecycle(transport, saved.mark.scope, () => undefined)
+        ).object(part.sha256);
+        const writesBefore = writes.length;
+        expect(await files.sync()).toMatchObject({ pending: 0, failed: [] });
+        expect(writes.length).toBe(writesBefore);
+        expect(await provider.get(nextName)).toBeUndefined();
+        expect(
+          db
+            .prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?", { requireReference: true })}`)
+            .get(id)
+        ).toBeUndefined();
+        current.write(connection =>
+          connection.prepare("INSERT INTO gc_holders VALUES('owner',?)").run(id)
+        );
+        expect(
+          db
+            .prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?", { requireReference: true })}`)
+            .get(id)
+        ).toBeDefined();
+        db.prepare("INSERT INTO replica_resource_gc_fences VALUES(?,?)").run(
+          Buffer.from(saved.id, "hex"),
+          mark
+        );
+        expect(await files.sync()).toMatchObject({ pending: 1, failed: [] });
+        if (native) await native.request({ action: "reopen" });
+        files = client();
+        expect(await files.sync()).toMatchObject({ pending: 1, failed: [] });
+        expect(writes.length).toBe(writesBefore);
+        db.prepare("DELETE FROM replica_resource_gc_fences WHERE plan_hash=?").run(
+          Buffer.from(saved.id, "hex")
+        );
+        expect(await files.sync()).toMatchObject({ pending: 0, failed: [] });
+        expect(writes.slice(writesBefore)).toEqual([nextName]);
+        expect(await provider.get(nextName)).toEqual(Uint8Array.from(original));
+        const trim = client(0);
+        await provider.deleteObjects([nextName]);
+        expect(await provider.get(oldName)).toEqual(Uint8Array.from(original));
+        expect(await trim.trimCache()).toMatchObject({ reclaimedBytes: 0, blocked: 1 });
+        expect(
+          db.prepare("SELECT file_path FROM resource_local_files WHERE blob_id=?").get(id)
+        ).toBeDefined();
+        files = client();
+        expect(await files.sync()).toMatchObject({ pending: 0, failed: [] });
+        expect(await trim.trimCache()).toMatchObject({
+          reclaimedBytes: original.length * 2,
+          blocked: 0,
+        });
+        const coldWrites = writes.length;
+        expect(await files.sync()).toMatchObject({ pending: 0, failed: [] });
+        expect(writes.length).toBe(coldWrites);
+        const restored = await files.resolve(reference);
+        if (!restored) throw new Error("新路径取回失败");
+        expect(readFileSync(restored)).toEqual(original);
+        await provider.deleteObjects([oldName]);
+        expect(await provider.get(nextName)).toEqual(Uint8Array.from(original));
+        current.write(connection => connection.exec("DELETE FROM gc_holders WHERE id='owner'"));
+        expect(
+          db
+            .prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?", { requireReference: true })}`)
+            .get(id)
+        ).toBeUndefined();
+        const unheldWrites = writes.length;
+        files = client();
+        expect(await files.sync()).toMatchObject({ pending: 0, failed: [] });
+        expect(writes.length).toBe(unheldWrites);
+        current.write(connection =>
+          connection.prepare("INSERT INTO gc_holders VALUES('next-owner',?)").run(id)
+        );
+        expect(await files.sync()).toMatchObject({ pending: 0, failed: [] });
+        const packets = db
+          .prepare(
+            "SELECT id,actor,CAST(sequence AS TEXT) AS sequence,CAST(lamport AS TEXT) AS lamport,hex(payload) AS payload FROM replica_events ORDER BY id"
+          )
+          .all();
+        const image = db.serialize(),
+          markName = `${libraryObjectRoot("library", "epoch")}resources/gc/marks/${saved.id}.json`;
+        await provider.deleteObjects([markName]);
+        await expect(trim.trimCache()).rejects.toThrow("REPLICA_RESOURCE_GC_INVALID");
+        expect(db.serialize()).toEqual(image);
+        await provider.putImmutable(markName, mark);
+        expect(db.prepare("SELECT manifest FROM resource_blobs WHERE id=?").pluck().get(id)).toBe(
+          originalManifest
+        );
+        expect(db.prepare("SELECT count(*) FROM replica_outbox").pluck().get()).toBe(3n);
+        expect(readFileSync(input)).toEqual(original);
+        expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+        expect(db.pragma("foreign_key_check")).toEqual([]);
+        writeFileSync(
+          join(directory, "expected.json"),
+          canonicalJson({
+            backend,
+            reference,
+            oldName,
+            nextName,
+            hash: part.sha256,
+            bytes: original.length,
+            mark: saved.id,
+            packets,
+            restored,
+            passed: true,
+          })
+        );
+        console.info(`[stage5-resource-routes] ${directory}`);
+      } finally {
+        await native?.close();
+        if (store) store.close();
+        else db.close();
+        await relay.close();
+      }
+    },
+    90000
+  );
 
 it.runIf(process.env.TAU_MOBILE_RESOURCE_FILES_PRESSURE === "1")(
   "真实资源在桌面与移动原生缓存双向HTTP传输，经迟到坏片、回滚和重开后逐字节一致",

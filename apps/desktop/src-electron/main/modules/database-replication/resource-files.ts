@@ -24,6 +24,7 @@ import { libraryObjectRoot } from "@tau/database-replication/transport";
 import type { ReplicaStore } from "@tau/database-replication/store";
 import { trimReplicaResourceCache } from "@tau/database-replication/resource-cache";
 import { replicaResourceCollectionHeld } from "@tau/database-replication/resource-gc-fence";
+import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
 
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 type Check = () => void;
@@ -38,6 +39,7 @@ type ResourceStore = Pick<ReplicaStore, "write"> & {
   readonly configuration?: ReplicaStore["configuration"];
   readonly diagnostics?: ReplicaStore["diagnostics"];
   readonly profile?: ReplicaStore["profile"];
+  readonly prepareReferenceTarget?: ReplicaStore["prepareReferenceTarget"];
 };
 export interface ReplicaResourceProgress {
   readonly examined: number;
@@ -49,6 +51,8 @@ export interface ReplicaResourceProgress {
 export class ReplicaResourceFiles {
   private after = "";
   private readonly root?: string;
+  private readonly objects?: ReplicaResourceObjects;
+  private referencesPrepared = false;
   private readonly published = new Set<string>();
   private readonly completed = new Set<string>();
   private readonly failures = new Map<string, string>();
@@ -63,8 +67,13 @@ export class ReplicaResourceFiles {
     private readonly quotaBytes = 512 * 1024 * 1024
   ) {
     if (!isAbsolute(directory)) throw new Error("资源缓存目录必须是绝对路径");
-    if (store.configuration)
+    if (store.configuration) {
       this.root = `${libraryObjectRoot(store.configuration.source, store.configuration.epoch)}resources/`;
+      if (provider)
+        this.objects = new ReplicaResourceObjects(store.configuration, provider, () =>
+          replicaResourceCollectionHeld(this.db)
+        );
+    }
     let uses = cacheUses.get(this.db);
     if (!uses) cacheUses.set(this.db, (uses = new Map()));
     const use = uses.get(directory) ?? { pinned: new Set<string>(), active: 0 };
@@ -104,9 +113,14 @@ export class ReplicaResourceFiles {
   private filePath(id: string) {
     return join(this.directory, "blobs", `${id}.bin`);
   }
-  private object(hash: string) {
-    if (!this.root) throw new Error("资源尚未登记同步来源，原文件保留");
-    return `${this.root}chunks/${hash}.bin`;
+  private async refreshObjects(check: Check) {
+    if (!this.objects) throw new Error("资源尚未登记同步来源，原文件保留");
+    if (await this.objects.refresh(check)) {
+      this.published.clear();
+      this.completed.clear();
+      this.failures.clear();
+      this.after = "";
+    }
   }
   private rememberPublished(hash: string) {
     this.published.add(hash);
@@ -344,10 +358,18 @@ export class ReplicaResourceFiles {
     check: Check = () => undefined,
     requested = false
   ): Promise<boolean> {
+    return this.transferScoped(reference, check, requested, () => this.refreshObjects(check));
+  }
+  private async transferScoped(
+    reference: string,
+    check: Check,
+    requested: boolean,
+    refresh: () => Promise<void>
+  ): Promise<boolean> {
     await this.cacheUse.eviction;
     this.cacheUse.active++;
     try {
-      return await this.transferFile(reference, check, requested);
+      return await this.transferFile(reference, check, requested, refresh);
     } finally {
       this.cacheUse.active--;
     }
@@ -355,7 +377,8 @@ export class ReplicaResourceFiles {
   private async transferFile(
     reference: string,
     check: Check,
-    requested: boolean
+    requested: boolean,
+    refresh: () => Promise<void>
   ): Promise<boolean> {
     const id = resourceReferenceId(reference);
     if (
@@ -368,8 +391,24 @@ export class ReplicaResourceFiles {
     const manifest = this.manifest(id);
     if (!manifest) return false;
     if (isUnavailableResource(manifest)) return true;
-    const provider = this.provider;
-    if (!provider || !this.root) throw new Error("资源尚未登记同步来源，原文件保留");
+    const objects = this.objects;
+    if (!objects) throw new Error("资源尚未登记同步来源，原文件保留");
+    await refresh();
+    this.checked(check);
+    if (!requested && manifest.chunks.some(part => objects.marked(part.sha256))) {
+      if (!this.referencesPrepared) {
+        if (!this.store.prepareReferenceTarget)
+          throw new Error("REPLICA_RESOURCE_GC_INVALID: 缺少目标引用索引端口");
+        this.store.prepareReferenceTarget("resource_blobs");
+        this.referencesPrepared = true;
+      }
+      if (
+        !this.db
+          .prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?", { requireReference: true })}`)
+          .get(id)
+      )
+        return true;
+    }
     await this.directories(check);
     const ready = await this.resolve(reference, check, false);
     let offset = 0;
@@ -384,33 +423,34 @@ export class ReplicaResourceFiles {
         }
       }
       if (bytes) {
-        if (!this.published.has(part.sha256)) {
-          const existing = await provider.get(this.object(part.sha256));
-          this.checked(check);
-          if (existing && (existing.length !== part.size || digest(existing) !== part.sha256))
-            throw new Error("REPLICA_RESOURCES_INVALID: 资源分片内容校验失败，清单保留供重试");
-          if (!existing) {
-            await provider.putImmutable(this.object(part.sha256), bytes);
+        const name = objects.name(part.sha256);
+        if (!this.published.has(name)) {
+          const published = await objects.publish(part, bytes, check);
+          if (!published.available) return false;
+          if (published.uploaded) {
             this.store.diagnostics?.emit("resource", "upload", {
               bytes: bytes.length,
               eventHash: part.sha256,
             });
           }
           this.checked(check);
-          this.rememberPublished(part.sha256);
+          this.rememberPublished(published.name);
         }
       } else {
-        bytes = await provider.get(this.object(part.sha256));
+        const source = await objects.read(part, check);
         this.checked(check);
-        if (!bytes) return false;
-        if (bytes.length !== part.size || digest(bytes) !== part.sha256)
-          throw new Error("REPLICA_RESOURCES_INVALID: 资源分片内容校验失败，清单保留供重试");
+        if (!source) return false;
+        bytes = source.bytes;
+        const published =
+          source.name === objects.name(part.sha256)
+            ? { name: source.name, available: true }
+            : await objects.publish(part, bytes, check);
         await this.atomic(this.chunkPath(part.sha256), bytes, check);
         this.store.diagnostics?.emit("resource", "download", {
           bytes: bytes.length,
           eventHash: part.sha256,
         });
-        this.rememberPublished(part.sha256);
+        if (published.available) this.rememberPublished(published.name);
       }
       offset += part.size;
     }
@@ -426,6 +466,7 @@ export class ReplicaResourceFiles {
   }
   async trimCache(check: Check = () => undefined) {
     if (!this.provider || !this.root) return;
+    if (!replicaResourceCollectionHeld(this.db)) await this.refreshObjects(check);
     return trimReplicaResourceCache(
       {
         collectionHeld: () => replicaResourceCollectionHeld(this.db),
@@ -498,7 +539,11 @@ export class ReplicaResourceFiles {
       this.provider,
       this.root,
       this.quotaBytes,
-      check
+      check,
+      sha256 => {
+        if (!this.objects) throw new Error("资源尚未登记同步来源，原文件保留");
+        return this.objects.name(sha256);
+      }
     );
   }
   async sync(check: Check = () => undefined, limit = 4): Promise<ReplicaResourceProgress> {
@@ -535,13 +580,19 @@ export class ReplicaResourceFiles {
         .all(limit) as string[];
     }
     let cacheChanged = false;
+    let refreshed = false;
+    const refresh = async () => {
+      if (refreshed) return;
+      await this.refreshObjects(check);
+      refreshed = true;
+    };
     for (const id of rows) {
       if (excluded.has(id)) {
         this.after = id;
         continue;
       }
       try {
-        if (await this.transfer(RESOURCE_REFERENCE_PREFIX + id, check)) {
+        if (await this.transferScoped(RESOURCE_REFERENCE_PREFIX + id, check, false, refresh)) {
           if (!this.completed.has(id)) {
             const manifest = this.manifest(id);
             if (manifest && !isUnavailableResource(manifest)) {

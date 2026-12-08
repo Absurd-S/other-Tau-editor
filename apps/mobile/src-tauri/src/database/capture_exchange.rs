@@ -28,6 +28,7 @@ pub(crate) const METADATA: &[&str] = &[
     "replica_unknown_state",
     "replica_reference_index",
     "replica_reference_index_state",
+    "replica_reference_targets",
     "replica_peer_records",
     "replica_peer_counter",
     "replica_resource_cache",

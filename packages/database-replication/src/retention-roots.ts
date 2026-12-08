@@ -42,7 +42,7 @@ export interface ReplicaRetentionRoots {
   readonly blockers: readonly ReplicaRootBlocker[];
 }
 
-function referencesTarget(field: ReplicationField, target: string): boolean {
+export function replicaFieldReferencesTarget(field: ReplicationField, target: string): boolean {
   return Boolean(
     field.reference?.table === target ||
     Object.values(field.reference?.variants ?? {}).includes(target) ||
@@ -130,7 +130,7 @@ export function readReplicaRetentionRoots(input: {
         if (db.prepare(`SELECT 1 FROM ${quoteIdentifier(table)} LIMIT 1`).get())
           blockers.add("opaque-material");
       for (const table of store.profile.tables) {
-        const fields = table.fields.filter(field => referencesTarget(field, target));
+        const fields = table.fields.filter(field => replicaFieldReferencesTarget(field, target));
         if (!fields.length) continue;
         for (const page of store.logicalRowPages(table.name))
           for (const row of page) {

@@ -83,6 +83,7 @@ export interface WorkerReplicaCalls extends PeerCalls {
   reconcile: { input: undefined; output: void };
   retentionRoots: { input: string; output: ReplicaRetentionRoots };
   resourceCollectionHeld: { input: undefined; output: boolean };
+  prepareReferenceTarget: { input: string; output: void };
   frames: { input: undefined; output: readonly Uint8Array[] };
   schemaHistory: { input: undefined; output: Uint8Array | undefined };
   schemaMaterial: { input: undefined; output: Uint8Array };
