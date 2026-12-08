@@ -9,6 +9,10 @@ import {
   type MobileCaptureScope,
   type ReplicaInvoke,
 } from "./replica-capture";
+import {
+  prepareMobileReplicaRetention,
+  type MobileReplicaRetentionPorts,
+} from "./replica-retention";
 
 /** 来源队列先整理，再在锁外规划远端输入；原主库只接受短CAS安装。 */
 export async function createMobileReplicaEndpoint(
@@ -16,7 +20,8 @@ export async function createMobileReplicaEndpoint(
   options: Omit<CapturedSourceOptions, "configuration" | "createDriver">,
   check: () => void,
   transport: ReplicaInvoke = invoke,
-  planningRuntime?: WasmReplicaRuntime
+  planningRuntime?: WasmReplicaRuntime,
+  retention?: MobileReplicaRetentionPorts
 ) {
   const frozen = structuredClone(scope);
   let closed = false;
@@ -34,6 +39,19 @@ export async function createMobileReplicaEndpoint(
   const endpoint = new PlannedReplicaEndpoint(
     {
       check: active,
+      ...(retention
+        ? {
+            retention: (token: string) =>
+              prepareMobileReplicaRetention(
+                frozen,
+                token,
+                options.policies,
+                capture.runtime,
+                transport,
+                retention
+              ),
+          }
+        : {}),
       ...(capture.runtime.planningPool
         ? {
             async openSnapshot() {

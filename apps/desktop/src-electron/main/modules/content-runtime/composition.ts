@@ -34,6 +34,11 @@ export function createLocalContentRuntime(
 }
 
 const runtimes = new Map<string, { runtime: ContentSessionRuntime; name: string }>();
+export function readLocalContentRetentionRoots(name: string) {
+  const paths = libraryRegistry.paths(name);
+  const key = paths.location.layout === "legacy" ? paths.location.root : paths.location.locationId;
+  return runtimes.get(key)?.runtime.retentionRoots() ?? { complete: false, roots: [] };
+}
 const router = new LibraryIpcRouter({
   handle: (channel, handler) => ipcMain.handle(channel, handler),
   removeHandler: channel => ipcMain.removeHandler(channel),

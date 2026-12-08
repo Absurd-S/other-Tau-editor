@@ -15,6 +15,18 @@ import type { ProfileAnchor } from "@tau/database-replication/main/profile-mater
 import type { ReplicaSchemaAnnouncement } from "@tau/database-replication/unknown-state";
 import type { ReplicaPeerEndpoint } from "@tau/database-replication/peers";
 import type { ReplicaRollupEndpoint } from "@tau/database-replication/rollup-installation";
+import type { RowReference } from "@tau/db-schema/replication";
+import type { ReplicaRetentionRoots } from "@tau/database-replication/retention-roots";
+export interface MobileReplicaLiveRoots {
+  readonly complete: boolean;
+  readonly roots: readonly RowReference[];
+  readonly stamp: string;
+}
+export interface MobileReplicaResourcePins {
+  readonly complete: boolean;
+  readonly ids: readonly string[];
+  readonly stamp: string;
+}
 
 type PeerCalls = {
   [K in keyof (ReplicaPeerEndpoint & ReplicaRollupEndpoint)]: {
@@ -69,6 +81,7 @@ export interface WorkerReplicaCalls extends PeerCalls {
   receive: { input: Uint8Array; output: "known" | "incompatible" | "invalid" };
   retryIncompatibleInputs: { input: undefined; output: number };
   reconcile: { input: undefined; output: void };
+  retentionRoots: { input: string; output: ReplicaRetentionRoots };
   frames: { input: undefined; output: readonly Uint8Array[] };
   schemaHistory: { input: undefined; output: Uint8Array | undefined };
   schemaMaterial: { input: undefined; output: Uint8Array };
@@ -104,5 +117,7 @@ export type WorkerReplicaReply =
   | { type: "native"; id: number; command: string; args: { payload: unknown } }
   | { type: "checkpoint"; id: number; name: string }
   | { type: "rollups"; id: number }
+  | { type: "retentionLive"; id: number }
+  | { type: "retentionPins"; id: number }
   | { type: "diagnostic"; event: ReplicaDiagnosticEvent }
   | { type: "committed"; change: ReplicaCommitted };

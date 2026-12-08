@@ -10,6 +10,13 @@ const writers = new Map<string, Set<Writer>>();
 const keyOf = (library: string, document: string) => JSON.stringify([library, document]);
 const operations = new Map<string, Promise<unknown>>();
 
+export function contentWritesSettled(): boolean {
+  return (
+    operations.size === 0 &&
+    [...writers.values()].every(entries => [...entries].every(writer => writer.clean()))
+  );
+}
+
 /** 同一资料代次内的正文初始化与候选提交串行，界面输入不持有这个锁。 */
 export function serializeContentWrite<T>(
   context: import("./content-write-context").ContentWriteContext,

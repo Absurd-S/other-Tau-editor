@@ -541,6 +541,9 @@ export async function restoreDesktopReplicaRegistration(input: {
   };
   if (!inspected.initialized && registration.initialization === "join" && !registration.enabled)
     throw new Error("REPLICA_REGISTRATION_PAUSED: 首次加入已暂停，原资料与登记保留");
+  const retention = mainReplicaStorageTypes(inspected.policies).includes("content")
+    ? await import("../content-runtime/replica-retention")
+    : undefined;
   input.host.register(input.name, {
     configuration: {
       source: registration.sourceId,
@@ -553,6 +556,12 @@ export async function restoreDesktopReplicaRegistration(input: {
     joinOrigin: registration,
     policies: () => inspected.policies,
     resourceDirectory: input.resourceDirectory,
+    ...(retention
+      ? {
+          retentionContent: retention.desktopContentRetention(input.name),
+          prepareRetention: () => retention.prepareDesktopContentRetention(input.name),
+        }
+      : {}),
     storeOptions: {
       initialization: inspected.initialized ? "resume" : "create",
       resolvePreviousProfiles: async (database, profile, checkpoint) =>

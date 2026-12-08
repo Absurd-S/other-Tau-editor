@@ -18,6 +18,10 @@ import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { mainReplicaRootContributor } from "@tau/database-replication/main/retention-roots";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import Database from "better-sqlite3";
+import { createServer } from "vite";
+import { chromium } from "@playwright/test";
+import cacheSchema from "@tau/db-schema/schema/collaboration.sql?raw";
+import { documentHistorySchema } from "@tau/collaboration";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -141,6 +145,8 @@ async function fixture(platform: "node" | "wasm") {
     { protocolEpoch: 2, compatibleReadEpochs: [1], localRoots: contributor }
   );
   return {
+    declarations: declared,
+    policies,
     driver,
     store,
     blobs,
@@ -238,3 +244,102 @@ for (const platform of ["node", "wasm"] as const) {
     }
   });
 }
+
+it.runIf(process.env.TAU_REPLICA_RETENTION_ROOTS === "1")(
+  "实际Worker文件规划读取移动缓存根，热输入与原生写入撤销见证且损坏分片保全原件",
+  async () => {
+    const f = await fixture("wasm"),
+      cache = new Database(":memory:");
+    cache.exec(cacheSchema);
+    cache.exec(documentHistorySchema);
+    const doc = new Y.Doc({ gc: false });
+    Y.applyUpdate(
+      doc,
+      f.driver.db.prepare("SELECT state FROM content_document_states").pluck().get() as Uint8Array
+    );
+    doc.getMap("meta").set("bannerBg", `tau-resource:${f.blobs.hot.rootHash}`);
+    const state = Y.encodeStateAsUpdate(doc);
+    doc.destroy();
+    cache
+      .prepare("INSERT INTO sessions VALUES(?,?,?,?)")
+      .run(
+        "private-document",
+        JSON.stringify({ id: "private-document", mode: "local" }),
+        state,
+        bytesHash(state)
+      );
+    const image = cache.serialize(),
+      original = f.driver.db.serialize();
+    const server = await createServer({
+      configFile: false,
+      root: resolve("../mobile"),
+      logLevel: "error",
+      server: { host: "127.0.0.1", port: 0, watch: null, hmr: false },
+    });
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      await server.listen();
+      const address = server.httpServer?.address();
+      if (!address || typeof address === "string") throw new Error("validation server absent");
+      browser = await chromium.launch({
+        headless: true,
+        channel: process.env.TAU_BROWSER_CHANNEL ?? "chrome",
+      });
+      const page = await browser.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", error => errors.push(error.message));
+      await page.goto(`http://127.0.0.1:${address.port}/validation/replication/retention.html`);
+      const result = await page.evaluate(
+        input =>
+          new Promise<Record<string, unknown>>((resolve, reject) => {
+            const worker = new Worker("/validation/replication/retention.worker.ts", {
+              type: "module",
+            });
+            worker.onmessage = ({ data }) => {
+              worker.terminate();
+              if (data.ok) resolve(data.value);
+              else reject(new Error(data.error));
+            };
+            worker.onerror = event => {
+              worker.terminate();
+              reject(new Error(event.message));
+            };
+            worker.postMessage(input);
+          }),
+        {
+          main: Array.from(original),
+          cache: Array.from(image),
+          policies: f.policies,
+          declarations: f.declarations,
+          profile: f.store.profile.hash,
+        }
+      );
+      expect(result).toMatchObject({
+        complete: true,
+        validBefore: true,
+        liveChanged: false,
+        nativeChanged: false,
+        released: 2,
+        corruptRejected: true,
+        mainUnchanged: true,
+        filesAfterClose: 0,
+      });
+      expect(result.rootIds).toContain(f.blobs.hot.rootHash);
+      expect(errors).toEqual([]);
+      expect(cache.serialize()).toEqual(image);
+      expect(f.driver.db.serialize()).toEqual(original);
+      const output = resolve("../../output/replica-business/mobile-cache-roots", randomUUID());
+      mkdirSync(output, { recursive: true });
+      writeFileSync(join(output, "main.sqlite"), original);
+      writeFileSync(join(output, "cache.sqlite"), image);
+      writeFileSync(join(output, "roots.json"), JSON.stringify(result));
+      console.info("[mobile-cache-roots]", output);
+    } finally {
+      await browser?.close();
+      await server.close();
+      cache.close();
+      f.store.close();
+    }
+  },
+  60000
+);

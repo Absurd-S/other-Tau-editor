@@ -255,6 +255,7 @@ pub fn run() {
             database::replica_exchange::replica_endpoint,
             database::replica_snapshot::replica_snapshot_open,
             database::replica_snapshot::replica_snapshot_read,
+            database::replica_snapshot::replica_snapshot_check,
             database::replica_snapshot::replica_snapshot_release,
             database::replica_exchange::replica_diagnostic_query,
             history_preparation::prepare_content_history,

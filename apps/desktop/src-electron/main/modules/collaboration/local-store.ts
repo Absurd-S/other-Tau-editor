@@ -1,3 +1,4 @@
+import { readContentCacheDocument } from "@tau/database-replication/main/content-cache-roots";
 import appendUpdate from "@tau/db-schema/schema/collaboration-update.sql?raw";
 import Database from "better-sqlite3";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -85,28 +86,17 @@ export class CollaborationLocalStore {
       .prepare("SELECT state,state_hash,metadata FROM sessions WHERE id=?")
       .get(id) as { state: Buffer; state_hash: string | null; metadata: string } | undefined;
     if (!row) throw new Error("协作内容本地缓存不存在");
-    const doc = new Y.Doc({ gc: false });
     try {
-      if (row.state_hash !== digest(row.state)) throw new Error("协作缓存快照摘要不匹配");
-      Y.applyUpdate(doc, row.state);
-      const updates = this.db
-        .prepare("SELECT state,hash FROM updates WHERE document_id=? ORDER BY id")
-        .all(id) as { state: Buffer; hash: string | null }[];
-      for (const update of updates) {
-        if (update.hash !== digest(update.state)) throw new Error("协作缓存增量摘要不匹配");
-        Y.applyUpdate(doc, update.state);
-      }
-      const info = JSON.parse(row.metadata) as CollaborationSession;
-      if (info.id !== id) throw new Error("协作缓存元数据身份不匹配");
+      const result = readContentCacheDocument(this.db, id);
       writeContentSaveLog("info", "正文缓存恢复完成", {
         sessionId: id,
-        documentId: info.source?.contentDocumentId,
-        contentId: info.source?.contentId,
-        snapshotBytes: row.state.byteLength,
-        replayedUpdates: updates.length,
+        documentId: result.info.source?.contentDocumentId,
+        contentId: result.info.source?.contentId,
+        snapshotBytes: result.snapshotBytes,
+        replayedUpdates: result.replayedUpdates,
         elapsedMs: Math.round(performance.now() - started),
       });
-      return { doc, info };
+      return { doc: result.doc, info: result.info };
     } catch (error) {
       writeContentSaveLog("warn", "正文缓存恢复失败，保留原始材料", {
         sessionId: id,
@@ -114,7 +104,6 @@ export class CollaborationLocalStore {
         elapsedMs: Math.round(performance.now() - started),
         ...contentSaveError(error),
       });
-      doc.destroy();
       throw error;
     }
   }

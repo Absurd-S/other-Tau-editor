@@ -856,12 +856,12 @@ export class ReplicaStore {
   logicalRow(ref: LogicalRow["ref"]): LogicalRow | undefined {
     return this.rowStorage.current(ref);
   }
-  retentionRoots(target: string) {
+  retentionRoots(target: string, local = this.#localRoots) {
     return readReplicaRetentionRoots({
       store: this,
       target,
       policies: this.#rootPolicies,
-      local: this.#localRoots,
+      local,
     });
   }
   logicalRows(): LogicalRow[] {

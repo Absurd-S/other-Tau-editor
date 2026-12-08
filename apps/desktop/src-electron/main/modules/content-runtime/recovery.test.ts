@@ -1,8 +1,8 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import * as Y from "yjs";
 import {
   createNodeDocument,
@@ -18,6 +18,8 @@ import { NodeSessionUpdates } from "../collaboration/node-session-updates";
 import { SqliteNodeSessionJournal } from "./sqlite-node-session-journal";
 import type { RuntimeSession } from "../collaboration/types";
 import { setupNodeUpdates } from "../collaboration/__tests__/node-session-updates.helpers";
+import { readContentCacheRoots } from "./retention-roots";
+import { createHash, randomUUID } from "node:crypto";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -100,6 +102,57 @@ function change(doc: Y.Doc, text: string) {
     tree.dispose();
   }
 }
+
+it("资源根同时保留冷缓存、未落盘正文与历史旧封面，损坏或未确认草稿不触发恢复写入", async () => {
+  const local = store(directory(), "content.db"),
+    { doc, info, identity } = await fixture();
+  const refs = [1, 2, 3, 4].map(n => `tau-resource:${String(n).repeat(64)}`);
+  const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+  doc.getMap("meta").set("bannerBg", refs[0]);
+  const before = Y.encodeStateAsUpdate(doc),
+    vector = Y.encodeStateVector(doc);
+  doc.getMap("meta").set("bannerBg", refs[1]);
+  const after = Y.encodeStateAsUpdate(doc);
+  local.history.append(info.id, {
+    operationId: "cover",
+    actor: { actorId: "local", actorName: "local" },
+    previousRevision: digest(before),
+    revision: digest(after),
+    before: () => before,
+    after: () => after,
+    update: Y.encodeStateAsUpdate(doc, vector),
+  });
+  doc.getMap("meta").set("bannerBg", refs[2]);
+  local.create(info, doc);
+  doc.getMap("meta").set("bannerBg", refs[3]);
+  const active = [{ doc, info } as RuntimeSession],
+    saved = local.db.serialize();
+  const result = readContentCacheRoots(local, active);
+  expect(result.complete).toBe(true);
+  expect(result.roots.map(ref => JSON.parse(ref.key)[0][1].values[0].value).sort()).toEqual(
+    refs.map(ref => ref.slice(13)).sort()
+  );
+  expect(local.db.serialize()).toEqual(saved);
+  const output = resolve("../../output/replica-business/hot-retention-roots", randomUUID());
+  mkdirSync(output, { recursive: true });
+  writeFileSync(join(output, "cache.sqlite"), saved);
+  writeFileSync(join(output, "active.yjs"), Y.encodeStateAsUpdate(doc));
+  writeFileSync(join(output, "roots.json"), JSON.stringify(result));
+  console.info("[hot-retention-roots]", output);
+  new ContentLocalState(local.db).saveDocumentDraft(
+    { workspaceId: "library", ...identity },
+    "view",
+    { state: Y.encodeStateAsUpdate(doc), sequence: 1 }
+  );
+  const draft = local.db.serialize();
+  expect(readContentCacheRoots(local, active).complete).toBe(false);
+  expect(local.db.serialize()).toEqual(draft);
+  local.db.exec("UPDATE sessions SET state_hash='damaged'");
+  const damaged = local.db.serialize();
+  expect(() => readContentCacheRoots(local, active)).toThrow("摘要");
+  expect(local.db.serialize()).toEqual(damaged);
+  expect(local.db.prepare("SELECT 1 FROM cache_recovery_batches LIMIT 1").get()).toBeUndefined();
+});
 
 it("重开本机正文后恢复未投影增量与待确认草稿，重复恢复不重复输入", async () => {
   const local = store(directory(), "content.db");

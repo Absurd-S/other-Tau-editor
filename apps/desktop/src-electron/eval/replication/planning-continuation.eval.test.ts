@@ -15,7 +15,10 @@ import {
   type CapturedSourceAccess,
   type CapturedSourceReceipt,
 } from "@tau/database-replication/captured-source";
-import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
+import {
+  PlannedReplicaEndpoint,
+  type PlannedReplicaAccess,
+} from "@tau/database-replication/planned-endpoint";
 import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import { ReplicaRows } from "@tau/database-replication/rows";
 import { jsonValueReplicaCodec } from "@tau/collaboration/replication";
@@ -184,9 +187,13 @@ async function fixture(
     },
   });
   owned.push(() => planner.close());
-  const openEndpoint = async (storeOptions: ReplicaStoreOptions = {}) => {
+  const openEndpoint = async (
+    storeOptions: ReplicaStoreOptions = {},
+    retention?: PlannedReplicaAccess["retention"]
+  ) => {
     const endpoint = new PlannedReplicaEndpoint(
       {
+        retention,
         check() {
           if (!native.db.open) throw new Error("native closed");
         },
@@ -805,4 +812,47 @@ it("隔离观察出现额外触发器副作用时丢弃缓存，已成功的主�
     score: 2n,
   });
   await f.replay();
+});
+
+it("规划端只有本机完整根仍不能授权，原生见证失效或读取失败时保全原库并释放观察", async () => {
+  const f = await fixture(64, driver =>
+    driver.db.exec("INSERT INTO facts(title,score)VALUES('kept',1)")
+  );
+  const source = await f.endpoint.checkpointSource();
+  const roots: import("@tau/db-schema/replication").RowReference[] = [];
+  for await (const page of source.pages) roots.push(...page.map(row => row.ref));
+  const local = { read: () => ({ complete: true, roots }) };
+  const noProof = await f.openEndpoint({ localRoots: local });
+  expect(await noProof.retentionRoots("facts")).toMatchObject({
+    complete: false,
+    blockers: expect.arrayContaining(["local-roots-unconfirmed"]),
+  });
+  const open = new Set<object>();
+  let valid = true,
+    fail = false;
+  const endpoint = await f.openEndpoint({}, async () => {
+    const handle = {};
+    open.add(handle);
+    return {
+      local,
+      valid: async () => {
+        if (fail) throw new Error("native unavailable");
+        return valid;
+      },
+      close: async () => {
+        open.delete(handle);
+      },
+    };
+  });
+  const original = f.native.db.serialize();
+  expect(await endpoint.retentionRoots("facts")).toMatchObject({ complete: true, roots });
+  valid = false;
+  expect(await endpoint.retentionRoots("facts")).toMatchObject({
+    complete: false,
+    blockers: expect.arrayContaining(["source-changed"]),
+  });
+  fail = true;
+  await expect(endpoint.retentionRoots("facts")).rejects.toThrow("native unavailable");
+  expect(open.size).toBe(0);
+  expect(f.native.db.serialize()).toEqual(original);
 });

@@ -21,6 +21,7 @@ export class LibraryCollaborationHost {
     Promise<{ name: string; manager: CollaborationManager }>
   >();
   private deviceStore?: CollaborationLocalStore;
+  private readonly readyManagers = new Map<string, CollaborationManager>();
   private client?: CollaborationClient;
   private readonly router: LibraryIpcRouter;
 
@@ -71,7 +72,10 @@ export class LibraryCollaborationHost {
           ownsDatabase: db =>
             !db.memory && resolve(dirname(db.name)) === resolve(paths.location.root),
         })
-        .then(() => ({ manager, name: paths.location.name }))
+        .then(() => {
+          if (this.runtimes.get(key) === pending) this.readyManagers.set(key, manager);
+          return { manager, name: paths.location.name };
+        })
         .catch(error => {
           manager.shutdown();
           if (manager.store?.db.open) manager.store.db.close();
@@ -89,6 +93,13 @@ export class LibraryCollaborationHost {
     for (const pending of this.runtimes.values()) await (await pending).manager.refreshShared();
   }
 
+  retentionRoots(name: string) {
+    const paths = libraryRegistry.paths(name);
+    const key =
+      paths.location.layout === "legacy" ? paths.location.root : paths.location.locationId;
+    return this.readyManagers.get(key)?.content.retentionRoots() ?? { complete: false, roots: [] };
+  }
+
   shutdown(): void {
     this.router.dispose();
     for (const pending of this.runtimes.values())
@@ -99,6 +110,7 @@ export class LibraryCollaborationHost {
         })
         .catch(error => console.warn("[collaboration] 资料库服务关停未完成", error));
     this.runtimes.clear();
+    this.readyManagers.clear();
     this.client = undefined;
     this.deviceStore?.db.close();
     this.deviceStore = undefined;

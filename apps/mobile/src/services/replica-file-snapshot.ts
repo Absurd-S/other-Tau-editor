@@ -23,11 +23,19 @@ export async function openMobileReplicaFileSnapshot(
 /** 原生只交付所属作用域的不可变字节；WASM副本通过原CAS水位提交。 */
 export async function observeMobileReplicaFileSnapshot(
   scope: MobileCaptureScope,
-  purpose: "bootstrap" | "capture" | "receive" | "upgrade",
+  purpose: "bootstrap" | "capture" | "receive" | "upgrade" | "retention",
   runtime: WasmReplicaRuntime,
   check: () => void,
   transport: ReplicaInvoke
-): Promise<{ status: "ready" } | { status: "snapshot"; stamp: string; driver: ReplicaDriver }> {
+): Promise<
+  | { status: "ready" }
+  | {
+      status: "snapshot";
+      stamp: string;
+      driver: ReplicaDriver;
+      retention?: { mainStamp: string; valid(): Promise<boolean>; release(): Promise<unknown> };
+    }
+> {
   const frozen = structuredClone(scope);
   const request = async <T>(command: string, payload: unknown) => {
     check();
@@ -43,6 +51,7 @@ export async function observeMobileReplicaFileSnapshot(
       stamp: string;
       bytes: number;
       sha256: string;
+      mainStamp?: string;
     }>("replica_snapshot_open", { payload: { scope: frozen, purpose } }),
     "replica_snapshot_open"
   );
@@ -78,6 +87,11 @@ export async function observeMobileReplicaFileSnapshot(
       !/^[a-f0-9]{64}$/.test(result.sha256)
     )
       throw new Error("REPLICA_SNAPSHOT_INVALID: 原生快照描述无效");
+    if (
+      purpose === "retention" &&
+      (typeof result.mainStamp !== "string" || !result.mainStamp || result.mainStamp.length > 1024)
+    )
+      throw new Error("REPLICA_SNAPSHOT_INVALID: 原主库见证无效");
     const chunks = async function* () {
       for (let offset = 0; offset < result.bytes;) {
         const length = Math.min(512 * 1024, result.bytes - offset);
@@ -108,7 +122,7 @@ export async function observeMobileReplicaFileSnapshot(
     failure = error;
   }
   try {
-    await release();
+    if (purpose !== "retention" || failed) await release();
   } catch (error) {
     driver?.close();
     if (!failed) {
@@ -120,9 +134,34 @@ export async function observeMobileReplicaFileSnapshot(
   if (!driver) throw new Error("REPLICA_SNAPSHOT_INVALID: 规划快照未打开");
   try {
     check();
-    return { status: "snapshot", stamp: result.stamp, driver };
+    return {
+      status: "snapshot",
+      stamp: result.stamp,
+      driver,
+      ...(purpose === "retention"
+        ? {
+            retention: {
+              mainStamp: result.mainStamp!,
+              release,
+              async valid() {
+                return (
+                  (
+                    await request<{ valid: boolean }>("replica_snapshot_check", {
+                      scope: frozen,
+                      id: result.id,
+                      stamp: result.stamp,
+                      mainStamp: result.mainStamp,
+                    })
+                  ).valid === true
+                );
+              },
+            },
+          }
+        : {}),
+    };
   } catch (error) {
     driver.close();
+    if (purpose === "retention") await release();
     throw error;
   }
 }

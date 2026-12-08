@@ -26,6 +26,7 @@ import { registerDurableEntityHolds } from "../durable-entity-holds";
 import { forcePendingDocumentExit, requestDocumentWindowClose } from "../document-exit";
 import { isAppQuitting } from "../../app-quit-state";
 import { preserveSessionCheckpoints } from "./drain";
+import { readContentCacheRoots } from "./retention-roots";
 import type { CollaborationLocalStore } from "../collaboration/local-store";
 import type { CollaborationAssetService } from "../collaboration/asset-service";
 import type { ContentLocalState } from "../collaboration/content-local-state";
@@ -165,6 +166,10 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
 
   get store() {
     return this.storage.store;
+  }
+
+  retentionRoots() {
+    return readContentCacheRoots(this.store, this.sessions.values());
   }
 
   get assets() {

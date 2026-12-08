@@ -24,6 +24,7 @@ import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
 import { Buffer } from "@tau/database-replication/bytes";
 import type { ReplicaInvoke } from "../replica-capture";
 import type { WorkerNativeReply, WorkerReplicaCall, WorkerReplicaReply } from "./protocol";
+import type { MobileReplicaLiveRoots, MobileReplicaResourcePins } from "./protocol";
 import {
   recoverMainReplicaProfilePath,
   describeMainReplicaSchemaHistory,
@@ -247,7 +248,11 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       capturedOptions,
       () => undefined,
       transport,
-      planningRuntime
+      planningRuntime,
+      {
+        live: () => boundary<MobileReplicaLiveRoots>(id => ({ type: "retentionLive", id })),
+        pins: () => boundary<MobileReplicaResourcePins>(id => ({ type: "retentionPins", id })),
+      }
     );
     endpoint.endpoint.onCommitted(change => post({ type: "committed", change }));
     return {
@@ -273,6 +278,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.retryIncompatibleInputs();
     case "reconcile":
       return value.reconcile();
+    case "retentionRoots":
+      return value.retentionRoots(request.input);
     case "frames":
       return value.frames();
     case "schemaHistory":

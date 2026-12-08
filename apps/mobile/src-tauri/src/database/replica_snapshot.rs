@@ -141,6 +141,8 @@ struct OwnedSnapshot {
     scope: CaptureScope,
     purpose: SnapshotPurpose,
     snapshot: Arc<Mutex<SnapshotFile>>,
+    cache: Option<Connection>,
+    main_stamp: String,
 }
 #[derive(Default)]
 struct Snapshots {
@@ -168,6 +170,7 @@ pub enum SnapshotPurpose {
     Capture,
     Receive,
     Upgrade,
+    Retention,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -188,6 +191,14 @@ pub struct ReadRequest {
 pub struct ReleaseRequest {
     scope: CaptureScope,
     id: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CheckRequest {
+    scope: CaptureScope,
+    id: String,
+    stamp: String,
+    main_stamp: String,
 }
 
 fn validate_generation(db: &Connection, scope: &CaptureScope) -> Result<(), String> {
@@ -244,6 +255,17 @@ pub(crate) fn open(
     input: &OpenRequest,
     directory: &Path,
 ) -> Result<Value, String> {
+    open_material(db, input, directory, None)
+}
+fn open_material(
+    db: &Connection,
+    input: &OpenRequest,
+    directory: &Path,
+    cache: Option<Connection>,
+) -> Result<Value, String> {
+    if cache.is_some() != matches!(input.purpose, SnapshotPurpose::Retention) {
+        return Err("REPLICA_SNAPSHOT_INVALID: 缓存用途不符".into());
+    }
     validate_generation(db, &input.scope)?;
     let tx = db.unchecked_transaction().map_err(|_| FAILURE)?;
     match input.purpose {
@@ -257,6 +279,12 @@ pub(crate) fn open(
         }
         SnapshotPurpose::Receive => super::replica_exchange::validate_state(&tx, &input.scope)?,
         SnapshotPurpose::Upgrade => super::replica_upgrade::ready(&tx, &input.scope)?,
+        SnapshotPurpose::Retention => {
+            super::replica_exchange::validate_state(&tx, &input.scope)?;
+            if cache.is_none() {
+                return Err("REPLICA_SNAPSHOT_INVALID: 缓存来源缺失".into());
+            }
+        }
     }
     let mut state = snapshots()?;
     if state.files.len() >= 2 {
@@ -284,18 +312,40 @@ pub(crate) fn open(
         }
         state.roots.insert(directory.to_owned());
     }
-    let snapshot = SnapshotFile::freeze(&tx, directory)?;
+    let main_stamp = replica_commit::token(&tx)?;
+    let snapshot = if let Some(cache) = &cache {
+        let cache_tx = cache.unchecked_transaction().map_err(|_| FAILURE)?;
+        SnapshotFile::freeze(&cache_tx, directory)?
+    } else {
+        SnapshotFile::freeze(&tx, directory)?
+    };
     let id = uuid::Uuid::new_v4().to_string();
-    let result = json!({"status":"snapshot","id":id,"stamp":snapshot.stamp,"bytes":snapshot.bytes,"sha256":snapshot.sha256});
+    let result = json!({"status":"snapshot","id":id,"stamp":snapshot.stamp,"mainStamp":main_stamp,"bytes":snapshot.bytes,"sha256":snapshot.sha256});
     state.files.insert(
         id,
         OwnedSnapshot {
             scope: input.scope.clone(),
             purpose: input.purpose,
             snapshot: Arc::new(Mutex::new(snapshot)),
+            cache,
+            main_stamp,
         },
     );
     Ok(result)
+}
+pub(crate) fn check_retention(db: &Connection, input: &CheckRequest) -> Result<Value, String> {
+    validate_generation(db, &input.scope)?;
+    super::replica_exchange::validate_state(db, &input.scope)?;
+    let state = snapshots()?;
+    let owned = state.files.get(&input.id).ok_or(FAILURE)?;
+    if !owns(&owned.scope, &input.scope) || !matches!(owned.purpose, SnapshotPurpose::Retention) {
+        return Err("REPLICA_SNAPSHOT_INVALID: 缓存见证来源不符".into());
+    }
+    let snapshot = owned.snapshot.lock().map_err(|_| FAILURE)?;
+    let cache = owned.cache.as_ref().ok_or(FAILURE)?;
+    Ok(
+        json!({"valid":snapshot.sha256.len()==64 && snapshot.stamp==input.stamp && owned.main_stamp==input.main_stamp && replica_commit::token(cache)?==input.stamp && replica_commit::token(db)?==input.main_stamp}),
+    )
 }
 pub(crate) fn seal(mut result: Value) -> Result<Value, String> {
     if result["status"] == "ready" {
@@ -362,13 +412,53 @@ pub async fn replica_snapshot_open(
             .app_cache_dir()
             .map_err(|_| FAILURE)?
             .join("replica-planning");
+        // 缓存写入沿缓存→主库取锁，检查沿同一顺序，冻结后不保留读事务。
+        let _cache_lock = if matches!(payload.purpose, SnapshotPurpose::Retention) {
+            Some(
+                crate::collaboration::CACHE_WRITE_LOCK
+                    .lock()
+                    .map_err(|_| FAILURE)?,
+            )
+        } else {
+            None
+        };
+        let cache = if matches!(payload.purpose, SnapshotPurpose::Retention) {
+            Some(crate::collaboration::session_store(&app)?)
+        } else {
+            None
+        };
         let db = super::schema::open_active_replica_database(&app)?;
         if db.database_name() != payload.scope.database {
             return Err("DATABASE_REPLACED: 规划资料库已切换".into());
         }
-        let result = open(&db, &payload, &directory)?;
+        let result = if cache.is_some() {
+            open_material(&db, &payload, &directory, cache)?
+        } else {
+            open(&db, &payload, &directory)?
+        };
         drop(db);
+        drop(_cache_lock);
         seal(result)
+    })
+    .await
+    .map_err(|_| FAILURE.to_string())?
+}
+#[tauri::command]
+pub async fn replica_snapshot_check(
+    app: AppHandle,
+    window: WebviewWindow,
+    payload: CheckRequest,
+) -> Result<Value, String> {
+    crate::plugin_transport::window_allowed(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _cache_lock = crate::collaboration::CACHE_WRITE_LOCK
+            .lock()
+            .map_err(|_| FAILURE)?;
+        let db = super::schema::open_active_replica_database(&app)?;
+        if db.database_name() != payload.scope.database {
+            return Err("DATABASE_REPLACED: 规划资料库已切换".into());
+        }
+        check_retention(&db, &payload)
     })
     .await
     .map_err(|_| FAILURE.to_string())?
@@ -402,6 +492,7 @@ pub async fn replica_snapshot_release(
 #[cfg(test)]
 mod tests {
     use super::*;
+    static REGISTRY_TEST: Mutex<()> = Mutex::new(());
 
     fn fingerprints(db: &Connection) -> Vec<(String, u64, String)> {
         use rusqlite::types::ValueRef;
@@ -618,11 +709,8 @@ mod tests {
         drop(source);
         fs::remove_dir_all(directory).unwrap();
     }
-    #[test]
-    fn scope_generation_and_pending_queue_are_preserved_until_owned_release() {
+    fn scope_fixture() -> (Connection, CaptureScope) {
         use super::super::capture::{self, CaptureConfiguration};
-        let directory =
-            std::env::temp_dir().join(format!("tau-snapshot-scope-{}", uuid::Uuid::new_v4()));
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!(
             "../../../../../packages/db-schema/schema/main.sql"
@@ -643,6 +731,15 @@ mod tests {
             database: "library".into(),
             configuration,
         };
+        (db, scope)
+    }
+    #[test]
+    fn scope_generation_and_pending_queue_are_preserved_until_owned_release() {
+        let _registry = REGISTRY_TEST.lock().unwrap();
+        use super::super::capture;
+        let directory =
+            std::env::temp_dir().join(format!("tau-snapshot-scope-{}", uuid::Uuid::new_v4()));
+        let (db, scope) = scope_fixture();
         let before = replica_commit::token(&db).unwrap();
         let first = open(
             &db,
@@ -758,6 +855,109 @@ mod tests {
         };
         release(&ReleaseRequest { scope, id: None }).unwrap();
         assert!(paths.iter().all(|path| !path.exists()));
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn retention_cache_witness_tracks_external_writes_without_holding_a_read_transaction() {
+        let _registry = REGISTRY_TEST.lock().unwrap();
+        let (db, scope) = scope_fixture();
+        let directory =
+            std::env::temp_dir().join(format!("tau-retention-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("cache.db");
+        let cache = Connection::open(&path).unwrap();
+        cache.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE original(id INTEGER PRIMARY KEY,bytes BLOB);INSERT INTO original VALUES(1,x'00FF80')").unwrap();
+        let input = OpenRequest {
+            scope: scope.clone(),
+            purpose: SnapshotPurpose::Retention,
+        };
+        let result =
+            seal(open_material(&db, &input, &directory.join("snapshots"), Some(cache)).unwrap())
+                .unwrap();
+        let request = CheckRequest {
+            scope: scope.clone(),
+            id: result["id"].as_str().unwrap().into(),
+            stamp: result["stamp"].as_str().unwrap().into(),
+            main_stamp: result["mainStamp"].as_str().unwrap().into(),
+        };
+        assert_eq!(check_retention(&db, &request).unwrap()["valid"], true);
+        let external = Connection::open(&path).unwrap();
+        external
+            .execute("INSERT INTO original VALUES(2,x'80FF00')", [])
+            .unwrap();
+        assert_eq!(check_retention(&db, &request).unwrap()["valid"], false);
+        let owned_path = snapshots().unwrap().files[&request.id]
+            .snapshot
+            .lock()
+            .unwrap()
+            .path
+            .clone();
+        let frozen =
+            Connection::open_with_flags(&owned_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            frozen
+                .query_row("SELECT hex(bytes) FROM original", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "00FF80"
+        );
+        assert_eq!(
+            frozen
+                .query_row("SELECT count(*) FROM original", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(frozen);
+        release(&ReleaseRequest {
+            scope: scope.clone(),
+            id: Some(request.id.clone()),
+        })
+        .unwrap();
+        assert!(check_retention(&db, &request).is_err());
+        assert!(!owned_path.exists());
+        let cache = Connection::open(&path).unwrap();
+        let result =
+            seal(open_material(&db, &input, &directory.join("snapshots"), Some(cache)).unwrap())
+                .unwrap();
+        let request = CheckRequest {
+            scope: scope.clone(),
+            id: result["id"].as_str().unwrap().into(),
+            stamp: result["stamp"].as_str().unwrap().into(),
+            main_stamp: result["mainStamp"].as_str().unwrap().into(),
+        };
+        assert_eq!(check_retention(&db, &request).unwrap()["valid"], true);
+        db.execute(
+            "INSERT INTO schema_meta VALUES('retention-local','later',1)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(check_retention(&db, &request).unwrap()["valid"], false);
+        let wrong = CheckRequest {
+            stamp: request.stamp.clone(),
+            id: request.id.clone(),
+            main_stamp: request.main_stamp.clone(),
+            scope: CaptureScope {
+                database: "other".into(),
+                configuration: scope.configuration.clone(),
+            },
+        };
+        assert!(check_retention(&db, &wrong).is_err());
+        release(&ReleaseRequest {
+            scope,
+            id: Some(request.id),
+        })
+        .unwrap();
+        drop(external);
+        assert_eq!(
+            db.query_row(
+                "SELECT value FROM schema_meta WHERE key='retention-local'",
+                [],
+                |row| { row.get::<_, String>(0) }
+            )
+            .unwrap(),
+            "later"
+        );
         fs::remove_dir_all(directory).unwrap();
     }
     #[test]

@@ -70,6 +70,7 @@ import type Database from "better-sqlite3";
 
 type SharedContentSessions = Pick<
   ContentSessionRuntime,
+  | "retentionRoots"
   | "activeSession"
   | "activeSessions"
   | "acknowledgeFreeze"

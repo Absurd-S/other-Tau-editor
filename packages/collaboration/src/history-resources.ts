@@ -53,7 +53,7 @@ const isExternal = (reference: string, banner: unknown) =>
       ) &&
       isSafeResource(reference, "bannerBg")));
 
-function inspectHistoryResources<T>(doc: Y.Doc, digest: (bytes: Uint8Array) => T) {
+export function inspectNodeDocumentResources<T>(doc: Y.Doc, digest: (bytes: Uint8Array) => T) {
   const resources = new Set<string>(),
     unresolved = new Set<string>(),
     banner = doc.getMap("meta").get("bannerBg");
@@ -83,7 +83,7 @@ export function historyResourceValue<T>(
     };
   const doc = replay();
   try {
-    const resources = inspectHistoryResources(doc, digest);
+    const resources = inspectNodeDocumentResources(doc, digest);
     return {
       payloadHash: historyResourcePayloadHash(version, digest),
       stateHash: digest(Y.encodeStateAsUpdate(doc)),

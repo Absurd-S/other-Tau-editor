@@ -40,6 +40,14 @@ import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import type { ReplicaRollupWitness } from "./rollup-installation";
 import type { ReplicaRollupPart } from "./rollup-transfer";
+import type { ReplicaRootContributor } from "./retention-roots";
+import { bytesHash } from "./objects";
+
+export interface PlannedReplicaRetention {
+  readonly local: ReplicaRootContributor;
+  valid(): Promise<boolean>;
+  close(): Promise<void>;
+}
 
 export interface PlannedReplicaEffects {
   publish(): void;
@@ -60,6 +68,7 @@ export interface PlannedReplicaAccess {
   prepare?(advance: (input: CapturedSourceCommit) => boolean): Promise<void>;
   committed?(input: PlannedReplicaCommit): Promise<void>;
   effects?(database: Database.Database): PlannedReplicaEffects;
+  retention?(token: string): Promise<PlannedReplicaRetention>;
   readonly allocators?: readonly string[];
 }
 interface NativePlanningCache {
@@ -476,6 +485,24 @@ export class PlannedReplicaEndpoint {
   }
   reconcile(): Promise<void> {
     return this.mutate(store => store.reconcile());
+  }
+  retentionRoots(target: string) {
+    return this.mutate(async store => {
+      const proof = await this.access.retention?.(this.#cache!.token);
+      try {
+        const result = store.retentionRoots(
+          target,
+          proof?.local ?? { read: () => ({ complete: false, roots: [] }) }
+        );
+        if (!proof || (await proof.valid())) return result;
+        const { digest: _, ...changed } = result;
+        changed.complete = false;
+        changed.blockers = [...new Set([...changed.blockers, "source-changed" as const])].sort();
+        return { ...changed, digest: bytesHash(Buffer.from(canonicalJson(changed))) };
+      } finally {
+        await proof?.close();
+      }
+    });
   }
   async backlog(): Promise<ReplicaBacklog> {
     return readReplicaBacklog((await this.query(replicaBacklogSql))[0]);

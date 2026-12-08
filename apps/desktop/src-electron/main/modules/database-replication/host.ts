@@ -45,6 +45,7 @@ import { ReplicaResourceFiles } from "./resource-files";
 import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
 import { ReplicaRollupMaintenance } from "@tau/database-replication/rollup-maintenance";
 import { openDesktopReplicaRollupSnapshot } from "./rollup-snapshot";
+import type { ReplicaRootContributor } from "@tau/database-replication/retention-roots";
 
 export interface DesktopReplicaRegistration {
   readonly configuration: ReplicaConfiguration;
@@ -63,6 +64,8 @@ export interface DesktopReplicaRegistration {
   readonly validationTables?: readonly string[];
   readonly validateConnection?: (database: Database.Database) => void;
   readonly resourceDirectory?: string;
+  readonly retentionContent?: ReplicaRootContributor;
+  readonly prepareRetention?: () => Promise<void>;
   readonly ready?: () => Promise<void>;
   readonly enabled?: () => Promise<boolean>;
   readonly rejoin?: (store: ReplicaStore, check: () => void) => Promise<void>;
@@ -163,6 +166,22 @@ export class DesktopReplicaHost {
     });
   }
 
+  async retentionRoots(name: string, target: string) {
+    const session = this.sessions.get(key(name)),
+      registration = this.registrations.get(key(name));
+    if (!session || !registration || session.closing) throw new Error("REPLICA_CLOSED");
+    const generation = session.generation;
+    await registration.prepareRetention?.();
+    if (
+      this.sessions.get(key(name)) !== session ||
+      this.registrations.get(key(name)) !== registration ||
+      session.closing ||
+      session.generation !== generation
+    )
+      throw new Error("REPLICA_CLOSED");
+    return session.store.retentionRoots(target);
+  }
+
   diagnosticSummary(name: string, database: Database.Database) {
     const session = this.sessions.get(key(name));
     if (session && session.store.driver.db !== replicaDatabasePhysicalConnection(database))
@@ -206,6 +225,7 @@ export class DesktopReplicaHost {
     };
     this.openings.set(key(name), opening);
     let store: ReplicaStore | undefined;
+    let retentionResources: ReplicaResourceFiles | undefined;
     let initializing = false;
     let initialized = false;
     try {
@@ -216,7 +236,10 @@ export class DesktopReplicaHost {
         diagnostics,
         ...registration.storeOptions,
         ...(mainReplicaStorageTypes(policies).length
-          ? (await import("./main-storage")).desktopMainReplicaStoreOptions(policies)
+          ? (await import("./main-storage")).desktopMainReplicaStoreOptions(policies, {
+              resources: () => retentionResources?.retentionPins() ?? { complete: false, ids: [] },
+              content: registration.retentionContent,
+            })
           : {}),
       };
       check();
@@ -289,6 +312,7 @@ export class DesktopReplicaHost {
               })
             )
           : undefined;
+      retentionResources = resources;
       const sessionFiles = new Map<string, string>();
       const receivedSessions = new Map<string, string>();
       const captureSessions = profile.tables.some(table => table.name === "chat_session_records");

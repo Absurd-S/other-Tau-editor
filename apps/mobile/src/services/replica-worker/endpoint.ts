@@ -27,6 +27,7 @@ import type {
 const snapshotCommands = new Set([
   "replica_snapshot_open",
   "replica_snapshot_read",
+  "replica_snapshot_check",
   "replica_snapshot_release",
 ]);
 const nativeCommands = new Set([
@@ -174,6 +175,30 @@ async function createWorkerClient(
     const operation = (async () => {
       try {
         active();
+        if (data.type === "retentionLive" || data.type === "retentionPins") {
+          if (mode !== "open")
+            throw new Error("REPLICA_REQUEST_INVALID: 候选线程不能请求资源保留见证");
+          const value =
+            data.type === "retentionLive"
+              ? (await import("../replica-live-roots")).readMobileLiveReplicaRoots()
+              : await trackLibraryRequest(
+                  transport("library_resource", {
+                    payload: {
+                      scope: {
+                        expectedDatabaseName: frozen.database,
+                        expectedGeneration: frozen.configuration.generation,
+                        expectedSourceId: frozen.configuration.sourceId,
+                      },
+                      action: "retentionPins",
+                      reference: "",
+                    },
+                  }),
+                  "library_resource"
+                );
+          active();
+          reply({ type: "nativeReply", id: data.id, ok: true, value });
+          return;
+        }
         if (data.type === "rollups") {
           if (
             frozenOptions.bootstrap !== "join" ||
@@ -330,7 +355,8 @@ async function createWorkerClient(
           if (data.command === "replica_snapshot_open") {
             const purpose = Reflect.get(incoming, "purpose");
             if (
-              !["bootstrap", "capture", "receive", "upgrade"].includes(purpose) ||
+              !["bootstrap", "capture", "receive", "upgrade", "retention"].includes(purpose) ||
+              (purpose === "retention" && mode !== "open") ||
               (purpose === "upgrade" && mode !== "upgrade") ||
               (purpose === "bootstrap" && !frozenOptions.bootstrap) ||
               (mode === "bootstrap" && purpose !== "bootstrap") ||
@@ -351,7 +377,14 @@ async function createWorkerClient(
                     offset: Reflect.get(incoming, "offset"),
                     length: Reflect.get(incoming, "length"),
                   }
-                : { scope: snapshotScope, id };
+                : data.command === "replica_snapshot_check"
+                  ? {
+                      scope: snapshotScope,
+                      id,
+                      stamp: Reflect.get(incoming, "stamp"),
+                      mainStamp: Reflect.get(incoming, "mainStamp"),
+                    }
+                  : { scope: snapshotScope, id };
           }
         }
         const payload =
@@ -555,12 +588,16 @@ export async function createMobileReplicaWorker(
     const endpoint: ReplicaEndpoint & {
       rows(sql: string): Promise<Record<string, unknown>[]>;
       refreshProjections(): Promise<void>;
+      retentionRoots(
+        target: string
+      ): Promise<import("@tau/database-replication/retention-roots").ReplicaRetentionRoots>;
     } = {
       ...opened,
       setDiagnosticRound: round => request("diagnosticRound", round),
       receive: bytes => request("receive", bytes),
       retryIncompatibleInputs: () => request("retryIncompatibleInputs", undefined),
       reconcile: () => request("reconcile", undefined),
+      retentionRoots: target => request("retentionRoots", target),
       frames: () => request("frames", undefined),
       framesPage: after => request("framesPage", after),
       schemaHistory: () => request("schemaHistory", undefined),

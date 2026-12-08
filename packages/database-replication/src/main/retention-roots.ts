@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { MainReplicaStorage } from "@tau/db-schema/main-replication";
-import { collectNodeDocumentResources } from "@tau/collaboration";
+import { inspectNodeDocumentResources } from "@tau/collaboration";
 import {
   canonicalJson,
   readResourceMaterial,
@@ -82,8 +82,9 @@ export function mainReplicaRootContributor(
           const doc = new Y.Doc({ gc: false });
           try {
             Y.applyUpdate(doc, state);
-            for (const reference of collectNodeDocumentResources(doc))
-              if (reference.startsWith("tau-resource:")) keep(reference);
+            const resources = inspectNodeDocumentResources(doc, bytesHash);
+            if (resources.unresolved.length) complete = false;
+            for (const id of resources.resources) keep(`tau-resource:${id}`);
           } finally {
             doc.destroy();
           }
