@@ -1,4 +1,5 @@
 import {
+  classifyReplicaSchemaChange,
   decodeReplicaCheckpoint,
   decodeReplicaEvent,
   encodeReplicaCheckpoint,
@@ -9,6 +10,7 @@ import {
   type ReplicaCodecs,
   type ReplicaDecodeLimits,
   type ReplicaEvent,
+  type Mutation,
   type ReplicationProfile,
 } from "@tau/db-schema/replication";
 import { decodeUtf8 } from "./bytes";
@@ -17,6 +19,7 @@ import { prepareReplicaProfileUpgrade } from "./profile-upgrade";
 
 /** 显式顺序的历史规则只生成派生视图，原检查点及事件仍作为发件原件保留。 */
 export class ReplicaProfileHistory {
+  private readonly future = new Map<string, ReplicationProfile>();
   private readonly profiles: readonly ReplicationProfile[];
   private readonly upgrades: readonly ReturnType<typeof prepareReplicaProfileUpgrade>[];
   constructor(
@@ -48,10 +51,20 @@ export class ReplicaProfileHistory {
   accepts(hash: string): boolean {
     return this.profiles.some(profile => profile.hash === hash);
   }
+  registerFuture(profile: ReplicationProfile): void {
+    if (this.accepts(profile.hash)) return;
+    if (classifyReplicaSchemaChange(this.current, profile).kind !== "additive")
+      throw new UnsupportedReplicaProtocol(
+        "REPLICA_PROTOCOL_EPOCH_REQUIRED: 新规则改变既有存储契约"
+      );
+    this.future.set(profile.hash, profile);
+  }
   frameProfile(bytes: Uint8Array): ReplicationProfile {
-    if (!this.upgrades.length) return this.current;
+    if (!this.upgrades.length && !this.future.size) return this.current;
     const value = readObject(JSON.parse(decodeUtf8(bytes)));
     const event = value.kind === "publication" ? readObject(value.event) : value;
+    const future = this.future.get(String(event.profile));
+    if (future) return future;
     const profile = this.profiles[this.index(event.profile)];
     if (!profile) throw new UnsupportedReplicaProtocol("复制schema缺失");
     return profile;
@@ -75,6 +88,25 @@ export class ReplicaProfileHistory {
     return rows;
   }
   convert(event: ReplicaEvent, limits: ReplicaDecodeLimits): ReplicaEvent {
+    if (this.future.has(event.profile)) {
+      return {
+        ...event,
+        profile: this.current.hash,
+        mutations: event.mutations.flatMap<Mutation>(mutation => {
+          const table = this.current.tables.find(table => table.name === mutation.row.table);
+          if (!table) return [];
+          if (mutation.kind === "delete") return [mutation];
+          const fields = Object.fromEntries(
+            Object.entries(mutation.fields).filter(([id]) =>
+              table.fields.some(field => field.id === id)
+            )
+          );
+          return mutation.kind === "update" && !Object.keys(fields).length
+            ? []
+            : [{ ...mutation, fields }];
+        }),
+      };
+    }
     for (const upgrade of this.upgrades.slice(this.index(event.profile))) {
       const bytes = encodeReplicaEvent(event);
       event = upgrade.event(bytes, {

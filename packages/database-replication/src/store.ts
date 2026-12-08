@@ -60,6 +60,12 @@ import { withReplicaInstallScope } from "./install-scope";
 import { ReplicaRows, ROW_STORAGE_FORMAT, LEGACY_ROW_STORAGE_FORMAT } from "./rows";
 import { compactReplicaMetadataPayloads } from "./metadata-maintenance";
 import { ReplicaProfileHistory } from "./profile-history";
+import {
+  ReplicaUnknownState,
+  isAdditiveReplicaMaterialization,
+  type ReplicaSchemaAnnouncement,
+} from "./unknown-state";
+import { encodeReplicaProfileMaterial } from "./schema-history";
 import { ReplicaProjections, type ReplicaProjectorFactory } from "./projections";
 import { CodecRowAdmissions, codecAdmissionChanges } from "./codec-admissions";
 import { ReplicaCascades } from "./cascade-install";
@@ -152,6 +158,7 @@ export interface PreparedReplicaPlan {
   readonly prepared: true;
 }
 export interface ReplicaStoreOptions {
+  readonly protocolEpoch?: number;
   readonly diagnostics?: ReplicaDiagnostics;
   readonly diagnosticRole?: "candidate";
   readonly schemaHistory?: (
@@ -211,6 +218,8 @@ const defaultLimits: ReplicaDecodeLimits = {
 };
 
 export class ReplicaStore {
+  readonly protocolEpoch: number | undefined;
+  readonly #unknownState: ReplicaUnknownState | undefined;
   readonly diagnostics: ReplicaDiagnostics;
   readonly #diagnosticRole: "source" | "candidate";
   diagnosticSummary() {
@@ -282,6 +291,11 @@ export class ReplicaStore {
       this.previousProfiles,
       historicalCodecs
     );
+    this.protocolEpoch = options.protocolEpoch;
+    this.#unknownState =
+      options.protocolEpoch === undefined
+        ? undefined
+        : new ReplicaUnknownState(driver.db, profile, this.#history, options.protocolEpoch);
     this.#materializedProfile = this.stateOrNull()?.profile_hash ?? profile.hash;
     this.#localScope = options.localScope ?? {};
     this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs, {
@@ -1169,6 +1183,7 @@ export class ReplicaStore {
     const payload = Buffer.from(bytes),
       encoding = await digest(payload);
     let event: ReplicaEvent | undefined,
+      originalEvent: ReplicaEvent | undefined,
       group: ReplicaPublicationGroup | undefined,
       eventPayload = payload,
       status: "known" | "incompatible" | "invalid" = "known",
@@ -1179,6 +1194,7 @@ export class ReplicaStore {
       group = publication?.group;
       const original =
         publication?.event ?? decodeReplicaEvent(payload, originalProfile, this.limits);
+      originalEvent = original;
       if (group) eventPayload = Buffer.from(encodeReplicaEvent(original));
       event = this.#history.convert(original, this.limits);
       if (event.source !== this.configuration.source || event.epoch !== this.configuration.epoch)
@@ -1254,6 +1270,7 @@ export class ReplicaStore {
           this.driver.db
             .prepare("UPDATE replica_inbox SET status='received' WHERE encoding_id=?")
             .run(encoding);
+        if (changed && !previous && originalEvent) this.#unknownState?.retain(originalEvent);
         const ownSequence =
           event.actor === state.actor_id ? BigInt(event.sequence) : state.next_sequence;
         const nextSequence = ownSequence > state.next_sequence ? ownSequence : state.next_sequence;
@@ -1272,6 +1289,16 @@ export class ReplicaStore {
       .immediate();
     if (verifiedStamp) this.#verifiedFactsStamp = verifiedStamp;
     return status;
+  }
+  schemaMaterial(): Promise<Uint8Array> {
+    return encodeReplicaProfileMaterial(this.profile);
+  }
+  acceptSchema(input: ReplicaSchemaAnnouncement): void {
+    if (!this.#unknownState)
+      throw new UnsupportedReplicaProtocol("REPLICA_PROTOCOL_EPOCH_UNSUPPORTED");
+    const owned = this.#verifiedFactsStamp === this.driver.stamp();
+    this.#unknownState.accept(input);
+    if (owned) this.#verifiedFactsStamp = this.driver.stamp();
   }
   async retryIncompatibleInputs(): Promise<number> {
     if (this.driver.db.inTransaction) throw new Error("旧收件接纳不能嵌套业务事务");
@@ -1680,10 +1707,24 @@ export class ReplicaStore {
       if (this.driver.stamp() !== prepared.stamp || state.revision !== prepared.revision)
         return "stale" as const;
       const upgrading = state.profile_hash !== this.profile.hash;
+      const upgradeChanges = upgrading ? this.driver.inspect(prepared.changeset) : [];
+      const previousProfile = this.previousProfiles.find(
+        profile => profile.hash === state.profile_hash
+      );
       if (
         upgrading &&
         (!this.#history.accepts(state.profile_hash) ||
-          this.driver.inspect(prepared.changeset).length)
+          (upgradeChanges.length &&
+            !(
+              this.#unknownState &&
+              previousProfile &&
+              isAdditiveReplicaMaterialization(
+                previousProfile,
+                this.profile,
+                upgradeChanges,
+                this.#unknownState.materializable
+              )
+            )))
       )
         throw new Error(
           "REPLICA_PROFILE_UPGRADE_CONFLICT: 历史重放与升级后的用户事实不符，原资料与队列保留"
@@ -1727,6 +1768,7 @@ export class ReplicaStore {
             )
             .run(outcome.event);
         }
+        this.#unknownState?.materialized(prepared.plan.outcomes);
         if (upgrading) {
           this.driver.db
             .prepare("UPDATE replica_state SET profile_hash=? WHERE id='main'")

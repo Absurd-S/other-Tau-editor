@@ -37,6 +37,7 @@
     "./metadata-maintenance": "./src/metadata-maintenance.ts",
     "./stored-values": "./src/stored-values.ts",
     "./schema-history": "./src/schema-history.ts",
+    "./unknown-state": "./src/unknown-state.ts",
     "./slot-keys": "./src/slot-keys.ts",
     "./store": "./src/store.ts",
     "./transport": "./src/transport.ts",

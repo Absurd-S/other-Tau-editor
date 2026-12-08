@@ -24,6 +24,8 @@ pub(crate) const METADATA: &[&str] = &[
     "replica_publication_pending",
     "replica_publication_links",
     "replica_publication_disputes",
+    "replica_schema_versions",
+    "replica_unknown_state",
 ];
 
 #[derive(Debug, Clone, Deserialize)]

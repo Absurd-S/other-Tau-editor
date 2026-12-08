@@ -513,6 +513,8 @@ export async function createMobileReplicaWorker(
       frames: () => request("frames", undefined),
       framesPage: after => request("framesPage", after),
       schemaHistory: () => request("schemaHistory", undefined),
+      schemaMaterial: () => request("schemaMaterial", undefined),
+      acceptSchema: input => request("acceptSchema", input),
       knownEncodings: encodings => request("knownEncodings", encodings),
       backlog: () => request("backlog", undefined),
       flushPublications: () => request("flushPublications", undefined),

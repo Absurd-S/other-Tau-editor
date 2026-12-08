@@ -121,6 +121,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       storeOptions: {
         diagnostics,
         eventWindow: options.eventWindow,
+        protocolEpoch: options.protocolEpoch,
         schemaHistory,
         ...(resolveHistory
           ? {
@@ -241,7 +242,13 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       planningRuntime
     );
     endpoint.endpoint.onCommitted(change => post({ type: "committed", change }));
-    return { configuration: endpoint.endpoint.configuration, profile: endpoint.endpoint.profile };
+    return {
+      configuration: endpoint.endpoint.configuration,
+      profile: endpoint.endpoint.profile,
+      ...(endpoint.endpoint.protocolEpoch === undefined
+        ? {}
+        : { protocolEpoch: endpoint.endpoint.protocolEpoch }),
+    };
   }
   if (!endpoint) throw new Error("REPLICA_CLOSED: 工作线程尚未打开资料库");
   const value = endpoint.endpoint;
@@ -259,6 +266,10 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.frames();
     case "schemaHistory":
       return value.schemaHistory();
+    case "schemaMaterial":
+      return value.schemaMaterial();
+    case "acceptSchema":
+      return value.acceptSchema(request.input);
     case "framesPage":
       return value.framesPage(request.input);
     case "knownEncodings":

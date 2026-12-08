@@ -19,6 +19,7 @@ import type { ReplicaFramePage } from "./frame-pages";
 import type { PublicationFlushResult } from "./publication-queue";
 import type { ReplicaBacklog } from "./backlog";
 import { decodeReplicaSchemaHistory } from "./schema-history";
+import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 
 export interface ReplicaObjectChanges {
   readonly names: readonly string[];
@@ -36,6 +37,9 @@ export interface ReplicaObjectProvider {
   watch?(prefix: string, changed: () => void): () => void;
 }
 export interface ReplicaEndpoint {
+  readonly protocolEpoch?: number;
+  schemaMaterial?(): Promise<Uint8Array>;
+  acceptSchema?(input: ReplicaSchemaAnnouncement): void | Promise<void>;
   readonly configuration: ReplicaConfiguration;
   readonly profile: ReplicationProfile;
   schemaHistory?(): Promise<Uint8Array | undefined>;
@@ -82,6 +86,8 @@ export class AutomaticReplicaSync {
   readonly libraryRoot: string;
   readonly dataRoot: string;
   readonly dataScope: ReplicaDataScope;
+  readonly eventsRoot: string;
+  readonly #schemas = new Set<string>();
   #round = 0;
   #activePhase: ReplicaDiagnosticPhase = "lifecycle";
   #wake = { poll: 0, push: 0, local: 0 };
@@ -129,6 +135,18 @@ export class AutomaticReplicaSync {
     )
       throw new Error("REPLICA_DATA_SCOPE_INVALID: 原数据命名空间不能超出当前结构代次");
     this.dataRoot = `${this.libraryRoot}data/${this.dataScope.schemaRevision}/${this.dataScope.profile}/`;
+    if (
+      endpoint.protocolEpoch !== undefined &&
+      (!Number.isSafeInteger(endpoint.protocolEpoch) ||
+        endpoint.protocolEpoch < 1 ||
+        !endpoint.schemaMaterial ||
+        !endpoint.acceptSchema)
+    )
+      throw new Error("REPLICA_PROTOCOL_EPOCH_INVALID: 缺少共享规则接纳端口");
+    this.eventsRoot =
+      endpoint.protocolEpoch === undefined
+        ? `${this.dataRoot}events/`
+        : `${this.libraryRoot}data/epoch-${endpoint.protocolEpoch}/events/`;
   }
   get status(): ReplicationStatus {
     return this.#status;
@@ -292,7 +310,7 @@ export class AutomaticReplicaSync {
       });
     this.#activePhase = "transport";
     const descriptors = await this.names(`${this.libraryRoot}schema/`);
-    for (const name of descriptors) {
+    for (const name of this.endpoint.protocolEpoch === undefined ? descriptors : []) {
       if (!name.startsWith(`${this.libraryRoot}schema/`))
         throw new Error("同步schema描述越出资料库范围");
       const suffix = /^([1-9][0-9]*)\/([0-9a-f]{64})\.json$/.exec(
@@ -313,6 +331,7 @@ export class AutomaticReplicaSync {
           "REPLICA_DATA_SCOPE_MIGRATION_REQUIRED: 已有原数据命名空间，必须沿原登记续接"
         );
     }
+    if (this.endpoint.protocolEpoch !== undefined) await this.acceptCompatibleSchemas(descriptors);
     if (!this.#schemaHistoryUploaded) {
       const bytes = await this.endpoint.schemaHistory?.();
       if (bytes) {
@@ -353,6 +372,9 @@ export class AutomaticReplicaSync {
     const descriptor = Buffer.from(
       canonicalJson({
         protocol: 1,
+        ...(this.endpoint.protocolEpoch === undefined
+          ? {}
+          : { protocolEpoch: this.endpoint.protocolEpoch }),
         schemaRevision: this.schemaRevision,
         profile: this.endpoint.profile.hash,
         ...(this.dataScope.schemaRevision !== this.schemaRevision ||
@@ -361,13 +383,23 @@ export class AutomaticReplicaSync {
           : {}),
       })
     );
-    const name = `${this.libraryRoot}schema/${this.schemaRevision}/${this.endpoint.profile.hash}.json`;
+    const schemaTrack =
+      this.endpoint.protocolEpoch === undefined ? "" : `epoch-${this.endpoint.protocolEpoch}/`;
+    const name = `${this.libraryRoot}schema/${schemaTrack}${this.schemaRevision}/${this.endpoint.profile.hash}.json`;
+    if (this.endpoint.protocolEpoch !== undefined && !descriptors.includes(name)) {
+      const schemaMaterial = this.endpoint.schemaMaterial;
+      if (!schemaMaterial) throw new Error("REPLICA_PROTOCOL_EPOCH_INVALID");
+      const profileName = `${this.libraryRoot}profiles/${this.endpoint.profile.hash}.bin`;
+      if (!(await replicaObjectExists(this.provider, profileName)))
+        await this.provider.putImmutable(profileName, await schemaMaterial.call(this.endpoint));
+    }
     if (!descriptors.includes(name)) await this.provider.putImmutable(name, descriptor);
     const saved = await this.provider.get(name);
     if (!saved || saved.length > 64 * 1024) throw new Error("同步schema描述缺失或超过读取预算");
     const material = readObject(JSON.parse(decodeUtf8(saved)));
     if (
       material.protocol !== 1 ||
+      material.protocolEpoch !== this.endpoint.protocolEpoch ||
       material.schemaRevision !== this.schemaRevision ||
       material.profile !== this.endpoint.profile.hash ||
       canonicalJson(readDataScope(material.dataScope ?? material)) !== canonicalJson(this.dataScope)
@@ -384,7 +416,7 @@ export class AutomaticReplicaSync {
       });
       this.#checkpointUploaded = true;
     }
-    const eventsRoot = `${this.dataRoot}events/`;
+    const eventsRoot = this.eventsRoot;
     let page: ReplicaFramePage;
     do {
       page = this.endpoint.framesPage
@@ -404,7 +436,16 @@ export class AutomaticReplicaSync {
         const results = await Promise.allSettled(
           frames.slice(offset, offset + 4).map(async ({ name, frame }) => {
             if (!this.#published.has(name)) {
-              if (!(await replicaObjectExists(this.provider, name))) {
+              if (
+                !(await replicaObjectExists(this.provider, name)) &&
+                !(
+                  this.endpoint.protocolEpoch !== undefined &&
+                  (await replicaObjectExists(
+                    this.provider,
+                    `${this.dataRoot}events/${bytesHash(frame)}.bin`
+                  ))
+                )
+              ) {
                 await this.provider.putImmutable(name, frame);
                 this.diagnoseWake();
                 this.diagnostics.emit("transport", "upload", {
@@ -421,6 +462,10 @@ export class AutomaticReplicaSync {
       }
       this.#frameCursor = page.cursor;
     } while (page.hasMore && this.#running);
+    if (this.endpoint.protocolEpoch === 1) {
+      const legacy = `${this.dataRoot}events/`;
+      await this.receiveNames(legacy, await this.names(legacy));
+    }
     if (this.provider.changes) {
       let more = true;
       const cursors = new Set<string>(this.#providerCursor ? [this.#providerCursor] : []);
@@ -475,6 +520,54 @@ export class AutomaticReplicaSync {
       throw new Error(`部分数据等待准备，原修改已保留: ${preparation.failed[0]?.error}`);
     if (this.#resources?.failed.length)
       throw new Error(`部分附件等待重试: ${this.#resources.failed[0]?.error}`);
+  }
+  private async acceptCompatibleSchemas(descriptors: readonly string[]): Promise<void> {
+    const epoch = this.endpoint.protocolEpoch,
+      acceptSchema = this.endpoint.acceptSchema;
+    if (epoch === undefined || !acceptSchema) throw new Error("REPLICA_PROTOCOL_EPOCH_INVALID");
+    for (const name of descriptors) {
+      if (!name.startsWith(`${this.libraryRoot}schema/`))
+        throw new Error("同步schema描述越出资料库范围");
+      const suffix = name.slice(`${this.libraryRoot}schema/`.length);
+      const match = /^epoch-([1-9][0-9]*)\/([1-9][0-9]*)\/([a-f0-9]{64})\.json$/.exec(suffix);
+      if (!match) {
+        if (!/^[1-9][0-9]*\/[a-f0-9]{64}\.json$/.test(suffix))
+          throw new Error("同步schema描述无效");
+        continue;
+      }
+      const remoteEpoch = Number(match[1]),
+        revision = Number(match[2]),
+        hash = match[3];
+      if (!hash || !Number.isSafeInteger(remoteEpoch) || !Number.isSafeInteger(revision))
+        throw new Error("同步schema代次无效");
+      if (remoteEpoch > epoch)
+        throw new Error(
+          "REPLICA_PROTOCOL_EPOCH_REQUIRED: 其他设备的存储契约已升级，原队列保留，请升级软件"
+        );
+      if (remoteEpoch !== epoch || this.#schemas.has(name)) continue;
+      const bytes = await this.provider.get(name);
+      if (!bytes || bytes.byteLength > 64 * 1024)
+        throw new Error("同步schema描述缺失或超过读取预算");
+      const descriptor = readObject(JSON.parse(decodeUtf8(bytes)));
+      if (
+        descriptor.protocol !== 1 ||
+        descriptor.protocolEpoch !== epoch ||
+        descriptor.schemaRevision !== revision ||
+        descriptor.profile !== hash ||
+        canonicalJson(readDataScope(descriptor.dataScope ?? descriptor)) !==
+          canonicalJson(this.dataScope)
+      )
+        throw new Error("REPLICA_DATA_SCOPE_CONFLICT: 同步轨道或原基线不符，原队列保留");
+      const material = await this.provider.get(`${this.libraryRoot}profiles/${hash}.bin`);
+      if (!material) throw new Error("REPLICA_PROFILE_MATERIAL_MISSING: 原规则见证尚不可读取");
+      await acceptSchema.call(this.endpoint, {
+        protocolEpoch: epoch,
+        schemaRevision: revision,
+        profileHash: hash,
+        material,
+      });
+      this.#schemas.add(name);
+    }
   }
   private diagnoseWake(): void {
     const count = this.#wake.push + this.#wake.poll + this.#wake.local;

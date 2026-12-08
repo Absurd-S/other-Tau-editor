@@ -1967,6 +1967,27 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `bytes`    | `BLOB NOT NULL CHECK(length(bytes) BETWEEN 1 AND 524288)`                   |
 | `sha256`   | `TEXT NOT NULL CHECK(length(sha256)=64)`                                    |
 
+### `replica_schema_versions`
+
+| 字段              | SQLite 定义                                                |
+| ----------------- | ---------------------------------------------------------- |
+| `profile_hash`    | `TEXT PRIMARY KEY NOT NULL CHECK(length(profile_hash)=64)` |
+| `protocol_epoch`  | `INTEGER NOT NULL CHECK(protocol_epoch>0)`                 |
+| `schema_revision` | `INTEGER NOT NULL CHECK(schema_revision>0)`                |
+| `material`        | `BLOB NOT NULL`                                            |
+
+### `replica_unknown_state`
+
+| 字段           | SQLite 定义                                                                         |
+| -------------- | ----------------------------------------------------------------------------------- |
+| `table_name`   | `TEXT NOT NULL`                                                                     |
+| `global_key`   | `TEXT NOT NULL`                                                                     |
+| `birth`        | `TEXT NOT NULL`                                                                     |
+| `field_id`     | `TEXT NOT NULL`                                                                     |
+| `event_id`     | `TEXT NOT NULL REFERENCES replica_events(id) ON DELETE RESTRICT`                    |
+| `profile_hash` | `TEXT NOT NULL REFERENCES replica_schema_versions(profile_hash) ON DELETE RESTRICT` |
+| `payload`      | `BLOB NOT NULL`                                                                     |
+
 ### `content_document_intents`
 
 | 字段         | SQLite 定义                                                                   |

@@ -36,6 +36,7 @@ import { allocatorSequences, applyAllocatorSequences } from "./allocator-sequenc
 import type { CapturedSourceCommit } from "./captured-source";
 import { replicaRowsPageSql } from "./rows";
 import { ReplicaProfileHistory } from "./profile-history";
+import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 
 export interface PlannedReplicaEffects {
@@ -81,6 +82,9 @@ export class PlannedReplicaEndpoint {
   #deltaBytes = 0;
   #staleCommits = 0;
   #captures = 0;
+  get protocolEpoch(): number | undefined {
+    return this.storeOptions.protocolEpoch;
+  }
   constructor(
     private readonly access: PlannedReplicaAccess,
     readonly configuration: ReplicaConfiguration,
@@ -415,6 +419,13 @@ export class PlannedReplicaEndpoint {
   }
   schemaHistory(): Promise<Uint8Array | undefined> {
     return this.mutate(store => store.schemaHistory());
+  }
+  schemaMaterial(): Promise<Uint8Array> {
+    return this.mutate(store => store.schemaMaterial());
+  }
+  acceptSchema(input: ReplicaSchemaAnnouncement): Promise<void> {
+    const frozen = structuredClone(input);
+    return this.mutate(store => store.acceptSchema(frozen));
   }
   reconcile(): Promise<void> {
     return this.mutate(store => store.reconcile());

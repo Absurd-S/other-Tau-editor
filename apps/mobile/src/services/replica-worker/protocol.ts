@@ -12,12 +12,13 @@ import type { LogicalRow, ReplicaCheckpoint, ReplicationProfile } from "@tau/db-
 import type { MobileCaptureScope } from "../replica-capture";
 import type { createMobileReplicaEndpoint } from "../replica-endpoint";
 import type { ProfileAnchor } from "@tau/database-replication/main/profile-material";
+import type { ReplicaSchemaAnnouncement } from "@tau/database-replication/unknown-state";
 
 export type WorkerReplicaOptions = Pick<
   CapturedSourceOptions,
   "policies" | "maxBatches" | "maxBytes"
 > &
-  Pick<ReplicaStoreOptions, "eventWindow" | "previousProfiles"> & {
+  Pick<ReplicaStoreOptions, "eventWindow" | "previousProfiles" | "protocolEpoch"> & {
     readonly profile?: ReplicationProfile;
     readonly profileAnchor?: ProfileAnchor;
   } & (
@@ -46,13 +47,19 @@ export interface WorkerReplicaCalls {
   };
   open: {
     input: { scope: MobileCaptureScope; options: WorkerReplicaOptions };
-    output: { configuration: ReplicaConfiguration; profile: ReplicationProfile };
+    output: {
+      configuration: ReplicaConfiguration;
+      profile: ReplicationProfile;
+      protocolEpoch?: number;
+    };
   };
   receive: { input: Uint8Array; output: "known" | "incompatible" | "invalid" };
   retryIncompatibleInputs: { input: undefined; output: number };
   reconcile: { input: undefined; output: void };
   frames: { input: undefined; output: readonly Uint8Array[] };
   schemaHistory: { input: undefined; output: Uint8Array | undefined };
+  schemaMaterial: { input: undefined; output: Uint8Array };
+  acceptSchema: { input: ReplicaSchemaAnnouncement; output: void };
   framesPage: { input: string | undefined; output: ReplicaFramePage };
   knownEncodings: { input: readonly string[]; output: readonly string[] };
   backlog: { input: undefined; output: ReplicaBacklog };

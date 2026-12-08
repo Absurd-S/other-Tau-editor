@@ -113,3 +113,21 @@ CREATE TABLE IF NOT EXISTS replica_capture_parts (
   sha256 TEXT NOT NULL CHECK(length(sha256)=64),
   PRIMARY KEY(batch_id,part)
 );
+
+CREATE TABLE IF NOT EXISTS replica_schema_versions (
+  profile_hash TEXT PRIMARY KEY NOT NULL CHECK(length(profile_hash)=64),
+  protocol_epoch INTEGER NOT NULL CHECK(protocol_epoch>0),
+  schema_revision INTEGER NOT NULL CHECK(schema_revision>0),
+  material BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS replica_unknown_state (
+  table_name TEXT NOT NULL,
+  global_key TEXT NOT NULL,
+  birth TEXT NOT NULL,
+  field_id TEXT NOT NULL,
+  event_id TEXT NOT NULL REFERENCES replica_events(id) ON DELETE RESTRICT,
+  profile_hash TEXT NOT NULL REFERENCES replica_schema_versions(profile_hash) ON DELETE RESTRICT,
+  payload BLOB NOT NULL,
+  PRIMARY KEY(table_name,global_key,birth,field_id,event_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_replica_unknown_state_event ON replica_unknown_state(event_id);
