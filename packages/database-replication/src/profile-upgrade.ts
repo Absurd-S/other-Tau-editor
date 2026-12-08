@@ -3,6 +3,7 @@ import {
   encodeCodecSqlReferences,
   encodeJsonReferences,
   isEmptyReplicationReference,
+  isReplicaConstantDefault,
   replicaProfileUpgrade,
   sqlValue,
   withCodecValueReferences,
@@ -13,15 +14,6 @@ import {
 } from "@tau/db-schema/replication";
 import type { NativeScalar, ReplicaDriver } from "./driver";
 import { quoteIdentifier } from "./catalog";
-
-function constantDefault(input: string): boolean {
-  let expression = input.trim();
-  while (expression.startsWith("(") && expression.endsWith(")"))
-    expression = expression.slice(1, -1).trim();
-  return /^(?:NULL|TRUE|FALSE|[+-]?(?:0x[0-9a-f]+|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)|'(?:[^']|'')*'|x'(?:[0-9a-f]{2})*')$/i.test(
-    expression
-  );
-}
 
 /** 默认值在独立空SQLite中按真实亲和性求值，不触及原库或把非确定表达式猜成迁移规则。 */
 export function prepareReplicaProfileUpgrade(
@@ -54,7 +46,7 @@ export function prepareReplicaProfileUpgrade(
         .map(name => {
           const column = table.columns.find(column => column.name === name);
           if (!column) throw new Error("REPLICA_PROFILE_MIGRATION_REQUIRED: 新列缺失");
-          if (column.defaultValue !== null && !constantDefault(column.defaultValue))
+          if (column.defaultValue !== null && !isReplicaConstantDefault(column.defaultValue))
             throw new Error(
               `REPLICA_PROFILE_MIGRATION_REQUIRED: 非常量默认值需要显式迁移: ${table.name}.${name}`
             );

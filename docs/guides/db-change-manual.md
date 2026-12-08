@@ -6,7 +6,8 @@
 2. 只新增表或索引时，可保持当前主库版本；新对象必须使用 `IF NOT EXISTS`。
 3. 修改既有字段、主键、约束、索引定义或删除对象时，修改当前 SQL 并提升共享主库版本。
 4. 实际结构变化必须提供保留数据的升级，并同时验证新库与已有库；不得以版本号拒绝代替升级，不删除真实开发库。
-5. 开库协议与保留边界见 [桌面架构的数据基线门禁](/docs/architecture/desktop/data-baseline.md#数据基线门禁)。
+5. `pnpm db:schema:check` 同时将实际SQL与相邻同步声明编译为profile，对照 `packages/db-schema/schema/replication-baseline.json` 判定纯加法／破坏性变更。破坏性变更必须提升 `schema/replication-version.json` 的 `protocolEpoch`；可空或常量默认值新列、新表只有保持旧身份、字段、原子组、codec、引用与SQL约束不变才允许同代次。发布兼容基线推进时运行 `pnpm db:replication:baseline`，该命令仍先核验旧基线与协议代次，不能用更新快照绕过破坏性判定。
+6. 开库协议与保留边界见 [桌面架构的数据基线门禁](/docs/architecture/desktop/data-baseline.md#数据基线门禁)。
 
 ## 2. 修改唯一 SQL 来源
 

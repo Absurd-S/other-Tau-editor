@@ -4198,3 +4198,11 @@ Node测试进程峰值3872032KiB，仅代表该进程，不是手机或整棵进
 原始证据位于output/replica-business/physical-ios/current-stage3-3a9def66c/stage3-closeout-observation.json、current-cold-result.json及启动锚点；进程组采样汇总为physical-ios/stage3-current-phone-3a9-memory-summary.json，逐次观测另行保留。更新前只读快照stage3-before-capacity-20261208-081744，停止后的完整快照stage3-after-capacity-timeout-20261208-085407；后者7362个文件、2600967397字节，全部复制SQLite完整性通过。未卸载、清数据、删除队列或重新配对；仅停止专用测试应用，原Tau进程与原用户资料保留。
 
 当前构建的真机冷启动耗时／完整进程组峰值，以及Windows／Android真机未测平台矩阵，明确移交[阶段6最终上线验收](next-phases.md#同口径验收与退出条件)。待阶段5安全GC和阶段6元数据深度瘦身落地后，统一完成真实93MB隔离库与iPhone的体积、首次全库／冷启动耗时、内存、冷重开0 PUT及独立状态／历史／原字节核验；未验证平台如实保留缺口。阶段4、5不重跑多小时630MB全库或真机长测，采用紧凑混合版本、未知状态、迁移及COMMIT失败／回滚重试契约与独立只读SQL对账。下一项完整阅读v2-A设计并进入阶段4，mainReplicationReleaseReady保持false。
+
+## 阶段4编译期加法分类与协议代次门禁
+
+v2-A设计已完整阅读，阶段4唯一进行中。通用classifyReplicaSchemaChange根据真实编译profile核验已有列类型／可空性／默认值、身份／引用／持有、codec成员、原子组、唯一约束及SQL约束；新增列必须可空或具有确定的常量默认值，不能夹带新增CHECK／唯一／外键改变旧语义。非唯一辅助索引不改变逻辑契约。破坏性变更在同protocolEpoch明确拒绝，允许显式提高代次后交由升级路径处理；不按业务表或插件特判。
+
+db:schema:check已接入真实SQL与相邻声明编译、相对冻结profile快照的机械核验，初始protocolEpoch=1、schemaRevision=52；基线只含结构和声明，没有用户资料。默认值常量解析与现有升级器共用。15项新增分类契约及22项现有Node／WASM规则升级契约通过，引擎类型通过；初版重命名夹具误给不存在的旧表传声明导致一项拒绝，修正夹具后全过，没有弱化破坏性断言。
+
+这只关闭阶段4的编译期分类子项；同代次轨道、未知状态耐久保留与升级解包仍在后续实现，不宣称跨版本同步已完成。未运行全库／真机长测，总门禁false。
