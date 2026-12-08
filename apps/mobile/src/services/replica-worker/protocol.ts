@@ -14,11 +14,12 @@ import type { createMobileReplicaEndpoint } from "../replica-endpoint";
 import type { ProfileAnchor } from "@tau/database-replication/main/profile-material";
 import type { ReplicaSchemaAnnouncement } from "@tau/database-replication/unknown-state";
 import type { ReplicaPeerEndpoint } from "@tau/database-replication/peers";
+import type { ReplicaRollupEndpoint } from "@tau/database-replication/rollup-installation";
 
 type PeerCalls = {
-  [K in keyof ReplicaPeerEndpoint]: {
-    input: Parameters<ReplicaPeerEndpoint[K]>[0];
-    output: Awaited<ReturnType<ReplicaPeerEndpoint[K]>>;
+  [K in keyof (ReplicaPeerEndpoint & ReplicaRollupEndpoint)]: {
+    input: Parameters<(ReplicaPeerEndpoint & ReplicaRollupEndpoint)[K]>[0];
+    output: Awaited<ReturnType<(ReplicaPeerEndpoint & ReplicaRollupEndpoint)[K]>>;
   };
 };
 

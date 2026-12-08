@@ -3,6 +3,7 @@ import {
   readReplicaAppliedVector,
   replicaVectorCovers,
   type ReplicationProfile,
+  type ReplicaCheckpoint,
 } from "@tau/db-schema/replication";
 import { readReplicaJoinCheckpoint, type ReplicaJoinOrigin } from "./checkpoint-transfer";
 import type { ReplicaObjectProvider } from "./transport";
@@ -68,6 +69,33 @@ export async function readReplicaJoinSource(
   if (protocolEpoch === undefined || protocolEpoch < 2) return baseline;
   const scope = { source: origin.sourceId, epoch: origin.epoch, protocolEpoch };
   const names = await listReplicaRollupManifests(provider, scope);
+  const selected = await selectReplicaRollup(provider, names, {
+    ...scope,
+    profile: current.hash,
+    schemaRevision,
+    original: baseline.header,
+    profiles: baseline.profileHistory?.map(step => step.profile.hash),
+    joining: true,
+  });
+  return selected
+    ? { rollup: selected, schemaRevision, profileHistory: baseline.profileHistory }
+    : baseline;
+}
+
+export async function selectReplicaRollup(
+  provider: ReplicaJoinObjectProvider,
+  names: readonly string[],
+  scope: {
+    source: string;
+    epoch: string;
+    protocolEpoch: number;
+    profile: string;
+    schemaRevision: number;
+    original: ReplicaCheckpoint;
+    profiles?: readonly string[];
+    joining?: boolean;
+  }
+): Promise<VerifiedReplicaRollup | undefined> {
   let selected: VerifiedReplicaRollup | undefined;
   let eligible = false;
   let required: Readonly<Record<string, string>> = {};
@@ -77,18 +105,20 @@ export async function readReplicaJoinSource(
       id: name.slice(name.lastIndexOf("/") + 1, -5),
     });
     const manifest = rollup.manifest;
-    if (canonicalJson(manifest.original) !== canonicalJson(baseline.header))
+    if (canonicalJson(manifest.original) !== canonicalJson(scope.original))
       throw new Error("REPLICA_ROLLUP_INVALID: 滚动原基线与配对不符");
-    if (manifest.schemaRevision > schemaRevision)
-      throw new Error("REPLICA_PROFILE_CHANGED: 滚动状态要求更新软件");
-    if (manifest.schemaRevision === schemaRevision && manifest.current.profile !== current.hash)
-      throw new Error("REPLICA_PROFILE_CHANGED: 当前结构版本的滚动规则与本机不符");
-    if (manifest.current.profile !== current.hash) continue;
+    if (manifest.schemaRevision > scope.schemaRevision) {
+      if (scope.joining) throw new Error("REPLICA_PROFILE_CHANGED: 滚动状态要求更新软件");
+      continue;
+    }
     if (
-      baseline.profileHistory &&
-      canonicalJson(baseline.profileHistory.map(step => step.profile.hash)) !==
-        canonicalJson(manifest.profiles)
+      scope.joining &&
+      manifest.schemaRevision === scope.schemaRevision &&
+      manifest.current.profile !== scope.profile
     )
+      throw new Error("REPLICA_PROFILE_CHANGED: 当前结构版本的滚动规则与本机不符");
+    if (manifest.current.profile !== scope.profile) continue;
+    if (scope.profiles && canonicalJson(scope.profiles) !== canonicalJson(manifest.profiles))
       throw new Error("REPLICA_SCHEMA_HISTORY_INVALID: 滚动规则路径与配对见证不符");
     eligible = true;
     const union: Record<string, string> = { ...required };
@@ -99,7 +129,7 @@ export async function readReplicaJoinSource(
     else if (selected && !replicaVectorCovers(selected.manifest.covered, required))
       selected = undefined;
   }
-  if (!eligible) return baseline;
-  if (!selected) throw new Error("REPLICA_ROLLUP_WAITING: 并发滚动水位尚待合并，原请求保留");
-  return { rollup: selected, schemaRevision, profileHistory: baseline.profileHistory };
+  if (eligible && !selected && scope.joining)
+    throw new Error("REPLICA_ROLLUP_WAITING: 并发滚动水位尚待合并，原请求保留");
+  return selected;
 }

@@ -38,6 +38,7 @@ import { replicaRowsPageSql } from "./rows";
 import { ReplicaProfileHistory } from "./profile-history";
 import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
+import type { ReplicaRollupWitness } from "./rollup-installation";
 
 export interface PlannedReplicaEffects {
   publish(): void;
@@ -432,6 +433,13 @@ export class PlannedReplicaEndpoint {
   }
   peerPosition() {
     return this.mutate(store => store.peerPosition());
+  }
+  rollupReceipt() {
+    return this.mutate(store => store.rollupReceipt());
+  }
+  adoptRollup(input: { witness: ReplicaRollupWitness; schemaRevision: number }) {
+    const frozen = structuredClone(input);
+    return this.mutate(store => store.adoptRollup(frozen));
   }
   preparePeerWatermark(input: { schemaRevision: number; publishedSequence?: string; now: number }) {
     return this.mutate(store => store.preparePeerWatermark(input));

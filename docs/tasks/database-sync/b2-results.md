@@ -4312,3 +4312,11 @@ Python独立只读SQL核验Node／WASM共4份隔离库（stage5-additive-skip-in
 Node及WASM均验证完整原件→空目标安装→关闭重开→继续接纳B的第二条离线事件；C独有字段先由真实生产者改成非默认值，B后继写入没有覆盖它，原BLOB保持。实际来源／中间端／接收端6份SQLite的独立只读SQL审计通过（stage5-rollup-schema-independent.json）：规则原件和代次／修订逐项相同，原包为完整并集，未确认middle#1／#2仍在来源outbox，当前独有字段、原检查点、接纳清单SHA、全部应用回执、完整性／外键及读取前后SHA正确。相关加法及滚动18项通过，原生2项验证规则指纹的JavaScript数字／UTF16顺序、未知代次／坏规则原件拒绝，类型与项目约定Clippy通过。
 
 本批没有改SQL或普通发布门禁，没有运行真实全库／真机长测。正式protocolEpoch仍1，mainReplicationReleaseReady仍false；阶段5第二期继续既有端原包补齐、接纳回执和裁剪屏障，尚不执行生产远端删除。
+
+## 阶段5第二期：既有设备原包续接与接纳屏障
+
+共同自动传输在具备端口的代次2及以上设备读取可比滚动材料，按原代次／修订补齐规则及原事件，沿普通receive／reconcile应用，不替换当前SQL、原基线、actor或未确认队列。连续应用覆盖清单后以短事务保存清单原字节和摘要；回执不能倒退或漏掉并发来源。设备水位新增可选rollup摘要，仍须本机发布位置已确认才settled。屏障要求全部已确认活跃设备具有同一摘要、规则／基线及覆盖水位；缺少确认、待接纳或损坏记录不能授权裁剪，完整可恢复材料仍须由后续执行器独立核验。
+
+相关滚动及设备水位19项通过（stage5-rollup-receive-contracts.log）；新增缺失原事件页拒绝及普通自动续接后，Node／WASM两项定向复核通过（stage5-rollup-receive-final-contracts.log）。真实延迟外键COMMIT失败不留下接纳回执，已接收原包和手机离线outbox保留；去除故障后普通自动入口重试、冷重开回执原字节、双端增量及同清单确认均正确。移动IPC现有21项及引擎／两端类型通过；移动Worker接纳RPC已接线，本批不宣称完成原生epoch2整链或真机验收。
+
+Python独立只读SQL核验4份SQLite通过（stage5-rollup-receive-independent.json）：双端原包逐字节相同，原检查点相同，两条实际用户输入均applied，各自未确认原包仍在outbox，清单原字节／SHA与设备确认摘要一致，失败事务没有遗留行，完整性／外键及读取前后SHA保持。没有SQL结构变更、全库／真机长测或生产删除。下一步已覆盖包不重发、自动滚动发布与安全裁剪、普通退役／重新加入；正式protocolEpoch仍1，总门禁仍false，阶段5第二期继续进行。

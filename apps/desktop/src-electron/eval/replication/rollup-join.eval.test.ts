@@ -4,7 +4,10 @@ vi.mock("../../main/modules/video-note-index-queue");
 import { ReplicaStore } from "@tau/database-replication/store";
 import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
 import { prepareReplicaRollupSource } from "@tau/database-replication/rollup-state";
-import { publishReplicaRollup } from "@tau/database-replication/rollup-transfer";
+import {
+  publishReplicaRollup,
+  replicaRollupObjectRoot,
+} from "@tau/database-replication/rollup-transfer";
 import {
   readReplicaJoinSource,
   listReplicaRollupManifests,
@@ -17,6 +20,9 @@ import { standaloneImage } from "@tau/database-replication/physical";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { receiveReplicaRollup } from "@tau/database-replication/rollup-receive";
+import { replicaRollupBarrier } from "@tau/database-replication/rollup-installation";
+import { canonicalJson, decodeReplicaPeerRecord } from "@tau/db-schema/replication";
 
 function objects() {
   const values = new Map<string, Uint8Array>();
@@ -35,6 +41,181 @@ function objects() {
     },
   };
 }
+
+for (const platform of ["node", "wasm"] as const)
+  it(`${platform}既有设备补齐滚动原包时保全离线队列，COMMIT失败不发布接纳回执，全部活跃设备确认同一材料才过屏障`, async () => {
+    const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const source = runtime ? runtime.open() : new ReplicaDriver(),
+      target = runtime ? runtime.open() : new ReplicaDriver();
+    const sql =
+      "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);CREATE TABLE failure_parent(id INTEGER PRIMARY KEY);CREATE TABLE failure_child(id INTEGER REFERENCES failure_parent(id) DEFERRABLE INITIALLY DEFERRED)";
+    source.db.exec(sql);
+    target.db.exec(sql);
+    const configuration = {
+        source: `rollup-existing-${platform}`,
+        epoch: "epoch",
+        actor: "desktop",
+      },
+      policies = {
+        entries: {},
+        failure_parent: { scope: "local" as const },
+        failure_child: { scope: "local" as const },
+      },
+      options = { protocolEpoch: 2, compatibleReadEpochs: [1] };
+    const a = await ReplicaStore.open(
+      source,
+      configuration,
+      policies,
+      undefined,
+      undefined,
+      {},
+      options
+    );
+    let b = await ReplicaStore.open(
+      target,
+      { ...configuration, actor: "phone" },
+      policies,
+      a.checkpoint(),
+      undefined,
+      {},
+      options
+    );
+    const provider = objects(),
+      syncA = new AutomaticReplicaSync(a, provider, 1, 600000);
+    let syncB: AutomaticReplicaSync | undefined;
+    const originals = (driver: typeof source) => ({
+      events: driver.db
+        .prepare("SELECT id,hex(payload) AS payload FROM replica_events ORDER BY id")
+        .all() as { id: string; payload: string }[],
+      outbox: driver.db.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all(),
+      checkpoint: driver.db.prepare("SELECT hex(checkpoint) AS payload FROM replica_state").get(),
+    });
+    try {
+      a.write(db => db.exec("INSERT INTO entries(title)VALUES('已发布原件')"));
+      b.write(db => db.exec("INSERT INTO entries(title)VALUES('手机离线原件')"));
+      const offline = originals(target);
+      await syncA.start();
+      await syncA.stop();
+      const rollup = await publishReplicaRollup(provider, await prepareReplicaRollupSource(a, 1)),
+        witness = { id: rollup.id, manifest: canonicalJson(rollup.manifest) };
+      expect(() => b.adoptRollup({ witness, schemaRevision: 1 })).toThrow("REPLICA_ROLLUP_WAITING");
+      expect(b.rollupReceipt()).toBeUndefined();
+      const part = rollup.manifest.parts.find(part => part.kind === "frames");
+      if (!part) throw new Error("滚动材料缺少原事件");
+      const partName = `${replicaRollupObjectRoot(rollup.manifest)}parts/${part.hash}.bin`,
+        partBytes = provider.values.get(partName);
+      if (!partBytes) throw new Error("原事件页不可读取");
+      provider.values.delete(partName);
+      await expect(receiveReplicaRollup(b, rollup, 1)).rejects.toThrow("REPLICA_ROLLUP_INVALID");
+      expect(b.rollupReceipt()).toBeUndefined();
+      expect(originals(target)).toEqual(offline);
+      provider.values.set(partName, partBytes);
+      target.db.exec(
+        "CREATE TRIGGER fail_rollup AFTER INSERT ON replica_rollup_state BEGIN INSERT INTO failure_child VALUES(404); END"
+      );
+      await expect(receiveReplicaRollup(b, rollup, 1)).rejects.toThrow(/FOREIGN KEY|constraint/i);
+      expect(b.rollupReceipt()).toBeUndefined();
+      expect(originals(target).outbox).toEqual(offline.outbox);
+      expect(originals(target).checkpoint).toEqual(offline.checkpoint);
+      expect(target.db.prepare("SELECT title FROM entries ORDER BY title").all()).toEqual([
+        { title: "已发布原件" },
+        { title: "手机离线原件" },
+      ]);
+      const unconfirmed = decodeReplicaPeerRecord(
+        b.preparePeerWatermark({ schemaRevision: 1, now: 42 })
+      );
+      expect(unconfirmed.kind === "watermark" && unconfirmed.rollup).toBeUndefined();
+      target.db.exec("DROP TRIGGER fail_rollup");
+      syncB = new AutomaticReplicaSync(b, provider, 1, 600000);
+      await syncB.start();
+      await syncB.stop();
+      expect(b.rollupReceipt()).toEqual(witness);
+      expect(originals(target).events).toEqual(
+        [...originals(source).events, ...offline.events].sort((x, y) => x.id.localeCompare(y.id))
+      );
+      expect(originals(target).outbox).toEqual(offline.outbox);
+      const position = decodeReplicaPeerRecord(
+        b.preparePeerWatermark({ schemaRevision: 1, now: 43 })
+      );
+      expect(position.kind === "watermark" && position.rollup).toBe(witness.id);
+      expect(position.kind === "watermark" && position.settled).toBe(false);
+      b.close({ keepDatabase: true });
+      b = await ReplicaStore.open(
+        target,
+        { ...configuration, actor: "phone" },
+        policies,
+        undefined,
+        undefined,
+        {},
+        { ...options, initialization: "resume" }
+      );
+      expect(b.rollupReceipt()).toEqual(witness);
+      expect(originals(target).outbox).toEqual(offline.outbox);
+      await receiveReplicaRollup(a, rollup, 1);
+      expect(replicaRollupBarrier(witness, rollup.manifest, b.peerView())).toBe(false);
+      syncB = new AutomaticReplicaSync(b, provider, 1, 600000);
+      await syncB.start();
+      await syncB.stop();
+      await syncA.start();
+      await syncA.stop();
+      await syncB.start();
+      await syncB.stop();
+      const view = a.peerView();
+      expect(replicaRollupBarrier(witness, rollup.manifest, view)).toBe(true);
+      for (const changed of [
+        { ...view, verified: false },
+        {
+          ...view,
+          devices: view.devices.map(device =>
+            device.current
+              ? device
+              : {
+                  ...device,
+                  watermark: device.watermark
+                    ? { ...device.watermark, rollup: undefined }
+                    : undefined,
+                }
+          ),
+        },
+        {
+          ...view,
+          devices: view.devices.map(device =>
+            device.current
+              ? device
+              : {
+                  ...device,
+                  watermark: device.watermark ? { ...device.watermark, settled: false } : undefined,
+                }
+          ),
+        },
+      ])
+        expect(replicaRollupBarrier(witness, rollup.manifest, changed)).toBe(false);
+      const stale = { ...rollup.manifest, covered: { ...rollup.manifest.covered, desktop: "0" } },
+        staleBytes = canonicalJson(stale);
+      expect(() =>
+        b.adoptRollup({
+          witness: { id: bytesHash(new TextEncoder().encode(staleBytes)), manifest: staleBytes },
+          schemaRevision: 1,
+        })
+      ).toThrow("REPLICA_ROLLUP_WAITING");
+      expect(b.rollupReceipt()).toEqual(witness);
+      const root = resolve(
+        process.cwd(),
+        "../../output/replica-business/rollup-receive",
+        randomUUID()
+      );
+      mkdirSync(root, { recursive: true });
+      writeFileSync(resolve(root, `${platform}-source.sqlite`), source.db.serialize());
+      writeFileSync(resolve(root, `${platform}-phone.sqlite`), target.db.serialize());
+      writeFileSync(resolve(root, "manifest.json"), witness.manifest);
+      console.info(`[rollup-receive] ${root}`);
+    } finally {
+      await syncA.stop();
+      await syncB?.stop();
+      a.close();
+      b.close();
+    }
+  });
 
 it("普通加入不把并发滚动状态任选其一；完整合并水位出现后选择新材料，旧代次不读取新轨道", async () => {
   const left = new ReplicaDriver(),

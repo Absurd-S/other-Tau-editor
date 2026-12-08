@@ -283,6 +283,10 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.acceptSchema(request.input);
     case "peerPosition":
       return value.peerPosition();
+    case "rollupReceipt":
+      return value.rollupReceipt();
+    case "adoptRollup":
+      return value.adoptRollup(request.input);
     case "preparePeerWatermark":
       return value.preparePeerWatermark(request.input);
     case "peerView":

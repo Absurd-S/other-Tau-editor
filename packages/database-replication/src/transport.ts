@@ -24,6 +24,9 @@ import type { ReplicaPeerEndpoint, ReplicaPeerView } from "./peers";
 import { ReplicaPeerChannel, supportsReplicaPeers } from "./peer-transport";
 import type { ReplicaDeletedObjects } from "./object-deletion";
 import { replicaReadProtocolEpochs } from "./protocol-epochs";
+import type { ReplicaRollupEndpoint } from "./rollup-installation";
+import { listReplicaRollupManifests, selectReplicaRollup } from "./rollup-join";
+import { receiveReplicaRollup } from "./rollup-receive";
 
 export interface ReplicaObjectChanges {
   readonly names: readonly string[];
@@ -41,7 +44,8 @@ export interface ReplicaObjectProvider {
   watch?(prefix: string, changed: () => void): () => void;
   deleteObjects?(names: readonly string[]): Promise<ReplicaDeletedObjects>;
 }
-export interface ReplicaEndpoint extends Partial<ReplicaPeerEndpoint> {
+export interface ReplicaEndpoint
+  extends Partial<ReplicaPeerEndpoint>, Partial<ReplicaRollupEndpoint> {
   readonly protocolEpoch?: number;
   readonly compatibleReadEpochs?: readonly number[];
   schemaMaterial?(): Promise<Uint8Array>;
@@ -109,6 +113,7 @@ export class AutomaticReplicaSync {
   #projectionDay: string | undefined;
   #checkpointUploaded = false;
   #schemaHistoryUploaded = false;
+  #rollupNames: string | undefined;
   #waitingForPreparation = false;
   #backlog: ReplicaBacklog | undefined;
   #frameCursor: string | undefined;
@@ -332,6 +337,7 @@ export class AutomaticReplicaSync {
     this.#frameCursor = undefined;
     this.#published.clear();
     this.#checkpointUploaded = false;
+    this.#rollupNames = undefined;
   }
   private async once(): Promise<void> {
     const now = new Date();
@@ -458,6 +464,7 @@ export class AutomaticReplicaSync {
     }
     const peerRound = await this.#peers?.before();
     this.#waitingForPreparation ||= peerRound?.canPublish === false;
+    if (peerRound?.canPublish !== false) await this.receiveRollups();
     const eventsRoot = this.eventsRoot;
     let page: ReplicaFramePage;
     do {
@@ -606,6 +613,38 @@ export class AutomaticReplicaSync {
       });
       this.#schemas.add(name);
     }
+  }
+  private async receiveRollups(): Promise<void> {
+    const endpoint = this.endpoint;
+    if (
+      endpoint.protocolEpoch === undefined ||
+      endpoint.protocolEpoch < 2 ||
+      !endpoint.rollupReceipt ||
+      !endpoint.adoptRollup
+    )
+      return;
+    const scope = { ...endpoint.configuration, protocolEpoch: endpoint.protocolEpoch };
+    const names = await listReplicaRollupManifests(this.provider, scope),
+      stamp = canonicalJson(names);
+    if (stamp === this.#rollupNames) return;
+    const baseline = await (endpoint.publicationCheckpointSource?.() ??
+      endpoint.checkpointSource());
+    const rollup = await selectReplicaRollup(this.provider, names, {
+      ...scope,
+      profile: endpoint.profile.hash,
+      schemaRevision: this.schemaRevision,
+      original: baseline.header,
+    });
+    if (rollup)
+      await receiveReplicaRollup(
+        endpoint as ReplicaEndpoint & ReplicaRollupEndpoint,
+        rollup,
+        this.schemaRevision,
+        () => {
+          if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
+        }
+      );
+    this.#rollupNames = stamp;
   }
   private async publishedInPreviousTrack(frame: Uint8Array): Promise<boolean> {
     for (const root of this.#readEventRoots)

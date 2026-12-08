@@ -6,10 +6,55 @@ import { decodeReplicaRollupManifest, type ReplicaRollupManifest } from "./rollu
 import { REPLICA_ROLLUP_METADATA } from "./rollup-state";
 import { decodeReplicaProfileMaterial } from "./schema-history";
 import { replicaReadProtocolEpochs } from "./protocol-epochs";
+import type { ReplicaPeerView } from "./peers";
+import { bytesHash } from "./objects";
 
 export interface ReplicaRollupWitness {
   readonly id: string;
   readonly manifest: string;
+}
+export interface ReplicaRollupEndpoint {
+  rollupReceipt(): ReplicaRollupWitness | undefined | Promise<ReplicaRollupWitness | undefined>;
+  adoptRollup(input: {
+    witness: ReplicaRollupWitness;
+    schemaRevision: number;
+  }): void | Promise<void>;
+}
+
+/** 接纳回执只证明已应用原包；删除执行器仍须独立核验完整可恢复材料。 */
+export function replicaRollupBarrier(
+  witness: ReplicaRollupWitness,
+  manifest: ReplicaRollupManifest,
+  peers: ReplicaPeerView
+): boolean {
+  if (
+    witness.manifest !== canonicalJson(manifest) ||
+    bytesHash(encodeUtf8(witness.manifest)) !== witness.id
+  )
+    return false;
+  if (!peers.verified || !peers.devices.some(device => device.current && device.state === "active"))
+    return false;
+  if (
+    Object.keys(manifest.covered).some(
+      actor => !peers.devices.some(device => device.actor === actor)
+    )
+  )
+    return false;
+  return peers.devices.every(device => {
+    if (device.state === "retired") return true;
+    const watermark = device.watermark;
+    return (
+      device.state === "active" &&
+      !!watermark &&
+      watermark.protocolEpoch === manifest.protocolEpoch &&
+      watermark.schemaRevision >= manifest.schemaRevision &&
+      watermark.profile === manifest.current.profile &&
+      watermark.checkpoint === manifest.original.id &&
+      watermark.settled &&
+      watermark.rollup === witness.id &&
+      replicaVectorCovers(watermark.applied, manifest.covered)
+    );
+  });
 }
 export const REPLICA_ROLLUP_INSTALL_METADATA: readonly string[] = [
   ...REPLICA_ROLLUP_METADATA,

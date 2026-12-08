@@ -19,6 +19,7 @@ export interface ReplicaPeerWatermark extends PeerRecordBase {
   readonly checkpoint: string;
   readonly applied: Readonly<Record<string, string>>;
   readonly settled: boolean;
+  readonly rollup?: string;
 }
 export interface ReplicaPeerRetirement extends PeerRecordBase {
   readonly kind: "retirement";
@@ -87,7 +88,11 @@ export function decodeReplicaPeerRecord(bytes: Uint8Array): ReplicaPeerRecord {
       !Number.isSafeInteger(input.schemaRevision) ||
       Number(input.schemaRevision) < 1 ||
       typeof input.profile !== "string" ||
-      !/^[a-f0-9]{64}$/.test(input.profile)
+      !/^[a-f0-9]{64}$/.test(input.profile) ||
+      (input.rollup !== undefined &&
+        (Number(input.protocolEpoch) < 2 ||
+          typeof input.rollup !== "string" ||
+          !/^[a-f0-9]{64}$/.test(input.rollup)))
     )
       throw new Error("REPLICA_PEER_INVALID");
     const name = readText(input.name);
@@ -102,6 +107,7 @@ export function decodeReplicaPeerRecord(bytes: Uint8Array): ReplicaPeerRecord {
       checkpoint: readText(input.checkpoint),
       applied: readReplicaAppliedVector(input.applied),
       settled: input.settled,
+      ...(input.rollup === undefined ? {} : { rollup: input.rollup as string }),
     };
   } else throw new Error("REPLICA_PEER_INVALID");
   if (canonicalJson(record) !== text) throw new Error("REPLICA_PEER_INVALID: 非规范设备记录");

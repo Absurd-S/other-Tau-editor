@@ -567,6 +567,8 @@ export async function createMobileReplicaWorker(
       schemaMaterial: () => request("schemaMaterial", undefined),
       acceptSchema: input => request("acceptSchema", input),
       peerPosition: () => request("peerPosition", undefined),
+      rollupReceipt: () => request("rollupReceipt", undefined),
+      adoptRollup: input => request("adoptRollup", input),
       preparePeerWatermark: input => request("preparePeerWatermark", input),
       peerView: () => request("peerView", undefined),
       peerRecords: () => request("peerRecords", undefined),

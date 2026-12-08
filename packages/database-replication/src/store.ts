@@ -6,7 +6,7 @@ import {
   bindReplicaDiagnostics,
   replicaDiagnosticReason,
 } from "./diagnostics";
-import { Buffer } from "./bytes";
+import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
 import { LocalRows } from "./local-rows";
 import { findLocalAdoption, stageLocalOriginals, type LocalAdoption } from "./local-adoption";
 import {
@@ -38,6 +38,8 @@ import {
   readReplicaPublicationGroup,
   readReplicaPublicationFrame,
   wrapReplicaPublicationFrame,
+  readReplicaCheckpointIdentity,
+  replicaVectorCovers,
 } from "@tau/db-schema/replication";
 import type {
   EventOutcome,
@@ -70,6 +72,8 @@ import { ReplicaReferenceIndex } from "./reference-index";
 import { ReplicaPeers, type ReplicaPeerPosition, type ReplicaPeerView } from "./peers";
 import { readReplicaAppliedHorizon } from "./applied-horizon";
 import { replicaReadProtocolEpochs } from "./protocol-epochs";
+import { readReplicaRollupWitness, type ReplicaRollupWitness } from "./rollup-installation";
+import { decodeReplicaRollupManifest } from "./rollup-transfer";
 import { ReplicaProjections, type ReplicaProjectorFactory } from "./projections";
 import { CodecRowAdmissions, codecAdmissionChanges } from "./codec-admissions";
 import { ReplicaCascades } from "./cascade-install";
@@ -1334,6 +1338,64 @@ export class ReplicaStore {
     if (owned) this.#verifiedFactsStamp = this.driver.stamp();
     return result;
   }
+  rollupReceipt(): ReplicaRollupWitness | undefined {
+    const saved = this.driver.db
+      .prepare("SELECT manifest_hash,manifest FROM replica_rollup_state WHERE id='main'")
+      .get() as { manifest_hash: string; manifest: Uint8Array } | undefined;
+    if (!saved) return undefined;
+    const manifest = decodeReplicaRollupManifest(saved.manifest, {
+      ...this.configuration,
+      protocolEpoch: this.protocolEpoch ?? 0,
+      id: saved.manifest_hash,
+    });
+    if (
+      canonicalJson(manifest.original) !==
+      canonicalJson({ ...readReplicaCheckpointIdentity(this.state().checkpoint), rows: [] })
+    )
+      throw new Error("REPLICA_ROLLUP_INVALID: 本机接纳原基线不符，原材料保留");
+    return { id: saved.manifest_hash, manifest: decodeUtf8(saved.manifest) };
+  }
+  adoptRollup(input: { witness: ReplicaRollupWitness; schemaRevision: number }): void {
+    const { witness, schemaRevision } = input;
+    const manifest = readReplicaRollupWitness(witness, {
+      ...this.configuration,
+      profile: this.profile.hash,
+      protocolEpoch: this.protocolEpoch,
+    });
+    if (!Number.isSafeInteger(schemaRevision) || manifest.schemaRevision > schemaRevision)
+      throw new Error("REPLICA_PROFILE_CHANGED: 滚动接纳要求更新软件");
+    this.reconcile();
+    this.peerMutation(() =>
+      this.driver.db
+        .transaction(() => {
+          const position = this.peerPosition();
+          if (
+            canonicalJson(manifest.original) !==
+            canonicalJson({ ...readReplicaCheckpointIdentity(this.state().checkpoint), rows: [] })
+          )
+            throw new Error("REPLICA_ROLLUP_INVALID: 原基线不符，原输入保留");
+          if (!position.settled || !replicaVectorCovers(position.applied, manifest.covered))
+            throw new Error("REPLICA_ROLLUP_WAITING: 原包尚未连续应用，接纳回执保留原状态");
+          const saved = this.rollupReceipt();
+          if (saved?.id === witness.id) return;
+          if (saved) {
+            const previous = decodeReplicaRollupManifest(encodeUtf8(saved.manifest), {
+              ...this.configuration,
+              protocolEpoch: this.protocolEpoch ?? 0,
+              id: saved.id,
+            });
+            if (!replicaVectorCovers(manifest.covered, previous.covered))
+              throw new Error("REPLICA_ROLLUP_WAITING: 接纳水位不能倒退或丢失并发输入");
+          }
+          this.driver.db
+            .prepare(
+              "INSERT INTO replica_rollup_state VALUES('main',?,?) ON CONFLICT(id) DO UPDATE SET manifest_hash=excluded.manifest_hash,manifest=excluded.manifest"
+            )
+            .run(witness.id, Buffer.from(witness.manifest));
+        })
+        .immediate()
+    );
+  }
   peerPosition(): ReplicaPeerPosition {
     const state = this.state();
     if (
@@ -1370,6 +1432,16 @@ export class ReplicaStore {
     now: number;
   }): Uint8Array {
     const position = this.peerPosition();
+    const receipt =
+      this.protocolEpoch !== undefined && this.protocolEpoch >= 2
+        ? this.rollupReceipt()
+        : undefined;
+    const manifest = receipt
+      ? (JSON.parse(receipt.manifest) as {
+          current: { profile: string };
+          covered: Readonly<Record<string, string>>;
+        })
+      : undefined;
     return this.peerMutation(() =>
       this.peerStore().watermark(
         {
@@ -1380,6 +1452,11 @@ export class ReplicaStore {
           checkpoint: this.originalCheckpointIdentity().id,
           applied: position.applied,
           settled: position.settled && input.publishedSequence === position.localSequence,
+          ...(receipt &&
+          manifest?.current.profile === this.profile.hash &&
+          replicaVectorCovers(position.applied, manifest.covered)
+            ? { rollup: receipt.id }
+            : {}),
         },
         input.now
       )
