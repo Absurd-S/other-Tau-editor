@@ -242,6 +242,30 @@ def inspect(source, target, declarations_path, source_subset=False, target_origi
             if payload.get('links'): result['links'] = [snapshot_row(side, 'plugin_links', link) for link in payload['links']]
             if payload.get('restoredRow'):
                 result['restoredRow'] = {**payload['restoredRow'], 'id': json_reference(side, {'targetTable': table, 'required': False}, payload['restoredRow']['id'], None)}
+            if payload.get('history'):
+                history = dict(payload['history'])
+                for name in ['before', 'after']:
+                    state = dict(history[name])
+                    assert isinstance(state['rows'], dict)
+                    assert all(isinstance(rows, list) for rows in state['rows'].values()), 'invalid-history-snapshot-rows'
+                    state['rows'] = {
+                        name: [snapshot_row(side, 'calendar_event_records' if name == 'calendar_event' else name, row) for row in rows]
+                        for name, rows in state['rows'].items()
+                    }
+                    if state.get('mobileTaskDependencies'):
+                        state['mobileTaskDependencies'] = [snapshot_row(side, 'todo_item', row) for row in state['mobileTaskDependencies']]
+                    for key in ['taskRef', 'document']:
+                        container = state.get(key)
+                        if not container: continue
+                        ref = container.get('ref') if key == 'document' else container
+                        if not ref: continue
+                        assert ref['kind'] in ['todo', 'document'], 'unknown-history-reference-kind'
+                        target_table, column = ('todo_item', 'todoId') if ref['kind'] == 'todo' else ('contents', 'contentId')
+                        mapped = {**ref, column: json_reference(side, {'targetTable': target_table, 'required': False}, ref[column], None)}
+                        state[key] = {**container, 'ref': mapped} if key == 'document' else mapped
+                    history[name] = state
+                    projection_checks['operationHistoryStates'] += 1
+                result['history'] = history
             target = json_reference(side, {'pluginKind': entity}, ident, None)
             return ('plugin-operation', entity, target, result)
         if codec == 'history-payload@1':

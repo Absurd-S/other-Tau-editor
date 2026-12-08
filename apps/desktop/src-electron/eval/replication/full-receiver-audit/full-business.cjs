@@ -45,6 +45,7 @@ const report = {
   retainedEvents: [],
   retainedOutboxIndexes: [],
   preservedIdentityBindings: [],
+  incrementalEvents: [],
   expectedTasks: 0,
   expectedLiveEvents: 0,
   expectedDeletedEvents: 0,
@@ -158,6 +159,33 @@ try {
     report.retainedEvents.push(count("SELECT count(*) FROM original.replica_events"));
     report.retainedOutboxIndexes.push(count("SELECT count(*) FROM original.replica_outbox"));
     report.preservedIdentityBindings.push(count("SELECT count(*) FROM original.replica_identity"));
+    const originalFact = db.prepare(
+      "SELECT 1 FROM original.replica_identity WHERE table_name=? AND global_key=? AND birth=?"
+    );
+    let incrementalEvents = 0,
+      incrementalMutations = 0;
+    // 本夹具只操作新建资料；旧事实出现在新事件中即为重复发布或意外改写。
+    for (const row of db
+      .prepare(
+        "SELECT payload FROM main.replica_events WHERE id NOT IN (SELECT id FROM original.replica_events)"
+      )
+      .iterate()) {
+      const event = JSON.parse(Buffer.from(row.payload).toString("utf8"));
+      assert.equal(event.protocol, 1);
+      assert(Array.isArray(event.mutations), "incremental-event-mutations-missing");
+      incrementalEvents++;
+      for (const mutation of event.mutations) {
+        const ref = mutation.row;
+        assert.equal(
+          originalFact.get(ref.table, ref.key, ref.birth),
+          undefined,
+          "unchanged-original-fact-republished"
+        );
+        incrementalMutations++;
+      }
+    }
+    assert(incrementalEvents > 0 && incrementalMutations > 0, "incremental-event-scan-empty");
+    report.incrementalEvents.push({ events: incrementalEvents, mutations: incrementalMutations });
     let originalFiles = 0;
     for (const row of db
       .prepare(
