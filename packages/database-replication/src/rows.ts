@@ -113,6 +113,17 @@ export class ReplicaRows {
     ).get(referenceKey(ref)) as StoredReplicaRow | undefined;
     return record && this.decode(record);
   }
+  baseline(ref: RowReference): LogicalRow | undefined {
+    const record = this.statement(
+      `SELECT ${rowColumns},baseline AS payload FROM replica_rows WHERE row_key=? AND baseline IS NOT NULL`
+    ).get(referenceKey(ref)) as StoredReplicaRow | undefined;
+    return record && this.decode(record, "baseline");
+  }
+  currentCount(): number {
+    const count = Number(this.db.prepare("SELECT count(*) FROM replica_rows").pluck().get());
+    if (!Number.isSafeInteger(count)) throw new Error("复制当前行数超出范围");
+    return count;
+  }
   byReference(ref: RowReference): IdentityBinding | undefined {
     const local = this.statement(
       "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"

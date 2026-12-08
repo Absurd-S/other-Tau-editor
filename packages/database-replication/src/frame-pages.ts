@@ -51,8 +51,11 @@ function readCursor(input?: string): FrameCursor {
 export async function readReplicaFramePage(
   query: (sql: string) => Promise<readonly Record<string, unknown>[]>,
   after?: string,
-  attempt = 0
+  attempt = 0,
+  size = 128
 ): Promise<ReplicaFramePage> {
+  if (!Number.isSafeInteger(size) || size < 1 || size > 128)
+    throw new Error("复制发件分页预算无效");
   const schema = String((await query("PRAGMA schema_version"))[0]?.schema_version);
   if (!/^[0-9]+$/.test(schema)) throw new Error("复制发件结构水位缺失");
   let cursor = readCursor(after);
@@ -70,9 +73,9 @@ export async function readReplicaFramePage(
        LEFT JOIN replica_publications p ON p.id=m.publication_id
        WHERE t.rowid>${cursor[stream]} ${filter}
        AND NOT EXISTS(SELECT 1 FROM replica_publication_pending q WHERE q.event_id=t.${stream === "events" ? "id" : "event_id"})
-       ORDER BY t.rowid LIMIT 129`
+       ORDER BY t.rowid LIMIT ${size + 1}`
     );
-    for (const row of rows.slice(0, 128)) {
+    for (const row of rows.slice(0, size)) {
       if (
         typeof row.position !== "string" ||
         !(row.payload instanceof Uint8Array || Buffer.isBuffer(row.payload))
@@ -87,16 +90,16 @@ export async function readReplicaFramePage(
           : row.payload
       );
     }
-    hasMore ||= rows.length > 128;
+    hasMore ||= rows.length > size;
   }
   const publications = await query(
     `SELECT CAST(p.rowid AS TEXT) AS position,e.payload,p.manifest,m.event_id AS member
      FROM replica_publications p JOIN replica_publication_members m ON m.publication_id=p.id
      JOIN replica_events e ON e.id=m.event_id
      WHERE p.rowid>${cursor.publications} OR (p.rowid=${cursor.publications} AND m.event_id>'${cursor.member.replaceAll("'", "''")}')
-     ORDER BY p.rowid,m.event_id LIMIT 129`
+     ORDER BY p.rowid,m.event_id LIMIT ${size + 1}`
   );
-  for (const row of publications.slice(0, 128)) {
+  for (const row of publications.slice(0, size)) {
     if (
       typeof row.position !== "string" ||
       typeof row.member !== "string" ||
@@ -108,10 +111,10 @@ export async function readReplicaFramePage(
     cursor.publications = row.position;
     cursor.member = row.member;
   }
-  hasMore ||= publications.length > 128;
+  hasMore ||= publications.length > size;
   if (String((await query("PRAGMA schema_version"))[0]?.schema_version) !== schema) {
     if (attempt >= 2) throw new Error("复制发件期间结构持续变化，请稍后补传");
-    return readReplicaFramePage(query, undefined, attempt + 1);
+    return readReplicaFramePage(query, undefined, attempt + 1, size);
   }
   return { frames, cursor: JSON.stringify(cursor), hasMore };
 }

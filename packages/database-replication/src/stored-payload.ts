@@ -67,9 +67,12 @@ export function encodeStoredPayload(
 /** 压缩字典与完整原文均核对zlib校验值，不按损坏头部预分配展开内存。 */
 export function decodeStoredPayload(
   bytes: Uint8Array,
-  dictionary: () => Uint8Array | undefined
+  dictionary: () => Uint8Array | undefined,
+  maxBytes = 0xffffffff
 ): { bytes: Uint8Array; logicalByteLength: number } | undefined {
   if (bytes[0] !== prefix[0] || bytes[1] !== prefix[1]) return;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 0xffffffff)
+    throw damagedReplicaStorage();
   if (bytes.length < 13 || !prefix.every((value, index) => bytes[index] === value))
     throw damagedReplicaStorage();
   const end = bytes.subarray(prefix.length, prefix.length + lengthBytes).indexOf(124);
@@ -79,7 +82,7 @@ export function decodeStoredPayload(
   const logicalByteLength = Number(length);
   const reader = new StoredValueReader(bytes.subarray(prefix.length + end + 1));
   const expected = reader.uint();
-  if (!expected || expected > 0xffffffff || !logicalByteLength || logicalByteLength > 0xffffffff)
+  if (!expected || expected > maxBytes || !logicalByteLength || logicalByteLength > maxBytes)
     throw damagedReplicaStorage();
   const compressed = bytes.subarray(prefix.length + end + 1 + reader.position);
   if (compressed.length < 6) throw damagedReplicaStorage();

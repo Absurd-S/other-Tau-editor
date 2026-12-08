@@ -1,0 +1,391 @@
+import type Database from "better-sqlite3";
+import {
+  canonicalJson,
+  decodeReplicaCheckpoint,
+  decodeReplicaEvent,
+  nativeValue,
+  readLogicalRows,
+  readObject,
+  readReference,
+  readReplicaPublicationFrame,
+  readReplicaPublicationGroup,
+  referenceKey,
+  replicaVectorCovers,
+  type ReplicaCheckpointSource,
+  type ReplicaCodecs,
+  type ReplicaEvent,
+  type ReplicationProfile,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
+import { quoteIdentifier } from "./catalog";
+import type { ReplicaDriver } from "./driver";
+import { bytesHash } from "./objects";
+import { ReplicaRows } from "./rows";
+import { encodeStoredRow } from "./row-encoding";
+import { decodeStoredKey } from "./stored-values";
+import { decodeReplicaProfileMaterial } from "./schema-history";
+import { ReplicaStore, type ReplicaConfiguration, type ReplicaStoreOptions } from "./store";
+import { readReplicaAppliedHorizon } from "./applied-horizon";
+import { REPLICA_ROLLUP_METADATA } from "./rollup-state";
+import {
+  REPLICA_ROLLUP_SECTIONS,
+  readReplicaRollupPage,
+  type ReplicaRollupPart,
+  type ReplicaRollupSection,
+  type VerifiedReplicaRollup,
+} from "./rollup-transfer";
+
+function invalid(): never {
+  throw new Error("REPLICA_ROLLUP_INVALID: 滚动状态与原始输入不符，原材料保留");
+}
+type Pages = (kind: ReplicaRollupSection) => Iterable<readonly Uint8Array[]>;
+
+function restoreOrigins(
+  driver: ReplicaDriver,
+  pages: Pages,
+  profile: ReplicationProfile,
+  id: string,
+  seen: Database.Database
+) {
+  const remember = seen.prepare("INSERT INTO origins VALUES(?)");
+  const restore = driver.db.prepare(
+    "UPDATE replica_rows SET materialized=COALESCE(materialized,baseline),baseline=? WHERE row_key=?"
+  );
+  for (const page of pages("origins"))
+    for (const bytes of page) {
+      const item = readObject(JSON.parse(decodeUtf8(bytes))),
+        ref = readReference(item.ref),
+        key = referenceKey(ref);
+      if (Object.keys(item).length !== 2) invalid();
+      remember.run(key);
+      const row = item.baseline === null ? null : readLogicalRows([item.baseline], profile)[0];
+      if (row === undefined || (row !== null && referenceKey(row.ref) !== key)) invalid();
+      if (
+        restore.run(row === null ? null : encodeStoredRow(row, encodeUtf8(id)), key).changes !== 1
+      )
+        invalid();
+    }
+}
+
+function restoreMetadata(driver: ReplicaDriver, pages: Pages) {
+  const tables = new Map(
+    REPLICA_ROLLUP_METADATA.map(table => {
+      const columns = driver.db.prepare(`PRAGMA table_info(${quoteIdentifier(table)})`).all() as {
+        name: string;
+      }[];
+      return [
+        table as string,
+        {
+          size: columns.length,
+          insert: driver.db.prepare(
+            `INSERT INTO ${quoteIdentifier(table)} VALUES(${columns.map(() => "?").join(",")})`
+          ),
+        },
+      ] as const;
+    })
+  );
+  for (const page of pages("metadata"))
+    for (const bytes of page) {
+      const pair = decodeStoredKey(bytes),
+        [name, payload] = pair;
+      if (pair.length !== 2 || name?.kind !== "text" || payload?.kind !== "blob") invalid();
+      const table = tables.get(name.value);
+      if (!table) invalid();
+      const values = decodeStoredKey(Buffer.from(payload.value, "hex"));
+      if (values.length !== table.size) invalid();
+      table.insert.run(...values.map(nativeValue));
+    }
+}
+
+function verifyOriginals(
+  store: ReplicaStore,
+  profiles: readonly ReplicationProfile[],
+  pages: Pages,
+  covered: Readonly<Record<string, string>>,
+  clock: string
+) {
+  const db = store.driver.db;
+  const event = (bytes: Uint8Array): { event: ReplicaEvent; grouped: boolean } => {
+    const input = readObject(JSON.parse(decodeUtf8(bytes))),
+      body = input.kind === "publication" ? readObject(input.event) : input;
+    const profile = profiles.find(profile => profile.hash === body.profile);
+    if (!profile) invalid();
+    const publication = readReplicaPublicationFrame(bytes, profile, store.limits);
+    if (publication) {
+      const manifest = db
+        .prepare("SELECT manifest FROM replica_publications WHERE id=?")
+        .pluck()
+        .get(publication.group.id);
+      if (manifest !== canonicalJson(publication.group)) invalid();
+    }
+    const value = publication?.event ?? decodeReplicaEvent(bytes, profile, store.limits);
+    if (
+      value.source !== store.configuration.source ||
+      value.epoch !== store.configuration.epoch ||
+      BigInt(value.clock) > BigInt(clock) ||
+      BigInt(value.sequence) > BigInt(covered[value.actor] ?? "0")
+    )
+      invalid();
+    return { event: value, grouped: !!publication };
+  };
+  for (const item of db
+    .prepare("SELECT * FROM replica_events ORDER BY rowid")
+    .iterate() as Iterable<{
+    id: string;
+    actor: string;
+    sequence: bigint;
+    lamport: bigint;
+    payload: Uint8Array;
+    equivocated: bigint;
+  }>) {
+    const value = event(item.payload);
+    if (
+      value.grouped ||
+      value.event.id !== item.id ||
+      value.event.actor !== item.actor ||
+      BigInt(value.event.sequence) !== item.sequence ||
+      BigInt(value.event.clock) !== item.lamport ||
+      item.equivocated !== 0n
+    )
+      invalid();
+  }
+  const stored = db.prepare("SELECT payload FROM replica_events WHERE id=?").pluck();
+  const known = (bytes: Uint8Array) => {
+    const value = event(bytes).event,
+      saved = stored.get(value.id);
+    if (
+      !(saved instanceof Uint8Array) ||
+      canonicalJson(event(saved).event) !== canonicalJson(value)
+    )
+      invalid();
+    return value;
+  };
+  for (const item of db
+    .prepare("SELECT * FROM replica_inbox ORDER BY rowid")
+    .iterate() as Iterable<{
+    encoding_id: string;
+    payload: Uint8Array;
+    event_id: string;
+    status: string;
+    detail: string | null;
+  }>) {
+    if (
+      item.status !== "known" ||
+      item.detail !== null ||
+      bytesHash(item.payload) !== item.encoding_id ||
+      known(item.payload).id !== item.event_id
+    )
+      invalid();
+  }
+  for (const item of db
+    .prepare("SELECT * FROM replica_applications ORDER BY rowid")
+    .iterate() as Iterable<{ event_id: string; status: string; detail: string }>) {
+    const detail = readObject(JSON.parse(item.detail));
+    if (item.status !== "applied" || detail.status !== "applied" || detail.event !== item.event_id)
+      invalid();
+  }
+  for (const item of db
+    .prepare("SELECT * FROM replica_publications ORDER BY rowid")
+    .iterate() as Iterable<{ id: string; manifest: string }>) {
+    const group = readReplicaPublicationGroup(
+      JSON.parse(item.manifest),
+      store.limits.maxDependencies
+    );
+    if (item.id !== group.id || canonicalJson(group) !== item.manifest) invalid();
+    const members = db
+      .prepare(
+        "SELECT event_id FROM replica_publication_members WHERE publication_id=? ORDER BY event_id"
+      )
+      .pluck()
+      .all(item.id);
+    if (canonicalJson(members) !== canonicalJson(group.events)) invalid();
+  }
+  if (
+    db.prepare("SELECT 1 FROM replica_publication_links LIMIT 1").get() ||
+    db
+      .prepare(
+        "SELECT 1 FROM replica_publication_members m LEFT JOIN replica_events e ON e.id=m.event_id WHERE e.id IS NULL LIMIT 1"
+      )
+      .get()
+  )
+    invalid();
+  for (const page of pages("frames")) for (const bytes of page) known(bytes);
+  const horizon = readReplicaAppliedHorizon(db);
+  if (
+    !horizon.complete ||
+    !replicaVectorCovers(horizon.applied, covered) ||
+    !replicaVectorCovers(covered, horizon.applied)
+  )
+    invalid();
+}
+
+/** 只向空的隔离规划候选接纳；当前状态、原基线差异及原包在同一事务封口。 */
+export async function importReplicaRollup(input: {
+  readonly driver: ReplicaDriver;
+  readonly configuration: ReplicaConfiguration;
+  readonly policies: Readonly<Record<string, TablePolicy>>;
+  readonly codecs?: ReplicaCodecs;
+  readonly options: ReplicaStoreOptions;
+  readonly schemaRevision: number;
+  readonly rollup: VerifiedReplicaRollup;
+  readonly profileHistory?: ReplicaCheckpointSource["profileHistory"];
+}): Promise<ReplicaStore> {
+  const { driver, configuration, rollup, options } = input,
+    manifest = rollup.manifest;
+  if (
+    driver.db.inTransaction ||
+    manifest.source !== configuration.source ||
+    manifest.epoch !== configuration.epoch ||
+    manifest.protocolEpoch !== options.protocolEpoch ||
+    manifest.schemaRevision !== input.schemaRevision
+  )
+    invalid();
+  for (const name of [
+    "replica_state",
+    "replica_events",
+    "replica_inbox",
+    "replica_outbox",
+    "replica_capture_batches",
+  ]) {
+    if (
+      driver.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name) &&
+      driver.db.prepare(`SELECT 1 FROM ${name} LIMIT 1`).get()
+    )
+      throw new Error("REPLICA_ROLLUP_TARGET_NOT_EMPTY: 仅允许空隔离候选，原资料与队列保留");
+  }
+  const spool = driver.scratch();
+  let store: ReplicaStore | undefined;
+  let active = false;
+  try {
+    spool.db.exec(
+      "CREATE TABLE pages(position INTEGER PRIMARY KEY,kind TEXT NOT NULL,part TEXT NOT NULL,payload BLOB NOT NULL);CREATE TABLE origins(row_key TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID"
+    );
+    const stage = spool.db.prepare("INSERT INTO pages(kind,part,payload) VALUES(?,?,?)");
+    for (const kind of REPLICA_ROLLUP_SECTIONS)
+      for await (const item of rollup.parts(kind)) {
+        readReplicaRollupPage(item.bytes, item.part);
+        stage.run(kind, canonicalJson(item.part), Buffer.from(item.bytes));
+      }
+    const pages: Pages = function* (kind) {
+      const next = spool.db.prepare(
+        "SELECT position,part,payload FROM pages WHERE kind=? AND position>? ORDER BY position LIMIT 1"
+      );
+      let after = 0n;
+      for (;;) {
+        const row = next.get(kind, after) as
+          | { position: bigint; part: string; payload: Uint8Array }
+          | undefined;
+        if (!row) break;
+        after = row.position;
+        yield readReplicaRollupPage(row.payload, JSON.parse(row.part) as ReplicaRollupPart);
+      }
+    };
+    const profiles: ReplicationProfile[] = [];
+    let materialBytes = 0;
+    for (const page of pages("profiles"))
+      for (const bytes of page) {
+        const hash = manifest.profiles[profiles.length];
+        if (!hash || (materialBytes += bytes.byteLength) > 64 * 1024 * 1024) invalid();
+        profiles.push(decodeReplicaProfileMaterial(bytes, hash));
+      }
+    if (profiles.length !== manifest.profiles.length) invalid();
+    const original = profiles.find(profile => profile.hash === manifest.original.profile);
+    if (!original) invalid();
+    let anchor: Uint8Array | undefined;
+    for (const page of pages("anchor"))
+      for (const bytes of page) {
+        if (
+          anchor ||
+          canonicalJson(decodeReplicaCheckpoint(bytes, original)) !==
+            canonicalJson(manifest.original)
+        )
+          invalid();
+        anchor = bytes;
+      }
+    if (!anchor) invalid();
+    const checkpoint: ReplicaCheckpointSource = {
+      header: manifest.current,
+      origin: manifest.original,
+      rowCount: manifest.currentRowCount,
+      profileHistory: input.profileHistory,
+      pages: (async function* () {
+        const current = profiles.at(-1);
+        if (!current) invalid();
+        for (const page of pages("current"))
+          yield readLogicalRows(
+            page.map(bytes => JSON.parse(decodeUtf8(bytes)) as unknown),
+            current
+          );
+      })(),
+    };
+    driver.db.exec("SAVEPOINT replica_rollup_import");
+    active = true;
+    const resolve = options.resolvePreviousProfiles;
+    const openOptions: ReplicaStoreOptions = {
+      ...options,
+      previousProfiles: undefined,
+      resolvePreviousProfiles: async (db, current, source) => {
+        if (current.hash !== manifest.current.profile) invalid();
+        const supplied = resolve ? await resolve(db, current, source) : options.previousProfiles;
+        const previous = profiles.slice(0, -1);
+        if (
+          supplied &&
+          canonicalJson(supplied.map(profile => profile.hash)) !==
+            canonicalJson(previous.map(profile => profile.hash))
+        )
+          invalid();
+        return previous;
+      },
+    };
+    store = await ReplicaStore.open(
+      driver,
+      configuration,
+      input.policies,
+      checkpoint,
+      undefined,
+      input.codecs,
+      openOptions
+    );
+    restoreOrigins(driver, pages, original, manifest.original.id, spool.db);
+    restoreMetadata(driver, pages);
+    verifyOriginals(store, profiles, pages, manifest.covered, manifest.clock);
+    const rows = new ReplicaRows(driver.db, original);
+    if (
+      rows.baselineCount() !== manifest.baselineRowCount ||
+      rows.currentCount() !== manifest.currentRowCount
+    )
+      invalid();
+    const own = driver.db
+      .prepare("SELECT COALESCE(MAX(sequence),0) FROM replica_events WHERE actor=?")
+      .pluck()
+      .get(configuration.actor);
+    driver.db
+      .prepare(
+        "UPDATE replica_state SET checkpoint=?,lamport=?,next_sequence=?,revision=revision+1 WHERE id='main'"
+      )
+      .run(Buffer.from(anchor), BigInt(manifest.clock), own);
+    if ((driver.db.pragma("foreign_key_check") as unknown[]).length) invalid();
+    store.close({ keepDatabase: true });
+    store = undefined;
+    store = await ReplicaStore.open(
+      driver,
+      configuration,
+      input.policies,
+      undefined,
+      undefined,
+      input.codecs,
+      { ...openOptions, initialization: "resume" }
+    );
+    driver.db.exec("RELEASE replica_rollup_import");
+    active = false;
+    return store;
+  } catch (error) {
+    store?.close({ keepDatabase: true });
+    if (active && driver.db.inTransaction)
+      driver.db.exec("ROLLBACK TO replica_rollup_import;RELEASE replica_rollup_import");
+    throw error;
+  } finally {
+    spool.close();
+  }
+}

@@ -262,7 +262,11 @@ export async function initializeMainReplicaProfileHistory(
     !steps?.length ||
     checkpoint.header.source !== anchor.sourceId ||
     checkpoint.header.epoch !== anchor.epoch ||
-    checkpoint.header.profile !== origin.profile
+    (checkpoint.origin ?? checkpoint.header).profile !== origin.profile ||
+    (checkpoint.origin &&
+      (checkpoint.origin.source !== anchor.sourceId ||
+        checkpoint.origin.epoch !== anchor.epoch ||
+        checkpoint.origin.id !== checkpoint.header.id))
   )
     throw pathError();
   if (db.prepare("SELECT 1 FROM replica_state LIMIT 1").get()) throw pathError();

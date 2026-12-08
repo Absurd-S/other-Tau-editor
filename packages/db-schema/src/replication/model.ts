@@ -103,6 +103,7 @@ export interface ReplicaCheckpoint {
 }
 export interface ReplicaCheckpointSource {
   readonly header: ReplicaCheckpoint;
+  readonly origin?: ReplicaCheckpoint;
   readonly rowCount: number;
   readonly pages: AsyncIterable<readonly LogicalRow[]>;
   readonly profileHistory?: readonly ReplicaProfileHistoryStep[];

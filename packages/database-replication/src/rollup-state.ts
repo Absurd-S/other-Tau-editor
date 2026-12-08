@@ -1,0 +1,235 @@
+import type Database from "better-sqlite3";
+import {
+  canonicalJson,
+  readObject,
+  sqlValue,
+  replicaVectorCovers,
+  type LogicalRow,
+  type ReplicationProfile,
+} from "@tau/db-schema/replication";
+import { decodeUtf8, encodeUtf8 } from "./bytes";
+import { ReplicaRows } from "./rows";
+import type { ReplicaStore } from "./store";
+import { encodeStoredKey } from "./stored-values";
+import { decodeReplicaProfileMaterial, encodeReplicaProfileMaterial } from "./schema-history";
+import type { ReplicaRollupSource, ReplicaRollupSection } from "./rollup-transfer";
+import { quoteIdentifier } from "./catalog";
+import { readReplicaFramePage } from "./frame-pages";
+import { bytesHash } from "./objects";
+
+export const REPLICA_ROLLUP_METADATA = [
+  "replica_events",
+  "replica_inbox",
+  "replica_applications",
+  "replica_publications",
+  "replica_publication_members",
+  "replica_publication_links",
+] as const;
+type Scalar = null | bigint | number | string | Uint8Array;
+
+function* batches(items: Iterable<Uint8Array>): Generator<Uint8Array[]> {
+  let page: Uint8Array[] = [],
+    bytes = 0;
+  for (const item of items) {
+    if (page.length && (page.length >= 64 || bytes + item.byteLength > 4 * 1024 * 1024)) {
+      yield page;
+      page = [];
+      bytes = 0;
+    }
+    page.push(item);
+    bytes += item.byteLength;
+  }
+  if (page.length) yield page;
+}
+async function materials(
+  store: ReplicaStore,
+  profiles: readonly ReplicationProfile[]
+): Promise<Uint8Array[]> {
+  const saved = store.driver.db
+    .prepare("SELECT material FROM replica_schema_versions WHERE profile_hash=?")
+    .pluck();
+  const history = await store.schemaHistory();
+  const historical = new Map<string, Uint8Array>();
+  if (history) {
+    const input = readObject(JSON.parse(decodeUtf8(history)));
+    if (
+      input.source !== store.configuration.source ||
+      input.epoch !== store.configuration.epoch ||
+      !Array.isArray(input.steps)
+    )
+      throw new Error("REPLICA_SCHEMA_HISTORY_INVALID");
+    for (const value of input.steps) {
+      const step = readObject(value);
+      if (typeof step.profile !== "string") throw new Error("REPLICA_SCHEMA_HISTORY_INVALID");
+      const bytes = encodeUtf8(canonicalJson(step.material));
+      decodeReplicaProfileMaterial(bytes, step.profile);
+      historical.set(step.profile, bytes);
+    }
+  }
+  const output: Uint8Array[] = [];
+  for (const profile of profiles) {
+    const value = saved.get(profile.hash);
+    const bytes =
+      value instanceof Uint8Array
+        ? value
+        : (historical.get(profile.hash) ??
+          (profile.definition ? await encodeReplicaProfileMaterial(profile) : undefined));
+    if (!bytes) throw new Error("REPLICA_SCHEMA_HISTORY_MISSING: 滚动材料缺少原规则，输入保留");
+    decodeReplicaProfileMaterial(bytes, profile.hash);
+    output.push(bytes);
+  }
+  return output;
+}
+function* metadata(db: Database.Database): Generator<Uint8Array> {
+  for (const table of REPLICA_ROLLUP_METADATA) {
+    const columns = db.prepare(`PRAGMA table_info(${quoteIdentifier(table)})`).all() as {
+      name: string;
+    }[];
+    let after = 0n;
+    for (;;) {
+      const rows = db
+        .prepare(
+          `SELECT rowid AS rollup_position,* FROM ${quoteIdentifier(table)} WHERE rowid>? ORDER BY rowid LIMIT 64`
+        )
+        .all(after) as Record<string, Scalar>[];
+      if (!rows.length) break;
+      for (const row of rows) {
+        if (typeof row.rollup_position !== "bigint") throw new Error("REPLICA_ROLLUP_INVALID");
+        after = row.rollup_position;
+        const values = columns.map(column => {
+          const value = row[column.name];
+          if (value === undefined) throw new Error("REPLICA_ROLLUP_INVALID");
+          return sqlValue(value);
+        });
+        yield encodeStoredKey([sqlValue(table), sqlValue(encodeStoredKey(values))]);
+      }
+    }
+  }
+}
+
+/** 同一事实快照包含可恢复原基线的差异和原包，后续迟到输入仍沿原历史裁决。 */
+export async function prepareReplicaRollupSource(
+  store: ReplicaStore,
+  schemaRevision: number
+): Promise<ReplicaRollupSource> {
+  const protocolEpoch = store.protocolEpoch;
+  if (protocolEpoch === undefined || protocolEpoch < 2)
+    throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
+  if (!Number.isSafeInteger(schemaRevision) || schemaRevision < 1)
+    throw new Error("REPLICA_SCHEMA_REVISION_INVALID");
+  store.reconcile();
+  const position = store.peerPosition(),
+    own = store.peerView().devices.find(device => device.current);
+  if (
+    !position.settled ||
+    own?.state !== "active" ||
+    own.watermark?.protocolEpoch !== protocolEpoch ||
+    own.watermark.profile !== store.profile.hash ||
+    !own.watermark.settled ||
+    !replicaVectorCovers(own.watermark.applied, position.applied)
+  )
+    throw new Error("REPLICA_ROLLUP_WAITING: 原输入尚未完成接纳与发布");
+  if (store.driver.db.prepare("SELECT 1 FROM replica_publication_disputes LIMIT 1").get())
+    throw new Error("REPLICA_ROLLUP_WAITING");
+  const token = store.driver.stamp(),
+    original = store.publicationCheckpointSource();
+  const profiles = [...store.previousProfiles, store.profile];
+  const profile = profiles.find(profile => profile.hash === original.header.profile);
+  if (!profile) throw new Error("REPLICA_SCHEMA_HISTORY_MISSING");
+  const rawBaseline = new ReplicaRows(store.driver.db, profile),
+    currentRows = new ReplicaRows(store.driver.db, store.profile);
+  const profileMaterials = await materials(store, profiles);
+  const anchor = store.driver.db
+    .prepare("SELECT checkpoint FROM replica_state WHERE id='main'")
+    .pluck()
+    .get();
+  if (!(anchor instanceof Uint8Array)) throw new Error("REPLICA_ROLLUP_INVALID");
+  const clock = store.driver.db
+    .prepare("SELECT lamport FROM replica_state WHERE id='main'")
+    .pluck()
+    .get();
+  if (typeof clock !== "bigint") throw new Error("REPLICA_ROLLUP_INVALID");
+  const check = () => {
+    if (store.driver.stamp() !== token)
+      throw new Error("REPLICA_ROLLUP_SOURCE_CHANGED: 原输入继续保留，请稍后重试");
+  };
+  check();
+  const currentPages = function* () {
+    for (const page of store.logicalRowPages())
+      for (const row of page) yield encodeUtf8(canonicalJson(row));
+  };
+  const origins = function* () {
+    const pages: Iterable<readonly LogicalRow[]> =
+      profile.hash === store.profile.hash
+        ? (function* () {
+            for (const row of currentRows.modifiedRows()) yield [row];
+          })()
+        : store.logicalRowPages();
+    for (const page of pages)
+      for (const row of page) {
+        const baseline = rawBaseline.baseline(row.ref) ?? null;
+        if (baseline === null || canonicalJson(baseline) !== canonicalJson(row))
+          yield encodeUtf8(canonicalJson({ ref: row.ref, baseline }));
+      }
+  };
+  return {
+    header: {
+      format: "tau-replica-rollup",
+      version: 1,
+      protocolEpoch,
+      source: store.configuration.source,
+      epoch: store.configuration.epoch,
+      schemaRevision,
+      original: original.header,
+      current: { ...original.header, profile: store.profile.hash },
+      baselineRowCount: original.rowCount,
+      currentRowCount: currentRows.currentCount(),
+      profiles: profiles.map(profile => profile.hash),
+      covered: position.applied,
+      clock: clock.toString(),
+    },
+    check,
+    async *pages(kind: ReplicaRollupSection) {
+      if (kind === "frames") {
+        const seen = store.driver.scratch();
+        try {
+          seen.db.exec("CREATE TABLE seen(hash TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID");
+          const remember = seen.db.prepare("INSERT OR IGNORE INTO seen VALUES(?)");
+          let cursor: string | undefined;
+          for (;;) {
+            check();
+            const page = await readReplicaFramePage(
+              async sql => store.driver.db.prepare(sql).all() as Record<string, unknown>[],
+              cursor,
+              0,
+              1
+            );
+            check();
+            for (const frame of page.frames)
+              if (remember.run(bytesHash(frame)).changes) yield [frame];
+            if (!page.hasMore) break;
+            cursor = page.cursor;
+          }
+        } finally {
+          seen.close();
+        }
+        return;
+      }
+      const values =
+        kind === "anchor"
+          ? [anchor]
+          : kind === "profiles"
+            ? profileMaterials
+            : kind === "current"
+              ? currentPages()
+              : kind === "origins"
+                ? origins()
+                : metadata(store.driver.db);
+      for (const page of batches(values)) {
+        check();
+        yield page;
+      }
+      check();
+    },
+  };
+}
