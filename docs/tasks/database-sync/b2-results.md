@@ -4188,3 +4188,13 @@ WASM组合最终现场plugin-storage-contract/35da6968-b3ee-4618-b69f-4a28e1cf88
 Node测试进程峰值3872032KiB，仅代表该进程，不是手机或整棵进程树峰值；进程树的分段观测另留process-samples.jsonl，不当作完整初装峰值。当前iPhone专用包使用开发签名构建约70秒，生产工程／Info.plist恢复；原专用应用完成1714228391字节一致性只读备份，原Tau进程保留，手机尚不能仅凭主机构建或旧版结果计通过。新增变更只涉及独立核验器和任务记录；生产源码沿3a9def66c，既有相关类型／构建不重复执行，新增核验及负控已实跑。
 
 本项关闭主机干净12轮及终态对账缺口；当前构建真机、台账中的剩余实际生产者／组合边界、身份不足旧材料和未实测平台仍如实保留。阶段3唯一进行中，阶段4—6未开始，mainReplicationReleaseReady仍为false。
+
+## 阶段3收口与阶段6终验移交
+
+按本轮确定的验收边界，阶段3核心目标已闭环并收口：桌面／移动全部155表业务压力矩阵；e36a9983d的真实93MB／630MB全库收发、原12轮混合故障及完整终态独立对账；04ffdd4f0的iPhone真机全库同步、离线新增、冷重开0 PUT及既有桌面对端独立核验。此前失败现场、未确认输入和未测场景保持原结论；此前条目中的“阶段3进行中／待当前构建真机”属于当时状态，以本节收口安排为准，不把未完成的成本观察写成通过。
+
+3a9def66c专用iPhone测试包沿原库更新后，完成一次1200.504秒的20分钟有界冷启动观察。提供方只读SQL对照启动锚点确认coldPuts=0；观察器在1200秒上限超时，应用没有在本窗口完成收尾，runtimeObservationPassed=false。2318次有效采样中，同应用OS进程组的phys_footprint观测峰值为964682384字节（919.993MiB），属于离散窗口观测，wholeRunPeakVerified=false，不能当作完整初装或完整冷启动峰值。既有旧构建真机成功不代表本构建成本已验收，也不延长本轮测试或重新跑多小时整轮。
+
+原始证据位于output/replica-business/physical-ios/current-stage3-3a9def66c/stage3-closeout-observation.json、current-cold-result.json及启动锚点；进程组采样汇总为physical-ios/stage3-current-phone-3a9-memory-summary.json，逐次观测另行保留。更新前只读快照stage3-before-capacity-20261208-081744，停止后的完整快照stage3-after-capacity-timeout-20261208-085407；后者7362个文件、2600967397字节，全部复制SQLite完整性通过。未卸载、清数据、删除队列或重新配对；仅停止专用测试应用，原Tau进程与原用户资料保留。
+
+当前构建的真机冷启动耗时／完整进程组峰值，以及Windows／Android真机未测平台矩阵，明确移交[阶段6最终上线验收](next-phases.md#同口径验收与退出条件)。待阶段5安全GC和阶段6元数据深度瘦身落地后，统一完成真实93MB隔离库与iPhone的体积、首次全库／冷启动耗时、内存、冷重开0 PUT及独立状态／历史／原字节核验；未验证平台如实保留缺口。阶段4、5不重跑多小时630MB全库或真机长测，采用紧凑混合版本、未知状态、迁移及COMMIT失败／回滚重试契约与独立只读SQL对账。下一项完整阅读v2-A设计并进入阶段4，mainReplicationReleaseReady保持false。
