@@ -85,6 +85,9 @@ export class PlannedReplicaEndpoint {
   get protocolEpoch(): number | undefined {
     return this.storeOptions.protocolEpoch;
   }
+  get compatibleReadEpochs(): readonly number[] {
+    return this.storeOptions.compatibleReadEpochs ?? [];
+  }
   constructor(
     private readonly access: PlannedReplicaAccess,
     readonly configuration: ReplicaConfiguration,

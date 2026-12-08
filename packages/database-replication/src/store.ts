@@ -69,6 +69,7 @@ import { encodeReplicaProfileMaterial } from "./schema-history";
 import { ReplicaReferenceIndex } from "./reference-index";
 import { ReplicaPeers, type ReplicaPeerPosition, type ReplicaPeerView } from "./peers";
 import { readReplicaAppliedHorizon } from "./applied-horizon";
+import { replicaReadProtocolEpochs } from "./protocol-epochs";
 import { ReplicaProjections, type ReplicaProjectorFactory } from "./projections";
 import { CodecRowAdmissions, codecAdmissionChanges } from "./codec-admissions";
 import { ReplicaCascades } from "./cascade-install";
@@ -163,6 +164,7 @@ export interface PreparedReplicaPlan {
 export interface ReplicaStoreOptions {
   readonly deviceName?: string;
   readonly protocolEpoch?: number;
+  readonly compatibleReadEpochs?: readonly number[];
   readonly diagnostics?: ReplicaDiagnostics;
   readonly diagnosticRole?: "candidate";
   readonly schemaHistory?: (
@@ -223,6 +225,7 @@ const defaultLimits: ReplicaDecodeLimits = {
 
 export class ReplicaStore {
   readonly protocolEpoch: number | undefined;
+  readonly compatibleReadEpochs: readonly number[];
   readonly #unknownState: ReplicaUnknownState | undefined;
   readonly #referenceIndex: ReplicaReferenceIndex | undefined;
   readonly #peers: ReplicaPeers | undefined;
@@ -302,6 +305,10 @@ export class ReplicaStore {
       historicalCodecs
     );
     this.protocolEpoch = options.protocolEpoch;
+    this.compatibleReadEpochs = replicaReadProtocolEpochs(
+      options.protocolEpoch,
+      options.compatibleReadEpochs
+    ).filter(epoch => epoch !== options.protocolEpoch);
     this.#deviceName = options.deviceName ?? "Tau";
     this.#peers =
       options.protocolEpoch === undefined ? undefined : new ReplicaPeers(driver.db, configuration);
@@ -312,7 +319,13 @@ export class ReplicaStore {
     this.#unknownState =
       options.protocolEpoch === undefined
         ? undefined
-        : new ReplicaUnknownState(driver.db, profile, this.#history, options.protocolEpoch);
+        : new ReplicaUnknownState(
+            driver.db,
+            profile,
+            this.#history,
+            options.protocolEpoch,
+            this.compatibleReadEpochs
+          );
     this.#materializedProfile = this.stateOrNull()?.profile_hash ?? profile.hash;
     this.#localScope = options.localScope ?? {};
     this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs, {

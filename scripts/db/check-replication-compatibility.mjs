@@ -21,12 +21,15 @@ try {
     platform: "node",
     format: "cjs",
   });
-  const { compile, assertReplicaProtocolEpoch } = require(file);
+  const { compile, assertReplicaProtocolEpoch, replicaReadProtocolEpochs } = require(file);
   database.defaultSafeIntegers();
   database.exec(readFileSync(join(schema, "main-replica.sql"), "utf8"));
   const compiled = await compile(database);
   const profile = { version: compiled.version, hash: compiled.hash, tables: compiled.tables };
-  const protocolEpoch = readJson(join(schema, "replication-version.json")).protocolEpoch;
+  const { protocolEpoch, compatibleReadEpochs } = readJson(
+    join(schema, "replication-version.json")
+  );
+  replicaReadProtocolEpochs(protocolEpoch, compatibleReadEpochs);
   const schemaRevision = readJson(join(schema, "main-version.json"));
   const current = { protocolEpoch, schemaRevision, profile };
   const baselineFile = join(schema, "replication-baseline.json");

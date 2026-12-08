@@ -122,6 +122,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
         diagnostics,
         eventWindow: options.eventWindow,
         protocolEpoch: options.protocolEpoch,
+        compatibleReadEpochs: options.compatibleReadEpochs,
         schemaHistory,
         ...(resolveHistory
           ? {
@@ -247,7 +248,10 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       profile: endpoint.endpoint.profile,
       ...(endpoint.endpoint.protocolEpoch === undefined
         ? {}
-        : { protocolEpoch: endpoint.endpoint.protocolEpoch }),
+        : {
+            protocolEpoch: endpoint.endpoint.protocolEpoch,
+            compatibleReadEpochs: endpoint.endpoint.compatibleReadEpochs,
+          }),
     };
   }
   if (!endpoint) throw new Error("REPLICA_CLOSED: 工作线程尚未打开资料库");

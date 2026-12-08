@@ -23,6 +23,7 @@ import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 import type { ReplicaPeerEndpoint, ReplicaPeerView } from "./peers";
 import { ReplicaPeerChannel, supportsReplicaPeers } from "./peer-transport";
 import type { ReplicaDeletedObjects } from "./object-deletion";
+import { replicaReadProtocolEpochs } from "./protocol-epochs";
 
 export interface ReplicaObjectChanges {
   readonly names: readonly string[];
@@ -42,6 +43,7 @@ export interface ReplicaObjectProvider {
 }
 export interface ReplicaEndpoint extends Partial<ReplicaPeerEndpoint> {
   readonly protocolEpoch?: number;
+  readonly compatibleReadEpochs?: readonly number[];
   schemaMaterial?(): Promise<Uint8Array>;
   acceptSchema?(input: ReplicaSchemaAnnouncement): void | Promise<void>;
   readonly configuration: ReplicaConfiguration;
@@ -94,6 +96,8 @@ export class AutomaticReplicaSync {
   readonly dataRoot: string;
   readonly dataScope: ReplicaDataScope;
   readonly eventsRoot: string;
+  readonly #readEventRoots: readonly string[];
+  readonly #readProtocolEpochs: readonly number[];
   readonly #schemas = new Set<string>();
   #round = 0;
   #activePhase: ReplicaDiagnosticPhase = "lifecycle";
@@ -154,6 +158,15 @@ export class AutomaticReplicaSync {
       endpoint.protocolEpoch === undefined
         ? `${this.dataRoot}events/`
         : `${this.libraryRoot}data/epoch-${endpoint.protocolEpoch}/events/`;
+    this.#readProtocolEpochs = replicaReadProtocolEpochs(
+      endpoint.protocolEpoch,
+      endpoint.compatibleReadEpochs
+    );
+    this.#readEventRoots = this.#readProtocolEpochs.map(
+      epoch => `${this.libraryRoot}data/epoch-${epoch}/events/`
+    );
+    if (this.#readProtocolEpochs.includes(1))
+      this.#readEventRoots = [...this.#readEventRoots, `${this.dataRoot}events/`];
     this.#peers =
       endpoint.protocolEpoch !== undefined && supportsReplicaPeers(endpoint)
         ? new ReplicaPeerChannel(
@@ -467,13 +480,7 @@ export class AutomaticReplicaSync {
             if (!this.#published.has(name)) {
               if (
                 !(await replicaObjectExists(this.provider, name)) &&
-                !(
-                  this.endpoint.protocolEpoch !== undefined &&
-                  (await replicaObjectExists(
-                    this.provider,
-                    `${this.dataRoot}events/${bytesHash(frame)}.bin`
-                  ))
-                )
+                !(await this.publishedInPreviousTrack(frame))
               ) {
                 await this.provider.putImmutable(name, frame);
                 this.diagnoseWake();
@@ -491,10 +498,8 @@ export class AutomaticReplicaSync {
       }
       if (peerRound?.canPublish !== false) this.#frameCursor = page.cursor;
     } while (page.hasMore && this.#running && peerRound?.canPublish !== false);
-    if (this.endpoint.protocolEpoch === 1) {
-      const legacy = `${this.dataRoot}events/`;
-      await this.receiveNames(legacy, await this.names(legacy));
-    }
+    for (const root of this.#readEventRoots)
+      if (root !== eventsRoot) await this.receiveNames(root, await this.names(root));
     if (this.provider.changes) {
       let more = true;
       const cursors = new Set<string>(this.#providerCursor ? [this.#providerCursor] : []);
@@ -577,14 +582,14 @@ export class AutomaticReplicaSync {
         throw new Error(
           "REPLICA_PROTOCOL_EPOCH_REQUIRED: 其他设备的存储契约已升级，原队列保留，请升级软件"
         );
-      if (remoteEpoch !== epoch || this.#schemas.has(name)) continue;
+      if (!this.#readProtocolEpochs.includes(remoteEpoch) || this.#schemas.has(name)) continue;
       const bytes = await this.provider.get(name);
       if (!bytes || bytes.byteLength > 64 * 1024)
         throw new Error("同步schema描述缺失或超过读取预算");
       const descriptor = readObject(JSON.parse(decodeUtf8(bytes)));
       if (
         descriptor.protocol !== 1 ||
-        descriptor.protocolEpoch !== epoch ||
+        descriptor.protocolEpoch !== remoteEpoch ||
         descriptor.schemaRevision !== revision ||
         descriptor.profile !== hash ||
         canonicalJson(readDataScope(descriptor.dataScope ?? descriptor)) !==
@@ -594,13 +599,22 @@ export class AutomaticReplicaSync {
       const material = await this.provider.get(`${this.libraryRoot}profiles/${hash}.bin`);
       if (!material) throw new Error("REPLICA_PROFILE_MATERIAL_MISSING: 原规则见证尚不可读取");
       await acceptSchema.call(this.endpoint, {
-        protocolEpoch: epoch,
+        protocolEpoch: remoteEpoch,
         schemaRevision: revision,
         profileHash: hash,
         material,
       });
       this.#schemas.add(name);
     }
+  }
+  private async publishedInPreviousTrack(frame: Uint8Array): Promise<boolean> {
+    for (const root of this.#readEventRoots)
+      if (
+        root !== this.eventsRoot &&
+        (await replicaObjectExists(this.provider, `${root}${bytesHash(frame)}.bin`))
+      )
+        return true;
+    return false;
   }
   private diagnoseWake(): void {
     const count = this.#wake.push + this.#wake.poll + this.#wake.local;

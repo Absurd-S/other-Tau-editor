@@ -1,3 +1,4 @@
 {
-  "protocolEpoch": 1
+  "protocolEpoch": 1,
+  "compatibleReadEpochs": []
 }

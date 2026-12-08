@@ -26,7 +26,10 @@ export type WorkerReplicaOptions = Pick<
   CapturedSourceOptions,
   "policies" | "maxBatches" | "maxBytes"
 > &
-  Pick<ReplicaStoreOptions, "eventWindow" | "previousProfiles" | "protocolEpoch"> & {
+  Pick<
+    ReplicaStoreOptions,
+    "eventWindow" | "previousProfiles" | "protocolEpoch" | "compatibleReadEpochs"
+  > & {
     readonly profile?: ReplicationProfile;
     readonly profileAnchor?: ProfileAnchor;
   } & (
@@ -59,6 +62,7 @@ export interface WorkerReplicaCalls extends PeerCalls {
       configuration: ReplicaConfiguration;
       profile: ReplicationProfile;
       protocolEpoch?: number;
+      compatibleReadEpochs?: readonly number[];
     };
   };
   receive: { input: Uint8Array; output: "known" | "incompatible" | "invalid" };

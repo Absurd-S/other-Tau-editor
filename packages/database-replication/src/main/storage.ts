@@ -26,7 +26,10 @@ export interface MainReplicaStoragePorts {
 export function mainReplicaStoreOptions(
   policies: Readonly<Record<string, TablePolicy>>,
   ports: MainReplicaStoragePorts
-): Pick<ReplicaStoreOptions, "projector" | "publicationPolicy" | "localScope" | "protocolEpoch"> {
+): Pick<
+  ReplicaStoreOptions,
+  "projector" | "publicationPolicy" | "localScope" | "protocolEpoch" | "compatibleReadEpochs"
+> {
   const types = mainReplicaStorageTypes(policies),
     localScope = mainReplicaLocalScope(policies);
   const handlers: Record<MainReplicaStorage, ReplicaProjectorFactory | undefined> = {
@@ -47,6 +50,7 @@ export function mainReplicaStoreOptions(
   });
   return {
     protocolEpoch: replicaVersion.protocolEpoch,
+    compatibleReadEpochs: replicaVersion.compatibleReadEpochs,
     localScope,
     ...(factories.length
       ? {

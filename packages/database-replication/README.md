@@ -99,3 +99,5 @@
 WASM可选私有文件规划使用`WasmReplicaRuntime.create({wasmUrl, planningDirectory})`与`openFile(chunks, {bytes, sha256})`。分片最多512KiB，完整校验后才返回同一`ReplicaDriver`；文件仅作隔离规划，原生库仍负责耐久提交。关闭所有driver后调用`closePlanningFiles()`释放所属私有目录；活动连接不能提前删除。普通移动快照接入仍有独立容量验收，端口不开放主机路径或更改协议。
 
 `CapturedSourceAccess.openSnapshot`与`PlannedReplicaAccess.openSnapshot`可直接返回带原水位的隔离`ReplicaDriver`，供文件规划使用；不提供时沿用原有内存映像工厂。共用引擎负责作用域检查失败时关闭隔离连接，宿主负责快照字节完整性与原生资源释放。捕获规划的内部调用同样转交此端口，不能因包装层丢失文件能力。
+
+显式`compatibleReadEpochs`仅声明可继续读取的更早协议轨道；当前发布仍使用`protocolEpoch`。声明在运行时与schema检查校验，不能包含当前／未来代次或重复项。兼容读取沿原dataScope接纳旧事件和旧规则材料，原规则、未知状态、检查点与未确认包不改写；发布前核验旧轨道中的既有原包，避免搬移重传。未声明兼容的旧规则继续拒绝打开；旧客户端发现更高代次仍先停止普通发布并保留离线输入。正式代次升级由宿主配置统一启用，不由提供方协商。

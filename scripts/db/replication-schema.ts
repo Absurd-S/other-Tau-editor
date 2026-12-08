@@ -17,3 +17,4 @@ export async function compile(db: Database.Database) {
 }
 
 export { assertReplicaProtocolEpoch };
+export { replicaReadProtocolEpochs } from "../../packages/database-replication/src/protocol-epochs";

@@ -11,6 +11,7 @@ import { Buffer, decodeUtf8 } from "./bytes";
 import { decodeReplicaProfileMaterial } from "./schema-history";
 import type { ReplicaProfileHistory } from "./profile-history";
 import type { CapturedRow } from "./driver";
+import { replicaReadProtocolEpochs } from "./protocol-epochs";
 
 export interface ReplicaSchemaAnnouncement {
   readonly protocolEpoch: number;
@@ -65,10 +66,10 @@ export class ReplicaUnknownState {
     private readonly db: Database.Database,
     private readonly current: ReplicationProfile,
     private readonly history: ReplicaProfileHistory,
-    readonly protocolEpoch: number
+    readonly protocolEpoch: number,
+    private readonly compatibleReadEpochs: readonly number[] = []
   ) {
-    if (!Number.isSafeInteger(protocolEpoch) || protocolEpoch < 1)
-      throw new Error("REPLICA_PROTOCOL_EPOCH_INVALID");
+    const epochs = replicaReadProtocolEpochs(protocolEpoch, compatibleReadEpochs);
     const versions = db
       .prepare("SELECT profile_hash,protocol_epoch,material FROM replica_schema_versions")
       .all() as {
@@ -77,7 +78,7 @@ export class ReplicaUnknownState {
       material: Buffer;
     }[];
     for (const version of versions) {
-      if (version.protocol_epoch !== BigInt(protocolEpoch))
+      if (!epochs.some(epoch => version.protocol_epoch === BigInt(epoch)))
         throw new UnsupportedReplicaProtocol(
           "REPLICA_PROTOCOL_EPOCH_MIGRATION_REQUIRED: 原规则和队列保留"
         );
@@ -87,7 +88,11 @@ export class ReplicaUnknownState {
   }
 
   accept(input: ReplicaSchemaAnnouncement): void {
-    if (input.protocolEpoch !== this.protocolEpoch)
+    if (
+      !replicaReadProtocolEpochs(this.protocolEpoch, this.compatibleReadEpochs).includes(
+        input.protocolEpoch
+      )
+    )
       throw new UnsupportedReplicaProtocol(
         "REPLICA_PROTOCOL_EPOCH_REQUIRED: 请升级到兼容软件，原队列保留"
       );
@@ -117,7 +122,9 @@ export class ReplicaUnknownState {
         if (saved) {
           if (
             !saved.material.equals(Buffer.from(input.material)) ||
-            saved.protocol_epoch !== BigInt(input.protocolEpoch)
+            !replicaReadProtocolEpochs(this.protocolEpoch, this.compatibleReadEpochs).some(
+              epoch => saved.protocol_epoch === BigInt(epoch)
+            )
           )
             throw new Error("REPLICA_SCHEMA_MATERIAL_CONFLICT");
           return;

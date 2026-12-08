@@ -276,10 +276,15 @@ fn commit_changes(
             |row| row.get(0),
         )
         .map_err(|e| e.to_string())?;
+    let mut readable_epochs = vec![epoch["protocolEpoch"].clone()];
+    if let Some(previous) = epoch["compatibleReadEpochs"].as_array() {
+        readable_epochs.extend(previous.iter().cloned());
+    }
+    let readable_epochs = serde_json::to_string(&readable_epochs).map_err(|e| e.to_string())?;
     let materializing_unknown = request.protocol_epoch == epoch["protocolEpoch"].as_u64()
         && request.protocol_epoch.is_some()
         && has_unknown
-        && db.query_row("SELECT EXISTS(SELECT 1 FROM replica_unknown_state) AND NOT EXISTS(SELECT 1 FROM replica_schema_versions WHERE protocol_epoch<>?1)", [request.protocol_epoch], |row| row.get::<_, bool>(0))
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM replica_unknown_state) AND NOT EXISTS(SELECT 1 FROM replica_schema_versions WHERE protocol_epoch NOT IN(SELECT value FROM json_each(?1)))", [readable_epochs], |row| row.get::<_, bool>(0))
             .map_err(|e| e.to_string())?;
     let legacy:bool=db.query_row("SELECT materialized=CAST('replica-rows-v1' AS BLOB) FROM replica_state WHERE id='main'",[],|row|row.get(0)).map_err(|e|e.to_string())?;
     let dictionary = if legacy {
