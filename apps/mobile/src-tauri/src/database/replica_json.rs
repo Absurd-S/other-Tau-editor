@@ -59,6 +59,41 @@ pub(super) fn canonical_bytes(value: &Value) -> Result<Vec<u8>, String> {
 
 pub(super) fn canonical_hash(value: &Value) -> Result<String, String> {
     let mut digest = Sha256::new();
-    write(value, &mut |part| digest.update(part))?;
+    let mut buffer = [0u8; 8192];
+    let mut length = 0;
+    write(value, &mut |part| {
+        if part.len() > buffer.len() - length {
+            digest.update(&buffer[..length]);
+            length = 0;
+        }
+        if part.len() >= buffer.len() {
+            digest.update(part);
+        } else {
+            buffer[length..length + part.len()].copy_from_slice(part);
+            length += part.len();
+        }
+    })?;
+    digest.update(&buffer[..length]);
     Ok(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_hash_keeps_utf16_order_and_bytes_across_buffer_boundaries() {
+        for length in [0, 8191, 8192, 8193, 16384] {
+            let text = "a".repeat(length);
+            let value =
+                serde_json::json!({"\u{e000}":null,"\u{10000}":-0.0,"text":text,"line":"\n\"\\"});
+            let expected = format!(
+                "{{\"line\":\"\\n\\\"\\\\\",\"text\":\"{text}\",\"\u{10000}\":0,\"\u{e000}\":null}}"
+            );
+            assert_eq!(
+                canonical_hash(&value).unwrap(),
+                format!("{:x}", Sha256::digest(expected.as_bytes()))
+            );
+        }
+    }
 }

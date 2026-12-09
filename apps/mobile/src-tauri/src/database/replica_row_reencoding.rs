@@ -89,6 +89,13 @@ impl Output for Sha256 {
         self.update(bytes);
     }
 }
+impl Output for Option<Sha256> {
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(digest) = self {
+            digest.update(bytes);
+        }
+    }
+}
 impl Output for Vec<u8> {
     fn write(&mut self, bytes: &[u8]) {
         self.extend_from_slice(bytes);
@@ -258,6 +265,7 @@ pub(crate) fn preserves_row(
     dictionary: &[u8],
 ) -> Result<Option<RowOriginProof>, String> {
     let old_witness = stored::witness(old)?;
+    let new_witness = stored::witness(new)?;
     let row: Value = if old_witness.is_some() {
         stored::decode(new, reference, dictionary)?
     } else if old.starts_with(&[0x54, 0x52]) {
@@ -305,7 +313,10 @@ pub(crate) fn preserves_row(
             .iter()
             .all(|(_, field)| field.get("sources").is_none()))
     .then(|| versions[0].clone());
-    let mut encoded = Encoded::<Sha256>::default();
+    let mut encoded = Encoded {
+        output: new_witness.is_none().then(Sha256::new),
+        bytes: 0,
+    };
     encoded.byte(u8::from(flag(&row["deleted"])?));
     encoded.uint(versions.len() as u64);
     for version in versions {
@@ -328,7 +339,7 @@ pub(crate) fn preserves_row(
             }
         }
     }
-    if let Some(witness) = stored::witness(new)? {
+    if let Some(witness) = new_witness {
         let version = immutable.ok_or(DAMAGED)?;
         if witness.bytes != json_bytes(&row)?
             || witness.sha != super::replica_json::canonical_hash(&row).map_err(|_| DAMAGED)?
@@ -345,7 +356,7 @@ pub(crate) fn preserves_row(
         dictionary,
         encoded.bytes,
         json_bytes(&row)?,
-        encoded.output.finalize().into(),
+        encoded.output.ok_or(DAMAGED)?.finalize().into(),
     )?;
     if let Some(witness) = old_witness {
         if witness.bytes != json_bytes(&row)?

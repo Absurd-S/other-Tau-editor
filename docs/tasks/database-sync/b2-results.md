@@ -4894,3 +4894,25 @@ physical.json绑定当前源／目标文件SHA且前后不变；history-scoped�
 同一新现场的独立物理核验42910项引用／3151296字段无差异，8324次正文与428次历史全量回放通过，仍包括260份本机正文／12份本机历史；输入SHA保持，见该目录audits/{physical/physical,history/independent-full-history-audit}.json。Node／WASM新增引用别名、完整载荷与墓碑契约，加既有见证／未知拒绝／原生前值保全共8项通过，37项未在过滤命令运行；旧只读拥有者原件／共享资源专项1项通过，见stage6-physical-owner-{contracts-final,private-contracts}.log。早期夹具缺AUTOINCREMENT及误以为已发布资料会退回本机的失败保留，修正为原已确认范围语义，没有删减原件或弱化已有断言。
 
 两端类型、两端Vite生产构建和数据库边界通过，见stage6-physical-owner-{desktop-types-final,mobile-types-final,desktop-build,mobile-build,boundaries}.log。本批仍未满足220—320MiB目标和手机成本：目标366567424字节、旧同步库380289024字节；正式HTTP冷重开、热回执／投影成本、移动聊天180秒失败与iPhone当前包终验仍待关闭。mainReplicationReleaseReady保持false；不重跑阶段3长测或提升未完成验证的预算。
+
+## 阶段6当前iPhone旧库升级的有界观察
+
+3f8c50401专用Tau Sync Test采用本机arm64 debug／Apple Development包，构建46.337秒；原位安装前完整保全7364个文件、1528867974字节，12个SQLite完整性通过，原Tau应用及数据未改动。既有配对、原未确认队列与原规划材料继续保留，没有清库、删队列或重新配对。该包不是正式发行性能结果。
+
+旧库升级／启动480.863秒有界观察未就绪，无新ready回报，期间观察PUT为0；这不是完成启动或冷重开0 PUT验收。窗口内918次有效采样，同应用OS coalition的phys_footprint观测峰值1313071712字节（约1252.243MiB），不是完整启动峰值。原生Tau进程持续运行且到停止时仍为同一PID；5秒Time Profiler附加因找不到目标PID失败，不据此断言应用崩溃。上限后停止专用应用，不延长手机等待。
+
+停止后经只读复制核对，156张表、632392条逻辑行／633304条身份、29份事件／10条未确认发件仍在，integrity_check通过；状态仍为replica-rows-v2，升级未提交。冻结主文件700182528字节，另有291490032字节未提交WAL（提交帧0）；原字节单独保留，审计只打开另外的克隆。手机已经封口的124617339字节升级变化流也已取回，下一项在电脑同源副本重放并采样原生安装，不再重新规划手机全库。证据位于physical-ios/stage6-current-3f8c50401/{upgrade-result,upgrade-anchor,stage6-current-build}.json、after-bound/summary.json及native-changes；内存原样本在physical-ios/stage6-upgrade-3f8c50401.jsonl，窗口前后采样不冒充验收。
+
+移动实际聊天专项按原12轮／180秒预算定向重试仍未收尾，190.54秒含清理后退出；保存mobile-chat-session-pressure/9cb717a4-5d80-4790-9e77-7acfb3fef9a1及stage6-mobile-chat-current.log。Native、桌面与独立端各86份会话记录、158份应用记录均已applied，但资源尚有5项pending，不能当完整通过。该跑次含27.12秒Cargo编译；后续工具链准备移出业务计时，原故障轮次、预算与断言不缩减。
+
+阶段3／4／5保持收口；阶段6当前唯一进行中为当前包旧库升级卡点定位，后续依次关闭正式HTTP冷重开／热回执／投影、剩余体积与真机成本。Windows／Android真机继续明确未验收，mainReplicationReleaseReady保持false。
+
+## 阶段6手机原升级流的原生校验成本
+
+复用前项手机已封口的124617339字节原变化流（SHA e1b11308…）及升级前冻结主库（SHA37e696f8…），在电脑同源隔离副本走实际原生流式提交、原布局迁移、CAS、旧载荷校验与压页，没有重新规划、清库或改写原事件。原实现通过但提交212810.962毫秒，metadata-validated累计175673毫秒；CPU采样定位到逐行规范JSON哈希与旧载荷验证。
+
+共同规范JSON摘要现在用固定8KiB缓冲合并碎片，保持UTF-16键排序、数字与转义的原字节语义；新见证转换仍完整校验SQL类型、版本及引用，只省去最终未使用的旧二进制摘要计算。显式不可变／物理重建声明按本次profile预先归集，逐行仍核验声明资格、来源和完整规范摘要；无表名／插件分支。原生安装增加有界结构化阶段耗时日志，只有哈希化作用域、阶段和耗时，不包含用户载荷。
+
+优化版本复用同一来源SHA与同一变化流通过：原生提交197112.630毫秒，metadata-validated累计160221毫秒，最终377147392字节；原检查点、29份原事件／10份原发件、完整性与外键保持，原输入SHA不变。提交时间约改善7.38%，并未解决所有启动成本；两次均为电脑debug原生分段，排除Worker规划、传输与Cargo编译。原跑次有两段5秒CPU采样，后跑次一段，记录采样口径差异，不将此当手机或生产包性能验收。材料见phone-native-upgrade-retry/{dcb599c5-58bb-46f3-973a-7bc6d7fbeb74,56e68325-9743-417f-b266-4111c2ad274e}/summary.json、stage6/phone-native-upgrade-comparison.json及stage6-phone-native-{upgrade,validation,buffered}.sample.txt。
+
+相关原生契约9项通过，包括独立Node／WASM材料的18种JSON／TR／见证组合、类型／版本／引用和损坏负控、真实COMMIT失败回滚重试、未知状态与旧原包保全；新增规范摘要边界核对手写预期字节，覆盖UTF-16排序、转义、负零及跨缓冲长度。最终阶段日志装配后9项再次通过，见stage6-native-upgrade-hash-contracts-final.log；误用过宽过滤的诊断调用已停止，不计通过。数据库边界与文档检查通过，文档既有2处超期警告保留；没有结构或协议变化，不重跑双端既有TypeScript／Vite检查。正式full-receiver-audit/run.mjs --legacy-metadata独立对账在120秒预算内94.492秒通过：632392逻辑行、632411份完整逻辑载荷、633304身份绑定、5份原profile见证、149张原物理表及144张表隐藏rowid全部保持，输入SHA不变；见后跑次audits/{originals,originals-logical,bounded-result}.json。该电脑原生分段已闭环，下一项将当前阶段日志和优化装入原位测试包，在原480秒上限内确认手机升级／启动，后续继续正式HTTP冷重开与成本终验；不把本项当作真机通过。

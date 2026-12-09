@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{ffi, params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use tauri::{AppHandle, WebviewWindow};
 
 const MAX_IMAGE: i64 = 256 * 1024 * 1024;
@@ -270,6 +270,17 @@ fn validate_metadata_changes(
     let next = &request.next;
     let legacy:bool=db.query_row("SELECT materialized=CAST('replica-rows-v1' AS BLOB) FROM replica_state WHERE id='main'",[],|row|row.get(0)).map_err(|e|e.to_string())?;
     let mut column_names = BTreeMap::new();
+    let physical_tables: HashSet<&str> = request.profile["tables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|table| table["appendOnly"] == true)
+        .filter_map(|table| table["name"].as_str())
+        .filter(|name| {
+            request.profile["definition"]["policies"][*name]["rowSnapshot"].as_str()
+                == Some("immutable-physical@1")
+        })
+        .collect();
     let mut original_basis: Option<(Vec<u8>, String)> = None;
     let origins = super::replica_row_reencoding::RowOriginProofs::new()?;
     let mut references = if super::replica_reference_storage::integer(db)? {
@@ -373,18 +384,7 @@ fn validate_metadata_changes(
                         [&reference[0], &reference[1], &reference[2]],
                         dictionary,
                     )? {
-                        if new_witness
-                            && (request.profile["definition"]["policies"][&reference[0]]
-                                ["rowSnapshot"]
-                                .as_str()
-                                != Some("immutable-physical@1")
-                                || !request.profile["tables"].as_array().is_some_and(|tables| {
-                                    tables.iter().any(|table| {
-                                        table["name"].as_str() == Some(reference[0].as_str())
-                                            && table["appendOnly"] == true
-                                    })
-                                }))
-                        {
+                        if new_witness && !physical_tables.contains(reference[0].as_str()) {
                             return Err("REPLICA_UPGRADE_INVALID: 不可变行见证缺少显式声明".into());
                         }
                         origins.remember(proof)?;
@@ -450,9 +450,9 @@ fn commit_changes(
     request: &UpgradeCommit,
     mut changes: UpgradeChanges<'_, '_>,
 ) -> Result<String, String> {
-    #[cfg(test)]
     let timing = std::time::Instant::now();
     let previous = &request.scope.configuration;
+    upgrade_timing(timing, "started", previous);
     let next = &request.next;
     if request
         .reference_storage
@@ -541,13 +541,11 @@ fn commit_changes(
             Ok(())
         },
         |tx| {
-            #[cfg(test)]
-            upgrade_timing(timing, "schema-ready");
+            upgrade_timing(timing, "schema-ready", previous);
             if request.reference_storage == Some(2) {
                 super::replica_reference_storage::migrate(tx)?;
             }
-            #[cfg(test)]
-            upgrade_timing(timing, "references-ready");
+            upgrade_timing(timing, "references-ready", previous);
             let (origins, original_profile) = match validation.take() {
                 Some(validation) => validation,
                 None => validate_metadata_changes(
@@ -558,8 +556,7 @@ fn commit_changes(
                     &mut changes,
                 )?,
             };
-            #[cfg(test)]
-            upgrade_timing(timing, "metadata-validated");
+            upgrade_timing(timing, "metadata-validated", previous);
             match &mut changes {
                 UpgradeChanges::Flat(bytes) => {
                     replica_commit::apply_in_transaction(tx, bytes, &BTreeMap::new(), &next.tables)?
@@ -571,13 +568,11 @@ fn commit_changes(
                     &next.tables,
                 )?,
             }
-            #[cfg(test)]
-            upgrade_timing(timing, "changes-applied");
+            upgrade_timing(timing, "changes-applied", previous);
             if let Some(profile) = &original_profile {
                 origins.verify(tx, profile)?;
             }
-            #[cfg(test)]
-            upgrade_timing(timing, "origins-verified");
+            upgrade_timing(timing, "origins-verified", previous);
             let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)", params![next.source_id,next.epoch,next.actor,next.profile_hash], |row|row.get(0)).map_err(|e|e.to_string())?;
             if !valid {
                 return Err("REPLICA_UPGRADE_INVALID: 升级后的复制身份不符".into());
@@ -597,18 +592,26 @@ fn commit_changes(
             Ok(())
         },
     )?;
-    #[cfg(test)]
-    upgrade_timing(timing, "committed");
+    upgrade_timing(timing, "committed", previous);
     if request.reference_storage == Some(2) {
         super::replica_metadata_pack::pack(db, true)?;
     }
+    upgrade_timing(timing, "metadata-packed", previous);
     replica_commit::token(db)
 }
 
-#[cfg(test)]
-fn upgrade_timing(started: std::time::Instant, phase: &'static str) {
+fn upgrade_timing(
+    started: std::time::Instant,
+    phase: &'static str,
+    configuration: &capture::CaptureConfiguration,
+) {
+    super::replica_diagnostics::upgrade_phase(configuration, phase, started.elapsed());
+    #[cfg(test)]
     if std::env::var("TAU_NATIVE_UPGRADE_TIMING").ok().as_deref() == Some("1") {
-        eprintln!("TAU_NATIVE_UPGRADE_PHASE: {phase} {}", started.elapsed().as_millis());
+        eprintln!(
+            "TAU_NATIVE_UPGRADE_PHASE: {phase} {}",
+            started.elapsed().as_millis()
+        );
     }
 }
 

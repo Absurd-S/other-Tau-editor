@@ -38,10 +38,6 @@ pub(super) fn record(
             value["commitHash"] = json!(hash(token.as_bytes()));
         }
     }
-    value["time"] = json!(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64);
     if let Some(event) = event {
         if phase == "commit" {
             value["eventHash"] = json!(hash(event.as_bytes()));
@@ -52,6 +48,34 @@ pub(super) fn record(
     if let Some(error) = error {
         value["errorCode"] = json!(error);
     }
+    emit(phase, value);
+}
+
+pub(super) fn upgrade_phase(
+    configuration: &CaptureConfiguration,
+    reason: &'static str,
+    elapsed: std::time::Duration,
+) {
+    let mut value = context(configuration, None);
+    value["version"] = json!(1);
+    value["phase"] = json!("lifecycle");
+    value["action"] = json!("upgrade");
+    value["role"] = json!("candidate");
+    value["reason"] = json!(reason);
+    value["state"] = json!(if reason == "started" {
+        "requested"
+    } else {
+        "complete"
+    });
+    value["durationMs"] = json!(elapsed.as_secs_f64() * 1000.0);
+    emit("lifecycle", value);
+}
+
+fn emit(phase: &'static str, mut value: Value) {
+    value["time"] = json!(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64);
     if let Ok(mut recent) = RECENT.get_or_init(|| Mutex::new(VecDeque::new())).lock() {
         recent.push_back(value.clone());
         if recent.len() > 128 {
