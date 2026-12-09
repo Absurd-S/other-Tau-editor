@@ -12,7 +12,11 @@ import {
   CONTENT_ENTITY_METADATA_SLOTS,
 } from "@tau/db-schema/content-identities";
 import { NODE_DOCUMENT_VERSION, WHITEBOARD_DOCUMENT_VERSION } from "@tau/collaboration";
-export { compileReplicationProfile } from "@tau/db-schema/replication";
+export {
+  compileReplicationProfile,
+  canonicalReplicationTable,
+  canonicalJson,
+} from "@tau/db-schema/replication";
 export { decodeReplicaProfileMaterial } from "@tau/database-replication/schema-history";
 
 export * as Y from "yjs";

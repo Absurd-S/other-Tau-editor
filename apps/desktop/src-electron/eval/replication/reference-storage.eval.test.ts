@@ -5,7 +5,14 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { statSync, writeFileSync, mkdirSync } from "node:fs";
 import { resolve, relative, isAbsolute } from "node:path";
-import { canonicalJson, referenceKey, REPLICA_METADATA } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  canonicalReplicationTable,
+  compileReplicationProfile,
+  referenceKey,
+  REPLICA_METADATA,
+} from "@tau/db-schema/replication";
+import { decodeReplicaProfileMaterial } from "@tau/database-replication/schema-history";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaRows } from "@tau/database-replication/rows";
@@ -29,6 +36,9 @@ import { standaloneImage } from "@tau/database-replication/physical";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 const { Metadata, compareMetadata } = createRequire(import.meta.url)(
   "./full-receiver-audit/metadata.cjs"
+);
+const { verifyProfileMaterial } = createRequire(import.meta.url)(
+  "./full-receiver-audit/profile-material.cjs"
 );
 
 it.runIf(process.env.TAU_METADATA_UPGRADE_BENCH === "1").each(["Node", "WASM"] as const)(
@@ -725,6 +735,26 @@ it.each(["Node", "WASM"] as const)(
       expect(store.checkpoint()).toEqual(original);
       expect(store.logicalRows()).toEqual(current);
       expect(store.frames()).toEqual(frames);
+      // 本机编译缓存允许列重排，但不能借保持原hash覆盖字段契约。
+      const cache = JSON.parse(JSON.stringify(store.profile));
+      delete cache.definition;
+      for (const table of cache.tables) table.columns.reverse();
+      const input = {
+        hash: store.profile.hash,
+        material: Buffer.from(await store.schemaMaterial()).toString(),
+        cache,
+      };
+      const protocol = {
+        canonicalJson,
+        canonicalReplicationTable,
+        compileReplicationProfile,
+        decodeReplicaProfileMaterial,
+      };
+      expect((await verifyProfileMaterial(input, protocol)).cacheValidated).toBe(true);
+      cache.tables[0].fields[0].id = "changed-contract";
+      await expect(verifyProfileMaterial(input, protocol)).rejects.toThrow(
+        "profile-cache-contract-differs"
+      );
       const row = original.rows.find(row => row.ref.table === "notes");
       if (!row) throw new Error("original immutable baseline absent");
       const payload = db

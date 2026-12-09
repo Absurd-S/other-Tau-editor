@@ -1,4 +1,4 @@
-import collections, hashlib, json, sqlite3, struct, sys
+import collections, hashlib, json, sqlite3, struct, sys, subprocess
 from pathlib import Path
 from physical import key, typed
 from identities import identity_rows
@@ -92,15 +92,30 @@ def audit(source, target, output):
     captures = [json.loads(db.execute("SELECT configuration FROM replica_capture_state WHERE id='main'").fetchone()[0]) for db in dbs]
     for name in ('sourceId', 'generation', 'epoch', 'actor'):
         assert name in captures[0] and captures[0][name] == captures[1][name], 'changed-original-capture-binding'
-    witness_query = "SELECT key,value FROM schema_meta WHERE key GLOB 'replica:definition:*' OR key GLOB 'replica:compiled:*' OR key GLOB 'replica:profile:*'"
+    witness_query = "SELECT key,value FROM schema_meta WHERE key GLOB 'replica:definition:*' OR key GLOB 'replica:compiled:*'"
     old_materials = dict(dbs[0].execute(witness_query))
     new_materials = dict(dbs[1].execute(witness_query))
     assert all(new_materials.get(name) == value for name, value in old_materials.items()), 'changed-original-profile-witness'
+    caches = [dict(db.execute("SELECT key,value FROM schema_meta WHERE key GLOB 'replica:profile:*'")) for db in dbs]
+    for name, original in caches[0].items():
+        assert name in caches[1], 'missing-original-profile-cache'
+        profile_hash = name.rsplit(':', 1)[1]
+        definition = old_materials.get('replica:definition:' + profile_hash)
+        material = old_materials.get('replica:compiled:' + profile_hash)
+        for raw in (original, caches[1][name]):
+            request = {'hash': profile_hash, 'cache': json.loads(raw)}
+            if definition is not None:
+                request['definition'] = json.loads(definition)
+            else:
+                assert material is not None, 'missing-authoritative-profile-material'
+                request['material'] = material
+            checked = subprocess.run(['node', str(Path(__file__).with_name('profile-material.cjs'))], input=json.dumps(request), text=True, capture_output=True, check=True)
+            assert json.loads(checked.stdout)['cacheValidated'], 'unverified-profile-cache'
     for db in dbs:
         db.rollback()
         db.close()
     assert hashes == [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
-    report = {'passed': True, 'legacyLogicalRowsPreserved': count, 'completeLogicalPayloadsPreserved': payloads, 'identityBindingsPreserved': len(bindings[0]), 'originalProfileWitnessesPreserved': len(old_materials), 'originalPhysicalTablesChecked': len(tables), 'physicalTables': tables, 'inputFilesUnchanged': True, 'scope': 'unchanged complete logical values and versions, identity addresses and retained original physical rows; new rows permitted'}
+    report = {'passed': True, 'legacyLogicalRowsPreserved': count, 'completeLogicalPayloadsPreserved': payloads, 'identityBindingsPreserved': len(bindings[0]), 'originalProfileWitnessesPreserved': len(old_materials), 'profileCachesValidated': len(caches[0]), 'originalPhysicalTablesChecked': len(tables), 'physicalTables': tables, 'inputFilesUnchanged': True, 'scope': 'unchanged complete logical values and versions, identity addresses and retained original physical rows; immutable profile witnesses retained and mutable caches contract-equivalent; new rows permitted'}
     Path(output).write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps({name: value for name, value in report.items() if name != 'physicalTables'}))
 

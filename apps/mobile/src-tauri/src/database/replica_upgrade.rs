@@ -450,6 +450,8 @@ fn commit_changes(
     request: &UpgradeCommit,
     mut changes: UpgradeChanges<'_, '_>,
 ) -> Result<String, String> {
+    #[cfg(test)]
+    let timing = std::time::Instant::now();
     let previous = &request.scope.configuration;
     let next = &request.next;
     if request
@@ -539,9 +541,13 @@ fn commit_changes(
             Ok(())
         },
         |tx| {
+            #[cfg(test)]
+            upgrade_timing(timing, "schema-ready");
             if request.reference_storage == Some(2) {
                 super::replica_reference_storage::migrate(tx)?;
             }
+            #[cfg(test)]
+            upgrade_timing(timing, "references-ready");
             let (origins, original_profile) = match validation.take() {
                 Some(validation) => validation,
                 None => validate_metadata_changes(
@@ -552,6 +558,8 @@ fn commit_changes(
                     &mut changes,
                 )?,
             };
+            #[cfg(test)]
+            upgrade_timing(timing, "metadata-validated");
             match &mut changes {
                 UpgradeChanges::Flat(bytes) => {
                     replica_commit::apply_in_transaction(tx, bytes, &BTreeMap::new(), &next.tables)?
@@ -563,9 +571,13 @@ fn commit_changes(
                     &next.tables,
                 )?,
             }
+            #[cfg(test)]
+            upgrade_timing(timing, "changes-applied");
             if let Some(profile) = &original_profile {
                 origins.verify(tx, profile)?;
             }
+            #[cfg(test)]
+            upgrade_timing(timing, "origins-verified");
             let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)", params![next.source_id,next.epoch,next.actor,next.profile_hash], |row|row.get(0)).map_err(|e|e.to_string())?;
             if !valid {
                 return Err("REPLICA_UPGRADE_INVALID: 升级后的复制身份不符".into());
@@ -585,7 +597,16 @@ fn commit_changes(
             Ok(())
         },
     )?;
+    #[cfg(test)]
+    upgrade_timing(timing, "committed");
     replica_commit::token(db)
+}
+
+#[cfg(test)]
+fn upgrade_timing(started: std::time::Instant, phase: &'static str) {
+    if std::env::var("TAU_NATIVE_UPGRADE_TIMING").ok().as_deref() == Some("1") {
+        eprintln!("TAU_NATIVE_UPGRADE_PHASE: {phase} {}", started.elapsed().as_millis());
+    }
 }
 
 #[derive(Deserialize)]
