@@ -268,6 +268,63 @@ fn stale_generation_schema_and_pending_capture_configuration_cannot_silently_cha
     assert_eq!(count(&db), 1);
 }
 
+// 会话原件小分片曾反复编译整份结构；复用语句不能复用来源或主键验证结果。
+#[test]
+fn scoped_writes_recheck_live_source_and_structure_after_cached_ddl_rollback() {
+    let mut db = super::super::main_connection::MainConnection::new(database());
+    let config = configuration();
+    configure(&mut db, &config).unwrap();
+    assert!(replica_scoped_writes_allowed(&db, &config, &["facts"]).unwrap());
+    assert!(!replica_scoped_writes_allowed(&db, &config, &["uncaptured"]).unwrap());
+    db.execute("INSERT INTO replica_state VALUES('main','source','epoch',?1,'native',0,0,0,x'CAFE',x'BEEF')",[&config.profile_hash]).unwrap();
+    assert!(replica_scoped_writes_allowed(&db, &config, &["facts"]).unwrap());
+    let mut stale = config.clone();
+    stale.actor = "stale-actor".into();
+    assert!(replica_scoped_writes_allowed(&db, &stale, &["facts"]).is_err());
+    assert!(!replica_scoped_writes_allowed(&db, &config, &["uncaptured"]).unwrap());
+    db.execute("UPDATE replica_state SET actor_id='different'", [])
+        .unwrap();
+    assert!(!replica_scoped_writes_allowed(&db, &config, &["facts"]).unwrap());
+    db.execute("UPDATE replica_state SET actor_id='native'", [])
+        .unwrap();
+    db.execute_batch("SAVEPOINT valid_shape;DROP TABLE facts;CREATE TABLE facts(id TEXT PRIMARY KEY NOT NULL,label TEXT)").unwrap();
+    validate(&db, &config).unwrap();
+    let prior_cookie: i64 = db
+        .pragma_query_value(None, "schema_version", |row| row.get(0))
+        .unwrap();
+    db.execute_batch("ROLLBACK TO valid_shape;RELEASE valid_shape")
+        .unwrap();
+    for definition in [
+        "CREATE TABLE facts(id TEXT,label TEXT)",
+        "CREATE TABLE facts(id TEXT PRIMARY KEY,label TEXT)",
+        "CREATE TABLE facts(id INTEGER,label TEXT,PRIMARY KEY(id,label))",
+    ] {
+        db.execute_batch(&format!(
+            "SAVEPOINT invalid_shape;DROP TABLE facts;{definition}"
+        ))
+        .unwrap();
+        let current_cookie: i64 = db
+            .pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(current_cookie, prior_cookie);
+        assert!(validate(&db, &config)
+            .unwrap_err()
+            .to_string()
+            .contains("REPLICA_CAPTURE_INVALID"));
+        db.execute_batch("ROLLBACK TO invalid_shape;RELEASE invalid_shape")
+            .unwrap();
+    }
+    assert!(replica_scoped_writes_allowed(&db, &config, &["facts"]).unwrap());
+    db.execute(
+        "UPDATE schema_meta SET value='changed-generation' WHERE key='local_generation'",
+        [],
+    )
+    .unwrap();
+    assert!(replica_scoped_writes_allowed(&db, &config, &["facts"])
+        .unwrap_err()
+        .contains("DATABASE_REPLACED"));
+}
+
 #[test]
 #[ignore = "requires isolated persistent database and serialized native capture requests"]
 fn native_capture_ports() {

@@ -87,21 +87,19 @@ fn validate_scope(
             return Err(failure("REPLICA_CAPTURE_INVALID: 捕获表身份无效"));
         }
         let sql: Option<String> = db
-            .query_row(
-                "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
-                [name],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1")?
+            .query_row([name], |row| row.get(0))
             .optional()?;
         if sql.is_none_or(|sql| sql.to_ascii_uppercase().contains("VIRTUAL TABLE")) {
             return Err(failure("REPLICA_CAPTURE_INVALID: 捕获表缺失或不是普通表"));
         }
-        let mut query = db.prepare(&format!("PRAGMA table_info(\"{name}\")"))?;
+        let mut query =
+            db.prepare_cached("SELECT pk,\"notnull\",type FROM pragma_table_info(?1) WHERE pk>0")?;
         let keys = query
-            .query_map([], |row| {
+            .query_map([name], |row| {
                 Ok((
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, bool>(3)?,
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, bool>(1)?,
                     row.get::<_, String>(2)?,
                 ))
             })?
@@ -146,26 +144,47 @@ pub(crate) fn verify_configuration(
 }
 
 pub(crate) fn replica_writes_allowed(db: &Connection, tables: &[&str]) -> Result<bool, String> {
+    replica_writes_allowed_for(db, tables, None)
+}
+
+pub(crate) fn replica_scoped_writes_allowed(
+    db: &Connection,
+    configuration: &CaptureConfiguration,
+    tables: &[&str],
+) -> Result<bool, String> {
+    replica_writes_allowed_for(db, tables, Some(configuration))
+}
+
+fn replica_writes_allowed_for(
+    db: &Connection,
+    tables: &[&str],
+    expected: Option<&CaptureConfiguration>,
+) -> Result<bool, String> {
     let replicated: bool = db
         .query_row("SELECT EXISTS(SELECT 1 FROM replica_state)", [], |row| {
             row.get(0)
         })
         .map_err(|e| e.to_string())?;
-    if !replicated {
+    if !replicated && expected.is_none() {
         return Ok(true);
     }
-    let raw: Option<String> = db
-        .query_row(
-            "SELECT configuration FROM replica_capture_state WHERE id='main'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some(raw) = raw else { return Ok(false) };
-    let configuration: CaptureConfiguration =
-        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    verify_configuration(db, &configuration)?;
+    let owned;
+    let configuration = if let Some(expected) = expected {
+        expected
+    } else {
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT configuration FROM replica_capture_state WHERE id='main'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(raw) = raw else { return Ok(false) };
+        owned = serde_json::from_str::<CaptureConfiguration>(&raw).map_err(|e| e.to_string())?;
+        &owned
+    };
+    verify_configuration(db, configuration)?;
     if tables.iter().any(|name| {
         !configuration
             .tables
@@ -174,7 +193,22 @@ pub(crate) fn replica_writes_allowed(db: &Connection, tables: &[&str]) -> Result
     }) {
         return Ok(false);
     }
-    db.query_row("SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)", params![configuration.source_id,configuration.epoch,configuration.actor,configuration.profile_hash], |row| row.get(0)).map_err(|e| e.to_string())
+    let allowed = if replicated {
+        "SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)"
+    } else {
+        "SELECT NOT EXISTS(SELECT 1 FROM replica_state) OR EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)"
+    };
+    db.query_row(
+        allowed,
+        params![
+            configuration.source_id,
+            configuration.epoch,
+            configuration.actor,
+            configuration.profile_hash
+        ],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /** 仅由已校验profile的宿主启用；未转换的旧复制日志或捕获队列不能隐式换代。 */

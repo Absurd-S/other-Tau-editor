@@ -235,7 +235,6 @@ fn install(
 }
 fn guard_scope(db: &Connection, request: &SessionRequest) -> Result<(), String> {
     let source = if let Some(configuration) = &request.capture {
-        super::capture::verify_configuration(db, configuration)?;
         if configuration.generation != request.scope.generation
             || ![
                 "chat_session",
@@ -245,8 +244,9 @@ fn guard_scope(db: &Connection, request: &SessionRequest) -> Result<(), String> 
             ]
             .iter()
             .all(|name| configuration.tables.iter().any(|table| table == name))
-            || !super::capture::replica_writes_allowed(
+            || !super::capture::replica_scoped_writes_allowed(
                 db,
+                configuration,
                 &[
                     "chat_session_records",
                     "resource_blobs",
