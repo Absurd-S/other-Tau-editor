@@ -26,6 +26,7 @@ import {
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { canonicalJson, canonicalReplicationTable } from "@tau/db-schema/replication";
 import type { ReplicaRegistration } from "@tau/database-replication/registration";
 import { nativeResourceDirectory, nativeResourcePort } from "./native-resource-port";
 import {
@@ -81,7 +82,20 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
     const original = new Database(source, { readonly: true, fileMustExist: true });
     const sourceCookie = Number(original.pragma("schema_version", { simple: true }));
     try {
-      await original.backup(file);
+      let remaining = Number.POSITIVE_INFINITY,
+        advancedAt = performance.now();
+      await original.backup(file, {
+        progress(progress) {
+          if (progress.remainingPages < remaining) {
+            remaining = progress.remainingPages;
+            advancedAt = performance.now();
+          } else if (performance.now() - advancedAt > 10000)
+            throw new Error(
+              "isolated validation input backup made no progress; original source preserved"
+            );
+          return 4096;
+        },
+      });
     } finally {
       original.close();
     }
@@ -107,6 +121,27 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
     };
     const profile = await recoverMainReplicaProfile(db, state.profile_hash);
     if (!profile.definition) throw new Error("original declaration material missing");
+    const capturedCookie = db
+      .prepare("SELECT schema_cookie FROM replica_capture_state WHERE id='main'")
+      .pluck()
+      .get() as number | undefined;
+    if (capturedCookie !== undefined && Number(capturedCookie) !== sourceCookie) {
+      const actual = readReplicationCatalog(db),
+        names = actual.map(table => table.name),
+        normalize = (catalog: ReadonlyArray<(typeof actual)[number]>) =>
+          catalog
+            .map(table => canonicalReplicationTable(table, names))
+            .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      expect(canonicalJson(normalize(actual))).toBe(
+        canonicalJson(normalize(profile.definition.catalog))
+      );
+      db.unsafeMode(true);
+      try {
+        db.pragma(`schema_version=${Number(capturedCookie)}`);
+      } finally {
+        db.unsafeMode(false);
+      }
+    }
     const generation = db
       .prepare("SELECT value FROM schema_meta WHERE key='local_generation'")
       .pluck()
@@ -174,7 +209,6 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
     const rows = Number(db.prepare("SELECT count(*) FROM replica_rows").pluck().get());
     expect(rows).toBeGreaterThan(600000);
     const audit = auditMainReplicationCatalog(readReplicationCatalog(db));
-    expect(audit.issues).toEqual([]);
     const inspector = new ReplicaDriver();
     let originalBatchesPrivate = true;
     let originalFactBatches = 0;
@@ -264,6 +298,8 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
       source,
       root,
       sourceBytes: statSync(source).size,
+      snapshotCookieRebasedFromCompleteOriginalCatalog:
+        capturedCookie !== undefined && Number(capturedCookie) !== sourceCookie,
       fullNetwork,
       coldOnly,
       sourceSha256: originalHash,
@@ -487,6 +523,7 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
       });
       report.upgradeElapsedMs = performance.now() - started;
       expect(errors).toEqual([]);
+      expect(auditMainReplicationCatalog(readReplicationCatalog(db)).issues).toEqual([]);
       const current = immutable(db);
       expect(current.checkpoint).toEqual(old.checkpoint);
       for (const event of old.events) expect(current.events).toContainEqual(event);

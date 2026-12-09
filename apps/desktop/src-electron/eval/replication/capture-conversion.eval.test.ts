@@ -23,6 +23,141 @@ import {
 } from "../../main/modules/database-replication/local-relay";
 import { nativeResourcePort, nativeCaptureTail } from "./native-resource-port";
 
+it.runIf(process.env.TAU_CAPTURE_LEGACY_METADATA === "1")(
+  "旧源缺少新增本机元数据表时，隔离规划仍保全原捕获并经原生事务确认",
+  async () => {
+    const directory = resolve(
+      "../../output/replica-business/capture-legacy-metadata",
+      randomUUID()
+    );
+    mkdirSync(directory, { recursive: true });
+    const file = join(directory, "main.db"),
+      db = new Database(file);
+    db.exec(
+      schema +
+        ";CREATE TABLE legacy_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,value INTEGER NOT NULL);INSERT INTO legacy_facts VALUES(1,1);INSERT INTO library_identity VALUES(1,'library','legacy-base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1)"
+    );
+    const policies: Record<string, TablePolicy> = Object.fromEntries(
+      readReplicationCatalog(db).map(table => [table.name, { scope: "local" }])
+    );
+    policies.legacy_facts = {};
+    const store = await ReplicaStore.open(
+        new ReplicaDriver({}, db),
+        { source: "library", epoch: "legacy-metadata", actor: "source" },
+        policies
+      ),
+      configuration = {
+        sourceId: "library",
+        generation: "generation",
+        epoch: "legacy-metadata",
+        actor: "source",
+        profileHash: store.profile.hash,
+        tables: ["legacy_facts"],
+      },
+      state = db.prepare("SELECT * FROM replica_state").get() as Record<string, unknown>,
+      checkpoint = db.prepare("SELECT checkpoint FROM replica_state").pluck().get();
+    store.close({ keepDatabase: true });
+    db.exec("DELETE FROM replica_state");
+    const port = nativeResourcePort(directory, join(directory, "native.log"), {
+      test: "database::capture::tests::native_capture_ports",
+      environment: { TAU_NATIVE_CAPTURE_DB: file },
+      marker: "TAU_NATIVE_CAPTURE_REPLY:",
+    });
+    try {
+      await port.request({ action: "configure", configuration });
+      const keys = Object.keys(state);
+      db.prepare(
+        `INSERT INTO replica_state(${keys.join(",")})VALUES(${keys.map(() => "?").join(",")})`
+      ).run(...Object.values(state));
+      // 真实既有库停留在v2以前，原队列确认必须先于新增本机表的正式迁移。
+      const missing = [
+        "replica_row_origins",
+        "replica_reference_basis",
+        "replica_unknown_state",
+        "replica_schema_versions",
+        "replica_reference_index",
+        "replica_reference_index_state",
+        "replica_reference_targets",
+        "replica_peer_records",
+        "replica_peer_counter",
+        "replica_resource_cache",
+        "replica_rollup_state",
+        "replica_rollup_frames",
+        "replica_resource_gc_releases",
+        "replica_resource_gc_fences",
+      ];
+      for (const table of missing) db.exec(`DROP TABLE ${table}`);
+      db.exec(
+        "UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)WHERE id='main'"
+      );
+      await port.request({
+        action: "business",
+        kind: "transaction",
+        sql: "UPDATE legacy_facts SET value=2 WHERE id=1",
+      });
+      const access: CapturedSourceAccess = {
+        observe: () =>
+          port.request({ action: "observe", scope: { database: "library", configuration } }),
+        tail: input => nativeCaptureTail(port, configuration, input),
+        async snapshot() {
+          const value = await port.request<{ stamp: string; image: string }>({
+            action: "snapshot",
+          });
+          return { stamp: value.stamp, image: Buffer.from(value.image, "base64") };
+        },
+        async inverse(receipt) {
+          return Buffer.from(
+            await port.request<string>({
+              action: "inverse",
+              scope: { database: "library", configuration },
+              receipt,
+            }),
+            "base64"
+          );
+        },
+        commit: input =>
+          port.request({
+            action: "convert",
+            scope: { database: "library", configuration },
+            ...input,
+            bytes: Buffer.from(input.bytes).toString("base64"),
+          }),
+        check: () => {
+          if (!db.open) throw new Error("fixture closed");
+        },
+      };
+      const result = await convertCapturedSource(access, {
+        configuration,
+        policies,
+        storeOptions: { initialization: "resume", protocolEpoch: 2 },
+        createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
+      });
+      expect(result).toMatchObject({ status: "committed", converted: 1, pending: false });
+      expect(
+        db.prepare("SELECT count(*) FROM replica_capture_batches").safeIntegers(true).pluck().get()
+      ).toBe(0n);
+      expect(
+        db.prepare("SELECT value FROM legacy_facts WHERE id=1").safeIntegers(true).pluck().get()
+      ).toBe(2n);
+      expect(db.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(checkpoint);
+      expect(db.prepare("SELECT id FROM replica_events").pluck().all()).toEqual(["source#1"]);
+      expect(db.prepare("SELECT event_id FROM replica_outbox").pluck().all()).toEqual(["source#1"]);
+      expect(
+        db
+          .prepare(
+            `SELECT name FROM sqlite_schema WHERE name IN (${missing.map(() => "?").join(",")})`
+          )
+          .all(...missing)
+      ).toEqual([]);
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+    } finally {
+      await port.close();
+      if (db.open) db.close();
+    }
+  },
+  60000
+);
+
 const business = `
 CREATE TABLE capture_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,score INTEGER NOT NULL,note TEXT,paint TEXT);
 CREATE TABLE capture_links(owner INTEGER NOT NULL REFERENCES capture_facts(id),kind TEXT NOT NULL,PRIMARY KEY(kind,owner));

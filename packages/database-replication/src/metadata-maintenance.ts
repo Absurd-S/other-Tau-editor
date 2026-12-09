@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import metadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
 import { canonicalJson, type LogicalRow } from "@tau/db-schema/replication";
 import { decodeUtf8, encodeUtf8, Buffer } from "./bytes";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
@@ -13,6 +14,11 @@ import {
 
 export function replicaMetadataStorageReady(db: Database.Database): boolean {
   return replicaRowStorageReady(db) && replicaReferenceStorageCompleted(db);
+}
+
+/** 旧源的隔离观察只补齐引擎本机表，原业务结构和捕获材料继续按旧规则读取。 */
+export function initializeReplicaMetadata(db: Database.Database): void {
+  db.exec(metadataSql);
 }
 
 /** 调用方冻结开库并在成功后关闭旧规划会话，后继会话按新布局重新装配。 */

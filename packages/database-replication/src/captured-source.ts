@@ -15,6 +15,7 @@ import { standaloneImage } from "./physical";
 import { ReplicaStore, type ReplicaStoreOptions } from "./store";
 import type { PlannedReplicaCommit } from "./planned-endpoint";
 import { applyAllocatorSequences } from "./allocator-sequences";
+import { initializeReplicaMetadata } from "./metadata-maintenance";
 
 export interface CapturedSourceConfiguration {
   readonly sourceId: string;
@@ -193,6 +194,7 @@ async function openObservation(
       canonicalJson(JSON.parse(saved)) !== canonicalJson(configuration)
     )
       throw new Error("原生捕获配置已变化");
+    initializeReplicaMetadata(driver.db);
     const profile = await compileReplicationProfile(
       readReplicationCatalog(driver.db),
       { ...options.policies, ...replicaMetadataPolicies },

@@ -16,7 +16,6 @@ import {
 } from "./materialized-audit";
 import { createHash, randomUUID } from "./crypto";
 import type Database from "better-sqlite3";
-import metadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
 import {
   appendLocalReplicaEvent,
   canonicalJson,
@@ -73,6 +72,7 @@ import { ReplicaRowWitnesses, bindReplicaRowWitnesses, replicaRowWitnesses } fro
 import {
   compactReplicaMetadataPayloads,
   compactReplicaImmutableRows,
+  initializeReplicaMetadata,
 } from "./metadata-maintenance";
 import { ReplicaProfileHistory } from "./profile-history";
 import {
@@ -536,7 +536,7 @@ export class ReplicaStore {
         !driver.db.prepare("SELECT 1 FROM replica_state WHERE id='main'").get())
     )
       throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 原复制基线缺失，禁止隐式新建");
-    driver.db.exec(metadataSql);
+    initializeReplicaMetadata(driver.db);
     if (
       driver.db
         .prepare("SELECT active FROM replica_install_context WHERE id='main'")
