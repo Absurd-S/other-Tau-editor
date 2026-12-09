@@ -56,7 +56,7 @@ import {
 import {
   replicaResourceGcHeldSql,
   readReplicaResourceCollectionHeld,
-  replicaLocalResourceGcPlanPages,
+  replicaLocalCollectionGcPlanPages,
 } from "./resource-gc-fence";
 
 export interface PlannedReplicaRetention {
@@ -597,7 +597,7 @@ export class PlannedReplicaEndpoint {
     const rows = await this.query(replicaResourceGcHeldSql);
     if (readReplicaResourceCollectionHeld(rows)) return true;
     if (rows[0]?.plans === 0n || rows[0]?.plans === 0) return false;
-    const retained = replicaLocalResourceGcPlanPages(sql => this.query(sql), this.configuration);
+    const retained = replicaLocalCollectionGcPlanPages(sql => this.query(sql), this.configuration);
     while (!(await retained.next()).done) {
       /* 所有本机退役见证通过后才解除普通发布阻断。 */
     }

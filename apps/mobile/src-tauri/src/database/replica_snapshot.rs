@@ -963,6 +963,13 @@ mod tests {
     #[test]
     fn resource_participation_rechecks_cache_pins_and_commit_then_preserves_retired_material_on_cold_open(
     ) {
+        participation_rechecks_retention_and_commit(false);
+    }
+    #[test]
+    fn fact_participation_reuses_retention_and_commit_without_interpreting_business_fields() {
+        participation_rechecks_retention_and_commit(true);
+    }
+    fn participation_rechecks_retention_and_commit(fact: bool) {
         use super::super::replica_resource_gc as gc;
         let _registry = REGISTRY_TEST.lock().unwrap();
         let (db, scope) = scope_fixture();
@@ -985,6 +992,11 @@ mod tests {
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         let library = sha(br#"["source","epoch"]"#);
         let plan = serde_json::to_vec(&json!({"format":"tau-replica-resource-gc","version":1,"kind":"mark","nonce":"native-retention-plan","scope":{"source":"source","epoch":"epoch","profile":scope.configuration.profile_hash,"checkpoint":"anchor","protocolEpoch":2,"schemaRevision":52},"horizon":{},"participants":[{"actor":"native","roots":"1".repeat(64)}],"objects":[{"name":format!("tau-replica-v1/{library}/resources/chunks/{}.bin",sha(b"original")),"sha256":sha(b"original"),"declaredBytes":8}]})).unwrap();
+        let plan = if fact {
+            serde_json::to_vec(&json!({"format":"tau-replica-fact-gc","version":1,"kind":"mark","handler":"history-payload@1","nonce":"native-retention-plan","scope":{"source":"source","epoch":"epoch","profile":scope.configuration.profile_hash,"checkpoint":"anchor","protocolEpoch":2,"schemaRevision":52},"horizon":{},"participants":[{"actor":"native","roots":"1".repeat(64)}],"entries":[{"id":"fact","payload":sha(b"original"),"original":{"source":"source","epoch":"epoch","row":{"table":"declared_facts","key":"natural-key","birth":"keyed"},"field":"declared_payload","origin":{"kind":"baseline","checkpoint":"anchor"},"sha256":sha(b"original")}}]})).unwrap()
+        } else {
+            plan
+        };
         let request = |action: &str| -> gc::ResourceGcRequest {
             release(&ReleaseRequest {
                 scope: scope.clone(),
@@ -1010,6 +1022,24 @@ mod tests {
             let prepared = gc::PreparedPlan::parse(input)?;
             gc::install(&db, input, &prepared, pins)
         };
+        if fact {
+            let mut foreign_origin: Value = serde_json::from_slice(&plan).unwrap();
+            foreign_origin["entries"][0]["original"]["source"] = json!("other-library");
+            let mut input = request("hold");
+            input.plan = STANDARD.encode(serde_json::to_vec(&foreign_origin).unwrap());
+            assert!(gc::PreparedPlan::parse(&input).is_err());
+            let mut unicode: Value = serde_json::from_slice(&plan).unwrap();
+            let mut first = unicode["entries"][0].clone();
+            let mut second = first.clone();
+            first["id"] = json!("\u{10000}");
+            second["id"] = json!("\u{e000}");
+            unicode["entries"] = json!([first, second]);
+            input.plan = STANDARD.encode(serde_json::to_vec(&unicode).unwrap());
+            assert!(gc::PreparedPlan::parse(&input).is_ok());
+            unicode["entries"][1] = unicode["entries"][0].clone();
+            input.plan = STANDARD.encode(serde_json::to_vec(&unicode).unwrap());
+            assert!(gc::PreparedPlan::parse(&input).is_err());
+        }
         let empty = HashSet::new();
         let input = request("hold");
         let mut pinned = HashSet::new();

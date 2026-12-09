@@ -20,6 +20,46 @@ fn is_hash(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+fn is_text(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|v| !v.is_empty() && v.len() <= 16_384 && !v.contains('\0'))
+}
+fn valid_fact_entries(value: &Value, scope: &Value) -> bool {
+    if !is_text(&value["handler"]) {
+        return false;
+    }
+    let Some(entries) = value["entries"]
+        .as_array()
+        .filter(|entries| !entries.is_empty() && entries.len() <= 256)
+    else {
+        return false;
+    };
+    let mut ids = HashSet::new();
+    entries.iter().all(|entry| {
+        let original = &entry["original"];
+        let row = &original["row"];
+        let origin = &original["origin"];
+        let id = entry["id"].as_str().unwrap_or("");
+        let unique = ids.insert(id);
+        entry.as_object().is_some_and(|v| v.len() == 3)
+            && unique
+            && is_text(&entry["id"])
+            && entry["payload"].as_str().is_some_and(is_hash)
+            && original.as_object().is_some_and(|v| v.len() == 6)
+            && original["source"] == scope["source"]
+            && original["epoch"] == scope["epoch"]
+            && is_text(&original["field"])
+            && original["sha256"].as_str().is_some_and(is_hash)
+            && row.as_object().is_some_and(|v| v.len() == 3)
+            && ["table", "key", "birth"]
+                .iter()
+                .all(|key| is_text(&row[*key]))
+            && origin.as_object().is_some_and(|v| v.len() == 2)
+            && ((origin["kind"] == "baseline" && is_text(&origin["checkpoint"]))
+                || (origin["kind"] == "event" && is_text(&origin["id"])))
+    })
+}
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResourceGcAction {
@@ -55,8 +95,11 @@ impl PreparedPlan {
         }
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         let scope = &value["scope"];
-        if value.as_object().is_none_or(|v| v.len() != 8)
-            || value["format"] != "tau-replica-resource-gc"
+        let fact = value["format"] == "tau-replica-fact-gc";
+        if value
+            .as_object()
+            .is_none_or(|v| v.len() != if fact { 9 } else { 8 })
+            || (!fact && value["format"] != "tau-replica-resource-gc")
             || value["version"] != 1
             || value["kind"] != "mark"
             || scope.as_object().is_none_or(|v| v.len() != 6)
@@ -109,39 +152,45 @@ impl PreparedPlan {
                 return Err(invalid());
             }
         }
-        let library = digest(
-            &serde_json::to_vec(&[
-                scope["source"].as_str().unwrap(),
-                scope["epoch"].as_str().unwrap(),
-            ])
-            .map_err(|_| invalid())?,
-        );
-        let root = format!("tau-replica-v1/{library}/resources/");
-        let objects = value["objects"]
-            .as_array()
-            .filter(|v| !v.is_empty() && v.len() <= 256)
-            .ok_or_else(invalid)?;
-        let mut names = HashSet::new();
-        for object in objects {
-            let name = object["name"].as_str().ok_or_else(invalid)?;
-            let hash = object["sha256"]
-                .as_str()
-                .filter(|v| is_hash(v))
-                .ok_or_else(invalid)?;
-            let local = name.strip_prefix(&root).ok_or_else(invalid)?;
-            let known = local == format!("chunks/{hash}.bin")
-                || local
-                    .strip_prefix("incarnations/")
-                    .and_then(|tail| tail.split_once('/'))
-                    .is_some_and(|(plan, tail)| is_hash(plan) && tail == format!("{hash}.bin"));
-            if object.as_object().is_none_or(|v| v.len() != 3)
-                || !known
-                || !names.insert(name)
-                || object["declaredBytes"].as_u64().is_none_or(|v| {
-                    v == 0 || v > crate::chunked_sync::protocol().chunk_bytes as u64
-                })
-            {
+        if fact {
+            if !valid_fact_entries(&value, scope) {
                 return Err(invalid());
+            }
+        } else {
+            let library = digest(
+                &serde_json::to_vec(&[
+                    scope["source"].as_str().unwrap(),
+                    scope["epoch"].as_str().unwrap(),
+                ])
+                .map_err(|_| invalid())?,
+            );
+            let root = format!("tau-replica-v1/{library}/resources/");
+            let objects = value["objects"]
+                .as_array()
+                .filter(|v| !v.is_empty() && v.len() <= 256)
+                .ok_or_else(invalid)?;
+            let mut names = HashSet::new();
+            for object in objects {
+                let name = object["name"].as_str().ok_or_else(invalid)?;
+                let hash = object["sha256"]
+                    .as_str()
+                    .filter(|v| is_hash(v))
+                    .ok_or_else(invalid)?;
+                let local = name.strip_prefix(&root).ok_or_else(invalid)?;
+                let known = local == format!("chunks/{hash}.bin")
+                    || local
+                        .strip_prefix("incarnations/")
+                        .and_then(|tail| tail.split_once('/'))
+                        .is_some_and(|(plan, tail)| is_hash(plan) && tail == format!("{hash}.bin"));
+                if object.as_object().is_none_or(|v| v.len() != 3)
+                    || !known
+                    || !names.insert(name)
+                    || object["declaredBytes"].as_u64().is_none_or(|v| {
+                        v == 0 || v > crate::chunked_sync::protocol().chunk_bytes as u64
+                    })
+                {
+                    return Err(invalid());
+                }
             }
         }
         Ok(Self {

@@ -8,7 +8,11 @@ import {
 import { Buffer } from "./bytes";
 import { bytesHash } from "./objects";
 import { decodeReplicaResourceGcMark, readReplicaResourceLifecycle } from "./resource-gc-lifecycle";
-import { replicaLocalResourceGcPlans } from "./resource-gc-fence";
+import {
+  replicaLocalResourceGcPlans,
+  replicaCollectionGcPhase,
+  transitionReplicaCollectionGc,
+} from "./resource-gc-fence";
 import {
   inspectReplicaResourceGcInventory,
   type ReplicaResourceGcCandidate,
@@ -133,18 +137,7 @@ export function inspectReplicaResourceGc(
     { mark } = decodeReplicaResourceGcMark(bytes, { ...store.configuration, id }),
     facts = inspectResourceFacts(store, mark, schemaRevision, local),
     { db } = store.driver;
-  const saved = db
-    .prepare(
-      "SELECT f.plan,COALESCE(r.phase,'held') AS phase FROM replica_resource_gc_fences f LEFT JOIN replica_resource_gc_releases r USING(plan_hash) WHERE f.plan_hash=?"
-    )
-    .get(Buffer.from(id, "hex")) as { plan: Uint8Array; phase: string } | undefined;
-  if (
-    saved &&
-    (!(saved.plan instanceof Uint8Array) ||
-      bytesHash(saved.plan) !== id ||
-      !["observed", "held", "released"].includes(saved.phase))
-  )
-    return invalid();
+  const phase = replicaCollectionGcPhase(store, id);
   const plans = [...replicaLocalResourceGcPlans(db, store.configuration)];
   if (!plans.some(plan => plan.id === id)) plans.push({ id, bytes });
   const lifecycle = readReplicaResourceLifecycle(store.configuration, plans),
@@ -153,7 +146,7 @@ export function inspectReplicaResourceGc(
       .sort((a, b) => (a.sha256 < b.sha256 ? -1 : a.sha256 > b.sha256 ? 1 : 0));
   return {
     id,
-    phase: (saved?.phase ?? "absent") as ReplicaResourceGcPhase,
+    phase,
     roots: facts.roots,
     lifecycle: lifecycle.digest,
     resources,
@@ -237,38 +230,12 @@ export function transitionReplicaResourceGc(
 ): ReplicaResourceGcTransitionResult {
   const stamp = store.driver.stamp();
   const inspection = inspectReplicaResourceGc(store, request.plan, schemaRevision, local);
-  if (!canTransitionReplicaResourceGc(request, inspection)) return { applied: false };
-  const { db } = store.driver,
-    key = Buffer.from(inspection.id, "hex");
-  return db
-    .transaction(() => {
-      if (store.driver.stamp() !== stamp) return { applied: false as const };
-      if (inspection.phase === "absent") {
-        db.prepare("INSERT INTO replica_resource_gc_fences VALUES(?,?)").run(
-          key,
-          Buffer.from(request.plan)
-        );
-        if (request.action === "remember")
-          db.prepare("INSERT INTO replica_resource_gc_releases VALUES(?,'observed')").run(key);
-      } else if (request.action === "hold" && inspection.phase === "observed") {
-        db.prepare("DELETE FROM replica_resource_gc_releases WHERE plan_hash=?").run(key);
-      } else if (request.action === "release") {
-        db.prepare(
-          "INSERT INTO replica_resource_gc_releases VALUES(?,'released') ON CONFLICT(plan_hash) DO UPDATE SET phase='released' WHERE phase<>'released'"
-        ).run(key);
-      }
-      const phase = db
-        .prepare(
-          "SELECT COALESCE((SELECT phase FROM replica_resource_gc_releases WHERE plan_hash=?),'held')"
-        )
-        .pluck()
-        .get(key);
-      if (!["observed", "held", "released"].includes(phase as string)) return invalid();
-      return {
-        applied: true as const,
-        phase: phase as Exclude<ReplicaResourceGcPhase, "absent">,
-        held: store.resourceCollectionHeld(),
-      };
-    })
-    .immediate();
+  if (request.action === "inspect" || !canTransitionReplicaResourceGc(request, inspection))
+    return { applied: false };
+  return transitionReplicaCollectionGc(
+    store,
+    { action: request.action, plan: request.plan },
+    inspection,
+    stamp
+  );
 }

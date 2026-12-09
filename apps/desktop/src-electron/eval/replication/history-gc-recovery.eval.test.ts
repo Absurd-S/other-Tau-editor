@@ -16,6 +16,20 @@ import {
 } from "@tau/database-replication/main/history-gc";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { historyGcSql, historyGcPolicies, historyGcPeers } from "./history-gc-fixture";
+import {
+  prepareReplicaHistoryGcMark,
+  inspectReplicaHistoryGc,
+  transitionReplicaHistoryGc,
+} from "@tau/database-replication/main/history-gc-participant";
+import {
+  replicaLocalCollectionGcPlans,
+  replicaLocalResourceGcPlans,
+} from "@tau/database-replication/resource-gc-fence";
+import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
+import {
+  decodeReplicaFactGcMark,
+  encodeReplicaFactGcMark,
+} from "@tau/database-replication/fact-gc-mark";
 
 for (const backend of ["node", "wasm"] as const)
   it(`${backend}迟到历史分支从原件恢复被清空祖先，坏见证与COMMIT失败保留原队列，重复收件和重开仍能回放`, async () => {
@@ -124,6 +138,69 @@ for (const backend of ["node", "wasm"] as const)
         observations,
       });
       expect(plan.candidates.map(row => row.id)).toEqual([id("unused"), id("v0"), id("v1")]);
+      const mark = prepareReplicaHistoryGcMark(
+        { scope: plan.scope, peers: historyGcPeers(observations), observations },
+        "history-participation-plan"
+      );
+      const legacyPayload = Uint8Array.of(0, 255, 128),
+        legacyHash = bytesHash(legacyPayload);
+      const legacy = new TextEncoder().encode(
+        canonicalJson({
+          format: "tau-replica-resource-gc",
+          version: 1,
+          kind: "mark",
+          scope: plan.scope,
+          nonce: "retained-resource-plan",
+          horizon: plan.horizon,
+          participants: [{ actor: "a", roots: "1".repeat(64) }],
+          objects: [
+            {
+              name: `${libraryObjectRoot(configuration.source, configuration.epoch)}resources/chunks/${legacyHash}.bin`,
+              sha256: legacyHash,
+              declaredBytes: legacyPayload.length,
+            },
+          ],
+        })
+      );
+      const material = decodeReplicaFactGcMark(mark, { ...configuration, id: bytesHash(mark) });
+      expect(encodeReplicaFactGcMark(material.mark)).toEqual(mark);
+      const truncated = mark.subarray(0, mark.length - 1);
+      expect(() =>
+        decodeReplicaFactGcMark(truncated, { ...configuration, id: bytesHash(truncated) })
+      ).toThrow("REPLICA_FACT_GC_INVALID");
+      const invalidUtf8 = Uint8Array.from(mark),
+        at = Buffer.from(mark).indexOf("history-payload@1");
+      if (at < 0) throw new Error("事实存储类型不存在");
+      invalidUtf8[at] = 255;
+      expect(() =>
+        decodeReplicaFactGcMark(invalidUtf8, { ...configuration, id: bytesHash(invalidUtf8) })
+      ).toThrow("REPLICA_FACT_GC_INVALID");
+      expect(() =>
+        decodeReplicaFactGcMark(legacy, { ...configuration, id: bytesHash(legacy) })
+      ).toThrow("REPLICA_FACT_GC_INVALID");
+      for (const store of stores) {
+        store.driver.db
+          .prepare("INSERT INTO replica_resource_gc_fences VALUES(?,?)")
+          .run(Buffer.from(bytesHash(legacy), "hex"), legacy);
+        store.driver.db
+          .prepare("INSERT INTO replica_resource_gc_releases VALUES(?,'released')")
+          .run(Buffer.from(bytesHash(legacy), "hex"));
+        expect(transitionReplicaHistoryGc(store, { action: "hold", plan: mark }, 52)).toEqual({
+          applied: false,
+        });
+        expect(
+          transitionReplicaHistoryGc(store, { action: "remember", plan: mark }, 52, local)
+        ).toMatchObject({ applied: true, phase: "observed", held: false });
+        expect(
+          transitionReplicaHistoryGc(store, { action: "hold", plan: mark }, 52, local)
+        ).toMatchObject({ applied: true, phase: "held", held: true });
+        expect(store.resourceCollectionHeld()).toBe(true);
+        expect(
+          [...replicaLocalResourceGcPlans(store.driver.db, store.configuration)].map(plan =>
+            Buffer.from(plan.bytes)
+          )
+        ).toEqual([Buffer.from(legacy)]);
+      }
       writeFileSync(
         join(directory, "plan.json"),
         canonicalJson({
@@ -132,6 +209,8 @@ for (const backend of ["node", "wasm"] as const)
           expected,
           states: states.map(state => Buffer.from(state).toString("hex")),
           lateState: Buffer.from(lateState).toString("hex"),
+          mark: Buffer.from(mark).toString("hex"),
+          legacy: Buffer.from(legacy).toString("hex"),
         })
       );
       const metadata = source.db
@@ -191,6 +270,21 @@ for (const backend of ["node", "wasm"] as const)
         expect(() => replay(driver)).toThrow("required-history-payload-missing");
         writeFileSync(join(directory, `missing-${at}.db`), driver.db.serialize());
         const before = driver.db.serialize();
+        const blocked = inspectReplicaHistoryGc(store, mark, 52, local);
+        expect(blocked.protected).toBe(false);
+        expect(blocked.needed).toEqual([id("v0"), id("v1")]);
+        expect(
+          transitionReplicaHistoryGc(
+            store,
+            {
+              action: "release",
+              plan: mark,
+              verified: { roots: blocked.roots, payloads: blocked.payloadsDigest },
+            },
+            52,
+            local
+          )
+        ).toEqual({ applied: false });
         expect(restoreReplicaHistoryGcAncestors(store, 52, [], local)).toEqual({
           restored: [],
           pending: [id("v0"), id("v1")],
@@ -272,6 +366,32 @@ for (const backend of ["node", "wasm"] as const)
           )
         ).toEqual({ restored: [], pending: [id("unused")] });
         expect(driver.db.serialize()).toEqual(completeState);
+        const protectedState = inspectReplicaHistoryGc(store, mark, 52, local);
+        expect(protectedState.protected).toBe(true);
+        expect(
+          transitionReplicaHistoryGc(
+            store,
+            {
+              action: "release",
+              plan: mark,
+              verified: { roots: blocked.roots, payloads: blocked.payloadsDigest },
+            },
+            52,
+            local
+          )
+        ).toEqual({ applied: false });
+        expect(
+          transitionReplicaHistoryGc(
+            store,
+            {
+              action: "release",
+              plan: mark,
+              verified: { roots: protectedState.roots, payloads: protectedState.payloadsDigest },
+            },
+            52,
+            local
+          )
+        ).toMatchObject({ applied: true, phase: "released", held: false });
       }
       for (let round = 0; round < 2; round++) {
         for (const bytes of stores[0]!.frames())
@@ -292,11 +412,29 @@ for (const backend of ["node", "wasm"] as const)
           { ...options, initialization: "resume" }
         );
         expect(replay(drivers[at]!)).toBe(expected);
+        expect(stores[at]!.resourceCollectionHeld()).toBe(false);
+        expect(
+          [...replicaLocalCollectionGcPlans(drivers[at]!.db, stores[at]!.configuration)]
+            .map(plan => plan.kind)
+            .sort()
+        ).toEqual(["fact", "resource"]);
         expect(restoreReplicaHistoryGcAncestors(stores[at]!, 52, plan.candidates, local)).toEqual({
           restored: [],
           pending: [],
         });
         writeFileSync(join(directory, `final-${at}.db`), drivers[at]!.db.serialize());
+        drivers[at]!.db.prepare(
+          "UPDATE replica_resource_gc_fences SET plan=x'FF' WHERE plan_hash=?"
+        ).run(Buffer.from(bytesHash(mark), "hex"));
+        expect(() => stores[at]!.resourceCollectionHeld()).toThrow();
+        expect(
+          drivers[at]!.db.prepare(
+            "SELECT hex(plan) FROM replica_resource_gc_fences WHERE plan_hash=?"
+          )
+            .pluck()
+            .get(Buffer.from(bytesHash(mark), "hex"))
+        ).toBe("FF");
+        writeFileSync(join(directory, `corrupt-${at}.db`), drivers[at]!.db.serialize());
       }
       console.info("[history-gc-recovery]", directory);
     } finally {

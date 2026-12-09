@@ -4542,3 +4542,13 @@ Node／WASM各两端故障注入：一端先有退休候选，另一端离线实
 独立只读SQL核验12份缺载荷／失败／终态数据库，原3份事件字节始终保留，只有各端恢复事件正常追加，终态两端各5事件、来源outbox3条／对端2条均保留；检查所需祖先原字节、未使用载荷仍NULL、原metadata、外键及完整性。另一独立进程按物理前驱／检查点逐版回放4份终态库，共20次，与手写操作结果一致；文件读前后SHA不变。结果为output/replica-business/stage5-history-gc-recovery-independent.json及stage5-history-gc-recovery-replay.json，运行日志为stage5-history-gc-recovery-ancestors.log。引擎／两端类型与数据库边界通过；本轮未改应用装配、原生或生产入口，未重跑先前双端构建、实际Worker或真实全库／真机长测。
 
 C类正式跨端参与、物理回收与释放仍待装配，尤其需要把本次水合接到参与期间的新输入与释放前核验，不能以手动调用恢复函数冒充正式端到端执行通过。阶段5第三期仍唯一进行中，阶段6等待，mainReplicationReleaseReady保持false。
+
+## 阶段5第三期：事实载荷共用耐久参与
+
+新增通用fact-gc-mark，记录声明处理器、作用域／水位、参与者根摘要及原字段点查见证；历史处理器使用history-payload@1，不携带附件物理路径。与既有资源Mark复用耐久参与表、普通发布／缓存阻断及同连接短事务安装；资源路径消费者过滤事实类型，共同阻断读取仍校验全部原件。旧资源8字段格式与原字节不变，不新建归档／控制表，不扩大通用changeset安装权限。原生安装器只检查通用字段、所属Retention快照及pins／缓存／主库水位，不读取声明表业务行或插件JSON。
+
+历史参与器已接完整私有根、当前候选／来源及水位核验。缺证明不进入持有；迟到分支导致必需祖先NULL时，甚至提供当前根摘要也不能解除。水合后重新核验才可解除，陈旧核验拒绝；两个类型可保留在同一库中，释放冷重开校验原字节，故意损坏的事实记录原样保留并阻断。Node／WASM相关6项通过，其中更新后的历史2项最终再通过；原生资源／事实参与2项通过，覆盖pins变化、缓存陈旧、错误作用域／根、hold／release COMMIT失败回滚、重复请求及冷开原件／队列保全。原生对事实ID使用唯一集合，不将UTF-8排序误作JS UTF-16线序；非BMP／BMP边界及重复ID拒绝通过。新格式round-trip、截断JSON／非法UTF-8和类型混淆拒绝通过，解析错误不输出材料片段。
+
+独立只读SQL检查20份库：16份Node／WASM缺载荷／失败／终态／损坏材料，4份Rust冷库及缓存。两类原件BLOB与身份摘要相符，缺载荷与失败现场仍held，终态released；原事件字节／未确认队列、metadata和未引用NULL载荷保全。4份历史终态另完成20次独立回放，文件读前后SHA均不变，完整性／外键通过。产物为output/replica-business/stage5-fact-gc-participation-{independent,replay}.json；相关6项日志为stage5-fact-gc-participation.log，最终历史2项为stage5-fact-gc-participation-history.log，原生为stage5-fact-gc-participation-native.log。引擎／双端类型、双端Vite生产bundle、原生Clippy及数据库边界通过；原生生成的无关权限产物已还原。
+
+本项完成共用耐久参与与原生安装能力，尚未把C类接到两端普通控制轮次、计划核准GC事实的传输／接纳和正式Sweep／释放；不能把独立的Node／WASM及Rust契约拼成实际Worker端到端通过。下一步固定该装配主线，不再扩建归档或横向重跑阶段3。schema52／167表／171索引、pending0及mainReplicationReleaseReady=false不变，阶段6继续等待。

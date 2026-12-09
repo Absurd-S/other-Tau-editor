@@ -183,7 +183,7 @@ export function observeReplicaHistoryGc(
   };
 }
 
-function historyDependencies(
+export function replicaHistoryPayloadDependencies(
   versions: ReadonlyMap<string, HistoryPayload>,
   privateRoots: Iterable<string>
 ) {
@@ -272,7 +272,7 @@ export function planReplicaHistoryGc(input: {
       blockers.add("state-not-converged");
   }
   const versions = new Map(first?.versions.map(item => [item.id, item]));
-  const { needed, blockers: dependencies } = historyDependencies(
+  const { needed, blockers: dependencies } = replicaHistoryPayloadDependencies(
     versions,
     input.observations.flatMap(item => item.roots)
   );
@@ -325,7 +325,7 @@ export function restoreReplicaHistoryGcAncestors(
     observation.blockers.includes("source-changed")
   )
     throw new Error("REPLICA_HISTORY_GC_INVALID: 历史材料无法核对，原输入保留");
-  const { needed, blockers } = historyDependencies(
+  const { needed, blockers } = replicaHistoryPayloadDependencies(
     versions,
     local?.complete ? observation.roots : versions.keys()
   );

@@ -85,7 +85,7 @@ import {
   replicaResourceCollectionHeld,
   replicaResourceGcHeldSql,
   readReplicaResourceCollectionHeld,
-  replicaLocalResourceGcPlans,
+  replicaLocalCollectionGcPlans,
 } from "./resource-gc-fence";
 import {
   replicaActorRetirement,
@@ -988,7 +988,7 @@ export class ReplicaStore {
     >[];
     if (readReplicaResourceCollectionHeld(rows)) return true;
     if (rows[0]?.plans === 0n || rows[0]?.plans === 0) return false;
-    const retained = replicaLocalResourceGcPlans(this.driver.db, this.configuration);
+    const retained = replicaLocalCollectionGcPlans(this.driver.db, this.configuration);
     while (!retained.next().done) {
       /* 分页读取会核验每份释放后的原字节。 */
     }
