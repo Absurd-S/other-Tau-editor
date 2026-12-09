@@ -20,7 +20,7 @@ import {
 import { join, resolve, relative, isAbsolute } from "node:path";
 import REPLICA_SQL from "@tau/db-schema/schema/main-replica.sql?raw";
 import { standaloneImage } from "@tau/database-replication/physical";
-import { applyVerifiedChanges } from "@tau/database-replication/changeset";
+import { applyVerifiedChanges, readVerifiedChanges } from "@tau/database-replication/changeset";
 import { createReplicaChangesetFile } from "../../main/modules/database-replication/changeset-file";
 import { encodeStoredRow, decodeStoredRow } from "@tau/database-replication/row-encoding";
 import { encodeStoredKey, decodeStoredKey } from "@tau/database-replication/stored-values";
@@ -352,6 +352,22 @@ it.runIf(!!process.env.TAU_REPLICA_STREAM_LIBRARY)(
 );
 
 it("Node与WASM的变化流跨字节边界保留原SQL类型，读取和COMMIT失败回滚后可重新回放", async () => {
+  const originalBytes = Uint8Array.from({ length: 131 }, (_, index) => index),
+    reusable = new Uint8Array(31);
+  readVerifiedChanges(
+    {
+      byteLength: originalBytes.length,
+      sha256: createHash("sha256").update(originalBytes).digest("hex"),
+      read(offset, capacity) {
+        const part = originalBytes.subarray(offset, offset + Math.min(capacity, reusable.length));
+        reusable.set(part);
+        return reusable.subarray(0, part.length);
+      },
+    },
+    read => {
+      while (read(reusable.length).length) reusable.fill(0);
+    }
+  );
   const runtime = await WasmReplicaRuntime.create();
   const directory = resolve("../../output/replica-business/stream-verification", randomUUID());
   mkdirSync(directory, { recursive: true });

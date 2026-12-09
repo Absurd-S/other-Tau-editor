@@ -4824,3 +4824,15 @@ b5aa2b4f2保存压页后开始93MB原始隔离库的首次正式流式基线。�
 Node／WASM跨页契约2项通过：后置目标、反序无向关系、int64／REAL类型／原TEXT和大BLOB、旧历史引用分配水位、加入期间的独立逻辑读取、真实延迟外键COMMIT失败整体回滚及同库重试。证据为stage6-source-stream-header-retry-contracts.log；另外9项未在该过滤命令运行，不计通过。相关登记与元数据套件24项通过、8项门控未运行，见stage6-source-stream-related-contracts.log；引擎和两端类型、数据库边界及双端Vite生产构建通过。第三次真实源端重试通过：631338条逻辑行，首次写入285341.509毫秒、一致性规划185152.974毫秒，总计472234.922毫秒，测试进程峰值2899328KiB；冻结输入SHA保持，事件为空、完整性与外键通过。当前577019904字节仍为源端转换前布局，不作为最终紧凑目标库体积。证据为source-first-baseline/cd576df9-bd0b-43b3-bff5-57c418bd4ef9/summary.json及stage6-source-first-baseline-header-fixed.log。首次changeset、完整收发／历史／资源及iPhone终验仍未通过；mainReplicationReleaseReady保持false，阶段3不扩测。
 
 只读SQL前后核对覆盖124张非整表投影缓存表、646572条准备后原行，所有非投影列逐类型／原字节保持、原件SHA不变。首轮不区分投影的核对如实发现5表差异；逐列定位仅为contents／data_tables／white_board_contents的ref_count、diary_entries.word_count和已声明投影缓存operation_daily_counts，原未过滤报告保留。后续以原definition中的显式projection声明划定本项业务原值核对范围，仍检查其他本机列；不将本项当作投影语义或全历史验收。报告为该目录independent-initialization-{physical,declared-facts}.json；完整full-receiver-audit与投影终验继续保留。
+
+## 阶段6正式接收基线的分段结果与摘要热点
+
+在d295a56e4沿已核验源库的另一个一致性副本执行正式prepareDriverReplicaJoin，原普通准备、登记来源／actor及631338条基线保持。接收基线已提交：变化流384348069字节，接收阶段641172.518毫秒；目标主库346439680字节（330.391MiB），另有20632字节WAL和1507328字节SHM，未隐去辅助文件。规划库为502206464字节，验证进程峰值2556944KiB；内容浏览器编译使用独立进程，不含在该运行峰值。运行包含20秒CPU采样，不能当作无采样基准；不是从原93MB开始的完整耗时，普通准备和源基线分别沿上一项记录，不合并伪报整轮通过。完整dbstat及原摘要／队列计数在full-library-baseline/96afaf5a-e64e-4628-9581-8945a8e626cf/committed-state-dbstat.json。
+
+整轮原预算900秒，到905秒仅终止所属11个验收进程；后续普通宿主接管阶段在剩余约261秒内未收尾，整体未通过。已提交接收库保留，源库SHA仍为2dc72f8eb01c6f75977f6589f5bc16c0d68da7b7b130eb753aaf6fac1e5d7851；两端事件／发件／捕获队列均为0，不能冒充后续实际新增、未确认队列或冷重开已验证。证据为stage6-first-formal-receiver.log及该目录bounded-interruption.json。目标仍高于220—320MiB预期，正式全库及真机终验继续未完成。
+
+独立审计首轮两项均拒绝，未记通过：元数据读取先解目标TW时，其本机尚无profile材料，未先装入来源已有的合法definition；物理核对则发现目标白板页投影尚未生成。whiteboard_document_pages明确为本机projection，来源20页的权威whiteboard_documents已接收，但本轮不能凭事实安装代替普通宿主投影就绪。下一项先保全并核对这些材料，修复独立读取的见证装载顺序、确认正式宿主投影与开库接管，再续接原普通业务／冷重开断言，不重复641秒接收基线。
+
+20秒接收阶段采样定位变化流逐行摘要、UTF-8编码及原生遍历为主要热点，原profile保存在该目录receiver-planning.cpuprofile。共用摘要仅移除同步SHA-256输入前的重复Uint8Array复制，不改变算法、类型标签、原字节多重集或完整性检查；所用哈希实现同步读取完整块并将尾部复制到自己的缓冲区。现有Node／WASM跨字节变化流契约通过，并补充来源复用及返回后覆写同一读缓冲的边界，独立Node摘要保持；原COMMIT回滚、触发器副作用和遍历间损坏拒绝继续通过，见stage6-stream-hash-reused-input-contract.log。引擎类型通过，未计真实全库提速，当前已运行的正式接收数字仍对应修改前的d295a56e4。
+
+iPhone专用Tau Sync Test已在阶段6终验前完成USB保全：7364文件、1528867974字节，所有识别的SQLite库完整性通过，原始备份逐项SHA保持，普通Tau进程保持。仅停止专用测试应用，未安装新包、删队列或重配对，不计真机容量／冷启动验收；证据为physical-ios/stage6-before-final-20261209-234514/{inventory,summary}.json。阶段边界获取origin/master仍为fdbef8425，无未整合提交。mainReplicationReleaseReady保持false。
