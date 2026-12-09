@@ -87,6 +87,37 @@ const metadata = REPLICA_METADATA.filter(
   table => !table.startsWith("replica_capture_") && table !== "replica_install_context"
 );
 
+/** 本机批次须以实际SQL回放证明没有事实或元数据副作用，才可免于冷重放。 */
+function replayLocalCapture(
+  store: ReplicaStore,
+  bytes: Uint8Array,
+  policies: Readonly<Record<string, TablePolicy>>
+): boolean {
+  const driver = store.driver,
+    changes = driver.inspect(bytes);
+  if (!changes.length || changes.some(change => policies[change.table]?.scope !== "local"))
+    return false;
+  const previousStamp = driver.stamp(),
+    previousMode = driver.mode;
+  driver.start([
+    ...new Set([...store.profile.tables.map(table => table.name), ...REPLICA_METADATA]),
+  ]);
+  try {
+    driver.mode = 0;
+    driver.db.transaction(() => {
+      driver.db.pragma("defer_foreign_keys=ON");
+      driver.applyCaptured(bytes);
+      if (driver.take().length)
+        throw new Error("REPLICA_LOCAL_CAPTURE_SIDE_EFFECT: 本机回放产生同步副作用，原批次保留");
+    })();
+  } finally {
+    driver.mode = previousMode;
+    driver.stop();
+  }
+  store.invalidatePlanning({ previousStamp, changes });
+  return true;
+}
+
 function readBatches(driver: ReplicaDriver, configuration: CapturedSourceConfiguration): Batch[] {
   const rows = driver.db
     .prepare(
@@ -431,7 +462,8 @@ export class CapturedSourcePlanner {
         if (batch.length > this.#budget)
           throw new Error("单份原生捕获超过本轮转换预算，原批次保留");
         const bytes = readBytes(driver, batch);
-        store.write(() => driver.applyCaptured(bytes));
+        if (!replayLocalCapture(store, bytes, this.options.policies))
+          store.write(() => driver.applyCaptured(bytes));
         raw.push(bytes);
         receipts.push({
           id: batch.id,

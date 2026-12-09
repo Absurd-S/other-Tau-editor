@@ -126,7 +126,18 @@ export async function validateReplicaCapacity(
       if (performance.now() - reported >= 60000) {
         reported = performance.now();
         const current = await control();
-        await report("capacity-waiting", { phase: current.runtime.phase });
+        await report("capacity-waiting", {
+          phase: current.runtime.phase,
+          ...(current.runtime.resources
+            ? {
+                resources: {
+                  examined: current.runtime.resources.examined,
+                  pending: current.runtime.resources.pending,
+                  failed: current.runtime.resources.failed.length,
+                },
+              }
+            : {}),
+        });
       }
       await new Promise(resolve => setTimeout(resolve, 1000));
     }

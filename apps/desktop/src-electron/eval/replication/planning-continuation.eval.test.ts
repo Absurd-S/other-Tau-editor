@@ -20,6 +20,8 @@ import {
   type PlannedReplicaAccess,
 } from "@tau/database-replication/planned-endpoint";
 import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
+import type { ReplicaDriver as SharedReplicaDriver } from "@tau/database-replication/driver";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaRows } from "@tau/database-replication/rows";
 import { upgradeReplicaReferenceStorage } from "@tau/database-replication/metadata-maintenance";
 import { jsonValueReplicaCodec } from "@tau/collaboration/replication";
@@ -46,7 +48,12 @@ afterEach(async () => {
 async function fixture(
   maxBatches = 64,
   initialize?: (driver: ReplicaDriver) => void,
-  rules: { policies?: Record<string, TablePolicy>; codecs?: ReplicaCodecs; integer?: boolean } = {}
+  rules: {
+    policies?: Record<string, TablePolicy>;
+    codecs?: ReplicaCodecs;
+    integer?: boolean;
+    createDriver?: (image: Uint8Array) => SharedReplicaDriver;
+  } = {}
 ) {
   const native = new ReplicaDriver();
   native.db.exec(schema);
@@ -101,7 +108,7 @@ async function fixture(
     [];
   let lostAcknowledgement = false;
   let race: string | undefined;
-  let observation: ReplicaDriver | undefined;
+  let observation: SharedReplicaDriver | undefined;
   let pausedRead: { entered(): void; wait: Promise<void> } | undefined;
   const write = (sql: string) => {
     const before = native.stamp();
@@ -195,7 +202,7 @@ async function fixture(
     codecs,
     maxBatches,
     createDriver(image) {
-      observation = new ReplicaDriver({}, Buffer.from(image));
+      observation = rules.createDriver?.(image) ?? new ReplicaDriver({}, Buffer.from(image));
       return observation;
     },
   });
@@ -352,11 +359,11 @@ async function fixture(
       });
       return { entered, release };
     },
-    failObservationInstall() {
+    failObservationInstall(
+      sql = "CREATE TEMP TRIGGER unexpected_effect AFTER UPDATE ON main.facts BEGIN UPDATE facts SET score=score+100 WHERE id=NEW.id;END"
+    ) {
       if (!observation) throw new Error("source observation absent");
-      observation.db.exec(
-        "CREATE TEMP TRIGGER unexpected_effect AFTER UPDATE ON main.facts BEGIN UPDATE facts SET score=score+100 WHERE id=NEW.id;END"
-      );
+      observation.db.exec(sql);
     },
   };
 }
@@ -405,6 +412,102 @@ it.each([false, true])(
       rows = [];
     for await (const page of source.pages) rows.push(...page);
     expect(canonicalJson({ ...source.header, rows })).toBe(original);
+  }
+);
+
+// 真机首批只有本机路径回执，却在消费前重放六十万条无关事实。
+it.each(["Node", "WASM"] as const)(
+  "%s冷观察的首批纯本机捕获不重读事实，实际COMMIT失败保全队列并可重试",
+  async engine => {
+    let normalized = 0;
+    const codec = jsonValueReplicaCodec();
+    const wasm = engine === "WASM" ? await WasmReplicaRuntime.create() : undefined;
+    const f = await fixture(
+      64,
+      driver =>
+        driver.db.exec(
+          "CREATE TABLE local_cache(id INTEGER PRIMARY KEY,value TEXT);INSERT INTO local_cache VALUES(1,'before');INSERT INTO facts VALUES(1,'\"kept\"',0)"
+        ),
+      {
+        ...(wasm ? { createDriver: (image: Uint8Array) => wasm.open(image) } : {}),
+        policies: {
+          local_cache: { scope: "local" },
+          facts: {
+            appendOnly: true,
+            rowSnapshot: "immutable-physical@1",
+            codecs: { title: "tracked@1" },
+          },
+        },
+        codecs: {
+          "tracked@1": {
+            ...codec,
+            physicalReconstruction: true,
+            normalizeSql(values, row) {
+              normalized++;
+              return codec.normalizeSql?.(values, row) ?? values;
+            },
+          },
+        },
+      }
+    );
+    const before = normalized;
+    const original = f.native.db.prepare("SELECT * FROM replica_events ORDER BY id").all();
+    f.write("UPDATE local_cache SET value='after' WHERE id=1");
+    const batches = () =>
+      f.native.db.prepare("SELECT * FROM replica_capture_batches ORDER BY id").all();
+    const pending = batches();
+    expect(pending).not.toEqual([]);
+    f.native.db.exec(
+      "CREATE TEMP TRIGGER refuse_local_receipt BEFORE DELETE ON main.replica_capture_batches BEGIN SELECT RAISE(ABORT,'local-receipt-commit-failure');END"
+    );
+    await expect(f.planner.convert()).rejects.toThrow("local-receipt-commit-failure");
+    expect(batches()).toEqual(pending);
+    expect(normalized).toBe(before);
+    f.native.db.exec("DROP TRIGGER refuse_local_receipt");
+    expect(await f.planner.convert()).toMatchObject({ status: "committed", metadataBytes: 0 });
+    expect(batches()).toEqual([]);
+    expect(normalized).toBe(before);
+    expect(f.native.db.prepare("SELECT * FROM replica_events ORDER BY id").all()).toEqual(original);
+    expect(f.native.db.prepare("SELECT value FROM local_cache").pluck().get()).toBe("after");
+    expect(f.native.db.prepare("SELECT title,score FROM facts").get()).toEqual({
+      title: '"kept"',
+      score: 0n,
+    });
+  }
+);
+
+it.each(["fact", "metadata"])(
+  "本机捕获回放的额外%s副作用必须回滚，原库和队列保全后可重开重试",
+  async effect => {
+    const f = await fixture(
+      64,
+      driver =>
+        driver.db.exec(
+          "CREATE TABLE local_cache(id INTEGER PRIMARY KEY,value TEXT);INSERT INTO local_cache VALUES(1,'before');INSERT INTO facts VALUES(1,'kept',0)"
+        ),
+      { policies: { local_cache: { scope: "local" } } }
+    );
+    f.write("UPDATE local_cache SET value='first' WHERE id=1");
+    await f.planner.convert();
+    const extra =
+      effect === "fact"
+        ? "UPDATE facts SET score=score+100 WHERE id=1"
+        : "UPDATE replica_capture_batches SET transaction_id='unexpected'";
+    f.failObservationInstall(
+      `CREATE TEMP TRIGGER unexpected_local AFTER UPDATE ON main.local_cache BEGIN ${extra};END`
+    );
+    f.write("UPDATE local_cache SET value='second' WHERE id=1");
+    const pending = f.native.db.prepare("SELECT * FROM replica_capture_batches ORDER BY id").all();
+    const events = f.native.db.prepare("SELECT * FROM replica_events ORDER BY id").all();
+    await expect(f.planner.convert()).rejects.toThrow("REPLICA_LOCAL_CAPTURE_SIDE_EFFECT");
+    expect(f.native.db.prepare("SELECT * FROM replica_capture_batches ORDER BY id").all()).toEqual(
+      pending
+    );
+    expect(f.native.db.prepare("SELECT * FROM replica_events ORDER BY id").all()).toEqual(events);
+    expect(f.native.db.prepare("SELECT score FROM facts").pluck().get()).toBe(0n);
+    expect(await f.planner.convert()).toMatchObject({ status: "committed", metadataBytes: 0 });
+    expect(f.native.db.prepare("SELECT value FROM local_cache").pluck().get()).toBe("second");
+    expect(f.native.db.prepare("SELECT score FROM facts").pluck().get()).toBe(0n);
   }
 );
 
