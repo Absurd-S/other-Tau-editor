@@ -4998,3 +4998,13 @@ Node与WASM的首批纯本机捕获、真实确认事务失败／重试通过；
 资源确认现只将已有淘汰标记清零，不再为每份原件插入可省略的初始LRU行。前台touch仍实际记录访问时间，LRU淘汰仍写evicted=1；清单、原字节验证、路径回执和原捕获原子性不变。不改捕获协议／元数据白名单、不忽略未知写入、不新增初始化迁移或状态表。直接事故契约在修复前于尾段期望Some([2])实际None失败，修复后保留尾段、缺行参与LRU候选、前台访问及淘汰恢复／访问时间保持通过；同文件12项实际Rust契约通过，1项外部请求端口为环境门控未在该调用执行，未计通过。见stage6-resource-cache-tail-{before-contract,native}.log。
 
 再用完整原库克隆及218字节实际原件，运行实际Rust libraryResource后台resolve、同一进程tail及readChunk：准确1批返回ready，重复resolve不改水位、不插LRU行，readChunk逐字节一致，完整性／外键通过；1847.317毫秒，原输入SHA不变。见resource-capture-tail/a9a94127-778b-49f7-acfb-befb07d00a39/summary.json。先前238毫秒诊断SQL不是业务入口验收；本次实际端口也只计电脑分段，尚不计手机首启通过。纯本机冷规划修复已提交96899f5f5；下一步将两项修复共同装入专用包，普通入口有界观察，保持mainReplicationReleaseReady=false。
+
+## 阶段6真实资源资格统计的索引点查
+
+181968027专用包43.061秒构建，原位启动480.028秒仍未就绪，已自动停止，不计冷重开通过。首批捕获28757毫秒，运行时首次事实规划另98310毫秒，完整632372行基线197185毫秒，29份旧编码跳过；之后资源阶段出现REPLICA_QUERY_CAPACITY并重新进入生命周期。共228次捕获转换，首批以后的227次36—73毫秒、中位42毫秒，均元数据0字节。903次进程组采样观测峰值589488328字节，wholeRunPeakVerified=false。实际main文件377786368字节、WAL4124152字节，29原事件／10原发件／0未知状态，捕获批次和分片均0；0 PUT且远端4790份原对象摘要保持。现场physical-ios/stage6-current-181968027/{upgrade-result,bounded-timeline,remote-originals-audit}.json及after-bound/summary.json。
+
+独立只读原值／SQL类型／隐藏rowid比较169张表1914487行，9.632秒完成；差异仅227条resource_local_files定位及已确认的1批捕获和分片退役。所有其他原行、完整replica_rows／identity、事件和发件逐值一致。227条定位只改变容器前缀，同一库／blob文件后缀保持，无新增或遗失定位；此项只证明定位范围，当前设备这些文件的原字节仍列最终验收，不冒充完成。见after-bound/{original-row-differences,locator-scope}.json；输入main与WAL核验期间SHA不变。
+
+实际失败点是资源资格总数查询：整数身份布局下，SQLite将单个输入移到资源身份扫描之后，联合索引仅使用table_name，每份资源反复扫描整个身份范围。只读同源副本的原分页可读，但总数在原10000次进度回调内中止；先固定单个输入再CROSS JOIN身份，将查询变为table_name／local_key联合点查，175次回调、4.034毫秒返回3509，原资格／引用／未知状态谓词不变。见stage6/{resource-query-before,resource-query-cross-join}.json；没有增加指令预算或删断言。
+
+已有环境门控的真实整数布局Native查询契约扩展了正式资源总数读取：修复前在实际Rust查询口以REPLICA_QUERY_CAPACITY失败；修复后资源总数3509、12.129毫秒，两页原基线48.892／33.057毫秒，原字节／类型／顺序保持，整项700毫秒通过。见stage6-resource-qualification-native-pass.log与该日志指向的native-baseline-query/summary.json。最初检查命令误用了排除eval的默认配置、随后期望整数被Node number表示为real及报告BigInt序列化两处夹具问题均已修正，失败日志保留，未计通过。10项相关既有Node／WASM及未知资源范围契约通过；其他未选项未计通过。两端类型和Vite生产构建、数据库边界及文档检查通过。下一步才将此修复装入手机，仍保持总门禁false、阶段3／4／5收口，不把旧包的0 PUT当终验。

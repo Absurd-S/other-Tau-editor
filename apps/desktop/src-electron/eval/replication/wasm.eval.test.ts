@@ -28,6 +28,7 @@ import type { LogicalRow } from "@tau/db-schema/replication";
 import { referenceKey, sqlValue } from "@tau/db-schema/replication";
 import { ReplicaRows, replicaRowsPageSql } from "@tau/database-replication/rows";
 import { nativeResourcePort, prepareNativeResourceExecutable } from "./native-resource-port";
+import { replicaResourceFactSql } from "@tau/database-replication/resource-facts";
 import diaryWordCountSql from "@tau/db-schema/src/diary/word-count.sql?raw";
 import {
   REPLICA_STREAM_CHUNK_BYTES,
@@ -45,7 +46,7 @@ beforeAll(() => {
 
 // 真机升级后的首屏未满足部分索引条件，六十万行扫描触发原生指令预算。
 it.runIf(!!process.env.TAU_NATIVE_BASELINE_QUERY_DB)(
-  "真实整数布局首屏和续页在原生只读预算内保全原基线顺序与字节",
+  "真实整数布局基线与资源资格查询在原生只读预算内保全原顺序与值",
   async () => {
     const input = resolve(process.env.TAU_NATIVE_BASELINE_QUERY_DB ?? ""),
       within = relative(resolve("../../output/replica-business"), input);
@@ -138,10 +139,33 @@ it.runIf(!!process.env.TAU_NATIVE_BASELINE_QUERY_DB)(
         report.push({ rows: rows.length, first: cursors[0], last: cursors.at(-1)!, durationMs });
         after = cursors.at(-1);
       }
+      // 真机基线之后的总数查询曾只用表名前缀，嵌套扫描令原预算中止并重开运行时。
+      const resourceSql = `SELECT count(*) AS total FROM resource_blobs WHERE ${replicaResourceFactSql(original, "resource_blobs.id")} AND id NOT IN(SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL)`;
+      const expected = original.prepare(resourceSql).safeIntegers().get() as Record<string, bigint>;
+      expect(expected.total).toBeGreaterThan(0n);
+      const started = performance.now();
+      const resources = await peer.request<{
+        rows: Record<string, ReturnType<typeof sqlValue>>[];
+      }>({
+        action: "endpoint",
+        payload: { scope, request: { command: "query", sql: resourceSql } },
+      });
+      const resourceQueryMs = performance.now() - started;
+      expect(resources.rows).toEqual([
+        Object.fromEntries(
+          Object.entries(expected).map(([name, value]) => [name, sqlValue(value)])
+        ),
+      ]);
       writeFileSync(
         join(root, "summary.json"),
         JSON.stringify(
-          { passed: true, input, pages: report, nativeQueryBudgetChanged: false },
+          {
+            passed: true,
+            input,
+            pages: report,
+            resourceQuery: { count: String(expected.total), durationMs: resourceQueryMs },
+            nativeQueryBudgetChanged: false,
+          },
           null,
           2
         ) + "\n"
