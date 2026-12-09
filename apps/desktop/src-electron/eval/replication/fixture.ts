@@ -6,7 +6,12 @@ import type Database from "better-sqlite3";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import { readReplicaFramePage } from "@tau/database-replication/frame-pages";
-import { bytesHash, type ReplicaObjectProvider } from "@tau/database-replication/transport";
+import {
+  bytesHash,
+  libraryObjectRoot,
+  type ReplicaObjectProvider,
+} from "@tau/database-replication/transport";
+import { mainReplicaProtocolOptions } from "@tau/database-replication/main/storage";
 import type {
   ReplicaCheckpoint,
   ReplicaCheckpointSource,
@@ -69,10 +74,24 @@ export async function exchange(
   for (const frame of frames) await target.receive(frame);
   target.reconcile();
 }
+export function mainPublishedEventRoots(
+  configuration: { source: string; epoch: string },
+  origin: { schemaRevision: number; profile: string }
+): readonly string[] {
+  const root = libraryObjectRoot(configuration.source, configuration.epoch),
+    protocol = mainReplicaProtocolOptions(),
+    epochs = [protocol.protocolEpoch, ...protocol.compatibleReadEpochs];
+  return [
+    ...epochs.map(epoch => `${root}data/epoch-${epoch}/events/`),
+    ...(epochs.includes(1)
+      ? [`${root}data/${origin.schemaRevision}/${origin.profile}/events/`]
+      : []),
+  ];
+}
 export async function verifyPublishedFrames(
   db: Database.Database,
   provider: ReplicaObjectProvider,
-  eventsRoot: string
+  eventsRoot: string | readonly string[]
 ): Promise<number> {
   if (Number(db.prepare("SELECT count(*) FROM replica_publication_pending").pluck().get()))
     throw new Error("source publication dependencies remain pending");
@@ -84,9 +103,15 @@ export async function verifyPublishedFrames(
       cursor
     );
     for (const frame of page.frames) {
-      const name = `${eventsRoot}${bytesHash(frame)}.bin`,
-        actual = await provider.get(name);
-      if (!actual || !Buffer.from(actual).equals(Buffer.from(frame)))
+      let found = false;
+      for (const root of typeof eventsRoot === "string" ? [eventsRoot] : eventsRoot) {
+        const actual = await provider.get(`${root}${bytesHash(frame)}.bin`);
+        if (!actual) continue;
+        if (!Buffer.from(actual).equals(Buffer.from(frame)))
+          throw new Error("published source frame has different original bytes");
+        found = true;
+      }
+      if (!found)
         throw new Error("published source frame is absent or has different original bytes");
       verified++;
     }

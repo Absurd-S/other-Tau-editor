@@ -19,22 +19,28 @@ const nativeMode = ["--native-history", "--native-resources", "--typed-plugin"].
 );
 const typedPlugin = process.argv[2] === "--typed-plugin";
 const legacyMetadata = process.argv[2] === "--legacy-metadata";
+const metadataOnly = process.argv[2] === "--metadata";
 const fullBusiness = process.argv[2] === "--full-business";
 const phoneCapacity = process.argv[2] === "--phone-capacity";
 const pluginSdk = process.argv[2] === "--plugin-sdk";
 const chatSession = process.argv[2] === "--chat-session";
 const partial =
-  physicalOnly || negativeControls || localScopeControls || historyOnly || legacyMetadata;
+  physicalOnly ||
+  negativeControls ||
+  localScopeControls ||
+  historyOnly ||
+  legacyMetadata ||
+  metadataOnly;
 const args = process.argv
   .slice(partial || nativeMode || fullBusiness || phoneCapacity || pluginSdk || chatSession ? 3 : 2)
   .map(file => resolve(file));
 assert.equal(
   args.length,
   partial ? 3 : 1,
-  "Expected receiver root; --physical/--history/--negative-controls/--local-scope-controls/--legacy-metadata source target output; --native-history/--native-resources/--typed-plugin/--full-business/--phone-capacity/--plugin-sdk/--chat-session output"
+  "Expected receiver root; --physical/--history/--negative-controls/--local-scope-controls/--legacy-metadata/--metadata source target output; --native-history/--native-resources/--typed-plugin/--full-business/--phone-capacity/--plugin-sdk/--chat-session output"
 );
 const output = join(
-  physicalOnly || legacyMetadata ? dirname(args[2]) : partial ? args[2] : args[0],
+  physicalOnly || legacyMetadata || metadataOnly ? dirname(args[2]) : partial ? args[2] : args[0],
   "independent-audit-tools"
 );
 mkdirSync(output, { recursive: true });
@@ -132,26 +138,28 @@ const command = chatSession
         ? [join(directory, "plugin-sdk.py"), args[0], declarations, support]
         : nativeMode
           ? [join(directory, "native-input.cjs"), process.argv[2], ...args, support]
-          : legacyMetadata
-            ? [join(directory, "legacy_metadata.py"), ...args]
-            : historyOnly
-              ? [join(directory, "history.cjs"), ...args, support]
-              : physicalOnly
-                ? [join(directory, "physical.py"), ...args, declarations]
-                : negativeControls || localScopeControls
-                  ? [
-                      join(directory, "negative_controls.py"),
-                      ...args,
-                      declarations,
-                      ...(localScopeControls ? ["--local-scope"] : []),
-                    ]
-                  : [join(directory, "audit.py"), args[0], declarations, support];
+          : metadataOnly
+            ? [join(directory, "metadata-audit.cjs"), ...args]
+            : legacyMetadata
+              ? [join(directory, "legacy_metadata.py"), ...args]
+              : historyOnly
+                ? [join(directory, "history.cjs"), ...args, support]
+                : physicalOnly
+                  ? [join(directory, "physical.py"), ...args, declarations]
+                  : negativeControls || localScopeControls
+                    ? [
+                        join(directory, "negative_controls.py"),
+                        ...args,
+                        declarations,
+                        ...(localScopeControls ? ["--local-scope"] : []),
+                      ]
+                    : [join(directory, "audit.py"), args[0], declarations, support];
 const result = spawnSync(
-  historyOnly || nativeMode || fullBusiness ? process.execPath : "python3",
+  historyOnly || nativeMode || fullBusiness || metadataOnly ? process.execPath : "python3",
   command,
   {
     cwd: repository,
-    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", TAU_AUDIT_SUPPORT: support },
     stdio: "inherit",
   }
 );

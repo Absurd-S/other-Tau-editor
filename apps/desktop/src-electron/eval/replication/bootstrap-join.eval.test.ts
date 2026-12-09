@@ -46,7 +46,7 @@ import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
 import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 import { replicaMetadataStorageReady } from "@tau/database-replication/metadata-maintenance";
 import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
-import { verifyPublishedFrames } from "./fixture";
+import { mainPublishedEventRoots, verifyPublishedFrames } from "./fixture";
 
 it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
   "生产移动首次加入保留原目标、旧队列及失败原件，崩溃重开后原基线与新增修改分别接纳",
@@ -976,7 +976,7 @@ it.runIf(
       report.publishedSourceFrames = await verifyPublishedFrames(
         source,
         new LoopbackReplicaProvider(relay.url, relay.token),
-        `${libraryObjectRoot(state.source_id, state.epoch)}data/${first.schemaRevision}/${first.profile}/events/`
+        mainPublishedEventRoots({ source: state.source_id, epoch: state.epoch }, first)
       );
       const site = join(directory, "site");
       await build({

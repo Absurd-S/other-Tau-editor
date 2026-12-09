@@ -5,6 +5,7 @@ import sqlite3
 import sys
 from pathlib import Path
 from physical import inspect
+from metadata_compare import compare_metadata
 
 
 root, declarations = map(lambda value: Path(value).resolve(), sys.argv[1:3])
@@ -31,9 +32,10 @@ def open_db(file):
 
 before = list(map(sha, files))
 dbs = list(map(open_db, files))
-counts = {}
+metadata = [compare_metadata(files[0], file, root / ('independent-chat-metadata-' + str(index) + '.json')) for index, file in enumerate(files[1:], 1)]
+assert metadata[0]['rows'] == metadata[1]['rows']
+counts = {'logicalRows': metadata[0]['rows']}
 for name, sql in (
-    ('logicalRows', 'SELECT row_key,baseline,materialized FROM replica_rows ORDER BY row_key'),
     ('events', 'SELECT id,payload FROM replica_events ORDER BY id'),
     ('sessionRecords', 'SELECT id,session_id,material FROM chat_session_records ORDER BY id'),
 ):

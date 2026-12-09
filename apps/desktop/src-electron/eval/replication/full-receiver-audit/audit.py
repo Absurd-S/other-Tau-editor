@@ -1,6 +1,7 @@
 import hashlib, itertools, json, sqlite3, sys, time
 from pathlib import Path
 from physical import inspect
+from metadata_compare import compare_metadata
 root = Path(sys.argv[1]).resolve()
 summary = json.loads((root / 'summary.json').read_text())
 assert summary['passed'] and summary['sourceUnchanged']
@@ -26,8 +27,9 @@ def open_db(file):
 started = time.monotonic()
 before = [sha(source), sha(target)]
 left, right = (open_db(source), open_db(target))
-counts = {}
-for name, sql in [('globalLogicalRows', 'SELECT row_key,table_name,global_key,birth,baseline,materialized FROM replica_rows ORDER BY row_key'), ('events', 'SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events ORDER BY id'), ('globalIdentityBindings', 'SELECT table_name,global_key,birth FROM replica_identity ORDER BY table_name,global_key,birth'), ('publicationGroups', 'SELECT id,manifest FROM replica_publications ORDER BY id'), ('sessionRecords', 'SELECT id,session_id,material FROM chat_session_records ORDER BY id')]:
+metadata = compare_metadata(source, target, root / 'independent-receiver-metadata.json')
+counts = {'globalLogicalRows': metadata['rows'], 'globalIdentityBindings': metadata['identities']}
+for name, sql in [('events', 'SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events ORDER BY id'), ('publicationGroups', 'SELECT id,manifest FROM replica_publications ORDER BY id'), ('sessionRecords', 'SELECT id,session_id,material FROM chat_session_records ORDER BY id')]:
     count = 0
     for old, current in itertools.zip_longest(left.execute(sql), right.execute(sql)):
         assert old is not None and old == current, (name, count)

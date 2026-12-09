@@ -366,11 +366,7 @@ it.runIf(process.env.TAU_CHAT_SESSION_PRESSURE === "1")(
     expect(commitFailures).toBeGreaterThan(0);
     expect(lost).toBeGreaterThan(0);
     expect(corrupt).toBeGreaterThan(0);
-    const published = await verifyPublishedFrames(
-      reopened.db,
-      actual,
-      `${reopened.sync.dataRoot}events/`
-    );
+    const published = await verifyPublishedFrames(reopened.db, actual, reopened.sync.eventsRoot);
     writeFileSync(
       join(root, "summary.json"),
       JSON.stringify(
@@ -706,7 +702,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
             corruptedDownloads !== 1 ||
             control.corrupt ||
             !(error instanceof Error) ||
-            !error.message.includes("RESOURCE_INVALID:")
+            !error.message.includes("REPLICA_RESOURCES_INVALID:")
           )
             throw error;
           continue;
@@ -804,7 +800,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
         await mobileSync.flush();
       } catch (error) {
         expect(error).toBeInstanceOf(Error);
-        expect((error as Error).message).toContain("RESOURCE_INVALID:");
+        expect((error as Error).message).toContain("REPLICA_RESOURCES_INVALID:");
         expect(control.corrupt).toBe(false);
         expect(readFileSync(mobileFile())).toEqual(original);
         rejectedCorruption = true;

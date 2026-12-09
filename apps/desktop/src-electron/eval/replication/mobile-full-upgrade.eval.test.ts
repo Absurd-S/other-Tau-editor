@@ -33,8 +33,7 @@ import {
   LoopbackReplicaProvider,
 } from "../../main/modules/database-replication/local-relay";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { libraryObjectRoot } from "@tau/database-replication/transport";
-import { verifyPublishedFrames } from "./fixture";
+import { mainPublishedEventRoots, verifyPublishedFrames } from "./fixture";
 
 const validationBudget = Number(process.env.TAU_MOBILE_FULL_UPGRADE_TIMEOUT_MS ?? 1800000);
 if (
@@ -518,7 +517,7 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
         report.publishedFramesVerified = await verifyPublishedFrames(
           db,
           new LoopbackReplicaProvider(relay.url, relay.token),
-          `${libraryObjectRoot(state.source_id, state.epoch)}data/${origin.schemaRevision}/${origin.profile}/events/`
+          mainPublishedEventRoots({ source: state.source_id, epoch: state.epoch }, origin)
         );
         report.remoteObjects = relay?.objects();
       } else {

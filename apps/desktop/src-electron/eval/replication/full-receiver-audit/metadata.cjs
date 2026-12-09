@@ -1,6 +1,8 @@
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const zlib = require("node:zlib");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 
 // 独立审计只依赖格式契约与只读SQL，不调用复制引擎的存储读取器。
 const canonical = value => {
@@ -313,6 +315,11 @@ class Metadata {
     this.statements = new Map();
     this.profiles = profiles;
     this.physicalReads = new Map();
+    this.encoding = this.get(`PRAGMA ${quote(schema)}.encoding`).encoding;
+    assert(
+      ["UTF-8", "UTF-16le", "UTF-16be"].includes(this.encoding),
+      "unsupported-sql-text-encoding"
+    );
     this.integer =
       this.get("SELECT 1 FROM pragma_table_info('replica_rows',?)WHERE name='id'", schema) !==
       undefined;
@@ -418,16 +425,31 @@ class Metadata {
   profile(hashValue) {
     let profile = this.profiles.get(hashValue);
     if (profile) return profile;
-    for (const kind of ["compiled", "profile"]) {
-      const row = this.get(
-        `SELECT value FROM ${this.prefix}schema_meta WHERE key=?`,
-        `replica:${kind}:${hashValue}`
+    const definition = this.get(
+      `SELECT value FROM ${this.prefix}schema_meta WHERE key=?`,
+      `replica:definition:${hashValue}`
+    );
+    if (definition) {
+      assert(process.env.TAU_AUDIT_SUPPORT, "independent-profile-compiler-not-provided");
+      profile = JSON.parse(
+        execFileSync(process.execPath, [path.join(__dirname, "profile-material.cjs")], {
+          input: JSON.stringify({ hash: hashValue, definition: JSON.parse(definition.value) }),
+          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
+        })
       );
-      if (row) {
-        profile = JSON.parse(row.value);
-        break;
-      }
     }
+    if (!profile)
+      for (const kind of ["compiled", "profile"]) {
+        const row = this.get(
+          `SELECT value FROM ${this.prefix}schema_meta WHERE key=?`,
+          `replica:${kind}:${hashValue}`
+        );
+        if (row) {
+          profile = JSON.parse(row.value);
+          break;
+        }
+      }
     if (!profile) {
       const row = this.get(
         `SELECT material FROM ${this.prefix}replica_schema_versions WHERE profile_hash=?`,
@@ -499,11 +521,11 @@ class Metadata {
     const row = Object.fromEntries(
       table.columns.map((column, index) => {
         const value = input[index];
-        if (typeof value === "string")
-          assert(
-            Buffer.from(value).equals(input[table.columns.length + index]),
-            "physical-text-not-lossless"
-          );
+        if (typeof value === "string") {
+          const bytes = Buffer.from(value, this.encoding === "UTF-8" ? "utf8" : "utf16le");
+          if (this.encoding === "UTF-16be") bytes.swap16();
+          assert(bytes.equals(input[table.columns.length + index]), "physical-text-not-lossless");
+        }
         return [column.name, fromNative(value)];
       })
     );
@@ -689,17 +711,18 @@ class Metadata {
   }
 }
 function compareMetadata(source, target, options = {}) {
-  const result = { rows: 0, identities: 0, payloads: 0 };
+  const result = { rows: 0, identities: 0, payloads: 0, nonNullPayloads: 0 };
   for (const row of source.rows()) {
     const received = target.row(row.ref);
     assert(received, "missing-logical-row");
     for (const kind of options.baselineOnly ? ["baseline"] : ["baseline", "materialized"]) {
-      assert.equal(
-        canonical(target.logical(received[kind], row.ref)),
-        canonical(source.logical(row[kind], row.ref)),
+      assert(
+        canonical(target.logical(received[kind], row.ref)) ===
+          canonical(source.logical(row[kind], row.ref)),
         `logical-${kind}-differs`
       );
       result.payloads++;
+      if (row[kind] !== null) result.nonNullPayloads++;
     }
     result.rows++;
   }
@@ -707,9 +730,9 @@ function compareMetadata(source, target, options = {}) {
     const received = target.binding(identity.ref);
     assert(received, "missing-global-identity");
     if (options.preserveBindings)
-      assert.equal(
-        canonical(identity.local === null ? null : localValues(identity.local)),
-        canonical(received.local_key === null ? null : localValues(received.local_key)),
+      assert(
+        canonical(identity.local === null ? null : localValues(identity.local)) ===
+          canonical(received.local_key === null ? null : localValues(received.local_key)),
         "original-local-binding-differs"
       );
     result.identities++;

@@ -127,6 +127,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import {
   canonicalJson,
+  sqlValue,
   canonicalReplicationTable,
   compileReplicationProfile,
   decodeReplicaEvent,
@@ -4082,21 +4083,11 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
             expect(remote.source_id).toBe(row.source_id);
             continue;
           }
-          const key = JSON.stringify([{ kind: "integer", value: String(row.source_id) }]);
-          const identity = db
-            .prepare(
-              "SELECT global_key,birth FROM replica_identity WHERE table_name=? AND local_key=?"
-            )
-            .get(table, key) as { global_key: string; birth: string } | undefined;
+          const identity = new ReplicaIdentities(db).binding(table, [sqlValue(row.source_id)]);
           if (!identity) throw new Error("原发布来源缺少稳定绑定");
-          const relocated = target
-            .prepare(
-              "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
-            )
-            .pluck()
-            .get(table, identity.global_key, identity.birth) as string | undefined;
-          if (!relocated) throw new Error("接收端发布来源缺少稳定绑定");
-          expect(remote.source_id).toBe(BigInt(JSON.parse(relocated)[0].value));
+          const relocated = new ReplicaIdentities(target).byReference(identity.ref)?.local[0];
+          if (relocated?.kind !== "integer") throw new Error("接收端发布来源缺少整数稳定绑定");
+          expect(remote.source_id).toBe(BigInt(relocated.value));
         }
       }
       expect(target.pragma("foreign_key_check")).toEqual([]);
@@ -4163,12 +4154,11 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       )();
       if (!group) throw new Error("普通分组生产者未创建事实");
       step("create");
-      const identity = managed
-        .prepare("SELECT global_key,birth FROM replica_identity WHERE table_name=? AND local_key=?")
-        .get("todo_group", JSON.stringify([{ kind: "integer", value: String(group.id) }])) as {
-        global_key: string;
-        birth: string;
-      };
+      const groupBinding = new ReplicaIdentities(managed).binding("todo_group", [
+        sqlValue(BigInt(group.id)),
+      ]);
+      if (!groupBinding) throw new Error("普通分组生产者缺少稳定绑定");
+      const identity = groupBinding.ref;
       const sent = new Set(existing);
       let transferredEvents = 0,
         transferredBytes = 0;
@@ -4190,7 +4180,7 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
           for (const mutation of decoded.mutations)
             expect(mutation.row).toEqual({
               table: "todo_group",
-              key: identity.global_key,
+              key: identity.key,
               birth: identity.birth,
             });
           expect(await receivingStore.receive(event.payload)).toBe("known");
@@ -4202,13 +4192,9 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       };
       await transfer();
       step("receiveCreate");
-      const remoteKey = target
-        .prepare(
-          "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
-        )
-        .pluck()
-        .get("todo_group", identity.global_key, identity.birth) as string;
-      const remoteId = Number(JSON.parse(remoteKey)[0].value);
+      const remoteKey = new ReplicaIdentities(target).byReference(identity)?.local[0];
+      if (remoteKey?.kind !== "integer") throw new Error("接收分组缺少整数稳定绑定");
+      const remoteId = Number(remoteKey.value);
       expect(TodoGroupTable.getGroupById(target, remoteId)?.title).toBe(group.title);
       managed.transaction(() =>
         TodoGroupTable.updateGroup(managed, { id: group.id, color: "orange" })

@@ -628,22 +628,33 @@ it.each(["Node", "WASM"] as const)(
       expect(db.pragma("foreign_key_check")).toEqual([]);
       expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
       const profiles = new Map(),
-        before = new Metadata(originalDriver.db, "main", profiles),
-        after = new Metadata(db, "main", profiles);
-      expect(compareMetadata(before, after, { preserveBindings: true }).rows).toBe(
-        original.rows.length + 1
-      );
-      const corrupt = Buffer.from(payload);
-      corrupt[corrupt.length - 1] ^= 1;
-      db.prepare(
-        "UPDATE replica_rows SET baseline=? WHERE id=(SELECT id FROM replica_identity WHERE table_name='notes')"
-      ).run(corrupt);
-      expect(() => compareMetadata(before, after)).toThrow("physical-witness-hash-mismatch");
-      db.prepare(
-        "UPDATE replica_rows SET baseline=? WHERE id=(SELECT id FROM replica_identity WHERE table_name='notes')"
-      ).run(payload);
-      db.prepare("UPDATE notes SET title='unexpected physical edit' WHERE id=41").run();
-      expect(() => compareMetadata(before, after)).toThrow("physical-witness-hash-mismatch");
+        auditSource = new Database(standaloneImage(originalDriver.db.serialize())),
+        auditTarget = new Database(standaloneImage(db.serialize())),
+        before = new Metadata(auditSource, "main", profiles),
+        after = new Metadata(auditTarget, "main", profiles);
+      try {
+        expect(compareMetadata(before, after, { preserveBindings: true }).rows).toBe(
+          original.rows.length + 1
+        );
+        const corrupt = Buffer.from(payload);
+        corrupt[corrupt.length - 1] ^= 1;
+        auditTarget
+          .prepare(
+            "UPDATE replica_rows SET baseline=? WHERE id=(SELECT id FROM replica_identity WHERE table_name='notes')"
+          )
+          .run(corrupt);
+        expect(() => compareMetadata(before, after)).toThrow("physical-witness-hash-mismatch");
+        auditTarget
+          .prepare(
+            "UPDATE replica_rows SET baseline=? WHERE id=(SELECT id FROM replica_identity WHERE table_name='notes')"
+          )
+          .run(payload);
+        auditTarget.prepare("UPDATE notes SET title='unexpected physical edit' WHERE id=41").run();
+        expect(() => compareMetadata(before, after)).toThrow("physical-witness-hash-mismatch");
+      } finally {
+        auditSource.close();
+        auditTarget.close();
+      }
     } finally {
       store.close();
       if (db.open) driver.close();

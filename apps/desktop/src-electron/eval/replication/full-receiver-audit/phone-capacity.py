@@ -1,6 +1,7 @@
 import hashlib, itertools, json, sqlite3, subprocess, sys, time
 from pathlib import Path
 from physical import inspect
+from metadata_compare import compare_metadata
 
 root = Path(sys.argv[1]).resolve()
 summary = json.loads((root / 'summary.json').read_text())
@@ -117,10 +118,10 @@ def compare(sql, name):
     assert count, (name, 'empty scan')
     counts[name] = count
 
+metadata = compare_metadata(source, target, root / 'independent-phone-metadata.json')
+counts.update(logicalRows=metadata['rows'], identityBindings=metadata['identities'])
 for name, sql in [
-    ('logicalRows', 'SELECT row_key,table_name,global_key,birth,baseline,materialized FROM replica_rows ORDER BY row_key'),
     ('events', 'SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events ORDER BY id'),
-    ('identityBindings', 'SELECT table_name,global_key,birth FROM replica_identity ORDER BY table_name,global_key,birth'),
     ('publicationGroups', 'SELECT id,manifest FROM replica_publications ORDER BY id'),
     ('sessionRecords', 'SELECT id,session_id,material FROM chat_session_records ORDER BY id'),
     ('resourceManifests', 'SELECT id,manifest FROM resource_blobs ORDER BY id'),
@@ -140,10 +141,7 @@ for db in [left, right]:
     for payload, manifest in db.execute('SELECT e.payload,p.manifest FROM replica_outbox o JOIN replica_events e ON e.id=o.event_id LEFT JOIN replica_publication_members m ON m.event_id=e.id LEFT JOIN replica_publications p ON p.id=m.publication_id'):
         expected_frame = (payload, json.loads(manifest) if manifest else None)
         assert expected_frame in remote_events, 'unconfirmed-outbox-payload-or-group'
-old_rows = 0
-for row in old.execute('SELECT row_key,table_name,global_key,birth,baseline FROM replica_rows ORDER BY row_key'):
-    assert left.execute('SELECT row_key,table_name,global_key,birth,baseline FROM replica_rows WHERE row_key=?', (row[0].decode(),)).fetchone() == row, 'old-baseline-lost-or-rewritten'
-    old_rows += 1
+old_rows = compare_metadata(original, source, root / 'independent-phone-original-metadata.json', '--subset', '--baseline-only', '--preserve-bindings')['rows']
 assert old_rows > 600000
 for row in old.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events'):
     assert left.execute('SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events WHERE id=?', (row[0].decode(),)).fetchone() == row, 'old-event-lost-or-rewritten'

@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import uuid
+from identities import identity_rows
 
 repo = Path.cwd()
 source, target, root, declarations = [Path(value).resolve() for value in sys.argv[1:5]]
@@ -59,7 +60,7 @@ if sys.argv[5:] == ['--local-scope']:
     if not profile:
         profile = json.loads(db.execute('SELECT value FROM schema_meta WHERE key=?', ('replica:profile:' + profile_hash,)).fetchone()[0])
     tables = {table['name']: table for table in profile['tables']}
-    bindings = {(table, key(raw)) for table, raw in db.execute('SELECT table_name,local_key FROM replica_identity')}
+    bindings = {(table, key(raw)) for table, _, _, raw in identity_rows(db)}
     rows, roots = {}, set()
     for table, definition in tables.items():
         columns = [row[1] for row in db.execute('PRAGMA table_xinfo("' + table + '")')]
