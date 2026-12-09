@@ -156,6 +156,13 @@ it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
         sha256,
         tables,
         coldReplay: process.env.TAU_WASM_FILE_COLD_REPLAY === "1",
+        ...(process.env.TAU_WASM_FILE_METADATA_BENCH
+          ? {
+              metadataUpgrade: JSON.parse(
+                readFileSync(process.env.TAU_WASM_FILE_METADATA_BENCH, "utf8")
+              ),
+            }
+          : {}),
       })) as {
         counts: typeof counts;
         integrity: string;
@@ -165,6 +172,7 @@ it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
         wasmHeapAllocatedBytes: number;
         elapsedMs: number;
         coldReplay?: { elapsedMs: number; retainedEvents: number; retainedOutbox: number };
+        metadataUpgrade?: { timings: Record<string, number>; image: string };
       };
       expect(result.counts).toEqual(counts);
       expect(result.integrity).toBe("ok");
@@ -172,6 +180,14 @@ it.runIf(process.env.TAU_WASM_FILE_PLANNING === "1")(
       expect(result.corruptRejected).toBe(true);
       expect(result.filesAfterClose).toBe(0);
       if (coldExpected) expect(result.coldReplay).toMatchObject(coldExpected);
+      if (process.env.TAU_WASM_FILE_METADATA_BENCH) {
+        if (!result.metadataUpgrade) throw new Error("metadata upgrade result missing");
+        writeFileSync(
+          join(directory, "metadata-upgraded.db"),
+          Buffer.from(result.metadataUpgrade.image, "base64")
+        );
+        result.metadataUpgrade.image = "saved in metadata-upgraded.db";
+      }
       expect(await digest()).toBe(sha256);
       writeFileSync(
         join(directory, "summary.json"),

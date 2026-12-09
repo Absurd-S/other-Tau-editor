@@ -38,6 +38,7 @@ import { createMobileCapturePlanner, type ReplicaInvoke } from "../replica-captu
 import { mobileReplicaCodecs } from "../replica-codecs";
 import { mobileContentReplicaProjection } from "../replica-content-projection";
 import type { WorkerReplicaCalls } from "./protocol";
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 
 /** 旧队列仍按旧布局确认；新布局只在原生与复制元数据一起提交。 */
 export async function upgradeMobileReplica(
@@ -45,6 +46,33 @@ export async function upgradeMobileReplica(
   transport: ReplicaInvoke
 ) {
   const { scope, anchor } = input;
+  const diagnostics = new ReplicaDiagnostics({
+    source: anchor.sourceId,
+    epoch: anchor.epoch,
+    actor: anchor.actor,
+  });
+  const step = async <T>(reason: string, work: () => T | Promise<T>): Promise<T> => {
+    const started = performance.now();
+    diagnostics.emit("lifecycle", "upgrade", { reason, state: "requested", role: "candidate" });
+    try {
+      const result = await work();
+      diagnostics.emit("lifecycle", "upgrade", {
+        reason,
+        state: "complete",
+        durationMs: performance.now() - started,
+        role: "candidate",
+      });
+      return result;
+    } catch (error) {
+      diagnostics.emit(
+        "lifecycle",
+        "upgrade",
+        { reason, outcome: "error", durationMs: performance.now() - started, role: "candidate" },
+        error
+      );
+      throw error;
+    }
+  };
   const runtime = await WasmReplicaRuntime.create({
     wasmUrl,
     planningDirectory: replicaPlanningDirectory(scope),
@@ -52,12 +80,8 @@ export async function upgradeMobileReplica(
   const spools = await createMobileChangesetSpools(scope);
   let spool: ReplicaChangesetSpool | undefined;
   try {
-    const initial = await openMobileReplicaFileSnapshot(
-      scope,
-      "capture",
-      runtime,
-      () => undefined,
-      transport
+    const initial = await step("read-original-profile", () =>
+      openMobileReplicaFileSnapshot(scope, "capture", runtime, () => undefined, transport)
     );
     const original = initial.driver;
     let previous, history;
@@ -98,26 +122,26 @@ export async function upgradeMobileReplica(
       runtime
     );
     try {
-      for (;;) {
-        const result = await capture.planner.convert();
-        if (result.status === "idle" || (result.status === "committed" && !result.pending)) break;
-      }
+      await step("confirm-original-capture", async () => {
+        for (;;) {
+          const result = await capture.planner.convert();
+          if (result.status === "idle" || (result.status === "committed" && !result.pending)) break;
+        }
+      });
     } finally {
       await capture.planner.close();
     }
-    const prepared = await observeMobileReplicaFileSnapshot(
-      scope,
-      "upgrade",
-      runtime,
-      () => undefined,
-      transport
+    const prepared = await step("prepare-upgrade-file", () =>
+      observeMobileReplicaFileSnapshot(scope, "upgrade", runtime, () => undefined, transport)
     );
     if (prepared.status !== "snapshot")
       throw new Error("REPLICA_REPLY_INVALID: 升级文件预检未打开");
     const driver = prepared.driver;
     let store: ReplicaStore | undefined;
     try {
-      driver.db.transaction(() => upgradeReplicaReferenceStorage(driver.db)).immediate();
+      await step("reference-layout", () =>
+        driver.db.transaction(() => upgradeReplicaReferenceStorage(driver.db)).immediate()
+      );
       const catalog = readReplicationCatalog(driver.db);
       const policies = input.policies ?? requireMainReplicationPolicies(catalog);
       let witness = "";
@@ -139,24 +163,28 @@ export async function upgradeMobileReplica(
         "schema_meta",
       ]);
       rememberMainReplicaProfileStep(driver.db, anchor, profile, SCHEMA_REVISION);
-      store = await ReplicaStore.open(
-        driver,
-        { source: anchor.sourceId, epoch: anchor.epoch, actor: anchor.actor },
-        policies,
-        undefined,
-        undefined,
-        mobileReplicaCodecs,
-        {
-          initialization: "resume",
-          previousProfiles,
-          protocolEpoch: REPLICA_VERSION.protocolEpoch,
-          ...mainReplicaStoreOptions(policies, { content: mobileContentReplicaProjection }),
-        }
+      store = await step("logical-storage-and-profile", () =>
+        ReplicaStore.open(
+          driver,
+          { source: anchor.sourceId, epoch: anchor.epoch, actor: anchor.actor },
+          policies,
+          undefined,
+          undefined,
+          mobileReplicaCodecs,
+          {
+            initialization: "resume",
+            previousProfiles,
+            protocolEpoch: REPLICA_VERSION.protocolEpoch,
+            ...mainReplicaStoreOptions(policies, { content: mobileContentReplicaProjection }),
+          }
+        )
       );
-      driver.db.transaction(() => completeReplicaMetadataStorage(driver.db)).immediate();
+      await step("complete-storage", () =>
+        driver.db.transaction(() => completeReplicaMetadataStorage(driver.db)).immediate()
+      );
       const output = await spools.create();
       spool = output;
-      driver.writeDelta(bytes => output.write(bytes));
+      await step("export-upgrade-changes", () => driver.writeDelta(bytes => output.write(bytes)));
       const changes = output.seal();
       const next = {
         ...scope.configuration,
@@ -165,23 +193,25 @@ export async function upgradeMobileReplica(
           ...new Set([...scope.configuration.tables, ...mainReplicaCaptureTables(policies)]),
         ].sort(),
       };
-      const token = await transferMobileReplicaChanges(
-        scope,
-        {
-          expected: prepared.stamp,
-          changes,
-          target: {
-            kind: "upgrade",
-            plan: {
-              next,
-              profile,
-              witness,
-              protocolEpoch: REPLICA_VERSION.protocolEpoch,
-              referenceStorage: 2,
+      const token = await step("commit-upgrade-changes", () =>
+        transferMobileReplicaChanges(
+          scope,
+          {
+            expected: prepared.stamp,
+            changes,
+            target: {
+              kind: "upgrade",
+              plan: {
+                next,
+                profile,
+                witness,
+                protocolEpoch: REPLICA_VERSION.protocolEpoch,
+                referenceStorage: 2,
+              },
             },
           },
-        },
-        transport
+          transport
+        )
       );
       if (typeof token !== "string" || !token)
         throw new Error("REPLICA_REPLY_INVALID: 升级回执无效，原材料保留");

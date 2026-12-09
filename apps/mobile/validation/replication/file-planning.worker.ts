@@ -13,12 +13,23 @@ import { mobileContentReplicaProjection } from "../../src/services/replica-conte
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
 import type { ReplicaDataScope } from "@tau/database-replication/transport";
+import type { TablePolicy } from "@tau/db-schema/replication";
+import { Buffer } from "@tau/database-replication/bytes";
+import {
+  upgradeReplicaReferenceStorage,
+  completeReplicaMetadataStorage,
+  replicaMetadataStorageReady,
+} from "@tau/database-replication/metadata-maintenance";
 
 export interface FilePlanningFixture {
   bytes: number;
   sha256: string;
   tables: string[];
   coldReplay?: boolean;
+  metadataUpgrade?: {
+    configuration: { source: string; epoch: string; actor: string };
+    policies: Record<string, TablePolicy>;
+  };
 }
 
 self.onmessage = ({ data }: MessageEvent<FilePlanningFixture>) => {
@@ -113,6 +124,39 @@ async function run(data: FilePlanningFixture) {
     let coldReplay:
       | { elapsedMs: number; retainedEvents: number; retainedOutbox: number }
       | undefined;
+    let metadataUpgrade: { timings: Record<string, number>; image: string } | undefined;
+    if (data.metadataUpgrade) {
+      const db = driver.db,
+        input = data.metadataUpgrade,
+        timings: Record<string, number> = {};
+      let last = performance.now();
+      phase("reference-layout");
+      db.transaction(() => upgradeReplicaReferenceStorage(db)).immediate();
+      timings.referenceLayout = performance.now() - last;
+      last = performance.now();
+      phase("row-witnesses");
+      store = await ReplicaStore.open(
+        driver,
+        input.configuration,
+        input.policies,
+        undefined,
+        undefined,
+        mobileReplicaCodecs
+      );
+      timings.rowWitnesses = performance.now() - last;
+      last = performance.now();
+      phase("complete-storage");
+      db.transaction(() => completeReplicaMetadataStorage(db)).immediate();
+      timings.completeStorage = performance.now() - last;
+      if (
+        !replicaMetadataStorageReady(db) ||
+        db.pragma("integrity_check", { simple: true }) !== "ok" ||
+        (db.pragma("foreign_key_check") as unknown[]).length
+      )
+        throw new Error("metadata benchmark did not complete its storage contract");
+      metadataUpgrade = { timings, image: Buffer.from(db.serialize()).toString("base64") };
+      phase("metadata-upgrade-complete");
+    }
     if (data.coldReplay) {
       const db = driver.db,
         configuration = JSON.parse(
@@ -200,6 +244,7 @@ async function run(data: FilePlanningFixture) {
         busyRejected,
         elapsedMs: performance.now() - started,
         coldReplay,
+        metadataUpgrade,
         filesAfterClose: 0,
       },
     });

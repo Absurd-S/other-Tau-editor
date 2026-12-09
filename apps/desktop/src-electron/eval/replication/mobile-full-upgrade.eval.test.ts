@@ -70,6 +70,18 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
       process.env.TAU_MOBILE_FULL_COLD_DB ?? process.env.TAU_MOBILE_FULL_UPGRADE_DB ?? ""
     );
     const fullNetwork = process.env.TAU_MOBILE_FULL_NETWORK === "1";
+    const resumedUpgrade = process.env.TAU_MOBILE_FULL_UPGRADE_RESUME;
+    if (resumedUpgrade) {
+      if (coldOnly || fullNetwork)
+        throw new Error("interrupted storage upgrade needs its own validation scope");
+      const witness = JSON.parse(readFileSync(join(resumedUpgrade, "summary.json"), "utf8"));
+      expect(witness.validationTimedOut && witness.sourceUnchanged).toBe(true);
+      expect(source).toBe(resolve(resumedUpgrade, "main.db"));
+      expect(witness.commands.some((item: { command: string }) => item.command === "convert")).toBe(
+        true
+      );
+    }
+    const addTransaction = !coldOnly && !resumedUpgrade;
     if (coldOnly && !fullNetwork) throw new Error("cold recovery requires full network");
     const resumedRelay = process.env.TAU_MOBILE_FULL_RELAY_DB;
     const within = relative(resolve("../../output/replica-business"), source);
@@ -301,6 +313,7 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
       snapshotCookieRebasedFromCompleteOriginalCatalog:
         capturedCookie !== undefined && Number(capturedCookie) !== sourceCookie,
       fullNetwork,
+      resumedInterruptedUpgrade: Boolean(resumedUpgrade),
       coldOnly,
       sourceSha256: originalHash,
       baselineRows: rows,
@@ -375,14 +388,14 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
       });
     }, validationBudget);
     try {
-      if (!coldOnly)
+      if (addTransaction)
         await native.request({
           action: "business",
           kind: "transaction",
           sql: "UPDATE contents SET update_time=update_time+1 WHERE id=(SELECT MIN(id) FROM contents)",
         });
       expect(Number(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get())).toBe(
-        existingBatches + (coldOnly ? 0 : 1)
+        existingBatches + (addTransaction ? 1 : 0)
       );
       const { required: upgradeRequired } = await native.request<{ required: boolean }>({
         action: "upgrade",
@@ -559,8 +572,12 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
         report.remoteObjects = relay?.objects();
       } else {
         for (const event of old.outbox) expect(current.outbox).toContainEqual(event);
-        expect(current.events.length).toBe(old.events.length + originalFactBatches + 1);
-        expect(current.outbox.length).toBe(old.outbox.length + originalFactBatches + 1);
+        expect(current.events.length).toBe(
+          old.events.length + originalFactBatches + (addTransaction ? 1 : 0)
+        );
+        expect(current.outbox.length).toBe(
+          old.outbox.length + originalFactBatches + (addTransaction ? 1 : 0)
+        );
       }
       expect(Number(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get())).toBe(
         0

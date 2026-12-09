@@ -31,6 +31,119 @@ const { Metadata, compareMetadata } = createRequire(import.meta.url)(
   "./full-receiver-audit/metadata.cjs"
 );
 
+it.runIf(process.env.TAU_METADATA_UPGRADE_BENCH === "1").each(["Node", "WASM"] as const)(
+  "%s不可变事实存储升级分步计量且独立保全全部逻辑载荷",
+  async engine => {
+    const directory = resolve("../../output/replica-business/metadata-upgrade-bench", engine);
+    mkdirSync(directory, { recursive: true });
+    const driver =
+      engine === "Node"
+        ? new ReplicaDriver({}, new Database(":memory:"))
+        : (await WasmReplicaRuntime.create()).open();
+    const timings: Record<string, number> = {};
+    const step = async <T>(label: string, work: () => T | Promise<T>): Promise<T> => {
+      console.info("[metadata-upgrade-bench]", engine, label, "start");
+      const started = performance.now();
+      try {
+        return await work();
+      } finally {
+        timings[label] = performance.now() - started;
+        console.info("[metadata-upgrade-bench]", engine, label, timings[label]);
+      }
+    };
+    const rules = {
+      ...policies,
+      schema_meta: { scope: "local" as const },
+      audit_facts: {
+        appendOnly: true,
+        codecs: { subject: "operation-subject@2" },
+        jsonReferences: { subject: [{ path: ["target"], targetTable: "notes", required: false }] },
+      },
+    };
+    let store: ReplicaStore | undefined;
+    let original: Database.Database | undefined;
+    try {
+      store = await step("original-baseline", () =>
+        peer(undefined, ":memory:", "metadata-bench", {
+          driver,
+          policies: rules,
+          codecs: standardReplicaCodecs,
+          initialize(db) {
+            db.exec(`CREATE TABLE schema_meta(key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL);
+            INSERT INTO notes(id,title,body)VALUES(41,'original','persistent');
+            CREATE TABLE audit_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,subject TEXT NOT NULL,wide INTEGER NOT NULL,real REAL NOT NULL,data BLOB NOT NULL,empty TEXT NOT NULL);
+            WITH RECURSIVE facts(n)AS(SELECT 1 UNION ALL SELECT n+1 FROM facts WHERE n<4096)
+            INSERT INTO audit_facts(subject,wide,real,data,empty)SELECT '{"v":1,"kind":"entity","table":"notes","target":"41"}',9223372036854775807,1.0,X'00FF80','' FROM facts;`);
+          },
+        })
+      );
+      const db = driver.db,
+        configuration = store.configuration;
+      db.prepare("INSERT INTO schema_meta VALUES(?,?)").run(
+        `replica:compiled:${store.profile.hash}`,
+        Buffer.from(await store.schemaMaterial()).toString()
+      );
+      db.prepare("UPDATE replica_state SET materialized=?").run(Buffer.from("replica-rows-v2"));
+      const image = standaloneImage(db.serialize());
+      writeFileSync(resolve(directory, "original.db"), image);
+      writeFileSync(
+        resolve(directory, "fixture.json"),
+        JSON.stringify({
+          configuration,
+          policies: {
+            ...rules,
+            audit_facts: { ...rules.audit_facts, rowSnapshot: "immutable-physical@1" },
+          },
+        })
+      );
+      original = new Database(image);
+      store.close({ keepDatabase: true });
+      await step("reference-layout", () =>
+        db.transaction(() => upgradeReplicaReferenceStorage(db)).immediate()
+      );
+      store = await step("row-witnesses", () =>
+        ReplicaStore.open(
+          driver,
+          configuration,
+          {
+            ...rules,
+            audit_facts: { ...rules.audit_facts, rowSnapshot: "immutable-physical@1" },
+          },
+          undefined,
+          undefined,
+          standardReplicaCodecs
+        )
+      );
+      await step("complete-storage", () =>
+        db.transaction(() => completeReplicaMetadataStorage(db)).immediate()
+      );
+      const target = new Database(standaloneImage(db.serialize()));
+      try {
+        const profiles = new Map(),
+          before = new Metadata(original, "main", profiles);
+        const result = await step("independent-audit", () =>
+          compareMetadata(before, new Metadata(target, "main", profiles), {
+            preserveBindings: true,
+          })
+        );
+        expect(result.rows).toBeGreaterThan(4096);
+        expect(replicaMetadataStorageReady(db)).toBe(true);
+        writeFileSync(
+          resolve(directory, "summary.json"),
+          JSON.stringify({ passed: true, engine, rows: result.rows, timings }, null, 2)
+        );
+      } finally {
+        target.close();
+      }
+    } finally {
+      original?.close();
+      store?.close();
+      if (driver.db.open) driver.close();
+    }
+  },
+  60000
+);
+
 function measureReferencePoints(
   file: string,
   samples: {

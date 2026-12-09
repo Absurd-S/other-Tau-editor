@@ -288,6 +288,14 @@ const reasons = new Set([
   "closed",
   "connection",
   "generation",
+  "read-original-profile",
+  "confirm-original-capture",
+  "prepare-upgrade-file",
+  "reference-layout",
+  "logical-storage-and-profile",
+  "complete-storage",
+  "export-upgrade-changes",
+  "commit-upgrade-changes",
 ]);
 export function replicaDiagnosticReason(value: unknown): string {
   if (typeof value !== "string") return "constraint";
