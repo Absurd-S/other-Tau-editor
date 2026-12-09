@@ -322,7 +322,12 @@ pub(crate) fn remember_checked(
         return Err("RESOURCE_CONFLICT: 同一资源清单矛盾或已移除".into());
     }
     tx.execute("INSERT INTO resource_local_files(blob_id,file_path)VALUES(?1,?2) ON CONFLICT(blob_id)DO UPDATE SET file_path=excluded.file_path WHERE file_path<>excluded.file_path",params![manifest.root_hash,path.to_string_lossy()]).map_err(|e|e.to_string())?;
-    tx.execute("INSERT INTO replica_resource_cache SELECT ?1,0,0 WHERE EXISTS(SELECT 1 FROM replica_state) ON CONFLICT(blob_id)DO UPDATE SET evicted=0 WHERE evicted<>0", [&manifest.root_hash]).map_err(|e| e.to_string())?;
+    // 缺省LRU行等价于未访问且未淘汰，资源确认无需为每份原件补写元数据。
+    tx.execute(
+        "UPDATE replica_resource_cache SET evicted=0 WHERE blob_id=?1 AND evicted<>0",
+        [&manifest.root_hash],
+    )
+    .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
 

@@ -4990,3 +4990,11 @@ Node与WASM的首批纯本机捕获、真实确认事务失败／重试通过；
 同一完整冻结手机库（SHA7fc71fb8…）与真实Rust确认口通过分段验证：第一次实际拒绝确认996.722毫秒，原批次仍在；移除故障后重新冻结并重试886.259毫秒，确认1批、元数据0字节、事件数仍29，原10发件保持。全段3586.876毫秒，Node进程峰值374944KiB（不包含Rust子进程聚合峰值），不计作手机启动数据。见first-local-native-capture/7514df65-9f87-4721-9716-88180154d1f5/summary.json及stage6-first-local-capture-real-native.log。
 
 独立只读SQL继续核对该原生分段全部167张其他表、1914485行和152张表隐藏rowid：逐类型／原字节完全一致；仅原摘要、分片、队首均已匹配的1批捕获及分片退役。原输入、目标在核验期间SHA不变，8.113秒通过，见该目录independent-originals.json及stage6-first-local-capture-independent.log。两端类型及Vite生产构建通过；本块只改共同捕获与验收等待心跳（增加已有资源进度计数，ready判据不变），不重跑未变的Rust构建或Schema生成。当前手机未包含本块，下一项先核对实际本机资源缓存写入的尾段连续性，再用新包做有界普通接续，体积与完整冷重开仍未销项，总门禁false。
+
+## 阶段6资源后台回执保持原生捕获尾段
+
+在完整冻结手机库的隔离克隆上，用实际Rust MainConnection写连接对照：仅本机路径更新返回ready；同事务首次补插replica_resource_cache则snapshot-required；已有缓存行无净变化时又返回ready。238.018毫秒复现，原输入SHA保持，见resource-capture-tail/9467edc4-89f9-486b-aca1-cb732582d83f/summary.json。该本机LRU表缺行已有等价语义：未访问且未淘汰，inventory按0排序，后台同步仅跳过明确evicted=1的项，不把缓存行当原件校验凭证。
+
+资源确认现只将已有淘汰标记清零，不再为每份原件插入可省略的初始LRU行。前台touch仍实际记录访问时间，LRU淘汰仍写evicted=1；清单、原字节验证、路径回执和原捕获原子性不变。不改捕获协议／元数据白名单、不忽略未知写入、不新增初始化迁移或状态表。直接事故契约在修复前于尾段期望Some([2])实际None失败，修复后保留尾段、缺行参与LRU候选、前台访问及淘汰恢复／访问时间保持通过；同文件12项实际Rust契约通过，1项外部请求端口为环境门控未在该调用执行，未计通过。见stage6-resource-cache-tail-{before-contract,native}.log。
+
+再用完整原库克隆及218字节实际原件，运行实际Rust libraryResource后台resolve、同一进程tail及readChunk：准确1批返回ready，重复resolve不改水位、不插LRU行，readChunk逐字节一致，完整性／外键通过；1847.317毫秒，原输入SHA不变。见resource-capture-tail/a9a94127-778b-49f7-acfb-befb07d00a39/summary.json。先前238毫秒诊断SQL不是业务入口验收；本次实际端口也只计电脑分段，尚不计手机首启通过。纯本机冷规划修复已提交96899f5f5；下一步将两项修复共同装入专用包，普通入口有界观察，保持mainReplicationReleaseReady=false。

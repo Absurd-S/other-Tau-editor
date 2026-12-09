@@ -141,6 +141,74 @@ fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refe
     assert_eq!(fs::read(file_path(&root, &manifest)).unwrap(), bytes);
 }
 
+// 旧库后台核对原件曾补写可省略的LRU行，令每份路径回执丢失尾段证明。
+#[test]
+fn background_resource_receipt_keeps_capture_tail_and_preserves_access_and_eviction_semantics() {
+    let (mut db, scope) = db();
+    let directory = Directory::new();
+    let root = directory.0.join("cache");
+    let input = directory.0.join("resources/input");
+    let bytes = b"existing immutable resource";
+    fs::write(&input, bytes).unwrap();
+    let manifest = import(&root, &input, &check).unwrap();
+    let configuration = crate::database::capture::CaptureConfiguration {
+        source_id: "library".into(),
+        generation: "generation".into(),
+        epoch: "epoch".into(),
+        actor: "native".into(),
+        profile_hash: "a".repeat(64),
+        tables: vec!["resource_blobs".into(), "resource_local_files".into()],
+    };
+    crate::database::capture::configure(&mut db, &configuration).unwrap();
+    db.execute("INSERT INTO replica_state VALUES('main','library','epoch',?1,'native',0,0,0,x'CAFE',x'BEEF')",[configuration.profile_hash.clone()]).unwrap();
+    library_resources::remember(&mut db, &scope, "library", &manifest, &input, true).unwrap();
+    db.execute("DELETE FROM replica_resource_cache", [])
+        .unwrap();
+    let before = crate::database::replica_commit::token(&db).unwrap();
+    let actual = file_path(&root, &manifest);
+    library_resources::remember(&mut db, &scope, "library", &manifest, &actual, false).unwrap();
+    let after = crate::database::replica_commit::token(&db).unwrap();
+    let batch: i64 = db
+        .query_row("SELECT max(id) FROM replica_capture_batches", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        crate::database::capture::continuation_batches(&before, &after),
+        Some(vec![batch])
+    );
+    assert!(!db
+        .prepare("SELECT 1 FROM replica_resource_cache")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    let inventory =
+        crate::replica_resource_cache::inventory(&db, &root, &Default::default()).unwrap();
+    assert_eq!(inventory["candidates"][0]["id"], manifest.root_hash);
+    crate::replica_resource_cache::touch(&db, &manifest.root_hash).unwrap();
+    let accessed: i64 = db
+        .query_row(
+            "SELECT last_access FROM replica_resource_cache",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(accessed > 0);
+    db.execute("UPDATE replica_resource_cache SET evicted=1", [])
+        .unwrap();
+    library_resources::remember(&mut db, &scope, "library", &manifest, &actual, false).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT last_access,evicted FROM replica_resource_cache",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        )
+        .unwrap(),
+        (accessed, 0)
+    );
+    assert_eq!(fs::read(actual).unwrap(), bytes);
+}
+
 #[tokio::test]
 async fn remote_source_preserves_complete_bytes_and_discards_truncated_or_cancelled_inputs() {
     use std::io::{Read, Write};
