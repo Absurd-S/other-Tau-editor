@@ -83,10 +83,14 @@ function entity(value, source) {
 }
 function resources(value, rules, source) {
   for (const rule of rules ?? [])
-    walk(value, rule.path.replaceAll("[]", ".*").split("."), (value, parent) => {
-      resource(value, source);
-      if (rule.preview) resource(parent?.[rule.preview], source);
-    });
+    walk(
+      value,
+      Array.isArray(rule.path) ? rule.path : rule.path.replaceAll("[]", ".*").split("."),
+      (value, parent) => {
+        resource(value, source);
+        if (rule.preview) resource(parent?.[rule.preview], source);
+      }
+    );
 }
 function nodePool(doc, root, source) {
   const contracts = doc.getMap("node-tree:contracts");
@@ -108,6 +112,82 @@ function nodePool(doc, root, source) {
         if (value?.kind === metadata.kind) entity(value, source);
       });
     resources({ ...properties, ...node.get("fields").toJSON() }, contract.resources, source);
+  }
+}
+function inlineDocument(content, contracts, source) {
+  assert(Array.isArray(content) && contracts && typeof contracts === "object");
+  const visit = node => {
+    if (!Array.isArray(node.children)) {
+      assert.equal(typeof node.text, "string");
+      return;
+    }
+    const contract = contracts[node.tauContract];
+    assert(contract?.domain === "editor-node" && contract.type === node.type);
+    const slot = declarations.contentEntityContracts[contract.type];
+    if (slot && slot.owner === contract.owner) {
+      assert.equal(node.entityRef?.kind, slot.kind);
+      entity(node.entityRef, source);
+      retainedNodeSlots++;
+    }
+    const metadata = declarations.contentMetadataSlots[contract.type];
+    if (metadata && metadata.owner === contract.owner)
+      walk(node, metadata.path, value => {
+        if (value?.kind === metadata.kind) entity(value, source);
+      });
+    resources(node, contract.resources, source);
+    node.children.forEach(visit);
+  };
+  content.forEach(visit);
+}
+function pluginReference(kind, value, source) {
+  if (value === null || value === "") return;
+  if (kind === "entity") return pluginReference(value.kind, value.id, source);
+  let address = String(value);
+  if (kind === "material") {
+    const match = /^(excerpt|pdf-annotation|web-clip):([1-9][0-9]*)$/.exec(address);
+    assert(match, "invalid-plugin-material-reference");
+    [, kind, address] = match;
+  } else if (kind === "todo") {
+    const match = /^(todo|document):([1-9][0-9]*):([0-9]+)(:[^@]+)?(@\d{4}-\d{2}-\d{2})?$/.exec(
+      address
+    );
+    assert(
+      match && (match[1] === "document") === Boolean(match[4]),
+      "invalid-plugin-task-reference"
+    );
+    kind = match[1] === "document" ? "content" : "todo";
+    address = match[2];
+  } else if (kind === "event" || kind === "content") {
+    const match = /^([1-9][0-9]*):([0-9]+)(@\d{4}-\d{2}-\d{2})?$/.exec(address);
+    assert(match && (kind !== "content" || !match[3]), "invalid-plugin-birth-reference");
+    address = match[1];
+  }
+  const table = declarations.pluginReferenceTables[kind];
+  assert(table, "unknown-plugin-reference-kind");
+  target(table, address, source);
+}
+function snapshot(name, row, source) {
+  const table = tables[name];
+  assert(table, "unknown-snapshot-table");
+  for (const field of table.fields) {
+    if (!field.columns.every(column => Object.hasOwn(row, column))) continue;
+    if (field.reference) {
+      const rule = field.reference;
+      const name = rule.variants ? rule.variants[row[rule.discriminator]] : rule.table;
+      if (!name || !interesting.has(name)) continue;
+      const values = field.columns.map(column => row[column]);
+      if (values.every(value => value === null)) continue;
+      located(
+        name,
+        rule.columns.map(column => `${quote(column)} IS ?`).join(" AND "),
+        values,
+        source,
+        rule.required !== false
+      );
+    } else if (field.codecReferences?.some(rule => interesting.has(rule.targetTable)))
+      decode(field, row, source);
+    for (const rule of field.jsonReferences ?? [])
+      jsonReference(JSON.parse(row[field.columns[0]]), rule, source);
   }
 }
 function decode(field, row, source) {
@@ -169,6 +249,95 @@ function decode(field, row, source) {
     for (const value of JSON.parse(values[0])) target("white_board_contents", value, source, true);
   } else if (field.codec === "resource-aliases@1") {
     for (const entry of Object.values(JSON.parse(values[0]))) resource(entry.reference, source);
+  } else if (declarations.codecs[field.codec]?.ownerDefinition) {
+    jsonReference(
+      { scope: values[0], target: values[1] },
+      declarations.codecs[field.codec].ownerDefinition,
+      source
+    );
+  } else if (declarations.codecs[field.codec]?.sqlReferences) {
+    for (const group of declarations.codecs[field.codec].sqlReferences) {
+      if (values[group.column] === null) continue;
+      const value = JSON.parse(values[group.column]);
+      if (field.codec === "knowledge-insights@1" && group.column === 0)
+        value.dismissed = (value.dismissed ?? []).map(item => {
+          if (typeof item !== "string") return item;
+          const [kind, under, tail] = item.split("\0");
+          return {
+            kind,
+            under: under || null,
+            contents: ["asked", "gap", "thin"].includes(kind) ? [] : tail.split(","),
+          };
+        });
+      for (const rule of group.definitions) jsonReference(value, rule, source);
+    }
+  } else if (
+    [
+      "resource-source@1",
+      "resource-source@2",
+      "resource-appearance@1",
+      "learning-source@1",
+    ].includes(field.codec)
+  ) {
+    resource(values[0], source);
+    if (values.length === 1 && typeof values[0] === "string" && values[0].startsWith("{")) {
+      const meta = JSON.parse(values[0]);
+      const column = {
+        local: "filePath",
+        recording: "resourcePath",
+        remote: "url",
+        image: "value",
+      }[meta.type];
+      if (column) resource(meta[column], source);
+    }
+  } else if (field.codec === "session-record@1") {
+    const record = JSON.parse(values[0]);
+    resource(record.blob, source);
+    for (const ref of Object.values(record.assets)) resource(ref, source);
+    for (const ref of [...Object.values(record.links), record.parent])
+      target("chat_session_records", ref, source, true);
+  } else if (field.codec === "inline-document@1" || field.codec === "flashcard-question@1") {
+    for (const [body, contracts] of field.codec === "inline-document@1"
+      ? [[0, 1]]
+      : [
+          [1, 2],
+          [3, 4],
+        ])
+      inlineDocument(
+        values[body] === null ? [] : JSON.parse(values[body]),
+        JSON.parse(values[contracts]),
+        source
+      );
+  } else if (field.codec === "inline-notes@1") {
+    for (const note of JSON.parse(values[0])) inlineDocument(note.note, note.contracts, source);
+  } else if (field.codec === "plugin-link-target@1") {
+    if (values[1] !== null) pluginReference(values[0], values[1], source);
+  } else if (field.codec === "plugin-entity-meta@1" || field.codec === "plugin-record-value@1") {
+    const [payload, declaration] = field.codec === "plugin-entity-meta@1" ? [0, 1] : [2, 5];
+    const contract = JSON.parse(values[declaration]);
+    if (contract.references?.length || contract.resources?.length) {
+      const value = JSON.parse(values[payload]);
+      for (const rule of contract.references ?? [])
+        walk(value, rule.path, value => pluginReference(rule.kind, value, source));
+      resources(value, contract.resources, source);
+    }
+  } else if (field.codec === "plugin-operation-snapshot@1") {
+    const name = declarations.pluginReferenceTables[values[0]];
+    assert(name, "unknown-operation-target");
+    target(name, values[1], source);
+    const payload = JSON.parse(values[2]);
+    assert.deepEqual(
+      Object.keys(payload).filter(
+        key => !["row", "links", "restoredRow", "contentCreatedAt"].includes(key)
+      ),
+      [],
+      "unsupported-local-scope-operation-snapshot"
+    );
+    if (payload.contentCreatedAt !== undefined)
+      assert(Number.isSafeInteger(payload.contentCreatedAt));
+    if (payload.row) snapshot(name, payload.row, source);
+    for (const link of payload.links ?? []) snapshot("plugin_links", link, source);
+    if (payload.restoredRow) target(name, payload.restoredRow.id, source);
   } else {
     throw new Error(`unhandled-local-scope-codec:${field.codec}`);
   }

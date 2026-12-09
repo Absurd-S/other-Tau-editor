@@ -4864,3 +4864,15 @@ iPhone专用Tau Sync Test已在阶段6终验前完成USB保全：7364文件、15
 独立元数据核验631338逻辑行、632250身份及1262676个载荷位置通过；随后原表逐类型／原值及隐藏rowid核验通过，覆盖163张原物理表、149张rowid表，原定义原件及输入SHA保持，见该目录audits/{metadata/report,originals/report-absent-capture}.json。首次旧库审计在二端原生捕获登记均不存在时错误解包None，拒绝记录保留；读取器现明确核对登记有无相等，无登记时如实报告originalCaptureRegistrationPresent=false，有登记时仍逐字段核对原绑定，单端增删登记仍拒绝。不把本项当作非空原生捕获队列的接管证明。
 
 相关普通登记16项通过、5项门控未运行，桌面类型／生产构建和数据库边界通过，见stage6-host-pack-{registration-contracts,types,desktop-build,boundaries}.log。master再次获取仍无未整合提交。此前包含三份未确认事件的783032320字节旧测试现场仍保留，不能用本项无事件克隆替换它。下一项按原冻结输入与通用拥有者图关闭本机只读材料的独立物理／历史证明，再统一剩余体积／内存、热回执与真机终验；mainReplicationReleaseReady保持false。
+
+## 阶段6本机只读材料的独立范围与完整历史核验
+
+普通准备前93380608字节输入（SHA0968a737…）与同步前冻结的190930944字节准备库（SHA51637291…）共同作为只读见证。新增physical-prepared入口要求两个输入无WAL、完整SHA及完整性一致、均未登记复制，准备库local_generation与来源一致；已保全原行包必须与冻结原包逐SHA相同，活跃行按准备完成时的全部SQLite类型／原字节比较。无旧行包的行仅在准备前不存在该行／表时才可使用准备见证，不能把已有行缺原件算成新生成。默认physical入口仍要求原行包，不做静默回退。
+
+同一含三份未确认业务事件的现场独立物理对账通过：42910项引用、3151296个字段，差异／缺行均为0；2113份原行包完整保留，另核对260份新生成正文状态与12份新生成历史资源目录。260行content_documents的state_established从准备前0变为准备后1，旧原包原样保留，活跃值与冻结准备库一致。通用拥有者图证明2385条本机行均可追溯到1133个未声明且被选择本机只读的根，1252条依赖、260条独占正文、260条持有边与48个节点槽均核验；未分类行0。核验器只读取共同codec、SQL相邻声明和插件提供的引用规则，不解释无声明插件私有JSON。
+
+physical.json绑定当前源／目标文件SHA且前后不变；history-scoped只接受该通过的物理证明，并逐份正文／历史再次按独立SQL键编码核对本机范围与实际身份绑定。仍回放全部来源4292份与目标4032份正文，以及来源220份与目标208份历史：共8324次当前状态、428次历史回放。双方同步范围4032份正文／208份历史完全相等；来源独占的260份正文／12份历史也全部回放并保留原字节，未跳过或删减。未生成新的用户编辑，expectedNewDocumentInputs仍为0，不把这项当新增操作验收。
+
+证据为stage6/source-scope-prepared/physical.json、stage6/source-scope-history/independent-full-history-audit.json及stage6-source-scope-{prepared-final,history}.log。7项负控均按具体契约拒绝：错误准备SHA、同步后库冒充准备见证、既有行缺原包、私有原字节变更、过期物理证明、未分类范围、把全局正文冒充本机正文。原源／目标SHA不变，负控变造克隆已清理，见stage6/source-scope-negative-latest.json。前述默认入口与缺解码器拒绝日志保留，不追改为成功。
+
+入口为full-receiver-audit/run.mjs --physical-prepared SOURCE TARGET OUTPUT.json PREPARATION.json，后续--history-scoped SOURCE TARGET OUTPUT_DIR PHYSICAL.json。准备清单格式为version=1、original／prepared各含database绝对路径与sha256，材料仅留output，不提交用户资料。Python／JavaScript语法、格式、桌面类型、数据库边界和文档检查通过；文档既有生命周期警告保留，见stage6-source-scope-{types,boundaries,docs}.log。普通物理／历史与本机只读范围已关闭；继续原件、来源空闲页回收与剩余体积／内存、热回执及iPhone终验。mainReplicationReleaseReady仍为false，目标349.6MiB及整项5.52GiB峰值尚不满足本阶段全部退出条件。

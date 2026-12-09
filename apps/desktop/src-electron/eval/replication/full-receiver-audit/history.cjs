@@ -5,21 +5,24 @@ const crypto = require("node:crypto");
 const zlib = require("node:zlib");
 const { createRequire } = require("node:module");
 const Database = createRequire(path.resolve("apps/desktop/package.json"))("better-sqlite3");
+const { localKey, canonical } = require("./metadata.cjs");
 const { Y, readNodeDocument, collectNodeDocumentResources } = require(
   path.resolve(process.argv[5])
 );
 const directory = path.resolve(process.argv[4]);
-const expectedInputs = process.argv[6]
-  ? new Map(
-      JSON.parse(fs.readFileSync(path.resolve(process.argv[6]), "utf8")).map(row => [
-        row.document,
-        row,
-      ])
-    )
-  : new Map();
+const scoped = process.argv[6] === "--scope-proof";
+const expectedInputs =
+  process.argv[6] && !scoped
+    ? new Map(
+        JSON.parse(fs.readFileSync(path.resolve(process.argv[6]), "utf8")).map(row => [
+          row.document,
+          row,
+        ])
+      )
+    : new Map();
 const explicitInputsOnly = process.argv[7] === "--explicit-input-only";
-assert(!process.argv[7] || explicitInputsOnly, "unknown-history-audit-scope");
-if (process.argv[6]) assert(expectedInputs.size, "expected-document-input-scan-empty");
+assert(!process.argv[7] || explicitInputsOnly || scoped, "unknown-history-audit-scope");
+if (process.argv[6] && !scoped) assert(expectedInputs.size, "expected-document-input-scan-empty");
 const text = node =>
   typeof node.text === "string" ? node.text : (node.children ?? []).map(text).join("");
 const sha = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
@@ -39,7 +42,24 @@ function fileSha(file) {
 }
 const names = process.argv.slice(2, 4).map(file => path.resolve(file));
 const originalHashes = names.map(fileSha);
+const proofFile = scoped ? path.resolve(process.argv[7]) : undefined;
+const proofHash = scoped ? fileSha(proofFile) : undefined;
+const scopeProof = scoped ? JSON.parse(fs.readFileSync(proofFile, "utf8")) : undefined;
+if (scoped) {
+  assert(scopeProof.passed && scopeProof.inputFilesUnchanged, "physical-scope-proof-not-passed");
+  assert.deepEqual(
+    scopeProof.inputs,
+    names.map((file, index) => ({ file, sha256: originalHashes[index] })),
+    "physical-scope-proof-input-differs"
+  );
+  for (const file of names)
+    assert(
+      !fs.existsSync(file + "-wal") || fs.statSync(file + "-wal").size === 0,
+      "scoped-history-input-has-wal"
+    );
+}
 const reports = [];
+const localReports = [];
 function payload(row) {
   assert(Buffer.isBuffer(row.state) && row.state.length);
   if (row.payload_codec === "raw") return row.state;
@@ -51,9 +71,44 @@ function payload(row) {
   return bytes;
 }
 for (const file of names) {
+  const scope = scoped
+    ? scopeProof[file === names[0] ? "localReadOnlyOriginals" : "targetLocalReadOnlyOriginals"]
+    : undefined;
+  const localDocuments = new Set(scope?.localOnlyDocuments ?? []);
+  if (scoped) {
+    assert.equal(scope.unclassifiedUnboundRows, 0, "unproved-local-history-scope");
+    assert.equal(localDocuments.size, scope.localOnlyDocuments.length);
+    if (localDocuments.size)
+      assert(
+        scope.preparationWitness?.inputHashesUnchanged,
+        "missing-local-history-original-proof"
+      );
+  }
+  const local = {
+    current: new Map(),
+    history: new Map(),
+    currentNodes: 0,
+    currentManagedReferences: 0,
+    managedReferences: 0,
+    unresolvedMaterials: 0,
+    operations: new Set(),
+  };
   const db = new Database(file, { readonly: true, fileMustExist: true });
   db.pragma("query_only=ON");
   db.exec("BEGIN");
+  const bound = scoped
+    ? db.prepare(
+        "SELECT 1 FROM replica_identity WHERE table_name=? AND (local_key=? OR local_key=?)"
+      )
+    : undefined;
+  const assertScope = (table, key, isLocal) => {
+    if (!scoped) return;
+    assert.equal(
+      Boolean(bound.get(table, localKey(key), canonical(key))),
+      !isLocal,
+      "history-scope-binding-differs"
+    );
+  };
   const resources = new Set(db.prepare("SELECT id FROM resource_blobs").pluck().all());
   const current = new Map();
   const matchedCurrentInputs = new Set(),
@@ -63,10 +118,12 @@ for (const file of names) {
     currentManagedReferences = 0;
   for (const row of db
     .prepare(
-      "SELECT d.document_id,s.state_hash,s.state FROM content_documents d JOIN content_document_states s ON s.content_id=d.content_id ORDER BY d.document_id"
+      "SELECT d.content_id,d.document_id,s.state_hash,s.state FROM content_documents d JOIN content_document_states s ON s.content_id=d.content_id ORDER BY d.document_id"
     )
     .iterate()) {
     assert.equal(sha(row.state), row.state_hash);
+    const isLocal = localDocuments.has(row.document_id);
+    assertScope("content_documents", [{ kind: "integer", value: String(row.content_id) }], isLocal);
     const doc = new Y.Doc({ gc: false });
     try {
       Y.applyUpdate(doc, row.state);
@@ -80,13 +137,15 @@ for (const file of names) {
         );
         matchedCurrentInputs.add(row.document_id);
       }
-      currentNodes += value.content.length;
+      if (isLocal) local.currentNodes += value.content.length;
+      else currentNodes += value.content.length;
       for (const reference of collectNodeDocumentResources(doc)) {
         if (!reference.startsWith("tau-resource:")) continue;
         assert(resources.has(reference.slice(13)));
-        currentManagedReferences++;
+        if (isLocal) local.currentManagedReferences++;
+        else currentManagedReferences++;
       }
-      current.set(row.document_id, sha(Y.encodeStateAsUpdate(doc)));
+      (isLocal ? local.current : current).set(row.document_id, sha(Y.encodeStateAsUpdate(doc)));
     } finally {
       doc.destroy();
     }
@@ -94,7 +153,8 @@ for (const file of names) {
   if (explicitInputsOnly) {
     assert(expectedInputs.size > 0, "explicit-document-input-scan-empty");
     assert.equal(current.size, expectedInputs.size, "unaccounted-constructed-document");
-  } else assert(current.size > 4000);
+  } else assert(current.size + local.current.size > 4000);
+  assert.equal(local.current.size, localDocuments.size, "missing-local-current-document");
   const versions = new Map(
     db
       .prepare("SELECT * FROM content_history_versions ORDER BY id")
@@ -116,6 +176,8 @@ for (const file of names) {
     unresolvedMaterials = 0;
   const operations = new Set();
   for (const version of versions.values()) {
+    const isLocal = localDocuments.has(version.document_id);
+    assertScope("content_history_versions", [{ kind: "text", value: version.id }], isLocal);
     const data = inventories.get(version.id);
     assert(data);
     const header = [
@@ -171,22 +233,36 @@ for (const file of names) {
       assert.deepEqual(managed, data.resources);
       for (const id of managed) {
         assert(resources.has(id));
-        managedReferences++;
+        if (isLocal) local.managedReferences++;
+        else managedReferences++;
       }
       const rawHashes = new Set(references.map(ref => sha(Buffer.from(ref))));
       for (const digest of data.unresolved) {
         assert(rawHashes.has(digest));
-        unresolvedMaterials++;
+        if (isLocal) local.unresolvedMaterials++;
+        else unresolvedMaterials++;
       }
-      history.set(version.id, data.stateHash);
+      (isLocal ? local.history : history).set(version.id, data.stateHash);
       const metadata = JSON.parse(version.metadata);
-      if (metadata.operationId) operations.add(version.document_id + "\0" + metadata.operationId);
+      if (metadata.operationId)
+        (isLocal ? local.operations : operations).add(
+          version.document_id + "\0" + metadata.operationId
+        );
     } finally {
       doc.destroy();
     }
   }
   db.exec("ROLLBACK");
   db.close();
+  if (scoped) {
+    const suffix = file === names[0] ? "Source" : "Target";
+    assert.equal(local.current.size, scopeProof.tables.content_documents[`unbound${suffix}Rows`]);
+    assert.equal(
+      local.history.size,
+      scopeProof.tables.content_history_versions[`unbound${suffix}Rows`]
+    );
+  }
+  localReports.push(local);
   assert.equal(
     matchedCurrentInputs.size,
     expectedInputs.size,
@@ -217,6 +293,14 @@ for (const file of names) {
 }
 assert.deepEqual(reports[0], reports[1]);
 assert.deepEqual(names.map(fileSha), originalHashes);
+if (scoped) {
+  assert.equal(fileSha(proofFile), proofHash, "physical-scope-proof-changed");
+  for (const file of names)
+    assert(
+      !fs.existsSync(file + "-wal") || fs.statSync(file + "-wal").size === 0,
+      "scoped-history-input-has-wal"
+    );
+}
 const report = {
   passed: true,
   fullLibraryScaleRequired: !explicitInputsOnly,
@@ -228,9 +312,9 @@ const report = {
   currentDocumentsPerReplica: reports[0].current.size,
   currentTopLevelNodesPerReplica: reports[0].currentNodes,
   currentManagedReferencesPerReplica: reports[0].currentManagedReferences,
-  currentReplays: reports.reduce((n, r) => n + r.current.size, 0),
+  currentReplays: [...reports, ...localReports].reduce((n, r) => n + r.current.size, 0),
   historyVersionsPerReplica: reports[0].history.size,
-  historyReplays: reports.reduce((n, r) => n + r.history.size, 0),
+  historyReplays: [...reports, ...localReports].reduce((n, r) => n + r.history.size, 0),
   distinctHistoricalDocumentOperations: reports[0].operations,
   historyManagedReferencesPerReplica: reports[0].managedReferences,
   retainedUnresolvedHistoricalMaterialsPerReplica: reports[0].unresolvedMaterials,
@@ -240,6 +324,21 @@ const report = {
   expectedNewDocumentInputsPerReplica: reports[0].expectedInputDocuments,
   expectedNewArchivedDocumentInputsPerReplica: reports[0].expectedHistoricalInputDocuments,
   expectedNewInitialDocumentInputsPerReplica: reports[0].expectedInitialInputDocuments,
+  ...(scoped
+    ? {
+        scopeProofSha256: proofHash,
+        localOnlyReplayed: localReports.map(row => ({
+          currentDocuments: row.current.size,
+          historyVersions: row.history.size,
+          currentNodes: row.currentNodes,
+          currentManagedReferences: row.currentManagedReferences,
+          historyManagedReferences: row.managedReferences,
+          unresolvedHistoricalMaterials: row.unresolvedMaterials,
+          operations: row.operations.size,
+        })),
+        allSourceAndReceiverHistoriesReplayed: true,
+      }
+    : {}),
 };
 fs.writeFileSync(
   path.join(directory, "independent-full-history-audit.json"),

@@ -1,7 +1,8 @@
-import collections, hashlib, json, re, sqlite3, struct, sys, time, zlib
+import argparse, collections, hashlib, json, re, sqlite3, struct, sys, time, zlib
 from pathlib import Path
 from local_rows import audit_local_rows
 from identities import identity_rows
+from preparation_originals import PreparationOriginals, digest
 
 def typed(v):
     if v is None:
@@ -77,7 +78,11 @@ def native(v):
     kind, value = v
     return value.decode() if kind == 'text' else struct.unpack('>d', value)[0] if kind == 'real' else value
 
-def inspect(source, target, declarations_path, source_subset=False, target_original=None):
+def inspect(source, target, declarations_path, source_subset=False, target_original=None, source_preparation=None):
+    inputs = [Path(p).resolve() for p in (source, target)]
+    hashes = [digest(path) for path in inputs]
+    if source_preparation:
+        assert all(not Path(str(path) + '-wal').exists() or Path(str(path) + '-wal').stat().st_size == 0 for path in inputs), 'scoped-history-proof-requires-checkpointed-inputs'
     dbs = [sqlite3.connect(Path(p).resolve().as_uri() + '?mode=ro', uri=True) for p in [source, target]]
     target_witness = sqlite3.connect(Path(target_original).resolve().as_uri() + '?mode=ro', uri=True) if target_original else None
     connections = dbs + ([target_witness] if target_witness else [])
@@ -90,6 +95,7 @@ def inspect(source, target, declarations_path, source_subset=False, target_origi
     profile = json.loads(material[0]) if material else declarations.get('profiles', {}).get(h)
     assert profile and profile['hash'] == h, 'missing-or-mismatched-profile-witness'
     tables = {t['name']: t for t in profile['tables']}
+    preparation = PreparationOriginals(source_preparation, dbs[0]) if source_preparation else None
     maps = []
     reverse = []
     for d in dbs:
@@ -468,17 +474,30 @@ def inspect(source, target, declarations_path, source_subset=False, target_origi
             report[name]['additionalTargetRows'] = target_count - count
         else:
             assert target_count == count + len(target_unbound), (name, 'unaccounted target physical rows')
-    local_scope = audit_local_rows(dbs[0], tables, unbound_rows, typed, native, declarations_path)
+    local_scope = audit_local_rows(dbs[0], tables, unbound_rows, typed, native, declarations_path, preparation)
     target_local_scope = audit_local_rows(dbs[1], tables, unbound_target_rows, typed, native, declarations_path)
+    if preparation:
+        local_scope['preparationWitness'] = preparation.finish()
     for d in connections:
         d.rollback()
         d.close()
-    return {'tables': report, 'differences': dict(differences), 'scalarOrRequiredReferenceFailures': dict(failures), 'missingPhysicalRows': dict(missing), 'checks': dict(checks), 'projectionWitnessChecks': dict(projection_checks), 'localReadOnlyOriginals': local_scope, 'targetLocalReadOnlyOriginals': target_local_scope, 'codecAndWeakReferenceSemanticAuditPending': bool(differences)}
+    assert [digest(path) for path in inputs] == hashes, 'physical-audit-input-changed'
+    if source_preparation:
+        assert all(not Path(str(path) + '-wal').exists() or Path(str(path) + '-wal').stat().st_size == 0 for path in inputs), 'scoped-history-proof-requires-checkpointed-inputs'
+    return {'passed': not (differences or failures or missing), 'inputFilesUnchanged': True,
+            'inputs': [{'file': str(path), 'sha256': value} for path, value in zip(inputs, hashes)],
+            'tables': report, 'differences': dict(differences), 'scalarOrRequiredReferenceFailures': dict(failures), 'missingPhysicalRows': dict(missing), 'checks': dict(checks), 'projectionWitnessChecks': dict(projection_checks), 'localReadOnlyOriginals': local_scope, 'targetLocalReadOnlyOriginals': target_local_scope, 'codecAndWeakReferenceSemanticAuditPending': bool(differences)}
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    for name in ('source', 'target', 'output', 'declarations'):
+        parser.add_argument(name)
+    parser.add_argument('target_original', nargs='?')
+    parser.add_argument('--preparation')
+    args = parser.parse_args()
     started = time.monotonic()
-    report = inspect(*sys.argv[1:3], sys.argv[4], target_original=sys.argv[5] if len(sys.argv) > 5 else None)
+    report = inspect(args.source, args.target, args.declarations, target_original=args.target_original, source_preparation=args.preparation)
     report['seconds'] = time.monotonic() - started
-    Path(sys.argv[3]).write_text(json.dumps(report, indent=2) + '\n')
+    Path(args.output).write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps({k: v for k, v in report.items() if k != 'tables'}))
     if report['differences'] or report['scalarOrRequiredReferenceFailures'] or report['missingPhysicalRows']:
         sys.exit(1)

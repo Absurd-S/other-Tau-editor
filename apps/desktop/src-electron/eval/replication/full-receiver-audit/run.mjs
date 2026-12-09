@@ -10,10 +10,12 @@ const directory = dirname(fileURLToPath(import.meta.url));
 const repository = resolve(directory, "../../../../../..");
 const require = createRequire(join(repository, "apps/mobile/package.json"));
 const { build } = require("esbuild");
-const physicalOnly = process.argv[2] === "--physical";
+const physicalPrepared = process.argv[2] === "--physical-prepared";
+const physicalOnly = process.argv[2] === "--physical" || physicalPrepared;
 const negativeControls = process.argv[2] === "--negative-controls";
 const localScopeControls = process.argv[2] === "--local-scope-controls";
-const historyOnly = process.argv[2] === "--history";
+const historyScoped = process.argv[2] === "--history-scoped";
+const historyOnly = process.argv[2] === "--history" || historyScoped;
 const nativeMode = ["--native-history", "--native-resources", "--typed-plugin"].includes(
   process.argv[2]
 );
@@ -36,8 +38,8 @@ const args = process.argv
   .map(file => resolve(file));
 assert.equal(
   args.length,
-  partial ? 3 : 1,
-  "Expected receiver root; --physical/--history/--negative-controls/--local-scope-controls/--legacy-metadata/--metadata source target output; --native-history/--native-resources/--typed-plugin/--full-business/--phone-capacity/--plugin-sdk/--chat-session output"
+  physicalPrepared || historyScoped ? 4 : partial ? 3 : 1,
+  "Expected receiver root; --physical/--history/--negative-controls/--local-scope-controls/--legacy-metadata/--metadata source target output; --physical-prepared source target output preparation-manifest; --history-scoped source target output physical-proof; --native-history/--native-resources/--typed-plugin/--full-business/--phone-capacity/--plugin-sdk/--chat-session output"
 );
 const output = join(
   physicalOnly || legacyMetadata || metadataOnly ? dirname(args[2]) : partial ? args[2] : args[0],
@@ -143,9 +145,19 @@ const command = chatSession
             : legacyMetadata
               ? [join(directory, "legacy_metadata.py"), ...args]
               : historyOnly
-                ? [join(directory, "history.cjs"), ...args, support]
+                ? [
+                    join(directory, "history.cjs"),
+                    ...args.slice(0, 3),
+                    support,
+                    ...(historyScoped ? ["--scope-proof", args[3]] : []),
+                  ]
                 : physicalOnly
-                  ? [join(directory, "physical.py"), ...args, declarations]
+                  ? [
+                      join(directory, "physical.py"),
+                      ...args.slice(0, 3),
+                      declarations,
+                      ...(physicalPrepared ? ["--preparation", args[3]] : []),
+                    ]
                   : negativeControls || localScopeControls
                     ? [
                         join(directory, "negative_controls.py"),

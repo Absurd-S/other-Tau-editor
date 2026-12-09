@@ -247,9 +247,10 @@ def audit_scope_graph(db, tables, rows, roots, typed, native, declarations_path)
             'retainedNodeSlots': decoded['retainedNodeSlots'], 'unclassifiedUnboundRows': 0}
 
 
-def audit_local_rows(db, tables, unbound, typed, native, declarations_path):
+def audit_local_rows(db, tables, unbound, typed, native, declarations_path, preparation=None):
     quote = lambda name: '"' + name.replace('"', '""') + '"'
     records = {}
+    record_ids = {}
     packet_counts = collections.Counter()
     migration_packets = 0
     for ident, table, reason, key, cells in read_local_packets(db, typed):
@@ -259,6 +260,7 @@ def audit_local_rows(db, tables, unbound, typed, native, declarations_path):
             continue
         assert (table, key) not in records
         records[(table, key)] = cells
+        record_ids[(table, key)] = ident
 
     choice = db.execute("SELECT value FROM schema_meta WHERE key='replica_plugin_local_readonly'").fetchone()
     selected = set(json.loads(choice[0])) if choice else set()
@@ -267,13 +269,24 @@ def audit_local_rows(db, tables, unbound, typed, native, declarations_path):
     roots = set()
     scopes = json.loads(Path(declarations_path).read_text()).get('localScopes', {})
     needed = scope_columns(tables, scopes)
+    generated = 0
+    migrated = 0
     for table, key in unbound:
         definition = tables[table]
         columns = [row[1] for row in db.execute('PRAGMA table_xinfo(' + quote(table) + ')')]
         where = ' AND '.join(quote(name) + ' IS ?' for name in definition['primaryKey'])
         arguments = tuple(native(value) for value in key)
         cells = records.get((table, key))
-        assert cells is not None, (table, 'unbound row lacks preserved original')
+        if cells is None:
+            assert preparation is not None, (table, 'unbound row lacks preserved original')
+            cells = preparation.cells(table, key, definition, columns, native)
+            generated += 1
+        elif preparation is not None:
+            preparation.verify_packet(table, key, record_ids[table, key], typed)
+            normalized = preparation.cells(table, key, definition, columns, native, require_new=False)
+            if any(normalized.get(name) != value for name, value in cells.items()):
+                migrated += 1
+            cells = normalized
         assert set(cells) <= set(columns)
         sql = 'SELECT ' + ','.join(
             'typeof(' + quote(name) + '),CASE WHEN typeof(' + quote(name) +
@@ -308,12 +321,22 @@ def audit_local_rows(db, tables, unbound, typed, native, declarations_path):
             roots.add((table, key))
 
     graph = audit_scope_graph(db, tables, rows, roots, typed, native, declarations_path)
+    local_documents = []
+    for table, key in unbound:
+        if table == 'content_documents':
+            where = ' AND '.join(quote(name) + ' IS ?' for name in tables[table]['primaryKey'])
+            local_documents.append(db.execute('SELECT document_id FROM content_documents WHERE ' + where, tuple(map(native, key))).fetchone()[0])
+    assert len(local_documents) == len(set(local_documents))
     return {
         'preservedRawPacketsVerified': sum(packet_counts.values()),
         'pluginVersionOriginalPacketsVerified': migration_packets,
-        'unboundOriginalRowsByteVerified': len(unbound),
+        'unboundOriginalRowsByteVerified': len(unbound) - generated,
+        'preparationGeneratedRowsByteVerified': generated,
+        'preparationMigratedOriginalRowsVerified': migrated,
+        'byteComparisonBoundary': 'frozen completed preparation; preserved packets exact' if preparation else 'preserved original rows',
         'explicitReadOnlyPluginChoices': len(selected),
         'undeclaredStorageRoots': len(roots),
+        'localOnlyDocuments': sorted(local_documents),
         **graph,
         'originalPacketCounts': dict(packet_counts),
     }
