@@ -13,6 +13,16 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 const PART_BYTES: usize = 512 * 1024;
 const FAILURE: &str = "REPLICA_CHANGESET_FAILED: 变化流暂存不可用，原资料与队列保留";
 
+#[path = "replica_upgrade_material.rs"]
+mod material;
+pub(crate) fn resume_upgrade(
+    db: &rusqlite::Connection,
+    scope: &CaptureScope,
+    directory: &Path,
+) -> Result<Option<String>, String> {
+    material::resume(db, scope, directory)
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Target {
@@ -74,6 +84,25 @@ struct Upload {
     sha256: String,
     hash: Sha256,
     target: Target,
+    sealed: Option<PathBuf>,
+}
+impl Upload {
+    fn prepare_commit(
+        &mut self,
+        db: &rusqlite::Connection,
+        scope: &CaptureScope,
+        directory: &Path,
+    ) -> Result<(), String> {
+        if self.written != self.bytes
+            || format!("{:x}", self.hash.clone().finalize()) != self.sha256
+        {
+            return Err("REPLICA_CHANGESET_DAMAGED: 变化流不完整或摘要不符".into());
+        }
+        if matches!(self.target, Target::Upgrade { .. }) && self.sealed.is_none() {
+            self.sealed = Some(material::save(db, scope, self, directory)?);
+        }
+        Ok(())
+    }
 }
 impl Drop for Upload {
     fn drop(&mut self) {
@@ -223,6 +252,7 @@ pub(crate) fn execute(
                         sha256,
                         hash: Sha256::new(),
                         target,
+                        sealed: None,
                     })),
                 },
             );
@@ -270,11 +300,7 @@ pub(crate) fn execute(
         Request::Commit { scope, id } => {
             let file = owned(&scope, &id)?;
             let mut upload = file.lock().map_err(|_| FAILURE)?;
-            if upload.written != upload.bytes
-                || format!("{:x}", upload.hash.clone().finalize()) != upload.sha256
-            {
-                return Err("REPLICA_CHANGESET_DAMAGED: 变化流不完整或摘要不符".into());
-            }
+            upload.prepare_commit(db, &scope, directory)?;
             let Upload {
                 file,
                 expected,
@@ -330,10 +356,30 @@ pub(crate) fn execute(
                 );
             }
             let result = result?;
+            if upgrading && result.is_some() {
+                if let Some(path) = upload.sealed.take() {
+                    material::retire(&path);
+                }
+            }
             Ok(json!(result))
         }
         Request::Release { .. } => unreachable!(),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn seal_for_validation(
+    db: &rusqlite::Connection,
+    scope: &CaptureScope,
+    id: &str,
+    directory: &Path,
+) -> Result<(), String> {
+    let upload = owned(scope, id)?;
+    let mut upload = upload.lock().map_err(|_| FAILURE)?;
+    if !matches!(upload.target, Target::Upgrade { .. }) {
+        return Err(FAILURE.into());
+    }
+    upload.prepare_commit(db, scope, directory)
 }
 
 #[tauri::command]

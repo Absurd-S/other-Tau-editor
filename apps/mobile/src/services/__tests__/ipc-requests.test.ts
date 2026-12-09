@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -10,6 +11,7 @@ import type {
   WorkerNativeReply,
 } from "../replica-worker/protocol";
 import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
+import REPLICA_VERSION from "@tau/db-schema/schema/replication-version.json";
 import { contentStateReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import { settleLibraryRequests } from "../ipc-requests";
 import { recordingDocumentKey, recoverRecording } from "../recording";
@@ -409,7 +411,7 @@ it("未观察正文准备回执的旧捕获配置拒绝启动规划，等待显�
 });
 
 it.each([1, 2])(
-  "移动候选按实际代次%d限制滚动列举与读取，越库或其他代次不接触提供方",
+  "旧调用方参数%d不改写正式协议代次，越库或其他代次不接触提供方",
   async protocolEpoch => {
     const scope = {
       database: "library",
@@ -422,7 +424,10 @@ it.each([1, 2])(
         tables: ["entries"],
       },
     };
-    const root = replicaRollupObjectRoot({ source: "source", epoch: "epoch", protocolEpoch: 2 });
+    const currentEpoch = REPLICA_VERSION.protocolEpoch;
+    const rollupRoot = (epoch: number) =>
+      replicaRollupObjectRoot({ source: "source", epoch: "epoch", protocolEpoch: epoch });
+    const root = rollupRoot(currentEpoch);
     const manifest = `${root}manifests/${"b".repeat(64)}.json`,
       part = `${root}parts/${"c".repeat(64)}.bin`;
     const reads: string[] = [],
@@ -453,12 +458,14 @@ it.each([1, 2])(
           return;
         }
         void (async () => {
+          if (value.method !== "bootstrap") throw new Error("unexpected worker call");
+          expect(value.input.options.protocolEpoch).toBe(currentEpoch);
           await send({ type: "rollups" });
           for (const name of [
             part,
             manifest,
-            part.replace("epoch-2", "epoch-3"),
-            part.replace("epoch-2", "epoch-1"),
+            `${rollupRoot(currentEpoch + 1)}parts/${"c".repeat(64)}.bin`,
+            `${rollupRoot(currentEpoch - 1)}parts/${"c".repeat(64)}.bin`,
             part.replace("tau-replica-v1/", "other-library/"),
           ])
             await send({ type: "checkpoint", name });
@@ -490,13 +497,9 @@ it.each([1, 2])(
           },
         }
       );
-      expect(results.map(reply => reply.ok)).toEqual(
-        protocolEpoch === 2
-          ? [true, true, true, false, false, false]
-          : [false, false, false, false, false, false]
-      );
-      expect(reads).toEqual(protocolEpoch === 2 ? [part, manifest] : []);
-      expect(lists).toEqual(protocolEpoch === 2 ? [`${root}manifests/`] : []);
+      expect(results.map(reply => reply.ok)).toEqual([true, true, true, false, false, false]);
+      expect(reads).toEqual([part, manifest]);
+      expect(lists).toEqual([`${root}manifests/`]);
     } finally {
       vi.unstubAllGlobals();
     }

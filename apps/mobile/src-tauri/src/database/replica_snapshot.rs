@@ -399,6 +399,35 @@ pub(crate) fn seal(mut result: Value) -> Result<Value, String> {
     Ok(result)
 }
 
+pub(crate) fn source_witness(
+    db: &Connection,
+    scope: &CaptureScope,
+    directory: &Path,
+) -> Result<(String, String), String> {
+    let opened = open(
+        db,
+        &OpenRequest {
+            scope: scope.clone(),
+            purpose: SnapshotPurpose::Capture,
+        },
+        directory,
+    )?;
+    let id = opened["id"].as_str().ok_or(FAILURE)?.to_owned();
+    let result = seal(opened).and_then(|value| {
+        Ok((
+            value["stamp"].as_str().ok_or(FAILURE)?.to_owned(),
+            value["sha256"].as_str().ok_or(FAILURE)?.to_owned(),
+        ))
+    });
+    let released = release(&ReleaseRequest {
+        scope: scope.clone(),
+        id: Some(id),
+    });
+    let witness = result?;
+    released?;
+    Ok(witness)
+}
+
 #[tauri::command]
 pub async fn replica_snapshot_open(
     app: AppHandle,

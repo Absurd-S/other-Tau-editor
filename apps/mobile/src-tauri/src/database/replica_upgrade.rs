@@ -4,10 +4,10 @@ use super::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{ffi, params, Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
-use tauri::{AppHandle, WebviewWindow};
+use tauri::{AppHandle, Manager, WebviewWindow};
 
 const MAX_IMAGE: i64 = 256 * 1024 * 1024;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -180,7 +180,7 @@ pub struct UpgradeCommit {
     pub witness: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpgradePlan {
     #[serde(rename = "protocolEpoch", default)]
@@ -619,6 +619,9 @@ fn upgrade_timing(
 #[serde(tag = "command", rename_all = "camelCase", deny_unknown_fields)]
 pub enum UpgradeRequest {
     Observe,
+    Resume {
+        scope: CaptureScope,
+    },
     Preview {
         scope: CaptureScope,
     },
@@ -641,6 +644,12 @@ pub async fn replica_upgrade(
     tauri::async_runtime::spawn_blocking(move || {
         let db = super::schema::open_active_replica_database(&app)?;
         match payload {
+            UpgradeRequest::Resume { scope } => {
+                if db.database_name() != scope.database { return Err("DATABASE_REPLACED: 升级资料库已切换".into()); }
+                let directory = app.path().app_cache_dir().map_err(|e|e.to_string())?.join("replica-changes");
+                let token = super::replica_changeset_transfer::resume_upgrade(&db, &scope, &directory)?;
+                Ok(json!({"resumed":token.is_some()}))
+            }
             UpgradeRequest::Observe => {
                 let generation: String = db.query_row("SELECT value FROM schema_meta WHERE key='local_generation'",[],|row|row.get(0)).map_err(|_|"REPLICA_UPGRADE_INVALID: 原资料库代次缺失".to_string())?;
                 Ok(json!({"database":db.database_name(),"observation":super::replica_registration::observe(&db,&generation)?}))
@@ -837,6 +846,167 @@ mod tests {
             bytes: STANDARD.encode(bytes),
             profile: json!({"version":1,"hash":hash,"tables":[{"name":"home_panel_layout"}]}),
             witness,
+        }
+    }
+
+    unsafe extern "C" fn deny_written_commit(
+        context: *mut c_void,
+        action: c_int,
+        first: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+    ) -> c_int {
+        if action == ffi::SQLITE_TRANSACTION
+            && !first.is_null()
+            && CStr::from_ptr(first).to_bytes() == b"COMMIT"
+            && ffi::sqlite3_txn_state(context.cast(), std::ptr::null()) == ffi::SQLITE_TXN_WRITE
+        {
+            ffi::SQLITE_DENY
+        } else {
+            ffi::SQLITE_OK
+        }
+    }
+
+    #[test]
+    fn sealed_upgrade_survives_failed_commit_and_reopen_but_refuses_changed_or_damaged_material() {
+        use super::super::replica_changeset_transfer as transfer;
+        for fault in [
+            "none",
+            "source",
+            "stream",
+            "manifest",
+            "scope",
+            "revision",
+            "ambiguous",
+        ] {
+            let directory =
+                std::env::temp_dir().join(format!("tau-upgrade-resume-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            let file = directory.join("main.db");
+            let cache = directory.join("changes");
+            let (original, scope) = fixture(true);
+            let (_, image) = replica_commit::snapshot(&original).unwrap();
+            std::fs::write(&file, image).unwrap();
+            drop(original);
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA foreign_keys=ON")
+                .unwrap();
+            let input = request(&db, scope.clone());
+            let bytes = STANDARD.decode(&input.bytes).unwrap();
+            let sha256 = format!("{:x}", Sha256::digest(&bytes));
+            let open = serde_json::from_value(json!({"command":"open","scope":scope,"expected":input.expected,"bytes":bytes.len(),"sha256":sha256,"target":{"kind":"upgrade","plan":{"next":input.next,"profile":input.profile,"witness":input.witness}}})).unwrap();
+            let opened = transfer::execute(&db, open, &cache).unwrap();
+            let id = opened["id"].as_str().unwrap();
+            let write = serde_json::from_value(
+                json!({"command":"write","scope":scope,"id":id,"offset":0,"bytes":input.bytes}),
+            )
+            .unwrap();
+            transfer::execute(&db, write, &cache).unwrap();
+            let before = material(&db);
+            unsafe {
+                ffi::sqlite3_set_authorizer(
+                    db.handle(),
+                    Some(deny_written_commit),
+                    db.handle().cast(),
+                );
+            }
+            let commit =
+                serde_json::from_value(json!({"command":"commit","scope":scope,"id":id})).unwrap();
+            assert!(transfer::execute(&db, commit, &cache)
+                .unwrap_err()
+                .contains("not authorized"));
+            unsafe {
+                ffi::sqlite3_set_authorizer(db.handle(), None, std::ptr::null_mut());
+            }
+            assert_eq!(material(&db), before);
+            assert!(!has_new_column(&db));
+            transfer::release(&scope, Some(id)).unwrap();
+            let manifest = std::fs::read_dir(&cache)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .expect("failed commit must retain its sealed upgrade");
+            let binary = manifest.with_extension("bin");
+            assert_eq!(std::fs::read(&binary).unwrap(), bytes);
+            drop(db);
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+            assert_ne!(replica_commit::token(&db).unwrap(), input.expected);
+            if fault == "source" {
+                db.execute("UPDATE home_panel_layout SET sort=sort+1", [])
+                    .unwrap();
+            } else if fault == "stream" {
+                let mut damaged = bytes.clone();
+                damaged[0] ^= 1;
+                std::fs::write(&binary, damaged).unwrap();
+            } else if fault == "manifest" {
+                let mut value: Value =
+                    serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+                value["material"]["plan"]["witness"] = json!("damaged");
+                std::fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+            } else if fault == "revision" || fault == "ambiguous" {
+                let mut value: Value =
+                    serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+                if fault == "revision" {
+                    value["material"]["schemaRevision"] =
+                        json!(migrator::main_schema_version() + 1);
+                } else {
+                    value["material"]["plan"]["protocolEpoch"] = json!(1);
+                }
+                value["sha256"] =
+                    json!(super::super::replica_json::canonical_hash(&value["material"]).unwrap());
+                let target = if fault == "revision" {
+                    manifest.clone()
+                } else {
+                    let target = cache.join(format!("upgrade-{}.json", uuid::Uuid::new_v4()));
+                    std::fs::copy(&binary, target.with_extension("bin")).unwrap();
+                    target
+                };
+                std::fs::write(target, serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+            let mut candidate = scope.clone();
+            if fault == "scope" {
+                candidate.configuration.actor = "another device".into();
+            }
+            let retained = material(&db);
+            let resumed = transfer::resume_upgrade(&db, &candidate, &cache).unwrap();
+            if fault == "none" {
+                assert!(resumed.is_some());
+                assert!(has_new_column(&db));
+                capture::verify_configuration(&db, &input.next).unwrap();
+                assert!(!manifest.exists() && !binary.exists());
+                assert_eq!(db.query_row("SELECT hex(checkpoint)||':'||hex(payload) FROM replica_state CROSS JOIN replica_events",[],|row|row.get::<_,String>(0)).unwrap(),"CAFE:00FFCAFEBABE");
+                assert_eq!(
+                    db.query_row("SELECT event_id FROM replica_outbox", [], |row| row
+                        .get::<_, String>(0))
+                        .unwrap(),
+                    "unconfirmed"
+                );
+                assert_eq!(
+                    db.query_row("SELECT hex(baseline) FROM replica_rows", [], |row| row
+                        .get::<_, String>(
+                        0
+                    ))
+                    .unwrap(),
+                    "0001FF"
+                );
+            } else {
+                assert!(
+                    resumed.is_none(),
+                    "{fault} must not install a cached upgrade"
+                );
+                assert_eq!(material(&db), retained);
+                assert!(!has_new_column(&db));
+                assert!(manifest.exists() && binary.exists());
+            }
+            assert_eq!(
+                db.pragma_query_value(None, "integrity_check", |row| row.get::<_, String>(0))
+                    .unwrap(),
+                "ok"
+            );
+            drop(db);
+            std::fs::remove_dir_all(directory).unwrap();
         }
     }
     #[test]

@@ -669,10 +669,29 @@ fn native_capture_ports() {
                 super::super::replica_commit::token(&db)
                     .map(|value| json!({"stamp":value,"pending":pending}))
             }
-            "pack" => Ok(json!({"packed": if input["interrupt"] == true { super::super::replica_metadata_pack::interrupt_receipt(&db)? } else { super::super::replica_metadata_pack::compact_if_eligible(&db)? }, "stamp":super::super::replica_commit::token(&db)?})),
+            "pack" => Ok(
+                json!({"packed": if input["interrupt"] == true { super::super::replica_metadata_pack::interrupt_receipt(&db)? } else { super::super::replica_metadata_pack::compact_if_eligible(&db)? }, "stamp":super::super::replica_commit::token(&db)?}),
+            ),
             "bootstrapStreamInventory" => Ok(json!(
                 super::super::replica_changeset_transfer::active_count()
             )),
+            "sealUpgrade" => {
+                let scope: super::super::capture_exchange::CaptureScope =
+                    serde_json::from_value(input["scope"].clone()).map_err(|e| e.to_string())?;
+                if scope.database != "library" {
+                    return Err("DATABASE_REPLACED".into());
+                }
+                super::super::replica_changeset_transfer::seal_for_validation(
+                    &db,
+                    &scope,
+                    input["id"].as_str().ok_or("stream id missing")?,
+                    &path.with_extension("planning-changes"),
+                )?;
+                if input["crashAfter"] == true {
+                    std::process::exit(97);
+                }
+                Ok(json!(true))
+            }
             "bootstrapStream" => {
                 if input["payload"]["scope"]["database"] != "library" {
                     return Err("DATABASE_REPLACED".into());
@@ -776,6 +795,17 @@ fn native_capture_ports() {
                 let request: UpgradeRequest =
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
                 match request {
+                    UpgradeRequest::Resume { scope } => {
+                        if scope.database != "library" {
+                            return Err("DATABASE_REPLACED".into());
+                        }
+                        let token = super::super::replica_changeset_transfer::resume_upgrade(
+                            &db,
+                            &scope,
+                            &path.with_extension("planning-changes"),
+                        )?;
+                        Ok(json!({"resumed":token.is_some()}))
+                    }
                     UpgradeRequest::Observe => {
                         let generation = super::super::schema::database_generation(&db)?;
                         Ok(

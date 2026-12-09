@@ -54,12 +54,21 @@ export async function prepareActiveMobileReplicaUpgrade(
   )
     throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 旧资料库与原登记不符，原材料保留");
   await requireCurrentReplicaRegistration(registrations, registration);
-  await upgradeMobileReplicaWorker(
-    { database, configuration: capture },
-    registration,
-    () => undefined,
-    transport,
-    input.policies?.(resolveReplicationCatalog(observation.catalog))
+  const result = await trackLibraryRequest(
+    transport<{ resumed: boolean }>("replica_upgrade", {
+      payload: { command: "resume", scope: { database, configuration: capture } },
+    }),
+    "replica_upgrade"
   );
+  if (typeof result?.resumed !== "boolean")
+    throw new Error("REPLICA_REPLY_INVALID: 升级续接回执无效，原材料保留");
+  if (!result.resumed)
+    await upgradeMobileReplicaWorker(
+      { database, configuration: capture },
+      registration,
+      () => undefined,
+      transport,
+      input.policies?.(resolveReplicationCatalog(observation.catalog))
+    );
   await requireCurrentReplicaRegistration(registrations, registration);
 }

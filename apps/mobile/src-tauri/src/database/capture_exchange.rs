@@ -38,7 +38,7 @@ pub(crate) const METADATA: &[&str] = &[
     "replica_rollup_frames",
 ];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureScope {
     pub database: String,
