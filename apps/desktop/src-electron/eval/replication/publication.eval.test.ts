@@ -14,7 +14,8 @@ import {
   referenceKey,
   sqlValue,
 } from "@tau/db-schema/replication";
-import type { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { upgradeReplicaReferenceStorage } from "@tau/database-replication/metadata-maintenance";
 import { peer, visible, policies } from "./fixture";
 import {
   referencedPublicationScopes,
@@ -651,31 +652,40 @@ it("连续完整新组只规划新增事务，并与每次重开后的完整重�
   expect(target.driver.db.pragma("integrity_check", { simple: true })).toBe("ok");
 });
 
-it("迟到清单即使没有新事件也完整重算，不能把已经应用的半组当成已封存前缀", async () => {
-  const f = await setup(),
-    target = await peer(f.checkpoint);
-  owned.push(target);
-  const raw = f.store.frames(),
-    first = raw[0],
-    last = raw[1];
-  if (!first || !last) throw new Error("发布事件缺失");
-  await target.receive(first);
-  target.reconcile();
-  expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("prepared");
-  await target.receive(wrapReplicaPublicationFrame(first, canonicalJson(f.group)));
-  target.reconcile();
-  expect(target.replayDiagnostics.mode).toBe("full");
-  expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("original");
-  expect(target.outcomes()).toContainEqual(
-    expect.objectContaining({ event: f.first.id, status: "waiting" })
-  );
-  await target.receive(wrapReplicaPublicationFrame(last, canonicalJson(f.group)));
-  target.reconcile();
-  expect(target.driver.db.prepare("SELECT title,body FROM notes").get()).toEqual({
-    title: "prepared",
-    body: "prepared",
-  });
-});
+it.each([false, true])(
+  "迟到清单即使没有新事件也完整重算，不能把已经应用的半组当成已封存前缀（整数布局=%s）",
+  async integer => {
+    const f = await setup();
+    let target = await peer(f.checkpoint);
+    if (integer) {
+      const { driver, configuration } = target;
+      target.close({ keepDatabase: true });
+      driver.db.transaction(() => upgradeReplicaReferenceStorage(driver.db)).immediate();
+      target = await ReplicaStore.open(driver, configuration, policies);
+    }
+    owned.push(target);
+    const raw = f.store.frames(),
+      first = raw[0],
+      last = raw[1];
+    if (!first || !last) throw new Error("发布事件缺失");
+    await target.receive(first);
+    target.reconcile();
+    expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("prepared");
+    await target.receive(wrapReplicaPublicationFrame(first, canonicalJson(f.group)));
+    target.reconcile();
+    expect(target.replayDiagnostics.mode).toBe("full");
+    expect(target.driver.db.prepare("SELECT title FROM notes").pluck().get()).toBe("original");
+    expect(target.outcomes()).toContainEqual(
+      expect.objectContaining({ event: f.first.id, status: "waiting" })
+    );
+    await target.receive(wrapReplicaPublicationFrame(last, canonicalJson(f.group)));
+    target.reconcile();
+    expect(target.driver.db.prepare("SELECT title,body FROM notes").get()).toEqual({
+      title: "prepared",
+      body: "prepared",
+    });
+  }
+);
 
 it("实际 SQLite 在缺成员和重开后保持整组等待，收齐后一笔提交呈现最终值", async () => {
   const f = await setup(),

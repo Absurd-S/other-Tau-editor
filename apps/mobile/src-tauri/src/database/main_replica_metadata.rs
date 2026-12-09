@@ -22,6 +22,10 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), String> {
     if conn.is_autocommit() || foreign_keys {
         return Err("复制元数据布局升级需要开库事务及外键保护边界".into());
     }
+    let integer_rows: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('replica_rows') WHERE name='id') AND EXISTS(SELECT 1 FROM pragma_table_info('replica_identity') WHERE name='row_key')", [],|row|row.get(0)).map_err(|e|e.to_string())?;
+    if integer_rows {
+        return Ok(());
+    }
     let legacy: bool = conn
         .pragma_query_value(None, "legacy_alter_table", |row| row.get(0))
         .map_err(|e| e.to_string())?;

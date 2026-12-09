@@ -12,7 +12,7 @@ import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/r
 import { replicaDiagnosticId } from "../diagnostics";
 import { LocalRows } from "../local-rows";
 import { mainReplicaCodecs } from "./codecs";
-import { decodeStoredKey } from "../stored-values";
+import { ReplicaIdentities } from "../reference-storage";
 
 export const contentObservationTables = [
   "collaboration_bindings",
@@ -73,6 +73,7 @@ export function createContentPublicationPolicy(
     profile?: ReplicationProfile,
     codecs: ReplicaCodecs = mainReplicaCodecs
   ): ReplicaPublicationPolicy {
+    const identities = new ReplicaIdentities(database);
     const histories = Boolean(
       profile?.tables.some(table => table.name === "content_history_versions")
     );
@@ -114,14 +115,13 @@ export function createContentPublicationPolicy(
         ref[0] !== "contents"
       )
         throw new Error("正文发布范围身份无效");
-      const local = database
-        .prepare(
-          "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
-        )
-        .pluck()
-        .get(...ref);
-      if (local === undefined) return;
-      const key = decodeStoredKey(local);
+      const local = identities.byReference({
+        table: ref[0] as string,
+        key: ref[1] as string,
+        birth: ref[2] as string,
+      });
+      if (!local) return;
+      const key = local.local;
       if (key.length !== 1) throw new Error("正文发布本机地址无效");
       const value = readSqlValue(key[0]);
       if (value.kind !== "integer") throw new Error("正文发布本机地址不是整数");

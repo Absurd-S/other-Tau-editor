@@ -1086,22 +1086,9 @@ export class ReplicaStore {
             ?.fields.some(field => field.id === input.field)
         )
           return;
-        const key = referenceKey(ref),
-          budget = Math.min(0xffffffff, this.limits.maxBytes * 4),
-          size = this.driver.db
-            .prepare(
-              "SELECT length(baseline) FROM replica_rows WHERE row_key=? AND baseline IS NOT NULL"
-            )
-            .pluck()
-            .get(key);
-        if (size === undefined) return;
-        if (!Number.isSafeInteger(Number(size)) || Number(size) < 1 || Number(size) > budget)
-          invalid();
-        const record = this.driver.db
-          .prepare(
-            "SELECT row_key,table_name,global_key,birth,baseline AS payload FROM replica_rows WHERE row_key=?"
-          )
-          .get(key) as StoredReplicaRow;
+        const budget = Math.min(0xffffffff, this.limits.maxBytes * 4),
+          record = this.rowStorage.baselineRecord(ref, budget);
+        if (!record) return;
         const row = readLogicalRows(
           [
             decodeStoredRow(

@@ -3,7 +3,7 @@ import type Database from "better-sqlite3";
 import { nativeValue, readSqlValue, type ReplicationProfile } from "@tau/db-schema/replication";
 import { quoteIdentifier } from "../catalog";
 import { ReplicaRows } from "../rows";
-import { decodeStoredKey } from "../stored-values";
+import { ReplicaIdentities } from "../reference-storage";
 
 /** 只有声明为持有的引用参与计数，身份映射和读取投影不制造额外持有。 */
 export function retainedReferenceCount(
@@ -52,11 +52,7 @@ export function readCodecRetentions(
   const counts = new Map<number, number>(),
     addresses = new Set<number>(),
     tables = new Set<string>();
-  const binding = database
-    .prepare(
-      "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
-    )
-    .pluck();
+  const binding = new ReplicaIdentities(database);
   for (const table of profile.tables) {
     const fields = table.fields.filter(field =>
       field.codecReferences?.some(
@@ -71,12 +67,12 @@ export function readCodecRetentions(
         if (value?.kind !== "values") continue;
         for (const reference of value.references ?? []) {
           if (reference.target.table !== target) continue;
-          const local = binding.get(target, reference.target.key, reference.target.birth);
-          if (local === undefined) {
+          const local = binding.byReference(reference.target);
+          if (!local) {
             if (!row.deleted) throw new Error("耐久持有的资料缺少本机地址");
             continue;
           }
-          const key = decodeStoredKey(local);
+          const key = local.local;
           if (key.length !== 1) throw new Error("耐久持有需要单列本机地址");
           const id = Number(nativeValue(readSqlValue(key[0])));
           if (!Number.isSafeInteger(id) || id <= 0) throw new Error("耐久持有的资料地址无效");

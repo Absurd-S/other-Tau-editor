@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import { compactReplicaMetadataPayloads } from "@tau/database-replication/metadata-maintenance";
+import { usesIntegerReplicaRows } from "@tau/database-replication/reference-storage";
 
 const quote = (value: string) => `"${value.replaceAll('"', '""')}"`;
 type SchemaObject = { type: string; name: string; sql: string };
@@ -8,6 +9,10 @@ type SchemaObject = { type: string; name: string; sql: string };
 export function upgradeReplicaMetadata(db: Database.Database): void {
   if (!db.inTransaction || Number(db.pragma("foreign_keys", { simple: true })) !== 0)
     throw new Error("复制元数据布局升级需要开库事务及外键保护边界");
+  if (usesIntegerReplicaRows(db)) {
+    compactReplicaMetadataPayloads(db);
+    return;
+  }
   const legacy = Number(db.pragma("legacy_alter_table", { simple: true }));
   db.pragma("legacy_alter_table=ON");
   try {

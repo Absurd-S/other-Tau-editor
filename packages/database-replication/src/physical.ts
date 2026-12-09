@@ -1,4 +1,5 @@
 import { Buffer } from "./bytes";
+import { ReplicaIdentities } from "./reference-storage";
 import type Database from "better-sqlite3";
 import { randomUUID } from "./crypto";
 import { validateReplicaHierarchies } from "./hierarchy";
@@ -31,7 +32,6 @@ import type {
 import type { ReplicaDriver, NativeScalar } from "./driver";
 import { quoteIdentifier } from "./catalog";
 import { ChunkedBlobVerifier } from "./chunked-blobs";
-import { decodeStoredKey, encodeStoredKey, storedKeyCandidates } from "./stored-values";
 
 export interface IdentityBinding {
   readonly ref: RowReference;
@@ -102,15 +102,7 @@ export function standaloneImage(bytes: Uint8Array): Buffer {
 }
 
 export function readBindings(db: Database.Database): IdentityBinding[] {
-  const values = db
-    .prepare("SELECT table_name,global_key,birth,local_key FROM replica_identity")
-    .all() as { table_name: string; global_key: string; birth: string; local_key: unknown }[];
-  return values.map(value => {
-    return {
-      ref: { table: value.table_name, key: value.global_key, birth: value.birth },
-      local: decodeStoredKey(value.local_key),
-    };
-  });
+  return new ReplicaIdentities(db).all();
 }
 
 export function persistBindings(
@@ -118,27 +110,7 @@ export function persistBindings(
   bindings: readonly IdentityBinding[],
   profile: ReplicationProfile
 ): void {
-  const insert = db.prepare(
-    "INSERT INTO replica_identity(table_name,global_key,birth,local_key) VALUES(?,?,?,?) ON CONFLICT(table_name,global_key,birth) DO UPDATE SET local_key=excluded.local_key"
-  );
-  const existing = db.prepare(
-    "SELECT global_key,birth FROM replica_identity WHERE table_name=? AND local_key=?"
-  );
-  for (const binding of bindings) {
-    for (const candidate of storedKeyCandidates(binding.local)) {
-      const match = existing.get(binding.ref.table, candidate) as
-        | { global_key: string; birth: string }
-        | undefined;
-      if (match && (match.global_key !== binding.ref.key || match.birth !== binding.ref.birth))
-        throw new Error("REPLICA_IDENTITY_CONFLICT: 复制本机身份映射冲突，原材料保留");
-    }
-    insert.run(
-      binding.ref.table,
-      binding.ref.key,
-      binding.ref.birth,
-      encodeStoredKey(binding.local)
-    );
-  }
+  new ReplicaIdentities(db).persist(bindings);
   const tables = new Map(profile.tables.map(table => [table.name, table]));
   const high = new Map<string, bigint>();
   for (const binding of bindings) {

@@ -12,7 +12,7 @@ import type { CapturedRow, NativeScalar } from "./driver";
 import { quoteIdentifier as q } from "./catalog";
 import { referencedPublicationScopes, type ReplicaPublicationPolicy } from "./publication-queue";
 import { replicaDiagnosticId } from "./diagnostics";
-import { decodeStoredKey } from "./stored-values";
+import { ReplicaIdentities } from "./reference-storage";
 
 export const CHUNKED_SCOPE_PREFIX = "chunked-blob:";
 export class ChunkedBlobError extends Error {
@@ -214,6 +214,7 @@ export function chunkedBlobPublicationPolicy(
   verifier: ChunkedBlobVerifier
 ): ReplicaPublicationPolicy | undefined {
   if (!verifier.manifests.length) return;
+  const identities = new ReplicaIdentities(database);
   return {
     localInputs: [],
     scopes(event, current) {
@@ -232,14 +233,13 @@ export function chunkedBlobPublicationPolicy(
         return invalid("发布范围身份无效");
       const table = verifier.manifests.find(table => table.name === ref[0]);
       if (!table) return invalid("发布清单类型未知");
-      const local = database
-        .prepare(
-          "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
-        )
-        .pluck()
-        .get(...ref);
-      if (local === undefined) return false;
-      const key = decodeStoredKey(local);
+      const local = identities.byReference({
+        table: ref[0] as string,
+        key: ref[1] as string,
+        birth: ref[2] as string,
+      });
+      if (!local) return false;
+      const key = local.local;
       if (key.length !== 1) return invalid("发布清单本机映射无效");
       return verifier.verify(table, nativeValue(readSqlValue(key[0])), true);
     },

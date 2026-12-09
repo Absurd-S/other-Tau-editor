@@ -30,7 +30,10 @@ export function replicaSqlEncoding(db: Database.Database): string {
   return String(encoding);
 }
 
-export function replicaSqlReader(db: Database.Database, table: ReplicationTable) {
+export function replicaSqlReader(
+  db: Database.Database,
+  table: { readonly name: string; readonly columns: readonly { readonly name: string }[] }
+) {
   const columns = table.columns.map(column => quoteIdentifier(column.name));
   const encoding = replicaSqlEncoding(db);
   const select = `SELECT ${[...columns, ...columns.map(column => `CASE WHEN typeof(${column})='text' THEN CAST(${column} AS BLOB) ELSE NULL END`)].join(",")} FROM ${quoteIdentifier(table.name)}`;

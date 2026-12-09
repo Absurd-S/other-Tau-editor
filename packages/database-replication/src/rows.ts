@@ -15,7 +15,7 @@ import type {
   SqlValue,
 } from "@tau/db-schema/replication";
 import type { IdentityBinding } from "./physical";
-import { decodeStoredKey, storedKeyCandidates } from "./stored-values";
+import { ReplicaRowRecords } from "./row-records";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { storedPayloadSizeSql } from "./stored-payload";
 import { readReplicaRowWitness, replicaRowWitnesses } from "./row-witness";
@@ -64,20 +64,14 @@ export function replicaRowsPageSql(
 export class ReplicaRows {
   private dictionaryId: string | undefined;
   private dictionaryBytes: Buffer | undefined;
-  private readonly statements = new Map<string, Database.Statement>();
+  private readonly records: ReplicaRowRecords;
   constructor(
     readonly db: Database.Database,
     readonly profile: ReplicationProfile,
     private readonly readRows?: (input: unknown, kind: "baseline" | "current") => LogicalRow[],
     private readonly checkpointIdentity?: () => string
-  ) {}
-  private statement(sql: string): Database.Statement {
-    let statement = this.statements.get(sql);
-    if (!statement) {
-      statement = this.db.prepare(sql);
-      this.statements.set(sql, statement);
-    }
-    return statement;
+  ) {
+    this.records = new ReplicaRowRecords(db);
   }
   private dictionary = (): Buffer | undefined => {
     let id = this.checkpointIdentity?.();
@@ -123,27 +117,22 @@ export class ReplicaRows {
     );
   }
   current(ref: RowReference): LogicalRow | undefined {
-    const record = this.statement(
-      `SELECT ${rowColumns},COALESCE(materialized,baseline) AS payload FROM replica_rows WHERE row_key=?`
-    ).get(referenceKey(ref)) as StoredReplicaRow | undefined;
-    return record && this.decode(record);
+    const row = this.records.get(ref, "COALESCE(materialized,baseline)");
+    return row && this.decode(row);
   }
   baseline(ref: RowReference): LogicalRow | undefined {
-    const record = this.statement(
-      `SELECT ${rowColumns},baseline AS payload FROM replica_rows WHERE row_key=? AND baseline IS NOT NULL`
-    ).get(referenceKey(ref)) as StoredReplicaRow | undefined;
-    return record && this.decode(record, "baseline");
+    const row = this.records.get(ref, "baseline");
+    return row && this.decode(row, "baseline");
+  }
+  baselineRecord(ref: RowReference, maxBytes: number): StoredReplicaRow | undefined {
+    const bytes = this.records.size(ref, "baseline");
+    if (bytes === undefined) return;
+    if (bytes < 1n || bytes > BigInt(maxBytes)) throw new Error("复制原基线载荷超过读取预算");
+    return this.records.get(ref, "baseline");
   }
   retainFullSnapshot(ref: RowReference): void {
     if (!this.db.inTransaction) throw new Error("未知状态的逻辑原件保全需要外层事务");
-    const record = this.statement(
-      `SELECT ${rowColumns},baseline,materialized FROM replica_rows WHERE row_key=?`
-    ).get(referenceKey(ref)) as
-      | (Omit<StoredReplicaRow, "payload"> & {
-          baseline: Buffer | null;
-          materialized: Buffer | null;
-        })
-      | undefined;
+    const record = this.records.pair(ref);
     if (!record) return;
     const expand = (payload: Buffer | null) =>
       payload && readReplicaRowWitness(payload)
@@ -152,50 +141,28 @@ export class ReplicaRows {
     const baseline = expand(record.baseline),
       materialized = expand(record.materialized);
     if (baseline !== record.baseline || materialized !== record.materialized)
-      this.statement("UPDATE replica_rows SET baseline=?,materialized=? WHERE row_key=?").run(
-        baseline,
-        materialized,
-        record.row_key
-      );
+      this.records.update(ref, baseline, materialized);
   }
   currentCount(): number {
-    const count = Number(this.db.prepare("SELECT count(*) FROM replica_rows").pluck().get());
-    if (!Number.isSafeInteger(count)) throw new Error("复制当前行数超出范围");
-    return count;
+    return this.records.count("current");
   }
   byReference(ref: RowReference): IdentityBinding | undefined {
-    const local = this.statement(
-      "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
-    )
-      .pluck()
-      .get(ref.table, ref.key, ref.birth);
-    if (local === undefined) return undefined;
-    return { ref, local: decodeStoredKey(local) };
+    return this.records.identities.byReference(ref);
   }
   baselineCount(): number {
-    const count = Number(
-      this.db.prepare("SELECT count(*) FROM replica_rows WHERE baseline IS NOT NULL").pluck().get()
-    );
-    if (!Number.isSafeInteger(count)) throw new Error("复制基线行数超出范围");
-    return count;
+    return this.records.count("baseline");
   }
   *baselinePages(size = 500): Generator<LogicalRow[]> {
     yield* this.pages("baseline", size);
   }
   *currentPages(size = 500, table?: string): Generator<LogicalRow[]> {
-    yield* this.pages(
-      "COALESCE(materialized,baseline)",
-      size,
-      table === undefined ? undefined : replicaRowsRange(table)
-    );
+    yield* this.pages("COALESCE(materialized,baseline)", size, table);
   }
   /** 全范围只读核验不依赖引用排序，连续读取避免每页重新查询逻辑索引。 */
   *scanCurrentPages(size = 500): Generator<LogicalRow[]> {
     if (!Number.isSafeInteger(size) || size < 1 || size > 1000) throw new Error("复制分页大小无效");
     const projection = "COALESCE(materialized,baseline)",
-      records = this.statement(
-        `SELECT ${rowColumns},${projection} AS payload,${storedPayloadSizeSql(projection)} AS bytes FROM replica_rows WHERE ${projection} IS NOT NULL`
-      ).iterate() as Iterable<StoredReplicaRow & { bytes: bigint }>;
+      records = this.records.scan(projection) as Iterable<StoredReplicaRow & { bytes: bigint }>;
     let page: LogicalRow[] = [],
       bytes = 0;
     for (const record of records) {
@@ -215,42 +182,27 @@ export class ReplicaRows {
     for (const page of this.pages("materialized", 64)) yield* page;
   }
   *inTable(table: string): Generator<LogicalRow> {
-    for (const page of this.pages("COALESCE(materialized,baseline)", 500, replicaRowsRange(table)))
-      yield* page;
+    for (const page of this.pages("COALESCE(materialized,baseline)", 500, table)) yield* page;
   }
   private *pages(
     projection: "baseline" | "COALESCE(materialized,baseline)" | "materialized",
     size: number,
-    range?: readonly [string, string]
+    table?: string,
+    key?: string
   ): Generator<LogicalRow[]> {
-    if (!Number.isSafeInteger(size) || size < 1 || size > 1000) throw new Error("复制分页大小无效");
-    let after: string | undefined;
-    for (;;) {
-      const page = this.db
-        .prepare(replicaRowsPageSql(projection, size, after, range))
-        .all() as StoredReplicaRow[];
-      if (!page.length) return;
-      after = page.at(-1)?.row_key;
+    for (const page of this.records.pages(projection, size, table, key))
       yield page.map(row => this.decode(row, projection === "baseline" ? "baseline" : "current"));
-    }
   }
   stage(rows: readonly LogicalRow[]): number {
-    const find = this.db.prepare(
-      `SELECT ${rowColumns},baseline AS payload FROM replica_rows WHERE row_key=? AND baseline IS NOT NULL`
-    );
-    const insert = this.db.prepare(
-      "INSERT INTO replica_rows(row_key,table_name,global_key,birth,baseline) VALUES(?,?,?,?,?)"
-    );
-    let count = 0;
+    let count = 0,
+      ordinal = this.records.nextBaseline();
     for (const row of rows) {
-      const key = referenceKey(row.ref),
-        bytes = this.encode(row, "baseline");
-      const known = find.get(key) as StoredReplicaRow | undefined;
+      const known = this.records.get(row.ref, "baseline");
       if (known) {
         if (canonicalJson(this.decodeRaw(known)) !== canonicalJson(row))
           throw new Error("重复的检查点行内容不同，保留已接纳数据");
       } else {
-        insert.run(key, row.ref.table, row.ref.key, row.ref.birth, bytes);
+        this.records.write(row.ref, "baseline", this.encode(row, "baseline"), ordinal++);
         count++;
       }
     }
@@ -258,32 +210,17 @@ export class ReplicaRows {
   }
   all(kind: "baseline" | "current"): LogicalRow[] {
     const projection = kind === "baseline" ? "baseline" : "COALESCE(materialized,baseline)";
-    const values = this.statement(
-      `SELECT ${rowColumns},${projection} AS payload FROM replica_rows WHERE ${projection} IS NOT NULL ORDER BY row_key`
-    ).all() as StoredReplicaRow[];
-    return values.map(row => this.decode(row, kind));
+    return [...this.records.scan(projection)]
+      .map(row => this.decode(row, kind))
+      .sort((a, b) => compareText(referenceKey(a.ref), referenceKey(b.ref)));
   }
   lifetimes(ref: RowReference): LogicalRow[] {
-    const values = this.db
-      .prepare(
-        `SELECT ${rowColumns},COALESCE(materialized,baseline) AS payload FROM replica_rows WHERE row_key>=? AND row_key<? AND COALESCE(materialized,baseline) IS NOT NULL`
-      )
-      .all(...replicaRowsRange(ref.table, ref.key)) as StoredReplicaRow[];
-    return values.map(row => this.decode(row));
+    return [...this.records.scan("COALESCE(materialized,baseline)", ref.table, ref.key)].map(row =>
+      this.decode(row)
+    );
   }
   binding(table: string, key: readonly SqlValue[]): IdentityBinding | undefined {
-    const find = this.statement(
-      "SELECT global_key,birth FROM replica_identity WHERE table_name=? AND local_key=?"
-    );
-    let value: { global_key: string; birth: string } | undefined;
-    for (const candidate of storedKeyCandidates(key)) {
-      const match = find.get(table, candidate) as typeof value;
-      if (!match) continue;
-      if (value && (value.global_key !== match.global_key || value.birth !== match.birth))
-        throw new Error("REPLICA_IDENTITY_CONFLICT: 复制本机身份映射冲突，原材料保留");
-      value = match;
-    }
-    return value && { ref: { table, key: value.global_key, birth: value.birth }, local: key };
+    return this.records.identities.binding(table, key);
   }
   referrers(ref: RowReference): LogicalRow[] {
     const owners = this.profile.tables.filter(table =>
@@ -367,28 +304,19 @@ export class ReplicaRows {
       baseline = new Map<string, LogicalRow>(),
       current = new Map<string, LogicalRow>(),
       bindings = new Map<string, IdentityBinding>();
-    const related = this.db.prepare(
-      `SELECT ${rowColumns},baseline,COALESCE(materialized,baseline) AS payload FROM replica_rows WHERE row_key>=? AND row_key<?`
-    );
-    const identity = this.db
-      .prepare(
-        "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
-      )
-      .pluck();
     for (let index = 0; index < queue.length; index++) {
       const ref = queue[index];
       if (!ref || seen.has(referenceKey(ref))) continue;
       seen.add(referenceKey(ref));
       for (const owner of validationOwners(ref)) queue.push(owner.ref);
-      const local = identity.get(ref.table, ref.key, ref.birth);
-      if (local !== undefined) {
-        bindings.set(referenceKey(ref), { ref, local: decodeStoredKey(local) });
-      }
-      for (const value of related.all(
-        ...replicaRowsRange(ref.table, ref.key)
-      ) as (StoredReplicaRow & {
-        baseline: Buffer | null;
-      })[]) {
+      const local = this.byReference(ref);
+      if (local) bindings.set(referenceKey(ref), local);
+      for (const value of this.records.scan(
+        "COALESCE(materialized,baseline)",
+        ref.table,
+        ref.key,
+        true
+      ) as Iterable<StoredReplicaRow & { baseline: Buffer | null }>) {
         for (const [kind, bytes] of [
           ["baseline", value.baseline],
           ["current", value.payload],
@@ -412,49 +340,30 @@ export class ReplicaRows {
     };
   }
   seed(rows: readonly LogicalRow[]): void {
-    const insert = this.db.prepare(
-      "INSERT INTO replica_rows(row_key,table_name,global_key,birth,baseline) VALUES(?,?,?,?,?)"
-    );
+    let ordinal = this.records.nextBaseline();
     for (const row of rows)
-      insert.run(
-        referenceKey(row.ref),
-        row.ref.table,
-        row.ref.key,
-        row.ref.birth,
-        this.encode(row, "baseline")
-      );
+      this.records.write(row.ref, "baseline", this.encode(row, "baseline"), ordinal++);
   }
   save(rows: readonly LogicalRow[]): void {
-    const find = this.db.prepare(
-      `SELECT ${rowColumns},baseline,COALESCE(materialized,baseline) AS payload FROM replica_rows WHERE row_key=?`
-    );
-    const insert = this.db.prepare(
-      "INSERT INTO replica_rows(row_key,table_name,global_key,birth,materialized) VALUES(?,?,?,?,?)"
-    );
-    const update = this.db.prepare("UPDATE replica_rows SET materialized=? WHERE row_key=?");
     for (const row of rows) {
-      const key = referenceKey(row.ref),
-        canonical = canonicalJson(row);
-      const known = find.get(key) as (StoredReplicaRow & { baseline: Buffer | null }) | undefined;
+      const canonical = canonicalJson(row),
+        known = this.records.pair(row.ref);
       if (known && canonicalJson(this.decodeRaw(known)) === canonical) continue;
       const baseline =
-        known?.baseline !== undefined && known.baseline !== null
-          ? canonicalJson(this.decodeRaw({ ...known, payload: known.baseline })) === canonical
-          : false;
-      const bytes = baseline ? null : this.encode(row, "current");
-      if (known) update.run(bytes, key);
-      else insert.run(key, row.ref.table, row.ref.key, row.ref.birth, bytes);
+        known?.baseline != null &&
+        canonicalJson(this.decodeRaw({ ...known, payload: known.baseline })) === canonical;
+      this.records.write(row.ref, "materialized", baseline ? null : this.encode(row, "current"));
     }
   }
   replace(rows: readonly LogicalRow[], scope?: ReadonlySet<string>): void {
     const keep = new Set(rows.map(row => referenceKey(row.ref)));
     const created = scope
-      ? [...scope].map(row_key => ({ row_key }))
-      : (this.db.prepare("SELECT row_key FROM replica_rows WHERE baseline IS NULL").all() as {
-          row_key: string;
-        }[]);
-    const remove = this.db.prepare("DELETE FROM replica_rows WHERE row_key=? AND baseline IS NULL");
-    for (const row of created) if (!keep.has(row.row_key)) remove.run(row.row_key);
+      ? [...scope].map(key => {
+          const [table, key_, birth] = JSON.parse(key) as [string, string, string];
+          return { table, key: key_, birth };
+        })
+      : this.records.created();
+    for (const ref of created) if (!keep.has(referenceKey(ref))) this.records.removeDerived(ref);
     this.save(rows);
   }
 }

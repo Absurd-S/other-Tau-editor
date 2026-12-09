@@ -9,6 +9,7 @@ export const REPLICA_METADATA = [
   "replica_applications",
   "replica_rows",
   "replica_row_origins",
+  "replica_reference_basis",
   "replica_publications",
   "replica_publication_members",
   "replica_publication_pending",

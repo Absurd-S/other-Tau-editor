@@ -4682,3 +4682,27 @@ Node／WASM的既有v2完整载荷显式转换、转换中失败、真实延迟�
 移动原生提交独立读取旧JSON／TR二进制的完整类型、版本与引用，核对规范逻辑长度／SHA-256，并在应用事务内核对共享来源的原profile及版本。泛型规范JSON摘要复用既有滚动材料实现，没有按表／插件特判。合成Node／WASM材料的JSON→见证、TR→见证及见证→TR共18种组合通过，损坏摘要／截断／身份错配／来源变化被拒绝，证据为stage6-native-witness-corpus.log。原生既有6项升级契约通过；新增真实SQLite变更集用例证明错误共享来源拒绝、实际COMMIT失败完全回滚及安全重试，独立SQL核对原事件／outbox、完整性和外键，证据为stage6-native-witness-upgrade.log及stage6-native-witness-transaction.log。此为小型材料，不计真实630MB或真机迁移通过。
 
 引擎与双端TypeScript、双端Vite生产构建、数据库边界通过。实际浏览器整链在旧夹具混用未标记轨道与正式代次2时拒绝schema描述；夹具改为复用正式mainReplicaProtocolOptions，原故障／重开断言不改，实际Chrome生产构建整链重跑通过，耗时129.327秒；覆盖Worker／WASM／Rust捕获、原生CAS竞争、三端HTTP并发与完整重放、分页文件及流式取消／丢确认／崩溃清理，以及后继普通旧库升级、离线队列和冷重开原事实不重传。证据为stage6-storage-v3-worker.log及wasm-browser/3353fad5-5621-417d-8c2a-d64d98730e8a。当前不开放mainReplicationReleaseReady，不重跑阶段3长测；下一块为紧凑身份／索引布局，随后统一真实规模与iPhone终验。
+
+## 阶段6身份布局的有界只读测量
+
+48e44913c已保存既有行见证升级与未知保全。随后只读取冻结630403072字节隔离库，盘点共用SQL存储、两端原生端口、普通开库及独立核验的消费者，原用户库／原件未写入。origin/master仍为b91d6be94，当前已包含全部改动，无需合并。以下均为元数据布局样机，不是正式引擎、全库收发、真机或最终瘦身验收。
+
+三个有界布局均保留633453条身份映射、632541条逻辑元数据行、632372条原基线及全部原baseline／materialized字节。身份三元组与本机键的全量摘要、按原顺序的基线原字节摘要相等，完整性／外键通过，冻结源文件摘要不变。按原基线保存独立序号，避免压缩后物理键排序改变既有500行发布分组。大载荷与映射合并会让点查变慢，未选作正式布局；仅压缩复合键仍保留较大的重复索引。
+
+窄映射表加稳定整数载荷地址的样机，经明确VACUUM后元数据文件233185280字节（此前251162624），dbstat为：载荷表131883008字节、窄映射表34918400字节、本机键索引32202752字节、整数地址唯一索引26578944字节、原基线次序索引7569408字节，全部共享token及其索引24576字节；其余为SQLite结构与序列。构造及整理16.075秒、Python进程峰值86753280字节，两个数字只描述样机过程。这个约222MiB文件仅包含上述同步元数据，仍保存旧完整载荷；不能作为目标用户库总大小或轻量见证最终降幅。
+
+先前Python只读／写入连接条件不同的点查不采纳。另建同形状旧映射基线隔离文件，用实际桌面better-sqlite3端口、同为只读连接、相同16MiB缓存、4988个固定样本和7轮测量比较；原数据库未交给可写连接。后6轮中位数包含JavaScript绑定、返回值验证，窄映射按引用查询连同编码为8.034微秒，旧布局8.660微秒；按实体查询连同解码为9.903微秒，旧布局11.700微秒。此为布局查询样机，不能替代正式byReference／byEntity、热回执和投影性能验收。证据为output/replica-business/stage6/identity-{layout,unified,skinny}-probe.json与identity-node-probe.json。淘汰的两份样机数据库已清理，保留报告、当前窄表样机和旧布局基线，不积累完整测试副本。
+
+## 阶段6共用紧凑引用布局与显式事务迁移
+
+共用引擎已接窄身份映射与稳定INTEGER载荷地址，canonical私有SQL在replica-reference-storage.sql；不是按业务表或插件特判。冻结出生／表名字典由所属库持有，未知新表名保留原文字；UUID、十六进制及规范SQL键只在逐类型可无损往返时紧凑编码，其他文字原样保留。编码以基准绑定CRC32核验，基准材料另有SHA-256。载荷与身份独立，原基线次序显式保存；元数据增加local的replica_reference_basis，当前169表／171显式索引，schema52、网络profile及protocolEpoch2不变，pending仍0。
+
+显式迁移由调用方外层事务拥有，保留原事件、检查点、未确认outbox、未知状态及GC根，不删除任何原业务行。Node／WASM覆盖损坏SQL文本与本机键拒绝、主动中断、真实延迟外键COMMIT失败后原结构／材料回滚、重试幂等、重开、双布局乱序重复双向收发，以及INTEGER地址合法上界／耗尽事务回滚。核心77项通过（stage6-reference-storage-core.log）；关联套件暴露发布组回到原基线时空增量INSERT先触发旧表CHECK的问题，改为原行UPDATE，既有断言保留并增加整数布局回退，复测见stage6-reference-storage-publication-final.log。其余关联7文件39项通过，失败日志stage6-reference-storage-relationships.log保留。
+
+真实冻结630403072字节库只读提取同步元数据，未交给可写Node连接；提取库含633453条身份、632541条逻辑行、632372条原基线、95事件及79份未确认outbox。实际共用迁移后明确VACUUM，文件从441081856降至255696896字节；事务后整理前峰值文件716812288字节，需保留迁移临时空间，不能只报整理后大小。dbstat：replica_rows131883008字节、replica_identity44003328字节、本机键唯一索引41316352字节、INTEGER地址唯一索引30146560字节、基线次序索引7569408字节，其余页明细见reference-storage-corpus-report.json。迁移加整理32.447秒、进程峰值504000KiB；这是仅元数据且仍保留旧完整逻辑载荷的测量，不是完整用户库大小、正式同步耗时或瘦身最终指标。
+
+独立Python只读SQL／原字节核验全部633453条身份与本机键、632372条原基线顺序；原baseline／materialized字节变化0，其他原元数据逐表SQL值一致，完整性及外键通过，源／目标文件核验前后摘要不变。引用编码与CRC由独立实现解读，SQL键规范JSON仅使用Node内置JSON.stringify，无引擎导入。证据为stage6/reference-storage-independent.json；businessReplay=false、resources=false，不能计全业务历史／资源终验。
+
+正式ReplicaIdentities在同端口、同只读连接、16MiB SQLite缓存、4988样本7轮中测量，包含编解码与返回值核验。早期候选引用点查14.884微秒慢于旧11.380微秒，原报告保留；固定表槽、单次分配及4MiB有界纯编码缓存后，后6轮中位数byReference10.835微秒／旧10.954，byEntity15.356／旧25.377。首轮缓存未命中byReference仍32.227／旧11.842微秒，未隐藏且不宣称性能口径全部通过；热回执、投影与冷进程成本仍待正式链路核验。证据为reference-storage-point-report.json及原候选报告。
+
+引擎／双端类型检查、双端Vite生产构建、schema build／check／prepare、AI schema4项、原生既有6项升级、Rust格式及数据库边界通过。共用显式迁移已实现；原生受保护升级／分页、滚动恢复剩余消费者及普通宿主自动启用尚未完成，主库业务轻量声明也未开启。下一块只推进这些正式接线，再统一full-receiver-audit、真实93MB／630MB全库与iPhone终验，不重跑阶段3长测。mainReplicationReleaseReady保持false。

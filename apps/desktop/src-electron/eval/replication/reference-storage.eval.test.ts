@@ -1,0 +1,478 @@
+// @vitest-environment node
+import { expect, it } from "vitest";
+import Database from "better-sqlite3";
+import { createHash } from "node:crypto";
+import { statSync, writeFileSync } from "node:fs";
+import { resolve, relative, isAbsolute } from "node:path";
+import { canonicalJson, referenceKey, REPLICA_METADATA } from "@tau/db-schema/replication";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { ReplicaRows } from "@tau/database-replication/rows";
+import { readBindings } from "@tau/database-replication/physical";
+import { upgradeReplicaReferenceStorage } from "@tau/database-replication/metadata-maintenance";
+import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
+import {
+  decodeStoredKey,
+  encodeStoredReference,
+  decodeStoredReference,
+  storedReferenceRange,
+} from "@tau/database-replication/stored-values";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { peer, policies } from "./fixture";
+
+function measureReferencePoints(
+  file: string,
+  samples: {
+    ref: { table: string; key: string; birth: string };
+    local: ReturnType<typeof decodeStoredKey>;
+  }[]
+) {
+  const old = new Database(resolve(file, "..", "identity-baseline-probe.db"), {
+      readonly: true,
+      fileMustExist: true,
+    }),
+    next = new Database(file, { readonly: true, fileMustExist: true });
+  const metrics: Record<string, number[]> = {};
+  try {
+    for (const connection of [old, next]) {
+      connection.defaultSafeIntegers();
+      connection.pragma("cache_size=-16384");
+    }
+    const cases = [
+      { name: "beforeReference", ids: new ReplicaIdentities(old), entity: false },
+      { name: "afterReference", ids: new ReplicaIdentities(next), entity: false },
+      { name: "beforeEntity", ids: new ReplicaIdentities(old), entity: true },
+      { name: "afterEntity", ids: new ReplicaIdentities(next), entity: true },
+    ];
+    for (let round = 0; round < 7; round++)
+      for (const item of round % 2 ? [...cases].reverse() : cases) {
+        const start = performance.now();
+        for (const sample of samples) {
+          const value = item.entity
+            ? item.ids.binding(sample.ref.table, sample.local)
+            : item.ids.byReference(sample.ref);
+          if (
+            !value ||
+            canonicalJson(value.ref) !== canonicalJson(sample.ref) ||
+            canonicalJson(value.local) !== canonicalJson(sample.local)
+          )
+            throw new Error("reference layout point audit failed");
+        }
+        (metrics[item.name] ??= []).push(((performance.now() - start) * 1000) / samples.length);
+      }
+  } finally {
+    old.close();
+    next.close();
+  }
+  return metrics;
+}
+
+it.runIf(!!process.env.TAU_REFERENCE_LAYOUT_DB)(
+  "真实隔离元数据引用迁移逐项保全原包与基线顺序，正式点查报告包含编解码",
+  async () => {
+    const file = resolve(process.env.TAU_REFERENCE_LAYOUT_DB ?? ""),
+      root = resolve("../../output/replica-business");
+    const within = relative(root, file);
+    if (isAbsolute(within) || within.startsWith(".."))
+      throw new Error("only isolated metadata corpus is allowed");
+    if (process.env.TAU_REFERENCE_LAYOUT_MEASURE_ONLY === "1") {
+      const baseline = new Database(resolve(file, "..", "identity-baseline-probe.db"), {
+        readonly: true,
+        fileMustExist: true,
+      });
+      const samples: {
+        ref: { table: string; key: string; birth: string };
+        local: ReturnType<typeof decodeStoredKey>;
+      }[] = [];
+      let count = 0;
+      try {
+        for (const row of baseline
+          .prepare("SELECT table_name,global_key,birth,local_key FROM identity")
+          .iterate() as Iterable<{
+          table_name: string;
+          global_key: string;
+          birth: string;
+          local_key: Uint8Array;
+        }>)
+          if (count++ % 127 === 0)
+            samples.push({
+              ref: { table: row.table_name, key: row.global_key, birth: row.birth },
+              local: decodeStoredKey(row.local_key),
+            });
+      } finally {
+        baseline.close();
+      }
+      const report = {
+        kind: "metadata-only-point-measurement",
+        metricsMicroseconds: measureReferencePoints(file, samples),
+        sampleCount: samples.length,
+        maxRssKiB: process.resourceUsage().maxRSS,
+      };
+      writeFileSync(
+        resolve(file, "..", "reference-storage-point-report.json"),
+        JSON.stringify(report, null, 2) + "\n"
+      );
+      return;
+    }
+    const driver = new ReplicaDriver({}, file),
+      db = driver.db;
+    const snapshots = () =>
+      Object.fromEntries(
+        REPLICA_METADATA.filter(
+          name => !["replica_rows", "replica_identity", "replica_reference_basis"].includes(name)
+        ).map(name => {
+          const columns = db.prepare(`PRAGMA table_info(${name})`).all() as {
+            name: string;
+            pk: bigint;
+          }[];
+          const order = columns
+            .filter(c => c.pk > 0n)
+            .sort((a, b) => Number(a.pk - b.pk))
+            .map(c => `"${c.name}"`)
+            .join(",");
+          const hash = createHash("sha256");
+          for (const row of db
+            .prepare(`SELECT * FROM ${name}${order ? ` ORDER BY ${order}` : ""}`)
+            .raw()
+            .iterate() as Iterable<unknown[]>)
+            hash.update(
+              JSON.stringify(
+                row.map(value =>
+                  typeof value === "bigint"
+                    ? { integer: String(value) }
+                    : value instanceof Uint8Array
+                      ? { blob: Buffer.from(value).toString("hex") }
+                      : value
+                )
+              )
+            );
+          return [name, hash.digest("hex")];
+        })
+      );
+    const before = snapshots(),
+      bytesBefore = statSync(file).size;
+    const counts = db
+      .prepare(
+        "SELECT(SELECT count(*) FROM replica_identity)AS identities,(SELECT count(*) FROM replica_rows)AS rows"
+      )
+      .get();
+    const samples: {
+      ref: { table: string; key: string; birth: string };
+      local: ReturnType<typeof decodeStoredKey>;
+    }[] = [];
+    let at = 0;
+    for (const row of db
+      .prepare("SELECT table_name,global_key,birth,local_key FROM replica_identity")
+      .iterate() as Iterable<{
+      table_name: string;
+      global_key: string;
+      birth: string;
+      local_key: Uint8Array;
+    }>)
+      if (at++ % 127 === 0)
+        samples.push({
+          ref: { table: row.table_name, key: row.global_key, birth: row.birth },
+          local: decodeStoredKey(row.local_key),
+        });
+    const started = performance.now();
+    try {
+      db.transaction(() => upgradeReplicaReferenceStorage(db)).immediate();
+      expect(snapshots()).toEqual(before);
+      const afterMigrationBytes = statSync(file).size;
+      db.exec("VACUUM");
+      const migrationMs = performance.now() - started;
+      expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+      const dbstat = db
+        .prepare(
+          "SELECT name,count(*) AS pages,sum(pgsize)AS bytes FROM dbstat GROUP BY name ORDER BY sum(pgsize)DESC"
+        )
+        .all();
+      driver.close();
+      const metrics = measureReferencePoints(file, samples);
+      const report = {
+        kind: "metadata-only-production-codec",
+        counts,
+        bytesBefore,
+        afterMigrationBytes,
+        afterVacuumBytes: statSync(file).size,
+        migrationMs,
+        dbstat,
+        metricsMicroseconds: metrics,
+        sampleCount: samples.length,
+        maxRssKiB: process.resourceUsage().maxRSS,
+      };
+      const output = resolve(file, "..", "reference-storage-corpus-report.json");
+      writeFileSync(
+        output,
+        JSON.stringify(
+          report,
+          (_, value) => (typeof value === "bigint" ? String(value) : value),
+          2
+        ) + "\n"
+      );
+      console.info("[reference-storage-corpus]", output);
+    } finally {
+      if (db.open) driver.close();
+    }
+  },
+  180000
+);
+
+it.each(["Node", "WASM"] as const)(
+  "%s整数引用迁移保全原基线、未确认原包与SQL类型，COMMIT失败回滚后可重开续接",
+  async engine => {
+    const driver =
+      engine === "Node"
+        ? new ReplicaDriver({}, new Database(":memory:"))
+        : (await WasmReplicaRuntime.create()).open();
+    const declarations = {
+      ...policies,
+      migration_parent: { scope: "local" as const },
+      migration_gate: { scope: "local" as const },
+    };
+    let store = await peer(undefined, ":memory:", "integer-layout", {
+      driver,
+      policies: declarations,
+      initialize(db) {
+        db.exec(
+          "CREATE TABLE migration_parent(id INTEGER PRIMARY KEY);CREATE TABLE migration_gate(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES migration_parent(id)DEFERRABLE INITIALLY DEFERRED);INSERT INTO folders(id,title)VALUES(42,'parent');INSERT INTO notes(id,folder_id,title,body)VALUES(42,42,'initial','baseline')"
+        );
+        db.prepare("INSERT INTO opaque(bits,wide)VALUES(?,?)").run(
+          Buffer.from([0, 255, 128]),
+          9223372036854775806n
+        );
+      },
+    });
+    const db = driver.db,
+      config = store.configuration;
+    let target: ReplicaStore | undefined;
+    try {
+      store.write(db => db.prepare("UPDATE notes SET body=? WHERE id=42").run("离线\0原值😀"));
+      const logical = store.logicalRows(),
+        checkpoint = store.checkpoint(),
+        bindings = readBindings(db),
+        frames = store.frames();
+      const pages = [...new ReplicaRows(db, store.profile).baselinePages(2)];
+      const durable = () => ({
+        state: db.prepare("SELECT * FROM replica_state").all(),
+        events: db.prepare("SELECT * FROM replica_events ORDER BY id").all(),
+        outbox: db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all(),
+        facts: db
+          .prepare(
+            "SELECT n.title,n.body,f.title AS parent,o.bits,o.wide FROM notes n JOIN folders f ON f.id=n.folder_id CROSS JOIN opaque o"
+          )
+          .all(),
+      });
+      const original = durable(),
+        schema = db
+          .prepare(
+            "SELECT name,sql FROM sqlite_schema WHERE name IN('replica_rows','replica_identity')ORDER BY name"
+          )
+          .all();
+      expect(original.outbox).not.toEqual([]);
+      store.close({ keepDatabase: true });
+      const saved = db
+        .prepare(
+          "SELECT table_name,global_key,birth,local_key FROM replica_identity ORDER BY table_name,global_key,birth LIMIT 1"
+        )
+        .get() as { table_name: string; global_key: string; birth: string; local_key: Uint8Array };
+      db.prepare(
+        "UPDATE replica_identity SET global_key=CAST(X'80'AS TEXT)WHERE table_name=? AND local_key=?"
+      ).run(saved.table_name, saved.local_key);
+      expect(() => db.transaction(() => upgradeReplicaReferenceStorage(db)).immediate()).toThrow(
+        /文本不能无损编码/
+      );
+      expect(
+        db
+          .prepare(
+            "SELECT hex(CAST(global_key AS BLOB))FROM replica_identity WHERE table_name=? AND local_key=?"
+          )
+          .pluck()
+          .get(saved.table_name, saved.local_key)
+      ).toBe("80");
+      db.prepare("UPDATE replica_identity SET global_key=? WHERE table_name=? AND local_key=?").run(
+        saved.global_key,
+        saved.table_name,
+        saved.local_key
+      );
+      const damagedLocal = Buffer.concat([
+        Buffer.from('[{"kind":"text","value":"'),
+        Buffer.from([128]),
+        Buffer.from('"}]'),
+      ]);
+      db.prepare(
+        "UPDATE replica_identity SET local_key=? WHERE table_name=? AND global_key=? AND birth=?"
+      ).run(damagedLocal, saved.table_name, saved.global_key, saved.birth);
+      expect(() => db.transaction(() => upgradeReplicaReferenceStorage(db)).immediate()).toThrow(
+        /UTF|encoding|encoded data/i
+      );
+      expect(
+        db
+          .prepare(
+            "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
+          )
+          .pluck()
+          .get(saved.table_name, saved.global_key, saved.birth)
+      ).toEqual(damagedLocal);
+      db.prepare(
+        "UPDATE replica_identity SET local_key=? WHERE table_name=? AND global_key=? AND birth=?"
+      ).run(saved.local_key, saved.table_name, saved.global_key, saved.birth);
+      expect(() =>
+        db
+          .transaction(() => {
+            upgradeReplicaReferenceStorage(db);
+            throw new Error("migration-interrupted");
+          })
+          .immediate()
+      ).toThrow("migration-interrupted");
+      expect(durable()).toEqual(original);
+      expect(
+        db
+          .prepare(
+            "SELECT name,sql FROM sqlite_schema WHERE name IN('replica_rows','replica_identity')ORDER BY name"
+          )
+          .all()
+      ).toEqual(schema);
+      expect(() =>
+        db
+          .transaction(() => {
+            upgradeReplicaReferenceStorage(db);
+            db.prepare("INSERT INTO migration_gate VALUES(1,99)").run();
+          })
+          .immediate()
+      ).toThrow(/FOREIGN|constraint/i);
+      expect(durable()).toEqual(original);
+      expect(db.prepare("SELECT * FROM replica_reference_basis").all()).toEqual([]);
+      db.transaction(() => upgradeReplicaReferenceStorage(db)).immediate();
+      expect(durable()).toEqual(original);
+      store = await ReplicaStore.open(driver, config, declarations);
+      expect(store.logicalRows()).toEqual(logical);
+      expect(store.checkpoint()).toEqual(checkpoint);
+      expect([...new ReplicaRows(db, store.profile).baselinePages(2)]).toEqual(pages);
+      expect(
+        readBindings(db).sort((a, b) => referenceKey(a.ref).localeCompare(referenceKey(b.ref)))
+      ).toEqual(bindings.sort((a, b) => referenceKey(a.ref).localeCompare(referenceKey(b.ref))));
+      expect(store.frames()).toEqual(frames);
+      store.write(db => db.prepare("UPDATE notes SET title=? WHERE id=42").run("new input"));
+      target = await peer(checkpoint, ":memory:", "legacy-layout", { policies });
+      target.write(db => db.prepare("UPDATE notes SET body=?").run("other device"));
+      for (const frame of target.frames().reverse()) {
+        await store.receive(frame);
+        await store.receive(frame);
+      }
+      for (const frame of store.frames().reverse()) {
+        await target.receive(frame);
+        await target.receive(frame);
+      }
+      store.reconcile();
+      target.reconcile();
+      expect(store.logicalRows()).toEqual(target.logicalRows());
+      const after = store.logicalRows(),
+        afterFrames = store.frames();
+      store.close({ keepDatabase: true });
+      db.transaction(() => upgradeReplicaReferenceStorage(db)).immediate();
+      store = await ReplicaStore.open(driver, config, declarations);
+      expect(store.logicalRows()).toEqual(after);
+      expect(store.frames()).toEqual(afterFrames);
+      expect([...new ReplicaRows(db, store.profile).baselinePages(2)]).toEqual(pages);
+      expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+      db.prepare("UPDATE sqlite_sequence SET seq=? WHERE name='replica_rows'").run(
+        9223372036854775806n
+      );
+      store.write(db => db.prepare("INSERT INTO notes(title,body)VALUES('last','i64')").run());
+      expect(db.prepare("SELECT MAX(id)FROM replica_rows").safeIntegers().pluck().get()).toBe(
+        9223372036854775807n
+      );
+      const beforeFull = store.logicalRows(),
+        framesBeforeFull = store.frames();
+      expect(() =>
+        store.write(db =>
+          db.prepare("INSERT INTO notes(title,body)VALUES('overflow','rollback')").run()
+        )
+      ).toThrow(/full/i);
+      expect(store.logicalRows()).toEqual(beforeFull);
+      expect(store.frames()).toEqual(framesBeforeFull);
+    } finally {
+      target?.close();
+      store.close();
+      if (db.open) driver.close();
+    }
+  }
+);
+
+it.each(["Node", "WASM"] as const)(
+  "%s紧凑引用往返保留原文字、SQL键类型和生命期，未知字符串不被重解释",
+  async engine => {
+    const driver =
+      engine === "Node"
+        ? new ReplicaDriver({}, new Database(":memory:"))
+        : (await WasmReplicaRuntime.create()).open();
+    const basis = {
+      sharedBirth: "baseline",
+      tables: [
+        "facts",
+        ...Array.from({ length: 128 }, (_, index) => `table_${index}`),
+        "other_facts",
+      ],
+    };
+    const keys = [
+      "d55d8178-f37b-4461-a68a-a04662014db1",
+      "D55D8178-F37B-4461-A68A-A04662014DB1",
+      "0123456789abcdef".repeat(8),
+      canonicalJson([
+        { kind: "integer", value: "-9223372036854775808" },
+        { kind: "real", value: 1 },
+        { kind: "blob", value: "00ff" },
+        { kind: "text", value: "中文\u0000😀" },
+        { kind: "null" },
+      ]),
+      '[{"kind":"future","value":0}]',
+      ' [ {"kind":"integer", "value":"1"} ] ',
+      '\ufeff中文\u0000\n"\\😀',
+      "\ud800",
+      "\udfff",
+      canonicalJson([{ kind: "text", value: "\ud800" }]),
+    ];
+    try {
+      driver.db.exec("CREATE TABLE refs(encoded BLOB PRIMARY KEY,original TEXT NOT NULL)");
+      const insert = driver.db.prepare("INSERT INTO refs VALUES(?,?)");
+      for (const key of keys)
+        for (const birth of [basis.sharedBirth, "other", "7dc3f8ba-d55f-4822-93ab-68457634e3b1"])
+          for (const table of ["facts", "other_facts"]) {
+            const ref = { table, key, birth },
+              encoded = encodeStoredReference(ref, basis);
+            insert.run(encoded, JSON.stringify(ref));
+            expect(() =>
+              decodeStoredReference(encoded, { ...basis, sharedBirth: "wrong-context" })
+            ).toThrow();
+            expect(() => decodeStoredReference(encoded.subarray(0, -1), basis)).toThrow();
+            expect(() => decodeStoredReference(new Uint8Array([...encoded, 0]), basis)).toThrow();
+          }
+      const rows = driver.db.prepare("SELECT encoded,original FROM refs").all() as {
+        encoded: Uint8Array;
+        original: string;
+      }[];
+      for (const row of rows) {
+        expect(decodeStoredReference(row.encoded, basis)).toEqual(JSON.parse(row.original));
+        const damaged = new Uint8Array(row.encoded);
+        damaged[0]! ^= 128;
+        expect(() => decodeStoredReference(damaged, basis)).toThrow();
+      }
+      for (const key of keys) {
+        const values = driver.db
+          .prepare("SELECT original FROM refs WHERE encoded>=? AND encoded<?")
+          .pluck()
+          .all(...storedReferenceRange("facts", key, basis)) as string[];
+        expect(new Set(values.map(value => JSON.parse(value).birth))).toEqual(
+          new Set([basis.sharedBirth, "other", "7dc3f8ba-d55f-4822-93ab-68457634e3b1"])
+        );
+        for (const value of values)
+          expect(JSON.parse(value)).toMatchObject({ table: "facts", key });
+      }
+    } finally {
+      driver.close();
+    }
+  }
+);

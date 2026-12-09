@@ -1,3 +1,4 @@
+import { ReplicaIdentities } from "./reference-storage";
 import { Buffer } from "./bytes";
 import {
   canonicalJson,
@@ -21,7 +22,6 @@ import {
 } from "./physical";
 import { quoteIdentifier } from "./catalog";
 import type { ReplicaDriver, NativeScalar } from "./driver";
-import { storedKeyCandidates } from "./stored-values";
 import { retainedRowAddress } from "./retained-identity";
 
 export interface LocalAdoption {
@@ -99,16 +99,13 @@ export function findLocalAdoption(
       )
       .get(...binding.local.map(bindValue)) as Record<string, NativeScalar> | undefined;
   };
+  const identities = new ReplicaIdentities(source.db);
   const add = (binding: IdentityBinding) => {
     const key = referenceKey(binding.ref),
       address = localKey(binding.ref.table, binding.local),
       previous = addresses.get(address);
     if (previous && previous !== key) throw new Error("本机原行接管的身份见证不唯一，原材料保留");
-    const stored = source.db
-      .prepare(
-        "SELECT global_key,birth FROM replica_identity WHERE table_name=? AND local_key IN (?,?,?)"
-      )
-      .get(binding.ref.table, ...storedKeyCandidates(binding.local));
+    const stored = identities.binding(binding.ref.table, binding.local);
     if (stored) throw new Error("本机原行已有其他复制身份，原材料保留");
     addresses.set(address, key);
     adopted.set(key, binding);

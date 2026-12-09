@@ -1897,6 +1897,13 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `baseline`     | `BLOB`                      |
 | `materialized` | `BLOB`                      |
 
+### `replica_reference_basis`
+
+| 字段       | SQLite 定义                                  |
+| ---------- | -------------------------------------------- |
+| `id`       | `TEXT PRIMARY KEY NOT NULL CHECK(id='main')` |
+| `material` | `BLOB NOT NULL`                              |
+
 ### `replica_row_origins`
 
 | 字段           | SQLite 定义                                    |

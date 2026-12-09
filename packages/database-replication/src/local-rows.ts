@@ -23,7 +23,7 @@ import type { CapturedRow, NativeScalar } from "./driver";
 import { bindValue, localKey, PhysicalRows } from "./physical";
 import { ReplicaRows } from "./rows";
 import { RecoveryRowStore } from "./recovery-rows";
-import { storedKeyCandidates, decodeStoredKey } from "./stored-values";
+import { ReplicaRowRecords } from "./row-records";
 import type { ReplicaDriver } from "./driver";
 
 type SqlRow = Readonly<Record<string, NativeScalar>>;
@@ -49,14 +49,7 @@ export class LocalRows {
     string,
     Map<string, Map<string, { table: ReplicationTable; key: readonly NativeScalar[] }>>
   >();
-  readonly #adopted:
-    | {
-        readonly identity: Database.Statement;
-        readonly row: Database.Statement;
-        readonly address: Database.Statement;
-        readonly keys: Database.Statement;
-      }
-    | undefined;
+  readonly #adopted: ReplicaRowRecords | undefined;
   constructor(
     private readonly db: Database.Database,
     private readonly profile: ReplicationProfile,
@@ -69,22 +62,7 @@ export class LocalRows {
     this.#adopted = adopted
       .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_identity'")
       .get()
-      ? {
-          identity: adopted.prepare(
-            "SELECT global_key,birth FROM replica_identity WHERE table_name=? AND local_key=?"
-          ),
-          row: adopted.prepare("SELECT 1 FROM replica_rows WHERE row_key=?"),
-          address: adopted
-            .prepare(
-              "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
-            )
-            .pluck(),
-          keys: adopted
-            .prepare(
-              "SELECT i.local_key FROM replica_identity i JOIN replica_rows r ON r.row_key=json_array(i.table_name,i.global_key,i.birth) WHERE i.table_name=?"
-            )
-            .pluck(),
-        }
+      ? new ReplicaRowRecords(adopted)
       : undefined;
     this.#rows = this.#adopted ? new ReplicaRows(adopted, profile) : undefined;
     for (const table of profile.tables)
@@ -192,20 +170,9 @@ export class LocalRows {
     const key = table.primaryKey.map(column => row[column]!);
     if (this.options.global?.(table.name, key)) return true;
     const adopted = this.#adopted;
-    return Boolean(
-      adopted &&
-      storedKeyCandidates(key.map(sqlValue)).some(value => {
-        const identity = adopted.identity.get(table.name, value) as
-          | { global_key: string; birth: string }
-          | undefined;
-        return (
-          identity &&
-          adopted.row.get(
-            referenceKey({ table: table.name, key: identity.global_key, birth: identity.birth })
-          )
-        );
-      })
-    );
+    if (!adopted) return false;
+    const identity = adopted.identities.binding(table.name, key.map(sqlValue));
+    return Boolean(identity && adopted.exists(identity.ref));
   }
   private aliasHolds(name: string, target?: string): boolean {
     const table = this.profile.tables.find(table => table.name === name);
@@ -327,8 +294,7 @@ export class LocalRows {
           existingOnly: true,
           row: () => undefined,
           binding: ref => {
-            const raw = this.#adopted?.address.get(ref.table, ref.key, ref.birth);
-            return raw === undefined ? undefined : { ref, local: decodeStoredKey(raw) };
+            return this.#adopted?.identities.byReference(ref);
           },
         });
         address = {
@@ -386,9 +352,7 @@ export class LocalRows {
       const fields = table.fields.filter(field => this.hasHoldingField(field, target));
       if (!fields.length) continue;
       const adopted = new Set(
-        (this.#adopted?.keys.all(table.name) ?? []).map(key =>
-          localKey(table.name, decodeStoredKey(key))
-        )
+        (this.#adopted?.localKeys(table.name) ?? []).map(key => localKey(table.name, key))
       );
       const seen = new Set<string>();
       const retain = (key: readonly NativeScalar[], references: readonly ScopeReference[]) => {

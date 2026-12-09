@@ -2115,6 +2115,10 @@ CREATE TABLE IF NOT EXISTS replica_rows (
   materialized BLOB,
   CHECK(baseline IS NOT NULL OR materialized IS NOT NULL)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS replica_reference_basis (
+  id TEXT PRIMARY KEY NOT NULL CHECK(id='main'),
+  material BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS replica_row_origins (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   profile_hash TEXT NOT NULL CHECK(length(profile_hash)=64),

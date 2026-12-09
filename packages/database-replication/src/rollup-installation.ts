@@ -139,7 +139,7 @@ export function assertReplicaRollupInstallation(
     state.lamport.toString() !== manifest.clock
   )
     invalid();
-  const count = (condition = "") =>
+  const count = (condition = "WHERE COALESCE(materialized,baseline) IS NOT NULL") =>
     Number(db.prepare(`SELECT count(*) FROM replica_rows ${condition}`).pluck().get());
   if (
     count() !== manifest.currentRowCount ||

@@ -39,6 +39,7 @@
     "./registration": "./src/registration.ts",
     "./actor-replacement": "./src/actor-replacement.ts",
     "./rows": "./src/rows.ts",
+    "./reference-storage": "./src/reference-storage.ts",
     "./row-encoding": "./src/row-encoding.ts",
     "./row-witness": "./src/row-witness.ts",
     "./metadata-maintenance": "./src/metadata-maintenance.ts",

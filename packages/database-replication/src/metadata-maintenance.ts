@@ -2,13 +2,8 @@ import type Database from "better-sqlite3";
 import { canonicalJson, type LogicalRow } from "@tau/db-schema/replication";
 import { decodeUtf8, encodeUtf8, Buffer } from "./bytes";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
-import { decodeStoredKey, encodeStoredKey } from "./stored-values";
-import {
-  LEGACY_ROW_STORAGE_FORMAT,
-  PACKED_ROW_STORAGE_FORMAT,
-  ROW_STORAGE_FORMAT,
-  replicaRowsRange,
-} from "./rows";
+import { ReplicaRowRecords } from "./row-records";
+import { LEGACY_ROW_STORAGE_FORMAT, PACKED_ROW_STORAGE_FORMAT, ROW_STORAGE_FORMAT } from "./rows";
 import { readReplicaRowWitness, replicaRowWitnesses } from "./row-witness";
 
 /** 旧私有表示原位升级；事件、检查点和未确认队列均不改写。 */
@@ -44,63 +39,42 @@ export function compactReplicaMetadataPayloads(db: Database.Database): void {
     if (typeof id !== "string" || !id) throw new Error("复制检查点身份缺失");
     return (shared = encodeUtf8(id));
   };
-  const updateRow = db.prepare("UPDATE replica_rows SET baseline=?,materialized=? WHERE row_key=?");
-  type Record = Omit<StoredReplicaRow, "payload"> & {
-    baseline: Uint8Array | null;
-    materialized: Uint8Array | null;
-  };
-  const select =
-    "SELECT row_key,table_name,global_key,birth,baseline,materialized FROM replica_rows";
-  const nextRow = db.prepare(`${select} WHERE row_key>? ORDER BY row_key LIMIT 1`);
-  let record = db.prepare(`${select} ORDER BY row_key LIMIT 1`).get() as Record | undefined;
-  while (record) {
-    const selected = record;
-    const convert = (payload: Uint8Array | null) => {
-      if (
-        payload === null ||
-        readReplicaRowWitness(payload) ||
-        (payload[0] === 0x54 && payload[1] === 0x52)
-      )
-        return payload;
-      const original = decodeStoredRow({ ...selected, payload }, dictionary);
-      const bytes = encodeStoredRow(original as LogicalRow, dictionary());
-      if (
-        canonicalJson(decodeStoredRow({ ...selected, payload: bytes }, dictionary)) !==
-        canonicalJson(original)
-      )
-        throw new Error("复制元数据不能无损转换，原材料保留");
-      return bytes;
-    };
-    const baseline = convert(record.baseline),
-      materialized = convert(record.materialized);
-    if (baseline !== record.baseline || materialized !== record.materialized)
-      updateRow.run(baseline, materialized, record.row_key);
-    record = nextRow.get(record.row_key) as Record | undefined;
-  }
-  const updateKey = db.prepare(
-    "UPDATE replica_identity SET local_key=? WHERE table_name=? AND global_key=? AND birth=?"
-  );
-  type Identity = {
-    table_name: string;
-    global_key: string;
-    birth: string;
-    local_key: string | Uint8Array;
-  };
-  const keys = "SELECT table_name,global_key,birth,local_key FROM replica_identity";
-  const nextKey = db.prepare(
-    `${keys} WHERE (table_name,global_key,birth)>(?,?,?) ORDER BY table_name,global_key,birth LIMIT 1`
-  );
-  let identity = db.prepare(`${keys} ORDER BY table_name,global_key,birth LIMIT 1`).get() as
-    | Identity
-    | undefined;
-  while (identity) {
-    const compact = encodeStoredKey(decodeStoredKey(identity.local_key));
-    if (typeof identity.local_key === "string" || !Buffer.from(identity.local_key).equals(compact))
-      updateKey.run(compact, identity.table_name, identity.global_key, identity.birth);
-    identity = nextKey.get(identity.table_name, identity.global_key, identity.birth) as
-      | Identity
-      | undefined;
-  }
+  const records = new ReplicaRowRecords(db);
+  type Record = StoredReplicaRow & { baseline: Uint8Array | null; materialized: Uint8Array | null };
+  for (const page of records.pages(
+    "COALESCE(materialized,baseline)",
+    64,
+    undefined,
+    undefined,
+    true
+  ))
+    for (const selected of page as Record[]) {
+      const convert = (payload: Uint8Array | null) => {
+        if (
+          payload === null ||
+          readReplicaRowWitness(payload) ||
+          (payload[0] === 0x54 && payload[1] === 0x52)
+        )
+          return payload;
+        const original = decodeStoredRow({ ...selected, payload }, dictionary);
+        const bytes = encodeStoredRow(original as LogicalRow, dictionary());
+        if (
+          canonicalJson(decodeStoredRow({ ...selected, payload: bytes }, dictionary)) !==
+          canonicalJson(original)
+        )
+          throw new Error("复制元数据不能无损转换，原材料保留");
+        return bytes;
+      };
+      const baseline = convert(selected.baseline),
+        materialized = convert(selected.materialized);
+      if (baseline !== selected.baseline || materialized !== selected.materialized)
+        records.update(
+          { table: selected.table_name, key: selected.global_key, birth: selected.birth },
+          baseline as Buffer | null,
+          materialized as Buffer | null
+        );
+    }
+  records.identities.compactKeys();
   if (witnesses) compactReplicaImmutableRows(db);
   db.prepare("UPDATE replica_state SET materialized=? WHERE id='main'").run(
     witnesses ? ROW_STORAGE_FORMAT : PACKED_ROW_STORAGE_FORMAT
@@ -131,24 +105,16 @@ export function compactReplicaImmutableRows(db: Database.Database): {
   const id = value && typeof value === "object" && Reflect.get(value, "id");
   if (typeof id !== "string") throw new Error("复制检查点身份缺失");
   const dictionary = encodeUtf8(id);
-  type Record = Omit<StoredReplicaRow, "payload"> & {
+  type Record = StoredReplicaRow & {
     baseline: Uint8Array | null;
     materialized: Uint8Array | null;
   };
-  const first = db.prepare(
-    "SELECT * FROM replica_rows WHERE row_key>=? AND row_key<? ORDER BY row_key LIMIT 64"
-  );
-  const next = db.prepare(
-    "SELECT * FROM replica_rows WHERE row_key>=? AND row_key<? AND row_key>? ORDER BY row_key LIMIT 64"
-  );
-  const update = db.prepare("UPDATE replica_rows SET baseline=?,materialized=? WHERE row_key=?");
+  const records = new ReplicaRowRecords(db);
   let rows = 0,
     payloads = 0;
-  for (const table of witnesses.tables) {
-    const range = replicaRowsRange(table);
-    let page = first.all(...range) as Record[];
-    while (page.length) {
-      for (const record of page) {
+  for (const table of witnesses.tables)
+    for (const page of records.pages("COALESCE(materialized,baseline)", 64, table, undefined, true))
+      for (const record of page as Record[]) {
         let changed = false;
         const convert = (payload: Uint8Array | null, kind: "baseline" | "current") => {
           if (payload === null || readReplicaRowWitness(payload)) return payload;
@@ -178,13 +144,14 @@ export function compactReplicaImmutableRows(db: Database.Database): {
         const baseline = convert(record.baseline, "baseline"),
           materialized = convert(record.materialized, "current");
         if (changed) {
-          update.run(baseline, materialized, record.row_key);
+          records.update(
+            { table: record.table_name, key: record.global_key, birth: record.birth },
+            baseline as Buffer | null,
+            materialized as Buffer | null
+          );
           rows++;
         }
       }
-      page = next.all(...range, page.at(-1)!.row_key) as Record[];
-    }
-  }
   return { rows, payloads };
 }
 
@@ -290,3 +257,5 @@ export function packReplicaMetadata(db: Database.Database, start = false): boole
   });
   return true;
 }
+
+export { upgradeReplicaReferenceStorage } from "./reference-migration";
