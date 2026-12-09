@@ -37,7 +37,10 @@ import { replicaDatabasePhysicalConnection, prepareReplicaDatabaseConnection } f
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { packReplicaMetadata } from "@tau/database-replication/metadata-maintenance";
+import {
+  packReplicaMetadata,
+  replicaRowStorageReady,
+} from "@tau/database-replication/metadata-maintenance";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -401,7 +404,12 @@ async function upgradeDesktopReplicaRegistration(
     )
       throw error;
   }
-  if (currentSchema && state.profileHash === path.steps.at(-1)?.profile) return;
+  if (
+    currentSchema &&
+    state.profileHash === path.steps.at(-1)?.profile &&
+    replicaRowStorageReady(database)
+  )
+    return;
   if (
     database.prepare("SELECT 1 FROM replica_capture_batches LIMIT 1").get() ||
     database.prepare("SELECT 1 FROM replica_capture_parts LIMIT 1").get()

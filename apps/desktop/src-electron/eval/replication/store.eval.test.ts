@@ -1,10 +1,10 @@
 // @vitest-environment node
 import { afterEach, expect, it } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { exchange, peer, visible, binding, policies, namespace, schema } from "./fixture";
@@ -99,6 +99,37 @@ it.each(["Node", "WASM"] as const)(
       expect(physical.reconstruct(row.ref, row.lifecycle, row.lifecycleEvent)).toEqual(row);
       expect(physical.proves(row)).toBe(true);
     }
+    if (process.env.TAU_ROW_WITNESS_CORPUS === "1") {
+      const directory = resolve("../../output/replica-business/stage6/native-row-corpus");
+      mkdirSync(directory, { recursive: true });
+      for (const [index, row] of rows.entries()) {
+        const key = JSON.stringify([row.ref.table, row.ref.key, row.ref.birth]);
+        const stored = db
+          .prepare("SELECT baseline FROM replica_rows WHERE row_key=?")
+          .pluck()
+          .get(key) as Buffer;
+        const witness = readReplicaRowWitness(stored);
+        if (!witness) throw new Error("native corpus requires an actual row witness");
+        const origin = db
+          .prepare("SELECT * FROM replica_row_origins WHERE id=?")
+          .get(witness.origin);
+        writeFileSync(
+          join(directory, `${engine}-${index}.json`),
+          JSON.stringify(
+            {
+              ref: row.ref,
+              dictionary: store.checkpoint().id,
+              profile: store.profile.hash,
+              json: Buffer.from(canonicalJson(row)).toString("hex"),
+              binary: encodeStoredRow(row, Buffer.from(store.checkpoint().id)).toString("hex"),
+              witness: Buffer.from(stored).toString("hex"),
+              origin,
+            },
+            (_key, value) => (typeof value === "bigint" ? String(value) : value)
+          )
+        );
+      }
+    }
     const field = Object.keys(fact.fields)[0]!;
     expect(physical.proves({ ...fact, deleted: true })).toBe(false);
     expect(
@@ -136,6 +167,8 @@ it.each(["Node", "WASM"] as const)(
     ).toBe(false);
     // 已删除弱引用的原身份仍可重建，不依赖当前目标业务行。
     store.write(db => db.exec("DELETE FROM notes WHERE id=1"));
+    expect(physical.reconstruct(fact.ref, fact.lifecycle, fact.lifecycleEvent)).toEqual(fact);
+    store.write(db => db.exec("INSERT INTO notes(title,body)VALUES('new-target','new')"));
     expect(physical.reconstruct(fact.ref, fact.lifecycle, fact.lifecycleEvent)).toEqual(fact);
     const event = db.prepare("SELECT id FROM replica_events LIMIT 1").pluck().get();
     db.prepare("INSERT INTO replica_schema_versions VALUES(?,1,1,?)").run(
@@ -197,7 +230,30 @@ it.each(["Node", "WASM"] as const)(
         );
       }
       db.exec("DELETE FROM replica_row_origins");
+      db.prepare("UPDATE replica_state SET materialized=? WHERE id='main'").run(
+        Buffer.from("replica-rows-v2")
+      );
     })();
+    const oldImage = standaloneImage(db.serialize());
+    const automatic = await peer(undefined, ":memory:", "witness-upgrade", {
+      driver: runtime
+        ? runtime.open(oldImage)
+        : new ReplicaDriver({ nativeBinding: binding }, oldImage),
+      policies: rules,
+      storeOptions: { initialization: "resume" },
+    });
+    owned.push(automatic);
+    expect(automatic.checkpoint()).toEqual(checkpoint);
+    expect(automatic.logicalRows()).toEqual(current);
+    expect(automatic.frames()).toEqual(frames);
+    expect(
+      automatic.driver.db.prepare("SELECT materialized FROM replica_state").pluck().get()
+    ).toEqual(Buffer.from("replica-rows-v3"));
+    const autoRow = automatic.driver.db
+      .prepare("SELECT baseline FROM replica_rows WHERE baseline IS NOT NULL")
+      .pluck()
+      .get() as Buffer;
+    expect(readReplicaRowWitness(autoRow)?.bytes).toBeGreaterThan(0);
     const original = () => ({
       rows: db.prepare("SELECT * FROM replica_rows ORDER BY row_key").all(),
       origins: db.prepare("SELECT * FROM replica_row_origins ORDER BY id").all(),

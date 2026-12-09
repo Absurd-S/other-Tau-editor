@@ -13,9 +13,7 @@ const MAX_IMAGE: i64 = 256 * 1024 * 1024;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) fn required(db: &Connection) -> Result<bool, String> {
-    if !migrator::needs_main_initialization(db)? {
-        return Ok(false);
-    }
+    let needs_schema = migrator::needs_main_initialization(db)?;
     // 基线前的登记与孤立收件不改变普通迁移；已安装状态和捕获配置须按原布局接续。
     for table in ["replica_state", "replica_capture_state"] {
         let exists: bool = db
@@ -34,7 +32,15 @@ pub(crate) fn required(db: &Connection) -> Result<bool, String> {
                 )
                 .map_err(|e| e.to_string())?
         {
-            return Ok(true);
+            if needs_schema {
+                return Ok(true);
+            }
+            if table == "replica_state" {
+                let ready:bool = db.query_row("SELECT materialized=CAST('replica-rows-v3' AS BLOB) FROM replica_state WHERE id='main'",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+                if !ready {
+                    return Ok(true);
+                }
+            }
         }
     }
     Ok(false)
@@ -217,6 +223,28 @@ pub(crate) fn commit_stream(
     }
 }
 
+fn row_basis(db: &Connection) -> Result<(Vec<u8>, String), String> {
+    let checkpoint: Vec<u8> = db
+        .query_row(
+            "SELECT checkpoint FROM replica_state WHERE id='main'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let checkpoint: Value =
+        serde_json::from_slice(&checkpoint).map_err(|_| "REPLICA_STORAGE_DAMAGED: 原检查点损坏")?;
+    let dictionary = checkpoint["id"]
+        .as_str()
+        .ok_or("REPLICA_STORAGE_DAMAGED: 原检查点身份缺失")?
+        .as_bytes()
+        .to_vec();
+    let profile = checkpoint["profile"]
+        .as_str()
+        .ok_or("REPLICA_STORAGE_DAMAGED: 原检查点规则缺失")?
+        .to_owned();
+    Ok((dictionary, profile))
+}
+
 enum UpgradeChanges<'a, 'b> {
     Flat(&'a [u8]),
     Stream(&'a mut replica_native::ChangesetSource<'b>),
@@ -288,24 +316,8 @@ fn commit_changes(
         && db.query_row("SELECT EXISTS(SELECT 1 FROM replica_unknown_state) AND NOT EXISTS(SELECT 1 FROM replica_schema_versions WHERE protocol_epoch NOT IN(SELECT value FROM json_each(?1)))", [readable_epochs], |row| row.get::<_, bool>(0))
             .map_err(|e| e.to_string())?;
     let legacy:bool=db.query_row("SELECT materialized=CAST('replica-rows-v1' AS BLOB) FROM replica_state WHERE id='main'",[],|row|row.get(0)).map_err(|e|e.to_string())?;
-    let dictionary = if legacy {
-        let checkpoint: Vec<u8> = db
-            .query_row(
-                "SELECT checkpoint FROM replica_state WHERE id='main'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        let checkpoint: Value = serde_json::from_slice(&checkpoint)
-            .map_err(|_| "REPLICA_STORAGE_DAMAGED: 原检查点损坏")?;
-        checkpoint["id"]
-            .as_str()
-            .ok_or("REPLICA_STORAGE_DAMAGED: 原检查点身份缺失")?
-            .as_bytes()
-            .to_vec()
-    } else {
-        Vec::new()
-    };
+    let mut original_basis: Option<(Vec<u8>, String)> = None;
+    let origins = super::replica_row_reencoding::RowOriginProofs::new()?;
     let mut validate = |row: replica_native::RowChange| {
         let table = row.table();
         // 未知输入已由旧端按同代次核验；完整重放可按新表约束重新裁决旧操作。
@@ -315,6 +327,7 @@ fn commit_changes(
         if ![
             "replica_state",
             "replica_rows",
+            "replica_row_origins",
             "replica_inbox",
             "replica_identity",
             "replica_applications",
@@ -357,7 +370,7 @@ fn commit_changes(
                         .is_some_and(|index| row.new_is_null(index))
                 } else if updates_only(&["materialized"]) {
                     true
-                } else if legacy && updates_only(&["baseline", "materialized"]) {
+                } else if updates_only(&["baseline", "materialized"]) {
                     let baseline = columns
                         .iter()
                         .position(|name| name == "baseline")
@@ -372,12 +385,39 @@ fn commit_changes(
                     let (old, new) = row
                         .reencoded_bytes(baseline)
                         .ok_or("REPLICA_UPGRADE_INVALID: 基线转换缺少前后原值")?;
-                    super::replica_row_reencoding::preserves_row(
+                    let new_witness = new.starts_with(&[0x54, 0x57]);
+                    if !legacy && !new_witness && !old.starts_with(&[0x54, 0x57]) {
+                        return Err(
+                            "REPLICA_UPGRADE_INVALID: 原基线只能无损转换为已声明见证".into()
+                        );
+                    }
+                    if original_basis.is_none() {
+                        original_basis = Some(row_basis(db)?);
+                    }
+                    let (dictionary, _) =
+                        original_basis.as_ref().ok_or("REPLICA_STORAGE_DAMAGED")?;
+                    if let Some(proof) = super::replica_row_reencoding::preserves_row(
                         old,
                         new,
                         [&reference[0], &reference[1], &reference[2]],
-                        &dictionary,
-                    )?;
+                        dictionary,
+                    )? {
+                        if new_witness
+                            && (request.profile["definition"]["policies"][&reference[0]]
+                                ["rowSnapshot"]
+                                .as_str()
+                                != Some("immutable-physical@1")
+                                || !request.profile["tables"].as_array().is_some_and(|tables| {
+                                    tables.iter().any(|table| {
+                                        table["name"].as_str() == Some(reference[0].as_str())
+                                            && table["appendOnly"] == true
+                                    })
+                                }))
+                        {
+                            return Err("REPLICA_UPGRADE_INVALID: 不可变行见证缺少显式声明".into());
+                        }
+                        origins.remember(proof)?;
+                    }
                     true
                 } else {
                     false
@@ -385,6 +425,7 @@ fn commit_changes(
             }
             "replica_inbox" => updates_only(&["event_id", "status", "detail"]),
             "replica_identity" | "replica_applications" => true,
+            "replica_row_origins" => row.operation() == "insert",
             "replica_unknown_state" => materializing_unknown && row.operation() == "delete",
             "replica_reference_index" | "replica_reference_index_state" => true,
             "schema_meta" => {
@@ -431,6 +472,9 @@ fn commit_changes(
                     &next.tables,
                 )?,
             }
+            if let Some((_, profile)) = &original_basis {
+                origins.verify(tx, profile)?;
+            }
             let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM replica_state WHERE id='main' AND source_id=?1 AND epoch=?2 AND actor_id=?3 AND profile_hash=?4)", params![next.source_id,next.epoch,next.actor,next.profile_hash], |row|row.get(0)).map_err(|e|e.to_string())?;
             if !valid {
                 return Err("REPLICA_UPGRADE_INVALID: 升级后的复制身份不符".into());
@@ -442,7 +486,7 @@ fn commit_changes(
             tx.execute("UPDATE replica_capture_state SET configuration=?1,schema_cookie=?2 WHERE id='main'", params![serde_json::to_string(next).map_err(|e|e.to_string())?,cookie]).map_err(|e|e.to_string())?;
             capture_registration::remember_profile(tx, next, &request.profile)?;
             if legacy {
-                let ready:bool=tx.query_row("SELECT materialized=CAST('replica-rows-v2' AS BLOB) FROM replica_state WHERE id='main'",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+                let ready:bool=tx.query_row("SELECT materialized IN(CAST('replica-rows-v2' AS BLOB),CAST('replica-rows-v3' AS BLOB)) FROM replica_state WHERE id='main'",[],|row|row.get(0)).map_err(|e|e.to_string())?;
                 if !ready {
                     return Err("REPLICA_UPGRADE_INVALID: 旧行转换尚未完整提交".into());
                 }
@@ -658,7 +702,7 @@ mod tests {
         session.attach(Some("replica_state")).unwrap();
         session.attach(Some("replica_rows")).unwrap();
         plan.execute(
-            "UPDATE replica_state SET profile_hash=?1,revision=revision+1",
+            "UPDATE replica_state SET profile_hash=?1,revision=revision+1,materialized=CAST('replica-rows-v3' AS BLOB)",
             [&hash],
         )
         .unwrap();
@@ -837,6 +881,144 @@ mod tests {
         } else {
             ffi::SQLITE_OK
         }
+    }
+    #[test]
+    #[ignore = "requires the synthetic Node/WASM immutable witness corpus"]
+    fn immutable_row_conversion_checks_shared_origins_and_retries_failed_native_commit() {
+        fn bytes(value: &Value) -> Vec<u8> {
+            value
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect()
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .unwrap()
+            .join("output/replica-business");
+        let directory =
+            std::path::PathBuf::from(std::env::var("TAU_ROW_WITNESS_CORPUS_DIRECTORY").unwrap())
+                .canonicalize()
+                .unwrap();
+        assert!(directory.starts_with(root));
+        let case: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("Node-0.json")).unwrap()).unwrap();
+        let table = case["ref"]["table"].as_str().unwrap();
+        let key = serde_json::to_string(&[
+            table,
+            case["ref"]["key"].as_str().unwrap(),
+            case["ref"]["birth"].as_str().unwrap(),
+        ])
+        .unwrap();
+        let (mut db, scope) = fixture(false);
+        let (mut plan, _) = fixture(false);
+        for connection in [&mut db, &mut plan] {
+            connection
+                .execute_batch(&format!("CREATE TABLE \"{table}\"(id INTEGER PRIMARY KEY)"))
+                .unwrap();
+            connection.execute_batch("UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)").unwrap();
+            connection.execute("UPDATE replica_state SET checkpoint=?1,materialized=CAST('replica-rows-v2' AS BLOB)",[serde_json::to_vec(&json!({"id":case["dictionary"],"profile":case["profile"]})).unwrap()]).unwrap();
+            connection.execute("UPDATE replica_rows SET row_key=?1,table_name=?2,global_key=?3,birth=?4,baseline=?5,materialized=NULL",params![key,table,case["ref"]["key"].as_str().unwrap(),case["ref"]["birth"].as_str().unwrap(),bytes(&case["binary"])]).unwrap();
+        }
+        let original = material(&db);
+        let mut input = request(&db, scope);
+        input.witness = json!({"version":1,"tables":[{"name":"home_panel_layout"},{"name":table,"appendOnly":true}]}).to_string();
+        input.next.profile_hash = format!("{:x}", Sha256::digest(input.witness.as_bytes()));
+        input.next.tables.push(table.to_owned());
+        input.next.tables.sort();
+        input.profile = json!({"version":1,"hash":input.next.profile_hash,"tables":[{"name":"home_panel_layout"},{"name":table,"appendOnly":true}],"definition":{"version":1,"catalog":[],"policies":{table:{"rowSnapshot":"immutable-physical@1"}}}});
+        let mut session = Session::new(&plan).unwrap();
+        for name in ["replica_rows", "replica_row_origins", "replica_state"] {
+            session.attach(Some(name)).unwrap();
+        }
+        plan.execute("UPDATE replica_state SET profile_hash=?1,revision=revision+1,materialized=CAST('replica-rows-v3' AS BLOB)",[&input.next.profile_hash]).unwrap();
+        plan.execute(
+            "UPDATE replica_rows SET baseline=?1",
+            [bytes(&case["witness"])],
+        )
+        .unwrap();
+        let origin = &case["origin"];
+        plan.execute(
+            "INSERT INTO replica_row_origins VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                origin["id"].as_str().unwrap().parse::<i64>().unwrap(),
+                origin["profile_hash"].as_str().unwrap(),
+                origin["event_id"].as_str().unwrap(),
+                "incorrect",
+                origin["clock"].as_str().unwrap(),
+                origin["sequence"].as_str().unwrap()
+            ],
+        )
+        .unwrap();
+        let encoded = |session: &mut Session<'_>| {
+            let mut bytes = Vec::new();
+            session.changeset_strm(&mut bytes).unwrap();
+            STANDARD.encode(bytes)
+        };
+        input.bytes = encoded(&mut session);
+        assert!(commit(&db, &input)
+            .unwrap_err()
+            .contains("REPLICA_STORAGE_DAMAGED"));
+        assert_eq!(material(&db), original);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM replica_row_origins", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        plan.execute(
+            "UPDATE replica_row_origins SET actor=?1",
+            [origin["actor"].as_str().unwrap()],
+        )
+        .unwrap();
+        input.bytes = encoded(&mut session);
+        input.expected = replica_commit::token(&db).unwrap();
+        unsafe {
+            ffi::sqlite3_set_authorizer(db.handle(), Some(deny_commit), std::ptr::null_mut());
+        }
+        let error = commit(&db, &input).unwrap_err();
+        assert!(error.contains("not authorized"), "{error}");
+        unsafe {
+            ffi::sqlite3_set_authorizer(db.handle(), None, std::ptr::null_mut());
+        }
+        assert_eq!(material(&db), original);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM replica_row_origins", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        input.expected = replica_commit::token(&db).unwrap();
+        commit(&db, &input).unwrap();
+        assert_eq!(
+            db.query_row("SELECT baseline FROM replica_rows", [], |row| row
+                .get::<_, Vec<u8>>(0))
+                .unwrap(),
+            bytes(&case["witness"])
+        );
+        assert!(!required(&db).unwrap());
+        assert_eq!(
+            db.query_row(
+                "SELECT hex(payload)||':'||event_id FROM replica_events CROSS JOIN replica_outbox",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "00FFCAFEBABE:unconfirmed"
+        );
+        assert_eq!(
+            db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert!(!db
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap());
     }
     #[test]
     fn schema_metadata_and_capture_switch_commit_together_and_retry_after_real_commit_failure() {

@@ -17,6 +17,7 @@ import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import replicaSql from "@tau/db-schema/schema/main-replica.sql?raw";
 import mainSql from "@tau/db-schema/schema/main.sql?raw";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { mainReplicaProtocolOptions } from "@tau/database-replication/main/storage";
 import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
 import { rememberMainReplicaProfile } from "@tau/database-replication/main/profile-material";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
@@ -552,7 +553,11 @@ it.runIf(process.env.TAU_WASM_BROWSER === "1")(
       const oldStore = await ReplicaStore.open(
         new ReplicaDriver({}, upgradeDb),
         { source: "library", epoch: "browser-upgrade", actor: "upgrade-native" },
-        upgradePolicies
+        upgradePolicies,
+        undefined,
+        undefined,
+        undefined,
+        mainReplicaProtocolOptions()
       );
       rememberMainReplicaProfile(upgradeDb, oldStore.profile);
       const registered: ReplicaRegistration = {

@@ -4672,3 +4672,13 @@ Node／WASM的既有v2完整载荷显式转换、转换中失败、真实延迟�
 独立Python仅只读SQL／原字节核验7个数据库，每库1025条原基线，7条见证按原profile和实际SQLite类型独立构造完整逻辑行并核对SHA-256；全部其他原基线BLOB及检查点头逐字节相等。完整性／外键通过、outbox为空、全过程0 PUT，核验前后源／候选文件摘要不变，负控改变原逻辑字节不能通过摘要。证据为output/replica-business/stage6/witness-independent.json；此结果仅覆盖该夹具，真实全库full-receiver-audit仍待最终专项。
 
 引擎／双端TypeScript、双端Vite生产构建、schema build／check／prepare、AI schema四项对账、Rust格式及数据库边界／文档检查通过。既有原生库受权自动转换、未确认队列与v2未知状态／GC根的实际升级、身份索引瘦身、最终真实93MB／630MB和iPhone／未测平台终验仍未完成；下一块先接既有原生库事务升级，再推进紧凑身份布局。mainReplicationReleaseReady保持false。
+
+## 阶段6既有行见证的宿主升级与未知状态保全
+
+旧JSON／v2完整二进制行现沿两端原有受权升级流程进入本机v3表示；即使SQL结构与网络profile相同，格式未完成也不会跳过升级。共享引擎仍在外层事务中逐行证明可还原性，转换、完成标记及共享来源共同提交；来源捕获在升级前按原格式接续，不提前写完成标记。网络profile、原检查点、原事件和未确认队列不改写。正式主库业务声明仍未选择轻量表示，真实用户库瘦身尚未完成。
+
+未知字段／表到达已有见证时，在同一接收事务先展开原完整载荷，再保存未知材料；实际COMMIT失败、回滚重试、冷重开和新版解包均通过。已有旧见证与未知索引并存时，转换先按64行有界页修复为完整载荷，不使用活动迭代器边读边写，也不把这些行重新压为见证。Node／WASM存储、未知状态与规划续接65项契约通过；桌面普通登记升级、原离线队列及冷重开零重传在额外定向11项中通过。证据为stage6-storage-v3-contracts.log及stage6-storage-v3-owned.log。
+
+移动原生提交独立读取旧JSON／TR二进制的完整类型、版本与引用，核对规范逻辑长度／SHA-256，并在应用事务内核对共享来源的原profile及版本。泛型规范JSON摘要复用既有滚动材料实现，没有按表／插件特判。合成Node／WASM材料的JSON→见证、TR→见证及见证→TR共18种组合通过，损坏摘要／截断／身份错配／来源变化被拒绝，证据为stage6-native-witness-corpus.log。原生既有6项升级契约通过；新增真实SQLite变更集用例证明错误共享来源拒绝、实际COMMIT失败完全回滚及安全重试，独立SQL核对原事件／outbox、完整性和外键，证据为stage6-native-witness-upgrade.log及stage6-native-witness-transaction.log。此为小型材料，不计真实630MB或真机迁移通过。
+
+引擎与双端TypeScript、双端Vite生产构建、数据库边界通过。实际浏览器整链在旧夹具混用未标记轨道与正式代次2时拒绝schema描述；夹具改为复用正式mainReplicaProtocolOptions，原故障／重开断言不改，实际Chrome生产构建整链重跑通过，耗时129.327秒；覆盖Worker／WASM／Rust捕获、原生CAS竞争、三端HTTP并发与完整重放、分页文件及流式取消／丢确认／崩溃清理，以及后继普通旧库升级、离线队列和冷重开原事实不重传。证据为stage6-storage-v3-worker.log及wasm-browser/3353fad5-5621-417d-8c2a-d64d98730e8a。当前不开放mainReplicationReleaseReady，不重跑阶段3长测；下一块为紧凑身份／索引布局，随后统一真实规模与iPhone终验。

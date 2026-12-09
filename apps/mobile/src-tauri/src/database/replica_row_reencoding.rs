@@ -1,7 +1,11 @@
 use flate2::{Decompress, FlushDecompress, Status};
+use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+
+#[path = "replica_stored_row.rs"]
+mod stored;
 
 const DAMAGED: &str = "REPLICA_STORAGE_DAMAGED: 旧行不能证明无损转换，原材料保留";
 
@@ -225,8 +229,15 @@ pub(crate) fn preserves_row(
     new: &[u8],
     reference: [&str; 3],
     dictionary: &[u8],
-) -> Result<(), String> {
-    let row: Value = serde_json::from_slice(old).map_err(|_| DAMAGED)?;
+) -> Result<Option<RowOriginProof>, String> {
+    let old_witness = stored::witness(old)?;
+    let row: Value = if old_witness.is_some() {
+        stored::decode(new, reference, dictionary)?
+    } else if old.starts_with(&[0x54, 0x52]) {
+        stored::decode(old, reference, dictionary)?
+    } else {
+        serde_json::from_slice(old).map_err(|_| DAMAGED)?
+    };
     object(
         &row,
         &["ref", "deleted", "lifecycle", "lifecycleEvent", "fields"],
@@ -261,6 +272,12 @@ pub(crate) fn preserves_row(
         object(field, &["stamp", "event", "value", "sources"])?;
         indices.push(index(&field["stamp"], &field["event"])?);
     }
+    let immutable = (versions.len() == 1
+        && !flag(&row["deleted"])?
+        && fields
+            .iter()
+            .all(|(_, field)| field.get("sources").is_none()))
+    .then(|| versions[0].clone());
     let mut encoded = Encoded::default();
     encoded.byte(u8::from(flag(&row["deleted"])?));
     encoded.uint(versions.len() as u64);
@@ -284,13 +301,105 @@ pub(crate) fn preserves_row(
             }
         }
     }
+    if let Some(witness) = stored::witness(new)? {
+        let version = immutable.ok_or(DAMAGED)?;
+        if witness.bytes != json_bytes(&row)?
+            || witness.sha != super::replica_json::canonical_hash(&row).map_err(|_| DAMAGED)?
+        {
+            return Err(DAMAGED.into());
+        }
+        return Ok(Some(RowOriginProof {
+            id: witness.origin,
+            version,
+        }));
+    }
     verify_payload(
         new,
         dictionary,
         encoded.bytes,
         json_bytes(&row)?,
         encoded.hash.finalize().into(),
-    )
+    )?;
+    if let Some(witness) = old_witness {
+        if witness.bytes != json_bytes(&row)?
+            || witness.sha != super::replica_json::canonical_hash(&row).map_err(|_| DAMAGED)?
+        {
+            return Err(DAMAGED.into());
+        }
+        return Ok(Some(RowOriginProof {
+            id: witness.origin,
+            version: immutable.ok_or(DAMAGED)?,
+        }));
+    }
+    Ok(None)
+}
+
+pub(crate) struct RowOriginProof {
+    id: i64,
+    version: [String; 4],
+}
+
+pub(crate) struct RowOriginProofs {
+    db: Connection,
+}
+impl RowOriginProofs {
+    pub fn new() -> Result<Self, String> {
+        let db = Connection::open("").map_err(|e| e.to_string())?;
+        db.execute_batch("CREATE TABLE origins(id INTEGER PRIMARY KEY,clock TEXT NOT NULL,actor TEXT NOT NULL,sequence TEXT NOT NULL,event TEXT NOT NULL);BEGIN").map_err(|e|e.to_string())?;
+        Ok(Self { db })
+    }
+    pub fn remember(&self, proof: RowOriginProof) -> Result<(), String> {
+        let [clock, actor, sequence, event] = proof.version;
+        let changed = self.db.prepare_cached("INSERT INTO origins VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET clock=excluded.clock WHERE origins.clock=excluded.clock AND origins.actor=excluded.actor AND origins.sequence=excluded.sequence AND origins.event=excluded.event").map_err(|e|e.to_string())?.execute(params![proof.id,clock,actor,sequence,event]).map_err(|e|e.to_string())?;
+        if changed != 1 {
+            return Err(DAMAGED.into());
+        }
+        Ok(())
+    }
+    pub fn verify(&self, target: &Connection, profile: &str) -> Result<(), String> {
+        let any: bool = self
+            .db
+            .query_row("SELECT EXISTS(SELECT 1 FROM origins)", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if !any {
+            return Ok(());
+        }
+        let mut read = self
+            .db
+            .prepare("SELECT id,clock,actor,sequence,event FROM origins")
+            .map_err(|e| e.to_string())?;
+        let mut rows = read.query([]).map_err(|e| e.to_string())?;
+        let mut lookup = target.prepare("SELECT profile_hash,clock,actor,sequence,event_id FROM replica_row_origins WHERE id=?1").map_err(|e|e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let id: i64 = row.get(0).map_err(|_| DAMAGED)?;
+            let expected = [
+                profile.to_owned(),
+                row.get(1).map_err(|_| DAMAGED)?,
+                row.get(2).map_err(|_| DAMAGED)?,
+                row.get(3).map_err(|_| DAMAGED)?,
+                row.get(4).map_err(|_| DAMAGED)?,
+            ];
+            let actual: [String; 5] = lookup
+                .query_row([id], |row| {
+                    Ok([
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ])
+                })
+                .map_err(|_| DAMAGED)?;
+            if actual != expected {
+                return Err(DAMAGED.into());
+            }
+        }
+        let unknown: bool = target.query_row("SELECT EXISTS(SELECT 1 FROM replica_unknown_state u JOIN replica_rows r ON r.row_key=json_array(u.table_name,u.global_key,u.birth) WHERE substr(r.baseline,1,4)=X'54570100' OR substr(r.materialized,1,4)=X'54570100')",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+        if unknown {
+            return Err(DAMAGED.into());
+        }
+        Ok(())
+    }
 }
 
 fn verify_payload(
@@ -382,6 +491,7 @@ fn verify_payload(
 mod tests {
     use super::*;
     use rusqlite::{Connection, OpenFlags};
+    use serde_json::json;
     use std::path::{Path, PathBuf};
 
     fn isolated(name: &str) -> PathBuf {
@@ -395,6 +505,114 @@ mod tests {
             .unwrap();
         assert!(path.starts_with(root));
         path
+    }
+
+    #[test]
+    #[ignore = "requires the synthetic Node/WASM immutable witness corpus"]
+    fn json_and_binary_snapshots_keep_types_versions_and_references_in_row_witnesses() {
+        fn bytes(value: &Value) -> Vec<u8> {
+            let text = value.as_str().unwrap();
+            assert_eq!(text.len() % 2, 0);
+            text.as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect()
+        }
+        let directory = isolated("TAU_ROW_WITNESS_CORPUS_DIRECTORY");
+        let mut verified = 0;
+        for file in std::fs::read_dir(directory).unwrap() {
+            let file = file.unwrap().path();
+            if file.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            let case: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            let reference = [
+                case["ref"]["table"].as_str().unwrap(),
+                case["ref"]["key"].as_str().unwrap(),
+                case["ref"]["birth"].as_str().unwrap(),
+            ];
+            let witness = bytes(&case["witness"]);
+            let dictionary = case["dictionary"].as_str().unwrap().as_bytes();
+            let expanded = bytes(&case["binary"]);
+            let proof = preserves_row(&witness, &expanded, reference, dictionary)
+                .unwrap()
+                .unwrap();
+            assert_eq!(proof.id, stored::witness(&witness).unwrap().unwrap().origin);
+            let mut corrupt = witness.clone();
+            let last = corrupt.len() - 1;
+            corrupt[last] ^= 1;
+            assert!(preserves_row(&corrupt, &expanded, reference, dictionary).is_err());
+            verified += 1;
+            for format in ["json", "binary"] {
+                let original = bytes(&case[format]);
+                let proof = preserves_row(&original, &witness, reference, dictionary)
+                    .unwrap()
+                    .unwrap();
+                let evidence = RowOriginProofs::new().unwrap();
+                evidence.remember(proof).unwrap();
+                let target = Connection::open_in_memory().unwrap();
+                target
+                    .execute_batch(include_str!(
+                        "../../../../../packages/db-schema/schema/main/54_replication.sql"
+                    ))
+                    .unwrap();
+                let origin = &case["origin"];
+                target.execute("INSERT INTO replica_row_origins(id,profile_hash,event_id,actor,clock,sequence)VALUES(?1,?2,?3,?4,?5,?6)",params![origin["id"].as_str().unwrap().parse::<i64>().unwrap(),origin["profile_hash"].as_str().unwrap(),origin["event_id"].as_str().unwrap(),origin["actor"].as_str().unwrap(),origin["clock"].as_str().unwrap(),origin["sequence"].as_str().unwrap()]).unwrap();
+                let profile = case["profile"].as_str().unwrap();
+                evidence.verify(&target, profile).unwrap();
+                target
+                    .execute("UPDATE replica_row_origins SET actor='different'", [])
+                    .unwrap();
+                assert!(evidence.verify(&target, profile).is_err());
+                let mut corrupt = witness.clone();
+                let last = corrupt.len() - 1;
+                corrupt[last] ^= 1;
+                assert!(preserves_row(&original, &corrupt, reference, dictionary).is_err());
+                assert!(preserves_row(
+                    &original,
+                    &witness[..witness.len() - 1],
+                    reference,
+                    dictionary
+                )
+                .is_err());
+                assert!(preserves_row(
+                    &original,
+                    &witness,
+                    [reference[0], "different", reference[2]],
+                    dictionary
+                )
+                .is_err());
+                if format == "json" {
+                    let mut changed: Value = serde_json::from_slice(&original).unwrap();
+                    changed["deleted"] = Value::Bool(true);
+                    assert!(preserves_row(
+                        &serde_json::to_vec(&changed).unwrap(),
+                        &witness,
+                        reference,
+                        dictionary
+                    )
+                    .is_err());
+                    changed["deleted"] = Value::Bool(false);
+                    let first = changed["fields"]
+                        .as_object_mut()
+                        .unwrap()
+                        .values_mut()
+                        .next()
+                        .unwrap();
+                    first["sources"] = json!([]);
+                    assert!(preserves_row(
+                        &serde_json::to_vec(&changed).unwrap(),
+                        &witness,
+                        reference,
+                        dictionary
+                    )
+                    .is_err());
+                }
+                verified += 1;
+            }
+        }
+        assert!(verified > 0, "empty native row witness corpus");
+        eprintln!("[replica-row-witness] verified={verified}");
     }
 
     #[test]
@@ -432,7 +650,7 @@ mod tests {
             let birth: String = row.get(3).unwrap();
             let old: Vec<u8> = row.get(4).unwrap();
             let new: Vec<u8> = lookup.query_row([key], |row| row.get(0)).unwrap();
-            preserves_row(&old, &new, [&table, &global, &birth], dictionary)
+            let _ = preserves_row(&old, &new, [&table, &global, &birth], dictionary)
                 .unwrap_or_else(|error| panic!("{error}; ordinal={count}; table={table}"));
             if count == 0 {
                 let mut changed: Value = serde_json::from_slice(&old).unwrap();

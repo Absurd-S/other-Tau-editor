@@ -39,56 +39,6 @@ fn counter(value: &Value) -> Result<i64, String> {
     }
     Ok(number)
 }
-fn fingerprint_hash(value: &Value) -> Result<String, String> {
-    fn write(value: &Value, digest: &mut Sha256) -> Result<(), String> {
-        match value {
-            Value::Number(number) => {
-                let value = number
-                    .as_f64()
-                    .filter(|value| value.is_finite())
-                    .ok_or_else(invalid)?;
-                if value == 0.0 {
-                    digest.update(b"0");
-                } else {
-                    digest.update(ryu_js::Buffer::new().format_finite(value).as_bytes());
-                }
-            }
-            Value::Array(values) => {
-                digest.update(b"[");
-                for (index, value) in values.iter().enumerate() {
-                    if index > 0 {
-                        digest.update(b",");
-                    }
-                    write(value, digest)?;
-                }
-                digest.update(b"]");
-            }
-            Value::Object(values) => {
-                let mut keys = values.keys().collect::<Vec<_>>();
-                keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-                digest.update(b"{");
-                for (index, key) in keys.into_iter().enumerate() {
-                    if index > 0 {
-                        digest.update(b",");
-                    }
-                    digest.update(
-                        serde_json::to_string(key)
-                            .map_err(|_| invalid())?
-                            .as_bytes(),
-                    );
-                    digest.update(b":");
-                    write(&values[key], digest)?;
-                }
-                digest.update(b"}");
-            }
-            _ => digest.update(value.to_string().as_bytes()),
-        }
-        Ok(())
-    }
-    let mut digest = Sha256::new();
-    write(value, &mut digest)?;
-    Ok(format!("{:x}", digest.finalize()))
-}
 
 fn known_profiles(
     db: &Connection,
@@ -132,7 +82,8 @@ fn known_profiles(
             || !saved["tables"].is_array()
             || !saved["schemaNames"].is_array()
             || saved["fingerprint"]["version"] != 1
-            || fingerprint_hash(&saved["fingerprint"])? != hash
+            || super::replica_json::canonical_hash(&saved["fingerprint"]).map_err(|_| invalid())?
+                != hash
         {
             return Err(invalid());
         }
@@ -393,7 +344,7 @@ mod tests {
         .unwrap();
         let expected = "{\"a\":0.000001,\"z\":1e+21,\"zero\":0,\"😀\":1,\"\u{e000}\":2}";
         assert_eq!(
-            fingerprint_hash(&value).unwrap(),
+            super::super::replica_json::canonical_hash(&value).unwrap(),
             format!("{:x}", Sha256::digest(expected.as_bytes()))
         );
     }
@@ -432,7 +383,7 @@ mod tests {
         .unwrap();
         verify_for_epoch(&db, &witness, &configuration, 2).unwrap();
         let fingerprint = serde_json::json!({"version":1,"tables":[]});
-        let profile_hash = fingerprint_hash(&fingerprint).unwrap();
+        let profile_hash = super::super::replica_json::canonical_hash(&fingerprint).unwrap();
         let public =
             serde_json::json!({"version":1,"tables":[],"schemaNames":[],"fingerprint":fingerprint});
         db.execute(

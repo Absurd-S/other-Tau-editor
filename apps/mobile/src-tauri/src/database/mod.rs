@@ -40,6 +40,7 @@ pub(crate) mod pdf_session_preparation;
 pub(crate) mod recovery_rows;
 pub(crate) mod replica_bootstrap;
 pub(crate) mod replica_changeset_transfer;
+mod replica_json;
 pub(crate) mod replica_library;
 pub(crate) mod replica_library_bootstrap;
 pub(crate) mod replica_library_lock;

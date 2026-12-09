@@ -18,10 +18,11 @@ import type { IdentityBinding } from "./physical";
 import { decodeStoredKey, storedKeyCandidates } from "./stored-values";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { storedPayloadSizeSql } from "./stored-payload";
-import { replicaRowWitnesses } from "./row-witness";
+import { readReplicaRowWitness, replicaRowWitnesses } from "./row-witness";
 
 export const LEGACY_ROW_STORAGE_FORMAT = Buffer.from("replica-rows-v1");
-export const ROW_STORAGE_FORMAT = Buffer.from("replica-rows-v2");
+export const PACKED_ROW_STORAGE_FORMAT = Buffer.from("replica-rows-v2");
+export const ROW_STORAGE_FORMAT = Buffer.from("replica-rows-v3");
 const rowColumns = "row_key,table_name,global_key,birth";
 const textLiteral = (value: string) =>
   `json_extract('${JSON.stringify(value).replaceAll("'", "''")}','$')`;
@@ -132,6 +133,30 @@ export class ReplicaRows {
       `SELECT ${rowColumns},baseline AS payload FROM replica_rows WHERE row_key=? AND baseline IS NOT NULL`
     ).get(referenceKey(ref)) as StoredReplicaRow | undefined;
     return record && this.decode(record, "baseline");
+  }
+  retainFullSnapshot(ref: RowReference): void {
+    if (!this.db.inTransaction) throw new Error("未知状态的逻辑原件保全需要外层事务");
+    const record = this.statement(
+      `SELECT ${rowColumns},baseline,materialized FROM replica_rows WHERE row_key=?`
+    ).get(referenceKey(ref)) as
+      | (Omit<StoredReplicaRow, "payload"> & {
+          baseline: Buffer | null;
+          materialized: Buffer | null;
+        })
+      | undefined;
+    if (!record) return;
+    const expand = (payload: Buffer | null) =>
+      payload && readReplicaRowWitness(payload)
+        ? encodeStoredRow(this.decodeRaw({ ...record, payload }) as LogicalRow, this.dictionary())
+        : payload;
+    const baseline = expand(record.baseline),
+      materialized = expand(record.materialized);
+    if (baseline !== record.baseline || materialized !== record.materialized)
+      this.statement("UPDATE replica_rows SET baseline=?,materialized=? WHERE row_key=?").run(
+        baseline,
+        materialized,
+        record.row_key
+      );
   }
   currentCount(): number {
     const count = Number(this.db.prepare("SELECT count(*) FROM replica_rows").pluck().get());

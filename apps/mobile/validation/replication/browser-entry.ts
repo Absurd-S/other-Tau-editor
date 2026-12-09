@@ -6,6 +6,7 @@ import {
 } from "@tau/database-replication/diagnostics";
 import { readMobileReplicaDiagnostics } from "../../src/services/replica-diagnostics";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { mainReplicaProtocolOptions } from "@tau/database-replication/main/storage";
 import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
 import { createMobileCapturePlanner, type ReplicaInvoke } from "../../src/services/replica-capture";
 import { createMobileReplicaWorker } from "../../src/services/replica-worker/endpoint";
@@ -457,7 +458,11 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
         epoch: fixture.configuration.epoch,
         actor: fixture.configuration.actor,
       },
-      fixture.policies
+      fixture.policies,
+      undefined,
+      undefined,
+      undefined,
+      mainReplicaProtocolOptions()
     );
     stores.push(sender);
     for (const actor of ["browser-receiver", "browser-full-replay"]) {
@@ -471,7 +476,10 @@ export async function runReplicationBrowser(fixture: BrowserReplicaFixture) {
           sender.checkpoint(),
           undefined,
           undefined,
-          { eventWindow: actor === "browser-full-replay" ? false : undefined }
+          {
+            ...mainReplicaProtocolOptions(),
+            eventWindow: actor === "browser-full-replay" ? false : undefined,
+          }
         )
       );
     }

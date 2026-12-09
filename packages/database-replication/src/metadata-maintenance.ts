@@ -3,7 +3,12 @@ import { canonicalJson, type LogicalRow } from "@tau/db-schema/replication";
 import { decodeUtf8, encodeUtf8, Buffer } from "./bytes";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { decodeStoredKey, encodeStoredKey } from "./stored-values";
-import { LEGACY_ROW_STORAGE_FORMAT, ROW_STORAGE_FORMAT, replicaRowsRange } from "./rows";
+import {
+  LEGACY_ROW_STORAGE_FORMAT,
+  PACKED_ROW_STORAGE_FORMAT,
+  ROW_STORAGE_FORMAT,
+  replicaRowsRange,
+} from "./rows";
 import { readReplicaRowWitness, replicaRowWitnesses } from "./row-witness";
 
 /** 旧私有表示原位升级；事件、检查点和未确认队列均不改写。 */
@@ -11,6 +16,14 @@ export function compactReplicaMetadataPayloads(db: Database.Database): void {
   if (!db.inTransaction) throw new Error("复制元数据转换需要外层事务");
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='replica_state'").get()) return;
   const format = db.prepare("SELECT materialized FROM replica_state WHERE id='main'").pluck().get();
+  const witnesses = replicaRowWitnesses(db);
+  if (format instanceof Uint8Array && Buffer.from(format).equals(PACKED_ROW_STORAGE_FORMAT)) {
+    if (witnesses) {
+      compactReplicaImmutableRows(db);
+      db.prepare("UPDATE replica_state SET materialized=? WHERE id='main'").run(ROW_STORAGE_FORMAT);
+    }
+    return;
+  }
   if (
     !(format instanceof Uint8Array || Buffer.isBuffer(format)) ||
     !Buffer.from(format).equals(LEGACY_ROW_STORAGE_FORMAT)
@@ -88,7 +101,15 @@ export function compactReplicaMetadataPayloads(db: Database.Database): void {
       | Identity
       | undefined;
   }
-  db.prepare("UPDATE replica_state SET materialized=? WHERE id='main'").run(ROW_STORAGE_FORMAT);
+  if (witnesses) compactReplicaImmutableRows(db);
+  db.prepare("UPDATE replica_state SET materialized=? WHERE id='main'").run(
+    witnesses ? ROW_STORAGE_FORMAT : PACKED_ROW_STORAGE_FORMAT
+  );
+}
+
+export function replicaRowStorageReady(db: Database.Database): boolean {
+  const marker = db.prepare("SELECT materialized FROM replica_state WHERE id='main'").pluck().get();
+  return marker instanceof Uint8Array && Buffer.from(marker).equals(ROW_STORAGE_FORMAT);
 }
 
 /** 保留原包与队列，只有完整原逻辑行和实际SQL逐类型相等才转换。 */
@@ -99,6 +120,7 @@ export function compactReplicaImmutableRows(db: Database.Database): {
   if (!db.inTransaction) throw new Error("复制行见证转换需要外层事务");
   const witnesses = replicaRowWitnesses(db);
   if (!witnesses) throw new Error("复制行见证未装配");
+  witnesses.retainUnknownRows();
   const checkpoint = db
     .prepare("SELECT checkpoint FROM replica_state WHERE id='main'")
     .pluck()

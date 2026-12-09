@@ -12,6 +12,7 @@ import { decodeReplicaProfileMaterial } from "./schema-history";
 import type { ReplicaProfileHistory } from "./profile-history";
 import type { CapturedRow } from "./driver";
 import { replicaReadProtocolEpochs } from "./protocol-epochs";
+import { ReplicaRows } from "./rows";
 
 export interface ReplicaSchemaAnnouncement {
   readonly protocolEpoch: number;
@@ -142,6 +143,7 @@ export class ReplicaUnknownState {
   }
 
   retain(event: ReplicaEvent): void {
+    let rows: ReplicaRows | undefined;
     const insert = this.db.prepare(
       "INSERT OR IGNORE INTO replica_unknown_state(table_name,global_key,birth,field_id,event_id,profile_hash,payload) VALUES(?,?,?,?,?,?,?)"
     );
@@ -154,6 +156,8 @@ export class ReplicaUnknownState {
           : Object.entries(mutation.fields).filter(
               ([id]) => !table.fields.some(field => field.id === id)
             );
+      if (entries.length)
+        (rows ??= new ReplicaRows(this.db, this.current)).retainFullSnapshot(mutation.row);
       for (const [field, value] of entries)
         insert.run(
           mutation.row.table,

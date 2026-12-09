@@ -530,7 +530,7 @@ it.runIf(!!(process.env.TAU_MOBILE_FULL_UPGRADE_DB || process.env.TAU_MOBILE_FUL
         0
       );
       expect(db.prepare("SELECT materialized FROM replica_state").pluck().get()).toEqual(
-        Buffer.from("replica-rows-v2")
+        Buffer.from("replica-rows-v3")
       );
       expect(await native.request({ action: "snapshotInventory" })).toBe(0);
       expect(await native.request({ action: "bootstrapStreamInventory" })).toBe(0);
@@ -652,7 +652,7 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_COMPLETED_RUN)(
     try {
       expect(db.prepare("SELECT count(*) FROM replica_capture_batches").pluck().get()).toBe(0);
       expect(db.prepare("SELECT materialized FROM replica_state").pluck().get()).toEqual(
-        Buffer.from("replica-rows-v2")
+        Buffer.from("replica-rows-v3")
       );
       expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
       expect(db.pragma("foreign_key_check")).toEqual([]);

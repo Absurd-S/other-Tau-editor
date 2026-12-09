@@ -61,7 +61,12 @@ import { quoteIdentifier, readReplicationCatalog } from "./catalog";
 import { ReplicaDriver, type CapturedRow, type NativeScalar } from "./driver";
 import { applyAllocatorSequences } from "./allocator-sequences";
 import { withReplicaInstallScope } from "./install-scope";
-import { ReplicaRows, ROW_STORAGE_FORMAT, LEGACY_ROW_STORAGE_FORMAT } from "./rows";
+import {
+  ReplicaRows,
+  ROW_STORAGE_FORMAT,
+  LEGACY_ROW_STORAGE_FORMAT,
+  PACKED_ROW_STORAGE_FORMAT,
+} from "./rows";
 import { ReplicaPhysicalRows } from "./physical-rows";
 import { replicaSqlEncoding } from "./sql-fields";
 import { ReplicaRowWitnesses, bindReplicaRowWitnesses, replicaRowWitnesses } from "./row-witness";
@@ -455,7 +460,8 @@ export class ReplicaStore {
               : this.#materializedProfile;
           return { hash, rows: physical(hash) };
         },
-        physical
+        physical,
+        ref => this.rowStorage.retainFullSnapshot(ref)
       )
     );
     this.#projections = new ReplicaProjections(
@@ -604,14 +610,18 @@ export class ReplicaStore {
       )
         throw new Error("复制身份或结构不匹配，必须先完成显式迁移或分支初始化");
       if (
-        sameBytes(existing.materialized, LEGACY_ROW_STORAGE_FORMAT) &&
+        (sameBytes(existing.materialized, LEGACY_ROW_STORAGE_FORMAT) ||
+          sameBytes(existing.materialized, PACKED_ROW_STORAGE_FORMAT)) &&
         options.compactMetadata !== false
       ) {
         driver.db.transaction(() => compactReplicaMetadataPayloads(driver.db)).immediate();
         existing = store.state();
       }
       if (existing.profile_hash !== profile.hash) {
-        if (!sameBytes(existing.materialized, ROW_STORAGE_FORMAT))
+        if (
+          !sameBytes(existing.materialized, ROW_STORAGE_FORMAT) &&
+          !sameBytes(existing.materialized, PACKED_ROW_STORAGE_FORMAT)
+        )
           throw new Error(
             "REPLICA_PROFILE_MIGRATION_REQUIRED: 先沿原profile完成旧行存储接管，原材料保留"
           );
@@ -631,6 +641,7 @@ export class ReplicaStore {
       const materialized = existing.materialized;
       if (
         !sameBytes(materialized, ROW_STORAGE_FORMAT) &&
+        !sameBytes(materialized, PACKED_ROW_STORAGE_FORMAT) &&
         !sameBytes(materialized, LEGACY_ROW_STORAGE_FORMAT)
       )
         driver.db
@@ -1403,7 +1414,9 @@ export class ReplicaStore {
                 increment(state.revision),
                 sameBytes(state.materialized, LEGACY_ROW_STORAGE_FORMAT)
                   ? LEGACY_ROW_STORAGE_FORMAT
-                  : ROW_STORAGE_FORMAT
+                  : sameBytes(state.materialized, PACKED_ROW_STORAGE_FORMAT)
+                    ? PACKED_ROW_STORAGE_FORMAT
+                    : ROW_STORAGE_FORMAT
               );
           }
         }

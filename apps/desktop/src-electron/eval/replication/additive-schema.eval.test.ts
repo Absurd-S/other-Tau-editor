@@ -2,11 +2,18 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, it } from "vitest";
-import { canonicalJson, type ReplicaEvent, type TablePolicy } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  encodeReplicaEvent,
+  type ReplicaEvent,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { standaloneImage } from "@tau/database-replication/physical";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
+import { compactReplicaImmutableRows } from "@tau/database-replication/metadata-maintenance";
 
 const base = `CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL DEFAULT '');
 CREATE TABLE guard_parent(id INTEGER PRIMARY KEY);CREATE TABLE guard_child(id INTEGER REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED);
@@ -19,6 +26,162 @@ const policies: Record<string, TablePolicy> = {
   guard_child: { scope: "local" },
 };
 const options = { protocolEpoch: 1 };
+
+it.each(["node", "wasm"] as const)(
+  "%s未知列到达既有物理见证时同事务保全完整原件，COMMIT回滚和升级解包均不丢旧版本",
+  async platform => {
+    const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+    const left = runtime ? runtime.open() : new ReplicaDriver(),
+      right = runtime ? runtime.open() : new ReplicaDriver();
+    const sql =
+      "CREATE TABLE facts(id TEXT PRIMARY KEY NOT NULL,value INTEGER NOT NULL);CREATE TABLE guard_parent(id INTEGER PRIMARY KEY);CREATE TABLE guard_child(id INTEGER REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED)";
+    left.db.exec(sql + ";INSERT INTO facts VALUES('shared',9223372036854775807)");
+    right.db.exec(sql);
+    const rules: Record<string, TablePolicy> = {
+      facts: { identity: "natural", appendOnly: true, rowSnapshot: "immutable-physical@1" },
+      guard_parent: { scope: "local" },
+      guard_child: { scope: "local" },
+    };
+    const configuration = { source: `immutable-unknown-${platform}`, epoch: "epoch", actor: "new" };
+    let newer = await ReplicaStore.open(
+      left,
+      configuration,
+      rules,
+      undefined,
+      undefined,
+      {},
+      options
+    );
+    const checkpoint = newer.checkpoint(),
+      previous = newer.profile;
+    let older = await ReplicaStore.open(
+      right,
+      { ...configuration, actor: "old" },
+      rules,
+      checkpoint,
+      undefined,
+      {},
+      options
+    );
+    try {
+      const original = right.db
+        .prepare("SELECT row_key,baseline FROM replica_rows WHERE table_name='facts'")
+        .get() as { row_key: string; baseline: Uint8Array };
+      expect(readReplicaRowWitness(original.baseline)?.bytes).toBeGreaterThan(0);
+      newer.close({ keepDatabase: true });
+      const addition = "ALTER TABLE facts ADD COLUMN future BLOB DEFAULT X'00FF80'";
+      left.db.exec(addition);
+      newer = await ReplicaStore.open(
+        left,
+        configuration,
+        rules,
+        undefined,
+        undefined,
+        {},
+        { ...options, previousProfiles: [previous], initialization: "resume" }
+      );
+      const fact = newer.logicalRows().find(row => row.ref.table === "facts")!;
+      const frame = encodeReplicaEvent({
+        protocol: 1,
+        source: configuration.source,
+        epoch: configuration.epoch,
+        profile: newer.profile.hash,
+        actor: "remote",
+        id: "remote#1",
+        sequence: "1",
+        clock: "2",
+        dependencies: [],
+        mutations: [
+          {
+            kind: "create",
+            row: fact.ref,
+            fields: Object.fromEntries(
+              Object.entries(fact.fields).map(([id, field]) => [id, field.value])
+            ),
+          },
+        ],
+      });
+      older.acceptSchema({
+        protocolEpoch: 1,
+        schemaRevision: 2,
+        profileHash: newer.profile.hash,
+        material: await newer.schemaMaterial(),
+      });
+      right.db.exec(
+        "CREATE TRIGGER fail_unknown_witness AFTER INSERT ON replica_unknown_state BEGIN INSERT INTO guard_child VALUES(909);END"
+      );
+      await expect(older.receive(frame)).rejects.toThrow(/FOREIGN KEY|787/i);
+      expect(
+        right.db
+          .prepare("SELECT baseline FROM replica_rows WHERE row_key=?")
+          .pluck()
+          .get(original.row_key)
+      ).toEqual(original.baseline);
+      expect(right.db.prepare("SELECT * FROM replica_unknown_state").all()).toEqual([]);
+      expect(right.db.prepare("SELECT * FROM replica_events").all()).toEqual([]);
+      right.db.exec("DROP TRIGGER fail_unknown_witness");
+      expect(await older.receive(frame)).toBe("known");
+      older.reconcile();
+      expect(older.outcomes()).toMatchObject([{ event: "remote#1", status: "applied" }]);
+      const retained = right.db
+        .prepare("SELECT baseline FROM replica_rows WHERE row_key=?")
+        .pluck()
+        .get(original.row_key) as Uint8Array;
+      expect(readReplicaRowWitness(retained)).toBeUndefined();
+      expect(older.checkpoint()).toEqual(checkpoint);
+      const unknown = right.db.prepare("SELECT * FROM replica_unknown_state").all();
+      expect(unknown.length).toBeGreaterThan(0);
+      right.db
+        .prepare("UPDATE replica_rows SET baseline=? WHERE row_key=?")
+        .run(original.baseline, original.row_key);
+      right.db.transaction(() => compactReplicaImmutableRows(right.db))();
+      expect(
+        right.db
+          .prepare("SELECT baseline FROM replica_rows WHERE row_key=?")
+          .pluck()
+          .get(original.row_key)
+      ).toEqual(retained);
+      expect(right.db.prepare("SELECT * FROM replica_unknown_state").all()).toEqual(unknown);
+      older.close({ keepDatabase: true });
+      older = await ReplicaStore.open(
+        right,
+        { ...configuration, actor: "old" },
+        rules,
+        undefined,
+        undefined,
+        {},
+        { ...options, initialization: "resume" }
+      );
+      expect(older.checkpoint()).toEqual(checkpoint);
+      older.close({ keepDatabase: true });
+      right.db.exec(addition);
+      older = await ReplicaStore.open(
+        right,
+        { ...configuration, actor: "old" },
+        rules,
+        undefined,
+        undefined,
+        {},
+        { ...options, previousProfiles: [previous], initialization: "resume" }
+      );
+      expect(right.db.prepare("SELECT * FROM replica_unknown_state").all()).toEqual([]);
+      expect(right.db.prepare("SELECT value,future FROM facts").get()).toEqual({
+        value: 9223372036854775807n,
+        future: Buffer.from([0, 255, 128]),
+      });
+      expect(await newer.receive(frame)).toBe("known");
+      newer.reconcile();
+      expect(older.logicalRows()).toEqual(newer.logicalRows());
+      expect(
+        right.db.prepare("SELECT payload FROM replica_events WHERE id='remote#1'").pluck().get()
+      ).toEqual(Buffer.from(frame));
+      expect(right.db.pragma("foreign_key_check")).toEqual([]);
+    } finally {
+      older.close();
+      newer.close();
+    }
+  }
+);
 
 for (const platform of ["node", "wasm"] as const)
   it(`${platform}跳过中间版本后接纳迟到纯新增规则，COMMIT失败不泄漏解码许可并在冷重开后保全原包`, async () => {

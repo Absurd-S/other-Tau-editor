@@ -52,7 +52,8 @@ export class ReplicaRowWitnesses {
     private readonly db: Database.Database,
     readonly tables: readonly string[],
     private readonly profile: (kind: "baseline" | "current") => PhysicalProfile,
-    private readonly physical: (hash: string) => ReplicaPhysicalRows
+    private readonly physical: (hash: string) => ReplicaPhysicalRows,
+    private readonly retain: (ref: RowReference) => void
   ) {
     this.find = db
       .prepare(
@@ -110,6 +111,23 @@ export class ReplicaRowWitnesses {
       throw damagedReplicaStorage();
     return row;
   };
+  retainUnknownRows(): void {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='replica_unknown_state'").get())
+      return;
+    type Ref = { table_name: string; global_key: string; birth: string };
+    const select = "SELECT DISTINCT table_name,global_key,birth FROM replica_unknown_state";
+    const first = this.db.prepare(`${select} ORDER BY table_name,global_key,birth LIMIT 64`);
+    const next = this.db.prepare(
+      `${select} WHERE (table_name,global_key,birth)>(?,?,?) ORDER BY table_name,global_key,birth LIMIT 64`
+    );
+    let page = first.all() as Ref[];
+    while (page.length) {
+      for (const row of page)
+        this.retain({ table: row.table_name, key: row.global_key, birth: row.birth });
+      const last = page.at(-1)!;
+      page = next.all(last.table_name, last.global_key, last.birth) as Ref[];
+    }
+  }
 }
 
 const material = new WeakMap<Database.Database, ReplicaRowWitnesses>();
