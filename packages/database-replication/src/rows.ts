@@ -97,10 +97,32 @@ export class ReplicaRows {
     let id = this.checkpointIdentity?.();
     if (id === undefined) {
       if (this.dictionaryId !== undefined) return this.dictionaryBytes;
-      const bytes = this.db
+      let bytes = this.db
         .prepare("SELECT checkpoint FROM replica_state WHERE id='main'")
         .pluck()
         .get();
+      if (bytes === undefined) {
+        const staged = this.db
+          .prepare(
+            "SELECT encoding_id,payload FROM replica_inbox WHERE encoding_id GLOB 'bootstrap:*' AND status='received' LIMIT 2"
+          )
+          .all() as { encoding_id: string; payload: Uint8Array }[];
+        if (staged.length > 1) throw new Error("复制检查点接纳头部不唯一，原材料保留");
+        const pending = staged[0];
+        if (pending) {
+          const receipt: unknown = JSON.parse(decodeUtf8(pending.payload));
+          const header: unknown =
+            receipt && typeof receipt === "object" ? Reflect.get(receipt, "header") : undefined;
+          if (
+            !header ||
+            typeof header !== "object" ||
+            typeof Reflect.get(header, "id") !== "string" ||
+            pending.encoding_id !== `bootstrap:${Reflect.get(header, "id")}`
+          )
+            throw new Error("复制检查点接纳头部无效，原材料保留");
+          bytes = encodeUtf8(canonicalJson(header));
+        }
+      }
       if (bytes === undefined) return;
       if (!(bytes instanceof Uint8Array || Buffer.isBuffer(bytes)))
         throw new Error("复制检查点头部损坏");

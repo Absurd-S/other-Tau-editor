@@ -1,4 +1,5 @@
 import type { ReplicaLocalScope } from "@tau/db-schema/replication";
+import type Database from "better-sqlite3";
 import { randomUUID } from "./crypto";
 import {
   naturalRowKey,
@@ -22,7 +23,7 @@ import type {
 import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
 import { bindValue, localKey, type IdentityBinding } from "./physical";
 import { quoteIdentifier } from "./catalog";
-import { LocalRows, scopeCapturedRows } from "./local-rows";
+import { scopeCapturedRows } from "./local-rows";
 import { retainedRowKey } from "./retained-identity";
 import { encodeReplicaSqlFields, replicaSqlReader } from "./sql-fields";
 
@@ -74,7 +75,7 @@ function captureRows(
     lookupStored,
     localScope,
   ]: CaptureInput,
-  scoped: boolean
+  bootstrap: boolean
 ): CapturedEvent {
   const bindings = [...existing];
   const byLocal = new Map(
@@ -94,7 +95,7 @@ function captureRows(
     return row;
   };
   const inputs = new Map<string, CapturedInput>();
-  if (!scoped)
+  if (!bootstrap)
     changes = scopeCapturedRows(
       driver.db,
       profile,
@@ -106,7 +107,13 @@ function captureRows(
       },
       localScope
     );
-  const readers = new Map<string, ReturnType<typeof replicaSqlReader>>();
+  const readers = new Map<
+    string,
+    {
+      reader: ReturnType<typeof replicaSqlReader>;
+      statement: Database.Statement;
+    }
+  >();
   for (const change of changes) {
     const table = replicationTable(profile, change.table);
     if (change.primaryKey.length !== table.columns.length)
@@ -123,19 +130,28 @@ function captureRows(
       prior = knownBinding(table.name, key);
     if (
       inputs.has(id) ||
-      (change.operation === "insert" && prior && knownRow(prior.ref)?.deleted === false)
+      (!bootstrap &&
+        change.operation === "insert" &&
+        prior &&
+        knownRow(prior.ref)?.deleted === false)
     )
       throw new Error("本机实体编号被复用或文本主键不能无损识别");
-    const reader = readers.get(table.name) ?? replicaSqlReader(driver.db, table);
-    readers.set(table.name, reader);
-    const after = driver.db
-      .prepare(
-        `${reader.select} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-      )
-      .raw()
-      .get(...key.map(bindValue)) as NativeScalar[] | undefined;
+    let reader = readers.get(table.name);
+    if (!reader) {
+      const sql = replicaSqlReader(driver.db, table);
+      reader = {
+        reader: sql,
+        statement: driver.db
+          .prepare(
+            `${sql.select} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+          )
+          .raw(),
+      };
+      readers.set(table.name, reader);
+    }
+    const after = reader.statement.get(...key.map(bindValue)) as NativeScalar[] | undefined;
     if (!after) throw new Error("捕获结束后数据行缺失");
-    const values = reader.decode(after);
+    const values = reader.reader.decode(after);
     inputs.set(localKey(table.name, key), { change, values, key });
   }
   const add = (binding: IdentityBinding) => {
@@ -145,50 +161,52 @@ function captureRows(
     return binding;
   };
   const restoring = new Map<string, LogicalRow>();
-  for (const input of inputs.values()) {
-    const table = replicationTable(profile, input.change.table);
-    const after = Object.fromEntries(
-      table.columns.map((column, index) => [column.name, sqlValue(input.values[index]!)])
-    );
-    const before = Object.fromEntries(
-      table.columns.map((column, index) => [
-        column.name,
-        sqlValue(
-          input.change.operation === "insert"
-            ? null
-            : input.change.oldValues[index] === undefined
-              ? input.values[index]!
-              : input.change.oldValues[index]!
-        ),
-      ])
-    );
-    for (const field of table.fields)
-      for (const intent of (field.codec && codecs[field.codec]?.restoresSql?.(before, after)) ||
-        []) {
-        const local = localKey(intent.table, intent.key),
-          target = inputs.get(local);
-        if (target?.change.operation !== "insert") continue;
-        const binding = knownBinding(intent.table, intent.previousKey ?? intent.key),
-          previous = binding && knownRow(binding.ref);
-        if (!previous) continue;
-        if (!previous.deleted || restoring.has(local))
-          throw new Error("手动恢复缺少唯一的已观察删除");
-        const lifetimes = lookupStored?.lifetimes?.(previous.ref) ?? materialized;
-        for (const row of lifetimes) {
-          if (row.ref.table !== previous.ref.table || row.ref.key !== previous.ref.key) continue;
-          rows.set(referenceKey(row.ref), row);
-          if (!row.deleted && row.ref.birth !== previous.ref.birth)
-            throw new Error("该对象已在另一操作中恢复，原日志保留");
+  if (!bootstrap)
+    for (const input of inputs.values()) {
+      const table = replicationTable(profile, input.change.table);
+      const after = Object.fromEntries(
+        table.columns.map((column, index) => [column.name, sqlValue(input.values[index]!)])
+      );
+      const before = Object.fromEntries(
+        table.columns.map((column, index) => [
+          column.name,
+          sqlValue(
+            input.change.operation === "insert"
+              ? null
+              : input.change.oldValues[index] === undefined
+                ? input.values[index]!
+                : input.change.oldValues[index]!
+          ),
+        ])
+      );
+      for (const field of table.fields)
+        for (const intent of (field.codec && codecs[field.codec]?.restoresSql?.(before, after)) ||
+          []) {
+          const local = localKey(intent.table, intent.key),
+            target = inputs.get(local);
+          if (target?.change.operation !== "insert") continue;
+          const binding = knownBinding(intent.table, intent.previousKey ?? intent.key),
+            previous = binding && knownRow(binding.ref);
+          if (!previous) continue;
+          if (!previous.deleted || restoring.has(local))
+            throw new Error("手动恢复缺少唯一的已观察删除");
+          const lifetimes = lookupStored?.lifetimes?.(previous.ref) ?? materialized;
+          for (const row of lifetimes) {
+            if (row.ref.table !== previous.ref.table || row.ref.key !== previous.ref.key) continue;
+            rows.set(referenceKey(row.ref), row);
+            if (!row.deleted && row.ref.birth !== previous.ref.birth)
+              throw new Error("该对象已在另一操作中恢复，原日志保留");
+          }
+          restoring.set(local, previous);
         }
-        restoring.set(local, previous);
-      }
-  }
+    }
   for (const input of inputs.values()) {
     const table = replicationTable(profile, input.change.table);
     const slot = table.slotKey
       ? input.values[table.columns.findIndex(column => column.name === table.slotKey)]
       : null;
     if (input.change.operation === "insert" && table.identity === "allocated" && slot === null) {
+      if (bootstrap && knownBinding(table.name, input.key)) continue;
       const previous = restoring.get(localKey(table.name, input.key));
       add({
         ref: {
@@ -264,6 +282,7 @@ function captureRows(
     resolving.delete(local);
     return add({ ref, local: key });
   };
+  const targets = new Map<string, Database.Statement>();
   const resolveTarget = (
     targetName: string,
     columns: readonly string[],
@@ -271,11 +290,15 @@ function captureRows(
     required: boolean
   ): RowReference => {
     const target = replicationTable(profile, targetName);
-    const targetRow = driver.db
-      .prepare(
-        `SELECT ${target.primaryKey.map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(target.name)} WHERE ${columns.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-      )
-      .get(...values.map(bindValue)) as Record<string, NativeScalar> | undefined;
+    const sql = `SELECT ${target.primaryKey.map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(target.name)} WHERE ${columns.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`;
+    let query = targets.get(sql);
+    if (!query) {
+      query = driver.db.prepare(sql);
+      targets.set(sql, query);
+    }
+    const targetRow = query.get(...values.map(bindValue)) as
+      | Record<string, NativeScalar>
+      | undefined;
     if (!targetRow && required) throw new Error("复制外键目标不存在");
     if (!targetRow && canonicalJson(columns) !== canonicalJson(target.primaryKey))
       throw new Error("缺失的历史目标只能按主键引用");
@@ -443,30 +466,14 @@ function captureRows(
   };
 }
 
-export function bootstrapRows(
+export function bootstrapPage(
   driver: ReplicaDriver,
   profile: ReplicationProfile,
+  changes: readonly CapturedRow[],
   checkpointId: string,
   codecs: ReplicaCodecs = {},
-  localScope?: ReplicaLocalScope
+  lookup: CaptureLookup
 ): { rows: LogicalRow[]; bindings: IdentityBinding[] } {
-  const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
-  const changes: CapturedRow[] = profile.tables.flatMap(table => {
-    const reader = replicaSqlReader(driver.db, table);
-    const values = driver.db.prepare(reader.select).raw().all() as NativeScalar[][];
-    return values
-      .filter(
-        input => !local.isLocal(table, local.row(table, input.slice(0, table.columns.length)))
-      )
-      .map(input => ({
-        table: table.name,
-        operation: "insert" as const,
-        indirect: false,
-        primaryKey: table.columns.map(column => column.primaryKey > 0),
-        oldValues: table.columns.map(() => undefined),
-        newValues: reader.decode(input),
-      }));
-  });
   const header = {
     protocol: 1 as const,
     source: "seed",
@@ -478,7 +485,7 @@ export function bootstrapRows(
     clock: "0",
   };
   const normalized = captureRows(
-    [driver, profile, changes, [], [], header, checkpointId, codecs, undefined, localScope],
+    [driver, profile, changes, [], [], header, checkpointId, codecs, lookup],
     true
   );
   const stamp = { clock: "0", actor: "seed", sequence: "0" };

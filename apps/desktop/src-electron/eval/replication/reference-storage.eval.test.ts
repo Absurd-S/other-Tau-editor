@@ -11,6 +11,7 @@ import {
   compileReplicationProfile,
   referenceKey,
   REPLICA_METADATA,
+  type LogicalRow,
 } from "@tau/db-schema/replication";
 import { decodeReplicaProfileMaterial } from "@tau/database-replication/schema-history";
 import { ReplicaStore } from "@tau/database-replication/store";
@@ -31,7 +32,8 @@ import {
   storedReferenceRange,
 } from "@tau/database-replication/stored-values";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { peer, policies } from "./fixture";
+import { peer, policies, schema } from "./fixture";
+import metadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
 import { standaloneImage } from "@tau/database-replication/physical";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 const { Metadata, compareMetadata } = createRequire(import.meta.url)(
@@ -39,6 +41,134 @@ const { Metadata, compareMetadata } = createRequire(import.meta.url)(
 );
 const { verifyProfileMaterial } = createRequire(import.meta.url)(
   "./full-receiver-audit/profile-material.cjs"
+);
+
+it.each(["Node", "WASM"] as const)(
+  "%s首次基线跨分页保全后置引用与原类型，最终COMMIT失败回滚后可原库重试",
+  async engine => {
+    const driver =
+      engine === "Node"
+        ? new ReplicaDriver({}, new Database(":memory:"))
+        : (await WasmReplicaRuntime.create()).open();
+    const db = driver.db;
+    const rules = {
+      ...policies,
+      a_payload: { appendOnly: true, rowSnapshot: "immutable-physical@1" as const },
+      b_edges: { unorderedReferences: [["left_id", "right_id"]] as const },
+      b_history: {
+        identity: "keyed" as const,
+        identityKey: ["former_id", "tag"],
+        references: [
+          {
+            columns: ["former_id"],
+            targetTable: "x_missing",
+            targetColumns: ["id"],
+            required: false,
+          },
+        ],
+      },
+      z_target: { identity: "keyed" as const, identityKey: ["title"] },
+      migration_parent: { scope: "local" as const },
+      migration_gate: { scope: "local" as const },
+    };
+    let source: ReplicaStore | undefined, target: ReplicaStore | undefined;
+    try {
+      db.exec(
+        schema +
+          metadataSql +
+          `
+        CREATE TABLE z_target(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL UNIQUE);
+        CREATE TABLE a_payload(id INTEGER PRIMARY KEY AUTOINCREMENT,target INTEGER NOT NULL REFERENCES z_target(id),wide INTEGER,bits BLOB,text TEXT,real_value REAL);
+        CREATE TABLE b_edges(left_id INTEGER NOT NULL REFERENCES z_target(id),right_id INTEGER NOT NULL REFERENCES z_target(id),PRIMARY KEY(left_id,right_id));
+        CREATE TABLE x_missing(id INTEGER PRIMARY KEY AUTOINCREMENT);
+        CREATE TABLE b_history(id TEXT PRIMARY KEY NOT NULL,former_id INTEGER NOT NULL,tag TEXT NOT NULL);
+        INSERT INTO b_history VALUES('old-entry',5000,'retained');
+        CREATE TABLE migration_parent(id INTEGER PRIMARY KEY);
+        CREATE TABLE migration_gate(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES migration_parent(id)DEFERRABLE INITIALLY DEFERRED);
+        INSERT INTO z_target VALUES(9007199254740993,'original parent'),(9007199254740994,'another parent');
+        INSERT INTO b_edges VALUES(9007199254740993,9007199254740994);
+        WITH RECURSIVE n(i)AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<131)
+        INSERT INTO a_payload(target,wide,bits,text,real_value)SELECT 9007199254740993,9223372036854775807,X'00FF80','原文-'||i,1.0 FROM n;
+        UPDATE a_payload SET bits=zeroblob(1048577)WHERE id=65;
+        CREATE TEMP TRIGGER fail_seed_commit AFTER INSERT ON replica_state BEGIN INSERT INTO migration_gate VALUES(1,999);END;
+      `
+      );
+      const facts = (database: Database.Database) =>
+        database
+          .prepare(
+            "SELECT p.text,p.wide,hex(p.bits)AS bytes,typeof(p.real_value)AS real_type,z.title FROM a_payload p JOIN z_target z ON z.id=p.target ORDER BY p.text"
+          )
+          .all();
+      const original = facts(db),
+        temporary = db.prepare("SELECT name FROM sqlite_temp_schema WHERE type='table'").all();
+      const configuration = { source: "bounded-source", epoch: "epoch", actor: "source" };
+      await expect(ReplicaStore.open(driver, configuration, rules)).rejects.toThrow(/FOREIGN KEY/i);
+      expect(facts(db)).toEqual(original);
+      for (const table of [
+        "replica_state",
+        "replica_rows",
+        "replica_identity",
+        "replica_row_origins",
+        "migration_gate",
+      ])
+        expect(db.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0n);
+      expect(db.prepare("SELECT name FROM sqlite_temp_schema WHERE type='table'").all()).toEqual(
+        temporary
+      );
+      db.exec("DROP TRIGGER fail_seed_commit");
+      source = await ReplicaStore.open(driver, configuration, rules);
+      db.exec("SAVEPOINT allocator_probe");
+      const next = db.prepare("INSERT INTO x_missing DEFAULT VALUES RETURNING id").pluck().get();
+      db.exec("ROLLBACK TO allocator_probe;RELEASE allocator_probe");
+      expect(next).toBeGreaterThan(5000n);
+      const incoming =
+        engine === "Node"
+          ? new ReplicaDriver({}, new Database(":memory:"))
+          : (await WasmReplicaRuntime.create()).open();
+      incoming.db.exec(
+        schema +
+          `CREATE TABLE z_target(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL UNIQUE);
+        CREATE TABLE a_payload(id INTEGER PRIMARY KEY AUTOINCREMENT,target INTEGER NOT NULL REFERENCES z_target(id),wide INTEGER,bits BLOB,text TEXT,real_value REAL);
+        CREATE TABLE b_edges(left_id INTEGER NOT NULL REFERENCES z_target(id),right_id INTEGER NOT NULL REFERENCES z_target(id),PRIMARY KEY(left_id,right_id));
+        CREATE TABLE x_missing(id INTEGER PRIMARY KEY AUTOINCREMENT);
+        CREATE TABLE b_history(id TEXT PRIMARY KEY NOT NULL,former_id INTEGER NOT NULL,tag TEXT NOT NULL);
+        CREATE TABLE migration_parent(id INTEGER PRIMARY KEY);CREATE TABLE migration_gate(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES migration_parent(id)DEFERRABLE INITIALLY DEFERRED);`
+      );
+      const baseline = source.checkpointSource(),
+        baselineProfile = source.profile;
+      target = await ReplicaStore.open(incoming, { ...configuration, actor: "receiver" }, rules, {
+        ...baseline,
+        pages: (async function* () {
+          const accepted: LogicalRow[] = [];
+          for await (const page of baseline.pages)
+            for (let offset = 0; offset < page.length; offset += 64) {
+              if (accepted.length) {
+                expect(
+                  incoming.db.prepare("SELECT count(*) FROM replica_state").pluck().get()
+                ).toBe(0n);
+                const retained = [
+                  ...new ReplicaRows(incoming.db, baselineProfile).baselinePages(16),
+                ].flat();
+                expect(canonicalJson(retained)).toBe(canonicalJson(accepted));
+              }
+              const next = page.slice(offset, offset + 64);
+              yield next;
+              accepted.push(...next);
+            }
+        })(),
+      });
+      expect(facts(target.driver.db)).toEqual(original);
+      expect(canonicalJson(target.logicalRows())).toBe(canonicalJson(source.logicalRows()));
+      expect(source.frames()).toEqual([]);
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+      expect(target.driver.db.pragma("integrity_check", { simple: true })).toBe("ok");
+    } finally {
+      target?.close();
+      if (source) source.close();
+      else if (db.open) driver.close();
+    }
+  },
+  30000
 );
 
 it.runIf(process.env.TAU_METADATA_UPGRADE_BENCH === "1").each(["Node", "WASM"] as const)(

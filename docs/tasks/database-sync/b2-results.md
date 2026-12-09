@@ -4812,3 +4812,15 @@ b5aa2b4f2保存压页后开始93MB原始隔离库的首次正式流式基线。�
 验收夹具的内容浏览器编译已移入独立进程，单列编译耗时及峰值，保留完整普通准备与正式基线断言；不把编译器驻留内存混入同步运行。编译单独实测1196.904毫秒／2143168KiB，后续120秒有界诊断仍停在普通准备，RSS最后观测2274656256字节，未计完成或最终峰值。诊断材料在e4e2d7d6-079c-46b3-9bdb-2947e4448931，日志为stage6-first-preparation-{profiled,codec-cache,isolated-compiler}.log；诊断限时／采样代码已移除，没有缩减正式900秒预算、资料或验收范围。当前继续首次正式基线整轮，尚未有93MB首次changeset／全程耗时的通过数字，总门禁保持false。
 
 引擎与桌面类型、数据库边界及两项直接契约通过；只读旧拥有者的正文／历史／专属资源保留、共享资料与后续提升、原未确认队列断言未改。缓存计入SQL行、解析引用与地址的容量，每项至多64KiB且至多128项，超限只是不缓存，不排除事实。证据为stage6-legacy-preparation-{types,contracts}.log、stage6-scope-cache-{common-types-final,boundaries,budget-types,budget-contract}.log。阶段边界再次获取origin/master仍为fdbef8425，全部已包含；USB iPhone详情读取成功，尚未改动手机或运行新包，不计真机验收。
+
+## 阶段6首次源基线的有界初始化
+
+真实93MB原始隔离库的普通准备已完成，耗时234620.644毫秒，生成4292份正文状态并保全2113份旧行材料；随后源端首次基线仍一次性展开全部SQL输入及逻辑行，RSS升至11508912KiB，已终止所属验收进程，未计通过。源端事务完整回滚，replica_state／replica_rows／capture_batches均为0；准备后的190930944字节副本已冻结，SHA为5163729112a81e6ec023d23a920f8d97426f90825dafe0ae4f75b6f0fefaa20c。后续只克隆该准备结果并沿原登记重试，不重复235秒普通准备，不重建空库或重新分配来源身份。证据为full-library-baseline/5728fffb-cef3-4081-87f0-0f7d10718f2b/source-baseline-interrupted.json及stage6/first-baseline-source-resource-stop.json。
+
+共用初始化现先以事务内临时SQL地址集确定范围并准备稳定身份，再复用原捕获／codec按128行及1MiB输入预算分批写入逻辑状态，单条合法大记录仍完整处理。临时集成功／失败均释放，不进入主库、协议或检查点；后置表、无向自然身份及旧失联引用沿通用规则处理，历史分配水位保持。源头部与全部行处于同一最终COMMIT；未完成加入端读取已接纳压缩行时复用原耐久接纳头部，不伪造检查点身份。
+
+首次有界真实重试154.646秒因无向关系预绑定未规范化端点而拒绝；修复后第二次231.068秒因源头部晚于分页状态安装而拒绝。两次事务均回滚、冻结输入SHA保持，不计成功；峰值分别1544432／1660544KiB仅对应失败运行。现场source-first-baseline/fb12bec2-4916-44a8-b1e8-95b6bfc86278及f17baef8-3686-45c7-ae2f-d59db4676a60，日志stage6-source-first-baseline-{native-binding,unordered-fixed}.log保留。
+
+Node／WASM跨页契约2项通过：后置目标、反序无向关系、int64／REAL类型／原TEXT和大BLOB、旧历史引用分配水位、加入期间的独立逻辑读取、真实延迟外键COMMIT失败整体回滚及同库重试。证据为stage6-source-stream-header-retry-contracts.log；另外9项未在该过滤命令运行，不计通过。相关登记与元数据套件24项通过、8项门控未运行，见stage6-source-stream-related-contracts.log；引擎和两端类型、数据库边界及双端Vite生产构建通过。第三次真实源端重试通过：631338条逻辑行，首次写入285341.509毫秒、一致性规划185152.974毫秒，总计472234.922毫秒，测试进程峰值2899328KiB；冻结输入SHA保持，事件为空、完整性与外键通过。当前577019904字节仍为源端转换前布局，不作为最终紧凑目标库体积。证据为source-first-baseline/cd576df9-bd0b-43b3-bff5-57c418bd4ef9/summary.json及stage6-source-first-baseline-header-fixed.log。首次changeset、完整收发／历史／资源及iPhone终验仍未通过；mainReplicationReleaseReady保持false，阶段3不扩测。
+
+只读SQL前后核对覆盖124张非整表投影缓存表、646572条准备后原行，所有非投影列逐类型／原字节保持、原件SHA不变。首轮不区分投影的核对如实发现5表差异；逐列定位仅为contents／data_tables／white_board_contents的ref_count、diary_entries.word_count和已声明投影缓存operation_daily_counts，原未过滤报告保留。后续以原definition中的显式projection声明划定本项业务原值核对范围，仍检查其他本机列；不将本项当作投影语义或全历史验收。报告为该目录independent-initialization-{physical,declared-facts}.json；完整full-receiver-audit与投影终验继续保留。

@@ -55,7 +55,8 @@ import type {
   TablePolicy,
   ReplicaPublicationGroup,
 } from "@tau/db-schema/replication";
-import { normalizeCapture, bootstrapRows } from "./capture";
+import { normalizeCapture } from "./capture";
+import { seedBootstrapSource } from "./bootstrap-source";
 import { quoteIdentifier, readReplicationCatalog } from "./catalog";
 import { ReplicaDriver, type CapturedRow, type NativeScalar } from "./driver";
 import { applyAllocatorSequences } from "./allocator-sequences";
@@ -704,17 +705,20 @@ export class ReplicaStore {
         store.#publicationPolicy?.assertBaselineReady?.();
         store.#chunkedBlobs.validate();
         const id = randomUUID();
-        const seed = bootstrapRows(driver, profile, id, codecs, options.localScope);
         const checkpoint: ReplicaCheckpoint = {
           protocol: 1,
           source: configuration.source,
           epoch: configuration.epoch,
           profile: profile.hash,
           id,
-          rows: seed.rows,
+          rows: [],
         };
-        persistBindings(driver.db, seed.bindings, profile);
-        store.insertState(checkpoint, seed.rows);
+        store.#baselineIdentity = { profile: profile.hash, id };
+        // 后续范围／准入读取须在同一事务内识别已分批写入的压缩行。
+        store.insertState(checkpoint, checkpoint.rows);
+        seedBootstrapSource(driver, profile, id, codecs, options.localScope, rows =>
+          store.rowStorage.seed(rows)
+        );
       })();
     }
     return store;
