@@ -96,9 +96,13 @@ def audit(source, target, output):
     for name in ('source_id', 'epoch', 'actor_id'):
         assert dbs[0].execute('SELECT ' + name + ' FROM replica_state').fetchall() == dbs[1].execute('SELECT ' + name + ' FROM replica_state').fetchall(), 'changed-original-source-identity'
     assert dbs[0].execute("SELECT value FROM schema_meta WHERE key='local_generation'").fetchall() == dbs[1].execute("SELECT value FROM schema_meta WHERE key='local_generation'").fetchall()
-    captures = [json.loads(db.execute("SELECT configuration FROM replica_capture_state WHERE id='main'").fetchone()[0]) for db in dbs]
-    for name in ('sourceId', 'generation', 'epoch', 'actor'):
-        assert name in captures[0] and captures[0][name] == captures[1][name], 'changed-original-capture-binding'
+    captures = [db.execute("SELECT configuration FROM replica_capture_state WHERE id='main'").fetchone() for db in dbs]
+    assert all((row is None) == (captures[0] is None) for row in captures), 'changed-original-capture-presence'
+    capture_present = captures[0] is not None
+    if capture_present:
+        registrations = [json.loads(row[0]) for row in captures]
+        for name in ('sourceId', 'generation', 'epoch', 'actor'):
+            assert name in registrations[0] and registrations[0][name] == registrations[1][name], 'changed-original-capture-binding'
     witness_query = "SELECT key,value FROM schema_meta WHERE key GLOB 'replica:definition:*' OR key GLOB 'replica:compiled:*'"
     old_materials = dict(dbs[0].execute(witness_query))
     new_materials = dict(dbs[1].execute(witness_query))
@@ -122,7 +126,7 @@ def audit(source, target, output):
         db.rollback()
         db.close()
     assert hashes == [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
-    report = {'passed': True, 'legacyLogicalRowsPreserved': count, 'completeLogicalPayloadsPreserved': payloads, 'identityBindingsPreserved': len(bindings[0]), 'originalProfileWitnessesPreserved': len(old_materials), 'profileCachesValidated': len(caches[0]), 'originalPhysicalTablesChecked': len(tables), 'implicitRowidTablesChecked': rowids_checked, 'physicalTables': tables, 'inputFilesUnchanged': True, 'scope': 'unchanged complete logical values and versions, identity addresses, implicit rowids and retained original physical rows; immutable profile witnesses retained and mutable caches contract-equivalent; new rows permitted'}
+    report = {'passed': True, 'legacyLogicalRowsPreserved': count, 'completeLogicalPayloadsPreserved': payloads, 'identityBindingsPreserved': len(bindings[0]), 'originalProfileWitnessesPreserved': len(old_materials), 'profileCachesValidated': len(caches[0]), 'originalCaptureRegistrationPresent': capture_present, 'originalPhysicalTablesChecked': len(tables), 'implicitRowidTablesChecked': rowids_checked, 'physicalTables': tables, 'inputFilesUnchanged': True, 'scope': 'unchanged complete logical values and versions, identity addresses, implicit rowids and retained original physical rows; immutable profile witnesses retained and mutable caches contract-equivalent; new rows permitted'}
     Path(output).write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps({name: value for name, value in report.items() if name != 'physicalTables'}))
 

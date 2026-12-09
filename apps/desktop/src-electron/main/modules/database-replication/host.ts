@@ -29,6 +29,7 @@ import {
 } from "@tau/database-replication/store";
 import {
   completeReplicaMetadataStorage,
+  packReplicaMetadata,
   replicaMetadataStorageReady,
 } from "@tau/database-replication/metadata-maintenance";
 import {
@@ -395,6 +396,7 @@ export class DesktopReplicaHost {
     let initializing = false;
     let initialized = false;
     try {
+      packReplicaMetadata(database);
       const policies =
         registration.policies?.(readReplicationCatalog(database)) ??
         requireMainReplicationPolicies(readReplicationCatalog(database));
@@ -472,6 +474,7 @@ export class DesktopReplicaHost {
           })
           .immediate();
         store.close({ keepDatabase: true });
+        packReplicaMetadata(database, true);
         store = await ReplicaStore.open(
           driver,
           registration.configuration,
