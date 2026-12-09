@@ -78,6 +78,7 @@ export default {
     policy: {
       identity: "natural",
       appendOnly: true,
+      rowSnapshot: "immutable-physical@1",
       references: [
         {
           columns: ["session_id"],

@@ -5,6 +5,7 @@ import { CONTENT_ENTITY_TABLES } from "../../content-identities";
 export const libraryIdentityReplicationPolicy = {
   identity: "natural",
   appendOnly: true,
+  rowSnapshot: "immutable-physical@1",
   columnScopes: { confirmed_snapshot: "local" },
   atomicGroups: [["source_id", "baseline_id", "create_time"]],
 } satisfies TablePolicy;

@@ -23,6 +23,7 @@ export const contentHistoryReplicationPolicy = {
 export const historyRetirementReplicationPolicy = {
   identity: "natural",
   appendOnly: true,
+  rowSnapshot: "immutable-physical@1",
   references: [
     {
       columns: ["version_id"],

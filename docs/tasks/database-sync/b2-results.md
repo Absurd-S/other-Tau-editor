@@ -4738,3 +4738,9 @@ Rust迁移与共用引擎生成的同一小型库逐表比较typeof及SQL值，�
 实际Chrome生产Worker／WASM／Rust约千行整链115.250秒通过，包含普通旧库升级、原离线队列与冷重开0 PUT；首次候选故障恢复49.016秒通过，包括真实COMMIT失败、提交前／后进程退出、取消、暂停、原身份重开及已装基线不重读，0 PUT。候选旧断言曾直接查询旧row_key列而失败，现解开紧凑身份后继续核对同一原行SHA及来源，未删减断言。证据为stage6-storage-completion-{worker,candidate-final}.log、wasm-browser/62acd53c-4a74-41eb-aad6-f1d9a224c4ee及mobile-candidate/7f884a5f-2e07-4628-b579-f5a84a500cdf。
 
 独立Python只读核验候选7库：每库1025条原基线、7条实际物理见证、引用基准SHA／引用CRC、原profile和逐类型SQL重建完整逻辑SHA一致，其他原基线载荷及检查点逐字节相等，原outbox为空；完整性／外键与读前后文件SHA通过，网络全部GET、0 PUT。证据为stage6/storage-completion-independent.json；这是小型基线专项，未计真实全库历史／资源终验。引擎与两端类型、双端Vite生产构建、Rust格式及数据库边界通过。下一块按相邻声明启用可证明的主库不可变行，更新full-receiver-audit，再统一真实93MB／630MB及iPhone终验。mainReplicationReleaseReady保持false，不重开阶段3长测。
+
+## 阶段6主库显式轻量声明
+
+7个SQL相邻声明文件已对9种不可变只追加存储形状显式选择immutable-physical@1：来源身份、活动事实、恢复原行及分片／活动索引、历史退役事实、会话日志及旧文件留底、资源清单。含JSON的codec沿既有immutableJsonValue契约提供确定性物理编码，普通SQL值与引用沿共用捕获编码；没有按业务表名、插件ID或样本ID增加引擎分支。选择仅允许逐行证明，未知状态、非均一来源／版本和物理无法还原的行继续完整载荷，不把appendOnly本身当作丢弃载荷的充分条件。
+
+schema build／check／prepare通过，主库仍169表／171显式索引、schema52、protocolEpoch2，网络profile仍a1fc279a3089cbf18bcfb97c0425cde413215eaf9075c6381f0f0f2ad5fee2d1。共用Node／WASM重建和事务／续接、普通桌面登记相关59项通过，7项环境门控未运行不计通过，见stage6-main-witness-{schema,contracts}.log。没有重新运行阶段3真实规模或真机长测，当前声明接线不代表真实全库轻量行数量、体积／耗时／内存目标已通过。下一块先适配full-receiver-audit的紧凑身份和TW表示，再进行同口径正式全库终验；总门禁保持false。

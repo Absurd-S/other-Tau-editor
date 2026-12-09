@@ -4,6 +4,7 @@ import type { TablePolicy } from "../../replication";
 const recoveryRowsPolicy = (partsTable: string) =>
   ({
     appendOnly: true,
+    rowSnapshot: "immutable-physical@1",
     chunkedBlob: {
       partsTable,
       owner: "record_id",
@@ -38,6 +39,7 @@ export default {
   recovery_record_parts: {
     policy: {
       appendOnly: true,
+      rowSnapshot: "immutable-physical@1",
       identity: "natural",
       references: [
         { columns: ["record_id"], targetTable: "recovery_records", targetColumns: ["id"] },

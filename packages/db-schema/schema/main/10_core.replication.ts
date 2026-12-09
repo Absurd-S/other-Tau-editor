@@ -418,6 +418,7 @@ export default {
     storage: "operations",
     policy: {
       appendOnly: true,
+      rowSnapshot: "immutable-physical@1",
       codecs: { subject: "operation-subject@2" },
       jsonReferences: {
         subject: [
