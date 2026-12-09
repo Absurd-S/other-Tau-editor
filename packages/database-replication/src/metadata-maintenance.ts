@@ -304,6 +304,11 @@ export function packReplicaMetadata(db: Database.Database, start = false): boole
   };
   const before = check();
   if (before === intent.cookie) db.exec("VACUUM main");
+  if (db.pragma("journal_mode", { simple: true }) === "wal") {
+    const checkpoint = db.pragma("wal_checkpoint(TRUNCATE)") as { busy: number | bigint }[];
+    if (!checkpoint.length || Number(checkpoint[0]?.busy) !== 0)
+      throw new Error("REPLICA_UPGRADE_STALE: 旧读取事务结束后可继续压页，原材料保留");
+  }
   db.transaction(() => {
     const cookie = check();
     if (intent.configuration !== null) {

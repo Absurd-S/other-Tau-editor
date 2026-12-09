@@ -669,6 +669,7 @@ fn native_capture_ports() {
                 super::super::replica_commit::token(&db)
                     .map(|value| json!({"stamp":value,"pending":pending}))
             }
+            "pack" => Ok(json!({"packed": if input["interrupt"] == true { super::super::replica_metadata_pack::interrupt_receipt(&db)? } else { super::super::replica_metadata_pack::compact_if_eligible(&db)? }, "stamp":super::super::replica_commit::token(&db)?})),
             "bootstrapStreamInventory" => Ok(json!(
                 super::super::replica_changeset_transfer::active_count()
             )),

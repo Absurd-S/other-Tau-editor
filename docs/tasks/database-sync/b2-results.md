@@ -4788,3 +4788,17 @@ full-receiver-audit新增独立只读元数据读取器，不调用复制引擎�
 full-receiver-audit/run.mjs完整只读核验通过：632541条逻辑行、633453项原身份地址、1265082个基线／当前载荷位置（其中632560非空）、149张原物理表全部SQLite类型／原值保全；4份原定义／编译协议材料逐字节保持，3份可重建的本机profile缓存与原定义的完整规范表契约相等。审计初轮错误地把replica:profile本机缓存列序／SQL格式当成不可变原件；该键的已有生产测试与实现允许刷新，现原定义／协议包仍逐字节比较，源／目标缓存各自与原协议指纹和全部规范字段、索引、约束比对。六份真实缓存通过、六份同hash篡改字段负控拒绝；Node／WASM迁移、COMMIT回滚及新增缓存语义负控2项通过。没有放松用户行、历史、发件或原材料的断言。证据为stage6/real-native-upgrade-audit-checked.json、profile-cache-contract-probe.json及stage6-profile-cache-semantic-contract.log。
 
 尚未完成物理回收：实际目标文件895541248字节，218638页中105504页空闲；dbstat私有行／身份及索引仍有页内空隙，逐项页数见stage6/real-native-upgrade-dbstat.json。不得用有效页数代替库文件大小。下一项为通用原生压页、捕获cookie原位续接及中断恢复，再做同份旧库的压页后独立核验；93MB首次正式流式基线与iPhone成本仍未计通过，总门禁保持false。
+
+## 阶段6原生压页与共用回执续接
+
+原生升级提交后及普通开库已接通用物理回收，复用共用引擎的replica:metadata-pack意图，不增加业务归档表或新磁盘目录。完整物理目录及不透明捕获配置必须不变，只接续VACUUM产生的一次schema cookie变化；未知无索引隐式rowid表不启动压页。WAL被旧读取事务固定时保留原视图、意图及旧捕获登记，等待读取结束再继续；两端实现均在捕获回执前完成TRUNCATE检查点，失败不伪报回收完成。
+
+真实已升级库的另一个一致性副本native-metadata-pack/c6b815c2-8bf4-4b0a-81c2-954c3ef8bbb8通过：895541248字节压至380289024字节（约362.672MiB），WAL为0；218638页／105504空闲页变为92844页／71空闲页。原生VACUUM及检查点实测2090.428毫秒，刻意在捕获回执前中断后由共用引擎接回，原生连接身份不变，未再次VACUUM；96份事件、80份发件、原检查点、完整性与外键保持，输入SHA不变。原生测试编译及全套夹具共30.920秒，不冒充全库同步耗时或真机指标。
+
+完整dbstat前后明细在该目录summary.json：replica_rows由135499776降至67371008字节，replica_identity由49459200降至44003328字节，两项唯一索引分别由46186496／33927168降至41316352／30146560字节。相对冻结630403072字节既有库，实际文件减少约39.7%；仍超出220—320MiB预期，不将空闲页或有效页数替代文件大小，不宣称体积专项已达标。下一项为93MB首次正式流式基线的同入口测量，再依据实际最大开销处理尚存差距；iPhone、热回执／投影及平台终验仍待完成。
+
+原生压页四项契约通过：真实回执COMMIT拒绝后的冷重开、隐式rowid／BLOB／AUTOINCREMENT保全、真实DDL／配置变化拒绝、固定WAL读取事务续接；共用引擎既有回执失败用例新增WAL读取边界通过。相关原生升级6项通过，1项依赖专用语料未在本命令运行不计通过；引擎与双端类型、数据库边界通过。证据为stage6-native-pack-wal-contracts.log、stage6-shared-pack-wal-contract.log、stage6-native-pack-upgrade-contracts.log与stage6-real-native-pack.log。
+
+压页后full-receiver-audit/run.mjs从原v2输入独立只读核验通过：632541逻辑行、633453身份及632560非空完整逻辑载荷保持，149张原物理表逐类型／原值保持，其中144张普通rowid表另核对隐藏rowid；原定义原件、缓存完整契约及输入文件SHA保持。证据为stage6/real-native-packed-audit.json及stage6-real-native-packed-audit.log。仅完成既有库分段接纳与压页，不将此前600秒整轮中断改写为成功。
+
+双端Vite生产构建及文档检查通过，保留既有分块／动态导入／sourcemap提示与两项超期notes警告；未签名打包、未部署，未将本机生产bundle当作真机运行证据。日志为stage6-native-pack-{desktop-build,mobile-build,docs}.log。

@@ -36,6 +36,7 @@ it("整理完成后捕获状态提交失败可冷重开恢复，隐藏rowid和�
       CREATE TABLE replica_capture_state(id TEXT PRIMARY KEY,configuration TEXT,schema_cookie INTEGER);
       CREATE TABLE queue(id TEXT PRIMARY KEY,payload BLOB);INSERT INTO queue VALUES('unconfirmed',x'00FF80')`);
     const cookie = Number(database.pragma("schema_version", { simple: true }));
+    database.pragma("journal_mode=WAL");
     database.prepare("INSERT INTO replica_capture_state VALUES('main','original',?)").run(cookie);
     const raw = () => [
       database.prepare("SELECT rowid,id,hex(bytes) FROM facts ORDER BY rowid").all(),
@@ -58,6 +59,21 @@ it("整理完成后捕获状态提交失败可冷重开恢复，隐藏rowid和�
     const recovered = database.serialize();
     expect(packReplicaMetadata(database)).toBe(false);
     expect(database.serialize()).toEqual(recovered);
+    database.pragma("busy_timeout=0");
+    const reader = new Database(file, { readonly: true });
+    try {
+      reader.exec("BEGIN");
+      reader.prepare("SELECT * FROM facts").all();
+      expect(() => packReplicaMetadata(database, true)).toThrow("REPLICA_UPGRADE_STALE:");
+      expect(reader.prepare("SELECT rowid,id FROM facts ORDER BY rowid").all()).toEqual([
+        { rowid: 17, id: "kept" },
+        { rowid: 31, id: "other" },
+      ]);
+    } finally {
+      reader.close();
+    }
+    expect(packReplicaMetadata(database)).toBe(true);
+    expect(raw()).toEqual(before);
     database.exec(
       "CREATE TABLE opaque(bytes BLOB);INSERT INTO opaque(rowid,bytes)VALUES(19,x'00FF')"
     );

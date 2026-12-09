@@ -35,12 +35,14 @@ pub(super) fn ensure_main_file(root: &std::path::Path, name: &str) -> Result<Con
         Connection::open(&path)
     }
     .map_err(|e| format!("DB_OPEN_FAILED: {e}"))?;
+    super::replica_metadata_pack::pack(&conn, false)?;
     super::replica_library_publication::validate_existing(root, name, &conn)?;
     if super::replica_upgrade::required(&conn)? {
         return Err("REPLICA_UPGRADE_REQUIRED: 已有同步资料库须先完成本机升级，原材料保留".into());
     }
     migrator::ensure_main_schema(&conn)?;
     migrator::finish_main_schema_data_migrations(&conn)?;
+    super::replica_metadata_pack::compact_if_eligible(&conn)?;
     Ok(conn)
 }
 
@@ -72,6 +74,7 @@ fn open_active_connection(app: &AppHandle, replica: bool) -> Result<ActiveConnec
     };
     if let Some(cached) = guard.as_mut() {
         if cached.db_name == db_name {
+            super::replica_metadata_pack::pack(&cached.conn, false)?;
             if !replica && !cached.prepared {
                 ensure_database_file(app, &db_name)?;
                 cached.prepared = true;
@@ -88,6 +91,7 @@ fn open_active_connection(app: &AppHandle, replica: bool) -> Result<ActiveConnec
         connection
             .execute_batch("PRAGMA foreign_keys=ON;PRAGMA busy_timeout=5000;")
             .map_err(|e| e.to_string())?;
+        super::replica_metadata_pack::pack(&connection, false)?;
         if !super::replica_registration::has_replica_material(&connection)? {
             return Err("REPLICA_UPGRADE_INVALID: 原资料库没有可接管的复制材料".into());
         }

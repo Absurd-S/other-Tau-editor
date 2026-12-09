@@ -599,6 +599,9 @@ fn commit_changes(
     )?;
     #[cfg(test)]
     upgrade_timing(timing, "committed");
+    if request.reference_storage == Some(2) {
+        super::replica_metadata_pack::pack(db, true)?;
+    }
     replica_commit::token(db)
 }
 

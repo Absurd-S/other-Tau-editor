@@ -78,11 +78,18 @@ def audit(source, target, output):
     assert all(bindings[1].get(identity) == address for identity, address in bindings[0].items()), 'changed-original-identity-binding'
     mutable = {'schema_meta', 'data_change_log', 'replica_state', 'replica_capture_state', 'replica_rows', 'replica_identity'}
     tables = {}
+    rowid_tables = {name for name, wr in dbs[0].execute("SELECT name,wr FROM pragma_table_list WHERE schema='main'") if not wr}
+    rowids_checked = 0
     for table, in dbs[0].execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
         if table in mutable:
             continue
         columns = [row[1] for row in dbs[0].execute('PRAGMA table_info("' + table + '")')]
-        sql = 'SELECT ' + ','.join('"' + name + '"' for name in columns) + ' FROM "' + table + '"'
+        target_columns = {row[1] for row in dbs[1].execute('PRAGMA table_info("' + table + '")')}
+        alias = next((name for name in ('rowid', '_rowid_', 'oid') if name not in set(columns) | target_columns), None) if table in rowid_tables else None
+        if table in rowid_tables:
+            assert alias is not None, 'unverifiable-original-implicit-rowid:' + table
+            rowids_checked += 1
+        sql = 'SELECT ' + (('"' + alias + '",') if alias else '') + ','.join('"' + name + '"' for name in columns) + ' FROM "' + table + '"'
         before, after = [collections.Counter(tuple(typed(value) for value in row) for row in db.execute(sql)) for db in dbs]
         assert not before - after, 'changed-original-physical-rows:' + table
         tables[table] = {'preservedRows': sum(before.values()), 'newRows': sum((after - before).values())}
@@ -115,7 +122,7 @@ def audit(source, target, output):
         db.rollback()
         db.close()
     assert hashes == [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
-    report = {'passed': True, 'legacyLogicalRowsPreserved': count, 'completeLogicalPayloadsPreserved': payloads, 'identityBindingsPreserved': len(bindings[0]), 'originalProfileWitnessesPreserved': len(old_materials), 'profileCachesValidated': len(caches[0]), 'originalPhysicalTablesChecked': len(tables), 'physicalTables': tables, 'inputFilesUnchanged': True, 'scope': 'unchanged complete logical values and versions, identity addresses and retained original physical rows; immutable profile witnesses retained and mutable caches contract-equivalent; new rows permitted'}
+    report = {'passed': True, 'legacyLogicalRowsPreserved': count, 'completeLogicalPayloadsPreserved': payloads, 'identityBindingsPreserved': len(bindings[0]), 'originalProfileWitnessesPreserved': len(old_materials), 'profileCachesValidated': len(caches[0]), 'originalPhysicalTablesChecked': len(tables), 'implicitRowidTablesChecked': rowids_checked, 'physicalTables': tables, 'inputFilesUnchanged': True, 'scope': 'unchanged complete logical values and versions, identity addresses, implicit rowids and retained original physical rows; immutable profile witnesses retained and mutable caches contract-equivalent; new rows permitted'}
     Path(output).write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps({name: value for name, value in report.items() if name != 'physicalTables'}))
 
