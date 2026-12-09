@@ -14,6 +14,8 @@ import { ReplicaStore } from "@tau/database-replication/store";
 import {
   upgradeReplicaReferenceStorage,
   completeReplicaMetadataStorage,
+  canDeferReplicaMetadataCompaction,
+  replicaMetadataPayloadCounts,
 } from "@tau/database-replication/metadata-maintenance";
 import { bytesHash } from "@tau/database-replication/transport";
 import {
@@ -138,6 +140,16 @@ export async function upgradeMobileReplica(
       throw new Error("REPLICA_REPLY_INVALID: 升级文件预检未打开");
     const driver = prepared.driver;
     let store: ReplicaStore | undefined;
+    const summarizeRows = () => {
+      const { payloads: count, witnesses: applied } = replicaMetadataPayloadCounts(driver.db);
+      diagnostics.emit("lifecycle", "upgrade", {
+        reason: "row-storage-summary",
+        count,
+        applied,
+        pending: count - applied,
+        role: "candidate",
+      });
+    };
     try {
       await step("reference-layout", () =>
         driver.db.transaction(() => upgradeReplicaReferenceStorage(driver.db)).immediate()
@@ -163,6 +175,7 @@ export async function upgradeMobileReplica(
         "schema_meta",
       ]);
       rememberMainReplicaProfileStep(driver.db, anchor, profile, SCHEMA_REVISION);
+      const deferCompaction = canDeferReplicaMetadataCompaction(driver.db);
       store = await step("logical-storage-and-profile", () =>
         ReplicaStore.open(
           driver,
@@ -176,12 +189,15 @@ export async function upgradeMobileReplica(
             previousProfiles,
             protocolEpoch: REPLICA_VERSION.protocolEpoch,
             ...mainReplicaStoreOptions(policies, { content: mobileContentReplicaProjection }),
+            compactMetadata: deferCompaction ? false : undefined,
           }
         )
       );
+      summarizeRows();
       await step("complete-storage", () =>
         driver.db.transaction(() => completeReplicaMetadataStorage(driver.db)).immediate()
       );
+      summarizeRows();
       const output = await spools.create();
       spool = output;
       await step("export-upgrade-changes", () => driver.writeDelta(bytes => output.write(bytes)));

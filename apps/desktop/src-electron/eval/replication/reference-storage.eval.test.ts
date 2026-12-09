@@ -34,7 +34,11 @@ const { Metadata, compareMetadata } = createRequire(import.meta.url)(
 it.runIf(process.env.TAU_METADATA_UPGRADE_BENCH === "1").each(["Node", "WASM"] as const)(
   "%s不可变事实存储升级分步计量且独立保全全部逻辑载荷",
   async engine => {
-    const directory = resolve("../../output/replica-business/metadata-upgrade-bench", engine);
+    const eager = process.env.TAU_METADATA_UPGRADE_EAGER === "1";
+    const directory = resolve(
+      "../../output/replica-business/metadata-upgrade-bench",
+      `${engine}-${eager ? "eager" : "deferred"}`
+    );
     mkdirSync(directory, { recursive: true });
     const driver =
       engine === "Node"
@@ -77,6 +81,8 @@ it.runIf(process.env.TAU_METADATA_UPGRADE_BENCH === "1").each(["Node", "WASM"] a
           },
         })
       );
+      const previous = store.profile;
+      const schemaSql = "CREATE TABLE future_facts(id TEXT PRIMARY KEY NOT NULL,value TEXT)";
       const db = driver.db,
         configuration = store.configuration;
       db.prepare("INSERT INTO schema_meta VALUES(?,?)").run(
@@ -90,6 +96,9 @@ it.runIf(process.env.TAU_METADATA_UPGRADE_BENCH === "1").each(["Node", "WASM"] a
         resolve(directory, "fixture.json"),
         JSON.stringify({
           configuration,
+          schemaSql,
+          previousProfiles: [previous],
+          compactMetadata: eager,
           policies: {
             ...rules,
             audit_facts: { ...rules.audit_facts, rowSnapshot: "immutable-physical@1" },
@@ -98,6 +107,7 @@ it.runIf(process.env.TAU_METADATA_UPGRADE_BENCH === "1").each(["Node", "WASM"] a
       );
       original = new Database(image);
       store.close({ keepDatabase: true });
+      db.exec(schemaSql);
       await step("reference-layout", () =>
         db.transaction(() => upgradeReplicaReferenceStorage(db)).immediate()
       );
@@ -111,7 +121,8 @@ it.runIf(process.env.TAU_METADATA_UPGRADE_BENCH === "1").each(["Node", "WASM"] a
           },
           undefined,
           undefined,
-          standardReplicaCodecs
+          standardReplicaCodecs,
+          { previousProfiles: [previous], compactMetadata: eager ? undefined : false }
         )
       );
       await step("complete-storage", () =>

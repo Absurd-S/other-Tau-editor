@@ -13,7 +13,7 @@ import { mobileContentReplicaProjection } from "../../src/services/replica-conte
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
 import type { ReplicaDataScope } from "@tau/database-replication/transport";
-import type { TablePolicy } from "@tau/db-schema/replication";
+import type { TablePolicy, ReplicationProfile } from "@tau/db-schema/replication";
 import { Buffer } from "@tau/database-replication/bytes";
 import {
   upgradeReplicaReferenceStorage,
@@ -29,6 +29,9 @@ export interface FilePlanningFixture {
   metadataUpgrade?: {
     configuration: { source: string; epoch: string; actor: string };
     policies: Record<string, TablePolicy>;
+    schemaSql?: string;
+    previousProfiles?: readonly ReplicationProfile[];
+    compactMetadata?: boolean;
   };
 }
 
@@ -130,6 +133,7 @@ async function run(data: FilePlanningFixture) {
         input = data.metadataUpgrade,
         timings: Record<string, number> = {};
       let last = performance.now();
+      if (input.schemaSql) db.exec(input.schemaSql);
       phase("reference-layout");
       db.transaction(() => upgradeReplicaReferenceStorage(db)).immediate();
       timings.referenceLayout = performance.now() - last;
@@ -141,7 +145,11 @@ async function run(data: FilePlanningFixture) {
         input.policies,
         undefined,
         undefined,
-        mobileReplicaCodecs
+        mobileReplicaCodecs,
+        {
+          previousProfiles: input.previousProfiles,
+          compactMetadata: input.compactMetadata === false ? false : undefined,
+        }
       );
       timings.rowWitnesses = performance.now() - last;
       last = performance.now();

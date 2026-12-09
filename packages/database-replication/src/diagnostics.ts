@@ -294,6 +294,7 @@ const reasons = new Set([
   "reference-layout",
   "logical-storage-and-profile",
   "complete-storage",
+  "row-storage-summary",
   "export-upgrade-changes",
   "commit-upgrade-changes",
 ]);

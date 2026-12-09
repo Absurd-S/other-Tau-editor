@@ -5,7 +5,11 @@ import { decodeUtf8, encodeUtf8, Buffer } from "./bytes";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { ReplicaRowRecords } from "./row-records";
 import { LEGACY_ROW_STORAGE_FORMAT, PACKED_ROW_STORAGE_FORMAT, ROW_STORAGE_FORMAT } from "./rows";
-import { readReplicaRowWitness, replicaRowWitnesses } from "./row-witness";
+import {
+  readReplicaRowWitness,
+  replicaRowWitnesses,
+  REPLICA_ROW_WITNESS_PREFIX,
+} from "./row-witness";
 import { upgradeReplicaReferenceStorage } from "./reference-migration";
 import {
   completeReplicaReferenceStorage,
@@ -14,6 +18,31 @@ import {
 
 export function replicaMetadataStorageReady(db: Database.Database): boolean {
   return replicaRowStorageReady(db) && replicaReferenceStorageCompleted(db);
+}
+
+/** 原JSON表示须先接管，二进制旧行可以等profile转换后再一次性瘦身。 */
+export function canDeferReplicaMetadataCompaction(db: Database.Database): boolean {
+  const format = db.prepare("SELECT materialized FROM replica_state WHERE id='main'").pluck().get();
+  return (
+    format instanceof Uint8Array &&
+    (Buffer.from(format).equals(PACKED_ROW_STORAGE_FORMAT) ||
+      Buffer.from(format).equals(ROW_STORAGE_FORMAT))
+  );
+}
+
+export function replicaMetadataPayloadCounts(db: Database.Database): {
+  payloads: number;
+  witnesses: number;
+} {
+  const prefix = REPLICA_ROW_WITNESS_PREFIX;
+  const row = db
+    .prepare(`SELECT count(baseline)+count(materialized) AS payloads,
+    COALESCE(SUM(substr(baseline,1,?)=?),0)+COALESCE(SUM(substr(materialized,1,?)=?),0) AS witnesses FROM replica_rows`)
+    .get(prefix.length, prefix, prefix.length, prefix) as {
+    payloads: number | bigint;
+    witnesses: number | bigint;
+  };
+  return { payloads: Number(row.payloads), witnesses: Number(row.witnesses) };
 }
 
 /** 旧源的隔离观察只补齐引擎本机表，原业务结构和捕获材料继续按旧规则读取。 */
