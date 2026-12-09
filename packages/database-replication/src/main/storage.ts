@@ -19,6 +19,7 @@ import { mainReplicaRootContributor, type MainReplicaRootPorts } from "./retenti
 import {
   admitReplicaHistoryGcPublication,
   prepareReplicaHistoryGcApply,
+  deferReplicaHistoryGcApply,
 } from "./history-gc-exchange";
 
 export interface MainReplicaStoragePorts {
@@ -42,6 +43,7 @@ export function mainReplicaStoreOptions(
   | "localRoots"
   | "admitMaintenancePublication"
   | "prepareApply"
+  | "deferApply"
 > {
   const types = mainReplicaStorageTypes(policies),
     localScope = mainReplicaLocalScope(policies);
@@ -86,6 +88,7 @@ export function mainReplicaStoreOptions(
       ? {
           admitMaintenancePublication: admitReplicaHistoryGcPublication,
           prepareApply: prepareReplicaHistoryGcApply,
+          deferApply: deferReplicaHistoryGcApply,
           publicationPolicy: createContentPublicationPolicy(
             ports.readContentCheckpoint,
             localScope

@@ -20,6 +20,7 @@ import {
 import {
   admitReplicaHistoryGcPublication,
   prepareReplicaHistoryGcApply,
+  deferReplicaHistoryGcApply,
 } from "@tau/database-replication/main/history-gc-exchange";
 import { replicaLocalFactGcPlans } from "@tau/database-replication/resource-gc-fence";
 import { decodeReplicaFactGcMark } from "@tau/database-replication/fact-gc-mark";
@@ -79,6 +80,7 @@ for (const backend of ["node", "wasm"] as const)
       localRoots: rootContributor,
       admitMaintenancePublication: admitReplicaHistoryGcPublication,
       prepareApply: prepareReplicaHistoryGcApply,
+      deferApply: deferReplicaHistoryGcApply,
       publicationPolicy: () => ({ scopes: () => ["history"], ready: () => true }),
     };
     const stores: ReplicaStore[] = [],
@@ -149,7 +151,10 @@ for (const backend of ["node", "wasm"] as const)
       for (const frame of stores[0]!.frames())
         expect(await stores[1]!.receive(frame)).toBe("known");
       stores[1]!.reconcile();
-      const createEndpoint = (store: ReplicaStore) =>
+      const originalProfile = stores[0]!.profile,
+        originalCheckpoint = stores[0]!.checkpoint(),
+        revisions = [52, 52];
+      const createEndpoint = (store: ReplicaStore, revision: number) =>
         new ReplicaHistoryGcEndpoint(async operation => {
           const roots = store.factRoots("history-payload@1"),
             snapshot = canonicalJson(roots);
@@ -165,14 +170,14 @@ for (const backend of ["node", "wasm"] as const)
               roots: string;
             }) {
               const local = { complete: roots.complete, versions: roots.identities },
-                inspection = inspectReplicaHistoryGc(store, input.plan, 52, local);
+                inspection = inspectReplicaHistoryGc(store, input.plan, revision, local);
               return transitionReplicaHistoryGc(
                 store,
                 {
                   ...input,
                   verified: { roots: input.roots, payloads: inspection.payloadsDigest },
                 },
-                52,
+                revision,
                 local
               );
             },
@@ -182,15 +187,24 @@ for (const backend of ["node", "wasm"] as const)
           } finally {
             await proof.close();
           }
-        }, 52);
-      const endpoints = stores.map(createEndpoint);
-      const reopen = async (at: number) => {
+        }, revision);
+      const endpoints = stores.map(store => createEndpoint(store, 52));
+      const reopen = async (at: number, upgrade = false) => {
         syncs[at]!.stop();
         const previous = stores[at]!,
           configuration = previous.configuration,
-          image = previous.driver.db.serialize();
+          image = previous.driver.db.serialize(),
+          previousProfiles = upgrade
+            ? [previous.profile, ...previous.previousProfiles]
+            : previous.previousProfiles;
         previous.close();
         drivers[at] = runtime ? runtime.open(image) : new ReplicaDriver({}, Buffer.from(image));
+        if (upgrade) {
+          drivers[at]!.db.exec(
+            "ALTER TABLE content_history_versions ADD COLUMN additive_payload TEXT"
+          );
+          revisions[at] = 53;
+        }
         const store = await ReplicaStore.open(
           drivers[at]!,
           configuration,
@@ -198,10 +212,10 @@ for (const backend of ["node", "wasm"] as const)
           undefined,
           undefined,
           standardReplicaCodecs,
-          { ...options, initialization: "resume" }
+          { ...options, previousProfiles, initialization: "resume" }
         );
         stores[at] = store;
-        const endpoint = createEndpoint(store);
+        const endpoint = createEndpoint(store, revisions[at]!);
         endpoints[at] = endpoint;
         channels[at] = new ReplicaFactGcChannel(
           provider,
@@ -211,7 +225,7 @@ for (const backend of ["node", "wasm"] as const)
               profile: store.profile.hash,
               checkpoint: store.publicationCheckpointSource().header.id,
               protocolEpoch: 2,
-              schemaRevision: 52,
+              schemaRevision: revisions[at]!,
             },
             actor: store.configuration.actor,
             local: () => replicaLocalFactGcPlans(store.driver.db, library),
@@ -221,10 +235,10 @@ for (const backend of ["node", "wasm"] as const)
         syncs[at] = new AutomaticReplicaSync(
           store,
           provider,
-          52,
+          revisions[at]!,
           60000,
           undefined,
-          undefined,
+          { schemaRevision: 52, profile: originalProfile.hash },
           undefined,
           undefined,
           context => channels[at]!.run(context)
@@ -375,7 +389,7 @@ for (const backend of ["node", "wasm"] as const)
       expect(stores.every(store => store.resourceCollectionHeld())).toBe(true);
       for (const [at, store] of stores.entries())
         writeFileSync(join(directory, `committed-${at}.db`), store.driver.db.serialize());
-      await reopen(0);
+      await reopen(0, true);
       await advance(
         () =>
           channels.every(channel =>
@@ -435,7 +449,7 @@ for (const backend of ["node", "wasm"] as const)
         detachedDriver,
         { ...library, actor: "detached" },
         policies,
-        stores[0]!.checkpoint(),
+        originalCheckpoint,
         undefined,
         standardReplicaCodecs,
         options
@@ -570,10 +584,234 @@ for (const backend of ["node", "wasm"] as const)
           if (["a#1", "a#2"].includes(event?.id))
             expect(await detached.receive(bytes)).toBe("known");
         }
+        const historyBefore = detachedDriver.db
+          .prepare("SELECT id,metadata,state,retired FROM content_history_versions ORDER BY id")
+          .all();
+        detached.reconcile();
+        expect(
+          detachedDriver.db
+            .prepare("SELECT id,metadata,state,retired FROM content_history_versions ORDER BY id")
+            .all()
+        ).toEqual(historyBefore);
+        expect(
+          detachedDriver.db
+            .prepare("SELECT status FROM replica_applications WHERE event_id='a#2'")
+            .pluck()
+            .get()
+        ).toBe("waiting");
         const unadmitted = detachedDriver.db.serialize();
-        expect(() => detached.reconcile()).toThrow("REPLICA_HISTORY_GC_ADMISSION_REQUIRED");
-        expect(detachedDriver.db.serialize()).toEqual(unadmitted);
         writeFileSync(join(directory, "unadmitted.db"), unadmitted);
+        detached.close();
+        const observerDriver = runtime
+          ? runtime.open(unadmitted)
+          : new ReplicaDriver({}, Buffer.from(unadmitted));
+        observerDriver.db.exec(
+          "ALTER TABLE content_history_versions ADD COLUMN additive_payload TEXT"
+        );
+        const observer = await ReplicaStore.open(
+            observerDriver,
+            { ...library, actor: "detached" },
+            policies,
+            undefined,
+            undefined,
+            standardReplicaCodecs,
+            { ...options, previousProfiles: [originalProfile], initialization: "resume" }
+          ),
+          observerEndpoint = createEndpoint(observer, 53),
+          executedPlan = [...replicaLocalFactGcPlans(stores[0]!.driver.db, library)].find(
+            plan =>
+              decodeReplicaFactGcMark(plan.bytes, { ...library, id: plan.id }).mark.nonce ===
+              execute.id
+          );
+        if (!executedPlan) throw new Error("已执行回收计划不存在");
+        let observerSync: AutomaticReplicaSync | undefined;
+        try {
+          await observerEndpoint.participate({ action: "remember", plan: executedPlan.bytes });
+          const records = await readReplicaFactGcControls(
+              actual,
+              library,
+              executedPlan.id,
+              () => undefined
+            ),
+            round = records.find(material => material.value.kind === "quarantine");
+          if (!round) throw new Error("核准隔离原件不存在");
+          const confirmations = await readReplicaFactGcControls(
+              actual,
+              library,
+              round.id,
+              () => undefined
+            ),
+            authorization = {
+              plan: executedPlan.bytes,
+              quarantine: round.bytes,
+              held: records
+                .filter(
+                  material => material.value.kind === "reply" && material.value.phase === "held"
+                )
+                .map(material => material.bytes),
+              confirmed: confirmations
+                .filter(
+                  material => material.value.kind === "reply" && material.value.phase === "confirm"
+                )
+                .map(material => material.bytes),
+            },
+            gcFrame = await observerEndpoint.committed({
+              plan: executedPlan.bytes,
+              issuer: "detached",
+            });
+          expect(gcFrame).toBeUndefined();
+          const originalGc = stores[0]!
+            .frames()
+            .find(bytes => JSON.parse(Buffer.from(bytes).toString()).event?.id === "a#2");
+          if (!originalGc) throw new Error("原回收事务不存在");
+          const frameName = [...puts.keys()].find(
+            name => name.includes("/events/") && name.endsWith(`${bytesHash(originalGc)}.bin`)
+          );
+          if (!frameName) throw new Error("已核准事件对象不存在");
+          const received = await actual.get(frameName);
+          if (!received) throw new Error("已核准事件原件缺失");
+          observerDriver.db.exec(
+            "CREATE TEMP TRIGGER fail_observer_commit AFTER UPDATE OF state ON main.content_history_versions WHEN old.state IS NULL AND new.state IS NOT NULL BEGIN INSERT INTO guard_child VALUES(404);END"
+          );
+          const before = observerDriver.db.serialize(),
+            noticed: boolean[] = [],
+            stop = observer.onCommitted(() =>
+              noticed.push(
+                Number(
+                  observerDriver.db
+                    .prepare("SELECT count(*) FROM content_history_versions WHERE state IS NULL")
+                    .pluck()
+                    .get()
+                ) === 0
+              )
+            );
+          writeFileSync(join(directory, "observer-before.db"), before);
+          await expect(observerEndpoint.accept({ authorization, frame: received })).rejects.toThrow(
+            /FOREIGN KEY|787/i
+          );
+          expect(observerDriver.db.serialize()).toEqual(before);
+          expect(noticed).toEqual([]);
+          writeFileSync(join(directory, "observer-failed.db"), observerDriver.db.serialize());
+          observerDriver.db.exec("DROP TRIGGER fail_observer_commit");
+          const observerChannel = new ReplicaFactGcChannel(
+            provider,
+            replicaHistoryGcPorts(observerEndpoint, {
+              scope: {
+                ...library,
+                profile: observer.profile.hash,
+                checkpoint: observer.publicationCheckpointSource().header.id,
+                protocolEpoch: 2,
+                schemaRevision: 53,
+              },
+              actor: "detached",
+              local: () => replicaLocalFactGcPlans(observerDriver.db, library),
+            }),
+            0
+          );
+          observerSync = new AutomaticReplicaSync(
+            observer,
+            provider,
+            53,
+            60000,
+            undefined,
+            { schemaRevision: 52, profile: originalProfile.hash },
+            undefined,
+            undefined,
+            context => observerChannel.run(context)
+          );
+          await observerSync.start();
+          await observerSync.flush();
+          expect(observerChannel.status.find(plan => plan.id === execute.id)?.phase).toBe("done");
+          expect(observer.resourceCollectionHeld()).toBe(false);
+          expect(
+            observerDriver.db
+              .prepare("SELECT event_id FROM replica_outbox ORDER BY event_id")
+              .pluck()
+              .all()
+          ).toEqual(["detached#1", "detached#2", "detached#3"]);
+          expect(
+            Number(
+              observerDriver.db
+                .prepare("SELECT count(*) FROM content_history_versions WHERE state IS NULL")
+                .pluck()
+                .get()
+            )
+          ).toBe(0);
+          expect(noticed.length).toBeGreaterThan(0);
+          expect(noticed.every(Boolean)).toBe(true);
+          stop();
+          const observerImage = observerDriver.db.serialize(),
+            observerProfile = observer.profile.hash,
+            observerFrames = observer.frames().map(bytes => bytesHash(bytes)),
+            beforeCold = [...puts.values()].reduce((sum, value) => sum + value, 0);
+          writeFileSync(join(directory, "observer-final.db"), observerImage);
+          observerSync.stop();
+          observer.close();
+          const coldDriver = runtime
+              ? runtime.open(observerImage)
+              : new ReplicaDriver({}, Buffer.from(observerImage)),
+            cold = await ReplicaStore.open(
+              coldDriver,
+              { ...library, actor: "detached" },
+              policies,
+              undefined,
+              undefined,
+              standardReplicaCodecs,
+              { ...options, previousProfiles: [originalProfile], initialization: "resume" }
+            ),
+            coldEndpoint = createEndpoint(cold, 53),
+            coldChannel = new ReplicaFactGcChannel(
+              provider,
+              replicaHistoryGcPorts(coldEndpoint, {
+                scope: {
+                  ...library,
+                  profile: cold.profile.hash,
+                  checkpoint: cold.publicationCheckpointSource().header.id,
+                  protocolEpoch: 2,
+                  schemaRevision: 53,
+                },
+                actor: "detached",
+                local: () => replicaLocalFactGcPlans(coldDriver.db, library),
+              }),
+              0
+            ),
+            coldSync = new AutomaticReplicaSync(
+              cold,
+              provider,
+              53,
+              60000,
+              undefined,
+              { schemaRevision: 52, profile: originalProfile.hash },
+              undefined,
+              undefined,
+              context => coldChannel.run(context)
+            );
+          try {
+            await coldSync.start();
+            await coldSync.flush();
+            const coldPuts = [...puts.values()].reduce((sum, value) => sum + value, 0) - beforeCold;
+            expect(coldPuts).toBe(0);
+            expect(cold.resourceCollectionHeld()).toBe(false);
+            expect(cold.frames().map(bytes => bytesHash(bytes))).toEqual(observerFrames);
+            writeFileSync(join(directory, "observer-cold.db"), coldDriver.db.serialize());
+            writeFileSync(
+              join(directory, "observer.json"),
+              canonicalJson({
+                noticed,
+                profile: observerProfile,
+                plan: executedPlan.id,
+                frames: observerFrames,
+                coldPuts,
+              })
+            );
+          } finally {
+            coldSync.stop();
+            cold.close();
+          }
+        } finally {
+          observerSync?.stop();
+          if (observerDriver.db.open) observer.close();
+        }
         writeFileSync(
           join(directory, "late.json"),
           canonicalJson({
@@ -584,7 +822,7 @@ for (const backend of ["node", "wasm"] as const)
           })
         );
       } finally {
-        detached.close();
+        if (detachedDriver.db.open) detached.close();
       }
       console.info("[history-gc-control]", directory);
     } finally {

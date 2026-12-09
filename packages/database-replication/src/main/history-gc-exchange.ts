@@ -42,7 +42,7 @@ export interface ReplicaHistoryGcPublication {
   readonly authorization: ReplicaFactGcAuthorization;
   readonly frame: Uint8Array;
 }
-function publication(
+function historyGcPublication(
   authorization: ReplicaFactGcAuthorization,
   frame: Uint8Array
 ): ReplicaHistoryGcPublication {
@@ -53,10 +53,11 @@ function validateEvent(
   permission: Pick<Permission, "mark" | "issuer">,
   event: ReplicaEvent
 ) {
-  const { mark, issuer } = permission;
+  const { mark, issuer } = permission,
+    profile = store.frameProfile(encodeReplicaEvent(event));
   if (
     mark.handler !== "history-payload@1" ||
-    mark.scope.profile !== store.profile.hash ||
+    mark.scope.profile !== profile.hash ||
     event.source !== mark.scope.source ||
     event.epoch !== mark.scope.epoch ||
     event.profile !== mark.scope.profile ||
@@ -65,7 +66,7 @@ function validateEvent(
     event.mutations.length !== mark.entries.length
   )
     return invalid();
-  const table = store.profile.tables.find(table => table.name === "content_history_versions"),
+  const table = profile.tables.find(table => table.name === "content_history_versions"),
     payload = table?.fields.find(field => field.codec === "history-payload@1"),
     retired = table?.fields.find(
       field => field.columns.length === 1 && field.columns[0] === "retired"
@@ -81,9 +82,7 @@ function validateEvent(
       !allowed.delete(referenceKey(mutation.row))
     )
       return invalid();
-    const before = store.logicalRow(mutation.row);
-    if (!before || before.deleted || !mutation.fields[payload.id] || !mutation.fields[retired.id])
-      return invalid();
+    if (!mutation.fields[payload.id] || !mutation.fields[retired.id]) return invalid();
     for (const [id, value] of Object.entries(mutation.fields)) {
       const definition = table.fields.find(field => field.id === id);
       if (!definition) return invalid();
@@ -124,7 +123,7 @@ function frameFor(store: ReplicaStore, event: ReplicaEvent) {
   if (group === undefined) return raw;
   if (typeof group !== "string") return invalid();
   const frame = wrapReplicaPublicationFrame(raw, group),
-    publication = readReplicaPublicationFrame(frame, store.profile, store.limits);
+    publication = readReplicaPublicationFrame(frame, store.frameProfile(frame), store.limits);
   if (
     !publication ||
     publication.group.events.length !== 1 ||
@@ -144,7 +143,11 @@ export function committedReplicaHistoryGc(store: ReplicaStore, plan: Uint8Array,
     .get(eventId) as { payload: Uint8Array; equivocated: number | bigint } | undefined;
   if (!existing) return;
   if (Number(existing.equivocated)) return invalid();
-  const event = decodeReplicaEvent(existing.payload, store.profile, store.limits);
+  const event = decodeReplicaEvent(
+    existing.payload,
+    store.frameProfile(existing.payload),
+    store.limits
+  );
   try {
     validateEvent(store, { mark, issuer }, event);
   } catch (error) {
@@ -179,6 +182,26 @@ export function replicaHistoryGcOriginals(store: ReplicaStore, plan?: Uint8Array
   return [...originals.values()];
 }
 
+export function deferReplicaHistoryGcApply(
+  store: ReplicaStore,
+  event: ReplicaEvent
+): readonly string[] {
+  for (const mutation of event.mutations) {
+    if (mutation.kind !== "update") continue;
+    const table = store.profile.tables.find(table => table.name === mutation.row.table),
+      payload = table?.fields.find(field => field.codec === "history-payload@1");
+    const value = payload && mutation.fields[payload.id];
+    if (
+      payload &&
+      value &&
+      store.codecs[payload.codec!]!.toSql(value)[0]?.kind === "null" &&
+      !store.admittedMaintenanceField(mutation.row, payload.id, event.id)
+    )
+      return ["local-preparation:maintenance"];
+  }
+  return [];
+}
+
 /** 新分支公开前点查所需祖先；普通热回执不扫描全部历史或全部旧计划。 */
 export function prepareReplicaHistoryGcApply(
   store: ReplicaStore,
@@ -189,6 +212,28 @@ export function prepareReplicaHistoryGcApply(
     table.fields.some(field => field.codec === "history-payload@1")
   );
   if (!table) return;
+  const identityField = table.fields.find(
+      field => field.columns.length === 1 && field.columns[0] === "id"
+    ),
+    payloadField = table.fields.find(field => field.codec === "history-payload@1");
+  if (!identityField || !payloadField) throw new Error("REPLICA_HISTORY_GC_INVALID");
+  let pendingVersions: Map<string, LogicalRow> | undefined;
+  const admitted = (id: string) => {
+    pendingVersions ??= new Map(
+      rows.flatMap(row => {
+        if (row.ref.table !== table.name || row.deleted) return [];
+        const identity = row.fields[identityField.id]?.value;
+        return identity?.kind === "values" && identity.values[0]?.kind === "text"
+          ? [[identity.values[0].value, row] as const]
+          : [];
+      })
+    );
+    const row = pendingVersions.get(id),
+      field = row?.fields[payloadField.id];
+    return Boolean(
+      row && field && store.admittedMaintenanceField(row.ref, payloadField.id, field.event)
+    );
+  };
   const { db } = store.driver,
     read = db.prepare(
       "SELECT id,previous_id,target_id,checkpoint,state FROM content_history_versions WHERE id=?"
@@ -206,11 +251,7 @@ export function prepareReplicaHistoryGcApply(
       const at = table.columns.findIndex(column => column.name === name);
       value[name] = change.newValues[at] === undefined ? current?.[name] : change.newValues[at];
     }
-    if (
-      value.state === null &&
-      current?.state instanceof Uint8Array &&
-      !store.resourceCollectionHeld()
-    )
+    if (value.state === null && current?.state instanceof Uint8Array && !admitted(id))
       throw new Error(
         "REPLICA_HISTORY_GC_ADMISSION_REQUIRED: 回收事实须经所属控制轮次接纳，原输入保留"
       );
@@ -280,7 +321,7 @@ export function prepareReplicaHistoryGcApply(
     if (!value) throw new Error("REPLICA_HISTORY_GC_ORIGINAL_UNAVAILABLE");
     if (value.state === null) {
       const current = read.get(item.id) as { state: NativeScalar } | undefined;
-      if (planned.has(item.id) && current?.state !== null && !store.resourceCollectionHeld())
+      if (planned.has(item.id) && current?.state !== null && !admitted(item.id))
         throw new Error(
           "REPLICA_HISTORY_GC_ADMISSION_REQUIRED: 新依赖与回收事实须共同接纳，原输入保留"
         );
@@ -312,7 +353,11 @@ export function executeReplicaHistoryGc(
 ) {
   const permission = verifyReplicaFactGcAuthorization(authorization, store.configuration, peers),
     { mark, issuer } = permission;
-  if (issuer !== store.configuration.actor || mark.scope.schemaRevision !== schemaRevision)
+  if (
+    issuer !== store.configuration.actor ||
+    mark.scope.schemaRevision !== schemaRevision ||
+    mark.scope.profile !== store.profile.hash
+  )
     return invalid();
   const eventId = replicaEventId(issuer, String(BigInt(mark.horizon[issuer] ?? "0") + 1n));
   const existing = store.driver.db
@@ -320,10 +365,14 @@ export function executeReplicaHistoryGc(
     .get(eventId) as { payload: Uint8Array; equivocated: number | bigint } | undefined;
   if (existing) {
     if (Number(existing.equivocated)) return invalid();
-    const event = decodeReplicaEvent(existing.payload, store.profile, store.limits);
+    const event = decodeReplicaEvent(
+      existing.payload,
+      store.frameProfile(existing.payload),
+      store.limits
+    );
     validateEvent(store, permission, event);
     const frame = frameFor(store, event);
-    return { event: event.id, frame, publication: publication(authorization, frame) };
+    return { event: event.id, frame, publication: historyGcPublication(authorization, frame) };
   }
   const stamp = store.driver.stamp(),
     inspected = inspectReplicaHistoryGc(store, authorization.plan, schemaRevision, local);
@@ -349,24 +398,37 @@ export function executeReplicaHistoryGc(
     }
   );
   if (!frame) return invalid();
-  return { event: eventId, frame, publication: publication(authorization, frame) };
+  return { event: eventId, frame, publication: historyGcPublication(authorization, frame) };
 }
 
-/** 通用传输仅接收由所属声明处理器重新核准的本机耐久事件。 */
-export function admitReplicaHistoryGcPublication(store: ReplicaStore, raw: unknown): Uint8Array {
+/** 所属处理器按发送／接纳核准同一耐久原帧。 */
+export function admitReplicaHistoryGcPublication(
+  store: ReplicaStore,
+  raw: unknown,
+  purpose: "publish" | "apply" = "publish"
+): Uint8Array {
   try {
     const input = readObject(raw);
     if (input.handler !== "history-payload@1" || !(input.frame instanceof Uint8Array))
       return invalid();
     const authorization = input.authorization as ReplicaFactGcAuthorization,
       permission = verifyReplicaFactGcAuthorization(authorization, store.configuration);
+    if (permission.mark.scope.protocolEpoch !== store.protocolEpoch) return invalid();
+    const phase = replicaCollectionGcPhase(store, permission.id);
     if (
-      permission.issuer !== store.configuration.actor ||
-      replicaCollectionGcPhase(store, permission.id) !== "held"
+      purpose === "publish"
+        ? permission.issuer !== store.configuration.actor || phase !== "held"
+        : phase === "absent"
     )
       return invalid();
-    const parsed = readReplicaPublicationFrame(input.frame, store.profile, store.limits),
-      event = parsed?.event ?? decodeReplicaEvent(input.frame, store.profile, store.limits);
+    const parsed = readReplicaPublicationFrame(
+        input.frame,
+        store.frameProfile(input.frame),
+        store.limits
+      ),
+      event =
+        parsed?.event ??
+        decodeReplicaEvent(input.frame, store.frameProfile(input.frame), store.limits);
     validateEvent(store, permission, event);
     const original = store.driver.db
       .prepare("SELECT payload,equivocated FROM replica_events WHERE id=?")
@@ -396,12 +458,14 @@ export async function acceptReplicaHistoryGc(
   const contribution = local && { complete: local.complete, versions: [...local.versions] };
   const permission = verifyReplicaFactGcAuthorization(authorization, store.configuration);
   if (
-    permission.mark.scope.schemaRevision !== schemaRevision ||
-    permission.mark.scope.profile !== store.profile.hash
+    permission.mark.scope.schemaRevision > schemaRevision ||
+    permission.mark.scope.protocolEpoch !== store.protocolEpoch ||
+    permission.mark.scope.profile !== store.frameProfile(frame).hash
   )
     return invalid();
-  const publication = readReplicaPublicationFrame(frame, store.profile, store.limits),
-    event = publication?.event ?? decodeReplicaEvent(frame, store.profile, store.limits);
+  const publication = readReplicaPublicationFrame(frame, store.frameProfile(frame), store.limits),
+    event =
+      publication?.event ?? decodeReplicaEvent(frame, store.frameProfile(frame), store.limits);
   if (
     publication &&
     (publication.group.events.length !== 1 || publication.group.events[0] !== event.id)
@@ -409,13 +473,13 @@ export async function acceptReplicaHistoryGc(
     return invalid();
   validateEvent(store, permission, event);
   if (
-    inspectReplicaHistoryGc(store, authorization.plan, schemaRevision, contribution).phase !==
-    "held"
+    inspectReplicaHistoryGc(store, authorization.plan, schemaRevision, contribution).phase ===
+    "absent"
   )
     return invalid();
   const status = await store.receive(Uint8Array.from(frame));
   if (status !== "known") return invalid();
-  return store.deferEffects(() => {
+  return store.applyMaintenance(historyGcPublication(authorization, frame), () => {
     store.reconcile();
     const inspection = inspectReplicaHistoryGc(
       store,

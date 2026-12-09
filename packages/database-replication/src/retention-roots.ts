@@ -68,10 +68,11 @@ export function readReplicaRetentionRoots(input: {
   readonly policies: Readonly<Record<string, TablePolicy>>;
   readonly local?: ReplicaRootContributor;
   readonly ignoreReferencesFrom?: readonly string[];
+  readonly allowTransaction?: boolean;
 }): ReplicaRetentionRoots {
   const { store, target } = input,
     { db } = store.driver;
-  if (db.inTransaction) throw new Error("REPLICA_TRANSACTION_ACTIVE");
+  if (db.inTransaction && !input.allowTransaction) throw new Error("REPLICA_TRANSACTION_ACTIVE");
   if (!store.profile.tables.some(table => table.name === target))
     throw new Error("REPLICA_ROOTS_INVALID: 保留目标没有同步声明");
   const stamp = store.driver.stamp(),

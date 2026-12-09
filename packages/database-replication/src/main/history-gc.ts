@@ -47,7 +47,7 @@ export function observeReplicaHistoryGc(
   local?: { readonly complete: boolean; readonly versions: Iterable<string> }
 ): ReplicaHistoryGcObservation {
   const { db } = store.driver;
-  if (db.inTransaction) throw new Error("REPLICA_TRANSACTION_ACTIVE");
+  if (db.inTransaction && !store.applyingMaintenance) throw new Error("REPLICA_TRANSACTION_ACTIVE");
   const stamp = store.driver.stamp();
   const readiness = store.retentionRoots(
     "content_history_versions",

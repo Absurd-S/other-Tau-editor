@@ -26,6 +26,7 @@ import {
   executeReplicaHistoryGc,
   acceptReplicaHistoryGc,
   admitReplicaHistoryGcPublication,
+  committedReplicaHistoryGc,
 } from "@tau/database-replication/main/history-gc-exchange";
 import {
   factGcControlMaterial,
@@ -492,6 +493,131 @@ for (const backend of ["node", "wasm"] as const)
           seen,
         })
       );
+      const upgradedDriver = runtime
+        ? runtime.open(after)
+        : new ReplicaDriver({}, Buffer.from(after));
+      upgradedDriver.db.exec(
+        "ALTER TABLE content_history_versions ADD COLUMN additive_payload TEXT"
+      );
+      const upgraded = await ReplicaStore.open(
+        upgradedDriver,
+        configuration,
+        rules,
+        undefined,
+        undefined,
+        standardReplicaCodecs,
+        { ...options, previousProfiles: [a.profile], initialization: "resume" }
+      );
+      let upgradedSync: AutomaticReplicaSync | undefined;
+      try {
+        upgraded.write(db =>
+          db
+            .prepare(
+              "UPDATE content_history_versions SET additive_payload='preserved-new-field' WHERE version_key='v3'"
+            )
+            .run()
+        );
+        upgraded.write(db =>
+          db.prepare("DELETE FROM content_history_versions WHERE version_key='unused'").run()
+        );
+        const rawBefore = upgradedDriver.db.serialize();
+        writeFileSync(join(directory, "upgraded-held.db"), rawBefore);
+        expect(() =>
+          executeReplicaHistoryGc(upgraded, authorization, upgraded.peerView(), 53, local)
+        ).toThrow();
+        expect(upgradedDriver.db.serialize()).toEqual(rawBefore);
+        expect(committedReplicaHistoryGc(upgraded, plan, "a")).toEqual(committed.frame);
+        upgradedSync = new AutomaticReplicaSync(upgraded, provider, 53, 60000, undefined, {
+          schemaRevision: 52,
+          profile: a.profile.hash,
+        });
+        await upgradedSync.start();
+        await upgradedSync.maintain(context => context.publishAdmitted!(committed.publication));
+        expect(puts.get(name)).toBe(1);
+        expect(
+          (await acceptReplicaHistoryGc(upgraded, authorization, committed.frame, 53, local))
+            .restored
+        ).toEqual([]);
+        const inspection = inspectReplicaHistoryGc(upgraded, plan, 53, local);
+        expect(
+          transitionReplicaHistoryGc(
+            upgraded,
+            {
+              action: "release",
+              plan,
+              verified: { roots: inspection.roots, payloads: inspection.payloadsDigest },
+            },
+            53,
+            local
+          )
+        ).toMatchObject({ applied: true, held: false });
+        await upgradedSync.flush();
+        expect(
+          upgradedDriver.db
+            .prepare("SELECT additive_payload FROM content_history_versions WHERE version_key='v3'")
+            .pluck()
+            .get()
+        ).toBe("preserved-new-field");
+        const oldEvents = source.db
+          .prepare("SELECT id,payload FROM replica_events WHERE id IN('a#1','a#2') ORDER BY id")
+          .all();
+        expect(
+          upgradedDriver.db
+            .prepare("SELECT id,payload FROM replica_events WHERE id IN('a#1','a#2') ORDER BY id")
+            .all()
+        ).toEqual(oldEvents);
+        expect(
+          upgradedDriver.db
+            .prepare("SELECT event_id FROM replica_outbox ORDER BY event_id")
+            .pluck()
+            .all()
+        ).toEqual(["a#1", "a#2", "a#3", "a#4"]);
+        const upgradedImage = upgradedDriver.db.serialize(),
+          upgradedProfile = upgraded.profile;
+        writeFileSync(join(directory, "upgraded-final.db"), upgradedImage);
+        const beforeReopen = [...puts.values()].reduce((sum, value) => sum + value, 0);
+        upgradedSync.stop();
+        upgraded.close();
+        const coldDriver = runtime
+            ? runtime.open(upgradedImage)
+            : new ReplicaDriver({}, Buffer.from(upgradedImage)),
+          cold = await ReplicaStore.open(
+            coldDriver,
+            configuration,
+            rules,
+            undefined,
+            undefined,
+            standardReplicaCodecs,
+            { ...options, previousProfiles: [a.profile], initialization: "resume" }
+          ),
+          coldSync = new AutomaticReplicaSync(cold, provider, 53, 60000, undefined, {
+            schemaRevision: 52,
+            profile: a.profile.hash,
+          });
+        try {
+          await coldSync.start();
+          await coldSync.flush();
+          const coldPuts = [...puts.values()].reduce((sum, value) => sum + value, 0) - beforeReopen;
+          expect(coldPuts).toBe(0);
+          writeFileSync(join(directory, "upgraded-cold.db"), coldDriver.db.serialize());
+          writeFileSync(
+            join(directory, "upgrade.json"),
+            canonicalJson({
+              oldProfile: a.profile.hash,
+              newProfile: upgradedProfile.hash,
+              coldPuts,
+              puts: [...puts],
+              gcObject: name,
+            })
+          );
+        } finally {
+          coldSync.stop();
+          cold.close();
+        }
+      } finally {
+        upgradedSync?.stop();
+        if (upgradedDriver.db.open) upgraded.close();
+      }
       console.info("[history-gc-exchange]", directory);
     } finally {
       sync?.stop();

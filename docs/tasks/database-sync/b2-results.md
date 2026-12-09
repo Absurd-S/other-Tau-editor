@@ -4616,3 +4616,15 @@ Node／WASM完整控制轮次解除后，再由独立旧视图生成实际迟到
 相关Store／历史恢复／接纳43项通过，包含旁写、核验复用、旧元数据与未确认输入保全；控制轮次2项及带正式装配的宿主1项通过，最终负控加强后的控制2项通过。独立只读SQL核验26份控制快照及18份迟到／失败／声明引用／收敛／未核准快照，原事件、metadata／时间／依赖边、原件字节、GC许可、队列前缀、完整性／外键与文件SHA均通过。另在12份迟到／引用／收敛快照独立回放72次，必要时按已核验网络原基线补足退役原件，全部实际操作结果一致。产物为output/replica-business/stage5-history-late-apply-{contracts,final,control-final}.log、stage5-history-late-apply-{control-independent,independent,replay}.json。引擎／双端类型、两端Vite生产bundle与数据库边界通过；无schema／Rust改动，未跑真实全库或真机长测。
 
 本项关闭解除后独立迟到分支及声明引用的续接证明。当前下一块是旧计划／原队列跨加法升级和新加入端的旧GC核准接纳，再做实际Worker／Rust小型整链及第三期退出核对；这些未计通过，阶段5尚未收口、阶段6继续等待。mainReplicationReleaseReady=false、schema52／167表／171索引及pending0保持。
+
+## 阶段5第三期：旧计划升级与新加入端核准接纳
+
+已提交历史GC原帧按其已登记原profile重读，维护核准返回原帧及原规则，不用升级后的结构解码旧事件。新删除仍要求当前schema／profile精确匹配；旧核准只续传已提交原件。来源在持有并丢上传确认后升级，保持旧版的对端继续完成原轮次；新字段写入与后续删除不改变旧许可或原帧。原事件、未确认outbox、Mark和旧metadata保持，完整关闭／重建连接后0 PUT。
+
+未核准的GC更新沿声明deferApply保留为waiting，其他普通输入继续。纯新增升级先物化结构，再续接待收输入；普通控制轮次先于投影和发布准备执行。新加入端只接受旧轮次已有完整held／confirm／swept的事实，不给旧轮次补确认或取得删除权限。Store按处理器核准的精确事件／行／字段，在同一事务内接纳并恢复本机迟到分支及声明持有所需原件，COMMIT失败还原规划缓存并丢弃通知。没有新增业务表、归档引擎或提供方版本协商。
+
+Node／WASM实际HTTP整轮覆盖来源持有重开并升级、52／53混合续传、新加入端携带两条离线原事件接纳旧GC。更新退役位时注入外键首先复现原生回放拒绝；最终将延迟外键放在必需原件补回写入上，准确触发所属外层COMMIT失败：前后整库字节相同，无通知，旧GC仍waiting，原离线队列保全。解除故障后自动完成，恢复3个必要载荷，旧原包不改写，新增一条正常捕获的水合事实；通知仅在原件齐全时发出，再完整冷重开0 PUT。相关7文件79项契约通过，含Store、纯新增兼容、资源控制与正式桌面宿主；没有重跑阶段3或真实全库／真机长测。
+
+独立只读SQL与原字节审计覆盖60份不同SQLite文件：控制原件、旧规则／原GC帧、升级后的新字段和删除、离线原队列、失败整库一致性、等待／释放状态、完整性／外键及读前后SHA均通过；确认新加入端未加入旧确认集合。16份历史快照96次手工依赖链回放全部恢复实际编辑结果。证据为output/replica-business/stage5-history-gc-upgrade-final.log及stage5-history-gc-upgrade-{control-independent,late-independent,observer-independent,replay}.json。引擎／双端类型、双端Vite生产bundle及数据库边界通过；无schema／Rust改动。本轮是Node／WASM实际SQLite及HTTP证明，实际浏览器Worker→Rust仍未计通过。
+
+下一块固定实际Worker／Rust小型整链和原来源退役后的持有计划／队列续接核对，再做第三期退出。阶段5仍唯一进行中，阶段6等待全部验收提交；mainReplicationReleaseReady=false、schema52／167表／171索引及pending0保持。

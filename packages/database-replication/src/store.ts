@@ -45,6 +45,7 @@ import {
 import type {
   EventOutcome,
   LogicalRow,
+  RowReference,
   MergePlan,
   ReplicaCodecs,
   ReplicaCheckpoint,
@@ -176,6 +177,10 @@ export interface ReplicaConfiguration {
   readonly epoch: string;
   readonly actor: string;
 }
+export interface ReplicaAdmittedPublication {
+  readonly frame: Uint8Array;
+  readonly profile: ReplicationProfile;
+}
 export interface ReplicaCommitted {
   readonly diagnosticContext?: import("./diagnostics").ReplicaDiagnosticContext;
   readonly origin: "local" | "remote";
@@ -191,7 +196,12 @@ export interface ReplicaStoreOptions {
     changes: readonly CapturedRow[],
     rows: readonly LogicalRow[]
   ) => undefined;
-  readonly admitMaintenancePublication?: (store: ReplicaStore, request: unknown) => Uint8Array;
+  readonly deferApply?: (store: ReplicaStore, event: ReplicaEvent) => readonly string[];
+  readonly admitMaintenancePublication?: (
+    store: ReplicaStore,
+    request: unknown,
+    purpose: "publish" | "apply"
+  ) => Uint8Array;
   readonly localRoots?: ReplicaRootContributor;
   readonly deviceName?: string;
   readonly protocolEpoch?: number;
@@ -257,7 +267,9 @@ const defaultLimits: ReplicaDecodeLimits = {
 export class ReplicaStore {
   readonly #maintenanceAdmission: ReplicaStoreOptions["admitMaintenancePublication"];
   readonly #prepareApply: ReplicaStoreOptions["prepareApply"];
+  readonly #deferApply: ReplicaStoreOptions["deferApply"];
   #preparingApply = false;
+  #applyingMaintenance: ReplicaEvent | undefined;
   #deferredEffects: ReplicaCommitted[] | undefined;
   readonly protocolEpoch: number | undefined;
   readonly compatibleReadEpochs: readonly number[];
@@ -337,6 +349,7 @@ export class ReplicaStore {
     this.#configuration = structuredClone(configuration);
     this.#maintenanceAdmission = options.admitMaintenancePublication;
     this.#prepareApply = options.prepareApply;
+    this.#deferApply = options.deferApply;
     this.#rootPolicies = structuredClone(policies);
     this.#localRoots = options.localRoots;
     this.diagnostics = options.diagnostics ?? new ReplicaDiagnostics(configuration);
@@ -877,13 +890,71 @@ export class ReplicaStore {
   logicalRow(ref: LogicalRow["ref"]): LogicalRow | undefined {
     return this.rowStorage.current(ref);
   }
-  admitMaintenancePublication(request: unknown): Uint8Array {
+  frameProfile(bytes: Uint8Array): ReplicationProfile {
+    if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > this.limits.maxBytes)
+      throw new Error("REPLICA_ADMISSION_INVALID: 原帧超出读取预算");
+    return this.#history.frameProfile(bytes);
+  }
+  admitMaintenancePublication(request: unknown): ReplicaAdmittedPublication {
     if (!this.#maintenanceAdmission)
       throw new Error("REPLICA_ADMISSION_UNAVAILABLE: 存储规则未提供维护核准器");
-    const frame = this.#maintenanceAdmission(this, request);
+    const frame = this.#maintenanceAdmission(this, request, "publish");
     if (!(frame instanceof Uint8Array) || !frame.length || frame.length > this.limits.maxBytes)
       throw new Error("REPLICA_ADMISSION_INVALID: 维护核准器未返回有界事实");
-    return Uint8Array.from(frame);
+    return { frame: Uint8Array.from(frame), profile: structuredClone(this.frameProfile(frame)) };
+  }
+  get applyingMaintenance(): boolean {
+    return this.#applyingMaintenance !== undefined;
+  }
+  admittedMaintenanceField(row: RowReference, field: string, event: string): boolean {
+    const accepted = this.#applyingMaintenance;
+    return Boolean(
+      accepted?.id === event &&
+      accepted.mutations.some(
+        mutation =>
+          mutation.kind !== "delete" &&
+          referenceKey(mutation.row) === referenceKey(row) &&
+          mutation.fields[field] !== undefined
+      )
+    );
+  }
+  applyMaintenance<T>(request: unknown, body: () => T): T {
+    if (!this.#maintenanceAdmission || this.#applyingMaintenance || this.driver.db.inTransaction)
+      throw new Error("REPLICA_ADMISSION_INVALID: 维护接纳缺少所属核准或事务仍在使用");
+    const frame = this.#maintenanceAdmission(this, request, "apply"),
+      profile = this.frameProfile(frame),
+      publication = readReplicaPublicationFrame(frame, profile, this.limits),
+      event = publication?.event ?? decodeReplicaEvent(frame, profile, this.limits),
+      previousEffects = this.#deferredEffects,
+      effects: ReplicaCommitted[] = [],
+      materializedProfile = this.#materializedProfile;
+    this.#applyingMaintenance = event;
+    this.#deferredEffects = effects;
+    let result: T;
+    try {
+      result = this.driver.db
+        .transaction(() => {
+          const value = body();
+          if (
+            value &&
+            typeof value === "object" &&
+            typeof Reflect.get(value, "then") === "function"
+          )
+            throw new Error("REPLICA_ADMISSION_INVALID: 维护接纳事务不能等待异步工作");
+          return value;
+        })
+        .immediate();
+    } catch (error) {
+      this.#materializedProfile = materializedProfile;
+      this.invalidatePlanning();
+      throw error;
+    } finally {
+      this.#applyingMaintenance = undefined;
+      this.#deferredEffects = previousEffects;
+    }
+    if (previousEffects) previousEffects.push(...effects);
+    else for (const change of effects) this.emitCommitted(change);
+    return result;
   }
   /** 只从已保留原件点查；摘要不符时不能用当前物理值猜测旧值。 */
   fieldOriginal(input: ReplicaFieldOriginalRequest): ReplicaFieldOriginal | undefined {
@@ -998,6 +1069,7 @@ export class ReplicaStore {
       policies: this.#rootPolicies,
       local,
       ignoreReferencesFrom,
+      allowTransaction: this.applyingMaintenance,
     });
   }
   factRoots(handler: string, local = this.#localRoots) {
@@ -1883,7 +1955,8 @@ export class ReplicaStore {
     forceFull = false
   ): PreparedReplicaPlan {
     const started = Date.now();
-    if (this.driver.db.inTransaction && !forceFull) throw new Error("复制规划不能在业务事务内执行");
+    if (this.driver.db.inTransaction && !forceFull && !this.applyingMaintenance)
+      throw new Error("复制规划不能在业务事务内执行");
     const before = this.driver.stamp();
     const data = this.driver.db.transaction(() => {
       if (this.#verifiedFactsStamp !== before || !this.#factMirror) {
@@ -1983,6 +2056,18 @@ export class ReplicaStore {
               [...new Set(held)].sort().map(scope => `local-preparation:${scope}`)
             );
         }
+      for (const event of inputs.decoded) {
+        if (applied.get(event.id)) continue;
+        const reasons =
+          state.profile_hash !== this.profile.hash
+            ? ["local-preparation:schema-upgrade"]
+            : (this.#deferApply?.(this, event) ?? []);
+        if (reasons.length)
+          deferredEvents.set(
+            event.id,
+            [...new Set([...(deferredEvents.get(event.id) ?? []), ...reasons])].sort()
+          );
+      }
       if (deferredEvents.size && inputs.window)
         throw new EventWindowFallback("本机准备范围阻止尾段接纳");
       return { state, ...inputs, relevant, publications, hasPublications, deferredEvents };
@@ -2390,10 +2475,10 @@ export class ReplicaStore {
   reconcile(): void {
     if (this.#preparingApply) return;
     if (this.#reconciledStamp === this.driver.stamp()) return;
-    for (let attempt = 0; attempt < 3; attempt++)
-      if (this.commit(this.prepare()) !== "stale") {
-        return;
-      }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const profile = this.state().profile_hash;
+      if (this.commit(this.prepare()) !== "stale" && this.state().profile_hash === profile) return;
+    }
     throw new Error("复制数据持续变化，原输入已保留，请稍后重试");
   }
   assertOriginalReplay(): void {

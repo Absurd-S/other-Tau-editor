@@ -19,7 +19,7 @@ import {
   schemaHistoryObjectName,
 } from "./objects";
 export { bytesHash, libraryObjectRoot, schemaHistoryObjectName } from "./objects";
-import type { ReplicaCommitted, ReplicaConfiguration } from "./store";
+import type { ReplicaCommitted, ReplicaConfiguration, ReplicaAdmittedPublication } from "./store";
 import type { ReplicaFramePage } from "./frame-pages";
 import type { PublicationFlushResult } from "./publication-queue";
 import type { ReplicaBacklog } from "./backlog";
@@ -71,7 +71,9 @@ export interface ReplicaEndpoint
   reconcile(): void | Promise<void>;
   refreshProjections?(): void | Promise<void>;
   resourceCollectionHeld?(): boolean | Promise<boolean>;
-  admitMaintenancePublication?(request: unknown): Uint8Array | Promise<Uint8Array>;
+  admitMaintenancePublication?(
+    request: unknown
+  ): ReplicaAdmittedPublication | Promise<ReplicaAdmittedPublication>;
   backlog(): ReplicaBacklog | Promise<ReplicaBacklog>;
   setDiagnosticRound?(round: string): void | Promise<void>;
   onCommitted(listener: (change: ReplicaCommitted) => void): () => void;
@@ -245,10 +247,11 @@ export class AutomaticReplicaSync {
         check();
         if (!this.endpoint.admitMaintenancePublication)
           throw new Error("REPLICA_ADMISSION_UNAVAILABLE");
-        const frame = Uint8Array.from(await this.endpoint.admitMaintenancePublication(input)),
+        const admission = await this.endpoint.admitMaintenancePublication(input),
+          frame = Uint8Array.from(admission.frame),
           limits = { maxBytes: 16 * 1024 * 1024, maxMutations: 100000, maxDependencies: 100000 };
-        const publication = readReplicaPublicationFrame(frame, this.endpoint.profile, limits),
-          event = publication?.event ?? decodeReplicaEvent(frame, this.endpoint.profile, limits);
+        const publication = readReplicaPublicationFrame(frame, admission.profile, limits),
+          event = publication?.event ?? decodeReplicaEvent(frame, admission.profile, limits);
         if (
           event.source !== this.endpoint.configuration.source ||
           event.epoch !== this.endpoint.configuration.epoch ||
@@ -445,15 +448,7 @@ export class AutomaticReplicaSync {
     this.#rollupPending = undefined;
   }
   private async once(): Promise<void> {
-    const now = new Date();
-    const day = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}:${now.getTimezoneOffset()}`;
-    if (this.#projectionDay !== day) {
-      await this.endpoint.refreshProjections?.();
-      this.#projectionDay = day;
-    }
     this.#activePhase = "capture";
-    const preparation = await this.endpoint.flushPublications?.();
-    this.#waitingForPreparation = Boolean(preparation?.pending);
     if (this.control && this.#running && this.#peers && (this.endpoint.protocolEpoch ?? 0) >= 2) {
       try {
         await this.control(this.maintenanceContext());
@@ -471,6 +466,14 @@ export class AutomaticReplicaSync {
       this.#backlog = await this.endpoint.backlog();
       return;
     }
+    const now = new Date();
+    const day = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}:${now.getTimezoneOffset()}`;
+    if (this.#projectionDay !== day) {
+      await this.endpoint.refreshProjections?.();
+      this.#projectionDay = day;
+    }
+    const preparation = await this.endpoint.flushPublications?.();
+    this.#waitingForPreparation = Boolean(preparation?.pending);
     if (preparation)
       this.diagnostics.changed("capture", "publication", {
         pending: preparation.pending ? 1 : 0,

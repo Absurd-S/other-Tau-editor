@@ -5,6 +5,7 @@ import type {
   ReplicaCommitted,
   ReplicaConfiguration,
   ReplicaStoreOptions,
+  ReplicaAdmittedPublication,
 } from "@tau/database-replication/store";
 import type { ReplicaBacklog } from "@tau/database-replication/backlog";
 import type { ReplicaFramePage } from "@tau/database-replication/frame-pages";
@@ -107,7 +108,7 @@ export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
     output: ReplicaResourceGcParticipation;
   };
   resourceCollectionHeld: { input: undefined; output: boolean };
-  admitMaintenancePublication: { input: unknown; output: Uint8Array };
+  admitMaintenancePublication: { input: unknown; output: ReplicaAdmittedPublication };
   prepareReferenceTarget: { input: string; output: void };
   frames: { input: undefined; output: readonly Uint8Array[] };
   schemaHistory: { input: undefined; output: Uint8Array | undefined };

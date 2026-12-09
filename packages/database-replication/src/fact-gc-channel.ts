@@ -345,17 +345,19 @@ export class ReplicaFactGcChannel {
   private async release(context: ReplicaMaintenanceContext, plan: Uint8Array, all: boolean) {
     const state = await this.ports.participate({ action: "inspect", plan });
     context.check();
-    if (state.inspection.phase === "released" || !state.valid) return;
+    if (state.inspection.phase === "released") return true;
+    if (!state.valid) return false;
     const restored = await this.ports.restore({ plan, all });
     context.check();
     const inspection = restored.inspection;
-    if (restored.result.pending.length || !inspection.protected) return;
-    await this.ports.participate({
+    if (restored.result.pending.length || !inspection.protected) return false;
+    const released = await this.ports.participate({
       action: "release",
       plan,
       verified: { roots: inspection.roots, payloads: inspection.payloadsDigest },
     });
     context.check();
+    return released.transition.applied && released.transition.phase === "released";
   }
   private async swept(
     context: ReplicaMaintenanceContext,
@@ -409,7 +411,6 @@ export class ReplicaFactGcChannel {
       );
       return;
     }
-    if (!actors.includes(this.ports.actor) && plan.phase !== "held") return;
     const stopped = records.filter(record => record.value.kind === "stopped"),
       swept = records.filter(record => record.value.kind === "swept");
     if (
@@ -422,6 +423,7 @@ export class ReplicaFactGcChannel {
     )
       return invalid();
     let cancelled = aborted(initial) || aborted(records);
+    if (!actors.includes(this.ports.actor) && !swept.length && !stopped.length) return;
     let state = await this.ports.participate({ action: "inspect", plan: plan.bytes });
     context.check();
     if (!state.valid) return;
@@ -606,8 +608,7 @@ export class ReplicaFactGcChannel {
         { ...header, kind: "done", subject: id, issuer: value.issuer, round: result.id },
         context.check
       );
-    this.report(probe, "done");
-    await this.release(context, plan.bytes, false);
+    if (await this.release(context, plan.bytes, false)) this.report(probe, "done");
   }
   async run(context: ReplicaMaintenanceContext) {
     context.check();

@@ -25,6 +25,7 @@ import {
   type ReplicaConfiguration,
   type ReplicaStoreOptions,
   type ReplicaCommitVerification,
+  type ReplicaAdmittedPublication,
 } from "./store";
 import type { CapturedRow, ReplicaDriver } from "./driver";
 import { standaloneImage } from "./physical";
@@ -166,7 +167,7 @@ export class PlannedReplicaEndpoint {
   refreshProjections(): Promise<void> {
     return this.mutate(store => store.refreshProjections());
   }
-  admitMaintenancePublication(input: unknown): Promise<Uint8Array> {
+  admitMaintenancePublication(input: unknown): Promise<ReplicaAdmittedPublication> {
     const frozen = structuredClone(input);
     return this.mutate(store => store.admitMaintenancePublication(frozen));
   }

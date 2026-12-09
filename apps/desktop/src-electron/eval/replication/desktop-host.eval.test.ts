@@ -40,6 +40,7 @@ import { historyReplicaProjection } from "@tau/database-replication/main/history
 import {
   admitReplicaHistoryGcPublication,
   prepareReplicaHistoryGcApply,
+  deferReplicaHistoryGcApply,
 } from "@tau/database-replication/main/history-gc-exchange";
 
 const databases: Database.Database[] = [],
@@ -99,6 +100,7 @@ it("正式宿主分别试算和执行历史整理，两端自动参与后保留�
         projector: historyReplicaProjection,
         admitMaintenancePublication: admitReplicaHistoryGcPublication,
         prepareApply: prepareReplicaHistoryGcApply,
+        deferApply: deferReplicaHistoryGcApply,
         localRoots: {
           read: () => ({ complete: true, roots: [] }),
           facts: () => ({ complete: true, identities: [] }),
