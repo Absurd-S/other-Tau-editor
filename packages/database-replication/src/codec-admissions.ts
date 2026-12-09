@@ -22,6 +22,11 @@ export interface ReplicaRowAddress {
   readonly table: string;
   readonly key: readonly SqlValue[];
 }
+export type ReplicaAdmissionRead = (input: {
+  readonly owner: ReplicaRowAddress;
+  readonly target: ReplicaRowAddress;
+  readonly row: ReplicaSqlRow | undefined;
+}) => ReplicaSqlRow | undefined;
 const addressKey = (address: ReplicaRowAddress) => canonicalJson([address.table, address.key]);
 const bound = (value: SqlValue) => {
   const native = nativeValue(value);
@@ -58,7 +63,8 @@ export class CodecRowAdmissions {
     private readonly db: Database.Database,
     private readonly profile: ReplicationProfile,
     private readonly codecs: ReplicaCodecs,
-    private readonly localScope: LocalRowsOptions = {}
+    private readonly localScope: LocalRowsOptions = {},
+    private readonly readRow?: ReplicaAdmissionRead
   ) {
     this.validators = new Map(
       profile.tables.flatMap(table => {
@@ -232,7 +238,8 @@ export class CodecRowAdmissions {
               address: { table, key: key.map(value => ({ ...value })) },
               signature: value.signature(),
             });
-          return value.sql();
+          const row = value.sql();
+          return this.readRow ? this.readRow({ owner: address, target, row }) : row;
         });
         if (
           result &&

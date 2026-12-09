@@ -12,7 +12,12 @@ import {
   readObject,
   valueReferences,
   type LogicalRow,
+  sqlValue,
+  nativeValue,
+  readHistoryResourceSet,
 } from "@tau/db-schema/replication";
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { historyResourcePayloadHash, type HistoryResourceVersion } from "@tau/collaboration";
 import { decodeReplicaFactGcMark, type ReplicaFactGcMark } from "../fact-gc-mark";
 import { inspectReplicaHistoryGc } from "./history-gc-participant";
 import {
@@ -182,6 +187,63 @@ export function replicaHistoryGcOriginals(store: ReplicaStore, plan?: Uint8Array
   return [...originals.values()];
 }
 
+/** 不可变资源清单核验原历史事实，不以已核准的物理回收重写清单。 */
+export function readReplicaHistoryGcAdmission(
+  store: ReplicaStore,
+  input: Parameters<import("../codec-admissions").ReplicaAdmissionRead>[0]
+) {
+  const { row } = input;
+  if (
+    !row ||
+    input.target.table !== "content_history_versions" ||
+    row.retired?.kind !== "integer" ||
+    row.retired.value !== "1" ||
+    !store.profile.tables
+      .find(table => table.name === input.owner.table)
+      ?.fields.some(field => field.codec === "history-resources@1")
+  )
+    return row;
+  if (row.id?.kind !== "text") throw new Error("REPLICA_HISTORY_GC_INVALID");
+  const identity = row.id.value,
+    entry = replicaHistoryGcOriginals(store).find(entry => entry.id === identity);
+  if (!entry) return row;
+  const original = store.fieldOriginal(entry.original);
+  if (!original) throw new Error("REPLICA_HISTORY_GC_ORIGINAL_UNAVAILABLE");
+  const values = standardReplicaCodecs["history-payload@1"]!.toSql(original.field.value),
+    bytes = values[0] && nativeValue(values[0]);
+  if (!(bytes instanceof Uint8Array) || bytesHash(bytes) !== entry.payload)
+    throw new Error("REPLICA_HISTORY_GC_INVALID");
+  if (row.state?.kind !== "null") {
+    const current = standardReplicaCodecs["history-payload@1"]!.normalizeSql!([
+        row.state!,
+        row.payload_codec!,
+      ]),
+      state = nativeValue(current[0]!);
+    if (!(state instanceof Uint8Array) || bytesHash(state) !== entry.payload) return row;
+  }
+  const raw = store.driver.db
+    .prepare("SELECT data FROM content_history_resources WHERE version_id=?")
+    .pluck()
+    .get(identity);
+  if (typeof raw !== "string") throw new Error("REPLICA_HISTORY_GC_INVALID");
+  const inventory = readHistoryResourceSet(JSON.parse(raw)),
+    version = Object.fromEntries(
+      Object.entries(row).map(([name, value]) => [name, nativeValue(value)])
+    ) as unknown as HistoryResourceVersion,
+    previous = [0, 1].find(
+      retired =>
+        historyResourcePayloadHash({ ...version, state: bytes, retired }, bytesHash) ===
+        inventory.payloadHash
+    );
+  if (previous === undefined) throw new Error("REPLICA_HISTORY_GC_INVALID");
+  return {
+    ...row,
+    state: sqlValue(bytes),
+    payload_codec: sqlValue("raw"),
+    retired: sqlValue(BigInt(previous)),
+  };
+}
+
 export function deferReplicaHistoryGcApply(
   store: ReplicaStore,
   event: ReplicaEvent
@@ -267,6 +329,7 @@ export function prepareReplicaHistoryGcApply(
           candidate =>
             candidate.name !== table.name &&
             candidate.name !== "content_history_retirements" &&
+            candidate.name !== "content_history_resources" &&
             changed.has(candidate.name)
         )
         .map(

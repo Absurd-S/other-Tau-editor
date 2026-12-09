@@ -20,6 +20,7 @@ import {
   admitReplicaHistoryGcPublication,
   prepareReplicaHistoryGcApply,
   deferReplicaHistoryGcApply,
+  readReplicaHistoryGcAdmission,
 } from "./history-gc-exchange";
 
 export interface MainReplicaStoragePorts {
@@ -44,6 +45,7 @@ export function mainReplicaStoreOptions(
   | "admitMaintenancePublication"
   | "prepareApply"
   | "deferApply"
+  | "readAdmission"
 > {
   const types = mainReplicaStorageTypes(policies),
     localScope = mainReplicaLocalScope(policies);
@@ -89,6 +91,7 @@ export function mainReplicaStoreOptions(
           admitMaintenancePublication: admitReplicaHistoryGcPublication,
           prepareApply: prepareReplicaHistoryGcApply,
           deferApply: deferReplicaHistoryGcApply,
+          readAdmission: readReplicaHistoryGcAdmission,
           publicationPolicy: createContentPublicationPolicy(
             ports.readContentCheckpoint,
             localScope

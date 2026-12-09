@@ -17,7 +17,11 @@ import type {
 import { ReplicaDriver, type NativeScalar } from "./driver";
 import { ChunkedBlobVerifier } from "./chunked-blobs";
 import { quoteIdentifier } from "./catalog";
-import { CodecRowAdmissions, type ReplicaRowAddress } from "./codec-admissions";
+import {
+  CodecRowAdmissions,
+  type ReplicaRowAddress,
+  type ReplicaAdmissionRead,
+} from "./codec-admissions";
 import { LocalRows } from "./local-rows";
 import { ConstraintValidation } from "./constraint-validation";
 import {
@@ -52,7 +56,8 @@ export class ReplicaConstraintPlanner {
     readonly incompleteManifests: ReadonlySet<string> = new Set(),
     private readonly localDatabase = driver.db,
     localScope?: ReplicaLocalScope,
-    localAdoptions: readonly IdentityBinding[] = []
+    localAdoptions: readonly IdentityBinding[] = [],
+    readAdmission?: ReplicaAdmissionRead
   ) {
     this.#validation = new ConstraintValidation(driver, profile);
     const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
@@ -65,11 +70,17 @@ export class ReplicaConstraintPlanner {
         )
         .map(table => table.name)
     );
-    this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs, {
-      ...localScope,
-      adoptedDatabase: localDatabase,
-      global: (table, key) => this.#globalAddresses.has(localKey(table, key.map(sqlValue))),
-    });
+    this.#admissions = new CodecRowAdmissions(
+      driver.db,
+      profile,
+      codecs,
+      {
+        ...localScope,
+        adoptedDatabase: localDatabase,
+        global: (table, key) => this.#globalAddresses.has(localKey(table, key.map(sqlValue))),
+      },
+      readAdmission
+    );
     this.#bindings = [...bindings, ...localAdoptions];
     this.#bindingIndex = new Map(
       this.#bindings.map(binding => [referenceKey(binding.ref), binding])

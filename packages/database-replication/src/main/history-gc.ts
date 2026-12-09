@@ -52,7 +52,7 @@ export function observeReplicaHistoryGc(
   const readiness = store.retentionRoots(
     "content_history_versions",
     { read: () => ({ complete: local?.complete === true, roots: [] }) },
-    ["content_history_versions", "content_history_retirements"]
+    ["content_history_versions", "content_history_retirements", "content_history_resources"]
   );
   const blockers = new Set<string>(readiness.blockers);
   let versions: HistoryPayload[] = [];

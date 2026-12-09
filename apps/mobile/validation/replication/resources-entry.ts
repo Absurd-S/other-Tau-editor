@@ -324,7 +324,11 @@ const resourceBrowser = {
       count: text.length,
     });
   },
-  async prepareClosedContents() {
+  async prepareClosedContents(scope?: MobileCaptureScope) {
+    if (scope) {
+      setActiveDatabase(scope.database);
+      generation = scope.configuration.generation;
+    }
     const { LocalContentPreparation } = await import("../../src/services/content-preparation");
     contentPreparation ??= new LocalContentPreparation();
     return contentPreparation.flush(

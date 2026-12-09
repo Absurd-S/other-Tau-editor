@@ -4628,3 +4628,13 @@ Node／WASM实际HTTP整轮覆盖来源持有重开并升级、52／53混合续�
 独立只读SQL与原字节审计覆盖60份不同SQLite文件：控制原件、旧规则／原GC帧、升级后的新字段和删除、离线原队列、失败整库一致性、等待／释放状态、完整性／外键及读前后SHA均通过；确认新加入端未加入旧确认集合。16份历史快照96次手工依赖链回放全部恢复实际编辑结果。证据为output/replica-business/stage5-history-gc-upgrade-final.log及stage5-history-gc-upgrade-{control-independent,late-independent,observer-independent,replay}.json。引擎／双端类型、双端Vite生产bundle及数据库边界通过；无schema／Rust改动。本轮是Node／WASM实际SQLite及HTTP证明，实际浏览器Worker→Rust仍未计通过。
 
 下一块固定实际Worker／Rust小型整链和原来源退役后的持有计划／队列续接核对，再做第三期退出。阶段5仍唯一进行中，阶段6等待全部验收提交；mainReplicationReleaseReady=false、schema52／167表／171索引及pending0保持。
+
+## 阶段5第三期：实际Worker历史回收与不可变资源索引
+
+实际全表入口暴露并修复两处最小夹具没有覆盖的约束：资源索引的外键会误持有所属历史载荷；物理回收后，原不可变资源清单无法再按当前空载荷核对。历史处理器已将自己的版本／退役／资源索引作为内部材料计算，外部声明引用仍作根。清单保持原字节、原codec及协议；共用readAdmission只读端口同时进入约束规划和最终事务，所属处理器以保留Mark、原字段点查、载荷SHA和清单完整载荷摘要还原校验视图，不修改实际SQL，不放宽原资源回放校验。没有新增业务表、归档引擎或版本轨道。
+
+新增环境门控TAU_HISTORY_GC_WORKER复用既有移动浏览器／原生验收入口；先以正常准备服务完成五份构造历史及其资源清单，再走普通登记恢复、生产Worker、正式WASM、真实Rust端口和HTTP提供方。首次启动发现默认Edge不存在，改用已安装Chrome，未安装新浏览器。试算不清空载荷，完整确认后双方3项载荷为NULL并released，原metadata／时间／依赖／版本及五份清单保全。修改已回收版本的原时间被摘要校验拒绝，前后序列化字节一致。随后真实原生快速收集和正常正文准备产生两条输入，桌面对端接纳；关闭宿主、重新打开原生SQLite连接并刷新页面／重建Worker后0 PUT。本轮最终26.342秒，测试模式上限120秒；不是iPhone、Android或真实大库成本验收。
+
+最终实际Worker一项及相关6文件59项契约通过，含Store、完整控制轮次、升级／新加入、迟到／恢复与正式宿主。独立只读SQL核验5库和HTTP原件：原两份GC相关事件及两端各自队列保持，终态四份事件一致；3项清空、五份不可变清单、实际新正文、Mark／原字段SHA、完整性／外键及文件读前后SHA全部通过。另在4份快照手工沿检查点／前驱回放20次历史、6次当前正文，原资源stateHash及实际文字均一致。证据为output/replica-business/stage5-history-gc-worker.log、stage5-history-gc-worker-contracts.log及stage5-history-gc-worker-{independent,replay}.json。引擎／两端类型、两端Vite生产bundle、数据库边界及文档检查通过；Rust实际验收端口已编译运行，无Rust实现改动，自动生成的无关权限文件不纳入提交。
+
+这一步关闭C类实际浏览器Worker→Rust的小型整链证明；下一项仅核对原来源退役后的持有计划／原队列续接及第三期退出，不扩回阶段3。阶段5尚未收口，阶段6继续等待全部验收提交；mainReplicationReleaseReady=false、schema52／167表／171索引和pending0保持。

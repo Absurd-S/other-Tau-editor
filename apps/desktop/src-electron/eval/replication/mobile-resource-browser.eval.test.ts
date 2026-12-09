@@ -40,28 +40,33 @@ import {
 import { nativeResourceDirectory, nativeResourcePort } from "./native-resource-port";
 import type {} from "../../../../mobile/validation/replication/resources-entry";
 import { verifyWorkerResourceGc } from "./resource-gc-worker";
+import { seedWorkerHistoryGc, verifyWorkerHistoryGc } from "./history-gc-worker";
 
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
-  "实际移动自动宿主分页传输真实附件，坏片缺片及提交后退出重开仍逐字节收敛",
+  process.env.TAU_HISTORY_GC_WORKER === "1"
+    ? "实际移动Worker原生历史回收保全不可变资源清单，释放后新增及重开零重传"
+    : "实际移动自动宿主分页传输真实附件，坏片缺片及提交后退出重开仍逐字节收敛",
   async () => {
     const resourceGc = process.env.TAU_RESOURCE_GC_WORKER === "1";
-    const fullLibrary = resourceGc || process.env.TAU_MOBILE_FULL_LIBRARY === "1";
+    const historyGc = process.env.TAU_HISTORY_GC_WORKER === "1";
+    const fullLibrary = resourceGc || historyGc || process.env.TAU_MOBILE_FULL_LIBRARY === "1";
     const schemaRevision = fullLibrary ? SCHEMA_REVISION : 1;
-    const originals = resourceGc
-      ? []
-      : (
-          JSON.parse(
-            readFileSync(
-              resolve(
-                process.env.TAU_REPLICA_RESOURCE_ORIGINALS ??
-                  "../../output/replica-business/capture-resources-latest.json"
-              ),
-              "utf8"
-            )
-          ) as { originals: { file: string; hash: string }[] }
-        ).originals;
-    if (!resourceGc && originals.length !== 4)
+    const originals =
+      resourceGc || historyGc
+        ? []
+        : (
+            JSON.parse(
+              readFileSync(
+                resolve(
+                  process.env.TAU_REPLICA_RESOURCE_ORIGINALS ??
+                    "../../output/replica-business/capture-resources-latest.json"
+                ),
+                "utf8"
+              )
+            ) as { originals: { file: string; hash: string }[] }
+          ).originals;
+    if (!resourceGc && !historyGc && originals.length !== 4)
       throw new Error("four actual read-only resources required");
     for (const original of originals) expect(hash(readFileSync(original.file))).toBe(original.hash);
     const directory = resolve(
@@ -78,7 +83,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1)"
     );
     const baselineBodies: string[] = [];
-    if (fullLibrary && !resourceGc) {
+    if (fullLibrary && !resourceGc && !historyGc) {
       const paragraph = await prepareContentContract("tau.paragraph", {
         type: "paragraph",
         dataVersion: 1,
@@ -118,6 +123,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         });
       }
     }
+    const historySeed = historyGc ? await seedWorkerHistoryGc(db) : undefined;
     const catalog = readReplicationCatalog(db);
     const audit = fullLibrary ? auditMainReplicationCatalog(catalog) : undefined;
     if (audit) expect(audit.issues.filter(issue => issue.code !== "pending")).toEqual([]);
@@ -259,7 +265,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       return browserPage;
     };
     try {
-      if (fullLibrary && !resourceGc) {
+      if (fullLibrary && !resourceGc && !historyGc) {
         const unprepared = new ReplicaDriver({}, file);
         try {
           await expect(
@@ -367,8 +373,22 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         configuration.actor = saved.actor;
         configuration.epoch = saved.epoch;
       }
-      if (resourceGc) {
+      if (resourceGc || historyGc) {
         const page = await startBrowser();
+        if (historyGc) {
+          let ready = false;
+          for (let round = 0; round < 8 && !ready; round++) {
+            const prepared = await page.evaluate(
+              scope => window.resourceBrowser.prepareClosedContents(scope),
+              scope
+            );
+            expect(prepared.some(item => item.status === "failed")).toBe(false);
+            ready = prepared.every(
+              item => !(("pending" in item && item.pending) || item.status === "pending")
+            );
+          }
+          expect(ready).toBe(true);
+        }
         const saved = await page.evaluate(input => window.resourceBrowser.enroll(input), {
           scope,
           options: { policies },
@@ -421,6 +441,34 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
         schemaRevision,
         ordinaryRegistration: fullLibrary,
       });
+      if (historySeed) {
+        await sync.stop();
+        const report = await verifyWorkerHistoryGc({
+          page,
+          db,
+          desktop,
+          provider,
+          directory,
+          schemaRevision,
+          seed: historySeed,
+          coldReopen: async () => {
+            await page.evaluate(() => window.resourceBrowser.close());
+            await port.request({ action: "reopen" });
+            await page.reload();
+            await page.waitForFunction(() => Boolean(window.resourceBrowser));
+            await page.evaluate(input => window.resourceBrowser.open(input), {
+              scope,
+              options: { policies, maxBatches: 16 },
+              relayToken: relay.token,
+              schemaRevision,
+              ordinaryRegistration: true,
+            });
+          },
+        });
+        writeFileSync(join(directory, "history-gc.json"), JSON.stringify(report, null, 2));
+        console.info("[history-gc-worker]", directory);
+        return;
+      }
       if (resourceGc) {
         await sync.stop();
         const report = await verifyWorkerResourceGc({
@@ -809,5 +857,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_BROWSER === "1")(
       if (db.open) db.close();
     }
   },
-  process.env.TAU_RESOURCE_GC_WORKER === "1" ? 120000 : 900000
+  process.env.TAU_RESOURCE_GC_WORKER === "1" || process.env.TAU_HISTORY_GC_WORKER === "1"
+    ? 120000
+    : 900000
 );

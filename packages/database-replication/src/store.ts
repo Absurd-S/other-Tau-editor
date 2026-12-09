@@ -191,6 +191,10 @@ export interface PreparedReplicaPlan {
   readonly prepared: true;
 }
 export interface ReplicaStoreOptions {
+  readonly readAdmission?: (
+    store: ReplicaStore,
+    input: Parameters<import("./codec-admissions").ReplicaAdmissionRead>[0]
+  ) => ReturnType<import("./codec-admissions").ReplicaAdmissionRead>;
   readonly prepareApply?: (
     store: ReplicaStore,
     changes: readonly CapturedRow[],
@@ -293,6 +297,7 @@ export class ReplicaStore {
     this.diagnostics.setRound(round);
   }
   readonly #admissions: CodecRowAdmissions;
+  readonly #readAdmission: import("./codec-admissions").ReplicaAdmissionRead | undefined;
   readonly #localScope: ReplicaLocalScope;
   readonly #projections: ReplicaProjections;
   readonly #localObservationTables: ReadonlySet<string>;
@@ -389,9 +394,16 @@ export class ReplicaStore {
           );
     this.#materializedProfile = this.stateOrNull()?.profile_hash ?? profile.hash;
     this.#localScope = options.localScope ?? {};
-    this.#admissions = new CodecRowAdmissions(driver.db, profile, codecs, {
-      ...this.#localScope,
-    });
+    this.#readAdmission = options.readAdmission && (input => options.readAdmission!(this, input));
+    this.#admissions = new CodecRowAdmissions(
+      driver.db,
+      profile,
+      codecs,
+      {
+        ...this.#localScope,
+      },
+      this.#readAdmission
+    );
     this.rowStorage = new ReplicaRows(
       driver.db,
       profile,
@@ -2128,7 +2140,8 @@ export class ReplicaStore {
       incompleteManifests,
       this.driver.db,
       this.#localScope,
-      adoption?.bindings
+      adoption?.bindings,
+      this.#readAdmission
     );
     let capturing = false,
       saved = false;
