@@ -16,7 +16,10 @@ import { contentObservationTables, createContentPublicationPolicy } from "./cont
 import { chatSessionReplicaProjection } from "./chat-session-projection";
 import replicaVersion from "@tau/db-schema/schema/replication-version.json";
 import { mainReplicaRootContributor, type MainReplicaRootPorts } from "./retention-roots";
-import { admitReplicaHistoryGcPublication } from "./history-gc-exchange";
+import {
+  admitReplicaHistoryGcPublication,
+  prepareReplicaHistoryGcApply,
+} from "./history-gc-exchange";
 
 export interface MainReplicaStoragePorts {
   readonly taskDay?: () => string;
@@ -38,6 +41,7 @@ export function mainReplicaStoreOptions(
   | "compatibleReadEpochs"
   | "localRoots"
   | "admitMaintenancePublication"
+  | "prepareApply"
 > {
   const types = mainReplicaStorageTypes(policies),
     localScope = mainReplicaLocalScope(policies);
@@ -81,6 +85,7 @@ export function mainReplicaStoreOptions(
     ...(types.includes("content")
       ? {
           admitMaintenancePublication: admitReplicaHistoryGcPublication,
+          prepareApply: prepareReplicaHistoryGcApply,
           publicationPolicy: createContentPublicationPolicy(
             ports.readContentCheckpoint,
             localScope

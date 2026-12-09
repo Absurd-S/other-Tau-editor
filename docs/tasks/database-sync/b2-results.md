@@ -4606,3 +4606,13 @@ Node／WASM真实HTTP整轮各一项通过：先只读试算；另一端实际�
 独立只读SQL审计2库通过：双方5条历史、4条退役标记、2份原事件及计划原字节一致；仅a#2执行3行核准GC，来源outbox2条、对端0条保留，原始载荷摘要与计划逐项一致，双方released。完整性／外键及文件读前后SHA不变。证据为output/replica-business/stage5-history-host-{desktop,final,mobile-settings,website}.log和stage5-history-host-independent.json。引擎／两端类型、两端Vite生产bundle及数据库边界通过；无schema／Rust变更，没有重跑全库或真机。
 
 本项关闭宿主接线和桌面普通入口证明，下一项固定解除后独立迟到分支自动续接，再处理既有计划／未确认队列跨加法升级与真实Worker小型定向验收。阶段5第三期仍唯一进行中，阶段6等待；mainReplicationReleaseReady=false、schema52／167表／171索引和pending0不变。
+
+## 阶段5第三期：解除后迟到历史与声明引用的自动续接
+
+共同Store新增同步prepareApply，由正文存储装配历史处理器。普通计划安装前沿变化版本的前驱／撤销目标及其他公开声明引用点查；需要NULL载荷时才读取已有计划见证，复用原件身份／逻辑字段SHA／原载荷SHA和普通捕获补齐，然后将旧计划判为陈旧并重算，新分支在祖先齐全后才物化通知。不扫描全部事件或全库历史，不新增恢复表。准备已经证明物理事实与当前逻辑一致时复用该准确令牌，但不将它当作全部待收输入已合并；旁写／坏见证的既有核验保留。GC清空仍要求所属参与，不让裸回收事实绕过核准路径。
+
+Node／WASM完整控制轮次解除后，再由独立旧视图生成实际迟到编辑原包，通过普通receive／reconcile补回v0／v1；真实延迟外键使补回COMMIT失败时，原包及队列保留，整库字节不变，新分支尚未物化、没有新通知。修正后重试回放真实用户文字成功。随后另一张声明表新增引用无关退役版本，自动补回该原载荷；两轮双向重复收件后双方8份事件原字节、当前事实及历史一致，来源4条／对端2条outbox保留。这里没有调用显式历史恢复接口。未参与端补收旧GC原包时安全拒绝并保留全部正文／原包／离线队列；这只是负控，新加入及旧计划接纳仍须后续正向关闭。
+
+相关Store／历史恢复／接纳43项通过，包含旁写、核验复用、旧元数据与未确认输入保全；控制轮次2项及带正式装配的宿主1项通过，最终负控加强后的控制2项通过。独立只读SQL核验26份控制快照及18份迟到／失败／声明引用／收敛／未核准快照，原事件、metadata／时间／依赖边、原件字节、GC许可、队列前缀、完整性／外键与文件SHA均通过。另在12份迟到／引用／收敛快照独立回放72次，必要时按已核验网络原基线补足退役原件，全部实际操作结果一致。产物为output/replica-business/stage5-history-late-apply-{contracts,final,control-final}.log、stage5-history-late-apply-{control-independent,independent,replay}.json。引擎／双端类型、两端Vite生产bundle与数据库边界通过；无schema／Rust改动，未跑真实全库或真机长测。
+
+本项关闭解除后独立迟到分支及声明引用的续接证明。当前下一块是旧计划／原队列跨加法升级和新加入端的旧GC核准接纳，再做实际Worker／Rust小型整链及第三期退出核对；这些未计通过，阶段5尚未收口、阶段6继续等待。mainReplicationReleaseReady=false、schema52／167表／171索引及pending0保持。

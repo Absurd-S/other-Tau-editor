@@ -394,8 +394,7 @@ export function restoreReplicaHistoryGcAncestors(
   }>,
   local?: { readonly complete: boolean; readonly versions: Iterable<string> }
 ) {
-  const stamp = store.driver.stamp(),
-    observation = observeReplicaHistoryGc(store, schemaRevision, local),
+  const observation = observeReplicaHistoryGc(store, schemaRevision, local),
     versions = new Map(observation.versions.map(version => [version.id, version]));
   if (
     observation.blockers.includes("invalid-material") ||
@@ -407,6 +406,20 @@ export function restoreReplicaHistoryGcAncestors(
     local?.complete ? observation.roots : versions.keys()
   );
   if (blockers.size) throw new Error("REPLICA_HISTORY_GC_INVALID: 历史依赖不完整，原输入保留");
+  return hydrateReplicaHistoryGcPayloads(store, needed, originals);
+}
+
+/** 调用方证明依赖后，只点查并补回指定的NULL载荷；缺一原件不写。 */
+export function hydrateReplicaHistoryGcPayloads(
+  store: ReplicaStore,
+  needed: Iterable<string>,
+  originals: Iterable<{
+    readonly id: string;
+    readonly payload: string;
+    readonly original: ReplicaFieldOriginalRequest;
+  }>
+) {
+  const stamp = store.driver.stamp();
   const witnesses = new Map<
     string,
     {
@@ -428,7 +441,10 @@ export function restoreReplicaHistoryGcAncestors(
     payloadField = table?.fields.find(field => field.codec === "history-payload@1");
   if (!table || !identity || !payloadField) throw new Error("REPLICA_HISTORY_GC_INVALID");
   for (const id of [...needed].sort()) {
-    if (versions.get(id)?.payload) continue;
+    const state = store.driver.db
+      .prepare("SELECT state FROM content_history_versions WHERE id=?")
+      .get(id) as { state: Uint8Array | null } | undefined;
+    if (state?.state) continue;
     const witness = witnesses.get(id);
     if (!witness) {
       pending.push(id);

@@ -186,6 +186,11 @@ export interface PreparedReplicaPlan {
   readonly prepared: true;
 }
 export interface ReplicaStoreOptions {
+  readonly prepareApply?: (
+    store: ReplicaStore,
+    changes: readonly CapturedRow[],
+    rows: readonly LogicalRow[]
+  ) => undefined;
   readonly admitMaintenancePublication?: (store: ReplicaStore, request: unknown) => Uint8Array;
   readonly localRoots?: ReplicaRootContributor;
   readonly deviceName?: string;
@@ -251,6 +256,8 @@ const defaultLimits: ReplicaDecodeLimits = {
 
 export class ReplicaStore {
   readonly #maintenanceAdmission: ReplicaStoreOptions["admitMaintenancePublication"];
+  readonly #prepareApply: ReplicaStoreOptions["prepareApply"];
+  #preparingApply = false;
   #deferredEffects: ReplicaCommitted[] | undefined;
   readonly protocolEpoch: number | undefined;
   readonly compatibleReadEpochs: readonly number[];
@@ -329,6 +336,7 @@ export class ReplicaStore {
   ) {
     this.#configuration = structuredClone(configuration);
     this.#maintenanceAdmission = options.admitMaintenancePublication;
+    this.#prepareApply = options.prepareApply;
     this.#rootPolicies = structuredClone(policies);
     this.#localRoots = options.localRoots;
     this.diagnostics = options.diagnostics ?? new ReplicaDiagnostics(configuration);
@@ -2155,6 +2163,7 @@ export class ReplicaStore {
         windowed: Boolean(window),
         adoption: cacheAdoption,
       });
+      this.#verifiedFactsStamp = before;
       if (plan.outcomes.length)
         this.diagnostics.changed("plan", "prepared", {
           ...plan.decisions,
@@ -2218,6 +2227,26 @@ export class ReplicaStore {
     const prepared = this.#prepared.get(token);
     this.#prepared.delete(token);
     if (!prepared) throw new Error("复制计划无效或已经使用");
+    if (
+      this.#prepareApply &&
+      !this.#preparingApply &&
+      prepared.changeset.length &&
+      this.driver.stamp() === prepared.stamp
+    ) {
+      this.#preparingApply = true;
+      try {
+        const result: unknown = this.#prepareApply(
+          this,
+          this.driver.inspect(prepared.changeset),
+          prepared.plan.rows
+        );
+        if (result !== undefined)
+          throw new Error("REPLICA_APPLY_PREPARATION_INVALID: 接收准备不能等待异步工作");
+      } finally {
+        this.#preparingApply = false;
+      }
+      if (this.driver.stamp() !== prepared.stamp) return "stale";
+    }
     let changed = false;
     let projected: readonly string[] = [];
     let cascaded: readonly string[] = [];
@@ -2359,6 +2388,7 @@ export class ReplicaStore {
     return result;
   }
   reconcile(): void {
+    if (this.#preparingApply) return;
     if (this.#reconciledStamp === this.driver.stamp()) return;
     for (let attempt = 0; attempt < 3; attempt++)
       if (this.commit(this.prepare()) !== "stale") {

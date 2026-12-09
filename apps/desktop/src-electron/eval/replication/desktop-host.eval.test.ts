@@ -37,7 +37,10 @@ import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { publishReplicaResourceGcMark } from "@tau/database-replication/resource-gc-lifecycle";
 import { historyGcSql, historyGcPolicies, seedHistoryGc } from "./history-gc-fixture";
 import { historyReplicaProjection } from "@tau/database-replication/main/history-projection";
-import { admitReplicaHistoryGcPublication } from "@tau/database-replication/main/history-gc-exchange";
+import {
+  admitReplicaHistoryGcPublication,
+  prepareReplicaHistoryGcApply,
+} from "@tau/database-replication/main/history-gc-exchange";
 
 const databases: Database.Database[] = [],
   hosts: DesktopReplicaHost[] = [],
@@ -95,6 +98,7 @@ it("正式宿主分别试算和执行历史整理，两端自动参与后保留�
         protocolEpoch: 2,
         projector: historyReplicaProjection,
         admitMaintenancePublication: admitReplicaHistoryGcPublication,
+        prepareApply: prepareReplicaHistoryGcApply,
         localRoots: {
           read: () => ({ complete: true, roots: [] }),
           facts: () => ({ complete: true, identities: [] }),

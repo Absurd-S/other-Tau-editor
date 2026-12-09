@@ -10,10 +10,18 @@ import {
   type ReplicaEvent,
   type FieldValue,
   readObject,
+  valueReferences,
+  type LogicalRow,
 } from "@tau/db-schema/replication";
 import { decodeReplicaFactGcMark, type ReplicaFactGcMark } from "../fact-gc-mark";
 import { inspectReplicaHistoryGc } from "./history-gc-participant";
-import { restoreReplicaHistoryGcAncestors, type observeReplicaHistoryGc } from "./history-gc";
+import {
+  restoreReplicaHistoryGcAncestors,
+  hydrateReplicaHistoryGcPayloads,
+  type observeReplicaHistoryGc,
+} from "./history-gc";
+import type { CapturedRow, NativeScalar } from "../driver";
+import { replicaFieldReferencesTarget } from "../retention-roots";
 import {
   verifyReplicaFactGcAuthorization,
   type ReplicaFactGcAuthorization,
@@ -147,7 +155,7 @@ export function committedReplicaHistoryGc(store: ReplicaStore, plan: Uint8Array,
 }
 
 /** 旧批次的原件仍由共同见证读取；摘要分叉不猜测，当前计划提供本次依据。 */
-export function replicaHistoryGcOriginals(store: ReplicaStore, plan: Uint8Array) {
+export function replicaHistoryGcOriginals(store: ReplicaStore, plan?: Uint8Array) {
   const originals = new Map<string, ReplicaFactGcMark["entries"][number]>(),
     ambiguous = new Set<string>();
   for (const retained of replicaLocalFactGcPlans(store.driver.db, store.configuration)) {
@@ -163,10 +171,135 @@ export function replicaHistoryGcOriginals(store: ReplicaStore, plan: Uint8Array)
     }
   }
   for (const id of ambiguous) originals.delete(id);
-  const { mark } = decodeReplicaFactGcMark(plan, { ...store.configuration, id: bytesHash(plan) });
-  if (mark.handler !== "history-payload@1") return invalid();
-  for (const entry of mark.entries) originals.set(entry.id, entry);
+  if (plan) {
+    const { mark } = decodeReplicaFactGcMark(plan, { ...store.configuration, id: bytesHash(plan) });
+    if (mark.handler !== "history-payload@1") return invalid();
+    for (const entry of mark.entries) originals.set(entry.id, entry);
+  }
   return [...originals.values()];
+}
+
+/** 新分支公开前点查所需祖先；普通热回执不扫描全部历史或全部旧计划。 */
+export function prepareReplicaHistoryGcApply(
+  store: ReplicaStore,
+  changes: readonly CapturedRow[],
+  rows: readonly LogicalRow[]
+): undefined {
+  const table = store.profile.tables.find(table =>
+    table.fields.some(field => field.codec === "history-payload@1")
+  );
+  if (!table) return;
+  const { db } = store.driver,
+    read = db.prepare(
+      "SELECT id,previous_id,target_id,checkpoint,state FROM content_history_versions WHERE id=?"
+    ),
+    planned = new Map<string, Record<string, NativeScalar | undefined>>(),
+    roots = new Set<string>();
+  for (const change of changes) {
+    if (change.table !== table.name || change.operation === "delete") continue;
+    const index = table.columns.findIndex(column => column.name === "id"),
+      id = change.newValues[index] ?? change.oldValues[index];
+    if (typeof id !== "string") throw new Error("REPLICA_HISTORY_GC_INVALID");
+    const current = read.get(id) as Record<string, NativeScalar> | undefined,
+      value: Record<string, NativeScalar | undefined> = {};
+    for (const name of ["id", "previous_id", "target_id", "checkpoint", "state"]) {
+      const at = table.columns.findIndex(column => column.name === name);
+      value[name] = change.newValues[at] === undefined ? current?.[name] : change.newValues[at];
+    }
+    if (
+      value.state === null &&
+      current?.state instanceof Uint8Array &&
+      !store.resourceCollectionHeld()
+    )
+      throw new Error(
+        "REPLICA_HISTORY_GC_ADMISSION_REQUIRED: 回收事实须经所属控制轮次接纳，原输入保留"
+      );
+    planned.set(id, value);
+    if (value.state instanceof Uint8Array) roots.add(id);
+  }
+  const changed = new Set(
+      changes.filter(change => change.operation !== "delete").map(change => change.table)
+    ),
+    references = new Map(
+      store.profile.tables
+        .filter(
+          candidate =>
+            candidate.name !== table.name &&
+            candidate.name !== "content_history_retirements" &&
+            changed.has(candidate.name)
+        )
+        .map(
+          candidate =>
+            [
+              candidate.name,
+              candidate.fields.filter(field => replicaFieldReferencesTarget(field, table.name)),
+            ] as const
+        )
+        .filter(([, fields]) => fields.length)
+    );
+  if (references.size) {
+    const pending = new Map(
+      rows.filter(row => row.ref.table === table.name).map(row => [referenceKey(row.ref), row])
+    );
+    const identity = table.fields.find(
+      field => field.columns.length === 1 && field.columns[0] === "id"
+    );
+    if (!identity) throw new Error("REPLICA_HISTORY_GC_INVALID");
+    for (const row of rows) {
+      if (row.deleted) continue;
+      for (const field of references.get(row.ref.table) ?? []) {
+        const value = row.fields[field.id]?.value;
+        if (!value) continue;
+        for (const { target } of valueReferences(value)) {
+          if (target.table !== table.name) continue;
+          const version = pending.get(referenceKey(target)) ?? store.logicalRow(target),
+            id = version?.fields[identity.id]?.value;
+          if (!version || version.deleted || id?.kind !== "values" || id.values[0]?.kind !== "text")
+            throw new Error("REPLICA_HISTORY_GC_ORIGINAL_UNAVAILABLE");
+          roots.add(id.values[0].value);
+        }
+      }
+    }
+  }
+  if (!roots.size) return;
+  const needed = new Set<string>(),
+    visited = new Set<string>(),
+    active = new Set<string>(),
+    stack = [...roots].map(id => ({ id, exit: false }));
+  while (stack.length) {
+    const item = stack.pop()!;
+    if (item.exit) {
+      active.delete(item.id);
+      visited.add(item.id);
+      continue;
+    }
+    if (active.has(item.id)) throw new Error("REPLICA_HISTORY_GC_INVALID");
+    if (visited.has(item.id)) continue;
+    const value =
+      planned.get(item.id) ?? (read.get(item.id) as Record<string, NativeScalar> | undefined);
+    if (!value) throw new Error("REPLICA_HISTORY_GC_ORIGINAL_UNAVAILABLE");
+    if (value.state === null) {
+      const current = read.get(item.id) as { state: NativeScalar } | undefined;
+      if (planned.has(item.id) && current?.state !== null && !store.resourceCollectionHeld())
+        throw new Error(
+          "REPLICA_HISTORY_GC_ADMISSION_REQUIRED: 新依赖与回收事实须共同接纳，原输入保留"
+        );
+      needed.add(item.id);
+    }
+    active.add(item.id);
+    stack.push({ id: item.id, exit: true });
+    for (const next of [
+      Number(value.checkpoint) === 1 ? null : value.previous_id,
+      value.target_id,
+    ]) {
+      if (next === null) continue;
+      if (typeof next !== "string" || !next) throw new Error("REPLICA_HISTORY_GC_INVALID");
+      stack.push({ id: next, exit: false });
+    }
+  }
+  if (!needed.size) return;
+  const result = hydrateReplicaHistoryGcPayloads(store, needed, replicaHistoryGcOriginals(store));
+  if (result.pending.length) throw new Error("REPLICA_HISTORY_GC_ORIGINAL_UNAVAILABLE");
 }
 
 /** 可重试身份由共同水位的下一事件确定；仅提交整批核准NULL及退役位更新。 */

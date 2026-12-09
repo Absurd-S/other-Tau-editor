@@ -1,4 +1,6 @@
 import { expect, it } from "vitest";
+import * as Y from "yjs";
+import readHistory from "@tau/db-schema/src/history-archive/read.sql?raw";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -15,7 +17,10 @@ import {
   inspectReplicaHistoryGc,
   transitionReplicaHistoryGc,
 } from "@tau/database-replication/main/history-gc-participant";
-import { admitReplicaHistoryGcPublication } from "@tau/database-replication/main/history-gc-exchange";
+import {
+  admitReplicaHistoryGcPublication,
+  prepareReplicaHistoryGcApply,
+} from "@tau/database-replication/main/history-gc-exchange";
 import { replicaLocalFactGcPlans } from "@tau/database-replication/resource-gc-fence";
 import { decodeReplicaFactGcMark } from "@tau/database-replication/fact-gc-mark";
 import {
@@ -44,11 +49,17 @@ for (const backend of ["node", "wasm"] as const)
       runtime ? runtime.open() : new ReplicaDriver(),
       runtime ? runtime.open() : new ReplicaDriver(),
     ];
-    const policies = { ...historyGcPolicies, private_roots: { scope: "local" as const } };
+    const policies = {
+      ...historyGcPolicies,
+      private_roots: { scope: "local" as const },
+      history_holders: { identity: "natural" as const },
+      guard_parent: { scope: "local" as const },
+      guard_child: { scope: "local" as const },
+    };
     for (const driver of drivers)
       driver.db.exec(
         historyGcSql +
-          "CREATE TABLE private_roots(id TEXT PRIMARY KEY NOT NULL,version_id TEXT NOT NULL REFERENCES content_history_versions(id))"
+          "CREATE TABLE private_roots(id TEXT PRIMARY KEY NOT NULL,version_id TEXT NOT NULL REFERENCES content_history_versions(id));CREATE TABLE history_holders(id TEXT PRIMARY KEY NOT NULL,version_id TEXT NOT NULL REFERENCES content_history_versions(id));CREATE TABLE guard_parent(id INTEGER PRIMARY KEY);CREATE TABLE guard_child(id INTEGER REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED)"
       );
     const states = seedHistoryGc(drivers[0]!.db),
       id = (key: string) => canonicalJson(["document", key]);
@@ -67,6 +78,7 @@ for (const backend of ["node", "wasm"] as const)
       projector: historyReplicaProjection,
       localRoots: rootContributor,
       admitMaintenancePublication: admitReplicaHistoryGcPublication,
+      prepareApply: prepareReplicaHistoryGcApply,
       publicationPolicy: () => ({ scopes: () => ["history"], ready: () => true }),
     };
     const stores: ReplicaStore[] = [],
@@ -413,6 +425,167 @@ for (const backend of ["node", "wasm"] as const)
           status: channels.map(channel => channel.status),
         })
       );
+      for (const sync of syncs) sync.stop();
+      const detachedDriver = runtime ? runtime.open() : new ReplicaDriver();
+      detachedDriver.db.exec(
+        historyGcSql +
+          "CREATE TABLE private_roots(id TEXT PRIMARY KEY NOT NULL,version_id TEXT NOT NULL REFERENCES content_history_versions(id));CREATE TABLE history_holders(id TEXT PRIMARY KEY NOT NULL,version_id TEXT NOT NULL REFERENCES content_history_versions(id));CREATE TABLE guard_parent(id INTEGER PRIMARY KEY);CREATE TABLE guard_child(id INTEGER REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED)"
+      );
+      const detached = await ReplicaStore.open(
+        detachedDriver,
+        { ...library, actor: "detached" },
+        policies,
+        stores[0]!.checkpoint(),
+        undefined,
+        standardReplicaCodecs,
+        options
+      );
+      try {
+        const late = new Y.Doc({ gc: false });
+        Y.applyUpdate(late, states[0]!);
+        Y.applyUpdate(late, states[1]!);
+        const vector = Y.encodeStateVector(late);
+        late.getText("text").insert(late.getText("text").length, "解除后的迟到分支");
+        const lateState = Y.encodeStateAsUpdate(late, vector),
+          expected = late.getText("text").toString();
+        late.destroy();
+        detached.write(db =>
+          db
+            .prepare(
+              "INSERT INTO content_history_versions VALUES(?,'document','late',-1,?,NULL,0,?,?,'raw',0)"
+            )
+            .run(
+              id("late"),
+              id("v1"),
+              canonicalJson({ kind: "edit", time: 99, sealed: true, operationId: "late" }),
+              lateState
+            )
+        );
+        const frame = detached
+          .frames()
+          .find(bytes => JSON.parse(Buffer.from(bytes).toString()).event?.id === "detached#1");
+        if (!frame) throw new Error("迟到原包不存在");
+        const notifications: boolean[] = [];
+        for (const [at, store] of stores.entries()) {
+          const db = store.driver.db,
+            beforeNotices = notifications.length;
+          expect(await store.receive(frame)).toBe("known");
+          const stop = store.onCommitted(() => {
+            if (db.prepare("SELECT 1 FROM content_history_versions WHERE version_key='late'").get())
+              notifications.push(
+                Number(
+                  db
+                    .prepare(
+                      "SELECT count(*) FROM content_history_versions WHERE version_key IN('v0','v1') AND state IS NULL"
+                    )
+                    .pluck()
+                    .get()
+                ) === 0
+              );
+          });
+          db.exec(
+            "CREATE TEMP TRIGGER fail_late_hydration AFTER UPDATE OF state ON main.content_history_versions WHEN old.state IS NULL AND new.state IS NOT NULL BEGIN INSERT INTO guard_child VALUES(404);END"
+          );
+          const before = db.serialize();
+          expect(() => store.reconcile()).toThrow(/FOREIGN KEY|787/i);
+          expect(db.serialize()).toEqual(before);
+          expect(
+            db.prepare("SELECT 1 FROM content_history_versions WHERE version_key='late'").get()
+          ).toBeUndefined();
+          expect(notifications.length).toBe(beforeNotices);
+          writeFileSync(join(directory, `late-failed-${at}.db`), db.serialize());
+          db.exec("DROP TRIGGER fail_late_hydration");
+          store.reconcile();
+          const sequence = db
+              .prepare("SELECT sequence FROM content_history_versions WHERE version_key='late'")
+              .pluck()
+              .get(),
+            history = db
+              .prepare(readHistory.replaceAll("?1", "@document").replaceAll("?2", "@sequence"))
+              .all({ document: "document", sequence }) as { state: Uint8Array | null }[],
+            replay = new Y.Doc({ gc: false });
+          try {
+            for (const row of history) {
+              if (!row.state) throw new Error("迟到分支祖先缺件");
+              Y.applyUpdate(replay, row.state);
+            }
+            expect(replay.getText("text").toString()).toBe(expected);
+            expect(replay.store.pendingStructs ?? replay.store.pendingDs).toBeNull();
+          } finally {
+            replay.destroy();
+          }
+          expect(
+            db
+              .prepare("SELECT state FROM content_history_versions WHERE version_key='unused'")
+              .pluck()
+              .get()
+          ).toBeNull();
+          stop();
+          writeFileSync(join(directory, `late-final-${at}.db`), db.serialize());
+        }
+        detached.write(db =>
+          db.prepare("INSERT INTO history_holders VALUES('retained',?)").run(id("unused"))
+        );
+        const retainedFrame = detached
+          .frames()
+          .find(bytes => JSON.parse(Buffer.from(bytes).toString()).event?.id === "detached#2");
+        if (!retainedFrame) throw new Error("声明引用原包不存在");
+        for (const [at, store] of stores.entries()) {
+          expect(await store.receive(retainedFrame)).toBe("known");
+          const db = store.driver.db,
+            stop = store.onCommitted(() => {
+              if (db.prepare("SELECT 1 FROM history_holders").get())
+                notifications.push(
+                  db
+                    .prepare(
+                      "SELECT state FROM content_history_versions WHERE version_key='unused'"
+                    )
+                    .pluck()
+                    .get() instanceof Uint8Array
+                );
+            });
+          store.reconcile();
+          expect(
+            db
+              .prepare("SELECT state FROM content_history_versions WHERE version_key='unused'")
+              .pluck()
+              .get()
+          ).toEqual(Buffer.from(states[0]!));
+          stop();
+          writeFileSync(join(directory, `retained-final-${at}.db`), db.serialize());
+        }
+        expect(notifications.length).toBeGreaterThan(0);
+        expect(notifications.every(Boolean)).toBe(true);
+        for (let round = 0; round < 2; round++) {
+          for (const frame of stores[0]!.frames())
+            expect(await stores[1]!.receive(frame)).toBe("known");
+          for (const frame of stores[1]!.frames())
+            expect(await stores[0]!.receive(frame)).toBe("known");
+          for (const store of stores) store.reconcile();
+        }
+        for (const [at, store] of stores.entries())
+          writeFileSync(join(directory, `converged-${at}.db`), store.driver.db.serialize());
+        for (const bytes of stores[0]!.frames()) {
+          const event = JSON.parse(Buffer.from(bytes).toString()).event;
+          if (["a#1", "a#2"].includes(event?.id))
+            expect(await detached.receive(bytes)).toBe("known");
+        }
+        const unadmitted = detachedDriver.db.serialize();
+        expect(() => detached.reconcile()).toThrow("REPLICA_HISTORY_GC_ADMISSION_REQUIRED");
+        expect(detachedDriver.db.serialize()).toEqual(unadmitted);
+        writeFileSync(join(directory, "unadmitted.db"), unadmitted);
+        writeFileSync(
+          join(directory, "late.json"),
+          canonicalJson({
+            expected,
+            lateState: Buffer.from(lateState).toString("hex"),
+            frame: Buffer.from(frame).toString("hex"),
+            notifications,
+          })
+        );
+      } finally {
+        detached.close();
+      }
       console.info("[history-gc-control]", directory);
     } finally {
       for (const sync of syncs) sync.stop();
