@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
@@ -7,6 +7,45 @@ import type {
   CapturedSourceReceipt,
   CapturedSourceTail,
 } from "@tau/database-replication/captured-source";
+
+export function prepareNativeResourceExecutable(log: string): string {
+  const run = spawnSync(
+    process.execPath,
+    [
+      resolve("../mobile/scripts/run-native-validation.mjs"),
+      "test",
+      "--manifest-path",
+      "apps/mobile/src-tauri/Cargo.toml",
+      "--lib",
+      "--no-run",
+      "--message-format=json",
+    ],
+    {
+      cwd: resolve("../.."),
+      env: process.env,
+      encoding: "utf8",
+      timeout: 90000,
+      maxBuffer: 16 * 1024 * 1024,
+    }
+  );
+  appendFileSync(log, (run.stdout ?? "") + (run.stderr ?? ""));
+  if (run.error || run.status !== 0)
+    throw run.error ?? new Error("native validation executable did not build");
+  const executables: string[] = [];
+  for (const line of run.stdout.split("\n")) {
+    if (!line.startsWith("{")) continue;
+    const value: unknown = JSON.parse(line);
+    if (
+      value &&
+      typeof value === "object" &&
+      Reflect.get(value, "reason") === "compiler-artifact" &&
+      typeof Reflect.get(value, "executable") === "string"
+    )
+      executables.push(Reflect.get(value, "executable"));
+  }
+  if (executables.length !== 1) throw new Error("native validation executable is ambiguous");
+  return executables[0];
+}
 
 export const nativeResourceDirectory = (directory: string, source: string) =>
   join(directory, "replica-resources", createHash("sha256").update(source).digest("hex"));
@@ -39,23 +78,30 @@ export async function nativeCaptureTail(
 export function nativeResourcePort(
   directory: string,
   log: string,
-  options?: { test: string; environment: Record<string, string>; marker: string }
+  options?: {
+    test: string;
+    environment: Record<string, string>;
+    marker: string;
+    executable?: string;
+  }
 ) {
   const marker = options?.marker ?? "TAU_NATIVE_RESOURCE_REPLY:";
+  const fixture = options?.test ?? "replica_resource_files::tests::native_resource_ports";
+  const arguments_ = ["--include-ignored", "--nocapture", "--test-threads=1"];
   const child = spawn(
-    process.execPath,
-    [
-      resolve("../mobile/scripts/run-native-validation.mjs"),
-      "test",
-      "--manifest-path",
-      "apps/mobile/src-tauri/Cargo.toml",
-      "--lib",
-      options?.test ?? "replica_resource_files::tests::native_resource_ports",
-      "--",
-      "--include-ignored",
-      "--nocapture",
-      "--test-threads=1",
-    ],
+    options?.executable ?? process.execPath,
+    options?.executable
+      ? [fixture, ...arguments_]
+      : [
+          resolve("../mobile/scripts/run-native-validation.mjs"),
+          "test",
+          "--manifest-path",
+          "apps/mobile/src-tauri/Cargo.toml",
+          "--lib",
+          fixture,
+          "--",
+          ...arguments_,
+        ],
     {
       cwd: resolve("../.."),
       env: { ...process.env, TAU_NATIVE_RESOURCE_DIRECTORY: directory, ...options?.environment },

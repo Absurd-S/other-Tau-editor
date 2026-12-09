@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import type { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 const host = vi.hoisted(() => ({
@@ -88,7 +88,18 @@ import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
-import { nativeResourcePort } from "./native-resource-port";
+import { nativeResourcePort, prepareNativeResourceExecutable } from "./native-resource-port";
+
+let mobileNativeExecutable: string | undefined;
+let mobileNativeBuildLog: string | undefined;
+beforeAll(() => {
+  if (process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE !== "1") return;
+  mobileNativeBuildLog = resolve(
+    "../../output/replica-business",
+    `mobile-chat-native-build-${randomUUID()}.log`
+  );
+  mobileNativeExecutable = prepareNativeResourceExecutable(mobileNativeBuildLog);
+}, 120000);
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -455,6 +466,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       test: "database::capture::tests::native_capture_ports",
       environment: { TAU_NATIVE_CAPTURE_DB: file },
       marker: "TAU_NATIVE_CAPTURE_REPLY:",
+      executable: mobileNativeExecutable,
     });
     cleanup.push(() => port.close());
     let serial: Promise<unknown> = Promise.resolve();
@@ -871,6 +883,7 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
       test: "database::capture::tests::native_capture_ports",
       environment: { TAU_NATIVE_CAPTURE_DB: file },
       marker: "TAU_NATIVE_CAPTURE_REPLY:",
+      executable: mobileNativeExecutable,
     });
     service = new MobileAiService();
     mobileHost.service = service;
@@ -956,6 +969,8 @@ it.runIf(process.env.TAU_MOBILE_CHAT_SESSION_PRESSURE === "1")(
           actualChatController: true,
           actualMobileAiService: true,
           actualRustStore: true,
+          nativeExecutable: mobileNativeExecutable,
+          nativeBuildLog: mobileNativeBuildLog,
           wasmPlanning: true,
           coldPutRequests: 0,
           fullTwelveRoundRealLibraryAcceptance: false,
