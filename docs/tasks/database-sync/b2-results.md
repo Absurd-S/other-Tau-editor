@@ -4638,3 +4638,13 @@ Node／WASM实际HTTP整轮覆盖来源持有重开并升级、52／53混合续�
 最终实际Worker一项及相关6文件59项契约通过，含Store、完整控制轮次、升级／新加入、迟到／恢复与正式宿主。独立只读SQL核验5库和HTTP原件：原两份GC相关事件及两端各自队列保持，终态四份事件一致；3项清空、五份不可变清单、实际新正文、Mark／原字段SHA、完整性／外键及文件读前后SHA全部通过。另在4份快照手工沿检查点／前驱回放20次历史、6次当前正文，原资源stateHash及实际文字均一致。证据为output/replica-business/stage5-history-gc-worker.log、stage5-history-gc-worker-contracts.log及stage5-history-gc-worker-{independent,replay}.json。引擎／两端类型、两端Vite生产bundle、数据库边界及文档检查通过；Rust实际验收端口已编译运行，无Rust实现改动，自动生成的无关权限文件不纳入提交。
 
 这一步关闭C类实际浏览器Worker→Rust的小型整链证明；下一项仅核对原来源退役后的持有计划／原队列续接及第三期退出，不扩回阶段3。阶段5尚未收口，阶段6继续等待全部验收提交；mainReplicationReleaseReady=false、schema52／167表／171索引和pending0保持。
+
+## 阶段5第三期：退役续接与本阶段收口
+
+最后的成员变化核对先复现Node／WASM都无法解除旧持有：来源已退役并换actor后，控制器既不能续传旧已提交GC，也不能对未执行计划保守退出。现以本机保留outbox和规范原事件字节核准维护发送；新身份只续传旧已提交原件，新的删除仍严格要求当前actor／规则／全员确认。隔离期间成员变化且没有本机已提交事实时停止新删除，补回整批原件后解除，不推断其他端从未执行。迟到swept如带完整旧held／confirm仍在所属事务接纳，并保留当前依赖；旧确认集合不加入新actor，中止及原计划原样保存，进度按实际执行结果显示。
+
+Node／WASM各覆盖提交前／提交后退役并原位换actor四场景，复用原完整轮次快照与原HTTP字节，在独立字节提供方中继续。双方最终解除，未执行分支零清空／无GC事件；已提交分支仅续传原a#2、清空3项，无重复旧事件PUT。完整关闭／重建双端连接后0 PUT；新actor接着创建声明引用，双方接纳replacement#1且原队列保留。最终8文件67项契约通过，增加旧事件0 PUT及终态进度断言后的控制2项再通过。实际浏览器Worker→Rust受影响回归亦通过，约70.543秒（与契约并行运行），保持3项清空、五份清单、原生新增及原生连接／页面／Worker重开0 PUT；未重复真实全库或真机长测。
+
+独立只读SQL审计36份SQLite与控制原字节：原actor事件／outbox、换身份后的计数、held／released、原metadata／时间／依赖、原a#2与新replacement#1、完整性／外键及读前后SHA均通过；确认新actor未给旧轮次补held／confirm。32份快照160次独立历史回放通过，原网络baseline及Mark字段SHA逐项相符。实际Worker另5库独立审计及20次历史、6次当前正文回放通过。证据为output/replica-business/stage5-history-gc-retirement-{before,final,control-final,worker}.log、stage5-history-gc-retirement-{independent,replay,worker-independent,worker-replay}.json。引擎／两端类型、双端Vite生产bundle、数据库边界及文档检查通过；无schema／Rust实现改动，两个无关自动权限产物已还原。
+
+阶段5三期按约定定向验收收口：本机确认批次／缓存及设备水位、完整原包滚动／安全裁剪／退役重加入、附件及历史的试算／全员隔离／执行／释放、实际生产者／私有根、原件与迟到依赖、事务／COMMIT失败／丢确认／升级／新加入／退役和冷重开均有对应证据。当前收口不代表真实规模最终成本或未测平台通过。阶段6严格在本次收口提交之后开始，统一实施轻量元数据、既有库升级及93MB真实隔离库／iPhone同口径终验，并保留Windows／Android真机缺口；mainReplicationReleaseReady=false，任务目录继续保留。

@@ -913,7 +913,21 @@ export class ReplicaStore {
     const frame = this.#maintenanceAdmission(this, request, "publish");
     if (!(frame instanceof Uint8Array) || !frame.length || frame.length > this.limits.maxBytes)
       throw new Error("REPLICA_ADMISSION_INVALID: 维护核准器未返回有界事实");
-    return { frame: Uint8Array.from(frame), profile: structuredClone(this.frameProfile(frame)) };
+    const profile = this.frameProfile(frame),
+      publication = readReplicaPublicationFrame(frame, profile, this.limits),
+      event = publication?.event ?? decodeReplicaEvent(frame, profile, this.limits),
+      original = this.driver.db
+        .prepare(
+          "SELECT e.payload FROM replica_events e JOIN replica_outbox o ON o.event_id=e.id WHERE e.id=? AND e.equivocated=0"
+        )
+        .pluck()
+        .get(event.id);
+    if (
+      !(original instanceof Uint8Array) ||
+      bytesHash(original) !== bytesHash(encodeReplicaEvent(event))
+    )
+      throw new Error("REPLICA_ADMISSION_INVALID: 核准事实不属于本机保留的发件原件");
+    return { frame: Uint8Array.from(frame), profile: structuredClone(profile) };
   }
   get applyingMaintenance(): boolean {
     return this.#applyingMaintenance !== undefined;

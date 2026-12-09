@@ -141,10 +141,11 @@ function frameFor(store: ReplicaStore, event: ReplicaEvent) {
 /** 只读点查已提交回收；普通事件占用该序号时不能再执行这份计划。 */
 export function committedReplicaHistoryGc(store: ReplicaStore, plan: Uint8Array, issuer: string) {
   const { mark } = decodeReplicaFactGcMark(plan, { ...store.configuration, id: bytesHash(plan) });
-  if (issuer !== store.configuration.actor) return invalid();
   const eventId = replicaEventId(issuer, String(BigInt(mark.horizon[issuer] ?? "0") + 1n));
   const existing = store.driver.db
-    .prepare("SELECT payload,equivocated FROM replica_events WHERE id=?")
+    .prepare(
+      "SELECT e.payload,e.equivocated FROM replica_events e JOIN replica_outbox o ON o.event_id=e.id WHERE e.id=?"
+    )
     .get(eventId) as { payload: Uint8Array; equivocated: number | bigint } | undefined;
   if (!existing) return;
   if (Number(existing.equivocated)) return invalid();
@@ -478,12 +479,7 @@ export function admitReplicaHistoryGcPublication(
       permission = verifyReplicaFactGcAuthorization(authorization, store.configuration);
     if (permission.mark.scope.protocolEpoch !== store.protocolEpoch) return invalid();
     const phase = replicaCollectionGcPhase(store, permission.id);
-    if (
-      purpose === "publish"
-        ? permission.issuer !== store.configuration.actor || phase !== "held"
-        : phase === "absent"
-    )
-      return invalid();
+    if (purpose === "publish" ? phase !== "held" : phase === "absent") return invalid();
     const parsed = readReplicaPublicationFrame(
         input.frame,
         store.frameProfile(input.frame),

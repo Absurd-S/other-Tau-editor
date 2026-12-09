@@ -255,7 +255,6 @@ export class AutomaticReplicaSync {
         if (
           event.source !== this.endpoint.configuration.source ||
           event.epoch !== this.endpoint.configuration.epoch ||
-          event.actor !== this.endpoint.configuration.actor ||
           (publication &&
             (publication.group.events.length !== 1 || publication.group.events[0] !== event.id))
         )

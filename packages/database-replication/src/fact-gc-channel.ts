@@ -103,6 +103,7 @@ export class ReplicaFactGcChannel {
   private held = false;
   private requests: Promise<unknown> = Promise.resolve();
   private readonly progress = new Map<string, ReplicaFactGcProgress>();
+  private readonly acceptedReleasedSweeps = new Set<string>();
   constructor(
     private readonly provider: ReplicaObjectProvider,
     private readonly ports: ReplicaFactGcPorts,
@@ -400,17 +401,6 @@ export class ReplicaFactGcChannel {
     if (!replies || replies.some((reply, at) => reply.value.roots !== participants[at]!.roots))
       return invalid();
     const records = await this.records(id, context);
-    if (plan.phase === "released") {
-      this.report(
-        probe,
-        aborted(initial) ||
-          aborted(records) ||
-          records.some(record => record.value.kind === "stopped")
-          ? "aborted"
-          : "done"
-      );
-      return;
-    }
     const stopped = records.filter(record => record.value.kind === "stopped"),
       swept = records.filter(record => record.value.kind === "swept");
     if (
@@ -423,7 +413,23 @@ export class ReplicaFactGcChannel {
     )
       return invalid();
     let cancelled = aborted(initial) || aborted(records);
-    if (!actors.includes(this.ports.actor) && !swept.length && !stopped.length) return;
+    if (
+      plan.phase === "released" &&
+      !(cancelled && swept.length && !this.acceptedReleasedSweeps.has(id))
+    ) {
+      this.report(probe, swept.length ? "done" : cancelled || stopped.length ? "aborted" : "done");
+      return;
+    }
+    let committed = await this.ports.committed({ plan: plan.bytes, issuer: value.issuer });
+    context.check();
+    if (!actors.includes(this.ports.actor) && !swept.length && !stopped.length && !committed) {
+      if (plan.phase === "held") {
+        await this.abort(id, "membership", context.check);
+        await this.release(context, plan.bytes, true);
+        this.report(probe, "aborted");
+      }
+      return;
+    }
     let state = await this.ports.participate({ action: "inspect", plan: plan.bytes });
     context.check();
     if (!state.valid) return;
@@ -432,18 +438,7 @@ export class ReplicaFactGcChannel {
       await this.release(context, plan.bytes, true);
       return;
     }
-    let committed =
-      value.issuer === this.ports.actor
-        ? await this.ports.committed({ plan: plan.bytes, issuer: value.issuer })
-        : undefined;
-    context.check();
-    if (
-      !cancelled &&
-      !committed &&
-      !swept.length &&
-      state.inspection.phase !== "held" &&
-      !(await this.member(context, value))
-    ) {
+    if (!cancelled && !committed && !swept.length && !(await this.member(context, value))) {
       await this.abort(probe.id, "membership", context.check);
       cancelled = true;
     }
@@ -454,8 +449,8 @@ export class ReplicaFactGcChannel {
           { ...header, kind: "stopped", subject: id, issuer: value.issuer },
           context.check
         );
-        await this.release(context, plan.bytes, true);
       }
+      await this.release(context, plan.bytes, true);
       return;
     }
     if (!cancelled && !committed && !swept.length) {
@@ -555,7 +550,7 @@ export class ReplicaFactGcChannel {
     };
     verifyReplicaFactGcAuthorization(authorization, this.ports.scope);
     let result = swept[0];
-    if (!result && value.issuer === this.ports.actor) {
+    if (!result && (value.issuer === this.ports.actor || committed)) {
       if (!committed) {
         if (
           cancelled ||
@@ -603,12 +598,15 @@ export class ReplicaFactGcChannel {
     if (!frame || bytesHash(frame) !== result.value.eventHash) return invalid();
     await this.ports.accept({ authorization, frame });
     context.check();
-    if (value.issuer === this.ports.actor)
+    if (value.issuer === this.ports.actor || committed)
       await this.publish(
         { ...header, kind: "done", subject: id, issuer: value.issuer, round: result.id },
         context.check
       );
-    if (await this.release(context, plan.bytes, false)) this.report(probe, "done");
+    if (await this.release(context, plan.bytes, false)) {
+      this.acceptedReleasedSweeps.add(id);
+      this.report(probe, "done");
+    }
   }
   async run(context: ReplicaMaintenanceContext) {
     context.check();
@@ -617,6 +615,7 @@ export class ReplicaFactGcChannel {
       this.generation = context.generation;
       this.next = 0;
       this.progress.clear();
+      this.acceptedReleasedSweeps.clear();
     }
     if (!this.held && Date.now() < this.next) return;
     this.running = true;

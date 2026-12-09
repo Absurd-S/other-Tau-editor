@@ -40,6 +40,7 @@ import {
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
 import { historyGcSql, historyGcPolicies, seedHistoryGc } from "./history-gc-fixture";
+import { verifyHistoryGcRetirement } from "./history-gc-retirement";
 
 for (const backend of ["node", "wasm"] as const)
   it(`${backend}事实整理完整轮次保留私有根，隔离确认可中止，提交后丢确认不重复删除或发布`, async () => {
@@ -824,6 +825,15 @@ for (const backend of ["node", "wasm"] as const)
       } finally {
         if (detachedDriver.db.open) detached.close();
       }
+      await verifyHistoryGcRetirement({
+        directory,
+        runtime,
+        policies,
+        options,
+        ...library,
+        provider: actual,
+        endpoint: createEndpoint,
+      });
       console.info("[history-gc-control]", directory);
     } finally {
       for (const sync of syncs) sync.stop();
