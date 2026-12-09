@@ -73,7 +73,13 @@ export interface ReplicaBootstrapAccess {
   check(): void;
 }
 
-const metadata = ["replica_state", "replica_identity", "replica_rows", "replica_capture_state"];
+const metadata = [
+  "replica_state",
+  "replica_identity",
+  "replica_rows",
+  "replica_row_origins",
+  "replica_capture_state",
+];
 
 export function isBootstrapProfileMaterial(row: CapturedRow, profileHash: string): boolean {
   const key = row.newValues[0];

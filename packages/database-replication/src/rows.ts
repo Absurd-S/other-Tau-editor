@@ -18,13 +18,14 @@ import type { IdentityBinding } from "./physical";
 import { decodeStoredKey, storedKeyCandidates } from "./stored-values";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { storedPayloadSizeSql } from "./stored-payload";
+import { replicaRowWitnesses } from "./row-witness";
 
 export const LEGACY_ROW_STORAGE_FORMAT = Buffer.from("replica-rows-v1");
 export const ROW_STORAGE_FORMAT = Buffer.from("replica-rows-v2");
 const rowColumns = "row_key,table_name,global_key,birth";
 const textLiteral = (value: string) =>
   `json_extract('${JSON.stringify(value).replaceAll("'", "''")}','$')`;
-function rowRange(table: string, key?: string): readonly [string, string] {
+export function replicaRowsRange(table: string, key?: string): readonly [string, string] {
   const prefix = JSON.stringify(key === undefined ? [table] : [table, key]).slice(0, -1);
   return [prefix + ",", prefix + "-"];
 }
@@ -100,12 +101,25 @@ export class ReplicaRows {
     return this.dictionaryBytes;
   };
   private decode(record: StoredReplicaRow, kind: "baseline" | "current" = "current"): LogicalRow {
-    const input = [decodeStoredRow(record, this.dictionary)];
+    const input = [this.decodeRaw(record)];
     const row = (
       this.readRows ? this.readRows(input, kind) : readLogicalRows(input, this.profile)
     )[0];
     if (!row) throw new Error("复制行状态丢失");
     return row;
+  }
+  private decodeRaw(record: StoredReplicaRow): unknown {
+    return decodeStoredRow(
+      record,
+      this.dictionary,
+      0xffffffff,
+      replicaRowWitnesses(this.db)?.restore
+    );
+  }
+  private encode(row: LogicalRow, kind: "baseline" | "current"): Buffer {
+    return (
+      replicaRowWitnesses(this.db)?.encode(row, kind) ?? encodeStoredRow(row, this.dictionary())
+    );
   }
   current(ref: RowReference): LogicalRow | undefined {
     const record = this.statement(
@@ -147,7 +161,7 @@ export class ReplicaRows {
     yield* this.pages(
       "COALESCE(materialized,baseline)",
       size,
-      table === undefined ? undefined : rowRange(table)
+      table === undefined ? undefined : replicaRowsRange(table)
     );
   }
   /** 全范围只读核验不依赖引用排序，连续读取避免每页重新查询逻辑索引。 */
@@ -176,7 +190,7 @@ export class ReplicaRows {
     for (const page of this.pages("materialized", 64)) yield* page;
   }
   *inTable(table: string): Generator<LogicalRow> {
-    for (const page of this.pages("COALESCE(materialized,baseline)", 500, rowRange(table)))
+    for (const page of this.pages("COALESCE(materialized,baseline)", 500, replicaRowsRange(table)))
       yield* page;
   }
   private *pages(
@@ -205,10 +219,10 @@ export class ReplicaRows {
     let count = 0;
     for (const row of rows) {
       const key = referenceKey(row.ref),
-        bytes = encodeStoredRow(row, this.dictionary());
+        bytes = this.encode(row, "baseline");
       const known = find.get(key) as StoredReplicaRow | undefined;
       if (known) {
-        if (canonicalJson(decodeStoredRow(known, this.dictionary)) !== canonicalJson(row))
+        if (canonicalJson(this.decodeRaw(known)) !== canonicalJson(row))
           throw new Error("重复的检查点行内容不同，保留已接纳数据");
       } else {
         insert.run(key, row.ref.table, row.ref.key, row.ref.birth, bytes);
@@ -229,7 +243,7 @@ export class ReplicaRows {
       .prepare(
         `SELECT ${rowColumns},COALESCE(materialized,baseline) AS payload FROM replica_rows WHERE row_key>=? AND row_key<? AND COALESCE(materialized,baseline) IS NOT NULL`
       )
-      .all(...rowRange(ref.table, ref.key)) as StoredReplicaRow[];
+      .all(...replicaRowsRange(ref.table, ref.key)) as StoredReplicaRow[];
     return values.map(row => this.decode(row));
   }
   binding(table: string, key: readonly SqlValue[]): IdentityBinding | undefined {
@@ -345,7 +359,9 @@ export class ReplicaRows {
       if (local !== undefined) {
         bindings.set(referenceKey(ref), { ref, local: decodeStoredKey(local) });
       }
-      for (const value of related.all(...rowRange(ref.table, ref.key)) as (StoredReplicaRow & {
+      for (const value of related.all(
+        ...replicaRowsRange(ref.table, ref.key)
+      ) as (StoredReplicaRow & {
         baseline: Buffer | null;
       })[]) {
         for (const [kind, bytes] of [
@@ -380,7 +396,7 @@ export class ReplicaRows {
         row.ref.table,
         row.ref.key,
         row.ref.birth,
-        encodeStoredRow(row, this.dictionary())
+        this.encode(row, "baseline")
       );
   }
   save(rows: readonly LogicalRow[]): void {
@@ -395,14 +411,12 @@ export class ReplicaRows {
       const key = referenceKey(row.ref),
         canonical = canonicalJson(row);
       const known = find.get(key) as (StoredReplicaRow & { baseline: Buffer | null }) | undefined;
-      if (known && canonicalJson(decodeStoredRow(known, this.dictionary)) === canonical) continue;
+      if (known && canonicalJson(this.decodeRaw(known)) === canonical) continue;
       const baseline =
         known?.baseline !== undefined && known.baseline !== null
-          ? canonicalJson(
-              decodeStoredRow({ ...known, payload: known.baseline }, this.dictionary)
-            ) === canonical
+          ? canonicalJson(this.decodeRaw({ ...known, payload: known.baseline })) === canonical
           : false;
-      const bytes = baseline ? null : encodeStoredRow(row, this.dictionary());
+      const bytes = baseline ? null : this.encode(row, "current");
       if (known) update.run(bytes, key);
       else insert.run(key, row.ref.table, row.ref.key, row.ref.birth, bytes);
     }

@@ -13,6 +13,7 @@ const BASELINE_METADATA: &[&str] = &[
     "replica_state",
     "replica_identity",
     "replica_rows",
+    "replica_row_origins",
     "replica_capture_state",
 ];
 

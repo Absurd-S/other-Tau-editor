@@ -19,6 +19,7 @@ pub(crate) const METADATA: &[&str] = &[
     "replica_outbox",
     "replica_applications",
     "replica_rows",
+    "replica_row_origins",
     "replica_publications",
     "replica_publication_members",
     "replica_publication_pending",

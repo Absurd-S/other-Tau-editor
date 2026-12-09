@@ -731,6 +731,7 @@ export async function installMobileReplicaLibrary(
   if (typeof lease !== "string" || !lease || lease.length > 256)
     throw new Error("REPLICA_REPLY_INVALID: 候选租约回执无效");
   let result: { ok: true; value: typeof prepared } | { ok: false; error: unknown };
+  const listCheckpointObjects = input.checkpointProvider.list?.bind(input.checkpointProvider);
   try {
     check();
     const transport: ReplicaInvoke = async <T>(
@@ -783,6 +784,16 @@ export async function installMobileReplicaLibrary(
       check,
       transport,
       {
+        ...(listCheckpointObjects
+          ? {
+              async list(prefix: string, after?: string) {
+                await current();
+                const value = await listCheckpointObjects(prefix, after);
+                await current();
+                return value;
+              },
+            }
+          : {}),
         async get(name) {
           await current();
           const value = await input.checkpointProvider.get(name);

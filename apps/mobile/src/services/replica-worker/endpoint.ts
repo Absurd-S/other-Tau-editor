@@ -10,7 +10,10 @@ import {
 import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
 import { invoke } from "@tauri-apps/api/core";
 import { readCaptureRegistration } from "@tau/database-replication/capture-registration";
-import { assertMainReplicaCaptureTables } from "@tau/database-replication/main/storage";
+import {
+  assertMainReplicaCaptureTables,
+  mainReplicaProtocolOptions,
+} from "@tau/database-replication/main/storage";
 import type { ReplicaCheckpointSource } from "@tau/db-schema/replication";
 import type { ReplicaCommitted } from "@tau/database-replication/store";
 import type { ReplicaEndpoint } from "@tau/database-replication/transport";
@@ -66,7 +69,7 @@ async function createWorkerClient(
   check();
   if (signal?.aborted) throw new Error("REPLICA_CLOSED: 规划工作线程已取消");
   const frozen = structuredClone(scope);
-  const frozenOptions = structuredClone(options);
+  const frozenOptions = structuredClone({ ...options, ...mainReplicaProtocolOptions() });
   if (mode === "bootstrap" && frozenOptions.bootstrap !== "join")
     throw new Error("REPLICA_JOIN_REQUIRED: 独立候选只接受加入基线");
   if (mode !== "upgrade")

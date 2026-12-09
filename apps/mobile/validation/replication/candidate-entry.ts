@@ -242,6 +242,7 @@ window.runMobileCandidateBrowser = async (
   let checkpointReads = 0;
   let controller = new AbortController();
   const checkpointProvider = {
+    list: provider.list.bind(provider),
     async get(name: string) {
       checkpointReads++;
       if (!injected && fixture.name === "cancel") {

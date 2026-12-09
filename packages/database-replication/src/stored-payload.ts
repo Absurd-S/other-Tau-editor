@@ -2,6 +2,7 @@ import { Unzlib, unzlibSync, zlibSync } from "fflate";
 import * as encoding from "lib0/encoding";
 import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
 import { StoredValueReader, damagedReplicaStorage } from "./stored-values";
+import { REPLICA_ROW_WITNESS_PREFIX } from "./row-witness";
 
 const prefix = Buffer.from([0x54, 0x52, 1, 0]);
 const lengthBytes = 11;
@@ -11,7 +12,7 @@ export function storedPayloadSizeSql(projection: string): string {
   let digits = `substr(${header},1,instr(${header},'7C')-1)`;
   // BLOB转TEXT会使用主库编码；经hex读取ASCII长度也兼容UTF-16旧库。
   for (let digit = 0; digit < 10; digit++) digits = `replace(${digits},'3${digit}','${digit}')`;
-  return `CASE WHEN substr(${projection},1,${prefix.length})=X'${prefix.toString("hex")}' AND length(${projection})>=13 THEN CAST(${digits} AS INTEGER) ELSE length(${projection}) END`;
+  return `CASE WHEN substr(${projection},1,${prefix.length}) IN(X'${prefix.toString("hex")}',X'${REPLICA_ROW_WITNESS_PREFIX.toString("hex")}') AND length(${projection})>=13 THEN CAST(${digits} AS INTEGER) ELSE length(${projection}) END`;
 }
 
 function adler32(bytes: Uint8Array, initial = 1): number {

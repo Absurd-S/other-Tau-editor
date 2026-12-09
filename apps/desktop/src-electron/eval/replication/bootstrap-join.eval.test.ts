@@ -10,6 +10,7 @@ import { chromium } from "@playwright/test";
 import schema from "@tau/db-schema/schema/main.sql?raw";
 import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import replicaVersion from "@tau/db-schema/schema/replication-version.json";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import {
   compileReplicationProfile,
@@ -41,6 +42,7 @@ import {
 } from "@tau/database-replication/main/profile-material";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { ReplicaRows } from "@tau/database-replication/rows";
+import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
 import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
 import { verifyPublishedFrames } from "./fixture";
 
@@ -359,7 +361,10 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
     const policies: Record<string, TablePolicy> = Object.fromEntries(
       readReplicationCatalog(sourceDb).map(table => [table.name, { scope: "local" }])
     );
-    policies.library_identity = libraryIdentityReplicationPolicy;
+    policies.library_identity = {
+      ...libraryIdentityReplicationPolicy,
+      rowSnapshot: "immutable-physical@1",
+    };
     policies.home_panel_layout = {};
     sourceDb.exec("ALTER TABLE home_panel_layout DROP COLUMN hidden");
     const previous = await ReplicaStore.open(
@@ -649,6 +654,51 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
         await stop();
         const target = new Database(file(name), { readonly: true, fileMustExist: true });
         try {
+          const originals = new Map(
+            source
+              .checkpoint()
+              .rows.map(row => [JSON.stringify([row.ref.table, row.ref.key, row.ref.birth]), row])
+          );
+          const witnesses = target
+            .prepare(
+              "SELECT row_key,baseline FROM replica_rows WHERE table_name='library_identity' AND baseline IS NOT NULL"
+            )
+            .all() as { row_key: string; baseline: Buffer }[];
+          expect(witnesses.length).toBeGreaterThan(0);
+          for (const record of witnesses) {
+            const original = originals.get(record.row_key);
+            if (!original) throw new Error("native witness has no original fact");
+            const witness = readReplicaRowWitness(record.baseline);
+            expect(witness?.sha256).toBe(
+              createHash("sha256").update(canonicalJson(original)).digest("hex")
+            );
+            expect(
+              target
+                .prepare(
+                  "SELECT profile_hash,event_id,actor,clock,sequence FROM replica_row_origins WHERE id=?"
+                )
+                .get(witness!.origin)
+            ).toEqual({
+              profile_hash: oldProfile.hash,
+              event_id: original.lifecycleEvent,
+              ...original.lifecycle,
+            });
+          }
+          expect(
+            target
+              .prepare(
+                "SELECT id,source_id,baseline_id,create_time FROM library_identity ORDER BY id"
+              )
+              .safeIntegers()
+              .all()
+          ).toEqual(
+            sourceDb
+              .prepare(
+                "SELECT id,source_id,baseline_id,create_time FROM library_identity ORDER BY id"
+              )
+              .safeIntegers()
+              .all()
+          );
           expect(
             target.prepare("SELECT * FROM home_panel_layout ORDER BY panel_id").safeIntegers().all()
           ).toEqual(
@@ -708,11 +758,25 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
       }
       expect(errors).toEqual([]);
       expect(objectRequests.length).toBeGreaterThan(0);
-      expect(
-        objectRequests.filter(
-          request => request.method !== "GET" || !request.path.startsWith("/objects/")
-        )
-      ).toEqual([]);
+      const root = libraryObjectRoot(identity.sourceId, anchor.epoch);
+      for (const request of objectRequests) {
+        expect(request.method).toBe("GET");
+        const url = new URL(request.path, "http://candidate.test");
+        if (url.pathname.startsWith("/objects/")) {
+          expect(decodeURIComponent(url.pathname.slice("/objects/".length)).startsWith(root)).toBe(
+            true
+          );
+          expect(url.search).toBe("");
+        } else {
+          expect(url.pathname).toBe("/objects");
+          expect(url.searchParams.get("prefix")).toBe(
+            `${root}data/epoch-${replicaVersion.protocolEpoch}/rollups/manifests/`
+          );
+          expect(
+            [...url.searchParams.keys()].every(key => key === "prefix" || key === "after")
+          ).toBe(true);
+        }
+      }
       for (const original of originalObjects)
         expect(
           (relay.objects() as { name: string; hash: string; bytes: number }[]).find(

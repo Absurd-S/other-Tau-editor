@@ -1897,6 +1897,17 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `baseline`     | `BLOB`                      |
 | `materialized` | `BLOB`                      |
 
+### `replica_row_origins`
+
+| 字段           | SQLite 定义                                    |
+| -------------- | ---------------------------------------------- |
+| `id`           | `INTEGER PRIMARY KEY AUTOINCREMENT`            |
+| `profile_hash` | `TEXT NOT NULL CHECK(length(profile_hash)=64)` |
+| `event_id`     | `TEXT NOT NULL`                                |
+| `actor`        | `TEXT NOT NULL`                                |
+| `clock`        | `TEXT NOT NULL`                                |
+| `sequence`     | `TEXT NOT NULL`                                |
+
 ### `replica_publications`
 
 | 字段       | SQLite 定义                 |

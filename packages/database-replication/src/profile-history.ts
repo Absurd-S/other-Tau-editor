@@ -55,6 +55,14 @@ export class ReplicaProfileHistory {
   accepts(hash: string): boolean {
     return this.profiles.some(profile => profile.hash === hash);
   }
+  storedProfile(hash: string): ReplicationProfile {
+    const profile =
+      this.profiles.find(profile => profile.hash === hash) ??
+      this.prior.get(hash)?.profile ??
+      this.future.get(hash);
+    if (!profile) throw new UnsupportedReplicaProtocol("复制schema缺少显式升级路径，原材料保留");
+    return profile;
+  }
   get hasFutureSchema(): boolean {
     return this.future.size > 0;
   }

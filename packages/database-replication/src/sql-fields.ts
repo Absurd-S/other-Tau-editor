@@ -19,11 +19,20 @@ import { Buffer } from "./bytes";
 import { quoteIdentifier } from "./catalog";
 import type { NativeScalar } from "./driver";
 
-export function replicaSqlReader(db: Database.Database, table: ReplicationTable) {
-  const columns = table.columns.map(column => quoteIdentifier(column.name));
+const encodings = new WeakMap<Database.Database, string>();
+export function replicaSqlEncoding(db: Database.Database): string {
+  const known = encodings.get(db);
+  if (known) return known;
   const encoding = db.pragma("encoding", { simple: true });
   if (!["UTF-8", "UTF-16le", "UTF-16be"].includes(String(encoding)))
     throw new Error("SQLite 文本编码不受支持，原始数据保留");
+  encodings.set(db, String(encoding));
+  return String(encoding);
+}
+
+export function replicaSqlReader(db: Database.Database, table: ReplicationTable) {
+  const columns = table.columns.map(column => quoteIdentifier(column.name));
+  const encoding = replicaSqlEncoding(db);
   const select = `SELECT ${[...columns, ...columns.map(column => `CASE WHEN typeof(${column})='text' THEN CAST(${column} AS BLOB) ELSE NULL END`)].join(",")} FROM ${quoteIdentifier(table.name)}`;
   const decode = (input: readonly NativeScalar[]): NativeScalar[] => {
     if (input.length !== columns.length * 2) throw new Error("捕获列结构不一致");

@@ -40,6 +40,7 @@ import { replicaRowsPageSql } from "./rows";
 import { ReplicaProfileHistory } from "./profile-history";
 import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
+import { readReplicaRowWitness } from "./row-witness";
 import type { ReplicaRollupWitness } from "./rollup-installation";
 import type { ReplicaRollupPart } from "./rollup-transfer";
 import type { ReplicaRootContributor } from "./retention-roots";
@@ -419,6 +420,10 @@ export class PlannedReplicaEndpoint {
     const rowCount = Number(count);
     if (!Number.isSafeInteger(rowCount) || rowCount < 0) throw new Error("手机基线行数无效");
     const queryRows = this.rows.bind(this),
+      readWitnesses = (records: readonly StoredReplicaRow[]) =>
+        this.mutate(store =>
+          store.readBaselineRecords(records, { profile: original.profile, id: original.id })
+        ),
       history = this.#history,
       bytes = encodeReplicaCheckpoint(this.#checkpoint),
       profile = history.frameProfile(bytes),
@@ -434,12 +439,12 @@ export class PlannedReplicaEndpoint {
           const last = values.at(-1)?.row_key;
           if (typeof last !== "string") throw new Error("手机基线分页游标无效");
           after = last;
-          const input = values.map(value => {
-            if (!(value.payload instanceof Uint8Array)) throw new Error("手机基线分页损坏");
-            return decodeStoredRow(value as unknown as StoredReplicaRow, () =>
-              Buffer.from(original.id, "utf8")
-            );
-          });
+          if (values.some(value => !(value.payload instanceof Uint8Array)))
+            throw new Error("手机基线分页损坏");
+          const records = values as unknown as StoredReplicaRow[];
+          const input = records.some(value => readReplicaRowWitness(value.payload))
+            ? await readWitnesses(records)
+            : records.map(value => decodeStoredRow(value, () => Buffer.from(original.id, "utf8")));
           yield publication
             ? readLogicalRows(input, profile)
             : history.rows(input, profile.hash, original.id);

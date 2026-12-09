@@ -3,7 +3,8 @@ import { canonicalJson, type LogicalRow } from "@tau/db-schema/replication";
 import { decodeUtf8, encodeUtf8, Buffer } from "./bytes";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { decodeStoredKey, encodeStoredKey } from "./stored-values";
-import { LEGACY_ROW_STORAGE_FORMAT, ROW_STORAGE_FORMAT } from "./rows";
+import { LEGACY_ROW_STORAGE_FORMAT, ROW_STORAGE_FORMAT, replicaRowsRange } from "./rows";
+import { readReplicaRowWitness, replicaRowWitnesses } from "./row-witness";
 
 /** 旧私有表示原位升级；事件、检查点和未确认队列均不改写。 */
 export function compactReplicaMetadataPayloads(db: Database.Database): void {
@@ -42,7 +43,12 @@ export function compactReplicaMetadataPayloads(db: Database.Database): void {
   while (record) {
     const selected = record;
     const convert = (payload: Uint8Array | null) => {
-      if (payload === null || (payload[0] === 0x54 && payload[1] === 0x52)) return payload;
+      if (
+        payload === null ||
+        readReplicaRowWitness(payload) ||
+        (payload[0] === 0x54 && payload[1] === 0x52)
+      )
+        return payload;
       const original = decodeStoredRow({ ...selected, payload }, dictionary);
       const bytes = encodeStoredRow(original as LogicalRow, dictionary());
       if (
@@ -83,6 +89,81 @@ export function compactReplicaMetadataPayloads(db: Database.Database): void {
       | undefined;
   }
   db.prepare("UPDATE replica_state SET materialized=? WHERE id='main'").run(ROW_STORAGE_FORMAT);
+}
+
+/** 保留原包与队列，只有完整原逻辑行和实际SQL逐类型相等才转换。 */
+export function compactReplicaImmutableRows(db: Database.Database): {
+  rows: number;
+  payloads: number;
+} {
+  if (!db.inTransaction) throw new Error("复制行见证转换需要外层事务");
+  const witnesses = replicaRowWitnesses(db);
+  if (!witnesses) throw new Error("复制行见证未装配");
+  const checkpoint = db
+    .prepare("SELECT checkpoint FROM replica_state WHERE id='main'")
+    .pluck()
+    .get();
+  if (checkpoint === undefined) return { rows: 0, payloads: 0 };
+  if (!(checkpoint instanceof Uint8Array)) throw new Error("复制检查点头部损坏");
+  const value: unknown = JSON.parse(decodeUtf8(checkpoint));
+  const id = value && typeof value === "object" && Reflect.get(value, "id");
+  if (typeof id !== "string") throw new Error("复制检查点身份缺失");
+  const dictionary = encodeUtf8(id);
+  type Record = Omit<StoredReplicaRow, "payload"> & {
+    baseline: Uint8Array | null;
+    materialized: Uint8Array | null;
+  };
+  const first = db.prepare(
+    "SELECT * FROM replica_rows WHERE row_key>=? AND row_key<? ORDER BY row_key LIMIT 64"
+  );
+  const next = db.prepare(
+    "SELECT * FROM replica_rows WHERE row_key>=? AND row_key<? AND row_key>? ORDER BY row_key LIMIT 64"
+  );
+  const update = db.prepare("UPDATE replica_rows SET baseline=?,materialized=? WHERE row_key=?");
+  let rows = 0,
+    payloads = 0;
+  for (const table of witnesses.tables) {
+    const range = replicaRowsRange(table);
+    let page = first.all(...range) as Record[];
+    while (page.length) {
+      for (const record of page) {
+        let changed = false;
+        const convert = (payload: Uint8Array | null, kind: "baseline" | "current") => {
+          if (payload === null || readReplicaRowWitness(payload)) return payload;
+          const original = decodeStoredRow(
+            { ...record, payload },
+            () => dictionary,
+            0xffffffff,
+            witnesses.restore
+          ) as LogicalRow;
+          const packed = witnesses.encode(original, kind);
+          if (!packed) return payload;
+          if (
+            canonicalJson(
+              decodeStoredRow(
+                { ...record, payload: packed },
+                () => dictionary,
+                0xffffffff,
+                witnesses.restore
+              )
+            ) !== canonicalJson(original)
+          )
+            throw new Error("复制行见证不能无损转换，原材料保留");
+          changed = true;
+          payloads++;
+          return packed;
+        };
+        const baseline = convert(record.baseline, "baseline"),
+          materialized = convert(record.materialized, "current");
+        if (changed) {
+          update.run(baseline, materialized, record.row_key);
+          rows++;
+        }
+      }
+      page = next.all(...range, page.at(-1)!.row_key) as Record[];
+    }
+  }
+  return { rows, payloads };
 }
 
 const intentKey = "replica:metadata-pack";

@@ -46,7 +46,6 @@ export class ReplicaPhysicalRows {
     const table = this.profile.tables.find(table => table.name === ref.table);
     if (
       !table?.appendOnly ||
-      this.policies[ref.table]?.rowSnapshot !== "immutable-physical@1" ||
       table.fields.some(
         field => field.codec && this.codecs[field.codec]?.physicalReconstruction !== true
       )
@@ -121,6 +120,7 @@ export class ReplicaPhysicalRows {
   proves(row: LogicalRow): boolean {
     if (
       row.deleted ||
+      this.policies[row.ref.table]?.rowSnapshot !== "immutable-physical@1" ||
       this.unknown?.get(row.ref.table, row.ref.key, row.ref.birth) ||
       Object.values(row.fields).some(
         field =>

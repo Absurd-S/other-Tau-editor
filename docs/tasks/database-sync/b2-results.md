@@ -4658,3 +4658,17 @@ Node／WASM各覆盖提交前／提交后退役并原位换actor四场景，复�
 rowSnapshot: immutable-physical@1仅影响本机表示，编译要求同时显式appendOnly；codec须另外声明physicalReconstruction。捕获与物理重建共用SQL原字节读取、字段／codec／引用编码，不按表名、插件ID或样本ID分支。逐行完整逻辑对账不成立、有未知状态、非均一版本、来源集合或无确定性codec时，继续保留完整逻辑载荷。该契约尚未改变replica_rows原有落盘格式，下一块接轻量见证及事务迁移，随后处理身份布局。
 
 Node／WASM定向重建覆盖int64两端、REAL、BLOB／空BLOB、NULL／空字符串、JSON及实体引用；已删除弱引用仍沿原身份重建。未知字段／状态及无法证明的版本不授予瘦身；声明前后网络profile相同，缺少appendOnly的声明拒绝。共同捕获相关既有契约96项通过，5项环境门控未运行，不计通过。证据为stage6-physical-contracts-final.log及stage6-physical-proof-final.log；引擎及双端TypeScript、双端Vite生产构建、schema兼容、数据库边界和文档检查通过（文档仅两处既有过期notes警告）。实际持久化、迁移／COMMIT故障、真实规模四指标及iPhone／未测平台终验仍未完成。
+
+## 阶段6轻量行见证与正式候选接纳
+
+本批将显式声明接入实际本机表示：新增local的replica_row_origins共享原profile／事件／生命周期版本，每行保存完整规范逻辑行SHA-256与长度。新建基线及分页加入最终事务只对已证明的行选择见证，其余保留完整载荷；未知／非均一版本／来源不丢弃。读取沿原规则、实际物理SQL和共同codec重建，摘要或长度不符拒绝；历史原件点查、检查点和滚动材料复用该读取。表数168、显式索引171、schema仍52，主库网络profile仍a1fc279a3089cbf18bcfb97c0425cde413215eaf9075c6381f0f0f2ad5fee2d1，protocolEpoch仍2，pending为0。正式主库业务声明尚未选择轻量表示，不能把夹具结果当作用户库瘦身完成。
+
+Node／WASM的既有v2完整载荷显式转换、转换中失败、真实延迟外键COMMIT失败、重试幂等、损坏摘要拒绝和冷重开通过；原检查点、原事件、原outbox及SQL原值保持。共享已装配的64行有界转换按声明表的原主键范围读取，不在普通冷开重复全扫。77项相关存储／续接／历史原件／滚动材料契约通过，见stage6-witness-contracts-final.log。共享SQL文本编码在游标前读取复用，修复了Node活动扫描不允许pragma及WASM官方构建省略encoding pragma的差异，保留原UTF-8／UTF-16无损读取边界。
+
+实际Chrome Worker→WASM→Rust正式独立候选的小型整链通过，用现有不可变library_identity与1024条面板事实验证普通加入、COMMIT失败、提交前／后真实进程退出、取消、暂停、原身份续接及原库作用域保全。定向故障断言与损坏负控未删减；所有原对象保持，候选网络只有所属来源的GET／精确滚动清单分页，0 PUT，冷重开不重读已装基线。整轮81.611秒，仅为小型夹具耗时，不是用户全库或真机指标。证据为stage6-witness-candidate-final.log和mobile-candidate/c3b319ba-08b6-4d2b-b446-1e5a0d3a0347。
+
+这条正式链路暴露并修复了两处v2-B接线：WebView工作线程边界未取得引擎实际使用的协议代次、候选包装层丢弃提供方list。代次现由mainReplicaProtocolOptions共同装配，GET与list均前后核对原登记／取消作用域；提供方仍仅处理字节。既有夹具补足真实list转发，网络断言继续禁止所有写入并收紧来源／清单范围。更早的TAU_MOBILE_JOIN_BROWSER直连旧夹具在见证逻辑之前报unknown join native request，原失败日志stage6-witness-worker.log保留，未修改其断言或计为通过；其流式测试端口漂移仍须在最终验证工具收尾时处理。
+
+独立Python仅只读SQL／原字节核验7个数据库，每库1025条原基线，7条见证按原profile和实际SQLite类型独立构造完整逻辑行并核对SHA-256；全部其他原基线BLOB及检查点头逐字节相等。完整性／外键通过、outbox为空、全过程0 PUT，核验前后源／候选文件摘要不变，负控改变原逻辑字节不能通过摘要。证据为output/replica-business/stage6/witness-independent.json；此结果仅覆盖该夹具，真实全库full-receiver-audit仍待最终专项。
+
+引擎／双端TypeScript、双端Vite生产构建、schema build／check／prepare、AI schema四项对账、Rust格式及数据库边界／文档检查通过。既有原生库受权自动转换、未确认队列与v2未知状态／GC根的实际升级、身份索引瘦身、最终真实93MB／630MB和iPhone／未测平台终验仍未完成；下一块先接既有原生库事务升级，再推进紧凑身份布局。mainReplicationReleaseReady保持false。

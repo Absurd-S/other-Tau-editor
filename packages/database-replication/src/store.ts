@@ -62,7 +62,13 @@ import { ReplicaDriver, type CapturedRow, type NativeScalar } from "./driver";
 import { applyAllocatorSequences } from "./allocator-sequences";
 import { withReplicaInstallScope } from "./install-scope";
 import { ReplicaRows, ROW_STORAGE_FORMAT, LEGACY_ROW_STORAGE_FORMAT } from "./rows";
-import { compactReplicaMetadataPayloads } from "./metadata-maintenance";
+import { ReplicaPhysicalRows } from "./physical-rows";
+import { replicaSqlEncoding } from "./sql-fields";
+import { ReplicaRowWitnesses, bindReplicaRowWitnesses, replicaRowWitnesses } from "./row-witness";
+import {
+  compactReplicaMetadataPayloads,
+  compactReplicaImmutableRows,
+} from "./metadata-maintenance";
 import { ReplicaProfileHistory } from "./profile-history";
 import {
   ReplicaUnknownState,
@@ -417,6 +423,40 @@ export class ReplicaStore {
         );
       },
       () => this.originalCheckpointIdentity().id
+    );
+    replicaSqlEncoding(driver.db);
+    const physicalProfiles = new Map<string, ReplicaPhysicalRows>();
+    const physical = (hash: string) => {
+      let rows = physicalProfiles.get(hash);
+      if (!rows) {
+        const profile = this.#history.storedProfile(hash);
+        const bound = Object.fromEntries(
+          Object.entries(historicalCodecs).map(([name, codec]) => [
+            name,
+            codec.forProfile?.(profile, historicalCodecs) ?? codec,
+          ])
+        );
+        rows = new ReplicaPhysicalRows(driver.db, profile, bound, policies, this.rowStorage);
+        physicalProfiles.set(hash, rows);
+      }
+      return rows;
+    };
+    bindReplicaRowWitnesses(
+      driver.db,
+      new ReplicaRowWitnesses(
+        driver.db,
+        Object.keys(policies).filter(
+          name => policies[name]?.rowSnapshot === "immutable-physical@1"
+        ),
+        kind => {
+          const hash =
+            kind === "baseline"
+              ? this.originalCheckpointIdentity().profile
+              : this.#materializedProfile;
+          return { hash, rows: physical(hash) };
+        },
+        physical
+      )
     );
     this.#projections = new ReplicaProjections(
       driver,
@@ -860,6 +900,8 @@ export class ReplicaStore {
         Buffer.from(encodeReplicaCheckpoint({ ...checkpoint, rows: [] })),
         ROW_STORAGE_FORMAT
       );
+    if (!checkpoint.rows.length && replicaRowWitnesses(this.driver.db)?.tables.length)
+      compactReplicaImmutableRows(this.driver.db);
   }
   checkpoint(): ReplicaCheckpoint {
     return {
@@ -893,6 +935,25 @@ export class ReplicaStore {
         yield* rows.baselinePages();
       })(),
     };
+  }
+  readBaselineRecords(
+    records: readonly StoredReplicaRow[],
+    origin: { profile: string; id: string }
+  ): LogicalRow[] {
+    const original = this.originalCheckpointIdentity();
+    if (records.length > 1000 || original.profile !== origin.profile || original.id !== origin.id)
+      throw new Error("REPLICA_CHECKPOINT_SOURCE_CHANGED: 原基线读取范围变化");
+    return readLogicalRows(
+      records.map(record =>
+        decodeStoredRow(
+          record,
+          () => encodeUtf8(original.id),
+          0xffffffff,
+          replicaRowWitnesses(this.driver.db)?.restore
+        )
+      ),
+      this.#history.storedProfile(original.profile)
+    );
   }
   *logicalRowPages(table?: string): Generator<LogicalRow[]> {
     if (table !== undefined && !this.profile.tables.some(item => item.name === table))
@@ -1031,7 +1092,14 @@ export class ReplicaStore {
           )
           .get(key) as StoredReplicaRow;
         const row = readLogicalRows(
-          [decodeStoredRow(record, () => encodeUtf8(original.id), budget)],
+          [
+            decodeStoredRow(
+              record,
+              () => encodeUtf8(original.id),
+              budget,
+              replicaRowWitnesses(this.driver.db)?.restore
+            ),
+          ],
           profile
         )[0];
         const field = row?.fields[input.field];

@@ -120,8 +120,6 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       storeOptions: {
         diagnostics,
         eventWindow: options.eventWindow,
-        protocolEpoch: options.protocolEpoch,
-        compatibleReadEpochs: options.compatibleReadEpochs,
         schemaHistory,
         ...(resolveHistory
           ? {

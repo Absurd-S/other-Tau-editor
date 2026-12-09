@@ -348,6 +348,45 @@ async function fixture(
   };
 }
 
+it("规划端物理见证分页保持原检查点字节，来源增量后续读取和冷重开不改写基线", async () => {
+  const rules = {
+    policies: { facts: { appendOnly: true, rowSnapshot: "immutable-physical@1" as const } },
+  };
+  const f = await fixture(
+    64,
+    driver => driver.db.exec("INSERT INTO facts VALUES(1,'baseline',0),(2,'second',1)"),
+    rules
+  );
+  const remote = await f.peer("peer");
+  const collect = async (publication = true) => {
+    const source = await (publication
+      ? f.endpoint.publicationCheckpointSource()
+      : f.endpoint.checkpointSource());
+    const rows = [];
+    for await (const page of source.pages) rows.push(...page);
+    expect(rows.length).toBe(source.rowCount);
+    return canonicalJson({ ...source.header, rows });
+  };
+  const original = canonicalJson(remote.checkpoint());
+  expect(await collect()).toBe(original);
+  expect(await collect(false)).toBe(original);
+  const stored = f.native.db.prepare("SELECT * FROM replica_rows ORDER BY row_key").all();
+  f.write("INSERT INTO facts VALUES(3,'offline',9)");
+  await f.planner.convert();
+  expect(await collect()).toBe(original);
+  expect(
+    f.native.db
+      .prepare("SELECT * FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key")
+      .all()
+  ).toEqual(stored);
+  await f.replay();
+  const cold = await f.openEndpoint();
+  const source = await cold.publicationCheckpointSource(),
+    rows = [];
+  for await (const page of source.pages) rows.push(...page);
+  expect(canonicalJson({ ...source.header, rows })).toBe(original);
+});
+
 // 本机资源路径曾令已确认尾段失效全部事实证明，真实大库因此每几份附件重复核验六十万行。
 it("已确认的本机资料及纯投影列尾段不重读无关事实，真正事实变化和未知写入仍重新核验", async () => {
   let normalized = 0,

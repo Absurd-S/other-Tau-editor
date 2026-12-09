@@ -28,7 +28,13 @@ import {
   type ReplicaChangesetSpool,
 } from "./changeset";
 
-const baseline = ["replica_state", "replica_identity", "replica_rows", "replica_capture_state"];
+const baseline = [
+  "replica_state",
+  "replica_identity",
+  "replica_rows",
+  "replica_row_origins",
+  "replica_capture_state",
+];
 
 /** 直连宿主的加入也在隔离副本规划；原连接只在最后的CAS事务接纳完整基线。 */
 export async function prepareDriverReplicaJoin(

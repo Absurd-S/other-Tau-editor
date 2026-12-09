@@ -14,6 +14,7 @@ import {
 import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
 import { StoredValueReader, damagedReplicaStorage, writeStoredSqlValue } from "./stored-values";
 import { decodeStoredPayload, encodeStoredPayload } from "./stored-payload";
+import { readReplicaRowWitness, type ReplicaRowWitness } from "./row-witness";
 
 export interface StoredReplicaRow {
   readonly row_key: string;
@@ -120,14 +121,22 @@ export function encodeStoredRow(row: LogicalRow, dictionary?: Uint8Array): Buffe
 export function decodeStoredRow(
   record: StoredReplicaRow,
   dictionary: () => Uint8Array | undefined,
-  maxBytes = 0xffffffff
+  maxBytes = 0xffffffff,
+  restore?: (ref: RowReference, witness: ReplicaRowWitness) => LogicalRow
 ): unknown {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 0xffffffff)
+    throw damagedReplicaStorage();
   const ref = readReference({
     table: record.table_name,
     key: record.global_key,
     birth: record.birth,
   });
   if (referenceKey(ref) !== record.row_key) throw damagedReplicaStorage();
+  const witness = readReplicaRowWitness(record.payload);
+  if (witness) {
+    if (!restore || witness.bytes > maxBytes) throw damagedReplicaStorage();
+    return restore(ref, witness);
+  }
   const bytes = decodeStoredPayload(record.payload, dictionary, maxBytes);
   if (!bytes) {
     if (record.payload.length > maxBytes) throw damagedReplicaStorage();

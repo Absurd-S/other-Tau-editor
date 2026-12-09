@@ -30,6 +30,13 @@ export interface MainReplicaStoragePorts {
   readonly retention?: MainReplicaRootPorts;
 }
 
+export function mainReplicaProtocolOptions() {
+  return {
+    protocolEpoch: replicaVersion.protocolEpoch,
+    compatibleReadEpochs: [...replicaVersion.compatibleReadEpochs],
+  };
+}
+
 /** 同一存储类型的投影与发布屏障必须配套，提供方只负责字节。 */
 export function mainReplicaStoreOptions(
   policies: Readonly<Record<string, TablePolicy>>,
@@ -67,8 +74,7 @@ export function mainReplicaStoreOptions(
   });
   return {
     localRoots: mainReplicaRootContributor(types, ports.retention ?? {}),
-    protocolEpoch: replicaVersion.protocolEpoch,
-    compatibleReadEpochs: replicaVersion.compatibleReadEpochs,
+    ...mainReplicaProtocolOptions(),
     localScope,
     ...(factories.length
       ? {

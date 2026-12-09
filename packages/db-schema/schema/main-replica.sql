@@ -2115,6 +2115,15 @@ CREATE TABLE IF NOT EXISTS replica_rows (
   materialized BLOB,
   CHECK(baseline IS NOT NULL OR materialized IS NOT NULL)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS replica_row_origins (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  profile_hash TEXT NOT NULL CHECK(length(profile_hash)=64),
+  event_id TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  clock TEXT NOT NULL,
+  sequence TEXT NOT NULL,
+  UNIQUE(profile_hash,event_id,actor,clock,sequence)
+);
 CREATE INDEX IF NOT EXISTS idx_replica_inbox_status_event ON replica_inbox(status,event_id);
 CREATE INDEX IF NOT EXISTS idx_replica_events_order ON replica_events(lamport,actor,sequence);
 CREATE INDEX IF NOT EXISTS idx_replica_events_equivocated ON replica_events(id) WHERE equivocated=1;
