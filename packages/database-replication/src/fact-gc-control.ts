@@ -1,7 +1,16 @@
-import { canonicalJson, readObject, replicaVectorCovers } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  readObject,
+  readText,
+  replicaVectorCovers,
+} from "@tau/db-schema/replication";
 import { encodeUtf8 } from "./bytes";
 import { bytesHash, libraryObjectRoot } from "./objects";
-import { decodeReplicaFactGcMark } from "./fact-gc-mark";
+import {
+  decodeReplicaFactGcMark,
+  readReplicaFactGcContent,
+  type ReplicaFactGcMark,
+} from "./fact-gc-mark";
 import {
   readReplicaGcControlFields,
   readReplicaGcMaterial,
@@ -10,14 +19,33 @@ import {
   type ReplicaGcControl,
   type ReplicaGcMaterial,
 } from "./gc-control";
-import { replicaResourceGcMembership } from "./resource-gc-control";
+import { replicaResourceGcMembership, replicaResourceGcNames } from "./resource-gc-control";
 import type { ReplicaPeerView } from "./peers";
 import type { ReplicaObjectProvider } from "./transport";
 
 type Tagged<T> = T extends unknown
   ? T & { readonly format: "tau-replica-fact-gc"; readonly version: 1 }
   : never;
-export type ReplicaFactGcControl = Tagged<ReplicaGcControl>;
+export type ReplicaFactGcControl = Tagged<
+  | ReplicaGcControl
+  | {
+      readonly kind: "swept";
+      readonly subject: string;
+      readonly issuer: string;
+      readonly round: string;
+      readonly eventHash: string;
+    }
+  | { readonly kind: "stopped"; readonly subject: string; readonly issuer: string }
+>;
+export type ReplicaFactGcProbe = Omit<ReplicaFactGcMark, "kind" | "participants"> & {
+  readonly kind: "probe";
+  readonly mode: "dry-run" | "execute";
+  readonly issuer: string;
+  readonly actors: readonly string[];
+};
+const header = { format: "tau-replica-fact-gc" as const, version: 1 as const };
+const hash = (value: unknown) =>
+  typeof value === "string" && /^[a-f0-9]{64}$/.test(value) ? value : invalid();
 const invalid = (): never => {
   throw new Error("REPLICA_FACT_GC_INVALID: 事实回收许可不完整，原件保留");
 };
@@ -31,7 +59,23 @@ export function readReplicaFactGcControl(
     raw => {
       const input = readObject(raw);
       if (input.format !== "tau-replica-fact-gc" || input.version !== 1) return invalid();
-      return { format: "tau-replica-fact-gc", version: 1, ...readReplicaGcControlFields(input) };
+      if (input.kind === "swept")
+        return {
+          ...header,
+          kind: "swept",
+          subject: hash(input.subject),
+          issuer: readText(input.issuer),
+          round: hash(input.round),
+          eventHash: hash(input.eventHash),
+        };
+      if (input.kind === "stopped")
+        return {
+          ...header,
+          kind: "stopped",
+          subject: hash(input.subject),
+          issuer: readText(input.issuer),
+        };
+      return { ...header, ...readReplicaGcControlFields(input) };
     },
     invalid
   );
@@ -57,6 +101,23 @@ export async function publishReplicaFactGcControl(
     invalid
   );
 }
+export function replicaFactGcReplies(
+  records: readonly ReplicaGcMaterial<ReplicaFactGcControl>[],
+  phase: "probe" | "held" | "confirm",
+  actors: readonly string[],
+  horizon: Readonly<Record<string, string>>
+) {
+  return replicaGcReplies(
+    records.filter(
+      (record): record is ReplicaGcMaterial<Tagged<ReplicaGcControl>> =>
+        record.value.kind !== "swept" && record.value.kind !== "stopped"
+    ),
+    phase,
+    actors,
+    horizon
+  );
+}
+
 export interface ReplicaFactGcAuthorization {
   readonly plan: Uint8Array;
   readonly quarantine: Uint8Array;
@@ -88,13 +149,13 @@ export function verifyReplicaFactGcAuthorization(
     return invalid();
   if (input.held.length !== actors.length || input.confirmed.length !== actors.length)
     return invalid();
-  const held = replicaGcReplies(
+  const held = replicaFactGcReplies(
       input.held.map(bytes => readReplicaFactGcControl(bytes)),
       "held",
       actors,
       mark.horizon
     ),
-    confirmed = replicaGcReplies(
+    confirmed = replicaFactGcReplies(
       input.confirmed.map(bytes => readReplicaFactGcControl(bytes)),
       "confirm",
       actors,
@@ -125,4 +186,98 @@ export function verifyReplicaFactGcAuthorization(
       return invalid();
   }
   return { id, mark, issuer: round.value.issuer, round: round.id };
+}
+
+export const factGcProbeName = (scope: { source: string; epoch: string }, id: string) =>
+  `${factGcControlRoot(scope)}probes/${hash(id)}.json`;
+export const factGcPlanName = (scope: { source: string; epoch: string }, id: string) =>
+  `${factGcControlRoot(scope)}plans/${hash(id)}.json`;
+export function readReplicaFactGcProbe(
+  bytes: Uint8Array,
+  scope: { source: string; epoch: string },
+  id = bytesHash(bytes)
+) {
+  return readReplicaGcMaterial(
+    bytes,
+    id,
+    raw => {
+      const value = readObject(raw);
+      if (
+        value.format !== header.format ||
+        value.version !== 1 ||
+        value.kind !== "probe" ||
+        !["dry-run", "execute"].includes(value.mode as string) ||
+        !Array.isArray(value.actors) ||
+        !value.actors.length ||
+        value.actors.length > 256
+      )
+        return invalid();
+      const actors = value.actors.map(readText),
+        issuer = readText(value.issuer);
+      if (
+        !actors.includes(issuer) ||
+        actors.some((actor, at) => at > 0 && actors[at - 1]! >= actor)
+      )
+        return invalid();
+      return {
+        ...header,
+        kind: "probe" as const,
+        ...readReplicaFactGcContent(value, scope),
+        mode: value.mode as ReplicaFactGcProbe["mode"],
+        issuer,
+        actors,
+      };
+    },
+    invalid
+  );
+}
+export function publishReplicaFactGcProbe(
+  provider: ReplicaObjectProvider,
+  value: ReplicaFactGcProbe,
+  check: () => void
+) {
+  const material = readReplicaFactGcProbe(encodeUtf8(canonicalJson(value)), value.scope);
+  return publishReplicaGcMaterial(
+    provider,
+    factGcProbeName(value.scope, material.id),
+    material,
+    check,
+    invalid
+  );
+}
+export function publishReplicaFactGcPlan(
+  provider: ReplicaObjectProvider,
+  bytes: Uint8Array,
+  scope: { source: string; epoch: string },
+  check: () => void
+) {
+  const { id, mark } = decodeReplicaFactGcMark(bytes, { ...scope, id: bytesHash(bytes) });
+  return publishReplicaGcMaterial(
+    provider,
+    factGcPlanName(scope, id),
+    { id, bytes, value: mark },
+    check,
+    invalid
+  );
+}
+export async function readReplicaFactGcControls(
+  provider: ReplicaObjectProvider,
+  scope: { source: string; epoch: string },
+  subject: string,
+  check: () => void
+) {
+  const prefix = `${factGcControlRoot(scope)}records/${hash(subject)}/`,
+    records: ReplicaGcMaterial<ReplicaFactGcControl>[] = [];
+  let total = 0;
+  for await (const name of replicaResourceGcNames(provider, prefix, check)) {
+    const id = /^([a-f0-9]{64})\.json$/.exec(name.slice(prefix.length))?.[1];
+    if (!id || records.length >= 4096) return invalid();
+    const bytes = await provider.get(name);
+    check();
+    if (!bytes || (total += bytes.length) > 16 * 1024 * 1024) return invalid();
+    const material = readReplicaFactGcControl(bytes, id);
+    if (material.value.subject !== subject) return invalid();
+    records.push(material);
+  }
+  return records;
 }

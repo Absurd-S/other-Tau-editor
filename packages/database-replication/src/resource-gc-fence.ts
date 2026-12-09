@@ -155,3 +155,18 @@ export async function* replicaLocalResourceGcPlanPages(
   for await (const { kind, ...plan } of replicaLocalCollectionGcPlanPages(query, scope))
     if (kind === "resource") yield plan;
 }
+
+export function* replicaLocalFactGcPlans(
+  db: Database.Database,
+  scope: { source: string; epoch: string }
+): Generator<ReplicaLocalResourceGcPlan> {
+  for (const { kind, ...plan } of replicaLocalCollectionGcPlans(db, scope))
+    if (kind === "fact") yield plan;
+}
+export async function* replicaLocalFactGcPlanPages(
+  query: (sql: string) => Promise<Record<string, unknown>[]>,
+  scope: { source: string; epoch: string }
+): AsyncGenerator<ReplicaLocalResourceGcPlan> {
+  for await (const { kind, ...plan } of replicaLocalCollectionGcPlanPages(query, scope))
+    if (kind === "fact") yield plan;
+}

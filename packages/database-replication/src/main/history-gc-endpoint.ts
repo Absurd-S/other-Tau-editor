@@ -3,13 +3,22 @@ import type { ReplicaStore } from "../store";
 import type { ReplicaFactGcAuthorization } from "../fact-gc-control";
 import { decodeReplicaFactGcMark } from "../fact-gc-mark";
 import { bytesHash } from "../objects";
-import { observeReplicaHistoryGc, restoreReplicaHistoryGcAncestors } from "./history-gc";
+import {
+  observeReplicaHistoryGc,
+  proposeReplicaHistoryGc,
+  restoreReplicaHistoryGcAncestors,
+} from "./history-gc";
 import {
   inspectReplicaHistoryGc,
+  inspectReplicaHistoryGcProbe,
   canTransitionReplicaHistoryGc,
   type ReplicaHistoryGcRequest,
 } from "./history-gc-participant";
-import { executeReplicaHistoryGc, acceptReplicaHistoryGc } from "./history-gc-exchange";
+import {
+  executeReplicaHistoryGc,
+  acceptReplicaHistoryGc,
+  committedReplicaHistoryGc,
+} from "./history-gc-exchange";
 
 export interface ReplicaHistoryGcCollection {
   <T>(
@@ -37,6 +46,43 @@ export class ReplicaHistoryGcEndpoint {
     return this.collect(async (store, proof) => {
       await valid(proof);
       const result = observeReplicaHistoryGc(store, this.schemaRevision, localRoots(store, proof));
+      await valid(proof);
+      return result;
+    });
+  }
+  propose(ids?: readonly string[]) {
+    const selected = ids && [...ids];
+    return this.collect(async (store, proof) => {
+      await valid(proof);
+      const result = proposeReplicaHistoryGc(
+        store,
+        this.schemaRevision,
+        localRoots(store, proof),
+        selected
+      );
+      await valid(proof);
+      return result;
+    });
+  }
+  probe(input: Uint8Array) {
+    const bytes = Uint8Array.from(input);
+    return this.collect(async (store, proof) => {
+      await valid(proof);
+      const result = inspectReplicaHistoryGcProbe(
+        store,
+        bytes,
+        this.schemaRevision,
+        localRoots(store, proof)
+      );
+      await valid(proof);
+      return result;
+    });
+  }
+  committed(input: { readonly plan: Uint8Array; readonly issuer: string }) {
+    const request = structuredClone(input);
+    return this.collect(async (store, proof) => {
+      await valid(proof);
+      const result = committedReplicaHistoryGc(store, request.plan, request.issuer);
       await valid(proof);
       return result;
     });
@@ -123,4 +169,24 @@ export class ReplicaHistoryGcEndpoint {
       };
     });
   }
+}
+
+export type ReplicaHistoryGcPort = Pick<ReplicaHistoryGcEndpoint, keyof ReplicaHistoryGcEndpoint>;
+export function replicaHistoryGcPorts(
+  endpoint: ReplicaHistoryGcPort,
+  input: Pick<import("../fact-gc-channel").ReplicaFactGcPorts, "scope" | "actor" | "local">,
+  allowPlanning = false
+): import("../fact-gc-channel").ReplicaFactGcPorts {
+  return {
+    ...input,
+    handler: "history-payload@1",
+    ...(allowPlanning ? { propose: (ids?: readonly string[]) => endpoint.propose(ids) } : {}),
+    probe: bytes => endpoint.probe(bytes),
+    participate: request => endpoint.participate(request),
+    restore: request => endpoint.restore(request),
+    committed: request => endpoint.committed(request),
+    execute: request => endpoint.execute(request),
+    accept: request => endpoint.accept(request),
+    publication: (authorization, frame) => ({ handler: "history-payload@1", authorization, frame }),
+  };
 }

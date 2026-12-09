@@ -3,6 +3,7 @@ import { encodeUtf8 } from "../bytes";
 import { bytesHash } from "../objects";
 import { decodeReplicaFactGcMark, encodeReplicaFactGcMark } from "../fact-gc-mark";
 import { replicaCollectionGcPhase, transitionReplicaCollectionGc } from "../resource-gc-fence";
+import { readReplicaFactGcProbe } from "../fact-gc-control";
 import type { ReplicaStore } from "../store";
 import {
   observeReplicaHistoryGc,
@@ -12,8 +13,9 @@ import {
 
 type Local = Parameters<typeof observeReplicaHistoryGc>[2];
 const digest = (value: unknown) => bytesHash(encodeUtf8(canonicalJson(value)));
-const rootsDigest = (observation: ReturnType<typeof observeReplicaHistoryGc>) =>
-  digest({ inventory: observation.inventory, roots: observation.roots });
+export const replicaHistoryGcRootsDigest = (
+  observation: ReturnType<typeof observeReplicaHistoryGc>
+) => digest({ inventory: observation.inventory, roots: observation.roots });
 export interface ReplicaHistoryGcRequest {
   readonly action: "inspect" | "remember" | "hold" | "release";
   readonly plan: Uint8Array;
@@ -36,7 +38,7 @@ export function prepareReplicaHistoryGcMark(
     nonce,
     horizon: plan.horizon,
     participants: input.observations
-      .map(item => ({ actor: item.actor, roots: rootsDigest(item) }))
+      .map(item => ({ actor: item.actor, roots: replicaHistoryGcRootsDigest(item) }))
       .sort((left, right) => (left.actor < right.actor ? -1 : left.actor > right.actor ? 1 : 0)),
     entries: plan.candidates,
   });
@@ -56,7 +58,7 @@ export function inspectReplicaHistoryGc(
   )
     throw new Error("REPLICA_HISTORY_GC_INVALID: 历史处理器或原基线不符");
   const observation = observeReplicaHistoryGc(store, schemaRevision, local),
-    roots = rootsDigest(observation),
+    roots = replicaHistoryGcRootsDigest(observation),
     versions = new Map(observation.versions.map(version => [version.id, version])),
     dependencies = replicaHistoryPayloadDependencies(versions, observation.roots);
   const all =
@@ -140,4 +142,40 @@ export function transitionReplicaHistoryGc(
     inspection,
     stamp
   );
+}
+
+export function inspectReplicaHistoryGcProbe(
+  store: ReplicaStore,
+  bytes: Uint8Array,
+  schemaRevision: number,
+  local?: Local
+) {
+  const { value: probe } = readReplicaFactGcProbe(bytes, store.configuration);
+  if (probe.handler !== "history-payload@1") throw new Error("REPLICA_HISTORY_GC_INVALID");
+  const observation = observeReplicaHistoryGc(store, schemaRevision, local),
+    versions = new Map(observation.versions.map(version => [version.id, version])),
+    dependencies = replicaHistoryPayloadDependencies(versions, observation.roots);
+  return {
+    roots: replicaHistoryGcRootsDigest(observation),
+    position: observation.position,
+    ready:
+      local?.complete === true &&
+      !observation.blockers.length &&
+      !dependencies.blockers.size &&
+      observation.position.settled &&
+      canonicalJson(observation.scope) === canonicalJson(probe.scope) &&
+      replicaVectorCovers(observation.position.applied, probe.horizon) &&
+      probe.entries.every(entry => {
+        const version = versions.get(entry.id);
+        return (
+          version?.marked &&
+          version.original &&
+          !dependencies.needed.has(entry.id) &&
+          version.payload === entry.payload &&
+          canonicalJson(version.original) === canonicalJson(entry.original) &&
+          entry.guards !== undefined &&
+          canonicalJson(version.guards) === canonicalJson(entry.guards)
+        );
+      }),
+  };
 }

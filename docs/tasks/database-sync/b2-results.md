@@ -4574,3 +4574,15 @@ Planned.collection已把所属Retention租约延长到整个规划、外层短CA
 独立只读SQL核验16份SQLite（含HTTP对象、失败与成功的独立写端库和外部引用快照），失败文件与提交前字节完全相同，原事件／队列、原metadata／时间／引用保持；终态两端事实和历史一致，外部声明引用及祖先保留。6份终态共30次独立历史回放通过，完整性／外键及文件读前后SHA不变。证据为output/replica-business/stage5-history-gc-endpoint.log、stage5-history-gc-endpoint-{independent,replay}.json。引擎／两端类型、两端Vite生产bundle及数据库边界通过；本轮无Rust实现变更，未重复原生标准检查、真实全库或真机长测。
 
 C类仍待完整控制轮次、实际私有历史持有贡献与两端普通宿主、解除后独立迟到输入的自动续接及真实Worker定向退出验收。一次规划提交的证明已经关闭，不能再把同一低层边界反复当作未完成项。schema52／167表／171索引、pending0及mainReplicationReleaseReady=false不变；阶段5第三期唯一进行中，阶段6保持等待全部验收提交。
+
+## 阶段5第三期：事实载荷完整控制轮次
+
+fact-gc-channel已实现独立事实Probe→Mark→全员held→Quarantine→新轮confirm→核准事实发布／接纳→原件水合核验／释放，复用共同控制字段、字节读回及耐久参与表。Probe只传候选和公共证明，私有版本身份留在本机。swept绑定既有事件通道里的原帧摘要，完成原件引用swept；stopped仅由来源证明该计划没有提交GC事实后发布，其他端不能把暂时失联当作未执行。来源提交后即使当前普通水位暂不再settled，也按原许可恢复同一事件发布，不重新生成回收事件。同一actor的未终结执行请求串行，来源提议还须处在共同水位，避免不同请求混用预留序号。
+
+Node／WASM真实HTTP整轮各一项通过：先只读试算；另一端实际本机私有引用否决；隔离期间断开confirm，在已有原件内注入根摘要错误的确认材料，拒绝执行且原材料保留，再显式中止并恢复两端普通发布。重新发起的新轮次只使用自己的全员held和confirm。成功提交GC、上传原帧后丢确认时，立即停止来源同步，保存held现场，关闭并从序列化映像重建实际数据库连接／Store／控制器；重开只续传同一事实，不增加GC事件。终态再完整关闭并重建双端连接，冷窗口全对象0 PUT。这里使用实际SQLite端口／官方WASM和HTTP提供方，不是浏览器Worker→Rust或iPhone证明。
+
+相关5文件10项通过；增加提交后持有重开场景后的整轮2项最终通过，约2.68秒。既有资源控制轮次及历史核准事务／恢复契约保持通过。移动Worker命令已归一到所属historyCollection，replicaHistoryGcPorts集中装配处理器和发布请求，调用方不手写候选字段或插件分支；原扁平客户端方法没有消费者，已移除而不留兼容转发。Worker内部协议方法仍统一转发，普通宿主尚未消费该端口。
+
+独立只读SQL核验26份SQLite及真实字节对象：私有否决／持有／中止／提交后中断／成功／冷重开现场均保持原metadata、时间、版本边和原队列；只有一份a#2 GC事件更新3行载荷NULL／退役位，来源两条outbox和对端零条outbox保持，未重发旧事实。两端各29份控制对象、每项原件见证与既有网络baseline的真实逻辑字段SHA、guards及载荷原字节逐项相符；错误确认对象仍在实际提供方中。另以原网络baseline见证补足已回收载荷，对12份历史快照独立回放60次，全状态／原始编辑结果一致。全部完整性／外键和文件读前后SHA通过，证据为output/replica-business/stage5-fact-gc-channel-{independent,replay}.json、stage5-fact-gc-channel.log及stage5-fact-gc-channel-control.log。引擎／双端类型、两端Vite生产bundle和数据库边界通过，无schema或Rust实现改动，未重复真实大库或真机长测。
+
+这一步关闭共同控制轮次的同作用域整链；阶段5仍未收口。下一项固定实际缓存／会话的私有事实贡献、两端普通宿主及设置接线、解除后独立迟到分支的自动续接，以及既有计划／队列跨加法升级和真实Worker的小型定向验收。不能把SQLite隔离端口拼成普通入口或真机通过。schema52／167表／171索引、pending0及mainReplicationReleaseReady=false不变；阶段6继续等待本期全部验收提交。

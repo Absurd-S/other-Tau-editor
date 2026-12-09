@@ -36,6 +36,55 @@ const hash = (value: unknown): string =>
 const ordered = (values: readonly string[]) =>
   values.every((value, at) => at === 0 || values[at - 1]! < value);
 
+export function readReplicaFactGcContent(
+  value: unknown,
+  expected: { source: string; epoch: string }
+) {
+  const input = readObject(value),
+    scope = readReplicaResourceGcScope(input.scope);
+  if (
+    scope.source !== expected.source ||
+    scope.epoch !== expected.epoch ||
+    scope.protocolEpoch < 2 ||
+    typeof input.nonce !== "string" ||
+    !/^[a-zA-Z0-9_-]{16,128}$/.test(input.nonce) ||
+    !Array.isArray(input.entries) ||
+    !input.entries.length ||
+    input.entries.length > 256
+  )
+    return invalid();
+  const entries = input.entries.map(raw => {
+    const value = readObject(raw),
+      original = readReplicaFieldOriginalRequest(value.original);
+    if (original.source !== scope.source || original.epoch !== scope.epoch) return invalid();
+    const guards =
+      value.guards === undefined
+        ? undefined
+        : Object.fromEntries(
+            Object.entries(readObject(value.guards)).map(([field, digest]) => [
+              readText(field),
+              hash(digest),
+            ])
+          );
+    const entry = {
+      id: readText(value.id),
+      payload: hash(value.payload),
+      original,
+      ...(guards === undefined ? {} : { guards }),
+    };
+    if (canonicalJson(entry) !== canonicalJson(value)) return invalid();
+    return entry;
+  });
+  if (!ordered(entries.map(entry => entry.id))) return invalid();
+  return {
+    handler: readText(input.handler),
+    scope,
+    nonce: input.nonce,
+    horizon: readReplicaAppliedVector(input.horizon),
+    entries,
+  };
+}
+
 export function decodeReplicaFactGcMark(
   bytes: Uint8Array,
   expected: { source: string; epoch: string; id: string }
@@ -69,43 +118,13 @@ export function decodeReplicaFactGcMark(
       if (canonicalJson(member) !== canonicalJson(value)) return invalid();
       return member;
     });
-    const entries = input.entries.map(raw => {
-      const value = readObject(raw),
-        original = readReplicaFieldOriginalRequest(value.original);
-      if (original.source !== scope.source || original.epoch !== scope.epoch) return invalid();
-      const guards =
-        value.guards === undefined
-          ? undefined
-          : Object.fromEntries(
-              Object.entries(readObject(value.guards)).map(([field, digest]) => [
-                readText(field),
-                hash(digest),
-              ])
-            );
-      const entry = {
-        id: readText(value.id),
-        payload: hash(value.payload),
-        original,
-        ...(guards === undefined ? {} : { guards }),
-      };
-      if (canonicalJson(entry) !== canonicalJson(value)) return invalid();
-      return entry;
-    });
-    if (
-      !ordered(participants.map(member => member.actor)) ||
-      !ordered(entries.map(entry => entry.id))
-    )
-      return invalid();
+    if (!ordered(participants.map(member => member.actor))) return invalid();
     const mark: ReplicaFactGcMark = {
       format: "tau-replica-fact-gc",
       version: 1,
       kind: "mark",
-      handler: readText(input.handler),
-      scope,
-      nonce: input.nonce,
-      horizon: readReplicaAppliedVector(input.horizon),
+      ...readReplicaFactGcContent(input, expected),
       participants,
-      entries,
     };
     if (canonicalJson(mark) !== text || bytesHash(encodeUtf8(text)) !== expected.id)
       return invalid();

@@ -25,6 +25,7 @@
     "./field-original": "./src/field-original.ts",
     "./fact-gc-mark": "./src/fact-gc-mark.ts",
     "./fact-gc-control": "./src/fact-gc-control.ts",
+    "./fact-gc-channel": "./src/fact-gc-channel.ts",
     "./hierarchy": "./src/hierarchy.ts",
     "./inputs": "./src/inputs.ts",
     "./install-scope": "./src/install-scope.ts",

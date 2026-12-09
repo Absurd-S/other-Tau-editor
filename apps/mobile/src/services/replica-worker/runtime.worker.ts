@@ -272,6 +272,12 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
   const historyCollection = () =>
     new ReplicaHistoryGcEndpoint(value.collection.bind(value), SCHEMA_REVISION);
   switch (request.method) {
+    case "historyGcPropose":
+      return historyCollection().propose(request.input);
+    case "historyGcProbe":
+      return historyCollection().probe(request.input);
+    case "historyGcCommitted":
+      return historyCollection().committed(request.input);
     case "historyGcObserve":
       return historyCollection().observe();
     case "historyGcParticipate":

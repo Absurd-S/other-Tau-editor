@@ -348,6 +348,41 @@ export function planReplicaHistoryGc(input: {
   };
 }
 
+/** 提议只限定本机可证明的候选；删除仍须由完整控制轮次收齐全员见证。 */
+export function proposeReplicaHistoryGc(
+  store: ReplicaStore,
+  schemaRevision: number,
+  local?: Parameters<typeof observeReplicaHistoryGc>[2],
+  ids?: readonly string[]
+) {
+  const observation = observeReplicaHistoryGc(store, schemaRevision, local),
+    versions = new Map(observation.versions.map(version => [version.id, version])),
+    dependencies = replicaHistoryPayloadDependencies(versions, observation.roots),
+    selected = ids && new Set(ids),
+    complete =
+      !observation.blockers.length && !dependencies.blockers.size && observation.position.settled;
+  const entries = complete
+    ? observation.versions
+        .filter(
+          version =>
+            version.marked &&
+            version.payload &&
+            version.original &&
+            version.guards &&
+            !dependencies.needed.has(version.id) &&
+            (!selected || selected.has(version.id))
+        )
+        .slice(0, 256)
+        .map(version => ({
+          id: version.id,
+          payload: version.payload!,
+          original: version.original!,
+          guards: version.guards!,
+        }))
+    : [];
+  return { scope: observation.scope, position: observation.position, complete, entries };
+}
+
 /** 只水合仍被依赖的空载荷，原输入先全部校验，再通过普通捕获一次提交。 */
 export function restoreReplicaHistoryGcAncestors(
   store: ReplicaStore,
