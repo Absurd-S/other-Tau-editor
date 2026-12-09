@@ -203,16 +203,6 @@ export async function requestDesktopReplicaRegistration(input: {
 
   if (input.enrollment.initialization === "create" && !observation.hasReplicaMaterial && sourceId)
     await withLegacyResourcePreparation(database, async () => {
-      const preparation = mainReplicaBootstrapPreparation(sourceId, policies);
-      if (preparation) {
-        const driver = new ReplicaDriver({}, database);
-        try {
-          await preparation.run(database, check, driver, desktopReplicaCodecs);
-        } finally {
-          driver.stop();
-          database.defaultSafeIntegers(false);
-        }
-      }
       if (
         policies.vibe_learning_resources &&
         (policies.vibe_learning_resources.scope ?? "fact") === "fact"
@@ -295,6 +285,17 @@ export async function requestDesktopReplicaRegistration(input: {
           source: sourceId,
           access: inlineDocumentPreparation(input.database, check),
         });
+      // 拥有者范围扫描会读取结构化字段，须先完成这些字段的旧声明与资源准备。
+      const preparation = mainReplicaBootstrapPreparation(sourceId, policies);
+      if (preparation) {
+        const driver = new ReplicaDriver({}, database);
+        try {
+          await preparation.run(database, check, driver, desktopReplicaCodecs);
+        } finally {
+          driver.stop();
+          database.defaultSafeIntegers(false);
+        }
+      }
       if (
         policies.chat_session_records &&
         policies.chat_session &&

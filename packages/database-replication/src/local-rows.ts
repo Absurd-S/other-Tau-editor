@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { Buffer } from "./bytes";
 import {
   canonicalJson,
   isEmptyReplicationReference,
@@ -42,6 +43,18 @@ export class LocalRows {
   readonly #localTables = new Set<string>();
   readonly #directTables = new Set<string>();
   readonly #global = new Set<string>();
+  readonly #reads = new Map<string, Database.Statement>();
+  readonly #matches = new Map<string, Database.Statement>();
+  readonly #references = new Map<string, Database.Statement>();
+  readonly #relations = new WeakMap<Database.Database, Map<string, Database.Statement>>();
+  readonly #fieldReferences = new Map<
+    string,
+    {
+      row: SqlRow;
+      references: readonly ValueReference[];
+      local: ReadonlyMap<string, ScopeAddress>;
+    }
+  >();
   readonly #owned: ReadonlySet<string>;
   #addresses: PhysicalRows | undefined;
   readonly #rows: ReplicaRows | undefined;
@@ -101,12 +114,16 @@ export class LocalRows {
   read(table: ReplicationTable, key: readonly NativeScalar[]): SqlRow | undefined {
     const id = localKey(table.name, key.map(sqlValue));
     if (this.before?.has(id)) return this.before.get(id);
-    return this.db
-      .prepare(
-        `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-      )
-      .safeIntegers(true)
-      .get(...key) as SqlRow | undefined;
+    let query = this.#reads.get(table.name);
+    if (!query) {
+      query = this.db
+        .prepare(
+          `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${table.primaryKey.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
+        )
+        .safeIntegers(true);
+      this.#reads.set(table.name, query);
+    }
+    return query.get(...key) as SqlRow | undefined;
   }
   isKnownLocal(table: ReplicationTable, values: readonly NativeScalar[]): boolean {
     return (
@@ -150,12 +167,13 @@ export class LocalRows {
         row
       );
     };
-    for (const row of this.db
-      .prepare(
-        `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${columns.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-      )
-      .safeIntegers(true)
-      .iterate(...values) as Iterable<SqlRow>)
+    const sql = `SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${columns.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`;
+    let query = this.#matches.get(sql);
+    if (!query) {
+      query = this.db.prepare(sql).safeIntegers(true);
+      this.#matches.set(sql, query);
+    }
+    for (const row of query.iterate(...values) as Iterable<SqlRow>)
       add(
         this.read(
           table,
@@ -211,11 +229,37 @@ export class LocalRows {
       this.hasAlias(field, target)
     );
   }
-  private fieldReferences(row: SqlRow, fields: readonly ReplicationField[]) {
-    const result: ScopeReference[] = [];
+  private fieldReferences(
+    table: ReplicationTable,
+    row: SqlRow,
+    fields: readonly ReplicationField[]
+  ) {
+    const key = canonicalJson([
+      table.name,
+      table.primaryKey.map(column => sqlValue(row[column]!)),
+      fields.map(field => field.id),
+    ]);
+    const cached = this.#fieldReferences.get(key);
+    if (
+      cached &&
+      Object.keys(row).length === Object.keys(cached.row).length &&
+      Object.entries(row).every(([column, value]) => {
+        const before = cached.row[column];
+        return (
+          Object.is(before, value) ||
+          (before instanceof Uint8Array &&
+            value instanceof Uint8Array &&
+            Buffer.from(before.buffer, before.byteOffset, before.byteLength).equals(
+              Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+            ))
+        );
+      })
+    )
+      return this.referenceAddresses(cached.references, cached.local);
     const sql = Object.fromEntries(
       Object.entries(row).map(([column, value]) => [column, sqlValue(value)])
     );
+    const references: ValueReference[] = [];
     const local = new Map<string, { table: ReplicationTable; key: readonly NativeScalar[] }>();
     const resolve = (raw: string | number, definition: { targetTable: string }): RowReference => {
       const target = this.profile.tables.find(item => item.name === definition.targetTable);
@@ -275,9 +319,42 @@ export class LocalRows {
         },
         resolve
       );
-      result.push(...this.referenceAddresses(valueReferences(value), local));
+      references.push(...valueReferences(value));
     }
-    return result;
+    const bytes = Object.values(row).reduce<number>(
+      (size, value) =>
+        size +
+        (typeof value === "string"
+          ? value.length * 2
+          : value instanceof Uint8Array
+            ? value.byteLength
+            : 8),
+      0
+    );
+    const cost =
+      bytes +
+      key.length * 2 +
+      references.reduce(
+        (size, ref) =>
+          size +
+          256 +
+          2 * (ref.target.table.length + ref.target.key.length + ref.target.birth.length),
+        0
+      ) +
+      [...local.keys()].reduce((size, key) => size + key.length * 2 + 256, 0);
+    // 只缓存纯解析；身份及别名仍在每次调用时重新读取当前SQL。
+    if (cost <= 65536) {
+      const original = Object.fromEntries(
+        Object.entries(row).map(([column, value]) => [
+          column,
+          value instanceof Uint8Array ? new Uint8Array(value) : value,
+        ])
+      );
+      this.#fieldReferences.set(key, { row: original, references, local });
+      if (this.#fieldReferences.size > 128)
+        this.#fieldReferences.delete(this.#fieldReferences.keys().next().value!);
+    }
+    return this.referenceAddresses(references, local);
   }
   private referenceAddresses(
     references: readonly ValueReference[],
@@ -387,7 +464,7 @@ export class LocalRows {
         if (!row) return;
         const key = table.primaryKey.map(column => row[column]!);
         const id = localKey(table.name, key.map(sqlValue));
-        if (!seen.has(id)) retain(key, this.fieldReferences(row, fields));
+        if (!seen.has(id)) retain(key, this.fieldReferences(table, row, fields));
       };
       for (const raw of this.db
         .prepare(
@@ -423,17 +500,18 @@ export class LocalRows {
       const database = this.profile.tables.some(table => table.name === relation.table)
         ? this.db
         : (this.options.adoptedDatabase ?? this.db);
-      return database
-        .prepare(
-          `SELECT ${quoteIdentifier(relation.owner)} FROM ${quoteIdentifier(relation.table)} WHERE ${quoteIdentifier(relation.target)} IS ?`
-        )
-        .safeIntegers(true)
-        .pluck()
-        .all(row[table.primaryKey[0]!]!)
-        .flatMap(key => {
-          const candidate = this.read(owner, [key as NativeScalar]);
-          return candidate ? [{ table: owner, row: candidate }] : [];
-        });
+      const sql = `SELECT ${quoteIdentifier(relation.owner)} FROM ${quoteIdentifier(relation.table)} WHERE ${quoteIdentifier(relation.target)} IS ?`;
+      let queries = this.#relations.get(database);
+      if (!queries) this.#relations.set(database, (queries = new Map()));
+      let query = queries.get(sql);
+      if (!query) {
+        query = database.prepare(sql).safeIntegers(true).pluck();
+        queries.set(sql, query);
+      }
+      return query.all(row[table.primaryKey[0]!]!).flatMap(key => {
+        const candidate = this.read(owner, [key as NativeScalar]);
+        return candidate ? [{ table: owner, row: candidate }] : [];
+      });
     });
   }
   private exclusivelyLocal(table: ReplicationTable, row: SqlRow, path: Set<string>): boolean {
@@ -533,12 +611,13 @@ export class LocalRows {
         continue;
       const target = this.profile.tables.find(item => item.name === targetName);
       if (!target || !this.tables.has(target.name)) continue;
-      const found = this.db
-        .prepare(
-          `SELECT * FROM ${quoteIdentifier(target.name)} WHERE ${reference.columns.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`
-        )
-        .safeIntegers(true)
-        .get(...columns.map(bindValue)) as SqlRow | undefined;
+      const sql = `SELECT * FROM ${quoteIdentifier(target.name)} WHERE ${reference.columns.map(column => `${quoteIdentifier(column)} IS ?`).join(" AND ")}`;
+      let query = this.#references.get(sql);
+      if (!query) {
+        query = this.db.prepare(sql).safeIntegers(true);
+        this.#references.set(sql, query);
+      }
+      const found = query.get(...columns.map(bindValue)) as SqlRow | undefined;
       const original = found
         ? this.read(
             target,
@@ -564,7 +643,7 @@ export class LocalRows {
           ]),
         ].some(name => name !== null && this.tables.has(name))
     );
-    for (const ref of this.fieldReferences(row, fields)) {
+    for (const ref of this.fieldReferences(table, row, fields)) {
       if ((!ref.required && !ref.sql) || (ref.required && this.#owned.has(ref.table.name)))
         continue;
       const original = this.read(ref.table, ref.key);
@@ -622,7 +701,7 @@ export class LocalRows {
               return change.oldValues[at] !== undefined || change.newValues[at] !== undefined;
             }))
       );
-      return this.fieldReferences(row, fields).some(ref => {
+      return this.fieldReferences(table, row, fields).some(ref => {
         if (!ref.required || !this.#owned.has(ref.table.name)) return false;
         const original = before.read(ref.table, ref.key);
         const current = this.read(ref.table, ref.key);

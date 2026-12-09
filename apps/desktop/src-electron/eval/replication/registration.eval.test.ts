@@ -120,10 +120,10 @@ import {
 import { basename, dirname, extname, join, resolve, relative, isAbsolute } from "node:path";
 import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import { tmpdir } from "node:os";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import {
   canonicalJson,
@@ -148,6 +148,7 @@ import {
 } from "@tau/database-replication/main/profile-material";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-driver";
+import { createReplicaChangesetFile } from "../../main/modules/database-replication/changeset-file";
 import { readReplicaJoinCheckpoint } from "@tau/database-replication/checkpoint-transfer";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
@@ -175,7 +176,7 @@ import {
 } from "@tau/database-replication/registration";
 import { LocalSecrets } from "../../main/services/local-secrets";
 import { nativeResourcePort } from "./native-resource-port";
-import { build, createServer } from "vite";
+import { createServer } from "vite";
 import { chromium } from "@playwright/test";
 import { contentExecutor } from "../../main/services/content-execution";
 import { getContentPluginArtifacts } from "../../main/services/plugin-content-artifacts";
@@ -1140,6 +1141,22 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
   const f = fixture(),
     secrets = f.open(),
     db = new Database(join(f.directory, "pdf-source.db"));
+  const paragraph = await prepareContentContract("fixture.paragraph", {
+    type: "paragraph",
+    dataVersion: 1,
+    kind: "block",
+    isVoid: false,
+  });
+  const content = vi
+    .spyOn(contentExecutor, "execute")
+    .mockImplementation(<T>(request: ContentExecutionEnvelope["request"]) => {
+      if (request.operation !== "prepare-content" || !("nodes" in request.input))
+        throw new Error("本例只准备内联节点声明");
+      return Promise.resolve({
+        content: request.input.nodes.map(node => ({ ...node, tauContract: paragraph.id })),
+        contracts: { [paragraph.id]: paragraph.contract },
+      }) as Promise<T>;
+    });
   try {
     db.exec(MAIN_SQL);
     db.exec(
@@ -1153,6 +1170,12 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
     const originalPdf = db.prepare("SELECT * FROM pdfs").get();
     db.exec(
       "INSERT INTO pdf_annotations(id,create_time,update_time,pdf_id,page_num,annotation_payload,notes)VALUES(8,9007199254740993,2,7,0,'{\"id\":\"old-engine\"}','[]')"
+    );
+    // 真实老库曾在范围扫描时先解码缺少节点声明的笔记，导致普通登记永久失败。
+    db.prepare("UPDATE pdf_annotations SET notes=? WHERE id=8").run(
+      JSON.stringify([
+        { id: "legacy-note", note: [{ type: "paragraph", children: [{ text: "原始内联笔记" }] }] },
+      ])
     );
     const originalAnnotation = db.prepare("SELECT * FROM pdf_annotations").safeIntegers(true).get();
     const raw = () =>
@@ -1184,6 +1207,7 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
         "pdf_bookmarks",
         "pdf_annotations",
         "resource_blobs",
+        "plugin_entities",
         "recovery_records",
         "recovery_record_parts",
       ]),
@@ -1196,6 +1220,16 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
               .filter(name => name !== "entity_identities")
               .map(name => [name, audit.policies[name]])
           ),
+          plugin_entities: {
+            ...audit.policies.plugin_entities,
+            codecGroups: [
+              {
+                columns: ["meta", "storage_contract"],
+                codec: "plugin-entity-meta@1",
+                references: [{ targetTable: "resource_blobs", required: true }],
+              },
+            ],
+          },
         };
       };
     db.exec(
@@ -1252,6 +1286,28 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
     expect(annotation).toEqual({
       ...(originalAnnotation as object),
       annotation_key: "legacy-pdf-annotation:pdf-source:8",
+      notes: JSON.stringify([
+        {
+          id: "legacy-note",
+          note: [
+            { type: "paragraph", children: [{ text: "原始内联笔记" }], tauContract: paragraph.id },
+          ],
+          contracts: { [paragraph.id]: paragraph.contract },
+        },
+      ]),
+    });
+    const archived = new RecoveryRowStore(db, "pdf-source", new Set(["pdf_annotations"]));
+    const original = archived.read(
+      db
+        .prepare("SELECT id FROM recovery_records WHERE table_name='pdf_annotations'")
+        .pluck()
+        .get() as string
+    );
+    expect(
+      original.values[original.header.columns.findIndex(column => column.name === "notes")]
+    ).toEqual({
+      type: "text",
+      bytes: new Uint8Array(Buffer.from((originalAnnotation as { notes: string }).notes)),
     });
     const retainedCount = db.prepare("SELECT count(*) FROM recovery_records").pluck().get();
     expect((await requestDesktopReplicaRegistration({ ...input, policies })).actor).toBe(
@@ -1274,6 +1330,7 @@ it("普通登记先准备旧批注并保全孤立与损坏书签，门禁或事�
     );
     expect(await secrets.registrations.readGeneration(input.generation)).toEqual(registered);
   } finally {
+    content.mockRestore();
     db.close();
   }
 });
@@ -3886,13 +3943,40 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       phase = "content-browser";
       save();
       const site = join(root, "content-browser");
-      await build({
+      const buildOptions = {
         configFile: false,
         root: resolve("."),
         logLevel: "error",
         resolve: { alias: { "@": resolve("src") } },
         build: { outDir: site, rolldownOptions: { input: resolve("content-runtime.html") } },
-      });
+      };
+      const compiler = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          `
+        import {build} from ${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve("vite")).href)};
+        import {writeFileSync} from 'node:fs';
+        const started=performance.now();
+        await build(JSON.parse(process.argv[1]));
+        writeFileSync(process.argv[2],JSON.stringify({elapsedMs:performance.now()-started,peakRssKiB:process.resourceUsage().maxRSS,scope:'validation content-browser compiler only'}));
+      `,
+          JSON.stringify(buildOptions),
+          join(root, "content-browser-build.json"),
+        ],
+        {
+          cwd: resolve("."),
+          encoding: "utf8",
+          timeout: 120000,
+        }
+      );
+      writeFileSync(
+        join(root, "content-browser-build.log"),
+        (compiler.stdout ?? "") + (compiler.stderr ?? "")
+      );
+      if (compiler.error || compiler.status !== 0)
+        throw compiler.error ?? new Error("内容验收编译失败，详见所属构建日志");
       server = await createServer({
         configFile: false,
         root: site,
@@ -4015,11 +4099,61 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
           : [];
       });
       save();
+      const targetDriver = new ReplicaDriver({}, target),
+        baselineSource = store,
+        planningFiles: string[] = [];
+      const joinStarted = performance.now();
+      await prepareDriverReplicaJoin(
+        targetDriver,
+        {
+          configuration: {
+            sourceId: source,
+            epoch: registration.epoch,
+            actor: "isolated-full-target",
+            generation: "isolated-full-target",
+            profileHash: targetProfile.hash,
+            tables: mainReplicaCaptureTables(policies.policies),
+          },
+          policies: policies.policies,
+          codecs: desktopReplicaCodecs,
+          storeOptions: desktopMainReplicaStoreOptions(policies.policies),
+        },
+        {
+          check: () => undefined,
+          beforeCommit: async () => undefined,
+          checkpoint: async () => baselineSource.publicationCheckpointSource(),
+          createDriver: async image => {
+            const path = join(root, `join-planning-${planningFiles.length}.db`);
+            writeFileSync(path, image, { flag: "wx" });
+            planningFiles.push(path);
+            return new ReplicaDriver({}, path);
+          },
+          createChanges() {
+            const spool = createReplicaChangesetFile(root);
+            return {
+              ...spool,
+              seal() {
+                const changes = spool.seal();
+                report.baselineChangesetBytes ??= changes.byteLength;
+                return changes;
+              },
+            };
+          },
+        }
+      );
+      report.baselineJoin = {
+        entry: "prepareDriverReplicaJoin; production file planning and changeset streams",
+        elapsedMs: performance.now() - joinStarted,
+        targetBytes: statSync(join(root, "full-target.db")).size,
+        planningBytes: planningFiles.map(file => statSync(file).size),
+        peakRssKiB: process.resourceUsage().maxRSS,
+        memoryScope: "whole preparation and baseline validation process",
+      };
       received = await ReplicaStore.open(
-        new ReplicaDriver({}, target),
+        targetDriver,
         { source, epoch: registration.epoch, actor: "isolated-full-target" },
         policies.policies,
-        store.publicationCheckpointSource(),
+        undefined,
         undefined,
         desktopReplicaCodecs,
         desktopMainReplicaStoreOptions(policies.policies)
@@ -4259,6 +4393,7 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       if (reopenedSource?.open) reopenedSource.close();
       if (store) store.close();
       else if (db.open) db.close();
+      report.targetDatabaseBytes = statSync(join(root, "full-target.db")).size;
       report.sourceUnchanged = digest(readFileSync(originalFile)) === originalHash;
       report.preparedDatabaseSha256 = digest(readFileSync(file));
       save();
