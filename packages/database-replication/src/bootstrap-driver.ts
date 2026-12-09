@@ -15,7 +15,7 @@ import { readReplicationCatalog, quoteIdentifier } from "./catalog";
 import { applyAllocatorSequences } from "./allocator-sequences";
 import { createHash } from "./crypto";
 import { replicaMaterialExists } from "./replica-material";
-import { packReplicaMetadata } from "./metadata-maintenance";
+import { packReplicaMetadata, finalizeReplicaBootstrapStorage } from "./metadata-maintenance";
 import {
   assertReplicaRollupInstallation,
   readReplicaRollupWitness,
@@ -150,6 +150,7 @@ export async function prepareDriverReplicaJoin(
           driver.runVerified(rows, observed, () => driver.apply(input.bytes));
         }
         applyAllocatorSequences(driver, join.sequences, configuration.tables);
+        if (input.metadataStorage === 2) finalizeReplicaBootstrapStorage(driver.db);
         if (!ready()) throw new Error("REPLICA_BOOTSTRAP_INVALID: 基线未完整安装");
         if (rollup && join.rollup)
           assertReplicaRollupInstallation(

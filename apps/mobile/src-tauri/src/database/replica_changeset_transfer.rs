@@ -17,6 +17,8 @@ const FAILURE: &str = "REPLICA_CHANGESET_FAILED: 变化流暂存不可用，原�
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Target {
     Bootstrap {
+        #[serde(rename = "metadataStorage", default)]
+        metadata_storage: Option<u8>,
         #[serde(default)]
         join: Option<replica_bootstrap::JoinBootstrap>,
         #[serde(default)]
@@ -164,7 +166,14 @@ pub(crate) fn execute(
                 return Err("REPLICA_CHANGESET_INVALID: 变化流描述无效".into());
             }
             match &target {
-                Target::Bootstrap { join, preparation } => {
+                Target::Bootstrap {
+                    join,
+                    preparation,
+                    metadata_storage,
+                } => {
+                    if metadata_storage.is_some_and(|version| version != 2) {
+                        return Err("REPLICA_CHANGESET_INVALID: 本机存储表示不受支持".into());
+                    }
                     if join.is_some() && preparation.is_some() {
                         return Err("REPLICA_PREPARATION_SCOPE: 加入不能整理旧基线".into());
                     }
@@ -286,11 +295,16 @@ pub(crate) fn execute(
                 .map_err(|_| FAILURE)?;
             let upgrading = matches!(target, Target::Upgrade { .. });
             let result = match target {
-                Target::Bootstrap { join, preparation } => replica_bootstrap::commit_stream(
+                Target::Bootstrap {
+                    join,
+                    preparation,
+                    metadata_storage,
+                } => replica_bootstrap::commit_stream(
                     db,
                     &scope.configuration,
                     expected,
                     &mut changes,
+                    *metadata_storage,
                     join.as_ref(),
                     preparation.as_deref(),
                 ),

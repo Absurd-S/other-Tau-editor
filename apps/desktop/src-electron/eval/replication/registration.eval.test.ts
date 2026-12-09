@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.replication.ts";
 import { afterEach, expect, it, vi } from "vitest";
 vi.mock("electron", async () => ({
@@ -2679,7 +2680,9 @@ it.each(["普通事实", "独占正文"])(
       );
       if (privateContentId !== undefined) {
         const identities = restored
-          .prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth")
+          .prepare(
+            `SELECT * FROM replica_identity ORDER BY ${new ReplicaIdentities(restored).integerRows ? "row_key" : "table_name,global_key,birth"}`
+          )
           .all();
         restored.exec(
           "CREATE TEMP TABLE restore_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE restore_child(parent INTEGER REFERENCES restore_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_private_install AFTER INSERT ON main.replica_identity WHEN NEW.table_name='contents' BEGIN INSERT INTO restore_child VALUES(-1);END"
@@ -2689,7 +2692,9 @@ it.each(["普通事实", "独占正文"])(
         );
         expect(
           restored
-            .prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth")
+            .prepare(
+              `SELECT * FROM replica_identity ORDER BY ${new ReplicaIdentities(restored).integerRows ? "row_key" : "table_name,global_key,birth"}`
+            )
             .all()
         ).toEqual(identities);
         expect(restored.prepare("SELECT count(*) FROM cards").pluck().get()).toBe(0n);
@@ -3377,16 +3382,36 @@ it("普通桌面开库沿原登记升级并合并旧版离线队列，预检及C
       originalNames = new Set(originalObjects.map(object => object.name));
     const before = puts.length;
     oldRight.write(db => db.exec("UPDATE upgrade_facts SET score=7"));
-    const raw = (db: Database.Database) => ({
-      checkpoint: db.prepare("SELECT checkpoint FROM replica_state").pluck().get(),
-      events: db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all(),
-      outbox: db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all(),
-      baseline: db
-        .prepare(
-          "SELECT row_key,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key"
-        )
-        .all(),
-    });
+    const raw = (db: Database.Database) => {
+      const identities = new ReplicaIdentities(db);
+      const baseline = identities.integerRows
+        ? (
+            db
+              .prepare(
+                "SELECT i.row_key,i.table_name,r.baseline FROM replica_identity i JOIN replica_rows r ON r.id=i.id WHERE r.baseline IS NOT NULL"
+              )
+              .all() as { row_key: Uint8Array; table_name: string; baseline: Uint8Array }[]
+          )
+            .map(row => {
+              const ref = identities.reference(row.row_key, row.table_name);
+              return {
+                row_key: JSON.stringify([ref.table, ref.key, ref.birth]),
+                baseline: row.baseline,
+              };
+            })
+            .sort((a, b) => (a.row_key < b.row_key ? -1 : a.row_key > b.row_key ? 1 : 0))
+        : db
+            .prepare(
+              "SELECT row_key,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key"
+            )
+            .all();
+      return {
+        checkpoint: db.prepare("SELECT checkpoint FROM replica_state").pluck().get(),
+        events: db.prepare("SELECT id,payload FROM replica_events ORDER BY id").all(),
+        outbox: db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all(),
+        baseline,
+      };
+    };
     const frozenLeft = raw(left),
       frozenRight = raw(right);
     oldLeft.close({ keepDatabase: true });

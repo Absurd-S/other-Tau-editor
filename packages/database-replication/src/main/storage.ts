@@ -53,6 +53,7 @@ export function mainReplicaStoreOptions(
   | "prepareApply"
   | "deferApply"
   | "readAdmission"
+  | "metadataStorage"
 > {
   const types = mainReplicaStorageTypes(policies),
     localScope = mainReplicaLocalScope(policies);
@@ -73,6 +74,7 @@ export function mainReplicaStoreOptions(
     return factory;
   });
   return {
+    metadataStorage: 2,
     localRoots: mainReplicaRootContributor(types, ports.retention ?? {}),
     ...mainReplicaProtocolOptions(),
     localScope,

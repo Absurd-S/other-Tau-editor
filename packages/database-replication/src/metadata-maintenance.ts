@@ -5,6 +5,36 @@ import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-e
 import { ReplicaRowRecords } from "./row-records";
 import { LEGACY_ROW_STORAGE_FORMAT, PACKED_ROW_STORAGE_FORMAT, ROW_STORAGE_FORMAT } from "./rows";
 import { readReplicaRowWitness, replicaRowWitnesses } from "./row-witness";
+import { upgradeReplicaReferenceStorage } from "./reference-migration";
+import {
+  completeReplicaReferenceStorage,
+  replicaReferenceStorageCompleted,
+} from "./reference-storage";
+
+export function replicaMetadataStorageReady(db: Database.Database): boolean {
+  return replicaRowStorageReady(db) && replicaReferenceStorageCompleted(db);
+}
+
+/** 调用方冻结开库并在成功后关闭旧规划会话，后继会话按新布局重新装配。 */
+export function completeReplicaMetadataStorage(db: Database.Database): void {
+  if (!db.inTransaction) throw new Error("复制存储升级需要外层事务");
+  const ready = replicaRowStorageReady(db);
+  compactReplicaMetadataPayloads(db);
+  if (!replicaRowStorageReady(db)) throw new Error("复制旧行格式尚未接续，原材料保留");
+  if (ready) compactReplicaImmutableRows(db);
+  upgradeReplicaReferenceStorage(db);
+  completeReplicaReferenceStorage(db);
+}
+
+export function finalizeReplicaBootstrapStorage(db: Database.Database): void {
+  if (!db.inTransaction || !replicaRowStorageReady(db))
+    throw new Error("复制首次存储接纳需要已核验基线及外层事务");
+  upgradeReplicaReferenceStorage(db);
+  completeReplicaReferenceStorage(db);
+  db.prepare(
+    "UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)WHERE id='main'"
+  ).run();
+}
 
 /** 旧私有表示原位升级；事件、检查点和未确认队列均不改写。 */
 export function compactReplicaMetadataPayloads(db: Database.Database): void {

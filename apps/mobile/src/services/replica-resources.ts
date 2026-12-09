@@ -1,3 +1,4 @@
+import { createReplicaResourceFactReader } from "@tau/database-replication/resource-facts";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { invoke } from "@tauri-apps/api/core";
 import { Buffer } from "@tau/database-replication/bytes";
@@ -11,7 +12,6 @@ import {
   readResourceMaterial,
   isUnavailableResource,
   resourceReferenceId,
-  replicaResourceFactSql,
 } from "@tau/db-schema/replication";
 import type { ChunkManifest } from "@tau/db-schema/sync-protocol";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
@@ -62,6 +62,7 @@ export async function archiveMobileReplicaResource(
 
 /** 清单随事实复制，分片逐个校验；完整原件确认后才记录本机可用。 */
 export class MobileReplicaResources {
+  private readonly factSql = createReplicaResourceFactReader(sql => this.endpoint.rows(sql));
   private after = "";
   private completed = new Set<string>();
   private failures = new Map<string, string>();
@@ -185,7 +186,7 @@ export class MobileReplicaResources {
       if (
         !(
           await this.endpoint.rows(
-            `SELECT 1 WHERE ${replicaResourceFactSql(`'${id}'`, { requireReference: true })}`
+            `SELECT 1 WHERE ${await this.factSql(`'${id}'`, { requireReference: true })}`
           )
         ).length
       )
@@ -343,9 +344,9 @@ export class MobileReplicaResources {
       this.completed.delete(id);
       this.failures.delete(id);
     }
-    const read = () =>
+    const read = async () =>
       this.endpoint.rows(
-        `SELECT id FROM resource_blobs WHERE id>'${this.after}' AND ${replicaResourceFactSql("resource_blobs.id")} ORDER BY id LIMIT ${limit}`
+        `SELECT id FROM resource_blobs WHERE id>'${this.after}' AND ${await this.factSql("resource_blobs.id")} ORDER BY id LIMIT ${limit}`
       );
     let rows = await read();
     this.check();
@@ -400,7 +401,7 @@ export class MobileReplicaResources {
       : "";
     const total = (
       await this.endpoint.rows(
-        `SELECT count(*) AS total FROM resource_blobs WHERE ${replicaResourceFactSql("resource_blobs.id")}${exclusionWhere}`
+        `SELECT count(*) AS total FROM resource_blobs WHERE ${await this.factSql("resource_blobs.id")}${exclusionWhere}`
       )
     )[0]?.total;
     this.check();

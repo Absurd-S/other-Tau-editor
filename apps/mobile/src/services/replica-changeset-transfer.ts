@@ -116,7 +116,10 @@ export async function commitMobileBootstrapChanges(
 }
 
 export type MobileChangesetTarget =
-  | ({ kind: "bootstrap" } & Pick<ReplicaBootstrapCommit, "join" | "preparation">)
+  | ({ kind: "bootstrap" } & Pick<
+      ReplicaBootstrapCommit,
+      "join" | "preparation" | "metadataStorage"
+    >)
   | {
       kind: "upgrade";
       plan: {

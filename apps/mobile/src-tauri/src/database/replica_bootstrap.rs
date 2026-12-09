@@ -153,8 +153,18 @@ pub(crate) fn commit(
     configuration: &CaptureConfiguration,
     expected: &str,
     bytes: &[u8],
+    metadata_storage: Option<u8>,
 ) -> Result<Option<String>, String> {
-    commit_with(db, configuration, expected, bytes, None, &[], || Ok(()))
+    commit_with(
+        db,
+        configuration,
+        expected,
+        bytes,
+        metadata_storage,
+        None,
+        &[],
+        || Ok(()),
+    )
 }
 
 pub(crate) fn commit_join(
@@ -162,11 +172,19 @@ pub(crate) fn commit_join(
     configuration: &CaptureConfiguration,
     expected: &str,
     bytes: &[u8],
+    metadata_storage: Option<u8>,
     join: &JoinBootstrap,
 ) -> Result<Option<String>, String> {
-    commit_with(db, configuration, expected, bytes, Some(join), &[], || {
-        Ok(())
-    })
+    commit_with(
+        db,
+        configuration,
+        expected,
+        bytes,
+        metadata_storage,
+        Some(join),
+        &[],
+        || Ok(()),
+    )
 }
 
 pub(crate) fn preparation_tables(
@@ -212,6 +230,7 @@ pub(crate) fn commit_prepared(
     configuration: &CaptureConfiguration,
     expected: &str,
     bytes: &[u8],
+    metadata_storage: Option<u8>,
     preparation: &str,
 ) -> Result<Option<String>, String> {
     let tables = preparation_tables(preparation, configuration)?;
@@ -222,7 +241,16 @@ pub(crate) fn commit_prepared(
     {
         return Err("REPLICA_PREPARATION_SCOPE: 首次准备缺少捕获范围，原件保留".into());
     }
-    commit_with(db, configuration, expected, bytes, None, &tables, || Ok(()))
+    commit_with(
+        db,
+        configuration,
+        expected,
+        bytes,
+        metadata_storage,
+        None,
+        &tables,
+        || Ok(()),
+    )
 }
 
 #[cfg(test)]
@@ -231,6 +259,7 @@ pub(crate) fn commit_join_for_validation(
     configuration: &CaptureConfiguration,
     expected: &str,
     bytes: &[u8],
+    metadata_storage: Option<u8>,
     join: &JoinBootstrap,
     before_commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<String>, String> {
@@ -239,6 +268,7 @@ pub(crate) fn commit_join_for_validation(
         configuration,
         expected,
         bytes,
+        metadata_storage,
         Some(join),
         &[],
         before_commit,
@@ -250,6 +280,7 @@ fn commit_with(
     configuration: &CaptureConfiguration,
     expected: &str,
     bytes: &[u8],
+    metadata_storage: Option<u8>,
     join: Option<&JoinBootstrap>,
     prepared_tables: &[String],
     before_commit: impl FnOnce() -> Result<(), String>,
@@ -266,6 +297,7 @@ fn commit_with(
         configuration,
         expected,
         BootstrapChanges::Flat(bytes),
+        metadata_storage,
         join,
         prepared_tables,
         before_commit,
@@ -277,6 +309,7 @@ pub(crate) fn commit_stream(
     configuration: &CaptureConfiguration,
     expected: &str,
     changes: &mut replica_native::ChangesetSource<'_>,
+    metadata_storage: Option<u8>,
     join: Option<&JoinBootstrap>,
     preparation: Option<&str>,
 ) -> Result<Option<String>, String> {
@@ -299,6 +332,7 @@ pub(crate) fn commit_stream(
         configuration,
         expected,
         BootstrapChanges::Stream(changes),
+        metadata_storage,
         join,
         &tables,
         || Ok(()),
@@ -315,10 +349,14 @@ fn commit_changes(
     configuration: &CaptureConfiguration,
     expected: &str,
     mut changes: BootstrapChanges<'_, '_>,
+    metadata_storage: Option<u8>,
     join: Option<&JoinBootstrap>,
     prepared_tables: &[String],
     before_commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<String>, String> {
+    if metadata_storage.is_some_and(|version| version != 2) {
+        return Err("REPLICA_BOOTSTRAP_INVALID: 本机存储表示不受支持".into());
+    }
     if expected.is_empty() || expected.len() > 1024 {
         return Err("REPLICA_BOOTSTRAP_INVALID: 首次登记水位无效".into());
     }
@@ -430,6 +468,10 @@ fn commit_changes(
         ).map_err(|e| e.to_string())?;
         if !valid {
             return Err("REPLICA_BOOTSTRAP_INVALID: 首次基线身份不匹配，原资料保留".into());
+        }
+        if metadata_storage == Some(2) {
+            super::replica_reference_storage::finalize_baseline(db)?;
+            db.execute("UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)WHERE id='main'",[]).map_err(|e|e.to_string())?;
         }
         capture::verify_configuration(db, configuration)?;
         if let Some(witness) = join.and_then(|join| join.rollup.as_ref()) {
@@ -593,10 +635,13 @@ mod tests {
         let stale = replica_commit::token(&db).unwrap();
         db.execute("UPDATE facts SET label='late input'", [])
             .unwrap();
-        assert_eq!(commit(&db, &configuration, &stale, &bytes).unwrap(), None);
+        assert_eq!(
+            commit(&db, &configuration, &stale, &bytes, None).unwrap(),
+            None
+        );
         db.execute_batch("CREATE TEMP TRIGGER rewrite_bootstrap AFTER INSERT ON main.replica_capture_state BEGIN UPDATE facts SET label='unexpected rewrite';END").unwrap();
         let stamp = replica_commit::token(&db).unwrap();
-        assert!(commit(&db, &configuration, &stamp, &bytes)
+        assert!(commit(&db, &configuration, &stamp, &bytes, None)
             .unwrap_err()
             .contains("Unexpected native side effects"));
         assert_eq!(
@@ -607,7 +652,7 @@ mod tests {
         db.execute_batch("DROP TRIGGER rewrite_bootstrap").unwrap();
         let stamp = replica_commit::token(&db).unwrap();
         // 安装核验之后制造延迟外键失败，确保实际到达最终COMMIT。
-        let error = commit_with(&db, &configuration, &stamp, &bytes, None, &[], || {
+        let error = commit_with(&db, &configuration, &stamp, &bytes, None, None, &[], || {
             db.execute("INSERT INTO commit_guard VALUES(1,999)", [])
                 .map_err(|e| e.to_string())?;
             Ok(())
@@ -628,7 +673,7 @@ mod tests {
             "late input"
         );
         let stamp = replica_commit::token(&db).unwrap();
-        assert!(commit(&db, &configuration, &stamp, &bytes)
+        assert!(commit(&db, &configuration, &stamp, &bytes, None)
             .unwrap()
             .is_some());
         capture::verify_configuration(&db, &configuration).unwrap();
@@ -641,7 +686,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert!(commit(&db, &configuration, &stamp, &bytes)
+        assert!(commit(&db, &configuration, &stamp, &bytes, None)
             .unwrap()
             .is_some());
         assert_eq!(
@@ -689,7 +734,7 @@ mod tests {
             .to_string()
             .contains("DATABASE_REPLACED"));
         let stamp = replica_commit::token(&db).unwrap();
-        assert!(commit(&db, &configuration, &stamp, &bytes)
+        assert!(commit(&db, &configuration, &stamp, &bytes, None)
             .unwrap_err()
             .contains("DATABASE_REPLACED"));
         let join = JoinBootstrap {
@@ -698,9 +743,11 @@ mod tests {
             profile,
             rollup: None,
         };
-        assert!(commit_join(&db, &configuration, &stamp, &bytes, &join)
-            .unwrap_err()
-            .contains("DATABASE_REPLACED"));
+        assert!(
+            commit_join(&db, &configuration, &stamp, &bytes, None, &join)
+                .unwrap_err()
+                .contains("DATABASE_REPLACED")
+        );
         for table in [
             "library_identity",
             "facts",
@@ -720,7 +767,7 @@ mod tests {
         .unwrap();
         let forged_stamp = replica_commit::token(&db).unwrap();
         assert!(
-            commit_join(&db, &configuration, &forged_stamp, &bytes, &join)
+            commit_join(&db, &configuration, &forged_stamp, &bytes, None, &join)
                 .unwrap_err()
                 .contains("DATABASE_REPLACED")
         );
@@ -748,14 +795,18 @@ mod tests {
             profile,
             rollup: None,
         };
-        assert!(commit_join(&db, &configuration, &stamp, &bytes, &join)
-            .unwrap_err()
-            .contains("REPLICA_BOOTSTRAP_INVALID"));
+        assert!(
+            commit_join(&db, &configuration, &stamp, &bytes, None, &join)
+                .unwrap_err()
+                .contains("REPLICA_BOOTSTRAP_INVALID")
+        );
         join.profile =
             serde_json::json!({"version": 1, "tables": [{"name": "library_identity"}]}).to_string();
-        assert!(commit_join(&db, &configuration, &stamp, &bytes, &join)
-            .unwrap_err()
-            .contains("REPLICA_BOOTSTRAP_INVALID"));
+        assert!(
+            commit_join(&db, &configuration, &stamp, &bytes, None, &join)
+                .unwrap_err()
+                .contains("REPLICA_BOOTSTRAP_INVALID")
+        );
         assert_eq!(
             db.query_row("SELECT label FROM facts", [], |row| row.get::<_, String>(0))
                 .unwrap(),
@@ -778,7 +829,7 @@ mod tests {
         let mut bytes = Vec::new();
         session.changeset_strm(&mut bytes).unwrap();
         let stamp = replica_commit::token(&db).unwrap();
-        assert!(commit(&db, &configuration, &stamp, &bytes)
+        assert!(commit(&db, &configuration, &stamp, &bytes, None)
             .unwrap_err()
             .contains("REPLICA_BOOTSTRAP_INVALID"));
         let (target, mut joined) = fixture();
@@ -802,7 +853,7 @@ mod tests {
             let mut bytes = Vec::new();
             changes.changeset_strm(&mut bytes).unwrap();
             let before = replica_commit::token(&target).unwrap();
-            let error = commit_join(&target, &joined, &before, &bytes, &join).unwrap_err();
+            let error = commit_join(&target, &joined, &before, &bytes, None, &join).unwrap_err();
             assert!(
                 error.contains("REPLICA_BOOTSTRAP_INVALID"),
                 "{sql}: {error}"
@@ -828,7 +879,7 @@ mod tests {
             db.execute_batch(material).unwrap();
             let before = db.total_changes();
             assert!(observe(&db,&configuration).err().unwrap().contains("REPLICA_CAPTURE_MIGRATION_REQUIRED"));
-            assert!(commit(&db,&configuration,&replica_commit::token(&db).unwrap(),&candidate(&configuration)).unwrap_err().contains("REPLICA_CAPTURE_MIGRATION_REQUIRED"));
+            assert!(commit(&db,&configuration,&replica_commit::token(&db).unwrap(),&candidate(&configuration),None).unwrap_err().contains("REPLICA_CAPTURE_MIGRATION_REQUIRED"));
             assert_eq!(db.total_changes(),before);
         }
     }

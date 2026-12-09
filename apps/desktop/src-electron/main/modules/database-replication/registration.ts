@@ -39,7 +39,8 @@ import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
 import {
   packReplicaMetadata,
-  replicaRowStorageReady,
+  replicaMetadataStorageReady,
+  completeReplicaMetadataStorage,
 } from "@tau/database-replication/metadata-maintenance";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -407,7 +408,7 @@ async function upgradeDesktopReplicaRegistration(
   if (
     currentSchema &&
     state.profileHash === path.steps.at(-1)?.profile &&
-    replicaRowStorageReady(database)
+    replicaMetadataStorageReady(database)
   )
     return;
   if (
@@ -468,6 +469,16 @@ async function upgradeDesktopReplicaRegistration(
             : {}),
         }
       );
+      candidate.db
+        .transaction(() => {
+          completeReplicaMetadataStorage(candidate.db);
+          candidate.db
+            .prepare(
+              "UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)WHERE id='main'"
+            )
+            .run();
+        })
+        .immediate();
     } finally {
       if (planned) planned.close();
       else if (candidate.db.open) candidate.close();
@@ -504,7 +515,20 @@ async function upgradeDesktopReplicaRegistration(
           : {}),
       }
     );
-    upgraded.close({ keepDatabase: true });
+    try {
+      database
+        .transaction(() => {
+          completeReplicaMetadataStorage(database);
+          database
+            .prepare(
+              "UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)WHERE id='main'"
+            )
+            .run();
+        })
+        .immediate();
+    } finally {
+      upgraded.close({ keepDatabase: true });
+    }
     packReplicaMetadata(database, true);
     completed = true;
   } finally {

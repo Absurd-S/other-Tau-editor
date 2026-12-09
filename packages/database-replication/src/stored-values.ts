@@ -135,6 +135,18 @@ export function encodeStoredKey(key: readonly SqlValue[]): Buffer {
   return Buffer.from(encoding.toUint8Array(encoder));
 }
 
+export function storedTextKeySql(valueSql: string, byteLength: number): string {
+  if (!Number.isSafeInteger(byteLength) || byteLength < 0 || byteLength > 0x3fffffff)
+    throw damagedReplicaStorage();
+  const encoder = encoding.createEncoder();
+  encoding.writeUint8Array(encoder, keyPrefix);
+  encoding.writeVarUint(encoder, 1);
+  encoding.writeUint8(encoder, 3);
+  encoding.writeVarUint(encoder, byteLength);
+  const prefix = Buffer.from(encoding.toUint8Array(encoder)).toString("hex");
+  return `CASE WHEN length(CAST(${valueSql} AS BLOB))=${byteLength} THEN CAST(X'${prefix}'||CAST(${valueSql} AS BLOB)AS BLOB)END`;
+}
+
 export function decodeStoredKey(value: unknown): readonly SqlValue[] {
   const bytes = value instanceof Uint8Array || Buffer.isBuffer(value) ? value : undefined;
   if (bytes && bytes[0] === keyPrefix[0]) {

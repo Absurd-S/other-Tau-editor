@@ -1,6 +1,10 @@
 import type Database from "better-sqlite3";
 import { quoteIdentifier } from "./catalog";
-import { ReplicaIdentities, usesIntegerReplicaRows } from "./reference-storage";
+import {
+  ReplicaIdentities,
+  usesIntegerReplicaRows,
+  replicaReferenceStorageCompleted,
+} from "./reference-storage";
 
 export function replicaMaterialExists(
   database: Database.Database,
@@ -16,6 +20,7 @@ export function replicaMaterialExists(
       usesIntegerReplicaRows(database)
     ) {
       new ReplicaIdentities(database);
+      if (replicaReferenceStorageCompleted(database)) return true;
       return Boolean(
         database.prepare("SELECT 1 FROM replica_reference_basis WHERE id<>'main' LIMIT 1").get()
       );

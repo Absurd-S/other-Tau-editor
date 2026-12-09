@@ -453,6 +453,8 @@ pub struct CaptureExtensionRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplicaBootstrapRequest {
+    #[serde(rename = "metadataStorage", default)]
+    pub metadata_storage: Option<u8>,
     pub scope: CaptureScope,
     pub expected: String,
     pub bytes: String,
@@ -502,10 +504,10 @@ pub async fn replica_bootstrap_commit(
         }
         let prepared_tables = payload.preparation.as_deref().map(|kind| super::replica_bootstrap::preparation_tables(kind, &payload.scope.configuration)).transpose()?;
         let committed = match &payload.join {
-            Some(join) => super::replica_bootstrap::commit_join(&db, &payload.scope.configuration, &payload.expected, &bytes, join),
+            Some(join) => super::replica_bootstrap::commit_join(&db, &payload.scope.configuration, &payload.expected, &bytes, payload.metadata_storage, join),
             None => match &payload.preparation {
-                Some(kind) => super::replica_bootstrap::commit_prepared(&db, &payload.scope.configuration, &payload.expected, &bytes, kind),
-                None => super::replica_bootstrap::commit(&db, &payload.scope.configuration, &payload.expected, &bytes),
+                Some(kind) => super::replica_bootstrap::commit_prepared(&db, &payload.scope.configuration, &payload.expected, &bytes, payload.metadata_storage, kind),
+                None => super::replica_bootstrap::commit(&db, &payload.scope.configuration, &payload.expected, &bytes, payload.metadata_storage),
             },
         }?;
         if committed.is_some() && !existed {

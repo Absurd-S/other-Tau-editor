@@ -1,3 +1,4 @@
+import { replicaResourceFactSql } from "@tau/database-replication/resource-facts";
 import type Database from "better-sqlite3";
 import { open, mkdir, lstat, readFile, rename, rm, readdir } from "node:fs/promises";
 import { join, isAbsolute } from "node:path";
@@ -8,7 +9,6 @@ import {
   readResourceMaterial,
   isUnavailableResource,
   resourceReferenceId,
-  replicaResourceFactSql,
   RESOURCE_REFERENCE_PREFIX,
 } from "@tau/db-schema/replication";
 import {
@@ -402,7 +402,10 @@ export class ReplicaResourceFiles {
       this.db.prepare("SELECT 1 FROM replica_resource_cache WHERE blob_id=? AND evicted=1").get(id)
     )
       return true;
-    if (!requested && !this.db.prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?")}`).get(id))
+    if (
+      !requested &&
+      !this.db.prepare(`SELECT 1 WHERE ${replicaResourceFactSql(this.db, "?")}`).get(id)
+    )
       return false;
     const manifest = this.manifest(id);
     if (!manifest) return false;
@@ -420,7 +423,9 @@ export class ReplicaResourceFiles {
       }
       if (
         !this.db
-          .prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?", { requireReference: true })}`)
+          .prepare(
+            `SELECT 1 WHERE ${replicaResourceFactSql(this.db, "?", { requireReference: true })}`
+          )
           .get(id)
       )
         return true;
@@ -582,7 +587,7 @@ export class ReplicaResourceFiles {
     }
     let rows = this.db
       .prepare(
-        `SELECT id FROM resource_blobs WHERE id>? AND ${replicaResourceFactSql("resource_blobs.id")} ORDER BY id LIMIT ?`
+        `SELECT id FROM resource_blobs WHERE id>? AND ${replicaResourceFactSql(this.db, "resource_blobs.id")} ORDER BY id LIMIT ?`
       )
       .pluck()
       .all(this.after, limit) as string[];
@@ -590,7 +595,7 @@ export class ReplicaResourceFiles {
       this.after = "";
       rows = this.db
         .prepare(
-          `SELECT id FROM resource_blobs WHERE ${replicaResourceFactSql("resource_blobs.id")} ORDER BY id LIMIT ?`
+          `SELECT id FROM resource_blobs WHERE ${replicaResourceFactSql(this.db, "resource_blobs.id")} ORDER BY id LIMIT ?`
         )
         .pluck()
         .all(limit) as string[];
@@ -635,7 +640,7 @@ export class ReplicaResourceFiles {
     const total = Number(
       this.db
         .prepare(
-          `SELECT count(*) FROM resource_blobs WHERE ${replicaResourceFactSql("resource_blobs.id")}${blacklist}`
+          `SELECT count(*) FROM resource_blobs WHERE ${replicaResourceFactSql(this.db, "resource_blobs.id")}${blacklist}`
         )
         .pluck()
         .get()

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { replicaResourceFactSql } from "@tau/database-replication/resource-facts";
 import { expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
@@ -19,6 +20,7 @@ import { CHUNK_BYTES, type ChunkManifest } from "@tau/db-schema/sync-protocol";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { completeReplicaMetadataStorage } from "@tau/database-replication/metadata-maintenance";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
@@ -32,7 +34,7 @@ import {
   publishReplicaResourceGcMark,
   loadReplicaResourceLifecycle,
 } from "@tau/database-replication/resource-gc-lifecycle";
-import { resourceReferenceId, replicaResourceFactSql } from "@tau/db-schema/replication";
+import { resourceReferenceId } from "@tau/db-schema/replication";
 import { inspectReplicaResourceGc } from "@tau/database-replication/resource-gc-participant";
 const hash = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 
@@ -81,10 +83,9 @@ for (const backend of ["desktop", "mobile"] as const)
             ),
             bytes => hash(bytes)
           );
-        store = await ReplicaStore.open(
-          new ReplicaDriver({}, db),
-          { source: "library", epoch: "epoch", actor: "device" },
-          {
+        const driver = new ReplicaDriver({}, db),
+          configuration = { source: "library", epoch: "epoch", actor: "device" },
+          policies: Record<string, TablePolicy> = {
             ...Object.fromEntries(
               catalog.map(table => [
                 table.name,
@@ -92,12 +93,29 @@ for (const backend of ["desktop", "mobile"] as const)
               ])
             ),
             gc_holders: { identity: "natural" },
-          },
+          };
+        store = await ReplicaStore.open(
+          driver,
+          configuration,
+          policies,
           undefined,
           undefined,
           desktopReplicaCodecs,
           { protocolEpoch: 2 }
         );
+        const checkpoint = store.checkpoint();
+        db.transaction(() => completeReplicaMetadataStorage(db))();
+        store.close({ keepDatabase: true });
+        store = await ReplicaStore.open(
+          driver,
+          configuration,
+          policies,
+          undefined,
+          undefined,
+          desktopReplicaCodecs,
+          { protocolEpoch: 2, initialization: "resume" }
+        );
+        expect(store.checkpoint()).toEqual(checkpoint);
         const provider = new LoopbackReplicaProvider(relay.url, relay.token),
           writes: string[] = [];
         const transport = {
@@ -205,7 +223,9 @@ for (const backend of ["desktop", "mobile"] as const)
         expect(await provider.get(nextName)).toBeUndefined();
         expect(
           db
-            .prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?", { requireReference: true })}`)
+            .prepare(
+              `SELECT 1 WHERE ${replicaResourceFactSql(db, "?", { requireReference: true })}`
+            )
             .get(id)
         ).toBeUndefined();
         current.write(connection =>
@@ -213,7 +233,9 @@ for (const backend of ["desktop", "mobile"] as const)
         );
         expect(
           db
-            .prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?", { requireReference: true })}`)
+            .prepare(
+              `SELECT 1 WHERE ${replicaResourceFactSql(db, "?", { requireReference: true })}`
+            )
             .get(id)
         ).toBeDefined();
         db.prepare("INSERT INTO replica_resource_gc_fences VALUES(?,?)").run(
@@ -259,7 +281,9 @@ for (const backend of ["desktop", "mobile"] as const)
         current.write(connection => connection.exec("DELETE FROM gc_holders WHERE id='owner'"));
         expect(
           db
-            .prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?", { requireReference: true })}`)
+            .prepare(
+              `SELECT 1 WHERE ${replicaResourceFactSql(db, "?", { requireReference: true })}`
+            )
             .get(id)
         ).toBeUndefined();
         const unheldWrites = writes.length;

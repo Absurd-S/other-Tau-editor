@@ -1,3 +1,4 @@
+import { replicaResourceFactSql } from "../resource-facts";
 import type Database from "better-sqlite3";
 import type { MainReplicaStorage } from "@tau/db-schema/main-replication";
 import { inspectNodeDocumentResources } from "@tau/collaboration";
@@ -6,7 +7,6 @@ import {
   readResourceMaterial,
   resourceReferenceId,
   resourceValueReference,
-  replicaResourceFactSql,
   type RowReference,
 } from "@tau/db-schema/replication";
 import * as Y from "yjs";
@@ -54,7 +54,7 @@ export function mainReplicaRootContributor(
       if (pins) for (const id of pins.ids) keep(`tau-resource:${id}`);
       const cached = db
         .prepare(
-          `SELECT b.id FROM resource_blobs b WHERE EXISTS(SELECT 1 FROM resource_local_files f WHERE f.blob_id=b.id) OR NOT ${replicaResourceFactSql("b.id")}`
+          `SELECT b.id FROM resource_blobs b WHERE EXISTS(SELECT 1 FROM resource_local_files f WHERE f.blob_id=b.id) OR NOT ${replicaResourceFactSql(db, "b.id")}`
         )
         .pluck()
         .iterate();

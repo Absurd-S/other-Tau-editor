@@ -11,7 +11,10 @@ import {
 } from "../replica-file-snapshot";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { upgradeReplicaReferenceStorage } from "@tau/database-replication/metadata-maintenance";
+import {
+  upgradeReplicaReferenceStorage,
+  completeReplicaMetadataStorage,
+} from "@tau/database-replication/metadata-maintenance";
 import { bytesHash } from "@tau/database-replication/transport";
 import {
   recoverMainReplicaProfile,
@@ -150,6 +153,7 @@ export async function upgradeMobileReplica(
           ...mainReplicaStoreOptions(policies, { content: mobileContentReplicaProjection }),
         }
       );
+      driver.db.transaction(() => completeReplicaMetadataStorage(driver.db)).immediate();
       const output = await spools.create();
       spool = output;
       driver.writeDelta(bytes => output.write(bytes));

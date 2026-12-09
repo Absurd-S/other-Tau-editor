@@ -28,6 +28,8 @@ pub struct CandidateLease {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateBootstrapRequest {
+    #[serde(rename = "metadataStorage", default)]
+    pub metadata_storage: Option<u8>,
     pub lease: String,
     pub expected: String,
     pub bytes: String,
@@ -299,7 +301,14 @@ pub(crate) fn commit(
     }
     let bytes = STANDARD.decode(&payload.bytes).map_err(|e| e.to_string())?;
     with_lease(root, owner, &payload.lease, |db, configuration| {
-        replica_bootstrap::commit_join(db, configuration, &payload.expected, &bytes, &payload.join)
+        replica_bootstrap::commit_join(
+            db,
+            configuration,
+            &payload.expected,
+            &bytes,
+            payload.metadata_storage,
+            &payload.join,
+        )
     })
 }
 

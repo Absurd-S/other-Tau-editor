@@ -37,7 +37,7 @@ pub(crate) fn required(db: &Connection) -> Result<bool, String> {
             }
             if table == "replica_state" {
                 let ready:bool = db.query_row("SELECT materialized=CAST('replica-rows-v3' AS BLOB) FROM replica_state WHERE id='main'",[],|row|row.get(0)).map_err(|e|e.to_string())?;
-                if !ready {
+                if !ready || !super::replica_reference_storage::completed(db)? {
                     return Ok(true);
                 }
             }
@@ -287,6 +287,7 @@ fn validate_metadata_changes(
             "replica_state",
             "replica_rows",
             "replica_row_origins",
+            "replica_reference_basis",
             "replica_inbox",
             "replica_identity",
             "replica_applications",
@@ -400,6 +401,21 @@ fn validate_metadata_changes(
                     || updates_only(&["local_key"])
             }
             "replica_applications" => true,
+            "replica_reference_basis" => {
+                if !updates_only(&["material"]) || row.text_key(0) != Some("main") {
+                    false
+                } else {
+                    let index = columns
+                        .iter()
+                        .position(|name| name == "material")
+                        .ok_or("REPLICA_UPGRADE_INVALID: 引用基准列缺失")?;
+                    let (old, new) = row
+                        .reencoded_bytes(index)
+                        .ok_or("REPLICA_UPGRADE_INVALID: 引用基准完成标记缺少原值")?;
+                    super::replica_reference_storage::validate_completion(old, new)?;
+                    true
+                }
+            }
             "replica_row_origins" => row.operation() == "insert",
             "replica_unknown_state" => materializing_unknown && row.operation() == "delete",
             "replica_reference_index" | "replica_reference_index_state" => true,
@@ -1040,7 +1056,12 @@ mod tests {
                     input.reference_storage = Some(2);
                 }
                 let mut session = Session::new(&plan).unwrap();
-                for name in ["replica_rows", "replica_row_origins", "replica_state"] {
+                for name in [
+                    "replica_rows",
+                    "replica_row_origins",
+                    "replica_state",
+                    "replica_reference_basis",
+                ] {
                     session.attach(Some(name)).unwrap();
                 }
                 plan.execute("UPDATE replica_state SET profile_hash=?1,revision=revision+1,materialized=CAST('replica-rows-v3' AS BLOB)",[&input.next.profile_hash]).unwrap();
@@ -1067,6 +1088,11 @@ mod tests {
                     session.changeset_strm(&mut bytes).unwrap();
                     STANDARD.encode(bytes)
                 };
+                if integer {
+                    let tx = plan.unchecked_transaction().unwrap();
+                    super::super::replica_reference_storage::finalize_baseline(&tx).unwrap();
+                    tx.commit().unwrap();
+                }
                 input.bytes = encoded(&mut session);
                 assert!(install(&db, &input)
                     .unwrap_err()
@@ -1116,7 +1142,7 @@ mod tests {
                     super::super::replica_reference_storage::integer(&db).unwrap(),
                     integer
                 );
-                assert!(!required(&db).unwrap());
+                assert_eq!(required(&db).unwrap(), !integer);
                 assert_eq!(
             db.query_row(
                 "SELECT hex(payload)||':'||event_id FROM replica_events CROSS JOIN replica_outbox",
@@ -1262,7 +1288,8 @@ mod tests {
                 .unwrap(),
                 true
             );
-            assert!(!required(&db).unwrap());
+            assert!(!migrator::needs_main_initialization(&db).unwrap());
+            assert!(required(&db).unwrap());
             capture::verify_configuration(&db, &input.next).unwrap();
             assert_eq!(db.query_row("SELECT hex(checkpoint)||':'||next_sequence||':'||hex(payload) FROM replica_state CROSS JOIN replica_events",[],|row|row.get::<_,String>(0)).unwrap(),"CAFE:1:00FFCAFEBABE");
             assert_eq!(

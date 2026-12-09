@@ -184,6 +184,7 @@ fn native_replica_library_ports() {
                                     configuration,
                                     &payload.expected,
                                     &bytes,
+                                    payload.metadata_storage,
                                     &payload.join,
                                     || {
                                         if input["fault"] == "before" {

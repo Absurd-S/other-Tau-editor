@@ -10,6 +10,7 @@ import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { completeReplicaMetadataStorage } from "@tau/database-replication/metadata-maintenance";
 import {
   planReplicaResourceGc,
   type ReplicaResourceGcScope,
@@ -92,7 +93,7 @@ for (const platform of ["node", "wasm"] as const)
         ).map(id => resourceValueReference(`tau-resource:${id}`).target),
       }),
     });
-    const a = await ReplicaStore.open(
+    let a = await ReplicaStore.open(
       left,
       configuration,
       policies,
@@ -101,7 +102,7 @@ for (const platform of ["node", "wasm"] as const)
       standardReplicaCodecs,
       { protocolEpoch: 2, localRoots: local(left, 0) }
     );
-    const b = await ReplicaStore.open(
+    let b = await ReplicaStore.open(
       right,
       { ...configuration, actor: "phone" },
       policies,
@@ -124,6 +125,46 @@ for (const platform of ["node", "wasm"] as const)
         b.preparePeerWatermark({ schemaRevision: 52, now: 1, publishedSequence: "0" }),
       ];
       for (const store of [a, b]) for (const bytes of records) store.receivePeer(bytes);
+      const preserved = [a, b].map(store => ({
+        checkpoint: store.checkpoint(),
+        rows: store.logicalRows(),
+        frames: store.frames(),
+        peers: store.peerView(),
+        roots: store.retentionRoots("resource_blobs"),
+        position: store.peerPosition(),
+      }));
+      for (const driver of [left, right])
+        driver.db.transaction(() => completeReplicaMetadataStorage(driver.db))();
+      a.close({ keepDatabase: true });
+      b.close({ keepDatabase: true });
+      a = await ReplicaStore.open(
+        left,
+        configuration,
+        policies,
+        undefined,
+        undefined,
+        standardReplicaCodecs,
+        { protocolEpoch: 2, localRoots: local(left, 0), initialization: "resume" }
+      );
+      b = await ReplicaStore.open(
+        right,
+        { ...configuration, actor: "phone" },
+        policies,
+        undefined,
+        undefined,
+        standardReplicaCodecs,
+        { protocolEpoch: 2, localRoots: local(right, 1), initialization: "resume" }
+      );
+      expect(
+        [a, b].map(store => ({
+          checkpoint: store.checkpoint(),
+          rows: store.logicalRows(),
+          frames: store.frames(),
+          peers: store.peerView(),
+          roots: store.retentionRoots("resource_blobs"),
+          position: store.peerPosition(),
+        }))
+      ).toEqual(preserved);
       const peers = a.peerView(),
         watermark = peers.devices.find(device => device.current)!.watermark!;
       const scope: ReplicaResourceGcScope = {

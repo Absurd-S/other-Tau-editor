@@ -4726,3 +4726,15 @@ Rust迁移与共用引擎生成的同一小型库逐表比较typeof及SQL值，�
 既有独立Python引用读取器只读核验实际升级库的2条紧凑身份与2条物理绑定，基准SHA／引用CRC、两次业务编辑、2份事件、空捕获及coldPuts=0一致；完整性／外键通过，文件核验前后SHA不变。证据为stage6/reference-native-worker-independent.json；historyReplay=false、resources=false，不计完整用户历史／原件验收。已淘汰的233185280字节旧布局样机数据库清理，保留报告与仍需使用的对照／证据材料。
 
 引擎与双端类型检查、双端Vite生产构建、Rust格式及数据库边界通过。当前仍未开启主库业务轻量声明，同结构／同profile旧库的普通启动尚未自动选择新布局，桌面受权升级接线及非空v2未知／GC材料的正式新表示专项仍待完成。下一块先补齐这些正式装配与契约，再更新full-receiver-audit并统一真实93MB／630MB与iPhone终验。mainReplicationReleaseReady保持false，阶段3不追加长测。
+
+## 阶段6普通启动自动完成紧凑存储与资源消费者
+
+桌面普通开库、同结构／同profile受权升级及移动Worker／Rust升级现共同选择紧凑身份与已证明的行见证。引用基准中的本机完成回执只在完整载荷转换、逐行证明及身份迁移共同提交后写入；已有整数布局但未完成见证转换仍进入原升级流程。桌面保持原数据库连接，转换后重新装配规划会话；新建／加入沿已核验基线的最终事务选择同一布局。metadataStorage只在本机端口传递，不改变事件／检查点／提供方协议。主库业务轻量声明仍未开启，不能据此宣称真实用户库体积达标。
+
+实际普通宿主验证暴露资源资格SQL仍依赖旧row_key布局，已将该私有SQL从协议声明包移入共用resource-facts适配，资源传输、GC根与移动异步查询使用同一装配。整数布局通过本机资源键唯一索引点查，保留未知状态／引用索引的原资格规则，不在宿主拼紧凑引用。已有旧快照恢复契约还复现原设备接回自身后续事件时多发一份未稳定水位；已确认的自身稳定水位现作为该序号已发布的原见证，未确认／退役记录不授予该证明，新的本机序号仍须实际发布。原0 PUT断言没有放宽。
+
+登记与设备水位2文件22项通过，5项环境门控未运行；整批转换Node／WASM真实延迟外键COMMIT失败、原结构回滚、原基线／事件／未确认队列保持及重试完成通过。未知字段／表保全与升级解包9项通过，已有未知行先展开完整载荷再迁移，原未知SQL值与原事件保持。GC根／水位／原发件／检查点／当前逻辑行在Node／WASM迁移重开前后相等，后续原试算及缺水位拒绝2项通过。桌面／移动正式资源资格、退役路径、重新持有、回读与缓存淘汰2项在新布局通过。证据为stage6-storage-completion-{peers,contracts,unknown-final,unknown-gc,resource-routes}.log；unknown-gc首次命令因测试深引未导出内部模块失败，现使用公开身份适配，原失败日志保留，最终9项结果不冒充首次全绿。旧布局相关套件21项通过、6项门控未运行，见stage6-storage-completion-related.log。原生升级7项、既有bootstrap5项通过，见stage6-storage-completion-native-{upgrade,bootstrap}.log。
+
+实际Chrome生产Worker／WASM／Rust约千行整链115.250秒通过，包含普通旧库升级、原离线队列与冷重开0 PUT；首次候选故障恢复49.016秒通过，包括真实COMMIT失败、提交前／后进程退出、取消、暂停、原身份重开及已装基线不重读，0 PUT。候选旧断言曾直接查询旧row_key列而失败，现解开紧凑身份后继续核对同一原行SHA及来源，未删减断言。证据为stage6-storage-completion-{worker,candidate-final}.log、wasm-browser/62acd53c-4a74-41eb-aad6-f1d9a224c4ee及mobile-candidate/7f884a5f-2e07-4628-b579-f5a84a500cdf。
+
+独立Python只读核验候选7库：每库1025条原基线、7条实际物理见证、引用基准SHA／引用CRC、原profile和逐类型SQL重建完整逻辑SHA一致，其他原基线载荷及检查点逐字节相等，原outbox为空；完整性／外键与读前后文件SHA通过，网络全部GET、0 PUT。证据为stage6/storage-completion-independent.json；这是小型基线专项，未计真实全库历史／资源终验。引擎与两端类型、双端Vite生产构建、Rust格式及数据库边界通过。下一块按相邻声明启用可证明的主库不可变行，更新full-receiver-audit，再统一真实93MB／630MB及iPhone终验。mainReplicationReleaseReady保持false，不重开阶段3长测。

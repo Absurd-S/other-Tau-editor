@@ -28,6 +28,10 @@ import {
   type ReplicaStoreOptions,
 } from "@tau/database-replication/store";
 import {
+  completeReplicaMetadataStorage,
+  replicaMetadataStorageReady,
+} from "@tau/database-replication/metadata-maintenance";
+import {
   replicaDatabaseConnection,
   replicaDatabasePhysicalConnection,
   prepareReplicaDatabaseConnection,
@@ -455,6 +459,34 @@ export class DesktopReplicaHost {
               codecs,
               storeOptions
             );
+      if (storeOptions.metadataStorage === 2 && !replicaMetadataStorageReady(database)) {
+        const previousProfiles = store.previousProfiles;
+        database
+          .transaction(() => {
+            completeReplicaMetadataStorage(database);
+            database
+              .prepare(
+                "UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)WHERE id='main'"
+              )
+              .run();
+          })
+          .immediate();
+        store.close({ keepDatabase: true });
+        store = await ReplicaStore.open(
+          driver,
+          registration.configuration,
+          policies,
+          undefined,
+          undefined,
+          codecs,
+          {
+            ...storeOptions,
+            initialization: "resume",
+            resolvePreviousProfiles: undefined,
+            previousProfiles,
+          }
+        );
+      }
       check();
       await registration.ready?.();
       check();

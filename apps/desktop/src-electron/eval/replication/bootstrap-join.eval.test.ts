@@ -43,6 +43,8 @@ import {
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { ReplicaRows } from "@tau/database-replication/rows";
 import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
+import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
+import { replicaMetadataStorageReady } from "@tau/database-replication/metadata-maintenance";
 import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
 import { verifyPublishedFrames } from "./fixture";
 
@@ -659,14 +661,17 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
               .checkpoint()
               .rows.map(row => [JSON.stringify([row.ref.table, row.ref.key, row.ref.birth]), row])
           );
+          expect(replicaMetadataStorageReady(target)).toBe(true);
+          const identities = new ReplicaIdentities(target);
           const witnesses = target
             .prepare(
-              "SELECT row_key,baseline FROM replica_rows WHERE table_name='library_identity' AND baseline IS NOT NULL"
+              "SELECT i.row_key,r.baseline FROM replica_identity i JOIN replica_rows r ON r.id=i.id WHERE i.table_name='library_identity' AND r.baseline IS NOT NULL"
             )
-            .all() as { row_key: string; baseline: Buffer }[];
+            .all() as { row_key: Uint8Array; baseline: Buffer }[];
           expect(witnesses.length).toBeGreaterThan(0);
           for (const record of witnesses) {
-            const original = originals.get(record.row_key);
+            const ref = identities.reference(record.row_key, "library_identity");
+            const original = originals.get(JSON.stringify([ref.table, ref.key, ref.birth]));
             if (!original) throw new Error("native witness has no original fact");
             const witness = readReplicaRowWitness(record.baseline);
             expect(witness?.sha256).toBe(

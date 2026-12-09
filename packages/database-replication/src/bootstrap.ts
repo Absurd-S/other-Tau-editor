@@ -29,6 +29,7 @@ export type ReplicaBootstrapObservation =
   | { readonly status: "ready" }
   | { readonly status: "snapshot"; readonly stamp: string; readonly image: Uint8Array };
 export interface ReplicaBootstrapCommit {
+  metadataStorage?: 2;
   expected: string;
   preparation?: string;
   join?: {
@@ -271,6 +272,7 @@ export async function prepareReplicaBootstrap(
       access.check();
       const input: ReplicaBootstrapCommit = {
         expected: observation.stamp,
+        ...(options.storeOptions?.metadataStorage === 2 ? { metadataStorage: 2 } : {}),
         ...(!join && access.preparation ? { preparation: access.preparation.kind } : {}),
         ...(join ? { join } : {}),
       };

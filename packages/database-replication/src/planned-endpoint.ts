@@ -42,7 +42,7 @@ import { ReplicaProfileHistory } from "./profile-history";
 import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { readReplicaRowWitness } from "./row-witness";
-import { decodeReplicaReferenceBasis } from "./reference-storage";
+import { queryReplicaReferenceBasis } from "./reference-storage";
 import { decodeStoredReference } from "./stored-values";
 import type { ReplicaRollupWitness } from "./rollup-installation";
 import type { ReplicaRollupPart } from "./rollup-transfer";
@@ -417,17 +417,7 @@ export class PlannedReplicaEndpoint {
     return this.readCheckpointSource(true);
   }
   private async readCheckpointSource(publication: boolean): Promise<ReplicaCheckpointSource> {
-    const hasBasis =
-      (
-        await this.rows(
-          "SELECT name FROM sqlite_schema WHERE name='replica_reference_basis' AND type='table'"
-        )
-      ).length !== 0;
-    const material = hasBasis
-      ? (await this.rows("SELECT material FROM replica_reference_basis WHERE id='main'"))[0]
-          ?.material
-      : undefined;
-    const basis = material === undefined ? undefined : decodeReplicaReferenceBasis(material);
+    const basis = await queryReplicaReferenceBasis(sql => this.rows(sql));
     const integer = basis !== undefined;
     const count = (
       await this.rows("SELECT count(*) AS total FROM replica_rows WHERE baseline IS NOT NULL")

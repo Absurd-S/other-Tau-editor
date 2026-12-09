@@ -65,6 +65,22 @@ export function decodeReplicaReferenceBasis(bytes: unknown): StoredReferenceBasi
   });
 }
 
+export async function queryReplicaReferenceBasis(
+  query: (sql: string) => Promise<readonly Record<string, unknown>[]>
+): Promise<StoredReferenceBasis | undefined> {
+  if (
+    !(
+      await query(
+        "SELECT name FROM sqlite_schema WHERE name='replica_reference_basis' AND type='table'"
+      )
+    ).length
+  )
+    return;
+  const bytes = (await query("SELECT material FROM replica_reference_basis WHERE id='main'"))[0]
+    ?.material;
+  return bytes === undefined ? undefined : decodeReplicaReferenceBasis(bytes);
+}
+
 export function writeReplicaReferenceBasis(
   db: Database.Database,
   basis: StoredReferenceBasis
@@ -79,6 +95,31 @@ export function writeReplicaReferenceBasis(
     })
   );
   db.prepare("INSERT INTO replica_reference_basis(id,material)VALUES('main',?)").run(material);
+}
+
+function referenceMaterial(db: Database.Database): Record<string, unknown> {
+  const bytes = db
+    .prepare("SELECT material FROM replica_reference_basis WHERE id='main'")
+    .pluck()
+    .get();
+  decodeReplicaReferenceBasis(bytes);
+  const material: Record<string, unknown> = JSON.parse(decodeUtf8(bytes as Uint8Array));
+  if (material.completed !== undefined && material.completed !== 2) throw damagedReplicaStorage();
+  return material;
+}
+
+export function replicaReferenceStorageCompleted(db: Database.Database): boolean {
+  return usesIntegerReplicaRows(db) && referenceMaterial(db).completed === 2;
+}
+
+export function completeReplicaReferenceStorage(db: Database.Database): void {
+  if (!db.inTransaction || !usesIntegerReplicaRows(db))
+    throw new Error("复制引用完成标记需要已迁移布局及外层事务");
+  const material = referenceMaterial(db);
+  if (material.completed === 2) return;
+  db.prepare("UPDATE replica_reference_basis SET material=? WHERE id='main'").run(
+    encodeUtf8(canonicalJson({ ...material, completed: 2 }))
+  );
 }
 
 /** 原捕获队列与旧库按原布局读取，合并行为共用同一引擎。 */

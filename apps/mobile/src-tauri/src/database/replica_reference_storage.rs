@@ -21,6 +21,72 @@ pub(super) fn basis(db: &Connection) -> Result<Basis, String> {
         .map_err(|e| e.to_string())?;
     Basis::read(&bytes)
 }
+pub(super) fn validate_completion(old: &[u8], new: &[u8]) -> Result<(), String> {
+    Basis::read(old)?;
+    Basis::read(new)?;
+    let mut old: serde_json::Value = serde_json::from_slice(old).map_err(|_| DAMAGED)?;
+    let mut new: serde_json::Value = serde_json::from_slice(new).map_err(|_| DAMAGED)?;
+    let previous = old.as_object_mut().ok_or(DAMAGED)?.remove("completed");
+    if previous.is_some_and(|value| value != 2)
+        || new.as_object_mut().ok_or(DAMAGED)?.remove("completed") != Some(serde_json::json!(2))
+        || old != new
+    {
+        return Err(DAMAGED.into());
+    }
+    Ok(())
+}
+pub(super) fn finalize_baseline(db: &Connection) -> Result<(), String> {
+    if db.is_autocommit() {
+        return Err("复制首次存储接纳需要外层事务".into());
+    }
+    let ready: bool = db
+        .query_row(
+            "SELECT materialized=CAST('replica-rows-v3' AS BLOB)FROM replica_state WHERE id='main'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !ready {
+        return Err(DAMAGED.into());
+    }
+    migrate(db)?;
+    let old: Vec<u8> = db
+        .query_row(
+            "SELECT material FROM replica_reference_basis WHERE id='main'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut value: serde_json::Value = serde_json::from_slice(&old).map_err(|_| DAMAGED)?;
+    value["completed"] = serde_json::json!(2);
+    let new = replica_json::canonical_bytes(&value)?;
+    validate_completion(&old, &new)?;
+    db.execute(
+        "UPDATE replica_reference_basis SET material=?1 WHERE id='main'",
+        [new],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+pub(super) fn completed(db: &Connection) -> Result<bool, String> {
+    if !integer(db)? {
+        return Ok(false);
+    }
+    basis(db)?;
+    let bytes: Vec<u8> = db
+        .query_row(
+            "SELECT material FROM replica_reference_basis WHERE id='main'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| DAMAGED)?;
+    match value.get("completed") {
+        None => Ok(false),
+        Some(value) if *value == 2 => Ok(true),
+        _ => Err(DAMAGED.into()),
+    }
+}
 pub(super) struct ReferenceLookup<'a> {
     basis: Basis,
     row: Statement<'a>,

@@ -133,8 +133,16 @@ export class ReplicaPeerChannel {
       current = (await this.endpoint.peerView()).devices.find(device => device.current);
     }
     const position = await this.endpoint.peerPosition();
+    // 旧快照可能在本轮接回自身后续事件；已确认的自身水位也证明这些序号早已发布。
+    const confirmedSequence =
+      current?.state === "active" && current.watermark?.settled
+        ? (current.watermark.applied[this.endpoint.configuration.actor] ?? "0")
+        : "0";
     return {
-      publishedSequence: position.localSequence,
+      publishedSequence:
+        BigInt(confirmedSequence) > BigInt(position.localSequence)
+          ? confirmedSequence
+          : position.localSequence,
       canPublish: !this.ownUnconfirmed && current?.state !== "retired",
     };
   }

@@ -550,6 +550,11 @@ fn native_capture_ports() {
                 let expected = input["expected"]
                     .as_str()
                     .ok_or("bootstrap waterline missing")?;
+                let metadata_storage = input["metadataStorage"]
+                    .as_u64()
+                    .map(u8::try_from)
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
                 let result = if let Some(join) = input.get("join") {
                     let join = serde_json::from_value(join.clone()).map_err(|e| e.to_string())?;
                     if input["crashBefore"] == true || join_commit_failure {
@@ -558,6 +563,7 @@ fn native_capture_ports() {
                             &scope.configuration,
                             expected,
                             &bytes,
+                            metadata_storage,
                             &join,
                             || {
                                 if input["crashBefore"] == true {
@@ -574,6 +580,7 @@ fn native_capture_ports() {
                             &scope.configuration,
                             expected,
                             &bytes,
+                            metadata_storage,
                             &join,
                         )?
                     }
@@ -583,6 +590,7 @@ fn native_capture_ports() {
                         &scope.configuration,
                         expected,
                         &bytes,
+                        metadata_storage,
                         kind,
                     )?
                 } else {
@@ -591,6 +599,7 @@ fn native_capture_ports() {
                         &scope.configuration,
                         expected,
                         &bytes,
+                        metadata_storage,
                     )?
                 };
                 if input["crashAfter"] == true && result.is_some() {

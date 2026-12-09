@@ -13,7 +13,12 @@ import { standaloneImage } from "@tau/database-replication/physical";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
-import { compactReplicaImmutableRows } from "@tau/database-replication/metadata-maintenance";
+import {
+  compactReplicaImmutableRows,
+  completeReplicaMetadataStorage,
+  replicaMetadataStorageReady,
+} from "@tau/database-replication/metadata-maintenance";
+import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 
 const base = `CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL DEFAULT '');
 CREATE TABLE guard_parent(id INTEGER PRIMARY KEY);CREATE TABLE guard_child(id INTEGER REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED);
@@ -142,6 +147,18 @@ it.each(["node", "wasm"] as const)(
           .get(original.row_key)
       ).toEqual(retained);
       expect(right.db.prepare("SELECT * FROM replica_unknown_state").all()).toEqual(unknown);
+      const originalFrames = older.frames();
+      right.db.transaction(() => completeReplicaMetadataStorage(right.db))();
+      expect(replicaMetadataStorageReady(right.db)).toBe(true);
+      expect(
+        right.db
+          .prepare(
+            "SELECT baseline FROM replica_rows WHERE id=(SELECT id FROM replica_identity WHERE row_key=?)"
+          )
+          .pluck()
+          .get(new ReplicaIdentities(right.db).key(fact.ref))
+      ).toEqual(retained);
+      expect(right.db.prepare("SELECT * FROM replica_unknown_state").all()).toEqual(unknown);
       older.close({ keepDatabase: true });
       older = await ReplicaStore.open(
         right,
@@ -153,6 +170,7 @@ it.each(["node", "wasm"] as const)(
         { ...options, initialization: "resume" }
       );
       expect(older.checkpoint()).toEqual(checkpoint);
+      expect(older.frames()).toEqual(originalFrames);
       older.close({ keepDatabase: true });
       right.db.exec(addition);
       older = await ReplicaStore.open(
@@ -798,7 +816,7 @@ it("旧端删除未知子表的父行后升级，按相同约束重新收敛并�
 });
 
 it("旧版自动资源调度延后仅被未知业务持有的新附件，已知共享持有出现后立即接管且保留基线原件", async () => {
-  const { replicaResourceFactSql } = await import("@tau/db-schema/replication");
+  const { replicaResourceFactSql } = await import("@tau/database-replication/resource-facts");
   const left = new ReplicaDriver(),
     right = new ReplicaDriver();
   const initial = `CREATE TABLE resource_blobs(id TEXT PRIMARY KEY NOT NULL,manifest TEXT);
@@ -822,7 +840,7 @@ INSERT INTO resource_blobs VALUES('${"a".repeat(64)}','baseline');INSERT INTO en
   const newTable =
     "CREATE TABLE details(id INTEGER PRIMARY KEY AUTOINCREMENT,attachment TEXT NOT NULL REFERENCES resource_blobs(id))";
   const eligible = (id: string) =>
-    Boolean(right.db.prepare(`SELECT 1 WHERE ${replicaResourceFactSql("?")}`).get(id));
+    Boolean(right.db.prepare(`SELECT 1 WHERE ${replicaResourceFactSql(right.db, "?")}`).get(id));
   const deliver = async () => {
     for (const frame of a.frames()) expect(await b.receive(frame)).toBe("known");
     b.reconcile();

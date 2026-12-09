@@ -750,13 +750,19 @@ export async function installMobileReplicaLibrary(
         target = "replica_library_bootstrap_observe";
         payload = { lease };
       } else if (command === "replica_bootstrap_commit") {
-        const proposal = args.payload as { expected: unknown; bytes: unknown; join: unknown };
+        const proposal = args.payload as {
+          expected: unknown;
+          bytes: unknown;
+          join: unknown;
+          metadataStorage?: 2;
+        };
         target = "replica_library_bootstrap_commit";
         payload = {
           lease,
           expected: proposal.expected,
           bytes: proposal.bytes,
           join: proposal.join,
+          metadataStorage: proposal.metadataStorage,
         };
       } else if (
         [

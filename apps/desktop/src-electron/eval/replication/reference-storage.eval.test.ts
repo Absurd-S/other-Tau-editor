@@ -9,7 +9,12 @@ import { ReplicaStore } from "@tau/database-replication/store";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaRows } from "@tau/database-replication/rows";
 import { readBindings } from "@tau/database-replication/physical";
-import { upgradeReplicaReferenceStorage } from "@tau/database-replication/metadata-maintenance";
+import {
+  upgradeReplicaReferenceStorage,
+  completeReplicaMetadataStorage,
+  replicaMetadataStorageReady,
+} from "@tau/database-replication/metadata-maintenance";
+import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
 import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 import {
   decodeStoredKey,
@@ -499,6 +504,84 @@ it.each(["Node", "WASM"] as const)(
       }
     } finally {
       driver.close();
+    }
+  }
+);
+
+it.each(["Node", "WASM"] as const)(
+  "%s整批存储升级仅在见证与身份共同提交后完成，COMMIT失败可保全原包重试",
+  async engine => {
+    const driver =
+      engine === "Node"
+        ? new ReplicaDriver({}, new Database(":memory:"))
+        : (await WasmReplicaRuntime.create()).open();
+    const oldRules = {
+      ...policies,
+      notes: { ...policies.notes, appendOnly: true },
+      migration_parent: { scope: "local" as const },
+      migration_gate: { scope: "local" as const },
+    };
+    let store = await peer(undefined, ":memory:", "completion", {
+      driver,
+      policies: oldRules,
+      initialize(db) {
+        db.exec(
+          "CREATE TABLE migration_parent(id INTEGER PRIMARY KEY);CREATE TABLE migration_gate(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES migration_parent(id)DEFERRABLE INITIALLY DEFERRED);INSERT INTO notes(id,title,body)VALUES(41,'original','persistent')"
+        );
+      },
+    });
+    const db = driver.db,
+      configuration = store.configuration;
+    try {
+      store.write(db => db.exec("INSERT INTO folders(title)VALUES('unconfirmed')"));
+      const original = store.checkpoint(),
+        frames = store.frames(),
+        current = store.logicalRows();
+      store.close({ keepDatabase: true });
+      const rules = {
+        ...oldRules,
+        notes: { ...oldRules.notes, rowSnapshot: "immutable-physical@1" as const },
+      };
+      store = await ReplicaStore.open(driver, configuration, rules);
+      expect(replicaMetadataStorageReady(db)).toBe(false);
+      const baseline = db.prepare("SELECT * FROM replica_rows ORDER BY row_key").all();
+      expect(() =>
+        db
+          .transaction(() => {
+            completeReplicaMetadataStorage(db);
+            db.exec("INSERT INTO migration_gate VALUES(1,99)");
+          })
+          .immediate()
+      ).toThrow(/FOREIGN|constraint/i);
+      expect(replicaMetadataStorageReady(db)).toBe(false);
+      expect(db.prepare("SELECT * FROM replica_rows ORDER BY row_key").all()).toEqual(baseline);
+      expect(db.prepare("SELECT * FROM replica_reference_basis").all()).toEqual([]);
+      expect(store.frames()).toEqual(frames);
+      db.transaction(() => completeReplicaMetadataStorage(db)).immediate();
+      store.close({ keepDatabase: true });
+      store = await ReplicaStore.open(driver, configuration, rules);
+      expect(replicaMetadataStorageReady(db)).toBe(true);
+      expect(store.checkpoint()).toEqual(original);
+      expect(store.logicalRows()).toEqual(current);
+      expect(store.frames()).toEqual(frames);
+      const row = original.rows.find(row => row.ref.table === "notes");
+      if (!row) throw new Error("original immutable baseline absent");
+      const payload = db
+        .prepare(
+          "SELECT r.baseline FROM replica_rows r JOIN replica_identity i ON i.id=r.id WHERE i.table_name='notes'"
+        )
+        .pluck()
+        .get() as Uint8Array;
+      const bytes = Buffer.from(canonicalJson(row));
+      expect(readReplicaRowWitness(payload)).toMatchObject({
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        bytes: bytes.length,
+      });
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+      expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+    } finally {
+      store.close();
+      if (db.open) driver.close();
     }
   }
 );

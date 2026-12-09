@@ -202,6 +202,7 @@ export interface PreparedReplicaPlan {
   readonly prepared: true;
 }
 export interface ReplicaStoreOptions {
+  readonly metadataStorage?: 2;
   readonly readAdmission?: (
     store: ReplicaStore,
     input: Parameters<import("./codec-admissions").ReplicaAdmissionRead>[0]
