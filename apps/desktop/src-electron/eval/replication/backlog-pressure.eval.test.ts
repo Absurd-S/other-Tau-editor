@@ -1,4 +1,5 @@
-import { expect, it } from "vitest";
+// @vitest-environment node
+import { expect, it, vi } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -13,6 +14,55 @@ import {
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
 import { peer } from "./fixture";
+
+// 真机每页资源已有进展，仍等待下一秒轮询，数千资源仅空等就超过十分钟。
+it("资源页持续推进时同一唤醒继续排空，缺片停止续跑并可显式重试", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const store = await peer(undefined, ":memory:", "resource-pages");
+  const relay = await startLocalReplicaRelay({ database: ":memory:" });
+  const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+  const originals = [Buffer.from("first\0原件"), Buffer.from([0, 255, 128]), Buffer.from("last")];
+  const pending = new Map(originals.map(bytes => [bytesHash(bytes), bytes]));
+  let blocked = false;
+  const sync = new AutomaticReplicaSync(store, provider, 1, 60000, async check => {
+    check();
+    const item = pending.entries().next().value;
+    if (item && !blocked) {
+      const [hash, bytes] = item;
+      await provider.putImmutable(`resource-pages/${hash}`, bytes);
+      check();
+      const saved = await provider.get(`resource-pages/${hash}`);
+      expect(saved && Buffer.from(saved)).toEqual(bytes);
+      pending.delete(hash);
+    }
+    return { examined: item ? 1 : 0, pending: pending.size, failed: [] };
+  });
+  try {
+    await sync.start();
+    expect(sync.status).toMatchObject({ phase: "idle", resources: { pending: 0 } });
+    for (const bytes of originals)
+      expect(Buffer.from((await provider.get(`resource-pages/${bytesHash(bytes)}`))!)).toEqual(
+        bytes
+      );
+    const delayed = Buffer.from("later available");
+    pending.set(bytesHash(delayed), delayed);
+    blocked = true;
+    await sync.flush();
+    expect(sync.status).toMatchObject({ phase: "waiting", resources: { pending: 1 } });
+    expect(await provider.get(`resource-pages/${bytesHash(delayed)}`)).toBeUndefined();
+    blocked = false;
+    await sync.flush();
+    expect(sync.status).toMatchObject({ phase: "idle", resources: { pending: 0 } });
+    expect(Buffer.from((await provider.get(`resource-pages/${bytesHash(delayed)}`))!)).toEqual(
+      delayed
+    );
+  } finally {
+    await sync.stop();
+    await relay.close();
+    store.close();
+    vi.useRealTimers();
+  }
+});
 
 it.runIf(process.env.TAU_REPLICA_BACKLOG_STRESS === "1")(
   "坏包、约束冲突、缺片和接收后故障并存时，持续增量与重开不丢独立修改或误报成功",

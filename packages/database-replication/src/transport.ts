@@ -680,9 +680,17 @@ export class AutomaticReplicaSync {
     await this.endpoint.reconcile();
     if (this.#running && this.syncResources) {
       this.#activePhase = "resource";
+      const previousPending = this.#resources?.pending ?? Number.POSITIVE_INFINITY;
       this.#resources = await this.syncResources(() => {
         if (!this.#running) throw new DOMException("资料库资源同步已停止", "AbortError");
       });
+      if (
+        this.#resources.examined > 0 &&
+        this.#resources.pending > 0 &&
+        this.#resources.pending < previousPending &&
+        !this.#resources.failed.length
+      )
+        this.#dirty = true;
     }
     if (this.#resources)
       this.diagnostics.changed("resource", "apply", {

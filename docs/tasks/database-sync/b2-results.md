@@ -4964,3 +4964,17 @@ abe637c2d专用arm64 debug包原位更新，复用已核验摘要完全相同的
 失败后停止真机复跑，改用冻结库与提供方只读定位：原检查点头／632372行总数及首个500行分片逐字节一致。真正回归在整数布局首屏SQL漏掉baseline_order IS NOT NULL，SQLite无法使用既有部分索引，扫描全表后触发原生查询的10000次进度回调预算。真实Rust端口在同一库／同一作用域复现原SQL interrupted，补条件后500行通过；两次查询合计0.637秒，预算未变。独立SQLite指令计数由触及10000次降为56次；没有按业务表名特判。原失败和修正对照保留query-regression/summary.json及stage6-native-checkpoint-query-regression-wal.log。
 
 共同原生分页SQL及直接行存储分页补齐该索引范围条件，不改变500行分组、原次序、字节预算或不可变发布校验。原生只读预算中断增加稳定REPLICA_QUERY_CAPACITY错误码，便于既有零隐私诊断定位；预算及写入限制保持。定向行为30项通过（Node／WASM迁移、COMMIT回滚及原基线字节）；新增真实规模首屏／续页先暴露测试副本backup结构计数被防御模式忽略的夹具错误，按既有隔离副本惯例仅恢复同份快照计数后通过，原捕获登记未改。真实Rust首屏500行49.827毫秒、下一页500行34.329毫秒，在原指令预算内逐项核对原序及每列原字节，不以wall-clock门槛充当单测。证据native-baseline-query/de481224-e3de-4045-afe5-b651d46dd16a/summary.json及stage6-baseline-query-{behavior,real-final}.log，原失败日志保留。5项原生查询契约、两端类型、两端Vite生产构建、数据库边界与文档检查通过；SQL结构未变。master再次获取仍为fdbef8425，无待合入提交。后续用修复包确认普通自动同步／HTTP冷重开，未将后者提前销项，总门禁仍false。
+
+## 阶段6修复首屏后的真机终态与资源进展续跑
+
+ba3fb4cda专用包50.075秒构建完成，内嵌前端已确认包含新首屏条件并原位安装。原生首屏查询错误未再观察到，632372条原基线完整核对完成、0 PUT，检查点段195153毫秒；此前首次共同规划95103毫秒。后续接收既有事件编码，整轮480.453秒仍未达到ready，专用进程按原上限停止，不延长时限，也不记作冷启动通过。919次同根PID／OS进程组采样观测峰值555982928字节（约530.23MiB），wholeRunPeakVerified=false。现场physical-ios/stage6-current-ba3fb4cda/{upgrade-result,stage6-current-build}.json与stage6-pagination-ba3fb4cda-{summary,result}.json。
+
+停止后主文件377704448字节、WAL346112字节，完整性通过；29份原事件、10条发件、0未知状态仍保持。原19份已知编码增为29份，没有事件等价冲突，仍全部applied；另有1批未确认捕获及其原分片，属于本机资源定位回执，保持队列原件。正式legacy-metadata封装93.051秒失败于resource_local_files，不弱化该断言：普通运行改变了1条本机路径。其内部完整逻辑审计仍通过632392行、632411非空逻辑载荷及633304身份，绑定原pre-upgrade输入和当前实际库／WAL，SHA前后不变。
+
+对路径差异另做独立原字节证明：只是iOS数据容器前缀变化，库内相对路径完全相同。冻结原文件和停止后设备实际取回文件均218字节，原字节SHA完全一致，清单rootHash及每个分片摘要独立通过，见local-resource-proof/summary.json。以已通过完整升级核验的351435750实际手机库为前一端，再对167张原物理表及153张隐藏rowid做独立只读逐类型／字节核对：只精确替换上述已证明的本机定位前缀，其他原行全部保持；新增仅10份收件、1份捕获及分片、1份本机缓存记录。4.926秒通过，输入SHA不变，见after-bound/audits/live-originals.json。此补充证明不改写或宣称前述legacy升级专用封装通过，也不代替尚未结束的手机全库入口验收。
+
+有界电脑诊断只运行共同Node Store：同一冻结库首次规划50927.342毫秒、接回29份已知编码9.254毫秒、再次规划944.031毫秒；含CPU采样开销，进程峰值1513392KiB。其作用是排查耗时层，不能当作手机数据或整轮通过。CPU样本显示首次原事实核验为主；手机资源阶段尚需继续定位捕获观察的首次准备成本，不能凭电脑结果断言已解决。见idle-reconcile-probe/4dfae82d-1e62-4d46-9fe6-bc45c4e63560/summary.json及stage6/idle-reconcile-cpu-top.json。
+
+正式资源候选为3510份，排除黑名单1份后3509份。原每轮4份且轮询间隔1秒，持续有进展仍按空闲轮询等待；按该节拍推算约878轮、14.6分钟，属于调度推算而非本轮实测。共同AutomaticReplicaSync现仅在本轮有检查、待办严格下降且无失败时立即续跑；每轮仍走既有控制／传输／合并／资源及暂停检查。停滞、缺片或错误保持原等待／重试，不提高资源页容量、不跳过原字节或远端校验，不新增表或缓存证明引擎。
+
+回归用真实SQLite端点与实际HTTP字节提供方，隔离轮询计时器：修复前在应排空处仍waiting并有待办，修复后不推进时钟即可取回全部原字节；缺片停止续跑，材料补齐后显式重试到idle。最初夹具把Uint8Array与Buffer类型直接比较的失败保留，修正为相同字节表示后独立复现真实调度失败。新契约及4项既有资源中断／坏片／普通HTTP宿主／移动排除与缓存回收契约通过，两端类型检查通过，见stage6-resource-progress-{before-contract,contract,existing,desktop-types,mobile-types}.log。两端Vite生产构建、数据库边界及文档检查通过，见stage6-resource-progress-{desktop-build,mobile-build,boundaries,docs}.log。提交后再用含此修正的包确认普通接续；不在同一旧包上盲等或重跑阶段3。总门禁仍false，体积目标及完整HTTP冷重开仍未销项。
