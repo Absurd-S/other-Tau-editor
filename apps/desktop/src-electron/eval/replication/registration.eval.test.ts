@@ -3777,11 +3777,16 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
     const originalFile = join(sample, "source.db"),
       file = join(root, "full-source.db");
     const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-    const originalHash = digest(readFileSync(originalFile));
+    const fileDigest = async (file: string) => {
+      const hash = createHash("sha256");
+      for await (const chunk of createReadStream(file)) hash.update(chunk);
+      return hash.digest("hex");
+    };
+    const originalHash = await fileDigest(originalFile);
     if (
       prepared &&
       (prepared.frozenSourceSha256 !== originalHash ||
-        prepared.preparedDatabaseSha256 !== digest(readFileSync(file)))
+        prepared.preparedDatabaseSha256 !== (await fileDigest(file)))
     )
       throw new Error("准备材料或授权源已变化，拒绝续接旧验收");
     const original = new Database(originalFile, { readonly: true, fileMustExist: true });
@@ -4394,8 +4399,8 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       if (store) store.close();
       else if (db.open) db.close();
       report.targetDatabaseBytes = statSync(join(root, "full-target.db")).size;
-      report.sourceUnchanged = digest(readFileSync(originalFile)) === originalHash;
-      report.preparedDatabaseSha256 = digest(readFileSync(file));
+      report.sourceUnchanged = (await fileDigest(originalFile)) === originalHash;
+      report.preparedDatabaseSha256 = await fileDigest(file);
       save();
       expect(report.sourceUnchanged).toBe(true);
     }

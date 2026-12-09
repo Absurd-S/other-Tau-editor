@@ -30,6 +30,10 @@ import { decodeStoredRow, encodeStoredRow } from "@tau/database-replication/row-
 import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
 import { decodeStoredKey } from "@tau/database-replication/stored-values";
 import { ReplicaPhysicalRows } from "@tau/database-replication/physical-rows";
+import {
+  ReplicaProjections,
+  type ReplicaProjectionScope,
+} from "@tau/database-replication/projections";
 import { REPLICA_METADATA } from "@tau/db-schema/replication";
 import {
   immutableJsonValueReplicaCodec,
@@ -38,6 +42,126 @@ import {
 
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
+
+it.each(["Node", "WASM"] as const)(
+  "%s不可变JSON事实通过别名持有共享正文，空引用与完整墓碑不制造持有",
+  async engine => {
+    // 大库曾为检查可选别名展开全部不可变流水；优化仍须保留真正的共享持有。
+    const runtime = engine === "WASM" ? await WasmReplicaRuntime.create() : undefined;
+    const codecs = {
+      "private@1": {
+        ...standardReplicaCodecs["max-integer@1"]!,
+        localSql: (values: readonly import("@tau/db-schema/replication").SqlValue[]) =>
+          values[0]?.kind === "integer" && values[0].value === "1",
+      },
+      "immutable-json@1": immutableJsonValueReplicaCodec(),
+    };
+    const rules: Record<string, import("@tau/db-schema/replication").TablePolicy> = {
+      ...policies,
+      roots: {
+        references: [
+          {
+            columns: ["document_id"],
+            targetTable: "documents",
+            targetColumns: ["id"],
+            retains: true,
+          },
+        ],
+        codecs: { private_flag: "private@1" },
+      },
+      ledger: {
+        appendOnly: true,
+        rowSnapshot: "immutable-physical@1" as const,
+        codecs: { payload: "immutable-json@1" },
+        jsonReferences: {
+          payload: [{ path: ["target"], targetTable: "aliases", required: false }],
+        },
+      },
+      readout: { scope: "projection" as const },
+    };
+    const localScope = {
+      ownedTables: ["documents"],
+      aliases: { aliases: [{ column: "document_id" }] },
+    };
+    const store = await peer(undefined, ":memory:", "json-owners", {
+      driver: runtime?.open(),
+      policies: rules,
+      codecs,
+      storeOptions: { localScope },
+      initialize(db) {
+        db.exec(`CREATE TABLE documents(id INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT NOT NULL);
+          CREATE TABLE roots(id INTEGER PRIMARY KEY AUTOINCREMENT,document_id INTEGER REFERENCES documents(id),private_flag INTEGER NOT NULL);
+          CREATE TABLE aliases(id INTEGER PRIMARY KEY AUTOINCREMENT,document_id INTEGER REFERENCES documents(id));
+          CREATE TABLE ledger(id INTEGER PRIMARY KEY AUTOINCREMENT,payload TEXT);
+          CREATE TABLE readout(id INTEGER PRIMARY KEY);
+          INSERT INTO documents VALUES(1,'private original'),(2,'shared original');
+          INSERT INTO roots VALUES(1,1,1),(2,2,1);
+          INSERT INTO aliases VALUES(1,1),(2,2);
+          INSERT INTO ledger VALUES(1,NULL),(2,'{"target":2}');`);
+      },
+    });
+    owned.push(store);
+    const classify = () => {
+      let scope: ReplicaProjectionScope | undefined;
+      new ReplicaProjections(
+        store.driver,
+        store.profile,
+        rules,
+        (_db, _profile, value) => {
+          scope = value;
+          return { tables: ["readout"], apply: () => [] };
+        },
+        store.codecs,
+        localScope
+      );
+      return [scope!.isLocal("documents", [1n]), scope!.isLocal("documents", [2n])];
+    };
+    expect(classify()).toEqual([true, false]);
+    const ledger = store
+      .logicalRows()
+      .find(
+        row =>
+          row.ref.table === "ledger" &&
+          Object.values(row.fields).some(
+            field => field.value.kind === "values" && field.value.references?.length
+          )
+      )!;
+    expect(ledger).toBeDefined();
+    const alias = { table: "aliases", key: "retained-alias", birth: ledger.ref.birth };
+    const field = ledger.fields.payload!;
+    if (field.value.kind !== "values" || field.value.values[0]?.kind !== "text")
+      throw new Error("缺少带引用的完整JSON原件");
+    const value = JSON.parse(field.value.values[0].value);
+    value.target.$tauRef = alias;
+    const retained = {
+      ...ledger,
+      fields: {
+        ...ledger.fields,
+        payload: {
+          ...field,
+          value: {
+            kind: "values" as const,
+            values: [sqlValue(JSON.stringify(value))],
+            references: [{ target: alias, required: false }],
+          },
+        },
+      },
+    };
+    store.driver.db.transaction(() => {
+      persistBindings(store.driver.db, [{ ref: alias, local: [sqlValue(1n)] }], store.profile);
+      new ReplicaRows(store.driver.db, store.profile).save([retained]);
+    })();
+    expect(classify()).toEqual([false, false]);
+    store.driver.db.transaction(() => {
+      new ReplicaRows(store.driver.db, store.profile).save([{ ...retained, deleted: true }]);
+    })();
+    // 已发布资料保持原范围，删除的旧持有者不把另一份私有正文提升为全局。
+    expect(classify()).toEqual([true, false]);
+    expect(store.driver.db.prepare("SELECT body FROM documents ORDER BY id").pluck().all()).toEqual(
+      ["private original", "shared original"]
+    );
+  }
+);
 
 it.each(["Node", "WASM"] as const)(
   "%s不可变物理行按声明重建完整类型及引用，未知状态和不能证明的版本保留完整载荷",

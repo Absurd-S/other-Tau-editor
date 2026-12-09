@@ -4876,3 +4876,21 @@ physical.json绑定当前源／目标文件SHA且前后不变；history-scoped�
 证据为stage6/source-scope-prepared/physical.json、stage6/source-scope-history/independent-full-history-audit.json及stage6-source-scope-{prepared-final,history}.log。7项负控均按具体契约拒绝：错误准备SHA、同步后库冒充准备见证、既有行缺原包、私有原字节变更、过期物理证明、未分类范围、把全局正文冒充本机正文。原源／目标SHA不变，负控变造克隆已清理，见stage6/source-scope-negative-latest.json。前述默认入口与缺解码器拒绝日志保留，不追改为成功。
 
 入口为full-receiver-audit/run.mjs --physical-prepared SOURCE TARGET OUTPUT.json PREPARATION.json，后续--history-scoped SOURCE TARGET OUTPUT_DIR PHYSICAL.json。准备清单格式为version=1、original／prepared各含database绝对路径与sha256，材料仅留output，不提交用户资料。Python／JavaScript语法、格式、桌面类型、数据库边界和文档检查通过；文档既有生命周期警告保留，见stage6-source-scope-{types,boundaries,docs}.log。普通物理／历史与本机只读范围已关闭；继续原件、来源空闲页回收与剩余体积／内存、热回执及iPhone终验。mainReplicationReleaseReady仍为false，目标349.6MiB及整项5.52GiB峰值尚不满足本阶段全部退出条件。
+
+## 阶段6已转换全库的原队列回收与拥有者扫描成本
+
+共同packReplicaMetadata在含原三份未确认事件的独立克隆通过：783032320→376762368字节，WAL为0、空闲71页，物理回收1752.611毫秒；随后同一原连接Host.open通过，原检查点／actor／epoch、3份事件原字节和3条outbox均保持。证据为current-metadata-pack/fb95f2ab-e09f-4c54-84d9-4ad8faa96f7b/summary.json与stage6-current-metadata-pack.log。不以无事件克隆替换旧现场，也没有为已完成格式转换的普通库新增周期性VACUUM策略。
+
+独立逻辑对账631339行／632251身份／1262678载荷位置通过并保存audits/originals/report-logical.json。含该证明的legacy-metadata整条封装在120秒预算未收尾，失败原样保留；未提高预算重跑。另用独立只读SQL逐格核对全部170张原表、1919572行和155张表的隐藏rowid，包括原元数据BLOB、未知状态／GC根和发件／捕获队列，除VACUUM使capture schema_cookie准确加1外全部类型／原字节、结构与输入SHA一致；REAL按IEEE位比较，结果见audits/original-bytes.json，9.121秒。两份证明绑定同一源b02ea47f…与目标c96a0e6b…，不把中断封装称为整轮成功。
+
+对同一接收库做有界物理布局样机，行号身份表能从114688000降至92200960字节，但同为只读immutable连接、16MiB缓存、4978样本／7轮时，byReference热查询中位数从12.590增至18.012毫秒，违背点查约束，因此未改正式布局。byEntity改善不能掩盖此回退；早期连接口径不同、dbstat附库口径有误的原报告保留，不采用其数值。公平报告见stage6/identity-rowid-ff5b51e8-386d-45b5-ae83-e3a89f38d8c8/fair-report.json；淘汰样机库已清理，只留报告。该试算不是完整库的新体积结果。
+
+实际桌面Store首次reconcile的CPU采样定位到LocalRows为判断宽泛JSON别名而两次展开580993条不可变流水。共用处理现仅在显式物理重建codec、只追加表、全部当前行均为物理见证且无未知状态时，从SQL读取纯jsonReferences；SQL NULL不产生JSON引用，因此在SQL层排除空列，不缓存全表地址。其他完整载荷／未知状态／协同正文仍从完整逻辑引用读取，墓碑不制造持有；原全库事实SHA核验继续执行。未按业务表名或插件ID分支，未修改协议／主库结构或增加归档表。
+
+同一b02ea47f…源的定向拥有者判断从约40秒降至1168.819毫秒，采样进程峰值758224KiB；独立首次规划从134929.794降至57709.012毫秒，进程峰值从2498832降至1728608KiB。均包含相同CPU／堆采样开销，只是定位分段，不能替代正式收发整项或手机成本。证据为stage6-{local-owner-memory-null-filter,reconcile-memory-physical}.log与各自latest指针；原对照／中间4.289秒试算和失败导入日志均保留。
+
+普通正式宿主沿已有基线在新的隔离现场47de27f0-359e-4a4b-a7c2-75f22ae7fca5通过：prepareDriverReplicaJoin复用原接收库59.465毫秒、规划文件0；保持同一连接和原身份，新建／修改／删除3份事件共2336字节被对端接收，原事实0重发；旧3条及新3条发件保全，冷重开新增事件0。整项118694.433毫秒，attach418.355／首次新增57276.850／首次接收53047.913／冷重开468.783毫秒；后继修改／删除41.216／38.360毫秒。该整项峰值3762272KiB（约3.588GiB），不能用1.65GiB分段值替代，也不是HTTP 0 PUT证明。该跑次仍用原readFileSync进行大库文件SHA；后继验收夹具已改为有界流式SHA，原摘要断言保留，不追改本次峰值。
+
+同一新现场的独立物理核验42910项引用／3151296字段无差异，8324次正文与428次历史全量回放通过，仍包括260份本机正文／12份本机历史；输入SHA保持，见该目录audits/{physical/physical,history/independent-full-history-audit}.json。Node／WASM新增引用别名、完整载荷与墓碑契约，加既有见证／未知拒绝／原生前值保全共8项通过，37项未在过滤命令运行；旧只读拥有者原件／共享资源专项1项通过，见stage6-physical-owner-{contracts-final,private-contracts}.log。早期夹具缺AUTOINCREMENT及误以为已发布资料会退回本机的失败保留，修正为原已确认范围语义，没有删减原件或弱化已有断言。
+
+两端类型、两端Vite生产构建和数据库边界通过，见stage6-physical-owner-{desktop-types-final,mobile-types-final,desktop-build,mobile-build,boundaries}.log。本批仍未满足220—320MiB目标和手机成本：目标366567424字节、旧同步库380289024字节；正式HTTP冷重开、热回执／投影成本、移动聊天180秒失败与iPhone当前包终验仍待关闭。mainReplicationReleaseReady保持false；不重跑阶段3长测或提升未完成验证的预算。

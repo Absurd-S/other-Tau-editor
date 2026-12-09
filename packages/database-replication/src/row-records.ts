@@ -5,6 +5,7 @@ import { ReplicaIdentities } from "./reference-storage";
 import type { StoredReplicaRow } from "./row-encoding";
 import { storedPayloadSizeSql } from "./stored-payload";
 import { decodeStoredKey } from "./stored-values";
+import { REPLICA_ROW_WITNESS_PREFIX } from "./row-witness";
 
 export type ReplicaRowProjection = "baseline" | "COALESCE(materialized,baseline)" | "materialized";
 type Pair = StoredReplicaRow & { baseline: Buffer | null; materialized: Buffer | null };
@@ -86,6 +87,18 @@ export class ReplicaRowRecords {
       ? `SELECT i.local_key FROM ${fromInteger} WHERE i.table_name=? AND i.local_key IS NOT NULL AND COALESCE(r.materialized,r.baseline)IS NOT NULL`
       : "SELECT i.local_key FROM replica_identity i JOIN replica_rows r ON r.row_key=json_array(i.table_name,i.global_key,i.birth)WHERE i.table_name=?";
     return this.statement(sql).pluck().all(table).map(decodeStoredKey);
+  }
+  hasOnlyPhysicalWitnesses(table: string): boolean {
+    if (
+      this.statement("SELECT 1 FROM sqlite_schema WHERE name='replica_unknown_state'").get() &&
+      this.statement("SELECT 1 FROM replica_unknown_state WHERE table_name=? LIMIT 1").get(table)
+    )
+      return false;
+    const p = this.projection("COALESCE(materialized,baseline)"),
+      scope = this.scope(table);
+    return !this.statement(
+      `SELECT 1 FROM ${this.integer ? fromInteger : "replica_rows"} WHERE ${p} IS NOT NULL${scope.sql} AND (typeof(${p})<>'blob' OR substr(${p},1,?)<>?) LIMIT 1`
+    ).get(...scope.values, REPLICA_ROW_WITNESS_PREFIX.length, REPLICA_ROW_WITNESS_PREFIX);
   }
   pair(ref: RowReference): Pair | undefined {
     const value = this.integer

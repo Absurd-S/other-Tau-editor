@@ -428,13 +428,27 @@ export class LocalRows {
     for (const table of this.profile.tables) {
       const fields = table.fields.filter(field => this.hasHoldingField(field, target));
       if (!fields.length) continue;
-      const adopted = new Set(
-        (this.#adopted?.localKeys(table.name) ?? []).map(key => localKey(table.name, key))
+      // 物理见证中的纯JSON引用没有协同删除节点，直接读取SQL避免展开整行逻辑历史。
+      const physical = Boolean(
+        table.appendOnly &&
+        fields.every(
+          field =>
+            field.jsonReferences &&
+            field.columns.length === 1 &&
+            !field.codecReferences &&
+            (!field.codec || this.codecs[field.codec]?.physicalReconstruction === true)
+        ) &&
+        this.#adopted?.hasOnlyPhysicalWitnesses(table.name)
       );
+      const adopted = physical
+        ? undefined
+        : new Set(
+            (this.#adopted?.localKeys(table.name) ?? []).map(key => localKey(table.name, key))
+          );
       const seen = new Set<string>();
       const retain = (key: readonly NativeScalar[], references: readonly ScopeReference[]) => {
         const id = localKey(table.name, key.map(sqlValue));
-        seen.add(id);
+        if (!physical || this.before?.has(id)) seen.add(id);
         for (const ref of references) {
           if (!ref.required || ref.table.name !== target) continue;
           const address = localKey(ref.table.name, ref.key.map(sqlValue));
@@ -444,7 +458,7 @@ export class LocalRows {
         }
       };
       // 既有事实已有完整引用清单；读取它而非再次解码原Yjs正文，仍保留删除节点的引用。
-      if (fields.some(field => this.hasAlias(field, target)))
+      if (!physical && fields.some(field => this.hasAlias(field, target)))
         for (const row of this.#rows?.inTable(table.name) ?? []) {
           if (row.deleted) continue;
           const key = this.#rows?.byReference(row.ref)?.local.map(bindValue);
@@ -468,14 +482,14 @@ export class LocalRows {
       };
       for (const raw of this.db
         .prepare(
-          `SELECT ${table.primaryKey.map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(table.name)}`
+          `SELECT ${physical ? "*" : table.primaryKey.map(quoteIdentifier).join(",")} FROM ${quoteIdentifier(table.name)}${physical ? ` WHERE ${fields.map(field => `${quoteIdentifier(field.columns[0]!)} IS NOT NULL`).join(" OR ")}` : ""}`
         )
         .safeIntegers(true)
         .iterate() as Iterable<SqlRow>) {
         const key = table.primaryKey.map(column => raw[column]!),
           id = localKey(table.name, key.map(sqlValue));
-        if (adopted.has(id) && !this.options.observed?.has(id)) continue;
-        add(this.read(table, key));
+        if (adopted?.has(id) && !this.options.observed?.has(id)) continue;
+        add(physical && !this.before?.has(id) ? raw : this.read(table, key));
       }
       for (const [key, row] of this.before ?? [])
         if (key.startsWith(`[${JSON.stringify(table.name)},`)) add(row);
