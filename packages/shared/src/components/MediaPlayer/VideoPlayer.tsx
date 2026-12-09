@@ -1,4 +1,5 @@
 import { useMediaPlayerI18n } from "./i18n";
+import { observeVideoPlayback } from "../../../media-diagnostics";
 import React, { forwardRef, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@tau/ui";
 import { AnimatePresence, motion } from "motion/react";
@@ -9,7 +10,12 @@ import { useMediaController } from "./useMediaController";
 import { useFramePreview } from "./useFramePreview";
 import { isHlsSource, isStreamingMediaUrl, useHlsSource } from "./useHlsSource";
 import { usePlaybackResume } from "./usePlaybackResume";
-import { useMediaKeyDown, useOsd, useToggleMute } from "./useMediaKeyboard";
+import {
+  shouldFocusMediaContainer,
+  useMediaKeyDown,
+  useOsd,
+  useToggleMute,
+} from "./useMediaKeyboard";
 import { useCoarsePointer } from "./useCoarsePointer";
 import {
   FullscreenToggle,
@@ -37,6 +43,8 @@ export interface VideoMarker {
 }
 
 export interface VideoPlayerProps extends React.VideoHTMLAttributes<HTMLVideoElement> {
+  /** 宿主已解析的本地源路径，仅供本机诊断探测。 */
+  diagnosticSource?: string;
   /** 长按加速倍率，默认 2；设为 0 关闭长按加速 */
   longPressRate?: number;
   /** 基础播放速率。React 原生类型未收录该属性，这里显式支持并真正写入媒体元素 */
@@ -79,6 +87,7 @@ const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
   (
     {
       src,
+      diagnosticSource,
       className,
       style,
       // 自定义控件始终接管，忽略原生 controls；尺寸由容器布局决定
@@ -124,6 +133,10 @@ const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
       },
       [ref]
     );
+
+    useEffect(() => {
+      if (videoElement) return observeVideoPlayback(videoElement, src, diagnosticSource);
+    }, [videoElement, src, diagnosticSource]);
 
     const isHls = isHlsSource(src);
     useHlsSource(videoElement, src, isHls);
@@ -201,6 +214,19 @@ const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
       return () => document.removeEventListener("fullscreenchange", onChange);
     }, []);
 
+    const focusContainer = useCallback(() => {
+      containerRef.current?.focus({ preventScroll: true });
+    }, []);
+
+    const handleContainerClick = useCallback(
+      (event: React.MouseEvent<HTMLDivElement>) => {
+        if (event.detail > 0 && shouldFocusMediaContainer(event.target)) {
+          focusContainer();
+        }
+      },
+      [focusContainer]
+    );
+
     const toggleFullscreen = useCallback(() => {
       const container = containerRef.current;
       if (!container) {
@@ -209,9 +235,10 @@ const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
       if (document.fullscreenElement) {
         void document.exitFullscreen().catch(noop);
       } else {
+        focusContainer();
         void container.requestFullscreen?.().catch(noop);
       }
-    }, []);
+    }, [focusContainer]);
 
     const pipSupported = useMemo(
       () => typeof document !== "undefined" && !!document.pictureInPictureEnabled,
@@ -558,6 +585,7 @@ const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
           fullscreen && playing && !floatVisible && "cursor-none"
         )}
         style={style}
+        onClick={handleContainerClick}
         onKeyDown={handleKeyDown}
         onPointerMove={poke}
         onPointerDown={coarse ? poke : undefined}
@@ -606,7 +634,11 @@ const VideoPlayer = forwardRef<HTMLVideoElement, VideoPlayerProps>(
                 title={t("play.shortcut")}
                 aria-label={t("play")}
                 className="absolute inset-0 grid place-items-center outline-none"
-                onClick={togglePlay}
+                onClick={() => {
+                  // 播放后覆盖按钮会卸载，先归位焦点避免落回 body 导致空格 / K 失效
+                  focusContainer();
+                  togglePlay();
+                }}
               >
                 {waiting ? (
                   <LoaderCircle size={32} className="animate-spin text-white/90" />

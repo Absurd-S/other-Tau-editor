@@ -4706,3 +4706,7 @@ Node／WASM的既有v2完整载荷显式转换、转换中失败、真实延迟�
 正式ReplicaIdentities在同端口、同只读连接、16MiB SQLite缓存、4988样本7轮中测量，包含编解码与返回值核验。早期候选引用点查14.884微秒慢于旧11.380微秒，原报告保留；固定表槽、单次分配及4MiB有界纯编码缓存后，后6轮中位数byReference10.835微秒／旧10.954，byEntity15.356／旧25.377。首轮缓存未命中byReference仍32.227／旧11.842微秒，未隐藏且不宣称性能口径全部通过；热回执、投影与冷进程成本仍待正式链路核验。证据为reference-storage-point-report.json及原候选报告。
 
 引擎／双端类型检查、双端Vite生产构建、schema build／check／prepare、AI schema4项、原生既有6项升级、Rust格式及数据库边界通过。共用显式迁移已实现；原生受保护升级／分页、滚动恢复剩余消费者及普通宿主自动启用尚未完成，主库业务轻量声明也未开启。下一块只推进这些正式接线，再统一full-receiver-audit、真实93MB／630MB全库与iPhone终验，不重跑阶段3长测。mainReplicationReleaseReady保持false。
+
+## 阶段6批次边界合入master
+
+共用引用布局及显式迁移已保存65a2d80f9。本批获取并合入origin/master fdbef8425的11个提交，保留转录后台生产者、播放器诊断、编辑与导出等主线改动。笔记编辑器两处冲突合并为所属命令作用域／完整出生身份的已加载见证：首次打开读取正文，已取消读响应不能覆盖当前结果，同一身份刷新保留本机正文／标题输入，新草稿立即接收父组件实体时不重读正文。合并前后双方相关行为断言保留，共7项通过，桌面类型检查通过；不做视觉验收。证据为stage6-master-merge-note.log与stage6-master-merge-desktop-types.log。合并未改变阶段顺序，mainReplicationReleaseReady仍false，下一块仍为阶段6原生端口与正式宿主。

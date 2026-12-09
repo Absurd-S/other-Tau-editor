@@ -119,9 +119,7 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
   } = props;
   const { navigator } = usePage();
   const { commands: scoped } = useDatabaseCommands(noteCommands, mainDbName);
-  const noteSourceRef = useRef(note);
-  noteSourceRef.current = note;
-  const createdNoteRef = useRef<{ note: VLNote; commands: typeof scoped } | null>(null);
+  const loadedNoteRef = useRef<{ note: VLNote; commands: typeof scoped } | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -177,21 +175,20 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
   }, []);
 
   useEffect(() => {
-    const note = noteSourceRef.current;
-    const created = createdNoteRef.current;
+    const loaded = loadedNoteRef.current;
     if (
       note &&
-      created?.commands === scoped &&
-      created.note.id === note.id &&
-      created.note.contentId === note.contentId &&
-      created.note.createTime === note.createTime
+      loaded?.commands === scoped &&
+      loaded.note.id === note.id &&
+      loaded.note.contentId === note.contentId &&
+      loaded.note.createTime === note.createTime
     ) {
-      createdNoteRef.current = null;
       setLoading(false);
       return;
     }
     let cancelled = false;
     const loadContent = async () => {
+      loadedNoteRef.current = null;
       setLoading(true);
       try {
         if (note) {
@@ -207,6 +204,7 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
           if (contentData) {
             setContent(contentData.content);
             latestContentRef.current = contentData.content;
+            loadedNoteRef.current = { note, commands: scoped };
           }
         } else {
           setTitle("");
@@ -231,7 +229,7 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
     return () => {
       cancelled = true;
     };
-  }, [mainDbName, note?.id, note?.contentId, note?.createTime, scoped]);
+  }, [mainDbName, note, scoped]);
   useEffect(() => {
     if (note && note.id === currentNote?.id && note.createTime === currentNote.createTime) {
       setCurrentNote(note);
@@ -294,7 +292,7 @@ const NoteEditorView = memo((props: NoteEditorViewProps) => {
           contentId: newContentId,
           title: autoTitle,
         });
-        createdNoteRef.current = { note: newNote, commands: scoped };
+        loadedNoteRef.current = { note: newNote, commands: scoped };
         currentNoteRef.current = newNote;
         setCurrentNote(newNote);
         latestTitleRef.current = newNote.title;

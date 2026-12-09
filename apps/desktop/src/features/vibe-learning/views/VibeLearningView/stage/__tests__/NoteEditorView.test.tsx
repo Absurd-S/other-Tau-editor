@@ -1,7 +1,9 @@
-import { act, useState, type ReactNode } from "react";
+import { act, StrictMode, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { Descendant } from "slate";
+import { Node, type Descendant } from "slate";
+import type { MindMapNodeData } from "@/components/MindMap/types";
+import { importFromMarkdown } from "@/utils/markdown";
 import type { VLNote } from "@/types/vibe-learning";
 
 const state = vi.hoisted(() => ({ read: vi.fn(), create: vi.fn(), save: vi.fn() }));
@@ -25,7 +27,8 @@ vi.mock("@/components/InsertNoteToTreeModal", () => ({ default: () => null }));
 vi.mock("@/components/StageHeader", () => ({
   StageHeader: ({ title }: { title: ReactNode }) => <header>{title}</header>,
 }));
-vi.mock("@tau/ui", () => ({
+vi.mock("@tau/ui", async importOriginal => ({
+  ...(await importOriginal<typeof import("@tau/ui")>()),
   Button: () => null,
   IconButton: () => null,
   ConfirmDialog: () => null,
@@ -34,7 +37,20 @@ vi.mock("@tau/ui", () => ({
   ErrorBoundary: ({ children }: { children: ReactNode }) => children,
   toast: { error: vi.fn(), success: vi.fn() },
 }));
-vi.mock("../outputs/MindMapNoteStage", () => ({ MindMapNoteStage: () => null }));
+vi.mock("@/components/MindMap", () => ({
+  default: function MindMap({ data }: { data: MindMapNodeData }) {
+    return (
+      <ul>
+        <li>
+          {data.text.map(Node.string).join("")}
+          {data.children?.map(child => (
+            <MindMap key={child.id} data={child} />
+          ))}
+        </li>
+      </ul>
+    );
+  },
+}));
 vi.mock("../outputs/PPTNoteStage", () => ({ PPTNoteStage: () => null }));
 vi.mock("../outputs/ReportNoteStage", () => ({ ReportNoteStage: () => null }));
 vi.mock("../outputs/noteExport", () => ({
@@ -167,5 +183,74 @@ it("新草稿首次保存后接收实体身份，保持同一个编辑会话且�
   await render(existing);
   expect(editor()).toBe(session);
   expect(JSON.parse(editor().value)).toEqual(content("new local draft"));
+  expect(state.read).not.toHaveBeenCalled();
+});
+
+const mindmap = { ...existing, type: "mindmap" as const, title: "思维导图" };
+const storedMap = { content: importFromMarkdown("- 机器学习\n  - 监督学习\n  - 无监督学习") };
+
+// 用户反馈导图永久停在等待解析：首次传入的笔记身份被误当成已加载的正文。
+it.each([false, true])("首次打开已有导图会读取正文并解析分支（StrictMode=%s）", async strict => {
+  state.read.mockResolvedValue(storedMap);
+  const view = (
+    <NoteEditorView
+      mainDbName="editor-test"
+      projectId={3}
+      note={mindmap}
+      onBack={() => undefined}
+      onNoteSaved={saved}
+      onResourcesChange={() => undefined}
+      chatOpen={false}
+      onToggleChat={() => undefined}
+    />
+  );
+  await act(async () => root.render(strict ? <StrictMode>{view}</StrictMode> : view));
+  await vi.waitFor(() =>
+    expect([...container.querySelectorAll("li")].map(node => node.firstChild?.textContent)).toEqual(
+      ["机器学习", "监督学习", "无监督学习"]
+    )
+  );
+});
+
+it("正文未读完时刷新同一笔记仍能加载，已取消的旧响应不能覆盖结果", async () => {
+  let complete: ((content: typeof storedMap) => void) | undefined;
+  state.read.mockResolvedValue(storedMap).mockImplementationOnce(
+    () =>
+      new Promise(resolve => {
+        complete = resolve;
+      })
+  );
+  await render(mindmap);
+  await render({ ...mindmap });
+  await vi.waitFor(() => expect(container.querySelectorAll("li")).toHaveLength(3));
+  if (!complete) throw new Error("首次正文读取未启动");
+  await act(async () => complete?.({ content: importFromMarkdown("- 过期正文") }));
+  expect(container.querySelector("li")?.firstChild?.textContent).toBe("机器学习");
+});
+
+it("新建笔记保存后父组件立即回传同一实体时保留正在编辑的正文", async () => {
+  function Harness() {
+    const [note, setNote] = useState<VLNote | null>(null);
+    return (
+      <NoteEditorView
+        mainDbName="editor-test"
+        projectId={3}
+        note={note}
+        onBack={() => undefined}
+        onNoteSaved={setNote}
+        onResourcesChange={() => undefined}
+        chatOpen={false}
+        onToggleChat={() => undefined}
+      />
+    );
+  }
+  state.read.mockRejectedValue(new Error("已有草稿不应重新读取正文"));
+  await act(async () => root.render(<Harness />));
+  const session = editor();
+  await input(session, JSON.stringify(content("未重置的草稿")));
+  await act(async () => session.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+  expect(editor()).toBe(session);
+  expect(JSON.parse(editor().value)).toEqual(content("未重置的草稿"));
+  expect(state.create).toHaveBeenCalledOnce();
   expect(state.read).not.toHaveBeenCalled();
 });

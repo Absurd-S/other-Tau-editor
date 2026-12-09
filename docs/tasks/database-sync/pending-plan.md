@@ -6,7 +6,7 @@
 
 路线按[串行阶段约束](next-phases.md)推进。阶段3与阶段4（v2-A纯新增Schema向前兼容）已收口，阶段5（v2-B安全GC三期）已按约定定向验收收口并保存d48c91461，当前唯一进行中为阶段6（通用同步元数据深度瘦身及最终真实规模／平台验收）。原表级pending已归零；mainReplicationReleaseReady保持false，不提前开放总门禁或退役任务文档。
 
-实际worktree为`/Users/t.xiong/.codex/worktrees/tau-auto-sync/editor`，公共Git目录为`/Users/t.xiong/Desktop/projects/editor/.git`，分支`codex/tau-auto-sync`；原主工作区和原用户资料不改动，仅使用一致性隔离副本。固定master b91d6be94已整合，最近获取origin/master没有待合入提交；阶段边界可继续检查后继改动。
+实际worktree为`/Users/t.xiong/.codex/worktrees/tau-auto-sync/editor`，公共Git目录为`/Users/t.xiong/Desktop/projects/editor/.git`，分支`codex/tau-auto-sync`；原主工作区和原用户资料不改动，仅使用一致性隔离副本。已整合master至fdbef8425（本批新增11个提交）；紧凑身份共用适配与显式迁移已保存65a2d80f9，当前推进原生端口与正式装配。阶段边界继续检查后继改动。
 
 | 主线                         | 完成情况                                                                                  | 后续安排／保留边界                                                                                         |
 | ---------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
