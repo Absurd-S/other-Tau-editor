@@ -818,6 +818,18 @@ it.each(["Node", "WASM"] as const)(
       const original = store.checkpoint(),
         frames = store.frames(),
         current = store.logicalRows();
+      const checkScopes = (rows: ReplicaRows) => {
+        for (const table of store.profile.tables) {
+          const scoped = [...rows.currentPages(1, table.name)].flat();
+          expect(scoped.map(row => canonicalJson(row)).sort()).toEqual(
+            current
+              .filter(row => row.ref.table === table.name)
+              .map(row => canonicalJson(row))
+              .sort()
+          );
+        }
+      };
+      checkScopes(new ReplicaRows(db, store.profile));
       db.prepare("INSERT INTO schema_meta VALUES(?,?)").run(
         `replica:compiled:${store.profile.hash}`,
         Buffer.from(await store.schemaMaterial()).toString()
@@ -865,6 +877,7 @@ it.each(["Node", "WASM"] as const)(
       expect(store.checkpoint()).toEqual(original);
       expect(store.logicalRows()).toEqual(current);
       expect(store.frames()).toEqual(frames);
+      checkScopes(new ReplicaRows(db, store.profile));
       // 本机编译缓存允许列重排，但不能借保持原hash覆盖字段契约。
       const cache = JSON.parse(JSON.stringify(store.profile));
       delete cache.definition;

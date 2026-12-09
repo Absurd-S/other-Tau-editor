@@ -179,14 +179,15 @@ export class ReplicaRowRecords {
     if (!Number.isSafeInteger(count)) throw new Error("复制行数超出范围");
     return count;
   }
-  private scope(table?: string, key?: string) {
+  private scope(table?: string, key?: string, skipLowerBound = false) {
     if (table === undefined) return { sql: "", values: [] };
     const range = this.integer
-      ? this.identities.range(table, key)
-      : legacyReplicaRowsRange(table, key);
+        ? this.identities.range(table, key)
+        : legacyReplicaRowsRange(table, key),
+      column = this.integer ? "i.row_key" : "row_key";
     return {
-      sql: ` AND ${this.integer ? "i.row_key" : "row_key"}>=? AND ${this.integer ? "i.row_key" : "row_key"}<?`,
-      values: range,
+      sql: `${skipLowerBound ? "" : ` AND ${column}>=?`} AND ${column}<?`,
+      values: skipLowerBound ? range.slice(1) : range,
     };
   }
   *scan(
@@ -212,7 +213,6 @@ export class ReplicaRowRecords {
   ): Generator<StoredReplicaRow[]> {
     if (!Number.isSafeInteger(size) || size < 1 || size > 1000) throw new Error("复制分页大小无效");
     const p = this.projection(projection),
-      scope = this.scope(table, key),
       from = this.integer ? fromInteger : "replica_rows";
     const order = this.integer
       ? projection === "baseline"
@@ -222,6 +222,12 @@ export class ReplicaRowRecords {
     const address = this.integer ? "r.id" : "row_key";
     let cursor: string | bigint | Uint8Array | undefined;
     for (;;) {
+      // 引用顺序内的续页已越过范围下界，保留双下界会使SQLite反复扫描前缀。
+      const scope = this.scope(
+        table,
+        key,
+        cursor !== undefined && (!this.integer || projection !== "baseline")
+      );
       const values = [...scope.values, ...(cursor === undefined ? [] : [cursor])];
       const sql = `WITH candidates AS MATERIALIZED (
         SELECT ${address} AS address,${order} AS cursor,${storedPayloadSizeSql(p)} AS bytes FROM ${from}
