@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as Y from "yjs";
+import Database from "better-sqlite3";
+import historyBackupSql from "@tau/db-schema/src/history-archive/backup.sql?raw";
 import {
   createNodeDocument,
   NodeTree,
@@ -102,6 +104,105 @@ function change(doc: Y.Doc, text: string) {
     tree.dispose();
   }
 }
+
+it("已归档缓存不重复持有主库历史，未归档编辑和旧恢复包保留依赖且检查全程只读", async () => {
+  const local = store(directory(), "content.db"),
+    { doc, info } = await fixture(),
+    main = new Database(":memory:"),
+    cacheId = JSON.stringify(["library-source", "stable"]),
+    id = (key: string) => JSON.stringify(["stable", key]);
+  cleanups.push(() => main.close());
+  main.exec(
+    "CREATE TABLE library_identity(id INTEGER PRIMARY KEY,source_id TEXT);INSERT INTO library_identity VALUES(1,'library-source');CREATE TABLE content_history_versions(id TEXT PRIMARY KEY,document_id TEXT,version_key TEXT,metadata TEXT)"
+  );
+  const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+  const append = (operationId: string) => {
+    const before = Y.encodeStateAsUpdate(doc),
+      vector = Y.encodeStateVector(doc);
+    change(doc, operationId);
+    const after = Y.encodeStateAsUpdate(doc);
+    local.history.append(cacheId, {
+      operationId,
+      actor: { actorId: "local", actorName: "local" },
+      previousRevision: digest(before),
+      revision: digest(after),
+      before: () => before,
+      after: () => after,
+      update: Y.encodeStateAsUpdate(doc, vector),
+      mergeable: false,
+    });
+    return Y.encodeStateAsUpdate(doc, vector);
+  };
+  append("first");
+  local.create(info, doc);
+  const archive = () => {
+    for (const row of local.db
+      .prepare("SELECT operation_id,revision,metadata FROM document_history_entries")
+      .all() as { operation_id: string; revision: string; metadata: string }[]) {
+      const key = row.operation_id.startsWith("baseline:")
+        ? `base:${row.revision}`
+        : `op:${row.operation_id}`;
+      main
+        .prepare("INSERT OR IGNORE INTO content_history_versions VALUES(?,'stable',?,?)")
+        .run(id(key), key, row.metadata);
+    }
+  };
+  archive();
+  const verify = () => {
+    const cacheBefore = local.db.serialize(),
+      mainBefore = main.serialize(),
+      result = readContentCacheRoots(local, [], main);
+    expect(local.db.serialize()).toEqual(cacheBefore);
+    expect(main.serialize()).toEqual(mainBefore);
+    return result;
+  };
+  expect(verify().histories).toEqual({ complete: true, identities: [] });
+  local.append(info.id, append("second"));
+  const held = verify();
+  expect(held.histories).toEqual({
+    complete: true,
+    identities: main.prepare("SELECT id FROM content_history_versions ORDER BY id").pluck().all(),
+  });
+  archive();
+  expect(verify().histories).toEqual({ complete: true, identities: [] });
+  const sealed = local.db
+    .prepare("SELECT metadata FROM document_history_entries WHERE operation_id='second'")
+    .pluck()
+    .get() as string;
+  local.db.exec(
+    "UPDATE document_history_entries SET metadata=json_remove(metadata,'$.sealed') WHERE operation_id='second'"
+  );
+  expect(verify().histories.complete).toBe(false);
+  local.db
+    .prepare("UPDATE document_history_entries SET metadata=? WHERE operation_id='second'")
+    .run(sealed);
+  local.db.exec(historyBackupSql.replaceAll("history_cache.", "main."));
+  const base = main
+    .prepare("SELECT version_key FROM content_history_versions WHERE version_key LIKE 'base:%'")
+    .pluck()
+    .get() as string;
+  local.db
+    .prepare(
+      "INSERT INTO library_history_backup VALUES(?,0,'op:first',?,'op:second',1,'{}',NULL,'raw',0)"
+    )
+    .run(cacheId, base);
+  const backup = verify();
+  expect(backup.histories).toEqual({
+    complete: true,
+    identities: [id(base), id("op:first"), id("op:second")].sort(),
+  });
+  expect(backup.complete).toBe(false);
+  local.db.exec("UPDATE library_history_backup SET retired=1");
+  expect(verify().histories).toEqual({ complete: true, identities: [] });
+  local.db.exec("UPDATE library_history_backup SET cache_id='legacy-unscoped',retired=0");
+  expect(verify().histories.complete).toBe(false);
+  const output = resolve("../../output/replica-business/private-history-roots", randomUUID());
+  mkdirSync(output, { recursive: true });
+  writeFileSync(join(output, "cache.sqlite"), local.db.serialize());
+  writeFileSync(join(output, "main.sqlite"), main.serialize());
+  writeFileSync(join(output, "roots.json"), JSON.stringify({ held, backup, legacy: verify() }));
+  console.info("[private-history-roots]", output);
+});
 
 it("资源根同时保留冷缓存、未落盘正文与历史旧封面，损坏或未确认草稿不触发恢复写入", async () => {
   const local = store(directory(), "content.db"),

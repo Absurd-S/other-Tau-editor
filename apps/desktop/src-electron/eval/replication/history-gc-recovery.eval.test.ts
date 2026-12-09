@@ -26,6 +26,7 @@ import {
   inspectReplicaHistoryGc,
   transitionReplicaHistoryGc,
 } from "@tau/database-replication/main/history-gc-participant";
+import { replicaHistoryGcOriginals } from "@tau/database-replication/main/history-gc-exchange";
 import {
   replicaLocalCollectionGcPlans,
   replicaLocalResourceGcPlans,
@@ -108,10 +109,23 @@ for (const backend of ["node", "wasm"] as const)
         observations,
       });
       expect(plan.candidates.map(row => row.id)).toEqual([id("unused"), id("v0"), id("v1")]);
-      const mark = prepareReplicaHistoryGcMark(
+      const fullMark = prepareReplicaHistoryGcMark(
         { scope: plan.scope, peers: historyGcPeers(observations), observations },
         "history-participation-plan"
       );
+      const initial = decodeReplicaFactGcMark(fullMark, {
+        ...configuration,
+        id: bytesHash(fullMark),
+      }).mark;
+      const mark = encodeReplicaFactGcMark({
+          ...initial,
+          entries: initial.entries.filter(entry => entry.id !== id("unused")),
+        }),
+        olderMark = encodeReplicaFactGcMark({
+          ...initial,
+          nonce: "older-history-plan",
+          entries: initial.entries.filter(entry => entry.id === id("unused")),
+        });
       const legacyPayload = Uint8Array.of(0, 255, 128),
         legacyHash = bytesHash(legacyPayload);
       const legacy = new TextEncoder().encode(
@@ -155,6 +169,22 @@ for (const backend of ["node", "wasm"] as const)
         store.driver.db
           .prepare("INSERT INTO replica_resource_gc_releases VALUES(?,'released')")
           .run(Buffer.from(bytesHash(legacy), "hex"));
+        expect(
+          transitionReplicaHistoryGc(store, { action: "remember", plan: olderMark }, 52, local)
+        ).toMatchObject({ applied: true });
+        const olderInspection = inspectReplicaHistoryGc(store, olderMark, 52, local);
+        expect(
+          transitionReplicaHistoryGc(
+            store,
+            {
+              action: "release",
+              plan: olderMark,
+              verified: { roots: olderInspection.roots, payloads: olderInspection.payloadsDigest },
+            },
+            52,
+            local
+          )
+        ).toMatchObject({ applied: true, held: false });
         expect(transitionReplicaHistoryGc(store, { action: "hold", plan: mark }, 52)).toEqual({
           applied: false,
         });
@@ -180,6 +210,7 @@ for (const backend of ["node", "wasm"] as const)
           states: states.map(state => Buffer.from(state).toString("hex")),
           lateState: Buffer.from(lateState).toString("hex"),
           mark: Buffer.from(mark).toString("hex"),
+          olderMark: Buffer.from(olderMark).toString("hex"),
           legacy: Buffer.from(legacy).toString("hex"),
         })
       );
@@ -387,12 +418,29 @@ for (const backend of ["node", "wasm"] as const)
           [...replicaLocalCollectionGcPlans(drivers[at]!.db, stores[at]!.configuration)]
             .map(plan => plan.kind)
             .sort()
-        ).toEqual(["fact", "resource"]);
+        ).toEqual(["fact", "fact", "resource"]);
         expect(restoreReplicaHistoryGcAncestors(stores[at]!, 52, plan.candidates, local)).toEqual({
           restored: [],
           pending: [],
         });
         writeFileSync(join(directory, `final-${at}.db`), drivers[at]!.db.serialize());
+        // 不完整私有持有证明要求保守补回所有已回收载荷，包括更早批次。
+        expect(
+          restoreReplicaHistoryGcAncestors(
+            stores[at]!,
+            52,
+            replicaHistoryGcOriginals(stores[at]!, mark),
+            { complete: false, versions: [] }
+          )
+        ).toEqual({ restored: [id("unused")], pending: [] });
+        expect(
+          drivers[at]!.db.prepare(
+            "SELECT state FROM content_history_versions WHERE version_key='unused'"
+          )
+            .pluck()
+            .get()
+        ).toEqual(Buffer.from(states[0]!));
+        writeFileSync(join(directory, `conservative-${at}.db`), drivers[at]!.db.serialize());
         drivers[at]!.db.prepare(
           "UPDATE replica_resource_gc_fences SET plan=x'FF' WHERE plan_hash=?"
         ).run(Buffer.from(bytesHash(mark), "hex"));

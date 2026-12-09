@@ -1,3 +1,4 @@
+import type Database from "better-sqlite3";
 import { basename, dirname, resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { ipcMain } from "electron";
@@ -34,10 +35,16 @@ export function createLocalContentRuntime(
 }
 
 const runtimes = new Map<string, { runtime: ContentSessionRuntime; name: string }>();
-export function readLocalContentRetentionRoots(name: string) {
+export function readLocalContentRetentionRoots(name: string, main?: Database.Database) {
   const paths = libraryRegistry.paths(name);
   const key = paths.location.layout === "legacy" ? paths.location.root : paths.location.locationId;
-  return runtimes.get(key)?.runtime.retentionRoots() ?? { complete: false, roots: [] };
+  return (
+    runtimes.get(key)?.runtime.retentionRoots(main) ?? {
+      complete: false,
+      roots: [],
+      histories: { complete: false, identities: [] },
+    }
+  );
 }
 const router = new LibraryIpcRouter({
   handle: (channel, handler) => ipcMain.handle(channel, handler),

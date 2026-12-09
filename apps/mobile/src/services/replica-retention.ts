@@ -1,10 +1,14 @@
-import { mobileReplicaHistoryDocuments } from "./replica-retention-history";
+import {
+  mobileReplicaHistoryDocuments,
+  mobileReplicaHistoryVersions,
+} from "./replica-retention-history";
 import { canonicalJson, type TablePolicy } from "@tau/db-schema/replication";
 import { mainReplicaStorageTypes } from "@tau/db-schema/main-replication";
 import { mainReplicaRootContributor } from "@tau/database-replication/main/retention-roots";
 import {
   readContentCacheDocument,
   readContentCacheRoots,
+  readContentCacheHistoryRoots,
 } from "@tau/database-replication/main/content-cache-roots";
 import type { PlannedReplicaRetention } from "@tau/database-replication/planned-endpoint";
 import type { WasmReplicaRuntime } from "@tau/database-replication/wasm";
@@ -33,7 +37,7 @@ export async function prepareMobileReplicaRetention(
   });
   const pins = await ports.pins(),
     live = await ports.live();
-  if (!pins.complete || pins.stamp !== expected) return waiting();
+  if (pins.stamp !== expected) return waiting();
   const opened = await observeMobileReplicaFileSnapshot(
     scope,
     "retention",
@@ -60,21 +64,37 @@ export async function prepareMobileReplicaRetention(
       return waiting();
     }
     const { db } = driver;
-    const cached = readContentCacheRoots(
-      {
-        db,
-        historyDocuments: mobileReplicaHistoryDocuments(db),
-        load: id => readContentCacheDocument(db, id),
-      },
-      []
-    );
+    let cached: ReturnType<typeof readContentCacheRoots> | undefined;
+    const readCached = () =>
+      (cached ??= readContentCacheRoots(
+        {
+          db,
+          historyDocuments: mobileReplicaHistoryDocuments(db),
+          load: id => readContentCacheDocument(db, id),
+        },
+        []
+      ));
     const local = mainReplicaRootContributor(mainReplicaStorageTypes(policies), {
       resources: () => pins,
       content: {
-        read: () => ({
-          complete: cached.complete && live.complete,
-          roots: [...cached.roots, ...live.roots],
-        }),
+        read() {
+          const current = readCached();
+          return {
+            complete: current.complete && live.complete,
+            roots: [...current.roots, ...live.roots],
+          };
+        },
+        facts(main, handler) {
+          if (handler !== "history-payload@1") return { complete: false, identities: [] };
+          try {
+            const current = readCached();
+            return readContentCacheHistoryRoots(db, main, mobileReplicaHistoryVersions(db), {
+              complete: current.integrity.complete && live.complete,
+            });
+          } catch {
+            return { complete: false, identities: [] };
+          }
+        },
       },
     });
     return {
@@ -86,9 +106,9 @@ export async function prepareMobileReplicaRetention(
         const current = await ports.live(),
           latest = await ports.pins();
         return (
-          current.complete &&
           current.stamp === live.stamp &&
-          latest.complete &&
+          current.complete === live.complete &&
+          latest.complete === pins.complete &&
           latest.stamp === expected &&
           canonicalJson(latest.ids) === canonicalJson(pins.ids) &&
           (await retention.valid())

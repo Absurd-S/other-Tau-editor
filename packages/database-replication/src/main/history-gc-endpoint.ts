@@ -18,6 +18,7 @@ import {
   executeReplicaHistoryGc,
   acceptReplicaHistoryGc,
   committedReplicaHistoryGc,
+  replicaHistoryGcOriginals,
 } from "./history-gc-exchange";
 
 export interface ReplicaHistoryGcCollection {
@@ -139,7 +140,8 @@ export class ReplicaHistoryGcEndpoint {
         request.authorization,
         request.frame,
         this.schemaRevision,
-        localRoots(store, proof)
+        localRoots(store, proof),
+        replicaHistoryGcOriginals(store, request.authorization.plan)
       );
       await valid(proof);
       return result;
@@ -159,7 +161,7 @@ export class ReplicaHistoryGcEndpoint {
       const result = restoreReplicaHistoryGcAncestors(
         store,
         this.schemaRevision,
-        mark.entries,
+        replicaHistoryGcOriginals(store, request.plan),
         request.all ? { complete: false, versions: roots.versions } : roots
       );
       await valid(proof);

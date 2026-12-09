@@ -1,3 +1,4 @@
+import type Database from "better-sqlite3";
 import { ipcMain } from "electron";
 import { basename, dirname, join, resolve } from "node:path";
 import { existsSync } from "node:fs";
@@ -93,11 +94,17 @@ export class LibraryCollaborationHost {
     for (const pending of this.runtimes.values()) await (await pending).manager.refreshShared();
   }
 
-  retentionRoots(name: string) {
+  retentionRoots(name: string, main?: Database.Database) {
     const paths = libraryRegistry.paths(name);
     const key =
       paths.location.layout === "legacy" ? paths.location.root : paths.location.locationId;
-    return this.readyManagers.get(key)?.content.retentionRoots() ?? { complete: false, roots: [] };
+    return (
+      this.readyManagers.get(key)?.content.retentionRoots(main) ?? {
+        complete: false,
+        roots: [],
+        histories: { complete: false, identities: [] },
+      }
+    );
   }
 
   shutdown(): void {

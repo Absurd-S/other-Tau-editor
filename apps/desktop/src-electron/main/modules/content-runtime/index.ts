@@ -168,8 +168,8 @@ export class ContentSessionRuntime implements LocalContentSharingAccess {
     return this.storage.store;
   }
 
-  retentionRoots() {
-    return readContentCacheRoots(this.store, this.sessions.values());
+  retentionRoots(main?: Database.Database) {
+    return readContentCacheRoots(this.store, this.sessions.values(), main);
   }
 
   get assets() {

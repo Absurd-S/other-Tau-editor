@@ -1,3 +1,4 @@
+import type { ContentCacheHistoryVersion } from "@tau/database-replication/main/content-cache-roots";
 import type { ReplicaDriver } from "@tau/database-replication/driver";
 import * as Y from "yjs";
 
@@ -64,4 +65,30 @@ export function* mobileReplicaHistoryDocuments(db: ReplicaDriver["db"]): Generat
   } finally {
     doc?.destroy();
   }
+}
+
+export function* mobileReplicaHistoryVersions(
+  db: ReplicaDriver["db"]
+): Generator<ContentCacheHistoryVersion> {
+  for (const row of db
+    .prepare(
+      "SELECT document_id,sequence,operation_id,baseline_id,metadata FROM local_content_history ORDER BY document_id,sequence"
+    )
+    .iterate() as Iterable<{
+    document_id: string;
+    sequence: number | bigint;
+    operation_id: string;
+    baseline_id: string;
+    metadata: string;
+  }>)
+    yield {
+      cache: row.document_id,
+      sequence: row.sequence,
+      operation: row.operation_id,
+      metadata: row.metadata,
+      baselineKeys: [
+        `observed-mobile-base:${JSON.stringify([row.document_id, row.baseline_id, row.metadata])}`,
+        `mobile-base:${row.baseline_id}`,
+      ],
+    };
 }

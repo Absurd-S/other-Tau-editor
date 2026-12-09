@@ -9,6 +9,168 @@ import type Database from "better-sqlite3";
 import type { DocumentHistoryReader, CollaborationSession } from "@tau/collaboration";
 import { bytesHash } from "../objects";
 
+export interface ContentCacheHistoryVersion {
+  readonly cache: string;
+  readonly sequence: number | bigint;
+  readonly operation: string;
+  readonly metadata: string;
+  readonly baselineKeys: readonly string[];
+}
+export function* desktopCacheHistoryVersions(
+  db: Database.Database
+): Generator<ContentCacheHistoryVersion> {
+  for (const row of db
+    .prepare(
+      "SELECT document_id,sequence,operation_id,metadata,revision FROM document_history_entries ORDER BY document_id,sequence"
+    )
+    .iterate() as Iterable<{
+    document_id: string;
+    sequence: number | bigint;
+    operation_id: string;
+    metadata: string;
+    revision: string;
+  }>)
+    yield {
+      cache: row.document_id,
+      sequence: row.sequence,
+      operation: row.operation_id,
+      metadata: row.metadata,
+      baselineKeys: [
+        `observed-base:${JSON.stringify([row.document_id, row.revision, row.metadata])}`,
+        `base:${row.revision}`,
+      ],
+    };
+}
+function contentCacheHistoryRoots(
+  cache: Database.Database,
+  main: Database.Database,
+  versions: Iterable<ContentCacheHistoryVersion>,
+  complete: boolean
+) {
+  const identities = new Set<string>();
+  try {
+    const source = main.prepare("SELECT source_id FROM library_identity WHERE id=1").pluck().get();
+    if (typeof source !== "string" || !source) throw new Error("REPLICA_ROOTS_INVALID");
+    const owned = (value: string) => {
+      const key = JSON.parse(value);
+      if (
+        !Array.isArray(key) ||
+        key.length !== 2 ||
+        key.some(part => typeof part !== "string" || !part) ||
+        canonicalJson(key) !== value
+      )
+        throw new Error("REPLICA_ROOTS_INVALID");
+      return key[0] === source ? (key[1] as string) : undefined;
+    };
+    const documents = new Map<
+      string,
+      { ids: string[]; metadata: Map<string, string>; operations: Map<string, Set<string>> }
+    >();
+    const read = (document: string) => {
+      let result = documents.get(document);
+      if (result) return result;
+      result = { ids: [], metadata: new Map(), operations: new Map() };
+      for (const row of main
+        .prepare(
+          "SELECT id,version_key,metadata FROM content_history_versions WHERE document_id=? ORDER BY id"
+        )
+        .iterate(document) as Iterable<{ id: string; version_key: string; metadata: string }>) {
+        if (row.id !== canonicalJson([document, row.version_key]))
+          throw new Error("REPLICA_ROOTS_INVALID");
+        const metadata = JSON.parse(row.metadata);
+        result.ids.push(row.id);
+        result.metadata.set(row.version_key, row.metadata);
+        if (typeof metadata?.operationId === "string") {
+          const variants = result.operations.get(metadata.operationId) ?? new Set();
+          variants.add(row.metadata);
+          result.operations.set(metadata.operationId, variants);
+        }
+      }
+      documents.set(document, result);
+      return result;
+    };
+    const missing: { document: string; sequence: number; baseline: boolean }[] = [],
+      last = new Map<string, number>();
+    for (const row of versions) {
+      const document = owned(row.cache);
+      if (!document) continue;
+      const sequence = Number(row.sequence),
+        metadata = JSON.parse(row.metadata),
+        available = read(document);
+      if (
+        !Number.isSafeInteger(sequence) ||
+        sequence < 0 ||
+        !metadata ||
+        typeof metadata !== "object" ||
+        !["baseline", "edit", "restore", "undo"].includes(metadata.kind) ||
+        typeof row.operation !== "string" ||
+        !row.operation ||
+        metadata.operationId !== row.operation
+      )
+        throw new Error("REPLICA_ROOTS_INVALID");
+      if (metadata.kind === "edit" && metadata.sealed !== true) complete = false;
+      last.set(document, Math.max(last.get(document) ?? -1, sequence));
+      const baseline = metadata.kind === "baseline";
+      const covered = baseline
+        ? row.baselineKeys.some(key => available.metadata.get(key) === row.metadata)
+        : available.operations.get(row.operation)?.has(row.metadata);
+      if (!covered) missing.push({ document, sequence, baseline });
+    }
+    for (const row of missing)
+      if (!row.baseline || last.get(row.document)! > row.sequence)
+        for (const id of read(row.document).ids) identities.add(id);
+    if (
+      cache
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='library_history_backup'")
+        .get()
+    )
+      for (const row of cache
+        .prepare(
+          "SELECT cache_id,version_key,previous_key,target_key,retired FROM library_history_backup"
+        )
+        .iterate() as Iterable<{
+        cache_id: string;
+        version_key: string;
+        previous_key: string | null;
+        target_key: string | null;
+        retired: number | bigint;
+      }>) {
+        const document = owned(row.cache_id);
+        if (!document) continue;
+        if (![0, 1].includes(Number(row.retired))) throw new Error("REPLICA_ROOTS_INVALID");
+        if (Number(row.retired)) continue;
+        for (const key of [row.version_key, row.previous_key, row.target_key])
+          if (key !== null) {
+            if (typeof key !== "string" || !key) throw new Error("REPLICA_ROOTS_INVALID");
+            identities.add(canonicalJson([document, key]));
+          }
+      }
+  } catch {
+    complete = false;
+  }
+  return { complete, identities: [...identities].sort() };
+}
+
+/** 已验证缓存的事实读端口；外层租约负责证明主库及缓存快照未变化。 */
+export function readContentCacheHistoryRoots(
+  cache: Database.Database,
+  main: Database.Database,
+  versions: Iterable<ContentCacheHistoryVersion>,
+  integrity: { readonly complete: boolean }
+) {
+  if (cache.inTransaction)
+    return contentCacheHistoryRoots(cache, main, versions, integrity.complete);
+  const readOnly = Boolean(cache.pragma("query_only", { simple: true }));
+  try {
+    if (!readOnly) cache.pragma("query_only=ON");
+    return cache.transaction(() =>
+      contentCacheHistoryRoots(cache, main, versions, integrity.complete)
+    )();
+  } finally {
+    if (!readOnly) cache.pragma("query_only=OFF");
+  }
+}
+
 export function readContentCacheDocument(db: Database.Database, id: string) {
   const row = db.prepare("SELECT state,state_hash,metadata FROM sessions WHERE id=?").get(id) as
     | { state: Uint8Array; state_hash: string | null; metadata: string }
@@ -42,16 +204,20 @@ export function readContentCacheDocument(db: Database.Database, id: string) {
 export function readContentCacheRoots(
   store: {
     readonly db: Database.Database;
+    readonly historyVersions?: Iterable<ContentCacheHistoryVersion>;
     load(id: string): { doc: Y.Doc };
   } & (
     | { readonly history: Pick<DocumentHistoryReader, "replay"> }
     | { readonly historyDocuments: Iterable<Y.Doc> }
   ),
-  active: Iterable<{ readonly doc: Y.Doc; readonly complete: boolean }>
+  active: Iterable<{ readonly doc: Y.Doc; readonly complete: boolean }>,
+  main?: Database.Database
 ) {
   const db = store.db,
     roots = new Map<string, RowReference>();
   let complete = true;
+  let histories = { complete: false, identities: [] as string[] };
+  let integrity = { complete: false };
   const collect = (doc: Y.Doc) => {
     if (doc.isDestroyed || doc.store.pendingStructs || doc.store.pendingDs)
       throw new Error("REPLICA_ROOTS_INVALID");
@@ -112,8 +278,25 @@ export function readContentCacheRoots(
         collect(session.doc);
         if (!session.complete) complete = false;
       }
+      integrity = { complete };
+      if (main) {
+        const versions =
+          store.historyVersions ??
+          ("history" in store ? desktopCacheHistoryVersions(db) : undefined);
+        if (versions) histories = contentCacheHistoryRoots(db, main, versions, complete);
+      }
+      // 未核验恢复包正文中的资源引用时，不能把版本身份证明当作附件删除许可。
+      if (
+        db
+          .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='library_history_backup'"
+          )
+          .get() &&
+        db.prepare("SELECT 1 FROM library_history_backup WHERE retired<>1 LIMIT 1").get()
+      )
+        complete = false;
     })();
-    return { complete, roots: [...roots.values()] };
+    return { complete, roots: [...roots.values()], histories, integrity };
   } finally {
     if (!readOnly) db.pragma("query_only=OFF");
   }

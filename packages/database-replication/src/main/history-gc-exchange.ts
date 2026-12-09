@@ -11,7 +11,7 @@ import {
   type FieldValue,
   readObject,
 } from "@tau/db-schema/replication";
-import { decodeReplicaFactGcMark } from "../fact-gc-mark";
+import { decodeReplicaFactGcMark, type ReplicaFactGcMark } from "../fact-gc-mark";
 import { inspectReplicaHistoryGc } from "./history-gc-participant";
 import { restoreReplicaHistoryGcAncestors, type observeReplicaHistoryGc } from "./history-gc";
 import {
@@ -22,7 +22,7 @@ import type { ReplicaStore } from "../store";
 import type { ReplicaPeerView } from "../peers";
 import { bytesHash } from "../objects";
 import { encodeUtf8 } from "../bytes";
-import { replicaCollectionGcPhase } from "../resource-gc-fence";
+import { replicaCollectionGcPhase, replicaLocalFactGcPlans } from "../resource-gc-fence";
 
 type Local = Parameters<typeof observeReplicaHistoryGc>[2];
 const invalid = (): never => {
@@ -146,6 +146,29 @@ export function committedReplicaHistoryGc(store: ReplicaStore, plan: Uint8Array,
   return frameFor(store, event);
 }
 
+/** 旧批次的原件仍由共同见证读取；摘要分叉不猜测，当前计划提供本次依据。 */
+export function replicaHistoryGcOriginals(store: ReplicaStore, plan: Uint8Array) {
+  const originals = new Map<string, ReplicaFactGcMark["entries"][number]>(),
+    ambiguous = new Set<string>();
+  for (const retained of replicaLocalFactGcPlans(store.driver.db, store.configuration)) {
+    const { mark } = decodeReplicaFactGcMark(retained.bytes, {
+      ...store.configuration,
+      id: retained.id,
+    });
+    if (mark.handler !== "history-payload@1") continue;
+    for (const entry of mark.entries) {
+      const previous = originals.get(entry.id);
+      if (previous && previous.payload !== entry.payload) ambiguous.add(entry.id);
+      else originals.set(entry.id, entry);
+    }
+  }
+  for (const id of ambiguous) originals.delete(id);
+  const { mark } = decodeReplicaFactGcMark(plan, { ...store.configuration, id: bytesHash(plan) });
+  if (mark.handler !== "history-payload@1") return invalid();
+  for (const entry of mark.entries) originals.set(entry.id, entry);
+  return [...originals.values()];
+}
+
 /** 可重试身份由共同水位的下一事件确定；仅提交整批核准NULL及退役位更新。 */
 export function executeReplicaHistoryGc(
   store: ReplicaStore,
@@ -234,7 +257,8 @@ export async function acceptReplicaHistoryGc(
   authorization: ReplicaFactGcAuthorization,
   frame: Uint8Array,
   schemaRevision: number,
-  local?: Local
+  local?: Local,
+  originals?: ReplicaFactGcMark["entries"]
 ) {
   const contribution = local && { complete: local.complete, versions: [...local.versions] };
   const permission = verifyReplicaFactGcAuthorization(authorization, store.configuration);
@@ -269,7 +293,7 @@ export async function acceptReplicaHistoryGc(
     const restored = restoreReplicaHistoryGcAncestors(
       store,
       schemaRevision,
-      permission.mark.entries,
+      originals ?? permission.mark.entries,
       contribution && {
         complete: contribution.complete,
         versions: [...contribution.versions, ...inspection.needed],
