@@ -1,6 +1,7 @@
 import collections, hashlib, json, re, sqlite3, struct, sys, time, zlib
 from pathlib import Path
 from local_rows import audit_local_rows
+from identities import identity_rows
 
 def typed(v):
     if v is None:
@@ -94,7 +95,7 @@ def inspect(source, target, declarations_path, source_subset=False, target_origi
     for d in dbs:
         m = collections.defaultdict(dict)
         r = collections.defaultdict(dict)
-        for table, g, b, raw in d.execute('SELECT table_name,global_key,birth,local_key FROM replica_identity'):
+        for table, g, b, raw in identity_rows(d):
             k = key(raw)
             assert k not in m[table]
             m[table][k] = (g, b)

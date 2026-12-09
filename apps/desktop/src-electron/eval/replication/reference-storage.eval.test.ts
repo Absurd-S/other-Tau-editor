@@ -2,6 +2,7 @@
 import { expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { statSync, writeFileSync, mkdirSync } from "node:fs";
 import { resolve, relative, isAbsolute } from "node:path";
 import { canonicalJson, referenceKey, REPLICA_METADATA } from "@tau/db-schema/replication";
@@ -24,6 +25,11 @@ import {
 } from "@tau/database-replication/stored-values";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { peer, policies } from "./fixture";
+import { standaloneImage } from "@tau/database-replication/physical";
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
+const { Metadata, compareMetadata } = createRequire(import.meta.url)(
+  "./full-receiver-audit/metadata.cjs"
+);
 
 function measureReferencePoints(
   file: string,
@@ -520,29 +526,53 @@ it.each(["Node", "WASM"] as const)(
       notes: { ...policies.notes, appendOnly: true },
       migration_parent: { scope: "local" as const },
       migration_gate: { scope: "local" as const },
+      schema_meta: { scope: "local" as const },
+      audit_facts: {
+        appendOnly: true,
+        codecs: { subject: "operation-subject@2" },
+        jsonReferences: { subject: [{ path: ["target"], targetTable: "notes", required: false }] },
+      },
     };
     let store = await peer(undefined, ":memory:", "completion", {
       driver,
       policies: oldRules,
+      codecs: standardReplicaCodecs,
       initialize(db) {
         db.exec(
-          "CREATE TABLE migration_parent(id INTEGER PRIMARY KEY);CREATE TABLE migration_gate(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES migration_parent(id)DEFERRABLE INITIALLY DEFERRED);INSERT INTO notes(id,title,body)VALUES(41,'original','persistent')"
+          "CREATE TABLE schema_meta(key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL);CREATE TABLE migration_parent(id INTEGER PRIMARY KEY);CREATE TABLE migration_gate(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES migration_parent(id)DEFERRABLE INITIALLY DEFERRED);INSERT INTO notes(id,title,body)VALUES(41,'original','persistent')"
+        );
+        db.exec(
+          `CREATE TABLE audit_facts(id INTEGER PRIMARY KEY AUTOINCREMENT,subject TEXT NOT NULL,wide INTEGER NOT NULL,real REAL NOT NULL,data BLOB NOT NULL,empty TEXT NOT NULL);INSERT INTO audit_facts(subject,wide,real,data,empty)VALUES('{"v":1,"kind":"entity","table":"notes","target":"41"}',9223372036854775807,1.0,X'00FF80','')`
         );
       },
     });
     const db = driver.db,
       configuration = store.configuration;
+    let originalDriver: ReturnType<typeof driver.fork> | undefined;
     try {
       store.write(db => db.exec("INSERT INTO folders(title)VALUES('unconfirmed')"));
       const original = store.checkpoint(),
         frames = store.frames(),
         current = store.logicalRows();
+      db.prepare("INSERT INTO schema_meta VALUES(?,?)").run(
+        `replica:compiled:${store.profile.hash}`,
+        Buffer.from(await store.schemaMaterial()).toString()
+      );
+      originalDriver = driver.fork(standaloneImage(db.serialize()));
       store.close({ keepDatabase: true });
       const rules = {
         ...oldRules,
         notes: { ...oldRules.notes, rowSnapshot: "immutable-physical@1" as const },
+        audit_facts: { ...oldRules.audit_facts, rowSnapshot: "immutable-physical@1" as const },
       };
-      store = await ReplicaStore.open(driver, configuration, rules);
+      store = await ReplicaStore.open(
+        driver,
+        configuration,
+        rules,
+        undefined,
+        undefined,
+        standardReplicaCodecs
+      );
       expect(replicaMetadataStorageReady(db)).toBe(false);
       const baseline = db.prepare("SELECT * FROM replica_rows ORDER BY row_key").all();
       expect(() =>
@@ -559,7 +589,14 @@ it.each(["Node", "WASM"] as const)(
       expect(store.frames()).toEqual(frames);
       db.transaction(() => completeReplicaMetadataStorage(db)).immediate();
       store.close({ keepDatabase: true });
-      store = await ReplicaStore.open(driver, configuration, rules);
+      store = await ReplicaStore.open(
+        driver,
+        configuration,
+        rules,
+        undefined,
+        undefined,
+        standardReplicaCodecs
+      );
       expect(replicaMetadataStorageReady(db)).toBe(true);
       expect(store.checkpoint()).toEqual(original);
       expect(store.logicalRows()).toEqual(current);
@@ -577,11 +614,40 @@ it.each(["Node", "WASM"] as const)(
         sha256: createHash("sha256").update(bytes).digest("hex"),
         bytes: bytes.length,
       });
+      const typedOriginal = original.rows.find(row => row.ref.table === "audit_facts");
+      if (!typedOriginal) throw new Error("typed immutable original absent");
+      const typedPayload = db
+        .prepare(
+          "SELECT r.baseline FROM replica_rows r JOIN replica_identity i ON i.id=r.id WHERE i.table_name='audit_facts'"
+        )
+        .pluck()
+        .get() as Uint8Array;
+      expect(readReplicaRowWitness(typedPayload)).toMatchObject({
+        sha256: createHash("sha256").update(canonicalJson(typedOriginal)).digest("hex"),
+      });
       expect(db.pragma("foreign_key_check")).toEqual([]);
       expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+      const profiles = new Map(),
+        before = new Metadata(originalDriver.db, "main", profiles),
+        after = new Metadata(db, "main", profiles);
+      expect(compareMetadata(before, after, { preserveBindings: true }).rows).toBe(
+        original.rows.length + 1
+      );
+      const corrupt = Buffer.from(payload);
+      corrupt[corrupt.length - 1] ^= 1;
+      db.prepare(
+        "UPDATE replica_rows SET baseline=? WHERE id=(SELECT id FROM replica_identity WHERE table_name='notes')"
+      ).run(corrupt);
+      expect(() => compareMetadata(before, after)).toThrow("physical-witness-hash-mismatch");
+      db.prepare(
+        "UPDATE replica_rows SET baseline=? WHERE id=(SELECT id FROM replica_identity WHERE table_name='notes')"
+      ).run(payload);
+      db.prepare("UPDATE notes SET title='unexpected physical edit' WHERE id=41").run();
+      expect(() => compareMetadata(before, after)).toThrow("physical-witness-hash-mismatch");
     } finally {
       store.close();
       if (db.open) driver.close();
+      originalDriver?.close();
     }
   }
 );

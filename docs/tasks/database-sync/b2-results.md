@@ -4744,3 +4744,11 @@ Rust迁移与共用引擎生成的同一小型库逐表比较typeof及SQL值，�
 7个SQL相邻声明文件已对9种不可变只追加存储形状显式选择immutable-physical@1：来源身份、活动事实、恢复原行及分片／活动索引、历史退役事实、会话日志及旧文件留底、资源清单。含JSON的codec沿既有immutableJsonValue契约提供确定性物理编码，普通SQL值与引用沿共用捕获编码；没有按业务表名、插件ID或样本ID增加引擎分支。选择仅允许逐行证明，未知状态、非均一来源／版本和物理无法还原的行继续完整载荷，不把appendOnly本身当作丢弃载荷的充分条件。
 
 schema build／check／prepare通过，主库仍169表／171显式索引、schema52、protocolEpoch2，网络profile仍a1fc279a3089cbf18bcfb97c0425cde413215eaf9075c6381f0f0f2ad5fee2d1。共用Node／WASM重建和事务／续接、普通桌面登记相关59项通过，7项环境门控未运行不计通过，见stage6-main-witness-{schema,contracts}.log。没有重新运行阶段3真实规模或真机长测，当前声明接线不代表真实全库轻量行数量、体积／耗时／内存目标已通过。下一块先适配full-receiver-audit的紧凑身份和TW表示，再进行同口径正式全库终验；总门禁保持false。
+
+## 阶段6独立审计的紧凑身份与见证读取
+
+full-receiver-audit新增独立只读元数据读取器，不调用复制引擎的私有行／身份读取；按原格式分别解码旧JSON、TR完整二进制和TW见证，独立核验引用基准SHA、引用CRC与逻辑长度。见证由原profile指纹、原来源版本、实际SQL类型、字段／引用和支持的不可变codec重建完整逻辑值，再核对原SHA；未知状态或未支持codec直接拒绝，不当作通过。逐行点查核对旧载荷与双端全部身份，不在内存累积全库逻辑行。full-business入口保留原600000行规模门槛、原事件／outbox／profile／业务动作／历史和资源断言；原布局字节比较替换为完整逻辑值及来源／类型对账，身份地址仍逐项保全。该入口尚未在最终真实瘦身库执行，不将静态接线记为全库通过。
+
+既有Node／WASM整批迁移契约加入独立对账及负控，保留原COMMIT失败／回滚／重试断言；包含int64上界、REAL整数外观、BLOB／空文本、不可变JSON和类型化JSON引用，明确核对实际TW摘要而非允许载荷悄悄回退。修改见证或实际物理原行均被独立摘要拒绝，两端2项通过，见stage6-metadata-audit-proven.log。早期审计夹具结构及快照参数错误、指纹中的SQL类型为token数组所致失败均已修正，原失败日志保留；不改生产声明或放宽断言。
+
+既有小型候选1025条基线／身份、2050个含NULL的载荷位置，经独立读取与附加只读原库两种入口相等，原本机键保持；摘要及物理原行损坏的负控拒绝，原文件读前后SHA不变。Python物理审计也已解开新身份，正式run.mjs --physical入口4100项字段核验无差异、无缺引用／物理行，字符串及原字节TEXT两种连接模式的1025条身份相等。证据为stage6/metadata-{audit-probe,attached-audit-probe,physical-probe}.json及stage6-metadata-physical-probe.log。这些仍是小型材料，不是93MB／630MB、完整历史或iPhone终验；默认接收、真机容量及旧格式专项入口的剩余私有SQL适配仍在本阶段主线上，完成后再启动最终真实规模运行。

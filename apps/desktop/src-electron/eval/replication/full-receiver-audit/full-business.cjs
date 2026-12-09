@@ -5,6 +5,7 @@ const crypto = require("node:crypto");
 const { createRequire } = require("node:module");
 const { isDeepStrictEqual } = require("node:util");
 const { execFileSync } = require("node:child_process");
+const { Metadata, compareMetadata } = require("./metadata.cjs");
 const Database = createRequire(path.resolve("apps/desktop/package.json"))("better-sqlite3");
 const root = path.resolve(process.argv[2]);
 const summary = JSON.parse(fs.readFileSync(path.join(root, "summary.json"), "utf8"));
@@ -57,6 +58,8 @@ const report = {
   physicalPhone: false,
 };
 const documentInputs = [];
+const profiles = new Map();
+const metadata = dbs.map(db => new Metadata(db, "main", profiles));
 function verifyFile(file, manifest) {
   assert.equal(fs.statSync(file).size, manifest.size);
   const fd = fs.openSync(file, "r");
@@ -100,23 +103,17 @@ try {
     assert.equal(db.pragma("integrity_check", { simple: true }), "ok");
     assert.deepEqual(db.pragma("foreign_key_check"), []);
     db.prepare("ATTACH DATABASE ? AS original").run(originals[side]);
+    const originalMetadata = new Metadata(db, "original", profiles);
     const count = sql => Number(db.prepare(sql).pluck().get());
-    const oldRows = count("SELECT count(*) FROM original.replica_rows");
+    const oldRows = count(
+      "SELECT count(*) FROM original.replica_rows WHERE COALESCE(materialized,baseline)IS NOT NULL"
+    );
     assert(oldRows > 600000, "real-full-library-required");
-    assert.equal(
-      count(
-        "SELECT count(*) FROM original.replica_rows o LEFT JOIN main.replica_rows n USING(row_key) WHERE n.row_key IS NULL OR n.table_name IS NOT o.table_name OR n.global_key IS NOT o.global_key OR n.birth IS NOT o.birth OR n.baseline IS NOT o.baseline OR n.materialized IS NOT o.materialized"
-      ),
-      0,
-      "changed-original-logical-payload"
-    );
-    assert.equal(
-      count(
-        "SELECT count(*) FROM original.replica_identity o LEFT JOIN main.replica_identity n USING(table_name,global_key,birth) WHERE n.table_name IS NULL OR n.local_key IS NOT o.local_key"
-      ),
-      0,
-      "changed-original-identity-binding"
-    );
+    const preserved = compareMetadata(originalMetadata, metadata[side], {
+      subset: true,
+      preserveBindings: true,
+    });
+    assert.equal(preserved.rows, oldRows, "original-logical-row-count-differs");
     assert.equal(
       count(
         "SELECT count(*) FROM original.replica_events o LEFT JOIN main.replica_events n USING(id) WHERE n.id IS NULL OR n.actor IS NOT o.actor OR n.sequence IS NOT o.sequence OR n.lamport IS NOT o.lamport OR n.payload IS NOT o.payload OR n.equivocated IS NOT o.equivocated"
@@ -159,9 +156,9 @@ try {
     report.retainedEvents.push(count("SELECT count(*) FROM original.replica_events"));
     report.retainedOutboxIndexes.push(count("SELECT count(*) FROM original.replica_outbox"));
     report.preservedIdentityBindings.push(count("SELECT count(*) FROM original.replica_identity"));
-    const originalFact = db.prepare(
-      "SELECT 1 FROM original.replica_identity WHERE table_name=? AND global_key=? AND birth=?"
-    );
+    const originalFact = {
+      get: (table, key, birth) => originalMetadata.binding({ table, key, birth }),
+    };
     let incrementalEvents = 0,
       incrementalMutations = 0;
     // 本夹具只操作新建资料；旧事实出现在新事件中即为重复发布或意外改写。
@@ -284,14 +281,9 @@ try {
       report.expectedDocuments++;
     }
   }
-  compare(
-    "SELECT row_key,table_name,global_key,birth,baseline,materialized FROM replica_rows ORDER BY row_key",
-    "completeLogicalRows"
-  );
-  compare(
-    "SELECT table_name,global_key,birth FROM replica_identity ORDER BY table_name,global_key,birth",
-    "globalIdentityBindings"
-  );
+  const identicalMetadata = compareMetadata(metadata[0], metadata[1]);
+  report.globalComparisons.completeLogicalRows = identicalMetadata.rows;
+  report.globalComparisons.globalIdentityBindings = identicalMetadata.identities;
   compare(
     "SELECT id,actor,sequence,lamport,payload,equivocated FROM replica_events ORDER BY id",
     "rawEvents"
