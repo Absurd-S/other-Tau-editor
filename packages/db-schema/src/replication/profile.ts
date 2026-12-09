@@ -62,6 +62,8 @@ function validCodecRetention(
 export interface TablePolicy {
   readonly scope?: "fact" | "local" | "projection";
   readonly appendOnly?: boolean;
+  /** 仅选择本机表示；完整逻辑行须能由物理行及codec无损重建。 */
+  readonly rowSnapshot?: "immutable-physical@1";
   readonly chunkedBlob?: ChunkedBlobDefinition;
   readonly identity?: "allocated" | "natural" | "keyed";
   readonly identityKey?: readonly string[];
@@ -222,6 +224,11 @@ export async function compileReplicationProfile(
       const policy = policies[table.name] ?? {};
       if (policy.appendOnly !== undefined && typeof policy.appendOnly !== "boolean")
         throw new Error(`只追加声明无效: ${table.name}`);
+      if (
+        policy.rowSnapshot !== undefined &&
+        (policy.rowSnapshot !== "immutable-physical@1" || policy.appendOnly !== true)
+      )
+        throw new Error(`物理行重建要求显式不可变只追加声明: ${table.name}`);
       const primaryKey = [...table.columns]
         .filter(column => column.primaryKey)
         .sort((a, b) => a.primaryKey - b.primaryKey)

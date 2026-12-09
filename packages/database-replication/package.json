@@ -30,6 +30,7 @@
     "./inputs": "./src/inputs.ts",
     "./install-scope": "./src/install-scope.ts",
     "./physical": "./src/physical.ts",
+    "./physical-rows": "./src/physical-rows.ts",
     "./projections": "./src/projections.ts",
     "./profile-upgrade": "./src/profile-upgrade.ts",
     "./publication-queue": "./src/publication-queue.ts",

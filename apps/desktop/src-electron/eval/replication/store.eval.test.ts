@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, expect, it } from "vitest";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import Database from "better-sqlite3";
 import { tmpdir } from "node:os";
@@ -12,6 +12,7 @@ import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import {
   canonicalJson,
+  compileReplicationProfile,
   decodeReplicaCheckpoint,
   decodeReplicaEvent,
   encodeReplicaCheckpoint,
@@ -24,11 +25,135 @@ import { persistBindings, standaloneImage } from "@tau/database-replication/phys
 import { compactReplicaMetadataPayloads } from "@tau/database-replication/metadata-maintenance";
 import { decodeStoredRow } from "@tau/database-replication/row-encoding";
 import { decodeStoredKey } from "@tau/database-replication/stored-values";
+import { ReplicaPhysicalRows } from "@tau/database-replication/physical-rows";
 import { REPLICA_METADATA } from "@tau/db-schema/replication";
-import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import {
+  immutableJsonValueReplicaCodec,
+  standardReplicaCodecs,
+} from "@tau/collaboration/replication";
 
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
+
+it.each(["Node", "WASM"] as const)(
+  "%s不可变物理行按声明重建完整类型及引用，未知状态和不能证明的版本保留完整载荷",
+  async engine => {
+    const runtime = engine === "WASM" ? await WasmReplicaRuntime.create() : undefined;
+    const codec = immutableJsonValueReplicaCodec();
+    const codecs = { "immutable-json@1": codec };
+    const rules: Record<string, import("@tau/db-schema/replication").TablePolicy> = {
+      ...policies,
+      opaque: { appendOnly: true, rowSnapshot: "immutable-physical@1" },
+      facts: {
+        appendOnly: true,
+        rowSnapshot: "immutable-physical@1",
+        codecs: { payload: "immutable-json@1" },
+        jsonReferences: {
+          payload: [{ path: ["target"], targetTable: "notes", required: false }],
+        },
+      },
+    };
+    const store = await peer(undefined, ":memory:", "physical-proof", {
+      driver: runtime?.open(),
+      policies: rules,
+      codecs,
+      initialize(db) {
+        db.exec(`CREATE TABLE facts(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER NOT NULL REFERENCES folders(id),payload TEXT NOT NULL);
+          INSERT INTO folders VALUES(1,'owner');
+          INSERT INTO notes(id,title,body)VALUES(1,'target','body');
+          INSERT INTO facts VALUES(1,1,'{ "target": 1, "value": "正文" }');
+          INSERT INTO opaque VALUES(1,X'00ff80',9223372036854775807,1.25,NULL),(2,X'',-9223372036854775808,-0.125,'');`);
+      },
+    });
+    owned.push(store);
+    const definition = store.profile.definition!;
+    const ordinary = Object.fromEntries(
+      Object.entries(definition.policies).map(([name, policy]) => {
+        const { rowSnapshot: _snapshot, ...unchanged } = policy;
+        return [name, unchanged];
+      })
+    );
+    const hash = async (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+    expect((await compileReplicationProfile(definition.catalog, ordinary, hash)).hash).toBe(
+      store.profile.hash
+    );
+    await expect(
+      compileReplicationProfile(
+        definition.catalog,
+        { ...ordinary, opaque: { rowSnapshot: "immutable-physical@1" } },
+        hash
+      )
+    ).rejects.toThrow("显式不可变只追加声明");
+    const db = store.driver.db;
+    const identities = new ReplicaRows(db, store.profile);
+    const physical = new ReplicaPhysicalRows(db, store.profile, codecs, rules, identities);
+    const rows = store.logicalRows().filter(row => ["facts", "opaque"].includes(row.ref.table));
+    expect(rows.map(row => row.ref.table)).toEqual(["facts", "opaque", "opaque"]);
+    const fact = rows.find(row => row.ref.table === "facts")!;
+    const unchanged = db.prepare("SELECT * FROM facts").all();
+    for (const row of rows) {
+      expect(physical.reconstruct(row.ref, row.lifecycle, row.lifecycleEvent)).toEqual(row);
+      expect(physical.proves(row)).toBe(true);
+    }
+    const field = Object.keys(fact.fields)[0]!;
+    expect(physical.proves({ ...fact, deleted: true })).toBe(false);
+    expect(
+      physical.proves({
+        ...fact,
+        fields: {
+          ...fact.fields,
+          unknown: {
+            value: { kind: "values", values: [sqlValue("old")] },
+            stamp: fact.lifecycle,
+            event: fact.lifecycleEvent,
+          },
+        },
+      })
+    ).toBe(false);
+    for (const version of [
+      { ...fact.fields[field]!, sources: [fact.lifecycleEvent] },
+      { ...fact.fields[field]!, event: "other-event" },
+      { ...fact.fields[field]!, stamp: { ...fact.lifecycle, clock: "9" } },
+    ])
+      expect(physical.proves({ ...fact, fields: { ...fact.fields, [field]: version } })).toBe(
+        false
+      );
+    expect(new ReplicaPhysicalRows(db, store.profile, codecs, {}, identities).proves(fact)).toBe(
+      false
+    );
+    expect(
+      new ReplicaPhysicalRows(
+        db,
+        store.profile,
+        { "immutable-json@1": { ...codec, physicalReconstruction: undefined } },
+        rules,
+        identities
+      ).proves(fact)
+    ).toBe(false);
+    // 已删除弱引用的原身份仍可重建，不依赖当前目标业务行。
+    store.write(db => db.exec("DELETE FROM notes WHERE id=1"));
+    expect(physical.reconstruct(fact.ref, fact.lifecycle, fact.lifecycleEvent)).toEqual(fact);
+    const event = db.prepare("SELECT id FROM replica_events LIMIT 1").pluck().get();
+    db.prepare("INSERT INTO replica_schema_versions VALUES(?,1,1,?)").run(
+      store.profile.hash,
+      Buffer.from("{}")
+    );
+    db.prepare("INSERT INTO replica_unknown_state VALUES(?,?,?,?,?,?,?)").run(
+      fact.ref.table,
+      fact.ref.key,
+      fact.ref.birth,
+      "future",
+      event,
+      store.profile.hash,
+      Buffer.from("unknown-original")
+    );
+    expect(physical.proves(fact)).toBe(false);
+    expect(db.prepare("SELECT * FROM facts").all()).toEqual(unchanged);
+    expect(db.prepare("SELECT payload FROM replica_unknown_state").pluck().get()).toEqual(
+      Buffer.from("unknown-original")
+    );
+  }
+);
 
 it.each(["Node", "WASM"] as const)(
   "%s同一原生前值的已核验增量交接不重读未变化事实，篡改、外来见证和本机旁写不能沿用核验",

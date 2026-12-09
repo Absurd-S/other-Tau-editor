@@ -1,19 +1,13 @@
 import type { ReplicaLocalScope } from "@tau/db-schema/replication";
-import { Buffer } from "./bytes";
 import { randomUUID } from "./crypto";
 import {
   naturalRowKey,
-  normalizeUnorderedReferences,
   referenceKey,
   replicationTable,
-  selectSqlReferenceTarget,
   rowDependencies,
   sqlValue,
-  isEmptyReplicationReference,
   canonicalJson,
   valueReferences,
-  encodeJsonReferences,
-  encodeSqlFieldValue,
 } from "@tau/db-schema/replication";
 import type {
   FieldValue,
@@ -24,13 +18,13 @@ import type {
   ReplicationProfile,
   RowReference,
   SqlValue,
-  ReplicationTable,
 } from "@tau/db-schema/replication";
 import type { CapturedRow, NativeScalar, ReplicaDriver } from "./driver";
 import { bindValue, localKey, type IdentityBinding } from "./physical";
 import { quoteIdentifier } from "./catalog";
 import { LocalRows, scopeCapturedRows } from "./local-rows";
 import { retainedRowKey } from "./retained-identity";
+import { encodeReplicaSqlFields, replicaSqlReader } from "./sql-fields";
 
 export interface CapturedEvent {
   readonly event: ReplicaEvent;
@@ -49,30 +43,6 @@ type CapturedInput = {
   readonly values: readonly NativeScalar[];
   readonly key: readonly SqlValue[];
 };
-
-function captureReader(driver: ReplicaDriver, table: ReplicationTable) {
-  const columns = table.columns.map(column => quoteIdentifier(column.name));
-  const encoding = driver.db.pragma("encoding", { simple: true });
-  if (!["UTF-8", "UTF-16le", "UTF-16be"].includes(String(encoding)))
-    throw new Error("SQLite 文本编码不受支持，原始数据保留");
-  const select = `SELECT ${[...columns, ...columns.map(column => `CASE WHEN typeof(${column})='text' THEN CAST(${column} AS BLOB) ELSE NULL END`)].join(",")} FROM ${quoteIdentifier(table.name)}`;
-  const decode = (input: readonly NativeScalar[]): NativeScalar[] => {
-    if (input.length !== columns.length * 2) throw new Error("捕获列结构不一致");
-    const values = input.slice(0, columns.length);
-    for (let index = 0; index < values.length; index++) {
-      const value = values[index];
-      if (typeof value !== "string") continue;
-      sqlValue(value);
-      const expected = Buffer.from(value, encoding === "UTF-8" ? "utf8" : "utf16le");
-      if (encoding === "UTF-16be") expected.swap16();
-      const original = input[columns.length + index];
-      if (!Buffer.isBuffer(original) || !expected.equals(original))
-        throw new Error("SQLite 文本不能无损编码，原始字节保留供恢复");
-    }
-    return values;
-  };
-  return { select, decode };
-}
 
 type CaptureInput = [
   driver: ReplicaDriver,
@@ -136,7 +106,7 @@ function captureRows(
       },
       localScope
     );
-  const readers = new Map<string, ReturnType<typeof captureReader>>();
+  const readers = new Map<string, ReturnType<typeof replicaSqlReader>>();
   for (const change of changes) {
     const table = replicationTable(profile, change.table);
     if (change.primaryKey.length !== table.columns.length)
@@ -156,7 +126,7 @@ function captureRows(
       (change.operation === "insert" && prior && knownRow(prior.ref)?.deleted === false)
     )
       throw new Error("本机实体编号被复用或文本主键不能无损识别");
-    const reader = readers.get(table.name) ?? captureReader(driver, table);
+    const reader = readers.get(table.name) ?? replicaSqlReader(driver.db, table);
     readers.set(table.name, reader);
     const after = driver.db
       .prepare(
@@ -333,85 +303,32 @@ function captureRows(
   };
   const fieldsFor = (input: CapturedInput): Record<string, FieldValue> => {
     const table = replicationTable(profile, input.change.table);
-    const fields: Record<string, FieldValue> = Object.create(null);
     const row = Object.fromEntries(
       table.columns.map((column, index) => [column.name, sqlValue(input.values[index]!)])
     );
-    const resolveJsonReference: Parameters<typeof encodeJsonReferences>[2] = (
-      value,
-      definition
-    ) => {
-      const target = replicationTable(profile, definition.targetTable);
-      return resolveTarget(
-        target.name,
-        target.primaryKey,
-        [sqlValue(typeof value === "number" ? BigInt(value) : value)],
-        definition.required !== false
-      );
-    };
+    const fields = encodeReplicaSqlFields(
+      profile,
+      table,
+      row,
+      codecs,
+      { actor: header.actor, event: header.id, clock: header.clock, sequence: header.sequence },
+      resolveTarget,
+      id => {
+        const known = knownBinding(table.name, input.key);
+        return known && knownRow(known.ref)?.fields[id]?.value;
+      }
+    );
     for (const field of table.fields) {
-      const values = field.columns.map(column => {
-        const index = table.columns.findIndex(item => item.name === column);
-        const value = input.values[index];
-        if (value === undefined) throw new Error("复制字段列缺失");
-        return value;
-      });
-      if (!field.reference || isEmptyReplicationReference(field, values.map(sqlValue))) {
-        const known = field.codec ? knownBinding(table.name, input.key) : undefined;
-        const previous = known ? knownRow(known.ref)?.fields[field.id]?.value : undefined;
-        const value = encodeSqlFieldValue(
-          field,
-          values.map(sqlValue),
-          codecs,
-          {
-            actor: header.actor,
-            event: header.id,
-            clock: header.clock,
-            sequence: header.sequence,
-            row,
-          },
-          resolveJsonReference,
-          previous
-        );
-        fields[field.id] = value;
-        if (field.codecReferences && value.kind === "values")
-          for (const reference of value.references ?? []) {
-            const target = knownRow(reference.target);
-            if (target)
-              for (const event of rowDependencies(target))
-                if (event !== checkpointId) dependencies.add(event);
-          }
-        continue;
-      }
-      let targetName = field.reference.table;
-      if (field.reference.variants && field.reference.discriminator) {
-        const index = table.columns.findIndex(
-          column => column.name === field.reference?.discriminator
-        );
-        const discriminator = input.values[index];
-        const selected = selectSqlReferenceTarget(
-          field.reference,
-          discriminator === undefined ? undefined : sqlValue(discriminator)
-        );
-        if (selected === undefined)
-          throw new Error(`多态引用类型未声明: ${table.name}.${field.reference.discriminator}`);
-        if (selected === null) {
-          fields[field.id] = { kind: "values", values: values.map(sqlValue) };
-          continue;
+      const value = fields[field.id];
+      if (field.codecReferences && value?.kind === "values")
+        for (const reference of value.references ?? []) {
+          const target = knownRow(reference.target);
+          if (target)
+            for (const event of rowDependencies(target))
+              if (event !== checkpointId) dependencies.add(event);
         }
-        targetName = selected;
-      }
-      fields[field.id] = {
-        kind: "reference",
-        target: resolveTarget(
-          targetName,
-          field.reference.columns,
-          values.map(sqlValue),
-          field.reference.required !== false
-        ),
-      };
     }
-    return normalizeUnorderedReferences(table, fields);
+    return fields;
   };
   for (const input of inputs.values()) lookup(input.change.table, input.key);
   const mutations: Mutation[] = [];
@@ -535,7 +452,7 @@ export function bootstrapRows(
 ): { rows: LogicalRow[]; bindings: IdentityBinding[] } {
   const local = new LocalRows(driver.db, profile, codecs, undefined, localScope);
   const changes: CapturedRow[] = profile.tables.flatMap(table => {
-    const reader = captureReader(driver, table);
+    const reader = replicaSqlReader(driver.db, table);
     const values = driver.db.prepare(reader.select).raw().all() as NativeScalar[][];
     return values
       .filter(

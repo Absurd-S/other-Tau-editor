@@ -4648,3 +4648,13 @@ Node／WASM各覆盖提交前／提交后退役并原位换actor四场景，复�
 独立只读SQL审计36份SQLite与控制原字节：原actor事件／outbox、换身份后的计数、held／released、原metadata／时间／依赖、原a#2与新replacement#1、完整性／外键及读前后SHA均通过；确认新actor未给旧轮次补held／confirm。32份快照160次独立历史回放通过，原网络baseline及Mark字段SHA逐项相符。实际Worker另5库独立审计及20次历史、6次当前正文回放通过。证据为output/replica-business/stage5-history-gc-retirement-{before,final,control-final,worker}.log、stage5-history-gc-retirement-{independent,replay,worker-independent,worker-replay}.json。引擎／两端类型、双端Vite生产bundle、数据库边界及文档检查通过；无schema／Rust实现改动，两个无关自动权限产物已还原。
 
 阶段5三期按约定定向验收收口：本机确认批次／缓存及设备水位、完整原包滚动／安全裁剪／退役重加入、附件及历史的试算／全员隔离／执行／释放、实际生产者／私有根、原件与迟到依赖、事务／COMMIT失败／丢确认／升级／新加入／退役和冷重开均有对应证据。当前收口不代表真实规模最终成本或未测平台通过。阶段6严格在本次收口提交之后开始，统一实施轻量元数据、既有库升级及93MB真实隔离库／iPhone同口径终验，并保留Windows／Android真机缺口；mainReplicationReleaseReady=false，任务目录继续保留。
+
+## 阶段6显式物理重建契约与冻结输入
+
+阶段5三期已保存d48c91461后进入阶段6；本批仅建立通用重建契约，尚未启用见证载荷或完成体积目标。原表级pending继续为0，总门禁false，不重开阶段3／4／5长测。
+
+冻结同一93MB原始隔离库：93380608字节，SHA256为0968a737e776382ccc442d108abd1ec6cb5332aaad34161e9a9d5ce2868b2ee2。已启用同步的阶段3终态副本为630403072字节、SHA256为0ac6da59d351c027a2a4d1b5a46203e5efd7042fad71a16a968649fec0898e87，632541行／633453项身份／95份原事件／79项原outbox；源文件仅只读统计。dbstat显示replica_rows为291680256字节，replica_identity及唯一索引合计138440704字节；库有2608个空闲页，最终不得隐藏这些页或业务索引。逐对象页数、源摘要和WAL为空的证据在output/replica-business/stage6/frozen-inputs.json；本次首次changeset／耗时／峰值尚未实测，不用旧跑次冒充对照。
+
+rowSnapshot: immutable-physical@1仅影响本机表示，编译要求同时显式appendOnly；codec须另外声明physicalReconstruction。捕获与物理重建共用SQL原字节读取、字段／codec／引用编码，不按表名、插件ID或样本ID分支。逐行完整逻辑对账不成立、有未知状态、非均一版本、来源集合或无确定性codec时，继续保留完整逻辑载荷。该契约尚未改变replica_rows原有落盘格式，下一块接轻量见证及事务迁移，随后处理身份布局。
+
+Node／WASM定向重建覆盖int64两端、REAL、BLOB／空BLOB、NULL／空字符串、JSON及实体引用；已删除弱引用仍沿原身份重建。未知字段／状态及无法证明的版本不授予瘦身；声明前后网络profile相同，缺少appendOnly的声明拒绝。共同捕获相关既有契约96项通过，5项环境门控未运行，不计通过。证据为stage6-physical-contracts-final.log及stage6-physical-proof-final.log；引擎及双端TypeScript、双端Vite生产构建、schema兼容、数据库边界和文档检查通过（文档仅两处既有过期notes警告）。实际持久化、迁移／COMMIT故障、真实规模四指标及iPhone／未测平台终验仍未完成。

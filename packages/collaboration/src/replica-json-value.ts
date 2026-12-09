@@ -39,6 +39,7 @@ export function immutableJsonValueReplicaCodec(
     return normalized(value.values);
   };
   return {
+    physicalReconstruction: true,
     fromSql: values => ({ kind: "values", values: normalized(values) }),
     toSql: read,
     merge(left, right) {
