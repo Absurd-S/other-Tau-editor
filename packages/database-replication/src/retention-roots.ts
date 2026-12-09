@@ -20,6 +20,10 @@ export interface ReplicaLocalRoots {
 export interface ReplicaRootContributor {
   read(database: Database.Database): ReplicaLocalRoots;
   contains?(database: Database.Database, root: RowReference): boolean;
+  facts?(
+    database: Database.Database,
+    handler: string
+  ): { readonly complete: boolean; readonly identities: Iterable<string> };
 }
 export type ReplicaRootBlocker =
   | "pending-input"
@@ -63,6 +67,7 @@ export function readReplicaRetentionRoots(input: {
   readonly target: string;
   readonly policies: Readonly<Record<string, TablePolicy>>;
   readonly local?: ReplicaRootContributor;
+  readonly ignoreReferencesFrom?: readonly string[];
 }): ReplicaRetentionRoots {
   const { store, target } = input,
     { db } = store.driver;
@@ -130,6 +135,7 @@ export function readReplicaRetentionRoots(input: {
         if (db.prepare(`SELECT 1 FROM ${quoteIdentifier(table)} LIMIT 1`).get())
           blockers.add("opaque-material");
       for (const table of store.profile.tables) {
+        if (input.ignoreReferencesFrom?.includes(table.name)) continue;
         const fields = table.fields.filter(field => replicaFieldReferencesTarget(field, target));
         if (!fields.length) continue;
         for (const page of store.logicalRowPages(table.name))

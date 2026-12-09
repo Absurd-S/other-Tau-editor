@@ -49,9 +49,11 @@ export function observeReplicaHistoryGc(
   const { db } = store.driver;
   if (db.inTransaction) throw new Error("REPLICA_TRANSACTION_ACTIVE");
   const stamp = store.driver.stamp();
-  const readiness = store.retentionRoots("content_history_versions", {
-    read: () => ({ complete: local?.complete === true, roots: [] }),
-  });
+  const readiness = store.retentionRoots(
+    "content_history_versions",
+    { read: () => ({ complete: local?.complete === true, roots: [] }) },
+    ["content_history_versions", "content_history_retirements"]
+  );
   const blockers = new Set<string>(readiness.blockers);
   let versions: HistoryPayload[] = [];
   let roots: string[] = [];
@@ -115,6 +117,17 @@ export function observeReplicaHistoryGc(
         payloadField = table?.fields.find(field => field.codec === "history-payload@1"),
         checkpoint = store.publicationCheckpointSource().header.id;
       if (!table || !identity || !payloadField) throw new Error("REPLICA_HISTORY_GC_INVALID");
+      for (const reference of readiness.roots) {
+        const field = store.logicalRow(reference)?.fields[identity.id]?.value;
+        if (
+          field?.kind !== "values" ||
+          field.values.length !== 1 ||
+          field.values[0]?.kind !== "text"
+        )
+          throw new Error("REPLICA_HISTORY_GC_INVALID");
+        roots.push(field.values[0].value);
+      }
+      roots = [...new Set(roots)].sort();
       const byId = new Map(versions.map(version => [version.id, version])),
         originals = new Map<string, ReplicaFieldOriginalRequest>(),
         guards = new Map<string, Record<string, string>>();

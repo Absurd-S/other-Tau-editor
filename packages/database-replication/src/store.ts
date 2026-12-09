@@ -979,13 +979,35 @@ export class ReplicaStore {
       return result;
     })();
   }
-  retentionRoots(target: string, local = this.#localRoots) {
+  retentionRoots(
+    target: string,
+    local = this.#localRoots,
+    ignoreReferencesFrom?: readonly string[]
+  ) {
     return readReplicaRetentionRoots({
       store: this,
       target,
       policies: this.#rootPolicies,
       local,
+      ignoreReferencesFrom,
     });
+  }
+  factRoots(handler: string, local = this.#localRoots) {
+    const db = this.driver.db;
+    if (db.inTransaction) throw new Error("REPLICA_TRANSACTION_ACTIVE");
+    const readOnly = Boolean(db.pragma("query_only", { simple: true }));
+    try {
+      if (!readOnly) db.pragma("query_only=ON");
+      return db.transaction(() => {
+        const contribution = local?.facts?.(db, handler);
+        const identities = [...new Set(contribution?.identities ?? [])].sort();
+        if (identities.some(id => typeof id !== "string" || !id.length || id.includes("\0")))
+          throw new Error("REPLICA_FACT_ROOTS_INVALID");
+        return { complete: contribution?.complete === true, identities };
+      })();
+    } finally {
+      if (!readOnly) db.pragma("query_only=OFF");
+    }
   }
   prepareReferenceTarget(target: string): void {
     if (!this.#referenceIndex) throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");

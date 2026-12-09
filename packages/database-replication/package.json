@@ -62,6 +62,7 @@
     "./main/history-gc": "./src/main/history-gc.ts",
     "./main/history-gc-participant": "./src/main/history-gc-participant.ts",
     "./main/history-gc-exchange": "./src/main/history-gc-exchange.ts",
+    "./main/history-gc-endpoint": "./src/main/history-gc-endpoint.ts",
     "./main/retained-references": "./src/main/retained-references.ts",
     "./main/content-document": "./src/main/content-document.ts",
     "./main/content-projection": "./src/main/content-projection.ts",

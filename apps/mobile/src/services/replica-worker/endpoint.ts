@@ -604,27 +604,40 @@ export async function createMobileReplicaWorker(
         })(),
       };
     };
-    const endpoint: ReplicaEndpoint & {
-      rows(sql: string): Promise<Record<string, unknown>[]>;
-      refreshProjections(): Promise<void>;
-      prepareReferenceTarget(target: string): Promise<void>;
-      retentionRoots(
-        target: string
-      ): Promise<import("@tau/database-replication/retention-roots").ReplicaRetentionRoots>;
-      resourceGcParticipation(
-        input: WorkerReplicaCalls["resourceGcParticipation"]["input"]
-      ): Promise<WorkerReplicaCalls["resourceGcParticipation"]["output"]>;
-      resourceGcScope(): Promise<WorkerReplicaCalls["resourceGcScope"]["output"]>;
-      fieldOriginal(
-        input: WorkerReplicaCalls["fieldOriginal"]["input"]
-      ): Promise<WorkerReplicaCalls["fieldOriginal"]["output"]>;
-      resourceGcProbe(bytes: Uint8Array): Promise<WorkerReplicaCalls["resourceGcProbe"]["output"]>;
-    } = {
+    type HistoryGcMethods = {
+      [K in keyof WorkerReplicaCalls as K extends `historyGc${string}` ? K : never]: (
+        input: WorkerReplicaCalls[K]["input"]
+      ) => Promise<WorkerReplicaCalls[K]["output"]>;
+    };
+    const endpoint: ReplicaEndpoint &
+      HistoryGcMethods & {
+        rows(sql: string): Promise<Record<string, unknown>[]>;
+        refreshProjections(): Promise<void>;
+        prepareReferenceTarget(target: string): Promise<void>;
+        retentionRoots(
+          target: string
+        ): Promise<import("@tau/database-replication/retention-roots").ReplicaRetentionRoots>;
+        resourceGcParticipation(
+          input: WorkerReplicaCalls["resourceGcParticipation"]["input"]
+        ): Promise<WorkerReplicaCalls["resourceGcParticipation"]["output"]>;
+        resourceGcScope(): Promise<WorkerReplicaCalls["resourceGcScope"]["output"]>;
+        fieldOriginal(
+          input: WorkerReplicaCalls["fieldOriginal"]["input"]
+        ): Promise<WorkerReplicaCalls["fieldOriginal"]["output"]>;
+        resourceGcProbe(
+          bytes: Uint8Array
+        ): Promise<WorkerReplicaCalls["resourceGcProbe"]["output"]>;
+      } = {
       ...opened,
       setDiagnosticRound: round => request("diagnosticRound", round),
       receive: bytes => request("receive", bytes),
       retryIncompatibleInputs: () => request("retryIncompatibleInputs", undefined),
       reconcile: () => request("reconcile", undefined),
+      historyGcObserve: () => request("historyGcObserve", undefined),
+      historyGcParticipate: input => request("historyGcParticipate", input),
+      historyGcExecute: input => request("historyGcExecute", input),
+      historyGcAccept: input => request("historyGcAccept", input),
+      historyGcRestore: input => request("historyGcRestore", input),
       retentionRoots: target => request("retentionRoots", target),
       fieldOriginal: input => request("fieldOriginal", input),
       resourceGcParticipation: input => request("resourceGcParticipation", input),

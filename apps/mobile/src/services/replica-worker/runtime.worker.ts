@@ -1,3 +1,4 @@
+import { ReplicaHistoryGcEndpoint } from "@tau/database-replication/main/history-gc-endpoint";
 import {
   observeMobileReplicaFileSnapshot,
   replicaPlanningDirectory,
@@ -268,7 +269,19 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
   }
   if (!endpoint) throw new Error("REPLICA_CLOSED: 工作线程尚未打开资料库");
   const value = endpoint.endpoint;
+  const historyCollection = () =>
+    new ReplicaHistoryGcEndpoint(value.collection.bind(value), SCHEMA_REVISION);
   switch (request.method) {
+    case "historyGcObserve":
+      return historyCollection().observe();
+    case "historyGcParticipate":
+      return historyCollection().participate(request.input);
+    case "historyGcExecute":
+      return historyCollection().execute(request.input);
+    case "historyGcAccept":
+      return historyCollection().accept(request.input);
+    case "historyGcRestore":
+      return historyCollection().restore(request.input);
     case "diagnosticRound":
       diagnostics?.setRound(request.input);
       return;

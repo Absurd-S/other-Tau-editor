@@ -27,7 +27,12 @@ for (const backend of ["node", "wasm"] as const)
       new ReplicaDriver({}, join(directory, "source.db")),
       runtime ? runtime.open() : new ReplicaDriver({}, join(directory, "peer.db")),
     ];
-    for (const driver of drivers) driver.db.exec(historyGcSql);
+    for (const driver of drivers)
+      driver.db.exec(
+        historyGcSql +
+          "CREATE TABLE declared_holders(id TEXT PRIMARY KEY NOT NULL,version_id TEXT REFERENCES content_history_versions(id))"
+      );
+    const declarations = { ...policies, declared_holders: { identity: "natural" as const } };
     const id = (key: string) => canonicalJson(["document", key]);
     const doc = new Y.Doc({ gc: false });
     for (const [key, previous, checkpoint, retired = 0] of [
@@ -66,7 +71,7 @@ for (const backend of ["node", "wasm"] as const)
         await ReplicaStore.open(
           drivers[0]!,
           { source: "history-gc", epoch: "epoch", actor: "a" },
-          policies,
+          declarations,
           undefined,
           undefined,
           standardReplicaCodecs,
@@ -77,7 +82,7 @@ for (const backend of ["node", "wasm"] as const)
         await ReplicaStore.open(
           drivers[1]!,
           { source: "history-gc", epoch: "epoch", actor: "b" },
-          policies,
+          declarations,
           stores[0]!.checkpoint(),
           undefined,
           standardReplicaCodecs,
@@ -153,6 +158,25 @@ for (const backend of ["node", "wasm"] as const)
         })
       ).toMatchObject({ complete: false, candidates: [] });
       expect(drivers.map(driver => driver.db.serialize())).toEqual(before);
+      stores[0]!.write(db =>
+        db.prepare("INSERT INTO declared_holders VALUES('external',?)").run(id("a1"))
+      );
+      for (const frame of stores[0]!.frames())
+        expect(await stores[1]!.receive(frame)).toBe("known");
+      stores[1]!.reconcile();
+      const external = observe();
+      const externalPlan = planReplicaHistoryGc({
+        scope: plan.scope,
+        peers: peers(external),
+        observations: external,
+      });
+      expect(external.every(item => item.roots.includes(id("a1")))).toBe(true);
+      expect(externalPlan.candidates.map(item => item.id)).toEqual(["b0", "b1"].map(id));
+      writeFileSync(join(directory, "public-reference.db"), drivers[0]!.db.serialize());
+      writeFileSync(
+        join(directory, "public-reference.json"),
+        canonicalJson({ backend, observations: external, plan: externalPlan })
+      );
       drivers[1]!.db
         .prepare("UPDATE content_history_versions SET state=NULL,retired=1 WHERE id=?")
         .run(id("a2"));

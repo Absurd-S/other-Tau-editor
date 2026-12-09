@@ -4562,3 +4562,15 @@ C类授权已核对事实Mark、全部活跃端held和新轮confirm，来源端�
 独立只读SQL核验8份库（含HTTP对象库）：原事件及outbox保留，两端终态4事件相同，原metadata／时间／边保全，两份祖先原字节恢复，未引用载荷仍NULL；5份控制原件、guards及实际发布对象摘要逐项相符。另在4份终态执行20次独立历史回放，文件读取前后SHA不变，完整性／外键通过。证据为output/replica-business/stage5-history-gc-exchange.log、stage5-history-gc-exchange-{independent,replay}.json、stage5-history-gc-exchange-{native,clippy}.log；引擎／双端类型、双端Vite生产bundle和数据库边界通过。未运行实际Worker专项、真实大库或真机长测。
 
 这是核准执行／收发核心的关闭证据，不是C类普通端到端收口。剩余主线为共同控制轮次、真实私有历史持有及两端普通宿主、接收与水合的一次原生短CAS、解除后独立迟到分支自动续接和最终定向对账。schema52／167表／171索引、pending0、mainReplicationReleaseReady=false不变；阶段5第三期仍唯一进行中，阶段6等待全部验收提交。
+
+## 阶段5第三期：历史收发的一次规划提交与声明根
+
+Planned.collection已把所属Retention租约延长到整个规划、外层短CAS及效果发布结束，finally在成功、陈旧、失败路径均关闭租约。共用history-gc-endpoint提供观察／参与／执行／接纳／恢复命令，移动Worker转发同一实现。接纳GC事实与必需祖先水合形成一个变化集，不再要求普通调用方拆成多轮提交。通用ReplicaRootContributor.facts按声明处理器提供私有事实身份，Store.factRoots只读取得；没有声明时一律不完整，不把附件根的完整性转换成历史私有根为空的证明。真实缓存／会话的该贡献仍待接线，目前默认拒绝来源删除，没有提前开放C类入口。
+
+核对根集合时还补齐外部声明引用：历史处理器自行计算版本链／退役标记，其他表按FK、JSON或codec声明持有的历史版本仍进入同一根集合，必要祖先不能被回收。Node／WASM均以另一张真实声明表引用已经退役的版本验证候选收缩，没有按插件ID、样本ID或业务JSON特判。
+
+相关5文件20项最终通过，约19.79秒。新增边界为WASM规划到独立SQLite写端口：缺事实声明阻止授权，实际私有版本被读入；证明在操作前或接纳／水合后失效均零提交。写端口的临时触发器注入真实延迟外键COMMIT失败，主库、GC接收事件、祖先恢复事件、原队列及通知整体回滚；随后一次短事务重试成功，所有监听只在祖先齐全且租约仍持有时触发。该夹具不是本轮实际浏览器Worker→Rust运行，也不是iPhone验收，不能拼接成平台通过。
+
+独立只读SQL核验16份SQLite（含HTTP对象、失败与成功的独立写端库和外部引用快照），失败文件与提交前字节完全相同，原事件／队列、原metadata／时间／引用保持；终态两端事实和历史一致，外部声明引用及祖先保留。6份终态共30次独立历史回放通过，完整性／外键及文件读前后SHA不变。证据为output/replica-business/stage5-history-gc-endpoint.log、stage5-history-gc-endpoint-{independent,replay}.json。引擎／两端类型、两端Vite生产bundle及数据库边界通过；本轮无Rust实现变更，未重复原生标准检查、真实全库或真机长测。
+
+C类仍待完整控制轮次、实际私有历史持有贡献与两端普通宿主、解除后独立迟到输入的自动续接及真实Worker定向退出验收。一次规划提交的证明已经关闭，不能再把同一低层边界反复当作未完成项。schema52／167表／171索引、pending0及mainReplicationReleaseReady=false不变；阶段5第三期唯一进行中，阶段6保持等待全部验收提交。

@@ -3,8 +3,10 @@ import * as Y from "yjs";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
-import { canonicalJson } from "@tau/db-schema/replication";
+import { canonicalJson, REPLICA_METADATA } from "@tau/db-schema/replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
+import { ReplicaHistoryGcEndpoint } from "@tau/database-replication/main/history-gc-endpoint";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import {
@@ -263,6 +265,153 @@ for (const backend of ["node", "wasm"] as const)
             lateState
           )
       );
+      const native = new ReplicaDriver({}, Buffer.from(peer.db.serialize()));
+      const planning = runtime ?? (await WasmReplicaRuntime.create());
+      let retained = false,
+        openedProofs = 0,
+        closedProofs = 0,
+        validProof = true;
+      let declaredFacts = false,
+        invalidateAfterRead = false;
+      const privateVersions = [id("v1")];
+      let requireRetention = false,
+        commitCalls = 0;
+      const planned = new PlannedReplicaEndpoint(
+        {
+          check() {},
+          createDriver: image => planning.open(image),
+          async retention(expected) {
+            if (retained) throw new Error("overlapping-retention");
+            retained = true;
+            openedProofs++;
+            let validations = 0;
+            return {
+              local: {
+                read: () => ({ complete: true, roots: [] }),
+                ...(declaredFacts
+                  ? {
+                      facts: (_db: unknown, handler: string) => ({
+                        complete: handler === "history-payload@1",
+                        identities: privateVersions,
+                      }),
+                    }
+                  : {}),
+              },
+              valid: async () =>
+                validProof &&
+                native.stamp() === expected &&
+                (!invalidateAfterRead || ++validations < 2),
+              close: async () => {
+                retained = false;
+                closedProofs++;
+              },
+            };
+          },
+          async request(input) {
+            if (input.command === "stamp") return { token: native.stamp() };
+            if (input.command === "snapshot")
+              return { token: native.stamp(), image: native.db.serialize().toString("base64") };
+            if (input.command !== "commit") throw new Error("unexpected-command");
+            if (requireRetention && !retained) throw new Error("retention-closed-before-commit");
+            if (input.expected !== native.stamp()) return { applied: false };
+            commitCalls++;
+            native.db
+              .transaction(() => {
+                native.db.pragma("defer_foreign_keys=ON");
+                native.applyVerified(Buffer.from(String(input.bytes), "base64"), [
+                  "content_history_versions",
+                  "content_history_retirements",
+                  ...REPLICA_METADATA,
+                ]);
+              })
+              .immediate();
+            return { applied: true, token: native.stamp() };
+          },
+        },
+        b.configuration,
+        rules,
+        standardReplicaCodecs,
+        options
+      );
+      const collection = new ReplicaHistoryGcEndpoint(planned.collection.bind(planned), 52);
+      const plannedSeen: boolean[] = [];
+      try {
+        await planned.initialize();
+        requireRetention = true;
+        expect((await collection.observe()).blockers).toContain("local-roots-unconfirmed");
+        declaredFacts = true;
+        expect((await collection.observe()).roots).toContain(id("v1"));
+        privateVersions.length = 0;
+        const before = native.db.serialize();
+        writeFileSync(join(directory, "planned-before.db"), before);
+        const stopPlanned = planned.onCommitted(() =>
+          plannedSeen.push(
+            retained &&
+              Number(
+                native.db
+                  .prepare(
+                    "SELECT count(*) FROM content_history_versions WHERE version_key IN('v0','v1') AND state IS NULL"
+                  )
+                  .pluck()
+                  .get()
+              ) === 0
+          )
+        );
+        validProof = false;
+        await expect(collection.accept({ authorization, frame: committed.frame })).rejects.toThrow(
+          "REPLICA_HISTORY_GC_SOURCE_CHANGED"
+        );
+        expect(native.db.serialize()).toEqual(before);
+        expect(plannedSeen).toEqual([]);
+        expect(commitCalls).toBe(0);
+        expect(retained).toBe(false);
+        validProof = true;
+        invalidateAfterRead = true;
+        await expect(collection.accept({ authorization, frame: committed.frame })).rejects.toThrow(
+          "REPLICA_HISTORY_GC_SOURCE_CHANGED"
+        );
+        expect(native.db.serialize()).toEqual(before);
+        expect(plannedSeen).toEqual([]);
+        expect(commitCalls).toBe(0);
+        expect(retained).toBe(false);
+        invalidateAfterRead = false;
+        native.db.exec(
+          "CREATE TEMP TRIGGER fail_collection_commit AFTER UPDATE OF state ON main.content_history_versions WHEN NEW.version_key='unused' AND NEW.state IS NULL BEGIN INSERT INTO guard_child VALUES(900); END"
+        );
+        await expect(
+          collection.accept({ authorization, frame: committed.frame })
+        ).rejects.toThrow();
+        expect(commitCalls).toBe(1);
+        expect(native.db.serialize()).toEqual(before);
+        expect(plannedSeen).toEqual([]);
+        expect(retained).toBe(false);
+        writeFileSync(join(directory, "planned-failed.db"), native.db.serialize());
+        native.db.exec("DROP TRIGGER fail_collection_commit");
+        expect(
+          (await collection.accept({ authorization, frame: committed.frame })).restored
+        ).toEqual([id("v0"), id("v1")]);
+        expect(commitCalls).toBe(2);
+        expect(plannedSeen.length).toBeGreaterThan(0);
+        expect(plannedSeen.every(Boolean)).toBe(true);
+        expect((await collection.restore({ plan })).result).toMatchObject({
+          restored: [],
+          pending: [],
+        });
+        expect(
+          (await collection.participate({ action: "inspect", plan })).inspection
+        ).toMatchObject({
+          phase: "held",
+          protected: true,
+        });
+        expect(commitCalls).toBe(2);
+        expect(retained).toBe(false);
+        expect(openedProofs).toBe(closedProofs);
+        writeFileSync(join(directory, "planned-final.db"), native.db.serialize());
+        stopPlanned();
+      } finally {
+        await planned.close();
+        native.close();
+      }
       const seen: boolean[] = [];
       const stop = b.onCommitted(() =>
         seen.push(
@@ -337,6 +486,9 @@ for (const backend of ["node", "wasm"] as const)
           puts: [...puts],
           admittedName: name,
           coldPuts: 0,
+          plannedSeen,
+          plannedCommitCalls: commitCalls,
+          plannedProofs: { opened: openedProofs, closed: closedProofs },
           seen,
         })
       );

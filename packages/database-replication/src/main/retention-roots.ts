@@ -41,6 +41,8 @@ export function mainReplicaRootContributor(
   };
   return {
     contains,
+    facts: (db, handler) =>
+      ports.content?.facts?.(db, handler) ?? { complete: false, identities: [] },
     read(db) {
       const roots = new Map<string, RowReference>();
       const keep = (reference: string) => {

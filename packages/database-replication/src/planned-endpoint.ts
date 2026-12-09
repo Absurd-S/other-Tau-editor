@@ -225,9 +225,10 @@ export class PlannedReplicaEndpoint {
     }
   };
   private mutate<T>(
-    operation: (store: ReplicaStore) => T | Promise<T>,
+    operation: (store: ReplicaStore, retention?: PlannedReplicaRetention) => T | Promise<T>,
     checkpoint?: ReplicaCheckpoint,
-    crashBeforeCommit = false
+    crashBeforeCommit = false,
+    retain = false
   ): Promise<T> {
     return this.exclusive(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -246,6 +247,7 @@ export class PlannedReplicaEndpoint {
         let driver: ReplicaDriver | undefined = this.#cache?.driver;
         let stopNotices: (() => void) | undefined;
         let effects: PlannedReplicaEffects | undefined;
+        let retention: PlannedReplicaRetention | undefined;
         let attempted = false,
           acknowledged = false;
         try {
@@ -316,7 +318,8 @@ export class PlannedReplicaEndpoint {
           const notices: ReplicaCommitted[] = [];
           stopNotices = store.onCommitted(change => notices.push(change));
           effects = this.access.effects?.(driver.db);
-          const result = await operation(store);
+          if (retain) retention = await this.access.retention?.(token);
+          const result = await operation(store, retention);
           this.access.check();
           const delta = driver.takeDelta();
           const sequences = allocatorSequences(driver, this.access.allocators);
@@ -384,9 +387,13 @@ export class PlannedReplicaEndpoint {
           else if (driver?.db.open) driver.close();
           throw error;
         } finally {
-          effects?.discard();
-          stopNotices?.();
-          if (driver?.db.open) driver.stopDelta();
+          try {
+            effects?.discard();
+            stopNotices?.();
+            if (driver?.db.open) driver.stopDelta();
+          } finally {
+            await retention?.close();
+          }
         }
       }
       throw new Error("手机原生状态持续变化，未覆盖较新的数据");
@@ -531,6 +538,12 @@ export class PlannedReplicaEndpoint {
   fieldOriginal(input: ReplicaFieldOriginalRequest) {
     const frozen = structuredClone(input);
     return this.mutate(store => store.fieldOriginal(frozen));
+  }
+  /** 存储处理器在同一规划及原生提交期间借用所属持有证明。 */
+  collection<T>(
+    operation: (store: ReplicaStore, retention?: PlannedReplicaRetention) => T | Promise<T>
+  ): Promise<T> {
+    return this.mutate(operation, undefined, false, true);
   }
   resourceGcParticipation(
     input: ReplicaResourceGcRequest,

@@ -1,3 +1,4 @@
+import type { ReplicaHistoryGcEndpoint } from "@tau/database-replication/main/history-gc-endpoint";
 import type { ReplicaDiagnosticEvent } from "@tau/database-replication/diagnostics";
 import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
 import type {
@@ -62,7 +63,13 @@ export type WorkerReplicaOptions = Pick<
 export type WorkerReplicaDiagnostics = Awaited<
   ReturnType<typeof createMobileReplicaEndpoint>
 >["diagnostics"];
-export interface WorkerReplicaCalls extends PeerCalls {
+type HistoryGcCalls = {
+  [K in keyof ReplicaHistoryGcEndpoint as `historyGc${Capitalize<K>}`]: {
+    input: Parameters<ReplicaHistoryGcEndpoint[K]>[0];
+    output: Awaited<ReturnType<ReplicaHistoryGcEndpoint[K]>>;
+  };
+};
+export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
   diagnosticRound: { input: string; output: void };
   upgrade: {
     input: {
