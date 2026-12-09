@@ -9,6 +9,7 @@ import { standaloneImage } from "@tau/database-replication/physical";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import replicaMetadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
 import { canonicalJson } from "@tau/db-schema/replication";
+import { upgradeReplicaReferenceStorage } from "@tau/database-replication/metadata-maintenance";
 
 const sql =
   "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);CREATE TABLE fail_parent(id INTEGER PRIMARY KEY);CREATE TABLE fail_child(id INTEGER REFERENCES fail_parent(id) DEFERRABLE INITIALLY DEFERRED)";
@@ -415,301 +416,316 @@ it("来源变更不封口滚动清单，坏片和伪造展开长度拒绝接纳�
 });
 
 for (const platform of ["node", "wasm"] as const)
-  it(`${platform}滚动接纳保留原始基线，迟到离线删除与完整回放一致；COMMIT失败完整回滚后可重试`, async () => {
-    const { importReplicaRollup } = await import("@tau/database-replication/rollup-import");
-    const { prepareReplicaRollupSource } = await import("@tau/database-replication/rollup-state");
-    const { publishReplicaRollup } = await import("@tau/database-replication/rollup-transfer");
-    const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
-    const drivers = Array.from({ length: 6 }, () =>
-      runtime ? runtime.open() : new ReplicaDriver()
-    );
-    const [writer, offline, replay, candidate, naive, formal] = drivers;
-    if (!writer || !offline || !replay || !candidate || !naive || !formal)
-      throw new Error("隔离副本缺失");
-    const schema = `CREATE TABLE parents(id INTEGER PRIMARY KEY AUTOINCREMENT,bytes BLOB,ratio REAL);
+  for (const integer of [false, true])
+    it(`${platform}滚动接纳保留原始基线，迟到离线删除与完整回放一致；COMMIT失败完整回滚后可重试（整数布局=${integer}）`, async () => {
+      const { importReplicaRollup } = await import("@tau/database-replication/rollup-import");
+      const { prepareReplicaRollupSource } = await import("@tau/database-replication/rollup-state");
+      const { publishReplicaRollup } = await import("@tau/database-replication/rollup-transfer");
+      const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
+      const drivers = Array.from({ length: 6 }, () =>
+        runtime ? runtime.open() : new ReplicaDriver()
+      );
+      const [writer, offline, replay, candidate, naive, formal] = drivers;
+      if (!writer || !offline || !replay || !candidate || !naive || !formal)
+        throw new Error("隔离副本缺失");
+      const schema = `CREATE TABLE parents(id INTEGER PRIMARY KEY AUTOINCREMENT,bytes BLOB,ratio REAL);
 CREATE TABLE children(id INTEGER PRIMARY KEY AUTOINCREMENT,parent INTEGER NOT NULL REFERENCES parents(id),created INTEGER NOT NULL,caption TEXT NOT NULL,bytes BLOB NOT NULL);
 CREATE TABLE commit_parent(id INTEGER PRIMARY KEY);
 CREATE TABLE commit_child(id INTEGER REFERENCES commit_parent(id) DEFERRABLE INITIALLY DEFERRED)`;
-    const rules = {
-      parents: {},
-      children: {},
-      commit_parent: { scope: "local" as const },
-      commit_child: { scope: "local" as const },
-    };
-    for (const driver of drivers) driver.db.exec(schema);
-    formal.db.exec(replicaMetadataSql);
-    writer.db.exec("INSERT INTO parents VALUES(1,x'00FF80',1.25)");
-    candidate.db.exec("INSERT INTO commit_parent VALUES(7)");
-    const configuration = { source: `rollup-replay-${platform}`, epoch: "epoch", actor: "right" };
-    const a = await ReplicaStore.open(
-      writer,
-      configuration,
-      rules,
-      undefined,
-      undefined,
-      {},
-      epoch2
-    );
-    const original = a.checkpoint();
-    const b = await ReplicaStore.open(
-      offline,
-      { ...configuration, actor: "left" },
-      rules,
-      original,
-      undefined,
-      {},
-      epoch2
-    );
-    const control = await ReplicaStore.open(
-      replay,
-      { ...configuration, actor: "audit" },
-      rules,
-      original,
-      undefined,
-      {},
-      epoch2
-    );
-    let receiver: ReplicaStore | undefined, currentOnly: ReplicaStore | undefined;
-    const objects = new Map<string, Uint8Array>(),
-      puts: string[] = [];
-    const provider = {
-      async get(name: string) {
-        return objects.get(name)?.slice();
-      },
-      async putImmutable(name: string, bytes: Uint8Array) {
-        const saved = objects.get(name);
-        if (saved && bytesHash(saved) !== bytesHash(bytes)) throw new Error("immutable conflict");
-        objects.set(name, bytes.slice());
-        puts.push(name);
-      },
-      async list(prefix: string) {
-        return { names: [...objects.keys()].filter(name => name.startsWith(prefix)).sort() };
-      },
-    };
-    const sync = new AutomaticReplicaSync(a, provider, 1, 600000);
-    const sourceOriginals = () => ({
-      checkpoint: writer.db.prepare("SELECT hex(checkpoint) AS bytes FROM replica_state").get(),
-      events: writer.db
-        .prepare("SELECT id,hex(payload) AS bytes FROM replica_events ORDER BY id")
-        .all(),
-      outbox: writer.db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all(),
-    });
-    try {
-      a.write(db =>
-        db.exec(
-          "INSERT INTO children(parent,created,caption,bytes)VALUES(1,9223372036854775806,'中文 NUL → 字节',x'00FFFE80')"
-        )
-      );
-      b.write(db => db.exec("DELETE FROM parents WHERE id=1"));
-      await sync.start();
-      await sync.stop();
-      const before = sourceOriginals();
-      const rollup = await publishReplicaRollup(provider, await prepareReplicaRollupSource(a, 1));
-      const input = {
-        driver: candidate,
-        configuration: { ...configuration, actor: "joined" },
-        policies: rules,
-        options: epoch2,
-        schemaRevision: 1,
-        rollup,
+      const rules = {
+        parents: {},
+        children: {},
+        commit_parent: { scope: "local" as const },
+        commit_child: { scope: "local" as const },
       };
-      const { prepareDriverReplicaJoin } =
-        await import("@tau/database-replication/bootstrap-driver");
-      const { readReplicaJoinSource } = await import("@tau/database-replication/rollup-join");
-      for (const name of objects.keys())
-        if (name.includes("/checkpoint-parts/")) objects.delete(name);
-      const captured = {
-        sourceId: configuration.source,
-        generation: "candidate",
-        epoch: configuration.epoch,
-        actor: "formal",
-        profileHash: a.profile.hash,
-        tables: ["children", "parents"],
-      };
-      let rejectFinal = true;
-      const joinAccess = {
-        check: () => undefined,
-        async beforeCommit() {
-          if (rejectFinal) {
-            rejectFinal = false;
-            throw new Error("final installation interrupted");
-          }
-        },
-        async createDriver(image: Uint8Array) {
-          return formal.fork(image);
-        },
-        async checkpoint(profile: import("@tau/db-schema/replication").ReplicationProfile) {
-          return readReplicaJoinSource(
-            provider,
-            {
-              sourceId: configuration.source,
-              epoch: configuration.epoch,
-              profileHash: profile.hash,
-              schemaRevision: 1,
-            },
-            profile,
-            1,
-            2
-          );
-        },
-      };
-      const joinOptions = { configuration: captured, policies: rules, storeOptions: epoch2 };
-      await expect(prepareDriverReplicaJoin(formal, joinOptions, joinAccess)).rejects.toThrow(
-        "final installation interrupted"
-      );
-      expect(formal.db.prepare("SELECT * FROM replica_state").all()).toEqual([]);
-      expect(formal.db.prepare("SELECT * FROM replica_events").all()).toEqual([]);
-      expect(formal.db.prepare("SELECT * FROM children").all()).toEqual([]);
-      await prepareDriverReplicaJoin(formal, joinOptions, joinAccess);
-      expect(formal.db.prepare("SELECT * FROM children").all()).toEqual(
-        writer.db.prepare("SELECT * FROM children").all()
-      );
-      expect(
-        formal.db.prepare("SELECT id,hex(payload) AS bytes FROM replica_events ORDER BY id").all()
-      ).toEqual(before.events);
-      expect(formal.db.prepare("SELECT manifest_hash FROM replica_rollup_state").get()).toEqual({
-        manifest_hash: rollup.id,
-      });
-      expect(formal.db.prepare("SELECT actor_id FROM replica_state").get()).toEqual({
-        actor_id: "formal",
-      });
-      const capture = formal.db
-        .prepare("SELECT configuration,schema_cookie FROM replica_capture_state")
-        .get() as { configuration: string; schema_cookie: bigint };
-      expect(JSON.parse(capture.configuration)).toEqual(captured);
-      expect(capture.schema_cookie).toBe(formal.db.pragma("schema_version", { simple: true }));
-      const exec = candidate.db.exec.bind(candidate.db);
-      let failCommit = true;
-      candidate.db.exec = text => {
-        if (failCommit && text === "RELEASE replica_rollup_import") {
-          failCommit = false;
-          exec("INSERT INTO commit_child VALUES(999)");
-        }
-        return exec(text);
-      };
-      await expect(importReplicaRollup(input)).rejects.toThrow(/FOREIGN KEY|787/i);
-      candidate.db.exec = exec;
-      expect(candidate.db.inTransaction).toBe(false);
-      expect(candidate.db.prepare("SELECT * FROM children").all()).toEqual([]);
-      expect(candidate.db.prepare("SELECT * FROM commit_child").all()).toEqual([]);
-      expect(candidate.db.prepare("SELECT * FROM commit_parent").all()).toEqual([{ id: 7n }]);
-      expect(
-        candidate.db.prepare("SELECT name FROM sqlite_schema WHERE name='replica_state'").all()
-      ).toEqual([]);
-      expect(sourceOriginals()).toEqual(before);
-      receiver = await importReplicaRollup(input);
-      expect(receiver.checkpoint()).toEqual(original);
-      const beforeOriginalReads = candidate.db.serialize();
-      for (const row of original.rows)
-        for (const [field, value] of Object.entries(row.fields))
-          expect(
-            receiver.fieldOriginal({
-              source: configuration.source,
-              epoch: configuration.epoch,
-              row: row.ref,
-              field,
-              origin: { kind: "baseline", checkpoint: original.id },
-              sha256: bytesHash(new TextEncoder().encode(canonicalJson(value.value))),
-            })
-          ).toEqual({ originalProfile: original.profile, field: value });
-      expect(candidate.db.serialize()).toEqual(beforeOriginalReads);
-      expect(
-        candidate.db
-          .prepare(
-            "SELECT created,typeof(created) AS storage,caption,hex(bytes) AS bytes FROM children"
-          )
-          .all()
-      ).toEqual([
-        {
-          created: 9223372036854775806n,
-          storage: "integer",
-          caption: "中文 NUL → 字节",
-          bytes: "00FFFE80",
-        },
-      ]);
-      expect(
-        candidate.db
-          .prepare(
-            "SELECT bytes,typeof(bytes) AS storage,ratio,typeof(ratio) AS numeric_storage FROM parents"
-          )
-          .all()
-      ).toEqual(
-        writer.db
-          .prepare(
-            "SELECT bytes,typeof(bytes) AS storage,ratio,typeof(ratio) AS numeric_storage FROM parents"
-          )
-          .all()
-      );
-      expect(
-        candidate.db
-          .prepare("SELECT id,hex(payload) AS bytes FROM replica_events ORDER BY id")
-          .all()
-      ).toEqual(before.events);
-      expect(candidate.db.prepare("SELECT * FROM replica_outbox").all()).toEqual([]);
-      await expect(importReplicaRollup(input)).rejects.toThrow("REPLICA_ROLLUP_TARGET_NOT_EMPTY");
-      const [late] = b.frames();
-      if (!late) throw new Error("离线原件缺失");
-      currentOnly = await ReplicaStore.open(
-        naive,
-        { ...configuration, actor: "naive" },
+      for (const driver of drivers) driver.db.exec(schema);
+      formal.db.exec(replicaMetadataSql);
+      writer.db.exec("INSERT INTO parents VALUES(1,x'00FF80',1.25)");
+      candidate.db.exec("INSERT INTO commit_parent VALUES(7)");
+      const configuration = { source: `rollup-replay-${platform}`, epoch: "epoch", actor: "right" };
+      let a = await ReplicaStore.open(
+        writer,
+        configuration,
         rules,
-        { ...original, rows: a.logicalRows() },
+        undefined,
         undefined,
         {},
         epoch2
       );
-      await currentOnly.receive(late);
-      currentOnly.reconcile();
-      // 单独把当前状态改成基线，会把原先应成功的较早删除变成冲突。
-      expect(naive.db.prepare("SELECT id FROM children").all()).toEqual([{ id: 1n }]);
-      for (const frame of a.frames()) await control.receive(frame);
-      await control.receive(late);
-      control.reconcile();
-      receiver.close({ keepDatabase: true });
-      receiver = await ReplicaStore.open(
-        candidate,
-        input.configuration,
+      if (integer) {
+        a.close({ keepDatabase: true });
+        writer.db.transaction(() => upgradeReplicaReferenceStorage(writer.db)).immediate();
+        a = await ReplicaStore.open(writer, configuration, rules, undefined, undefined, {}, epoch2);
+        candidate.db.exec(replicaMetadataSql);
+        for (const driver of [candidate, formal])
+          driver.db.transaction(() => upgradeReplicaReferenceStorage(driver.db)).immediate();
+      }
+      const originalCandidateSchema = candidate.db
+        .prepare("SELECT name,sql FROM sqlite_schema ORDER BY name")
+        .all();
+      const original = a.checkpoint();
+      const b = await ReplicaStore.open(
+        offline,
+        { ...configuration, actor: "left" },
         rules,
-        undefined,
+        original,
         undefined,
         {},
-        { ...epoch2, initialization: "resume" }
+        epoch2
       );
-      await receiver.receive(late);
-      receiver.reconcile();
-      expect(replay.db.prepare("SELECT * FROM parents").all()).toEqual([]);
-      expect(replay.db.prepare("SELECT * FROM children").all()).toEqual([]);
-      expect(candidate.db.prepare("SELECT * FROM parents").all()).toEqual([]);
-      expect(candidate.db.prepare("SELECT * FROM children").all()).toEqual([]);
-      expect(receiver.logicalRows()).toEqual(control.logicalRows());
-      expect(receiver.outcomes()).toEqual(control.outcomes());
-      expect(receiver.outcomes().map(item => [item.event, item.status])).toEqual([
-        ["left#1", "applied"],
-        ["right#1", "conflict"],
-      ]);
-      expect(candidate.db.pragma("foreign_key_check")).toEqual([]);
-      expect(candidate.db.pragma("integrity_check", { simple: true })).toBe("ok");
-      expect(sourceOriginals()).toEqual(before);
-      const directory = resolve("../../output/replica-business/rollup-import", randomUUID());
-      mkdirSync(directory, { recursive: true });
-      for (const [name, driver] of [
-        ["source", writer],
-        ["offline", offline],
-        ["replay", replay],
-        ["joined", candidate],
-        ["current-only", naive],
-        ["formal", formal],
-      ] as const)
-        writeFileSync(resolve(directory, `${name}.db`), standaloneImage(driver.db.serialize()));
-      writeFileSync(resolve(directory, "manifest.json"), JSON.stringify(rollup.manifest, null, 2));
-      console.log(`[stage5-rollup-import] ${directory}`);
-    } finally {
-      await sync.stop();
-      for (const store of [a, b, control, receiver, currentOnly])
-        store?.close({ keepDatabase: true });
-      for (const driver of drivers) driver.close();
-    }
-  });
+      const control = await ReplicaStore.open(
+        replay,
+        { ...configuration, actor: "audit" },
+        rules,
+        original,
+        undefined,
+        {},
+        epoch2
+      );
+      let receiver: ReplicaStore | undefined, currentOnly: ReplicaStore | undefined;
+      const objects = new Map<string, Uint8Array>(),
+        puts: string[] = [];
+      const provider = {
+        async get(name: string) {
+          return objects.get(name)?.slice();
+        },
+        async putImmutable(name: string, bytes: Uint8Array) {
+          const saved = objects.get(name);
+          if (saved && bytesHash(saved) !== bytesHash(bytes)) throw new Error("immutable conflict");
+          objects.set(name, bytes.slice());
+          puts.push(name);
+        },
+        async list(prefix: string) {
+          return { names: [...objects.keys()].filter(name => name.startsWith(prefix)).sort() };
+        },
+      };
+      const sync = new AutomaticReplicaSync(a, provider, 1, 600000);
+      const sourceOriginals = () => ({
+        checkpoint: writer.db.prepare("SELECT hex(checkpoint) AS bytes FROM replica_state").get(),
+        events: writer.db
+          .prepare("SELECT id,hex(payload) AS bytes FROM replica_events ORDER BY id")
+          .all(),
+        outbox: writer.db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all(),
+      });
+      try {
+        a.write(db =>
+          db.exec(
+            "INSERT INTO children(parent,created,caption,bytes)VALUES(1,9223372036854775806,'中文 NUL → 字节',x'00FFFE80')"
+          )
+        );
+        b.write(db => db.exec("DELETE FROM parents WHERE id=1"));
+        await sync.start();
+        await sync.stop();
+        const before = sourceOriginals();
+        const rollup = await publishReplicaRollup(provider, await prepareReplicaRollupSource(a, 1));
+        const input = {
+          driver: candidate,
+          configuration: { ...configuration, actor: "joined" },
+          policies: rules,
+          options: epoch2,
+          schemaRevision: 1,
+          rollup,
+        };
+        const { prepareDriverReplicaJoin } =
+          await import("@tau/database-replication/bootstrap-driver");
+        const { readReplicaJoinSource } = await import("@tau/database-replication/rollup-join");
+        for (const name of objects.keys())
+          if (name.includes("/checkpoint-parts/")) objects.delete(name);
+        const captured = {
+          sourceId: configuration.source,
+          generation: "candidate",
+          epoch: configuration.epoch,
+          actor: "formal",
+          profileHash: a.profile.hash,
+          tables: ["children", "parents"],
+        };
+        let rejectFinal = true;
+        const joinAccess = {
+          check: () => undefined,
+          async beforeCommit() {
+            if (rejectFinal) {
+              rejectFinal = false;
+              throw new Error("final installation interrupted");
+            }
+          },
+          async createDriver(image: Uint8Array) {
+            return formal.fork(image);
+          },
+          async checkpoint(profile: import("@tau/db-schema/replication").ReplicationProfile) {
+            return readReplicaJoinSource(
+              provider,
+              {
+                sourceId: configuration.source,
+                epoch: configuration.epoch,
+                profileHash: profile.hash,
+                schemaRevision: 1,
+              },
+              profile,
+              1,
+              2
+            );
+          },
+        };
+        const joinOptions = { configuration: captured, policies: rules, storeOptions: epoch2 };
+        await expect(prepareDriverReplicaJoin(formal, joinOptions, joinAccess)).rejects.toThrow(
+          "final installation interrupted"
+        );
+        expect(formal.db.prepare("SELECT * FROM replica_state").all()).toEqual([]);
+        expect(formal.db.prepare("SELECT * FROM replica_events").all()).toEqual([]);
+        expect(formal.db.prepare("SELECT * FROM children").all()).toEqual([]);
+        await prepareDriverReplicaJoin(formal, joinOptions, joinAccess);
+        expect(formal.db.prepare("SELECT * FROM children").all()).toEqual(
+          writer.db.prepare("SELECT * FROM children").all()
+        );
+        expect(
+          formal.db.prepare("SELECT id,hex(payload) AS bytes FROM replica_events ORDER BY id").all()
+        ).toEqual(before.events);
+        expect(formal.db.prepare("SELECT manifest_hash FROM replica_rollup_state").get()).toEqual({
+          manifest_hash: rollup.id,
+        });
+        expect(formal.db.prepare("SELECT actor_id FROM replica_state").get()).toEqual({
+          actor_id: "formal",
+        });
+        const capture = formal.db
+          .prepare("SELECT configuration,schema_cookie FROM replica_capture_state")
+          .get() as { configuration: string; schema_cookie: bigint };
+        expect(JSON.parse(capture.configuration)).toEqual(captured);
+        expect(capture.schema_cookie).toBe(formal.db.pragma("schema_version", { simple: true }));
+        const exec = candidate.db.exec.bind(candidate.db);
+        let failCommit = true;
+        candidate.db.exec = text => {
+          if (failCommit && text === "RELEASE replica_rollup_import") {
+            failCommit = false;
+            exec("INSERT INTO commit_child VALUES(999)");
+          }
+          return exec(text);
+        };
+        await expect(importReplicaRollup(input)).rejects.toThrow(/FOREIGN KEY|787/i);
+        candidate.db.exec = exec;
+        expect(candidate.db.inTransaction).toBe(false);
+        expect(candidate.db.prepare("SELECT * FROM children").all()).toEqual([]);
+        expect(candidate.db.prepare("SELECT * FROM commit_child").all()).toEqual([]);
+        expect(candidate.db.prepare("SELECT * FROM commit_parent").all()).toEqual([{ id: 7n }]);
+        expect(
+          candidate.db.prepare("SELECT name,sql FROM sqlite_schema ORDER BY name").all()
+        ).toEqual(originalCandidateSchema);
+        expect(sourceOriginals()).toEqual(before);
+        receiver = await importReplicaRollup(input);
+        expect(receiver.checkpoint()).toEqual(original);
+        const beforeOriginalReads = candidate.db.serialize();
+        for (const row of original.rows)
+          for (const [field, value] of Object.entries(row.fields))
+            expect(
+              receiver.fieldOriginal({
+                source: configuration.source,
+                epoch: configuration.epoch,
+                row: row.ref,
+                field,
+                origin: { kind: "baseline", checkpoint: original.id },
+                sha256: bytesHash(new TextEncoder().encode(canonicalJson(value.value))),
+              })
+            ).toEqual({ originalProfile: original.profile, field: value });
+        expect(candidate.db.serialize()).toEqual(beforeOriginalReads);
+        expect(
+          candidate.db
+            .prepare(
+              "SELECT created,typeof(created) AS storage,caption,hex(bytes) AS bytes FROM children"
+            )
+            .all()
+        ).toEqual([
+          {
+            created: 9223372036854775806n,
+            storage: "integer",
+            caption: "中文 NUL → 字节",
+            bytes: "00FFFE80",
+          },
+        ]);
+        expect(
+          candidate.db
+            .prepare(
+              "SELECT bytes,typeof(bytes) AS storage,ratio,typeof(ratio) AS numeric_storage FROM parents"
+            )
+            .all()
+        ).toEqual(
+          writer.db
+            .prepare(
+              "SELECT bytes,typeof(bytes) AS storage,ratio,typeof(ratio) AS numeric_storage FROM parents"
+            )
+            .all()
+        );
+        expect(
+          candidate.db
+            .prepare("SELECT id,hex(payload) AS bytes FROM replica_events ORDER BY id")
+            .all()
+        ).toEqual(before.events);
+        expect(candidate.db.prepare("SELECT * FROM replica_outbox").all()).toEqual([]);
+        await expect(importReplicaRollup(input)).rejects.toThrow("REPLICA_ROLLUP_TARGET_NOT_EMPTY");
+        const [late] = b.frames();
+        if (!late) throw new Error("离线原件缺失");
+        currentOnly = await ReplicaStore.open(
+          naive,
+          { ...configuration, actor: "naive" },
+          rules,
+          { ...original, rows: a.logicalRows() },
+          undefined,
+          {},
+          epoch2
+        );
+        await currentOnly.receive(late);
+        currentOnly.reconcile();
+        // 单独把当前状态改成基线，会把原先应成功的较早删除变成冲突。
+        expect(naive.db.prepare("SELECT id FROM children").all()).toEqual([{ id: 1n }]);
+        for (const frame of a.frames()) await control.receive(frame);
+        await control.receive(late);
+        control.reconcile();
+        receiver.close({ keepDatabase: true });
+        receiver = await ReplicaStore.open(
+          candidate,
+          input.configuration,
+          rules,
+          undefined,
+          undefined,
+          {},
+          { ...epoch2, initialization: "resume" }
+        );
+        await receiver.receive(late);
+        receiver.reconcile();
+        expect(replay.db.prepare("SELECT * FROM parents").all()).toEqual([]);
+        expect(replay.db.prepare("SELECT * FROM children").all()).toEqual([]);
+        expect(candidate.db.prepare("SELECT * FROM parents").all()).toEqual([]);
+        expect(candidate.db.prepare("SELECT * FROM children").all()).toEqual([]);
+        expect(receiver.logicalRows()).toEqual(control.logicalRows());
+        expect(receiver.outcomes()).toEqual(control.outcomes());
+        expect(receiver.outcomes().map(item => [item.event, item.status])).toEqual([
+          ["left#1", "applied"],
+          ["right#1", "conflict"],
+        ]);
+        expect(candidate.db.pragma("foreign_key_check")).toEqual([]);
+        expect(candidate.db.pragma("integrity_check", { simple: true })).toBe("ok");
+        expect(sourceOriginals()).toEqual(before);
+        const directory = resolve("../../output/replica-business/rollup-import", randomUUID());
+        mkdirSync(directory, { recursive: true });
+        for (const [name, driver] of [
+          ["source", writer],
+          ["offline", offline],
+          ["replay", replay],
+          ["joined", candidate],
+          ["current-only", naive],
+          ["formal", formal],
+        ] as const)
+          writeFileSync(resolve(directory, `${name}.db`), standaloneImage(driver.db.serialize()));
+        writeFileSync(
+          resolve(directory, "manifest.json"),
+          JSON.stringify(rollup.manifest, null, 2)
+        );
+        console.log(`[stage5-rollup-import] ${directory}`);
+      } finally {
+        await sync.stop();
+        for (const store of [a, b, control, receiver, currentOnly])
+          store?.close({ keepDatabase: true });
+        for (const driver of drivers) driver.close();
+      }
+    });
 
 it("滚动接纳沿公开历史规则恢复旧基线与原编码，新字段保真且不会把当前快照冒充原规则", async () => {
   const { importReplicaRollup } = await import("@tau/database-replication/rollup-import");

@@ -2,7 +2,7 @@
 import { expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { statSync, writeFileSync } from "node:fs";
+import { statSync, writeFileSync, mkdirSync } from "node:fs";
 import { resolve, relative, isAbsolute } from "node:path";
 import { canonicalJson, referenceKey, REPLICA_METADATA } from "@tau/db-schema/replication";
 import { ReplicaStore } from "@tau/database-replication/store";
@@ -344,7 +344,14 @@ it.each(["Node", "WASM"] as const)(
       ).toThrow(/FOREIGN|constraint/i);
       expect(durable()).toEqual(original);
       expect(db.prepare("SELECT * FROM replica_reference_basis").all()).toEqual([]);
+      const nativeDirectory =
+        engine === "Node" ? process.env.TAU_NATIVE_REFERENCE_MIGRATION : undefined;
+      if (nativeDirectory) {
+        mkdirSync(nativeDirectory, { recursive: true });
+        writeFileSync(resolve(nativeDirectory, "legacy.db"), db.serialize());
+      }
       db.transaction(() => upgradeReplicaReferenceStorage(db)).immediate();
+      if (nativeDirectory) writeFileSync(resolve(nativeDirectory, "integer.db"), db.serialize());
       expect(durable()).toEqual(original);
       store = await ReplicaStore.open(driver, config, declarations);
       expect(store.logicalRows()).toEqual(logical);
@@ -454,6 +461,25 @@ it.each(["Node", "WASM"] as const)(
         encoded: Uint8Array;
         original: string;
       }[];
+      if (engine === "Node" && process.env.TAU_NATIVE_REFERENCE_CORPUS) {
+        writeFileSync(
+          process.env.TAU_NATIVE_REFERENCE_CORPUS,
+          JSON.stringify({
+            material: canonicalJson({
+              version: 2,
+              basis,
+              sha256: createHash("sha256").update(canonicalJson(basis)).digest("hex"),
+            }),
+            cases: rows.map(row => ({
+              original: row.original,
+              encoded: Buffer.from(row.encoded).toString("hex"),
+              sqlText: Object.values(JSON.parse(row.original) as Record<string, string>).every(
+                value => Buffer.from(value, "utf8").toString("utf8") === value
+              ),
+            })),
+          })
+        );
+      }
       for (const row of rows) {
         expect(decodeStoredReference(row.encoded, basis)).toEqual(JSON.parse(row.original));
         const damaged = new Uint8Array(row.encoded);

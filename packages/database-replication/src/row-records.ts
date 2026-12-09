@@ -114,6 +114,41 @@ export class ReplicaRowRecords {
           .get() as bigint)
       : 0n;
   }
+  restoreBaseline(ref: RowReference, bytes: Buffer | null): boolean {
+    const address = this.identities.address(ref);
+    if (address === undefined) return false;
+    return (
+      this.statement(
+        this.integer
+          ? "UPDATE replica_rows SET materialized=COALESCE(materialized,baseline),baseline=?,baseline_order=CASE WHEN ? IS NULL THEN NULL ELSE baseline_order END WHERE id=?"
+          : "UPDATE replica_rows SET materialized=COALESCE(materialized,baseline),baseline=? WHERE row_key=?"
+      ).run(...(this.integer ? [bytes, bytes, address] : [bytes, address])).changes === 1
+    );
+  }
+  restoreBaselineOrder(scratch: Database.Database): void {
+    if (!this.integer) return;
+    scratch.exec(
+      "CREATE TABLE baseline_order(row_key TEXT PRIMARY KEY NOT NULL,address INTEGER NOT NULL)WITHOUT ROWID"
+    );
+    try {
+      const insert = scratch.prepare("INSERT INTO baseline_order VALUES(?,?)");
+      for (const row of this.scan("baseline") as Iterable<Record>) {
+        if (typeof row.id !== "bigint") throw new Error("复制基线地址损坏");
+        insert.run(row.row_key, row.id);
+      }
+      this.db.exec("UPDATE replica_rows SET baseline_order=NULL");
+      const update = this.statement("UPDATE replica_rows SET baseline_order=? WHERE id=?");
+      let ordinal = 0n;
+      for (const address of scratch
+        .prepare("SELECT address FROM baseline_order ORDER BY row_key")
+        .safeIntegers()
+        .pluck()
+        .iterate())
+        update.run(ordinal++, address);
+    } finally {
+      scratch.exec("DROP TABLE baseline_order");
+    }
+  }
   write(
     ref: RowReference,
     kind: "baseline" | "materialized",

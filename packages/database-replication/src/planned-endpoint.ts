@@ -10,6 +10,7 @@ import {
   readLogicalRows,
   wrapReplicaPublicationFrame,
   REPLICA_METADATA,
+  referenceKey,
 } from "@tau/db-schema/replication";
 import type {
   ReplicaCheckpoint,
@@ -41,6 +42,8 @@ import { ReplicaProfileHistory } from "./profile-history";
 import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { readReplicaRowWitness } from "./row-witness";
+import { decodeReplicaReferenceBasis } from "./reference-storage";
+import { decodeStoredReference } from "./stored-values";
 import type { ReplicaRollupWitness } from "./rollup-installation";
 import type { ReplicaRollupPart } from "./rollup-transfer";
 import type { ReplicaRootContributor } from "./retention-roots";
@@ -414,6 +417,18 @@ export class PlannedReplicaEndpoint {
     return this.readCheckpointSource(true);
   }
   private async readCheckpointSource(publication: boolean): Promise<ReplicaCheckpointSource> {
+    const hasBasis =
+      (
+        await this.rows(
+          "SELECT name FROM sqlite_schema WHERE name='replica_reference_basis' AND type='table'"
+        )
+      ).length !== 0;
+    const material = hasBasis
+      ? (await this.rows("SELECT material FROM replica_reference_basis WHERE id='main'"))[0]
+          ?.material
+      : undefined;
+    const basis = material === undefined ? undefined : decodeReplicaReferenceBasis(material);
+    const integer = basis !== undefined;
     const count = (
       await this.rows("SELECT count(*) AS total FROM replica_rows WHERE baseline IS NOT NULL")
     )[0]?.total;
@@ -434,14 +449,27 @@ export class PlannedReplicaEndpoint {
       pages: (async function* () {
         let after: string | undefined;
         for (;;) {
-          const values = await queryRows(replicaRowsPageSql("baseline", 500, after));
+          const values = await queryRows(
+            replicaRowsPageSql("baseline", 500, after, undefined, integer)
+          );
           if (!values.length) return;
-          const last = values.at(-1)?.row_key;
+          const last = integer ? values.at(-1)?.cursor : values.at(-1)?.row_key;
           if (typeof last !== "string") throw new Error("手机基线分页游标无效");
           after = last;
           if (values.some(value => !(value.payload instanceof Uint8Array)))
             throw new Error("手机基线分页损坏");
-          const records = values as unknown as StoredReplicaRow[];
+          const records = values.map(value => {
+            if (!basis) return value as unknown as StoredReplicaRow;
+            if (!(value.encoded instanceof Uint8Array)) throw new Error("手机基线引用损坏");
+            const ref = decodeStoredReference(value.encoded, basis);
+            if (ref.table !== value.table_name) throw new Error("手机基线引用身份不符");
+            return {
+              ...value,
+              row_key: referenceKey(ref),
+              global_key: ref.key,
+              birth: ref.birth,
+            } as unknown as StoredReplicaRow;
+          });
           const input = records.some(value => readReplicaRowWitness(value.payload))
             ? await readWitnesses(records)
             : records.map(value => decodeStoredRow(value, () => Buffer.from(original.id, "utf8")));

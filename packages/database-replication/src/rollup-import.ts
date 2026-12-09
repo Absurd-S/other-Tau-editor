@@ -22,6 +22,7 @@ import { quoteIdentifier } from "./catalog";
 import type { ReplicaDriver } from "./driver";
 import { bytesHash } from "./objects";
 import { ReplicaRows } from "./rows";
+import { ReplicaRowRecords } from "./row-records";
 import { encodeStoredRow } from "./row-encoding";
 import { decodeStoredKey } from "./stored-values";
 import { decodeReplicaProfileMaterial } from "./schema-history";
@@ -50,9 +51,7 @@ function restoreOrigins(
   seen: Database.Database
 ) {
   const remember = seen.prepare("INSERT INTO origins VALUES(?)");
-  const restore = driver.db.prepare(
-    "UPDATE replica_rows SET materialized=COALESCE(materialized,baseline),baseline=? WHERE row_key=?"
-  );
+  const records = new ReplicaRowRecords(driver.db);
   for (const page of pages("origins"))
     for (const bytes of page) {
       const item = readObject(JSON.parse(decodeUtf8(bytes))),
@@ -62,11 +61,10 @@ function restoreOrigins(
       remember.run(key);
       const row = item.baseline === null ? null : readLogicalRows([item.baseline], profile)[0];
       if (row === undefined || (row !== null && referenceKey(row.ref) !== key)) invalid();
-      if (
-        restore.run(row === null ? null : encodeStoredRow(row, encodeUtf8(id)), key).changes !== 1
-      )
+      if (!records.restoreBaseline(ref, row === null ? null : encodeStoredRow(row, encodeUtf8(id))))
         invalid();
     }
+  records.restoreBaselineOrder(seen);
 }
 
 function restoreMetadata(driver: ReplicaDriver, pages: Pages) {

@@ -45,6 +45,8 @@ pub(crate) mod replica_library;
 pub(crate) mod replica_library_bootstrap;
 pub(crate) mod replica_library_lock;
 pub(crate) mod replica_library_publication;
+mod replica_reference;
+mod replica_reference_storage;
 pub(crate) mod replica_registration;
 mod replica_rollup;
 mod replica_row_reencoding;

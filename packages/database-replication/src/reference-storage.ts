@@ -37,11 +37,7 @@ export function usesIntegerReplicaRows(db: Database.Database): boolean {
   return value;
 }
 
-function readBasis(db: Database.Database): StoredReferenceBasis {
-  const bytes = db
-    .prepare("SELECT material FROM replica_reference_basis WHERE id='main'")
-    .pluck()
-    .get();
+export function decodeReplicaReferenceBasis(bytes: unknown): StoredReferenceBasis {
   if (!(bytes instanceof Uint8Array)) throw damagedReplicaStorage();
   const value: unknown = JSON.parse(decodeUtf8(bytes));
   if (!value || typeof value !== "object") throw damagedReplicaStorage();
@@ -98,7 +94,10 @@ export class ReplicaIdentities {
   private encodedBytes = 0;
   constructor(readonly db: Database.Database) {
     this.integerRows = usesIntegerReplicaRows(db);
-    if (this.integerRows) this.basis = readBasis(db);
+    if (this.integerRows)
+      this.basis = decodeReplicaReferenceBasis(
+        db.prepare("SELECT material FROM replica_reference_basis WHERE id='main'").pluck().get()
+      );
   }
   statement(sql: string): Database.Statement {
     let value = this.statements.get(sql);

@@ -114,6 +114,19 @@ impl SqlValue {
     }
 }
 impl RowChange {
+    pub(crate) fn integer_key(&self, column: usize) -> Option<i64> {
+        if self.primary_key.get(column) != Some(&true) {
+            return None;
+        }
+        self.old_values
+            .get(column)
+            .into_iter()
+            .chain(self.new_values.get(column))
+            .find_map(|value| match value {
+                SqlValue::Integer(value) => value.parse().ok(),
+                _ => None,
+            })
+    }
     pub(crate) fn new_is_null(&self, column: usize) -> bool {
         matches!(self.new_values.get(column), Some(SqlValue::Null))
     }

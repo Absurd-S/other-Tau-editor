@@ -31,8 +31,8 @@ type LegacyIdentity = {
 };
 type LegacyRow = LegacyIdentity & {
   row_key: string;
-  baseline: Uint8Array | null;
-  materialized: Uint8Array | null;
+  baseline: Uint8Array | string | null;
+  materialized: Uint8Array | string | null;
 };
 function reference(row: LegacyIdentity): RowReference {
   if ([row.table_name, row.global_key, row.birth].some(value => typeof value !== "string"))
@@ -185,8 +185,12 @@ export function upgradeReplicaReferenceStorage(db: Database.Database): void {
         insertIdentity.run(key, id, ref.table, null);
       }
       update.run(
-        row.baseline === null ? null : Buffer.from(row.baseline),
-        row.materialized === null ? null : Buffer.from(row.materialized),
+        typeof row.baseline === "string" || row.baseline === null
+          ? row.baseline
+          : Buffer.from(row.baseline),
+        typeof row.materialized === "string" || row.materialized === null
+          ? row.materialized
+          : Buffer.from(row.materialized),
         row.baseline === null ? null : ordinal++,
         id
       );

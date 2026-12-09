@@ -11,6 +11,7 @@ import {
 } from "../replica-file-snapshot";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { upgradeReplicaReferenceStorage } from "@tau/database-replication/metadata-maintenance";
 import { bytesHash } from "@tau/database-replication/transport";
 import {
   recoverMainReplicaProfile,
@@ -113,6 +114,7 @@ export async function upgradeMobileReplica(
     const driver = prepared.driver;
     let store: ReplicaStore | undefined;
     try {
+      driver.db.transaction(() => upgradeReplicaReferenceStorage(driver.db)).immediate();
       const catalog = readReplicationCatalog(driver.db);
       const policies = input.policies ?? requireMainReplicationPolicies(catalog);
       let witness = "";
@@ -166,7 +168,13 @@ export async function upgradeMobileReplica(
           changes,
           target: {
             kind: "upgrade",
-            plan: { next, profile, witness, protocolEpoch: REPLICA_VERSION.protocolEpoch },
+            plan: {
+              next,
+              profile,
+              witness,
+              protocolEpoch: REPLICA_VERSION.protocolEpoch,
+              referenceStorage: 2,
+            },
           },
         },
         transport

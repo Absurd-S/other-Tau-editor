@@ -124,6 +124,7 @@ export type MobileChangesetTarget =
         profile: import("@tau/db-schema/replication").ReplicationProfile;
         witness: string;
         protocolEpoch?: number;
+        referenceStorage?: 2;
       };
     };
 

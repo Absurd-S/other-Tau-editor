@@ -4710,3 +4710,19 @@ Node／WASM的既有v2完整载荷显式转换、转换中失败、真实延迟�
 ## 阶段6批次边界合入master
 
 共用引用布局及显式迁移已保存65a2d80f9。本批获取并合入origin/master fdbef8425的11个提交，保留转录后台生产者、播放器诊断、编辑与导出等主线改动。笔记编辑器两处冲突合并为所属命令作用域／完整出生身份的已加载见证：首次打开读取正文，已取消读响应不能覆盖当前结果，同一身份刷新保留本机正文／标题输入，新草稿立即接收父组件实体时不重读正文。合并前后双方相关行为断言保留，共7项通过，桌面类型检查通过；不做视觉验收。证据为stage6-master-merge-note.log与stage6-master-merge-desktop-types.log。合并未改变阶段顺序，mainReplicationReleaseReady仍false，下一块仍为阶段6原生端口与正式宿主。
+
+## 阶段6原生紧凑引用迁移、分页与滚动接纳
+
+原生端独立实现同一引用编码与canonical私有SQL布局；SQL键复用既有类型编码和原逻辑JSON规则，没有按表／插件分支。Node／WASM生成材料中48组可原样写入SQLite的引用逐字节往返通过，12组无法表示为SQLite TEXT的非配对代理项被原生拒绝，原材料不改写；共用JS自身仍完整保留其字符串往返契约。CRC基准错配、截断及损坏材料拒绝，见stage6-native-reference-codec.log。原生迁移逐页读取原主键范围，首／续页分开准备；只读EXPLAIN确认续页按原主键SEARCH，未使用导致重复扫表的可空OR分页。原生验证整批复用已核验基准及身份点查语句，不逐行重解析字典或编译SQL。
+
+Rust迁移与共用引擎生成的同一小型库逐表比较typeof及SQL值，包括稳定地址、紧凑键、原载荷／次序、业务表、事件、未确认outbox和格式基准；外键开启／关闭两种边界均通过。事务中断、真实延迟外键COMMIT失败后旧结构／基准完全回滚，重试及已完成幂等通过，完整性／外键核验通过。证据为stage6-native-reference-migration-typed.log和stage6/native-reference-migration。此为合成小型材料，非真实全库迁移验收。
+
+移动受权升级先按原布局转换并确认旧捕获，在Worker隔离预检和原生CAS事务分别执行引用迁移；私有升级请求携带referenceStorage=2，不加入提供方或网络版本协商。受保护提交沿原基线证明验证INTEGER地址对应的逻辑引用、声明、共享来源与未知状态；已有整数身份只允许改本机键，不允许改绑全局引用。旧布局仍在原预检位置拒绝非法解包，新布局先在所属事务内转换再验证，失败一起回滚。既有及扩展7项原生升级契约通过，见stage6-native-reference-upgrade-final.log；其中见证错误来源／COMMIT失败／重试同时覆盖新旧布局和普通／流式提交四组合，原包及发件保持。
+
+共用原生基线分页识别格式基准并解开紧凑引用，按原序号与展开字节预算读取；完整基线导出沿同一分页次序，避免字符串排序替换已保存次序。首次真实Chrome链路被只读授权器拒绝pragma_table_info；改用既有sqlite_schema／基准读取，没有放宽授权器，原失败日志stage6-native-reference-worker.log保留。滚动恢复保全当前差异并重建原基线次序，仅有身份的空载荷槽不算逻辑行；空候选仅复用已核验格式基准，其他旧材料／队列仍阻止重建。规划续接、新旧布局、Node／WASM滚动接纳、迟到离线删除、COMMIT失败及引用迁移共27项通过；4项环境门控未在此命令运行，不计通过，见stage6-native-reference-common-checked.log。
+
+实际Chrome生产Worker→WASM→Rust小型整链通过，耗时150.255秒；原生捕获、CAS竞争、三端HTTP并发与完整回放、文件观察／流式故障，以及移动普通旧结构升级、原离线队列和冷重开0 PUT沿原断言核验。升级后的耐久库已采用整数引用布局，原网络对象保持且没有重发。证据为stage6-native-reference-worker-final.log及wasm-browser/631b863e-9f24-41f0-80c0-ca4724b5b288；这是约千行夹具，不能当作630MB全库或iPhone终验。
+
+既有独立Python引用读取器只读核验实际升级库的2条紧凑身份与2条物理绑定，基准SHA／引用CRC、两次业务编辑、2份事件、空捕获及coldPuts=0一致；完整性／外键通过，文件核验前后SHA不变。证据为stage6/reference-native-worker-independent.json；historyReplay=false、resources=false，不计完整用户历史／原件验收。已淘汰的233185280字节旧布局样机数据库清理，保留报告与仍需使用的对照／证据材料。
+
+引擎与双端类型检查、双端Vite生产构建、Rust格式及数据库边界通过。当前仍未开启主库业务轻量声明，同结构／同profile旧库的普通启动尚未自动选择新布局，桌面受权升级接线及非空v2未知／GC材料的正式新表示专项仍待完成。下一块先补齐这些正式装配与契约，再更新full-receiver-audit并统一真实93MB／630MB与iPhone终验。mainReplicationReleaseReady保持false，阶段3不追加长测。

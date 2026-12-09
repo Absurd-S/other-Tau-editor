@@ -246,7 +246,7 @@ fn verify_for_epoch(
     }
     let (rows, baseline): (u64, u64) = db
         .query_row(
-            "SELECT count(*),count(baseline) FROM replica_rows",
+            "SELECT count(COALESCE(materialized,baseline)),count(baseline) FROM replica_rows",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

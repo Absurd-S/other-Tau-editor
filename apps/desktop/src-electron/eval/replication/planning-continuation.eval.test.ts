@@ -21,6 +21,7 @@ import {
 } from "@tau/database-replication/planned-endpoint";
 import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import { ReplicaRows } from "@tau/database-replication/rows";
+import { upgradeReplicaReferenceStorage } from "@tau/database-replication/metadata-maintenance";
 import { jsonValueReplicaCodec } from "@tau/collaboration/replication";
 import {
   encodeReplicaSchemaHistory,
@@ -45,7 +46,7 @@ afterEach(async () => {
 async function fixture(
   maxBatches = 64,
   initialize?: (driver: ReplicaDriver) => void,
-  rules: { policies?: Record<string, TablePolicy>; codecs?: ReplicaCodecs } = {}
+  rules: { policies?: Record<string, TablePolicy>; codecs?: ReplicaCodecs; integer?: boolean } = {}
 ) {
   const native = new ReplicaDriver();
   native.db.exec(schema);
@@ -62,7 +63,7 @@ async function fixture(
   )
     .map(row => row.sql)
     .join("; ");
-  const baseline = await ReplicaStore.open(
+  let baseline = await ReplicaStore.open(
     native,
     configuration,
     policies,
@@ -70,6 +71,18 @@ async function fixture(
     undefined,
     codecs
   );
+  if (rules.integer) {
+    baseline.close({ keepDatabase: true });
+    native.db.transaction(() => upgradeReplicaReferenceStorage(native.db)).immediate();
+    baseline = await ReplicaStore.open(
+      native,
+      configuration,
+      policies,
+      undefined,
+      undefined,
+      codecs
+    );
+  }
   owned.push(() => baseline.close());
   const checkpoint = baseline.checkpoint();
   const scope = {
@@ -348,44 +361,52 @@ async function fixture(
   };
 }
 
-it("规划端物理见证分页保持原检查点字节，来源增量后续读取和冷重开不改写基线", async () => {
-  const rules = {
-    policies: { facts: { appendOnly: true, rowSnapshot: "immutable-physical@1" as const } },
-  };
-  const f = await fixture(
-    64,
-    driver => driver.db.exec("INSERT INTO facts VALUES(1,'baseline',0),(2,'second',1)"),
-    rules
-  );
-  const remote = await f.peer("peer");
-  const collect = async (publication = true) => {
-    const source = await (publication
-      ? f.endpoint.publicationCheckpointSource()
-      : f.endpoint.checkpointSource());
-    const rows = [];
+it.each([false, true])(
+  "规划端物理见证分页保持原检查点字节，来源增量后续读取和冷重开不改写基线（整数布局=%s）",
+  async integer => {
+    const rules = {
+      integer,
+      policies: { facts: { appendOnly: true, rowSnapshot: "immutable-physical@1" as const } },
+    };
+    const f = await fixture(
+      64,
+      driver => driver.db.exec("INSERT INTO facts VALUES(1,'baseline',0),(2,'second',1)"),
+      rules
+    );
+    const remote = await f.peer("peer");
+    const collect = async (publication = true) => {
+      const source = await (publication
+        ? f.endpoint.publicationCheckpointSource()
+        : f.endpoint.checkpointSource());
+      const rows = [];
+      for await (const page of source.pages) rows.push(...page);
+      expect(rows.length).toBe(source.rowCount);
+      return canonicalJson({ ...source.header, rows });
+    };
+    const original = canonicalJson(remote.checkpoint());
+    expect(await collect()).toBe(original);
+    expect(await collect(false)).toBe(original);
+    const stored = f.native.db
+      .prepare(`SELECT * FROM replica_rows ORDER BY ${integer ? "id" : "row_key"}`)
+      .all();
+    f.write("INSERT INTO facts VALUES(3,'offline',9)");
+    await f.planner.convert();
+    expect(await collect()).toBe(original);
+    expect(
+      f.native.db
+        .prepare(
+          `SELECT * FROM replica_rows WHERE baseline IS NOT NULL ORDER BY ${integer ? "id" : "row_key"}`
+        )
+        .all()
+    ).toEqual(stored);
+    await f.replay();
+    const cold = await f.openEndpoint();
+    const source = await cold.publicationCheckpointSource(),
+      rows = [];
     for await (const page of source.pages) rows.push(...page);
-    expect(rows.length).toBe(source.rowCount);
-    return canonicalJson({ ...source.header, rows });
-  };
-  const original = canonicalJson(remote.checkpoint());
-  expect(await collect()).toBe(original);
-  expect(await collect(false)).toBe(original);
-  const stored = f.native.db.prepare("SELECT * FROM replica_rows ORDER BY row_key").all();
-  f.write("INSERT INTO facts VALUES(3,'offline',9)");
-  await f.planner.convert();
-  expect(await collect()).toBe(original);
-  expect(
-    f.native.db
-      .prepare("SELECT * FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key")
-      .all()
-  ).toEqual(stored);
-  await f.replay();
-  const cold = await f.openEndpoint();
-  const source = await cold.publicationCheckpointSource(),
-    rows = [];
-  for await (const page of source.pages) rows.push(...page);
-  expect(canonicalJson({ ...source.header, rows })).toBe(original);
-});
+    expect(canonicalJson({ ...source.header, rows })).toBe(original);
+  }
+);
 
 // 本机资源路径曾令已确认尾段失效全部事实证明，真实大库因此每几份附件重复核验六十万行。
 it("已确认的本机资料及纯投影列尾段不重读无关事实，真正事实变化和未知写入仍重新核验", async () => {

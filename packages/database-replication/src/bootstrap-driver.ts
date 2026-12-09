@@ -96,7 +96,7 @@ export async function prepareDriverReplicaJoin(
         throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 原基线或捕获与登记不符");
       return true;
     }
-    if (replicaMaterialExists(driver.db))
+    if (replicaMaterialExists(driver.db, { allowEmptyReferenceLayout: true }))
       throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 旧复制或捕获材料须显式接管");
     return false;
   };

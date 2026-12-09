@@ -81,14 +81,27 @@ fn json_bytes(value: &Value) -> Result<u64, String> {
     })
 }
 
+trait Output {
+    fn write(&mut self, bytes: &[u8]);
+}
+impl Output for Sha256 {
+    fn write(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+}
+impl Output for Vec<u8> {
+    fn write(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
 #[derive(Default)]
-struct Encoded {
-    hash: Sha256,
+struct Encoded<T = Sha256> {
+    output: T,
     bytes: u64,
 }
-impl Encoded {
+impl<T: Output> Encoded<T> {
     fn data(&mut self, bytes: &[u8]) {
-        self.hash.update(bytes);
+        self.output.write(bytes);
         self.bytes += bytes.len() as u64;
     }
     fn byte(&mut self, value: u8) {
@@ -213,6 +226,20 @@ impl Encoded {
     }
 }
 
+pub(super) fn decode_sql_key(bytes: &[u8]) -> Result<Value, String> {
+    stored::key(bytes)
+}
+pub(super) fn encode_sql_key(values: &Value) -> Result<Vec<u8>, String> {
+    let values = array(values)?;
+    let mut encoded = Encoded::<Vec<u8>>::default();
+    encoded.data(&[0xa1, 1]);
+    encoded.uint(values.len() as u64);
+    for value in values {
+        encoded.sql(value)?;
+    }
+    Ok(encoded.output)
+}
+
 fn version(stamp: &Value, event: &Value) -> Result<[String; 4], String> {
     object(stamp, &["clock", "actor", "sequence"])?;
     Ok([
@@ -278,7 +305,7 @@ pub(crate) fn preserves_row(
             .iter()
             .all(|(_, field)| field.get("sources").is_none()))
     .then(|| versions[0].clone());
-    let mut encoded = Encoded::default();
+    let mut encoded = Encoded::<Sha256>::default();
     encoded.byte(u8::from(flag(&row["deleted"])?));
     encoded.uint(versions.len() as u64);
     for version in versions {
@@ -318,7 +345,7 @@ pub(crate) fn preserves_row(
         dictionary,
         encoded.bytes,
         json_bytes(&row)?,
-        encoded.hash.finalize().into(),
+        encoded.output.finalize().into(),
     )?;
     if let Some(witness) = old_witness {
         if witness.bytes != json_bytes(&row)?
@@ -394,7 +421,33 @@ impl RowOriginProofs {
                 return Err(DAMAGED.into());
             }
         }
-        let unknown: bool = target.query_row("SELECT EXISTS(SELECT 1 FROM replica_unknown_state u JOIN replica_rows r ON r.row_key=json_array(u.table_name,u.global_key,u.birth) WHERE substr(r.baseline,1,4)=X'54570100' OR substr(r.materialized,1,4)=X'54570100')",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+        let unknown: bool = if super::replica_reference_storage::integer(target)? {
+            let basis = super::replica_reference_storage::basis(target)?;
+            let mut unknown = target
+                .prepare("SELECT table_name,global_key,birth FROM replica_unknown_state")
+                .map_err(|e| e.to_string())?;
+            let mut rows = unknown.query([]).map_err(|e| e.to_string())?;
+            let mut lookup=target.prepare("SELECT EXISTS(SELECT 1 FROM replica_identity i JOIN replica_rows r ON r.id=i.id WHERE i.row_key=?1 AND (substr(r.baseline,1,4)=X'54570100' OR substr(r.materialized,1,4)=X'54570100'))").map_err(|e|e.to_string())?;
+            let mut found = false;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let reference: [String; 3] = [
+                    row.get(0).map_err(|e| e.to_string())?,
+                    row.get(1).map_err(|e| e.to_string())?,
+                    row.get(2).map_err(|e| e.to_string())?,
+                ];
+                let key = basis.encode(reference.each_ref().map(String::as_str))?;
+                if lookup
+                    .query_row([key], |row| row.get::<_, bool>(0))
+                    .map_err(|e| e.to_string())?
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        } else {
+            target.query_row("SELECT EXISTS(SELECT 1 FROM replica_unknown_state u JOIN replica_rows r ON r.row_key=json_array(u.table_name,u.global_key,u.birth) WHERE substr(r.baseline,1,4)=X'54570100' OR substr(r.materialized,1,4)=X'54570100')",[],|row|row.get(0)).map_err(|e|e.to_string())?
+        };
         if unknown {
             return Err(DAMAGED.into());
         }

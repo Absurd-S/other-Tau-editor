@@ -141,6 +141,24 @@ impl<'a> Reader<'a> {
     }
 }
 
+pub(super) fn key(bytes: &[u8]) -> Result<Value, String> {
+    if !bytes.starts_with(&[0xa1, 1]) {
+        let value: Value = serde_json::from_slice(bytes).map_err(|_| DAMAGED)?;
+        if !value.is_array() {
+            return Err(DAMAGED.into());
+        }
+        return Ok(value);
+    }
+    let mut reader = Reader { bytes, position: 2 };
+    let count = reader.count()?;
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        values.push(reader.sql()?);
+    }
+    reader.end()?;
+    Ok(Value::Array(values))
+}
+
 pub(super) fn length(bytes: &[u8], prefix: &[u8; 4]) -> Result<(usize, usize), String> {
     if !bytes.starts_with(prefix) {
         return Err(DAMAGED.into());

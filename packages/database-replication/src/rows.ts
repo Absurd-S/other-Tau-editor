@@ -36,7 +36,8 @@ export function replicaRowsPageSql(
   projection: "baseline" | "COALESCE(materialized,baseline)" | "materialized",
   size: number,
   after?: string,
-  range?: readonly [string, string]
+  range?: readonly [string, string],
+  integer = false
 ): string {
   if (
     !["baseline", "COALESCE(materialized,baseline)", "materialized"].includes(projection) ||
@@ -46,6 +47,25 @@ export function replicaRowsPageSql(
     (after !== undefined && typeof after !== "string")
   )
     throw new Error("复制分页参数无效");
+  if (integer) {
+    if (
+      projection !== "baseline" ||
+      range ||
+      (after !== undefined && !/^(0|[1-9]\d*)$/.test(after))
+    )
+      throw new Error("复制基线分页参数无效");
+    if (after !== undefined && BigInt(after) > 9223372036854775807n)
+      throw new Error("复制基线分页游标超出范围");
+    const cursor = after === undefined ? "" : `AND baseline_order>CAST('${after}'AS INTEGER)`;
+    return `WITH candidates AS MATERIALIZED (
+      SELECT id,baseline_order,${storedPayloadSizeSql("baseline")} AS bytes FROM replica_rows
+      WHERE baseline IS NOT NULL ${cursor} ORDER BY baseline_order LIMIT ${size}
+    ),bounded AS(SELECT id,SUM(bytes+1)OVER(ORDER BY baseline_order)AS bytes FROM candidates)
+    SELECT i.row_key AS encoded,i.table_name,r.baseline AS payload,CAST(r.baseline_order AS TEXT)AS cursor
+    FROM replica_rows r JOIN replica_identity i ON i.id=r.id WHERE r.id IN(
+      SELECT id FROM bounded WHERE bytes<=${4 * 1024 * 1024 - 1} OR id=(SELECT id FROM candidates ORDER BY baseline_order LIMIT 1)
+    )ORDER BY r.baseline_order`;
+  }
   const bytes = storedPayloadSizeSql(projection),
     cursor = after === undefined ? "" : `AND row_key>${textLiteral(after)}`;
   const scope = range
@@ -209,8 +229,8 @@ export class ReplicaRows {
     return count;
   }
   all(kind: "baseline" | "current"): LogicalRow[] {
-    const projection = kind === "baseline" ? "baseline" : "COALESCE(materialized,baseline)";
-    return [...this.records.scan(projection)]
+    if (kind === "baseline") return [...this.baselinePages()].flat();
+    return [...this.records.scan("COALESCE(materialized,baseline)")]
       .map(row => this.decode(row, kind))
       .sort((a, b) => compareText(referenceKey(a.ref), referenceKey(b.ref)));
   }

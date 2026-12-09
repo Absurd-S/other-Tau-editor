@@ -1,12 +1,26 @@
 import type Database from "better-sqlite3";
 import { quoteIdentifier } from "./catalog";
+import { ReplicaIdentities, usesIntegerReplicaRows } from "./reference-storage";
 
-export function replicaMaterialExists(database: Database.Database): boolean {
+export function replicaMaterialExists(
+  database: Database.Database,
+  options: { allowEmptyReferenceLayout?: boolean } = {}
+): boolean {
   const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as {
     name: string;
   }[];
-  return tables.some(
-    ({ name }) =>
+  return tables.some(({ name }) => {
+    if (
+      name === "replica_reference_basis" &&
+      options.allowEmptyReferenceLayout &&
+      usesIntegerReplicaRows(database)
+    ) {
+      new ReplicaIdentities(database);
+      return Boolean(
+        database.prepare("SELECT 1 FROM replica_reference_basis WHERE id<>'main' LIMIT 1").get()
+      );
+    }
+    return (
       name.startsWith("replica_") &&
       Boolean(
         database
@@ -15,5 +29,6 @@ export function replicaMaterialExists(database: Database.Database): boolean {
           )
           .get()
       )
-  );
+    );
+  });
 }
