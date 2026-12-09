@@ -1,0 +1,256 @@
+import {
+  canonicalJson,
+  decodeReplicaEvent,
+  encodeReplicaEvent,
+  readReplicaPublicationFrame,
+  wrapReplicaPublicationFrame,
+  replicaEventId,
+  referenceKey,
+  replicaVectorCovers,
+  type ReplicaEvent,
+  type FieldValue,
+  readObject,
+} from "@tau/db-schema/replication";
+import { inspectReplicaHistoryGc } from "./history-gc-participant";
+import { restoreReplicaHistoryGcAncestors, type observeReplicaHistoryGc } from "./history-gc";
+import {
+  verifyReplicaFactGcAuthorization,
+  type ReplicaFactGcAuthorization,
+} from "../fact-gc-control";
+import type { ReplicaStore } from "../store";
+import type { ReplicaPeerView } from "../peers";
+import { bytesHash } from "../objects";
+import { encodeUtf8 } from "../bytes";
+import { replicaCollectionGcPhase } from "../resource-gc-fence";
+
+type Local = Parameters<typeof observeReplicaHistoryGc>[2];
+const invalid = (): never => {
+  throw new Error("REPLICA_HISTORY_GC_ADMISSION: 回收事实不属于核准批次，原输入保留");
+};
+type Permission = ReturnType<typeof verifyReplicaFactGcAuthorization>;
+export interface ReplicaHistoryGcPublication {
+  readonly handler: "history-payload@1";
+  readonly authorization: ReplicaFactGcAuthorization;
+  readonly frame: Uint8Array;
+}
+function publication(
+  authorization: ReplicaFactGcAuthorization,
+  frame: Uint8Array
+): ReplicaHistoryGcPublication {
+  return { handler: "history-payload@1", authorization, frame };
+}
+function validateEvent(store: ReplicaStore, permission: Permission, event: ReplicaEvent) {
+  const { mark, issuer } = permission;
+  if (
+    mark.handler !== "history-payload@1" ||
+    mark.scope.profile !== store.profile.hash ||
+    event.source !== mark.scope.source ||
+    event.epoch !== mark.scope.epoch ||
+    event.profile !== mark.scope.profile ||
+    event.actor !== issuer ||
+    event.id !== replicaEventId(issuer, String(BigInt(mark.horizon[issuer] ?? "0") + 1n)) ||
+    event.mutations.length !== mark.entries.length
+  )
+    return invalid();
+  const table = store.profile.tables.find(table => table.name === "content_history_versions"),
+    payload = table?.fields.find(field => field.codec === "history-payload@1"),
+    retired = table?.fields.find(
+      field => field.columns.length === 1 && field.columns[0] === "retired"
+    );
+  if (!table || !payload || !retired) return invalid();
+  const allowed = new Map(mark.entries.map(entry => [referenceKey(entry.original.row), entry]));
+  for (const mutation of event.mutations) {
+    const entry = allowed.get(referenceKey(mutation.row));
+    if (
+      mutation.kind !== "update" ||
+      mutation.row.table !== table.name ||
+      !entry?.guards ||
+      !allowed.delete(referenceKey(mutation.row))
+    )
+      return invalid();
+    const before = store.logicalRow(mutation.row);
+    if (!before || before.deleted || !mutation.fields[payload.id] || !mutation.fields[retired.id])
+      return invalid();
+    for (const [id, value] of Object.entries(mutation.fields)) {
+      const definition = table.fields.find(field => field.id === id);
+      if (!definition) return invalid();
+      const sql = (input: FieldValue) =>
+        definition.codec ? store.codecs[definition.codec]!.toSql(input) : input;
+      if (id === payload.id) {
+        if (
+          canonicalJson(sql(value)) !==
+          canonicalJson([{ kind: "null" }, { kind: "text", value: "raw" }])
+        )
+          return invalid();
+      } else if (id === retired.id) {
+        if (
+          canonicalJson(value) !==
+          canonicalJson({ kind: "values", values: [{ kind: "integer", value: "1" }] })
+        )
+          return invalid();
+      } else if (bytesHash(encodeUtf8(canonicalJson(sql(value)))) !== entry.guards[id])
+        return invalid();
+    }
+  }
+  if (allowed.size) return invalid();
+}
+function frameFor(store: ReplicaStore, event: ReplicaEvent) {
+  if (
+    store.driver.db
+      .prepare("SELECT 1 FROM replica_publication_pending WHERE event_id=?")
+      .get(event.id)
+  )
+    throw new Error("REPLICA_HISTORY_GC_PUBLICATION_BLOCKED: 发布前提未封口，回收事务回滚");
+  const group = store.driver.db
+    .prepare(
+      "SELECT p.manifest FROM replica_publication_members m JOIN replica_publications p ON p.id=m.publication_id WHERE m.event_id=?"
+    )
+    .pluck()
+    .get(event.id);
+  const raw = encodeReplicaEvent(event);
+  if (group === undefined) return raw;
+  if (typeof group !== "string") return invalid();
+  const frame = wrapReplicaPublicationFrame(raw, group),
+    publication = readReplicaPublicationFrame(frame, store.profile, store.limits);
+  if (
+    !publication ||
+    publication.group.events.length !== 1 ||
+    publication.group.events[0] !== event.id
+  )
+    return invalid();
+  return frame;
+}
+
+/** 可重试身份由共同水位的下一事件确定；仅提交整批核准NULL及退役位更新。 */
+export function executeReplicaHistoryGc(
+  store: ReplicaStore,
+  authorization: ReplicaFactGcAuthorization,
+  peers: ReplicaPeerView,
+  schemaRevision: number,
+  local?: Local
+) {
+  const permission = verifyReplicaFactGcAuthorization(authorization, store.configuration, peers),
+    { mark, issuer } = permission;
+  if (issuer !== store.configuration.actor || mark.scope.schemaRevision !== schemaRevision)
+    return invalid();
+  const eventId = replicaEventId(issuer, String(BigInt(mark.horizon[issuer] ?? "0") + 1n));
+  const existing = store.driver.db
+    .prepare("SELECT payload,equivocated FROM replica_events WHERE id=?")
+    .get(eventId) as { payload: Uint8Array; equivocated: number | bigint } | undefined;
+  if (existing) {
+    if (Number(existing.equivocated)) return invalid();
+    const event = decodeReplicaEvent(existing.payload, store.profile, store.limits);
+    validateEvent(store, permission, event);
+    const frame = frameFor(store, event);
+    return { event: event.id, frame, publication: publication(authorization, frame) };
+  }
+  const stamp = store.driver.stamp(),
+    inspected = inspectReplicaHistoryGc(store, authorization.plan, schemaRevision, local);
+  if (
+    inspected.phase !== "held" ||
+    !inspected.ready ||
+    !replicaVectorCovers(mark.horizon, inspected.position.applied)
+  )
+    return invalid();
+  let frame: Uint8Array | undefined;
+  store.write(
+    db => {
+      if (store.driver.stamp() !== stamp) return invalid();
+      const update = db.prepare(
+        "UPDATE content_history_versions SET state=NULL,payload_codec='raw',retired=1 WHERE id=? AND state IS NOT NULL"
+      );
+      for (const entry of mark.entries) if (update.run(entry.id).changes !== 1) return invalid();
+    },
+    event => {
+      if (!event) return invalid();
+      validateEvent(store, permission, event);
+      frame = frameFor(store, event);
+    }
+  );
+  if (!frame) return invalid();
+  return { event: eventId, frame, publication: publication(authorization, frame) };
+}
+
+/** 通用传输仅接收由所属声明处理器重新核准的本机耐久事件。 */
+export function admitReplicaHistoryGcPublication(store: ReplicaStore, raw: unknown): Uint8Array {
+  try {
+    const input = readObject(raw);
+    if (input.handler !== "history-payload@1" || !(input.frame instanceof Uint8Array))
+      return invalid();
+    const authorization = input.authorization as ReplicaFactGcAuthorization,
+      permission = verifyReplicaFactGcAuthorization(authorization, store.configuration);
+    if (
+      permission.issuer !== store.configuration.actor ||
+      replicaCollectionGcPhase(store, permission.id) !== "held"
+    )
+      return invalid();
+    const parsed = readReplicaPublicationFrame(input.frame, store.profile, store.limits),
+      event = parsed?.event ?? decodeReplicaEvent(input.frame, store.profile, store.limits);
+    validateEvent(store, permission, event);
+    const original = store.driver.db
+      .prepare("SELECT payload,equivocated FROM replica_events WHERE id=?")
+      .get(event.id) as { payload: Uint8Array; equivocated: number | bigint } | undefined;
+    if (
+      !original ||
+      Number(original.equivocated) ||
+      bytesHash(original.payload) !== bytesHash(encodeReplicaEvent(event)) ||
+      bytesHash(frameFor(store, event)) !== bytesHash(input.frame)
+    )
+      return invalid();
+    return Uint8Array.from(input.frame);
+  } catch {
+    return invalid();
+  }
+}
+
+/** 在所属规划副本中一并接纳与水合；外层短CAS提交后才公开效果。 */
+export async function acceptReplicaHistoryGc(
+  store: ReplicaStore,
+  authorization: ReplicaFactGcAuthorization,
+  frame: Uint8Array,
+  schemaRevision: number,
+  local?: Local
+) {
+  const contribution = local && { complete: local.complete, versions: [...local.versions] };
+  const permission = verifyReplicaFactGcAuthorization(authorization, store.configuration);
+  if (
+    permission.mark.scope.schemaRevision !== schemaRevision ||
+    permission.mark.scope.profile !== store.profile.hash
+  )
+    return invalid();
+  const publication = readReplicaPublicationFrame(frame, store.profile, store.limits),
+    event = publication?.event ?? decodeReplicaEvent(frame, store.profile, store.limits);
+  if (
+    publication &&
+    (publication.group.events.length !== 1 || publication.group.events[0] !== event.id)
+  )
+    return invalid();
+  validateEvent(store, permission, event);
+  if (
+    inspectReplicaHistoryGc(store, authorization.plan, schemaRevision, contribution).phase !==
+    "held"
+  )
+    return invalid();
+  const status = await store.receive(Uint8Array.from(frame));
+  if (status !== "known") return invalid();
+  return store.deferEffects(() => {
+    store.reconcile();
+    const inspection = inspectReplicaHistoryGc(
+      store,
+      authorization.plan,
+      schemaRevision,
+      contribution
+    );
+    const restored = restoreReplicaHistoryGcAncestors(
+      store,
+      schemaRevision,
+      permission.mark.entries,
+      contribution && {
+        complete: contribution.complete,
+        versions: [...contribution.versions, ...inspection.needed],
+      }
+    );
+    if (restored.pending.length) throw new Error("REPLICA_HISTORY_GC_ORIGINAL_UNAVAILABLE");
+    return { event: event.id, restored: restored.restored };
+  });
+}

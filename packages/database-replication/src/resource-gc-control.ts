@@ -1,12 +1,17 @@
 import {
-  assertCounter,
+  readReplicaGcControlFields,
+  readReplicaGcMaterial,
+  publishReplicaGcMaterial,
+  replicaGcReplies,
+} from "./gc-control";
+import {
   canonicalJson,
   readObject,
   readReplicaAppliedVector,
   replicaVectorCovers,
 } from "@tau/db-schema/replication";
 import { CHUNK_BYTES } from "@tau/db-schema/sync-protocol";
-import { decodeUtf8, encodeUtf8 } from "./bytes";
+import { encodeUtf8 } from "./bytes";
 import { bytesHash, libraryObjectRoot } from "./objects";
 import {
   readReplicaResourceGcScope,
@@ -136,75 +141,17 @@ function readProbe(value: unknown, library: Library): ReplicaResourceGcProbe {
   };
 }
 function readControl(value: unknown): ReplicaResourceGcControl {
-  const input = readObject(value),
-    subject = hash(input.subject);
+  const input = readObject(value);
   if (input.format !== header.format || input.version !== 1) return invalid();
-  if (input.kind === "reply") {
-    const p = readObject(input.position);
-    assertCounter(p.localSequence, true);
-    if (
-      !["probe", "held", "confirm"].includes(input.phase as string) ||
-      typeof input.ready !== "boolean" ||
-      typeof p.settled !== "boolean" ||
-      (input.ready && !p.settled)
-    )
-      return invalid();
-    return {
-      ...header,
-      kind: "reply",
-      subject,
-      phase: input.phase as ReplicaResourceGcReply["phase"],
-      actor: actor(input.actor),
-      roots: hash(input.roots),
-      ready: input.ready,
-      position: {
-        localSequence: p.localSequence,
-        applied: readReplicaAppliedVector(p.applied),
-        settled: p.settled,
-      },
-    };
-  }
-  const issuer = actor(input.issuer);
-  if (input.kind === "quarantine") {
-    if (!Array.isArray(input.held) || !input.held.length || input.held.length > 256)
-      return invalid();
-    const held = input.held.map(raw => {
-      const item = readObject(raw);
-      return { actor: actor(item.actor), receipt: hash(item.receipt) };
-    });
-    if (!ordered(held.map(item => item.actor))) return invalid();
-    return { ...header, kind: "quarantine", subject, issuer, held };
-  }
-  if (
-    input.kind === "abort" &&
-    ["reference", "membership", "cancelled", "changed"].includes(input.reason as string)
-  )
-    return {
-      ...header,
-      kind: "abort",
-      subject,
-      issuer,
-      reason: input.reason as ReplicaResourceGcAbort["reason"],
-    };
-  if (input.kind === "done")
-    return { ...header, kind: "done", subject, issuer, round: hash(input.round) };
-  return invalid();
+  return { ...header, ...readReplicaGcControlFields(input) };
 }
+
 function decode<T>(
   bytes: Uint8Array,
   id: string,
   read: (value: unknown) => T
 ): ReplicaResourceGcMaterial<T> {
-  if (!bytes.length || bytes.length > 1024 * 1024 || bytesHash(bytes) !== hash(id))
-    return invalid();
-  try {
-    const text = decodeUtf8(bytes),
-      value = read(JSON.parse(text));
-    if (canonicalJson(value) !== text || bytesHash(encodeUtf8(text)) !== id) return invalid();
-    return { id, bytes, value };
-  } catch {
-    return invalid();
-  }
+  return readReplicaGcMaterial(bytes, id, read, invalid);
 }
 export const readReplicaResourceGcProbe = (
   bytes: Uint8Array,
@@ -236,19 +183,9 @@ export async function publishReplicaResourceGcControl<
       value.kind === "probe"
         ? replicaResourceGcProbeName(scope, material.id)
         : `${recordsRoot(scope, value.subject)}${material.id}.json`;
-  check();
-  let saved = await provider.get(name);
-  check();
-  if (!saved) {
-    await provider.putImmutable(name, material.bytes);
-    check();
-    saved = await provider.get(name);
-    check();
-  }
-  if (!saved || bytesHash(saved) !== material.id || saved.length !== material.bytes.length)
-    return invalid();
-  return material;
+  return publishReplicaGcMaterial(provider, name, material, check, invalid);
 }
+
 export async function* replicaResourceGcNames(
   provider: ReplicaObjectProvider,
   prefix: string,
@@ -344,24 +281,13 @@ export function replicaResourceGcReplies(
   actors: readonly string[],
   horizon: Readonly<Record<string, string>>
 ) {
-  const replies = new Map<string, ReplicaResourceGcMaterial<ReplicaResourceGcReply>>();
-  for (const material of records) {
-    const value = material.value;
-    if (value.kind !== "reply" || value.phase !== phase) continue;
-    if (
-      !actors.includes(value.actor) ||
-      replies.has(value.actor) ||
-      !value.ready ||
-      !value.position.settled ||
-      !replicaVectorCovers(value.position.applied, horizon) ||
-      BigInt(value.position.localSequence) !== BigInt(value.position.applied[value.actor] ?? "0")
-    )
-      return invalid();
-    replies.set(value.actor, material as ReplicaResourceGcMaterial<ReplicaResourceGcReply>);
+  try {
+    return replicaGcReplies(records, phase, actors, horizon);
+  } catch {
+    return invalid();
   }
-  if (replies.size !== actors.length) return;
-  return actors.map(actor => replies.get(actor)!);
 }
+
 export function replicaResourceGcMarkMatchesProbe(
   mark: ReplicaResourceGcMark,
   probe: ReplicaResourceGcMaterial<ReplicaResourceGcProbe>

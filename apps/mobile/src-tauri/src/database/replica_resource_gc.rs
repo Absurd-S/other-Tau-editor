@@ -42,7 +42,18 @@ fn valid_fact_entries(value: &Value, scope: &Value) -> bool {
         let origin = &original["origin"];
         let id = entry["id"].as_str().unwrap_or("");
         let unique = ids.insert(id);
-        entry.as_object().is_some_and(|v| v.len() == 3)
+        entry
+            .as_object()
+            .is_some_and(|v| v.len() == 3 || (v.len() == 4 && v.contains_key("guards")))
+            && (entry.get("guards").is_none()
+                || entry["guards"].as_object().is_some_and(|fields| {
+                    fields.iter().all(|(field, value)| {
+                        !field.is_empty()
+                            && field.len() <= 16_384
+                            && !field.contains('\0')
+                            && value.as_str().is_some_and(is_hash)
+                    })
+                }))
             && unique
             && is_text(&entry["id"])
             && entry["payload"].as_str().is_some_and(is_hash)

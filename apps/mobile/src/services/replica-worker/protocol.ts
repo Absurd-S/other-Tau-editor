@@ -100,6 +100,7 @@ export interface WorkerReplicaCalls extends PeerCalls {
     output: ReplicaResourceGcParticipation;
   };
   resourceCollectionHeld: { input: undefined; output: boolean };
+  admitMaintenancePublication: { input: unknown; output: Uint8Array };
   prepareReferenceTarget: { input: string; output: void };
   frames: { input: undefined; output: readonly Uint8Array[] };
   schemaHistory: { input: undefined; output: Uint8Array | undefined };

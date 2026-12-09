@@ -1,0 +1,177 @@
+import {
+  assertCounter,
+  canonicalJson,
+  readObject,
+  readReplicaAppliedVector,
+  replicaVectorCovers,
+} from "@tau/db-schema/replication";
+import { decodeUtf8, encodeUtf8 } from "./bytes";
+import { bytesHash } from "./objects";
+import type { ReplicaPeerPosition } from "./peers";
+import type { ReplicaObjectProvider } from "./transport";
+
+export interface ReplicaGcMaterial<T> {
+  readonly id: string;
+  readonly bytes: Uint8Array;
+  readonly value: T;
+}
+export interface ReplicaGcReply {
+  readonly kind: "reply";
+  readonly subject: string;
+  readonly phase: "probe" | "held" | "confirm";
+  readonly actor: string;
+  readonly roots: string;
+  readonly ready: boolean;
+  readonly position: ReplicaPeerPosition;
+}
+export interface ReplicaGcQuarantine {
+  readonly kind: "quarantine";
+  readonly subject: string;
+  readonly issuer: string;
+  readonly held: readonly { readonly actor: string; readonly receipt: string }[];
+}
+export interface ReplicaGcAbort {
+  readonly kind: "abort";
+  readonly subject: string;
+  readonly issuer: string;
+  readonly reason: "reference" | "membership" | "cancelled" | "changed";
+}
+export interface ReplicaGcDone {
+  readonly kind: "done";
+  readonly subject: string;
+  readonly issuer: string;
+  readonly round: string;
+}
+export type ReplicaGcControl =
+  | ReplicaGcReply
+  | ReplicaGcQuarantine
+  | ReplicaGcAbort
+  | ReplicaGcDone;
+const invalid = (): never => {
+  throw new Error("REPLICA_GC_CONTROL_INVALID: 共同控制材料无效，原件保留");
+};
+const hash = (value: unknown): string =>
+  typeof value === "string" && /^[a-f0-9]{64}$/.test(value) ? value : invalid();
+const actor = (value: unknown): string =>
+  typeof value === "string" && value.length > 0 && value.length <= 4096 && !value.includes("\0")
+    ? value
+    : invalid();
+const ordered = (values: readonly string[]) =>
+  values.every((value, at) => at === 0 || values[at - 1]! < value);
+export function readReplicaGcControlFields(value: unknown): ReplicaGcControl {
+  const input = readObject(value),
+    subject = hash(input.subject);
+  if (input.kind === "reply") {
+    const p = readObject(input.position);
+    assertCounter(p.localSequence, true);
+    if (
+      !["probe", "held", "confirm"].includes(input.phase as string) ||
+      typeof input.ready !== "boolean" ||
+      typeof p.settled !== "boolean" ||
+      (input.ready && !p.settled)
+    )
+      return invalid();
+    return {
+      kind: "reply",
+      subject,
+      phase: input.phase as ReplicaGcReply["phase"],
+      actor: actor(input.actor),
+      roots: hash(input.roots),
+      ready: input.ready,
+      position: {
+        localSequence: p.localSequence,
+        applied: readReplicaAppliedVector(p.applied),
+        settled: p.settled,
+      },
+    };
+  }
+  const issuer = actor(input.issuer);
+  if (input.kind === "quarantine") {
+    if (!Array.isArray(input.held) || !input.held.length || input.held.length > 256)
+      return invalid();
+    const held = input.held.map(raw => {
+      const item = readObject(raw);
+      return { actor: actor(item.actor), receipt: hash(item.receipt) };
+    });
+    if (!ordered(held.map(item => item.actor))) return invalid();
+    return { kind: "quarantine", subject, issuer, held };
+  }
+  if (
+    input.kind === "abort" &&
+    ["reference", "membership", "cancelled", "changed"].includes(input.reason as string)
+  )
+    return {
+      kind: "abort",
+      subject,
+      issuer,
+      reason: input.reason as ReplicaGcAbort["reason"],
+    };
+  if (input.kind === "done") return { kind: "done", subject, issuer, round: hash(input.round) };
+  return invalid();
+}
+export function replicaGcReplies<T extends ReplicaGcMaterial<ReplicaGcControl>>(
+  records: readonly T[],
+  phase: ReplicaGcReply["phase"],
+  actors: readonly string[],
+  horizon: Readonly<Record<string, string>>
+) {
+  const replies = new Map<string, T & { readonly value: ReplicaGcReply }>();
+  for (const material of records) {
+    const value = material.value;
+    if (value.kind !== "reply" || value.phase !== phase) continue;
+    if (
+      !actors.includes(value.actor) ||
+      replies.has(value.actor) ||
+      !value.ready ||
+      !value.position.settled ||
+      !replicaVectorCovers(value.position.applied, horizon) ||
+      BigInt(value.position.localSequence) !== BigInt(value.position.applied[value.actor] ?? "0")
+    )
+      return invalid();
+    replies.set(value.actor, material as T & { readonly value: ReplicaGcReply });
+  }
+  if (replies.size !== actors.length) return;
+  return actors.map(actor => replies.get(actor)!);
+}
+export function readReplicaGcMaterial<T>(
+  bytes: Uint8Array,
+  id: string,
+  read: (value: unknown) => T,
+  reject: () => never = invalid
+): ReplicaGcMaterial<T> {
+  if (
+    !bytes.length ||
+    bytes.length > 1024 * 1024 ||
+    !/^[a-f0-9]{64}$/.test(id) ||
+    bytesHash(bytes) !== id
+  )
+    return reject();
+  try {
+    const text = decodeUtf8(bytes),
+      value = read(JSON.parse(text));
+    if (canonicalJson(value) !== text || bytesHash(encodeUtf8(text)) !== id) return reject();
+    return { id, bytes, value };
+  } catch {
+    return reject();
+  }
+}
+export async function publishReplicaGcMaterial<T>(
+  provider: ReplicaObjectProvider,
+  name: string,
+  material: ReplicaGcMaterial<T>,
+  check: () => void,
+  reject: () => never = invalid
+) {
+  check();
+  let saved = await provider.get(name);
+  check();
+  if (!saved) {
+    await provider.putImmutable(name, material.bytes);
+    check();
+    saved = await provider.get(name);
+    check();
+  }
+  if (!saved || bytesHash(saved) !== material.id || saved.length !== material.bytes.length)
+    return reject();
+  return material;
+}

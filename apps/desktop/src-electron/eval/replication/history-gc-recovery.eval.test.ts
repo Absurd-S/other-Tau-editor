@@ -15,7 +15,12 @@ import {
   restoreReplicaHistoryGcAncestors,
 } from "@tau/database-replication/main/history-gc";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { historyGcSql, historyGcPolicies, historyGcPeers } from "./history-gc-fixture";
+import {
+  historyGcSql,
+  historyGcPolicies,
+  historyGcPeers,
+  seedHistoryGc,
+} from "./history-gc-fixture";
 import {
   prepareReplicaHistoryGcMark,
   inspectReplicaHistoryGc,
@@ -50,42 +55,7 @@ for (const backend of ["node", "wasm"] as const)
     const source = drivers[0]!,
       peer = drivers[1]!;
     const id = (key: string) => canonicalJson(["document", key]);
-    const doc = new Y.Doc({ gc: false });
-    const states: Uint8Array[] = [];
-    let previous: Uint8Array | undefined;
-    for (const [at, text] of ["起点", "旧编辑", "检查点", "当前编辑"].entries()) {
-      doc.getText("text").insert(doc.getText("text").length, text);
-      states.push(Y.encodeStateAsUpdate(doc, at % 2 === 0 ? undefined : previous));
-      previous = Y.encodeStateVector(doc);
-      source.db
-        .prepare("INSERT INTO content_history_versions VALUES(?,?,?,?,?,NULL,?,?,?,'raw',0)")
-        .run(
-          id(`v${at}`),
-          "document",
-          `v${at}`,
-          at,
-          at ? id(`v${at - 1}`) : null,
-          at % 2 === 0 ? 1 : 0,
-          canonicalJson({
-            kind: at ? "edit" : "baseline",
-            time: at + 10,
-            sealed: true,
-            operationId: `operation-${at}`,
-            detail: { original: "元数据完整保留" },
-          }),
-          states[at]
-        );
-    }
-    doc.destroy();
-    source.db
-      .prepare(
-        "INSERT INTO content_history_versions VALUES(?,'document','unused',4,NULL,NULL,1,?,?,'raw',0)"
-      )
-      .run(
-        id("unused"),
-        canonicalJson({ kind: "baseline", time: 9, detail: "没有迟到引用的退役载荷" }),
-        states[0]
-      );
+    const states = seedHistoryGc(source.db);
     const late = new Y.Doc({ gc: false });
     Y.applyUpdate(late, states[0]!);
     Y.applyUpdate(late, states[1]!);

@@ -631,6 +631,7 @@ export async function createMobileReplicaWorker(
       resourceGcScope: () => request("resourceGcScope", undefined),
       resourceGcProbe: bytes => request("resourceGcProbe", bytes),
       resourceCollectionHeld: () => request("resourceCollectionHeld", undefined),
+      admitMaintenancePublication: input => request("admitMaintenancePublication", input),
       prepareReferenceTarget: target => request("prepareReferenceTarget", target),
       frames: () => request("frames", undefined),
       framesPage: after => request("framesPage", after),

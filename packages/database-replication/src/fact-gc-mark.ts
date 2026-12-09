@@ -25,6 +25,7 @@ export interface ReplicaFactGcMark {
     readonly id: string;
     readonly payload: string;
     readonly original: ReplicaFieldOriginalRequest;
+    readonly guards?: Readonly<Record<string, string>>;
   }[];
 }
 const invalid = (): never => {
@@ -72,7 +73,21 @@ export function decodeReplicaFactGcMark(
       const value = readObject(raw),
         original = readReplicaFieldOriginalRequest(value.original);
       if (original.source !== scope.source || original.epoch !== scope.epoch) return invalid();
-      const entry = { id: readText(value.id), payload: hash(value.payload), original };
+      const guards =
+        value.guards === undefined
+          ? undefined
+          : Object.fromEntries(
+              Object.entries(readObject(value.guards)).map(([field, digest]) => [
+                readText(field),
+                hash(digest),
+              ])
+            );
+      const entry = {
+        id: readText(value.id),
+        payload: hash(value.payload),
+        original,
+        ...(guards === undefined ? {} : { guards }),
+      };
       if (canonicalJson(entry) !== canonicalJson(value)) return invalid();
       return entry;
     });

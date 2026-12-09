@@ -166,6 +166,10 @@ export class PlannedReplicaEndpoint {
   refreshProjections(): Promise<void> {
     return this.mutate(store => store.refreshProjections());
   }
+  admitMaintenancePublication(input: unknown): Promise<Uint8Array> {
+    const frozen = structuredClone(input);
+    return this.mutate(store => store.admitMaintenancePublication(frozen));
+  }
   private discardCache(): void {
     const cache = this.#cache;
     this.#cache = undefined;

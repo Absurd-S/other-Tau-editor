@@ -290,6 +290,8 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.resourceGcParticipation(request.input, SCHEMA_REVISION);
     case "resourceCollectionHeld":
       return value.resourceCollectionHeld();
+    case "admitMaintenancePublication":
+      return value.admitMaintenancePublication(request.input);
     case "prepareReferenceTarget":
       return value.prepareReferenceTarget(request.input);
     case "frames":

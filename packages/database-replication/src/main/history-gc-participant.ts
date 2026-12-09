@@ -72,6 +72,8 @@ export function inspectReplicaHistoryGc(
       version.original !== undefined &&
       !dependencies.needed.has(entry.id) &&
       version.payload === entry.payload &&
+      (entry.guards === undefined ||
+        canonicalJson(entry.guards) === canonicalJson(version.guards)) &&
       canonicalJson(version.original) === canonicalJson(entry.original)
     );
   });

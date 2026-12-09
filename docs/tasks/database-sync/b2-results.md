@@ -4552,3 +4552,13 @@ C类正式跨端参与、物理回收与释放仍待装配，尤其需要把本�
 独立只读SQL检查20份库：16份Node／WASM缺载荷／失败／终态／损坏材料，4份Rust冷库及缓存。两类原件BLOB与身份摘要相符，缺载荷与失败现场仍held，终态released；原事件字节／未确认队列、metadata和未引用NULL载荷保全。4份历史终态另完成20次独立回放，文件读前后SHA均不变，完整性／外键通过。产物为output/replica-business/stage5-fact-gc-participation-{independent,replay}.json；相关6项日志为stage5-fact-gc-participation.log，最终历史2项为stage5-fact-gc-participation-history.log，原生为stage5-fact-gc-participation-native.log。引擎／双端类型、双端Vite生产bundle、原生Clippy及数据库边界通过；原生生成的无关权限产物已还原。
 
 本项完成共用耐久参与与原生安装能力，尚未把C类接到两端普通控制轮次、计划核准GC事实的传输／接纳和正式Sweep／释放；不能把独立的Node／WASM及Rust契约拼成实际Worker端到端通过。下一步固定该装配主线，不再扩建归档或横向重跑阶段3。schema52／167表／171索引、pending0及mainReplicationReleaseReady=false不变，阶段6继续等待。
+
+## 阶段5第三期：核准历史回收事实的事务收发
+
+C类授权已核对事实Mark、全部活跃端held和新轮confirm，来源端通过普通Store.write捕获载荷NULL及退役位变更，再在COMMIT前以只读回调核准最终事件／单成员发布组。其余字段按Mark内通用guards语义摘要核对，防止级联写改掉原metadata或时间；旧无guards原件仍可读与安全解除，不授予执行资格。未封口发布、缺确认、夹带写入或真实COMMIT失败均不提交回收。回收事件使用共同水位的来源下一序号，重试点查同一原包；不新建业务／归档表或附件路径。
+
+共同维护上下文只接受声明处理器重新核准的耐久请求，在既有epoch2事件对象路径发布；裸帧拒绝、所属生命周期失效拒绝，上传成功但确认丢失后重试只PUT一次。接收核心在公开效果前水合当前需要的祖先，缺证明时保守保留；该操作仍须在正式原生调用中由一次外层规划／短CAS安装。本轮Node／WASM实际HTTP两端验证包含：未封口与metadata级联污染回滚、延迟外键导致COMMIT失败、执行重试、丢上传确认、迟到分支、两份祖先恢复、重复接收及冷重开0 PUT。相关5文件10项通过，原生新旧事实guard格式及资源参与2项通过；初次监听断言误把Node bigint计数与number比较，按数值契约修正后通过，没有删除缺祖先断言。
+
+独立只读SQL核验8份库（含HTTP对象库）：原事件及outbox保留，两端终态4事件相同，原metadata／时间／边保全，两份祖先原字节恢复，未引用载荷仍NULL；5份控制原件、guards及实际发布对象摘要逐项相符。另在4份终态执行20次独立历史回放，文件读取前后SHA不变，完整性／外键通过。证据为output/replica-business/stage5-history-gc-exchange.log、stage5-history-gc-exchange-{independent,replay}.json、stage5-history-gc-exchange-{native,clippy}.log；引擎／双端类型、双端Vite生产bundle和数据库边界通过。未运行实际Worker专项、真实大库或真机长测。
+
+这是核准执行／收发核心的关闭证据，不是C类普通端到端收口。剩余主线为共同控制轮次、真实私有历史持有及两端普通宿主、接收与水合的一次原生短CAS、解除后独立迟到分支自动续接和最终定向对账。schema52／167表／171索引、pending0、mainReplicationReleaseReady=false不变；阶段5第三期仍唯一进行中，阶段6等待全部验收提交。

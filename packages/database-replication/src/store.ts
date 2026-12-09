@@ -186,6 +186,7 @@ export interface PreparedReplicaPlan {
   readonly prepared: true;
 }
 export interface ReplicaStoreOptions {
+  readonly admitMaintenancePublication?: (store: ReplicaStore, request: unknown) => Uint8Array;
   readonly localRoots?: ReplicaRootContributor;
   readonly deviceName?: string;
   readonly protocolEpoch?: number;
@@ -249,6 +250,8 @@ const defaultLimits: ReplicaDecodeLimits = {
 };
 
 export class ReplicaStore {
+  readonly #maintenanceAdmission: ReplicaStoreOptions["admitMaintenancePublication"];
+  #deferredEffects: ReplicaCommitted[] | undefined;
   readonly protocolEpoch: number | undefined;
   readonly compatibleReadEpochs: readonly number[];
   readonly #unknownState: ReplicaUnknownState | undefined;
@@ -325,6 +328,7 @@ export class ReplicaStore {
     historicalCodecs: ReplicaCodecs
   ) {
     this.#configuration = structuredClone(configuration);
+    this.#maintenanceAdmission = options.admitMaintenancePublication;
     this.#rootPolicies = structuredClone(policies);
     this.#localRoots = options.localRoots;
     this.diagnostics = options.diagnostics ?? new ReplicaDiagnostics(configuration);
@@ -865,6 +869,14 @@ export class ReplicaStore {
   logicalRow(ref: LogicalRow["ref"]): LogicalRow | undefined {
     return this.rowStorage.current(ref);
   }
+  admitMaintenancePublication(request: unknown): Uint8Array {
+    if (!this.#maintenanceAdmission)
+      throw new Error("REPLICA_ADMISSION_UNAVAILABLE: 存储规则未提供维护核准器");
+    const frame = this.#maintenanceAdmission(this, request);
+    if (!(frame instanceof Uint8Array) || !frame.length || frame.length > this.limits.maxBytes)
+      throw new Error("REPLICA_ADMISSION_INVALID: 维护核准器未返回有界事实");
+    return Uint8Array.from(frame);
+  }
   /** 只从已保留原件点查；摘要不符时不能用当前物理值猜测旧值。 */
   fieldOriginal(input: ReplicaFieldOriginalRequest): ReplicaFieldOriginal | undefined {
     const invalid = (): never => {
@@ -1008,12 +1020,34 @@ export class ReplicaStore {
       tables: [...new Set(tables)].sort(),
       revision: String(this.state().revision),
     };
+    if (this.#deferredEffects) {
+      this.#deferredEffects.push(change);
+      return;
+    }
+    this.emitCommitted(change);
+  }
+  private emitCommitted(change: ReplicaCommitted): void {
     for (const listener of this.#listeners)
       try {
         listener(change);
       } catch (error) {
         this.diagnostics.changed("commit", "apply", { role: this.#diagnosticRole }, error);
       }
+  }
+  /** 只延后通知；已提交事务在失败时仍如实通知，原生规划副本由外层CAS决定发布。 */
+  deferEffects<T>(body: () => T): T {
+    if (this.#deferredEffects) return body();
+    const notices: ReplicaCommitted[] = [];
+    this.#deferredEffects = notices;
+    try {
+      const value = body();
+      if (value && typeof value === "object" && typeof Reflect.get(value, "then") === "function")
+        throw new Error("REPLICA_ADMISSION_INVALID: 效果批次不能等待异步工作");
+      return value;
+    } finally {
+      this.#deferredEffects = undefined;
+      for (const change of notices) this.emitCommitted(change);
+    }
   }
   private assertMaterialized(
     driver: ReplicaDriver,
@@ -1052,8 +1086,14 @@ export class ReplicaStore {
         throw new Error(`检测到未进入复制事务的写入，保留本机数据并暂停覆盖: ${table.name}`);
     }
   }
-  write<T>(body: (database: Database.Database) => T): T {
-    if (this.#depth) return this.driver.db.transaction(() => body(this.driver.db))();
+  write<T>(
+    body: (database: Database.Database) => T,
+    admit?: (event: ReplicaEvent | undefined) => undefined
+  ): T {
+    if (this.#depth) {
+      if (admit) throw new Error("REPLICA_TRANSACTION_ACTIVE: 核准写入不能嵌套");
+      return this.driver.db.transaction(() => body(this.driver.db))();
+    }
     this.reconcile();
     let event: ReplicaEvent | undefined;
     let verifiedStamp: string | undefined;
@@ -1176,6 +1216,21 @@ export class ReplicaStore {
           codecAdmissionChanges(this.profile, this.driver.inspect(this.driver.take()))
         );
         this.#publicationQueue?.flush();
+        if (admit) {
+          const readOnly = Boolean(this.driver.db.pragma("query_only", { simple: true }));
+          try {
+            if (!readOnly) this.driver.db.pragma("query_only=ON");
+            const result: unknown = admit(event);
+            if (
+              result &&
+              typeof result === "object" &&
+              typeof Reflect.get(result, "then") === "function"
+            )
+              throw new Error("REPLICA_ADMISSION_INVALID: 提交核验不能等待异步工作");
+          } finally {
+            if (!readOnly) this.driver.db.pragma("query_only=OFF");
+          }
+        }
         if (projected.length && !event)
           this.driver.db
             .prepare("UPDATE replica_state SET revision=? WHERE id='main'")

@@ -26,6 +26,7 @@ interface HistoryPayload {
   readonly payload: string | null;
   readonly physicalBytes: number;
   readonly original?: ReplicaFieldOriginalRequest;
+  readonly guards?: Readonly<Record<string, string>>;
 }
 export interface ReplicaHistoryGcObservation {
   readonly scope: ReplicaResourceGcScope;
@@ -115,7 +116,8 @@ export function observeReplicaHistoryGc(
         checkpoint = store.publicationCheckpointSource().header.id;
       if (!table || !identity || !payloadField) throw new Error("REPLICA_HISTORY_GC_INVALID");
       const byId = new Map(versions.map(version => [version.id, version])),
-        originals = new Map<string, ReplicaFieldOriginalRequest>();
+        originals = new Map<string, ReplicaFieldOriginalRequest>(),
+        guards = new Map<string, Record<string, string>>();
       for (const page of store.logicalRowPages(table.name))
         for (const row of page) {
           const id = row.fields[identity.id]?.value,
@@ -149,12 +151,36 @@ export function observeReplicaHistoryGc(
           )
             throw new Error("REPLICA_HISTORY_GC_ORIGINAL_UNAVAILABLE");
           originals.set(version.id, request);
+          guards.set(
+            version.id,
+            Object.fromEntries(
+              Object.entries(row.fields)
+                .filter(
+                  ([id]) =>
+                    id !== payloadField.id &&
+                    !table.fields.find(field => field.id === id)?.columns.includes("retired")
+                )
+                .map(([id, field]) => {
+                  const definition = table.fields.find(item => item.id === id)!;
+                  return [
+                    id,
+                    digest(
+                      definition.codec
+                        ? store.codecs[definition.codec]!.toSql(field.value)
+                        : field.value
+                    ),
+                  ];
+                })
+            )
+          );
         }
       if (versions.some(version => version.marked && version.payload && !originals.has(version.id)))
         blockers.add("original-unavailable");
       versions = versions.map(version => ({
         ...version,
-        ...(originals.has(version.id) ? { original: originals.get(version.id)! } : {}),
+        ...(originals.has(version.id)
+          ? { original: originals.get(version.id)!, guards: guards.get(version.id)! }
+          : {}),
       }));
     })();
   } catch {
@@ -283,9 +309,12 @@ export function planReplicaHistoryGc(input: {
   );
   const candidates = blockers.size
     ? []
-    : eligible
-        .slice(0, 256)
-        .map(row => ({ id: row.id, payload: row.payload!, original: row.original! }));
+    : eligible.slice(0, 256).map(row => ({
+        id: row.id,
+        payload: row.payload!,
+        original: row.original!,
+        guards: row.guards!,
+      }));
   const selected = new Set(candidates.map(item => item.id));
   return {
     scope: input.scope,

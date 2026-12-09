@@ -4,7 +4,12 @@ import {
   type ReplicaDiagnosticPhase,
 } from "./diagnostics";
 import { Buffer, decodeUtf8 } from "./bytes";
-import { canonicalJson, readObject } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  readObject,
+  readReplicaPublicationFrame,
+  decodeReplicaEvent,
+} from "@tau/db-schema/replication";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
 import { publishReplicaCheckpoint, readReplicaCheckpointHeader } from "./checkpoint-transfer";
 import {
@@ -65,6 +70,7 @@ export interface ReplicaEndpoint
   reconcile(): void | Promise<void>;
   refreshProjections?(): void | Promise<void>;
   resourceCollectionHeld?(): boolean | Promise<boolean>;
+  admitMaintenancePublication?(request: unknown): Uint8Array | Promise<Uint8Array>;
   backlog(): ReplicaBacklog | Promise<ReplicaBacklog>;
   setDiagnosticRound?(round: string): void | Promise<void>;
   onCommitted(listener: (change: ReplicaCommitted) => void): () => void;
@@ -79,6 +85,7 @@ export interface ReplicaMaintenanceContext {
   readonly eventRoots: readonly string[];
   check(): void;
   peers(): Promise<ReplicaPeerView>;
+  publishAdmitted?(request: unknown): Promise<string>;
 }
 function readDataScope(input: unknown): ReplicaDataScope {
   const value = readObject(input);
@@ -227,6 +234,39 @@ export class AutomaticReplicaSync {
         await this.#peers.before();
         check();
         return this.#peers.view();
+      },
+      publishAdmitted: async input => {
+        check();
+        if (!this.endpoint.admitMaintenancePublication)
+          throw new Error("REPLICA_ADMISSION_UNAVAILABLE");
+        const frame = Uint8Array.from(await this.endpoint.admitMaintenancePublication(input)),
+          limits = { maxBytes: 16 * 1024 * 1024, maxMutations: 100000, maxDependencies: 100000 };
+        const publication = readReplicaPublicationFrame(frame, this.endpoint.profile, limits),
+          event = publication?.event ?? decodeReplicaEvent(frame, this.endpoint.profile, limits);
+        if (
+          event.source !== this.endpoint.configuration.source ||
+          event.epoch !== this.endpoint.configuration.epoch ||
+          event.actor !== this.endpoint.configuration.actor ||
+          (publication &&
+            (publication.group.events.length !== 1 || publication.group.events[0] !== event.id))
+        )
+          throw new Error("REPLICA_ADMISSION_INVALID: 核准事实不能越出范围或夹带其他发布成员");
+        const name = `${this.eventsRoot}${bytesHash(frame)}.bin`;
+        if (!(await replicaObjectExists(this.provider, name))) {
+          check();
+          await this.provider.putImmutable(name, frame);
+          check();
+          this.diagnostics.emit("transport", "upload", {
+            bytes: frame.byteLength,
+            eventHash: bytesHash(frame),
+          });
+        }
+        const saved = await this.provider.get(name);
+        check();
+        if (!saved || saved.length !== frame.length || bytesHash(saved) !== bytesHash(frame))
+          throw new Error("REPLICA_ADMISSION_INVALID: 核准事实的耐久原件不符");
+        this.rememberPublished(name);
+        return name;
       },
     };
   }

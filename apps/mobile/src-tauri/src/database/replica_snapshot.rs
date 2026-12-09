@@ -1023,6 +1023,14 @@ mod tests {
             gc::install(&db, input, &prepared, pins)
         };
         if fact {
+            let mut guarded: Value = serde_json::from_slice(&plan).unwrap();
+            guarded["entries"][0]["guards"] = json!({"opaque-field":sha(b"header")});
+            let mut input = request("hold");
+            input.plan = STANDARD.encode(serde_json::to_vec(&guarded).unwrap());
+            assert!(gc::PreparedPlan::parse(&input).is_ok());
+            guarded["entries"][0]["guards"]["opaque-field"] = json!("invalid");
+            input.plan = STANDARD.encode(serde_json::to_vec(&guarded).unwrap());
+            assert!(gc::PreparedPlan::parse(&input).is_err());
             let mut foreign_origin: Value = serde_json::from_slice(&plan).unwrap();
             foreign_origin["entries"][0]["original"]["source"] = json!("other-library");
             let mut input = request("hold");
