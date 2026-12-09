@@ -12,6 +12,7 @@ import {
   validateNoteConnection,
 } from "../../main/modules/database-replication/content-validation";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
+import METADATA_SQL from "@tau/db-schema/schema/main/54_replication.sql?raw";
 import { canonicalJson, type TableDefinition, type TablePolicy } from "@tau/db-schema/replication";
 import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
 import {
@@ -34,6 +35,9 @@ import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transpor
 import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
 import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { publishReplicaResourceGcMark } from "@tau/database-replication/resource-gc-lifecycle";
+import { historyGcSql, historyGcPolicies, seedHistoryGc } from "./history-gc-fixture";
+import { historyReplicaProjection } from "@tau/database-replication/main/history-projection";
+import { admitReplicaHistoryGcPublication } from "@tau/database-replication/main/history-gc-exchange";
 
 const databases: Database.Database[] = [],
   hosts: DesktopReplicaHost[] = [],
@@ -53,6 +57,166 @@ function database() {
   databases.push(db);
   return db;
 }
+
+it("正式宿主分别试算和执行历史整理，两端自动参与后保留原连接和完整元信息", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const relay = await startLocalReplicaRelay({ database: ":memory:" });
+  relays.push(relay);
+  const source = new Database(":memory:"),
+    target = new Database(":memory:"),
+    left = new DesktopReplicaHost(() => undefined),
+    right = new DesktopReplicaHost(() => undefined),
+    output = resolve("../../output/replica-business/host-history-collection", randomUUID());
+  databases.push(source, target);
+  hosts.push(left, right);
+  mkdirSync(output, { recursive: true });
+  source.exec(historyGcSql + METADATA_SQL);
+  target.exec(historyGcSql + METADATA_SQL);
+  const states = seedHistoryGc(source),
+    id = (key: string) => canonicalJson(["document", key]);
+  for (const [host, actor, join] of [
+    [left, "a", false],
+    [right, "b", true],
+  ] as const)
+    host.register("data.db", {
+      configuration: { source: "host-history", epoch: "epoch", actor },
+      schemaRevision: 52,
+      join,
+      provider: async () => {
+        const provider = new LoopbackReplicaProvider(relay.url, relay.token);
+        return {
+          get: provider.get.bind(provider),
+          list: provider.list.bind(provider),
+          putImmutable: provider.putImmutable.bind(provider),
+        };
+      },
+      policies: () => historyGcPolicies,
+      storeOptions: {
+        protocolEpoch: 2,
+        projector: historyReplicaProjection,
+        admitMaintenancePublication: admitReplicaHistoryGcPublication,
+        localRoots: {
+          read: () => ({ complete: true, roots: [] }),
+          facts: () => ({ complete: true, identities: [] }),
+        },
+        publicationPolicy: () => ({ scopes: () => ["history"], ready: () => true }),
+      },
+    });
+  try {
+    const a = await left.open("data.db", source, {
+      databaseName: "data.db",
+      connectionId: "history-left",
+    });
+    a.transaction(() => {
+      for (const key of ["v0", "v1", "v2", "unused"])
+        a.prepare("INSERT INTO content_history_retirements VALUES(?,'document',?)").run(
+          id(key),
+          key
+        );
+    })();
+    await left.start("data.db");
+    const b = await right.open("data.db", target, {
+      databaseName: "data.db",
+      connectionId: "history-right",
+    });
+    await right.start("data.db");
+    const round = async () => {
+      vi.setSystemTime(Date.now() + 20000);
+      await left.start("data.db");
+      await right.start("data.db");
+    };
+    for (let at = 0; at < 3; at++) await round();
+    const metadata = source
+        .prepare("SELECT id,metadata FROM content_history_versions ORDER BY id")
+        .all(),
+      trial = await left.beginCollection("data.db", {
+        action: "dry-run",
+        target: "history",
+      });
+    for (
+      let at = 0;
+      at < 8 &&
+      left.status("data.db").historyCollection?.plans.find(plan => plan.id === trial.id)?.phase !==
+        "dry-run";
+      at++
+    )
+      await round();
+    expect(
+      left.status("data.db").historyCollection?.plans.find(plan => plan.id === trial.id)
+    ).toMatchObject({ phase: "dry-run", entries: 3 });
+    for (const db of [source, target]) {
+      expect(
+        db
+          .prepare("SELECT count(*) FROM content_history_versions WHERE state IS NULL")
+          .safeIntegers(false)
+          .pluck()
+          .get()
+      ).toBe(0);
+      expect(
+        Number(db.prepare("SELECT count(*) FROM replica_resource_gc_fences").pluck().get())
+      ).toBe(0);
+    }
+    const execute = await left.beginCollection("data.db", {
+      action: "execute",
+      id: trial.id,
+      target: "history",
+    });
+    for (
+      let at = 0;
+      at < 12 &&
+      [left, right].some(
+        host =>
+          host.status("data.db").historyCollection?.plans.find(plan => plan.id === execute.id)
+            ?.phase !== "done"
+      );
+      at++
+    )
+      await round();
+    for (const [at, host, db] of [
+      [0, left, source],
+      [1, right, target],
+    ] as const) {
+      expect(
+        host.status("data.db").historyCollection?.plans.find(plan => plan.id === execute.id)
+      ).toMatchObject({ phase: "done", entries: 3 });
+      expect(
+        db
+          .prepare(
+            "SELECT version_key FROM content_history_versions WHERE state IS NULL ORDER BY version_key"
+          )
+          .pluck()
+          .all()
+      ).toEqual(["unused", "v0", "v1"]);
+      expect(
+        db.prepare("SELECT id,metadata FROM content_history_versions ORDER BY id").all()
+      ).toEqual(metadata);
+      expect(
+        db
+          .prepare(
+            "SELECT 1 FROM replica_resource_gc_fences f LEFT JOIN replica_resource_gc_releases r USING(plan_hash) WHERE r.phase IS NULL OR r.phase='observed'"
+          )
+          .get()
+      ).toBeUndefined();
+      expect(host.attached("data.db", at ? b : a)).toBe(true);
+      writeFileSync(join(output, `final-${at}.db`), db.serialize());
+    }
+    writeFileSync(
+      join(output, "host.json"),
+      JSON.stringify({
+        trial,
+        execute,
+        states: states.map(state => Buffer.from(state).toString("hex")),
+        left: left.status("data.db"),
+        right: right.status("data.db"),
+      })
+    );
+    console.info("[host-history-collection]", output);
+  } finally {
+    await left.close("data.db");
+    await right.close("data.db");
+    vi.useRealTimers();
+  }
+});
 const policies = (catalog: readonly TableDefinition[]): Record<string, TablePolicy> =>
   Object.fromEntries(
     catalog.map(table => [table.name, table.name === "home_panel_layout" ? {} : { scope: "local" }])

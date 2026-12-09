@@ -38,9 +38,20 @@ export function AutomaticSyncSection({
     device => device.actor === retiring && !device.current && device.state !== "retired"
   );
   const registration = status?.registration;
-  const collection = status?.runtime.collection;
-  const collecting = collection?.plans.some(
-    plan => plan.phase === "waiting" || plan.phase === "quarantine"
+  const collections = [
+    {
+      target: "resources" as const,
+      prefix: "automatic.collection",
+      value: status?.runtime.collection,
+    },
+    {
+      target: "history" as const,
+      prefix: "automatic.historyCollection",
+      value: status?.runtime.historyCollection,
+    },
+  ] as const;
+  const collecting = collections.some(({ value }) =>
+    value?.plans.some(plan => plan.phase === "waiting" || plan.phase === "quarantine")
   );
   const collectionDisabled = busy || loading || !ready || !registration?.enabled;
 
@@ -108,47 +119,54 @@ export function AutomaticSyncSection({
           </ul>
         </div>
       ) : null}
-      {collection && onCollection && (
-        <div className="mt-3 space-y-2">
-          <p className="text-tau-body text-ink-1">{t("automatic.collection.title")}</p>
-          <p className="text-tau-meta text-ink-2">{t("automatic.collection.description")}</p>
-          {collection.canPlan && (
-            <Button
-              disabled={collectionDisabled || collecting}
-              onClick={() => onCollection({ action: "dry-run" })}
-            >
-              {t("automatic.collection.inspect")}
-            </Button>
-          )}
-          <ul className="text-tau-meta text-ink-2 space-y-2">
-            {[...collection.plans].reverse().map(plan => (
-              <li key={plan.id}>
-                <p role="status">
-                  {t(`automatic.collection.${plan.phase}`, {
-                    count: plan.objects,
-                    size: formatSyncFileSize(plan.declaredBytes, locale),
-                  })}
-                </p>
-                {plan.phase === "dry-run" && collection.canExecute && (
-                  <Button
-                    disabled={collectionDisabled || collecting}
-                    onClick={() => onCollection({ action: "execute", id: plan.id })}
-                  >
-                    {t("automatic.collection.execute")}
-                  </Button>
-                )}
-                {(plan.phase === "waiting" || plan.phase === "quarantine") && (
-                  <Button
-                    disabled={collectionDisabled}
-                    onClick={() => onCollection({ action: "cancel", id: plan.id })}
-                  >
-                    {t("automatic.collection.cancel")}
-                  </Button>
-                )}
-              </li>
-            ))}
-          </ul>
-        </div>
+      {collections.map(
+        ({ target, prefix, value: collection }) =>
+          collection &&
+          onCollection && (
+            <div key={target} className="mt-3 space-y-2">
+              <p className="text-tau-body text-ink-1">{t(`${prefix}.title`)}</p>
+              <p className="text-tau-meta text-ink-2">{t(`${prefix}.description`)}</p>
+              {collection.canPlan && (
+                <Button
+                  disabled={collectionDisabled || collecting}
+                  onClick={() => onCollection({ action: "dry-run", target })}
+                >
+                  {t(`${prefix}.inspect`)}
+                </Button>
+              )}
+              <ul className="text-tau-meta text-ink-2 space-y-2">
+                {[...collection.plans].reverse().map(plan => (
+                  <li key={plan.id}>
+                    <p role="status">
+                      {t(`${prefix}.${plan.phase}`, {
+                        count: "objects" in plan ? plan.objects : plan.entries,
+                        size:
+                          "declaredBytes" in plan
+                            ? formatSyncFileSize(plan.declaredBytes, locale)
+                            : "",
+                      })}
+                    </p>
+                    {plan.phase === "dry-run" && collection.canExecute && (
+                      <Button
+                        disabled={collectionDisabled || collecting}
+                        onClick={() => onCollection({ action: "execute", id: plan.id, target })}
+                      >
+                        {t(`${prefix}.execute`)}
+                      </Button>
+                    )}
+                    {(plan.phase === "waiting" || plan.phase === "quarantine") && (
+                      <Button
+                        disabled={collectionDisabled}
+                        onClick={() => onCollection({ action: "cancel", id: plan.id, target })}
+                      >
+                        {t("automatic.collection.cancel")}
+                      </Button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )
       )}
       <ConfirmDialog
         open={Boolean(deviceToRemove)}

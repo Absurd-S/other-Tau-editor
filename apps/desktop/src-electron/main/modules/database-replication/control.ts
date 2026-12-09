@@ -115,9 +115,14 @@ export async function setDesktopReplicaControl(
       )
         throw conflict();
       if (request.collection?.action === "cancel")
-        await input.host.cancelResourceCollection(input.name, request.collection.id, check);
+        await input.host.cancelCollection(
+          input.name,
+          request.collection.id,
+          check,
+          request.collection.target
+        );
       else if (request.collection)
-        await input.host.beginResourceCollection(input.name, request.collection, check);
+        await input.host.beginCollection(input.name, request.collection, check);
       else if (request.retireActor !== undefined)
         await input.host.retireDevice(input.name, request.retireActor, check);
       check();

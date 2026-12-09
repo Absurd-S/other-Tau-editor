@@ -4596,3 +4596,13 @@ Node／WASM真实HTTP整轮各一项通过：先只读试算；另一端实际�
 独立Python只读审计10份SQLite：真实缓存／归档metadata与身份、未归档持有、旧包原件、4份跨批恢复载荷、原事件／队列／计划、操作元信息、完整性／外键及文件读前后SHA均通过。证据为output/replica-business/stage5-history-private-roots-{desktop,mobile,gc,resources}.log及stage5-history-private-roots-independent.json。引擎／两端类型、两端Vite生产bundle及数据库边界通过；无schema／Rust改动，未重跑全库或真机长测。
 
 这一步完成实际缓存贡献，尚非C类普通宿主收口。下一块为两端普通宿主和设置，随后关闭解除后独立迟到输入自动续接、既有计划／队列跨加法升级及实际Worker定向验收。阶段5第三期唯一进行中；schema52／167表／171索引、pending0及mainReplicationReleaseReady=false不变，阶段6仍等待。
+
+## 阶段5第三期：历史整理的正式宿主与设置
+
+桌面／移动普通宿主按声明的历史codec接入同一事实控制轮次，与附件轮次顺序调度；桌面设置分别试算附件和历史、按试算结果执行，移动自动参与并显示进度／中止。请求按目标类型和原资料库意图路由，原有未带目标请求仍指向附件。共同beginCollection／cancelCollection已替换旧附件专名，消费者清零后未留转发。桌面能力绑定实际同步实例，后继实例不能继承旧回调；移动状态订阅同时携带整理进度。历史事实整理不依赖提供方deleteObjects，官网指导同提交更新。
+
+桌面宿主12项通过；最终对无删除端口的字节提供方及改名后的资源／历史2项再验证通过。新增双端真实SQLite及HTTP正式宿主链路：只读试算期间没有NULL载荷或本机参与记录，显式执行后双方自动完成确认／核准事件／接纳／释放，3项无持有载荷为NULL，原连接、版本身份、metadata／时间／依赖边和两个保留载荷不变。测试仅伪造Date推进低频调度，不靠真实sleep或耗时断言。移动中止／切库迟到回执2项通过，官网5项通过；这不是移动实际Worker／Rust的C类整链验收。首次夹具缺元数据DDL、计数bigint及结果序列化错误均已修正，未弱化业务／原字节断言。
+
+独立只读SQL审计2库通过：双方5条历史、4条退役标记、2份原事件及计划原字节一致；仅a#2执行3行核准GC，来源outbox2条、对端0条保留，原始载荷摘要与计划逐项一致，双方released。完整性／外键及文件读前后SHA不变。证据为output/replica-business/stage5-history-host-{desktop,final,mobile-settings,website}.log和stage5-history-host-independent.json。引擎／两端类型、两端Vite生产bundle及数据库边界通过；无schema／Rust变更，没有重跑全库或真机。
+
+本项关闭宿主接线和桌面普通入口证明，下一项固定解除后独立迟到分支自动续接，再处理既有计划／未确认队列跨加法升级与真实Worker小型定向验收。阶段5第三期仍唯一进行中，阶段6等待；mainReplicationReleaseReady=false、schema52／167表／171索引和pending0不变。

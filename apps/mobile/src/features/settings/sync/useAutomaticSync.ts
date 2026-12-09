@@ -4,6 +4,7 @@ import { useMemoizedFn } from "ahooks";
 import type {
   MainReplicaControlRequest,
   MainReplicaControlStatus,
+  ReplicaCollectionTarget,
 } from "@tau/database-replication/main/registration";
 import {
   assertContentWriteContext,
@@ -145,10 +146,11 @@ export function useAutomaticSync(database: string | null) {
     read: () => void read(),
     set: (enabled: boolean, providerId?: string, localReadOnlyPlugins?: readonly string[]) =>
       void set(enabled, providerId, localReadOnlyPlugins),
-    cancelCollection: (id: string) =>
+    cancelCollection: (id: string, target?: ReplicaCollectionTarget) =>
       void set(true, status?.registration?.providerId, undefined, undefined, {
         action: "cancel",
         id,
+        ...(target ? { target } : {}),
       }),
     retire: (actor: string) => void set(true, status?.registration?.providerId, undefined, actor),
   };

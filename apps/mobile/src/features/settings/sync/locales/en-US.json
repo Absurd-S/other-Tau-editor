@@ -227,5 +227,14 @@
   "automatic.collection.dry-run": "This batch can reclaim {{count}} chunks · {{size}}",
   "automatic.collection.quarantine": "Confirming and cleaning up ({{count}} chunks · {{size}})",
   "automatic.collection.done": "Batch cleanup complete ({{count}} chunks · {{size}})",
-  "automatic.collection.aborted": "Batch cleanup stopped ({{count}} chunks · {{size}})"
+  "automatic.collection.aborted": "Batch cleanup stopped ({{count}} chunks · {{size}})",
+  "automatic.historyCollection.title": "Clean up edit history",
+  "automatic.historyCollection.description": "Check older edit records for storage cleanup, then clean up the checked batch. Current content and replayable history remain available. Every participating device must confirm. Check again for another batch.",
+  "automatic.historyCollection.inspect": "Check reclaimable history",
+  "automatic.historyCollection.execute": "Clean up these records",
+  "automatic.historyCollection.waiting": "Waiting for devices ({{count}} history records)",
+  "automatic.historyCollection.dry-run": "This batch can clean up {{count}} history records",
+  "automatic.historyCollection.quarantine": "Confirming and cleaning up ({{count}} history records)",
+  "automatic.historyCollection.done": "History cleanup complete ({{count}} records)",
+  "automatic.historyCollection.aborted": "History cleanup stopped ({{count}} records)"
 }

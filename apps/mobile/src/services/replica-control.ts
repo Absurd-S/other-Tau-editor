@@ -102,7 +102,11 @@ export async function setMobileReplicaControl(
     )
       throw conflict();
     if (request.collection?.action === "cancel")
-      await cancelMobileReplicaCollection(input.context, request.collection.id);
+      await cancelMobileReplicaCollection(
+        input.context,
+        request.collection.id,
+        request.collection.target
+      );
     else if (request.retireActor !== undefined)
       await retireMobileReplicaDevice(input.context, request.retireActor);
     check();

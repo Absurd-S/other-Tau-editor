@@ -2,6 +2,7 @@ import type { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import type { RendererSyncRegistry } from "@tau/plugins/provider-host";
 import type { ReplicationStatus } from "@tau/database-replication/transport";
 import type { MobileReplicaHost } from "./replica-host";
+import type { ReplicaCollectionTarget } from "@tau/database-replication/main/registration";
 import {
   assertContentWriteContext,
   captureContentWriteContext,
@@ -160,15 +161,23 @@ export async function retireMobileReplicaDevice(context: ContentWriteContext, ac
   assertContentWriteContext(context);
   if (owner !== current || current.lease?.closed) throw new Error("DATABASE_REPLACED");
 }
-export async function cancelMobileReplicaCollection(context: ContentWriteContext, id: string) {
+export async function cancelMobileReplicaCollection(
+  context: ContentWriteContext,
+  id: string,
+  target?: ReplicaCollectionTarget
+) {
   assertContentWriteContext(context);
   const current = owner;
   if (!current || !ownsContext(current, context) || current.lease?.closed || !current.host)
     throw new Error("REPLICA_RESOURCE_GC_UNAVAILABLE");
-  await current.host.cancelResourceCollection(id, () => {
-    assertContentWriteContext(context);
-    if (owner !== current || current.lease?.closed) throw new Error("DATABASE_REPLACED");
-  });
+  await current.host.cancelCollection(
+    id,
+    () => {
+      assertContentWriteContext(context);
+      if (owner !== current || current.lease?.closed) throw new Error("DATABASE_REPLACED");
+    },
+    target
+  );
   assertContentWriteContext(context);
   if (owner !== current || current.lease?.closed) throw new Error("DATABASE_REPLACED");
 }

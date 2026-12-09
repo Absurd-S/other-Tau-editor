@@ -8,6 +8,7 @@ import type Database from "better-sqlite3";
 import { desktopReplicaCodecs } from "./codecs";
 import {
   compileReplicationProfile,
+  canonicalJson,
   replicaMetadataPolicies,
   type TableDefinition,
   type TablePolicy,
@@ -36,6 +37,7 @@ import {
   bytesHash,
   type ReplicaObjectProvider,
   type ReplicaDataScope,
+  type ReplicationStatus,
 } from "@tau/database-replication/transport";
 import type { ReplicaJoinOrigin } from "@tau/database-replication/checkpoint-transfer";
 import { readReplicaJoinSource } from "@tau/database-replication/rollup-join";
@@ -56,8 +58,21 @@ import {
   type ReplicaResourceGcParticipation,
 } from "@tau/database-replication/resource-gc-participant";
 import { ReplicaResourceGcChannel } from "@tau/database-replication/resource-gc-channel";
-import { replicaLocalResourceGcPlans } from "@tau/database-replication/resource-gc-fence";
+import {
+  replicaLocalResourceGcPlans,
+  replicaLocalFactGcPlans,
+} from "@tau/database-replication/resource-gc-fence";
 import type { ReplicaResourceLifecycle } from "@tau/database-replication/resource-gc-lifecycle";
+import { ReplicaFactGcChannel } from "@tau/database-replication/fact-gc-channel";
+import {
+  ReplicaHistoryGcEndpoint,
+  replicaHistoryGcPorts,
+} from "@tau/database-replication/main/history-gc-endpoint";
+import {
+  inspectReplicaHistoryGc,
+  transitionReplicaHistoryGc,
+} from "@tau/database-replication/main/history-gc-participant";
+import type { ReplicaCollectionTarget } from "@tau/database-replication/main/registration";
 
 export interface DesktopReplicaRegistration {
   readonly configuration: ReplicaConfiguration;
@@ -90,6 +105,7 @@ interface Session {
   validationTables?: readonly string[];
   resources?: ReplicaResourceFiles;
   readonly collection?: ReplicaResourceGcChannel;
+  readonly historyCollection?: ReplicaFactGcChannel;
   closing?: Promise<void>;
   lifecycle: Promise<void>;
   generation: number;
@@ -146,11 +162,21 @@ export class DesktopReplicaHost {
   joining(name: string): boolean {
     return this.registrations.get(key(name))?.join === true;
   }
-  status(name: string) {
+  status(name: string): ReplicationStatus & { readonly validationTables?: readonly string[] } {
     const session = this.sessions.get(key(name));
     return session
       ? {
           ...session.sync.status,
+          ...(session.historyCollection
+            ? {
+                historyCollection: {
+                  canPlan: session.wanted && !session.closing && session.historyCollection.canPlan,
+                  canExecute:
+                    session.wanted && !session.closing && session.historyCollection.canPlan,
+                  plans: session.historyCollection.status,
+                },
+              }
+            : {}),
           ...(session.collection
             ? {
                 collection: {
@@ -191,7 +217,7 @@ export class DesktopReplicaHost {
   private async withRetention<T>(
     name: string,
     check: () => void,
-    operation: (session: Session, registration: DesktopReplicaRegistration) => T
+    operation: (session: Session, registration: DesktopReplicaRegistration) => T | Promise<T>
   ): Promise<T> {
     const session = this.sessions.get(key(name)),
       registration = this.registrations.get(key(name));
@@ -251,16 +277,19 @@ export class DesktopReplicaHost {
       )
     );
   }
-  async beginResourceCollection(
+  async beginCollection(
     name: string,
-    request: { readonly action: "dry-run" } | { readonly action: "execute"; readonly id: string },
+    request: (
+      | { readonly action: "dry-run" }
+      | { readonly action: "execute"; readonly id: string }
+    ) & { readonly target?: ReplicaCollectionTarget },
     check: () => void = () => undefined
   ) {
     const session = this.sessions.get(key(name)),
-      collection = session?.collection;
+      collection = request.target === "history" ? session?.historyCollection : session?.collection;
     if (!session || !collection || session.closing || !session.wanted)
       throw new Error("REPLICA_RESOURCE_GC_UNAVAILABLE");
-    return session.sync.maintain(context => {
+    return session.sync.maintain<{ readonly id: string }>(context => {
       const scoped = {
         ...context,
         check: () => {
@@ -276,9 +305,14 @@ export class DesktopReplicaHost {
         : collection.begin(scoped, "dry-run");
     });
   }
-  async cancelResourceCollection(name: string, id: string, check: () => void = () => undefined) {
+  async cancelCollection(
+    name: string,
+    id: string,
+    check: () => void = () => undefined,
+    target?: ReplicaCollectionTarget
+  ) {
     const session = this.sessions.get(key(name)),
-      collection = session?.collection;
+      collection = target === "history" ? session?.historyCollection : session?.collection;
     if (!session || !collection || session.closing || !session.wanted)
       throw new Error("REPLICA_RESOURCE_GC_UNAVAILABLE");
     await session.sync.maintain(context =>
@@ -446,7 +480,9 @@ export class DesktopReplicaHost {
       const captureSessions = profile.tables.some(table => table.name === "chat_session_records");
       const activeStore = store;
       let collection: ReplicaResourceGcChannel | undefined;
+      let historyCollection: ReplicaFactGcChannel | undefined;
       const createSync = () => {
+        let sync: AutomaticReplicaSync;
         const maintenance = new ReplicaRollupMaintenance(
           activeStore,
           provider,
@@ -457,7 +493,13 @@ export class DesktopReplicaHost {
         );
         const current = () => {
           const session = this.sessions.get(key(name));
-          if (!session || session.store !== activeStore || !session.wanted || session.closing)
+          if (
+            !session ||
+            session.store !== activeStore ||
+            session.sync !== sync ||
+            !session.wanted ||
+            session.closing
+          )
             throw new Error("REPLICA_CLOSED");
         };
         const gc =
@@ -486,7 +528,78 @@ export class DesktopReplicaHost {
               })
             : undefined;
         collection = gc;
-        return new AutomaticReplicaSync(
+        const historyEndpoint = new ReplicaHistoryGcEndpoint(
+          operation =>
+            this.withRetention(name, current, async session => {
+              const roots = session.store.factRoots("history-payload@1"),
+                snapshot = canonicalJson(roots);
+              const proof = {
+                local: {
+                  read: () => ({ complete: false, roots: [] }),
+                  facts: (_db: unknown, handler: string) =>
+                    handler === "history-payload@1" ? roots : { complete: false, identities: [] },
+                },
+                valid: async () => {
+                  current();
+                  return canonicalJson(session.store.factRoots("history-payload@1")) === snapshot;
+                },
+                close: () => Promise.resolve(),
+                async transition(input: {
+                  action: "remember" | "hold" | "release";
+                  plan: Uint8Array;
+                  roots: string;
+                }) {
+                  current();
+                  const local = { complete: roots.complete, versions: roots.identities },
+                    inspection = inspectReplicaHistoryGc(
+                      session.store,
+                      input.plan,
+                      registration.schemaRevision,
+                      local
+                    );
+                  return transitionReplicaHistoryGc(
+                    session.store,
+                    {
+                      ...input,
+                      verified: { roots: input.roots, payloads: inspection.payloadsDigest },
+                    },
+                    registration.schemaRevision,
+                    local
+                  );
+                },
+              };
+              return operation(session.store, proof);
+            }),
+          registration.schemaRevision
+        );
+        const historyGc =
+          (activeStore.protocolEpoch ?? 0) >= 2 &&
+          activeStore.profile.tables.some(table =>
+            table.fields.some(field => field.codec === "history-payload@1")
+          )
+            ? new ReplicaFactGcChannel(
+                provider,
+                replicaHistoryGcPorts(
+                  historyEndpoint,
+                  {
+                    scope: {
+                      source: activeStore.configuration.source,
+                      epoch: activeStore.configuration.epoch,
+                      profile: activeStore.profile.hash,
+                      checkpoint: activeStore.publicationCheckpointSource().header.id,
+                      protocolEpoch: activeStore.protocolEpoch ?? 0,
+                      schemaRevision: registration.schemaRevision,
+                    },
+                    actor: activeStore.configuration.actor,
+                    local: () =>
+                      replicaLocalFactGcPlans(activeStore.driver.db, activeStore.configuration),
+                  },
+                  true
+                )
+              )
+            : undefined;
+        historyCollection = historyGc;
+        return (sync = new AutomaticReplicaSync(
           activeStore,
           provider,
           registration.schemaRevision,
@@ -525,8 +638,12 @@ export class DesktopReplicaHost {
           registration.dataScope,
           diagnostics,
           context => maintenance.run(context),
-          gc && (context => gc.run(context))
-        );
+          (gc || historyGc) &&
+            (async context => {
+              await gc?.run(context);
+              await historyGc?.run(context);
+            })
+        ));
       };
       const sync = createSync();
       const session: Session = {
@@ -538,6 +655,9 @@ export class DesktopReplicaHost {
         resources,
         get collection() {
           return collection;
+        },
+        get historyCollection() {
+          return historyCollection;
         },
         lifecycle: Promise.resolve(),
         generation: 0,

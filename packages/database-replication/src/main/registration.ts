@@ -67,20 +67,28 @@ export interface MainReplicaControlRequest {
   readonly providerId?: string;
   readonly intentId?: string;
 }
-export type ReplicaCollectionRequest =
+export type ReplicaCollectionTarget = "resources" | "history";
+export type ReplicaCollectionRequest = { readonly target?: ReplicaCollectionTarget } & (
   | { readonly action: "dry-run" }
   | { readonly action: "execute"; readonly id: string }
-  | { readonly action: "cancel"; readonly id: string };
+  | { readonly action: "cancel"; readonly id: string }
+);
 
 export function isReplicaCollectionRequest(value: unknown): value is ReplicaCollectionRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const request = value as Record<string, unknown>;
-  if (request.action === "dry-run") return Object.keys(request).length === 1;
+  if (
+    request.target !== undefined &&
+    (typeof request.target !== "string" || !["resources", "history"].includes(request.target))
+  )
+    return false;
+  const extra = request.target === undefined ? 0 : 1;
+  if (request.action === "dry-run") return Object.keys(request).length === 1 + extra;
   return (
     (request.action === "execute" || request.action === "cancel") &&
     typeof request.id === "string" &&
     /^[a-f0-9]{64}$/.test(request.id) &&
-    Object.keys(request).length === 2
+    Object.keys(request).length === 2 + extra
   );
 }
 export interface MainReplicaRegistrationObservation {

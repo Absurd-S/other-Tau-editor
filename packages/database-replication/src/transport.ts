@@ -33,6 +33,7 @@ import type { ReplicaRollupEndpoint, ReplicaRollupWitness } from "./rollup-insta
 import { listReplicaRollupManifests, selectReplicaRollup } from "./rollup-join";
 import { receiveReplicaRollup } from "./rollup-receive";
 import type { ReplicaResourceGcProgress } from "./resource-gc-channel";
+import type { ReplicaFactGcProgress } from "./fact-gc-channel";
 
 export interface ReplicaObjectChanges {
   readonly names: readonly string[];
@@ -99,6 +100,11 @@ function readDataScope(input: unknown): ReplicaDataScope {
   return { schemaRevision: Number(value.schemaRevision), profile: value.profile };
 }
 export type ReplicationStatus = {
+  readonly historyCollection?: {
+    readonly canPlan: boolean;
+    readonly canExecute: boolean;
+    readonly plans: readonly ReplicaFactGcProgress[];
+  };
   readonly collection?: {
     readonly canPlan: boolean;
     readonly canExecute: boolean;

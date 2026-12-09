@@ -12,7 +12,13 @@ import { MobileReplicaResources } from "./replica-resources";
 import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
 import { mobilePdfSessionSync } from "./replica-session-preparation";
 import { ReplicaResourceGcChannel } from "@tau/database-replication/resource-gc-channel";
-import { replicaLocalResourceGcPlanPages } from "@tau/database-replication/resource-gc-fence";
+import {
+  replicaLocalResourceGcPlanPages,
+  replicaLocalFactGcPlanPages,
+} from "@tau/database-replication/resource-gc-fence";
+import { ReplicaFactGcChannel } from "@tau/database-replication/fact-gc-channel";
+import { replicaHistoryGcPorts } from "@tau/database-replication/main/history-gc-endpoint";
+import type { ReplicaCollectionTarget } from "@tau/database-replication/main/registration";
 
 type MobileReplicaProvider = ReplicaObjectProvider & { close?(): Promise<void> };
 export interface MobileReplicaRegistration {
@@ -38,6 +44,7 @@ interface Session {
   readonly unsubscribe: () => void;
   readonly resources?: MobileReplicaResources;
   readonly collection?: ReplicaResourceGcChannel;
+  readonly historyCollection?: ReplicaFactGcChannel;
   closing?: Promise<void>;
 }
 
@@ -82,6 +89,15 @@ export class MobileReplicaHost {
     const collection = this.session?.collection;
     return {
       ...this.state,
+      ...(this.session?.historyCollection
+        ? {
+            historyCollection: {
+              canPlan: false,
+              canExecute: false,
+              plans: this.session.historyCollection.status,
+            },
+          }
+        : {}),
       ...(collection
         ? {
             collection: {
@@ -93,11 +109,15 @@ export class MobileReplicaHost {
         : {}),
     };
   }
-  cancelResourceCollection(id: string, check: () => void = () => undefined): Promise<void> {
+  cancelCollection(
+    id: string,
+    check: () => void = () => undefined,
+    target?: ReplicaCollectionTarget
+  ): Promise<void> {
     return this.exclusive(async () => {
       this.check();
       const session = this.session;
-      const collection = session?.collection;
+      const collection = target === "history" ? session?.historyCollection : session?.collection;
       if (!session || !collection || session.closing || !this.wanted)
         throw new Error("REPLICA_RESOURCE_GC_UNAVAILABLE");
       await session.sync.maintain(context =>
@@ -148,9 +168,10 @@ export class MobileReplicaHost {
   }
   private publish(status: ReplicationStatus) {
     this.state = status;
+    const snapshot = this.status;
     for (const listener of this.listeners)
       try {
-        listener(status);
+        listener(snapshot);
       } catch (error) {
         this.diagnostics.changed("lifecycle", "summary", {}, error);
       }
@@ -339,6 +360,21 @@ export class MobileReplicaHost {
                 prepareRelease: inspection => resources.prepareGcRelease(inspection),
               })
             : undefined;
+        const historyCollection =
+          (endpoint.protocolEpoch ?? 0) >= 2 &&
+          endpoint.profile.tables.some(table =>
+            table.fields.some(field => field.codec === "history-payload@1")
+          )
+            ? new ReplicaFactGcChannel(
+                provider,
+                replicaHistoryGcPorts(endpoint.historyCollection, {
+                  scope: await endpoint.resourceGcScope(),
+                  actor: endpoint.configuration.actor,
+                  local: () =>
+                    replicaLocalFactGcPlanPages(sql => endpoint.rows(sql), endpoint.configuration),
+                })
+              )
+            : undefined;
         const sync = new AutomaticReplicaSync(
           worker.endpoint,
           provider,
@@ -354,7 +390,11 @@ export class MobileReplicaHost {
           this.registration.dataScope,
           this.diagnostics,
           undefined,
-          collection && (context => collection.run(context))
+          (collection || historyCollection) &&
+            (async context => {
+              await collection?.run(context);
+              await historyCollection?.run(context);
+            })
         );
         const unsubscribe = sync.onStatus(status => {
           if (!controller.signal.aborted && this.wanted && generation === this.generation) {
@@ -373,7 +413,15 @@ export class MobileReplicaHost {
             }
           }
         });
-        this.session = { worker, provider, sync, unsubscribe, resources, collection };
+        this.session = {
+          worker,
+          provider,
+          sync,
+          unsubscribe,
+          resources,
+          collection,
+          historyCollection,
+        };
         await sync.start();
         this.needsRecovery = false;
       } catch (error) {

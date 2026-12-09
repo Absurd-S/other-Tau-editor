@@ -1,5 +1,8 @@
 import { toast } from "../../../components/toast";
-import type { MainReplicaControlStatus } from "@tau/database-replication/main/registration";
+import type {
+  MainReplicaControlStatus,
+  ReplicaCollectionTarget,
+} from "@tau/database-replication/main/registration";
 import { useState } from "react";
 import { Checkbox } from "@tau/ui";
 import { GroupLabel } from "../../../components/GroupLabel";
@@ -18,7 +21,7 @@ export function AutomaticSyncSection(props: {
   readonly onRead: () => void;
   readonly onDiagnostics?: () => Promise<unknown>;
   readonly onRetire?: (actor: string) => void;
-  readonly onCancelCollection?: (id: string) => void;
+  readonly onCancelCollection?: (id: string, target?: ReplicaCollectionTarget) => void;
 }) {
   const { locale } = useSyncI18n();
   const [copying, setCopying] = useState(false);
@@ -27,6 +30,18 @@ export function AutomaticSyncSection(props: {
     device => device.actor === retiring && !device.current && device.state !== "retired"
   );
   const registration = props.status?.registration;
+  const collections = [
+    {
+      target: "resources" as const,
+      prefix: "automatic.collection",
+      value: props.status?.runtime.collection,
+    },
+    {
+      target: "history" as const,
+      prefix: "automatic.historyCollection",
+      value: props.status?.runtime.historyCollection,
+    },
+  ] as const;
   const pending = !registration ? (props.status?.pluginStorage?.undeclared ?? []) : [];
   const pendingKey = JSON.stringify(pending.map(item => [item.pluginId, item.total]));
   const [consent, setConsent] = useState<string>();
@@ -96,38 +111,42 @@ export function AutomaticSyncSection(props: {
             </ul>
           </div>
         ) : null}
-        {props.status?.runtime.collection && (
-          <div className="space-y-2">
-            <p className="text-tau-body text-ink-1">
-              {syncTranslator.t("automatic.collection.title")}
-            </p>
-            <p className="text-tau-sm text-ink-2">
-              {syncTranslator.t("automatic.collection.mobile")}
-            </p>
-            <ul className="text-tau-sm text-ink-2 space-y-2">
-              {[...props.status.runtime.collection.plans].reverse().map(plan => (
-                <li key={plan.id}>
-                  <p role="status">
-                    {syncTranslator.t(`automatic.collection.${plan.phase}`, {
-                      count: plan.objects,
-                      size: formatSyncFileSize(plan.declaredBytes, locale),
-                    })}
-                  </p>
-                  {props.onCancelCollection &&
-                    (plan.phase === "waiting" || plan.phase === "quarantine") && (
-                      <ActionButton
-                        emphasis={false}
-                        disabled={
-                          props.busy || props.loading || !props.ready || !registration?.enabled
-                        }
-                        label={syncTranslator.t("automatic.collection.cancel")}
-                        onClick={() => props.onCancelCollection?.(plan.id)}
-                      />
-                    )}
-                </li>
-              ))}
-            </ul>
-          </div>
+        {collections.map(
+          ({ target, prefix, value: collection }) =>
+            collection && (
+              <div key={target} className="space-y-2">
+                <p className="text-tau-body text-ink-1">{syncTranslator.t(`${prefix}.title`)}</p>
+                <p className="text-tau-sm text-ink-2">
+                  {syncTranslator.t("automatic.collection.mobile")}
+                </p>
+                <ul className="text-tau-sm text-ink-2 space-y-2">
+                  {[...collection.plans].reverse().map(plan => (
+                    <li key={plan.id}>
+                      <p role="status">
+                        {syncTranslator.t(`${prefix}.${plan.phase}`, {
+                          count: "objects" in plan ? plan.objects : plan.entries,
+                          size:
+                            "declaredBytes" in plan
+                              ? formatSyncFileSize(plan.declaredBytes, locale)
+                              : "",
+                        })}
+                      </p>
+                      {props.onCancelCollection &&
+                        (plan.phase === "waiting" || plan.phase === "quarantine") && (
+                          <ActionButton
+                            emphasis={false}
+                            disabled={
+                              props.busy || props.loading || !props.ready || !registration?.enabled
+                            }
+                            label={syncTranslator.t("automatic.collection.cancel")}
+                            onClick={() => props.onCancelCollection?.(plan.id, target)}
+                          />
+                        )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )
         )}
         <MobileConfirmDialog
           open={Boolean(deviceToRemove)}

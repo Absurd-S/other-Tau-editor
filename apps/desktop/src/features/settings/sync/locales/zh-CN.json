@@ -217,5 +217,14 @@
   "automatic.collection.dry-run": "本批可整理 {{count}} 个分片 · {{size}}",
   "automatic.collection.quarantine": "正在确认并整理（{{count}} 个分片 · {{size}}）",
   "automatic.collection.done": "本批整理完成（{{count}} 个分片 · {{size}}）",
-  "automatic.collection.aborted": "本批整理已中止（{{count}} 个分片 · {{size}}）"
+  "automatic.collection.aborted": "本批整理已中止（{{count}} 个分片 · {{size}}）",
+  "automatic.historyCollection.title": "整理编辑历史",
+  "automatic.historyCollection.description": "检查旧编辑记录可整理的存储，再按检查结果执行。当前正文与可回放历史保持可用；所有参与同步的设备确认后才会整理，每次检查一批。",
+  "automatic.historyCollection.inspect": "检查可整理历史",
+  "automatic.historyCollection.execute": "整理这些记录",
+  "automatic.historyCollection.waiting": "等待各设备确认（{{count}} 条历史）",
+  "automatic.historyCollection.dry-run": "本批可整理 {{count}} 条历史",
+  "automatic.historyCollection.quarantine": "正在确认并整理（{{count}} 条历史）",
+  "automatic.historyCollection.done": "本批历史整理完成（{{count}} 条）",
+  "automatic.historyCollection.aborted": "本批历史整理已中止（{{count}} 条）"
 }
