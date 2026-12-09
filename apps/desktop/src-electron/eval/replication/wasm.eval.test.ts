@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { expect, it } from "vitest";
+import { beforeAll, expect, it } from "vitest";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
@@ -25,14 +25,135 @@ import { createReplicaChangesetFile } from "../../main/modules/database-replicat
 import { encodeStoredRow, decodeStoredRow } from "@tau/database-replication/row-encoding";
 import { encodeStoredKey, decodeStoredKey } from "@tau/database-replication/stored-values";
 import type { LogicalRow } from "@tau/db-schema/replication";
-import { referenceKey } from "@tau/db-schema/replication";
+import { referenceKey, sqlValue } from "@tau/db-schema/replication";
 import { ReplicaRows, replicaRowsPageSql } from "@tau/database-replication/rows";
+import { nativeResourcePort, prepareNativeResourceExecutable } from "./native-resource-port";
 import diaryWordCountSql from "@tau/db-schema/src/diary/word-count.sql?raw";
 import {
   REPLICA_STREAM_CHUNK_BYTES,
   type ReplicaChangesetRead,
   type ReplicaDriver as SharedReplicaDriver,
 } from "@tau/database-replication/driver";
+
+let baselineQueryExecutable: string | undefined;
+beforeAll(() => {
+  if (!process.env.TAU_NATIVE_BASELINE_QUERY_DB) return;
+  baselineQueryExecutable = prepareNativeResourceExecutable(
+    resolve("../../output/replica-business", `baseline-query-build-${randomUUID()}.log`)
+  );
+}, 120000);
+
+// 真机升级后的首屏未满足部分索引条件，六十万行扫描触发原生指令预算。
+it.runIf(!!process.env.TAU_NATIVE_BASELINE_QUERY_DB)(
+  "真实整数布局首屏和续页在原生只读预算内保全原基线顺序与字节",
+  async () => {
+    const input = resolve(process.env.TAU_NATIVE_BASELINE_QUERY_DB ?? ""),
+      within = relative(resolve("../../output/replica-business"), input);
+    if (!within || within.startsWith("..") || isAbsolute(within))
+      throw new Error("only frozen isolated baseline input is allowed");
+    const root = resolve("../../output/replica-business/native-baseline-query", randomUUID());
+    mkdirSync(root, { recursive: true });
+    const original = new Database(input, { readonly: true, fileMustExist: true }),
+      file = join(root, "main.db");
+    let peer: ReturnType<typeof nativeResourcePort> | undefined;
+    try {
+      original.pragma("query_only=ON");
+      expect(original.prepare("SELECT count(*) FROM replica_rows").pluck().get()).toBeGreaterThan(
+        600000
+      );
+      const configuration = JSON.parse(
+        original.prepare("SELECT configuration FROM replica_capture_state").pluck().get() as string
+      );
+      const cookie = Number(original.pragma("schema_version", { simple: true }));
+      await original.backup(file);
+      const copy = new Database(file);
+      try {
+        // backup重建结构计数；仅恢复同份快照的计数，不改原捕获登记。
+        copy.unsafeMode(true);
+        copy.pragma(`schema_version=${cookie}`);
+        copy.unsafeMode(false);
+        expect(Number(copy.pragma("schema_version", { simple: true }))).toBe(cookie);
+      } finally {
+        copy.close();
+      }
+      peer = nativeResourcePort(root, join(root, "native.log"), {
+        test: "database::capture::tests::native_capture_ports",
+        environment: { TAU_NATIVE_CAPTURE_DB: file },
+        marker: "TAU_NATIVE_CAPTURE_REPLY:",
+        executable: baselineQueryExecutable,
+      });
+      const scope = { database: "library", configuration },
+        report: { rows: number; first: string; last: string; durationMs: number }[] = [];
+      let after: string | undefined;
+      for (let page = 0; page < 2; page++) {
+        const started = performance.now();
+        const { rows } = await peer.request<{
+          rows: Record<string, ReturnType<typeof sqlValue>>[];
+        }>({
+          action: "endpoint",
+          payload: {
+            scope,
+            request: {
+              command: "query",
+              sql: replicaRowsPageSql("baseline", 500, after, undefined, true),
+            },
+          },
+        });
+        const durationMs = performance.now() - started;
+        expect(rows.length).toBeGreaterThan(0);
+        const cursors = rows.map(row => {
+          expect(row.cursor.kind).toBe("text");
+          return (row.cursor as { kind: "text"; value: string }).value;
+        });
+        const first = original
+          .prepare(
+            "SELECT min(baseline_order) FROM replica_rows WHERE baseline IS NOT NULL AND baseline_order>?"
+          )
+          .pluck()
+          .get(after === undefined ? -1 : BigInt(after));
+        expect(cursors[0]).toBe(String(first));
+        expect(
+          original
+            .prepare(
+              "SELECT count(*) FROM replica_rows WHERE baseline IS NOT NULL AND baseline_order BETWEEN ? AND ?"
+            )
+            .pluck()
+            .get(BigInt(cursors[0]), BigInt(cursors.at(-1)!))
+        ).toBe(rows.length);
+        for (let index = 0; index < rows.length; index++) {
+          const expected = original
+            .prepare(
+              "SELECT i.row_key AS encoded,i.table_name,r.baseline AS payload,CAST(r.baseline_order AS TEXT)AS cursor FROM replica_rows r JOIN replica_identity i ON i.id=r.id WHERE r.baseline_order=?"
+            )
+            .get(BigInt(cursors[index])) as Record<
+            string,
+            null | string | number | bigint | Buffer
+          >;
+          expect(rows[index]).toEqual(
+            Object.fromEntries(
+              Object.entries(expected).map(([name, value]) => [name, sqlValue(value)])
+            )
+          );
+        }
+        report.push({ rows: rows.length, first: cursors[0], last: cursors.at(-1)!, durationMs });
+        after = cursors.at(-1);
+      }
+      writeFileSync(
+        join(root, "summary.json"),
+        JSON.stringify(
+          { passed: true, input, pages: report, nativeQueryBudgetChanged: false },
+          null,
+          2
+        ) + "\n"
+      );
+      console.info("[native-baseline-query]", root);
+    } finally {
+      original.close();
+      await peer?.close();
+    }
+  },
+  30000
+);
 
 function changesetReader(parts: readonly Uint8Array[]): ReplicaChangesetRead {
   let part = 0,

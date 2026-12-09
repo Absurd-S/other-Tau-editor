@@ -183,7 +183,13 @@ fn query(db: &Connection, sql: &str) -> Result<Value, String> {
     let mut rows = statement.query([]).map_err(|e| e.to_string())?;
     let mut result = Vec::new();
     let mut total = 0;
-    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+    while let Some(row) = rows.next().map_err(|error| {
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+            "REPLICA_QUERY_CAPACITY: 查询指令超过预算，原件保留".to_string()
+        } else {
+            error.to_string()
+        }
+    })? {
         if result.len() >= 1000 {
             return Err("REPLICA_QUERY_CAPACITY: 查询行超过预算，继续分页".into());
         }

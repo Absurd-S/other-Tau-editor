@@ -59,7 +59,7 @@ export function replicaRowsPageSql(
     const cursor = after === undefined ? "" : `AND baseline_order>CAST('${after}'AS INTEGER)`;
     return `WITH candidates AS MATERIALIZED (
       SELECT id,baseline_order,${storedPayloadSizeSql("baseline")} AS bytes FROM replica_rows
-      WHERE baseline IS NOT NULL ${cursor} ORDER BY baseline_order LIMIT ${size}
+      WHERE baseline IS NOT NULL AND baseline_order IS NOT NULL ${cursor} ORDER BY baseline_order LIMIT ${size}
     ),bounded AS(SELECT id,SUM(bytes+1)OVER(ORDER BY baseline_order)AS bytes FROM candidates)
     SELECT i.row_key AS encoded,i.table_name,r.baseline AS payload,CAST(r.baseline_order AS TEXT)AS cursor
     FROM replica_rows r JOIN replica_identity i ON i.id=r.id WHERE r.id IN(

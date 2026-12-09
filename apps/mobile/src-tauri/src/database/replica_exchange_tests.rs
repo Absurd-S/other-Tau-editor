@@ -281,7 +281,7 @@ fn bounded_receiver_queries_preserve_native_types_and_reject_writes_without_chan
         )
     )
     .unwrap_err()
-    .contains("interrupted"));
+    .contains("REPLICA_QUERY_CAPACITY"));
     for sql in [
         "PRAGMA foreign_keys=OFF",
         "PRAGMA query_only=ON",

@@ -4952,3 +4952,15 @@ abe637c2d专用arm64 debug包原位更新，复用已核验摘要完全相同的
 12轮离线分支、长输入、4张图片、3次实际COMMIT失败、503／丢确认、损坏分片拒绝、逆序及重复、运行中的移动输入与冷重开0 PUT全部原断言保留。最终原用户输入28份、91条会话记录及其回放，后继冷重开后的实际新输入仍可续写。结果mobile-chat-session-pressure/8bd01fc3-4d05-48b6-b34c-2719132ef9eb/summary.json记录actualChatController／actualMobileAiService／actualRustStore／wasmPlanning为true。它是小型实际业务专项，fullTwelveRoundRealLibraryAcceptance仍为false，不替代阶段3已经闭环的真实全库12轮。
 
 正式独立chat-session核验通过：186条逻辑行及身份、167份事件、91条会话记录／91次回放、28份实际输入、4张图片、267项投影条目、273份资源原件共1969917字节；三个数据库SHA前后不变，见同目录独立报告及stage6-mobile-chat-prepared-independent.log。没有为缩短时间删改业务断言、轮数或容量，旧失败现场仍保留。桌面类型检查与格式验证按本项测试工具改动完成，不重复无生产改动的应用打包；最终门禁仍false。
+
+## 阶段6当前真机断点升级提交与首屏查询预算回归
+
+351435750专用Tau Sync Test原位安装，主应用及原用户目录未改。普通应用自行规划并耐久封口124617339字节升级流，330.425秒后观察器按计划停止该进程；来源一致性快照SHA与封口载荷SHA均和电脑冻结材料一致，没有伪造旧缓存／CAS，没有重配对或清空队列。此段只证明普通入口的实际封口及计划中断，不算启动完成。
+
+随后普通重开从自身封口续接，原生安装实际提交及压页完成：references-ready31703.039毫秒、metadata-validated197296.729毫秒、changes-applied241559.219毫秒、committed242931.723毫秒、metadata-packed245725.544毫秒（均为原生安装开始后的累计值，不含重开前完整来源摘要）。但后台同步随后进入error，整轮480.079秒仍未就绪，观察器停止专用应用。3次PUT仅为设备水位／规则原件／结构声明，没有事件或资源PUT；不能记作冷重开0 PUT或普通入口通过。恢复窗口923次采样观测进程组峰值632775048字节（约603.46MiB）；前一封口窗口观测854204568字节（约814.63MiB）。均按本次根PID及OS进程组过滤，wholeRunPeakVerified=false，不宣称完整峰值。现场physical-ios/stage6-current-351435750/{seal-interruption-result,upgrade-result}.json及stage6-{seal,resume}-351435750-summary.json。
+
+停止后只读取回实际库／WAL／SHM，主文件377147392字节，29份原事件／10条原发件仍在，未知状态0。正式full-receiver-audit/run.mjs --legacy-metadata在原120秒预算内93.558秒通过：632392逻辑行、632411完整逻辑载荷、633304身份、149张原表及144张隐藏rowid、原规则材料全部保全；输入SHA前后不变。远端原对象摘要全部不变。证据同现场after-bound/{summary,audits/originals,audits/originals-logical,audits/bounded-result}.json。
+
+失败后停止真机复跑，改用冻结库与提供方只读定位：原检查点头／632372行总数及首个500行分片逐字节一致。真正回归在整数布局首屏SQL漏掉baseline_order IS NOT NULL，SQLite无法使用既有部分索引，扫描全表后触发原生查询的10000次进度回调预算。真实Rust端口在同一库／同一作用域复现原SQL interrupted，补条件后500行通过；两次查询合计0.637秒，预算未变。独立SQLite指令计数由触及10000次降为56次；没有按业务表名特判。原失败和修正对照保留query-regression/summary.json及stage6-native-checkpoint-query-regression-wal.log。
+
+共同原生分页SQL及直接行存储分页补齐该索引范围条件，不改变500行分组、原次序、字节预算或不可变发布校验。原生只读预算中断增加稳定REPLICA_QUERY_CAPACITY错误码，便于既有零隐私诊断定位；预算及写入限制保持。定向行为30项通过（Node／WASM迁移、COMMIT回滚及原基线字节）；新增真实规模首屏／续页先暴露测试副本backup结构计数被防御模式忽略的夹具错误，按既有隔离副本惯例仅恢复同份快照计数后通过，原捕获登记未改。真实Rust首屏500行49.827毫秒、下一页500行34.329毫秒，在原指令预算内逐项核对原序及每列原字节，不以wall-clock门槛充当单测。证据native-baseline-query/de481224-e3de-4045-afe5-b651d46dd16a/summary.json及stage6-baseline-query-{behavior,real-final}.log，原失败日志保留。5项原生查询契约、两端类型、两端Vite生产构建、数据库边界与文档检查通过；SQL结构未变。master再次获取仍为fdbef8425，无待合入提交。后续用修复包确认普通自动同步／HTTP冷重开，未将后者提前销项，总门禁仍false。

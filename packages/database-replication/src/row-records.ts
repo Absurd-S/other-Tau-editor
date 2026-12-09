@@ -242,9 +242,11 @@ export class ReplicaRowRecords {
         cursor !== undefined && (!this.integer || projection !== "baseline")
       );
       const values = [...scope.values, ...(cursor === undefined ? [] : [cursor])];
+      const ordered =
+        this.integer && projection === "baseline" ? " AND r.baseline_order IS NOT NULL" : "";
       const sql = `WITH candidates AS MATERIALIZED (
         SELECT ${address} AS address,${order} AS cursor,${storedPayloadSizeSql(p)} AS bytes FROM ${from}
-        WHERE ${p} IS NOT NULL${scope.sql}${cursor === undefined ? "" : ` AND ${order}>?`} ORDER BY ${order} LIMIT ${size}
+        WHERE ${p} IS NOT NULL${ordered}${scope.sql}${cursor === undefined ? "" : ` AND ${order}>?`} ORDER BY ${order} LIMIT ${size}
       ),bounded AS (SELECT address,SUM(bytes+1)OVER(ORDER BY cursor)AS bytes FROM candidates)
       SELECT ${this.integer ? integerColumns + (pair ? ",r.baseline,r.materialized" : "") : legacyColumns + (pair ? ",baseline,materialized" : "")},${p} AS payload,${order} AS cursor FROM ${from}
       WHERE ${address} IN(SELECT address FROM bounded WHERE bytes<=${4 * 1024 * 1024 - 1} OR address=(SELECT address FROM candidates ORDER BY cursor LIMIT 1)) ORDER BY ${order}`;
