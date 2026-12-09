@@ -4836,3 +4836,11 @@ Node／WASM跨页契约2项通过：后置目标、反序无向关系、int64／
 20秒接收阶段采样定位变化流逐行摘要、UTF-8编码及原生遍历为主要热点，原profile保存在该目录receiver-planning.cpuprofile。共用摘要仅移除同步SHA-256输入前的重复Uint8Array复制，不改变算法、类型标签、原字节多重集或完整性检查；所用哈希实现同步读取完整块并将尾部复制到自己的缓冲区。现有Node／WASM跨字节变化流契约通过，并补充来源复用及返回后覆写同一读缓冲的边界，独立Node摘要保持；原COMMIT回滚、触发器副作用和遍历间损坏拒绝继续通过，见stage6-stream-hash-reused-input-contract.log。引擎类型通过，未计真实全库提速，当前已运行的正式接收数字仍对应修改前的d295a56e4。
 
 iPhone专用Tau Sync Test已在阶段6终验前完成USB保全：7364文件、1528867974字节，所有识别的SQLite库完整性通过，原始备份逐项SHA保持，普通Tau进程保持。仅停止专用测试应用，未安装新包、删队列或重配对，不计真机容量／冷启动验收；证据为physical-ios/stage6-before-final-20261209-234514/{inventory,summary}.json。阶段边界获取origin/master仍为fdbef8425，无未整合提交。mainReplicationReleaseReady保持false。
+
+## 阶段6独立元数据审计的来源见证加载
+
+独立读取器先验证来源现存definition的原指纹，再将已验证结构加入同一次双端核对的共享见证集合；目标本机材料尚未装配时仍只能按同一个原hash读取TW，不能借当前运行时声明替代来源证明。未改行重建、载荷比较或摘要断言。真实接收库完整元数据核验通过：631338逻辑行、632250身份、1262676载荷位置（其中631338非NULL）相等，源／目标文件与WAL四项SHA前后保持，见stage6/first-formal-receiver-metadata-definition-loaded.json。前一轮拒绝日志保留。
+
+对冻结源库的另一个克隆仅改动一项通用appendOnly声明，独立CLI在任何行对账前因original-profile-definition-hash-mismatch拒绝；原输入SHA保持，变造克隆在保存摘要后清理，见stage6/audit-definition-negative.json。原Node／WASM整批迁移、COMMIT失败重试、未确认原包和两种见证损坏负控2项通过，见stage6-audit-definition-integrity-contracts.log；9项未在该过滤命令运行不计通过。
+
+原接收现场的普通宿主续接已确认直接复用既有基线，prepareDriverReplicaJoin为58.534毫秒且未创建规划库，没有重跑641秒接收。20秒有界采样将宿主耗时定位到元数据分页SQL，真实原生查询第50万行后的64行耗时61.838毫秒、首部0.479毫秒，重复范围下界使续页反复扫描表前缀。已停止旧代码这一轮并保全来源／接收材料，下一项修正共同分页的下界、以定向契约及同一现场续接；普通业务／冷重开、投影、完整历史／原件与真机仍未计通过，不扩大旧代码的等待预算。

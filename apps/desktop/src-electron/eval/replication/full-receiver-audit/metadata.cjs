@@ -335,10 +335,14 @@ class Metadata {
     const header = this.get(`SELECT checkpoint FROM ${this.prefix}replica_state WHERE id='main'`);
     this.dictionary = Buffer.from(JSON.parse(String(header.checkpoint)).id);
     for (const row of this.statement(
-      `SELECT key,value FROM ${this.prefix}schema_meta WHERE key GLOB 'replica:compiled:*' OR key GLOB 'replica:profile:*'`
+      `SELECT key,value FROM ${this.prefix}schema_meta WHERE key GLOB 'replica:compiled:*' OR key GLOB 'replica:profile:*' OR key GLOB 'replica:definition:*'`
     ).iterate()) {
       const profile = JSON.parse(row.value),
         expected = row.key.slice(row.key.lastIndexOf(":") + 1);
+      if (row.key.startsWith("replica:definition:")) {
+        this.profile(expected);
+        continue;
+      }
       if (profile.hash !== undefined) assert.equal(profile.hash, expected);
       if (profile.fingerprint) {
         assert.equal(hash(canonical(profile.fingerprint)), expected);
