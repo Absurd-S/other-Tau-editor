@@ -151,6 +151,8 @@ struct Snapshots {
 }
 static SNAPSHOTS: OnceLock<Mutex<Snapshots>> = OnceLock::new();
 #[cfg(test)]
+pub(crate) static SNAPSHOT_TEST_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
 pub(crate) fn active_count() -> Result<usize, String> {
     Ok(snapshots()?.files.len())
 }
@@ -521,7 +523,6 @@ pub async fn replica_snapshot_release(
 #[cfg(test)]
 mod tests {
     use super::*;
-    static REGISTRY_TEST: Mutex<()> = Mutex::new(());
 
     fn fingerprints(db: &Connection) -> Vec<(String, u64, String)> {
         use rusqlite::types::ValueRef;
@@ -764,7 +765,7 @@ mod tests {
     }
     #[test]
     fn scope_generation_and_pending_queue_are_preserved_until_owned_release() {
-        let _registry = REGISTRY_TEST.lock().unwrap();
+        let _registry = SNAPSHOT_TEST_LOCK.lock().unwrap();
         use super::super::capture;
         let directory =
             std::env::temp_dir().join(format!("tau-snapshot-scope-{}", uuid::Uuid::new_v4()));
@@ -888,7 +889,7 @@ mod tests {
     }
     #[test]
     fn retention_cache_witness_tracks_external_writes_without_holding_a_read_transaction() {
-        let _registry = REGISTRY_TEST.lock().unwrap();
+        let _registry = SNAPSHOT_TEST_LOCK.lock().unwrap();
         let (db, scope) = scope_fixture();
         let directory =
             std::env::temp_dir().join(format!("tau-retention-{}", uuid::Uuid::new_v4()));
@@ -1000,7 +1001,7 @@ mod tests {
     }
     fn participation_rechecks_retention_and_commit(fact: bool) {
         use super::super::replica_resource_gc as gc;
-        let _registry = REGISTRY_TEST.lock().unwrap();
+        let _registry = SNAPSHOT_TEST_LOCK.lock().unwrap();
         let (db, scope) = scope_fixture();
         db.execute(
             "UPDATE replica_state SET checkpoint=?1",

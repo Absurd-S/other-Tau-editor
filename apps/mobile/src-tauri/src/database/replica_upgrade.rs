@@ -809,6 +809,7 @@ mod tests {
     #[test]
     fn file_preview_migrates_only_owned_copy_and_refuses_unconfirmed_native_capture() {
         use super::super::replica_snapshot as snapshots;
+        let _registry = snapshots::SNAPSHOT_TEST_LOCK.lock().unwrap();
         let (db, scope) = fixture(true);
         let before = material(&db);
         let directory =
@@ -916,6 +917,9 @@ mod tests {
 
     #[test]
     fn sealed_upgrade_survives_failed_commit_and_reopen_but_refuses_changed_or_damaged_material() {
+        let _registry = super::super::replica_snapshot::SNAPSHOT_TEST_LOCK
+            .lock()
+            .unwrap();
         use super::super::replica_changeset_transfer as transfer;
         for fault in [
             "none",
@@ -959,9 +963,8 @@ mod tests {
             }
             let commit =
                 serde_json::from_value(json!({"command":"commit","scope":scope,"id":id})).unwrap();
-            assert!(transfer::execute(&db, commit, &cache)
-                .unwrap_err()
-                .contains("not authorized"));
+            let error = transfer::execute(&db, commit, &cache).unwrap_err();
+            assert!(error.contains("not authorized"), "{error}");
             unsafe {
                 ffi::sqlite3_set_authorizer(db.handle(), None, std::ptr::null_mut());
             }

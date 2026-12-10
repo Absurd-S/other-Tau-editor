@@ -356,6 +356,9 @@ fn candidate_lease_refuses_replaced_file_even_when_copied_generation_matches() {
 
 #[test]
 fn closing_candidate_lease_releases_late_snapshot_and_partial_changes_without_writing_user_data() {
+    let _registry = super::super::replica_snapshot::SNAPSHOT_TEST_LOCK
+        .lock()
+        .unwrap();
     use super::super::replica_library_bootstrap as bootstrap;
     let fixture = Fixture::new();
     let request = fixture.request();
