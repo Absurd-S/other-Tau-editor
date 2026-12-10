@@ -125,7 +125,8 @@
     "./resource-gc-control": "./src/resource-gc-control.ts",
     "./resource-gc-channel": "./src/resource-gc-channel.ts",
     "./resource-gc-lifecycle": "./src/resource-gc-lifecycle.ts",
-    "./resource-objects": "./src/resource-objects.ts"
+    "./resource-objects": "./src/resource-objects.ts",
+    "./schedule": "./src/schedule.ts"
   },
   "scripts": {
     "check": "tsc --noEmit"

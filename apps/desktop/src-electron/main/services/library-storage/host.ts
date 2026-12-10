@@ -1,18 +1,18 @@
-import { app, BrowserWindow, type WebContents } from "electron";
-import path from "node:path";
-import fs from "node:fs/promises";
 import {
   LIBRARY_STORAGE_ERROR_PREFIX,
   libraryStorageCommands,
 } from "@/commands/contracts/library-storage";
+import { app, BrowserWindow, type WebContents } from "electron";
+import fs from "node:fs/promises";
+import path from "node:path";
 import PathUtil from "../../utils/PathUtil";
-import { LibraryRegistry } from "./registry";
+import { LibraryCatalog } from "./catalog";
 import { LibraryExecutionContext } from "./context";
 import { LibraryCreation } from "./creation";
-import { LibraryCatalog } from "./catalog";
-import { LibraryRemoteMap } from "./remote-map";
 import { isMissingFile, LibraryStorageError } from "./error";
 import { isAbsoluteDirectory } from "./files";
+import { LibraryRegistry } from "./registry";
+import { LibraryRemoteMap } from "./remote-map";
 
 export const libraryRegistry = new LibraryRegistry({
   profileDirectory: () => app.getPath("userData"),
@@ -113,6 +113,22 @@ export function registerLibraryStorageCommands(): void {
   libraryStorageCommands.replicaDiagnostics.register(async (event, scope) => {
     assertWindow(event);
     return (await import("./replica-control")).replicaControlForWindow(event, scope).diagnostics();
+  });
+  libraryStorageCommands.replicaSchedule.register(async (event, scope) => {
+    assertWindow(event);
+    return (await import("./replica-control"))
+      .replicaControlForWindow(event, scope)
+      .readSyncConfiguration();
+  });
+  libraryStorageCommands.replicaConfigure.register(async (event, value, scope) => {
+    assertWindow(event);
+    return (await import("./replica-control"))
+      .replicaControlForWindow(event, scope)
+      .writeSyncConfiguration(value);
+  });
+  libraryStorageCommands.replicaSyncNow.register(async (event, scope) => {
+    assertWindow(event);
+    return (await import("./replica-control")).replicaControlForWindow(event, scope).syncNow();
   });
   libraryStorageCommands.replicaStatus.register(async (event, scope) => {
     assertWindow(event);

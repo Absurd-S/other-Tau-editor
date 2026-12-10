@@ -9,6 +9,12 @@ import {
   replicaLocalResourceGcPlanPages,
 } from "@tau/database-replication/resource-gc-fence";
 import {
+  defaultReplicaSyncConfiguration,
+  readReplicaSyncConfiguration,
+  type ReplicaSyncConfiguration,
+  type ReplicaSyncConfigurationPort,
+} from "@tau/database-replication/schedule";
+import {
   AutomaticReplicaSync,
   type ReplicaDataScope,
   type ReplicaObjectProvider,
@@ -22,6 +28,8 @@ import type { WorkerReplicaOptions } from "./replica-worker/protocol";
 
 type MobileReplicaProvider = ReplicaObjectProvider & { close?(): Promise<void> };
 export interface MobileReplicaRegistration {
+  readonly schedule?: ReplicaSyncConfigurationPort;
+  readonly pendingLocal?: (scope: MobileCaptureScope) => Promise<boolean>;
   readonly scope: MobileCaptureScope;
   readonly options: WorkerReplicaOptions;
   readonly schemaRevision: number;
@@ -63,11 +71,17 @@ export class MobileReplicaHost {
   private recovering?: Promise<void>;
   private needsRecovery = false;
   private recoveryTimer?: ReturnType<typeof setTimeout>;
+  private configuration: ReplicaSyncConfiguration = defaultReplicaSyncConfiguration;
+  private lastForeground = Number.NEGATIVE_INFINITY;
+  private configurationRevision = 0;
+  private initialized: boolean;
+  private retryState?: ReturnType<AutomaticReplicaSync["retryState"]>;
   constructor(
     registration: MobileReplicaRegistration,
     private readonly check: () => void,
     private readonly transport?: ReplicaInvoke
   ) {
+    this.initialized = registration.options.bootstrap === undefined;
     this.diagnostics = new ReplicaDiagnostics({
       source: registration.scope.configuration.sourceId,
       epoch: registration.scope.configuration.epoch,
@@ -81,7 +95,7 @@ export class MobileReplicaHost {
     };
     if (!Number.isSafeInteger(registration.schemaRevision) || registration.schemaRevision < 1)
       throw new Error("复制schema代次无效");
-    const poll = registration.pollMilliseconds ?? 1000;
+    const poll = registration.pollMilliseconds ?? defaultReplicaSyncConfiguration.pollIntervalMs;
     if (!Number.isSafeInteger(poll) || poll < 100 || poll > 2_147_483_647)
       throw new Error("复制轮询间隔无效");
   }
@@ -237,12 +251,13 @@ export class MobileReplicaHost {
             error: error instanceof Error ? error.message : String(error),
           });
           clearTimeout(this.recoveryTimer);
-          this.recoveryTimer = setTimeout(() => {
-            this.recoveryTimer = undefined;
-            void this.resume().catch(error =>
-              this.diagnostics.changed("lifecycle", "resume", {}, error)
-            );
-          }, this.registration.pollMilliseconds ?? 1000);
+          if (this.configuration.autoSyncEnabled)
+            this.recoveryTimer = setTimeout(() => {
+              this.recoveryTimer = undefined;
+              void this.resume().catch(error =>
+                this.diagnostics.changed("lifecycle", "resume", {}, error)
+              );
+            }, this.registration.pollMilliseconds ?? this.configuration.pollIntervalMs);
         }
         throw error;
       })
@@ -252,11 +267,76 @@ export class MobileReplicaHost {
     this.recovering = recovering;
     return recovering;
   }
+  async readSyncConfiguration(): Promise<ReplicaSyncConfiguration> {
+    return readReplicaSyncConfiguration(
+      (await this.registration.schedule?.read()) ?? this.configuration
+    );
+  }
+  async writeSyncConfiguration(value: ReplicaSyncConfiguration): Promise<ReplicaSyncConfiguration> {
+    const config = readReplicaSyncConfiguration(value);
+    const saved = (await this.registration.schedule?.write(config)) ?? config;
+    this.check();
+    await this.applySyncConfiguration(saved);
+    return saved;
+  }
+  async applySyncConfiguration(value: ReplicaSyncConfiguration): Promise<void> {
+    this.configuration = readReplicaSyncConfiguration(value);
+    this.configurationRevision++;
+    if (!this.configuration.autoSyncEnabled) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = undefined;
+    }
+    this.session?.sync.configure(this.configuration);
+    if (this.configuration.autoSyncEnabled && this.wanted && !this.session)
+      await this.openSession(true, false, false);
+  }
+  async refreshLocalStatus(): Promise<void> {
+    if (this.registration.pendingLocal) {
+      const pendingLocal = await this.registration.pendingLocal(this.registration.scope);
+      this.check();
+      if (this.session) await this.session.sync.refreshPending(pendingLocal);
+      else this.publish({ phase: pendingLocal ? "waiting" : "idle", pendingLocal });
+    } else await this.session?.sync.refreshPending();
+  }
+  async syncNow(): Promise<void> {
+    const wanted = this.wanted;
+    try {
+      await this.openSession(true, true, false);
+      if (!this.session) throw new Error("REPLICA_CLOSED");
+      try {
+        await this.session.sync.syncNow();
+      } catch (error) {
+        if (!this.registration.rejoin || !String(error).includes("REPLICA_DEVICE_RETIRED"))
+          throw error;
+        await this.recover();
+        if (!this.session) throw new Error("REPLICA_CLOSED");
+        await this.session.sync.syncNow();
+      }
+    } finally {
+      if (!wanted) await this.pause();
+    }
+  }
+  private takeForeground(): boolean {
+    if (
+      !this.configuration.autoSyncEnabled ||
+      !this.configuration.syncOnForeground ||
+      Date.now() - this.lastForeground < 15_000
+    )
+      return false;
+    this.lastForeground = Date.now();
+    return true;
+  }
   resume(): Promise<void> {
-    if (this.needsRecovery && this.session && this.registration.rejoin) return this.recover();
+    if (
+      this.configuration.autoSyncEnabled &&
+      this.needsRecovery &&
+      this.session &&
+      this.registration.rejoin
+    )
+      return this.recover();
     return this.openSession(true);
   }
-  private openSession(allowRecovery: boolean): Promise<void> {
+  private openSession(allowRecovery: boolean, manual = false, foreground = true): Promise<void> {
     if (this.closed) return Promise.reject(new Error("REPLICA_CLOSED: 移动同步宿主已关闭"));
     this.wanted = true;
     const generation = this.generation;
@@ -271,7 +351,11 @@ export class MobileReplicaHost {
             this.updateScope(scope);
           }
         }
-        if (this.registration.enabled && !(await this.registration.enabled())) {
+        const configurationRevision = this.configurationRevision;
+        const initialConfiguration = await this.readSyncConfiguration();
+        if (configurationRevision === this.configurationRevision)
+          this.configuration = initialConfiguration;
+        if (!manual && this.registration.enabled && !(await this.registration.enabled())) {
           await this.releaseSession();
           if (this.wanted && generation === this.generation) this.publish({ phase: "stopped" });
           return;
@@ -287,12 +371,16 @@ export class MobileReplicaHost {
         throw error;
       }
       if (!this.wanted || this.closed || generation !== this.generation) return;
+      if (!manual && !this.configuration.autoSyncEnabled && this.initialized && !this.session) {
+        await this.refreshLocalStatus();
+        return;
+      }
       if (this.session?.worker.closed) {
         await this.retire(this.session);
         this.session = undefined;
       }
       if (this.session) {
-        await this.session.sync.flush();
+        if (foreground && this.takeForeground()) await this.session.sync.foreground();
         return;
       }
       this.diagnostics.emit("lifecycle", "resume");
@@ -380,7 +468,7 @@ export class MobileReplicaHost {
           worker.endpoint,
           provider,
           this.registration.schemaRevision,
-          this.registration.pollMilliseconds ?? 1000,
+          this.registration.pollMilliseconds,
           resources &&
             (async () => {
               const started = Date.now();
@@ -406,8 +494,11 @@ export class MobileReplicaHost {
             (async context => {
               await collection?.run(context);
               await historyCollection?.run(context);
-            })
+            }),
+          this.configuration
         );
+        if (this.retryState) sync.restoreRetryState(this.retryState);
+        this.initialized = true;
         const unsubscribe = sync.onStatus(status => {
           if (!controller.signal.aborted && this.wanted && generation === this.generation) {
             this.publish(status);
@@ -434,7 +525,7 @@ export class MobileReplicaHost {
           collection,
           historyCollection,
         };
-        await sync.start();
+        await sync.start({ foreground: foreground && this.takeForeground() });
         this.needsRecovery = false;
       } catch (error) {
         this.diagnostics.changed("lifecycle", "open", {}, error);
@@ -457,6 +548,7 @@ export class MobileReplicaHost {
     }).catch(async error => {
       if (
         allowRecovery &&
+        (manual || this.configuration.autoSyncEnabled) &&
         this.registration.rejoin &&
         String(error).includes("REPLICA_DEVICE_RETIRED")
       )
@@ -466,6 +558,7 @@ export class MobileReplicaHost {
   }
   private retire(session: Session): Promise<void> {
     return (session.closing ??= (async () => {
+      this.retryState = session.sync.retryState();
       session.unsubscribe();
       const results = await Promise.allSettled([
         session.sync.stop(),

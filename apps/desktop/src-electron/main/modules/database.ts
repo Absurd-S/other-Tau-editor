@@ -1,136 +1,140 @@
-import { getPluginRegistry } from "../services/plugin-workspaces";
-import { prepareDurableDocuments, withDurableDocuments } from "./durable-document-lifecycle";
+import type { DatabaseConnection } from "@/types/database-connection";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import type {
+  MainReplicaControlRequest,
+  MainReplicaControlStatus,
+} from "@tau/database-replication/main/registration";
+import {
+  mainReplicaMaterial,
+  mainReplicaSource,
+} from "@tau/database-replication/main/registration";
+import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
+import { TABLE_CONTENT_LINK_TARGETS } from "@tau/db-schema/content-identities";
+import { assertDatabaseNotSyncing } from "@tau/db-schema/sync";
+import { setCommandBroadcastSink, type CommandContext } from "@tau/rpc";
+import Database from "better-sqlite3";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
+import log from "electron-log";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { isTracedDatabaseCommand, parsePerfTrace } from "../../../shared/perf-diagnostics";
+import { closeImportTables } from "../services/import-table-stage";
 import {
   getLibraryCatalog,
   libraryExecution,
   libraryRegistry,
 } from "../services/library-storage/host";
-import { existsSync } from "node:fs";
-import Database from "better-sqlite3";
-import { randomUUID } from "node:crypto";
-import { join } from "node:path";
-import type { DatabaseConnection } from "@/types/database-connection";
-import log from "electron-log";
-import { recordIpcCall, recordDatabaseCommand } from "./perf-monitor";
-import { withPerfTrace } from "./perf-record";
-import { isTracedDatabaseCommand, parsePerfTrace } from "../../../shared/perf-diagnostics";
-import { executeDatabaseCommand, executeDatabaseCommandWithReads } from "./database-command";
-import { createContentAgentCommands } from "./content-runtime/agent/commands";
-import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
-import { bindContentWriteConnection } from "./content-events";
-import { DATA_TABLE_REPLICA_CHANGED_EVENT } from "./data-table-events";
-import { TABLE_CONTENT_LINK_TARGETS } from "@tau/db-schema/content-identities";
-import { setCommandBroadcastSink, type CommandContext } from "@tau/rpc";
+import { resourceContextForLocation } from "../services/library-storage/resource-context";
+import { getPluginRegistry } from "../services/plugin-workspaces";
 import { Module } from "../types/module";
-import { Table, SqliteRow } from "../types/table";
-import CardTable from "./tables/card";
-import ArticleTable from "./tables/article";
-import WhiteboardTable from "./tables/whiteboard";
-import ProjectTable from "./tables/project";
-import PdfTable from "./tables/pdf";
-import DailyNoteTable from "./tables/daily-note";
-import DiaryTable from "./tables/diary";
-import ChatSessionTable from "./tables/chat-session";
-import ChatGroupTable from "./tables/chat-group";
-import OperationTable from "./tables/operation";
-import StatisticTable from "./tables/statistic";
-import VecDocumentTable from "./tables/vec-document";
-import FtsTable from "./tables/fts";
-import VideoNoteTable from "./tables/video-note";
-import VideoSourceTable from "./tables/video-source";
-import VideoNoteItemTable from "./tables/video-note-item";
-import AudioNoteTable from "./tables/audio-note";
-import MediaNoteLibraryTable from "./tables/media-note-library";
-import AudioNoteItemTable from "./tables/audio-note-item";
-import ContentTable, { CONTENT_RELEASE_GRACE_MS } from "./tables/content";
-import ContentLinkTable from "./tables/content-link";
-import ComposeBoardTable from "./tables/compose-board";
-import EntitySearchTable from "./tables/entity-search";
-import CatalogSearchTable from "./tables/catalog-search";
-import WhiteboardContentTable from "./tables/white-board-content";
-import DataTableTable from "./tables/data-table";
-import DatabaseItemTable from "./tables/database-item";
-import ContentImportTable from "./tables/content-import";
-import { closeImportTables } from "../services/import-table-stage";
-import DataTableQueryTable from "./tables/data-table-query";
-import VibeLearningProjectTable from "./tables/vibe-learning-project";
-import DataTableViewTable from "./tables/data-table-view";
-import TodoGroupTable from "./tables/todo-group";
-import TodoItemTable from "./tables/todo-item";
-import TodoNoteLinkTable from "./tables/todo-note-link";
-import TodoRecurrenceTable from "./tables/todo-recurrence";
-import TodoRecurrenceCompletionTable from "./tables/todo-recurrence-completion";
-import TodoCalendarMappingTable from "./tables/todo-calendar-mapping";
-import TodoCalendarSyncTable from "./tables/todo-calendar-sync";
-import PomodoroPresetTable from "./tables/pomodoro-preset";
-import PomodoroSessionTable from "./tables/pomodoro-session";
-import PomodoroCalendarMappingTable from "./tables/pomodoro-calendar-mapping";
-import CalendarGroupTable from "./tables/calendar-group";
-import CalendarTable from "./tables/calendar";
-import CalendarEventTable from "./tables/calendar-event";
-import CalendarEventNoteLinkTable from "./tables/calendar-event-note-link";
-import ItemReminderTable from "./tables/item-reminder";
-import WebLinkTable from "./tables/web-link";
-import WebClipTable from "./tables/web-clip";
-import WebNoteTable from "./tables/web-note";
-import WebViewPreferenceTable from "./tables/web-view-preference";
-import HomeLayoutTable from "./tables/home-layout";
-import WorkspacePreferencesTable from "./tables/workspace-preferences";
-import EntityLineageTable from "./tables/entity-lineage";
-import ExcerptTable from "./tables/excerpt";
-import MaterialTable from "./tables/material";
-import FlashcardTable from "./tables/flashcard";
-import RandomWalkTable from "./tables/random-walk";
-import ResourceSyncBlacklistTable from "./tables/resource-sync-blacklist";
-import PublishSelectionTable from "./tables/publish-selection";
-import PublishHistoryTable from "./tables/publish-history";
-import TranscriptionTable from "./tables/transcription";
-import VibeLearningResourceTable from "./tables/vibe-learning-resource";
-import VLNoteTable from "./tables/vl-note";
-import VLQuizTable from "./tables/vl-quiz";
-import PluginDataTable from "./tables/plugin-data";
-import PluginEntityTable from "./tables/plugin-entity";
-import PluginKvTable from "./tables/plugin-kv";
-import PluginRecordTable from "./tables/plugin-records";
-import PluginStorageTable from "./tables/plugin-storage";
-import PluginLinkTable from "./tables/plugin-links";
-import PluginTransactionTable from "./tables/plugin-transaction";
-import PluginElementResourcesTable from "./tables/plugin-element-resources";
-import PluginRefsTable from "./tables/plugin-refs";
-import PluginReadonlyDataTable from "./tables/plugin-data-readonly";
+import { SqliteRow, Table } from "../types/table";
+import { loadSqliteVecExtension } from "../utils/sqlite-vec-loader";
+import { bindContentWriteConnection } from "./content-events";
+import { createContentAgentCommands } from "./content-runtime/agent/commands";
+import { DATA_TABLE_REPLICA_CHANGED_EVENT } from "./data-table-events";
+import { executeDatabaseCommand, executeDatabaseCommandWithReads } from "./database-command";
 import { shouldVacuumDatabase } from "./database-maintenance";
+import { broadcastDatabaseChange } from "./database-notifications";
+import {
+  readDesktopReplicaControl,
+  setDesktopReplicaControl,
+} from "./database-replication/control";
+import { DesktopReplicaHost } from "./database-replication/host";
+import { OperationPreparationService } from "./database-replication/operation-preparation-service";
+import { restoreDesktopReplicaRegistration } from "./database-replication/registration";
+import { desktopReplicaRegistrations } from "./database-replication/registration-storage";
+import { ReplicaResourceFiles } from "./database-replication/resource-files";
+import { readReplicaValidation } from "./database-replication/validation";
+import { prepareDurableDocuments, withDurableDocuments } from "./durable-document-lifecycle";
 import mainContentIndexDBManager, {
   EnsureIndexReadyResult,
   IndexRebuildState,
   IndexRebuildTarget,
 } from "./main-content-index-db";
-import { loadSqliteVecExtension } from "../utils/sqlite-vec-loader";
-import { executeReadOnlySql, type SqlQueryInput } from "./sql-query";
-import { assertDatabaseNotSyncing } from "@tau/db-schema/sync";
 import {
   assertCurrentMainSchema,
   ensureMainSchema,
   finishMainSchemaDataMigrations,
 } from "./main-schema";
-import {
-  mainReplicaMaterial,
-  mainReplicaSource,
-} from "@tau/database-replication/main/registration";
-import { restoreDesktopReplicaRegistration } from "./database-replication/registration";
-import { desktopReplicaRegistrations } from "./database-replication/registration-storage";
+import { recordDatabaseCommand, recordIpcCall } from "./perf-monitor";
+import { withPerfTrace } from "./perf-record";
 import { broadcastScheduleChange, isScheduleWrite } from "./schedule-changes";
-import { broadcastDatabaseChange } from "./database-notifications";
-import { OperationPreparationService } from "./database-replication/operation-preparation-service";
-import { DesktopReplicaHost } from "./database-replication/host";
-import { ReplicaResourceFiles } from "./database-replication/resource-files";
-import {
-  readDesktopReplicaControl,
-  setDesktopReplicaControl,
-} from "./database-replication/control";
-import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
-import { readReplicaValidation } from "./database-replication/validation";
-import { resourceContextForLocation } from "../services/library-storage/resource-context";
+import { executeReadOnlySql, type SqlQueryInput } from "./sql-query";
+import ArticleTable from "./tables/article";
+import AudioNoteTable from "./tables/audio-note";
+import AudioNoteItemTable from "./tables/audio-note-item";
+import CalendarTable from "./tables/calendar";
+import CalendarEventTable from "./tables/calendar-event";
+import CalendarEventNoteLinkTable from "./tables/calendar-event-note-link";
+import CalendarGroupTable from "./tables/calendar-group";
+import CardTable from "./tables/card";
+import CatalogSearchTable from "./tables/catalog-search";
+import ChatGroupTable from "./tables/chat-group";
+import ChatSessionTable from "./tables/chat-session";
+import ComposeBoardTable from "./tables/compose-board";
+import ContentTable, { CONTENT_RELEASE_GRACE_MS } from "./tables/content";
+import ContentImportTable from "./tables/content-import";
+import ContentLinkTable from "./tables/content-link";
+import DailyNoteTable from "./tables/daily-note";
+import DataTableTable from "./tables/data-table";
+import DataTableQueryTable from "./tables/data-table-query";
+import DataTableViewTable from "./tables/data-table-view";
+import DatabaseItemTable from "./tables/database-item";
+import DiaryTable from "./tables/diary";
+import EntityLineageTable from "./tables/entity-lineage";
+import EntitySearchTable from "./tables/entity-search";
+import ExcerptTable from "./tables/excerpt";
+import FlashcardTable from "./tables/flashcard";
+import FtsTable from "./tables/fts";
+import HomeLayoutTable from "./tables/home-layout";
+import ItemReminderTable from "./tables/item-reminder";
+import MaterialTable from "./tables/material";
+import MediaNoteLibraryTable from "./tables/media-note-library";
+import OperationTable from "./tables/operation";
+import PdfTable from "./tables/pdf";
+import PluginDataTable from "./tables/plugin-data";
+import PluginReadonlyDataTable from "./tables/plugin-data-readonly";
+import PluginElementResourcesTable from "./tables/plugin-element-resources";
+import PluginEntityTable from "./tables/plugin-entity";
+import PluginKvTable from "./tables/plugin-kv";
+import PluginLinkTable from "./tables/plugin-links";
+import PluginRecordTable from "./tables/plugin-records";
+import PluginRefsTable from "./tables/plugin-refs";
+import PluginStorageTable from "./tables/plugin-storage";
+import PluginTransactionTable from "./tables/plugin-transaction";
+import PomodoroCalendarMappingTable from "./tables/pomodoro-calendar-mapping";
+import PomodoroPresetTable from "./tables/pomodoro-preset";
+import PomodoroSessionTable from "./tables/pomodoro-session";
+import ProjectTable from "./tables/project";
+import PublishHistoryTable from "./tables/publish-history";
+import PublishSelectionTable from "./tables/publish-selection";
+import RandomWalkTable from "./tables/random-walk";
+import ResourceSyncBlacklistTable from "./tables/resource-sync-blacklist";
+import StatisticTable from "./tables/statistic";
+import TodoCalendarMappingTable from "./tables/todo-calendar-mapping";
+import TodoCalendarSyncTable from "./tables/todo-calendar-sync";
+import TodoGroupTable from "./tables/todo-group";
+import TodoItemTable from "./tables/todo-item";
+import TodoNoteLinkTable from "./tables/todo-note-link";
+import TodoRecurrenceTable from "./tables/todo-recurrence";
+import TodoRecurrenceCompletionTable from "./tables/todo-recurrence-completion";
+import TranscriptionTable from "./tables/transcription";
+import VecDocumentTable from "./tables/vec-document";
+import VibeLearningProjectTable from "./tables/vibe-learning-project";
+import VibeLearningResourceTable from "./tables/vibe-learning-resource";
+import VideoNoteTable from "./tables/video-note";
+import VideoNoteItemTable from "./tables/video-note-item";
+import VideoSourceTable from "./tables/video-source";
+import VLNoteTable from "./tables/vl-note";
+import VLQuizTable from "./tables/vl-quiz";
+import WebClipTable from "./tables/web-clip";
+import WebLinkTable from "./tables/web-link";
+import WebNoteTable from "./tables/web-note";
+import WebViewPreferenceTable from "./tables/web-view-preference";
+import WhiteboardContentTable from "./tables/white-board-content";
+import WhiteboardTable from "./tables/whiteboard";
+import WorkspacePreferencesTable from "./tables/workspace-preferences";
 
 export type DatabaseConnectMode = "normal" | "maintenance";
 export type DatabaseReconnectSource = "sync_upload_reconnect" | "sync_download_reconnect";
@@ -428,6 +432,40 @@ class DatabaseModule implements Module {
     const result = this.replicaHost.diagnosticSummary(name, context.database);
     context.check();
     return result;
+  }
+  async readReplicaSyncConfiguration(
+    name: string,
+    check: () => void
+  ): Promise<ReplicaSyncConfiguration> {
+    const context = this.replicaControlContext(name, check);
+    const config = await context.registrations.readSyncConfiguration(context.generation);
+    context.check();
+    return config;
+  }
+  async writeReplicaSyncConfiguration(
+    name: string,
+    value: ReplicaSyncConfiguration,
+    check: () => void
+  ): Promise<ReplicaSyncConfiguration> {
+    const context = this.replicaControlContext(name, check);
+    const config = this.replicaHost.configured(name)
+      ? await this.replicaHost.writeSyncConfiguration(name, value)
+      : await context.registrations.writeSyncConfiguration(
+          context.generation,
+          value,
+          context.check
+        );
+    context.check();
+    return config;
+  }
+  async syncReplicaNow(name: string, check: () => void): Promise<MainReplicaControlStatus> {
+    const context = this.replicaControlContext(name, check);
+    await this.replicaHost.syncNow(name);
+    context.check();
+    return this.readReplicaControl(name, check);
+  }
+  foregroundReplicaSync(): Promise<void> {
+    return this.replicaHost.foreground();
   }
   readReplicaControl(name: string, check: () => void) {
     return readDesktopReplicaControl(this.replicaControlContext(name, check));

@@ -497,6 +497,7 @@ it("普通登记逐条保全PDF对话原文件、分支和附件，失败重试�
       timestamp: Date.now(),
     });
     expect(db.prepare("SELECT * FROM chat_session").get()).toEqual(beforeSdk);
+    await host.syncNow("pdf-log.db");
     await vi.waitFor(
       () =>
         expect(
@@ -2726,7 +2727,7 @@ it.each(["普通事实", "独占正文"])(
       restored.exec(
         "CREATE TEMP TABLE restore_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE restore_child(parent INTEGER REFERENCES restore_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_own_counter AFTER UPDATE OF next_sequence ON main.replica_state WHEN NEW.next_sequence>OLD.next_sequence BEGIN INSERT INTO restore_child VALUES(-1);END"
       );
-      await expect(restoredHost.start("restored.db")).rejects.toThrow(
+      await expect(restoredHost.syncNow("restored.db")).rejects.toThrow(
         "FOREIGN KEY constraint failed"
       );
       expect(restored.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(
@@ -2750,7 +2751,7 @@ it.each(["普通事实", "独占正文"])(
         restored.exec(
           "CREATE TEMP TABLE restore_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE restore_child(parent INTEGER REFERENCES restore_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER fail_private_install AFTER INSERT ON main.replica_identity WHEN NEW.table_name='contents' BEGIN INSERT INTO restore_child VALUES(-1);END"
         );
-        await expect(restoredHost.start("restored.db")).rejects.toThrow(
+        await expect(restoredHost.syncNow("restored.db")).rejects.toThrow(
           "FOREIGN KEY constraint failed"
         );
         expect(
@@ -2771,7 +2772,7 @@ it.each(["普通事实", "独占正文"])(
           "DROP TRIGGER fail_private_install;DROP TABLE restore_child;DROP TABLE restore_parent"
         );
       }
-      await restoredHost.start("restored.db");
+      await restoredHost.syncNow("restored.db");
       if (privateContentId !== undefined) {
         expect(
           ordinary(restored)
@@ -2845,7 +2846,7 @@ it.each(["普通事实", "独占正文"])(
           restored.prepare("SELECT count(*) FROM replica_events WHERE equivocated<>0").pluck().get()
         )
       ).toBe(0);
-      await restoredHost.start("restored.db");
+      await restoredHost.syncNow("restored.db");
       expect((await secrets.registrations.read(requested))?.actor).toBe(requested.actor);
       await restoredHost.close("restored.db");
       restored = new Database(backup);

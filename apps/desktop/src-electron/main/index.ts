@@ -2,38 +2,38 @@
 import "./rpc/command-bridge-install";
 import "./startup-cpu-profile";
 // 紧随其后安装日志（session 文件 + console 代理），保证后续模块的所有输出都能落盘
-import { markSessionStarted } from "./modules/logger";
-import { app, BrowserWindow, protocol, globalShortcut } from "electron";
-import path, { extname, isAbsolute } from "node:path";
-import os from "node:os";
-import { fileURLToPath } from "node:url";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { RpcMessageType, type RpcRequestMessage, type RpcResponseMessage } from "@/types";
+import { app, BrowserWindow, globalShortcut, protocol } from "electron";
 import log from "electron-log";
-// 渲染端 performance.memory 默认数值粗粒度且更新滞后，诊断内存泄漏需要精确采样
-app.commandLine.appendSwitch("enable-precise-memory-info");
+import { createReadStream, existsSync, statSync } from "node:fs";
+import os from "node:os";
+import path, { extname, isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
+import { setupQuitController } from "./app-quit-controller";
+import moduleInitManager from "./module-init/ModuleInitManager";
+import { markSessionStarted } from "./modules/logger";
+import recentProjectsModule from "./modules/recent-projects";
+import { RPC_SERVER_PORT } from "./modules/server";
+import trayModule from "./modules/tray";
+import {
+  shouldKeepBackgroundAlive,
+  shouldStartInBackground,
+} from "./services/background-preferences";
+import { getDeepLinkFromArgs, isBrowserCompanionDeepLink } from "./services/deep-link";
+import { initializeHardwareAcceleration } from "./services/hardware-acceleration";
+import { initializeQuickTodoShortcut } from "./services/quick-todo-shortcut";
+import BackendWebSocketServer from "./utils/BackendWebSocketServer";
+import PathUtil from "./utils/PathUtil";
 import {
   createMainWindow,
   createQuickCardWindow,
-  showQuickTodoWindow,
   initWindows,
   openMarkdownWindow,
   showOrCreateMainWindow,
+  showQuickTodoWindow,
 } from "./windows";
-import trayModule from "./modules/tray";
-import recentProjectsModule from "./modules/recent-projects";
-import PathUtil from "./utils/PathUtil";
-import BackendWebSocketServer from "./utils/BackendWebSocketServer";
-import { RpcMessageType, type RpcRequestMessage, type RpcResponseMessage } from "@/types";
-import moduleInitManager from "./module-init/ModuleInitManager";
-import { RPC_SERVER_PORT } from "./modules/server";
-import { setupQuitController } from "./app-quit-controller";
-import { getDeepLinkFromArgs, isBrowserCompanionDeepLink } from "./services/deep-link";
-import {
-  shouldStartInBackground,
-  shouldKeepBackgroundAlive,
-} from "./services/background-preferences";
-import { initializeQuickTodoShortcut } from "./services/quick-todo-shortcut";
-import { initializeHardwareAcceleration } from "./services/hardware-acceleration";
+// 渲染端 performance.memory 默认数值粗粒度且更新滞后，诊断内存泄漏需要精确采样
+app.commandLine.appendSwitch("enable-precise-memory-info");
 
 initializeHardwareAcceleration();
 
@@ -339,6 +339,11 @@ if (!gotTheLock) {
         filesToOpen = [];
       }
 
+      app.on("browser-window-focus", () => {
+        void import("./modules/database")
+          .then(({ default: database }) => database.foregroundReplicaSync())
+          .catch(() => undefined);
+      });
       app.on("activate", () => {
         log.info("应用激活");
         showOrCreateMainWindow();

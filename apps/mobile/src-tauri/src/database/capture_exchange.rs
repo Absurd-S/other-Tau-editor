@@ -314,6 +314,8 @@ pub struct CommitRequest {
 pub struct CaptureObservation {
     pub stamp: String,
     pub pending: bool,
+    #[serde(rename = "pendingLocal")]
+    pub pending_local: bool,
 }
 
 pub(crate) fn observe(
@@ -322,15 +324,30 @@ pub(crate) fn observe(
 ) -> Result<CaptureObservation, String> {
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
     verify_configuration(&tx, configuration)?;
+    let pending = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_capture_batches)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let pending_local = if tx
+        .table_exists(None, "replica_peer_records")
+        .map_err(|e| e.to_string())?
+    {
+        tx.query_row(
+            include_str!("../../../../../packages/db-schema/schema/replica-local-pending.sql"),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        pending
+    };
     let observation = CaptureObservation {
         stamp: replica_commit::token(&tx)?,
-        pending: tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM replica_capture_batches)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?,
+        pending,
+        pending_local,
     };
     tx.commit().map_err(|e| e.to_string())?;
     Ok(observation)

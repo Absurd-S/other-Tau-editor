@@ -48,7 +48,13 @@ import {
 } from "./actor-replacement";
 import { applyAllocatorSequences } from "./allocator-sequences";
 import { readReplicaAppliedHorizon } from "./applied-horizon";
-import { readReplicaBacklog, replicaBacklogSql, type ReplicaBacklog } from "./backlog";
+import {
+  readReplicaBacklog,
+  readReplicaLocalPending,
+  replicaBacklogSql,
+  replicaLocalPendingSql,
+  type ReplicaBacklog,
+} from "./backlog";
 import { seedBootstrapSource } from "./bootstrap-source";
 import { Buffer, decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
 import { normalizeCapture } from "./capture";
@@ -1653,6 +1659,9 @@ export class ReplicaStore {
       known.push(...rows.map(row => row.encoding_id));
     }
     return known;
+  }
+  localPending(): boolean {
+    return readReplicaLocalPending(this.driver.db.prepare(replicaLocalPendingSql).get());
   }
   backlog(): ReplicaBacklog {
     return readReplicaBacklog(this.driver.db.prepare(replicaBacklogSql).get());

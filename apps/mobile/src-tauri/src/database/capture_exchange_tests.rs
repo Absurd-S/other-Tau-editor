@@ -609,3 +609,58 @@ fn first_pending_capture_accepts_zero_cursor_without_accepting_zero_receipt_id()
     };
     assert!(read_batch(&db, &invalid, &scope.configuration).is_err());
 }
+
+#[test]
+fn local_pending_observation_keeps_disabled_network_status_durable_and_ignores_rolled_back_edits() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!(
+        "../../../../../packages/db-schema/schema/main.sql"
+    ))
+    .unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON;INSERT INTO library_identity VALUES(1,'source','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1);CREATE TABLE facts(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL);INSERT INTO facts VALUES(1,'before');CREATE TABLE guard_parent(id INTEGER PRIMARY KEY);CREATE TABLE guard_child(id INTEGER REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED)").unwrap();
+    let configuration = CaptureConfiguration {
+        source_id: "source".into(),
+        generation: "generation".into(),
+        epoch: "epoch".into(),
+        actor: "native".into(),
+        profile_hash: "a".repeat(64),
+        tables: vec!["facts".into()],
+    };
+    capture::configure(&mut db, &configuration).unwrap();
+    db.execute(
+        "INSERT INTO replica_state VALUES('main','source','epoch',?1,'native',0,0,0,?2,?3)",
+        rusqlite::params![
+            configuration.profile_hash,
+            br#"{"id":"baseline"}"#,
+            b"replica-rows-v3"
+        ],
+    )
+    .unwrap();
+    assert!(observe(&db, &configuration).unwrap().pending_local);
+    let packet = serde_json::json!({"format":"tau-replica-peer","version":1,"kind":"watermark","source":"source","epoch":"epoch","actor":"native","issuer":"native","sequence":"1","updatedAt":1,"name":"native","protocolEpoch":1,"schemaRevision":1,"profile":configuration.profile_hash,"checkpoint":"baseline","applied":{"native":"0"},"settled":true});
+    let bytes = super::super::replica_json::canonical_bytes(&packet).unwrap();
+    db.execute("INSERT INTO replica_peer_records(digest,payload,status,actor_id,issuer_id,sequence,kind,published) VALUES(?1,?2,'known','native','native',1,'watermark',1)",rusqlite::params![format!("{:x}",Sha256::digest(&bytes)),bytes]).unwrap();
+    assert!(!observe(&db, &configuration).unwrap().pending_local);
+    let tx = capture::transaction(&db).unwrap();
+    tx.execute_batch("UPDATE facts SET label='rollback';INSERT INTO guard_child VALUES(404)")
+        .unwrap();
+    assert!(tx.commit().is_err());
+    assert!(!observe(&db, &configuration).unwrap().pending_local);
+    assert_eq!(
+        db.query_row("SELECT label FROM facts", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "before"
+    );
+    let tx = capture::transaction(&db).unwrap();
+    tx.execute("UPDATE facts SET label='after'", []).unwrap();
+    tx.commit().unwrap();
+    let status = observe(&db, &configuration).unwrap();
+    assert!(status.pending && status.pending_local);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM replica_capture_batches", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        1
+    );
+}

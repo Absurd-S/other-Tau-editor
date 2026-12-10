@@ -1,23 +1,16 @@
-import { prepareLegacyLearningResources } from "../content-runtime/learning-resource-input";
-import { prepareLegacyQuestionText } from "../content-runtime/question-input";
+import { replaceReplicaActor } from "@tau/database-replication/actor-replacement";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { prepareLegacySchema } from "@tau/database-replication/main/legacy-schema";
 import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
 import {
-  rememberMainReplicaProfile,
-  readMainReplicaProfilePath,
-  rememberMainReplicaProfileStep,
-  recoverMainReplicaProfilePath,
   describeMainReplicaSchemaHistory,
   initializeMainReplicaProfileHistory,
+  readMainReplicaProfilePath,
   rebindMainReplicaProfileActor,
+  recoverMainReplicaProfilePath,
+  rememberMainReplicaProfile,
+  rememberMainReplicaProfileStep,
 } from "@tau/database-replication/main/profile-material";
-import { prepareLegacyTableResources } from "../content-runtime/table-input";
-import { prepareAssistantOrigin } from "../task-assistant/ownership";
-import type Database from "better-sqlite3";
-import {
-  requireCurrentReplicaRegistration,
-  type ReplicaRegistration,
-  type ReplicaRegistrations,
-} from "@tau/database-replication/registration";
 import {
   assertMainReplicaRegistration,
   inspectMainReplicaRegistration,
@@ -26,51 +19,60 @@ import {
   type MainReplicaEnrollment,
 } from "@tau/database-replication/main/registration";
 import {
-  compileReplicationProfile,
-  replicaMetadataPolicies,
-  type TableDefinition,
-  type TablePolicy,
-  type ReplicationProfile,
-} from "@tau/db-schema/replication";
-import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
-import { replicaDatabasePhysicalConnection, prepareReplicaDatabaseConnection } from "./managed";
-import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { ReplicaStore } from "@tau/database-replication/store";
-import {
+  completeReplicaMetadataStorage,
   packReplicaMetadata,
   replicaMetadataStorageReady,
-  completeReplicaMetadataStorage,
 } from "@tau/database-replication/metadata-maintenance";
+import {
+  requireCurrentReplicaRegistration,
+  type ReplicaRegistration,
+  type ReplicaRegistrations,
+} from "@tau/database-replication/registration";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { bytesHash } from "@tau/database-replication/transport";
+import {
+  mainReplicaStorageTypes,
+  requireMainReplicationPolicies,
+} from "@tau/db-schema/main-replication";
+import {
+  compileReplicationProfile,
+  replicaMetadataPolicies,
+  type ReplicationProfile,
+  type TableDefinition,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import replicaSchema from "@tau/db-schema/schema/main-replica.sql?raw";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import replicaVersion from "@tau/db-schema/schema/replication-version.json";
+import type Database from "better-sqlite3";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bytesHash } from "@tau/database-replication/transport";
-import { mainReplicaStorageTypes } from "@tau/db-schema/main-replication";
-import { ReplicaDriver } from "./driver";
-import { desktopReplicaCodecs } from "./codecs";
-import { desktopMainReplicaStoreOptions } from "./main-storage";
-import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
+import { setImmediate } from "node:timers/promises";
 import {
-  prepareLegacyPdfAnnotations,
-  prepareLegacyPdfBookmarks,
-  prepareLegacyPdfSources,
-  prepareLegacyMediaSessionLogs,
-} from "./prepare-pdf-sources";
-import {
-  replicaFilePreparation,
   prepareLegacyFileSources,
+  replicaFilePreparation,
 } from "../content-runtime/file-source-input";
 import {
   inlineDocumentPreparation,
   prepareLegacyDescriptions,
 } from "../content-runtime/inline-input";
-import { setImmediate } from "node:timers/promises";
+import { prepareLegacyLearningResources } from "../content-runtime/learning-resource-input";
 import { withLegacyResourcePreparation } from "../content-runtime/legacy-resources";
-import { prepareLegacySchema } from "@tau/database-replication/main/legacy-schema";
-import replicaSchema from "@tau/db-schema/schema/main-replica.sql?raw";
-import replicaVersion from "@tau/db-schema/schema/replication-version.json";
-import { replaceReplicaActor } from "@tau/database-replication/actor-replacement";
+import { prepareLegacyQuestionText } from "../content-runtime/question-input";
+import { prepareLegacyTableResources } from "../content-runtime/table-input";
+import { prepareAssistantOrigin } from "../task-assistant/ownership";
+import { desktopReplicaCodecs } from "./codecs";
+import { ReplicaDriver } from "./driver";
+import type { DesktopReplicaHost, DesktopReplicaRegistration } from "./host";
+import { desktopMainReplicaStoreOptions } from "./main-storage";
+import { prepareReplicaDatabaseConnection, replicaDatabasePhysicalConnection } from "./managed";
+import {
+  prepareLegacyMediaSessionLogs,
+  prepareLegacyPdfAnnotations,
+  prepareLegacyPdfBookmarks,
+  prepareLegacyPdfSources,
+} from "./prepare-pdf-sources";
 
 export async function confirmDesktopReplicaActor(input: {
   database: Database.Database;
@@ -578,6 +580,10 @@ export async function restoreDesktopReplicaRegistration(input: {
     ? await import("../content-runtime/replica-retention")
     : undefined;
   input.host.register(input.name, {
+    schedule: {
+      read: () => input.registrations.readSyncConfiguration(registration.generation),
+      write: value => input.registrations.writeSyncConfiguration(registration.generation, value),
+    },
     configuration: {
       source: registration.sourceId,
       epoch: registration.epoch,

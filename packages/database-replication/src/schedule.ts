@@ -1,0 +1,37 @@
+export interface ReplicaSyncConfiguration {
+  readonly autoSyncEnabled: boolean;
+  readonly pollIntervalMs: 60_000 | 300_000 | 600_000;
+  readonly syncOnForeground: boolean;
+}
+export const defaultReplicaSyncConfiguration: ReplicaSyncConfiguration = Object.freeze({
+  autoSyncEnabled: true,
+  pollIntervalMs: 300_000,
+  syncOnForeground: true,
+});
+export interface ReplicaSyncConfigurationPort {
+  read(): Promise<ReplicaSyncConfiguration>;
+  write(value: ReplicaSyncConfiguration): Promise<ReplicaSyncConfiguration>;
+}
+export function readReplicaSyncConfiguration(
+  value: unknown = defaultReplicaSyncConfiguration
+): ReplicaSyncConfiguration {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("REPLICA_SCHEDULE_INVALID");
+  const config = value as Record<string, unknown>;
+  if (
+    Object.keys(config).length !== 3 ||
+    Object.keys(config).some(
+      key => !["autoSyncEnabled", "pollIntervalMs", "syncOnForeground"].includes(key)
+    ) ||
+    typeof config.autoSyncEnabled !== "boolean" ||
+    typeof config.syncOnForeground !== "boolean" ||
+    ![60_000, 300_000, 600_000].includes(Number(config.pollIntervalMs)) ||
+    typeof config.pollIntervalMs !== "number"
+  )
+    throw new Error("REPLICA_SCHEDULE_INVALID");
+  return Object.freeze({
+    autoSyncEnabled: config.autoSyncEnabled,
+    pollIntervalMs: config.pollIntervalMs as ReplicaSyncConfiguration["pollIntervalMs"],
+    syncOnForeground: config.syncOnForeground,
+  });
+}

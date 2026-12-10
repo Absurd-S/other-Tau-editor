@@ -1,0 +1,302 @@
+// @vitest-environment node
+import {
+  AutomaticReplicaSync,
+  type ReplicaObjectProvider,
+} from "@tau/database-replication/transport";
+import {
+  defaultReplicaSyncConfiguration,
+  type ReplicaSyncConfiguration,
+} from "@tau/database-replication/schedule";
+import { ReplicaRegistrations } from "@tau/database-replication/registration";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { peer } from "./fixture";
+
+const owned: { sync: AutomaticReplicaSync; store: Awaited<ReturnType<typeof peer>> }[] = [];
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.setSystemTime(new Date("2026-12-10T00:00:00Z"));
+});
+afterEach(async () => {
+  for (const item of owned.splice(0)) {
+    await item.sync.stop();
+    item.store.close();
+  }
+  vi.useRealTimers();
+});
+async function fixture(configuration: ReplicaSyncConfiguration, poll?: number) {
+  const store = await peer(),
+    objects = new Map<string, Uint8Array>(),
+    lists: string[] = [],
+    puts: string[] = [];
+  let failure: string | undefined;
+  const provider: ReplicaObjectProvider = {
+    async get(name) {
+      return objects.get(name);
+    },
+    async putImmutable(name, bytes) {
+      puts.push(name);
+      objects.set(name, bytes.slice());
+    },
+    async list(prefix) {
+      lists.push(prefix);
+      if (failure) throw new Error(failure);
+      return { names: [...objects.keys()].filter(name => name.startsWith(prefix)).sort() };
+    },
+  };
+  const sync = new AutomaticReplicaSync(
+    store,
+    provider,
+    1,
+    poll,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    configuration
+  );
+  owned.push({ sync, store });
+  return {
+    store,
+    sync,
+    lists,
+    puts,
+    objects,
+    provider,
+    fail(value?: string) {
+      failure = value;
+    },
+  };
+}
+const config = (overrides: Partial<ReplicaSyncConfiguration> = {}): ReplicaSyncConfiguration => ({
+  ...defaultReplicaSyncConfiguration,
+  ...overrides,
+});
+
+it("关闭自动同步时持续耐久捕获，经过多日也不联网，立即同步完整发送后清除待同步状态", async () => {
+  const f = await fixture(config({ autoSyncEnabled: false }));
+  await f.sync.start();
+  for (let n = 0; n < 12; n++)
+    f.store.write(db => db.prepare("INSERT INTO folders(title)VALUES(?)").run(`local-${n}`));
+  const originals = f.store.frames().map(bytes => Buffer.from(bytes));
+  expect(f.sync.status).toMatchObject({ phase: "waiting", pendingLocal: true });
+  await vi.advanceTimersByTimeAsync(3 * 24 * 60 * 60_000);
+  expect(f.lists).toEqual([]);
+  expect(f.puts).toEqual([]);
+  expect(f.store.frames().map(bytes => Buffer.from(bytes))).toEqual(originals);
+  await f.sync.syncNow();
+  expect([...f.objects.keys()].filter(name => name.includes("/events/"))).toHaveLength(12);
+  expect(f.sync.status).toMatchObject({ phase: "idle", pendingLocal: false });
+  const reads = f.lists.length;
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(f.lists).toHaveLength(reads);
+});
+
+it.each([60_000, 300_000, 600_000] as const)(
+  "频率 %d 毫秒合并连续自动保存，只在周期边界完整收发",
+  async pollIntervalMs => {
+    const f = await fixture(config({ pollIntervalMs, syncOnForeground: false }));
+    await f.sync.start();
+    for (let n = 0; n < 25; n++) {
+      f.store.write(db => db.prepare("INSERT INTO folders(title)VALUES(?)").run(`burst-${n}`));
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(f.lists).toEqual([]);
+    await vi.advanceTimersByTimeAsync(pollIntervalMs - 25_000 - 1);
+    expect(f.lists).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.lists.length).toBeGreaterThan(0);
+    expect([...f.objects.keys()].filter(name => name.includes("/events/"))).toHaveLength(25);
+    expect([...f.objects.keys()].some(name => /epoch-[23]\//.test(name))).toBe(false);
+    const reads = f.lists.length;
+    await vi.advanceTimersByTimeAsync(pollIntervalMs - 1);
+    expect(f.lists).toHaveLength(reads);
+  }
+);
+
+it("启动和前台唤醒共用十五秒冷却，关闭前台同步仍允许显式立即同步", async () => {
+  const f = await fixture(config());
+  await f.sync.start();
+  const first = f.lists.length;
+  await f.sync.foreground();
+  await vi.advanceTimersByTimeAsync(14_999);
+  await f.sync.foreground();
+  expect(f.lists).toHaveLength(first);
+  await vi.advanceTimersByTimeAsync(1);
+  await f.sync.foreground();
+  expect(f.lists.length).toBeGreaterThan(first);
+  f.sync.configure(config({ syncOnForeground: false }));
+  const before = f.lists.length;
+  await vi.advanceTimersByTimeAsync(15_000);
+  await f.sync.foreground();
+  expect(f.lists).toHaveLength(before);
+  await f.sync.syncNow();
+  expect(f.lists.length).toBeGreaterThan(before);
+});
+
+it.each([429, 503])("HTTP %d 采用有界指数退避，成功和立即同步均重置失败序列", async code => {
+  const f = await fixture(config({ pollIntervalMs: 60_000 }));
+  f.fail(`REPLICA_HTTP_${code}`);
+  await expect(f.sync.start()).rejects.toThrow(`REPLICA_HTTP_${code}`);
+  for (const delay of [2_000, 5_000, 15_000, 30_000, 60_000, 60_000]) {
+    expect(f.sync.status.retryAt).toBe(Date.now() + delay);
+    const before = f.lists.length;
+    await vi.advanceTimersByTimeAsync(delay - 1);
+    expect(f.lists).toHaveLength(before);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.lists).toHaveLength(before + 1);
+  }
+  await expect(f.sync.syncNow()).rejects.toThrow(`REPLICA_HTTP_${code}`);
+  expect(f.sync.status.retryAt).toBe(Date.now() + 2_000);
+  f.fail();
+  await f.sync.syncNow();
+  expect(f.sync.status.retryAt).toBeUndefined();
+  f.fail(`REPLICA_HTTP_${code}`);
+  await expect(f.sync.flush()).rejects.toThrow(`REPLICA_HTTP_${code}`);
+  expect(f.sync.status.retryAt).toBe(Date.now() + 2_000);
+});
+
+it("动态改频率与开关保留队列和维护租约，不在配置写入时触发网络", async () => {
+  const f = await fixture(config({ syncOnForeground: false }));
+  await f.sync.start();
+  f.store.write(db => db.exec("INSERT INTO folders(title)VALUES('pending')"));
+  const packets = f.store.frames().map(bytes => Buffer.from(bytes));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const maintenance = f.sync.maintain(async context => {
+    await gate;
+    context.check();
+    return "retained";
+  });
+  f.sync.configure(config({ autoSyncEnabled: false, pollIntervalMs: 600_000 }));
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(f.lists).toEqual([]);
+  expect(f.store.frames().map(bytes => Buffer.from(bytes))).toEqual(packets);
+  release();
+  await expect(maintenance).resolves.toBe("retained");
+  f.sync.configure(config({ pollIntervalMs: 60_000, syncOnForeground: false }));
+  await vi.advanceTimersByTimeAsync(59_999);
+  expect(f.lists).toEqual([]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect([...f.objects.keys()].filter(name => name.includes("/events/"))).toHaveLength(1);
+});
+
+it("测试专用短周期保持可用，显式 flush 不等待生产周期", async () => {
+  const f = await fixture(config({ syncOnForeground: false }), 25);
+  await f.sync.start();
+  await vi.advanceTimersByTimeAsync(24);
+  expect(f.lists).toEqual([]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(f.lists.length).toBeGreaterThan(0);
+  const before = f.lists.length;
+  await f.sync.flush();
+  expect(f.lists.length).toBeGreaterThan(before);
+});
+
+it("本机配置按设备库独立持久化，重开保留选择且不改写配对和启停登记", async () => {
+  const values = new Map<string, string>();
+  const port = {
+    async read(key: string) {
+      return values.get(key);
+    },
+    async compare(key: string, expected: string | undefined, value: string) {
+      if (values.get(key) !== expected) return false;
+      values.set(key, value);
+      return true;
+    },
+  };
+  const registrations = new ReplicaRegistrations(port);
+  const registered = await registrations.request(
+    {
+      sourceId: "source",
+      generation: "device-a",
+      profileHash: "a".repeat(64),
+      schemaRevision: 1,
+      hasReplicaMaterial: false,
+    },
+    { providerId: "provider", initialization: "create" }
+  );
+  expect(await registrations.readSyncConfiguration("device-a")).toEqual(config());
+  await registrations.writeSyncConfiguration(
+    "device-a",
+    config({ autoSyncEnabled: false, pollIntervalMs: 600_000 })
+  );
+  const reopened = new ReplicaRegistrations(port);
+  expect(await reopened.readSyncConfiguration("device-a")).toEqual(
+    config({ autoSyncEnabled: false, pollIntervalMs: 600_000 })
+  );
+  expect(await reopened.readSyncConfiguration("device-b")).toEqual(config());
+  expect(await reopened.readGeneration("device-a")).toEqual(registered);
+  await expect(
+    reopened.writeSyncConfiguration("device-a", {
+      ...config(),
+      pollIntervalMs: 1000,
+    } as unknown as ReplicaSyncConfiguration)
+  ).rejects.toThrow("REPLICA_SCHEDULE_INVALID");
+});
+
+it("进行中的完整同步不被关闭开关截断，轮内新增输入连续排空后停止下一次自动请求", async () => {
+  const f = await fixture(config({ syncOnForeground: false }));
+  await f.sync.start();
+  f.store.write(db => db.exec("INSERT INTO folders(title)VALUES('before')"));
+  let entered!: () => void, release!: () => void;
+  const reached = new Promise<void>(resolve => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const list = f.provider.list;
+  let first = true;
+  f.provider.list = async (prefix, after) => {
+    if (first) {
+      first = false;
+      entered();
+      await gate;
+    }
+    return list(prefix, after);
+  };
+  const task = f.sync.syncNow();
+  await reached;
+  f.sync.configure(config({ autoSyncEnabled: false, pollIntervalMs: 600_000 }));
+  f.store.write(db => db.exec("INSERT INTO folders(title)VALUES('during')"));
+  release();
+  await task;
+  expect([...f.objects.keys()].filter(name => name.includes("/events/"))).toHaveLength(2);
+  expect(f.sync.status).toMatchObject({ phase: "idle", pendingLocal: false });
+  const reads = f.lists.length;
+  await vi.advanceTimersByTimeAsync(3_600_000);
+  expect(f.lists).toHaveLength(reads);
+});
+
+it("宿主释放并恢复传输会话后延续失败退避，前台唤醒不能绕过余下冷却", async () => {
+  const f = await fixture(config());
+  f.fail("REPLICA_HTTP_429");
+  await expect(f.sync.start()).rejects.toThrow("REPLICA_HTTP_429");
+  await vi.advanceTimersByTimeAsync(1_000);
+  const state = f.sync.retryState();
+  await f.sync.stop();
+  const g = await fixture(config());
+  g.fail("REPLICA_HTTP_429");
+  g.sync.restoreRetryState(state);
+  await g.sync.start();
+  expect(g.lists).toEqual([]);
+  await vi.advanceTimersByTimeAsync(999);
+  expect(g.lists).toEqual([]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(g.sync.status.retryAt).toBe(Date.now() + 5_000);
+});
+
+it("未启动周期服务也可执行一次立即同步，关闭自动开关时重复启动不额外联网", async () => {
+  const f = await fixture(config({ autoSyncEnabled: false }));
+  f.store.write(db => db.exec("INSERT INTO folders(title)VALUES('manual-only')"));
+  await f.sync.syncNow();
+  expect([...f.objects.keys()].filter(name => name.includes("/events/"))).toHaveLength(1);
+  const before = f.lists.length;
+  await f.sync.start();
+  await f.sync.start();
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(f.lists).toHaveLength(before);
+});
