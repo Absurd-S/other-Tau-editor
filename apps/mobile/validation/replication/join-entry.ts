@@ -79,6 +79,11 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
           replica_registration_prepare: "registrationPrepare",
           replica_bootstrap_observe: "bootstrapObserve",
           replica_bootstrap_commit: "bootstrapCommit",
+          replica_snapshot_open: "snapshotOpen",
+          replica_snapshot_check: "snapshotCheck",
+          replica_snapshot_read: "snapshotRead",
+          replica_snapshot_release: "snapshotRelease",
+          replica_changeset_transfer: "bootstrapStream",
           replica_capture_registration: "registration",
           replica_capture_extend: "extendCapture",
           replica_capture_observe: "observe",
@@ -89,13 +94,16 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
         };
         const action = actions[command];
         if (!action) throw new Error("unknown join native request");
-        if (action === "bootstrapCommit") {
-          const join = payload.join as { profile: string; tables: string[] };
+        const streamOpen = action === "bootstrapStream" && payload.command === "open";
+        const streamCommit = action === "bootstrapStream" && payload.command === "commit";
+        if (action === "bootstrapCommit" || streamOpen) {
+          const target = streamOpen ? (payload.target as Record<string, unknown>) : payload;
+          const join = target.join as { profile: string; tables: string[] };
           joinProfile ??= join.profile;
           if (name === "scope-forged")
             join.tables = join.tables.filter(table => table !== "home_panel_layout");
         }
-        if (action === "bootstrapCommit" && race) {
+        if ((action === "bootstrapCommit" || streamOpen) && race) {
           race = false;
           await native({
             action: "business",
@@ -106,21 +114,29 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
             payload.expected = (await native<{ stamp: string }>({ action: "snapshot" })).stamp;
         }
         const result = await native<T>(
-          action === "registrationPrepare"
-            ? { action, request: payload }
-            : action === "tail"
+          (action.startsWith("snapshot") && action !== "snapshot") || action === "bootstrapStream"
+            ? {
+                action,
+                payload,
+                ...(streamCommit
+                  ? { crashBefore: crash === "before", crashAfter: crash === "after" }
+                  : {}),
+              }
+            : action === "registrationPrepare"
               ? { action, request: payload }
-              : action === "snapshot"
-                ? { action }
-                : {
-                    action,
-                    ...(["bootstrapObserve", "registration", "observe"].includes(action)
-                      ? { scope: payload }
-                      : payload),
-                    ...(action === "bootstrapCommit"
-                      ? { crashBefore: crash === "before", crashAfter: crash === "after" }
-                      : {}),
-                  }
+              : action === "tail"
+                ? { action, request: payload }
+                : action === "snapshot"
+                  ? { action }
+                  : {
+                      action,
+                      ...(["bootstrapObserve", "registration", "observe"].includes(action)
+                        ? { scope: payload }
+                        : payload),
+                      ...(action === "bootstrapCommit"
+                        ? { crashBefore: crash === "before", crashAfter: crash === "after" }
+                        : {}),
+                    }
         );
         if (action === "registrationPrepare" && loseAdmissionReply) {
           loseAdmissionReply = false;
@@ -296,14 +312,14 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
           action: "unmanaged",
           sql: "CREATE TEMP TRIGGER join_statement_fault BEFORE INSERT ON main.replica_capture_state BEGIN SELECT RAISE(ABORT,'join statement fault');END",
         });
-        await failure(() => activeHost.resume(), "Native apply refused");
+        await failure(() => activeHost.resume(), "REPLICA_CHANGESET_DAMAGED");
         await uninitialized();
         await native({
           action: "unmanaged",
           sql: "DROP TRIGGER join_statement_fault",
         });
         await native({ action: "failJoinCommit" });
-        await failure(() => activeHost.resume(), "FOREIGN KEY constraint failed");
+        await failure(() => activeHost.resume(), "constraint failed");
         await uninitialized();
         await native({ action: "resumeJoinCommit" });
         await native({ action: "backup", name: "after-failures.db" });
@@ -419,8 +435,9 @@ export async function runMobileJoinBrowser(fixture: MobileJoinFixture): Promise<
         );
         await native({ action: "editSource" });
         await host.resume();
+        await host.syncNow();
         await native({ action: "flushSource" });
-        await host.resume();
+        await host.syncNow();
         await native({ action: "backup", name: "final-target.db" });
         results[name] = {
           cancelDrained: true,

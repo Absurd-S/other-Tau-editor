@@ -766,18 +766,29 @@ fn native_capture_ports() {
                 }
                 let request =
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
-                let reject = input["rejectCommit"] == true;
-                if reject {
-                    db.commit_hook(Some(|| true)).map_err(|e| e.to_string())?;
+                let committing = input["payload"]["command"] == "commit";
+                let crash_before = committing && input["crashBefore"] == true;
+                let reject = input["rejectCommit"] == true || (committing && join_commit_failure);
+                if reject || crash_before {
+                    db.commit_hook(Some(move || {
+                        if crash_before {
+                            std::process::exit(96);
+                        }
+                        true
+                    }))
+                    .map_err(|e| e.to_string())?;
                 }
                 let result = super::super::replica_changeset_transfer::execute(
                     &db,
                     request,
                     &path.with_extension("planning-changes"),
                 );
-                if reject {
+                if reject || crash_before {
                     db.commit_hook(None::<fn() -> bool>)
                         .map_err(|e| e.to_string())?;
+                }
+                if committing && input["crashAfter"] == true && result.is_ok() {
+                    std::process::exit(98);
                 }
                 result
             }

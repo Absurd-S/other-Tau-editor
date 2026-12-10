@@ -172,7 +172,9 @@ export function nativeResourcePort(
     });
     child.on("exit", code => {
       closed = true;
-      current?.reject(new Error(`native resource peer exited ${code}`));
+      const error = new Error(`native resource peer exited ${code}`);
+      if (code !== 0) failure ??= error;
+      current?.reject(failure ?? error);
       done(code);
     });
   });

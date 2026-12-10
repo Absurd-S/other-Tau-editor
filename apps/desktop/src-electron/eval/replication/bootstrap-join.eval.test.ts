@@ -240,6 +240,7 @@ it.runIf(process.env.TAU_MOBILE_JOIN_BROWSER === "1")(
         },
       ],
       server: {
+        hmr: false,
         host: "127.0.0.1",
         port: 0,
         fs: { allow: [resolve("../..")] },
@@ -581,6 +582,7 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
         },
       ],
       server: {
+        hmr: false,
         host: "127.0.0.1",
         port: 0,
         fs: { allow: [resolve("../..")] },
@@ -725,9 +727,15 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
           );
           expect(target.prepare("SELECT * FROM replica_events").all()).toEqual([]);
           expect(target.prepare("SELECT * FROM replica_outbox").all()).toEqual([]);
-          expect(target.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(
-            sourceDb.prepare("SELECT checkpoint FROM replica_state").pluck().get()
-          );
+          const checkpointHeader = (db: Database.Database) => {
+            const raw = db.prepare("SELECT checkpoint FROM replica_state").pluck().get() as Buffer;
+            const { protocol, source, epoch, profile, id } = JSON.parse(
+              raw.toString()
+            ) as import("@tau/db-schema/replication").ReplicaCheckpoint;
+            return { protocol, source, epoch, profile, id };
+          };
+          // 基线存储可从行内切到分片；身份、业务事实与原事件必须一致。
+          expect(checkpointHeader(target)).toEqual(checkpointHeader(sourceDb));
           const path = JSON.parse(
             target
               .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
@@ -774,9 +782,10 @@ it.runIf(process.env.TAU_MOBILE_CANDIDATE_BROWSER === "1")(
           expect(url.search).toBe("");
         } else {
           expect(url.pathname).toBe("/objects");
-          expect(url.searchParams.get("prefix")).toBe(
-            `${root}data/epoch-${replicaVersion.protocolEpoch}/rollups/manifests/`
-          );
+          expect([
+            `${root}schema/`,
+            `${root}data/epoch-${replicaVersion.protocolEpoch}/rollups/manifests/`,
+          ]).toContain(url.searchParams.get("prefix"));
           expect(
             [...url.searchParams.keys()].every(key => key === "prefix" || key === "after")
           ).toBe(true);
