@@ -328,7 +328,12 @@ fn bounded_receiver_queries_preserve_native_types_and_reject_writes_without_chan
 
 #[test]
 fn diagnostic_reads_preserve_pending_capture_and_reject_writes_and_old_generation() {
-    let (db, _scope) = fixture();
+    let (db, scope) = fixture();
+    let secret = "私密正文标题/Users/隐私资料/病历文件.txt?token=credential";
+    for code in [rusqlite::ffi::SQLITE_FULL, rusqlite::ffi::SQLITE_READONLY, rusqlite::ffi::SQLITE_CONSTRAINT] {
+        let mut trace = super::super::replica_diagnostics::CaptureDiagnostic::new(scope.configuration.clone());
+        trace.finish(&Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some(format!("ENOSPC EACCES {secret}")))));
+    }
     let local = capture::transaction(&db).unwrap();
     local
         .execute("UPDATE facts SET label='private local draft'", [])
@@ -345,6 +350,10 @@ fn diagnostic_reads_preserve_pending_capture_and_reject_writes_and_old_generatio
     let result = diagnostic_query(&db, "generation", "SELECT 'queue' kind,'capture' name,CAST(count(*) AS TEXT) value FROM replica_capture_batches UNION ALL SELECT 'state','sequence',CAST(next_sequence AS TEXT) FROM replica_state").unwrap();
     assert_eq!(result["rows"][0]["name"]["value"], "capture");
     assert!(!result.to_string().contains("private local draft"));
+    assert!(!result.to_string().contains(secret));
+    for code in ["SQLITE_FULL", "SQLITE_READONLY", "SQLITE_CONSTRAINT"] {
+        assert!(result["recent"].as_array().unwrap().iter().any(|event| event["phase"] == "capture" && event["action"] == "rollback" && event["errorCode"] == code));
+    }
     assert!(result["recent"]
         .as_array()
         .unwrap()
