@@ -41,13 +41,18 @@ pub struct ResourceRequest {
     pub background: bool,
 }
 
+fn check_sync_input(request: &ResourceRequest) -> Result<(), String> {
+    if request.bytes.is_some() || request.chunk.is_some_and(|chunk| chunk != 0) {
+        return Err("RESOURCE_INVALID: 资源同步首片请求无效".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn read_sync_input(
     request: &ResourceRequest,
     mut read: impl FnMut(&ResourceRequest) -> Result<Value, String>,
 ) -> Result<Value, String> {
-    if request.bytes.is_some() || request.chunk.is_some_and(|chunk| chunk != 0) {
-        return Err("RESOURCE_INVALID: 资源同步首片请求无效".into());
-    }
+    check_sync_input(request)?;
     let mut part = ResourceRequest {
         scope: request.scope.clone(),
         action: ResourceAction::Resolve,
@@ -540,7 +545,7 @@ pub(crate) fn legacy_missing_source(
 
 fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Result<Value, String> {
     if matches!(request.action, ResourceAction::ReadSyncInput) {
-        return read_sync_input(request, |part| run(app, part, token));
+        check_sync_input(request)?;
     }
     if matches!(
         request.action,
@@ -647,83 +652,97 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
         read_manifest(db, &request.reference)
     })?;
     let Some(manifest) = manifest else {
-        return Ok(Value::Null);
+        return if matches!(request.action, ResourceAction::ReadSyncInput) {
+            Ok(json!({"path":null,"chunk":null}))
+        } else {
+            Ok(Value::Null)
+        };
     };
-    match request.action {
-        ResourceAction::Resolve => {
-            if !request.background {
-                pinned.insert(manifest.root_hash.clone());
-                with_active(app, &request.scope, &source, token, |db| {
-                    crate::replica_resource_cache::touch(db, &manifest.root_hash)
-                })?;
-            }
-            if !files::assemble(&root, &manifest, &check)? {
+    let mut execute = |request: &ResourceRequest| -> Result<Value, String> {
+        match request.action {
+            ResourceAction::Resolve => {
+                if !request.background {
+                    pinned.insert(manifest.root_hash.clone());
+                    with_active(app, &request.scope, &source, token, |db| {
+                        crate::replica_resource_cache::touch(db, &manifest.root_hash)
+                    })?;
+                }
+                if !files::assemble(&root, &manifest, &check)? {
+                    check()?;
+                    with_active(app, &request.scope, &source, token, |db| {
+                        db.execute(
+                            "DELETE FROM resource_local_files WHERE blob_id=?1",
+                            [&manifest.root_hash],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        Ok(())
+                    })?;
+                    return Ok(Value::Null);
+                }
+                let path = files::file_path(&root, &manifest);
                 check()?;
                 with_active(app, &request.scope, &source, token, |db| {
-                    db.execute(
-                        "DELETE FROM resource_local_files WHERE blob_id=?1",
-                        [&manifest.root_hash],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok(())
+                    remember(db, &request.scope, &source, &manifest, &path, false)
                 })?;
-                return Ok(Value::Null);
+                Ok(json!(path.to_string_lossy()))
             }
-            let path = files::file_path(&root, &manifest);
-            check()?;
-            with_active(app, &request.scope, &source, token, |db| {
-                remember(db, &request.scope, &source, &manifest, &path, false)
-            })?;
-            Ok(json!(path.to_string_lossy()))
-        }
-        ResourceAction::EvictCache => {
-            if pinned.contains(&manifest.root_hash) {
-                return Ok(json!(0));
+            ResourceAction::EvictCache => {
+                if pinned.contains(&manifest.root_hash) {
+                    return Ok(json!(0));
+                }
+                with_active(app, &request.scope, &source, token, |db| {
+                    crate::replica_resource_cache::evict(db, &root, &manifest, &pinned, &|| Ok(()))
+                })
+                .map(|freed| json!(freed))
             }
-            with_active(app, &request.scope, &source, token, |db| {
-                crate::replica_resource_cache::evict(db, &root, &manifest, &pinned, &|| Ok(()))
-            })
-            .map(|freed| json!(freed))
-        }
-        ResourceAction::ReadChunk | ResourceAction::InstallChunk => {
-            let chunk = manifest
-                .chunks
-                .get(request.chunk.ok_or("RESOURCE_INVALID: 缺少分片位置")?)
-                .ok_or("RESOURCE_INVALID: 分片位置无效")?;
-            match request.action {
-                ResourceAction::ReadChunk => Ok(files::recover_chunk(
-                    &root,
-                    &manifest,
-                    request.chunk.ok_or("RESOURCE_INVALID: 缺少分片位置")?,
-                    &check,
-                )?
-                .map(|bytes| json!(STANDARD.encode(bytes)))
-                .unwrap_or(Value::Null)),
-                _ => {
-                    let raw = request
-                        .bytes
-                        .as_ref()
-                        .ok_or("RESOURCE_INVALID: 缺少分片原件")?;
-                    if raw.len() > (crate::chunked_sync::protocol().chunk_bytes / 3 + 1) * 4 {
-                        return Err("RESOURCE_INVALID: 分片超过预算".into());
+            ResourceAction::ReadChunk | ResourceAction::InstallChunk => {
+                let chunk = manifest
+                    .chunks
+                    .get(request.chunk.ok_or("RESOURCE_INVALID: 缺少分片位置")?)
+                    .ok_or("RESOURCE_INVALID: 分片位置无效")?;
+                match request.action {
+                    ResourceAction::ReadChunk => Ok(files::recover_chunk(
+                        &root,
+                        &manifest,
+                        request.chunk.ok_or("RESOURCE_INVALID: 缺少分片位置")?,
+                        &check,
+                    )?
+                    .map(|bytes| json!(STANDARD.encode(bytes)))
+                    .unwrap_or(Value::Null)),
+                    _ => {
+                        let raw = request
+                            .bytes
+                            .as_ref()
+                            .ok_or("RESOURCE_INVALID: 缺少分片原件")?;
+                        if raw.len() > (crate::chunked_sync::protocol().chunk_bytes / 3 + 1) * 4 {
+                            return Err("RESOURCE_INVALID: 分片超过预算".into());
+                        }
+                        let bytes = STANDARD
+                            .decode(raw)
+                            .map_err(|_| "RESOURCE_INVALID: 分片编码无效")?;
+                        files::install_chunk(&root, chunk, &bytes, &check)?;
+                        Ok(json!(true))
                     }
-                    let bytes = STANDARD
-                        .decode(raw)
-                        .map_err(|_| "RESOURCE_INVALID: 分片编码无效")?;
-                    files::install_chunk(&root, chunk, &bytes, &check)?;
-                    Ok(json!(true))
                 }
             }
+            ResourceAction::Prepare
+            | ResourceAction::Archive
+            | ResourceAction::ArchiveLegacy
+            | ResourceAction::ReadSyncInput
+            | ResourceAction::ReadSyncState
+            | ResourceAction::RetentionPins
+            | ResourceAction::CacheInventory => {
+                unreachable!()
+            }
         }
-        ResourceAction::Prepare
-        | ResourceAction::Archive
-        | ResourceAction::ArchiveLegacy
-        | ResourceAction::ReadSyncInput
-        | ResourceAction::ReadSyncState
-        | ResourceAction::RetentionPins
-        | ResourceAction::CacheInventory => {
-            unreachable!()
-        }
+    };
+    if matches!(request.action, ResourceAction::ReadSyncInput) {
+        read_sync_input(request, |part| {
+            check()?;
+            execute(part)
+        })
+    } else {
+        execute(request)
     }
 }
 

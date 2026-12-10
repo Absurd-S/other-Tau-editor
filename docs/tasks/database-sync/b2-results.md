@@ -5188,3 +5188,15 @@ USB调试能力检查1.228秒返回WebInspectorNotEnabledError，未改手机设
 同一先前已通过的52752e4fb冻存来源，经过实际MobileReplicaResources、Rust捕获端口、共同准备与原HTTP字节提供方，3486件完整巡视111轮、0 PUT；状态读取仍6972次，定位／首片合并为3486次，总资源原生请求13944→10458，减少25%。实际计时103154.265毫秒、Node峰值291552KiB，不含Rust；本跑次与移动Vite构建有重叠，已在summary.timingContext标记，不能与此前81.327秒作干净速度同比或冒充手机提速。现场resource-input-probe/8d32a0b0-7a84-4094-b835-9b534a62873f，见stage6-resource-input-real.log。
 
 独立只读169表1914486行／类型／隐藏rowid对账17.425秒，仅3486条本机资源路径变化；全部3486份18975488原字节逐分片SHA及最初原件相等，4791份远端对象内容摘要一致，原29事件／10发件及0捕获保持，输入main／WAL摘要未变。见original-row-differences.json、resource-original-bytes-audit.json及stage6-resource-input-{originals,bytes}.log。下一唯一项为含合并读取的新iPhone包480秒上限普通窗口，检查真实调用与就绪成本；普通成功后才做严格冷窗口，未成功不原样盲跑。总库超预期、初始规划／会话及平台终验继续保留，mainReplicationReleaseReady=false。
+
+## 阶段6合并读取包的真机诊断与原生准备共享
+
+a1063cf26专用包85.195秒编译并核对原生／活动前端后安装，原库、配对、回执与队列保持。真机仍实际跳过632372条原基线，检查点6654毫秒；首批捕获转换34626毫秒，会话捕获22314／接收18371毫秒。常规资源轮中位仍20件／1448毫秒，IPC次数减少尚未形成充分吞吐提升。代码核对发现readSyncInput仍递归执行两次完整run装配，重复准备当前作用域、资源目录、清单和缓存锁。
+
+本轮为有界诊断，在443.183秒发出主动停止，观察器最终443.508秒、0 PUT并按原PID停止；intentional-stop.json记录原因及未尝试跑满480秒。观察器用SIGINT退出而记录KeyboardInterrupt，不是产品异常、480秒超时或完成验收；未启动严格冷窗口。共106轮／2155件、余1354件，850次有效进程组采样观察峰值591913112字节（564.492MiB），不是全运行峰值。现场physical-ios/stage6-current-a1063cf26，见stage6-resource-input-device-{build,install,observe,memory}.log。
+
+停止后冻结主库377896960字节／WAL4157112字节／SHM32768字节；独立169表1914486行／类型／隐藏rowid对账13.976秒，仅2155条本机路径变化。全部旧状态与535字节检查点头原字节一致；273字节回执及1266原分片SHA再次核对，3486份18975488原字节与最初原件相等，4791远端原对象未变、0新对象／0 PUT。原633304条逻辑行／身份、29事件／10发件、0未知状态／未确认捕获保持，输入main／WAL摘要未变，见after-bound审计及stage6-resource-input-device-{originals,local-receipt,bytes}.log。
+
+本块将相同资源的原生准备提至共享层，定位与首片处理复用一次目录、清单和缓存准备；每个子处理仍复核实时来源／代次／插件权限，文件哈希、原件恢复、最终本机路径提交及首片预算保持。没有新协议字段、持久状态或业务特判；缺清单仍返回组合缺片回执，非法首片／附带写入字节继续在准备前拒绝。实际捕获验收端口同步共享准备；已有资源测试端口已使用共同组合处理器。GC／缓存3项、原生资源12项通过，其他门控未选中不计通过，见stage6-resource-setup-{gc-cache,native-tests,native-build-final}.log；Rust格式通过，JS／Worker／SQL未变，不重跑无关全库或已通过的前端检查。
+
+下一唯一项为含共享准备的新专用iPhone包，先以仅附加该测试PID、10秒上限的Time Profiler采样定位资源阶段剩余成本；不打开Web Inspector或其他应用，不采集业务内容。采样窗口如实标注诊断性质，不冒充干净耗时对照；只有普通就绪后才做无采样的严格冷窗口。未验证手机效果前不宣称性能通过；总库超预期、初始规划／会话、全套终验与未测平台仍未关闭，mainReplicationReleaseReady=false。
