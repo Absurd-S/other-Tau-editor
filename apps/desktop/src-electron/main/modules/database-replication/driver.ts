@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { ReplicaDriver as SharedReplicaDriver } from "@tau/database-replication/driver";
+import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
 export type { CapturedRow, NativeScalar } from "@tau/database-replication/driver";
 
 export interface ReplicaDriverOptions {
@@ -70,7 +71,7 @@ function dispatchCommitEffect(effect: () => void) {
   try {
     effect();
   } catch (error) {
-    console.error("[database] 提交后通知失败", error);
+    console.error("[database] 提交后通知失败", { errorCode: replicaDiagnosticError(error) });
   }
 }
 
@@ -136,7 +137,9 @@ function commitEffectState(db: Database.Database): CommitEffects {
           try {
             flushCommitEffects(created);
           } catch (error) {
-            console.error("[database] 提交后通知队列读取失败", error);
+            console.error("[database] 提交后通知队列读取失败", {
+              errorCode: replicaDiagnosticError(error),
+            });
           }
         });
       },

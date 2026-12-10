@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { inspect } from "node:util";
 import { afterEach, expect, it, vi } from "vitest";
 import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
 import { afterDatabaseCommit } from "../../main/modules/database-replication/driver";
@@ -93,10 +94,11 @@ it("监听器重入产生的新事务独立通知，其他监听器失败不回�
   const db = database(),
     seen: number[] = [];
   const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const secret = "/Users/隐私资料/病历文件.txt?token=私密凭据";
   try {
     db.transaction(() => {
       afterDatabaseCommit(db, () => {
-        throw new Error("listener failed");
+        throw Object.assign(new Error(secret), { code: "ENOSPC" });
       });
       afterDatabaseCommit(db, () => {
         seen.push(1);
@@ -106,6 +108,7 @@ it("监听器重入产生的新事务独立通知，其他监听器失败不回�
     await vi.waitFor(() => expect(seen).toEqual([1, 2]));
     expect(db.inTransaction).toBe(false);
     expect(error).toHaveBeenCalled();
+    expect(inspect(error.mock.calls)).not.toContain(secret);
   } finally {
     error.mockRestore();
   }
