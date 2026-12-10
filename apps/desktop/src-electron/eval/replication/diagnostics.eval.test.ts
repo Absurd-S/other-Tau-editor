@@ -78,6 +78,7 @@ it("诊断只允许公开计数和摘要，未知错误与工作线程伪造字�
       );
   const text = JSON.stringify(trace.snapshot());
   expect(text).not.toContain(secret);
+  expect(JSON.stringify(store.diagnosticSummary())).not.toContain(secret);
   expect(text).not.toContain("private actor");
   expect(text).not.toContain(namespace.source);
   expect(events.find(event => event.errorCode === "REPLICA_HTTP_503")?.phase).toBe("commit");
