@@ -1,6 +1,8 @@
 import type Database from "better-sqlite3";
 import type { OperationPreparationProgress } from "@tau/db-schema/operation-subject";
 import { assertDatabaseNotSyncing } from "@tau/db-schema/sync";
+import { replicaDiagnosticError } from "@tau/database-replication/diagnostics";
+import { createHash } from "node:crypto";
 import { prepareLegacyOperations } from "./operation-preparation";
 
 /** 游标只加速当前连接；重开后从耐久待准备索引恢复，不把末页当全库准入。 */
@@ -57,7 +59,9 @@ export class OperationPreparationService {
     this.progress.set(db, result);
     this.warnings.delete(db);
     if (result.phase === "migration-required" && previous?.phase !== result.phase)
-      console.warn("[database-preparation] 旧活动等待显式日志迁移", { databaseName });
+      console.warn("[database-preparation] 旧活动等待显式日志迁移", {
+        library: createHash("sha256").update(databaseName).digest("hex").slice(0, 16),
+      });
     return { ...result, databaseName };
   }
 
@@ -80,14 +84,14 @@ export class OperationPreparationService {
         this.flush();
       } catch (error) {
         failed = true;
-        const errorName = error instanceof Error ? error.name : "Error";
+        const errorCode = replicaDiagnosticError(error);
         if (this.attempted) {
           const { databaseName, db } = this.attempted;
-          if (db.open && this.warnings.get(db) !== errorName) {
-            this.warnings.set(db, errorName);
+          if (db.open && this.warnings.get(db) !== errorCode) {
+            this.warnings.set(db, errorCode);
             console.warn("[database-preparation] 活动准备中断，原记录与游标保留", {
-              databaseName,
-              errorName,
+              library: createHash("sha256").update(databaseName).digest("hex").slice(0, 16),
+              errorCode,
             });
           }
         }

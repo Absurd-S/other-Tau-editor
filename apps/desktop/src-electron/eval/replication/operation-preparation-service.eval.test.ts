@@ -113,6 +113,38 @@ it("已存在日志的旧活动不被自动转换，其他库和普通读取继�
   expect(pending(held)).toBe(1);
 });
 
+it("迁移等待与后台失败日志不暴露资料库名称、文件路径或错误正文", async () => {
+  vi.useFakeTimers();
+  const held = database(),
+    bad = database();
+  source(held, [1]);
+  source(bad, [2]);
+  const secret = "/Users/隐私资料/私人标题.db";
+  held.exec("INSERT INTO replica_state VALUES('main','s','e','p','a',0,0,0,x'CAFE',x'BEEF')");
+  bad.exec(`CREATE TEMP TRIGGER reject_private_operation BEFORE UPDATE ON operation
+    BEGIN SELECT RAISE(ABORT,'/Users/隐私资料/病历.txt?token=凭据');END`);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const worker = service(
+      new Map([
+        [secret, held],
+        [secret + "-other", bad],
+      ])
+    );
+    expect(worker.flush()?.phase).toBe("migration-required");
+    worker.start();
+    await vi.advanceTimersToNextTimerAsync();
+    expect(warn.mock.calls.length).toBeGreaterThanOrEqual(2);
+    const logs = JSON.stringify(warn.mock.calls);
+    for (const privateText of ["/Users/", "隐私资料", "私人标题", "病历.txt", "凭据"])
+      expect(logs).not.toContain(privateText);
+    expect(pending(held)).toBe(1);
+    expect(pending(bad)).toBe(1);
+  } finally {
+    warn.mockRestore();
+  }
+});
+
 it("正式定时生命周期在换连接及重开后从耐久索引继续，停止后不再安排写入", async () => {
   vi.useFakeTimers();
   const file = join(mkdtempSync(join(tmpdir(), "tau-operation-background-")), "main.db"),
