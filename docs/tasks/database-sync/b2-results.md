@@ -5166,3 +5166,13 @@ b264ea651专用iPhone Debug／Apple Development包93.454秒编译完成，保留
 停机后冻结main／WAL／SHM及日志，另复制审计库恢复WAL；独立只读169表1914486行／类型／隐藏rowid对账16.197秒，仅888条本机资源路径及1条checkpoint头变化。额外独立核验全部旧头属性及其他状态列完全一致，新回执273字节、头240→535字节，绑定实际远端清单、命名空间及全部1266份原分片SHA，replica_state仍4096字节。全部3486份资源18975488字节逐分片SHA及最初原字节一致，888条路径变化有同一原件证明；4791份远端原对象均保全且内容摘要一致，0新对象／0 PUT。所有审计输入main／WAL摘要保持。见after-bound/audit/original-row-differences.json、local-receipt-audit.json、resource-originals-audit.json及stage6-checkpoint-receipt-device-{originals,local-receipt,bytes}.log。
 
 本轮证明旧手机库已经耐久保存精确发布回执，尚未证明手机复用回执或整轮就绪。下一唯一项为不重装该包、沿同一已核验回执库重开的一次480秒上限普通续接，直接检查是否跳过173秒原行核验；仅普通就绪后才做严格冷窗口，失败则定位新增证据，不再原样盲跑。资源总成本、体积超预期、热回执／投影、完整终验及未测平台仍未关闭，mainReplicationReleaseReady=false。
+
+## 阶段6真机耐久回执复用与剩余资源成本
+
+沿同一b264ea651专用包重开，不重新编译／安装，不移动库或清理队列；安装源指纹与前一冻存库的回执先独立核对。实际手机日志明确skip632372条原基线，检查点阶段6765毫秒，相对首次173142毫秒减少约96.1%；这包括原HTTP清单及分片存在性核验，是手机真实复用成绩，不拿电脑0.796秒代替。初始全库规划仍100458毫秒，其他阶段成本继续保留。现场physical-ios/stage6-current-b264ea651-resume，见durable-receipt-input.json、bounded-timeline.json及stage6-checkpoint-receipt-resume-observe.log。
+
+普通观察480.836秒仍未就绪、0 PUT，按原PID停止应用，未开启严格冷窗口。窗口内完成资源125轮／2496件、末次pending1013；终止命令生效前日志追加1轮／21件，冻存尾迹pending992，不能把该尾轮计入480秒内完成量。常规资源轮中位1424毫秒。923次进程组有效采样的观察峰值584687792字节（557.602MiB），不是全运行峰值或启动成功。与前轮合并不冒充一次整轮通过。
+
+停机冻结main377896960字节／WAL4152992字节／SHM32768字节，另建审计副本恢复WAL；原633304条逻辑行／身份、29事件／10发件、0未知状态／0未确认捕获保持。独立169表1914486行／类型／隐藏rowid对账19.344秒，仅1608条资源本机路径变化，其余所有原行及replica_state／回执原字节一致。再次核对回执与全部1266原分片SHA、3486份资源18975488原字节及4791份远端原对象，0新对象／0 PUT，输入main／WAL摘要保持。见after-bound/audit/original-row-differences.json、local-receipt-audit.json、resource-originals-audit.json及stage6-checkpoint-receipt-resume-{originals,local-receipt,bytes}.log。
+
+本块关闭手机耐久发布回执的精确复用证明，未关闭普通就绪及严格冷重开。下一唯一项为资源巡视中每项原生与远端请求的成本归因，优先复用有界共同处理器减少往返，保留原字节核验、作用域、暂停、GC及实际进度语义；未作新改动前不再重跑同包480秒。体积仍超预期、初始规划／会话成本、热回执／投影、完整终验和未测平台仍待后续关闭，mainReplicationReleaseReady=false。
