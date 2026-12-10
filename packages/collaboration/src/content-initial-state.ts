@@ -118,7 +118,7 @@ export function readContentInitialState(
     sourceId: source.sourceId,
     documentId: source.documentId,
     revision: projection.revision,
-    title: projection.title,
+    title: typeof projection.title === "string" ? projection.title : null,
     content: projection.content as ContentNode[],
     contracts: projection.contracts as ContentContractDictionary,
   };

@@ -53,7 +53,7 @@ export function readHistoryResourceSet(input: unknown): HistoryResourceSet {
     throw new Error("历史资源清单尚未物化为本机值");
   return {
     payloadHash: value.payloadHash,
-    stateHash: value.stateHash,
+    stateHash: typeof value.stateHash === "string" ? value.stateHash : null,
     resources: value.resources,
     unresolved: value.unresolved,
   };
