@@ -17,7 +17,7 @@ import {
   type ReplicationProfile,
   type TablePolicy,
 } from "@tau/db-schema/replication";
-import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
+import { isReplicaBytes, Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
 import { quoteIdentifier } from "./catalog";
 import type { ReplicaDriver } from "./driver";
 import { bytesHash } from "./objects";
@@ -155,7 +155,7 @@ function verifyOriginals(
   const known = (bytes: Uint8Array) => {
     const { event: value, eventBytes } = event(bytes);
     const saved = stored.get(value.id);
-    if (!(saved instanceof Uint8Array) || bytesHash(saved) !== bytesHash(eventBytes)) invalid();
+    if (!isReplicaBytes(saved) || bytesHash(saved) !== bytesHash(eventBytes)) invalid();
     return value;
   };
   for (const item of db

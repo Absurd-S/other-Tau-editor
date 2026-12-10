@@ -33,7 +33,7 @@ import {
 import type { ReplicaStore } from "../store";
 import type { ReplicaPeerView } from "../peers";
 import { bytesHash } from "../objects";
-import { encodeUtf8 } from "../bytes";
+import { isReplicaBytes, encodeUtf8 } from "../bytes";
 import { replicaCollectionGcPhase, replicaLocalFactGcPlans } from "../resource-gc-fence";
 
 type Local = Parameters<typeof observeReplicaHistoryGc>[2];
@@ -127,7 +127,7 @@ function frameFor(store: ReplicaStore, event: ReplicaEvent) {
     .prepare("SELECT payload FROM replica_events WHERE id=? AND equivocated=0")
     .pluck()
     .get(event.id);
-  if (!(raw instanceof Uint8Array)) return invalid();
+  if (!isReplicaBytes(raw)) return invalid();
   if (group === undefined) return raw;
   if (typeof group !== "string") return invalid();
   const frame = wrapReplicaPublicationFrame(raw, group),
@@ -207,7 +207,7 @@ export function readReplicaHistoryGcAdmission(
   if (!original) throw new Error("REPLICA_HISTORY_GC_ORIGINAL_UNAVAILABLE");
   const values = standardReplicaCodecs["history-payload@1"]!.toSql(original.field.value),
     bytes = values[0] && nativeValue(values[0]);
-  if (!(bytes instanceof Uint8Array) || bytesHash(bytes) !== entry.payload)
+  if (!isReplicaBytes(bytes) || bytesHash(bytes) !== entry.payload)
     throw new Error("REPLICA_HISTORY_GC_INVALID");
   if (row.state?.kind !== "null") {
     const current = standardReplicaCodecs["history-payload@1"]!.normalizeSql!([
@@ -215,7 +215,7 @@ export function readReplicaHistoryGcAdmission(
         row.payload_codec!,
       ]),
       state = nativeValue(current[0]!);
-    if (!(state instanceof Uint8Array) || bytesHash(state) !== entry.payload) return row;
+    if (!isReplicaBytes(state) || bytesHash(state) !== entry.payload) return row;
   }
   const raw = store.driver.db
     .prepare("SELECT data FROM content_history_resources WHERE version_id=?")
@@ -309,12 +309,12 @@ export function prepareReplicaHistoryGcApply(
       const at = table.columns.findIndex(column => column.name === name);
       value[name] = change.newValues[at] === undefined ? current?.[name] : change.newValues[at];
     }
-    if (value.state === null && current?.state instanceof Uint8Array && !admitted(id))
+    if (value.state === null && isReplicaBytes(current?.state) && !admitted(id))
       throw new Error(
         "REPLICA_HISTORY_GC_ADMISSION_REQUIRED: 回收事实须经所属控制轮次接纳，原输入保留"
       );
     planned.set(id, value);
-    if (value.state instanceof Uint8Array) roots.add(id);
+    if (isReplicaBytes(value.state)) roots.add(id);
   }
   const changed = new Set(
       changes.filter(change => change.operation !== "delete").map(change => change.table)
@@ -476,8 +476,7 @@ export function admitReplicaHistoryGcPublication(
 ): Uint8Array {
   try {
     const input = readObject(raw);
-    if (input.handler !== "history-payload@1" || !(input.frame instanceof Uint8Array))
-      return invalid();
+    if (input.handler !== "history-payload@1" || !isReplicaBytes(input.frame)) return invalid();
     const authorization = input.authorization as ReplicaFactGcAuthorization,
       permission = verifyReplicaFactGcAuthorization(authorization, store.configuration);
     if (permission.mark.scope.protocolEpoch !== store.protocolEpoch) return invalid();

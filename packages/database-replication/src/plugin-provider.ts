@@ -1,3 +1,4 @@
+import { isReplicaBytes } from "./bytes";
 import { bytesHash } from "./transport";
 import type { ReplicaObjectProvider } from "./transport";
 import { replicaDeletionNames, readReplicaDeletedObjects } from "./object-deletion";
@@ -60,7 +61,7 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
     if (typeof exists !== "boolean") throw new Error("同步插件必须返回布尔状态");
     if (!exists) return;
     const value = await this.request("downloadFile", [name]);
-    if (!(value instanceof Uint8Array)) throw new Error("同步插件必须返回文件字节");
+    if (!isReplicaBytes(value)) throw new Error("同步插件必须返回文件字节");
     if (value.byteLength > this.maxObjectBytes) throw new Error("同步对象超过接纳预算");
     return new Uint8Array(value);
   }

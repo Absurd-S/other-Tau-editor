@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import { canonicalJson, sqlValue } from "@tau/db-schema/replication";
 import { withReplicaInstallScope } from "./install-scope";
 
@@ -79,11 +79,7 @@ export class ReplicaDriver {
   }
   private streamWrite(write: (bytes: Uint8Array) => void): (bytes: Uint8Array) => void {
     return bytes => {
-      if (
-        !(bytes instanceof Uint8Array) ||
-        !bytes.length ||
-        bytes.length > REPLICA_STREAM_CHUNK_BYTES
-      )
+      if (!isReplicaBytes(bytes) || !bytes.length || bytes.length > REPLICA_STREAM_CHUNK_BYTES)
         throw new Error("变化流输出超出预算或返回无效字节");
       assertSynchronous(write(bytes));
     };
@@ -93,7 +89,7 @@ export class ReplicaDriver {
       const limit = Math.min(capacity, REPLICA_STREAM_CHUNK_BYTES);
       if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error("变化流读取预算无效");
       const bytes = read(limit);
-      if (!(bytes instanceof Uint8Array) || bytes.length > limit)
+      if (!isReplicaBytes(bytes) || bytes.length > limit)
         throw new Error("变化流读取超出预算或返回无效字节");
       return Buffer.from(bytes);
     };
@@ -109,9 +105,7 @@ export class ReplicaDriver {
             !Array.isArray(bytes) ||
             bytes.length !== row[values].length ||
             row[values].some((value, index) =>
-              typeof value === "string"
-                ? !(bytes[index] instanceof Uint8Array)
-                : bytes[index] !== undefined
+              typeof value === "string" ? !isReplicaBytes(bytes[index]) : bytes[index] !== undefined
             )
           )
             throw new Error("变化流缺少原始SQLite文本字节");
@@ -234,7 +228,7 @@ function validateCapturedRow(row: CapturedRow): void {
       typeof value !== "bigint" &&
       typeof value !== "number" &&
       typeof value !== "string" &&
-      !(value instanceof Uint8Array) &&
+      !isReplicaBytes(value) &&
       !Buffer.isBuffer(value)
     )
       throw new Error("同步原生值无效");

@@ -1,3 +1,4 @@
+import { isReplicaBytes } from "./bytes";
 import type Database from "better-sqlite3";
 import {
   canonicalJson,
@@ -127,7 +128,7 @@ export async function prepareReplicaBootstrap(
           observation.stamp.length > 1024 ||
           (!driver &&
             (!("image" in observation) ||
-              !(observation.image instanceof Uint8Array) ||
+              !isReplicaBytes(observation.image) ||
               !observation.image.length ||
               observation.image.length > 256 * 1024 * 1024))
         )

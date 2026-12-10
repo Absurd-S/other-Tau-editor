@@ -1,4 +1,4 @@
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import type Database from "better-sqlite3";
 import { LocalRows, type LocalRowsOptions } from "./local-rows";
 import {
@@ -30,7 +30,7 @@ export type ReplicaAdmissionRead = (input: {
 const addressKey = (address: ReplicaRowAddress) => canonicalJson([address.table, address.key]);
 const bound = (value: SqlValue) => {
   const native = nativeValue(value);
-  return native instanceof Uint8Array ? Buffer.from(native) : native;
+  return isReplicaBytes(native) ? Buffer.from(native) : native;
 };
 
 export function codecAdmissionChanges(
@@ -117,7 +117,7 @@ export class CodecRowAdmissions {
       Object.fromEntries(
         columns.map(column => {
           const value = original[column] ?? null;
-          return [column, value instanceof Uint8Array ? new Uint8Array(value) : value];
+          return [column, isReplicaBytes(value) ? new Uint8Array(value) : value];
         })
       );
     let sql: ReplicaSqlRow | undefined, signature: string | undefined;
@@ -130,7 +130,7 @@ export class CodecRowAdmissions {
           size +
           column.length * 2 +
           64 +
-          (value instanceof Uint8Array
+          (isReplicaBytes(value)
             ? value.byteLength * 5
             : typeof value === "string"
               ? value.length * 2

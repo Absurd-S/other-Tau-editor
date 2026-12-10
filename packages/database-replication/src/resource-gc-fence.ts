@@ -2,7 +2,7 @@ import type Database from "better-sqlite3";
 import held from "@tau/db-schema/schema/replica-resource-gc-held.sql?raw";
 import { decodeReplicaResourceGcMark } from "./resource-gc-lifecycle";
 import { decodeReplicaFactGcMark } from "./fact-gc-mark";
-import { Buffer, decodeUtf8 } from "./bytes";
+import { isReplicaBytes, Buffer, decodeUtf8 } from "./bytes";
 import type { ReplicaStore } from "./store";
 
 export const replicaResourceGcHeldSql = held.trim();
@@ -37,7 +37,7 @@ export function readReplicaLocalCollectionGcPlan(
     rows.length !== 1 ||
     !row ||
     typeof row.id !== "string" ||
-    !(row.bytes instanceof Uint8Array) ||
+    !isReplicaBytes(row.bytes) ||
     !row.bytes.length ||
     row.bytes.length > 1024 * 1024
   )

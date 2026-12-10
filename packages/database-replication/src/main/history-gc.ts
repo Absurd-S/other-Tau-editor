@@ -6,7 +6,7 @@ import {
 } from "@tau/db-schema/replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import * as Y from "yjs";
-import { Buffer, encodeUtf8 } from "../bytes";
+import { isReplicaBytes, Buffer, encodeUtf8 } from "../bytes";
 import { bytesHash } from "../objects";
 import type { ReplicaStore } from "../store";
 import type { ReplicaPeerPosition, ReplicaPeerView } from "../peers";
@@ -90,7 +90,7 @@ export function observeReplicaHistoryGc(
           sqlValue(row.payload_codec),
         ]);
         const payload = nativeValue(values[0]!);
-        if (payload !== null && !(payload instanceof Uint8Array))
+        if (payload !== null && !isReplicaBytes(payload))
           throw new Error("REPLICA_HISTORY_GC_INVALID");
         if (payload) Y.decodeUpdate(payload);
         const metadata = JSON.parse(row.metadata);

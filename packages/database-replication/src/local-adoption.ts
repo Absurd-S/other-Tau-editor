@@ -1,5 +1,5 @@
 import { ReplicaIdentities } from "./reference-storage";
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import {
   canonicalJson,
   referenceKey,
@@ -44,7 +44,7 @@ export function stageLocalOriginals(
       .prepare(
         `INSERT INTO ${quoteIdentifier(table.name)}(${table.columns.map(column => quoteIdentifier(column.name)).join(",")}) VALUES(${table.columns.map((_, index) => (row.textBytes[index] ? "CAST(? AS TEXT)" : "?")).join(",")})`
       )
-      .run(...row.values.map(value => (value instanceof Uint8Array ? Buffer.from(value) : value)));
+      .run(...row.values.map(value => (isReplicaBytes(value) ? Buffer.from(value) : value)));
   }
 }
 
@@ -235,7 +235,7 @@ export function findLocalAdoption(
         )
         .pluck()
         .get(...key);
-      if (!(raw instanceof Uint8Array)) throw new Error("本机原行文本原字节缺失");
+      if (!isReplicaBytes(raw)) throw new Error("本机原行文本原字节缺失");
       if (!bytes.equals(Buffer.from(raw))) {
         if (encoding !== "UTF-8") throw new Error("本机原行文本不能无损接管，原始字节保留");
         textBytes[table.columns.indexOf(column)] = true;

@@ -1,4 +1,4 @@
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import { ReplicaIdentities } from "./reference-storage";
 import type Database from "better-sqlite3";
 import { randomUUID } from "./crypto";
@@ -45,7 +45,7 @@ export interface PhysicalLookup {
 export const localKey = (table: string, key: readonly SqlValue[]) => canonicalJson([table, key]);
 export const bindValue = (value: SqlValue) => {
   const raw = nativeValue(value);
-  return raw instanceof Uint8Array ? Buffer.from(raw) : raw;
+  return isReplicaBytes(raw) ? Buffer.from(raw) : raw;
 };
 
 // 跨分页复用读取语句，避免逐行准备的原生对象积压到GC才释放。
@@ -495,7 +495,7 @@ export function buildDesiredDatabase(
             insert.run(
               ...physical
                 .values(row)
-                .map(value => (value instanceof Uint8Array ? Buffer.from(value) : value))
+                .map(value => (isReplicaBytes(value) ? Buffer.from(value) : value))
             );
       }
       new ChunkedBlobVerifier(desired.db, profile).validate();

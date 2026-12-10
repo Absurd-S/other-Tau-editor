@@ -1,3 +1,4 @@
+import { isReplicaBytes } from "../bytes";
 import * as Y from "yjs";
 import { inspectNodeDocumentResources } from "@tau/collaboration";
 import {
@@ -178,7 +179,7 @@ export function readContentCacheDocument(db: Database.Database, id: string) {
   if (!row) throw new Error("协作内容本地缓存不存在");
   const doc = new Y.Doc({ gc: false });
   try {
-    if (!(row.state instanceof Uint8Array) || bytesHash(row.state) !== row.state_hash)
+    if (!isReplicaBytes(row.state) || bytesHash(row.state) !== row.state_hash)
       throw new Error("协作缓存快照摘要不匹配");
     Y.applyUpdate(doc, row.state);
     let replayedUpdates = 0;
@@ -186,7 +187,7 @@ export function readContentCacheDocument(db: Database.Database, id: string) {
       .prepare("SELECT state,hash FROM updates WHERE document_id=? ORDER BY id")
       .iterate(id) as Iterable<{ state: Uint8Array; hash: string | null }>;
     for (const update of updates) {
-      if (!(update.state instanceof Uint8Array) || bytesHash(update.state) !== update.hash)
+      if (!isReplicaBytes(update.state) || bytesHash(update.state) !== update.hash)
         throw new Error("协作缓存增量摘要不匹配");
       Y.applyUpdate(doc, update.state);
       replayedUpdates++;

@@ -5,7 +5,7 @@ import type { ReplicaPublicationPolicy } from "../publication-queue";
 import { referencedPublicationScopes, isReplicaFieldPublished } from "../publication-queue";
 import * as Y from "yjs";
 import { createHash } from "../crypto";
-import { Buffer } from "../bytes";
+import { isReplicaBytes, Buffer } from "../bytes";
 import { NODE_DOCUMENT_MAX_BYTES } from "@tau/collaboration";
 import { collectNodeDocumentResources, isSafeResource } from "@tau/collaboration";
 import { RESOURCE_REFERENCE_PREFIX, resourceReferenceId } from "@tau/db-schema/replication";
@@ -55,7 +55,7 @@ function readCheckpoint(
     | undefined;
   if (!row) return;
   if (
-    !(row.state instanceof Uint8Array || Buffer.isBuffer(row.state)) ||
+    !(isReplicaBytes(row.state) || Buffer.isBuffer(row.state)) ||
     !row.state.byteLength ||
     row.state.byteLength > NODE_DOCUMENT_MAX_BYTES ||
     createHash("sha256").update(row.state).digest("hex") !== row.state_hash

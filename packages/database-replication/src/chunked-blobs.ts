@@ -1,4 +1,4 @@
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import type Database from "better-sqlite3";
 import { createHash } from "./crypto";
 import {
@@ -35,11 +35,11 @@ const integer = (value: unknown): bigint => {
   if (typeof value === "number" && Number.isSafeInteger(value)) return BigInt(value);
   return invalid("长度或序号不是 SQLite 整数");
 };
-const bound = (value: NativeScalar) => (value instanceof Uint8Array ? Buffer.from(value) : value);
+const bound = (value: NativeScalar) => (isReplicaBytes(value) ? Buffer.from(value) : value);
 const keyOf = (value: NativeScalar) =>
   typeof value === "bigint"
     ? `i:${value}`
-    : Buffer.isBuffer(value) || value instanceof Uint8Array
+    : Buffer.isBuffer(value) || isReplicaBytes(value)
       ? `b:${Buffer.from(value).toString("hex")}`
       : `${typeof value}:${String(value)}`;
 

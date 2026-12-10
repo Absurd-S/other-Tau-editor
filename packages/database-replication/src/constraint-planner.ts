@@ -1,5 +1,5 @@
 import type { ReplicaLocalScope } from "@tau/db-schema/replication";
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import {
   referenceKey,
   replicationTable,
@@ -232,9 +232,7 @@ export class ReplicaConstraintPlanner {
             .prepare(
               `INSERT INTO ${quoteIdentifier(table.name)}(${table.columns.map(column => quoteIdentifier(column.name)).join(",")}) VALUES(${table.columns.map(() => "?").join(",")})`
             )
-            .run(
-              ...values.map(value => (value instanceof Uint8Array ? Buffer.from(value) : value))
-            );
+            .run(...values.map(value => (isReplicaBytes(value) ? Buffer.from(value) : value)));
         }
         const foreignKeys = (
           tables

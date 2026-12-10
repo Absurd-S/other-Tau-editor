@@ -1,4 +1,4 @@
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import type { ReplicationProfile, ReplicationTable } from "@tau/db-schema/replication";
 import type { ReplicaDriver, NativeScalar, CapturedRow } from "./driver";
 import { quoteIdentifier } from "./catalog";
@@ -27,9 +27,7 @@ export function createFactMirror(
           .iterate() as Iterable<NativeScalar[]>;
         for (const values of rows) {
           if (local?.(table, values)) continue;
-          write.run(
-            ...values.map(value => (value instanceof Uint8Array ? Buffer.from(value) : value))
-          );
+          write.run(...values.map(value => (isReplicaBytes(value) ? Buffer.from(value) : value)));
         }
       }
       syncFactSequences(source, mirror, profile);
@@ -65,7 +63,7 @@ export function syncFactProjections(
 ): void {
   const bind = (value: NativeScalar | undefined) => {
     if (value === undefined) throw new Error("投影观察更新缺少准确列值");
-    return value instanceof Uint8Array ? Buffer.from(value) : value;
+    return isReplicaBytes(value) ? Buffer.from(value) : value;
   };
   for (const row of changes) {
     const table = profile.tables.find(table => table.name === row.table);

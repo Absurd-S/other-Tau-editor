@@ -1,6 +1,6 @@
 import { readReplicaDelta, type ReplicaDeltaSpool, type ReplicaChangesetSource } from "./changeset";
 import { ReplicaDiagnostics, replicaDiagnosticId } from "./diagnostics";
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import type Database from "better-sqlite3";
 import {
   canonicalJson,
@@ -483,11 +483,11 @@ export class PlannedReplicaEndpoint {
           const last = integer ? values.at(-1)?.cursor : values.at(-1)?.row_key;
           if (typeof last !== "string") throw new Error("手机基线分页游标无效");
           after = last;
-          if (values.some(value => !(value.payload instanceof Uint8Array)))
+          if (values.some(value => !isReplicaBytes(value.payload)))
             throw new Error("手机基线分页损坏");
           const records = values.map(value => {
             if (!basis) return value as unknown as StoredReplicaRow;
-            if (!(value.encoded instanceof Uint8Array)) throw new Error("手机基线引用损坏");
+            if (!isReplicaBytes(value.encoded)) throw new Error("手机基线引用损坏");
             const ref = decodeStoredReference(value.encoded, basis);
             if (ref.table !== value.table_name) throw new Error("手机基线引用身份不符");
             return {
@@ -731,7 +731,7 @@ export class PlannedReplicaEndpoint {
     );
     const frames = [...events, ...variants].map(row => {
       const bytes = row.payload;
-      if (!(bytes instanceof Uint8Array)) throw new Error("手机事件载荷损坏");
+      if (!isReplicaBytes(bytes)) throw new Error("手机事件载荷损坏");
       if (row.manifest !== null && typeof row.manifest !== "string")
         throw new Error("手机发布清单损坏");
       return typeof row.manifest === "string"

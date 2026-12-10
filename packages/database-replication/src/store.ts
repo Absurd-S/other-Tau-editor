@@ -6,7 +6,7 @@ import {
   bindReplicaDiagnostics,
   replicaDiagnosticReason,
 } from "./diagnostics";
-import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
+import { isReplicaBytes, Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
 import { LocalRows } from "./local-rows";
 import { findLocalAdoption, stageLocalOriginals, type LocalAdoption } from "./local-adoption";
 import {
@@ -879,9 +879,7 @@ export class ReplicaStore {
                       statements.set(table.name, statement);
                     }
                     statement.run(
-                      ...values.map(value =>
-                        value instanceof Uint8Array ? Buffer.from(value) : value
-                      )
+                      ...values.map(value => (isReplicaBytes(value) ? Buffer.from(value) : value))
                     );
                   }
                 },
@@ -1070,7 +1068,7 @@ export class ReplicaStore {
     if (sameBytes(original, frame)) return 2;
   }
   frameProfile(bytes: Uint8Array): ReplicationProfile {
-    if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > this.limits.maxBytes)
+    if (!isReplicaBytes(bytes) || !bytes.length || bytes.length > this.limits.maxBytes)
       throw new Error("REPLICA_ADMISSION_INVALID: 原帧超出读取预算");
     return this.#history.frameProfile(bytes);
   }
@@ -1109,7 +1107,7 @@ export class ReplicaStore {
     if (!this.#maintenanceAdmission)
       throw new Error("REPLICA_ADMISSION_UNAVAILABLE: 存储规则未提供维护核准器");
     const frame = this.#maintenanceAdmission(this, request, "publish");
-    if (!(frame instanceof Uint8Array) || !frame.length || frame.length > this.limits.maxBytes)
+    if (!isReplicaBytes(frame) || !frame.length || frame.length > this.limits.maxBytes)
       throw new Error("REPLICA_ADMISSION_INVALID: 维护核准器未返回有界事实");
     const profile = this.frameProfile(frame),
       { event, eventBytes } = this.readStoredFrame(frame, profile),
@@ -1119,7 +1117,7 @@ export class ReplicaStore {
         )
         .pluck()
         .get(event.id);
-    if (!(original instanceof Uint8Array) || bytesHash(original) !== bytesHash(eventBytes))
+    if (!isReplicaBytes(original) || bytesHash(original) !== bytesHash(eventBytes))
       throw new Error("REPLICA_ADMISSION_INVALID: 核准事实不属于本机保留的发件原件");
     return { frame: Uint8Array.from(frame), profile: structuredClone(profile) };
   }
@@ -1246,7 +1244,7 @@ export class ReplicaStore {
           .prepare("SELECT payload FROM replica_events WHERE id=?")
           .pluck()
           .get(input.origin.id);
-        if (!(bytes instanceof Uint8Array) || bytes.length !== size) return invalid();
+        if (!isReplicaBytes(bytes) || bytes.length !== size) return invalid();
         const profile = this.#history.frameProfile(bytes),
           event = this.readStoredEvent(bytes, profile);
         if (

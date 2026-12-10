@@ -7,7 +7,7 @@ import {
   assertCounter,
   type ReplicaCheckpoint,
 } from "@tau/db-schema/replication";
-import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
+import { isReplicaBytes, Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
 import { bytesHash, libraryObjectRoot } from "./objects";
 import { decodeStoredPayload, encodeStoredPayload } from "./stored-payload";
 import type { ReplicaObjectProvider } from "./transport";
@@ -316,7 +316,7 @@ export async function publishReplicaRollup(
         const encoded = encoding.createEncoder();
         encoding.writeVarUint(encoded, page.length);
         for (const item of page) {
-          if (!(item instanceof Uint8Array) || !item.byteLength) return invalid();
+          if (!isReplicaBytes(item) || !item.byteLength) return invalid();
           encoding.writeVarUint8Array(encoded, item);
         }
         const raw = encoding.toUint8Array(encoded);

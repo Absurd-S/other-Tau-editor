@@ -1,3 +1,4 @@
+import { isReplicaBytes } from "../bytes";
 import { entityRetentionProjection } from "./retained-references";
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
@@ -101,7 +102,7 @@ export function whiteboardReplicaProjection(
           .pluck()
           .get(id);
         if (state === undefined) continue;
-        if (!(state instanceof Uint8Array)) throw new Error("白板协同状态缺失");
+        if (!isReplicaBytes(state)) throw new Error("白板协同状态缺失");
         const doc = new Y.Doc({ gc: false }),
           model = new WhiteboardModel(doc);
         try {

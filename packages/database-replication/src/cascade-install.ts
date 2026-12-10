@@ -1,4 +1,4 @@
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import type Database from "better-sqlite3";
 import type { ReplicationProfile } from "@tau/db-schema/replication";
 import { quoteIdentifier } from "./catalog";
@@ -120,7 +120,7 @@ export class ReplicaCascades {
                   Boolean(
                     action.remove.run(
                       ...(values as NativeScalar[]).map(value =>
-                        value instanceof Uint8Array ? Buffer.from(value) : value
+                        isReplicaBytes(value) ? Buffer.from(value) : value
                       )
                     ).changes
                   ) || changed;

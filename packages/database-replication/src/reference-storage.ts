@@ -6,7 +6,7 @@ import {
   type SqlValue,
 } from "@tau/db-schema/replication";
 import type { IdentityBinding } from "./physical";
-import { Buffer, encodeUtf8, decodeUtf8 } from "./bytes";
+import { isReplicaBytes, Buffer, encodeUtf8, decodeUtf8 } from "./bytes";
 import { createHash } from "./crypto";
 import {
   damagedReplicaStorage,
@@ -38,7 +38,7 @@ export function usesIntegerReplicaRows(db: Database.Database): boolean {
 }
 
 export function decodeReplicaReferenceBasis(bytes: unknown): StoredReferenceBasis {
-  if (!(bytes instanceof Uint8Array)) throw damagedReplicaStorage();
+  if (!isReplicaBytes(bytes)) throw damagedReplicaStorage();
   const value: unknown = JSON.parse(decodeUtf8(bytes));
   if (!value || typeof value !== "object") throw damagedReplicaStorage();
   const basis = Reflect.get(value, "basis"),

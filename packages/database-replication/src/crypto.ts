@@ -7,7 +7,8 @@ export function createHash(algorithm: "sha256") {
   const hash = sha256.create();
   return {
     update(value: string | Uint8Array) {
-      hash.update(typeof value === "string" ? encodeUtf8(value) : value);
+      const bytes = typeof value === "string" ? encodeUtf8(value) : value;
+      hash.update(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
       return this;
     },
     digest(encoding: "hex"): string {

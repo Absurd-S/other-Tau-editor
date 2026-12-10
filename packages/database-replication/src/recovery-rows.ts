@@ -1,4 +1,4 @@
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import type Database from "better-sqlite3";
 import { createHash } from "./crypto";
 import {
@@ -44,7 +44,7 @@ interface Cell {
   bytes: number;
   scalar: NativeScalar;
 }
-const binding = (value: NativeScalar) => (value instanceof Uint8Array ? Buffer.from(value) : value);
+const binding = (value: NativeScalar) => (isReplicaBytes(value) ? Buffer.from(value) : value);
 const integer = (value: unknown) => {
   if (typeof value !== "bigint" || value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER))
     throw new Error("恢复材料长度无效，原记录保留");

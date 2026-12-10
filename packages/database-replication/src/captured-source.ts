@@ -1,6 +1,6 @@
 import { readReplicaDelta, type ReplicaChangesetSource, type ReplicaDeltaSpool } from "./changeset";
 import { ReplicaDiagnostics } from "./diagnostics";
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import { createHash } from "./crypto";
 import {
   canonicalJson,
@@ -665,7 +665,7 @@ export class CapturedSourcePlanner {
         item.receipt.id !== batch.id ||
         item.receipt.transactionId !== batch.transactionId ||
         item.receipt.payloadHash !== batch.payloadHash ||
-        !(item.bytes instanceof Uint8Array) ||
+        !isReplicaBytes(item.bytes) ||
         item.bytes.length !== batch.length ||
         hash(item.bytes) !== batch.payloadHash
       )
@@ -704,7 +704,7 @@ export class CapturedSourcePlanner {
         BigInt(receipt.id) <= after ||
         !receipt.transactionId ||
         !/^[a-f0-9]{64}$/.test(receipt.payloadHash) ||
-        !(item.bytes instanceof Uint8Array) ||
+        !isReplicaBytes(item.bytes) ||
         !item.bytes.length ||
         hash(item.bytes) !== receipt.payloadHash
       )

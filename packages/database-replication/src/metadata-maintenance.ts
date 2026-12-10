@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import metadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
 import { canonicalJson, type LogicalRow } from "@tau/db-schema/replication";
-import { decodeUtf8, encodeUtf8, Buffer } from "./bytes";
+import { isReplicaBytes, decodeUtf8, encodeUtf8, Buffer } from "./bytes";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
 import { ReplicaRowRecords } from "./row-records";
 import { LEGACY_ROW_STORAGE_FORMAT, PACKED_ROW_STORAGE_FORMAT, ROW_STORAGE_FORMAT } from "./rows";
@@ -24,7 +24,7 @@ export function replicaMetadataStorageReady(db: Database.Database): boolean {
 export function canDeferReplicaMetadataCompaction(db: Database.Database): boolean {
   const format = db.prepare("SELECT materialized FROM replica_state WHERE id='main'").pluck().get();
   return (
-    format instanceof Uint8Array &&
+    isReplicaBytes(format) &&
     (Buffer.from(format).equals(PACKED_ROW_STORAGE_FORMAT) ||
       Buffer.from(format).equals(ROW_STORAGE_FORMAT))
   );
@@ -85,7 +85,7 @@ export function compactReplicaMetadataPayloads(db: Database.Database): void {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='replica_state'").get()) return;
   const format = db.prepare("SELECT materialized FROM replica_state WHERE id='main'").pluck().get();
   const witnesses = replicaRowWitnesses(db);
-  if (format instanceof Uint8Array && Buffer.from(format).equals(PACKED_ROW_STORAGE_FORMAT)) {
+  if (isReplicaBytes(format) && Buffer.from(format).equals(PACKED_ROW_STORAGE_FORMAT)) {
     if (witnesses) {
       compactReplicaImmutableRows(db);
       db.prepare("UPDATE replica_state SET materialized=? WHERE id='main'").run(ROW_STORAGE_FORMAT);
@@ -93,7 +93,7 @@ export function compactReplicaMetadataPayloads(db: Database.Database): void {
     return;
   }
   if (
-    !(format instanceof Uint8Array || Buffer.isBuffer(format)) ||
+    !(isReplicaBytes(format) || Buffer.isBuffer(format)) ||
     !Buffer.from(format).equals(LEGACY_ROW_STORAGE_FORMAT)
   )
     return;
@@ -105,7 +105,7 @@ export function compactReplicaMetadataPayloads(db: Database.Database): void {
   let shared: Buffer | undefined;
   const dictionary = () => {
     if (shared) return shared;
-    if (!(checkpoint instanceof Uint8Array || Buffer.isBuffer(checkpoint)))
+    if (!(isReplicaBytes(checkpoint) || Buffer.isBuffer(checkpoint)))
       throw new Error("复制检查点头部损坏");
     const header: unknown = JSON.parse(decodeUtf8(checkpoint));
     const id = header && typeof header === "object" ? Reflect.get(header, "id") : undefined;
@@ -156,7 +156,7 @@ export function compactReplicaMetadataPayloads(db: Database.Database): void {
 
 export function replicaRowStorageReady(db: Database.Database): boolean {
   const marker = db.prepare("SELECT materialized FROM replica_state WHERE id='main'").pluck().get();
-  return marker instanceof Uint8Array && Buffer.from(marker).equals(ROW_STORAGE_FORMAT);
+  return isReplicaBytes(marker) && Buffer.from(marker).equals(ROW_STORAGE_FORMAT);
 }
 
 /** 保留原包与队列，只有完整原逻辑行和实际SQL逐类型相等才转换。 */
@@ -173,7 +173,7 @@ export function compactReplicaImmutableRows(db: Database.Database): {
     .pluck()
     .get();
   if (checkpoint === undefined) return { rows: 0, payloads: 0 };
-  if (!(checkpoint instanceof Uint8Array)) throw new Error("复制检查点头部损坏");
+  if (!isReplicaBytes(checkpoint)) throw new Error("复制检查点头部损坏");
   const value: unknown = JSON.parse(decodeUtf8(checkpoint));
   const id = value && typeof value === "object" && Reflect.get(value, "id");
   if (typeof id !== "string") throw new Error("复制检查点身份缺失");

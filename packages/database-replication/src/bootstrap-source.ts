@@ -1,3 +1,4 @@
+import { isReplicaBytes } from "./bytes";
 import type Database from "better-sqlite3";
 import {
   canonicalJson,
@@ -250,7 +251,7 @@ export function seedBootstrapSource(
             size +
             (typeof value === "string"
               ? value.length * 2
-              : value instanceof Uint8Array
+              : isReplicaBytes(value)
                 ? value.byteLength
                 : 8),
           0

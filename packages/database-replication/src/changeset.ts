@@ -1,5 +1,5 @@
 import type { ReplicaChangesetRead, ReplicaDriver, StreamedCapturedRow } from "./driver";
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import { createHash, randomUUID } from "./crypto";
 
 export interface ReplicaChangesetSource {
@@ -66,7 +66,7 @@ export function readVerifiedChanges<T>(
     const limit = Math.min(capacity, source.byteLength - offset);
     if (limit === 0) return new Uint8Array();
     const bytes = source.read(offset, limit);
-    if (!(bytes instanceof Uint8Array) || bytes.length <= 0 || bytes.length > limit)
+    if (!isReplicaBytes(bytes) || bytes.length <= 0 || bytes.length > limit)
       throw new Error("REPLICA_CHANGESET_INVALID: 变化流缺失或超出读取范围");
     offset += bytes.length;
     hash.update(bytes);

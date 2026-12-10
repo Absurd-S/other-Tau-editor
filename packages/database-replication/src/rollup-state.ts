@@ -8,7 +8,7 @@ import {
   type LogicalRow,
   type ReplicationProfile,
 } from "@tau/db-schema/replication";
-import { decodeUtf8, encodeUtf8 } from "./bytes";
+import { isReplicaBytes, decodeUtf8, encodeUtf8 } from "./bytes";
 import { ReplicaRows } from "./rows";
 import type { ReplicaStore } from "./store";
 import { encodeStoredKey } from "./stored-values";
@@ -79,11 +79,10 @@ async function materials(
   const output: Uint8Array[] = [];
   for (const profile of profiles) {
     const value = saved.get(profile.hash);
-    const bytes =
-      value instanceof Uint8Array
-        ? value
-        : (historical.get(profile.hash) ??
-          (profile.definition ? await encodeReplicaProfileMaterial(profile) : undefined));
+    const bytes = isReplicaBytes(value)
+      ? value
+      : (historical.get(profile.hash) ??
+        (profile.definition ? await encodeReplicaProfileMaterial(profile) : undefined));
     if (!bytes) throw new Error("REPLICA_SCHEMA_HISTORY_MISSING: 滚动材料缺少原规则，输入保留");
     decodeReplicaProfileMaterial(bytes, profile.hash);
     output.push(bytes);

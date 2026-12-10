@@ -1,3 +1,4 @@
+import { isReplicaBytes } from "./bytes";
 import {
   canonicalJson,
   type ReplicaCodecs,
@@ -80,7 +81,7 @@ export function admissionRowSignature(
   const hash = createHash("sha256");
   for (const column of columns) {
     const value = row[column] ?? null;
-    if (value instanceof Uint8Array) {
+    if (isReplicaBytes(value)) {
       hash.update(canonicalJson([column, "blob", value.byteLength])).update(value);
     } else if (typeof value === "bigint")
       hash.update(canonicalJson([column, "integer", String(value)]));

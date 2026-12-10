@@ -1,4 +1,4 @@
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import { wrapReplicaPublicationFrame } from "@tau/db-schema/replication";
 
 export interface ReplicaFramePage {
@@ -78,7 +78,7 @@ export async function readReplicaFramePage(
     for (const row of rows.slice(0, size)) {
       if (
         typeof row.position !== "string" ||
-        !(row.payload instanceof Uint8Array || Buffer.isBuffer(row.payload))
+        !(isReplicaBytes(row.payload) || Buffer.isBuffer(row.payload))
       )
         throw new Error("复制分页载荷损坏");
       cursor[stream] = row.position;
@@ -104,7 +104,7 @@ export async function readReplicaFramePage(
       typeof row.position !== "string" ||
       typeof row.member !== "string" ||
       typeof row.manifest !== "string" ||
-      !(row.payload instanceof Uint8Array || Buffer.isBuffer(row.payload))
+      !(isReplicaBytes(row.payload) || Buffer.isBuffer(row.payload))
     )
       throw new Error("复制发布分页载荷损坏");
     frames.push(wrapReplicaPublicationFrame(row.payload, row.manifest));

@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { Buffer } from "./bytes";
+import { isReplicaBytes, Buffer } from "./bytes";
 import {
   canonicalJson,
   isEmptyReplicationReference,
@@ -247,8 +247,8 @@ export class LocalRows {
         const before = cached.row[column];
         return (
           Object.is(before, value) ||
-          (before instanceof Uint8Array &&
-            value instanceof Uint8Array &&
+          (isReplicaBytes(before) &&
+            isReplicaBytes(value) &&
             Buffer.from(before.buffer, before.byteOffset, before.byteLength).equals(
               Buffer.from(value.buffer, value.byteOffset, value.byteLength)
             ))
@@ -326,7 +326,7 @@ export class LocalRows {
         size +
         (typeof value === "string"
           ? value.length * 2
-          : value instanceof Uint8Array
+          : isReplicaBytes(value)
             ? value.byteLength
             : 8),
       0
@@ -347,7 +347,7 @@ export class LocalRows {
       const original = Object.fromEntries(
         Object.entries(row).map(([column, value]) => [
           column,
-          value instanceof Uint8Array ? new Uint8Array(value) : value,
+          isReplicaBytes(value) ? new Uint8Array(value) : value,
         ])
       );
       this.#fieldReferences.set(key, { row: original, references, local });

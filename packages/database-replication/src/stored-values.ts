@@ -6,7 +6,7 @@ import {
   type RowReference,
   type SqlValue,
 } from "@tau/db-schema/replication";
-import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
+import { isReplicaBytes, Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
 
 const keyPrefix = Buffer.from([0xa1, 1]);
 const referencePrefix = Buffer.from([0xb1, 2]);
@@ -148,7 +148,7 @@ export function storedTextKeySql(valueSql: string, byteLength: number): string {
 }
 
 export function decodeStoredKey(value: unknown): readonly SqlValue[] {
-  const bytes = value instanceof Uint8Array || Buffer.isBuffer(value) ? value : undefined;
+  const bytes = isReplicaBytes(value) || Buffer.isBuffer(value) ? value : undefined;
   if (bytes && bytes[0] === keyPrefix[0]) {
     const reader = new StoredValueReader(bytes);
     if (reader.byte() !== keyPrefix[0] || reader.byte() !== keyPrefix[1])

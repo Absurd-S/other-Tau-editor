@@ -1,4 +1,4 @@
-import { Buffer, encodeUtf8, decodeUtf8 } from "./bytes";
+import { isReplicaBytes, Buffer, encodeUtf8, decodeUtf8 } from "./bytes";
 import type Database from "better-sqlite3";
 import {
   canonicalJson,
@@ -124,8 +124,7 @@ export class ReplicaRows {
         }
       }
       if (bytes === undefined) return;
-      if (!(bytes instanceof Uint8Array || Buffer.isBuffer(bytes)))
-        throw new Error("复制检查点头部损坏");
+      if (!(isReplicaBytes(bytes) || Buffer.isBuffer(bytes))) throw new Error("复制检查点头部损坏");
       const value: unknown = JSON.parse(decodeUtf8(bytes));
       if (!value || typeof value !== "object" || typeof Reflect.get(value, "id") !== "string")
         throw new Error("复制检查点身份缺失");

@@ -5,7 +5,7 @@ import sqlite3InitModule, {
   type SAHPoolUtil,
 } from "@sqlite.org/sqlite-wasm";
 import type Database from "better-sqlite3";
-import { Buffer, decodeUtf8 } from "./bytes";
+import { isReplicaBytes, Buffer, decodeUtf8 } from "./bytes";
 import {
   ReplicaDriver,
   REPLICA_STREAM_CHUNK_BYTES,
@@ -117,7 +117,7 @@ export class WasmReplicaRuntime {
         }
         const bytes = next.value;
         if (
-          !(bytes instanceof Uint8Array) ||
+          !isReplicaBytes(bytes) ||
           !bytes.length ||
           bytes.length > REPLICA_STREAM_CHUNK_BYTES ||
           received + bytes.length > expectedBytes
@@ -150,7 +150,7 @@ export class WasmReplicaRuntime {
       fork: value => {
         if (typeof value === "string" && value !== ":memory:")
           throw new Error("WASM规划不能打开主机文件");
-        return this.open(value instanceof Uint8Array ? value : undefined);
+        return this.open(isReplicaBytes(value) ? value : undefined);
       },
       scratch: () => this.open(),
       stamp: () => database.stamp(),
@@ -305,7 +305,7 @@ class WasmDatabase {
     this.handle.createFunction(name, (_context, ...values) =>
       fn(
         ...(values.map(value =>
-          value instanceof Uint8Array ? Buffer.from(value) : value
+          isReplicaBytes(value) ? Buffer.from(value) : value
         ) as NativeScalar[])
       )
     );
@@ -758,12 +758,12 @@ class WasmDatabase {
       case "takeDelta":
         return this.take(this.delta);
       case "inspect":
-        if (input instanceof Uint8Array) return this.inspect(input);
+        if (isReplicaBytes(input)) return this.inspect(input);
         break;
       case "apply":
       case "applyCaptured":
       case "applyInverseCaptured":
-        if (input instanceof Uint8Array)
+        if (isReplicaBytes(input))
           return this.apply(input, name !== "apply", name === "applyInverseCaptured");
         break;
       case "diff":
@@ -772,7 +772,7 @@ class WasmDatabase {
         const before = Reflect.get(input, "before"),
           tables = Reflect.get(input, "tables");
         if (
-          before instanceof Uint8Array &&
+          isReplicaBytes(before) &&
           Array.isArray(tables) &&
           tables.every(value => typeof value === "string")
         )
@@ -916,7 +916,7 @@ class WasmStatement {
           typeof value !== "string" &&
           typeof value !== "number" &&
           typeof value !== "bigint" &&
-          !(value instanceof Uint8Array)
+          !isReplicaBytes(value)
         )
           throw new Error("WASM SQL绑定类型无效");
         // NativeScalar用bigint表达INTEGER，number即使无小数也必须保留REAL类型。
@@ -924,7 +924,7 @@ class WasmStatement {
         else statement.bind(index, value as SqlValue);
       };
       const named = values.length === 1 ? values[0] : undefined;
-      if (named !== null && typeof named === "object" && !(named instanceof Uint8Array)) {
+      if (named !== null && typeof named === "object" && !isReplicaBytes(named)) {
         for (let index = 1; index <= statement.parameterCount; index++) {
           const name = this.database.parameterName(statement, index);
           if (!name || !Object.hasOwn(named, name.slice(1)))

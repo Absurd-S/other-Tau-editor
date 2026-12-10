@@ -1,3 +1,4 @@
+import { isReplicaBytes } from "../bytes";
 import type Database from "better-sqlite3";
 import * as Y from "yjs";
 import {
@@ -105,7 +106,7 @@ export function prepareLegacyContentHeaders(
             | undefined;
           if (!state) return "content-snapshot-unresolved";
           if (
-            !(state.state instanceof Uint8Array) ||
+            !isReplicaBytes(state.state) ||
             state.state.byteLength > NODE_DOCUMENT_MAX_BYTES ||
             createHash("sha256").update(state.state).digest("hex") !== state.state_hash
           )

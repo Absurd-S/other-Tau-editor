@@ -4,7 +4,7 @@ import {
   readText,
   replicaVectorCovers,
 } from "@tau/db-schema/replication";
-import { encodeUtf8 } from "./bytes";
+import { isReplicaBytes, encodeUtf8 } from "./bytes";
 import { bytesHash, libraryObjectRoot } from "./objects";
 import {
   decodeReplicaFactGcMark,
@@ -133,7 +133,7 @@ export function verifyReplicaFactGcAuthorization(
 ) {
   const materials = [input.plan, input.quarantine, ...input.held, ...input.confirmed];
   if (
-    materials.some(bytes => !(bytes instanceof Uint8Array)) ||
+    materials.some(bytes => !isReplicaBytes(bytes)) ||
     materials.reduce((sum, bytes) => sum + bytes.length, 0) > 16 * 1024 * 1024
   )
     return invalid();

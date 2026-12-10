@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import { canonicalJson } from "@tau/db-schema/replication";
-import { Buffer, encodeUtf8 } from "./bytes";
+import { isReplicaBytes, Buffer, encodeUtf8 } from "./bytes";
 import { createHash } from "./crypto";
 import { bytesHash } from "./objects";
 
@@ -266,7 +266,7 @@ export function replicaFieldStorage(db: Database.Database): { get: ObjectGet; pu
       .pluck()
       .get(kind, Buffer.from(digest(hash), "hex"));
     if (row === undefined) return;
-    if (!(row instanceof Uint8Array) || bytesHash(row) !== hash) return invalid();
+    if (!isReplicaBytes(row) || bytesHash(row) !== hash) return invalid();
     return row;
   };
   const put: ObjectPut = (kind, hash, bytes) => {
