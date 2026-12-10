@@ -1,11 +1,25 @@
 import type { PluginContext, Disposable } from "./index";
 import { copyJson } from "./host";
-import type { SyncProvider, SyncProviderDefinition } from "./sync";
+import type { SyncProvider, SyncProviderDefinition, SyncWatchHandle, SyncWatchState } from "./sync";
 import type { UploadFile, UploadProviderDefinition, JsonValue } from "./index";
 export type SyncRendererRequest =
   | { kind: "open"; session: string; pluginId: string; config: import("./json").JsonValue }
   | { kind: "call"; session: string; method: keyof SyncProvider; args: unknown[] }
+  | { kind: "watch" | "unwatch"; session: string; subscription: string }
   | { kind: "close"; session: string };
+
+export type SyncRendererEvent = { session: string; subscription: string } & (
+  | { type: "change" }
+  | { type: "state"; state: SyncWatchState }
+);
+interface Subscription {
+  controller: AbortController;
+  ready: Promise<void>;
+  handle?: SyncWatchHandle;
+  timer?: ReturnType<typeof setTimeout>;
+  failures: number;
+  closing?: Promise<void>;
+}
 
 interface Registration {
   context: PluginContext;
@@ -15,6 +29,7 @@ interface Session {
   registration: Registration;
   provider: SyncProvider;
   pending: Set<Promise<unknown>>;
+  subscriptions: Map<string, Subscription>;
   closing?: Promise<void>;
 }
 
@@ -22,6 +37,95 @@ interface Session {
 export class RendererSyncRegistry {
   private readonly registrations = new Map<string, Registration>();
   private readonly sessions = new Map<string, Session>();
+  private readonly listeners = new Set<(event: SyncRendererEvent) => void>();
+  onEvent(listener: (event: SyncRendererEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  private emit(event: SyncRendererEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        /* 消费者不能中断插件连接的清理。 */
+      }
+    }
+  }
+  private async stopSubscription(session: Session, id: string): Promise<void> {
+    const item = session.subscriptions.get(id);
+    if (!item) return;
+    if (item.closing) return item.closing;
+    item.controller.abort();
+    clearTimeout(item.timer);
+    const operation = (async () => {
+      await item.ready;
+      await item.handle?.close();
+      if (session.subscriptions.get(id) === item) session.subscriptions.delete(id);
+    })();
+    item.closing = operation;
+    session.pending.add(operation);
+    try {
+      await operation;
+    } finally {
+      session.pending.delete(operation);
+    }
+  }
+  private subscribe(sessionId: string, session: Session, id: string): void {
+    if (!/^[a-zA-Z0-9-]{1,80}$/.test(id) || session.subscriptions.has(id))
+      throw new Error("同步订阅身份无效");
+    if (!session.provider.watch) throw new Error("REPLICA_WATCH_UNSUPPORTED");
+    if (session.subscriptions.size >= 16) throw new Error("同步订阅过多");
+    const item: Subscription = {
+      controller: new AbortController(),
+      ready: Promise.resolve(),
+      failures: 0,
+    };
+    session.subscriptions.set(id, item);
+    const active = () =>
+      !item.controller.signal.aborted &&
+      !session.closing &&
+      !session.registration.context.signal.aborted &&
+      this.sessions.get(sessionId) === session &&
+      session.subscriptions.get(id) === item;
+    const signal = AbortSignal.any([item.controller.signal, session.registration.context.signal]);
+    const attempt = () => {
+      item.ready = Promise.resolve().then(async () => {
+        if (!active()) return;
+        const attemptController = new AbortController();
+        try {
+          const handle = await session.provider.watch!({
+            signal: AbortSignal.any([signal, attemptController.signal]),
+            onChange: () => {
+              if (active()) this.emit({ session: sessionId, subscription: id, type: "change" });
+            },
+            onState: state => {
+              if (active() && ["connected", "reconnecting", "disconnected"].includes(state)) {
+                if (state === "connected") item.failures = 0;
+                this.emit({ session: sessionId, subscription: id, type: "state", state });
+              }
+            },
+          });
+          if (!handle || typeof handle.close !== "function") throw new Error("同步订阅句柄无效");
+          item.handle = handle;
+        } catch {
+          attemptController.abort();
+          if (active()) {
+            this.emit({
+              session: sessionId,
+              subscription: id,
+              type: "state",
+              state: "reconnecting",
+            });
+            item.timer = setTimeout(
+              attempt,
+              Math.min(1000 * 2 ** Math.min(item.failures++, 5), 30_000)
+            );
+          }
+        }
+      });
+    };
+    attempt();
+  }
   list() {
     return [...this.registrations.values()];
   }
@@ -56,14 +160,26 @@ export class RendererSyncRegistry {
         "createFileIfAbsent",
       ] as const)
         if (typeof provider?.[method] !== "function") throw new Error("同步提供方实现不完整");
-      const capabilities = { deleteObjects: typeof provider.deleteObjects === "function" };
-      this.sessions.set(request.session, { registration, provider, pending: new Set() });
+      const capabilities = {
+        deleteObjects: typeof provider.deleteObjects === "function",
+        listChanges: typeof provider.listChanges === "function",
+        watch: typeof provider.watch === "function",
+      };
+      this.sessions.set(request.session, {
+        registration,
+        provider,
+        pending: new Set(),
+        subscriptions: new Map(),
+      });
       return capabilities;
     }
     const session = this.sessions.get(request.session);
     if (request.kind === "close") {
       if (!session) return;
       session.closing ??= (async () => {
+        await Promise.all(
+          [...session.subscriptions.keys()].map(id => this.stopSubscription(session, id))
+        );
         await Promise.allSettled([...session.pending]);
         this.sessions.delete(request.session);
       })();
@@ -71,9 +187,46 @@ export class RendererSyncRegistry {
     }
     if (!session || session.closing || session.registration.context.signal.aborted)
       throw new Error("同步任务已结束");
+    if (request.kind === "watch") {
+      this.subscribe(request.session, session, request.subscription);
+      return;
+    }
+    if (request.kind === "unwatch") return this.stopSubscription(session, request.subscription);
+    if (request.kind !== "call") throw new Error("同步操作无效");
     const operation = (async () => {
       const { provider } = session,
         [name, data] = request.args;
+      if (request.method === "listChanges") {
+        if (name !== undefined && (typeof name !== "string" || !name || name.length > 4096))
+          throw new Error("同步变更游标无效");
+        if (!provider.listChanges) throw new Error("REPLICA_CHANGES_UNSUPPORTED");
+        const batch = await provider.listChanges(name as string | undefined);
+        if (
+          !batch ||
+          typeof batch.cursor !== "string" ||
+          !batch.cursor ||
+          batch.cursor.length > 4096 ||
+          !Array.isArray(batch.changes) ||
+          batch.changes.length > 256 ||
+          (batch.hasMore !== undefined && typeof batch.hasMore !== "boolean") ||
+          (batch.resetRequired !== undefined && typeof batch.resetRequired !== "boolean") ||
+          batch.changes.some(
+            item =>
+              !item ||
+              typeof item.path !== "string" ||
+              !item.path ||
+              item.path.length > 4096 ||
+              !["put", "delete"].includes(item.type)
+          )
+        )
+          throw new Error("同步变更回执无效");
+        return {
+          changes: batch.changes.map(item => ({ path: item.path, type: item.type })),
+          cursor: batch.cursor,
+          hasMore: batch.hasMore === true,
+          resetRequired: batch.resetRequired === true,
+        };
+      }
       if (request.method === "deleteObjects") {
         if (
           !Array.isArray(name) ||

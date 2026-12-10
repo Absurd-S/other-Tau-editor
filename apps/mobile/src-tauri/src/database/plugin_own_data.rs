@@ -224,6 +224,23 @@ fn commit(
     Ok(result)
 }
 
+fn commit_activation(
+    conn: &Connection,
+    scope: &str,
+    plugin: &str,
+    request: &Value,
+) -> Result<Value, String> {
+    if method(request)? == "adopt" {
+        activate_lease(scope, plugin)?;
+    } else {
+        assert_lease(scope, plugin)?;
+    }
+    let tx = crate::database::capture::transaction(conn).map_err(plugin_data::sql_error)?;
+    let result = plugin_entities::write(&tx, plugin, request)?;
+    tx.commit().map_err(plugin_data::sql_error)?;
+    Ok(result)
+}
+
 #[tauri::command]
 pub fn plugin_own_read(
     app: AppHandle,
@@ -299,7 +316,7 @@ pub async fn plugin_own_write(
         "reserve" | "release" | "adopt" | "entity.registerKind"
     ) {
         return crate::plugin_transport::with_database(&token, &database, || {
-            let mut conn = schema::open_active_database(&app)?;
+            let conn = schema::open_active_database(&app)?;
             if conn.database_name() != database {
                 return Err("插件工作区已失效".into());
             }
@@ -309,23 +326,7 @@ pub async fn plugin_own_write(
                     release_lease(&format!("{token}:{lease}"), &plugin_id)?;
                     Ok(Value::Null)
                 }
-                _ => {
-                    let scope = format!("{token}:{lease}");
-                    if request["method"] == "adopt" {
-                        activate_lease(&scope, &plugin_id)?;
-                    } else {
-                        assert_lease(&scope, &plugin_id)?;
-                    }
-                    let tx = conn.transaction().map_err(plugin_data::sql_error)?;
-                    let result = if request["method"] == "adopt" {
-                        plugin_entities::adopt(&tx, &plugin_id)?;
-                        Value::Null
-                    } else {
-                        plugin_entities::write(&tx, &plugin_id, &request)?
-                    };
-                    tx.commit().map_err(plugin_data::sql_error)?;
-                    Ok(result)
-                }
+                _ => commit_activation(&conn, &format!("{token}:{lease}"), &plugin_id, &request),
             }
         });
     }
@@ -383,6 +384,10 @@ pub async fn plugin_own_write(
     super::reconcile::trigger_reconcile(&app, &database);
     Ok(result)
 }
+
+#[cfg(test)]
+#[path = "plugin_own_data_capture_tests.rs"]
+mod capture_tests;
 
 #[cfg(test)]
 mod tests {

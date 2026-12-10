@@ -15,6 +15,22 @@ export interface RemoteFileInfo {
   hash?: string;
 }
 
+export type SyncWatchState = "connected" | "reconnecting" | "disconnected";
+export interface SyncWatchCallbacks {
+  readonly signal: AbortSignal;
+  onChange(): void;
+  onState(state: SyncWatchState): void;
+}
+export interface SyncWatchHandle {
+  close(): void | Promise<void>;
+}
+export interface SyncChangeBatch {
+  readonly changes: readonly { readonly path: string; readonly type: "put" | "delete" }[];
+  readonly cursor: string;
+  readonly resetRequired?: boolean;
+  readonly hasMore?: boolean;
+}
+
 /** 与现有同步消费者保持相同的字节接口和返回语义。 */
 export interface SyncProvider {
   uploadFile(objectName: string, content: Uint8Array): Promise<boolean>;
@@ -23,6 +39,10 @@ export interface SyncProvider {
   listFiles(prefix?: string): Promise<RemoteFileInfo[]>;
   createFileIfAbsent(objectName: string, content: Uint8Array): Promise<boolean>;
   deleteObjects?(names: readonly string[]): Promise<{ deleted: readonly string[] }>;
+  /** 无游标时返回当前索引位置；宿主先取得该位置，再列举基线以关闭发现空窗。 */
+  listChanges?(cursor?: string): Promise<SyncChangeBatch>;
+  /** connected 表示当前命名空间订阅已确认，推送仅负责唤醒。 */
+  watch?(callbacks: SyncWatchCallbacks): SyncWatchHandle | Promise<SyncWatchHandle>;
 }
 
 export interface SyncProviderDefinition {

@@ -3,7 +3,11 @@ import path from "node:path";
 import { app, webContents } from "electron";
 import { readLocalPluginState } from "@tau/plugins/local-state";
 import type { JsonValue, SyncProvider } from "@tau/plugins/sync";
-import type { SyncRendererRequest, SyncRendererReply } from "../../../shared/sync-renderer";
+import type {
+  SyncRendererRequest,
+  SyncRendererReply,
+  SyncRendererEvent,
+} from "../../../shared/sync-renderer";
 import PathUtil from "../utils/PathUtil";
 import { PluginReplicaProvider } from "@tau/database-replication/plugin-provider";
 import { libraryObjectRoot } from "@tau/database-replication/transport";
@@ -14,6 +18,7 @@ interface Session {
   owner: number;
   ready: Promise<unknown>;
   pending: Set<Promise<unknown>>;
+  subscriptions: Map<string, (event: SyncRendererEvent) => void>;
   closing?: Promise<void>;
 }
 type Send = (owner: number, request: SyncRendererRequest) => Promise<unknown>;
@@ -72,8 +77,56 @@ export class PluginSyncSessions {
       () => this.end(owner, session),
       undefined,
       valid,
-      capabilities
+      capabilities,
+      (_prefix, changed, state) =>
+        this.watch(owner, session, event => {
+          if (!valid()) return;
+          if (event.type === "change") changed();
+          else state?.(event.state);
+        })
     );
+  }
+  acceptEvent(owner: number, event: SyncRendererEvent): void {
+    if (!event || typeof event.session !== "string" || typeof event.subscription !== "string")
+      return;
+    const session = this.sessions.get(event.session);
+    if (!session || session.owner !== owner || session.closing) return;
+    if (
+      event.type !== "change" &&
+      !(
+        event.type === "state" &&
+        ["connected", "reconnecting", "disconnected"].includes(event.state)
+      )
+    )
+      return;
+    session.subscriptions.get(event.subscription)?.(event);
+  }
+  private watch(
+    owner: number,
+    id: string,
+    listener: (event: SyncRendererEvent) => void
+  ): () => void {
+    const session = this.sessions.get(id);
+    if (!session || session.closing || session.owner !== owner) throw new Error("同步任务已结束");
+    const subscription = randomUUID();
+    session.subscriptions.set(subscription, listener);
+    const send = (kind: "watch" | "unwatch") => {
+      const operation = session.ready.then(() =>
+        this.send(owner, { kind, session: id, subscription })
+      );
+      session.pending.add(operation);
+      void operation.finally(() => session.pending.delete(operation)).catch(() => undefined);
+      return operation;
+    };
+    void send("watch").catch(() => {
+      if (session.subscriptions.has(subscription))
+        listener({ session: id, subscription, type: "state", state: "disconnected" });
+    });
+    return () => {
+      if (!session.subscriptions.delete(subscription)) return;
+      if (!session.closing && this.sessions.get(id) === session)
+        void send("unwatch").catch(() => undefined);
+    };
   }
   async begin(owner: number, pluginId: string, config: JsonValue, assertCurrent?: () => void) {
     return (await this.openSession(owner, pluginId, config, assertCurrent)).id;
@@ -90,6 +143,7 @@ export class PluginSyncSessions {
       owner,
       pluginId,
       pending: new Set(),
+      subscriptions: new Map(),
       ready: Promise.resolve().then(async () => {
         await this.validate(pluginId);
         if (!this.sessions.has(id)) throw new Error("同步窗口已关闭");
@@ -129,6 +183,7 @@ export class PluginSyncSessions {
     if (!session) return;
     if (session.owner !== owner) throw new Error("同步任务不属于当前窗口");
     session.closing ??= (async () => {
+      session.subscriptions.clear();
       try {
         await session.ready;
         await Promise.allSettled([...session.pending]);
@@ -192,6 +247,9 @@ export function acceptSyncRendererReply(owner: number, reply: SyncRendererReply)
     error.name = reply.errorName ?? "Error";
     request.reject(error);
   } else request.resolve(reply.result);
+}
+export function acceptSyncRendererEvent(owner: number, event: SyncRendererEvent): void {
+  pluginSyncSessions.acceptEvent(owner, event);
 }
 function observeOwner(owner: number, target: Electron.WebContents): void {
   if (!owners.has(target)) {

@@ -6,6 +6,10 @@
 
 同步插件从SDK0.10.0起通过渲染端context.sync.register注册，使用context.fetch访问宿主网络；不支持manifest.sync或Node后台执行，CLI不再提供同步。SDK0.11.0同时提供context.mcp，支持同一插件注册同步与多个MCP。内容codec的历史Node执行路径另记TODO，本轮不改其行为。同步插件的渲染进程边界见[跨端宿主架构](/docs/architecture/plugin-portability.md)与[桌面插件运行时](/docs/architecture/desktop/plugins.md)。
 
+`SyncProvider` 可选实现 `listChanges(cursor?)` 和 `watch(callbacks)`，类型从 SDK 根入口导出。能力由实例方法检测，已有字节提供方无需改动。`listChanges` 无游标返回当前索引位置及空 changes，带游标返回不超过 256 条 `{ path, type: "put" | "delete" }`、不透明 cursor 和可选 `hasMore/resetRequired`；路径相对于该提供方的存储空间，游标必须绑定同一空间和索引世代。宿主在取初始位置后列举基线，游标失效重新建立基线。
+
+`watch({ signal, onChange, onState })` 返回具备幂等 `close()` 的句柄，可异步创建和释放。`onChange()` 仅为唤醒；`onState("connected")` 仅在鉴权及订阅确认后报告，断线报告 `reconnecting/disconnected` 并在同一提供方内重试，不把通知当作唯一数据来源。取消后立即停止回调，`close()` 等待网络释放，包括异步迟到的连接。使用 `context.websocket.connect` 的 `signal` 或握手 headers，凭据也可放在首帧，禁止 URL query 携带令牌。自动调度、跨端归属及漏推补偿见[数据库增量复制](/docs/architecture/database-replication.md)。
+
 本包提供应用插件 API 和生命周期。渲染插件与应用在同一环境运行，业务数据接口通过 manifest 声明与运行时授权约束，但不提供安全隔离。格式 2 的本机后台在独立进程执行，需用户另行授权，本机系统权限不受沙箱限制。registerTrusted 是保留的宿主方法名。正式插件从插件中心安装。
 
 白板协作作者的冻结数据接口、版本与权限边界见 [白板协作插件](/plugins/tau-plugin-template/docs/whiteboard.md)。

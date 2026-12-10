@@ -1,0 +1,281 @@
+// @vitest-environment node
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  AutomaticReplicaSync,
+  bytesHash,
+  libraryObjectRoot,
+  ReplicaProviderCursorExpired,
+  type ReplicaObjectProvider,
+  type ReplicaWatchState,
+} from "@tau/database-replication/transport";
+import { PluginReplicaProvider } from "@tau/database-replication/plugin-provider";
+import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
+import { defaultReplicaSyncConfiguration } from "@tau/database-replication/schedule";
+import { peer } from "./fixture";
+
+const cleanup: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const close of cleanup.splice(0).reverse()) await close();
+  vi.useRealTimers();
+});
+async function setup(autoSyncEnabled = true) {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const source = await peer(),
+    target = await peer(source.checkpoint());
+  const objects = new Map<string, Uint8Array>();
+  let changed = () => undefined as void,
+    state = (_value: ReplicaWatchState) => undefined as void,
+    watches = 0,
+    closes = 0,
+    connections = 0;
+  const provider: ReplicaObjectProvider = {
+    async get(name) {
+      return objects.get(name);
+    },
+    async putImmutable(name, bytes) {
+      objects.set(name, bytes.slice());
+    },
+    async list(prefix) {
+      return { names: [...objects.keys()].filter(name => name.startsWith(prefix)).sort() };
+    },
+    watch(_prefix, notify, transition) {
+      watches++;
+      changed = notify;
+      state = transition ?? state;
+      state("reconnecting");
+      return () => {
+        closes++;
+        changed = () => undefined;
+        state = () => undefined;
+      };
+    },
+  };
+  const session = new ReplicaProviderSession(async () => {
+    connections++;
+    return provider;
+  });
+  const sync = new AutomaticReplicaSync(
+    target,
+    session,
+    1,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      ...defaultReplicaSyncConfiguration,
+      autoSyncEnabled,
+      pollIntervalMs: 60_000,
+      syncOnForeground: false,
+    }
+  );
+  cleanup.push(async () => {
+    await sync.stop();
+    await session.close();
+    source.close();
+    target.close();
+  });
+  await sync.start({ foreground: false });
+  await vi.waitFor(() => expect(watches).toBe(autoSyncEnabled ? 1 : 0));
+  const remote = () => {
+    for (const frame of source.frames())
+      objects.set(`${sync.eventsRoot}${bytesHash(frame)}.bin`, frame);
+  };
+  const visible = () =>
+    target.driver.db.prepare("SELECT title FROM folders ORDER BY title").pluck().all();
+  return {
+    source,
+    target,
+    sync,
+    session,
+    provider,
+    objects,
+    remote,
+    visible,
+    changed: () => changed(),
+    state: (value: ReplicaWatchState) => state(value),
+    counts: () => ({ watches, closes, connections }),
+  };
+}
+
+it("推送在低频周期前即时拉取，重复唤醒和重连补偿保留全部原事件", async () => {
+  const f = await setup();
+  f.state("connected");
+  await vi.waitFor(() => expect(f.sync.status.phase).toBe("idle"));
+  f.source.write(db => db.exec("INSERT INTO folders(title)VALUES('push')"));
+  f.remote();
+  for (let n = 0; n < 100; n++) f.changed();
+  await vi.waitFor(() => expect(f.visible()).toEqual(["push"]));
+  f.state("reconnecting");
+  f.source.write(db => db.exec("INSERT INTO folders(title)VALUES('missed-a')"));
+  f.source.write(db => db.exec("INSERT INTO folders(title)VALUES('missed-b')"));
+  f.remote();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(f.visible()).toEqual(["push"]);
+  f.state("connected");
+  await vi.waitFor(() => expect(f.visible()).toEqual(["missed-a", "missed-b", "push"]));
+  expect(f.target.frames().map(bytesHash).sort()).toEqual(f.source.frames().map(bytesHash).sort());
+  expect(f.counts().connections).toBe(1);
+});
+
+it("连续写入采用有界一秒防抖，关闭总闸不建立监听且手动同步仍可完整发布", async () => {
+  const f = await setup();
+  f.state("connected");
+  await vi.waitFor(() => expect(f.sync.status.phase).toBe("idle"));
+  f.target.write(db => db.exec("INSERT INTO folders(title)VALUES('local')"));
+  const frame = f.target.frames().at(-1)!;
+  const name = `${f.sync.eventsRoot}${bytesHash(frame)}.bin`;
+  await vi.advanceTimersByTimeAsync(999);
+  expect(f.objects.has(name)).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await vi.waitFor(() => expect(f.objects.has(name)).toBe(true));
+  const disabled = await setup(false);
+  disabled.target.write(db => db.exec("INSERT INTO folders(title)VALUES('manual')"));
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(disabled.counts().watches).toBe(0);
+  expect(disabled.objects.size).toBe(0);
+  await disabled.sync.syncNow();
+  expect(disabled.counts().watches).toBe(0);
+  expect([...disabled.objects.keys()].some(key => key.includes("/events/"))).toBe(true);
+});
+
+it("持续断线仅降级轮询，同一提供方不重绑，停止后旧回调不能唤醒", async () => {
+  const f = await setup();
+  f.state("connected");
+  await vi.waitFor(() => expect(f.sync.status.phase).toBe("idle"));
+  for (let n = 0; n < 20; n++) f.state(n % 2 ? "reconnecting" : "disconnected");
+  f.source.write(db => db.exec("INSERT INTO folders(title)VALUES('poll-fallback')"));
+  f.remote();
+  await vi.advanceTimersByTimeAsync(60_000);
+  await vi.waitFor(() => expect(f.visible()).toEqual(["poll-fallback"]));
+  expect(f.counts().connections).toBe(1);
+  expect(f.counts().closes).toBe(0);
+  await f.sync.stop();
+  expect(f.counts().closes).toBe(1);
+  const before = f.objects.size;
+  f.changed();
+  f.state("connected");
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(f.objects.size).toBe(before);
+  expect(f.sync.status.phase).toBe("stopped");
+});
+
+it("SDK 游标失效重新获取位置并列举基线，过滤其他库和删除记录不丢后页", async () => {
+  const root = libraryObjectRoot("source", "epoch"),
+    prefix = `${root}data/epoch-1/events/`;
+  const first = `${prefix}${"a".repeat(64)}.bin`,
+    late = `${prefix}${"b".repeat(64)}.bin`;
+  let reset = false,
+    listing = 0;
+  const provider = new PluginReplicaProvider(
+    root,
+    async (method, args) => {
+      if (method === "fileExists") return args[0] === late;
+      if (method === "listFiles") {
+        listing++;
+        return [{ path: first }, { path: late }];
+      }
+      if (method === "listChanges") {
+        const cursor = args[0];
+        if (cursor === undefined) return { changes: [], cursor: "head" };
+        if (reset) return { changes: [], cursor: "rebuilt", resetRequired: true };
+        if (cursor === "head")
+          return {
+            changes: [
+              { path: `tau-replica-v1/${"f".repeat(64)}/other.bin`, type: "put" },
+              { path: first, type: "put" },
+            ],
+            cursor: "filtered",
+            hasMore: true,
+          };
+        return {
+          changes: [
+            { path: first, type: "delete" },
+            { path: late, type: "put" },
+          ],
+          cursor: "tail",
+        };
+      }
+      throw new Error("unexpected operation");
+    },
+    async () => undefined,
+    undefined,
+    undefined,
+    { listChanges: true }
+  );
+  expect(await provider.changes!(prefix)).toEqual({
+    names: [first, late],
+    cursor: "head",
+    hasMore: false,
+  });
+  expect(await provider.changes!(prefix, "head")).toEqual({
+    names: [late],
+    cursor: "tail",
+    hasMore: false,
+  });
+  reset = true;
+  await expect(provider.changes!(prefix, "tail")).rejects.toBeInstanceOf(
+    ReplicaProviderCursorExpired
+  );
+  await provider.changes!(prefix);
+  expect(listing).toBe(2);
+  await provider.close();
+});
+
+it("服务端重建游标后自动同步重新列举基线，保全断线期间的真实事务", async () => {
+  const source = await peer(),
+    target = await peer(source.checkpoint());
+  const root = libraryObjectRoot(target.configuration.source, target.configuration.epoch);
+  const objects = new Map<string, Uint8Array>();
+  let reset = false,
+    baselines = 0;
+  const provider = new PluginReplicaProvider(
+    root,
+    async (method, args) => {
+      const name = args[0] as string;
+      if (method === "fileExists") return objects.has(name);
+      if (method === "downloadFile") return objects.get(name);
+      if (method === "createFileIfAbsent") {
+        if (objects.has(name)) return false;
+        objects.set(name, (args[1] as Uint8Array).slice());
+        return true;
+      }
+      if (method === "listFiles") {
+        if (name.endsWith("/events/")) baselines++;
+        return [...objects.keys()].filter(key => key.startsWith(name)).map(path => ({ path }));
+      }
+      if (method === "listChanges") {
+        if (args[0] === undefined) return { changes: [], cursor: reset ? "rebuilt" : "original" };
+        return reset && args[0] !== "rebuilt"
+          ? { changes: [], cursor: "rebuilt", resetRequired: true }
+          : { changes: [], cursor: reset ? "rebuilt" : "original" };
+      }
+      throw new Error("unexpected operation");
+    },
+    async () => undefined,
+    undefined,
+    undefined,
+    { listChanges: true }
+  );
+  const sync = new AutomaticReplicaSync(target, provider, 1);
+  cleanup.push(async () => {
+    await sync.stop();
+    await provider.close();
+    source.close();
+    target.close();
+  });
+  await sync.start();
+  const before = baselines;
+  source.write(db => db.exec("INSERT INTO folders(title)VALUES('retained-after-reset')"));
+  for (const frame of source.frames())
+    objects.set(`${sync.eventsRoot}${bytesHash(frame)}.bin`, frame);
+  reset = true;
+  await sync.syncNow();
+  expect(baselines).toBeGreaterThan(before);
+  expect(target.driver.db.prepare("SELECT title FROM folders").pluck().all()).toEqual([
+    "retained-after-reset",
+  ]);
+  expect(target.frames().map(bytesHash).sort()).toEqual(source.frames().map(bytesHash).sort());
+});

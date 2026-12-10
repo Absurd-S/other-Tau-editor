@@ -42,6 +42,7 @@ import { LocalPluginPreferences } from "@tau/plugins/local-state";
 import {
   pluginSyncSessions,
   acceptSyncRendererReply,
+  acceptSyncRendererEvent,
   releaseSyncRenderer,
   markSyncRendererReady,
 } from "../services/plugin-sync";
@@ -583,6 +584,17 @@ export default {
     );
     ipcMain.handle("plugin-local:sync-release-window", event =>
       releaseSyncRenderer(event.sender.id)
+    );
+    ipcMain.handle(
+      "plugin-local:sync-event",
+      (event, payload: import("../../../shared/sync-renderer").SyncRendererEvent) => {
+        if (
+          event.senderFrame !== event.sender.mainFrame ||
+          !getMainWindows().some(window => window.webContents === event.sender)
+        )
+          return;
+        acceptSyncRendererEvent(event.sender.id, payload);
+      }
     );
     ipcMain.handle("plugin-local:sync-ready", (event, workspace: string) => {
       if (

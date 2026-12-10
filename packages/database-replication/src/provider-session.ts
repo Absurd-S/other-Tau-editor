@@ -1,4 +1,4 @@
-import type { ReplicaObjectProvider } from "./transport";
+import type { ReplicaObjectProvider, ReplicaWatchState } from "./transport";
 import { ReplicaProviderSessionChanged } from "./transport";
 import { replicaDeletionNames, readReplicaDeletedObjects } from "./object-deletion";
 
@@ -9,6 +9,7 @@ type Provider = ReplicaObjectProvider & {
 interface Watch {
   readonly prefix: string;
   readonly changed: () => void;
+  readonly state?: (value: ReplicaWatchState) => void;
   stop?: () => void;
 }
 
@@ -32,15 +33,25 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
     if (this.connectionFailure !== undefined) throw this.connectionFailure;
   }
   private bind(watch: Watch, provider: Provider): void {
-    const stop = provider.watch?.(watch.prefix, () => {
-      if (
-        !this.closed &&
-        this.provider === provider &&
-        provider.isCurrent?.() !== false &&
-        this.watches.has(watch)
-      )
-        watch.changed();
-    });
+    const active = () =>
+      !this.closed &&
+      this.provider === provider &&
+      provider.isCurrent?.() !== false &&
+      this.watches.has(watch);
+    if (!provider.watch) {
+      if (active()) watch.state?.("unsupported");
+      return;
+    }
+    if (active()) watch.state?.("reconnecting");
+    const stop = provider.watch(
+      watch.prefix,
+      () => {
+        if (active()) watch.changed();
+      },
+      state => {
+        if (active()) watch.state?.(state);
+      }
+    );
     if (this.closed || !this.watches.has(watch)) stop?.();
     else watch.stop = stop;
   }
@@ -172,12 +183,20 @@ export class ReplicaProviderSession implements ReplicaObjectProvider {
         }
       : undefined;
   }
-  watch(prefix: string, changed: () => void): () => void {
+  watch(
+    prefix: string,
+    changed: () => void,
+    state?: (value: ReplicaWatchState) => void
+  ): () => void {
     this.check();
-    const watch: Watch = { prefix, changed };
+    const watch: Watch = { prefix, changed, state };
     this.watches.add(watch);
     try {
       if (this.provider) this.bind(watch, this.provider);
+      else
+        void this.open().catch(() => {
+          if (!this.closed && this.watches.has(watch)) state?.("disconnected");
+        });
     } catch (error) {
       this.watches.delete(watch);
       throw error;

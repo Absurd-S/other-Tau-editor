@@ -206,6 +206,16 @@ describe("标准 WebSocket 宿主桥", () => {
   it("连接中取消回收迟到连接，没有 open 事件", async () => {
     const { socket, bridge, controller } = create();
     let resolve!: (value: { protocol: string; extensions: string }) => void;
+    let allocated = false;
+    let release!: () => void;
+    const cleanup = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    vi.mocked(bridge.dispose).mockImplementation(async () => {
+      if (!allocated) return;
+      await cleanup;
+      allocated = false;
+    });
     vi.mocked(bridge.open).mockImplementation(
       () =>
         new Promise(done => {
@@ -214,14 +224,23 @@ describe("标准 WebSocket 宿主桥", () => {
     );
     const open = vi.fn();
     socket.onopen = open;
+    const closed = vi.fn();
+    socket.onclose = closed;
     await tick();
     controller.abort();
     await tick();
+    expect(closed).not.toHaveBeenCalled();
+    allocated = true;
     resolve({ protocol: "", extensions: "" });
     await tick();
     expect(open).not.toHaveBeenCalled();
     expect(socket.readyState).toBe(socket.CLOSED);
-    expect(bridge.dispose).toHaveBeenCalledTimes(2);
+    expect(allocated).toBe(true);
+    expect(closed).not.toHaveBeenCalled();
+    release();
+    await tick();
+    expect(allocated).toBe(false);
+    expect(closed).toHaveBeenCalledOnce();
   });
   it("背压超限由宿主关闭，send 不返回 Promise 或队列异常", async () => {
     const { socket } = create();

@@ -689,18 +689,18 @@ it.runIf(process.env.TAU_REPLICA_OWNER_STRESS === "1")(
         active = undefined;
         const before = state.puts.length;
         a.prepare("UPDATE home_panel_layout SET sort=? WHERE panel_id='edited'").run(round * 2);
-        await expect(left.start("data.db")).rejects.toThrow("waiting for library window");
+        await expect(left.syncNow("data.db")).rejects.toThrow("waiting for library window");
         b.prepare("UPDATE home_panel_layout SET hidden=? WHERE panel_id='edited'").run(round % 2);
-        await right.start("data.db");
+        await right.syncNow("data.db");
         await previous.host.dispose();
         active = await plugin(create(), 100 + round);
         if (round % 8 === 0) {
           state.denied = true;
-          await expect(left.start("data.db")).rejects.toThrow();
+          await expect(left.syncNow("data.db")).rejects.toThrow();
           state.denied = false;
         }
-        await left.start("data.db");
-        await right.start("data.db");
+        await left.syncNow("data.db");
+        await right.syncNow("data.db");
         expect(
           a.prepare("SELECT sort,hidden FROM home_panel_layout WHERE panel_id='edited'").get()
         ).toEqual({ sort: round * 2, hidden: round % 2 });

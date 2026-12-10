@@ -266,8 +266,23 @@ export function startMobileReplicaBackground(
       currentOwner.status = host.status;
       currentOwner.diagnostics = host.diagnostics;
       currentOwner.host = host;
+      let stopCaptured: (() => void) | undefined;
+      try {
+        const { subscribeReplicaCaptured } = await import("./replica-notices");
+        active();
+        stopCaptured = await subscribeReplicaCaptured(current, () => {
+          if (!lease.closed && owner === currentOwner) host.localCommitted();
+        });
+        active();
+      } catch (error) {
+        stopCaptured?.();
+        unsubscribe();
+        await host.close();
+        throw error;
+      }
       const stop = bindMobileReplicaLifecycle(host);
       return async () => {
+        stopCaptured?.();
         try {
           await stop();
         } finally {

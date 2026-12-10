@@ -734,7 +734,7 @@ pub fn plugin_data_operations(
             return Err("插件工作区已失效".into());
         }
         if restore_id.is_none() {
-            let tx = conn.transaction().map_err(sql_error)?;
+            let tx = crate::database::capture::transaction(&conn).map_err(sql_error)?;
             super::plugin_task_snapshots::expire(&tx)?;
             tx.commit().map_err(sql_error)?;
         }

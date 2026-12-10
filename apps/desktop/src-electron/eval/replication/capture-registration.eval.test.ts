@@ -27,7 +27,6 @@ import {
   canonicalJson,
   compileReplicationProfile,
   decodeReplicaEvent,
-  readLogicalRows,
   replicaMetadataPolicies,
   type TablePolicy,
 } from "@tau/db-schema/replication";
@@ -42,6 +41,7 @@ import {
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
@@ -213,14 +213,11 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
         policies
       );
       const checkpoint = baseline.checkpoint();
+      const bindings = new ReplicaIdentities(db);
       const unchanged = new Set(
-        (
-          db
-            .prepare(
-              "SELECT global_key FROM replica_identity WHERE table_name='migration_facts' AND local_key<>?"
-            )
-            .all(canonicalJson([{ kind: "integer", value: "1" }])) as { global_key: string }[]
-        ).map(row => row.global_key)
+        ["2", "3", "4"].map(
+          value => bindings.binding("migration_facts", [{ kind: "integer", value }])!.ref.key
+        )
       );
       expect(unchanged.size).toBeGreaterThan(0);
       baseline.write(connection =>
@@ -517,9 +514,7 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
       });
       await db.backup(join(directory, "after-commit-crash.db"));
       const committed = db.prepare("SELECT * FROM replica_state").get();
-      const identities = db
-        .prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth")
-        .all();
+      const identities = db.prepare("SELECT * FROM replica_identity ORDER BY row_key").all();
       port = open();
       crashAfter = false;
       await port.request({
@@ -533,9 +528,9 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
       await db.backup(join(directory, "before-retry.db"));
       await prepare();
       expect(db.prepare("SELECT * FROM replica_state").get()).toEqual(committed);
-      expect(
-        db.prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth").all()
-      ).toEqual(identities);
+      expect(db.prepare("SELECT * FROM replica_identity ORDER BY row_key").all()).toEqual(
+        identities
+      );
       expect(
         db.prepare("SELECT * FROM replica_capture_parts ORDER BY batch_id,part").all()
       ).toEqual(pending);
@@ -586,12 +581,9 @@ it.runIf(process.env.TAU_CAPTURE_REGISTRATION_STRESS === "1")(
       );
       expect(event.mutations).toHaveLength(1);
       expect(event.mutations[0].row.table).toBe("bootstrap_facts");
-      const target = db
-        .prepare(
-          "SELECT global_key FROM replica_identity WHERE table_name='bootstrap_facts' AND local_key=?"
-        )
-        .pluck()
-        .get(canonicalJson([{ kind: "integer", value: "1" }]));
+      const target = new ReplicaIdentities(db).binding("bootstrap_facts", [
+        { kind: "integer", value: "1" },
+      ])!.ref.key;
       expect(event.mutations[0].row.key).toBe(target);
       expect(db.prepare("SELECT score FROM bootstrap_facts WHERE id=1").pluck().get()).toBe(6);
       expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
@@ -822,23 +814,32 @@ for (const runtimeKind of ["node", "wasm"] as const)
           items: JSON.stringify([JSON.parse(oldDeck)[1]]),
           cursor: 1,
         });
-        const logical = readLogicalRows(
-          (
-            db
-              .prepare(
-                "SELECT baseline FROM replica_rows WHERE table_name IN('cards','walk_visits','walk_daily_decks')"
-              )
-              .pluck()
-              .all() as Buffer[]
-          ).map(bytes => JSON.parse(bytes.toString("utf8"))),
-          profile
+        const readerFile = join(directory, "logical-read.db");
+        await db.backup(readerFile);
+        const readerDriver = new ReplicaDriver({}, readerFile);
+        const reader = await ReplicaStore.open(
+          readerDriver,
+          { source: "library", epoch: "recurrence", actor: "native" },
+          policies,
+          undefined,
+          undefined,
+          codecs,
+          mainReplicaStoreOptions(policies, { content: contentProjection })
         );
-        const identity = db
-          .prepare(
-            "SELECT global_key,birth FROM replica_identity WHERE table_name='cards' AND json_extract(local_key,'$[0].value')='921'"
-          )
-          .get() as { global_key: string; birth: string };
-        const target = { table: "cards", key: identity.global_key, birth: identity.birth };
+        let logical;
+        try {
+          logical = reader
+            .checkpoint()
+            .rows.filter(row =>
+              ["cards", "walk_visits", "walk_daily_decks"].includes(row.ref.table)
+            );
+        } finally {
+          reader.close();
+          if (readerDriver.db.open) readerDriver.db.close();
+        }
+        const target = new ReplicaIdentities(db).binding("cards", [
+          { kind: "integer", value: "921" },
+        ])!.ref;
         const visit = logical.find(row => row.ref.table === "walk_visits")!;
         expect(
           Object.values(visit.fields)
@@ -872,7 +873,7 @@ for (const runtimeKind of ["node", "wasm"] as const)
         expect(
           db
             .prepare(
-              "SELECT 1 FROM replica_rows WHERE table_name IN('plugin_entities','plugin_records','plugin_links','plugin_operations')"
+              "SELECT 1 FROM replica_identity WHERE table_name IN('plugin_entities','plugin_records','plugin_links','plugin_operations')"
             )
             .all()
         ).toEqual([]);

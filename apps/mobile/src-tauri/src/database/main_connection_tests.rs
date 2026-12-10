@@ -34,6 +34,56 @@ fn count(db: &Connection, table: &str) -> i64 {
 }
 
 #[test]
+fn captured_commit_wakes_only_after_durable_success_and_preserves_generation() {
+    let mut db = fixture();
+    let notices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = notices.clone();
+    capture::on_committed(&db, move |generation| {
+        observed.lock().unwrap().push(generation);
+    })
+    .unwrap();
+    db.execute(
+        "INSERT INTO todo_group(title,create_time,update_time)VALUES('committed',1,1)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(*notices.lock().unwrap(), vec!["generation"]);
+    assert_eq!(count(&db, "replica_capture_batches"), 1);
+    {
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO todo_group(title,create_time,update_time)VALUES('rollback',1,1)",
+            [],
+        )
+        .unwrap();
+    }
+    db.execute_batch("CREATE TEMP TRIGGER fail_wake_capture BEFORE INSERT ON main.replica_capture_parts BEGIN SELECT RAISE(ABORT,'capture rejected'); END").unwrap();
+    assert!(db
+        .execute(
+            "INSERT INTO todo_group(title,create_time,update_time)VALUES('rejected',1,1)",
+            []
+        )
+        .is_err());
+    assert_eq!(*notices.lock().unwrap(), vec!["generation"]);
+    assert_eq!(count(&db, "todo_group"), 1);
+    assert_eq!(count(&db, "replica_capture_batches"), 1);
+    db.execute_batch("DROP TRIGGER fail_wake_capture").unwrap();
+    db.execute_batch("CREATE TEMP TABLE wake_parent(id PRIMARY KEY);CREATE TEMP TABLE wake_child(parent REFERENCES wake_parent(id) DEFERRABLE INITIALLY DEFERRED)").unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO todo_group(title,create_time,update_time)VALUES('commit-rejected',1,1)",
+        [],
+    )
+    .unwrap();
+    tx.execute("INSERT INTO temp.wake_child VALUES(999)", [])
+        .unwrap();
+    assert!(tx.commit().is_err());
+    assert_eq!(*notices.lock().unwrap(), vec!["generation"]);
+    assert_eq!(count(&db, "todo_group"), 1);
+    assert_eq!(count(&db, "replica_capture_batches"), 1);
+}
+
+#[test]
 fn business_transaction_and_autocommit_statement_share_capture_failure_and_retry_boundary() {
     let mut db = fixture();
     db.execute_batch("CREATE TEMP TRIGGER fail_main_capture BEFORE INSERT ON main.replica_capture_parts BEGIN SELECT RAISE(ABORT,'main capture fault');END").unwrap();
@@ -158,6 +208,13 @@ fn independently_opened_named_connection_captures_configured_database_after_reop
     .unwrap();
     Connection::execute(&db, "DELETE FROM replica_capture_state", []).unwrap();
     Connection::execute(&db, "VACUUM INTO ?1", [path.to_string_lossy().as_ref()]).unwrap();
+    let observer = Connection::open(&path).unwrap();
+    let notices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = notices.clone();
+    capture::on_committed(&observer, move |generation| {
+        observed.lock().unwrap().push(generation);
+    })
+    .unwrap();
     let mut first = MainConnection::open(&path).unwrap();
     capture::configure(&mut first, &configuration).unwrap();
     first
@@ -176,6 +233,15 @@ fn independently_opened_named_connection_captures_configured_database_after_reop
         .unwrap();
     assert_eq!(count(&second, "replica_capture_batches"), 2);
     assert_eq!(count(&second, "todo_group"), 2);
+    assert_eq!(*notices.lock().unwrap(), vec!["generation", "generation"]);
+    drop(observer);
+    second.execute("INSERT INTO todo_group(title,create_time,update_time)VALUES('after-observer-close',3,3)",[]).unwrap();
+    assert_eq!(*notices.lock().unwrap(), vec!["generation", "generation"]);
+    assert_eq!(count(&second, "replica_capture_batches"), 3);
+    capture::on_committed(&second, |_| panic!("wake unavailable")).unwrap();
+    second.execute("INSERT INTO todo_group(title,create_time,update_time)VALUES('notification-failed',4,4)",[]).unwrap();
+    assert_eq!(count(&second, "replica_capture_batches"), 4);
+    assert_eq!(count(&second, "todo_group"), 4);
     drop(second);
     std::fs::remove_file(path).unwrap();
 }

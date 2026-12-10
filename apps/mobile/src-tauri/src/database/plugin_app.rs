@@ -636,7 +636,7 @@ fn handle_refs(
         Some("describe") => {
             let kinds = readable(request)?;
             let values = read_refs(&request["refs"])?;
-            let tx = conn.transaction().map_err(|error| error.to_string())?;
+            let tx = crate::database::capture::transaction(conn).map_err(|error| error.to_string())?;
             let result = values
                 .iter()
                 .map(|reference| {
@@ -858,6 +858,60 @@ mod tests {
             kind: kind.into(),
             id: id.into(),
         }
+    }
+
+    #[test]
+    fn describing_a_reference_captures_the_identity_it_creates_and_wakes_once() {
+        let mut conn = database();
+        conn.execute_batch(
+            "INSERT INTO library_identity VALUES(1,'source','baseline',NULL,1);
+            INSERT INTO schema_meta VALUES('local_generation','generation',1);",
+        )
+        .unwrap();
+        card(&conn, 10);
+        let configuration = crate::database::capture::CaptureConfiguration {
+            source_id: "source".into(),
+            generation: "generation".into(),
+            epoch: "epoch".into(),
+            actor: "native".into(),
+            profile_hash: "a".repeat(64),
+            tables: vec!["entity_identities".into()],
+        };
+        crate::database::capture::configure(&mut conn, &configuration).unwrap();
+        let (sender, wakes) = std::sync::mpsc::channel();
+        crate::database::capture::on_committed(&conn, move |generation| {
+            sender.send(generation).unwrap()
+        })
+        .unwrap();
+        let request =
+            json!({"method":"describe","refs":[{"kind":"card","id":"10"}],"readable":["card"]});
+        // describe 会补建同步身份，不能使用只读事务的提交路径。
+        let result = handle_refs(&mut conn, "alpha", &request, ZONE, &HolidayDays::new()).unwrap();
+        assert_eq!(result[0]["status"], "ok");
+        let identity: String = conn
+            .query_row(
+                "SELECT entity_id FROM entity_identities WHERE entity_kind='card' AND local_id=10",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            result[0]["identity"],
+            format!("tau-object:{}", json!(["source", "card", identity]))
+        );
+        assert_eq!(wakes.try_recv().unwrap(), configuration.generation);
+        assert!(conn
+            .query_row(
+                "SELECT byte_length>0 FROM replica_capture_batches",
+                [],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap());
+        assert_eq!(
+            handle_refs(&mut conn, "alpha", &request, ZONE, &HolidayDays::new()).unwrap(),
+            result
+        );
+        assert!(wakes.try_recv().is_err());
     }
     fn content(conn: &Connection, id: i64, nodes: Value) {
         conn.execute("INSERT INTO contents(id,create_time,update_time,content,count,ref_count) VALUES(?1,10,10,?2,1,1)",params![id,nodes.to_string()]).unwrap();

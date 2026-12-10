@@ -53,6 +53,30 @@ export async function openMobileReplicaProvider(
     release,
     undefined,
     current,
-    capabilities
+    capabilities,
+    (_prefix, changed, state) => {
+      const subscription = crypto.randomUUID();
+      let closed = false;
+      const stop = registry.onEvent(event => {
+        if (
+          closed ||
+          !current() ||
+          event.session !== session ||
+          event.subscription !== subscription
+        )
+          return;
+        if (event.type === "change") changed();
+        else state?.(event.state);
+      });
+      void registry.execute({ kind: "watch", session, subscription }).catch(() => {
+        if (!closed && current()) state?.("disconnected");
+      });
+      return () => {
+        if (closed) return;
+        closed = true;
+        stop();
+        void registry.execute({ kind: "unwatch", session, subscription }).catch(() => undefined);
+      };
+    }
   );
 }

@@ -185,6 +185,7 @@ class HostSocket extends EventTarget implements WebSocket {
     this.state = this.CLOSING;
     void nextTask().then(() => this.fail());
   };
+  private opening: Promise<unknown> | undefined;
   private async open(request: SocketRequest) {
     // 事件进入任务队列，调用方可在工厂返回后立即安装监听器。
     await nextTask();
@@ -193,10 +194,17 @@ class HostSocket extends EventTarget implements WebSocket {
       return;
     }
     try {
-      const opened = await this.bridge.open(this.id, request);
+      const opening = this.bridge.open(this.id, request);
+      this.opening = opening;
+      let opened: Awaited<ReturnType<SocketBridge["open"]>>;
+      try {
+        opened = await opening;
+      } finally {
+        if (this.opening === opening) this.opening = undefined;
+      }
       await nextTask();
       if (this.state !== this.CONNECTING) {
-        void this.bridge.dispose(this.id).catch(() => undefined);
+        if (!this.finished) await this.bridge.dispose(this.id).catch(() => undefined);
         return;
       }
       this.selectedProtocol = opened.protocol;
@@ -287,8 +295,18 @@ class HostSocket extends EventTarget implements WebSocket {
     this.state = this.CLOSED;
     clearTimeout(this.closeTimer);
     this.signal?.removeEventListener("abort", this.abort);
-    void this.bridge.dispose(this.id).catch(() => undefined);
-    this.dispatchEvent(new CloseEvent("close", event));
+    const opening = this.opening;
+    void this.bridge
+      .dispose(this.id)
+      .catch(() => undefined)
+      .then(async () => {
+        if (!opening) return;
+        await opening.catch(() => undefined);
+        await this.bridge.dispose(this.id).catch(() => undefined);
+      })
+      .then(() => {
+        this.dispatchEvent(new CloseEvent("close", event));
+      });
   }
 }
 export function createBridgeWebSocket(bridge: SocketBridge): PluginWebSocket {

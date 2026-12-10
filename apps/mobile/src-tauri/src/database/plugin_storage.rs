@@ -231,9 +231,7 @@ fn key(table: &str, id: &str) -> Result<SqlValue, String> {
 }
 
 pub(super) fn source(conn: &Connection) -> Result<String, String> {
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|error| error.to_string())?;
+    let tx = super::capture::transaction(conn).map_err(|error| error.to_string())?;
     let source = super::content_contracts::ensure_source(&tx, super::common::now_millis())?
         .ok_or("插件资料来源缺失")?;
     tx.commit().map_err(|error| error.to_string())?;
