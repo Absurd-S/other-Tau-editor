@@ -222,7 +222,7 @@ pub(super) fn write(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Resu
                 .map(super::plugin_storage::declaration)
                 .transpose()?;
             tx.execute("INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time,storage_contract) VALUES(?1,?2,?3,?4,?5,?5,?6)", params![id,plugin,collection,data,now,storage]).map_err(|error| error.to_string())?;
-            super::plugin_own_data::event(tx, plugin, "record", "created", id, collection)?;
+
             get(tx, plugin, collection, id)?.ok_or_else(|| "记录创建失败".into())
         }
         Some("record.update") => {
@@ -249,7 +249,7 @@ pub(super) fn write(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Resu
                 .ok_or("记录版本溢出")?
                 .max(now_millis());
             tx.execute("UPDATE plugin_records SET data=?1,update_time=?2,storage_contract=COALESCE(?6,storage_contract) WHERE id=?3 AND plugin_id=?4 AND collection=?5", params![data,now,id,plugin,collection,storage]).map_err(|error| error.to_string())?;
-            super::plugin_own_data::event(tx, plugin, "record", "updated", id, collection)?;
+
             get(tx, plugin, collection, id)?.ok_or_else(|| "记录更新失败".into())
         }
         Some("record.delete") => {
@@ -268,7 +268,7 @@ pub(super) fn write(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Resu
                 params![id, plugin, collection],
             )
             .map_err(|error| error.to_string())?;
-            super::plugin_own_data::event(tx, plugin, "record", "deleted", id, collection)?;
+
             Ok(Value::Null)
         }
         _ => Err("未知插件记录写入操作".into()),
@@ -380,11 +380,13 @@ mod tests {
         let second = write(&tx, "owner", &json!({"method":"record.update","collection":"items","id":"a","data":{"value":2},"expectedRevision":first["revision"]})).unwrap();
         assert!(second["updatedAt"].as_i64().unwrap() > first["updatedAt"].as_i64().unwrap());
         let before: i64 = tx
-            .query_row("SELECT COUNT(*) FROM operation", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM plugin_event_log", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert!(write(&tx, "owner", &json!({"method":"record.delete","collection":"items","id":"a","expectedRevision":first["revision"]})).unwrap_err().starts_with("PLUGIN_CONFLICT:"));
         assert_eq!(
-            tx.query_row("SELECT COUNT(*) FROM operation", [], |row| row
+            tx.query_row("SELECT COUNT(*) FROM plugin_event_log", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
             before
@@ -417,7 +419,7 @@ mod tests {
         }
         assert_eq!(count(&db, json!([])), 0);
         assert_eq!(
-            db.query_row("SELECT COUNT(*) FROM operation", [], |row| row
+            db.query_row("SELECT COUNT(*) FROM plugin_event_log", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
             0
@@ -428,7 +430,7 @@ mod tests {
         tx.commit().unwrap();
         let raw: String = db
             .query_row(
-                "SELECT operation_action FROM operation ORDER BY id DESC LIMIT 1",
+                "SELECT json_object('domain',domain,'action',action,'pluginId',owner,'id',entity_id,'subtype',subtype) FROM plugin_event_log ORDER BY seq DESC LIMIT 1",
                 [],
                 |row| row.get(0),
             )

@@ -328,6 +328,8 @@ AppShell 按资料库作用域装配插件，页面和设置复用 router 的身
 
 插件会话异步启动，不阻塞首屏。插件页面通过 `PluginPageShell` 统一承担安全区、键盘可见区与局部 Portal，宿主不探测插件 DOM。今天页卡片及其浮层随首页 Activity 保活与隐藏，系统返回由所属页面仲裁。
 
+`context.events` 消费本机 `plugin_event_log` 与 `data_change_log`，不以同步业务表 `operation.id` 作游标。连接级 TEMP 观察器覆盖实体、记录、关联、正文拥有者与其他 SDK 对象；日志仅保存身份、拥有者、类型和写入来源，事务回滚不送达。回放安装上下文标记 sync，本机插件写入在事务中保留 pluginId，其余为 app；待办、日程和目录仅区分 app / sync。日志有界裁剪，落后水位或 Join / Rollup 整库安装返回 reset，后者为 sync。WebView 复用带资料库代次校验的 replica-notices，在远端提交后立即唤醒消费，轮询与前台恢复负责补获。
+
 普通正文使用同一插件快照装配扩展和 codec；跨域网络及原生能力由宿主服务注入。页面隐藏、切库、撤权与停用按插件运行时终结旧操作，不因返回页面而复活失效提交。
 
 云端覆盖的写入门禁、请求排空和页面失效归 `services/database-runtime.ts`；正文写入上下文固定原库与持久代数，候选安装前换代，旧任务在最终事务中被拒绝。数据库、资源和会话文件的对象布局见 [宿主分块同步](/docs/architecture/storage-sync.md)。

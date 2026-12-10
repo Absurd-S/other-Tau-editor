@@ -1,3 +1,4 @@
+import { onReplicaTablesChanged } from "../replica-derived-events";
 import { mkdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { libraryRegistry } from "../../services/library-storage/host";
@@ -197,6 +198,51 @@ class AssistantMemoryModule {
       if (name === databaseModule.getCurrentDatabaseName())
         this.safe(() => this.connect(name, true));
     });
+    onReplicaTablesChanged(
+      [
+        "todo_item",
+        "todo_group",
+        "calendar_event",
+        "calendar",
+        "calendar_group",
+        "contents",
+        "content_documents",
+        "content_document_states",
+        "content_document_blocks",
+        "diary_entries",
+        "diary_segments",
+        "operation",
+        "chat_session",
+        "chat_session_records",
+      ],
+      (name, tables) => {
+        const state = this.current;
+        if (!state || state.name !== name) return;
+        const kinds = new Set<import("@/types/assistant-memory").MemorySourceKind>();
+        if (["todo_item", "todo_group"].some(table => tables.has(table))) kinds.add("todo");
+        if (["calendar_event", "calendar", "calendar_group"].some(table => tables.has(table)))
+          kinds.add("calendar");
+        if (
+          [
+            "contents",
+            "content_documents",
+            "content_document_states",
+            "content_document_blocks",
+            "diary_entries",
+            "diary_segments",
+          ].some(table => tables.has(table))
+        ) {
+          kinds.add("content");
+          kinds.add("diary");
+          kinds.add("activity");
+        }
+        if (tables.has("operation")) kinds.add("activity");
+        if (tables.has("chat_session") || tables.has("chat_session_records")) kinds.add("chat");
+        state.sources.invalidate();
+        state.worker.interrupt();
+        this.safe(() => state.worker.reconcile([...kinds], true, true));
+      }
+    );
     onContentWritten(({ dbName, contentId, action }) => {
       const state = this.current;
       if (

@@ -1,3 +1,4 @@
+import { onReplicaTablesChanged } from "../replica-derived-events";
 import { writePluginDirectory } from "../plugin-directories";
 import { readObject } from "@tau/db-schema/replication";
 import type { DirectoryWrite } from "@tau/plugins/host";
@@ -390,8 +391,9 @@ class TaskAssistantModule {
         return result;
       }
     );
-    const recover = () => {
+    const recover = (onlyName?: string) => {
       for (const [name, db] of databaseModule.databases) {
+        if (onlyName && onlyName !== name) continue;
         if (!db.open || db.inTransaction) continue;
         try {
           const before = (db.prepare("SELECT total_changes() n").get() as { n: number }).n;
@@ -455,9 +457,25 @@ class TaskAssistantModule {
         }
       }
     };
-    databaseModule.onDatabaseConnected(() => {
-      recover();
-    });
+    databaseModule.onDatabaseConnected(name => recover(name));
+    onReplicaTablesChanged(
+      [
+        "contents",
+        "content_documents",
+        "content_document_states",
+        "content_document_blocks",
+        "todo_item",
+        "todo_group",
+        "calendar",
+        "calendar_event",
+        "calendar_event_recurrence",
+        "calendar_event_exception",
+        "doc_task_calendar_link",
+        "document_task_exclusions",
+        "document_task_promotions",
+      ],
+      name => recover(name)
+    );
     onContentWritten(({ dbName, contentId }) => {
       // 正文通知可能发生在事务内，提交后读取最新状态再协调关联安排。
       setTimeout(() => {

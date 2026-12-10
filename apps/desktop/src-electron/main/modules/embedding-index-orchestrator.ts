@@ -1,3 +1,4 @@
+import { MAIN_CONTENT_SOURCE_TABLES, onReplicaTablesChanged } from "./replica-derived-events";
 import { BrowserWindow, ipcMain } from "electron";
 import { libraryRegistry } from "../services/library-storage/host";
 import log from "electron-log";
@@ -119,6 +120,27 @@ class EmbeddingIndexOrchestrator implements Module {
   }
 
   async init() {
+    onReplicaTablesChanged(MAIN_CONTENT_SOURCE_TABLES, dbName => {
+      this.reconcileChain = this.reconcileChain
+        .then(async () => {
+          if (!databaseModule.getDatabase(dbName)) return;
+          const config = resolveEmbeddingConfig(await userSettingModule.getSettingSnapshot());
+          if (
+            !config ||
+            !(await databaseModule.ensureIndexDatabaseReady(dbName, "embedding:replica"))
+          )
+            return;
+          await mainContentVecIndexQueue.reconcileByPolicy({
+            mainDbName: dbName,
+            embeddingConfig: config,
+            fingerprintChanged: false,
+            autoIndex: config.provider === "local",
+            reason: "replica_committed",
+          });
+        })
+        .catch(error => log.error("[EmbeddingIndexOrchestrator] Replica reconcile failed:", error));
+      return this.reconcileChain;
+    });
     databaseModule.onDatabaseConnected((dbName, reason) => {
       // 数据库切换时，立即中止旧数据库的 embedding 工作（不等 reconcileChain）
       if (reason === "switch") {

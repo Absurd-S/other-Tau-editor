@@ -15,10 +15,10 @@ it("所有四域给出 get 使用的身份，关联更新和删除沿用同一�
   const created = Events.read(db, 0);
   expect(created.events).toEqual(
     expect.arrayContaining([
-      { type: "todo-list.created", id: "1", at: expect.any(Number) },
-      { type: "calendar.created", id: "1", at: expect.any(Number) },
-      { type: "todo.created", id: "todo:3:7", at: expect.any(Number) },
-      { type: "event.created", id: "4:9", at: expect.any(Number) },
+      { type: "todo-list.created", id: "1", at: expect.any(Number), origin: "app" },
+      { type: "calendar.created", id: "1", at: expect.any(Number), origin: "app" },
+      { type: "todo.created", id: "todo:3:7", at: expect.any(Number), origin: "app" },
+      { type: "event.created", id: "4:9", at: expect.any(Number), origin: "app" },
     ])
   );
   db.exec(
@@ -26,13 +26,13 @@ it("所有四域给出 get 使用的身份，关联更新和删除沿用同一�
   );
   const updated = Events.read(db, created.cursor, 0);
   expect(updated.events).toEqual([
-    { type: "todo.updated", id: "todo:3:7", at: 0 },
-    { type: "event.updated", id: "4:9", at: 0 },
+    { type: "todo.updated", id: "todo:3:7", at: 0, origin: "app" },
+    { type: "event.updated", id: "4:9", at: 0, origin: "app" },
   ]);
   db.exec("DELETE FROM todo_item WHERE id=3;DELETE FROM calendar_event WHERE id=4");
   expect(Events.read(db, updated.cursor, 0).events).toEqual([
-    { type: "todo.deleted", id: "todo:3:7", at: 0 },
-    { type: "event.deleted", id: "4:9", at: 0 },
+    { type: "todo.deleted", id: "todo:3:7", at: 0, origin: "app" },
+    { type: "event.deleted", id: "4:9", at: 0, origin: "app" },
   ]);
 });
 it("日志分页保留所有身份，未知历史和过期水位需要重置", () => {
@@ -62,5 +62,7 @@ it("新建后修改和删除的合并不丢身份，也不把回滚当作提交"
   db.exec(
     "INSERT INTO todo_group(id,title,create_time,update_time) VALUES(1,'目录',1,1);UPDATE todo_group SET title='新名' WHERE id=1;DELETE FROM todo_group WHERE id=1"
   );
-  expect(Events.read(db, 0, 0).events).toEqual([{ type: "todo-list.deleted", id: "1", at: 0 }]);
+  expect(Events.read(db, 0, 0).events).toEqual([
+    { type: "todo-list.deleted", id: "1", at: 0, origin: "app" },
+  ]);
 });

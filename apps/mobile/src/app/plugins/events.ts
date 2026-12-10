@@ -1,11 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { EventsAdapter } from "@tau/plugins/host";
 import type { PluginDomainEvent } from "@tau/plugins";
+import { captureContentWriteContext } from "../../services/content-write-context";
+import { subscribeReplicaCommits } from "../../services/replica-notices";
 
 type HostedEvent = PluginDomainEvent & { ownerPluginId?: string };
 
-/** 消费已提交操作日志，用户编辑、协作投影和插件写入共用同一来源。 */
+/** 消费本机提交日志，游标不受跨设备业务编号影响。 */
 export async function createMobileEvents(database: string, token: string, changed: () => void) {
+  const context = await captureContentWriteContext(database);
   const listeners = new Set<(event: HostedEvent) => void>();
   const read = (after: number | null, dataAfter: number | null) =>
     invoke<{ cursor: number; dataCursor: number; hasMore?: boolean; events: HostedEvent[] }>(
@@ -24,9 +27,14 @@ export async function createMobileEvents(database: string, token: string, change
   let followup: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
   let running = false;
+  let wakePending = false;
   const poll = async () => {
     if (disposed || running || globalThis.document?.visibilityState === "hidden") return;
+    if (followup) clearTimeout(followup);
+    followup = undefined;
     running = true;
+    wakePending = false;
+    let hasMore = false;
     try {
       const batch = await read(listeners.size ? cursor : null, listeners.size ? dataCursor : null);
       if (disposed) return;
@@ -41,13 +49,18 @@ export async function createMobileEvents(database: string, token: string, change
       );
       if (events.size) changed();
       for (const event of events.values()) for (const listener of listeners) listener(event);
-      if (batch.hasMore && !disposed) followup = setTimeout(() => void poll(), 0);
+      hasMore = batch.hasMore === true;
     } catch (error) {
       if (!disposed) console.warn("插件业务事件读取失败", error);
     } finally {
       running = false;
+      if ((wakePending || hasMore) && !disposed) followup = setTimeout(() => void poll(), 0);
     }
   };
+  const stopReplica = await subscribeReplicaCommits(context, () => {
+    wakePending = true;
+    void poll();
+  });
   const timer = setInterval(() => void poll(), 2000);
   const foreground = () => void poll();
   globalThis.document?.addEventListener("visibilitychange", foreground);
@@ -76,6 +89,7 @@ export async function createMobileEvents(database: string, token: string, change
     adapter,
     dispose() {
       disposed = true;
+      stopReplica();
       clearInterval(timer);
       if (followup) clearTimeout(followup);
       globalThis.document?.removeEventListener("visibilitychange", foreground);

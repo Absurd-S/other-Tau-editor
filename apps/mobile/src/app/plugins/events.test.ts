@@ -3,8 +3,72 @@ import { invoke } from "@tauri-apps/api/core";
 import { createMobileEvents } from "./events";
 import { definePlugin, type PluginContext, type PluginDomainEvent } from "@tau/plugins";
 import { createMemoryStorage, PluginHost } from "@tau/plugins/host";
+const replica = vi.hoisted(() => ({
+  changed: undefined as (() => void) | undefined,
+  stop: vi.fn(),
+}));
+vi.mock("../../services/content-write-context", () => ({
+  captureContentWriteContext: async (database: string) => ({
+    database,
+    generation: "g",
+    version: 0,
+  }),
+}));
+vi.mock("../../services/replica-notices", () => ({
+  subscribeReplicaCommits: async (_context: unknown, changed: () => void) => {
+    replica.changed = changed;
+    return replica.stop;
+  },
+}));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 beforeEach(() => vi.mocked(invoke).mockReset());
+it("远端提交立即唤醒消费，读取中的第二次提交会补追且销毁后取消订阅", async () => {
+  vi.useFakeTimers();
+  let finish: ((batch: unknown) => void) | undefined;
+  vi.mocked(invoke)
+    .mockResolvedValueOnce({ cursor: 0, dataCursor: 0, events: [] })
+    .mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          finish = resolve;
+        })
+    )
+    .mockResolvedValue({
+      cursor: 2,
+      dataCursor: 0,
+      events: [
+        {
+          type: "entity.updated",
+          id: "1",
+          ownerPluginId: "example",
+          at: 1,
+          origin: { kind: "sync" },
+        },
+      ],
+    });
+  const source = await createMobileEvents("one.db", "session", vi.fn());
+  const listener = vi.fn();
+  source.adapter.subscribe(
+    { pluginId: "example", signal: new AbortController().signal } as PluginContext,
+    listener
+  );
+  try {
+    replica.changed?.();
+    expect(vi.mocked(invoke)).toHaveBeenCalledTimes(2);
+    replica.changed?.();
+    finish?.({ cursor: 1, dataCursor: 0, events: [] });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(listener).toHaveBeenCalledWith(expect.objectContaining({ origin: { kind: "sync" } }));
+    expect(vi.mocked(invoke)).toHaveBeenCalledTimes(3);
+    source.dispose();
+    expect(replica.stop).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(vi.mocked(invoke)).toHaveBeenCalledTimes(3);
+  } finally {
+    source.dispose();
+    vi.useRealTimers();
+  }
+});
 it("仅投递提交事件、合并重复更新，停用后不继续通知", async () => {
   vi.useFakeTimers();
   vi.mocked(invoke)

@@ -55,15 +55,18 @@ export const PLUGIN_EVENT_TYPES = [
 
 export type PluginEventType = (typeof PLUGIN_EVENT_TYPES)[number];
 
-/** 能识别插件写入方时提供 pluginId；app 也包含不能细分写入方的通知。 */
-export type PluginEventOrigin = { kind: "plugin"; pluginId: string } | { kind: "app" };
+/** sync 为远端同步回放；自动化可据此跳过重复副作用。能识别本机插件写入方时提供 pluginId。 */
+export type PluginEventOrigin =
+  | { kind: "plugin"; pluginId: string }
+  | { kind: "app" }
+  | { kind: "sync" };
 
 interface PluginEventFields {
   kind?: string;
   collection?: string;
   /** 宿主送出通知的时间（毫秒），不是业务版本。 */
   at: number;
-  /** 待办、日程、目录事件不提供精确写入方，固定为 app。 */
+  /** 待办、日程、目录区分 app / sync，不提供精确插件写入方。 */
   origin: PluginEventOrigin;
 }
 

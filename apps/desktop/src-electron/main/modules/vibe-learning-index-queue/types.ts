@@ -40,7 +40,8 @@ export type EmbeddingSwitchReason =
   | "db_switch"
   | "startup_reconcile"
   | "sync_upload_reconnect"
-  | "sync_download_reconnect";
+  | "sync_download_reconnect"
+  | "replica_committed";
 
 export const VL_TASK_STALE_ERROR_CODE = "VL_TASK_STALE";
 

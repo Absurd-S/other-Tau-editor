@@ -444,9 +444,10 @@ it("桌面普通宿主从已裁剪原基线分片的滚动材料首次加入，�
     {},
     options
   );
+  const resets: Array<{ reset?: boolean; tables: readonly string[] }> = [];
   const provider = objects(),
     sync = new AutomaticReplicaSync(store, provider, 1, 600000),
-    host = new DesktopReplicaHost(() => undefined);
+    host = new DesktopReplicaHost(notice => resets.push(notice));
   try {
     store.write(db => db.exec("INSERT INTO entries(title)VALUES('原字节')"));
     await sync.start();
@@ -481,11 +482,15 @@ it("桌面普通宿主从已裁剪原基线分片的滚动材料首次加入，�
     ).rejects.toThrow("REPLICA_PROFILE_CHANGED");
     expect(target.db.prepare("SELECT title FROM entries").all()).toEqual([]);
     expect(target.db.prepare("SELECT actor_id FROM replica_state").all()).toEqual([]);
+    expect(resets).toEqual([]);
     provider.values.delete(successor);
     const opened = await host.open("data.db", target.db, {
       databaseName: "data.db",
       connectionId: "rollup",
     });
+    expect(resets.filter(notice => notice.reset)).toEqual([
+      expect.objectContaining({ reset: true, tables: ["entries"] }),
+    ]);
     expect(opened.prepare("SELECT title FROM entries").all()).toEqual([{ title: "原字节" }]);
     expect(
       target.db.prepare("SELECT id,hex(payload) AS bytes FROM replica_events ORDER BY id").all()

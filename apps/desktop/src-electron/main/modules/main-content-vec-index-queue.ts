@@ -28,7 +28,8 @@ export type MainContentReconcileReason =
   | "db_switch"
   | "startup_reconcile"
   | "sync_upload_reconnect"
-  | "sync_download_reconnect";
+  | "sync_download_reconnect"
+  | "replica_committed";
 
 /** 主内容队列的运行原因：自动 reconcile 之外还有用户手动发起 */
 export type MainContentIndexRunReason = MainContentReconcileReason | "manual" | "content_idle";

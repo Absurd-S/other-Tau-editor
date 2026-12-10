@@ -1,3 +1,4 @@
+import { MAIN_CONTENT_SOURCE_TABLES, onReplicaTablesChanged } from "../replica-derived-events";
 /**
  * 脉络模块：维护索引库的引用索引，并提供 entity-context:get。
  *
@@ -57,6 +58,19 @@ class EntityContextModule implements Module {
       this.enqueue(() => this.reconcileDataTables(dbName, generation));
       this.enqueue(() => this.refreshRelatedThreshold(dbName, generation));
     });
+    onReplicaTablesChanged(MAIN_CONTENT_SOURCE_TABLES, dbName => {
+      const generation = this.generation;
+      this.enqueue(() => this.reconcile(dbName, generation));
+      broadcastDatabaseChange(ENTITY_CONTEXT_CHANGED, dbName);
+    });
+    onReplicaTablesChanged(
+      ["white_boards", "white_board_contents", "whiteboard_documents", "whiteboard_document_pages"],
+      dbName => this.scheduleWhiteboards(dbName)
+    );
+    onReplicaTablesChanged(
+      ["data_tables", "data_table_views", "data_table_queries", "database_item"],
+      dbName => this.scheduleDataTables(dbName)
+    );
     onContentWritten(({ dbName, contentId }) => this.schedule(dbName, contentId));
     onDataTableRefChanged(({ dbName }) => this.scheduleDataTables(dbName));
     databaseModule.onDatabaseWrite((dbName, eventName) => {

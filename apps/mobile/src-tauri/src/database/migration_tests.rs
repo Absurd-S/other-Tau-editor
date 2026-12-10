@@ -1,6 +1,57 @@
 use super::*;
 
 #[test]
+fn local_event_origin_upgrade_preserves_history_and_rolls_back_atomically() {
+    let db = Connection::open_in_memory().unwrap();
+    ensure_main_schema(&db).unwrap();
+    db.execute_batch("INSERT INTO calendar(id,title,color,create_time,update_time)VALUES(9,'kept','blue',1,1);DROP TRIGGER dc_log_origin;ALTER TABLE data_change_log DROP COLUMN origin;DELETE FROM schema_meta WHERE key='main_schema_hash';CREATE TRIGGER reject_event_origin_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'origin-upgrade-failure');END").unwrap();
+    let head: i64 = db
+        .query_row("SELECT max(seq) FROM data_change_log", [], |r| r.get(0))
+        .unwrap();
+    assert!(ensure_main_schema(&db)
+        .unwrap_err()
+        .contains("origin-upgrade-failure"));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM pragma_table_info('data_change_log') WHERE name='origin'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER reject_event_origin_upgrade")
+        .unwrap();
+    ensure_main_schema(&db).unwrap();
+    ensure_main_schema(&db).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT origin FROM data_change_log WHERE seq=?1",
+            [head],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "app"
+    );
+    assert_eq!(
+        db.query_row("SELECT title FROM calendar WHERE id=9", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "kept"
+    );
+    db.execute_batch("BEGIN;UPDATE replica_install_context SET active=1;UPDATE calendar SET title='remote' WHERE id=9;UPDATE replica_install_context SET active=0;COMMIT").unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT origin FROM data_change_log ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "sync"
+    );
+}
+
+#[test]
 fn calendar_holiday_upgrade_preserves_rule_and_queue_after_failure_and_retry() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(MAIN_SCHEMA_SQL).unwrap();
@@ -1192,7 +1243,7 @@ fn system_slots_upgrade_keeps_original_addresses_preferences_and_duplicate_histo
 fn adding_installation_scope_keeps_user_reminders_and_replaces_legacy_trigger_atomically() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(MAIN_SCHEMA_SQL).unwrap();
-    conn.execute_batch("DROP TRIGGER trg_item_reminder_todo_reset; DROP TRIGGER trg_item_reminder_todo_delete; DROP TRIGGER trg_item_reminder_event_delete; DROP TABLE replica_install_context;
+    conn.execute_batch("DROP TRIGGER trg_item_reminder_todo_reset; DROP TRIGGER trg_item_reminder_todo_delete; DROP TRIGGER trg_item_reminder_event_delete; DROP TRIGGER dc_log_origin;DROP TABLE replica_install_context;
       CREATE TRIGGER trg_item_reminder_todo_reset AFTER UPDATE OF remind_before ON todo_item WHEN OLD.remind_before IS NOT NEW.remind_before BEGIN DELETE FROM item_reminder WHERE owner_type='todo' AND owner_id=NEW.id; END;
       INSERT INTO todo_group(id,title,create_time,update_time) VALUES(1,'group',1,1);
       INSERT INTO todo_item(id,group_id,title,create_time,update_time) VALUES(7,1,'task',2,2);

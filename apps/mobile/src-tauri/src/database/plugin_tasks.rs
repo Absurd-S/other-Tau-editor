@@ -1816,7 +1816,7 @@ pub async fn plugin_tasks_write(
         if conn.database_name() != database {
             return Err("插件工作区已失效".into());
         }
-        let before = super::plugin_data::last_operation(&conn)?;
+        let before = crate::database::plugin_events::head(&conn)?;
         let result = if request["method"] == "directory" {
             super::plugin_directories::write(&mut conn, &plugin_id, &request["write"])
         } else if request["method"] == "restore-stage" {
@@ -1853,7 +1853,7 @@ pub async fn plugin_tasks_write(
                 &holidays,
             )
         }?;
-        super::plugin_data::remember_origin(&conn, &token, &plugin_id, before)?;
+        crate::database::plugin_events::mark_plugin(&conn, &plugin_id, before)?;
         Ok(result)
     })?;
     super::reconcile::trigger_reconcile(&app, &database);

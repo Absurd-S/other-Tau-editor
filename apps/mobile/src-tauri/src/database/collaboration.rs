@@ -348,20 +348,18 @@ fn project_content(app: AppHandle, payload: ProjectContentPayload) -> Result<Val
     }
     let mut conn = open_active_database(&app)?;
     let database_name = conn.database_name().to_owned();
-    let before = payload
-        .plugin
-        .as_ref()
-        .map(|_| super::plugin_data::last_operation(&conn))
-        .transpose()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0);
-    let result = project_content_snapshot(&mut conn, &database_name, &payload, now)?;
+    let result = if let Some(origin) = &payload.plugin {
+        crate::database::plugin_events::with_plugin(&mut conn, &origin.plugin_id, |conn| {
+            project_content_snapshot(conn, &database_name, &payload, now)
+        })?
+    } else {
+        project_content_snapshot(&mut conn, &database_name, &payload, now)?
+    };
     if result["projected"] == true {
-        if let (Some(origin), Some(before)) = (&payload.plugin, before) {
-            super::plugin_data::remember_origin(&conn, &origin.token, &origin.plugin_id, before)?;
-        }
         super::reconcile::trigger_reconcile(&app, &database_name);
     }
     Ok(result)

@@ -7,6 +7,7 @@ interface Change {
   domain: string;
   entity_id: string;
   action: string | null;
+  origin: "app" | "sync";
 }
 export interface ObjectEventPage {
   cursor: number;
@@ -24,6 +25,7 @@ export default class DataChangeEventsTable {
         .prepare(
           "SELECT MAX(COALESCE((SELECT seq FROM main.sqlite_sequence WHERE name='data_change_log'),0),COALESCE((SELECT MAX(seq) FROM data_change_log),0)) AS head"
         )
+        .safeIntegers(false)
         .get() as { head: number }
     ).head;
   }
@@ -38,6 +40,7 @@ export default class DataChangeEventsTable {
           .prepare(
             "SELECT MAX(pruned_through,?-retention,COALESCE((SELECT MIN(seq)-1 FROM data_change_log),?)) AS floor FROM data_change_state WHERE id='main'"
           )
+          .safeIntegers(false)
           .get(head, head) as { floor: number }
       ).floor;
       if (after === null) return { cursor: head, events: [], hasMore: false, reset: false };
@@ -45,8 +48,9 @@ export default class DataChangeEventsTable {
         return { cursor: head, events: [], hasMore: false, reset: true };
       const rows = db
         .prepare(
-          "SELECT seq,domain,entity_id,action FROM data_change_log WHERE seq>? AND seq<=? ORDER BY seq LIMIT 200"
+          "SELECT seq,domain,entity_id,action,origin FROM data_change_log WHERE seq>? AND seq<=? ORDER BY seq LIMIT 200"
         )
+        .safeIntegers(false)
         .all(after, head) as Change[];
       const pending = new Map<
         string,
@@ -57,6 +61,7 @@ export default class DataChangeEventsTable {
           action: string;
           first: string;
           seq: number;
+          origin: "app" | "sync";
         }
       >();
       for (const row of rows) {
@@ -81,6 +86,7 @@ export default class DataChangeEventsTable {
           action,
           first,
           seq: row.seq,
+          origin: row.origin,
         });
       }
       const cursor = rows.at(-1)?.seq ?? head;
@@ -90,7 +96,7 @@ export default class DataChangeEventsTable {
         reset: false,
         events: [...pending.values()]
           .sort((a, b) => a.seq - b.seq)
-          .map(({ type, id, at }) => ({ type, id, at })),
+          .map(({ type, id, at, origin }) => ({ type, id, at, origin })),
       };
     })();
   }

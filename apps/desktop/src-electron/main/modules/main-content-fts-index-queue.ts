@@ -23,6 +23,7 @@ import {
   reindexDataTableRowsFtsAsync,
 } from "./data-table-fts";
 import { DATA_TABLE_REF_EVENTS } from "./entity-context/write-events";
+import { MAIN_CONTENT_SOURCE_TABLES, onReplicaTablesChanged } from "./replica-derived-events";
 
 const DATA_TABLE_FTS_WRITE_EVENTS: ReadonlySet<string> = new Set([
   ...DATA_TABLE_REF_EVENTS,
@@ -149,6 +150,13 @@ class MainContentFtsIndexQueue implements Module {
   private readonly pendingDataTableTimers = new Map<string, NodeJS.Timeout>();
 
   async init() {
+    onReplicaTablesChanged(MAIN_CONTENT_SOURCE_TABLES, dbName =>
+      this.enqueue(() => this.runReconcile(this.generation, dbName, "reconnect"))
+    );
+    onReplicaTablesChanged(
+      ["data_tables", "data_table_views", "data_table_queries", "database_item", "white_boards"],
+      dbName => this.scheduleDataTables(dbName)
+    );
     databaseModule.onDatabaseConnected((dbName, reason) => {
       const generation = ++this.generation;
       this.pendingWrites.delete(dbName);

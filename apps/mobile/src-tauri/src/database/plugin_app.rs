@@ -636,7 +636,8 @@ fn handle_refs(
         Some("describe") => {
             let kinds = readable(request)?;
             let values = read_refs(&request["refs"])?;
-            let tx = crate::database::capture::transaction(conn).map_err(|error| error.to_string())?;
+            let tx =
+                crate::database::capture::transaction(conn).map_err(|error| error.to_string())?;
             let result = values
                 .iter()
                 .map(|reference| {

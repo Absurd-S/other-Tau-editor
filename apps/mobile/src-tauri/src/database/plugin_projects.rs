@@ -931,13 +931,11 @@ mod tests {
     fn project_and_document_events_follow_committed_origin() {
         let _guard = crate::plugin_transport::test_host("project-events");
         let mut db = database();
-        let before = super::super::plugin_data::last_operation(&db).unwrap();
+        let before = crate::database::plugin_events::head(&db).unwrap();
         let project = create_project(&mut db, "项目");
         let document = create_document(&mut db, project, None, "文档");
-        super::super::plugin_data::remember_origin(&db, "project-events", "fixture", before)
-            .unwrap();
-        let events =
-            super::super::plugin_data::changes(&db, "project-events", Some(before)).unwrap();
+        crate::database::plugin_events::mark_plugin(&db, "fixture", before).unwrap();
+        let events = crate::database::plugin_events::read(&db, Some(before)).unwrap();
         let events = events["events"].as_array().unwrap();
         assert!(events
             .iter()
@@ -945,9 +943,16 @@ mod tests {
         assert!(events.iter().any(
             |event| event["type"] == "document.created" && event["id"] == document.to_string()
         ));
-        assert!(events.iter().any(
-            |event| event["type"] == "document.updated" && event["id"] == document.to_string()
-        ));
+        assert_eq!(
+            events
+                .iter()
+                .filter(
+                    |event| event["type"].as_str().unwrap().starts_with("document.")
+                        && event["id"] == document.to_string()
+                )
+                .count(),
+            1
+        );
         assert!(events
             .iter()
             .all(|event| event["origin"] == json!({"kind":"plugin","pluginId":"fixture"})));

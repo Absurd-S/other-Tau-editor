@@ -441,6 +441,7 @@ fn prepare_main_schema(
 
     let calendar_bootstrap = calendar_records::needs_bootstrap(conn)?;
     if !upgrading && !calendar_bootstrap && !needs_main_initialization(conn)? {
+        crate::database::plugin_events::install(conn).map_err(|e| e.to_string())?;
         return super::document_task_identities::prepare(conn);
     }
 
@@ -823,6 +824,9 @@ fn prepare_main_schema(
             if !names.iter().any(|name| name == "action") {
                 tx.execute_batch("ALTER TABLE data_change_log ADD COLUMN action TEXT CHECK(action IN ('created','updated','deleted'))").map_err(|e|e.to_string())?;
             }
+            if !names.iter().any(|name| name == "origin") {
+                tx.execute_batch("ALTER TABLE data_change_log ADD COLUMN origin TEXT NOT NULL DEFAULT 'app' CHECK(origin IN ('app','sync'))").map_err(|e|e.to_string())?;
+            }
         }
         for trigger in [
             "trg_item_reminder_todo_reset",
@@ -948,6 +952,7 @@ fn prepare_main_schema(
         if let Some(generation) = replica_generation {
             set_meta(&tx, "local_generation", generation)?;
         }
+        crate::database::plugin_events::install(&tx).map_err(|e| e.to_string())?;
         after_schema(&tx)?;
         if !row_ids::foreign_key_errors(&tx)?.is_subset(&foreign_keys) {
             return Err("主库升级安装引入了外键不一致".into());

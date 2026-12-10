@@ -137,10 +137,6 @@ fn rows(conn: &Connection, plugin: &str, from: i64) -> Result<Vec<LinkRow>, Stri
     Ok(rows)
 }
 
-fn updated(tx: &Transaction<'_>, plugin: &str, from: i64, kind: &str) -> Result<(), String> {
-    super::plugin_own_data::event(tx, plugin, "entity", "updated", &from.to_string(), kind)
-}
-
 pub(super) fn read(
     conn: &Connection,
     plugin: &str,
@@ -234,7 +230,7 @@ fn add(
         create_time: common::now_millis(),
     };
     insert(tx, &row)?;
-    updated(tx, plugin, from, &kind)?;
+
     Ok(dto(&row))
 }
 
@@ -285,7 +281,6 @@ pub(super) fn write(
                     params![id, plugin],
                 )
                 .map_err(sql_error)?;
-                updated(tx, plugin, from, &kind)?;
             }
             Ok(Value::Null)
         }
@@ -320,12 +315,9 @@ pub(super) fn write(
             {
                 return Err("ids 须包含这一角色的全部关联".into());
             }
-            let mut changed = 0;
+
             for (index, id) in ids.iter().enumerate() {
-                changed += tx.execute("UPDATE plugin_links SET sort_index=?1 WHERE id=?2 AND plugin_id=?3 AND sort_index<>?1", params![index as i64, id, plugin]).map_err(sql_error)?;
-            }
-            if changed > 0 {
-                updated(tx, plugin, from, &kind)?;
+                tx.execute("UPDATE plugin_links SET sort_index=?1 WHERE id=?2 AND plugin_id=?3 AND sort_index<>?1", params![index as i64, id, plugin]).map_err(sql_error)?;
             }
             Ok(Value::Null)
         }
@@ -439,7 +431,7 @@ mod tests {
 
     fn event_count(conn: &Connection) -> i64 {
         conn.query_row(
-            "SELECT COUNT(*) FROM operation WHERE operation_content_type='plugin-event'",
+            "SELECT COUNT(*) FROM plugin_event_log WHERE domain='entity' AND action='updated'",
             [],
             |row| row.get(0),
         )

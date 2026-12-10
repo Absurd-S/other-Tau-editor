@@ -492,6 +492,9 @@ fn commit_changes(
         if let Some(witness) = join.and_then(|join| join.rollup.as_ref()) {
             super::replica_rollup::verify(db, witness, configuration)?;
         }
+        if join.is_some() {
+            crate::database::plugin_events::reset(db)?;
+        }
         before_commit()
     };
     match changes {

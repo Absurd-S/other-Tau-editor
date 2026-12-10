@@ -49,7 +49,10 @@ vi.mock("../../content-events", () => ({
     state.written = callback;
   },
 }));
-vi.mock("../../database-notifications", () => ({ broadcastDatabaseChange: state.broadcast }));
+vi.mock("../../database-notifications", () => ({
+  broadcastDatabaseChange: state.broadcast,
+  onDatabaseChangeBroadcast: () => () => {},
+}));
 vi.mock("../../schedule-changes", () => ({ broadcastScheduleChange: state.schedule }));
 vi.mock("../indexer", () => ({
   reindexDocTasks: state.reindex,

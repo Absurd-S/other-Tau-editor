@@ -27,6 +27,38 @@ import {
 import { getNextModuleEntityId, getNextTaskEntityId } from "../tables/module-entity-id";
 import OperationTable from "../tables/operation";
 
+it("本机事件来源升级保留历史，失败可回滚并安全重试", () => {
+  const db = new Database(":memory:");
+  try {
+    ensureMainSchema(db);
+    db.exec(
+      "INSERT INTO calendar(id,title,color,create_time,update_time)VALUES(9,'kept','blue',1,1);DROP TRIGGER dc_log_origin;ALTER TABLE data_change_log DROP COLUMN origin;DELETE FROM schema_meta WHERE key='main_schema_hash';CREATE TRIGGER reject_event_origin_upgrade BEFORE INSERT ON schema_meta WHEN NEW.key='main_schema_hash' BEGIN SELECT RAISE(ABORT,'origin-upgrade-failure');END"
+    );
+    const original = db
+      .prepare("SELECT seq,domain,entity_id,action FROM data_change_log ORDER BY seq")
+      .all();
+    expect(() => ensureMainSchema(db)).toThrow("origin-upgrade-failure");
+    expect(
+      db.prepare("SELECT name FROM pragma_table_info('data_change_log') WHERE name='origin'").all()
+    ).toEqual([]);
+    db.exec("DROP TRIGGER reject_event_origin_upgrade");
+    ensureMainSchema(db);
+    ensureMainSchema(db);
+    expect(
+      db.prepare("SELECT seq,domain,entity_id,action FROM data_change_log ORDER BY seq").all()
+    ).toEqual(original);
+    expect(db.prepare("SELECT origin FROM data_change_log").pluck().all()).toEqual(["app"]);
+    db.exec(
+      "BEGIN;UPDATE replica_install_context SET active=1;UPDATE calendar SET title='remote' WHERE id=9;UPDATE replica_install_context SET active=0;COMMIT"
+    );
+    expect(
+      db.prepare("SELECT origin FROM data_change_log ORDER BY seq DESC LIMIT 1").pluck().get()
+    ).toBe("sync");
+  } finally {
+    db.close();
+  }
+});
+
 it("业务主键升级保留已紧凑复制元数据的主键、原字节和身份映射", () => {
   const db = new Database(":memory:");
   const schema = `CREATE TABLE facts(id TEXT PRIMARY KEY NOT NULL,value TEXT);
@@ -800,7 +832,7 @@ it("系统槽位升级保留原编号、偏好和同名用户数据，新增字�
 
 it("安装作用域升级原子替换旧提醒触发器并保留用户提醒，失败后原样可重试", () => {
   db.exec(currentSchema);
-  db.exec(`DROP TRIGGER trg_item_reminder_todo_reset;DROP TRIGGER trg_item_reminder_todo_delete;DROP TRIGGER trg_item_reminder_event_delete;DROP TABLE replica_install_context;
+  db.exec(`DROP TRIGGER trg_item_reminder_todo_reset;DROP TRIGGER trg_item_reminder_todo_delete;DROP TRIGGER trg_item_reminder_event_delete;DROP TRIGGER dc_log_origin;DROP TABLE replica_install_context;
     CREATE TRIGGER trg_item_reminder_todo_reset AFTER UPDATE OF remind_before ON todo_item WHEN OLD.remind_before IS NOT NEW.remind_before BEGIN DELETE FROM item_reminder WHERE owner_type='todo' AND owner_id=NEW.id;END;
     INSERT INTO todo_group(id,title,create_time,update_time)VALUES(1,'group',1,1);
     INSERT INTO todo_item(id,group_id,title,create_time,update_time)VALUES(7,1,'task',2,2);
@@ -1497,6 +1529,7 @@ it("对象事件升级保留旧日志和自增序号，历史动作保持未知�
     entity_id: "9",
     operation: "upsert",
     action: null,
+    origin: "app",
   });
   db.exec(
     "INSERT INTO calendar(id,title,color,create_time,update_time) VALUES(1,'新日历','blue',1,1)"

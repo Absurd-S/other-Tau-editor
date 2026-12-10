@@ -378,13 +378,14 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 业务变化身份日志，位于 52_data_changes 分片，先建日志再建保留边界。持久触发器与业务事务共同提交、回滚，覆盖独立及正文待办、日程、目录及提醒/备注投影/关联变化。只含身份，不含正文或凭据；序号由 SQLite 分配，不依赖时钟。索引 `idx_data_change_domain_seq(domain,seq)` 用于按请求域续读。
 
-| 字段        | SQLite 定义                                             |
-| ----------- | ------------------------------------------------------- |
-| `seq`       | `INTEGER PRIMARY KEY AUTOINCREMENT`                     |
-| `domain`    | `TEXT NOT NULL`                                         |
-| `entity_id` | `TEXT NOT NULL`                                         |
-| `operation` | `TEXT NOT NULL CHECK(operation IN ('upsert','delete'))` |
-| `action`    | `TEXT CHECK(action IN ('created','updated','deleted'))` |
+| 字段        | SQLite 定义                                                   |
+| ----------- | ------------------------------------------------------------- |
+| `seq`       | `INTEGER PRIMARY KEY AUTOINCREMENT`                           |
+| `domain`    | `TEXT NOT NULL`                                               |
+| `entity_id` | `TEXT NOT NULL`                                               |
+| `operation` | `TEXT NOT NULL CHECK(operation IN ('upsert','delete'))`       |
+| `action`    | `TEXT CHECK(action IN ('created','updated','deleted'))`       |
+| `origin`    | `TEXT NOT NULL DEFAULT 'app' CHECK(origin IN ('app','sync'))` |
 
 `operation` 为 upsert/delete；删除保留删除前身份。`action` 为 created/updated/deleted，用于对象通知；历史记录为空，不猜测补齐。日志有界裁剪，旧游标不能把缺失历史当作空结果。备注投影通过 `idx_calendar_event_detail_content(detail_content_id)` 定位所属日程，不扫描其他日程。
 
@@ -2198,3 +2199,29 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `record_id`      | `TEXT PRIMARY KEY NOT NULL REFERENCES recovery_records(id) ON DELETE RESTRICT` |
 | `operation_time` | `INTEGER`                                                                      |
 | `subject`        | `TEXT NOT NULL`                                                                |
+
+### `plugin_event_log`
+
+93_plugin_events 分片的本机插件通知日志，`scope: local`。移动端连接级 TEMP 触发器记录实体、记录、正文拥有者等对象身份，不含正文，不参与复制及副作用审计的 observed tables。来源由回放事务的安装上下文确定，本机插件写入另保存写入方。
+
+| 字段        | SQLite 定义                                                              |
+| ----------- | ------------------------------------------------------------------------ |
+| `seq`       | `INTEGER PRIMARY KEY AUTOINCREMENT`                                      |
+| `domain`    | `TEXT NOT NULL`                                                          |
+| `entity_id` | `TEXT NOT NULL`                                                          |
+| `action`    | `TEXT NOT NULL CHECK(action IN ('created','updated','deleted','reset'))` |
+| `owner`     | `TEXT`                                                                   |
+| `subtype`   | `TEXT`                                                                   |
+| `origin`    | `TEXT NOT NULL DEFAULT 'app' CHECK(origin IN ('app','sync'))`            |
+| `plugin_id` | `TEXT`                                                                   |
+
+### `plugin_event_state`
+
+本机保留边界与最近整库同步重置序号。清理和重置随事务提交，过期游标必须全量刷新。
+
+| 字段             | SQLite 定义                                          |
+| ---------------- | ---------------------------------------------------- |
+| `id`             | `TEXT PRIMARY KEY NOT NULL CHECK(id='main')`         |
+| `pruned_through` | `INTEGER NOT NULL DEFAULT 0`                         |
+| `reset_seq`      | `INTEGER NOT NULL DEFAULT 0`                         |
+| `retention`      | `INTEGER NOT NULL DEFAULT 100000 CHECK(retention>0)` |

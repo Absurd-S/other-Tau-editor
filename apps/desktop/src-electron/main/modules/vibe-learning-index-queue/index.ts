@@ -1,3 +1,4 @@
+import { onReplicaTablesChanged } from "../replica-derived-events";
 import { EventEmitter } from "events";
 import { ipcMain, BrowserWindow } from "electron";
 import { runLibraryRequest } from "../../services/library-storage/request";
@@ -142,6 +143,23 @@ export class VibeLearningIndexQueue extends EventEmitter implements Module {
 
   async init() {
     initializeResourceCardQueue();
+    onReplicaTablesChanged(
+      ["vibe_learning_resources", "vibe_learning_project", "resource_local_files"],
+      dbName => this.checkAndRecoverResources(dbName)
+    );
+    onReplicaTablesChanged(
+      ["contents", "content_documents", "content_document_states", "content_document_blocks"],
+      dbName => {
+        const db = databaseModule.getDatabase(dbName);
+        if (!db?.open) return;
+        const linked = db
+          .prepare(
+            "SELECT DISTINCT CAST(substr(original_path,8) AS INTEGER) AS id FROM vibe_learning_resources WHERE source_type='note' AND original_path LIKE 'note://%'"
+          )
+          .all() as Array<{ id: number }>;
+        for (const { id } of linked) if (id > 0) this.scheduleNoteResourceSync(dbName, id);
+      }
+    );
     // 注册 IPC 处理器
     ipcMain.handle("vl-add-index-task", async (_event, params) => {
       return this.addTask(params);

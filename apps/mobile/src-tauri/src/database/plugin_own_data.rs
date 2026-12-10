@@ -1,7 +1,7 @@
 use super::{
     calendar_holidays::{self, HolidayDays},
     calendar_time::CalendarTimeZone,
-    common, plugin_app, plugin_data, plugin_entities, plugin_links, plugin_records, schema,
+    plugin_app, plugin_data, plugin_entities, plugin_links, plugin_records, schema,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
@@ -56,30 +56,6 @@ pub(crate) fn clear_reservations() {
     if let Ok(mut values) = leases().lock() {
         values.clear();
     }
-}
-
-/// 删除后仍保留真实归属与子类型，投递时不从已不存在的记录猜测拥有者。
-pub(super) fn event(
-    conn: &Connection,
-    plugin: &str,
-    domain: &str,
-    action: &str,
-    id: &str,
-    subtype: &str,
-) -> Result<(), String> {
-    if !matches!(domain, "entity" | "record")
-        || !matches!(action, "created" | "updated" | "deleted")
-    {
-        return Err("插件变化事件无效".into());
-    }
-    common::write_operation(
-        conn,
-        "plugin-event",
-        &json!({"domain":domain,"action":action,"pluginId":plugin,"id":id,"subtype":subtype})
-            .to_string(),
-        0,
-        common::now_millis(),
-    )
 }
 
 fn method(request: &Value) -> Result<&str, String> {
@@ -216,10 +192,12 @@ fn commit(
     assert_lease(token, plugin)?;
     consume(token, plugin, ops)?;
     let tx = crate::database::capture::transaction(&conn).map_err(plugin_data::sql_error)?;
+    let before = crate::database::plugin_events::head(&tx)?;
     let mut result = Value::Null;
     for op in ops {
         result = apply(&tx, plugin, op, zone, holidays)?;
     }
+    crate::database::plugin_events::mark_plugin(&tx, plugin, before)?;
     tx.commit().map_err(plugin_data::sql_error)?;
     Ok(result)
 }
@@ -236,7 +214,9 @@ fn commit_activation(
         assert_lease(scope, plugin)?;
     }
     let tx = crate::database::capture::transaction(conn).map_err(plugin_data::sql_error)?;
+    let before = crate::database::plugin_events::head(&tx)?;
     let result = plugin_entities::write(&tx, plugin, request)?;
+    crate::database::plugin_events::mark_plugin(&tx, plugin, before)?;
     tx.commit().map_err(plugin_data::sql_error)?;
     Ok(result)
 }
@@ -369,17 +349,14 @@ pub async fn plugin_own_write(
         {
             return Err("周期规则已变化，请重试关联".into());
         }
-        let before = plugin_data::last_operation(&conn)?;
-        let result = commit(
+        commit(
             &mut conn,
             &format!("{token}:{lease}"),
             &plugin_id,
             &ops,
             time_zone,
             &holidays,
-        )?;
-        plugin_data::remember_origin(&conn, &token, &plugin_id, before)?;
-        Ok(result)
+        )
     })?;
     super::reconcile::trigger_reconcile(&app, &database);
     Ok(result)
@@ -450,12 +427,8 @@ mod tests {
     }
 
     fn events(conn: &Connection) -> Vec<Value> {
-        let mut statement = conn.prepare("SELECT operation_action FROM operation WHERE operation_content_type='plugin-event' ORDER BY id").unwrap();
-        statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .map(|value| serde_json::from_str(&value.unwrap()).unwrap())
-            .collect()
+        let mut statement = conn.prepare("SELECT domain,action,owner,entity_id,subtype FROM plugin_event_log WHERE domain IN ('entity','record') ORDER BY seq").unwrap();
+        statement.query_map([], |r| Ok(json!({"domain":r.get::<_,String>(0)?,"action":r.get::<_,String>(1)?,"pluginId":r.get::<_,String>(2)?,"id":r.get::<_,String>(3)?,"subtype":r.get::<_,Option<String>>(4)?}))).unwrap().map(Result::unwrap).collect()
     }
 
     #[test]

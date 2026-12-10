@@ -147,4 +147,4 @@ pnpm --filter @example/plugin-workbench demo
 
 目录写入由可选 `DataAdapter.directoryWrites` 接线，沿用 todos/calendar 的 write 权限、条件版本和创建防重。`editable` 表示目录元数据资格，`writable` 继续表示内容写入资格；归档用户目录可改名而不解除归档，系统目录不可改。目录领域入口负责局部更新、曾用名和事务，回执支持 todo-list/calendar，旧库保数据升级后继续保留已退役请求。作者用法见[创建和修改目录](/plugins/tau-plugin-template/docs/task-data.md#创建和修改待办项目日历)。
 
-业务对象通知统一使用 `context.events.on` 的 `<对象>.created/updated/deleted`，待办、日程、待办项目与日历目录分别为 todo、event、todo-list、calendar。回调按订阅类型推导，对象 ID 必填；workspace.reset 是不带 ID 的资料库级通知。提交后送达、回滚不通知，跨拥有者不合并；旧的待办/日程集合事件已移除，不提供第二套订阅方式。同步仍用 changes.query 补读，作者契约见[订阅变化](/plugins/tau-plugin-template/docs/user-data.md#订阅变化)。
+业务对象通知统一使用 `context.events.on` 的 `<对象>.created/updated/deleted`，待办、日程、待办项目与日历目录分别为 todo、event、todo-list、calendar。回调按订阅类型推导，对象 ID 必填；workspace.reset 是不带 ID 的资料库级通知。提交后送达、回滚不通知，跨拥有者不合并；旧的待办/日程集合事件已移除，不提供第二套订阅方式。事件来源区分 app、plugin 与 sync；自动化可跳过 sync，界面和本机索引仍正常消费。本机日志不跨设备同步，作者契约见[订阅变化](/plugins/tau-plugin-template/docs/user-data.md#订阅变化)。

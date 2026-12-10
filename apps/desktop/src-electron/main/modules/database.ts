@@ -1,3 +1,4 @@
+import { onReplicaTablesChanged } from "./replica-derived-events";
 import type { DatabaseConnection } from "@/types/database-connection";
 import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
 import type {
@@ -310,6 +311,9 @@ class DatabaseModule implements Module {
   private databaseConnectedCallbacks: Array<
     (dbName: string, reason: DatabaseConnectReason) => void
   > = [];
+  private readonly databasePreparedCallbacks = new Set<
+    (dbName: string, db: Database.Database, joining: boolean) => void
+  >();
   private indexEnsurePromises: Map<string, Promise<EnsureIndexReadyResult | null>> = new Map();
   private readonly syncReconnectTasks = new Map<string, Promise<void>>();
   private readyDatabaseTasks: Map<string, Promise<Database.Database>> = new Map();
@@ -335,66 +339,42 @@ class DatabaseModule implements Module {
       )
     )
       this.notifyDatabaseWrite(notice.databaseName, DATA_TABLE_REPLICA_CHANGED_EVENT);
-    if (database && notice.tables.some(table => ["pdfs", "resource_local_files"].includes(table)))
-      void import("./pdf-index-orchestrator")
-        .then(({ default: index }) => {
-          if (this.databases.get(notice.databaseName) !== database || !database.open) return;
-          return index.reconcileReplica(notice.databaseName);
-        })
-        .catch(error =>
-          log.warn("[database-replication] PDF 索引尚未完成", {
-            errorName: error instanceof Error ? error.name : "Error",
-          })
-        );
-    if (
-      database &&
-      notice.tables.some(table =>
-        ["contents", "content_documents", "content_document_states"].includes(table)
-      )
-    )
-      void import("./content-runtime/composition")
-        .then(({ getLocalContentRuntime }) => {
-          if (this.databases.get(notice.databaseName) !== database || !database.open) return;
-          return getLocalContentRuntime(notice.databaseName).refreshReplicaContent({
-            db: database,
-            name: notice.databaseName,
-          });
-        })
-        .catch(error => {
-          log.warn("[database-replication] 正文会话合入尚未完成，原输入保留", {
-            errorName: error instanceof Error ? error.name : "Error",
-          });
-        });
-    if (
-      database &&
-      notice.tables.some(table =>
-        ["whiteboard_documents", "whiteboard_document_pages", "white_board_contents"].includes(
-          table
-        )
-      )
-    )
-      void import("./whiteboard-documents")
-        .then(async ({ default: host }) => {
-          const boards = await host.forLibrary(notice.databaseName);
-          if (
-            this.databases.get(notice.databaseName) !== database ||
-            !database.open ||
-            !boards.sessions
-          )
-            return;
-          return boards.sessions.refreshReplica(notice.databaseName);
-        })
-        .then(results => {
-          const failed = results?.filter(result => result.status === "failed");
-          if (failed?.length)
-            log.warn("[database-replication] 白板会话保留待处理输入", { documents: failed.length });
-        })
-        .catch(error =>
-          log.warn("[database-replication] 白板会话合入尚未完成，原输入保留", {
-            errorName: error instanceof Error ? error.name : "Error",
-          })
-        );
   });
+
+  private installReplicaDerivedSubscriptions() {
+    onReplicaTablesChanged(["pdfs", "resource_local_files"], async name => {
+      const db = this.databases.get(name);
+      if (!db?.open) return;
+      const { default: index } = await import("./pdf-index-orchestrator");
+      if (this.databases.get(name) === db && db.open) await index.reconcileReplica(name);
+    });
+    onReplicaTablesChanged(
+      ["contents", "content_documents", "content_document_states", "content_document_blocks"],
+      async name => {
+        const db = this.databases.get(name);
+        if (!db?.open) return;
+        const { getLocalContentRuntime } = await import("./content-runtime/composition");
+        if (this.databases.get(name) === db && db.open)
+          await getLocalContentRuntime(name).refreshReplicaContent({ db, name });
+      }
+    );
+    onReplicaTablesChanged(
+      ["whiteboard_documents", "whiteboard_document_pages", "white_board_contents"],
+      async name => {
+        const db = this.databases.get(name);
+        if (!db?.open) return;
+        const { default: host } = await import("./whiteboard-documents");
+        if (this.databases.get(name) !== db || !db.open) return;
+        const boards = await host.forLibrary(name);
+        if (this.databases.get(name) !== db || !db.open || !boards.sessions) return;
+        const failed = (await boards.sessions.refreshReplica(name)).filter(
+          result => result.status === "failed"
+        );
+        if (failed.length)
+          log.warn("[database-replication] 白板会话保留待处理输入", { documents: failed.length });
+      }
+    );
+  }
 
   replicaIncludes(name: string, table: string): boolean {
     return this.replicaHost.includes(name, table);
@@ -686,6 +666,13 @@ class DatabaseModule implements Module {
     };
   }
 
+  onDatabasePrepared(
+    callback: (dbName: string, db: Database.Database, joining: boolean) => void
+  ): () => void {
+    this.databasePreparedCallbacks.add(callback);
+    return () => this.databasePreparedCallbacks.delete(callback);
+  }
+
   private notifyDatabaseChange(dbName: string): void {
     this.databaseChangeCallbacks.forEach(cb => cb(dbName));
   }
@@ -712,6 +699,7 @@ class DatabaseModule implements Module {
   constructor() {
     this.name = "database";
     this.databases = new Map();
+    this.installReplicaDerivedSubscriptions();
     this.windowToDatabase = new Map();
   }
 
@@ -1074,12 +1062,17 @@ class DatabaseModule implements Module {
     if (pending) return pending;
     const task = Promise.resolve()
       .then(async () => {
+        await (await import("./domain-events")).default.init();
         const database = await this.openRawDatabase(
           name,
           this.replicaHost.joining(name) ? "normal" : mode,
           allowOwnedSync
         );
         try {
+          const joining =
+            this.replicaHost.joining(name) &&
+            !database.prepare("SELECT 1 FROM replica_state LIMIT 1").get();
+          for (const callback of this.databasePreparedCallbacks) callback(name, database, joining);
           (await import("./content-runtime/composition")).getLocalContentRuntime(name);
           await (await import("./whiteboard-documents")).default.forLibrary(name);
           const key = this.formatDatabaseName(name);

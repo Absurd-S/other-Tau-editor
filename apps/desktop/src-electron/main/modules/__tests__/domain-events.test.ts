@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const hoisted = vi.hoisted(() => ({
+  prepared: [] as Array<(dbName: string, db: Database.Database, joining: boolean) => void>,
   connected: [] as Array<(dbName: string, reason: string) => void>,
   db: undefined as unknown,
   send: vi.fn(),
@@ -31,6 +32,9 @@ vi.mock("electron-log", () => ({ default: { warn: vi.fn(), error: vi.fn(), info:
 vi.mock("../video-note-index-queue");
 vi.mock("../database", () => ({
   default: {
+    onDatabasePrepared: (
+      callback: (dbName: string, db: Database.Database, joining: boolean) => void
+    ) => hoisted.prepared.push(callback),
     onDatabaseConnected: (callback: (dbName: string, reason: string) => void) =>
       hoisted.connected.push(callback),
     getDatabase: () => hoisted.db,
@@ -45,6 +49,8 @@ import { ContentDocumentBlocks } from "../tables/content-document-blocks";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
 import { broadcastDatabaseChange } from "../database-notifications";
 import domainEvents from "../domain-events";
+import { ReplicaDriver } from "../database-replication/driver";
+import { replicaDatabaseConnection } from "../database-replication/managed";
 import { markContentOrigin, writeAsPlugin } from "../domain-event-origin";
 import PluginEntityTable from "../tables/plugin-entity";
 import PluginRecordTable from "../tables/plugin-records";
@@ -99,6 +105,7 @@ describe("业务数据变更事件", () => {
     db = new Database(":memory:");
     db.exec(MAIN_SCHEMA_SQL);
     hoisted.db = db;
+    for (const callback of hoisted.prepared) callback("alpha.db", db, false);
     for (const callback of hoisted.connected) callback("alpha.db", "connect");
   });
   afterEach(() => {
@@ -111,6 +118,89 @@ describe("业务数据变更事件", () => {
       "INSERT INTO contents(id,create_time,update_time,content) VALUES(900,1,1,'[]');DELETE FROM contents WHERE id=900"
     );
     expect(getNextTaskEntityId(db, "contents")).toBe(901);
+  });
+
+  it("连接通知之前的首轮原生回放仍送达，保留同步来源且不改变事实审计", async () => {
+    db.close();
+    db = new Database(":memory:");
+    db.exec(MAIN_SCHEMA_SQL);
+    hoisted.db = db;
+    for (const callback of hoisted.prepared) callback("alpha.db", db, false);
+    const source = new ReplicaDriver();
+    source.db.exec(MAIN_SCHEMA_SQL);
+    const target = new ReplicaDriver({}, db);
+    hoisted.db = replicaDatabaseConnection(db);
+    const tables = [
+      "cards",
+      "contents",
+      "plugin_entities",
+      "plugin_records",
+      "todo_group",
+      "todo_item",
+      "operation",
+    ];
+    try {
+      source.start(tables);
+      source.db.exec(
+        "INSERT INTO contents(id,create_time,update_time,content) VALUES(1,1,1,'[]');INSERT INTO cards(id,create_time,update_time,tags,content_id)VALUES(1,1,1,'[]',1);INSERT INTO plugin_entities(id,plugin_id,kind,key,content_id,create_time,update_time)VALUES(2,'owner','note','key',1,1,1);INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time)VALUES('r','owner','notes','{}',1,1);INSERT INTO todo_group(id,title,create_time,update_time)VALUES(1,'group',1,1);INSERT INTO todo_item(id,group_id,title,create_time,update_time)VALUES(3,1,'task',1,1)"
+      );
+      const changes = source.take();
+      source.stop();
+      db.transaction(() => target.applyVerified(changes, tables))();
+      for (const callback of hoisted.connected) callback("alpha.db", "connect");
+      await vi.advanceTimersByTimeAsync(600);
+      const received = hoisted.send.mock.calls
+        .filter(([channel]) => channel === "domain-events")
+        .flatMap(([, message]) => message.events);
+      for (const type of ["card.created", "entity.created", "record.created", "todo.created"])
+        expect(received.find(event => event.type === type)).toMatchObject({ origin: "sync" });
+      expect(received.find(event => event.type === "entity.created")).toMatchObject({
+        owner: "owner",
+        kind: "note",
+      });
+      expect(received.find(event => event.type === "record.created")).toMatchObject({
+        owner: "owner",
+        collection: "notes",
+      });
+      hoisted.send.mockClear();
+      db.prepare("UPDATE cards SET is_top=1 WHERE id=1").run();
+      await vi.advanceTimersByTimeAsync(600);
+      expect(origins()).toEqual(["app"]);
+      hoisted.send.mockClear();
+      writeAsPlugin("writer", () => db.prepare("UPDATE cards SET is_top=0 WHERE id=1").run());
+      await vi.advanceTimersByTimeAsync(600);
+      expect(origins()).toEqual(["writer"]);
+    } finally {
+      source.close();
+    }
+  });
+
+  it("首次整库安装跨合并窗口也不洪泛，连接就绪后只给一次同步重置", async () => {
+    for (const callback of hoisted.prepared) callback("alpha.db", db, true);
+    hoisted.db = undefined;
+    db.exec("UPDATE replica_install_context SET active=1");
+    for (let id = 1; id <= 600; id++)
+      db.prepare("INSERT INTO cards(id,create_time,update_time,tags)VALUES(?,1,1,'[]')").run(id);
+    await vi.advanceTimersByTimeAsync(2500);
+    hoisted.poll?.();
+    expect(events()).toEqual([]);
+    hoisted.db = db;
+    db.exec("UPDATE replica_install_context SET active=0");
+    broadcastDatabaseChange("database:replica-committed", "alpha.db", {
+      reset: true,
+      tables: ["cards"],
+    });
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(events()).toEqual([{ type: "workspace.reset", id: undefined }]);
+    expect(
+      hoisted.send.mock.calls.find(([channel]) => channel === "domain-events")?.[1].events[0]
+    ).toMatchObject({ origin: "sync" });
+    db.prepare("UPDATE cards SET is_top=1 WHERE id=1").run();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(events()).toEqual([
+      { type: "workspace.reset", id: undefined },
+      { type: "card.updated", id: 1 },
+    ]);
   });
 
   it("合并窗口内的增改为一次新建；正文修改计入所属卡片", async () => {

@@ -452,6 +452,7 @@ fn apply_with(
     if connection.is_autocommit() {
         return Err("Apply requires an outer transaction".into());
     }
+    crate::database::plugin_events::install(connection).map_err(|e| e.to_string())?;
     let guarded:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replica_install_context')",[],|row|row.get(0)).map_err(|e|e.to_string())?;
     if guarded {
         let active: i64 = connection

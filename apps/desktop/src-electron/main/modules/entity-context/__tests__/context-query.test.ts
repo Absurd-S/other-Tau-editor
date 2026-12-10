@@ -13,6 +13,8 @@ import CardTable from "../../tables/card";
 import ContentLinkTable from "../../tables/content-link";
 import DiaryTable from "../../tables/diary";
 import ProjectTable from "../../tables/project";
+import DatabaseItemTable from "../../tables/database-item";
+import { DATA_TABLE_REPLICA_CHANGED_EVENT } from "../../data-table-events";
 import ChatSessionTable from "../../tables/chat-session";
 import EntityLineageTable from "../../tables/entity-lineage";
 import FlashcardTable from "../../tables/flashcard";
@@ -501,7 +503,7 @@ describe("getEntityContext", () => {
 });
 
 describe("CONTEXT_WRITE_EVENTS", () => {
-  it("每个事件名都是实际注册的 IPC 写事件", () => {
+  it("每个监听事件都由实际注册命令或宿主广播产生", () => {
     const registered = new Set(
       [
         ArticleTable,
@@ -509,6 +511,7 @@ describe("CONTEXT_WRITE_EVENTS", () => {
         ContentLinkTable,
         DiaryTable,
         ProjectTable,
+        DatabaseItemTable,
         WhiteboardTable,
         WhiteboardContentTable,
         ChatSessionTable,
@@ -535,6 +538,19 @@ describe("CONTEXT_WRITE_EVENTS", () => {
     // 笔记元信息由 content-ai-queue、网页标注由浏览器伴读写入后补发
     registered.add(CONTENT_AI_META_CHANGED_EVENT);
     registered.add(WEB_EXCERPT_SYNCED_EVENT);
+    registered.add(DATA_TABLE_REPLICA_CHANGED_EVENT);
+    const projected = [
+      "whiteboard-documents/index.ts",
+      "whiteboard-documents/library-host.ts",
+    ].flatMap(file =>
+      [
+        ...readFileSync(resolve(__dirname, "../..", file), "utf8").matchAll(
+          /notifyExternalWrite\("([^"]+)"/g
+        ),
+      ].map(match => match[1])
+    );
+    expect(projected.length).toBeGreaterThan(0);
+    for (const event of projected) registered.add(event);
     const unknown = [...CONTEXT_WRITE_EVENTS, ...WHITEBOARD_CANVAS_EVENTS].filter(
       name => !registered.has(name)
     );

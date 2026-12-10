@@ -16,6 +16,35 @@ const contextOf = (pluginId: string) =>
   }) as unknown as PluginContext;
 
 describe("桌面业务事件", () => {
+  it("同步来源透传到插件并优先于本机写入标记，重置没有对象 ID", () => {
+    const received: PluginDomainEvent[] = [];
+    const subscription = createDesktopEvents("data").subscribe(contextOf("owner"), event =>
+      received.push(event)
+    );
+    listeners.get("domain-events")?.(
+      {},
+      {
+        databaseName: "data.db",
+        events: [
+          {
+            type: "entity.updated",
+            id: 7,
+            at: 1,
+            owner: "owner",
+            kind: "note",
+            pluginId: "stale",
+            origin: "sync",
+          },
+          { type: "workspace.reset", at: 2, origin: "sync" },
+        ],
+      }
+    );
+    expect(received).toEqual([
+      { type: "entity.updated", id: "7", at: 1, kind: "note", origin: { kind: "sync" } },
+      { type: "workspace.reset", at: 2, origin: { kind: "sync" } },
+    ]);
+    subscription.dispose();
+  });
   it("ID 转成字符串；插件实体的事件只交给所属插件并带类型", () => {
     const received: PluginDomainEvent[] = [];
     const subscription = createDesktopEvents("data").subscribe(contextOf("weekly"), event =>

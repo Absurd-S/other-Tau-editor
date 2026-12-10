@@ -1,3 +1,4 @@
+import { onReplicaTablesChanged } from "../replica-derived-events";
 /**
  * 文档待办模块：维护索引库 doc_tasks，并提供待办页的查询与勾选回写。
  *
@@ -159,6 +160,27 @@ class DocTasksModule implements Module {
       this.enqueue(dbName, () => this.reconcile(dbName, generation));
     };
     databaseModule.onDatabaseConnected(connect);
+    onReplicaTablesChanged(
+      [
+        "contents",
+        "content_documents",
+        "content_document_states",
+        "content_document_blocks",
+        "cards",
+        "articles",
+        "project",
+        "project_item",
+        "diary_entries",
+        "diary_segments",
+        "todo_group",
+        "doc_task_group_names",
+      ],
+      dbName => {
+        const generation = this.generations.get(dbName);
+        if (generation !== undefined)
+          this.enqueue(dbName, () => this.reconcile(dbName, generation));
+      }
+    );
     onContentWritten(({ dbName, contentId }) => this.schedule(dbName, contentId));
     databaseModule.onDatabaseWrite((dbName, eventName) => {
       if (GROUP_WRITE_EVENTS.has(eventName)) this.enqueue(dbName, () => this.regroup(dbName));

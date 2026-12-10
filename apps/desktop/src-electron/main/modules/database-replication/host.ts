@@ -765,6 +765,16 @@ export class DesktopReplicaHost {
       });
       bindReplicaDiagnostics(replicaDatabaseConnection(database), store.diagnostics);
       this.sessions.set(key(name), session);
+      if (checkpoint)
+        this.notify({
+          ...connection,
+          tables: profile.tables.map(table => table.name),
+          revision: String(
+            database.prepare("SELECT revision FROM replica_state WHERE id='main'").pluck().get()
+          ),
+          reset: true,
+          origin: "remote",
+        });
       this.bindRecovery(name, session);
       initialized = true;
       return replicaDatabaseConnection(database);

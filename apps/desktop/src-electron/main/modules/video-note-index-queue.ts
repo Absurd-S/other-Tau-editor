@@ -1,3 +1,4 @@
+import { onReplicaTablesChanged } from "./replica-derived-events";
 import { ipcMain } from "electron";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
@@ -35,7 +36,8 @@ type EmbeddingSwitchReason =
   | "db_switch"
   | "startup_reconcile"
   | "sync_upload_reconnect"
-  | "sync_download_reconnect";
+  | "sync_download_reconnect"
+  | "replica_committed";
 
 interface IndexTask {
   mainDbName: string;
@@ -117,6 +119,9 @@ class VideoNoteIndexQueue implements Module {
       }
     );
 
+    onReplicaTablesChanged([this.table], dbName =>
+      this.checkAndRecoverVideoNotes(dbName, { reconcileTranscript: true })
+    );
     databaseModule.onDatabaseConnected((dbName, reason) => {
       const shouldRecover =
         reason !== "sync_upload_reconnect" || this.recoveryNeededDbNames.has(dbName);
@@ -320,7 +325,7 @@ class VideoNoteIndexQueue implements Module {
 
   async checkAndRecoverVideoNotes(
     mainDbName: string,
-    options: { forceEmbedding?: boolean } = {}
+    options: { forceEmbedding?: boolean; reconcileTranscript?: boolean } = {}
   ): Promise<void> {
     const db = databaseModule.getDatabase(mainDbName);
     if (!db) {
@@ -341,7 +346,27 @@ class VideoNoteIndexQueue implements Module {
 
     let processed = 0;
     for (const row of rows) {
-      const hasSegments = this.parseTranscriptSegments(row.transcript_segments).length > 0;
+      const segments = this.parseTranscriptSegments(row.transcript_segments).filter(segment =>
+        segment.text?.trim()
+      );
+      if (options.reconcileTranscript) {
+        const indexed = this.manager
+          .getDatabase(mainDbName, row.id)
+          .prepare("SELECT start_ms,end_ms,content FROM video_note_fts ORDER BY chunk_index")
+          .all() as Array<{ start_ms: number; end_ms: number; content: string }>;
+        if (
+          indexed.length !== segments.length ||
+          indexed.some(
+            (chunk, i) =>
+              chunk.start_ms !== segments[i]?.start ||
+              chunk.end_ms !== segments[i]?.end ||
+              chunk.content !== segments[i]?.text?.trim()
+          )
+        )
+          this.enqueueTask(mainDbName, row.id);
+        continue;
+      }
+      const hasSegments = segments.length > 0;
       if (!hasSegments) {
         continue;
       }

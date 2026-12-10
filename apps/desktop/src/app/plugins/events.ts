@@ -22,9 +22,12 @@ export function createDesktopEvents(databaseName: string): EventsAdapter {
             continue;
           const fields = {
             at: record.at,
-            origin: record.pluginId
-              ? { kind: "plugin" as const, pluginId: record.pluginId }
-              : { kind: "app" as const },
+            origin:
+              record.origin === "sync"
+                ? { kind: "sync" as const }
+                : record.pluginId
+                  ? { kind: "plugin" as const, pluginId: record.pluginId }
+                  : { kind: "app" as const },
             ...(record.kind === undefined ? {} : { kind: record.kind }),
             ...(record.collection === undefined ? {} : { collection: record.collection }),
           };

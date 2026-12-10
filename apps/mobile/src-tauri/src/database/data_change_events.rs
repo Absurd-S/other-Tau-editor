@@ -20,7 +20,7 @@ pub(super) fn read(conn: &Connection, after: Option<i64>) -> Result<Value, Strin
     if after < floor || after > head {
         return Ok(json!({"cursor":head,"events":[],"hasMore":false,"reset":true}));
     }
-    let mut stmt=tx.prepare("SELECT seq,domain,entity_id,action FROM data_change_log WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 200").map_err(|e|e.to_string())?;
+    let mut stmt=tx.prepare("SELECT seq,domain,entity_id,action,origin FROM data_change_log WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 200").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map([after, head], |r| {
             Ok((
@@ -28,14 +28,15 @@ pub(super) fn read(conn: &Connection, after: Option<i64>) -> Result<Value, Strin
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })
         .map_err(|e| e.to_string())?;
-    let mut pending = BTreeMap::<(String, String), (String, i64, String)>::new();
+    let mut pending = BTreeMap::<(String, String), (String, i64, String, String)>::new();
     let mut cursor = head;
     let mut any = false;
     for row in rows {
-        let (seq, domain, id, action) = row.map_err(|e| e.to_string())?;
+        let (seq, domain, id, action, origin) = row.map_err(|e| e.to_string())?;
         cursor = seq;
         any = true;
         if !matches!(domain.as_str(), "todo" | "event" | "todo-list" | "calendar") {
@@ -60,10 +61,10 @@ pub(super) fn read(conn: &Connection, after: Option<i64>) -> Result<Value, Strin
         } else {
             action
         };
-        pending.insert(key, (action, seq, first));
+        pending.insert(key, (action, seq, first, origin));
     }
     let at = now_millis();
-    let mut events=pending.into_iter().map(|((domain,id),(action,seq,_))|(seq,json!({"type":format!("{domain}.{action}"),"id":id,"at":at,"origin":{"kind":"app"}}))).collect::<Vec<_>>();
+    let mut events=pending.into_iter().map(|((domain,id),(action,seq,_,origin))|(seq,json!({"type":format!("{domain}.{action}"),"id":id,"at":at,"origin":{"kind":origin}}))).collect::<Vec<_>>();
     events.sort_by_key(|e| e.0);
     Ok(
         json!({"cursor":cursor,"events":events.into_iter().map(|e|e.1).collect::<Vec<_>>(),"hasMore":any&&cursor<head,"reset":false}),

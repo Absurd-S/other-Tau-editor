@@ -13,7 +13,12 @@ export function connectReplicaQueryNotifications(
   notify: (notice: DatabaseReplicaNotice) => void
 ): () => void {
   return source.onCommitted(change =>
-    notify({ ...connection, tables: change.tables, revision: change.revision })
+    notify({
+      ...connection,
+      tables: change.tables,
+      revision: change.revision,
+      origin: change.origin,
+    })
   );
 }
 

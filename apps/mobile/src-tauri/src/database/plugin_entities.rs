@@ -208,20 +208,7 @@ pub(super) fn read(
 
 /// 主机只在插件显式激活时领取数据，不依据本机安装清单删除跨设备同步的数据。
 pub(super) fn adopt(tx: &Transaction<'_>, plugin: &str) -> Result<(), String> {
-    for (table, domain, subtype) in [
-        ("plugin_entities", "entity", "kind"),
-        ("plugin_records", "record", "collection"),
-    ] {
-        let mut statement=tx.prepare(&format!("SELECT CAST(id AS TEXT),{subtype} FROM {table} WHERE plugin_id=?1 AND orphaned_time IS NOT NULL ORDER BY id")).map_err(sql_error)?;
-        let rows = statement
-            .query_map([plugin], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(sql_error)?;
-        for row in rows {
-            let (id, subtype) = row.map_err(sql_error)?;
-            super::plugin_own_data::event(tx, plugin, domain, "created", &id, &subtype)?;
-        }
+    for table in ["plugin_entities", "plugin_records"] {
         tx.execute(&format!("UPDATE {table} SET orphaned_time=NULL WHERE plugin_id=?1 AND orphaned_time IS NOT NULL"),[plugin]).map_err(sql_error)?;
     }
     Ok(())
@@ -233,17 +220,6 @@ pub(super) fn next_id(conn: &Connection) -> Result<i64, String> {
     identifier(&json!(id))?;
     conn.execute("INSERT INTO migration_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,id.to_string()]).map_err(sql_error)?;
     Ok(id)
-}
-
-fn emit(conn: &Connection, plugin: &str, action: &str, value: &Value) -> Result<(), String> {
-    super::plugin_own_data::event(
-        conn,
-        plugin,
-        "entity",
-        action,
-        value["id"].as_str().ok_or("实体身份无效")?,
-        value["kind"].as_str().ok_or("类型无效")?,
-    )
 }
 
 fn assert_revision(current: &Value, request: &Value) -> Result<(), String> {
@@ -306,7 +282,7 @@ fn create(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Result<Value, 
         .transpose()?;
     tx.execute("INSERT INTO plugin_entities(id,plugin_id,kind,key,title,content_id,meta,create_time,update_time,storage_contract) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9)",params![id,plugin,kind,key,title,content_id,meta,now,storage]).map_err(sql_error)?;
     let result = require(tx, plugin, id)?;
-    emit(tx, plugin, "created", &result)?;
+
     Ok(result)
 }
 
@@ -353,7 +329,7 @@ fn update(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Result<Value, 
         .transpose()?;
     tx.execute("UPDATE plugin_entities SET title=?1,meta=?2,update_time=MAX(update_time+1,?3),storage_contract=COALESCE(?6,storage_contract) WHERE id=?4 AND plugin_id=?5",params![title,meta,common::now_millis(),id,plugin,storage]).map_err(sql_error)?;
     let result = require(tx, plugin, id)?;
-    emit(tx, plugin, "updated", &result)?;
+
     Ok(result)
 }
 
@@ -392,7 +368,7 @@ fn delete(tx: &Transaction<'_>, plugin: &str, request: &Value) -> Result<Value, 
     .map_err(sql_error)?;
     common::release_content_reference(tx, content_id)?;
     tx.execute("INSERT INTO plugin_operations(plugin_id,action,entity,entity_id,title,payload,create_time) VALUES(?1,'delete','plugin-entity',?2,?3,?4,?5)",params![plugin,id.to_string(),current["title"].as_str().unwrap_or(""),json!({"row":row,"contentCreatedAt":created,"links":links}).to_string(),deleted_at]).map_err(sql_error)?;
-    emit(tx, plugin, "deleted", &current)?;
+
     Ok(Value::Null)
 }
 
@@ -525,7 +501,7 @@ pub(super) fn restore(
     .map_err(sql_error)?;
     super::plugin_data::mark_restored(tx, operation_id, id)?;
     common::write_operation(tx, "content", "update", content, common::now_millis())?;
-    emit(tx, plugin, "created", &require(tx, plugin, id)?)?;
+
     Ok(json!({"entity":"plugin-entity","id":id.to_string()}))
 }
 
@@ -1136,16 +1112,13 @@ mod tests {
             .unwrap();
         create_entity(&mut conn, "alpha", "active", json!({}));
         conn.execute("INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time,orphaned_time) VALUES('reclaimed','alpha','state','{}',1,1,1),('active','alpha','state','{}',1,1,NULL)",[]).unwrap();
-        let before = super::super::plugin_data::last_operation(&conn).unwrap();
-        conn.execute_batch("CREATE TRIGGER reject_adoption_event BEFORE INSERT ON operation WHEN NEW.operation_content_type='plugin-event' AND json_extract(NEW.operation_action,'$.domain')='record' BEGIN SELECT RAISE(ABORT,'模拟事件写入失败'); END;").unwrap();
+        let before = crate::database::plugin_events::head(&conn).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_adoption_event BEFORE INSERT ON plugin_event_log WHEN NEW.domain='record' BEGIN SELECT RAISE(ABORT,'模拟事件写入失败'); END;").unwrap();
         {
             let tx = conn.transaction().unwrap();
             assert!(adopt(&tx, "alpha").is_err());
         }
-        assert_eq!(
-            super::super::plugin_data::last_operation(&conn).unwrap(),
-            before
-        );
+        assert_eq!(crate::database::plugin_events::head(&conn).unwrap(), before);
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM plugin_entities WHERE plugin_id='alpha' AND orphaned_time IS NOT NULL",[],|row|row.get::<_,i64>(0)).unwrap(),1);
         conn.execute_batch("DROP TRIGGER reject_adoption_event")
             .unwrap();
@@ -1155,7 +1128,7 @@ mod tests {
             adopt(&tx, "alpha").unwrap();
             tx.commit().unwrap();
         }
-        let mut stmt=conn.prepare("SELECT operation_action FROM operation WHERE id>?1 AND operation_content_type='plugin-event' ORDER BY id").unwrap();
+        let mut stmt=conn.prepare("SELECT json_object('domain',domain,'action',action,'pluginId',owner,'id',entity_id,'subtype',subtype) FROM plugin_event_log WHERE seq>?1 ORDER BY seq").unwrap();
         let events = stmt
             .query_map([before], |row| row.get::<_, String>(0))
             .unwrap()

@@ -4,8 +4,14 @@ CREATE TABLE IF NOT EXISTS data_change_log (
   domain TEXT NOT NULL,
   entity_id TEXT NOT NULL,
   operation TEXT NOT NULL CHECK(operation IN ('upsert','delete')),
-  action TEXT CHECK(action IN ('created','updated','deleted'))
+  action TEXT CHECK(action IN ('created','updated','deleted')),
+  origin TEXT NOT NULL DEFAULT 'app' CHECK(origin IN ('app','sync'))
 );
+CREATE TRIGGER IF NOT EXISTS dc_log_origin AFTER INSERT ON data_change_log
+WHEN COALESCE((SELECT active FROM replica_install_context WHERE id='main'),0)=1
+BEGIN
+  UPDATE data_change_log SET origin='sync' WHERE seq=NEW.seq;
+END;
 -- 未指定动作的关联失效记为 updated，删除始终保留删除动作。
 CREATE TRIGGER IF NOT EXISTS dc_log_action AFTER INSERT ON data_change_log WHEN NEW.action IS NULL
 BEGIN

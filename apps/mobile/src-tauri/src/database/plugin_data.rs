@@ -614,18 +614,17 @@ pub fn plugin_data_write(
 }
 pub(crate) fn write_plugin_data_in(
     conn: &mut Connection,
-    token: &str,
+    _token: &str,
     plugin_id: &str,
     request: &Value,
 ) -> Result<Value, String> {
-    let before = last_operation(conn)?;
-    let result = if request["method"] == "content" {
-        edit_content(conn, plugin_id, request)
-    } else {
-        change(conn, plugin_id, request)
-    }?;
-    remember_origin(conn, token, plugin_id, before)?;
-    Ok(result)
+    crate::database::plugin_events::with_plugin(conn, plugin_id, |conn| {
+        if request["method"] == "content" {
+            edit_content(conn, plugin_id, request)
+        } else {
+            change(conn, plugin_id, request)
+        }
+    })
 }
 fn operations(conn: &Connection, plugin_id: &str) -> Result<Value, String> {
     let mut statement=conn.prepare("SELECT id,entity,entity_id,title,create_time,restored_time,action FROM plugin_operations WHERE plugin_id=?1 AND entity IN ('card','article','project','document','todo','event','plugin-entity') AND action IN ('delete','pending-delete','pending-restore') AND create_time>=?2 ORDER BY create_time DESC,id DESC LIMIT 200").map_err(sql_error)?;
@@ -970,10 +969,10 @@ mod tests {
     fn committed_journal_keeps_plugin_origin_and_other_owners() {
         let _guard = crate::plugin_transport::test_host("journal-fixture");
         let mut db = fixture();
-        let before = last_operation(&db).unwrap();
+        let before = crate::database::plugin_events::head(&db).unwrap();
         change(&mut db, "fixture", &json!({"method":"update","entity":"card","id":"1","expectedRevision":"1","patch":{"pinned":true}})).unwrap();
-        remember_origin(&db, "journal-fixture", "fixture", before).unwrap();
-        let batch = changes(&db, "journal-fixture", Some(before)).unwrap();
+        crate::database::plugin_events::mark_plugin(&db, "fixture", before).unwrap();
+        let batch = crate::database::plugin_events::read(&db, Some(before)).unwrap();
         assert_eq!(batch["events"][0]["type"], "card.updated");
         assert_eq!(
             batch["events"][0]["origin"],
@@ -983,186 +982,39 @@ mod tests {
     }
 }
 
-#[derive(Default)]
-struct EventOrigins {
-    token: String,
-    entries: std::collections::BTreeMap<i64, String>,
-}
-fn origins() -> &'static std::sync::Mutex<EventOrigins> {
-    static ORIGINS: std::sync::OnceLock<std::sync::Mutex<EventOrigins>> =
-        std::sync::OnceLock::new();
-    ORIGINS.get_or_init(Default::default)
-}
-pub(super) fn last_operation(conn: &Connection) -> Result<i64, String> {
-    conn.query_row("SELECT COALESCE(MAX(id),0) FROM operation", [], |row| {
-        row.get(0)
-    })
-    .map_err(sql_error)
-}
-pub(super) fn remember_origin(
-    conn: &Connection,
-    token: &str,
-    plugin_id: &str,
-    after: i64,
-) -> Result<(), String> {
-    let mut state = origins().lock().map_err(|_| "事件来源不可用")?;
-    if state.token != token {
-        state.token = token.into();
-        state.entries.clear();
-    }
-    let mut stmt = conn
-        .prepare("SELECT id FROM operation WHERE id>?1 ORDER BY id")
-        .map_err(sql_error)?;
-    for id in stmt
-        .query_map([after], |row| row.get::<_, i64>(0))
-        .map_err(sql_error)?
-    {
-        state
-            .entries
-            .insert(id.map_err(sql_error)?, plugin_id.into());
-    }
-    Ok(())
-}
 fn notification_changes(
     conn: &Connection,
-    token: &str,
+    _token: &str,
     after: Option<i64>,
     data_after: Option<i64>,
 ) -> Result<Value, String> {
-    let mut batch = changes(conn, token, after)?;
+    let mut batch = crate::database::plugin_events::read(conn, after)?;
     let page = super::data_change_events::read(conn, data_after)?;
-    let mut events = batch["events"].as_array().ok_or("操作事件无效")?.clone();
-    if page["reset"] == true {
-        events.clear();
-        batch["cursor"] = json!(last_operation(conn)?);
-        events.push(json!({"type":"workspace.reset","at":super::common::now_millis(),"origin":{"kind":"app"}}));
-    } else {
-        events.extend(
-            page["events"]
-                .as_array()
-                .ok_or("对象事件无效")?
-                .iter()
-                .cloned(),
-        );
-    }
-    batch["dataCursor"] = page["cursor"].clone();
-    batch["hasMore"] = json!(
-        page["hasMore"] == true
-            || (after.is_some()
-                && batch["cursor"].as_i64().ok_or("事件水位无效")? < last_operation(conn)?)
-    );
-    batch["events"] = json!(events);
-    Ok(batch)
-}
-
-pub(super) fn changes(conn: &Connection, token: &str, after: Option<i64>) -> Result<Value, String> {
-    let Some(after) = after else {
-        let cursor = last_operation(conn)?;
-        let mut state = origins().lock().map_err(|_| "事件来源不可用")?;
-        state.token = token.into();
-        state.entries.clear();
-        return Ok(json!({"cursor":cursor,"events":[]}));
-    };
-    let mut state = origins().lock().map_err(|_| "事件来源不可用")?;
-    if state.token != token {
-        state.token = token.into();
-        state.entries.clear();
-    }
-    state.entries.retain(|id, _| *id > after);
-    let mut stmt=conn.prepare("SELECT id,operation_time,operation_id,operation_content_type,operation_action,subject FROM operation WHERE id>?1 ORDER BY id LIMIT 200").map_err(sql_error)?;
-    let rows = stmt
-        .query_map([after], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-            ))
-        })
-        .map_err(sql_error)?;
-    let mut cursor = after;
-    let mut events = vec![];
-    for row in rows {
-        let (sequence, at, id, kind, action, subject) = row.map_err(sql_error)?;
-        cursor = sequence;
-        if id.is_none() {
-            continue;
-        }
-        let origin = state
-            .entries
-            .get(&sequence)
-            .map(|id| json!({"kind":"plugin","pluginId":id}))
+    if batch["reset"] == true || page["reset"] == true {
+        let origin = batch
+            .get("origin")
+            .cloned()
             .unwrap_or(json!({"kind":"app"}));
-        if kind.as_deref() == Some("plugin-event") {
-            let value: Value = serde_json::from_str(action.as_deref().unwrap_or(""))
-                .map_err(|_| "插件事件日志损坏")?;
-            let domain = string(&value, "domain")?;
-            let action = string(&value, "action")?;
-            if !matches!(domain, "entity" | "record")
-                || !matches!(action, "created" | "updated" | "deleted")
-            {
-                return Err("插件事件日志无效".into());
-            }
-            let mut event = json!({"type":format!("{domain}.{action}"),"id":string(&value,"id")?,"ownerPluginId":string(&value,"pluginId")?,"at":at,"origin":origin});
-            event[if domain == "entity" {
-                "kind"
-            } else {
-                "collection"
-            }] = value["subtype"].clone();
-            events.push(event);
-            continue;
-        }
-        let Some(subject) = subject else {
-            continue;
-        };
-        let subject: Value = serde_json::from_str(&subject).map_err(|_| "活动目标格式损坏")?;
-        if subject["v"] != 1 || subject["kind"] != "entity" {
-            continue;
-        }
-        let expected = match kind.as_deref() {
-            Some("card") => "cards",
-            Some("article") => "articles",
-            Some("project") => "project",
-            Some("project-item") => "project_item",
-            Some("content") => "contents",
-            _ => continue,
-        };
-        if subject["table"].as_str() != Some(expected) {
-            return Err("活动目标类型不一致".into());
-        }
-        let id = subject["target"]
-            .as_str()
-            .ok_or("活动目标地址无效")?
-            .parse::<i64>()
-            .map_err(|_| "活动目标地址超出范围")?;
-        let action = match action.as_deref() {
-            Some("insert") => "created",
-            Some("delete") => "deleted",
-            Some("update") => "updated",
-            _ => continue,
-        };
-        match kind.as_deref(){
-            Some("card")|Some("article")|Some("project")=>events.push(json!({"type":format!("{}.{action}",kind.unwrap()),"id":id.to_string(),"at":at,"origin":origin})),
-            Some("project-item")=>events.push(json!({"type":format!("document.{action}"),"id":id.to_string(),"at":at,"origin":origin})),
-            Some("content")=>{
-                let mut owned=conn.prepare("SELECT id,plugin_id,kind FROM plugin_entities WHERE content_id=?1 AND orphaned_time IS NULL").map_err(sql_error)?;
-                for item in owned.query_map([id],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?))).map_err(sql_error)? {
-                    let (entity,owner,kind)=item.map_err(sql_error)?;
-                    events.push(json!({"type":"entity.updated","id":entity.to_string(),"kind":kind,"ownerPluginId":owner,"at":at,"origin":origin}));
-                }
-                for (entity,table) in [("card","cards"),("article","articles"),("document","project_item")] {
-                    let filter=match entity { "article"=>" AND is_delete=0", "document"=>" AND COALESCE(ref_type,'')=''", _=>"" };
-                    let mut owners=conn.prepare(&format!("SELECT id FROM {table} WHERE content_id=?1{filter}")).map_err(sql_error)?;
-                    for owner in owners.query_map([id],|row|row.get::<_,i64>(0)).map_err(sql_error)? {
-                        events.push(json!({"type":format!("{entity}.updated"),"id":owner.map_err(sql_error)?.to_string(),"at":at,"origin":origin}));
-                    }
-                }
-            },_=>{}
-        }
+        batch["cursor"] = json!(crate::database::plugin_events::head(conn)?);
+        batch["events"] =
+            json!([{"type":"workspace.reset","at":common::now_millis(),"origin":origin}]);
+        batch["hasMore"] = json!(false);
+        batch["dataCursor"] = super::data_change_events::read(conn, None)?["cursor"].clone();
+    } else {
+        batch["events"]
+            .as_array_mut()
+            .ok_or("插件事件无效")?
+            .extend(
+                page["events"]
+                    .as_array()
+                    .ok_or("对象事件无效")?
+                    .iter()
+                    .cloned(),
+            );
+        batch["dataCursor"] = page["cursor"].clone();
+        batch["hasMore"] = json!(batch["hasMore"] == true || page["hasMore"] == true);
     }
-    Ok(json!({"cursor":cursor,"events":events}))
+    Ok(batch)
 }
 
 pub(super) fn insert_snapshot(
@@ -1353,10 +1205,10 @@ mod share_of_tests {
             let request = json!({"method":"create","entity":kind,"input":{"title":"投影"},"content":{"shareOf":entity["contentRef"]}});
             change(&mut conn, "alpha", &request).unwrap();
             let references = count(&conn, &entity);
-            let before = last_operation(&conn).unwrap();
+            let before = crate::database::plugin_events::head(&conn).unwrap();
             assert!(change(&mut conn, "alpha", &request).is_err());
             assert_eq!(count(&conn, &entity), references);
-            assert_eq!(last_operation(&conn).unwrap(), before);
+            assert_eq!(crate::database::plugin_events::head(&conn).unwrap(), before);
         }
         assert_eq!(count(&conn, &entity), 3);
         conn.execute(
@@ -1398,20 +1250,12 @@ mod own_event_tests {
         let _guard = crate::plugin_transport::test_host("own-record-events");
         let mut conn = Connection::open_in_memory().unwrap();
         super::super::migrator::ensure_main_schema(&conn).unwrap();
-        let before = last_operation(&conn).unwrap();
+        let before = crate::database::plugin_events::head(&conn).unwrap();
         let tx = conn.transaction().unwrap();
-        super::super::plugin_own_data::event(
-            &tx,
-            "owner.one",
-            "record",
-            "deleted",
-            "removed-id",
-            "notes",
-        )
-        .unwrap();
+        tx.execute_batch("INSERT INTO plugin_records(id,plugin_id,collection,data,create_time,update_time) VALUES('removed-id','owner.one','notes','{}',1,1);DELETE FROM plugin_records WHERE id='removed-id'").unwrap();
         tx.commit().unwrap();
-        remember_origin(&conn, "own-record-events", "writer.other", before).unwrap();
-        let batch = changes(&conn, "own-record-events", Some(before)).unwrap();
+        crate::database::plugin_events::mark_plugin(&conn, "writer.other", before).unwrap();
+        let batch = crate::database::plugin_events::read(&conn, Some(before)).unwrap();
         assert_eq!(
             batch["events"],
             json!([{"type":"record.deleted","id":"removed-id","collection":"notes","ownerPluginId":"owner.one","at":batch["events"][0]["at"],"origin":{"kind":"plugin","pluginId":"writer.other"}}])
@@ -1427,9 +1271,10 @@ mod own_event_tests {
         for (id, plugin) in [(1, "owner.one"), (2, "owner.two")] {
             conn.execute("INSERT INTO plugin_entities(id,plugin_id,kind,key,title,content_id,meta,create_time,update_time) VALUES(?1,?2,'note','key','标题',1,'{}',1,1)",params![id,plugin]).unwrap();
         }
-        let before = last_operation(&conn).unwrap();
-        common::write_operation(&conn, "content", "update", 1, 2).unwrap();
-        let batch = changes(&conn, "own-content-events", Some(before)).unwrap();
+        let before = crate::database::plugin_events::head(&conn).unwrap();
+        conn.execute("UPDATE contents SET content='[1]' WHERE id=1", [])
+            .unwrap();
+        let batch = crate::database::plugin_events::read(&conn, Some(before)).unwrap();
         assert_eq!(batch["events"].as_array().unwrap().len(), 2);
         for (index, plugin) in ["owner.one", "owner.two"].iter().enumerate() {
             assert_eq!(batch["events"][index]["ownerPluginId"], *plugin);
@@ -1445,10 +1290,12 @@ mod own_event_tests {
         let conn = Connection::open_in_memory().unwrap();
         super::super::migrator::ensure_main_schema(&conn).unwrap();
         conn.execute_batch("INSERT INTO contents(id,create_time,update_time,content,count,ref_count)VALUES(1,1,1,'[]',0,1),(9,1,1,'[]',0,1);INSERT INTO plugin_entities(id,plugin_id,kind,key,title,content_id,meta,create_time,update_time)VALUES(1,'owner.one','note','one','one',1,'{}',1,1),(2,'owner.two','note','two','two',9,'{}',1,1)").unwrap();
-        let before = last_operation(&conn).unwrap();
+        let before = crate::database::plugin_events::head(&conn).unwrap();
         conn.execute("INSERT INTO operation(operation_time,operation_id,operation_content_type,operation_action,subject)VALUES(2,1,'content','update',?1)",[json!({"v":1,"kind":"entity","table":"contents","target":"9"}).to_string()]).unwrap();
         conn.execute("INSERT INTO operation(operation_time,operation_id,operation_content_type,operation_action,subject)VALUES(3,1,'content','update',?1)",[json!({"v":1,"kind":"legacy","source":"old","key":["text","636F6E74656E74","integer","31"]}).to_string()]).unwrap();
-        let batch = changes(&conn, "subject-content-events", Some(before)).unwrap();
+        conn.execute("UPDATE contents SET content='[1]' WHERE id=9", [])
+            .unwrap();
+        let batch = crate::database::plugin_events::read(&conn, Some(before)).unwrap();
         assert_eq!(batch["events"].as_array().unwrap().len(), 1);
         assert_eq!(batch["events"][0]["ownerPluginId"], "owner.two");
     }
@@ -1457,6 +1304,37 @@ mod own_event_tests {
 #[cfg(test)]
 mod notification_tests {
     use super::*;
+    #[test]
+    fn whole_library_install_returns_one_sync_reset_and_advances_both_local_cursors() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::super::migrator::ensure_main_schema(&conn).unwrap();
+        let initial = notification_changes(&conn, "reset-events", None, None).unwrap();
+        conn.execute_batch("BEGIN;INSERT INTO cards(id,create_time,update_time,tags)VALUES(1,1,1,'[]');INSERT INTO calendar(id,title,color,create_time,update_time)VALUES(1,'remote','blue',1,1)").unwrap();
+        crate::database::plugin_events::reset(&conn).unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+        let batch = notification_changes(
+            &conn,
+            "reset-events",
+            initial["cursor"].as_i64(),
+            initial["dataCursor"].as_i64(),
+        )
+        .unwrap();
+        assert_eq!(
+            batch["events"],
+            json!([{"type":"workspace.reset","at":batch["events"][0]["at"],"origin":{"kind":"sync"}}])
+        );
+        assert_eq!(batch["hasMore"], false);
+        assert_eq!(
+            notification_changes(
+                &conn,
+                "reset-events",
+                batch["cursor"].as_i64(),
+                batch["dataCursor"].as_i64()
+            )
+            .unwrap()["events"],
+            json!([])
+        );
+    }
     #[test]
     fn one_notification_source_returns_directory_ids_without_legacy_collection_messages() {
         let mut conn = Connection::open_in_memory().unwrap();

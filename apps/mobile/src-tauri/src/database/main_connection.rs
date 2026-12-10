@@ -19,6 +19,7 @@ impl MainConnection {
     }
     fn configure(connection: Connection) -> rusqlite::Result<Self> {
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+        crate::database::plugin_events::install(&connection)?;
         Ok(Self::new(connection))
     }
     pub(crate) fn new(connection: Connection) -> Self {

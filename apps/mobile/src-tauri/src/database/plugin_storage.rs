@@ -329,7 +329,9 @@ pub(super) fn commit_captured(
     let tx =
         super::capture::transaction_with_behavior(conn, rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+    let before = crate::database::plugin_events::head(&tx)?;
     let result = commit(&tx, source, plugin, request)?;
+    crate::database::plugin_events::mark_plugin(&tx, plugin, before)?;
     tx.commit().map_err(|error| error.to_string())?;
     Ok(result)
 }

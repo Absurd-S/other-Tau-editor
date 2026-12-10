@@ -477,6 +477,15 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
         db.exec(
           "ALTER TABLE data_change_log ADD COLUMN action TEXT CHECK(action IN ('created','updated','deleted'))"
         );
+      if (
+        logExists &&
+        !(db.pragma("table_info(data_change_log)") as { name: string }[]).some(
+          column => column.name === "origin"
+        )
+      )
+        db.exec(
+          "ALTER TABLE data_change_log ADD COLUMN origin TEXT NOT NULL DEFAULT 'app' CHECK(origin IN ('app','sync'))"
+        );
       for (const trigger of [
         "trg_operation_subject",
         "trg_operation_daily_insert",

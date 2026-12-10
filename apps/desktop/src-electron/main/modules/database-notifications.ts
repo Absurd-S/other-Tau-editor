@@ -1,10 +1,14 @@
 import { BrowserWindow } from "electron";
 import log from "electron-log";
 
-type BroadcastListener = (channel: string, databaseName: string) => void;
+type BroadcastListener = (
+  channel: string,
+  databaseName: string,
+  extra?: Readonly<Record<string, unknown>>
+) => void;
 const broadcastListeners = new Set<BroadcastListener>();
 
-/** 主进程内订阅已发出的库级变更通知（插件业务事件据此给出待办 / 日程的集合级变化）。 */
+/** 主进程内订阅库级变更，并透传源表范围与连接元数据。 */
 export function onDatabaseChangeBroadcast(listener: BroadcastListener): () => void {
   broadcastListeners.add(listener);
   return () => broadcastListeners.delete(listener);
@@ -18,7 +22,7 @@ export function broadcastDatabaseChange(
 ) {
   for (const listener of broadcastListeners) {
     try {
-      listener(channel, databaseName);
+      listener(channel, databaseName, extra);
     } catch (error) {
       log.warn(`[database] 变更通知监听失败：${channel}`, error);
     }

@@ -10,6 +10,7 @@ export interface DomainEventRecord {
   at: number;
   /** 由插件经 plugin-data 写入时为插件 ID */
   pluginId?: string;
+  origin?: "app" | "sync";
   /** entity.* 与 record.*：拥有它的插件；实体类型或记录集合 */
   owner?: string;
   kind?: string;

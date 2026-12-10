@@ -10,6 +10,7 @@
 import { BrowserWindow } from "electron";
 import log from "electron-log";
 import type Database from "better-sqlite3";
+import { replicaDatabasePhysicalConnection } from "./database-replication/managed";
 import DataChangeEventsTable from "./tables/data-change-events";
 import { Module } from "../types/module";
 import databaseModule from "./database";
@@ -203,7 +204,7 @@ CREATE TEMP TRIGGER IF NOT EXISTS tau_de_content_blocks_upd AFTER UPDATE OF upda
   .join("\n")
   .replaceAll(
     `SELECT ${FUNCTION_NAME}(`,
-    `INSERT INTO ${QUEUE_TABLE}(payload) SELECT ${FUNCTION_NAME}(`
+    `INSERT INTO ${QUEUE_TABLE}(payload) SELECT ${FUNCTION_NAME}(COALESCE((SELECT active FROM main.replica_install_context WHERE id='main'),0), `
   );
 
 /** 内部通知仅唤醒已提交日志，不制造对象或第二种公开事件。 */
@@ -214,6 +215,7 @@ interface Change {
   id: number | string;
   action: Action;
   pluginId?: string;
+  origin?: "app" | "sync";
   /** 插件实体、记录的所属插件；kind 为实体类型或记录集合 */
   owner?: string;
   kind?: string;
@@ -225,9 +227,10 @@ const changeKey = (entity: string, id: number | string, owner?: string) =>
 interface Pending {
   entities: Map<string, Change>;
   tagOwners: Map<string, { owner: string; id: number }>;
-  /** 正文 ID → 写入它的插件（没有为 undefined） */
-  contents: Map<number, string | undefined>;
+  /** 正文 ID → 最后一次写入来源 */
+  contents: Map<number, Pick<Change, "pluginId" | "origin">>;
   reset: boolean;
+  resetOrigin?: "app" | "sync";
   since: number;
   timer?: NodeJS.Timeout;
 }
@@ -290,31 +293,59 @@ class DomainEventsModule implements Module {
   name = "domain-events";
   private readonly pending = new Map<string, Pending>();
   private readonly installed = new WeakSet<Database.Database>();
+  private readonly importing = new WeakSet<Database.Database>();
   private readonly objectCursors = new Map<string, { db: Database.Database; after: number }>();
   private poll?: ReturnType<typeof setInterval>;
+  private initialized = false;
 
   async init() {
+    if (this.initialized) return;
+    this.initialized = true;
+    databaseModule.onDatabasePrepared((dbName, db, joining) => {
+      const physical = replicaDatabasePhysicalConnection(db);
+      if (this.objectCursors.get(dbName)?.db !== physical) {
+        clearTimeout(this.pending.get(dbName)?.timer);
+        this.pending.delete(dbName);
+      }
+      this.install(dbName, db);
+      if (joining) this.importing.add(physical);
+    });
     databaseModule.onDatabaseConnected((dbName, reason) => {
-      this.pending.delete(dbName);
       this.install(dbName);
+      const connection = databaseModule.getDatabase(dbName);
+      if (connection && this.importing.delete(replicaDatabasePhysicalConnection(connection)))
+        Object.assign(this.queue(dbName), { reset: true, resetOrigin: "sync" });
       // 同步下载替换了整个库，订阅方需要全量刷新
       if (reason === "sync_download_reconnect" || reason === "reconnect")
-        this.queue(dbName).reset = true;
+        Object.assign(this.queue(dbName), {
+          reset: true,
+          resetOrigin: reason === "sync_download_reconnect" ? "sync" : "app",
+        });
     });
-    onDatabaseChangeBroadcast((channel, dbName) => {
+    onDatabaseChangeBroadcast((channel, dbName, notice) => {
+      if (channel === "database:replica-committed") {
+        const pending = this.queue(dbName);
+        if (notice?.reset) {
+          const state = this.objectCursors.get(dbName);
+          if (state) this.importing.delete(state.db);
+          Object.assign(pending, { reset: true, resetOrigin: "sync" });
+        }
+      }
       if (WAKE_CHANNELS.has(channel)) this.queue(dbName);
     });
     if (!this.poll) {
       this.poll = setInterval(() => {
         for (const [name, state] of this.objectCursors) {
-          const db = databaseModule.getDatabase(name);
-          if (!db?.open || db !== state.db) {
+          const managed = databaseModule.getDatabase(name);
+          const db = managed && replicaDatabasePhysicalConnection(managed);
+          if (!managed && state.db.open) continue;
+          if (!managed || !db?.open || db !== state.db) {
             this.objectCursors.delete(name);
             continue;
           }
           if (db.inTransaction) continue;
           try {
-            if (DataChangeEventsTable.head(db) !== state.after) this.queue(name);
+            if (DataChangeEventsTable.head(managed) !== state.after) this.queue(name);
           } catch (error) {
             log.warn("[domain-events] 读取对象事件水位失败", error);
           }
@@ -324,26 +355,29 @@ class DomainEventsModule implements Module {
     }
   }
 
-  private install(dbName: string) {
-    const db = databaseModule.getDatabase(dbName);
+  private install(dbName: string, connection = databaseModule.getDatabase(dbName)) {
+    const db = connection && replicaDatabasePhysicalConnection(connection);
     if (!db || this.installed.has(db)) return;
     try {
       db.function(
         FUNCTION_NAME,
-        { deterministic: false, varargs: true },
-        (entity, id, action, owner, kind) => {
+        { deterministic: false, varargs: true, safeIntegers: false },
+        (active, entity, id, action, owner, kind) => {
           const key = typeof id === "bigint" ? Number(id) : id;
-          this.queue(dbName);
+          if (!this.importing.has(db)) this.queue(dbName);
           if (entity === "schedule-domain") return null;
           return JSON.stringify({
             entity: String(entity),
             id: key,
             action,
+            origin: active === 1 ? "sync" : "app",
             pluginId:
-              currentPluginOrigin() ??
-              (entity === "content" && typeof key === "number"
-                ? contentOrigin(dbName, key)
-                : undefined),
+              active === 1
+                ? undefined
+                : (currentPluginOrigin() ??
+                  (entity === "content" && typeof key === "number"
+                    ? contentOrigin(dbName, key)
+                    : undefined)),
             ...(typeof owner === "string" ? { owner } : {}),
             ...(typeof kind === "string" ? { kind } : {}),
           });
@@ -354,12 +388,13 @@ class DomainEventsModule implements Module {
       );
       db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS tau_de_data_changes AFTER INSERT ON main.data_change_log
    WHEN NEW.domain IN ('todo','todo-list','event','calendar')
-   BEGIN SELECT ${FUNCTION_NAME}('schedule-domain', NEW.domain, 'updated'); END;`);
+   BEGIN SELECT ${FUNCTION_NAME}(COALESCE((SELECT active FROM main.replica_install_context WHERE id='main'),0), 'schedule-domain', NEW.domain, 'updated'); END;`);
       db.exec(TRIGGERS_SQL);
       this.objectCursors.set(dbName, { db, after: DataChangeEventsTable.head(db) });
       this.installed.add(db);
     } catch (error) {
       log.error(`[domain-events] 安装触发器失败: db=${dbName}`, error);
+      throw error;
     }
   }
 
@@ -368,7 +403,7 @@ class DomainEventsModule implements Module {
     entity: string,
     id: number | string,
     action: Action | null,
-    owned: Pick<Change, "owner" | "kind" | "pluginId">
+    owned: Pick<Change, "owner" | "kind" | "pluginId" | "origin">
   ) {
     if (!action) return;
     if (entity === "tag-owner") {
@@ -378,7 +413,8 @@ class DomainEventsModule implements Module {
     }
     // 同一项在窗口内被多方修改时，以最后一次写入的来源为准
     if (entity === "content") {
-      if (typeof id === "number") pending.contents.set(id, owned.pluginId);
+      if (typeof id === "number")
+        pending.contents.set(id, { pluginId: owned.pluginId, origin: owned.origin });
       return;
     }
     const key = changeKey(entity, id, owned.owner);
@@ -390,6 +426,7 @@ class DomainEventsModule implements Module {
         id,
         action: merged,
         pluginId: owned.pluginId,
+        origin: owned.origin,
         owner: owned.owner ?? previous?.owner,
         kind: owned.kind ?? previous?.kind,
       });
@@ -418,7 +455,7 @@ class DomainEventsModule implements Module {
             ...change,
             id: ref.id,
             action: "updated",
-            pluginId: pending.contents.get(contentId),
+            ...pending.contents.get(contentId),
           });
       }
     return diaryChanged;
@@ -450,6 +487,7 @@ class DomainEventsModule implements Module {
       this.pending.delete(dbName);
       return;
     }
+    const physical = replicaDatabasePhysicalConnection(db);
     if (db.inTransaction) {
       pending.timer = setTimeout(() => this.flush(dbName, pending), 50);
       return;
@@ -460,12 +498,13 @@ class DomainEventsModule implements Module {
       let more = false;
       if (pending.reset) {
         db.prepare(`DELETE FROM ${QUEUE_TABLE}`).run();
-        this.objectCursors.set(dbName, { db, after: DataChangeEventsTable.head(db) });
-        events.push({ type: "workspace.reset", at });
+        this.objectCursors.set(dbName, { db: physical, after: DataChangeEventsTable.head(db) });
+        events.push({ type: "workspace.reset", at, origin: pending.resetOrigin ?? "app" });
       } else {
         const rows = db.transaction(() => {
           const rows = db
             .prepare(`SELECT seq,payload FROM ${QUEUE_TABLE} ORDER BY seq LIMIT 500`)
+            .safeIntegers(false)
             .all() as { seq: number; payload: string }[];
           if (rows.length)
             db.prepare(`DELETE FROM ${QUEUE_TABLE} WHERE seq<=?`).run(rows[rows.length - 1].seq);
@@ -478,6 +517,7 @@ class DomainEventsModule implements Module {
             id: number | string;
             action: Action | null;
             pluginId?: string;
+            origin?: "app" | "sync";
             owner?: string;
             kind?: string;
           };
@@ -486,17 +526,26 @@ class DomainEventsModule implements Module {
         }
         if (pending.contents.size && this.locateContents(db, pending))
           broadcastDatabaseChange("diary:changed", dbName);
-        for (const { entity, id, action, pluginId, owner, kind } of pending.entities.values())
+        for (const {
+          entity,
+          id,
+          action,
+          pluginId,
+          origin,
+          owner,
+          kind,
+        } of pending.entities.values())
           events.push({
             type: `${entity}.${action}`,
             id,
             at,
             ...(pluginId ? { pluginId } : {}),
+            origin,
             ...(owner ? { owner } : {}),
             ...(kind ? (entity === "record" ? { collection: kind } : { kind }) : {}),
           });
         const state = this.objectCursors.get(dbName);
-        if (state?.db === db) {
+        if (state?.db === physical) {
           const page = DataChangeEventsTable.read(db, state.after, at);
           state.after = page.cursor;
           if (page.reset) {

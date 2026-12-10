@@ -83,6 +83,7 @@ mod plugin_app;
 mod query_database_migration;
 pub use plugin_app::*;
 mod plugin_data;
+mod plugin_events;
 mod plugin_excerpts;
 pub use plugin_excerpts::*;
 mod plugin_document_tasks;
