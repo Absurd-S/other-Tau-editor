@@ -71,11 +71,11 @@ export async function createMobileReplicaEndpoint(
       async committed(input) {
         await capture.planner.advance(input);
       },
-      async prepare(advance) {
+      async prepare(advance, previous) {
         let stalled = 0;
         while (stalled < 32) {
           active();
-          const result = await capture.planner.convert();
+          const result = await capture.planner.convert(previous);
           active();
           if (result.status === "committed" && result.continuation) advance(result.continuation);
           if (result.status === "idle" || (result.status === "committed" && !result.pending))

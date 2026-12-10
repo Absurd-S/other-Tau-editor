@@ -424,3 +424,39 @@ fn continuation_budget_expiry_and_oversized_raw_input_keep_original_batches_for_
         16 * 1024 * 1024 + 1
     );
 }
+
+#[test]
+fn first_pending_capture_accepts_zero_cursor_without_accepting_zero_receipt_id() {
+    let (db, scope, first) = fixture();
+    let expected = replica_commit::token(&db).unwrap();
+    assert!(commit(&db, &scope, &expected, &metadata(), &[first])
+        .unwrap()
+        .is_some());
+    let expected = replica_commit::token(&db).unwrap();
+    let tx = capture::transaction(&db).unwrap();
+    tx.execute("UPDATE facts SET label='first new input'", [])
+        .unwrap();
+    tx.commit().unwrap();
+    let CaptureTail::Ready { batches, .. } = tail(
+        &db,
+        &CaptureTailRequest {
+            scope: scope.clone(),
+            expected,
+            after: "0".into(),
+        },
+    )
+    .unwrap() else {
+        panic!("first pending capture lost its predecessor proof");
+    };
+    assert_eq!(batches.len(), 1);
+    let bytes = STANDARD.decode(&batches[0].bytes).unwrap();
+    assert_eq!(
+        bytes,
+        read_batch(&db, &batches[0].receipt, &scope.configuration).unwrap()
+    );
+    let invalid = CaptureReceipt {
+        id: "0".into(),
+        ..batches[0].receipt.clone()
+    };
+    assert!(read_batch(&db, &invalid, &scope.configuration).is_err());
+}

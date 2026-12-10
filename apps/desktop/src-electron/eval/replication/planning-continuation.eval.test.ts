@@ -106,7 +106,8 @@ async function fixture(
   const inverses = new Map<string, Uint8Array>();
   const links: { before: string; after: string; receipt: CapturedSourceReceipt; bytes: Buffer }[] =
     [];
-  let lostAcknowledgement = false;
+  let lostAcknowledgement = false,
+    corruptTail = false;
   let race: string | undefined;
   let observation: SharedReplicaDriver | undefined;
   let pausedRead: { entered(): void; wait: Promise<void> } | undefined;
@@ -181,7 +182,15 @@ async function fixture(
           }[]
         ).map(row => [row.name, String(row.seq)])
       );
-      return { status: "ready", stamp: native.stamp(), batches: tail, sequences };
+      const batches = corruptTail
+        ? tail.map((item, index) => {
+            const bytes = Buffer.from(item.bytes);
+            if (index === 0) bytes[0] ^= 255;
+            return { ...item, bytes };
+          })
+        : tail;
+      corruptTail = false;
+      return { status: "ready", stamp: native.stamp(), batches, sequences };
     },
     async commit(input) {
       if (input.expected !== native.stamp()) return null;
@@ -219,9 +228,9 @@ async function fixture(
         },
         allocators: tables,
         createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
-        async prepare(advance) {
+        async prepare(advance, previous) {
           for (let page = 0; page < 8; page++) {
-            const result = await planner.convert();
+            const result = await planner.convert(previous);
             if (result.status === "committed" && result.continuation) advance(result.continuation);
             if (result.status === "idle" || (result.status === "committed" && !result.pending))
               return;
@@ -341,6 +350,9 @@ async function fixture(
     peer,
     write,
     replay,
+    corruptNextTail() {
+      corruptTail = true;
+    },
     loseAcknowledgement() {
       lostAcknowledgement = true;
     },
@@ -450,7 +462,19 @@ it.each(["Node", "WASM"] as const)(
         },
       }
     );
+    await f.endpoint.reconcile();
     const before = normalized;
+    f.write("UPDATE local_cache SET value='first' WHERE id=1");
+    const firstPending = f.native.db.prepare("SELECT * FROM replica_capture_batches").all();
+    f.corruptNextTail();
+    await expect(f.endpoint.reconcile()).rejects.toThrow("原生捕获尾段与隔离原件不符");
+    expect(f.native.db.prepare("SELECT * FROM replica_capture_batches").all()).toEqual(
+      firstPending
+    );
+    expect(normalized).toBe(before);
+    await f.endpoint.reconcile();
+    expect(normalized).toBe(before);
+    expect(f.native.db.prepare("SELECT value FROM local_cache").pluck().get()).toBe("first");
     const original = f.native.db.prepare("SELECT * FROM replica_events ORDER BY id").all();
     f.write("UPDATE local_cache SET value='after' WHERE id=1");
     const batches = () =>

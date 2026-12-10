@@ -87,7 +87,7 @@ export interface PlannedReplicaAccess {
   createDriver(image: Uint8Array): ReplicaDriver;
   openSnapshot?(): Promise<{ token: string; driver: ReplicaDriver }>;
   check(): void;
-  prepare?(advance: (input: CapturedSourceCommit) => boolean): Promise<void>;
+  prepare?(advance: (input: CapturedSourceCommit) => boolean, previous?: string): Promise<void>;
   committed?(input: PlannedReplicaCommit): Promise<void>;
   effects?(database: Database.Database): PlannedReplicaEffects;
   retention?(token: string): Promise<PlannedReplicaRetention>;
@@ -238,7 +238,7 @@ export class PlannedReplicaEndpoint {
     return this.exclusive(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
         const started = Date.now();
-        await this.access.prepare?.(this.advanceCaptured);
+        await this.access.prepare?.(this.advanceCaptured, this.#cache?.token);
         this.access.check();
         const current = await this.access.request({ command: "stamp" });
         this.access.check();
@@ -649,7 +649,7 @@ export class PlannedReplicaEndpoint {
   }
   private query(sql: string): Promise<Record<string, unknown>[]> {
     return this.exclusive(async () => {
-      await this.access.prepare?.(this.advanceCaptured);
+      await this.access.prepare?.(this.advanceCaptured, this.#cache?.token);
       this.access.check();
       const response = await this.access.request({ command: "query", sql });
       if (

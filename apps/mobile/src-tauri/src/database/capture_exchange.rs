@@ -251,7 +251,11 @@ pub enum CaptureTail {
 }
 pub(crate) fn tail(db: &Connection, request: &CaptureTailRequest) -> Result<CaptureTail, String> {
     verify_configuration(db, &request.scope.configuration)?;
-    let after = batch_id(&request.after)?;
+    let after = if request.after == "0" {
+        0
+    } else {
+        batch_id(&request.after)?
+    };
     let stamp = replica_commit::token(db)?;
     let Some(chain) = super::capture::continuation_batches(&request.expected, &stamp) else {
         return Ok(CaptureTail::SnapshotRequired);

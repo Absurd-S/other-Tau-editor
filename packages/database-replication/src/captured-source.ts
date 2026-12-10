@@ -365,8 +365,8 @@ export class CapturedSourcePlanner {
     await this.#queue;
     this.discard();
   }
-  convert(): Promise<CapturedSourceResult> {
-    const task = this.#queue.then(() => this.run());
+  convert(previous?: string): Promise<CapturedSourceResult> {
+    const task = this.#queue.then(() => this.run(previous));
     this.#queue = task.catch(() => undefined);
     return task;
   }
@@ -410,7 +410,7 @@ export class CapturedSourcePlanner {
     this.#queue = task.catch(() => undefined);
     return task;
   }
-  private async run(): Promise<CapturedSourceResult> {
+  private async run(previous?: string): Promise<CapturedSourceResult> {
     const started = Date.now();
     let committing = false;
     try {
@@ -441,6 +441,7 @@ export class CapturedSourcePlanner {
           },
           this.options
         );
+        if (previous && this.#observation) await this.connectPreviousObservation(previous);
       }
       this.check();
       const observed = this.#observation;
@@ -558,6 +559,42 @@ export class CapturedSourcePlanner {
       this.discard();
       throw error;
     }
+  }
+  private async connectPreviousObservation(previous: string): Promise<void> {
+    const observed = this.#observation;
+    if (!observed) return;
+    const tail = await this.access.tail({ expected: previous, after: "0" });
+    this.check();
+    if (tail.status === "snapshot-required" || tail.stamp !== observed.stamp) return;
+    if (
+      tail.status !== "ready" ||
+      !Array.isArray(tail.batches) ||
+      tail.batches.length > 256 ||
+      !tail.sequences ||
+      typeof tail.sequences !== "object" ||
+      Array.isArray(tail.sequences) ||
+      Object.values(tail.sequences).some(value => typeof value !== "string")
+    )
+      throw new Error("原生捕获尾段回执无效");
+    if (tail.batches.length !== observed.batches.length) return;
+    let bytes = 0;
+    for (const [index, item] of tail.batches.entries()) {
+      const batch = observed.batches[index];
+      if (
+        !batch ||
+        item.receipt.id !== batch.id ||
+        item.receipt.transactionId !== batch.transactionId ||
+        item.receipt.payloadHash !== batch.payloadHash ||
+        !(item.bytes instanceof Uint8Array) ||
+        item.bytes.length !== batch.length ||
+        hash(item.bytes) !== batch.payloadHash
+      )
+        throw new Error("原生捕获尾段与隔离原件不符");
+      bytes += item.bytes.length;
+      if (bytes > 16 * 1024 * 1024) throw new Error("原生捕获尾段超过预算");
+    }
+    observed.sequences = { ...tail.sequences };
+    observed.continuation = { expected: previous, sequences: observed.sequences };
   }
   private async extend(): Promise<boolean> {
     const observed = this.#observation;
