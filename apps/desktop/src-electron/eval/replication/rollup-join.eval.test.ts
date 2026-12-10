@@ -21,7 +21,7 @@ import replicaMetadataSql from "@tau/db-schema/schema/main/54_replication.sql?ra
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { importReplicaRollup } from "@tau/database-replication/rollup-import";
 import { standaloneImage } from "@tau/database-replication/physical";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { receiveReplicaRollup } from "@tau/database-replication/rollup-receive";
@@ -866,106 +866,134 @@ for (const platform of ["node", "wasm"] as const)
     }
   });
 
-for (const grouped of [false, true])
-  it(`${grouped ? "发布组" : "单事务"}唯一约束裁决推进水位，滚动恢复后迟到原包可让落选附件成为当前引用`, async () => {
-    const wasm = await WasmReplicaRuntime.create();
-    const drivers = [
-      grouped ? wasm.open() : new ReplicaDriver(),
-      new ReplicaDriver(),
-      new ReplicaDriver(),
-      grouped ? new ReplicaDriver() : wasm.open(),
-    ];
-    for (const driver of drivers)
-      driver.db.exec(
-        "CREATE TABLE assets(id TEXT PRIMARY KEY NOT NULL);CREATE TABLE slots(id TEXT PRIMARY KEY NOT NULL,lane TEXT NOT NULL UNIQUE,alias TEXT NOT NULL UNIQUE,asset TEXT REFERENCES assets(id))"
-      );
-    drivers[0]!.db.exec("INSERT INTO assets VALUES('left'),('right')");
-    const configuration = { source: "constraint-rollup", epoch: "e", actor: "a" };
-    const options = {
-      protocolEpoch: 2,
-      localRoots: { read: () => ({ complete: true, roots: [] }) },
-    };
-    const peers: ReplicaStore[] = [];
-    try {
-      const a = await ReplicaStore.open(
-        drivers[0]!,
-        configuration,
-        {},
-        undefined,
-        undefined,
-        {},
-        options
-      );
-      peers.push(a);
-      const checkpoint = a.checkpoint();
-      for (const [index, actor] of ["b", "0"].entries())
-        peers.push(
-          await ReplicaStore.open(
-            drivers[index + 1]!,
-            { ...configuration, actor },
-            {},
-            checkpoint,
-            undefined,
-            {},
-            options
+for (const epoch of [2, 3])
+  for (const grouped of [false, true])
+    it(`epoch ${epoch} ${grouped ? "发布组" : "单事务"}唯一约束裁决推进水位，滚动恢复后迟到原包可让落选附件成为当前引用`, async () => {
+      const wasm = await WasmReplicaRuntime.create();
+      const drivers = [
+        grouped ? wasm.open() : new ReplicaDriver(),
+        new ReplicaDriver(),
+        new ReplicaDriver(),
+        grouped ? new ReplicaDriver() : wasm.open(),
+      ];
+      for (const driver of drivers)
+        driver.db.exec(
+          "CREATE TABLE assets(id TEXT PRIMARY KEY NOT NULL);CREATE TABLE slots(id TEXT PRIMARY KEY NOT NULL,lane TEXT NOT NULL UNIQUE,alias TEXT NOT NULL UNIQUE,asset TEXT REFERENCES assets(id),payload TEXT)"
+        );
+      drivers[0]!.db.exec("INSERT INTO assets VALUES('left'),('right')");
+      const configuration = { source: "constraint-rollup", epoch: "e", actor: "a" };
+      const options = {
+        protocolEpoch: epoch,
+        localRoots: { read: () => ({ complete: true, roots: [] }) },
+      };
+      const peers: ReplicaStore[] = [];
+      try {
+        const a = await ReplicaStore.open(
+          drivers[0]!,
+          configuration,
+          {},
+          undefined,
+          undefined,
+          {},
+          options
+        );
+        peers.push(a);
+        const checkpoint = a.checkpoint();
+        for (const [index, actor] of ["b", "0"].entries())
+          peers.push(
+            await ReplicaStore.open(
+              drivers[index + 1]!,
+              { ...configuration, actor },
+              {},
+              checkpoint,
+              undefined,
+              {},
+              options
+            )
+          );
+        const b = peers[1]!,
+          early = peers[2]!;
+        a.write(db =>
+          db.exec(
+            "INSERT INTO slots(id,lane,alias,asset) VALUES('winner','main','unique-a','left')"
           )
         );
-      const b = peers[1]!,
-        early = peers[2]!;
-      a.write(db => db.exec("INSERT INTO slots VALUES('winner','main','unique-a','left')"));
-      b.write(db => db.exec("INSERT INTO slots VALUES('loser','main','unique-b','right')"));
-      early.write(db => db.exec("INSERT INTO slots VALUES('earlier','spare','unique-a',NULL)"));
-      const original = b.frames()[0]!;
-      const frame = grouped
-        ? wrapReplicaPublicationFrame(original, canonicalJson({ id: "group-b", events: ["b#1"] }))
-        : original;
-      expect(await a.receive(frame)).toBe("known");
-      a.reconcile();
-      expect(a.outcomes()).toContainEqual(
-        expect.objectContaining({
-          event: "b#1",
-          status: "conflict",
-          reason: "SQLITE_CONSTRAINT_UNIQUE",
-        })
-      );
-      expect(a.peerPosition()).toMatchObject({ settled: true, applied: { a: "1", b: "1" } });
-      const assertProtected = (store: ReplicaStore) => {
-        const roots = store.retentionRoots("assets");
-        expect(roots.complete).toBe(true);
-        const values = roots.roots.map(ref => store.logicalRow(ref)?.fields.id?.value);
-        expect(values).toContainEqual({
-          kind: "values",
-          values: [{ kind: "text", value: "right" }],
+        const payload = epoch === 3 ? "\uFEFF" + "大".repeat(800000) + "\0" : "legacy";
+        const expectedHash = createHash("sha256").update(payload).digest("hex");
+        b.write(db =>
+          db.prepare("INSERT INTO slots VALUES('loser','main','unique-b','right',?)").run(payload)
+        );
+        if (epoch === 3)
+          for (const row of b.driver.db
+            .prepare("SELECT kind,lower(hex(hash)) AS hash,bytes FROM replica_field_objects")
+            .all() as { kind: "roots" | "pages" | "chunks"; hash: string; bytes: Uint8Array }[])
+            a.writeFieldObject(row.kind, row.hash, row.bytes);
+        early.write(db =>
+          db.exec(
+            "INSERT INTO slots(id,lane,alias,asset) VALUES('earlier','spare','unique-a',NULL)"
+          )
+        );
+        const original = b.frames()[0]!;
+        const frame = grouped
+          ? wrapReplicaPublicationFrame(original, canonicalJson({ id: "group-b", events: ["b#1"] }))
+          : original;
+        expect(await a.receive(frame)).toBe("known");
+        a.reconcile();
+        expect(a.outcomes()).toContainEqual(
+          expect.objectContaining({
+            event: "b#1",
+            status: "conflict",
+            reason: "SQLITE_CONSTRAINT_UNIQUE",
+          })
+        );
+        expect(a.peerPosition()).toMatchObject({ settled: true, applied: { a: "1", b: "1" } });
+        const assertProtected = (store: ReplicaStore) => {
+          const roots = store.retentionRoots("assets");
+          expect(roots.complete).toBe(true);
+          const values = roots.roots.map(ref => store.logicalRow(ref)?.fields.id?.value);
+          expect(values).toContainEqual({
+            kind: "values",
+            values: [{ kind: "text", value: "right" }],
+          });
+        };
+        assertProtected(a);
+        a.receivePeer(
+          a.preparePeerWatermark({ schemaRevision: 1, now: 1, publishedSequence: "1" })
+        );
+        const rollup = await publishReplicaRollup(
+          objects(),
+          await prepareReplicaRollupSource(a, 1)
+        );
+        const joined = await importReplicaRollup({
+          driver: drivers[3]!,
+          configuration: { ...configuration, actor: "new" },
+          policies: {},
+          options,
+          schemaRevision: 1,
+          rollup,
         });
-      };
-      assertProtected(a);
-      a.receivePeer(a.preparePeerWatermark({ schemaRevision: 1, now: 1, publishedSequence: "1" }));
-      const rollup = await publishReplicaRollup(objects(), await prepareReplicaRollupSource(a, 1));
-      const joined = await importReplicaRollup({
-        driver: drivers[3]!,
-        configuration: { ...configuration, actor: "new" },
-        policies: {},
-        options,
-        schemaRevision: 1,
-        rollup,
-      });
-      peers.push(joined);
-      expect(joined.outcomes()).toEqual(a.outcomes());
-      expect(joined.frames().map(bytesHash)).toContain(bytesHash(frame));
-      assertProtected(joined);
-      for (const store of [a, joined]) {
-        expect(await store.receive(early.frames()[0]!)).toBe("known");
-        store.reconcile();
-        expect(
-          store.driver.db.prepare("SELECT asset FROM slots WHERE lane='main'").pluck().get()
-        ).toBe("right");
-        expect(store.peerPosition().settled).toBe(true);
+        peers.push(joined);
+        expect(joined.outcomes()).toEqual(a.outcomes());
+        expect(joined.frames().map(bytesHash)).toContain(bytesHash(frame));
+        assertProtected(joined);
+        for (const store of [a, joined]) {
+          expect(await store.receive(early.frames()[0]!)).toBe("known");
+          store.reconcile();
+          expect(
+            store.driver.db.prepare("SELECT asset FROM slots WHERE lane='main'").pluck().get()
+          ).toBe("right");
+          const bytes = store.driver.db
+            .prepare("SELECT CAST(payload AS BLOB) FROM slots WHERE lane='main'")
+            .pluck()
+            .get() as Uint8Array;
+          expect(createHash("sha256").update(bytes).digest("hex")).toBe(expectedHash);
+          expect(store.peerPosition().settled).toBe(true);
+        }
+      } finally {
+        for (const store of peers) store.close();
+        for (const driver of drivers) if (driver.db.open) driver.close();
       }
-    } finally {
-      for (const store of peers) store.close();
-      for (const driver of drivers) if (driver.db.open) driver.close();
-    }
-  });
+    });
 
 it("epoch3 大字段缺页后继续收独立事件并在缺页到齐后推进水位，原基线闭包可重建", async () => {
   const cloud = objects();
