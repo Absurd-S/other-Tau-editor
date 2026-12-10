@@ -41,6 +41,7 @@ import {
 import TodoItemTable from "../../main/modules/tables/todo-item";
 import DataTableTable from "../../main/modules/tables/data-table";
 import CalendarEventTable from "../../main/modules/tables/calendar-event";
+import CalendarTable from "../../main/modules/tables/calendar";
 import { nativeResourceDirectory, nativeResourcePort } from "./native-resource-port";
 import type { BusinessBrowserFixture } from "../../../../mobile/validation/replication/business-entry";
 import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
@@ -1135,14 +1136,12 @@ it.runIf(!!process.env.TAU_EPOCH3_REAL_MIX)(
           '"peer"',
           2
         );
-        const calendarId = Number(
-          db
-            .prepare(
-              "SELECT id FROM calendar WHERE editable=1 AND system_key IS NULL ORDER BY id LIMIT 1"
-            )
-            .pluck()
-            .get()
-        );
+        const calendar = CalendarTable.queryDirectoryItems(ordinary(db), {
+          afterId: 0,
+          limit: 256,
+        }).find(item => item.writable);
+        if (!calendar) throw new Error("隔离真实库缺少可写日历");
+        const calendarId = calendar.id;
         CalendarEventTable.createEvent(
           ordinary(db),
           {
