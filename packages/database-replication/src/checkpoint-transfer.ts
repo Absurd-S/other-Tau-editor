@@ -76,6 +76,88 @@ const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("h
 const encode = (value: unknown) => encodeUtf8(canonicalJson(value));
 type Part = { hash: string; rows: number; bytes: number };
 
+export interface ReplicaCheckpointPublicationReceipt {
+  readonly version: 1;
+  readonly prefixHash: string;
+  readonly headerHash: string;
+  readonly rowCount: number;
+  readonly manifestHash: string;
+}
+export function readReplicaCheckpointPublicationReceipt(
+  value: unknown
+): ReplicaCheckpointPublicationReceipt | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const record = value as Record<string, unknown>;
+  if (
+    record.version !== 1 ||
+    ![record.prefixHash, record.headerHash, record.manifestHash].every(
+      hash => typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash)
+    ) ||
+    typeof record.rowCount !== "number" ||
+    !Number.isSafeInteger(record.rowCount) ||
+    record.rowCount < 0
+  )
+    return;
+  return {
+    version: 1,
+    prefixHash: record.prefixHash as string,
+    headerHash: record.headerHash as string,
+    rowCount: record.rowCount,
+    manifestHash: record.manifestHash as string,
+  };
+}
+export function replicaCheckpointReceiptMatchesSource(
+  receipt: ReplicaCheckpointPublicationReceipt,
+  source: Pick<ReplicaCheckpointSource, "header" | "rowCount">
+): boolean {
+  return receipt.headerHash === hash(encode(source.header)) && receipt.rowCount === source.rowCount;
+}
+
+export async function reuseReplicaCheckpointPublication(
+  provider: ReplicaObjectProvider,
+  prefix: string,
+  source: Pick<ReplicaCheckpointSource, "header" | "rowCount">,
+  input: ReplicaCheckpointPublicationReceipt,
+  check: () => void = () => undefined
+): Promise<boolean> {
+  if (source.header.rows.length || !Number.isSafeInteger(source.rowCount) || source.rowCount < 0)
+    throw new Error("检查点发布头无效");
+  const receipt = readReplicaCheckpointPublicationReceipt(input);
+  if (
+    !receipt ||
+    receipt.prefixHash !== hash(encodeUtf8(prefix)) ||
+    !replicaCheckpointReceiptMatchesSource(receipt, source)
+  )
+    return false;
+  check();
+  const bytes = await provider.get(`${prefix}checkpoint.json`);
+  check();
+  if (!bytes) return false;
+  const manifest = readManifest(bytes);
+  if (
+    hash(bytes) !== receipt.manifestHash ||
+    canonicalJson(manifest.header) !== canonicalJson(source.header) ||
+    manifest.rowCount !== source.rowCount
+  )
+    throw new Error("不可变检查点发布回执与原清单冲突，原材料保留");
+  for (let offset = 0; offset < manifest.parts.length; offset += 4) {
+    check();
+    const present = await Promise.all(
+      manifest.parts
+        .slice(offset, offset + 4)
+        .map(part => replicaObjectExists(provider, `${prefix}checkpoint-parts/${part.hash}.bin`))
+    );
+    check();
+    if (present.some(value => !value)) return false;
+  }
+  const confirmed = await provider.get(`${prefix}checkpoint.json`);
+  check();
+  if (!confirmed) return false;
+  if (confirmed.length !== bytes.length || hash(confirmed) !== receipt.manifestHash)
+    throw new Error("不可变检查点发布回执与原清单冲突，原材料保留");
+  return true;
+}
+
 export async function readReplicaCheckpointHeader(
   provider: Pick<ReplicaObjectProvider, "get">,
   prefix: string
@@ -142,7 +224,7 @@ export async function publishReplicaCheckpoint(
   provider: ReplicaObjectProvider,
   prefix: string,
   source: ReplicaCheckpointSource
-): Promise<void> {
+): Promise<ReplicaCheckpointPublicationReceipt> {
   if (source.header.rows.length || !Number.isSafeInteger(source.rowCount) || source.rowCount < 0)
     throw new Error("检查点发布头无效");
   const existingBytes = await provider.get(`${prefix}checkpoint.json`);
@@ -217,6 +299,16 @@ export async function publishReplicaCheckpoint(
       throw new Error("不可变检查点清单内容冲突，原材料保留");
     if (!confirmed) await provider.putImmutable(`${prefix}checkpoint.json`, manifest);
   } else await provider.putImmutable(`${prefix}checkpoint.json`, manifest);
+  const confirmed = await provider.get(`${prefix}checkpoint.json`);
+  if (!confirmed || !Buffer.from(confirmed).equals(Buffer.from(manifest)))
+    throw new Error("检查点发布清单尚未确认，原材料保留");
+  return {
+    version: 1,
+    prefixHash: hash(encodeUtf8(prefix)),
+    headerHash: hash(encode(source.header)),
+    rowCount: source.rowCount,
+    manifestHash: hash(manifest),
+  };
 }
 
 export async function readReplicaCheckpoint(

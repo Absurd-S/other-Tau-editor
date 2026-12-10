@@ -45,6 +45,7 @@ import { readReplicaRowWitness } from "./row-witness";
 import { queryReplicaReferenceBasis } from "./reference-storage";
 import { decodeStoredReference } from "./stored-values";
 import type { ReplicaRollupWitness } from "./rollup-installation";
+import type { ReplicaCheckpointPublicationReceipt } from "./checkpoint-transfer";
 import type { ReplicaRollupPart } from "./rollup-transfer";
 import type { ReplicaRootContributor } from "./retention-roots";
 import type { ReplicaResourceGcScope } from "./resource-gc";
@@ -412,6 +413,13 @@ export class PlannedReplicaEndpoint {
   }
   checkpointSource(): Promise<ReplicaCheckpointSource> {
     return this.readCheckpointSource(false);
+  }
+  checkpointPublicationReceipt() {
+    return this.mutate(store => store.checkpointPublicationReceipt());
+  }
+  confirmCheckpointPublication(receipt: ReplicaCheckpointPublicationReceipt) {
+    const frozen = { ...receipt };
+    return this.mutate(store => store.confirmCheckpointPublication(frozen));
   }
   publicationCheckpointSource(): Promise<ReplicaCheckpointSource> {
     return this.readCheckpointSource(true);

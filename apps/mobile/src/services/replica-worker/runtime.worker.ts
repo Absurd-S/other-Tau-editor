@@ -319,6 +319,10 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return value.schemaMaterial();
     case "acceptSchema":
       return value.acceptSchema(request.input);
+    case "checkpointPublicationReceipt":
+      return value.checkpointPublicationReceipt();
+    case "confirmCheckpointPublication":
+      return value.confirmCheckpointPublication(request.input);
     case "peerPosition":
       return value.peerPosition();
     case "rollupReceipt":

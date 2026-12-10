@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -9,16 +10,19 @@ import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/trans
 import {
   readReplicaCheckpoint,
   publishReplicaCheckpoint,
+  reuseReplicaCheckpointPublication,
 } from "@tau/database-replication/checkpoint-transfer";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
 import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaProviderCursorExpired } from "@tau/database-replication/transport";
 import {
   canonicalJson,
   decodeReplicaEvent,
+  decodeReplicaCheckpoint,
   wrapReplicaPublicationFrame,
 } from "@tau/db-schema/replication";
 import { peer, visible, binding, policies } from "./fixture";
@@ -95,6 +99,138 @@ it.runIf(process.env.TAU_CHECKPOINT_BYTES === "1")(
     expect(actual.map(row => ({ wide: Number(row.wide), hash: bytesHash(row.bits) }))).toEqual(
       originals.map(row => ({ wide: row.wide, hash: bytesHash(row.bytes) }))
     );
+  }
+);
+
+it.each(["Node", "WASM"] as const)(
+  "%s发布回执事务失败保全原头，重开精确复用不读旧行，缺片与同头清单篡改仍拒绝或补齐",
+  async engine => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-checkpoint-receipt-"));
+    directories.push(directory);
+    const file = join(directory, "source.db");
+    const wasm = engine === "WASM" ? await WasmReplicaRuntime.create() : undefined;
+    const source = await peer(undefined, wasm ? ":memory:" : file, "checkpoint-receipt", {
+      ...(wasm ? { driver: wasm.open() } : {}),
+      initialize: db => db.exec("INSERT INTO notes(title,body)VALUES('protected','original')"),
+    });
+    stores.push(source);
+    const { provider, objects, writes } = memoryObjects();
+    const warm = new AutomaticReplicaSync(source, provider, 1, 60000);
+    syncs.push(warm);
+    const prefix = warm.dataRoot;
+    const original = source.checkpoint(),
+      header = source.publicationCheckpointSource().header;
+    const before = source.driver.db.prepare("SELECT checkpoint FROM replica_state").pluck().get();
+    const receipt = await publishReplicaCheckpoint(
+      provider,
+      prefix,
+      source.publicationCheckpointSource()
+    );
+    source.driver.db.exec(
+      "CREATE TEMP TRIGGER refuse_receipt BEFORE UPDATE OF checkpoint ON main.replica_state BEGIN SELECT RAISE(ABORT,'receipt-commit-failure');END"
+    );
+    expect(() => source.confirmCheckpointPublication(receipt)).toThrow("receipt-commit-failure");
+    expect(source.driver.db.prepare("SELECT checkpoint FROM replica_state").pluck().get()).toEqual(
+      before
+    );
+    expect(source.checkpointPublicationReceipt()).toBeUndefined();
+    source.driver.db.exec("DROP TRIGGER refuse_receipt");
+    source.confirmCheckpointPublication(receipt);
+    const stamp = source.driver.stamp();
+    source.confirmCheckpointPublication(receipt);
+    expect(source.driver.stamp()).toBe(stamp);
+    const local = source.driver.db
+      .prepare("SELECT checkpoint FROM replica_state")
+      .pluck()
+      .get() as Buffer;
+    expect(decodeReplicaCheckpoint(local, source.profile)).toEqual(header);
+    await warm.start();
+    await warm.stop();
+    const image = wasm ? source.driver.db.serialize() : undefined;
+    source.close();
+    const reopened = await peer(undefined, wasm ? ":memory:" : file, "checkpoint-receipt", {
+      ...(wasm && image ? { driver: wasm.open(image) } : {}),
+    });
+    stores.push(reopened);
+    expect(reopened.checkpoint()).toEqual(original);
+    expect(reopened.checkpointPublicationReceipt()).toEqual(receipt);
+    const refusing = {
+      ...reopened.publicationCheckpointSource(),
+      pages: {
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              throw new Error("unchanged baseline rows revisited");
+            },
+          };
+        },
+      },
+    };
+    const unchangedWrites = [...writes];
+    const sourceRead = vi
+      .spyOn(reopened, "publicationCheckpointSource")
+      .mockImplementation(() => refusing);
+    const cold = new AutomaticReplicaSync(reopened, provider, 1, 60000);
+    syncs.push(cold);
+    try {
+      await cold.start();
+      expect(cold.status.phase).toBe("idle");
+      expect(writes).toEqual(unchangedWrites);
+    } finally {
+      await cold.stop();
+      sourceRead.mockRestore();
+    }
+    expect(await reuseReplicaCheckpointPublication(provider, prefix, refusing, receipt)).toBe(true);
+    expect(writes).toEqual(unchangedWrites);
+    expect(
+      await reuseReplicaCheckpointPublication(provider, prefix + "other/", refusing, receipt)
+    ).toBe(false);
+    const manifestName = prefix + "checkpoint.json",
+      originalManifest = objects.get(manifestName);
+    const part = [...objects.keys()].find(name => name.includes("/checkpoint-parts/"));
+    if (!originalManifest || !part) throw new Error("published baseline fixture is empty");
+    const originalPart = objects.get(part);
+    objects.delete(part);
+    expect(await reuseReplicaCheckpointPublication(provider, prefix, refusing, receipt)).toBe(
+      false
+    );
+    expect(writes).toEqual(unchangedWrites);
+    await publishReplicaCheckpoint(provider, prefix, reopened.publicationCheckpointSource());
+    expect(objects.get(part)).toEqual(originalPart);
+    const changed = JSON.parse(Buffer.from(originalManifest).toString("utf8"));
+    changed.parts[0].hash = bytesHash(Buffer.from("other immutable bytes"));
+    const corrupted = Buffer.from(canonicalJson(changed));
+    objects.set(manifestName, corrupted);
+    const beforeConflict = [...writes];
+    await expect(
+      reuseReplicaCheckpointPublication(provider, prefix, refusing, receipt)
+    ).rejects.toThrow("发布回执与原清单冲突");
+    expect(writes).toEqual(beforeConflict);
+    expect(objects.get(manifestName)).toEqual(corrupted);
+    objects.set(manifestName, originalManifest);
+    let reads = 0;
+    const racing = {
+      ...provider,
+      async get(name: string) {
+        const bytes = await provider.get(name);
+        return name === manifestName && ++reads === 2 ? corrupted : bytes;
+      },
+    };
+    await expect(
+      reuseReplicaCheckpointPublication(racing, prefix, refusing, receipt)
+    ).rejects.toThrow("发布回执与原清单冲突");
+    expect(objects.get(manifestName)).toEqual(originalManifest);
+    const future = {
+      ...JSON.parse(Buffer.from(local).toString("utf8")),
+      publicationReceipt: { ...receipt, version: 2, extra: ["preserved"] },
+    };
+    const futureBytes = Buffer.from(canonicalJson(future));
+    reopened.driver.db.prepare("UPDATE replica_state SET checkpoint=?").run(futureBytes);
+    expect(reopened.checkpointPublicationReceipt()).toBeUndefined();
+    reopened.confirmCheckpointPublication(receipt);
+    expect(
+      reopened.driver.db.prepare("SELECT checkpoint FROM replica_state").pluck().get()
+    ).toEqual(futureBytes);
   }
 );
 
@@ -706,6 +842,14 @@ it("Rust 持久端重建规划器后仍报告坏包与缺片，补齐发布组�
     source.checkpoint()
   );
   try {
+    const { provider } = memoryObjects();
+    const receipt = await publishReplicaCheckpoint(
+      provider,
+      "native-checkpoint/",
+      await phone.publicationCheckpointSource()
+    );
+    await phone.confirmCheckpointPublication(receipt);
+    expect(await phone.checkpointPublicationReceipt()).toEqual(receipt);
     source.write(db => db.exec("UPDATE notes SET title='ready'"));
     source.write(db => db.exec("UPDATE notes SET body='ready'"));
     source.registerPublication({
@@ -737,6 +881,7 @@ it("Rust 持久端重建规划器后仍报告坏包与缺片，补齐发布组�
       configuration,
       policies
     );
+    expect(await phone.checkpointPublicationReceipt()).toEqual(receipt);
     expect(await phone.backlog()).toMatchObject({ waiting: true, invalid: true });
     await phone.receive(last);
     await phone.reconcile();

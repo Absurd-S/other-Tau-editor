@@ -1,3 +1,4 @@
+import type { ReplicaCheckpointPublicationReceipt } from "@tau/database-replication/checkpoint-transfer";
 import type { ReplicaHistoryGcEndpoint } from "@tau/database-replication/main/history-gc-endpoint";
 import type { ReplicaDiagnosticEvent } from "@tau/database-replication/diagnostics";
 import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
@@ -119,6 +120,11 @@ export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
   backlog: { input: undefined; output: ReplicaBacklog };
   flushPublications: { input: undefined; output: PublicationFlushResult };
   refreshProjections: { input: undefined; output: void };
+  checkpointPublicationReceipt: {
+    input: undefined;
+    output: ReplicaCheckpointPublicationReceipt | undefined;
+  };
+  confirmCheckpointPublication: { input: ReplicaCheckpointPublicationReceipt; output: void };
   checkpointOpen: {
     input: "current" | "publication";
     output: { stream: number; header: ReplicaCheckpoint; rowCount: number };

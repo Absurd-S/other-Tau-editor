@@ -11,7 +11,12 @@ import {
   decodeReplicaEvent,
 } from "@tau/db-schema/replication";
 import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
-import { publishReplicaCheckpoint, readReplicaCheckpointHeader } from "./checkpoint-transfer";
+import {
+  publishReplicaCheckpoint,
+  readReplicaCheckpointHeader,
+  reuseReplicaCheckpointPublication,
+  type ReplicaCheckpointPublicationReceipt,
+} from "./checkpoint-transfer";
 import {
   replicaObjectExists,
   bytesHash,
@@ -62,6 +67,11 @@ export interface ReplicaEndpoint
   schemaHistory?(): Promise<Uint8Array | undefined>;
   checkpointSource(): ReplicaCheckpointSource | Promise<ReplicaCheckpointSource>;
   publicationCheckpointSource?(): ReplicaCheckpointSource | Promise<ReplicaCheckpointSource>;
+  checkpointPublicationReceipt?():
+    | ReplicaCheckpointPublicationReceipt
+    | undefined
+    | Promise<ReplicaCheckpointPublicationReceipt | undefined>;
+  confirmCheckpointPublication?(receipt: ReplicaCheckpointPublicationReceipt): void | Promise<void>;
   frames(): readonly Uint8Array[] | Promise<readonly Uint8Array[]>;
   framesPage?(after?: string): Promise<ReplicaFramePage>;
   flushPublications?(): PublicationFlushResult | Promise<PublicationFlushResult>;
@@ -589,7 +599,33 @@ export class AutomaticReplicaSync {
           anchor.rowCount !== checkpoint.rowCount
         )
           throw new Error("REPLICA_ROLLUP_INVALID: 远端原基线锚点不符，原材料保留");
-      } else await publishReplicaCheckpoint(this.provider, this.dataRoot, checkpoint);
+      } else {
+        const receipt = await this.endpoint.checkpointPublicationReceipt?.();
+        const reused =
+          receipt &&
+          (await reuseReplicaCheckpointPublication(
+            this.provider,
+            this.dataRoot,
+            checkpoint,
+            receipt,
+            () => {
+              if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
+            }
+          ));
+        if (reused && receipt)
+          this.diagnostics.emit("transport", "skip", {
+            count: checkpoint.rowCount,
+            eventHash: receipt.manifestHash,
+          });
+        if (!reused) {
+          const published = await publishReplicaCheckpoint(
+            this.provider,
+            this.dataRoot,
+            checkpoint
+          );
+          await this.endpoint.confirmCheckpointPublication?.(published);
+        }
+      }
       this.diagnostics.emit("transport", "checkpoint", {
         count: checkpoint.rowCount,
         durationMs: Date.now() - started,

@@ -5142,3 +5142,17 @@ ea091719c专用Debug／Apple Development包63.116秒构建完成；活动前端�
 停止后独立169表1914486行、SQL类型及隐藏rowid核验10.138秒，仅873条resource_local_files换为当前手机容器定位；633304逻辑行／身份、原29事件／10发件、0未知状态、0待确认捕获保留。完整3486份资源18975488原字节与声明SHA及冻结原件一致，4791份原远端对象名称／摘要和实际字节SHA一致，0新对象／0 PUT，原始及审计main／WAL输入摘要保持。主文件377896960字节、WAL4161232字节；仍超体积预期，不用只报main掩盖WAL。见after-bound/{summary,audit/original-row-differences,resource-originals-audit}.json及stage6-first-receipt-{originals,bytes}.log。
 
 已清理8份已完成、可重建的旧私有规划快照，逻辑3022290944字节；原冻结源、权威主库、重开前未确认队列及报告全部保留，未测物理回收量，见stage6/completed-first-capture-planning-cleanup.json。当前不再原样重开这个包，下一唯一项为冷重开时原检查点重复核验的成本：先检查已有发布见证及不可变清单的复用契约，必须精确证明同一原件并保留缺失／冲突／坏材料的校验回退，不新增归档恢复体系；定向核验后才安排新的手机窗口。资源总巡视成本、严格HTTP冷重开、剩余体积及未测平台仍未销项，mainReplicationReleaseReady=false。
+
+## 阶段6原检查点发布回执的精确复用
+
+原清单只有检查点身份和行数，不能据此跳过原行核验。本块在现有replica_state.checkpoint本机头保存版本化publicationReceipt，绑定实际全量校验并发布后的清单SHA、命名空间SHA、规范头SHA及行数；不新建表、不复制业务行，不改变线上检查点／事件或压缩字典。自动通道重开先核对回执与当前原基线，再核验远端原清单、全部分片存在性及末端清单未变，完全一致才跳过旧行重建；缺回执／清单／分片回到原完整发布，矛盾清单拒绝并保留。提供方仍只收发字节，不增加版本协商；本机回执不授予水位或GC权限。两端普通共同端点及移动Worker已装配，其他未实现可选端口的端点继续旧完整路径。
+
+Node／WASM实际SQLite事务、真实关闭重开及普通AutomaticReplicaSync冷窗口通过：拒绝任何旧行重读仍能idle、0 PUT；回执写入故障保全原头，重复确认不改观察戳，缺片返回完整补片路径，同头／同行数的分页清单篡改与末端竞态拒绝，未来回执版本保留原字节。网络及规划续接43项通过，1项其他大二进制门控未执行不计通过；真实Rust持久端另确认新本机头经过短CAS保存且重建规划器后仍可读取，原坏包／缺组等待和独立事实继续保留。网络eval显式采用Node环境，避免jsdom跨realm Uint8Array与现有SHA库边界不符；首次环境拒绝日志保留，不算产品故障或通过。见stage6-checkpoint-receipt-{network-final,cold-entry,native-port}.log。
+
+同一8cbc38264冻结真机全库隔离副本，经共同PlannedReplicaEndpoint、真实Rust及原HTTP字节提供方，首次严格发布读取632372行／1295个内部页，所有原分片及完整清单匹配，94193.085毫秒、0 PUT，Node峰值744944KiB，不包含Rust。随后回执保存被专项适配器遗漏的crashBeforeCommit过滤拒绝；生产适配器原本已经过滤，本块不放宽原生解析。失败后独立169表1914486行／隐藏rowid核验10.256秒零差异，原29事件／10发件／0捕获不变。保留失败、完整校验回执及重试前main／WAL／SHM，从该已证明结果续接，不重复94秒全量工作、不重建空库或删队列。
+
+修正专项适配器后，实际Native保存273字节回执耗时72.861毫秒；关闭原生进程及规划观察后重开867.788毫秒，原HTTP清单及1266个分片的冷复用795.834毫秒、2 GET／1266次准确列举、0 PUT，旧行分页器被设置为读取即失败仍通过。Node重试进程峰值346720KiB，不包含Rust；这与前一严格发布是中断前后的独立分段，不能相加或冒充普通宿主／手机启动耗时。现场checkpoint-receipt-probe/5d1f9d51-d91a-4524-839c-42a93442774f，原失败摘要另存summary-before-resume，见stage6-checkpoint-receipt-{real,native-resume}.log。
+
+独立只读169表1914486行、类型／隐藏rowid对账13.816秒，仅replica_state的checkpoint本机头变化；另用只读SQL及Python独立验证全部旧头属性、其余状态列、原事件／发件完全一致，新增回执与实际远端清单SHA及命名空间匹配。头部240→535字节，回执273字节，replica_state的dbstat均4096字节，线上清单未变化；输入main／WAL摘要保持。见original-row-differences.json、local-receipt-audit.json及stage6-checkpoint-receipt-originals.log。
+
+生产构建的实际Chromium Worker→Rust、三端HTTP、完整重放及文件／流式边界通过，选中1项231.157秒，另1项独立文件规模门控未执行不计通过；不是iPhone或真实全库整轮。两端类型及Vite生产构建、数据库边界通过，见stage6-checkpoint-receipt-{worker-production,mobile-types-final,desktop-types-final,mobile-build,desktop-build,boundaries}.log。SQL结构未变，不改变主库版本或协议代次。下一唯一项为含本回执的新专用iPhone普通入口：首次旧库仍需完整核验一次再建立回执，后续可精确复用；仍按480秒上限，普通就绪后才做严格冷窗口。资源总巡视成本、体积超预期及未测平台保持缺口，mainReplicationReleaseReady=false。

@@ -27,6 +27,7 @@ import {
   MAX_COUNTER,
   REPLICA_METADATA,
   readLogicalRows,
+  readObject,
   reconcileReplicaEvents,
   replicaEventId,
   replicationTable,
@@ -93,6 +94,11 @@ import {
   type ReplicaRollupPart,
 } from "./rollup-transfer";
 import { bytesHash } from "./objects";
+import {
+  readReplicaCheckpointPublicationReceipt,
+  replicaCheckpointReceiptMatchesSource,
+  type ReplicaCheckpointPublicationReceipt,
+} from "./checkpoint-transfer";
 import { readReplicaRetentionRoots, type ReplicaRootContributor } from "./retention-roots";
 import {
   replicaResourceCollectionHeld,
@@ -939,6 +945,35 @@ export class ReplicaStore {
       })(),
     };
   }
+  checkpointPublicationReceipt(): ReplicaCheckpointPublicationReceipt | undefined {
+    const value = readObject(JSON.parse(decodeUtf8(this.state().checkpoint)));
+    return readReplicaCheckpointPublicationReceipt(value.publicationReceipt);
+  }
+  confirmCheckpointPublication(input: ReplicaCheckpointPublicationReceipt): void {
+    if (this.#depth || this.driver.db.inTransaction) throw new Error("检查点发布回执需要空闲观察");
+    const receipt = readReplicaCheckpointPublicationReceipt(input);
+    if (
+      !receipt ||
+      !replicaCheckpointReceiptMatchesSource(receipt, this.publicationCheckpointSource())
+    )
+      throw new Error("检查点发布回执不属于当前原基线，原材料保留");
+    const before = this.state().checkpoint;
+    const value = readObject(JSON.parse(decodeUtf8(before)));
+    if (!Array.isArray(value.rows) || value.rows.length) return;
+    const previous = value.publicationReceipt;
+    if (
+      previous !== undefined &&
+      (!previous || typeof previous !== "object" || Reflect.get(previous, "version") !== 1)
+    )
+      return;
+    const bytes = Buffer.from(canonicalJson({ ...value, publicationReceipt: receipt }));
+    if (Buffer.from(before).equals(bytes)) return;
+    this.metadataMutation(() =>
+      this.driver.db.transaction(() => {
+        this.driver.db.prepare("UPDATE replica_state SET checkpoint=? WHERE id='main'").run(bytes);
+      })()
+    );
+  }
   publicationCheckpointSource(): ReplicaCheckpointSource {
     const bytes = this.state().checkpoint;
     const profile = this.#history.frameProfile(bytes);
@@ -1753,7 +1788,7 @@ export class ReplicaStore {
     if (!this.#peers) throw new Error("REPLICA_PEER_UNAVAILABLE");
     return this.#peers;
   }
-  private peerMutation<T>(body: () => T): T {
+  private metadataMutation<T>(body: () => T): T {
     const owned = this.#verifiedFactsStamp === this.driver.stamp();
     const result = body();
     if (owned) this.#verifiedFactsStamp = this.driver.stamp();
@@ -1768,7 +1803,7 @@ export class ReplicaStore {
     generation: string;
     rebind?: (database: Database.Database, currentActor: string) => void;
   }) {
-    const result = this.peerMutation(() =>
+    const result = this.metadataMutation(() =>
       replaceReplicaActor(
         this.driver,
         {
@@ -1822,7 +1857,7 @@ export class ReplicaStore {
     const hashes = readReplicaRollupPage(input.bytes, input.part).map(bytes =>
       Buffer.from(bytesHash(bytes), "hex")
     );
-    this.peerMutation(() =>
+    this.metadataMutation(() =>
       this.driver.db
         .transaction(() => {
           const insert = this.driver.db.prepare(
@@ -1863,7 +1898,7 @@ export class ReplicaStore {
     if (!Number.isSafeInteger(schemaRevision) || manifest.schemaRevision > schemaRevision)
       throw new Error("REPLICA_PROFILE_CHANGED: 滚动接纳要求更新软件");
     this.reconcile();
-    this.peerMutation(() =>
+    this.metadataMutation(() =>
       this.driver.db
         .transaction(() => {
           const position = this.peerPosition();
@@ -1943,7 +1978,7 @@ export class ReplicaStore {
           covered: Readonly<Record<string, string>>;
         })
       : undefined;
-    return this.peerMutation(() =>
+    return this.metadataMutation(() =>
       this.peerStore().watermark(
         {
           name: this.#deviceName,
@@ -1973,13 +2008,13 @@ export class ReplicaStore {
     return this.peerStore().known(hashes);
   }
   receivePeer(bytes: Uint8Array): "known" | "invalid" {
-    return this.peerMutation(() => this.peerStore().receive(bytes));
+    return this.metadataMutation(() => this.peerStore().receive(bytes));
   }
   confirmPeer(digest: string): void {
-    this.peerMutation(() => this.peerStore().confirm(digest));
+    this.metadataMutation(() => this.peerStore().confirm(digest));
   }
   retirePeer(actor: string): Uint8Array {
-    return this.peerMutation(() => this.peerStore().retire(actor, Date.now()));
+    return this.metadataMutation(() => this.peerStore().retire(actor, Date.now()));
   }
   acceptSchema(input: ReplicaSchemaAnnouncement): void {
     if (!this.#unknownState)
