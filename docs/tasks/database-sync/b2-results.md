@@ -5156,3 +5156,13 @@ Node／WASM实际SQLite事务、真实关闭重开及普通AutomaticReplicaSync�
 独立只读169表1914486行、类型／隐藏rowid对账13.816秒，仅replica_state的checkpoint本机头变化；另用只读SQL及Python独立验证全部旧头属性、其余状态列、原事件／发件完全一致，新增回执与实际远端清单SHA及命名空间匹配。头部240→535字节，回执273字节，replica_state的dbstat均4096字节，线上清单未变化；输入main／WAL摘要保持。见original-row-differences.json、local-receipt-audit.json及stage6-checkpoint-receipt-originals.log。
 
 生产构建的实际Chromium Worker→Rust、三端HTTP、完整重放及文件／流式边界通过，选中1项231.157秒，另1项独立文件规模门控未执行不计通过；不是iPhone或真实全库整轮。两端类型及Vite生产构建、数据库边界通过，见stage6-checkpoint-receipt-{worker-production,mobile-types-final,desktop-types-final,mobile-build,desktop-build,boundaries}.log。SQL结构未变，不改变主库版本或协议代次。下一唯一项为含本回执的新专用iPhone普通入口：首次旧库仍需完整核验一次再建立回执，后续可精确复用；仍按480秒上限，普通就绪后才做严格冷窗口。资源总巡视成本、体积超预期及未测平台保持缺口，mainReplicationReleaseReady=false。
+
+## 阶段6发布回执包的iPhone首次核验与保全
+
+b264ea651专用iPhone Debug／Apple Development包93.454秒编译完成，保留原隔离库、配对与队列安装；活动前端及原生端口指纹已核对，生产项目配置已恢复。本轮是旧库首次建立发布回执，原本没有回执，不能据此宣称已跳过基线。普通窗口480.406秒未就绪，按原PID停止专用应用，未开启严格冷窗口，0 PUT；922次有效进程组采样的观察峰值578871400字节（552.055MiB），不是完整运行峰值或成功启动成绩。现场physical-ios/stage6-current-b264ea651，见stage6-checkpoint-receipt-device-{build,install,observe,memory}.log。
+
+实际初始规划93229毫秒，632372条原基线核验173142毫秒；首轮资源36955毫秒，含首次捕获转换35704毫秒；会话捕获22822／接收18779毫秒，均无新业务事实。随后资源持续推进45轮／878件，常规资源轮中位1452毫秒，末次pending2631；这里是资源巡视待办，不是已归零的表级pending。停止时主库377896960字节、WAL4152992字节、SHM32768字节，633304条逻辑行／身份、原29事件／10发件、0未知状态／0未确认捕获保持，不以窗口未报错当作整轮通过。
+
+停机后冻结main／WAL／SHM及日志，另复制审计库恢复WAL；独立只读169表1914486行／类型／隐藏rowid对账16.197秒，仅888条本机资源路径及1条checkpoint头变化。额外独立核验全部旧头属性及其他状态列完全一致，新回执273字节、头240→535字节，绑定实际远端清单、命名空间及全部1266份原分片SHA，replica_state仍4096字节。全部3486份资源18975488字节逐分片SHA及最初原字节一致，888条路径变化有同一原件证明；4791份远端原对象均保全且内容摘要一致，0新对象／0 PUT。所有审计输入main／WAL摘要保持。见after-bound/audit/original-row-differences.json、local-receipt-audit.json、resource-originals-audit.json及stage6-checkpoint-receipt-device-{originals,local-receipt,bytes}.log。
+
+本轮证明旧手机库已经耐久保存精确发布回执，尚未证明手机复用回执或整轮就绪。下一唯一项为不重装该包、沿同一已核验回执库重开的一次480秒上限普通续接，直接检查是否跳过173秒原行核验；仅普通就绪后才做严格冷窗口，失败则定位新增证据，不再原样盲跑。资源总成本、体积超预期、热回执／投影、完整终验及未测平台仍未关闭，mainReplicationReleaseReady=false。
