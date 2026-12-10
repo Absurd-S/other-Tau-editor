@@ -697,7 +697,6 @@ export const standardReplicaCodecs: ReplicaCodecs = {
     rowValidation: createHistoryResourceAdmission().historyResourceRowValidation,
   },
   "data-table@1": tableReplicaCodec,
-  "operation-subject@1": jsonValueReplicaCodec(validateOperationSubject),
   "operation-subject@2": immutableJsonValueReplicaCodec(validateOperationSubject),
   "operation-recovery@1": {
     ...immutableJsonValueReplicaCodec(validateOperationSubject),
