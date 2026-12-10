@@ -54,6 +54,7 @@ it("关闭自动同步的冷宿主只读耐久状态，不创建网络会话；�
       ...config,
       pollIntervalMs: 600_000,
       syncOnForeground: false,
+      resourceDownloadMode: "idle-prefetch",
     });
     await host.pause();
     await host.resume();
@@ -62,6 +63,7 @@ it("关闭自动同步的冷宿主只读耐久状态，不创建网络会话；�
       autoSyncEnabled: false,
       pollIntervalMs: 600_000,
       syncOnForeground: false,
+      resourceDownloadMode: "idle-prefetch",
     });
     expect(host.status).toMatchObject({ phase: "waiting", pendingLocal: true });
     pending = false;

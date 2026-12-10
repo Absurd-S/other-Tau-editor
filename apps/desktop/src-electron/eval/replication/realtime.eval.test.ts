@@ -69,6 +69,7 @@ async function setup(autoSyncEnabled = true) {
       autoSyncEnabled,
       pollIntervalMs: 60_000,
       syncOnForeground: false,
+      resourceDownloadMode: "on-demand",
     }
   );
   cleanup.push(async () => {

@@ -50,6 +50,13 @@ export class ReplicaResourceObjects {
       `${libraryObjectRoot(this.scope.source, this.scope.epoch)}resources/chunks/${sha256}.bin`
     );
   }
+  markedHashes(): readonly string[] {
+    return [
+      ...new Set(
+        this.current().marks.flatMap(mark => mark.mark.objects.map(object => object.sha256))
+      ),
+    ];
+  }
   private verify(part: Part, bytes: Uint8Array): void {
     if (
       !Number.isSafeInteger(part.size) ||

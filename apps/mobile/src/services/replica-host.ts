@@ -30,6 +30,7 @@ import type { WorkerReplicaOptions } from "./replica-worker/protocol";
 type MobileReplicaProvider = ReplicaObjectProvider & { close?(): Promise<void> };
 export interface MobileReplicaRegistration {
   readonly schedule?: ReplicaSyncConfigurationPort;
+  readonly canIdlePrefetch?: () => boolean;
   readonly pendingLocal?: (scope: MobileCaptureScope) => Promise<boolean>;
   readonly scope: MobileCaptureScope;
   readonly options: WorkerReplicaOptions;
@@ -295,6 +296,7 @@ export class MobileReplicaHost {
       clearTimeout(this.recoveryTimer);
       this.recoveryTimer = undefined;
     }
+    this.session?.resources?.configure(this.configuration.resourceDownloadMode);
     this.session?.sync.configure(this.configuration);
     if (this.configuration.autoSyncEnabled && this.wanted && !this.session)
       await this.openSession(true, false, false);
@@ -441,7 +443,11 @@ export class MobileReplicaHost {
               provider,
               check,
               this.transport,
-              this.diagnostics
+              this.diagnostics,
+              undefined,
+              () =>
+                (typeof document === "undefined" || document.visibilityState === "visible") &&
+                (this.registration.canIdlePrefetch?.() ?? true)
             )
           : undefined;
         const sessions = worker.endpoint.profile.tables.some(
@@ -487,10 +493,10 @@ export class MobileReplicaHost {
           this.registration.schemaRevision,
           this.registration.pollMilliseconds,
           resources &&
-            (async () => {
+            (async (_check, context) => {
               const started = Date.now();
               this.diagnostics.changed("resource", "start", { tables: ["resource_blobs"] });
-              const progress = await resources.sync();
+              const progress = await resources.sync(undefined, context);
               const durationMs = Date.now() - started;
               if (durationMs >= 1000)
                 this.diagnostics.emit("resource", "prepared", {

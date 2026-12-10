@@ -139,6 +139,10 @@ export interface ReplicaMaintenanceContext {
   peers(): Promise<ReplicaPeerView>;
   publishAdmitted?(request: unknown): Promise<string>;
 }
+export interface ReplicaResourceSyncContext {
+  readonly configuration: ReplicaSyncConfiguration;
+  canIdlePrefetch(): boolean;
+}
 function readDataScope(input: unknown): ReplicaDataScope {
   const value = readObject(input);
   if (
@@ -232,7 +236,8 @@ export class AutomaticReplicaSync {
     readonly schemaRevision = 1,
     pollMilliseconds?: number,
     private readonly syncResources?: (
-      check: () => void
+      check: () => void,
+      context: ReplicaResourceSyncContext
     ) => Promise<NonNullable<ReplicationStatus["resources"]>>,
     dataScope?: ReplicaDataScope,
     readonly diagnostics: ReplicaDiagnostics = new ReplicaDiagnostics(endpoint.configuration),
@@ -316,6 +321,7 @@ export class AutomaticReplicaSync {
   }
   configure(value: ReplicaSyncConfiguration): void {
     const previouslyEnabled = this.#configuration.autoSyncEnabled;
+    const previousMode = this.#configuration.resourceDownloadMode;
     this.#configuration = readReplicaSyncConfiguration(value);
     this.#pollOverride = undefined;
     if (!value.autoSyncEnabled) {
@@ -330,6 +336,8 @@ export class AutomaticReplicaSync {
         resources: this.#resources,
       });
     this.armTimer();
+    if (previousMode !== value.resourceDownloadMode && value.autoSyncEnabled && this.#running)
+      this.schedule();
   }
   async refreshPending(pendingLocal?: boolean): Promise<void> {
     if (pendingLocal !== undefined) this.#pendingLocal = pendingLocal;
@@ -1023,12 +1031,34 @@ export class AutomaticReplicaSync {
     this.#waitingForPreparation ||= !fieldsReady;
     this.#activePhase = "plan";
     await this.endpoint.reconcile();
+    this.#backlog = await this.endpoint.backlog();
+    if (this.#peers && fieldsReady)
+      this.#peerView = await this.#peers.after(
+        peerRound?.canPublish ? peerRound.publishedSequence : undefined
+      );
     if (this.#running && this.syncResources) {
       this.#activePhase = "resource";
       const previousPending = this.#resources?.pending ?? Number.POSITIVE_INFINITY;
-      this.#resources = await this.syncResources(() => {
-        if (!this.#running) throw new DOMException("资料库资源同步已停止", "AbortError");
-      });
+      const pendingLocal = (await this.endpoint.localPending?.()) ?? false;
+      const readConfiguration = () => this.configuration;
+      this.#resources = await this.syncResources(
+        () => {
+          if (!this.#running) throw new DOMException("资料库资源同步已停止", "AbortError");
+        },
+        {
+          get configuration() {
+            return readConfiguration();
+          },
+          canIdlePrefetch: () =>
+            this.#running &&
+            !this.#dirty &&
+            !pendingLocal &&
+            !this.#waitingForPreparation &&
+            !this.#backlog?.waiting &&
+            !this.#backlog?.invalid &&
+            !this.#backlog?.incompatible,
+        }
+      );
       if (
         this.#resources.examined > 0 &&
         this.#resources.pending > 0 &&
@@ -1044,10 +1074,6 @@ export class AutomaticReplicaSync {
         failed: this.#resources.failed.length,
       });
     this.#backlog = await this.endpoint.backlog();
-    if (this.#peers && fieldsReady)
-      this.#peerView = await this.#peers.after(
-        peerRound?.canPublish ? peerRound.publishedSequence : undefined
-      );
     if (this.#backlog.incompatible && !this.#backlog.invalid && recovered) {
       this.#dirty = true;
       return;

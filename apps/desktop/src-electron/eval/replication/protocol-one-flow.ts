@@ -131,7 +131,12 @@ export async function runProtocolOneFlow(directory: string, anchor: ProfileAncho
       undefined,
       undefined,
       undefined,
-      { autoSyncEnabled: false, pollIntervalMs: 300_000, syncOnForeground: true }
+      {
+        autoSyncEnabled: false,
+        pollIntervalMs: 300_000,
+        syncOnForeground: true,
+        resourceDownloadMode: "on-demand",
+      }
     );
     syncs.push(sync);
     return sync;

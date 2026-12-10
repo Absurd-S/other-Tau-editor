@@ -1293,9 +1293,14 @@ it("移动资源调度按规范排除身份跳过字节，恢复后重新进入�
       },
     },
     { rows: async sql => db.prepare(sql).all() as Record<string, unknown>[] },
-    { get: unavailable, putImmutable: unavailable, list: unavailable },
+    { get: async () => undefined, putImmutable: unavailable, list: async () => ({ names: [] }) },
     () => undefined,
-    unavailable
+    async <T>(_command: string, args: { payload: unknown }): Promise<T> => {
+      const payload = args.payload as { action: string };
+      if (payload.action === "cacheInventory")
+        return { usedBytes: 8, blobs: [id], chunks: [] } as T;
+      return unavailable();
+    }
   );
   expect(await mobile.sync()).toMatchObject({ pending: 0, failed: [] });
   db.prepare("DELETE FROM resource_sync_blacklist").run();
@@ -1407,8 +1412,8 @@ it("容量回收只淘汰远端原字节已确认的冷副本，保留在用与�
   const coldBytes = originals[1];
   if (!hot || !cold || !unconfirmed || !coldBytes) throw new Error("缺少缓存契约材料");
   await files.transfer(hot);
-  await files.transfer(cold);
   const hotPath = await files.resolve(hot);
+  await files.transfer(cold);
   if (!hotPath) throw new Error("在用文件未就绪");
   expect(importWasUnconfirmed).toBe(true);
   expect(files.retentionPins()).toEqual({ complete: true, ids: [resourceReferenceId(hot)] });

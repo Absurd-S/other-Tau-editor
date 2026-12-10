@@ -93,6 +93,7 @@ import { openDesktopReplicaRollupSnapshot } from "./rollup-snapshot";
 
 export interface DesktopReplicaRegistration {
   readonly schedule?: ReplicaSyncConfigurationPort;
+  readonly canIdlePrefetch?: () => boolean;
   readonly configuration: ReplicaConfiguration;
   readonly schemaRevision: number;
   readonly dataScope?: ReplicaDataScope;
@@ -548,18 +549,24 @@ export class DesktopReplicaHost {
       check();
       const resources =
         hasResources && registration.resourceDirectory
-          ? new ReplicaResourceFiles(store, registration.resourceDirectory, provider, () =>
-              this.notify({
-                ...connection,
-                tables: ["resource_local_files"],
-                revision: String(
-                  driver.db
-                    .prepare("SELECT revision FROM replica_state WHERE id='main'")
-                    .safeIntegers(true)
-                    .pluck()
-                    .get()
-                ),
-              })
+          ? new ReplicaResourceFiles(
+              store,
+              registration.resourceDirectory,
+              provider,
+              () =>
+                this.notify({
+                  ...connection,
+                  tables: ["resource_local_files"],
+                  revision: String(
+                    driver.db
+                      .prepare("SELECT revision FROM replica_state WHERE id='main'")
+                      .safeIntegers(true)
+                      .pluck()
+                      .get()
+                  ),
+                }),
+              undefined,
+              registration.canIdlePrefetch
             )
           : undefined;
       retentionResources = resources;
@@ -697,8 +704,8 @@ export class DesktopReplicaHost {
           registration.schemaRevision,
           undefined,
           resources &&
-            (async check => {
-              const progress = await resources.sync(check);
+            (async (check, context) => {
+              const progress = await resources.sync(check, undefined, context);
               if (captureSessions) {
                 const { captureMediaSessionLogs, receiveMediaSessionLogs, readSessionResource } =
                   await import("./prepare-pdf-sources");
@@ -816,6 +823,7 @@ export class DesktopReplicaHost {
         clearTimeout(session.recoveryTimer);
         session.recoveryTimer = undefined;
       }
+      session.resources?.configure(saved.resourceDownloadMode);
       session.sync.configure(saved);
     }
     return saved;

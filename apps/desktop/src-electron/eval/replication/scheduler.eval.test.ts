@@ -221,11 +221,19 @@ it("本机配置按设备库独立持久化，重开保留选择且不改写配�
   expect(await registrations.readSyncConfiguration("device-a")).toEqual(config());
   await registrations.writeSyncConfiguration(
     "device-a",
-    config({ autoSyncEnabled: false, pollIntervalMs: 600_000 })
+    config({
+      autoSyncEnabled: false,
+      pollIntervalMs: 600_000,
+      resourceDownloadMode: "idle-prefetch",
+    })
   );
   const reopened = new ReplicaRegistrations(port);
   expect(await reopened.readSyncConfiguration("device-a")).toEqual(
-    config({ autoSyncEnabled: false, pollIntervalMs: 600_000 })
+    config({
+      autoSyncEnabled: false,
+      pollIntervalMs: 600_000,
+      resourceDownloadMode: "idle-prefetch",
+    })
   );
   expect(await reopened.readSyncConfiguration("device-b")).toEqual(config());
   expect(await reopened.readGeneration("device-a")).toEqual(registered);

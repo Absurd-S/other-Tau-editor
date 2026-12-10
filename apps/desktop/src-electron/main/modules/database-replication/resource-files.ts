@@ -2,6 +2,12 @@ import { replicaResourceFactSql } from "@tau/database-replication/resource-facts
 import {
   REPLICA_RESOURCE_PAGE_LIMIT,
   replicaResourcePageBudget,
+  replicaResourcePageSql,
+  replicaResourceUploadSql,
+  replicaResourcePrefetchSql,
+  ReplicaResourceDownloads,
+  ReplicaResourcePrefetchYield,
+  type ReplicaResourceInventory,
 } from "@tau/database-replication/resource-sync-page";
 import Database from "better-sqlite3";
 import { lstatSync } from "node:fs";
@@ -25,6 +31,8 @@ import {
 } from "@tau/db-schema/sync-protocol";
 import type { VerifiedReplicaResourceGcMark } from "@tau/database-replication/resource-gc-lifecycle";
 import { readLocalFileSlice } from "../../services/chunked-sync";
+import type { ReplicaResourceDownloadMode } from "@tau/database-replication/schedule";
+import type { ReplicaResourceSyncContext } from "@tau/database-replication/transport";
 import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
 import { libraryObjectRoot } from "@tau/database-replication/transport";
 import type { ReplicaStore } from "@tau/database-replication/store";
@@ -60,22 +68,22 @@ export interface ReplicaResourceProgress {
 
 /** 清单随业务库复制，文件和校验过的分片留在宿主目录，重开可继续未完成传输。 */
 export class ReplicaResourceFiles {
-  private after = "";
   private readonly root?: string;
   private readonly objects?: ReplicaResourceObjects;
   private referencesPrepared = false;
   private readonly published = new Set<string>();
   private readonly completed = new Set<string>();
+  private readonly recheckUploads = new Set<string>();
   private readonly failures = new Map<string, string>();
-  private cacheRounds = 0;
-  private cacheBytes = 0;
+  private readonly downloads = new ReplicaResourceDownloads();
   private readonly cacheUse: CacheUse;
   constructor(
     private readonly store: ResourceStore,
     readonly directory: string,
     private readonly provider?: ReplicaObjectProvider,
     private readonly localChanged?: () => void,
-    private readonly quotaBytes = 512 * 1024 * 1024
+    private readonly quotaBytes = 512 * 1024 * 1024,
+    private readonly canIdlePrefetch: () => boolean = () => true
   ) {
     if (!isAbsolute(directory)) throw new Error("资源缓存目录必须是绝对路径");
     if (store.configuration) {
@@ -142,7 +150,6 @@ export class ReplicaResourceFiles {
       this.published.clear();
       this.completed.clear();
       this.failures.clear();
-      this.after = "";
     }
   }
   private rememberPublished(hash: string) {
@@ -415,7 +422,34 @@ export class ReplicaResourceFiles {
       await file.close();
     }
   }
+  configure(mode: ReplicaResourceDownloadMode): void {
+    this.downloads.configure(mode);
+  }
   async resolve(
+    reference: string,
+    check: Check = () => undefined,
+    foreground = true
+  ): Promise<string | undefined> {
+    if (!foreground) return this.resolveFile(reference, check, false);
+    let path: string | undefined;
+    try {
+      path = await this.downloads.foreground(() => this.resolveFile(reference, check, true));
+      return path;
+    } finally {
+      if (
+        path &&
+        !this.downloads.active &&
+        (await this.inventory(check)).usedBytes > this.quotaBytes
+      )
+        await this.trimCache(check).catch(error => {
+          this.checked(check);
+          if (this.store.diagnostics)
+            this.store.diagnostics.changed("resource", "apply", {}, error);
+          else console.warn("[replica] 附件缓存回收等待重试", error);
+        });
+    }
+  }
+  private async resolveFile(
     reference: string,
     check: Check = () => undefined,
     foreground = true
@@ -463,12 +497,30 @@ export class ReplicaResourceFiles {
     reference: string,
     check: Check,
     requested: boolean,
-    refresh: () => Promise<void>
+    refresh: () => Promise<void>,
+    uploadOnly = false
+  ): Promise<boolean> {
+    if (uploadOnly) return this.useTransfer(reference, check, requested, refresh, true);
+    const id = resourceReferenceId(reference);
+    const run = () => this.useTransfer(reference, check, requested, refresh, false);
+    try {
+      return await this.downloads.download(id, run);
+    } catch (error) {
+      if (!requested || !(error instanceof ReplicaResourcePrefetchYield)) throw error;
+      return this.downloads.download(id, run);
+    }
+  }
+  private async useTransfer(
+    reference: string,
+    check: Check,
+    requested: boolean,
+    refresh: () => Promise<void>,
+    uploadOnly: boolean
   ): Promise<boolean> {
     await this.cacheUse.eviction;
     this.cacheUse.active++;
     try {
-      return await this.transferFile(reference, check, requested, refresh);
+      return await this.transferFile(reference, check, requested, refresh, uploadOnly);
     } finally {
       this.cacheUse.active--;
     }
@@ -477,7 +529,8 @@ export class ReplicaResourceFiles {
     reference: string,
     check: Check,
     requested: boolean,
-    refresh: () => Promise<void>
+    refresh: () => Promise<void>,
+    uploadOnly: boolean
   ): Promise<boolean> {
     const id = resourceReferenceId(reference);
     if (
@@ -510,8 +563,10 @@ export class ReplicaResourceFiles {
             `SELECT 1 WHERE ${replicaResourceFactSql(this.db, "?", { requireReference: true })}`
           )
           .get(id)
-      )
+      ) {
+        this.recheckUploads.add(id);
         return true;
+      }
     }
     await this.directories(check);
     const ready = await this.resolve(reference, check, false);
@@ -541,6 +596,11 @@ export class ReplicaResourceFiles {
           if (published.available) this.rememberPublished(published.name);
         }
       } else {
+        if (uploadOnly) {
+          if (!this.published.has(objects.name(part.sha256))) this.recheckUploads.add(id);
+          offset += part.size;
+          continue;
+        }
         const source = await objects.read(part, check);
         this.checked(check);
         if (!source) return false;
@@ -558,6 +618,7 @@ export class ReplicaResourceFiles {
       }
       offset += part.size;
     }
+    if (uploadOnly) return true;
     if (!ready && !(await this.assemble(manifest, check))) return false;
     this.remember(manifest, check);
     if (!ready)
@@ -576,14 +637,7 @@ export class ReplicaResourceFiles {
         collectionHeld: () => replicaResourceCollectionHeld(this.db),
         inventory: async () => {
           await this.directories(check);
-          let usedBytes = 0;
-          for (const folder of ["blobs", "chunks"])
-            for (const name of await readdir(join(this.directory, folder))) {
-              this.checked(check);
-              const info = await lstat(join(this.directory, folder, name));
-              if (!info.isFile() || info.isSymbolicLink()) continue;
-              usedBytes += info.size;
-            }
+          const { usedBytes } = await this.inventory(check);
           this.withQuarantine(false, db =>
             db
               .transaction(() => {
@@ -661,99 +715,151 @@ export class ReplicaResourceFiles {
       }
     );
   }
+  private async inventory(check: Check): Promise<ReplicaResourceInventory> {
+    await this.directories(check);
+    let usedBytes = 0;
+    const blobs: string[] = [],
+      chunks: string[] = [];
+    for (const folder of ["blobs", "chunks"]) {
+      for (const name of await readdir(join(this.directory, folder))) {
+        this.checked(check);
+        const info = await lstat(join(this.directory, folder, name));
+        if (!info.isFile() || info.isSymbolicLink()) continue;
+        usedBytes += info.size;
+        const match = /^([a-f0-9]{64})\.(bin|part)$/.exec(name);
+        if (match?.[1] && match[2] === (folder === "blobs" ? "bin" : "part"))
+          (folder === "blobs" ? blobs : chunks).push(match[1]);
+      }
+    }
+    return { usedBytes, blobs, chunks };
+  }
   async sync(
     check: Check = () => undefined,
-    limit = REPLICA_RESOURCE_PAGE_LIMIT
+    limit = REPLICA_RESOURCE_PAGE_LIMIT,
+    context?: ReplicaResourceSyncContext
   ): Promise<ReplicaResourceProgress> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > REPLICA_RESOURCE_PAGE_LIMIT)
       throw new Error("资源同步分页超过预算");
     this.checked(check);
-    const excluded = new Set<string>(
-      this.store.profile?.tables.some(table => table.name === "resource_sync_blacklist")
-        ? (this.db
-            .prepare(
-              "SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL"
-            )
-            .pluck()
-            .all() as string[])
-        : []
-    );
-    for (const id of excluded) {
-      this.completed.delete(id);
-      this.failures.delete(id);
-    }
-    const withinBudget = replicaResourcePageBudget();
-    let rows = this.db
-      .prepare(
-        `SELECT id FROM resource_blobs WHERE id>? AND ${replicaResourceFactSql(this.db, "resource_blobs.id")} ORDER BY id LIMIT ?`
-      )
-      .pluck()
-      .all(this.after, limit) as string[];
-    if (!rows.length && this.after) {
-      this.after = "";
-      rows = this.db
-        .prepare(
-          `SELECT id FROM resource_blobs WHERE ${replicaResourceFactSql(this.db, "resource_blobs.id")} ORDER BY id LIMIT ?`
-        )
-        .pluck()
-        .all(limit) as string[];
-    }
-    let cacheChanged = false;
-    let examined = 0;
+    if (context) this.configure(context.configuration.resourceDownloadMode);
+    const blacklist = this.store.profile?.tables.some(
+      table => table.name === "resource_sync_blacklist"
+    )
+      ? " AND resource_blobs.id NOT IN(SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL)"
+      : "";
+    const fact = `${replicaResourceFactSql(this.db, "resource_blobs.id")} AND json_type(manifest,'$.chunks')='array'${blacklist}`;
+    if (!this.db.prepare(`SELECT 1 FROM resource_blobs WHERE ${fact} LIMIT 1`).get())
+      return { examined: 0, pending: 0, failed: [] };
+    const inventory = await this.inventory(check);
     let refreshed = false;
     const refresh = async () => {
       if (refreshed) return;
       await this.refreshObjects(check);
       refreshed = true;
     };
-    for (const id of rows) {
+    // 路径见证先刷新，避免旧发布回执使本机原件漏传到退役后的新名字。
+    await refresh();
+    for (const id of this.recheckUploads) this.completed.delete(id);
+    this.recheckUploads.clear();
+    const uploads = replicaResourceUploadSql(inventory, this.completed);
+    const rows = this.db.prepare(replicaResourcePageSql(limit, fact, uploads)).all() as {
+      id: string;
+    }[];
+    const withinBudget = replicaResourcePageBudget();
+    let examined = 0;
+    for (const { id } of rows) {
       if (!withinBudget(examined)) break;
       examined++;
-      if (excluded.has(id)) {
-        this.after = id;
-        continue;
-      }
       try {
-        if (await this.transferScoped(RESOURCE_REFERENCE_PREFIX + id, check, false, refresh)) {
-          if (!this.completed.has(id)) {
-            const manifest = this.manifest(id);
-            if (manifest && !isUnavailableResource(manifest)) {
-              this.cacheBytes += manifest.size * 2;
-              cacheChanged = true;
-            }
-          }
+        if (await this.transferScoped(RESOURCE_REFERENCE_PREFIX + id, check, false, refresh, true))
           this.completed.add(id);
-        } else this.completed.delete(id);
         this.failures.delete(id);
       } catch (error) {
         this.checked(check);
-        this.completed.delete(id);
-        this.store.diagnostics?.changed("resource", "apply", { eventHash: id }, error);
+        this.store.diagnostics?.changed("resource", "upload", { eventHash: id }, error);
         this.failures.set(id, error instanceof Error ? error.message : String(error));
       }
-      this.after = id;
     }
-    const blacklist = this.store.profile?.tables.some(
-      table => table.name === "resource_sync_blacklist"
-    )
-      ? " AND id NOT IN (SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL)"
-      : "";
-    const total = Number(
+    const pending = Number(
       this.db
         .prepare(
-          `SELECT count(*) FROM resource_blobs WHERE ${replicaResourceFactSql(this.db, "resource_blobs.id")}${blacklist}`
+          `SELECT count(*) FROM resource_blobs WHERE ${fact} AND (${replicaResourceUploadSql(inventory, this.completed)})`
         )
         .pluck()
         .get()
     );
-    if (this.cacheBytes > this.quotaBytes && (cacheChanged || ++this.cacheRounds % 32 === 0)) {
-      const result = await this.trimCache(check);
-      this.cacheBytes = Math.max(0, this.cacheBytes - (result?.reclaimedBytes ?? 0));
+    const failed = [...this.failures]
+      .filter(([id]) =>
+        this.db
+          .prepare(
+            `SELECT 1 FROM resource_blobs WHERE id=? AND ${fact} AND (${replicaResourceUploadSql(inventory, this.completed)})`
+          )
+          .get(id)
+      )
+      .map(([id, error]) => ({ id, error }));
+    if (examined && !pending && !failed.length) await this.trimCache(check);
+    const allowed = () =>
+      this.canIdlePrefetch() &&
+      (context?.canIdlePrefetch() ?? true) &&
+      (!context || context.configuration.resourceDownloadMode === "idle-prefetch");
+    if (
+      !pending &&
+      !failed.length &&
+      this.downloads.mode === "idle-prefetch" &&
+      !this.downloads.active &&
+      allowed()
+    ) {
+      const prefetchCheck = this.downloads.prefetchCheck(
+        () => this.checked(check),
+        allowed,
+        () => withinBudget(examined)
+      );
+      if (!this.objects) throw new Error("资源尚未登记同步来源，原文件保留");
+      const candidates = this.db
+        .prepare(
+          replicaResourcePageSql(
+            limit,
+            fact,
+            replicaResourcePrefetchSql(
+              this.objects.markedHashes(),
+              replicaResourceFactSql(this.db, "resource_blobs.id", { requireReference: true })
+            ),
+            true
+          )
+        )
+        .all() as { id: string }[];
+      let usedBytes = (await this.inventory(check)).usedBytes;
+      for (const { id } of candidates) {
+        try {
+          prefetchCheck();
+          const manifest = this.manifest(id);
+          if (!manifest || isUnavailableResource(manifest)) continue;
+          // 分片与拼装文件均占磁盘；保守预留完整两份，绝不靠淘汰为预取腾空间。
+          if (usedBytes + manifest.size * 2 > Math.floor(this.quotaBytes * 0.85)) break;
+          examined++;
+          const downloaded = await this.transferScoped(
+            RESOURCE_REFERENCE_PREFIX + id,
+            prefetchCheck,
+            false,
+            refresh
+          );
+          usedBytes = (await this.inventory(check)).usedBytes;
+          if (!downloaded) break;
+        } catch (error) {
+          if (error instanceof ReplicaResourcePrefetchYield) break;
+          this.checked(check);
+          this.store.diagnostics?.changed("resource", "download", { eventHash: id }, error);
+          return {
+            examined,
+            pending,
+            failed: [
+              ...failed,
+              { id, error: error instanceof Error ? error.message : String(error) },
+            ],
+          };
+        }
+      }
     }
-    return {
-      examined,
-      pending: Math.max(0, total - this.completed.size),
-      failed: [...this.failures].map(([id, error]) => ({ id, error })),
-    };
+    return { examined, pending, failed };
   }
 }

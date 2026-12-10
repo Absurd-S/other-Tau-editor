@@ -3,7 +3,14 @@ import {
   REPLICA_RESOURCE_PAGE_LIMIT,
   replicaResourcePageBudget,
   replicaResourcePageSql,
+  replicaResourceUploadSql,
+  replicaResourcePrefetchSql,
+  readReplicaResourceInventory,
+  ReplicaResourceDownloads,
+  ReplicaResourcePrefetchYield,
 } from "@tau/database-replication/resource-sync-page";
+import type { ReplicaResourceDownloadMode } from "@tau/database-replication/schedule";
+import type { ReplicaResourceSyncContext } from "@tau/database-replication/transport";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { invoke } from "@tauri-apps/api/core";
 import { Buffer } from "@tau/database-replication/bytes";
@@ -64,16 +71,16 @@ export async function archiveMobileReplicaResource(
 /** 清单随事实复制，分片逐个校验；完整原件确认后才记录本机可用。 */
 export class MobileReplicaResources {
   private readonly factSql = createReplicaResourceFactReader(sql => this.endpoint.rows(sql));
-  private after = "";
   private completed = new Set<string>();
+  private readonly recheckUploads = new Set<string>();
   private failures = new Map<string, string>();
   private published = new Set<string>();
   private readonly scope: MobileCaptureScope;
   private readonly root: string;
   private readonly objects: ReplicaResourceObjects;
   private referencesPrepared = false;
-  private cacheRounds = 0;
-  private cacheBytes = 0;
+  private readonly downloads = new ReplicaResourceDownloads();
+  private eviction?: Promise<unknown>;
   constructor(
     scope: MobileCaptureScope,
     private readonly endpoint: ResourceEndpoint,
@@ -85,7 +92,8 @@ export class MobileReplicaResources {
       epoch: scope.configuration.epoch,
       actor: scope.configuration.actor,
     }),
-    private readonly quotaBytes = 256 * 1024 * 1024
+    private readonly quotaBytes = 256 * 1024 * 1024,
+    private readonly canIdlePrefetch: () => boolean = () => true
   ) {
     this.scope = structuredClone(scope);
     this.root = `${libraryObjectRoot(scope.configuration.sourceId, scope.configuration.epoch)}resources/chunks/`;
@@ -176,14 +184,15 @@ export class MobileReplicaResources {
       this.published.clear();
       this.completed.clear();
       this.failures.clear();
-      this.after = "";
     }
   }
   private async transfer(
     id: string,
     manifest: ChunkManifest,
     requested = false,
-    refresh = () => this.refreshObjects()
+    refresh = () => this.refreshObjects(),
+    uploadOnly = false,
+    check = this.check
   ): Promise<boolean> {
     if (!requested && (await this.readSyncState(id)).evicted) return true;
     await refresh();
@@ -200,10 +209,12 @@ export class MobileReplicaResources {
             `SELECT 1 WHERE ${await this.factSql(`'${id}'`, { requireReference: true })}`
           )
         ).length
-      )
+      ) {
+        this.recheckUploads.add(id);
         return true;
+      }
     }
-    this.check();
+    check();
     const first = manifest.chunks[0];
     const readFirst = !!first && !this.published.has(this.objects.name(first.sha256));
     let input: { path: unknown; chunk: unknown } | undefined;
@@ -217,7 +228,7 @@ export class MobileReplicaResources {
     if (ready !== null && typeof ready !== "string")
       throw new Error("RESOURCE_INVALID: 原生资源就绪回执无效");
     for (let index = 0; index < manifest.chunks.length; index++) {
-      this.check();
+      check();
       const part = manifest.chunks[index];
       if (!part) throw new Error("RESOURCE_INVALID: 分片位置缺失");
       if (typeof ready === "string" && this.published.has(this.objects.name(part.sha256))) continue;
@@ -232,9 +243,9 @@ export class MobileReplicaResources {
         bytes = Buffer.from(encoded, "base64");
         if (bytes.length !== part.size || (await chunkHash(bytes)) !== part.sha256)
           throw new Error("RESOURCE_INVALID: 原生分片回执校验失败");
-        this.check();
+        check();
         if (!this.published.has(this.objects.name(part.sha256))) {
-          const published = await this.objects.publish(part, bytes, this.check);
+          const published = await this.objects.publish(part, bytes, check);
           if (!published.available && !requested) return false;
           if (published.uploaded) {
             this.diagnostics.emit("resource", "upload", {
@@ -242,12 +253,16 @@ export class MobileReplicaResources {
               eventHash: part.sha256,
             });
           }
-          this.check();
+          check();
           if (published.available) this.rememberPublished(published.name);
         }
       } else {
-        const source = await this.objects.read(part, this.check);
-        this.check();
+        if (uploadOnly) {
+          if (!this.published.has(this.objects.name(part.sha256))) this.recheckUploads.add(id);
+          continue;
+        }
+        const source = await this.objects.read(part, check);
+        check();
         if (!source) {
           this.diagnostics.changed("resource", "download", { eventHash: part.sha256, pending: 1 });
           return false;
@@ -256,8 +271,8 @@ export class MobileReplicaResources {
         const published =
           source.name === this.objects.name(part.sha256)
             ? { name: source.name, available: true }
-            : await this.objects.publish(part, bytes, this.check);
-        this.check();
+            : await this.objects.publish(part, bytes, check);
+        check();
         const installed = await this.request<unknown>("installChunk", id, index, bytes);
         if (installed !== true) throw new Error("RESOURCE_INVALID: 原生分片未确认安装");
         this.diagnostics.emit("resource", "download", {
@@ -267,6 +282,7 @@ export class MobileReplicaResources {
         if (published.available) this.rememberPublished(published.name);
       }
     }
+    if (uploadOnly) return true;
     const assembled =
       typeof ready === "string" ? ready : await this.request<unknown>("resolve", id);
     if (assembled !== null && typeof assembled !== "string")
@@ -279,7 +295,24 @@ export class MobileReplicaResources {
       });
     return typeof assembled === "string";
   }
+  configure(mode: ReplicaResourceDownloadMode): void {
+    this.downloads.configure(mode);
+  }
   async resolve(reference: string): Promise<string | undefined> {
+    await this.eviction;
+    let path: string | undefined;
+    try {
+      path = await this.downloads.foreground(() => this.resolveFile(reference));
+      return path;
+    } finally {
+      if (path && !this.downloads.active)
+        await this.trimCache().catch(error => {
+          this.check();
+          this.diagnostics.changed("resource", "apply", {}, error);
+        });
+    }
+  }
+  private async resolveFile(reference: string): Promise<string | undefined> {
     const id = resourceReferenceId(reference);
     const ready = await this.request<unknown>("resolve", id, undefined, undefined, true);
     if (typeof ready === "string") return ready;
@@ -290,14 +323,23 @@ export class MobileReplicaResources {
     if (typeof raw !== "string") return;
     const manifest = readResourceMaterial(JSON.parse(raw), bytesHash);
     if (manifest.rootHash !== id || isUnavailableResource(manifest)) return;
-    if (!(await this.transfer(id, manifest, true))) return;
+    const download = () => this.transfer(id, manifest, true);
+    try {
+      if (!(await this.downloads.download(id, download))) return;
+    } catch (error) {
+      if (!(error instanceof ReplicaResourcePrefetchYield)) throw error;
+      if (!(await this.downloads.download(id, download))) return;
+    }
     const path = await this.request<unknown>("resolve", id, undefined, undefined, true);
     if (typeof path !== "string") throw new Error("RESOURCE_INVALID");
     return path;
   }
   async trimCache() {
+    if (this.downloads.active) return { usedBytes: 0, reclaimedBytes: 0, blocked: 0 };
+    const { usedBytes } = readReplicaResourceInventory(await this.request("cacheInventory"));
+    if (usedBytes <= this.quotaBytes) return { usedBytes, reclaimedBytes: 0, blocked: 0 };
     if (!(await this.collectionHeld())) await this.refreshObjects();
-    return trimReplicaResourceCache(
+    const task = trimReplicaResourceCache(
       {
         collectionHeld: () => this.collectionHeld(),
         inventory: () => this.request("cacheInventory"),
@@ -309,9 +351,18 @@ export class MobileReplicaResources {
       this.check,
       sha256 => this.objects.name(sha256)
     );
+    this.eviction = task;
+    try {
+      return await task;
+    } finally {
+      if (this.eviction === task) this.eviction = undefined;
+    }
   }
-  retentionPins(): Promise<{ complete: boolean; stamp: string; ids: readonly string[] }> {
-    return this.request("retentionPins");
+  async retentionPins(): Promise<{ complete: boolean; stamp: string; ids: readonly string[] }> {
+    const pins = await this.request<{ complete: boolean; stamp: string; ids: readonly string[] }>(
+      "retentionPins"
+    );
+    return { ...pins, complete: pins.complete && !this.downloads.active && !this.eviction };
   }
   async quarantineBytes(
     mark: import("@tau/database-replication/resource-gc-lifecycle").VerifiedReplicaResourceGcMark,
@@ -368,102 +419,129 @@ export class MobileReplicaResources {
       this.check
     );
   }
-  async sync(limit = REPLICA_RESOURCE_PAGE_LIMIT): Promise<ResourceProgress> {
+  async sync(
+    limit = REPLICA_RESOURCE_PAGE_LIMIT,
+    context?: ReplicaResourceSyncContext
+  ): Promise<ResourceProgress> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > REPLICA_RESOURCE_PAGE_LIMIT)
       throw new Error("RESOURCE_INVALID: 资源同步分页超过预算");
     this.check();
-    const excluded = new Set<string>();
-    if (this.scope.configuration.tables.includes("resource_sync_blacklist"))
-      for (const row of await this.endpoint.rows(
-        "SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL"
-      )) {
-        if (typeof row.resource_id !== "string")
-          throw new Error("RESOURCE_INVALID: 排除资源身份无效");
-        excluded.add(resourceReferenceId(`tau-resource:${row.resource_id}`));
-      }
-    this.check();
-    for (const id of excluded) {
-      this.completed.delete(id);
-      this.failures.delete(id);
-    }
-    const withinBudget = replicaResourcePageBudget();
-    const read = async () =>
-      this.endpoint.rows(
-        replicaResourcePageSql(this.after, limit, await this.factSql("resource_blobs.id"))
-      );
-    let rows = await read();
-    this.check();
-    if (!rows.length && this.after) {
-      this.after = "";
-      rows = await read();
-      this.check();
-    }
-    let cacheChanged = false;
-    let examined = 0;
+    if (context) this.configure(context.configuration.resourceDownloadMode);
+    const blacklist = this.scope.configuration.tables.includes("resource_sync_blacklist")
+      ? " AND resource_blobs.id NOT IN(SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL)"
+      : "";
+    const fact = `${await this.factSql("resource_blobs.id")} AND json_type(manifest,'$.chunks')='array'${blacklist}`;
+    if (!(await this.endpoint.rows(`SELECT 1 FROM resource_blobs WHERE ${fact} LIMIT 1`)).length)
+      return { examined: 0, pending: 0, failed: [] };
+    const inventory = readReplicaResourceInventory(await this.request("cacheInventory"));
     let refreshed = false;
     const refresh = async () => {
       if (refreshed) return;
       await this.refreshObjects();
       refreshed = true;
     };
+    await refresh();
+    for (const id of this.recheckUploads) this.completed.delete(id);
+    this.recheckUploads.clear();
+    const rows = await this.endpoint.rows(
+      replicaResourcePageSql(limit, fact, replicaResourceUploadSql(inventory, this.completed))
+    );
+    const withinBudget = replicaResourcePageBudget();
+    let examined = 0;
     for (const row of rows) {
       if (!withinBudget(examined)) break;
-      examined++;
-      if (typeof row.id !== "string") throw new Error("RESOURCE_INVALID: 资源分页身份无效");
       const id = resourceReferenceId(`tau-resource:${row.id}`);
-      if (excluded.has(id)) {
-        this.after = id;
-        continue;
-      }
+      examined++;
       try {
-        const raw = row.manifest;
-        this.check();
-        if (typeof raw !== "string") throw new Error("RESOURCE_INVALID: 资源清单不是文本");
-        const manifest = readResourceMaterial(JSON.parse(raw), bytesHash);
-        if (manifest.rootHash !== id) throw new Error("RESOURCE_INVALID: 资源身份与清单不同");
-        if (
-          isUnavailableResource(manifest) ||
-          (await this.transfer(id, manifest, false, refresh))
-        ) {
-          if (!isUnavailableResource(manifest) && !this.completed.has(id)) {
-            this.cacheBytes += manifest.size * 2;
-            cacheChanged = true;
-          }
-          this.completed.add(id);
-        } else this.completed.delete(id);
+        if (typeof row.manifest !== "string") throw new Error("RESOURCE_INVALID: 资源清单不是文本");
+        const manifest = readResourceMaterial(JSON.parse(row.manifest), bytesHash);
+        if (manifest.rootHash !== id || isUnavailableResource(manifest))
+          throw new Error("RESOURCE_INVALID");
+        if (await this.transfer(id, manifest, false, refresh, true)) this.completed.add(id);
         this.failures.delete(id);
       } catch (error) {
-        this.diagnostics.changed("resource", "apply", { eventHash: id }, error);
         this.check();
-        this.completed.delete(id);
+        this.diagnostics.changed("resource", "upload", { eventHash: id }, error);
         this.failures.set(id, error instanceof Error ? error.message : String(error));
       }
-      this.after = id;
     }
-    const exclusionWhere = this.scope.configuration.tables.includes("resource_sync_blacklist")
-      ? " AND id NOT IN (SELECT resource_id FROM resource_sync_blacklist WHERE resource_id IS NOT NULL)"
-      : "";
-    const total = (
-      await this.endpoint.rows(
-        `SELECT count(*) AS total FROM resource_blobs WHERE ${await this.factSql("resource_blobs.id")}${exclusionWhere}`
-      )
+    const outstanding = `${fact} AND (${replicaResourceUploadSql(inventory, this.completed)})`;
+    const count = (
+      await this.endpoint.rows(`SELECT count(*) AS total FROM resource_blobs WHERE ${outstanding}`)
     )[0]?.total;
-    this.check();
-    const count = Number(total);
+    const pending = Number(count);
     if (
-      (typeof total !== "number" && typeof total !== "bigint") ||
-      !Number.isSafeInteger(count) ||
-      count < 0
+      (typeof count !== "number" && typeof count !== "bigint") ||
+      !Number.isSafeInteger(pending) ||
+      pending < 0
     )
       throw new Error("RESOURCE_INVALID: 资源数量回执无效");
-    if (this.cacheBytes > this.quotaBytes && (cacheChanged || ++this.cacheRounds % 32 === 0)) {
-      const result = await this.trimCache();
-      this.cacheBytes = Math.max(0, this.cacheBytes - result.reclaimedBytes);
+    const failed: { id: string; error: string }[] = [];
+    for (const [id, error] of this.failures)
+      if (
+        (
+          await this.endpoint.rows(
+            `SELECT 1 FROM resource_blobs WHERE id='${id}' AND ${outstanding}`
+          )
+        ).length
+      )
+        failed.push({ id, error });
+    if (examined && !pending && !failed.length) await this.trimCache();
+    const allowed = () =>
+      this.canIdlePrefetch() &&
+      (context?.canIdlePrefetch() ?? true) &&
+      (!context || context.configuration.resourceDownloadMode === "idle-prefetch");
+    if (
+      !pending &&
+      !failed.length &&
+      this.downloads.mode === "idle-prefetch" &&
+      !this.downloads.active &&
+      allowed()
+    ) {
+      const check = this.downloads.prefetchCheck(this.check, allowed, () => withinBudget(examined));
+      const candidates = await this.endpoint.rows(
+        replicaResourcePageSql(
+          limit,
+          fact,
+          replicaResourcePrefetchSql(
+            this.objects.markedHashes(),
+            await this.factSql("resource_blobs.id", { requireReference: true })
+          ),
+          true
+        )
+      );
+      let usedBytes = readReplicaResourceInventory(await this.request("cacheInventory")).usedBytes;
+      for (const row of candidates) {
+        const id = resourceReferenceId(`tau-resource:${row.id}`);
+        try {
+          check();
+          if (typeof row.manifest !== "string") throw new Error("RESOURCE_INVALID");
+          const manifest = readResourceMaterial(JSON.parse(row.manifest), bytesHash);
+          if (manifest.rootHash !== id || isUnavailableResource(manifest))
+            throw new Error("RESOURCE_INVALID");
+          if (usedBytes + manifest.size * 2 > Math.floor(this.quotaBytes * 0.85)) break;
+          examined++;
+          const downloaded = await this.downloads.download(id, () =>
+            this.transfer(id, manifest, false, refresh, false, check)
+          );
+          usedBytes = readReplicaResourceInventory(await this.request("cacheInventory")).usedBytes;
+          if (!downloaded) break;
+        } catch (error) {
+          if (error instanceof ReplicaResourcePrefetchYield) break;
+          this.check();
+          this.diagnostics.changed("resource", "download", { eventHash: id }, error);
+          return {
+            examined,
+            pending,
+            failed: [
+              ...failed,
+              { id, error: error instanceof Error ? error.message : String(error) },
+            ],
+          };
+        }
+      }
     }
-    return {
-      examined,
-      pending: Math.max(0, count - this.completed.size),
-      failed: [...this.failures].map(([id, error]) => ({ id, error })),
-    };
+    this.check();
+    return { examined, pending, failed };
   }
 }

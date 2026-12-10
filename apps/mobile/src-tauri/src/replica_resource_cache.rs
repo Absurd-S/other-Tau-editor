@@ -42,6 +42,8 @@ pub(crate) fn inventory(
         )
         .map_err(|e| e.to_string())?;
     let mut used = 0u64;
+    let mut blobs = Vec::new();
+    let mut chunks = Vec::new();
     for folder in ["blobs", "chunks"] {
         let entries = match fs::read_dir(root.join(folder)) {
             Ok(value) => value,
@@ -68,6 +70,21 @@ pub(crate) fn inventory(
                     fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
                 } else {
                     used += info.len();
+                    let name = entry.file_name();
+                    let suffix = if folder == "blobs" { ".bin" } else { ".part" };
+                    if let Some(id) = name.to_str().and_then(|name| name.strip_suffix(suffix)) {
+                        if id.len() == 64
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        {
+                            if folder == "blobs" {
+                                blobs.push(id.to_owned());
+                            } else {
+                                chunks.push(id.to_owned());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -87,7 +104,7 @@ pub(crate) fn inventory(
             break;
         }
     }
-    Ok(json!({"usedBytes": used, "candidates": candidates}))
+    Ok(json!({"usedBytes": used, "candidates": candidates, "blobs": blobs, "chunks": chunks}))
 }
 
 pub(crate) fn evict(
