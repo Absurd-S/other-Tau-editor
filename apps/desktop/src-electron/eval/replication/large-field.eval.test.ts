@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
 import { expect, it } from "vitest";
+import { createServer } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
 import { canonicalJson } from "@tau/db-schema/replication";
 import {
   deflateReplicaFields,
@@ -29,6 +34,8 @@ it("独立规范向量能重建超大文本，缺页、乱序与超额引用均�
   const root = readReplicaFieldRoot(get("roots", hash!)!, hash!);
   expect(root.length).toBe(16777272);
   const page = root.pages[0]!;
+  expect(root.sha256).toBe("546c5888acce7821951d8308dc12902fe33a985037c95b009bf0cd534bb0b5cf");
+  expect(page.hash).toBe("d7b53895b6f5a054b44b5daba2fccec88c02ee0830d5ce15d789741b0062056d");
   const parts = readReplicaFieldPage(get("pages", page.hash)!, page.hash);
   expect(parts.at(-1)?.size).toBe(56);
   expect(sha(inflateReplicaFields(wire, get))).toBe(sha(original));
@@ -270,3 +277,352 @@ it("同代旧设备修改已知字段后，升级仍能从未知字段原件还�
     b.close();
   }
 }, 180000);
+
+it.each(["node", "wasm"] as const)(
+  "%s HTTP 字节故障与延迟外键回滚不丢大字段、伪标记或原队列，冷恢复零 PUT",
+  async platform => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-large-field-http-"));
+    const runtime = await WasmReplicaRuntime.create();
+    const sourceFile = join(directory, "source.db");
+    let source = platform === "node" ? new ReplicaDriver({}, sourceFile) : runtime.open();
+    const target = platform === "node" ? runtime.open() : new ReplicaDriver();
+    const sql = `CREATE TABLE parents(id INTEGER PRIMARY KEY AUTOINCREMENT);
+      CREATE TABLE texts(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        parent_id INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED,
+        body TEXT NOT NULL, private TEXT NOT NULL, bits BLOB NOT NULL,
+        low INTEGER NOT NULL, high INTEGER NOT NULL, measure REAL NOT NULL);
+      CREATE TABLE guard_parent(id INTEGER PRIMARY KEY);
+      CREATE TABLE guard_child(id INTEGER REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED);`;
+    for (const driver of [source, target]) {
+      driver.db.pragma("foreign_keys=ON");
+      driver.db.exec(sql);
+    }
+    source.db.exec("INSERT INTO parents DEFAULT VALUES");
+    const options = { protocolEpoch: 3, compatibleReadEpochs: [1, 2] };
+    const identity = { source: "large-http", epoch: "branch", actor: "a" };
+    const policies = {
+      parents: {},
+      texts: {},
+      guard_parent: { scope: "local" as const },
+      guard_child: { scope: "local" as const },
+    };
+    let a = await ReplicaStore.open(source, identity, policies, undefined, undefined, {}, options);
+    const b = await ReplicaStore.open(
+      target,
+      { ...identity, actor: "b" },
+      policies,
+      a.checkpoint(),
+      undefined,
+      {},
+      options
+    );
+    const cloud = new Map<string, Uint8Array>();
+    const puts: string[] = [];
+    let lost = true;
+    let fault: "missing" | "corrupt" | "truncated" | "503" | undefined;
+    let faultName: string | undefined;
+    const server = createServer(async (request, response) => {
+      const url = new URL(request.url!, "http://127.0.0.1");
+      if (url.pathname === "/changes") {
+        const names = [...cloud.keys()].filter(k =>
+          k.startsWith(url.searchParams.get("prefix") ?? "")
+        );
+        const offset = Number(url.searchParams.get("cursor") ?? 0);
+        const end = Math.min(names.length, offset + 256);
+        response.end(
+          JSON.stringify({
+            names: names.slice(offset, end),
+            cursor: String(end),
+            hasMore: end < names.length,
+          })
+        );
+        return;
+      }
+      if (url.pathname === "/objects") {
+        const prefix = url.searchParams.get("prefix") ?? "";
+        const after = url.searchParams.get("after") ?? "";
+        const names = [...cloud.keys()].filter(k => k.startsWith(prefix) && k > after).sort();
+        response.end(
+          JSON.stringify({
+            names: names.slice(0, 256),
+            ...(names.length > 256 ? { next: names[255] } : {}),
+          })
+        );
+        return;
+      }
+      const name = decodeURIComponent(url.pathname.slice("/objects/".length));
+      if (request.method === "PUT") {
+        const parts: Buffer[] = [];
+        for await (const part of request) parts.push(Buffer.from(part));
+        const bytes = Buffer.concat(parts);
+        const previous = cloud.get(name);
+        if (previous && sha(previous) !== sha(bytes)) {
+          response.writeHead(409);
+          response.end();
+          return;
+        }
+        puts.push(name);
+        cloud.set(name, bytes);
+        if (lost && name.includes("/fields/chunks/")) {
+          lost = false;
+          response.destroy();
+          return;
+        }
+        response.end();
+        return;
+      }
+      let bytes = cloud.get(name);
+      if (name === faultName) {
+        if (fault === "503") {
+          response.writeHead(503);
+          response.end();
+          return;
+        }
+        if (fault === "missing") bytes = undefined;
+        if (bytes && fault === "corrupt") {
+          bytes = Uint8Array.from(bytes);
+          bytes[bytes.length >> 1]! ^= 1;
+        }
+        if (bytes && fault === "truncated") bytes = bytes.subarray(0, bytes.length - 1);
+      }
+      response.writeHead(bytes ? 200 : 404);
+      response.end(bytes);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("HTTP fixture unavailable");
+    const provider = new HttpReplicaProvider(`http://127.0.0.1:${address.port}`, "test-only");
+    let as = new AutomaticReplicaSync(a, provider, 52, 60000);
+    const bs = new AutomaticReplicaSync(b, provider, 52, 60000);
+    try {
+      // The first four-byte character straddles a 1 MiB field boundary.
+      const prefixBytes = Buffer.byteLength(
+        '{"kind":"values","values":[{"kind":"text","value":"\uFEFF'
+      );
+      const body = "\uFEFF" + "x".repeat(mb - prefixBytes - 1) + "🙂" + "z".repeat(mb) + "\0";
+      const privateValue = JSON.stringify({
+        nested: { $tauField: "a".repeat(64) },
+        invalid: { $tauField: "private-invalid" },
+        body: '{"$tauField":"' + "b".repeat(64) + '"}',
+      });
+      const bits = Buffer.alloc(mb + 7);
+      for (let i = 0; i < bits.length; i++) bits[i] = i % 256;
+      const framesBefore = a.frames().map(sha);
+      expect(() =>
+        a.write(db => {
+          db.prepare(
+            "INSERT INTO texts(parent_id,body,private,bits,low,high,measure) VALUES(1,?,?,?,?,?,?)"
+          ).run(body, privateValue, bits, -9223372036854775808n, 9223372036854775807n, 0.125);
+          db.exec("INSERT INTO guard_child VALUES(42)");
+        })
+      ).toThrow("FOREIGN KEY");
+      expect(a.frames().map(sha)).toEqual(framesBefore);
+      expect(source.db.prepare("SELECT count(*) FROM replica_field_objects").pluck().get()).toBe(
+        0n
+      );
+      a.write(db =>
+        db
+          .prepare(
+            "INSERT INTO texts(parent_id,body,private,bits,low,high,measure) VALUES(1,?,?,?,?,?,?)"
+          )
+          .run(body, privateValue, bits, -9223372036854775808n, 9223372036854775807n, 0.125)
+      );
+      const frames = a.frames().map(sha);
+      await expect(as.start()).rejects.toThrow("fetch failed");
+      expect(lost).toBe(false);
+      await as.flush();
+      await as.stop();
+      const chunks = [...cloud.entries()].filter(([name]) => name.includes("/fields/chunks/"));
+      expect(chunks.length).toBeGreaterThan(2);
+      faultName = chunks.reduce((a, b) => (a[1].length < b[1].length ? a : b))[0];
+      fault = "missing";
+      await bs.start();
+      for (const next of ["missing", "corrupt", "truncated", "503"] as const) {
+        fault = next;
+        if (next === "missing") await bs.flush();
+        else
+          await expect(bs.flush()).rejects.toThrow(
+            next === "503" ? "REPLICA_HTTP_503" : "REPLICA_FIELD_INVALID"
+          );
+        expect(target.db.prepare("SELECT count(*) FROM texts").pluck().get()).toBe(0n);
+        expect(BigInt(b.peerPosition().applied.a ?? "0")).toBe(0n);
+        expect(a.frames().map(sha)).toEqual(frames);
+      }
+      fault = undefined;
+      target.db.exec(`CREATE TEMP TRIGGER fail_field_commit AFTER INSERT ON main.texts
+        BEGIN INSERT INTO guard_child VALUES(42); END`);
+      await expect(bs.flush()).rejects.toThrow("同步原生回放失败: 19");
+      expect(target.db.prepare("SELECT count(*) FROM texts").pluck().get()).toBe(0n);
+      expect(BigInt(b.peerPosition().applied.a ?? "0")).toBe(0n);
+      target.db.exec("DROP TRIGGER fail_field_commit");
+      await bs.flush();
+      const actual = target.db
+        .prepare("SELECT CAST(body AS BLOB) body,private,bits,low,high,measure FROM texts")
+        .get() as {
+        body: Uint8Array;
+        private: string;
+        bits: Uint8Array;
+        low: bigint;
+        high: bigint;
+        measure: number;
+      };
+      expect(sha(actual.body)).toBe(sha(Buffer.from(body)));
+      expect(actual.private).toBe(privateValue);
+      expect(sha(actual.bits)).toBe(sha(bits));
+      expect([actual.low, actual.high, actual.measure]).toEqual([
+        -9223372036854775808n,
+        9223372036854775807n,
+        0.125,
+      ]);
+      expect(b.peerPosition().applied.a).toBe("1");
+      await bs.stop();
+      const image = platform === "wasm" ? source.db.serialize() : undefined;
+      a.close();
+      source = image ? runtime.open(image) : new ReplicaDriver({}, sourceFile);
+      a = await ReplicaStore.open(
+        source,
+        identity,
+        policies,
+        undefined,
+        undefined,
+        {},
+        { ...options, initialization: "resume" }
+      );
+      const before = puts.length;
+      as = new AutomaticReplicaSync(a, provider, 52, 60000);
+      await as.start();
+      await as.flush();
+      expect(puts.slice(before)).toEqual([]);
+      expect(a.frames().map(sha)).toEqual(frames);
+    } finally {
+      await as.stop();
+      await bs.stop();
+      a.close();
+      b.close();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+  180000
+);
+
+it.each([
+  ["node", true],
+  ["node", false],
+  ["wasm", true],
+  ["wasm", false],
+] as const)(
+  "%s 已发布 epoch2 检查点（本地回执 %s）升级不重发任何基线字节，空 epoch3 端仍可加入",
+  async (platform, retainedReceipt) => {
+    const runtime = await WasmReplicaRuntime.create();
+    const driver = platform === "node" ? new ReplicaDriver() : runtime.open();
+    const sql = "CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT NOT NULL)";
+    driver.db.exec(sql);
+    const original = "\uFEFF" + "z".repeat(2 * mb) + "\0";
+    driver.db.prepare("INSERT INTO notes(body)VALUES(?)").run(original);
+    const scope = { source: "epoch2-published", epoch: "branch", actor: "a" },
+      policies = { notes: {} };
+    let store = await ReplicaStore.open(
+      driver,
+      scope,
+      policies,
+      undefined,
+      undefined,
+      {},
+      { protocolEpoch: 2 }
+    );
+    const cloud = new Map<string, Uint8Array>(),
+      puts: string[] = [];
+    const provider = {
+      get: async (name: string) => cloud.get(name),
+      async putImmutable(name: string, bytes: Uint8Array) {
+        puts.push(name);
+        cloud.set(name, Uint8Array.from(bytes));
+      },
+      async list(prefix: string, after?: string) {
+        return {
+          names: [...cloud.keys()]
+            .filter(k => k.startsWith(prefix) && (!after || k > after))
+            .sort(),
+        };
+      },
+    };
+    let sync = new AutomaticReplicaSync(store, provider, 1, 60000);
+    let joined: ReplicaStore | undefined;
+    try {
+      await sync.start();
+      await sync.stop();
+      const old = new Map([...cloud].map(([name, bytes]) => [name, sha(bytes)]));
+      store.close({ keepDatabase: true });
+      if (!retainedReceipt) {
+        const checkpoint = JSON.parse(
+          Buffer.from(
+            driver.db.prepare("SELECT checkpoint FROM replica_state").pluck().get() as Uint8Array
+          ).toString("utf8")
+        );
+        delete checkpoint.publicationReceipt;
+        driver.db
+          .prepare("UPDATE replica_state SET checkpoint=?")
+          .run(Buffer.from(canonicalJson(checkpoint)));
+      }
+      store = await ReplicaStore.open(
+        driver,
+        scope,
+        policies,
+        undefined,
+        undefined,
+        {},
+        { protocolEpoch: 3, compatibleReadEpochs: [1, 2], initialization: "resume" }
+      );
+      const before = puts.length;
+      sync = new AutomaticReplicaSync(store, provider, 1, 60000);
+      await sync.start();
+      await sync.stop();
+      expect(
+        puts
+          .slice(before)
+          .filter(
+            name =>
+              /\/(?:checkpoint(?:-parts)?|fields)\//.test(name) || name.endsWith("/checkpoint.json")
+          )
+      ).toEqual([]);
+      for (const [name, hash] of old) expect(sha(cloud.get(name)!)).toBe(hash);
+      const { readReplicaJoinSource } = await import("@tau/database-replication/rollup-join");
+      const checkpoint = await readReplicaJoinSource(
+        provider,
+        {
+          sourceId: scope.source,
+          epoch: scope.epoch,
+          profileHash: store.profile.hash,
+          schemaRevision: 1,
+        },
+        store.profile,
+        1,
+        3,
+        undefined,
+        [1, 2]
+      );
+      if (!("header" in checkpoint)) throw new Error("旧轨首次加入意外返回滚动材料");
+      const target = platform === "node" ? runtime.open() : new ReplicaDriver();
+      target.db.exec(sql);
+      joined = await ReplicaStore.open(
+        target,
+        { ...scope, actor: "new" },
+        policies,
+        checkpoint,
+        undefined,
+        {},
+        { protocolEpoch: 3, compatibleReadEpochs: [1, 2] }
+      );
+      expect(
+        sha(target.db.prepare("SELECT CAST(body AS BLOB) FROM notes").pluck().get() as Uint8Array)
+      ).toBe(sha(original));
+    } finally {
+      await sync.stop();
+      store.close();
+      joined?.close();
+    }
+  },
+  60000
+);

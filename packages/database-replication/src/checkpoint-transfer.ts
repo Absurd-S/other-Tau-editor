@@ -202,7 +202,7 @@ export async function assertReplicaPriorCheckpoint(
   current: Pick<ReplicaCheckpointSource, "header" | "rowCount">
 ) {
   const original = await provider.get(`${prefix}checkpoint.json`);
-  if (!original) return;
+  if (!original) return false;
   const prior = readManifest(original);
   if (
     prior.fieldRoots.length ||
@@ -210,6 +210,7 @@ export async function assertReplicaPriorCheckpoint(
     canonicalJson(prior.header) !== canonicalJson(current.header)
   )
     throw new Error("REPLICA_FIELD_ORIGIN_MISMATCH: 旧轨检查点与新基线不符");
+  return true;
 }
 
 export async function readReplicaCheckpointHeader(

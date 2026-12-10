@@ -177,6 +177,7 @@ export class AutomaticReplicaSync {
   #lifecycleGeneration = 0;
   #projectionDay: string | undefined;
   #checkpointUploaded = false;
+  #checkpointPrefix?: string;
   #schemaHistoryUploaded = false;
   #rollupUnion: Readonly<Record<string, string>> | undefined;
   #rollupNames: string | undefined;
@@ -277,7 +278,7 @@ export class AutomaticReplicaSync {
     };
     return {
       generation,
-      dataRoot: this.dataRoot,
+      dataRoot: this.#checkpointPrefix ?? this.dataRoot,
       eventRoots: this.endpoint.protocolEpoch === 3 ? [this.eventsRoot] : this.#readEventRoots,
       rollupUnion: this.#rollupUnion,
       check,
@@ -497,6 +498,7 @@ export class AutomaticReplicaSync {
     this.#frameCursor = undefined;
     this.#published.clear();
     this.#checkpointUploaded = false;
+    this.#checkpointPrefix = undefined;
     this.#rollupScan = undefined;
     this.#rollupNames = undefined;
     this.#rollupUnion = undefined;
@@ -672,36 +674,47 @@ export class AutomaticReplicaSync {
     }
     if (!this.#checkpointUploaded && !this.#rollupScan && rollupReady) {
       if (!checkpoint) throw new Error("检查点发布依据缺失");
-      if (this.endpoint.protocolEpoch === 3)
-        await assertReplicaPriorCheckpoint(
+      const priorCheckpoint =
+        this.endpoint.protocolEpoch === 3 &&
+        (await assertReplicaPriorCheckpoint(
           this.provider,
           replicaCheckpointPrefix(this.libraryRoot, this.dataScope),
           checkpoint
-        );
+        ));
       const started = Date.now();
+      const receipt = await this.endpoint.checkpointPublicationReceipt?.();
+      const legacyPrefix = replicaCheckpointPrefix(this.libraryRoot, this.dataScope);
+      if (
+        this.endpoint.protocolEpoch === 3 &&
+        this.#readProtocolEpochs.includes(2) &&
+        (receipt ? receipt.prefixHash === bytesHash(Buffer.from(legacyPrefix)) : priorCheckpoint)
+      )
+        this.#checkpointPrefix = legacyPrefix;
+      const prefix = this.#checkpointPrefix ?? this.dataRoot;
       if (
         this.#rollupArchive &&
         JSON.parse(this.#rollupArchive.manifest).protocolEpoch === this.endpoint.protocolEpoch
       ) {
-        const anchor = await readReplicaCheckpointHeader(this.provider, this.dataRoot);
+        const anchor = await readReplicaCheckpointHeader(this.provider, prefix);
         if (
           canonicalJson(anchor.header) !== canonicalJson(checkpoint.header) ||
           anchor.rowCount !== checkpoint.rowCount
         )
           throw new Error("REPLICA_ROLLUP_INVALID: 远端原基线锚点不符，原材料保留");
       } else {
-        const receipt = await this.endpoint.checkpointPublicationReceipt?.();
         const reused =
           receipt &&
           (await reuseReplicaCheckpointPublication(
             this.provider,
-            this.dataRoot,
+            prefix,
             checkpoint,
             receipt,
             () => {
               if (!this.#running) throw new DOMException("资料库同步已停止", "AbortError");
             },
-            this.endpoint.protocolEpoch === 3 ? this.libraryRoot : undefined
+            this.endpoint.protocolEpoch === 3 && prefix === this.dataRoot
+              ? this.libraryRoot
+              : undefined
           ));
         if (reused && receipt)
           this.diagnostics.emit("transport", "skip", {
@@ -711,9 +724,11 @@ export class AutomaticReplicaSync {
         if (!reused) {
           const published = await publishReplicaCheckpoint(
             this.provider,
-            this.dataRoot,
+            prefix,
             checkpoint,
-            this.endpoint.protocolEpoch === 3 ? this.libraryRoot : undefined
+            this.endpoint.protocolEpoch === 3 && prefix === this.dataRoot
+              ? this.libraryRoot
+              : undefined
           );
           await this.endpoint.confirmCheckpointPublication?.(published);
         }
