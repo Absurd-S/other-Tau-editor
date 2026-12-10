@@ -5244,3 +5244,11 @@ aec0ee897专用Debug／Apple Development包97.242秒编译并核对后安装，�
 停机冻结主库377905152字节、WAL0、SHM32768字节。独立只读169表1914486行／类型／隐藏rowid对账17.986秒，所有表完全一致、捕获队列0；535字节检查点头、273字节回执及1266份原基线片SHA一致。3486份18975488原字节与最初原件相等、4791远端原对象摘要保持，全部输入main／WAL核验期间摘要不变。见after-bound原值／回执／原件审计及stage6-read-observation-cold-{originals,local-receipt,bytes}.log。当前dbstat逐表／索引页数另保存在stage6/current-cold-dbstat.json，未隐藏WAL或资料目录。
 
 本块关闭当前同库严格冷重开0 PUT及独立原值／原件证明；之前600.814秒首次未就绪仍保留，478.364秒普通接续仍为独立窗口，不改写首次完整成本。下一项回到通用元数据体积：先测量既有引用字典编码可节省的真实页数与点查代价，再决定最小实现；不按业务表名特判、不删原行／队列，也不重复未改变的手机窗口。总库仍高于220—320MiB预期，首次完整成本、热回执／投影和最终平台验收未关闭，mainReplicationReleaseReady=false。
+
+## 阶段6剩余元数据复核与分页候选撤回
+
+当前严格冷重开冻存库的dbstat为总库377905152字节、replica_rows67309568字节、replica_identity及两份唯一索引115412992字节。引用基准已有71表字典，主要不可变UUID引用已为26字节；基线与当前载荷相同的重复行数为0。不能把现有编码再算作未来收益。原表名整数编号候选仅有10964992字节收益，仍须处理实际SQL消费者；此前行号布局的byReference热路径回退43%，继续不采用。见stage6/{current-cold-dbstat,current-metadata-triage}.json。
+
+尝试在事实核验／当前页中复用既有有界物理pageReader，仍逐行核对长度与SHA。Node／WASM定向71项通过，追加跨128参数的分页、原类型和篡改拒绝后相关8项通过，另3项门控未选中；两端类型通过。但同一633304行冻结库的全事实核验诊断为91704.704→117015.195毫秒，Node峰值580480→843072KiB，未证明收益。前一基线部分时间与契约／类型进程重叠，不能据此给出干净速度同比；候选及追加断言全部撤回，未装入手机、未修改存储格式，也不继续调页大小反复试跑。见stage6-current-facts-{before-runtime,after,contract,reference-final,desktop-types,mobile-types}.log及stage6/current-facts-diagnostic-comparison.json。
+
+两份完整377905152字节结果文件逐字节相同，和冻结来源仅SQLite备份的change counter、schema cookie、version-valid-for头字段不同，sqlite_schema全部行相同，捕获队列0、完整性ok；原冻存输入SHA保持。已确认无打开句柄后清除两份可重建探针主库／辅助文件，逻辑755875840字节，实测物理回收量未记录；报告和原手机／权威来源不动，见stage6/{current-facts-independent-bytes,completed-current-facts-planning-cleanup}.json。master再次获取仍为fdbef8425，无新增待合入；总门禁false。下一项沿当前手机冻结状态与提供方一致性副本做桌面对端最终独立核验，不重开未改变的手机包、不重跑阶段3混合整轮。
