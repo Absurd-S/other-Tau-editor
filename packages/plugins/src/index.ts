@@ -260,6 +260,7 @@ export { PLUGIN_AI_CAPABILITIES, isPluginAICapability } from "./ai";
 
 export * from "./asr";
 export type * from "./websocket";
+export type * from "./sync";
 
 export type {
   PluginWindowAppearance,

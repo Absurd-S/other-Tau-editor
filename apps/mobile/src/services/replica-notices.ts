@@ -6,6 +6,33 @@ import { publishReminderChange } from "../features/reminders/changes";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
 import { MOBILE_AI_ENABLED } from "../config/aiFeature";
 
+export async function subscribeReplicaCaptured(
+  context: ContentWriteContext,
+  committed: () => void
+): Promise<() => void> {
+  let closed = false;
+  const stop = await listen<unknown>("database:replica-captured", ({ payload }) => {
+    if (
+      closed ||
+      !payload ||
+      typeof payload !== "object" ||
+      Reflect.get(payload, "database") !== context.database ||
+      Reflect.get(payload, "generation") !== context.generation
+    )
+      return;
+    try {
+      assertContentWriteContext(context);
+    } catch {
+      return;
+    }
+    committed();
+  });
+  return () => {
+    closed = true;
+    stop();
+  };
+}
+
 export async function subscribeReplicaCommits(
   context: ContentWriteContext,
   changed: (tables: readonly string[], diagnosticContext?: unknown) => void

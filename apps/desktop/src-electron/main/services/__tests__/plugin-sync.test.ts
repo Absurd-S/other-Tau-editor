@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { expect, it, vi } from "vitest";
-import type { SyncProvider } from "@tau/plugins/sync";
+import type { SyncProvider, SyncWatchCallbacks } from "@tau/plugins/sync";
 import { PluginHost, createMemoryStorage } from "@tau/plugins/host";
 import { RendererSyncRegistry } from "../../../../src/app/plugins/sync-registry";
 vi.mock("electron", () => ({ app: { getVersion: () => "0.59.0" } }));
@@ -38,6 +38,55 @@ async function fixture(create = () => provider()) {
   const sessions = new PluginSyncSessions(async () => {}, send);
   return { registry, host, sessions, send };
 }
+
+it("实时事件只交付原窗口的有效订阅，退订和会话关闭立即拒绝迟到通知", async () => {
+  let callbacks!: SyncWatchCallbacks;
+  const { registry, host, sessions, send } = await fixture(() => ({
+    ...provider(),
+    watch(value) {
+      callbacks = value;
+      return { close() {} };
+    },
+  }));
+  const detach = registry.onEvent(event => sessions.acceptEvent(10, event));
+  const active = await sessions.openReplica(
+    10,
+    "test.sync",
+    {},
+    { source: "watch-source", epoch: "watch-epoch" }
+  );
+  let changes = 0;
+  const stop = active.watch!(active.root, () => changes++);
+  try {
+    await vi.waitFor(() => expect(callbacks).toBeDefined());
+    const request = send.mock.calls
+      .map(([, request]) => request)
+      .find(request => request.kind === "watch")!;
+    if (request.kind !== "watch") throw new Error("watch request missing");
+    const event = {
+      session: request.session,
+      subscription: request.subscription,
+      type: "change" as const,
+    };
+    sessions.acceptEvent(11, event);
+    sessions.acceptEvent(10, { ...event, subscription: "other-subscription" });
+    expect(changes).toBe(0);
+    callbacks.onChange();
+    expect(changes).toBe(1);
+    stop();
+    sessions.acceptEvent(10, event);
+    callbacks.onChange();
+    expect(changes).toBe(1);
+    await active.close();
+    sessions.acceptEvent(10, event);
+    expect(changes).toBe(1);
+  } finally {
+    stop();
+    detach();
+    await active.close();
+    await host.dispose();
+  }
+});
 it("主进程只登记与转发，提供方由渲染注册表创建；会话按窗口归属", async () => {
   const create = vi.fn(provider),
     { sessions, host, send } = await fixture(create);

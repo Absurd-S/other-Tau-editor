@@ -1,5 +1,6 @@
 import type { SyncRendererRequest } from "@tau/plugins/provider-host";
 export type { SyncRendererRequest } from "@tau/plugins/provider-host";
+export type { SyncRendererEvent } from "@tau/plugins/provider-host";
 export type SyncRendererMessage = SyncRendererRequest & { requestId: string };
 export interface SyncRendererReply {
   requestId: string;

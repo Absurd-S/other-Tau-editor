@@ -170,7 +170,7 @@ it("本机上传请求串行加载文件，上一提供方执行结束才读下�
   });
   vi.mocked(invoke).mockImplementation(async (command, args) =>
     command === "plugin_data_read"
-      ? { cursor: 0, events: [] }
+      ? { cursor: 0, dataCursor: 0, events: [] }
       : command === "plugin_permissions_read"
         ? {}
         : command === "plugin_transport_connect"
@@ -231,7 +231,7 @@ it.each(["downloadFile", "uploadFile"] as const)(
     });
     vi.mocked(invoke).mockImplementation(async (command, args) =>
       command === "plugin_data_read"
-        ? { cursor: 0, events: [] }
+        ? { cursor: 0, dataCursor: 0, events: [] }
         : command === "plugin_permissions_read"
           ? {}
           : command === "plugin_transport_connect"
@@ -320,7 +320,7 @@ it("并发同步元数据调用共享响应预算，全部完成后才解除", a
   });
   vi.mocked(invoke).mockImplementation(async command =>
     command === "plugin_data_read"
-      ? { cursor: 0, events: [] }
+      ? { cursor: 0, dataCursor: 0, events: [] }
       : command === "plugin_permissions_read"
         ? {}
         : command === "plugin_transport_connect"

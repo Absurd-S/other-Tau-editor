@@ -95,6 +95,7 @@ Notebook 阅读、跨资料检索、摘录与测验导入闪卡的契约见[桌�
 按 [任务收尾规则](./tasks/README.md)维护目标、方案、决策、进度和验证；完成或放弃后评估事实变化、退役任务并更新索引。期限 90 天。
 
 [通用数据库增量同步](./tasks/database-sync/README.md) 收敛通用存储契约、存量库改造、跨端驱动与原位更新的实施方案。
+[WebSocket 实时同步插件设计与验收](./tasks/database-sync/websocket-push-proposal.md) 记录初始调研、已确认可选契约、实时调度与防漏方案、演进层次对比和机器验收边界。
 [每库数据目录与安全迁移](./tasks/library-data-directories/README.md) 记录首次建库、库作用域资源与模型、旧数据提取、失败恢复以及合成和真实库副本验证。
 
 [存量界面三语迁移](./tasks/i18n-migration/README.md) 记录按功能闭环推进的替换批次、词典归属、每批验收和后续计划。

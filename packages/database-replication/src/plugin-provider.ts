@@ -1,10 +1,16 @@
 import { isReplicaBytes } from "./bytes";
-import { bytesHash } from "./transport";
+import { bytesHash, ReplicaProviderCursorExpired } from "./transport";
 import type { ReplicaObjectProvider } from "./transport";
 import { replicaDeletionNames, readReplicaDeletedObjects } from "./object-deletion";
 
 type Call = (
-  method: "fileExists" | "downloadFile" | "listFiles" | "createFileIfAbsent" | "deleteObjects",
+  method:
+    | "fileExists"
+    | "downloadFile"
+    | "listFiles"
+    | "createFileIfAbsent"
+    | "deleteObjects"
+    | "listChanges",
   args: unknown[]
 ) => Promise<unknown>;
 
@@ -12,13 +18,16 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
   #closed = false;
   #closing: Promise<void> | undefined;
   readonly deleteObjects?: NonNullable<ReplicaObjectProvider["deleteObjects"]>;
+  readonly changes?: NonNullable<ReplicaObjectProvider["changes"]>;
+  readonly watch?: NonNullable<ReplicaObjectProvider["watch"]>;
   constructor(
     readonly root: string,
     private readonly call: Call,
     private readonly release: () => Promise<void>,
     readonly maxObjectBytes = 128 * 1024 * 1024,
     private readonly current: () => boolean = () => true,
-    capabilities?: unknown
+    capabilities?: unknown,
+    watcher?: ReplicaObjectProvider["watch"]
   ) {
     if (!/^tau-replica-v1\/[a-f0-9]{64}\/$/.test(root)) throw new Error("插件复制资料库范围无效");
     if (!Number.isSafeInteger(maxObjectBytes) || maxObjectBytes < 1)
@@ -29,6 +38,23 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
       Reflect.get(capabilities, "deleteObjects") === true
     )
       this.deleteObjects = names => this.remove(names);
+    if (capabilities && typeof capabilities === "object") {
+      if (Reflect.get(capabilities, "listChanges") === true)
+        this.changes = (prefix, cursor) => this.changedObjects(prefix, cursor);
+      if (Reflect.get(capabilities, "watch") === true && watcher)
+        this.watch = (prefix, changed, state) => {
+          this.name(prefix, true);
+          return watcher(
+            prefix,
+            () => {
+              if (this.isCurrent()) changed();
+            },
+            value => {
+              if (this.isCurrent()) state?.(value);
+            }
+          );
+        };
+    }
   }
   isCurrent(): boolean {
     return !this.#closed && this.current();
@@ -111,6 +137,87 @@ export class PluginReplicaProvider implements ReplicaObjectProvider {
     names.forEach(name => this.name(name));
     if (!names.length) return { deleted: [] };
     return readReplicaDeletedObjects(await this.request("deleteObjects", [names]), names);
+  }
+  private async changeBatch(cursor?: string) {
+    const raw = await this.request("listChanges", [cursor]);
+    if (!raw || typeof raw !== "object") throw new Error("同步变更回执无效");
+    const changes: unknown = Reflect.get(raw, "changes"),
+      next: unknown = Reflect.get(raw, "cursor");
+    if (
+      !Array.isArray(changes) ||
+      changes.length > 256 ||
+      typeof next !== "string" ||
+      !next ||
+      next.length > 4096 ||
+      (Reflect.get(raw, "hasMore") !== undefined &&
+        typeof Reflect.get(raw, "hasMore") !== "boolean") ||
+      (Reflect.get(raw, "resetRequired") !== undefined &&
+        typeof Reflect.get(raw, "resetRequired") !== "boolean")
+    )
+      throw new Error("同步变更回执无效");
+    const entries = changes.map((item: unknown) => {
+      if (!item || typeof item !== "object") throw new Error("同步变更对象无效");
+      const path: unknown = Reflect.get(item, "path"),
+        type: unknown = Reflect.get(item, "type");
+      if (
+        typeof path !== "string" ||
+        !path ||
+        path.length > 4096 ||
+        path.includes("\0") ||
+        path.split("/").some(part => !part || part === "." || part === "..") ||
+        (type !== "put" && type !== "delete")
+      )
+        throw new Error("同步变更对象无效");
+      return { path, type };
+    });
+    return {
+      entries,
+      cursor: next,
+      hasMore: Reflect.get(raw, "hasMore") === true,
+      resetRequired: Reflect.get(raw, "resetRequired") === true,
+    };
+  }
+  private async changedObjects(prefix: string, cursor?: string) {
+    this.name(prefix, true);
+    if (cursor === undefined) {
+      const head = await this.changeBatch();
+      if (head.resetRequired) throw new Error("同步变更基线无效");
+      const names: string[] = [];
+      let after: string | undefined;
+      do {
+        const page = await this.list(prefix, after);
+        names.push(...page.names);
+        after = page.next;
+      } while (after);
+      return { names, cursor: head.cursor, hasMore: false };
+    }
+    const seen = new Set([cursor]);
+    for (;;) {
+      const page = await this.changeBatch(cursor);
+      if (page.resetRequired) throw new ReplicaProviderCursorExpired("同步变更游标已失效");
+      if (
+        (page.hasMore && (seen.has(page.cursor) || !page.entries.length)) ||
+        (page.entries.length > 0 && page.cursor === cursor)
+      )
+        throw new Error("同步变更游标没有前进");
+      const latest = new Map(
+        page.entries
+          .filter(item => item.path.startsWith(prefix))
+          .map(item => [item.path, item.type])
+      );
+      const names: string[] = [];
+      for (const [name, type] of latest) {
+        this.name(name);
+        if (type !== "put") continue;
+        const exists = await this.request("fileExists", [name]);
+        if (typeof exists !== "boolean") throw new Error("同步插件必须返回布尔状态");
+        if (exists) names.push(name);
+      }
+      if (names.length || !page.hasMore)
+        return { names, cursor: page.cursor, hasMore: page.hasMore };
+      cursor = page.cursor;
+      seen.add(cursor);
+    }
   }
   close(): Promise<void> {
     this.#closed = true;

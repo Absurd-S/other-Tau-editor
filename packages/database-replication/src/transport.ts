@@ -67,6 +67,7 @@ export interface ReplicaObjectChanges {
 }
 export class ReplicaProviderCursorExpired extends Error {}
 export class ReplicaProviderSessionChanged extends Error {}
+export type ReplicaWatchState = "connected" | "reconnecting" | "disconnected" | "unsupported";
 export interface ReplicaObjectProvider {
   get(name: string): Promise<Uint8Array | undefined>;
   putImmutable(name: string, bytes: Uint8Array): Promise<void>;
@@ -78,7 +79,11 @@ export interface ReplicaObjectProvider {
     next?: string;
   }>;
   changes?(prefix: string, cursor?: string): Promise<ReplicaObjectChanges>;
-  watch?(prefix: string, changed: () => void): () => void;
+  watch?(
+    prefix: string,
+    changed: () => void,
+    state?: (value: ReplicaWatchState) => void
+  ): () => void;
   deleteObjects?(names: readonly string[]): Promise<ReplicaDeletedObjects>;
 }
 export interface ReplicaEndpoint
@@ -211,7 +216,10 @@ export class AutomaticReplicaSync {
   #retryAt: number | undefined;
   #failureError: string | undefined;
   #pendingLocal = false;
+  #localTimer: ReturnType<typeof setTimeout> | undefined;
+  #pushAvailable = false;
   #watchGeneration = 0;
+  #watchState: ReplicaWatchState = "unsupported";
   #lastForeground = Number.NEGATIVE_INFINITY;
   #stopWatch: (() => void) | undefined;
   #stopLocal: (() => void) | undefined;
@@ -306,9 +314,14 @@ export class AutomaticReplicaSync {
     return this.#pollOverride ?? this.#configuration.pollIntervalMs;
   }
   configure(value: ReplicaSyncConfiguration): void {
+    const previouslyEnabled = this.#configuration.autoSyncEnabled;
     this.#configuration = readReplicaSyncConfiguration(value);
     this.#pollOverride = undefined;
-    this.bindWatch();
+    if (!value.autoSyncEnabled) {
+      clearTimeout(this.#localTimer);
+      this.#localTimer = undefined;
+    }
+    if (previouslyEnabled !== value.autoSyncEnabled) this.bindWatch();
     if (!value.autoSyncEnabled && !this.#task)
       this.statusChanged({
         phase: this.#pendingLocal ? "waiting" : "idle",
@@ -347,8 +360,19 @@ export class AutomaticReplicaSync {
     if (this.#task) this.#dirty = true;
     else if (this.#running)
       this.statusChanged({ ...this.#status, phase: "waiting", error: undefined });
+    if (
+      this.#running &&
+      this.#configuration.autoSyncEnabled &&
+      this.#pushAvailable &&
+      !this.#localTimer
+    ) {
+      this.#localTimer = setTimeout(() => {
+        this.#localTimer = undefined;
+        this.schedule();
+      }, 1000);
+      this.#localTimer.unref?.();
+    }
   }
-
   async foreground(): Promise<void> {
     if (
       !this.#running ||
@@ -501,12 +525,33 @@ export class AutomaticReplicaSync {
     const generation = ++this.#watchGeneration;
     this.#stopWatch?.();
     this.#stopWatch = undefined;
+    this.#pushAvailable = false;
+    this.#watchState = "unsupported";
     if (this.#running && this.#configuration.autoSyncEnabled)
-      this.#stopWatch = this.provider.watch?.(this.libraryRoot, () => {
-        if (generation !== this.#watchGeneration) return;
-        this.#wake.push++;
-        this.schedule();
-      });
+      this.#stopWatch = this.provider.watch?.(
+        this.libraryRoot,
+        () => {
+          if (generation !== this.#watchGeneration) return;
+          this.#wake.push++;
+          this.schedule();
+        },
+        state => {
+          if (
+            generation !== this.#watchGeneration ||
+            !this.#running ||
+            !this.#configuration.autoSyncEnabled
+          )
+            return;
+          this.#pushAvailable = state !== "unsupported";
+          const previous = this.#watchState;
+          this.#watchState = state;
+          if (state === "connected" && previous !== "connected") {
+            this.#retryAt = undefined;
+            this.#wake.push++;
+            this.schedule();
+          }
+        }
+      );
   }
   private schedule(): void {
     if (
@@ -519,7 +564,8 @@ export class AutomaticReplicaSync {
   }
   async start(options: { foreground?: boolean } = {}): Promise<void> {
     if (this.#running) {
-      if (options.foreground === false || !this.#configuration.autoSyncEnabled) return;
+      if (options.foreground === false) return;
+      if (!this.#configuration.autoSyncEnabled) return;
       if (this.#retryAt !== undefined && Date.now() < this.#retryAt) {
         if (this.#failureError) throw new Error(this.#failureError);
         return;
@@ -584,6 +630,8 @@ export class AutomaticReplicaSync {
   private async perform(): Promise<void> {
     if (!this.#running) return;
     this.clearTimer();
+    clearTimeout(this.#localTimer);
+    this.#localTimer = undefined;
     this.#dirty = true;
     if (!this.#task)
       this.#task = (async () => {
@@ -1285,6 +1333,8 @@ export class AutomaticReplicaSync {
     this.#dirty = false;
     this.#lastForeground = Number.NEGATIVE_INFINITY;
     this.clearTimer();
+    clearTimeout(this.#localTimer);
+    this.#localTimer = undefined;
     this.#watchGeneration++;
     this.#stopLocal?.();
     this.#stopLocal = undefined;

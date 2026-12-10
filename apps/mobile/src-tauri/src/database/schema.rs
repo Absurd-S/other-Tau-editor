@@ -3,7 +3,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use rusqlite::{Connection, OpenFlags};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 use super::index_db;
 use super::main_connection::MainConnection;
@@ -50,7 +50,26 @@ pub fn open_database_by_name(app: &AppHandle, db_name: &str) -> Result<MainConne
     ensure_database_file(app, db_name)?;
     let path = resolve_database_path(app, db_name)
         .map_err(|e| format!("DB_OPEN_FAILED: Failed to resolve database path: {e}"))?;
-    MainConnection::open_existing(path).map_err(|e| format!("DB_OPEN_FAILED: {e}"))
+    let connection =
+        MainConnection::open_existing(path).map_err(|e| format!("DB_OPEN_FAILED: {e}"))?;
+    bind_capture_wakeup(&connection, app, db_name)?;
+    Ok(connection)
+}
+
+fn bind_capture_wakeup(
+    connection: &Connection,
+    app: &AppHandle,
+    database: &str,
+) -> Result<(), String> {
+    let app = app.clone();
+    let database = database.to_owned();
+    super::capture::on_committed(connection, move |generation| {
+        let _ = app.emit(
+            "database:replica-captured",
+            serde_json::json!({"database":database,"generation":generation}),
+        );
+    })
+    .map_err(|_| "REPLICA_CAPTURE_WAKE_UNAVAILABLE".to_owned())
 }
 
 pub fn open_active_database(app: &AppHandle) -> Result<ActiveConnection, String> {
@@ -95,6 +114,7 @@ fn open_active_connection(app: &AppHandle, replica: bool) -> Result<ActiveConnec
         if !super::replica_registration::has_replica_material(&connection)? {
             return Err("REPLICA_UPGRADE_INVALID: 原资料库没有可接管的复制材料".into());
         }
+        bind_capture_wakeup(&connection, app, &db_name)?;
         MainConnection::new(connection)
     } else {
         open_database_by_name(app, &db_name)?

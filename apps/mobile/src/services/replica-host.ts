@@ -298,6 +298,11 @@ export class MobileReplicaHost {
       else this.publish({ phase: pendingLocal ? "waiting" : "idle", pendingLocal });
     } else await this.session?.sync.refreshPending();
   }
+  localCommitted(): void {
+    this.check();
+    if (this.session) this.session.sync.localCommitted();
+    else this.publish({ phase: "waiting", pendingLocal: true });
+  }
   async syncNow(): Promise<void> {
     const wanted = this.wanted;
     try {
@@ -608,7 +613,9 @@ export class MobileReplicaHost {
   }
 }
 
-export function bindMobileReplicaLifecycle(host: MobileReplicaHost): () => Promise<void> {
+export function bindMobileReplicaLifecycle(
+  host: Pick<MobileReplicaHost, "pause" | "resume" | "close" | "diagnostics">
+): () => Promise<void> {
   const resume = () => {
     if (document.visibilityState === "hidden")
       void host.pause().catch(error => host.diagnostics.changed("lifecycle", "stop", {}, error));

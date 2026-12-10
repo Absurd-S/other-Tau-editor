@@ -3,11 +3,79 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const PART_BYTES: usize = 512 * 1024;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+type CommitWake = Mutex<Box<dyn Fn(String) + Send>>;
+static COMMIT_WAKES: OnceLock<Mutex<HashMap<PathBuf, Vec<Weak<CommitWake>>>>> = OnceLock::new();
+
+fn database_path(db: &Connection) -> Option<PathBuf> {
+    std::fs::canonicalize(db.path()?).ok()
+}
+
+pub(crate) fn on_committed(
+    db: &Connection,
+    wake: impl Fn(String) + Send + 'static,
+) -> rusqlite::Result<()> {
+    let wake: Arc<CommitWake> = Arc::new(Mutex::new(Box::new(wake)));
+    let callback = wake.clone();
+    db.create_scalar_function(
+        "tau_replica_capture_wake",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        move |context| {
+            if let Ok(wake) = callback.lock() {
+                wake(context.get(0)?);
+            }
+            Ok(0_i64)
+        },
+    )?;
+    if let Some(path) = database_path(db) {
+        let mut registry = COMMIT_WAKES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        registry.retain(|_, callbacks| {
+            callbacks.retain(|callback| callback.strong_count() > 0);
+            !callbacks.is_empty()
+        });
+        registry
+            .entry(path)
+            .or_default()
+            .push(Arc::downgrade(&wake));
+    }
+    Ok(())
+}
+
+fn notify_committed(db: &Connection, generation: String) {
+    // AI/PDF 等独立写连接复用活动资料库的通知，连接关闭后弱引用不再保留回调。
+    let wake = database_path(db).and_then(|path| {
+        let mut registry = COMMIT_WAKES
+            .get()?
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let callbacks = registry.get_mut(&path)?;
+        callbacks.retain(|callback| callback.strong_count() > 0);
+        callbacks.iter().rev().find_map(Weak::upgrade)
+    });
+    if let Some(wake) = wake {
+        let _ = std::panic::catch_unwind(move || {
+            if let Ok(wake) = wake.lock() {
+                wake(generation);
+            }
+        });
+    } else {
+        let _ = db.query_row("SELECT tau_replica_capture_wake(?1)", [generation], |row| {
+            row.get::<_, i64>(0)
+        });
+    }
+}
 
 #[path = "capture_trail.rs"]
 mod trail;
@@ -416,6 +484,7 @@ impl CapturedTransaction<'_> {
         } = self;
         let last_insert = transaction.last_insert_rowid();
         let rollback = capture.as_ref().map(|capture| capture.observation.clone());
+        let mut wake_generation = None;
         let prepared = (|| {
             let mut confirmation = None;
             if let Some(mut capture) = capture {
@@ -466,6 +535,7 @@ impl CapturedTransaction<'_> {
                             diagnostic.captured(sink.total, hash);
                         }
                         if capture.metadata.is_empty() {
+                            wake_generation = Some(expected.generation.clone());
                             confirmation = Some(
                                 capture
                                     .observation
@@ -502,6 +572,9 @@ impl CapturedTransaction<'_> {
         committed?;
         if let Some(confirmation) = confirmation {
             confirmation.committed(database);
+        }
+        if let Some(generation) = wake_generation {
+            notify_committed(database, generation);
         }
         Ok(())
     }

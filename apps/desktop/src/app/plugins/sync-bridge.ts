@@ -36,7 +36,13 @@ export function connectSyncRenderer() {
     await deliverPluginReply("sync", message.requestId, reply);
   };
   on("plugin-sync:request", receive);
+  const stopEvents = rendererSyncRegistry.onEvent(event => {
+    void withModule("plugin-local", () =>
+      window.electron.invoke("plugin-local:sync-event", event)
+    ).catch(() => undefined);
+  });
   return () => {
+    stopEvents();
     off("plugin-sync:request", receive);
     void releaseSyncRenderer().catch(() => undefined);
   };
