@@ -5132,3 +5132,13 @@ ea091719c专用Debug／Apple Development包63.116秒构建完成；活动前端�
 同一52752e4fb冻结全库的隔离副本，经共同PlannedReplicaEndpoint＋真实Rust捕获端口，先完成原全库reconcile（50226.452毫秒），再执行生产后台资源Resolve路径，1条本机定位捕获转换及续接1031.671毫秒；接收快照保持1、来源快照1、原尾段Ready／连接成功1，原29事件／10发件及0捕获保持，来源SHA不变。Node峰值1398752KiB不包含Rust进程。这是完整库的首批回执专项，不含HTTP／手机／正式MobileHost，不计冷启动通过。见first-capture-probe/bc4c7c4c-b552-4385-8ae2-f36c69f22354/summary.json及stage6-first-capture-cache-real-background.log。独立只读169表1914486行、类型／隐藏rowid核验13.738秒，仅1条本机定位变化；隔离资源全3486份18975488原字节按声明及冻结原件核验通过，输入main／WAL摘要保持，见original-row-differences.json、resource-original-bytes-audit.json及stage6-first-capture-cache-{originals,bytes}.log。
 
 先前专项误用了前台Resolve，会额外触碰LRU缓存而出现无可证明间隔；实际tail返回snapshot-required，正确重读为2份接收快照，不与上述后台路径同比。保留该现场、起始游标拒绝及从原1批队列续接的诊断记录，不清库／删队列换绿。两端类型、两端Vite生产构建、数据库边界、原生标准格式及文档检查通过；本块再次获取master，无遗漏。下一唯一项为新修复包的普通iPhone有界接续；手机最后静默段尚不能据电脑专项直接认定全部解决，严格冷窗口须在普通就绪之后。体积及平台终验仍未关闭，mainReplicationReleaseReady=false。
+
+## 阶段6首批回执连接包的iPhone持续推进与未完成项
+
+8cbc38264专用包48.588秒构建后原位安装，活动前端连接证明及原生源码摘要已核对，原配对／库／队列保留。普通入口480.554秒未就绪，观察0 PUT、4791份原远端对象不变且无新对象；按上限停止准确的专用PID，不启动冷窗口，不计普通入口或冷重开通过。922次同应用OS进程组有效采样，phys_footprint观测峰值553803952字节（528.149MiB），wholeRunPeakVerified=false。
+
+手机已越过上轮资源／会话后的停滞并持续推进：44轮资源prepared合计882件，最后pending2627，尾段日志在resume后479.072秒；表级pending仍是0，不将资源巡视数混作表级销项。首批捕获转换35929毫秒，之后43批中位数231毫秒；多轮资源段约1.4—1.5秒，保留逐段明细，不把Node的1.032秒当手机整轮成本。前置规划94468毫秒、原生提交2329毫秒、632372行原检查点重新核验175330毫秒，首轮资源37160毫秒；会话捕获22931毫秒／接收19143毫秒，均0条变化。当前固定成本已明确包含重复的整份原检查点核验与每页控制／会话成本，不再推测是静默死锁。见physical-ios/stage6-current-8cbc38264/{upgrade-result,bounded-timeline}.json及stage6-first-receipt-observe.log。
+
+停止后独立169表1914486行、SQL类型及隐藏rowid核验10.138秒，仅873条resource_local_files换为当前手机容器定位；633304逻辑行／身份、原29事件／10发件、0未知状态、0待确认捕获保留。完整3486份资源18975488原字节与声明SHA及冻结原件一致，4791份原远端对象名称／摘要和实际字节SHA一致，0新对象／0 PUT，原始及审计main／WAL输入摘要保持。主文件377896960字节、WAL4161232字节；仍超体积预期，不用只报main掩盖WAL。见after-bound/{summary,audit/original-row-differences,resource-originals-audit}.json及stage6-first-receipt-{originals,bytes}.log。
+
+已清理8份已完成、可重建的旧私有规划快照，逻辑3022290944字节；原冻结源、权威主库、重开前未确认队列及报告全部保留，未测物理回收量，见stage6/completed-first-capture-planning-cleanup.json。当前不再原样重开这个包，下一唯一项为冷重开时原检查点重复核验的成本：先检查已有发布见证及不可变清单的复用契约，必须精确证明同一原件并保留缺失／冲突／坏材料的校验回退，不新增归档恢复体系；定向核验后才安排新的手机窗口。资源总巡视成本、严格HTTP冷重开、剩余体积及未测平台仍未销项，mainReplicationReleaseReady=false。
