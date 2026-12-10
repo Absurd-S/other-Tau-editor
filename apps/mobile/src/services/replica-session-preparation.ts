@@ -133,8 +133,15 @@ export function mobilePdfSessionSync(
       receiveMobilePdfSessions(
         {
           ...access,
-          install: async (id, revision, bytes, recordsRevision) => {
+          install: async (id, revision, bytes, recordsRevision, unchanged) => {
             check();
+            if (unchanged && recordsRevision !== undefined)
+              return call({
+                action: "confirm",
+                id,
+                revision,
+                ...(recordsRevision === undefined ? {} : { recordsRevision }),
+              });
             const stage = await trackLibraryRequest(
               transport<{ leaseId: string; uploadId: string }>("replica_pdf_sessions", {
                 payload: payload({ action: "stageOpen" }),
@@ -311,8 +318,9 @@ async function receiveMobilePdfSessions(
       id: string,
       revision: string,
       bytes: Uint8Array,
-      recordsRevision?: string
-    ): Promise<{ applied: boolean; revision?: string }>;
+      recordsRevision: string | undefined,
+      unchanged: boolean
+    ): Promise<{ applied: boolean; revision?: string; changed?: boolean }>;
   },
   cache = new Map<string, string>()
 ): Promise<{ count: number; retry: boolean }> {
@@ -365,11 +373,16 @@ async function receiveMobilePdfSessions(
           read,
         });
         if (bytes) {
-          const result = await access.install(id, revision, bytes, recordsRevision);
+          const unchanged =
+            before !== undefined &&
+            before.length === bytes.length &&
+            bytes.every((value, index) => before[index] === value);
+          const result = await access.install(id, revision, bytes, recordsRevision, unchanged);
           if (result.applied) {
-            if (typeof result.revision !== "string") throw new Error("PDF 对话接收缺少文件见证");
+            if (typeof result.revision !== "string" || typeof result.changed !== "boolean")
+              throw new Error("PDF 对话接收缺少文件见证");
             cache.set(id, stamp(result.revision));
-            installed++;
+            if (result.changed) installed++;
           } else retry = true;
         } else retry = true;
       }

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import {
   readFileSync,
+  statSync,
   writeFileSync,
   mkdirSync,
   renameSync,
@@ -1034,6 +1035,31 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
       expect(await liveSync.receive()).toBe(0);
       expect(sessionPages).toBe(stablePages);
 
+      const noChangeBefore = statSync(livePath);
+      let confirmed: unknown;
+      const coldReceiver = mobilePdfSessionSync(
+        scope,
+        () => undefined,
+        async <T>(command: string, args: { payload: unknown }) => {
+          const reply = await input.transport<T>(command, args);
+          const request = (args.payload as { request?: { action: string; id?: string } }).request;
+          if (request?.action === "confirm" && request.id === "live-pdf") confirmed = reply;
+          return reply;
+        }
+      );
+      await coldReceiver.receive();
+      expect(confirmed).toMatchObject({ applied: true, changed: false });
+      const noChangeAfter = statSync(livePath);
+      expect({
+        ino: noChangeAfter.ino,
+        mtime: noChangeAfter.mtimeMs,
+        ctime: noChangeAfter.ctimeMs,
+      }).toEqual({
+        ino: noChangeBefore.ino,
+        mtime: noChangeBefore.mtimeMs,
+        ctime: noChangeBefore.ctimeMs,
+      });
+
       renameSync(livePath, `${livePath}.owned-before-receive`);
       expect(await liveSync.receive()).toBeGreaterThan(0);
       const cold = parseSessionFile(readFileSync(livePath, "utf8"));
@@ -1080,7 +1106,11 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         () => undefined,
         async <T>(command: string, args: { payload: unknown }) => {
           const request = (args.payload as { request?: { action: string; id?: string } }).request;
-          if (!localWon && request?.action === "install" && request.id === "live-pdf") {
+          if (
+            !localWon &&
+            ["install", "confirm"].includes(request?.action ?? "") &&
+            request?.id === "live-pdf"
+          ) {
             await port.request(localCommit);
             localWon = readFileSync(livePath);
           }
@@ -1110,7 +1140,11 @@ it("移动普通登记保全旧批注与跨页PDF对话，丢确认重试和后�
         },
         async <T>(command: string, args: { payload: unknown }) => {
           const result = await input.transport<T>(command, args);
-          if ((args.payload as { request?: { action: string } }).request?.action === "stageOpen")
+          if (
+            ["stageOpen", "confirm"].includes(
+              (args.payload as { request?: { action: string } }).request?.action ?? ""
+            )
+          )
             expired = true;
           return result;
         }

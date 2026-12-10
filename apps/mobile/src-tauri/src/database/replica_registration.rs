@@ -388,7 +388,7 @@ pub async fn replica_pdf_sessions(
             &crate::setting::resolve_app_dir(&app)?,
             &payload,
         )?;
-        if reply.get("applied").and_then(Value::as_bool) == Some(true) {
+        if reply.get("changed").and_then(Value::as_bool) == Some(true) {
             if let Err(error) = app.emit(
                 "database:replica-committed",
                 json!({"database":payload.scope.database,"generation":payload.scope.generation,"tables":["chat_session"]}),

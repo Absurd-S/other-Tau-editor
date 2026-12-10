@@ -284,11 +284,20 @@ fn entries(path: &Path) -> Result<Vec<Value>, String> {
     Ok(result)
 }
 
-pub(crate) fn install_projection(path: &Path, staged: &Path, id: &str) -> Result<usize, String> {
-    let values = entries(staged)?;
+fn projection_entries(path: &Path, id: &str) -> Result<Vec<Value>, String> {
+    let values = entries(path)?;
     if values[0]["id"] != id {
         return Err("AI_SESSION_INVALID:接收材料属于另一会话".into());
     }
+    Ok(values)
+}
+
+pub(crate) fn projected_count(path: &Path, id: &str) -> Result<usize, String> {
+    Ok(count_users(&projection_entries(path, id)?))
+}
+
+pub(crate) fn install_projection(path: &Path, staged: &Path, id: &str) -> Result<usize, String> {
+    let values = projection_entries(staged, id)?;
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.is_file() || metadata.file_type().is_symlink() {

@@ -57,6 +57,11 @@ enum Action {
     Target {
         id: String,
     },
+    Confirm {
+        id: String,
+        revision: String,
+        records_revision: String,
+    },
     Install {
         id: String,
         revision: String,
@@ -189,6 +194,62 @@ fn target_observed(
     Ok((path, size, hash(format!("{row}:{digest}").as_bytes())))
 }
 
+fn projection_result(result: Result<Json, String>) -> Result<Json, String> {
+    match result {
+        Err(error)
+            if error.starts_with("AI_SESSION_BUSY:") || error.starts_with("AI_LIBRARY_BUSY:") =>
+        {
+            Ok(json!({"applied":false}))
+        }
+        result => result,
+    }
+}
+
+fn project(
+    db: &Connection,
+    root: &Path,
+    request: &SessionRequest,
+    id: &str,
+    revision: &str,
+    expected_records: Option<&str>,
+    lease: &str,
+    staged: Option<&Path>,
+) -> Result<Json, String> {
+    if request.capture.is_none() {
+        return Err("PDF 对话接收缺少正式捕获归属".into());
+    }
+    crate::ai::lifecycle::with_session(lease, id, false, |owned| {
+        if owned.database_name != request.scope.database {
+            return Err("DATABASE_REPLACED: 接收租约不属于当前库".into());
+        }
+        let tx =
+            crate::database::capture::transaction_with_behavior(db, TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+        let (path, _, current) = target(&tx, root, request, id)?;
+        if current != revision
+            || match expected_records {
+                Some(expected) => records_revision(&tx, id)? != expected,
+                None => false,
+            }
+        {
+            return Ok(json!({"applied":false}));
+        }
+        let count = match staged {
+            Some(staged) => store::install_projection(&path, staged, id)?,
+            None => store::projected_count(&path, id)?,
+        };
+        let changed = tx
+            .execute(
+                "UPDATE chat_session SET message_count=?1 WHERE id=?2 AND message_count IS NOT ?1",
+                params![count, id],
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        let (_, _, revision) = target(db, root, request, id)?;
+        Ok(json!({"applied":true,"revision":revision,"changed":staged.is_some() || changed!=0}))
+    })
+}
+
 fn install(
     db: &Connection,
     root: &Path,
@@ -202,44 +263,46 @@ fn install(
     if request.capture.is_none() {
         return Err("PDF 对话接收缺少正式捕获归属".into());
     }
-    let result = crate::ai::with_staged_upload(lease, upload, |staged| {
-        crate::ai::lifecycle::with_session(lease, id, false, |owned| {
-            if owned.database_name != request.scope.database {
-                return Err("DATABASE_REPLACED: 接收租约不属于当前库".into());
-            }
-            let tx = crate::database::capture::transaction_with_behavior(
-                db,
-                TransactionBehavior::Immediate,
-            )
-            .map_err(|e| e.to_string())?;
-            let (path, _, current) = target(&tx, root, request, id)?;
-            if current != revision
-                || match expected_records {
-                    Some(expected) => records_revision(&tx, id)? != expected,
-                    None => false,
-                }
-            {
-                return Ok(json!({"applied":false}));
-            }
-            let count = store::install_projection(&path, staged, id)?;
-            tx.execute(
-                "UPDATE chat_session SET message_count=?1 WHERE id=?2 AND message_count IS NOT ?1",
-                params![count, id],
-            )
-            .map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
-            let (_, _, revision) = target(db, root, request, id)?;
-            Ok(json!({"applied":true,"revision":revision}))
-        })
-    });
-    match result {
-        Err(error)
-            if error.starts_with("AI_SESSION_BUSY:") || error.starts_with("AI_LIBRARY_BUSY:") =>
-        {
-            Ok(json!({"applied":false}))
-        }
-        result => result,
+    projection_result(crate::ai::with_staged_upload(lease, upload, |staged| {
+        project(
+            db,
+            root,
+            request,
+            id,
+            revision,
+            expected_records,
+            lease,
+            Some(staged),
+        )
+    }))
+}
+
+fn confirm(
+    db: &Connection,
+    root: &Path,
+    request: &SessionRequest,
+    id: &str,
+    revision: &str,
+    expected_records: &str,
+) -> Result<Json, String> {
+    if request.capture.is_none() {
+        return Err("PDF 对话接收缺少正式捕获归属".into());
     }
+    let lease = crate::ai::lifecycle::acquire(&request.scope.database)?;
+    let result = projection_result(project(
+        db,
+        root,
+        request,
+        id,
+        revision,
+        Some(expected_records),
+        &lease.lease_id,
+        None,
+    ));
+    let released = crate::ai::lifecycle::release(&lease.lease_id);
+    let result = result?;
+    released?;
+    Ok(result)
 }
 fn guard_scope(db: &Connection, request: &SessionRequest) -> Result<(), String> {
     let source = if let Some(configuration) = &request.capture {
@@ -554,6 +617,11 @@ pub(crate) fn prepare(
                 json!({"size":size,"revision":revision,"recordsRevision":records_revision,"resourcesReady":resources_ready}),
             );
         }
+        Action::Confirm {
+            id,
+            revision,
+            records_revision,
+        } => return confirm(db, root, request, id, revision, records_revision.as_str()),
         Action::Install {
             id,
             revision,
