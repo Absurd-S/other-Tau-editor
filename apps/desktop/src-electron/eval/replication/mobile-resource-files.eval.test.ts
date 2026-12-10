@@ -699,6 +699,17 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_CACHE === "1")(
       if (!hot || !cold) throw new Error("缺少实际原生资源");
       const hotPath = await mobile.resolve(hot);
       if (!hotPath) throw new Error("在用文件未就绪");
+      const input = await native.request<{ path: string; chunk: string }>({
+        action: "readSyncInput",
+        reference: hot,
+        index: 0,
+        background: true,
+      });
+      expect(input.path).toBe(hotPath);
+      expect(Buffer.from(input.chunk, "base64")).toEqual(originals[0]);
+      await expect(
+        native.request({ action: "readSyncInput", reference: hot, index: 1, background: true })
+      ).rejects.toThrow("RESOURCE_INVALID");
       const originalFacts = db.prepare("SELECT * FROM resource_blobs ORDER BY id").all();
       const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
       stopAfterTransfer = true;

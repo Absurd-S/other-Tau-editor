@@ -110,6 +110,7 @@ export class MobileReplicaResources {
     action:
       | "resolve"
       | "readChunk"
+      | "readSyncInput"
       | "readSyncState"
       | "installChunk"
       | "cacheInventory"
@@ -202,7 +203,16 @@ export class MobileReplicaResources {
         return true;
     }
     this.check();
-    const ready = await this.request<unknown>("resolve", id);
+    const first = manifest.chunks[0];
+    const readFirst = !!first && !this.published.has(this.objects.name(first.sha256));
+    let input: { path: unknown; chunk: unknown } | undefined;
+    if (!requested) {
+      const value = await this.request<unknown>("readSyncInput", id, readFirst ? 0 : undefined);
+      if (!value || typeof value !== "object" || !("path" in value) || !("chunk" in value))
+        throw new Error("RESOURCE_INVALID: 原生资源同步回执无效");
+      input = value;
+    }
+    const ready = input ? input.path : await this.request<unknown>("resolve", id);
     if (ready !== null && typeof ready !== "string")
       throw new Error("RESOURCE_INVALID: 原生资源就绪回执无效");
     for (let index = 0; index < manifest.chunks.length; index++) {
@@ -210,7 +220,10 @@ export class MobileReplicaResources {
       const part = manifest.chunks[index];
       if (!part) throw new Error("RESOURCE_INVALID: 分片位置缺失");
       if (typeof ready === "string" && this.published.has(this.objects.name(part.sha256))) continue;
-      const encoded = await this.request<unknown>("readChunk", id, index);
+      const encoded =
+        input && index === 0 && readFirst
+          ? input.chunk
+          : await this.request<unknown>("readChunk", id, index);
       let bytes: Uint8Array | undefined;
       if (encoded !== null) {
         if (typeof encoded !== "string" || encoded.length > Math.ceil(part.size / 3) * 4)

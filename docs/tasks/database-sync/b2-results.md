@@ -5176,3 +5176,15 @@ b264ea651专用iPhone Debug／Apple Development包93.454秒编译完成，保留
 停机冻结main377896960字节／WAL4152992字节／SHM32768字节，另建审计副本恢复WAL；原633304条逻辑行／身份、29事件／10发件、0未知状态／0未确认捕获保持。独立169表1914486行／类型／隐藏rowid对账19.344秒，仅1608条资源本机路径变化，其余所有原行及replica_state／回执原字节一致。再次核对回执与全部1266原分片SHA、3486份资源18975488原字节及4791份远端原对象，0新对象／0 PUT，输入main／WAL摘要保持。见after-bound/audit/original-row-differences.json、local-receipt-audit.json、resource-originals-audit.json及stage6-checkpoint-receipt-resume-{originals,local-receipt,bytes}.log。
 
 本块关闭手机耐久发布回执的精确复用证明，未关闭普通就绪及严格冷重开。下一唯一项为资源巡视中每项原生与远端请求的成本归因，优先复用有界共同处理器减少往返，保留原字节核验、作用域、暂停、GC及实际进度语义；未作新改动前不再重跑同包480秒。体积仍超预期、初始规划／会话成本、热回执／投影、完整终验和未测平台仍待后续关闭，mainReplicationReleaseReady=false。
+
+## 阶段6同一资源定位与首片读取的有界合并
+
+USB调试能力检查1.228秒返回WebInspectorNotEnabledError，未改手机设置或打开其他页面；改为复用已经完成的真实资源专项逐调用统计，不再重跑未改动手机包。3486件原件原先需要6972次readSyncState、3486次resolve、3486次readChunk。驱逐检查仍须在远端生命周期检查之前，所以不把状态检查移进后续合并，不改变已驱逐／无活跃引用材料的原有跳过规则。
+
+新增本机readSyncInput仅合并同一资源定位及可选首片，内部逐项调用原Resolve／ReadChunk处理器，各自仍复核来源／代次／插件权限和原件；仅允许首片0且禁止附带写入字节，响应最多一份原协议分片，不建立新表、见证或归档。缺片、坏片、后续分片、下载／安装、前台按需打开及GC持有核验继续原管道；JS仍核对原清单长度与SHA，停止／切库后的回执继续丢弃。两个已有原生验收端口复用同一组合处理器，未在测试重造组合逻辑。
+
+现有移动／桌面GC路径与移动缓存3项通过，1项另外的大文件专项未选中不计通过；增加真实原生首片原字节及非法首片拒绝的契约，分页预算耗尽、驱逐不自行回填、在用保护、按需取回和冷重开原件断言保留。原生资源12项通过、1项需要显式RPC输入的端口未直接运行；该端口由上层专项实际驱动。见stage6-resource-input-{gc-cache,native-tests}.log。两端类型、Vite生产构建、数据库边界及Rust格式通过；这是本机／前端构建证据，尚未装入iPhone。
+
+同一先前已通过的52752e4fb冻存来源，经过实际MobileReplicaResources、Rust捕获端口、共同准备与原HTTP字节提供方，3486件完整巡视111轮、0 PUT；状态读取仍6972次，定位／首片合并为3486次，总资源原生请求13944→10458，减少25%。实际计时103154.265毫秒、Node峰值291552KiB，不含Rust；本跑次与移动Vite构建有重叠，已在summary.timingContext标记，不能与此前81.327秒作干净速度同比或冒充手机提速。现场resource-input-probe/8d32a0b0-7a84-4094-b835-9b534a62873f，见stage6-resource-input-real.log。
+
+独立只读169表1914486行／类型／隐藏rowid对账17.425秒，仅3486条本机资源路径变化；全部3486份18975488原字节逐分片SHA及最初原件相等，4791份远端对象内容摘要一致，原29事件／10发件及0捕获保持，输入main／WAL摘要未变。见original-row-differences.json、resource-original-bytes-audit.json及stage6-resource-input-{originals,bytes}.log。下一唯一项为含合并读取的新iPhone包480秒上限普通窗口，检查真实调用与就绪成本；普通成功后才做严格冷窗口，未成功不原样盲跑。总库超预期、初始规划／会话及平台终验继续保留，mainReplicationReleaseReady=false。

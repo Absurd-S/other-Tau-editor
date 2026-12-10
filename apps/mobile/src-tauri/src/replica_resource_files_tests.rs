@@ -964,45 +964,75 @@ fn native_resource_ports() {
             let Some(manifest) = library_resources::read_manifest(&db, reference)? else {
                 return Ok(serde_json::Value::Null);
             };
-            match input["action"].as_str().unwrap() {
-                "resolve" => {
-                    if input["background"] != true {
-                        pinned.insert(manifest.root_hash.clone());
-                        crate::replica_resource_cache::touch(&db, &manifest.root_hash)?;
+            use crate::library_resources::{ResourceAction, ResourceRequest};
+            let action = match input["action"].as_str().unwrap() {
+                "resolve" => ResourceAction::Resolve,
+                "read" => ResourceAction::ReadChunk,
+                "install" => ResourceAction::InstallChunk,
+                "evictCache" => ResourceAction::EvictCache,
+                "readSyncInput" => ResourceAction::ReadSyncInput,
+                _ => return Err("unknown resource fixture action".into()),
+            };
+            let request = ResourceRequest {
+                scope: scope.clone(),
+                action,
+                reference: reference.into(),
+                chunk: input["index"].as_u64().map(|index| index as usize),
+                bytes: input["bytes"].as_str().map(str::to_owned),
+                background: input["background"] == true,
+            };
+            let mut execute = |request: &ResourceRequest| -> Result<serde_json::Value, String> {
+                library_resources::scope(&db, &request.scope)?;
+                match request.action {
+                    ResourceAction::Resolve => {
+                        if !request.background {
+                            pinned.insert(manifest.root_hash.clone());
+                            crate::replica_resource_cache::touch(&db, &manifest.root_hash)?;
+                        }
+                        if !assemble(&root, &manifest, &check)? {
+                            return Ok(serde_json::Value::Null);
+                        }
+                        let path = file_path(&root, &manifest);
+                        library_resources::remember(
+                            &mut db, &scope, "library", &manifest, &path, false,
+                        )?;
+                        Ok(json!(path.to_string_lossy()))
                     }
-                    if !assemble(&root, &manifest, &check)? {
-                        return Ok(serde_json::Value::Null);
+                    ResourceAction::EvictCache => crate::replica_resource_cache::evict(
+                        &mut db, &root, &manifest, &pinned, &check,
+                    )
+                    .map(|freed| json!(freed)),
+                    ResourceAction::ReadChunk => Ok(recover_chunk(
+                        &root,
+                        &manifest,
+                        request.chunk.ok_or("fixture chunk missing")?,
+                        &check,
+                    )?
+                    .map(|b| json!(STANDARD.encode(b)))
+                    .unwrap_or(serde_json::Value::Null)),
+                    ResourceAction::InstallChunk => {
+                        let bytes = STANDARD
+                            .decode(
+                                request
+                                    .bytes
+                                    .as_deref()
+                                    .ok_or("fixture chunk bytes missing")?,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let chunk = manifest
+                            .chunks
+                            .get(request.chunk.ok_or("fixture chunk missing")?)
+                            .ok_or("chunk missing")?;
+                        install_chunk(&root, chunk, &bytes, &check)?;
+                        Ok(json!(true))
                     }
-                    let path = file_path(&root, &manifest);
-                    library_resources::remember(
-                        &mut db, &scope, "library", &manifest, &path, false,
-                    )?;
-                    Ok(json!(path.to_string_lossy()))
+                    _ => Err("unknown resource fixture action".into()),
                 }
-                "evictCache" => {
-                    crate::replica_resource_cache::evict(&mut db, &root, &manifest, &pinned, &check)
-                        .map(|freed| json!(freed))
-                }
-                "read" => Ok(recover_chunk(
-                    &root,
-                    &manifest,
-                    input["index"].as_u64().unwrap() as usize,
-                    &check,
-                )?
-                .map(|b| json!(STANDARD.encode(b)))
-                .unwrap_or(serde_json::Value::Null)),
-                "install" => {
-                    let bytes = STANDARD
-                        .decode(input["bytes"].as_str().unwrap())
-                        .map_err(|e| e.to_string())?;
-                    let chunk = manifest
-                        .chunks
-                        .get(input["index"].as_u64().unwrap() as usize)
-                        .ok_or("chunk missing")?;
-                    install_chunk(&root, chunk, &bytes, &check)?;
-                    Ok(json!(true))
-                }
-                _ => Err("unknown resource fixture action".into()),
+            };
+            if matches!(request.action, ResourceAction::ReadSyncInput) {
+                library_resources::read_sync_input(&request, &mut execute)
+            } else {
+                execute(&request)
             }
         })();
         println!(

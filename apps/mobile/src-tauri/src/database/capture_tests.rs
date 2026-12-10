@@ -1123,145 +1123,159 @@ fn native_capture_ports() {
                 use crate::library_resources::{self, ResourceAction, ResourceRequest};
                 let request: ResourceRequest =
                     serde_json::from_value(input["payload"].clone()).map_err(|e| e.to_string())?;
-                if request.scope.expected_database_name != "library" {
-                    return Err("DATABASE_REPLACED: resource fixture scope changed".into());
-                }
-                let source = library_resources::scope(&db, &request.scope)?;
-                if matches!(request.action, ResourceAction::ReadSyncState) {
-                    return library_resources::read_sync_state(
-                        &db,
-                        &request.scope,
-                        &request.reference,
-                    );
-                }
-                let root = library_resources::directory(
-                    path.parent().ok_or("fixture root missing")?,
-                    &source,
-                );
-                if matches!(
-                    request.action,
-                    ResourceAction::Prepare
-                        | ResourceAction::Archive
-                        | ResourceAction::ArchiveLegacy
-                ) {
-                    if request.reference.starts_with("tau-resource:") {
-                        if !library_resources::has_material(&db, &request.reference)? {
-                            return Err("RESOURCE_PENDING: fixture manifest absent".into());
-                        }
-                        return Ok(json!(request.reference));
+                let mut execute = |request: &ResourceRequest| -> Result<serde_json::Value, String> {
+                    if request.scope.expected_database_name != "library" {
+                        return Err("DATABASE_REPLACED: resource fixture scope changed".into());
                     }
-                    if matches!(request.action, ResourceAction::ArchiveLegacy)
-                        && (request.reference.starts_with("tau-collab-local:")
-                            || request.reference.starts_with("tau-collab-asset:")
-                            || library_resources::legacy_missing_source(
-                                path.parent().ok_or("fixture root missing")?,
-                                &request.reference,
-                                &request.scope.expected_database_name,
-                            )?)
-                    {
-                        return library_resources::remember_unavailable(
+                    let source = library_resources::scope(&db, &request.scope)?;
+                    if matches!(request.action, ResourceAction::ReadSyncState) {
+                        return library_resources::read_sync_state(
                             &db,
                             &request.scope,
                             &request.reference,
-                        )
-                        .map(serde_json::Value::String);
+                        );
                     }
-                    let file = library_resources::managed_source_for_library(
+                    let root = library_resources::directory(
                         path.parent().ok_or("fixture root missing")?,
-                        &request.reference,
-                        &request.scope.expected_database_name,
-                    )?;
-                    let manifest = crate::replica_resource_files::import(&root, &file, &|| Ok(()))?;
-                    library_resources::remember(
-                        &mut db,
-                        &request.scope,
                         &source,
-                        &manifest,
-                        &crate::replica_resource_files::file_path(&root, &manifest),
-                        true,
-                    )?;
-                    return Ok(json!(format!("tau-resource:{}", manifest.root_hash)));
-                }
-                let cache = crate::replica_resource_cache::pins(&root)?;
-                let mut pinned = cache.lock().map_err(|_| "cache fixture poisoned")?;
-                if matches!(request.action, ResourceAction::CacheInventory) {
-                    return crate::replica_resource_cache::inventory(&db, &root, &pinned);
-                }
-                if matches!(request.action, ResourceAction::RetentionPins) {
-                    return crate::replica_resource_cache::retention_pins(&db, &pinned);
-                }
-                let manifest = library_resources::read_manifest(&db, &request.reference)?
-                    .ok_or("RESOURCE_PENDING: fixture manifest absent")?;
-                let check = || Ok(());
-                match request.action {
-                    ResourceAction::Resolve => {
-                        if !request.background {
-                            pinned.insert(manifest.root_hash.clone());
-                            crate::replica_resource_cache::touch(&db, &manifest.root_hash)?;
+                    );
+                    if matches!(
+                        request.action,
+                        ResourceAction::Prepare
+                            | ResourceAction::Archive
+                            | ResourceAction::ArchiveLegacy
+                    ) {
+                        if request.reference.starts_with("tau-resource:") {
+                            if !library_resources::has_material(&db, &request.reference)? {
+                                return Err("RESOURCE_PENDING: fixture manifest absent".into());
+                            }
+                            return Ok(json!(request.reference));
                         }
-                        if !crate::replica_resource_files::assemble(&root, &manifest, &check)? {
-                            db.execute(
-                                "DELETE FROM resource_local_files WHERE blob_id=?1",
-                                [&manifest.root_hash],
+                        if matches!(request.action, ResourceAction::ArchiveLegacy)
+                            && (request.reference.starts_with("tau-collab-local:")
+                                || request.reference.starts_with("tau-collab-asset:")
+                                || library_resources::legacy_missing_source(
+                                    path.parent().ok_or("fixture root missing")?,
+                                    &request.reference,
+                                    &request.scope.expected_database_name,
+                                )?)
+                        {
+                            return library_resources::remember_unavailable(
+                                &db,
+                                &request.scope,
+                                &request.reference,
                             )
-                            .map_err(|e| e.to_string())?;
-                            return Ok(serde_json::Value::Null);
+                            .map(serde_json::Value::String);
                         }
-                        let file = crate::replica_resource_files::file_path(&root, &manifest);
+                        let file = library_resources::managed_source_for_library(
+                            path.parent().ok_or("fixture root missing")?,
+                            &request.reference,
+                            &request.scope.expected_database_name,
+                        )?;
+                        let manifest =
+                            crate::replica_resource_files::import(&root, &file, &|| Ok(()))?;
                         library_resources::remember(
                             &mut db,
                             &request.scope,
                             &source,
                             &manifest,
-                            &file,
-                            false,
+                            &crate::replica_resource_files::file_path(&root, &manifest),
+                            true,
                         )?;
-                        if input["crashAfter"] == true {
-                            std::process::exit(96);
-                        }
-                        Ok(json!(file.to_string_lossy()))
+                        return Ok(json!(format!("tau-resource:{}", manifest.root_hash)));
                     }
-                    ResourceAction::ReadChunk => Ok(crate::replica_resource_files::recover_chunk(
-                        &root,
-                        &manifest,
-                        request.chunk.ok_or("chunk absent")?,
-                        &check,
-                    )?
-                    .map(|bytes| json!(STANDARD.encode(bytes)))
-                    .unwrap_or(serde_json::Value::Null)),
-                    ResourceAction::InstallChunk => {
-                        let part = manifest
-                            .chunks
-                            .get(request.chunk.ok_or("chunk absent")?)
-                            .ok_or("chunk out of bounds")?;
-                        let raw = request.bytes.ok_or("chunk bytes absent")?;
-                        if raw.len() > (crate::chunked_sync::protocol().chunk_bytes / 3 + 1) * 4 {
-                            return Err("chunk budget exceeded".into());
-                        }
-                        let bytes = STANDARD.decode(raw).map_err(|e| e.to_string())?;
-                        crate::replica_resource_files::install_chunk(&root, part, &bytes, &check)?;
-                        if input["crashAfter"] == true {
-                            std::process::exit(96);
-                        }
-                        Ok(json!(true))
+                    let cache = crate::replica_resource_cache::pins(&root)?;
+                    let mut pinned = cache.lock().map_err(|_| "cache fixture poisoned")?;
+                    if matches!(request.action, ResourceAction::CacheInventory) {
+                        return crate::replica_resource_cache::inventory(&db, &root, &pinned);
                     }
-                    ResourceAction::EvictCache => {
-                        if pinned.contains(&manifest.root_hash) {
-                            return Ok(json!(0));
+                    if matches!(request.action, ResourceAction::RetentionPins) {
+                        return crate::replica_resource_cache::retention_pins(&db, &pinned);
+                    }
+                    let manifest = library_resources::read_manifest(&db, &request.reference)?
+                        .ok_or("RESOURCE_PENDING: fixture manifest absent")?;
+                    let check = || Ok(());
+                    match request.action {
+                        ResourceAction::Resolve => {
+                            if !request.background {
+                                pinned.insert(manifest.root_hash.clone());
+                                crate::replica_resource_cache::touch(&db, &manifest.root_hash)?;
+                            }
+                            if !crate::replica_resource_files::assemble(&root, &manifest, &check)? {
+                                db.execute(
+                                    "DELETE FROM resource_local_files WHERE blob_id=?1",
+                                    [&manifest.root_hash],
+                                )
+                                .map_err(|e| e.to_string())?;
+                                return Ok(serde_json::Value::Null);
+                            }
+                            let file = crate::replica_resource_files::file_path(&root, &manifest);
+                            library_resources::remember(
+                                &mut db,
+                                &request.scope,
+                                &source,
+                                &manifest,
+                                &file,
+                                false,
+                            )?;
+                            if input["crashAfter"] == true {
+                                std::process::exit(96);
+                            }
+                            Ok(json!(file.to_string_lossy()))
                         }
-                        crate::replica_resource_cache::evict(
-                            &mut db, &root, &manifest, &pinned, &check,
-                        )
-                        .map(|freed| json!(freed))
+                        ResourceAction::ReadChunk => {
+                            Ok(crate::replica_resource_files::recover_chunk(
+                                &root,
+                                &manifest,
+                                request.chunk.ok_or("chunk absent")?,
+                                &check,
+                            )?
+                            .map(|bytes| json!(STANDARD.encode(bytes)))
+                            .unwrap_or(serde_json::Value::Null))
+                        }
+                        ResourceAction::InstallChunk => {
+                            let part = manifest
+                                .chunks
+                                .get(request.chunk.ok_or("chunk absent")?)
+                                .ok_or("chunk out of bounds")?;
+                            let raw = request.bytes.as_ref().ok_or("chunk bytes absent")?;
+                            if raw.len() > (crate::chunked_sync::protocol().chunk_bytes / 3 + 1) * 4
+                            {
+                                return Err("chunk budget exceeded".into());
+                            }
+                            let bytes = STANDARD.decode(raw).map_err(|e| e.to_string())?;
+                            crate::replica_resource_files::install_chunk(
+                                &root, part, &bytes, &check,
+                            )?;
+                            if input["crashAfter"] == true {
+                                std::process::exit(96);
+                            }
+                            Ok(json!(true))
+                        }
+                        ResourceAction::EvictCache => {
+                            if pinned.contains(&manifest.root_hash) {
+                                return Ok(json!(0));
+                            }
+                            crate::replica_resource_cache::evict(
+                                &mut db, &root, &manifest, &pinned, &check,
+                            )
+                            .map(|freed| json!(freed))
+                        }
+                        ResourceAction::Prepare
+                        | ResourceAction::Archive
+                        | ResourceAction::ArchiveLegacy
+                        | ResourceAction::RetentionPins
+                        | ResourceAction::ReadSyncInput
+                        | ResourceAction::ReadSyncState
+                        | ResourceAction::CacheInventory => {
+                            Err("fixture imports use managed resource preparation".into())
+                        }
                     }
-                    ResourceAction::Prepare
-                    | ResourceAction::Archive
-                    | ResourceAction::ArchiveLegacy
-                    | ResourceAction::RetentionPins
-                    | ResourceAction::ReadSyncState
-                    | ResourceAction::CacheInventory => {
-                        Err("fixture imports use managed resource preparation".into())
-                    }
+                };
+                if matches!(request.action, ResourceAction::ReadSyncInput) {
+                    library_resources::read_sync_input(&request, &mut execute)
+                } else {
+                    execute(&request)
                 }
             }
             "configure" => {

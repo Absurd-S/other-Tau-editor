@@ -22,6 +22,7 @@ pub enum ResourceAction {
     ArchiveLegacy,
     Resolve,
     ReadChunk,
+    ReadSyncInput,
     ReadSyncState,
     InstallChunk,
     CacheInventory,
@@ -38,6 +39,38 @@ pub struct ResourceRequest {
     pub bytes: Option<String>,
     #[serde(default)]
     pub background: bool,
+}
+
+pub(crate) fn read_sync_input(
+    request: &ResourceRequest,
+    mut read: impl FnMut(&ResourceRequest) -> Result<Value, String>,
+) -> Result<Value, String> {
+    if request.bytes.is_some() || request.chunk.is_some_and(|chunk| chunk != 0) {
+        return Err("RESOURCE_INVALID: 资源同步首片请求无效".into());
+    }
+    let mut part = ResourceRequest {
+        scope: request.scope.clone(),
+        action: ResourceAction::Resolve,
+        reference: request.reference.clone(),
+        chunk: None,
+        bytes: None,
+        background: request.background,
+    };
+    let path = read(&part)?;
+    if !path.is_null() && !path.is_string() {
+        return Err("RESOURCE_INVALID: 资源定位回执无效".into());
+    }
+    let chunk = if request.chunk.is_some() {
+        part.action = ResourceAction::ReadChunk;
+        part.chunk = Some(0);
+        read(&part)?
+    } else {
+        Value::Null
+    };
+    if !chunk.is_null() && !chunk.is_string() {
+        return Err("RESOURCE_INVALID: 资源首片回执无效".into());
+    }
+    Ok(json!({"path":path,"chunk":chunk}))
 }
 
 fn generation(db: &Connection, scope: &ResourceScope) -> Result<(), String> {
@@ -506,6 +539,9 @@ pub(crate) fn legacy_missing_source(
 }
 
 fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Result<Value, String> {
+    if matches!(request.action, ResourceAction::ReadSyncInput) {
+        return read_sync_input(request, |part| run(app, part, token));
+    }
     if matches!(
         request.action,
         ResourceAction::Prepare | ResourceAction::Archive | ResourceAction::ArchiveLegacy
@@ -682,6 +718,7 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
         ResourceAction::Prepare
         | ResourceAction::Archive
         | ResourceAction::ArchiveLegacy
+        | ResourceAction::ReadSyncInput
         | ResourceAction::ReadSyncState
         | ResourceAction::RetentionPins
         | ResourceAction::CacheInventory => {
