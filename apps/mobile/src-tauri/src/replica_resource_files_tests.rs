@@ -46,6 +46,11 @@ fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refe
     let pinned = HashSet::from([manifest.root_hash.clone()]);
     let before = crate::database::replica_commit::token(&db).unwrap();
     let roots = cache::retention_pins(&db, &pinned).unwrap();
+    let reference = format!("tau-resource:{}", manifest.root_hash);
+    assert_eq!(
+        library_resources::read_sync_state(&db, &scope, &reference).unwrap(),
+        json!({"held":false,"evicted":false})
+    );
     assert_eq!(roots["ids"], json!([manifest.root_hash]));
     assert_eq!(roots["stamp"], before);
     assert_eq!(crate::database::replica_commit::token(&db).unwrap(), before);
@@ -64,6 +69,10 @@ fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refe
         [fence.as_slice()],
     )
     .unwrap();
+    assert_eq!(
+        library_resources::read_sync_state(&db, &scope, "").unwrap()["held"],
+        true
+    );
     assert_eq!(
         cache::evict(&mut db, &root, &manifest, &HashSet::new(), &check).unwrap(),
         0
@@ -109,6 +118,15 @@ fn cache_eviction_preserves_pins_and_commit_failure_then_keeps_manifest_for_refe
         cache::evict(&mut db, &root, &manifest, &HashSet::new(), &check).unwrap(),
         bytes.len() as u64 * 2
     );
+    assert_eq!(
+        library_resources::read_sync_state(&db, &scope, &reference).unwrap(),
+        json!({"held":false,"evicted":true})
+    );
+    let mut stale = scope.clone();
+    stale.expected_generation = "stale".into();
+    assert!(library_resources::read_sync_state(&db, &stale, &reference)
+        .unwrap_err()
+        .starts_with("DATABASE_REPLACED:"));
     assert_eq!(
         library_resources::read_manifest(&db, &format!("tau-resource:{}", manifest.root_hash))
             .unwrap()
@@ -707,6 +725,20 @@ fn configured_replica_resource_import_captures_manifest_atomically_and_retains_o
         .unwrap(),
         1
     );
+    let before_read = crate::database::replica_commit::token(&db).unwrap();
+    assert_eq!(
+        library_resources::read_sync_state(
+            &db,
+            &scope,
+            &format!("tau-resource:{}", manifest.root_hash)
+        )
+        .unwrap()["held"],
+        false
+    );
+    assert_eq!(
+        crate::database::replica_commit::token(&db).unwrap(),
+        before_read
+    );
     library_resources::remember(
         &mut db,
         &scope,
@@ -911,6 +943,9 @@ fn native_resource_ports() {
             let reference = input["reference"]
                 .as_str()
                 .ok_or("fixture reference missing")?;
+            if input["action"] == "readSyncState" {
+                return library_resources::read_sync_state(&db, &scope, reference);
+            }
             if input["action"] == "import" {
                 let path = library_resources::managed_source(&app_root, reference)?;
                 let manifest = import(&root, &path, &check)?;

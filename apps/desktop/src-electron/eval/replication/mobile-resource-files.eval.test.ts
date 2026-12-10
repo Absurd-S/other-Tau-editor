@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { replicaResourceFactSql } from "@tau/database-replication/resource-facts";
-import { expect, it, vi } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 import Database from "better-sqlite3";
@@ -29,7 +29,7 @@ import {
   LoopbackReplicaProvider,
 } from "../../main/modules/database-replication/local-relay";
 import { libraryObjectRoot } from "@tau/database-replication/transport";
-import { nativeResourcePort } from "./native-resource-port";
+import { nativeResourcePort, prepareNativeResourceExecutable } from "./native-resource-port";
 import {
   publishReplicaResourceGcMark,
   loadReplicaResourceLifecycle,
@@ -37,6 +37,29 @@ import {
 import { resourceReferenceId } from "@tau/db-schema/replication";
 import { inspectReplicaResourceGc } from "@tau/database-replication/resource-gc-participant";
 const hash = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
+let nativeExecutable: string | undefined;
+beforeAll(() => {
+  if (
+    ![
+      "TAU_RESOURCE_GC_ROUTES",
+      "TAU_MOBILE_RESOURCE_FILES_PRESSURE",
+      "TAU_MOBILE_RESOURCE_CACHE",
+    ].some(name => process.env[name] === "1")
+  )
+    return;
+  nativeExecutable = prepareNativeResourceExecutable(
+    resolve("../../output/replica-business", `resource-native-build-${randomUUID()}.log`)
+  );
+}, 120000);
+function nativeFiles(directory: string, log: string) {
+  if (!nativeExecutable) throw new Error("资源原生验收程序尚未准备");
+  return nativeResourcePort(directory, log, {
+    test: "replica_resource_files::tests::native_resource_ports",
+    environment: {},
+    marker: "TAU_NATIVE_RESOURCE_REPLY:",
+    executable: nativeExecutable,
+  });
+}
 
 for (const backend of ["desktop", "mobile"] as const)
   it.runIf(process.env.TAU_RESOURCE_GC_ROUTES === "1")(
@@ -63,9 +86,7 @@ for (const backend of ["desktop", "mobile"] as const)
         input = join(directory, "resources", "original.bin");
       writeFileSync(input, original);
       const native =
-        backend === "mobile"
-          ? nativeResourcePort(directory, join(directory, "native.log"))
-          : undefined;
+        backend === "mobile" ? nativeFiles(directory, join(directory, "native.log")) : undefined;
       let store: ReplicaStore | undefined;
       const relay = await startLocalReplicaRelay({ database: join(directory, "provider.sqlite") });
       try {
@@ -384,7 +405,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_FILES_PRESSURE === "1")(
     const relay = await startLocalReplicaRelay({ database: join(directory, "relay.db") }),
       provider = new LoopbackReplicaProvider(relay.url, relay.token),
       files = new ReplicaResourceFiles(store, join(directory, "desktop-files"), provider),
-      native = nativeResourcePort(nativeDir, join(directory, "native.log"));
+      native = nativeFiles(nativeDir, join(directory, "native.log"));
     const originals: { file: string; hash: string }[] = [],
       records: {
         reference: string;
@@ -587,7 +608,7 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_CACHE === "1")(
     db.exec(
       "INSERT INTO library_identity VALUES(1,'library','base',NULL,1);INSERT INTO schema_meta VALUES('local_generation','generation',1)"
     );
-    const native = nativeResourcePort(directory, join(directory, "native.log"));
+    const native = nativeFiles(directory, join(directory, "native.log"));
     let store: ReplicaStore | undefined;
     try {
       const originals = [Buffer.from([0, 255, 128, 2]), Buffer.from([1, 0, 254, 3, 4])],
@@ -616,9 +637,15 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_CACHE === "1")(
         undefined,
         desktopReplicaCodecs
       );
+      let stopAfterTransfer = false,
+        now = 0;
       const objects = new Map<string, Uint8Array>();
       const provider = {
         async get(name: string) {
+          if (stopAfterTransfer && name.includes("/resources/chunks/")) {
+            now += 60000;
+            stopAfterTransfer = false;
+          }
           return objects.get(name)?.slice();
         },
         async putImmutable(name: string, bytes: Uint8Array) {
@@ -673,6 +700,15 @@ it.runIf(process.env.TAU_MOBILE_RESOURCE_CACHE === "1")(
       const hotPath = await mobile.resolve(hot);
       if (!hotPath) throw new Error("在用文件未就绪");
       const originalFacts = db.prepare("SELECT * FROM resource_blobs ORDER BY id").all();
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+      stopAfterTransfer = true;
+      let limited;
+      try {
+        limited = await mobile.sync();
+      } finally {
+        clock.mockRestore();
+      }
+      expect(limited).toMatchObject({ examined: 1, pending: 1, failed: [] });
       expect(await mobile.sync()).toMatchObject({ pending: 0, failed: [] });
       expect(readFileSync(hotPath)).toEqual(originals[0]);
       expect(

@@ -1,4 +1,9 @@
 import { createReplicaResourceFactReader } from "@tau/database-replication/resource-facts";
+import {
+  REPLICA_RESOURCE_PAGE_LIMIT,
+  replicaResourcePageBudget,
+  replicaResourcePageSql,
+} from "@tau/database-replication/resource-sync-page";
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { invoke } from "@tauri-apps/api/core";
 import { Buffer } from "@tau/database-replication/bytes";
@@ -17,11 +22,7 @@ import type { ChunkManifest } from "@tau/db-schema/sync-protocol";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { trackLibraryRequest } from "./ipc-requests";
 import { trimReplicaResourceCache } from "@tau/database-replication/resource-cache";
-import {
-  replicaResourceGcHeldSql,
-  readReplicaResourceCollectionHeld,
-  replicaLocalResourceGcPlanPages,
-} from "@tau/database-replication/resource-gc-fence";
+import { replicaLocalResourceGcPlanPages } from "@tau/database-replication/resource-gc-fence";
 import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
 import type { ReplicaResourceGcInspection } from "@tau/database-replication/resource-gc-participant";
 
@@ -109,6 +110,7 @@ export class MobileReplicaResources {
     action:
       | "resolve"
       | "readChunk"
+      | "readSyncState"
       | "installChunk"
       | "cacheInventory"
       | "evictCache"
@@ -119,7 +121,11 @@ export class MobileReplicaResources {
     foreground = false
   ): Promise<T> {
     this.check();
-    if (action !== "cacheInventory" && action !== "retentionPins")
+    if (
+      action !== "cacheInventory" &&
+      action !== "retentionPins" &&
+      !(action === "readSyncState" && !id)
+    )
       resourceReferenceId(`tau-resource:${id}`);
     const result = await trackLibraryRequest(
       this.transport<T>("library_resource", {
@@ -130,7 +136,7 @@ export class MobileReplicaResources {
             expectedSourceId: this.scope.configuration.sourceId,
           },
           action,
-          reference: `tau-resource:${id}`,
+          reference: action === "readSyncState" && !id ? "" : `tau-resource:${id}`,
           background: !foreground,
           ...(part === undefined ? {} : { chunk: part }),
           ...(bytes ? { bytes: Buffer.from(bytes).toString("base64") } : {}),
@@ -150,7 +156,18 @@ export class MobileReplicaResources {
     }
   }
   private async collectionHeld() {
-    return readReplicaResourceCollectionHeld(await this.endpoint.rows(replicaResourceGcHeldSql));
+    return (await this.readSyncState()).held;
+  }
+  private async readSyncState(id = "") {
+    const value = await this.request<unknown>("readSyncState", id);
+    if (
+      !value ||
+      typeof value !== "object" ||
+      typeof Reflect.get(value, "held") !== "boolean" ||
+      typeof Reflect.get(value, "evicted") !== "boolean"
+    )
+      throw new Error("RESOURCE_INVALID: 原生资源状态回执无效");
+    return value as { held: boolean; evicted: boolean };
   }
   private async refreshObjects() {
     if (await this.objects.refresh(this.check)) {
@@ -166,15 +183,7 @@ export class MobileReplicaResources {
     requested = false,
     refresh = () => this.refreshObjects()
   ): Promise<boolean> {
-    if (
-      !requested &&
-      (
-        await this.endpoint.rows(
-          `SELECT 1 FROM replica_resource_cache WHERE blob_id='${id}' AND evicted=1`
-        )
-      ).length
-    )
-      return true;
+    if (!requested && (await this.readSyncState(id)).evicted) return true;
     await refresh();
     if (!requested && manifest.chunks.some(part => this.objects.marked(part.sha256))) {
       if (!this.referencesPrepared) {
@@ -326,8 +335,8 @@ export class MobileReplicaResources {
       this.check
     );
   }
-  async sync(limit = 4): Promise<ResourceProgress> {
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32)
+  async sync(limit = REPLICA_RESOURCE_PAGE_LIMIT): Promise<ResourceProgress> {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > REPLICA_RESOURCE_PAGE_LIMIT)
       throw new Error("RESOURCE_INVALID: 资源同步分页超过预算");
     this.check();
     const excluded = new Set<string>();
@@ -344,9 +353,10 @@ export class MobileReplicaResources {
       this.completed.delete(id);
       this.failures.delete(id);
     }
+    const withinBudget = replicaResourcePageBudget();
     const read = async () =>
       this.endpoint.rows(
-        `SELECT id FROM resource_blobs WHERE id>'${this.after}' AND ${await this.factSql("resource_blobs.id")} ORDER BY id LIMIT ${limit}`
+        replicaResourcePageSql(this.after, limit, await this.factSql("resource_blobs.id"))
       );
     let rows = await read();
     this.check();
@@ -356,6 +366,7 @@ export class MobileReplicaResources {
       this.check();
     }
     let cacheChanged = false;
+    let examined = 0;
     let refreshed = false;
     const refresh = async () => {
       if (refreshed) return;
@@ -363,6 +374,8 @@ export class MobileReplicaResources {
       refreshed = true;
     };
     for (const row of rows) {
+      if (!withinBudget(examined)) break;
+      examined++;
       if (typeof row.id !== "string") throw new Error("RESOURCE_INVALID: 资源分页身份无效");
       const id = resourceReferenceId(`tau-resource:${row.id}`);
       if (excluded.has(id)) {
@@ -370,9 +383,7 @@ export class MobileReplicaResources {
         continue;
       }
       try {
-        const raw = (
-          await this.endpoint.rows(`SELECT manifest FROM resource_blobs WHERE id='${id}'`)
-        )[0]?.manifest;
+        const raw = row.manifest;
         this.check();
         if (typeof raw !== "string") throw new Error("RESOURCE_INVALID: 资源清单不是文本");
         const manifest = readResourceMaterial(JSON.parse(raw), bytesHash);
@@ -417,7 +428,7 @@ export class MobileReplicaResources {
       this.cacheBytes = Math.max(0, this.cacheBytes - result.reclaimedBytes);
     }
     return {
-      examined: rows.length,
+      examined,
       pending: Math.max(0, count - this.completed.size),
       failed: [...this.failures].map(([id, error]) => ({ id, error })),
     };

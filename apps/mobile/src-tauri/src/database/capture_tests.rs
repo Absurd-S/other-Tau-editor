@@ -1127,6 +1127,13 @@ fn native_capture_ports() {
                     return Err("DATABASE_REPLACED: resource fixture scope changed".into());
                 }
                 let source = library_resources::scope(&db, &request.scope)?;
+                if matches!(request.action, ResourceAction::ReadSyncState) {
+                    return library_resources::read_sync_state(
+                        &db,
+                        &request.scope,
+                        &request.reference,
+                    );
+                }
                 let root = library_resources::directory(
                     path.parent().ok_or("fixture root missing")?,
                     &source,
@@ -1251,6 +1258,7 @@ fn native_capture_ports() {
                     | ResourceAction::Archive
                     | ResourceAction::ArchiveLegacy
                     | ResourceAction::RetentionPins
+                    | ResourceAction::ReadSyncState
                     | ResourceAction::CacheInventory => {
                         Err("fixture imports use managed resource preparation".into())
                     }

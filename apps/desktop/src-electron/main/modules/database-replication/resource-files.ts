@@ -1,4 +1,8 @@
 import { replicaResourceFactSql } from "@tau/database-replication/resource-facts";
+import {
+  REPLICA_RESOURCE_PAGE_LIMIT,
+  replicaResourcePageBudget,
+} from "@tau/database-replication/resource-sync-page";
 import type Database from "better-sqlite3";
 import { open, mkdir, lstat, readFile, rename, rm, readdir } from "node:fs/promises";
 import { join, isAbsolute } from "node:path";
@@ -567,8 +571,11 @@ export class ReplicaResourceFiles {
       }
     );
   }
-  async sync(check: Check = () => undefined, limit = 4): Promise<ReplicaResourceProgress> {
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32)
+  async sync(
+    check: Check = () => undefined,
+    limit = REPLICA_RESOURCE_PAGE_LIMIT
+  ): Promise<ReplicaResourceProgress> {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > REPLICA_RESOURCE_PAGE_LIMIT)
       throw new Error("资源同步分页超过预算");
     this.checked(check);
     const excluded = new Set<string>(
@@ -585,6 +592,7 @@ export class ReplicaResourceFiles {
       this.completed.delete(id);
       this.failures.delete(id);
     }
+    const withinBudget = replicaResourcePageBudget();
     let rows = this.db
       .prepare(
         `SELECT id FROM resource_blobs WHERE id>? AND ${replicaResourceFactSql(this.db, "resource_blobs.id")} ORDER BY id LIMIT ?`
@@ -601,6 +609,7 @@ export class ReplicaResourceFiles {
         .all(limit) as string[];
     }
     let cacheChanged = false;
+    let examined = 0;
     let refreshed = false;
     const refresh = async () => {
       if (refreshed) return;
@@ -608,6 +617,8 @@ export class ReplicaResourceFiles {
       refreshed = true;
     };
     for (const id of rows) {
+      if (!withinBudget(examined)) break;
+      examined++;
       if (excluded.has(id)) {
         this.after = id;
         continue;
@@ -650,7 +661,7 @@ export class ReplicaResourceFiles {
       this.cacheBytes = Math.max(0, this.cacheBytes - (result?.reclaimedBytes ?? 0));
     }
     return {
-      examined: rows.length,
+      examined,
       pending: Math.max(0, total - this.completed.size),
       failed: [...this.failures].map(([id, error]) => ({ id, error })),
     };

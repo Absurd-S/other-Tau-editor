@@ -22,6 +22,7 @@ pub enum ResourceAction {
     ArchiveLegacy,
     Resolve,
     ReadChunk,
+    ReadSyncState,
     InstallChunk,
     CacheInventory,
     RetentionPins,
@@ -69,6 +70,36 @@ pub(crate) fn scope(db: &Connection, scope: &ResourceScope) -> Result<String, St
         return Err("CONTENT_SOURCE_CONFLICT: 资源资料库来源已变化".into());
     }
     Ok(source)
+}
+
+pub(crate) fn read_sync_state(
+    db: &Connection,
+    scope_value: &ResourceScope,
+    reference: &str,
+) -> Result<Value, String> {
+    let id = if reference.is_empty() {
+        ""
+    } else {
+        files::id(reference)?
+    };
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    scope(&tx, scope_value)?;
+    let held: bool = tx
+        .query_row(
+            include_str!("../../../../packages/db-schema/schema/replica-resource-gc-held.sql"),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let evicted: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_resource_cache WHERE blob_id=?1 AND evicted=1)",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(json!({"held":held,"evicted":evicted}))
 }
 
 pub(crate) fn check_write_scope(
@@ -495,6 +526,11 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
         })?;
     }
     let source = active_source(app, &request.scope, token)?;
+    if matches!(request.action, ResourceAction::ReadSyncState) {
+        return with_active(app, &request.scope, &source, token, |db| {
+            read_sync_state(db, &request.scope, &request.reference)
+        });
+    }
     let app_root = crate::setting::resolve_app_dir(app)?;
     let root = directory(&app_root, &source);
     let cache = crate::replica_resource_cache::pins(&root)?;
@@ -646,6 +682,7 @@ fn run(app: &AppHandle, request: &ResourceRequest, token: Option<&str>) -> Resul
         ResourceAction::Prepare
         | ResourceAction::Archive
         | ResourceAction::ArchiveLegacy
+        | ResourceAction::ReadSyncState
         | ResourceAction::RetentionPins
         | ResourceAction::CacheInventory => {
             unreachable!()
