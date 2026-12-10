@@ -234,9 +234,18 @@ fn stale_generation_schema_and_pending_capture_configuration_cannot_silently_cha
     let changes = db.total_changes();
     configure(&mut db, &config).unwrap();
     assert_eq!(changes, db.total_changes());
+    let empty = super::super::capture_exchange::observe(&db, &config).unwrap();
+    assert!(!empty.pending);
+    assert_eq!(changes, db.total_changes());
     let tx = transaction(&db).unwrap();
     tx.execute("UPDATE facts SET label='captured'", []).unwrap();
     tx.commit().unwrap();
+    let original = batch(&db, 1);
+    let before = super::super::replica_commit::token(&db).unwrap();
+    let observation = super::super::capture_exchange::observe(&db, &config).unwrap();
+    assert!(observation.pending);
+    assert_eq!(observation.stamp, before);
+    assert_eq!(batch(&db, 1), original);
     let mut changed = config.clone();
     changed.actor = "another-actor".into();
     assert!(configure(&mut db, &changed)
@@ -253,6 +262,7 @@ fn stale_generation_schema_and_pending_capture_configuration_cannot_silently_cha
         .unwrap()
         .to_string()
         .contains("DATABASE_REPLACED"));
+    assert!(super::super::capture_exchange::observe(&db, &config).is_err());
     db.execute(
         "UPDATE schema_meta SET value='generation' WHERE key='local_generation'",
         [],
@@ -265,6 +275,7 @@ fn stale_generation_schema_and_pending_capture_configuration_cannot_silently_cha
         .unwrap()
         .to_string()
         .contains("MIGRATION_REQUIRED"));
+    assert!(super::super::capture_exchange::observe(&db, &config).is_err());
     assert_eq!(count(&db), 1);
 }
 
@@ -715,16 +726,16 @@ fn native_capture_ports() {
             "observe" => {
                 let scope: super::super::capture_exchange::CaptureScope =
                     serde_json::from_value(input["scope"].clone()).map_err(|e| e.to_string())?;
-                verify_configuration(&db, &scope.configuration)?;
-                let pending: bool = db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM replica_capture_batches)",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| e.to_string())?;
-                super::super::replica_commit::token(&db)
-                    .map(|value| json!({"stamp":value,"pending":pending}))
+                if scope.database != "library" {
+                    return Err(
+                        "DATABASE_REPLACED: capture observation fixture scope changed".into(),
+                    );
+                }
+                serde_json::to_value(super::super::capture_exchange::observe(
+                    &db,
+                    &scope.configuration,
+                )?)
+                .map_err(|e| e.to_string())
             }
             "pack" => Ok(
                 json!({"packed": if input["interrupt"] == true { super::super::replica_metadata_pack::interrupt_receipt(&db)? } else { super::super::replica_metadata_pack::compact_if_eligible(&db)? }, "stamp":super::super::replica_commit::token(&db)?}),

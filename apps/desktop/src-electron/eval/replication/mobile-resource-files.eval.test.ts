@@ -47,9 +47,12 @@ beforeAll(() => {
     ].some(name => process.env[name] === "1")
   )
     return;
-  nativeExecutable = prepareNativeResourceExecutable(
-    resolve("../../output/replica-business", `resource-native-build-${randomUUID()}.log`)
-  );
+  nativeExecutable = process.env.TAU_NATIVE_RESOURCE_EXECUTABLE
+    ? resolve(process.env.TAU_NATIVE_RESOURCE_EXECUTABLE)
+    : prepareNativeResourceExecutable(
+        resolve("../../output/replica-business", `resource-native-build-${randomUUID()}.log`)
+      );
+  if (!statSync(nativeExecutable).isFile()) throw new Error("原生验收程序不存在");
 }, 120000);
 function nativeFiles(directory: string, log: string) {
   if (!nativeExecutable) throw new Error("资源原生验收程序尚未准备");

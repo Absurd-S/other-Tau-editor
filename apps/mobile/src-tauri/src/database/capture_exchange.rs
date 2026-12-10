@@ -228,6 +228,26 @@ pub struct CaptureObservation {
     pub pending: bool,
 }
 
+pub(crate) fn observe(
+    db: &Connection,
+    configuration: &CaptureConfiguration,
+) -> Result<CaptureObservation, String> {
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    verify_configuration(&tx, configuration)?;
+    let observation = CaptureObservation {
+        stamp: replica_commit::token(&tx)?,
+        pending: tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM replica_capture_batches)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?,
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(observation)
+}
+
 #[derive(Deserialize)]
 pub struct CaptureTailRequest {
     pub scope: CaptureScope,
@@ -342,23 +362,11 @@ pub async fn replica_capture_observe(
 ) -> Result<CaptureObservation, String> {
     crate::plugin_transport::window_allowed(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut db = super::schema::open_active_replica_database(&app)?;
+        let db = super::schema::open_active_replica_database(&app)?;
         if db.database_name() != payload.database {
             return Err("DATABASE_REPLACED: 捕获资料库已切换".into());
         }
-        let tx = db.transaction().map_err(|e| e.to_string())?;
-        verify_configuration(&tx, &payload.configuration)?;
-        let pending = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM replica_capture_batches)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(CaptureObservation {
-            stamp: replica_commit::token(&tx)?,
-            pending,
-        })
+        observe(&db, &payload.configuration)
     })
     .await
     .map_err(|_| "REPLICA_CAPTURE_FAILED: 捕获水位读取中断".to_string())?

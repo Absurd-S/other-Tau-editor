@@ -224,6 +224,31 @@ fn background_resource_receipt_keeps_capture_tail_and_preserves_access_and_evict
         .unwrap(),
         (accessed, 0)
     );
+    db.execute_batch("CREATE TEMP TRIGGER reject_receipt_write BEFORE INSERT ON resource_local_files BEGIN SELECT RAISE(ABORT,'unexpected resource receipt write');END").unwrap();
+    let before = crate::database::replica_commit::token(&db).unwrap();
+    library_resources::remember(&mut db, &scope, "library", &manifest, &actual, false).unwrap();
+    assert_eq!(crate::database::replica_commit::token(&db).unwrap(), before);
+    let mut stale = scope.clone();
+    stale.expected_generation = "replaced".into();
+    assert!(
+        library_resources::remember(&mut db, &stale, "library", &manifest, &actual, false).is_err()
+    );
+    assert!(
+        library_resources::remember(&mut db, &scope, "library", &manifest, &input, false)
+            .unwrap_err()
+            .contains("unexpected resource receipt write")
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT file_path FROM resource_local_files WHERE blob_id=?1",
+            [&manifest.root_hash],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        actual.to_string_lossy()
+    );
+    db.execute_batch("DROP TRIGGER reject_receipt_write")
+        .unwrap();
     assert_eq!(fs::read(actual).unwrap(), bytes);
 }
 

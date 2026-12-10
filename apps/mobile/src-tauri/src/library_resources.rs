@@ -340,6 +340,26 @@ pub(crate) fn remember(
     path: &Path,
     importing: bool,
 ) -> Result<(), String> {
+    if !importing {
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        if scope(&tx, scope_value)? != source {
+            return Err("CONTENT_SOURCE_CONFLICT: 资源所属库已变化".into());
+        }
+        let raw = serde_json::to_value(manifest)
+            .map_err(|e| e.to_string())?
+            .to_string();
+        let unchanged: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM resource_blobs b JOIN resource_local_files f ON f.blob_id=b.id WHERE b.id=?1 AND b.manifest=?2 AND f.file_path=?3) AND NOT EXISTS(SELECT 1 FROM replica_resource_cache WHERE blob_id=?1 AND evicted<>0)",
+                params![manifest.root_hash, raw, path.to_string_lossy()],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        if unchanged {
+            return Ok(());
+        }
+    }
     remember_checked(db, scope_value, source, manifest, path, importing, |_| {
         Ok(())
     })
