@@ -8,26 +8,68 @@ import {
   requireCurrentReplicaRegistration,
   type ReplicaRegistrations,
 } from "@tau/database-replication/registration";
+import {
+  readReplicaSyncConfiguration,
+  type ReplicaSyncConfiguration,
+} from "@tau/database-replication/schedule";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
 import { notifyReplicaIntent } from "./database-runtime";
+import { confirmMobileReplicaActor } from "./replica-actor-replacement";
 import {
-  mobileReplicaBackgroundStatus,
-  stopMobileReplicaBackground,
-  retireMobileReplicaDevice,
   cancelMobileReplicaCollection,
+  configureMobileReplicaBackground,
+  mobileReplicaBackgroundStatus,
+  refreshMobileReplicaLocalStatus,
+  retireMobileReplicaDevice,
+  stopMobileReplicaBackground,
+  syncMobileReplicaBackgroundNow,
 } from "./replica-background";
 import {
-  prepareMobileReplicaRegistration,
   observeMobileReplicaRegistration,
+  prepareMobileReplicaRegistration,
   requestMobileReplicaRegistration,
 } from "./replica-registration";
 import { mobileReplicaRegistrations } from "./replica-registration-storage";
-import { confirmMobileReplicaActor } from "./replica-actor-replacement";
 
 interface ControlInput {
   readonly context: ContentWriteContext;
   readonly check: () => void;
   readonly registrations?: ReplicaRegistrations;
+}
+export async function readMobileReplicaSyncConfiguration(
+  input: ControlInput
+): Promise<ReplicaSyncConfiguration> {
+  input.check();
+  assertContentWriteContext(input.context);
+  const config = await (input.registrations ?? mobileReplicaRegistrations).readSyncConfiguration(
+    input.context.generation
+  );
+  input.check();
+  assertContentWriteContext(input.context);
+  return config;
+}
+export async function writeMobileReplicaSyncConfiguration(
+  input: ControlInput,
+  value: ReplicaSyncConfiguration
+): Promise<ReplicaSyncConfiguration> {
+  input.check();
+  assertContentWriteContext(input.context);
+  const config = await (input.registrations ?? mobileReplicaRegistrations).writeSyncConfiguration(
+    input.context.generation,
+    readReplicaSyncConfiguration(value),
+    input.check
+  );
+  input.check();
+  assertContentWriteContext(input.context);
+  await configureMobileReplicaBackground(input.context, config);
+  return config;
+}
+export async function syncMobileReplicaNow(input: ControlInput): Promise<MainReplicaControlStatus> {
+  input.check();
+  assertContentWriteContext(input.context);
+  await syncMobileReplicaBackgroundNow(input.context);
+  input.check();
+  return readMobileReplicaControl(input);
 }
 export async function readMobileReplicaControl(
   input: ControlInput
@@ -42,6 +84,7 @@ export async function readMobileReplicaControl(
   const pluginStorage = !saved
     ? (await observeMobileReplicaRegistration(input)).pluginStorage
     : undefined;
+  await refreshMobileReplicaLocalStatus(input.context);
   return {
     ...(pluginStorage?.undeclared.length ? { pluginStorage } : {}),
     ...(saved

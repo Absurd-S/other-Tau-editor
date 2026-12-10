@@ -128,8 +128,8 @@ it("正式宿主分别试算和执行历史整理，两端自动参与后保留�
     await right.start("data.db");
     const round = async () => {
       vi.setSystemTime(Date.now() + 20000);
-      await left.start("data.db");
-      await right.start("data.db");
+      await left.syncNow("data.db");
+      await right.syncNow("data.db");
     };
     for (let at = 0; at < 3; at++) await round();
     const metadata = source
@@ -495,7 +495,7 @@ it("退役来源自动保全离线原包并原位重新加入，登记丢确认�
   source.exec(
     "CREATE TEMP TRIGGER fail_actor AFTER UPDATE OF actor_id ON replica_state BEGIN INSERT INTO guard_child VALUES(404);END"
   );
-  await expect(left.start("data.db")).rejects.toThrow(/FOREIGN KEY/i);
+  await expect(left.syncNow("data.db")).rejects.toThrow(/FOREIGN KEY/i);
   expect(
     JSON.parse(
       source
@@ -508,7 +508,7 @@ it("退役来源自动保全离线原包并原位重新加入，登记丢确认�
   expect(source.prepare("SELECT id,payload FROM replica_events ORDER BY id").all()).toEqual(packet);
   source.exec("DROP TRIGGER fail_actor");
   lose = true;
-  await expect(left.start("data.db")).rejects.toThrow("lost actor registration acknowledgement");
+  await expect(left.syncNow("data.db")).rejects.toThrow("lost actor registration acknowledgement");
   expect(await registrations.actorReplacement(original)).toMatchObject({
     phase: "pending",
     previousActor: original.actor,
@@ -554,7 +554,8 @@ it("退役来源自动保全离线原包并原位重新加入，登记丢确认�
   ).toEqual(packet);
   insert.run("after-rejoin");
   await vi.waitFor(async () => {
-    await right.start("data.db");
+    await left.syncNow("data.db");
+    await right.syncNow("data.db");
     expect(
       b.prepare("SELECT panel_id FROM home_panel_layout ORDER BY panel_id").pluck().all()
     ).toEqual(["after-rejoin", "offline-original"]);
@@ -976,7 +977,7 @@ it("离线连接失败仍可在原库编辑并持久重开，重新连接后只�
   await expect(restored.start("data.db")).rejects.toThrow("provider connection offline");
   local.prepare("INSERT INTO home_panel_layout VALUES('after-reopen',0,4,1)").run();
   online = true;
-  await restored.start("data.db");
+  await restored.syncNow("data.db");
   const target = database(),
     right = new DesktopReplicaHost(() => undefined);
   hosts.push(right);
@@ -1161,6 +1162,8 @@ it("正文存储声明自动装配发布和接收投影，普通登记无需手�
         Buffer.from(Y.encodeStateAsUpdate(doc))
       );
     })();
+    await left.syncNow("data.db");
+    await right.syncNow("data.db");
     await vi.waitFor(() => {
       const content = received.prepare("SELECT content FROM content_snapshots").pluck().get();
       expect(
@@ -1171,5 +1174,99 @@ it("正文存储声明自动装配发布和接收投影，普通登记无需手�
     expect(source.open && target.open).toBe(true);
   } finally {
     doc.destroy();
+  }
+});
+
+it("本机调度端口关闭自动网络但保留普通编辑，动态修改配置后由立即同步和前台冷却接续", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const { defaultReplicaSyncConfiguration } = await import("@tau/database-replication/schedule");
+  let config = { ...defaultReplicaSyncConfiguration, autoSyncEnabled: false };
+  const source = new Database(":memory:");
+  source.exec(
+    "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);" + METADATA_SQL
+  );
+  databases.push(source);
+  const host = new DesktopReplicaHost(() => undefined);
+  hosts.push(host);
+  const objects = new Map<string, Uint8Array>();
+  let connects = 0,
+    lists = 0;
+  host.register("data.db", {
+    configuration: { source: "schedule-host", epoch: "epoch", actor: "writer" },
+    schemaRevision: 1,
+    join: false,
+    policies: () => ({ entries: {} }),
+    schedule: {
+      async read() {
+        return config;
+      },
+      async write(value) {
+        config = { ...value };
+        return config;
+      },
+    },
+    provider: async () => {
+      connects++;
+      return {
+        async get(name) {
+          return objects.get(name);
+        },
+        async putImmutable(name, bytes) {
+          objects.set(name, bytes.slice());
+        },
+        async list(prefix) {
+          lists++;
+          return { names: [...objects.keys()].filter(name => name.startsWith(prefix)) };
+        },
+      };
+    },
+  });
+  try {
+    const db = await host.open("data.db", source, {
+      databaseName: "data.db",
+      connectionId: "schedule",
+    });
+    await host.start("data.db");
+    db.prepare("INSERT INTO entries VALUES(1,'offline')").run();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(connects).toBe(0);
+    expect(host.status("data.db")).toMatchObject({ phase: "waiting", pendingLocal: true });
+    await host.syncNow("data.db");
+    expect(connects).toBe(1);
+    expect([...objects.keys()].filter(name => name.includes("/events/"))).toHaveLength(1);
+    await host.writeSyncConfiguration("data.db", {
+      ...config,
+      autoSyncEnabled: true,
+      pollIntervalMs: 60_000,
+    });
+    expect(await host.readSyncConfiguration("data.db")).toEqual({
+      ...defaultReplicaSyncConfiguration,
+      pollIntervalMs: 60_000,
+    });
+    const before = lists;
+    await host.foreground("data.db");
+    expect(lists).toBeGreaterThan(before);
+    const after = lists;
+    await host.foreground("data.db");
+    await vi.advanceTimersByTimeAsync(14_999);
+    await host.foreground("data.db");
+    expect(lists).toBe(after);
+    db.prepare("INSERT INTO entries VALUES(2,'retained')").run();
+    await host.writeSyncConfiguration("data.db", {
+      ...config,
+      autoSyncEnabled: false,
+      pollIntervalMs: 600_000,
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(lists).toBe(after);
+    expect(db.prepare("SELECT title FROM entries ORDER BY id").pluck().all()).toEqual([
+      "offline",
+      "retained",
+    ]);
+    await host.syncNow("data.db");
+    expect([...objects.keys()].filter(name => name.includes("/events/"))).toHaveLength(2);
+  } finally {
+    await host.close("data.db");
+    vi.useRealTimers();
   }
 });

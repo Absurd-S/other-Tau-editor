@@ -1,14 +1,15 @@
 import type { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
-import type { RendererSyncRegistry } from "@tau/plugins/provider-host";
-import type { ReplicationStatus } from "@tau/database-replication/transport";
-import type { MobileReplicaHost } from "./replica-host";
 import type { ReplicaCollectionTarget } from "@tau/database-replication/main/registration";
+import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
+import type { ReplicationStatus } from "@tau/database-replication/transport";
+import type { RendererSyncRegistry } from "@tau/plugins/provider-host";
 import {
   assertContentWriteContext,
   captureContentWriteContext,
   type ContentWriteContext,
 } from "./content-write-context";
 import { closeBeforeLibraryReplacement, databaseReplacementState } from "./database-runtime";
+import type { MobileReplicaHost } from "./replica-host";
 
 type Stop = () => Promise<void>;
 export interface ReplicaBackgroundSource {
@@ -130,6 +131,30 @@ export function mobileReplicaBackgroundStatus(context: ContentWriteContext): Rep
   return owner && ownsContext(owner, context)
     ? (owner.host?.status ?? owner.status)
     : { phase: "stopped" };
+}
+export async function refreshMobileReplicaLocalStatus(context: ContentWriteContext): Promise<void> {
+  assertContentWriteContext(context);
+  const current = owner;
+  if (current && ownsContext(current, context)) await current.host?.refreshLocalStatus();
+  assertContentWriteContext(context);
+}
+export async function configureMobileReplicaBackground(
+  context: ContentWriteContext,
+  value: ReplicaSyncConfiguration
+): Promise<void> {
+  assertContentWriteContext(context);
+  const current = owner;
+  if (current && ownsContext(current, context)) await current.host?.applySyncConfiguration(value);
+  assertContentWriteContext(context);
+}
+export async function syncMobileReplicaBackgroundNow(context: ContentWriteContext): Promise<void> {
+  assertContentWriteContext(context);
+  const current = owner;
+  if (!current || !ownsContext(current, context) || !current.host || current.lease?.closed)
+    throw new Error("REPLICA_CLOSED");
+  await current.host.syncNow();
+  assertContentWriteContext(context);
+  if (current !== owner || current.lease?.closed) throw new Error("DATABASE_REPLACED");
 }
 export async function resolveMobileReplicaResource(
   context: ContentWriteContext,

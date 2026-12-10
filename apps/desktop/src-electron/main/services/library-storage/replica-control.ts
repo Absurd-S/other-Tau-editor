@@ -1,8 +1,9 @@
-import { BrowserWindow, type WebContents } from "electron";
-import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
 import type { LibraryFileScope } from "@/commands/contracts/library-storage";
+import type { MainReplicaControlRequest } from "@tau/database-replication/main/registration";
+import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
+import { BrowserWindow, type WebContents } from "electron";
 import database from "../../modules/database";
-import { libraryNameForRequest, fileContextForEvent } from "./request";
+import { fileContextForEvent, libraryNameForRequest } from "./request";
 
 export function replicaControlForWindow(
   event: { sender: unknown; senderFrame?: unknown },
@@ -27,6 +28,10 @@ export function replicaControlForWindow(
   check();
   return {
     read: () => database.readReplicaControl(name, check),
+    readSyncConfiguration: () => database.readReplicaSyncConfiguration(name, check),
+    writeSyncConfiguration: (value: ReplicaSyncConfiguration) =>
+      database.writeReplicaSyncConfiguration(name, value, check),
+    syncNow: () => database.syncReplicaNow(name, check),
     diagnostics: () => database.readReplicaDiagnostics(name, check),
     set: (request: MainReplicaControlRequest) => database.setReplicaControl(name, request, check),
   };

@@ -1,60 +1,60 @@
-import { prepareLearningResourceSource } from "@tau/database-replication/main/learning-resources";
-import {
-  parseMainReplicaProfilePath,
-  assembleMainReplicaSchemaHistory,
-  decodeMainReplicaProfileMaterial,
-  type StoredReplicaProfileMaterial,
-} from "@tau/database-replication/main/profile-material";
-import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
-import {
-  readLegacyInlineDocument,
-  prepareInlineDocumentMaterial,
-} from "@tau/database-replication/main/inline-documents";
-import { mapTableResources, storedFieldModels } from "@tau/database/model";
 import { isSafeResource } from "@tau/collaboration";
-import { invoke } from "@tauri-apps/api/core";
+import { isResourceAppearanceLiteral, mediaSourceLocation } from "@tau/collaboration/replication";
+import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
 import {
   resolveReplicationCatalog,
   type ReplicationCatalogTable,
 } from "@tau/database-replication/catalog";
 import {
+  prepareInlineDocumentMaterial,
+  readLegacyInlineDocument,
+} from "@tau/database-replication/main/inline-documents";
+import { prepareLearningResourceSource } from "@tau/database-replication/main/learning-resources";
+import {
+  prepareLegacyPdfAnnotation,
+  type LegacyPdfAnnotation,
+} from "@tau/database-replication/main/pdf-annotations";
+import {
+  assembleMainReplicaSchemaHistory,
+  decodeMainReplicaProfileMaterial,
+  parseMainReplicaProfilePath,
+  type StoredReplicaProfileMaterial,
+} from "@tau/database-replication/main/profile-material";
+import {
   assertObservedMainReplicaRegistration,
   inspectMainReplicaRegistrationObservation,
-  requestMainReplicaRegistrationObservation,
   mainReplicaLibraryRequest,
+  requestMainReplicaRegistrationObservation,
   type MainReplicaEnrollment,
   type MainReplicaRegistrationObservation,
   type ReplicaLibraryRequest,
 } from "@tau/database-replication/main/registration";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import {
+  replicaPairing,
   requireCurrentReplicaRegistration,
   type ReplicaRegistration,
   type ReplicaRegistrations,
-  replicaPairing,
 } from "@tau/database-replication/registration";
+import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
+import { mapTableResources, storedFieldModels } from "@tau/database/model";
 import {
-  requireMainReplicationPolicies,
   mainReplicaStorageTypes,
+  requireMainReplicationPolicies,
 } from "@tau/db-schema/main-replication";
-import type { TableDefinition, TablePolicy, ReplicationProfile } from "@tau/db-schema/replication";
-import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
-import { trackLibraryRequest } from "./ipc-requests";
+import type { ReplicationProfile, TableDefinition, TablePolicy } from "@tau/db-schema/replication";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { invoke } from "@tauri-apps/api/core";
 import { assertContentWriteContext, type ContentWriteContext } from "./content-write-context";
+import { notifyReplicaIntent } from "./database-runtime";
+import { trackLibraryRequest } from "./ipc-requests";
+import { confirmMobileReplicaActor, rejoinMobileReplicaActor } from "./replica-actor-replacement";
 import type { ReplicaInvoke } from "./replica-capture";
 import { MobileReplicaHost, type MobileReplicaRegistration } from "./replica-host";
 import { mobileReplicaRegistrations } from "./replica-registration-storage";
-import { notifyReplicaIntent } from "./database-runtime";
-import { bootstrapMobileReplicaWorker } from "./replica-worker/endpoint";
-import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
 import { archiveMobileReplicaResource } from "./replica-resources";
-import {
-  prepareLegacyPdfAnnotation,
-  type LegacyPdfAnnotation,
-} from "@tau/database-replication/main/pdf-annotations";
-import { mediaSourceLocation, isResourceAppearanceLiteral } from "@tau/collaboration/replication";
 import { prepareMobilePdfSessions } from "./replica-session-preparation";
-import { confirmMobileReplicaActor, rejoinMobileReplicaActor } from "./replica-actor-replacement";
+import { bootstrapMobileReplicaWorker } from "./replica-worker/endpoint";
 
 export type NativeRegistrationObservation = Omit<MainReplicaRegistrationObservation, "catalog"> & {
   readonly catalog: readonly ReplicationCatalogTable[];
@@ -972,6 +972,21 @@ export async function restoreMobileReplicaRegistration(input: {
   };
   return new MobileReplicaHost(
     {
+      async pendingLocal(scope) {
+        const result = await (input.transport ?? invoke)<{ pendingLocal: boolean }>(
+          "replica_capture_observe",
+          { payload: scope }
+        );
+        check();
+        if (typeof result.pendingLocal !== "boolean")
+          throw new Error("REPLICA_REPLY_INVALID: 本机待同步回执无效");
+        return result.pendingLocal;
+      },
+      schedule: {
+        read: () => input.registrations.readSyncConfiguration(registration.generation),
+        write: value =>
+          input.registrations.writeSyncConfiguration(registration.generation, value, check),
+      },
       scope: {
         database: input.context.database,
         configuration: captureConfiguration(

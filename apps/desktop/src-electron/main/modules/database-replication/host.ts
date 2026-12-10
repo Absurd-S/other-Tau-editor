@@ -46,6 +46,13 @@ import {
 } from "@tau/database-replication/rollup-join";
 import { ReplicaRollupMaintenance } from "@tau/database-replication/rollup-maintenance";
 import {
+  defaultReplicaSyncConfiguration,
+  readReplicaSyncConfiguration,
+  replicaSyncRetryMilliseconds,
+  type ReplicaSyncConfiguration,
+  type ReplicaSyncConfigurationPort,
+} from "@tau/database-replication/schedule";
+import {
   ReplicaStore,
   type ReplicaConfiguration,
   type ReplicaStoreOptions,
@@ -85,6 +92,7 @@ import { ReplicaResourceFiles } from "./resource-files";
 import { openDesktopReplicaRollupSnapshot } from "./rollup-snapshot";
 
 export interface DesktopReplicaRegistration {
+  readonly schedule?: ReplicaSyncConfigurationPort;
   readonly configuration: ReplicaConfiguration;
   readonly schemaRevision: number;
   readonly dataScope?: ReplicaDataScope;
@@ -125,6 +133,7 @@ interface Session {
   recovering?: Promise<void>;
   needsRecovery?: boolean;
   recoveryError?: string;
+  recoveryFailures?: number;
   recoveryTimer?: ReturnType<typeof setTimeout>;
 }
 interface Opening {
@@ -137,6 +146,8 @@ const key = (name: string) => name.replace(/\.db$/, "");
 /** 连接、传输和提交订阅共享一个资料库生命周期，普通接收保留原连接身份。 */
 export class DesktopReplicaHost {
   private readonly registrations = new Map<string, DesktopReplicaRegistration>();
+  private readonly configurations = new Map<string, ReplicaSyncConfiguration>();
+  private readonly registrationOwners = new Map<string, object>();
   private readonly sessions = new Map<string, Session>();
   private readonly openings = new Map<string, Opening>();
   constructor(private readonly notify: (notice: DatabaseReplicaNotice) => void) {}
@@ -144,6 +155,8 @@ export class DesktopReplicaHost {
   register(name: string, registration: DesktopReplicaRegistration): void {
     if (this.sessions.has(key(name)) || this.openings.has(key(name)))
       throw new Error("资料库复制仍在运行，先关闭原实例");
+    this.configurations.delete(key(name));
+    this.registrationOwners.set(key(name), {});
     this.registrations.set(key(name), {
       ...registration,
       configuration: structuredClone(registration.configuration),
@@ -163,6 +176,7 @@ export class DesktopReplicaHost {
     if (this.sessions.has(key(name)) || this.openings.has(key(name)))
       throw new Error("资料库复制仍在运行，先关闭原实例");
     this.registrations.delete(key(name));
+    this.registrationOwners.delete(key(name));
   }
   includes(name: string, table: string): boolean {
     return (
@@ -555,6 +569,9 @@ export class DesktopReplicaHost {
       const activeStore = store;
       let collection: ReplicaResourceGcChannel | undefined;
       let historyCollection: ReplicaFactGcChannel | undefined;
+      const initialConfiguration = await this.readSyncConfiguration(name);
+      if (!this.configurations.has(key(name)))
+        this.configurations.set(key(name), initialConfiguration);
       const createSync = () => {
         let sync: AutomaticReplicaSync;
         const maintenance = new ReplicaRollupMaintenance(
@@ -678,7 +695,7 @@ export class DesktopReplicaHost {
           activeStore,
           provider,
           registration.schemaRevision,
-          1000,
+          undefined,
           resources &&
             (async check => {
               const progress = await resources.sync(check);
@@ -717,7 +734,8 @@ export class DesktopReplicaHost {
             (async context => {
               await gc?.run(context);
               await historyGc?.run(context);
-            })
+            }),
+          this.configurations.get(key(name)) ?? defaultReplicaSyncConfiguration
         ));
       };
       const sync = createSync();
@@ -765,7 +783,73 @@ export class DesktopReplicaHost {
     }
   }
 
-  async start(name: string): Promise<void> {
+  async readSyncConfiguration(name: string): Promise<ReplicaSyncConfiguration> {
+    const config =
+      (await this.registrations.get(key(name))?.schedule?.read()) ??
+      this.configurations.get(key(name)) ??
+      defaultReplicaSyncConfiguration;
+    return readReplicaSyncConfiguration(config);
+  }
+  async writeSyncConfiguration(
+    name: string,
+    value: ReplicaSyncConfiguration
+  ): Promise<ReplicaSyncConfiguration> {
+    const registration = this.registrations.get(key(name));
+    const owner = this.registrationOwners.get(key(name));
+    const config = readReplicaSyncConfiguration(value);
+    const saved = (await registration?.schedule?.write(config)) ?? config;
+    if (owner !== this.registrationOwners.get(key(name))) throw new Error("DATABASE_REPLACED");
+    this.configurations.set(key(name), saved);
+    const session = this.sessions.get(key(name));
+    if (session) {
+      if (!saved.autoSyncEnabled) {
+        clearTimeout(session.recoveryTimer);
+        session.recoveryTimer = undefined;
+      }
+      session.sync.configure(saved);
+    }
+    return saved;
+  }
+  async syncNow(name: string): Promise<void> {
+    const session = this.sessions.get(key(name));
+    if (!session || session.closing) throw new Error("REPLICA_CLOSED");
+    const wanted = session.wanted;
+    clearTimeout(session.recoveryTimer);
+    session.recoveryTimer = undefined;
+    session.recoveryFailures = 0;
+    try {
+      if (!session.wanted || session.needsRecovery || session.store.retirement())
+        await this.start(name, { foreground: false });
+      else await session.lifecycle.catch(() => undefined);
+      if (this.sessions.get(key(name)) !== session || session.closing)
+        throw new Error("DATABASE_REPLACED");
+      await session.provider.resume();
+      await session.sync.start({ foreground: false });
+      try {
+        await session.sync.syncNow();
+      } catch (error) {
+        if (
+          !this.registrations.get(key(name))?.rejoin ||
+          !String(error).includes("REPLICA_DEVICE_RETIRED")
+        )
+          throw error;
+        await this.recover(name, session);
+        await session.sync.syncNow();
+      }
+    } finally {
+      if (!wanted) await this.pause(name);
+    }
+  }
+  async foreground(name?: string): Promise<void> {
+    await Promise.all(
+      [...this.sessions]
+        .filter(
+          ([id, session]) => (!name || id === key(name)) && session.wanted && !session.closing
+        )
+        .map(([, session]) => session.sync.foreground())
+    );
+  }
+  async start(name: string, options: { foreground?: boolean } = {}): Promise<void> {
     const session = this.sessions.get(key(name));
     if (session?.closing) throw new DOMException("资料库复制正在关闭", "AbortError");
     if (!session) return;
@@ -795,7 +879,7 @@ export class DesktopReplicaHost {
         if (!wanted()) return;
         await session.provider.resume();
         if (!wanted()) return;
-        await session.sync.start();
+        await session.sync.start(options);
       });
     session.lifecycle = task;
     try {
@@ -863,23 +947,33 @@ export class DesktopReplicaHost {
         await session.provider.resume();
         check();
         await session.sync.start();
+        session.recoveryFailures = 0;
       });
     session.lifecycle = task;
     const recovering = task
       .catch(error => {
         if (
           session.needsRecovery &&
+          (this.configurations.get(key(name)) ?? defaultReplicaSyncConfiguration).autoSyncEnabled &&
           session.wanted &&
           !session.closing &&
           generation === session.generation
         ) {
           session.recoveryError = error instanceof Error ? error.message : String(error);
-          session.recoveryTimer = setTimeout(() => {
-            session.recoveryTimer = undefined;
-            void this.start(name).catch(error =>
-              session.store.diagnostics.changed("lifecycle", "resume", {}, error)
-            );
-          }, 1000);
+          session.recoveryTimer = setTimeout(
+            () => {
+              session.recoveryTimer = undefined;
+              void this.start(name).catch(error =>
+                session.store.diagnostics.changed("lifecycle", "resume", {}, error)
+              );
+            },
+            replicaSyncRetryMilliseconds(
+              session.recoveryFailures ?? 0,
+              this.configurations.get(key(name))?.pollIntervalMs ??
+                defaultReplicaSyncConfiguration.pollIntervalMs
+            )
+          );
+          session.recoveryFailures = (session.recoveryFailures ?? 0) + 1;
           session.recoveryTimer.unref?.();
         }
         throw error;

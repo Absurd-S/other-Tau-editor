@@ -51,6 +51,12 @@ import {
 } from "./rollup-join";
 import { receiveReplicaRollup } from "./rollup-receive";
 import { replicaRollupObjectRoot } from "./rollup-transfer";
+import {
+  defaultReplicaSyncConfiguration,
+  readReplicaSyncConfiguration,
+  replicaSyncRetryMilliseconds,
+  type ReplicaSyncConfiguration,
+} from "./schedule";
 import { decodeReplicaSchemaHistory } from "./schema-history";
 import type { ReplicaAdmittedPublication, ReplicaCommitted, ReplicaConfiguration } from "./store";
 import type { ReplicaSchemaAnnouncement } from "./unknown-state";
@@ -111,6 +117,7 @@ export interface ReplicaEndpoint
     request: unknown
   ): ReplicaAdmittedPublication | Promise<ReplicaAdmittedPublication>;
   backlog(): ReplicaBacklog | Promise<ReplicaBacklog>;
+  localPending?(): boolean | Promise<boolean>;
   setDiagnosticRound?(round: string): void | Promise<void>;
   onCommitted(listener: (change: ReplicaCommitted) => void): () => void;
 }
@@ -139,6 +146,8 @@ function readDataScope(input: unknown): ReplicaDataScope {
   return { schemaRevision: Number(value.schemaRevision), profile: value.profile };
 }
 export type ReplicationStatus = {
+  readonly pendingLocal?: boolean;
+  readonly retryAt?: number;
   readonly historyCollection?: {
     readonly canPlan: boolean;
     readonly canExecute: boolean;
@@ -196,7 +205,15 @@ export class AutomaticReplicaSync {
   #published = new Set<string>();
   #dirty = false;
   #task: Promise<void> | undefined;
-  #timer: ReturnType<typeof setInterval> | undefined;
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  #configuration: ReplicaSyncConfiguration;
+  #pollOverride: number | undefined;
+  #failures = 0;
+  #retryAt: number | undefined;
+  #failureError: string | undefined;
+  #pendingLocal = false;
+  #watchGeneration = 0;
+  #lastForeground = Number.NEGATIVE_INFINITY;
   #stopWatch: (() => void) | undefined;
   #stopLocal: (() => void) | undefined;
   #listeners = new Set<(status: ReplicationStatus) => void>();
@@ -205,15 +222,25 @@ export class AutomaticReplicaSync {
     readonly endpoint: ReplicaEndpoint,
     readonly provider: ReplicaObjectProvider,
     readonly schemaRevision = 1,
-    readonly pollMilliseconds = 1000,
+    pollMilliseconds?: number,
     private readonly syncResources?: (
       check: () => void
     ) => Promise<NonNullable<ReplicationStatus["resources"]>>,
     dataScope?: ReplicaDataScope,
     readonly diagnostics: ReplicaDiagnostics = new ReplicaDiagnostics(endpoint.configuration),
     private readonly maintenance?: (context: ReplicaMaintenanceContext) => Promise<void>,
-    private readonly control?: (context: ReplicaMaintenanceContext) => Promise<void>
+    private readonly control?: (context: ReplicaMaintenanceContext) => Promise<void>,
+    configuration: ReplicaSyncConfiguration = defaultReplicaSyncConfiguration
   ) {
+    this.#configuration = readReplicaSyncConfiguration(configuration);
+    if (
+      pollMilliseconds !== undefined &&
+      (!Number.isSafeInteger(pollMilliseconds) ||
+        pollMilliseconds < 1 ||
+        pollMilliseconds > 2_147_483_647)
+    )
+      throw new Error("REPLICA_SCHEDULE_INVALID");
+    this.#pollOverride = pollMilliseconds;
     if (!Number.isSafeInteger(schemaRevision) || schemaRevision < 1)
       throw new Error("复制 schema 代次无效");
     this.libraryRoot = libraryObjectRoot(
@@ -258,6 +285,82 @@ export class AutomaticReplicaSync {
             schemaRevision
           )
         : undefined;
+  }
+  retryState(): { readonly failures: number; readonly retryAt?: number } {
+    return { failures: this.#failures, retryAt: this.#retryAt };
+  }
+  restoreRetryState(value: ReturnType<AutomaticReplicaSync["retryState"]>): void {
+    if (
+      this.#running ||
+      !Number.isSafeInteger(value.failures) ||
+      value.failures < 0 ||
+      (value.retryAt !== undefined && !Number.isSafeInteger(value.retryAt))
+    )
+      throw new Error("REPLICA_SCHEDULE_INVALID");
+    this.#failures = value.failures;
+    this.#retryAt = value.retryAt;
+  }
+  get configuration(): ReplicaSyncConfiguration {
+    return this.#configuration;
+  }
+  get pollMilliseconds(): number {
+    return this.#pollOverride ?? this.#configuration.pollIntervalMs;
+  }
+  configure(value: ReplicaSyncConfiguration): void {
+    this.#configuration = readReplicaSyncConfiguration(value);
+    this.#pollOverride = undefined;
+    this.bindWatch();
+    if (!value.autoSyncEnabled && !this.#task)
+      this.statusChanged({
+        phase: this.#pendingLocal ? "waiting" : "idle",
+        backlog: this.#backlog,
+        resources: this.#resources,
+      });
+    this.armTimer();
+  }
+  async refreshPending(pendingLocal?: boolean): Promise<void> {
+    if (pendingLocal !== undefined) this.#pendingLocal = pendingLocal;
+    else if (this.endpoint.localPending) this.#pendingLocal = await this.endpoint.localPending();
+    else if (supportsReplicaPeers(this.endpoint)) {
+      const position = await this.endpoint.peerPosition();
+      const view = await this.endpoint.peerView();
+      const own = view.devices.find(device => device.current);
+      this.#pendingLocal =
+        !position.settled ||
+        own?.state !== "active" ||
+        own.watermark?.settled !== true ||
+        (own.watermark.applied[this.endpoint.configuration.actor] ?? "0") !==
+          position.localSequence;
+    }
+    if (this.#running && !this.#task)
+      this.statusChanged({
+        ...this.#status,
+        phase: this.#pendingLocal
+          ? "waiting"
+          : this.#status.phase === "waiting"
+            ? "idle"
+            : this.#status.phase,
+      });
+  }
+  localCommitted(): void {
+    this.#pendingLocal = true;
+    this.#wake.local++;
+    if (this.#task) this.#dirty = true;
+    else if (this.#running)
+      this.statusChanged({ ...this.#status, phase: "waiting", error: undefined });
+  }
+
+  async foreground(): Promise<void> {
+    if (
+      !this.#running ||
+      !this.#configuration.autoSyncEnabled ||
+      !this.#configuration.syncOnForeground ||
+      Date.now() - this.#lastForeground < 15_000 ||
+      (this.#retryAt !== undefined && Date.now() < this.#retryAt)
+    )
+      return;
+    this.#lastForeground = Date.now();
+    await this.perform();
   }
   get status(): ReplicationStatus {
     return this.#status;
@@ -339,6 +442,7 @@ export class AutomaticReplicaSync {
     return () => this.#listeners.delete(listener);
   }
   private statusChanged(status: ReplicationStatus): void {
+    status = { ...status, pendingLocal: this.#pendingLocal, retryAt: this.#retryAt };
     if (this.#peerView) status = { ...status, peers: this.#peerView };
     this.#status = status;
     if (status.phase !== "syncing")
@@ -368,7 +472,7 @@ export class AutomaticReplicaSync {
     if (!this.#running) throw new Error("REPLICA_CLOSED");
     this.#peerView = await this.#peers.retire(actor);
     this.statusChanged(this.#status);
-    this.schedule();
+    await this.flush();
   }
   private rememberPublished(name: string): void {
     this.#published.delete(name);
@@ -378,39 +482,80 @@ export class AutomaticReplicaSync {
       if (oldest) this.#published.delete(oldest);
     }
   }
-  private schedule(): void {
-    void this.flush().catch(error =>
-      this.statusChanged({
-        phase: "error",
-        error: error instanceof Error ? error.message : String(error),
-        backlog: this.#backlog,
-        resources: this.#resources,
-      })
-    );
+  private clearTimer(): void {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
   }
-  async start(): Promise<void> {
-    if (this.#running) return this.flush();
+  private armTimer(): void {
+    this.clearTimer();
+    if (!this.#running || !this.#configuration.autoSyncEnabled || this.#task) return;
+    const delay =
+      this.#retryAt === undefined ? this.pollMilliseconds : Math.max(0, this.#retryAt - Date.now());
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      this.#wake.poll++;
+      this.schedule();
+    }, delay);
+    this.#timer.unref?.();
+  }
+  private bindWatch(): void {
+    const generation = ++this.#watchGeneration;
+    this.#stopWatch?.();
+    this.#stopWatch = undefined;
+    if (this.#running && this.#configuration.autoSyncEnabled)
+      this.#stopWatch = this.provider.watch?.(this.libraryRoot, () => {
+        if (generation !== this.#watchGeneration) return;
+        this.#wake.push++;
+        this.schedule();
+      });
+  }
+  private schedule(): void {
+    if (
+      !this.#running ||
+      !this.#configuration.autoSyncEnabled ||
+      (this.#retryAt !== undefined && Date.now() < this.#retryAt)
+    )
+      return;
+    void this.perform().catch(() => undefined);
+  }
+  async start(options: { foreground?: boolean } = {}): Promise<void> {
+    if (this.#running) {
+      if (options.foreground === false || !this.#configuration.autoSyncEnabled) return;
+      if (this.#retryAt !== undefined && Date.now() < this.#retryAt) {
+        if (this.#failureError) throw new Error(this.#failureError);
+        return;
+      }
+      return this.perform();
+    }
     this.#running = true;
     this.#lifecycleGeneration++;
     this.diagnostics.emit("lifecycle", "start");
     this.#stopLocal = this.endpoint.onCommitted(change => {
-      if (change.origin === "local") {
-        this.#wake.local++;
-        this.schedule();
-      }
+      if (change.origin === "local") this.localCommitted();
     });
-    this.#stopWatch = this.provider.watch?.(this.libraryRoot, () => {
-      this.#wake.push++;
-      this.schedule();
-    });
-    this.#timer = setInterval(() => {
-      if (!this.#task) {
-        this.#wake.poll++;
-        this.schedule();
+    this.bindWatch();
+    await this.refreshPending();
+    if (this.#status.phase === "stopped")
+      this.statusChanged({ phase: this.#pendingLocal ? "waiting" : "idle" });
+    this.armTimer();
+    if (options.foreground !== false) {
+      if (
+        this.#configuration.autoSyncEnabled &&
+        this.#configuration.syncOnForeground &&
+        this.#retryAt !== undefined &&
+        Date.now() < this.#retryAt &&
+        this.#failureError
+      ) {
+        this.statusChanged({
+          phase: "error",
+          error: this.#failureError,
+          backlog: this.#backlog,
+          resources: this.#resources,
+        });
+        throw new Error(this.#failureError);
       }
-    }, this.pollMilliseconds);
-    this.#timer.unref?.();
-    await this.flush();
+      await this.foreground();
+    }
   }
   private async names(prefix: string): Promise<string[]> {
     const names: string[] = [];
@@ -427,15 +572,41 @@ export class AutomaticReplicaSync {
     if (new Set(names).size !== names.length) throw new Error("同步对象分页重复");
     return names;
   }
+  async syncNow(): Promise<void> {
+    if (!this.#running) await this.start({ foreground: false });
+    this.#failures = 0;
+    this.#retryAt = undefined;
+    await this.perform();
+  }
   async flush(): Promise<void> {
     if (!this.#running) return;
+    await this.syncNow();
+  }
+  private async perform(): Promise<void> {
+    if (!this.#running) return;
+    this.clearTimer();
     this.#dirty = true;
     if (!this.#task)
-      this.#task = this.pump().finally(() => {
+      this.#task = (async () => {
+        do {
+          await this.pump();
+          if (this.#status.phase === "error") {
+            const delay = replicaSyncRetryMilliseconds(this.#failures++, this.pollMilliseconds);
+            this.#retryAt = Date.now() + delay;
+            this.#failureError = this.#status.error;
+            this.statusChanged(this.#status);
+            throw new Error(this.#status.error);
+          }
+        } while (this.#running && this.#dirty);
+        this.#failures = 0;
+        this.#retryAt = undefined;
+        this.#pendingLocal = Boolean(this.#backlog?.waiting);
+        if (this.#running) this.statusChanged(this.#status);
+      })().finally(() => {
         this.#task = undefined;
+        this.armTimer();
       });
     await this.#task;
-    if (this.#status.phase === "error") throw new Error(this.#status.error);
   }
   private async pump(): Promise<void> {
     let rebound = false;
@@ -1108,9 +1279,13 @@ export class AutomaticReplicaSync {
   async stop(): Promise<void> {
     this.#running = false;
     this.#dirty = false;
-    if (this.#timer) clearInterval(this.#timer);
+    this.#lastForeground = Number.NEGATIVE_INFINITY;
+    this.clearTimer();
+    this.#watchGeneration++;
     this.#stopLocal?.();
+    this.#stopLocal = undefined;
     this.#stopWatch?.();
+    this.#stopWatch = undefined;
     await this.#task;
     this.statusChanged({ phase: "stopped" });
   }

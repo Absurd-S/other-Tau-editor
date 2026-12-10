@@ -1,7 +1,4 @@
 import type { ReplicaDiagnosticSummary } from "@tau/database-replication/diagnostics";
-import type { ModelStorageKind } from "./model-storage";
-import { command } from "@tau/rpc";
-import type { LibraryResourceContext } from "@tau/shared/resource-path";
 import type {
   ReplicaLibraryPairingOperation,
   ReplicaLibraryPairingRequest,
@@ -10,6 +7,10 @@ import type {
   MainReplicaControlRequest,
   MainReplicaControlStatus,
 } from "@tau/database-replication/main/registration";
+import type { ReplicaSyncConfiguration } from "@tau/database-replication/schedule";
+import { command } from "@tau/rpc";
+import type { LibraryResourceContext } from "@tau/shared/resource-path";
+import type { ModelStorageKind } from "./model-storage";
 
 export type LibraryLayout = "legacy" | "directory";
 
@@ -107,6 +108,15 @@ export interface LibraryFileScope {
 export const libraryStorageCommands = {
   replicaDiagnostics: command<[LibraryFileScope], ReplicaDiagnosticSummary>(
     "library-storage:replica-diagnostics"
+  ),
+  replicaSchedule: command<[LibraryFileScope], ReplicaSyncConfiguration>(
+    "library-storage:replica-schedule"
+  ),
+  replicaConfigure: command<[ReplicaSyncConfiguration, LibraryFileScope], ReplicaSyncConfiguration>(
+    "library-storage:replica-configure"
+  ),
+  replicaSyncNow: command<[LibraryFileScope], MainReplicaControlStatus>(
+    "library-storage:replica-sync-now"
   ),
   replicaStatus: command<[LibraryFileScope], MainReplicaControlStatus>(
     "library-storage:replica-status"

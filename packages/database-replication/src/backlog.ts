@@ -1,3 +1,4 @@
+import localPendingSql from "@tau/db-schema/schema/replica-local-pending.sql?raw";
 export interface ReplicaBacklog {
   readonly waiting: boolean;
   readonly conflict: boolean;
@@ -26,4 +27,12 @@ export function readReplicaBacklog(value: unknown): ReplicaBacklog {
     incompatible: flag("incompatible"),
     invalid: flag("invalid"),
   };
+}
+
+export const replicaLocalPendingSql = localPendingSql;
+export function readReplicaLocalPending(value: unknown): boolean {
+  const flag = value && typeof value === "object" ? Reflect.get(value, "pending") : undefined;
+  if (flag === 0 || flag === 0n) return false;
+  if (flag === 1 || flag === 1n) return true;
+  throw new Error("REPLICA_LOCAL_STATUS_INVALID");
 }

@@ -1,13 +1,14 @@
-import { ReplicaDiagnostics, replicaDiagnosticId } from "./diagnostics";
 import { canonicalJson, readObject } from "@tau/db-schema/replication";
-import type { ReplicaDataScope } from "./transport";
-import { encodeUtf8 } from "./bytes";
-import { createHash, randomUUID } from "./crypto";
 import {
-  replicaActorReplacementKey,
   readReplicaActorReplacement,
+  replicaActorReplacementKey,
   type ReplicaActorReplacement,
 } from "./actor-replacement";
+import { encodeUtf8 } from "./bytes";
+import { createHash, randomUUID } from "./crypto";
+import { ReplicaDiagnostics, replicaDiagnosticId } from "./diagnostics";
+import { readReplicaSyncConfiguration, type ReplicaSyncConfiguration } from "./schedule";
+import type { ReplicaDataScope } from "./transport";
 
 export interface ReplicaRegistrationScope {
   readonly sourceId: string;
@@ -226,6 +227,30 @@ export function readReplicaRegistration(
 /** 本机安全存储先保存准确意图，基线就绪后才确认；重试不重新分配actor。 */
 export class ReplicaRegistrations {
   constructor(private readonly port: ReplicaRegistrationPort) {}
+  async readSyncConfiguration(generation: string): Promise<ReplicaSyncConfiguration> {
+    if (!identifier(generation)) throw new Error("REPLICA_SCHEDULE_INVALID");
+    const value = await this.port.read(canonicalJson(["sync-schedule", generation]));
+    return readReplicaSyncConfiguration(value === undefined ? undefined : JSON.parse(value));
+  }
+  async writeSyncConfiguration(
+    generation: string,
+    value: ReplicaSyncConfiguration,
+    check: () => void = () => undefined
+  ): Promise<ReplicaSyncConfiguration> {
+    if (!identifier(generation)) throw new Error("REPLICA_SCHEDULE_INVALID");
+    const config = readReplicaSyncConfiguration(value),
+      key = canonicalJson(["sync-schedule", generation]);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      check();
+      const before = await this.port.read(key);
+      check();
+      if (await this.port.compare(key, before, canonicalJson(config))) {
+        check();
+        return config;
+      }
+    }
+    throw new Error("REPLICA_SCHEDULE_CONFLICT: 本机同步配置同时变化");
+  }
   private async indexed(generation: string): Promise<ReplicaRegistrationScope | undefined> {
     const raw = await this.port.read(replicaGenerationKey(generation));
     return raw === undefined ? undefined : readGenerationScope(raw, generation);

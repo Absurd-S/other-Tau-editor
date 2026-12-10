@@ -1,56 +1,56 @@
 // @vitest-environment node
-import { afterEach, expect, it, vi } from "vitest";
-vi.mock("electron");
-vi.mock("../../main/modules/video-note-index-queue");
-import Database from "better-sqlite3";
-import { mkdirSync, readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { randomUUID, createHash } from "node:crypto";
-import { CHUNK_BYTES } from "@tau/db-schema/sync-protocol";
-import {
-  canonicalJson,
-  resourceReferenceId,
-  createUnavailableResource,
-  readResourceMaterial,
-  readResourceManifest,
-  type ReplicaCheckpoint,
-  type TablePolicy,
-  type TableDefinition,
-} from "@tau/db-schema/replication";
-import schema from "@tau/db-schema/schema/main.sql?raw";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
-import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
-import PdfTable from "../../main/modules/tables/pdf";
 import {
   AutomaticReplicaSync,
   libraryObjectRoot,
   type ReplicaObjectProvider,
 } from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import {
+  canonicalJson,
+  createUnavailableResource,
+  readResourceManifest,
+  readResourceMaterial,
+  resourceReferenceId,
+  type ReplicaCheckpoint,
+  type TableDefinition,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import schema from "@tau/db-schema/schema/main.sql?raw";
+import { CHUNK_BYTES } from "@tau/db-schema/sync-protocol";
+import { ContentPluginRegistry } from "@tau/plugins/content";
+import Database from "better-sqlite3";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
+import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
-import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
-import { exchange } from "./fixture";
-import { ensureMainSchema } from "../../main/modules/main-schema";
 import {
-  prepareLegacyPdfSources,
-  prepareLegacyPdfBookmarks,
   prepareLegacyPdfAnnotations,
+  prepareLegacyPdfBookmarks,
+  prepareLegacyPdfSources,
 } from "../../main/modules/database-replication/prepare-pdf-sources";
-import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
-import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
-import { ContentPluginRegistry } from "@tau/plugins/content";
+import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import { prepareReplicaFileSource } from "../../main/modules/database-replication/resource-source";
-import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
+import { ensureMainSchema } from "../../main/modules/main-schema";
+import PdfTable from "../../main/modules/tables/pdf";
+import { exchange } from "./fixture";
+vi.mock("electron");
+vi.mock("../../main/modules/video-note-index-queue");
 
-import { MobileReplicaResources } from "../../../../mobile/src/services/replica-resources";
 import { rememberUnavailableResource } from "@tau/database-replication/main/unavailable-resources";
+import { MobileReplicaResources } from "../../../../mobile/src/services/replica-resources";
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
@@ -792,6 +792,8 @@ it("正式宿主通过实际 HTTP 自动同步清单与文件，重开从同一�
   const input = join(path, "business.bin");
   writeFileSync(input, Buffer.from("HTTP实际资源".repeat(8192)));
   const reference = await sender.importResource("library", input);
+  await sender.syncNow("library");
+  await receiver.syncNow("library");
   await vi.waitFor(
     async () => {
       expect(await receiver.resolveResource("library", reference)).toBeDefined();
