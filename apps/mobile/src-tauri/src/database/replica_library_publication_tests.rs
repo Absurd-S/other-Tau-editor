@@ -39,6 +39,7 @@ impl Fixture {
         {
             let tx = db.transaction().unwrap();
             tx.execute("INSERT INTO replica_state VALUES('main','source','epoch',?1,'mobile',1,1,0,x'CAFE',CAST('replica-rows-v3' AS BLOB))", [&configuration.profile_hash]).unwrap();
+            super::super::replica_reference_storage::fixture_basis(&tx);
             super::super::replica_reference_storage::finalize_baseline(&tx).unwrap();
             tx.execute("UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version) WHERE id='main'", []).unwrap();
             tx.commit().unwrap();

@@ -1,15 +1,15 @@
 import { createHash } from "./crypto";
-import { bytesHash } from "./objects";
 import {
+  assertReplicaFieldBudget,
   deflateReplicaFields,
   inflateReplicaFields,
-  replicaFieldChunkBytes,
-  replicaFieldReferences,
-  assertReplicaFieldBudget,
   readReplicaFieldPage,
   readReplicaFieldRoot,
+  replicaFieldChunkBytes,
+  replicaFieldReferences,
   type ReplicaFieldKind,
 } from "./large-field";
+import { bytesHash } from "./objects";
 import type { ReplicaObjectProvider } from "./transport";
 
 type Result<T> = T | Promise<T>;
@@ -25,9 +25,20 @@ export class ReplicaFieldWaiting extends Error {
 }
 const invalid = () => new Error("REPLICA_FIELD_INVALID: 大字段完整性校验失败");
 
-export function replicaFieldObjectName(libraryRoot: string, kind: ReplicaFieldKind, hash: string) {
-  if (!["roots", "pages", "chunks"].includes(kind) || !/^[a-f0-9]{64}$/.test(hash)) throw invalid();
-  return `${libraryRoot}data/epoch-3/fields/${kind}/${hash}.bin`;
+export function replicaFieldObjectName(
+  libraryRoot: string,
+  kind: ReplicaFieldKind,
+  hash: string,
+  protocolEpoch = 1
+) {
+  if (
+    !Number.isSafeInteger(protocolEpoch) ||
+    protocolEpoch < 1 ||
+    !["roots", "pages", "chunks"].includes(kind) ||
+    !/^[a-f0-9]{64}$/.test(hash)
+  )
+    throw invalid();
+  return `${libraryRoot}data/epoch-${protocolEpoch}/fields/${kind}/${hash}.bin`;
 }
 
 type Read = ReplicaFieldObjects["readFieldObject"];
@@ -84,13 +95,14 @@ export function publishReplicaFieldClosure(
   provider: Pick<ReplicaObjectProvider, "get" | "putImmutable">,
   libraryRoot: string,
   local: Pick<ReplicaFieldObjects, "readFieldObject">,
-  rootHash: string
+  rootHash: string,
+  protocolEpoch = 1
 ) {
   return transfer(
     rootHash,
     (kind, hash) => local.readFieldObject(kind, hash),
     async (kind, hash, bytes) => {
-      const name = replicaFieldObjectName(libraryRoot, kind, hash);
+      const name = replicaFieldObjectName(libraryRoot, kind, hash, protocolEpoch);
       let saved = await provider.get(name);
       if (!saved) {
         await provider.putImmutable(name, bytes);
@@ -106,7 +118,8 @@ export function receiveReplicaFieldClosure(
   provider: Pick<ReplicaObjectProvider, "get">,
   libraryRoot: string,
   local: ReplicaFieldObjects,
-  rootHash: string
+  rootHash: string,
+  protocolEpoch = 1
 ) {
   const verified = new Set<string>();
   // 同一分片可被多个页重用；每次只保留当前页和一个分片。
@@ -118,7 +131,7 @@ export function receiveReplicaFieldClosure(
         verified.add(kind + hash);
         return cached;
       }
-      return provider.get(replicaFieldObjectName(libraryRoot, kind, hash));
+      return provider.get(replicaFieldObjectName(libraryRoot, kind, hash, protocolEpoch));
     },
     (kind, hash, bytes) => {
       if (!verified.delete(kind + hash)) return local.writeFieldObject(kind, hash, bytes);
@@ -129,17 +142,19 @@ export function receiveReplicaFieldClosure(
 export function verifyReplicaFieldClosure(
   provider: Pick<ReplicaObjectProvider, "get">,
   libraryRoot: string,
-  rootHash: string
+  rootHash: string,
+  protocolEpoch = 1
 ) {
   return transfer(rootHash, (kind, hash) =>
-    provider.get(replicaFieldObjectName(libraryRoot, kind, hash))
+    provider.get(replicaFieldObjectName(libraryRoot, kind, hash, protocolEpoch))
   );
 }
 
 export async function publishReplicaCheckpointRow(
   provider: ReplicaObjectProvider,
   libraryRoot: string,
-  bytes: Uint8Array
+  bytes: Uint8Array,
+  protocolEpoch = 1
 ) {
   const objects = new Map<string, Uint8Array>();
   const frame = deflateReplicaFields(bytes, (kind, hash, value) => objects.set(kind + hash, value));
@@ -148,7 +163,8 @@ export async function publishReplicaCheckpointRow(
       provider,
       libraryRoot,
       { readFieldObject: (kind, hash) => objects.get(kind + hash) },
-      root
+      root,
+      protocolEpoch
     );
   return frame;
 }
@@ -167,10 +183,11 @@ export async function inflateReplicaLocalWire(bytes: Uint8Array, read: Read) {
 export async function receiveReplicaCheckpointRow(
   provider: Pick<ReplicaObjectProvider, "get">,
   libraryRoot: string,
-  bytes: Uint8Array
+  bytes: Uint8Array,
+  protocolEpoch = 1
 ) {
   const roots = await replicaTransferFieldRoots(bytes, hash =>
-    provider.get(replicaFieldObjectName(libraryRoot, "roots", hash))
+    provider.get(replicaFieldObjectName(libraryRoot, "roots", hash, protocolEpoch))
   );
   if (!roots.length) return bytes;
   const objects = new Map<string, Uint8Array>();
@@ -185,7 +202,8 @@ export async function receiveReplicaCheckpointRow(
           objects.set(kind + hash, value);
         },
       },
-      root
+      root,
+      protocolEpoch
     );
   return inflateReplicaFields(bytes, read);
 }

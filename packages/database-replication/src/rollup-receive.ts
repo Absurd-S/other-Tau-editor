@@ -1,12 +1,12 @@
 import { canonicalJson, readReplicaCheckpointIdentity } from "@tau/db-schema/replication";
 import { Buffer, encodeUtf8 } from "./bytes";
 import type { ReplicaFieldObjects } from "./large-field-transport";
-import type { ReplicaEndpoint } from "./transport";
+import { bytesHash } from "./objects";
 import type { ReplicaRollupEndpoint, ReplicaRollupWitness } from "./rollup-installation";
 import { readReplicaRollupPage, type VerifiedReplicaRollup } from "./rollup-transfer";
 import { decodeStoredKey } from "./stored-values";
+import type { ReplicaEndpoint } from "./transport";
 import type { ReplicaSchemaAnnouncement } from "./unknown-state";
-import { bytesHash } from "./objects";
 
 function schema(bytes: Uint8Array): ReplicaSchemaAnnouncement | undefined {
   const pair = decodeStoredKey(bytes),
@@ -41,10 +41,7 @@ export async function receiveReplicaRollup(
 ): Promise<{ witness: ReplicaRollupWitness; adopted: boolean }> {
   const { manifest } = rollup;
   const witness = { id: rollup.id, manifest: canonicalJson(manifest) };
-  const historical =
-    endpoint.protocolEpoch === 3 &&
-    endpoint.compatibleReadEpochs?.includes(2) &&
-    manifest.protocolEpoch === 2;
+  const historical = endpoint.compatibleReadEpochs?.includes(manifest.protocolEpoch);
   if (
     manifest.source !== endpoint.configuration.source ||
     manifest.epoch !== endpoint.configuration.epoch ||

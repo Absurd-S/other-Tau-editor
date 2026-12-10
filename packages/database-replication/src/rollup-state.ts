@@ -1,24 +1,23 @@
-import type Database from "better-sqlite3";
 import {
   canonicalJson,
   encodeReplicaCheckpoint,
   readObject,
-  sqlValue,
   replicaVectorCovers,
+  sqlValue,
   type LogicalRow,
   type ReplicationProfile,
 } from "@tau/db-schema/replication";
-import { isReplicaBytes, decodeUtf8, encodeUtf8 } from "./bytes";
-import { ReplicaRows } from "./rows";
-import type { ReplicaStore } from "./store";
-import { encodeStoredKey } from "./stored-values";
-import { decodeReplicaProfileMaterial, encodeReplicaProfileMaterial } from "./schema-history";
-import type { ReplicaRollupSource, ReplicaRollupSection } from "./rollup-transfer";
+import type Database from "better-sqlite3";
+import { decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
 import { quoteIdentifier } from "./catalog";
 import { readReplicaFramePage } from "./frame-pages";
-import { bytesHash } from "./objects";
 import { deflateReplicaFields, replicaFieldStorage, type ReplicaFieldKind } from "./large-field";
-
+import { bytesHash } from "./objects";
+import type { ReplicaRollupSection, ReplicaRollupSource } from "./rollup-transfer";
+import { ReplicaRows } from "./rows";
+import { decodeReplicaProfileMaterial, encodeReplicaProfileMaterial } from "./schema-history";
+import type { ReplicaStore } from "./store";
+import { encodeStoredKey } from "./stored-values";
 export const REPLICA_ROLLUP_METADATA = [
   "replica_events",
   "replica_inbox",
@@ -36,7 +35,6 @@ export function createReplicaRollupFields(db: Database.Database) {
   return { ...storage, readFieldObject: storage.get, writeFieldObject: storage.put };
 }
 type Scalar = null | bigint | number | string | Uint8Array;
-
 function* batches(items: Iterable<Uint8Array>): Generator<Uint8Array[]> {
   let page: Uint8Array[] = [],
     bytes = 0;
@@ -125,14 +123,13 @@ function* metadata(db: Database.Database): Generator<Uint8Array> {
     }
   }
 }
-
 /** 同一事实快照包含可恢复原基线的差异和原包，后续迟到输入仍沿原历史裁决。 */
 export async function prepareReplicaRollupSource(
   store: ReplicaStore,
   schemaRevision: number
 ): Promise<ReplicaRollupSource> {
   const protocolEpoch = store.protocolEpoch;
-  if (protocolEpoch === undefined || protocolEpoch < 2)
+  if (protocolEpoch === undefined || protocolEpoch < 1)
     throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
   if (!Number.isSafeInteger(schemaRevision) || schemaRevision < 1)
     throw new Error("REPLICA_SCHEMA_REVISION_INVALID");
@@ -169,7 +166,7 @@ export async function prepareReplicaRollupSource(
       throw new Error("REPLICA_ROLLUP_SOURCE_CHANGED: 原输入继续保留，请稍后重试");
   };
   check();
-  const fieldScratch = protocolEpoch === 3 ? store.driver.scratch() : undefined;
+  const fieldScratch = store.driver.scratch();
   const fields = fieldScratch && createReplicaRollupFields(fieldScratch.db);
   const wireRow = (row: LogicalRow) => {
     const bytes = encodeUtf8(canonicalJson(row));

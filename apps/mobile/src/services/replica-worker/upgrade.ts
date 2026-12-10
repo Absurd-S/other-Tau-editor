@@ -1,24 +1,7 @@
-import {
-  createMobileChangesetSpools,
-  transferMobileReplicaChanges,
-} from "../replica-changeset-transfer";
-import type { ReplicaChangesetSpool } from "@tau/database-replication/changeset";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import {
-  openMobileReplicaFileSnapshot,
-  observeMobileReplicaFileSnapshot,
-  replicaPlanningDirectory,
-} from "../replica-file-snapshot";
+import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { ReplicaStore } from "@tau/database-replication/store";
-import {
-  upgradeReplicaReferenceStorage,
-  completeReplicaMetadataStorage,
-  canDeferReplicaMetadataCompaction,
-  replicaMetadataPayloadCounts,
-} from "@tau/database-replication/metadata-maintenance";
-import { retainNativeUpgradeUnknownRows } from "@tau/database-replication/row-witness";
-import { bytesHash } from "@tau/database-replication/transport";
+import type { ReplicaChangesetSpool } from "@tau/database-replication/changeset";
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import {
   recoverMainReplicaProfile,
   recoverMainReplicaProfilePath,
@@ -29,19 +12,34 @@ import {
   mainReplicaStoreOptions,
 } from "@tau/database-replication/main/storage";
 import {
-  compileReplicationProfile,
-  replicaMetadataPolicies,
-  REPLICA_METADATA,
-} from "@tau/db-schema/replication";
+  completeReplicaMetadataStorage,
+  replicaMetadataPayloadCounts,
+} from "@tau/database-replication/metadata-maintenance";
+import { retainNativeUpgradeUnknownRows } from "@tau/database-replication/row-witness";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { bytesHash } from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { requireMainReplicationPolicies } from "@tau/db-schema/main-replication";
+import {
+  compileReplicationProfile,
+  REPLICA_METADATA,
+  replicaMetadataPolicies,
+} from "@tau/db-schema/replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
 import REPLICA_VERSION from "@tau/db-schema/schema/replication-version.json";
-import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
 import { createMobileCapturePlanner, type ReplicaInvoke } from "../replica-capture";
+import {
+  createMobileChangesetSpools,
+  transferMobileReplicaChanges,
+} from "../replica-changeset-transfer";
 import { mobileReplicaCodecs } from "../replica-codecs";
 import { mobileContentReplicaProjection } from "../replica-content-projection";
+import {
+  observeMobileReplicaFileSnapshot,
+  openMobileReplicaFileSnapshot,
+  replicaPlanningDirectory,
+} from "../replica-file-snapshot";
 import type { WorkerReplicaCalls } from "./protocol";
-import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 
 /** 旧队列仍按旧布局确认；新布局只在原生与复制元数据一起提交。 */
 export async function upgradeMobileReplica(
@@ -152,9 +150,6 @@ export async function upgradeMobileReplica(
       });
     };
     try {
-      await step("reference-layout", () =>
-        driver.db.transaction(() => upgradeReplicaReferenceStorage(driver.db)).immediate()
-      );
       const catalog = readReplicationCatalog(driver.db);
       const policies = input.policies ?? requireMainReplicationPolicies(catalog);
       let witness = "";
@@ -177,7 +172,6 @@ export async function upgradeMobileReplica(
       ]);
       rememberMainReplicaProfileStep(driver.db, anchor, profile, SCHEMA_REVISION);
       const expandUnknownForInstall = retainNativeUpgradeUnknownRows(driver.db);
-      const deferCompaction = canDeferReplicaMetadataCompaction(driver.db);
       store = await step("logical-storage-and-profile", () =>
         ReplicaStore.open(
           driver,
@@ -191,7 +185,6 @@ export async function upgradeMobileReplica(
             previousProfiles,
             protocolEpoch: REPLICA_VERSION.protocolEpoch,
             ...mainReplicaStoreOptions(policies, { content: mobileContentReplicaProjection }),
-            compactMetadata: deferCompaction ? false : undefined,
           }
         )
       );
@@ -225,7 +218,6 @@ export async function upgradeMobileReplica(
                 profile,
                 witness,
                 protocolEpoch: REPLICA_VERSION.protocolEpoch,
-                referenceStorage: 2,
               },
             },
           },

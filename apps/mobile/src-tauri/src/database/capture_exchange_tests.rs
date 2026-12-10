@@ -75,11 +75,13 @@ fn unrelated_but_valid_large_scalar_cannot_replace_the_original_native_capture()
     )
     .unwrap();
     db.execute("INSERT INTO replica_state VALUES('main','source','epoch',?1,'native',1,1,0,x'7B7D',x'7B7D')",[&scope.configuration.profile_hash]).unwrap();
-    db.execute(
-        "INSERT INTO replica_identity VALUES('facts','key','birth',?1)",
-        [br#"[{"kind":"integer","value":"1"}]"#.as_slice()],
-    )
-    .unwrap();
+    super::super::replica_reference_storage::fixture_identity(
+        &db,
+        ["facts", "key", "birth"],
+        br#"[{"kind":"integer","value":"1"}]"#,
+        b"opaque baseline",
+        b"opaque current",
+    );
     let (plan, _, _) = fixture();
     let mut session = Session::new(&plan).unwrap();
     session.attach(Some("replica_events")).unwrap();

@@ -114,7 +114,7 @@ impl PreparedPlan {
             || value["version"] != 1
             || value["kind"] != "mark"
             || scope.as_object().is_none_or(|v| v.len() != 6)
-            || scope["protocolEpoch"].as_u64().is_none_or(|v| v < 2)
+            || scope["protocolEpoch"].as_u64().is_none_or(|v| v < 1)
             || scope["schemaRevision"]
                 .as_u64()
                 .is_none_or(|v| v == 0 || v > 9_007_199_254_740_991)

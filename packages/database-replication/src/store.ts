@@ -1,30 +1,22 @@
-import type { ReplicaLocalScope } from "@tau/db-schema/replication";
+import type {
+  EventOutcome,
+  LogicalRow,
+  MergePlan,
+  ReplicaCheckpoint,
+  ReplicaCheckpointSource,
+  ReplicaCodecs,
+  ReplicaDecodeLimits,
+  ReplicaEvent,
+  ReplicaLocalScope,
+  ReplicaPublicationGroup,
+  ReplicationProfile,
+  RowReference,
+  TablePolicy,
+} from "@tau/db-schema/replication";
 import {
-  ReplicaDiagnostics,
-  readReplicaDiagnosticState,
-  replicaDiagnosticId,
-  bindReplicaDiagnostics,
-  replicaDiagnosticReason,
-} from "./diagnostics";
-import { isReplicaBytes, Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
-import { LocalRows } from "./local-rows";
-import { findLocalAdoption, stageLocalOriginals, type LocalAdoption } from "./local-adoption";
-import {
-  assertMaterializedScope,
-  assertStoredReplicaFacts,
-  normalizedMaterializedValues,
-} from "./materialized-audit";
-import { createHash, randomUUID } from "./crypto";
-import type Database from "better-sqlite3";
-import {
-  deflateReplicaFields,
-  inflateReplicaFields,
-  validateReplicaFieldWire,
-  replicaFieldMaxBytes,
-  replicaFieldStorage,
-  type ReplicaFieldKind,
-} from "./large-field";
-import {
+  MAX_COUNTER,
+  REPLICA_METADATA,
+  UnsupportedReplicaProtocol,
   appendLocalReplicaEvent,
   canonicalJson,
   compileReplicationProfile,
@@ -32,131 +24,130 @@ import {
   decodeReplicaEvent,
   encodeReplicaCheckpoint,
   encodeReplicaEvent,
-  MAX_COUNTER,
-  REPLICA_METADATA,
   readLogicalRows,
   readObject,
-  reconcileReplicaEvents,
-  replicaEventId,
-  replicationTable,
-  referenceKey,
-  valueReferences,
   readReference,
-  sqlValue,
-  UnsupportedReplicaProtocol,
-  replicaMetadataPolicies,
-  readReplicaPublicationGroup,
-  readReplicaPublicationFrame,
-  wrapReplicaPublicationFrame,
   readReplicaCheckpointIdentity,
+  readReplicaPublicationFrame,
+  readReplicaPublicationGroup,
+  reconcileReplicaEvents,
+  referenceKey,
+  replicaEventId,
+  replicaMetadataPolicies,
   replicaVectorCovers,
+  replicationTable,
+  sqlValue,
+  valueReferences,
+  wrapReplicaPublicationFrame,
 } from "@tau/db-schema/replication";
-import type {
-  EventOutcome,
-  LogicalRow,
-  RowReference,
-  MergePlan,
-  ReplicaCodecs,
-  ReplicaCheckpoint,
-  ReplicaCheckpointSource,
-  ReplicaDecodeLimits,
-  ReplicaEvent,
-  ReplicationProfile,
-  TablePolicy,
-  ReplicaPublicationGroup,
-} from "@tau/db-schema/replication";
-import { normalizeCapture } from "./capture";
-import { seedBootstrapSource } from "./bootstrap-source";
-import { quoteIdentifier, readReplicationCatalog } from "./catalog";
-import { ReplicaDriver, type CapturedRow, type NativeScalar } from "./driver";
+import type Database from "better-sqlite3";
+import {
+  replaceReplicaActor,
+  replicaActorRetirement,
+  type ReplicaActorReplacement,
+} from "./actor-replacement";
 import { applyAllocatorSequences } from "./allocator-sequences";
-import { withReplicaInstallScope } from "./install-scope";
-import {
-  ReplicaRows,
-  ROW_STORAGE_FORMAT,
-  LEGACY_ROW_STORAGE_FORMAT,
-  PACKED_ROW_STORAGE_FORMAT,
-} from "./rows";
-import { ReplicaPhysicalRows } from "./physical-rows";
-import { replicaSqlEncoding } from "./sql-fields";
-import { ReplicaRowWitnesses, bindReplicaRowWitnesses, replicaRowWitnesses } from "./row-witness";
-import {
-  compactReplicaMetadataPayloads,
-  compactReplicaImmutableRows,
-  initializeReplicaMetadata,
-} from "./metadata-maintenance";
-import { ReplicaProfileHistory } from "./profile-history";
-import {
-  ReplicaUnknownState,
-  isAdditiveReplicaMaterialization,
-  type ReplicaSchemaAnnouncement,
-} from "./unknown-state";
-import { encodeReplicaProfileMaterial } from "./schema-history";
-import { ReplicaReferenceIndex } from "./reference-index";
-import { ReplicaPeers, type ReplicaPeerPosition, type ReplicaPeerView } from "./peers";
 import { readReplicaAppliedHorizon } from "./applied-horizon";
-import { replicaReadProtocolEpochs } from "./protocol-epochs";
-import { readReplicaRollupWitness, type ReplicaRollupWitness } from "./rollup-installation";
-import {
-  decodeReplicaRollupManifest,
-  readReplicaRollupPage,
-  type ReplicaRollupPart,
-} from "./rollup-transfer";
-import { bytesHash } from "./objects";
+import { readReplicaBacklog, replicaBacklogSql, type ReplicaBacklog } from "./backlog";
+import { seedBootstrapSource } from "./bootstrap-source";
+import { Buffer, decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
+import { normalizeCapture } from "./capture";
+import { ReplicaCascades } from "./cascade-install";
+import { quoteIdentifier, readReplicationCatalog } from "./catalog";
 import {
   readReplicaCheckpointPublicationReceipt,
   replicaCheckpointReceiptMatchesSource,
   type ReplicaCheckpointPublicationReceipt,
 } from "./checkpoint-transfer";
 import {
-  readReplicaRetentionRoots,
-  replicaFieldReferencesTarget,
-  type ReplicaRootContributor,
-} from "./retention-roots";
-import {
-  replicaResourceCollectionHeld,
-  replicaResourceGcHeldSql,
-  readReplicaResourceCollectionHeld,
-  replicaLocalCollectionGcPlans,
-} from "./resource-gc-fence";
-import {
-  replicaActorRetirement,
-  replaceReplicaActor,
-  type ReplicaActorReplacement,
-} from "./actor-replacement";
-import { ReplicaProjections, type ReplicaProjectorFactory } from "./projections";
-import { CodecRowAdmissions, codecAdmissionChanges } from "./codec-admissions";
-import { ReplicaCascades } from "./cascade-install";
-import { createFactMirror, syncFactSequences, syncFactProjections } from "./fact-mirror";
-import { ReplicaConstraintPlanner } from "./constraint-planner";
-import {
+  CHUNKED_SCOPE_PREFIX,
   ChunkedBlobVerifier,
   chunkedBlobPublicationPolicy,
   combineChunkedPublicationPolicy,
-  CHUNKED_SCOPE_PREFIX,
 } from "./chunked-blobs";
-import { readReplicaInputs } from "./inputs";
-import { readReplicaFramePage, type ReplicaFramePage } from "./frame-pages";
-import type { ReplicaFieldOriginal, ReplicaFieldOriginalRequest } from "./field-original";
-import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
-import { readReplicaBacklog, replicaBacklogSql, type ReplicaBacklog } from "./backlog";
+import { CodecRowAdmissions, codecAdmissionChanges } from "./codec-admissions";
+import { ReplicaConstraintPlanner } from "./constraint-planner";
+import { createHash, randomUUID } from "./crypto";
+import {
+  ReplicaDiagnostics,
+  bindReplicaDiagnostics,
+  readReplicaDiagnosticState,
+  replicaDiagnosticId,
+  replicaDiagnosticReason,
+} from "./diagnostics";
+import { ReplicaDriver, type CapturedRow, type NativeScalar } from "./driver";
 import { ReplicaEventWindow, type EventWindowLimits } from "./event-window";
+import { createFactMirror, syncFactProjections, syncFactSequences } from "./fact-mirror";
+import type { ReplicaFieldOriginal, ReplicaFieldOriginalRequest } from "./field-original";
+import { readReplicaFramePage, type ReplicaFramePage } from "./frame-pages";
+import { readReplicaInputs } from "./inputs";
+import { withReplicaInstallScope } from "./install-scope";
 import {
-  ReplicaPublicationQueue,
-  type ReplicaPublicationPolicy,
-  type PublicationFlushResult,
-} from "./publication-queue";
+  deflateReplicaFields,
+  inflateReplicaFields,
+  replicaFieldMaxBytes,
+  replicaFieldStorage,
+  validateReplicaFieldWire,
+  type ReplicaFieldKind,
+} from "./large-field";
+import { findLocalAdoption, stageLocalOriginals, type LocalAdoption } from "./local-adoption";
+import { LocalRows } from "./local-rows";
 import {
-  buildDesiredDatabase,
+  assertMaterializedScope,
+  assertStoredReplicaFacts,
+  normalizedMaterializedValues,
+} from "./materialized-audit";
+import { compactReplicaImmutableRows, initializeReplicaMetadata } from "./metadata-maintenance";
+import { bytesHash } from "./objects";
+import { ReplicaPeers, type ReplicaPeerPosition, type ReplicaPeerView } from "./peers";
+import {
+  PhysicalRows,
   bindValue,
+  buildDesiredDatabase,
   localKey,
   persistBindings,
-  PhysicalRows,
   standaloneImage,
   validateImplicitReferences,
   type IdentityBinding,
 } from "./physical";
-
+import { ReplicaPhysicalRows } from "./physical-rows";
+import { ReplicaProfileHistory } from "./profile-history";
+import { ReplicaProjections, type ReplicaProjectorFactory } from "./projections";
+import { replicaReadProtocolEpochs } from "./protocol-epochs";
+import {
+  ReplicaPublicationQueue,
+  type PublicationFlushResult,
+  type ReplicaPublicationPolicy,
+} from "./publication-queue";
+import { ReplicaReferenceIndex } from "./reference-index";
+import { completeReplicaReferenceStorage, writeReplicaReferenceBasis } from "./reference-storage";
+import {
+  readReplicaResourceCollectionHeld,
+  replicaLocalCollectionGcPlans,
+  replicaResourceCollectionHeld,
+  replicaResourceGcHeldSql,
+} from "./resource-gc-fence";
+import {
+  readReplicaRetentionRoots,
+  replicaFieldReferencesTarget,
+  type ReplicaRootContributor,
+} from "./retention-roots";
+import { readReplicaRollupWitness, type ReplicaRollupWitness } from "./rollup-installation";
+import {
+  decodeReplicaRollupManifest,
+  readReplicaRollupPage,
+  type ReplicaRollupPart,
+} from "./rollup-transfer";
+import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
+import { ReplicaRowWitnesses, bindReplicaRowWitnesses, replicaRowWitnesses } from "./row-witness";
+import { ROW_STORAGE_FORMAT, ReplicaRows } from "./rows";
+import { encodeReplicaProfileMaterial } from "./schema-history";
+import { replicaSqlEncoding } from "./sql-fields";
+import {
+  ReplicaUnknownState,
+  isAdditiveReplicaMaterialization,
+  type ReplicaSchemaAnnouncement,
+} from "./unknown-state";
 interface LocalState {
   source_id: string;
   epoch: string;
@@ -168,7 +159,6 @@ interface LocalState {
   checkpoint: Buffer;
   materialized: Buffer;
 }
-
 export interface ReplicaCommitMaterial {
   readonly expected: string;
   readonly bytes: Uint8Array;
@@ -256,8 +246,6 @@ export interface ReplicaStoreOptions {
   ) => Promise<readonly ReplicationProfile[]>;
   readonly initialization?: "create" | "resume";
   readonly beforeCheckpointInstall?: () => Promise<void>;
-  /** 捕获排空只转换当前事务，整库旧表示留到独立升级通道。 */
-  readonly compactMetadata?: false;
   readonly localScope?: ReplicaLocalScope;
   readonly projector?: ReplicaProjectorFactory;
   readonly eventWindow?: false | EventWindowLimits;
@@ -287,7 +275,6 @@ interface PreparedData {
   readonly windowed: boolean;
   readonly adoption?: LocalAdoption;
 }
-
 const digest = async (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const sameBytes = (left: Uint8Array, right: Uint8Array) =>
   Buffer.from(left).equals(Buffer.from(right));
@@ -300,7 +287,6 @@ const defaultLimits: ReplicaDecodeLimits = {
   maxMutations: 100000,
   maxDependencies: 100000,
 };
-
 export class ReplicaStore {
   readonly #maintenanceAdmission: ReplicaStoreOptions["admitMaintenancePublication"];
   readonly #prepareApply: ReplicaStoreOptions["prepareApply"];
@@ -308,7 +294,7 @@ export class ReplicaStore {
   #preparingApply = false;
   #applyingMaintenance: ReplicaEvent | undefined;
   #deferredEffects: ReplicaCommitted[] | undefined;
-  readonly protocolEpoch: number | undefined;
+  readonly protocolEpoch: number;
   readonly compatibleReadEpochs: readonly number[];
   readonly #unknownState: ReplicaUnknownState | undefined;
   readonly #referenceIndex: ReplicaReferenceIndex | undefined;
@@ -319,7 +305,11 @@ export class ReplicaStore {
   }
   readonly #deviceName: string;
   #peerHorizon:
-    | { revision: bigint; profile: string; value: ReturnType<typeof readReplicaAppliedHorizon> }
+    | {
+        revision: bigint;
+        profile: string;
+        value: ReturnType<typeof readReplicaAppliedHorizon>;
+      }
     | undefined;
   readonly diagnostics: ReplicaDiagnostics;
   readonly #diagnosticRole: "source" | "candidate";
@@ -372,7 +362,12 @@ export class ReplicaStore {
   readonly #schemaHistory: ReplicaStoreOptions["schemaHistory"];
   readonly #history: ReplicaProfileHistory;
   #materializedProfile: string;
-  #baselineIdentity: { profile: string; id: string } | undefined;
+  #baselineIdentity:
+    | {
+        profile: string;
+        id: string;
+      }
+    | undefined;
   #incompatibleAfter = "0";
   private constructor(
     readonly driver: ReplicaDriver,
@@ -401,30 +396,21 @@ export class ReplicaStore {
       this.previousProfiles,
       historicalCodecs
     );
-    this.protocolEpoch = options.protocolEpoch;
+    this.protocolEpoch = options.protocolEpoch ?? 1;
     this.compatibleReadEpochs = replicaReadProtocolEpochs(
-      options.protocolEpoch,
+      this.protocolEpoch,
       options.compatibleReadEpochs
-    ).filter(epoch => epoch !== options.protocolEpoch);
+    ).filter(epoch => epoch !== this.protocolEpoch);
     this.#deviceName = options.deviceName ?? "Tau";
-    this.#peers =
-      options.protocolEpoch === undefined
-        ? undefined
-        : new ReplicaPeers(driver.db, this.configuration);
-    this.#referenceIndex =
-      options.protocolEpoch === undefined
-        ? undefined
-        : new ReplicaReferenceIndex(driver.db, profile);
-    this.#unknownState =
-      options.protocolEpoch === undefined
-        ? undefined
-        : new ReplicaUnknownState(
-            driver.db,
-            profile,
-            this.#history,
-            options.protocolEpoch,
-            this.compatibleReadEpochs
-          );
+    this.#peers = new ReplicaPeers(driver.db, this.configuration);
+    this.#referenceIndex = new ReplicaReferenceIndex(driver.db, profile);
+    this.#unknownState = new ReplicaUnknownState(
+      driver.db,
+      profile,
+      this.#history,
+      this.protocolEpoch,
+      this.compatibleReadEpochs
+    );
     this.#materializedProfile = this.stateOrNull()?.profile_hash ?? profile.hash;
     this.#localScope = options.localScope ?? {};
     this.#readAdmission = options.readAdmission && (input => options.readAdmission!(this, input));
@@ -522,7 +508,6 @@ export class ReplicaStore {
     this.#eventWindow =
       options.eventWindow === false ? undefined : new ReplicaEventWindow(options.eventWindow);
   }
-
   private originalCheckpointIdentity() {
     if (!this.#baselineIdentity) {
       const bytes = this.state().checkpoint;
@@ -532,7 +517,6 @@ export class ReplicaStore {
     }
     return this.#baselineIdentity;
   }
-
   static async open(
     driver: ReplicaDriver,
     configuration: ReplicaConfiguration,
@@ -597,6 +581,24 @@ export class ReplicaStore {
         ),
       };
     }
+    const initialCheckpointId = checkpoint
+      ? "header" in checkpoint
+        ? checkpoint.header.id
+        : checkpoint.id
+      : randomUUID();
+    if (!driver.db.prepare("SELECT 1 FROM replica_reference_basis WHERE id='main'").get()) {
+      if (driver.db.prepare("SELECT 1 FROM replica_identity LIMIT 1").get())
+        throw new Error("REPLICA_STORAGE_DAMAGED: 复制身份基准缺失");
+      driver.db
+        .transaction(() => {
+          writeReplicaReferenceBasis(driver.db, {
+            sharedBirth: initialCheckpointId,
+            tables: profile.tables.map(table => table.name).sort(),
+          });
+          completeReplicaReferenceStorage(driver.db);
+        })
+        .immediate();
+    }
     const store = new ReplicaStore(
       driver,
       profile,
@@ -607,7 +609,7 @@ export class ReplicaStore {
       declaredPolicies,
       declaredCodecs
     );
-    let existing = store.stateOrNull();
+    const existing = store.stateOrNull();
     if (options.initialization === "resume" && !existing)
       throw new Error("REPLICA_REGISTRATION_MIGRATION_REQUIRED: 原复制基线缺失，禁止隐式新建");
     if (options.initialization === "create" && existing)
@@ -631,19 +633,8 @@ export class ReplicaStore {
         existing.actor_id !== configuration.actor
       )
         throw new Error("复制身份或结构不匹配，必须先完成显式迁移或分支初始化");
-      if (
-        (sameBytes(existing.materialized, LEGACY_ROW_STORAGE_FORMAT) ||
-          sameBytes(existing.materialized, PACKED_ROW_STORAGE_FORMAT)) &&
-        options.compactMetadata !== false
-      ) {
-        driver.db.transaction(() => compactReplicaMetadataPayloads(driver.db)).immediate();
-        existing = store.state();
-      }
       if (existing.profile_hash !== profile.hash) {
-        if (
-          !sameBytes(existing.materialized, ROW_STORAGE_FORMAT) &&
-          !sameBytes(existing.materialized, PACKED_ROW_STORAGE_FORMAT)
-        )
+        if (!sameBytes(existing.materialized, ROW_STORAGE_FORMAT))
           throw new Error(
             "REPLICA_PROFILE_MIGRATION_REQUIRED: 先沿原profile完成旧行存储接管，原材料保留"
           );
@@ -659,22 +650,8 @@ export class ReplicaStore {
         }
         return store;
       }
-      const seed = store.#history.checkpoint(existing.checkpoint);
-      const materialized = existing.materialized;
-      if (
-        !sameBytes(materialized, ROW_STORAGE_FORMAT) &&
-        !sameBytes(materialized, PACKED_ROW_STORAGE_FORMAT) &&
-        !sameBytes(materialized, LEGACY_ROW_STORAGE_FORMAT)
-      )
-        driver.db
-          .transaction(() => {
-            store.rowStorage.seed(seed.rows);
-            store.rowStorage.replace(readLogicalRows(JSON.parse(materialized.toString()), profile));
-            driver.db
-              .prepare("UPDATE replica_state SET checkpoint=?,materialized=? WHERE id='main'")
-              .run(Buffer.from(encodeReplicaCheckpoint({ ...seed, rows: [] })), ROW_STORAGE_FORMAT);
-          })
-          .immediate();
+      if (!sameBytes(existing.materialized, ROW_STORAGE_FORMAT))
+        throw new Error("REPLICA_STORAGE_DAMAGED: 不支持开发期同步行格式，原资料保留");
       return store;
     }
     if (checkpoint && "pages" in checkpoint) {
@@ -725,7 +702,7 @@ export class ReplicaStore {
       driver.db.transaction(() => {
         store.#publicationPolicy?.assertBaselineReady?.();
         store.#chunkedBlobs.validate();
-        const id = randomUUID();
+        const id = initialCheckpointId;
         const checkpoint: ReplicaCheckpoint = {
           protocol: 1,
           source: configuration.source,
@@ -761,7 +738,11 @@ export class ReplicaStore {
         throw new Error("加入复制资料库要求空目标，不能覆盖现有资料");
     const key = `bootstrap:${header.id}`,
       payload = Buffer.from(canonicalJson({ header, rowCount: source.rowCount }));
-    type Receipt = { encoding_id: string; payload: Buffer; detail: string | null };
+    type Receipt = {
+      encoding_id: string;
+      payload: Buffer;
+      detail: string | null;
+    };
     const readReceipt = () =>
       this.driver.db
         .prepare(
@@ -1006,7 +987,10 @@ export class ReplicaStore {
   }
   readBaselineRecords(
     records: readonly StoredReplicaRow[],
-    origin: { profile: string; id: string }
+    origin: {
+      profile: string;
+      id: string;
+    }
   ): LogicalRow[] {
     const original = this.originalCheckpointIdentity();
     if (records.length > 1000 || original.profile !== origin.profile || original.id !== origin.id)
@@ -1034,38 +1018,7 @@ export class ReplicaStore {
     return replicaFieldStorage(this.driver.db).get(kind, hash);
   }
   writeFieldObject(kind: ReplicaFieldKind, hash: string, bytes: Uint8Array) {
-    if (this.protocolEpoch !== 3) throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
     this.metadataMutation(() => replicaFieldStorage(this.driver.db).put(kind, hash, bytes));
-  }
-  legacyFieldFrameEpoch(frame: Uint8Array): 2 | undefined {
-    if (
-      this.protocolEpoch !== 3 ||
-      !this.compatibleReadEpochs.includes(2) ||
-      frame.byteLength > this.limits.maxBytes
-    )
-      return;
-    const profile = this.frameProfile(frame);
-    const group = readReplicaPublicationFrame(frame, profile, this.limits);
-    const event = group?.event ?? decodeReplicaEvent(frame, profile, this.limits);
-    if (event.source !== this.configuration.source || event.epoch !== this.configuration.epoch)
-      return;
-    const row = this.driver.db
-      .prepare(
-        `SELECT e.payload,p.manifest FROM replica_events e
-       LEFT JOIN replica_publication_members m ON m.event_id=e.id
-       LEFT JOIN replica_publications p ON p.id=m.publication_id
-       WHERE e.id=? AND e.actor=? AND e.sequence=? AND e.equivocated=0
-       AND (EXISTS(SELECT 1 FROM replica_outbox o WHERE o.event_id=e.id)
-         OR EXISTS(SELECT 1 FROM replica_inbox i WHERE i.event_id=e.id AND i.status='known' AND i.payload=?))`
-      )
-      .get(event.id, event.actor, BigInt(event.sequence), frame) as
-      | { payload: Uint8Array; manifest: string | null }
-      | undefined;
-    if (!row || Boolean(group) !== Boolean(row.manifest)) return;
-    const original = row.manifest
-      ? wrapReplicaPublicationFrame(row.payload, row.manifest)
-      : row.payload;
-    if (sameBytes(original, frame)) return 2;
   }
   frameProfile(bytes: Uint8Array): ReplicationProfile {
     if (!isReplicaBytes(bytes) || !bytes.length || bytes.length > this.limits.maxBytes)
@@ -1073,10 +1026,12 @@ export class ReplicaStore {
     return this.#history.frameProfile(bytes);
   }
   private logicalFrame(bytes: Uint8Array, sourceProtocolEpoch = this.protocolEpoch) {
-    const logical =
-      this.protocolEpoch === 3 && sourceProtocolEpoch === 3
-        ? inflateReplicaFields(bytes, replicaFieldStorage(this.driver.db).get)
-        : bytes;
+    if (
+      sourceProtocolEpoch !== this.protocolEpoch &&
+      !this.compatibleReadEpochs.includes(sourceProtocolEpoch)
+    )
+      throw new UnsupportedReplicaProtocol("REPLICA_PROTOCOL_EPOCH_REQUIRED");
+    const logical = inflateReplicaFields(bytes, replicaFieldStorage(this.driver.db).get);
     return {
       logical,
       limits: logical === bytes ? this.limits : { ...this.limits, maxBytes: logical.length },
@@ -1207,7 +1162,7 @@ export class ReplicaStore {
           return;
         const budget = Math.min(
             0xffffffff,
-            Math.max(this.limits.maxBytes * 4, this.protocolEpoch === 3 ? replicaFieldMaxBytes : 0)
+            Math.max(this.limits.maxBytes * 4, replicaFieldMaxBytes)
           ),
           record = this.rowStorage.baselineRecord(ref, budget);
         if (!record) return;
@@ -1229,7 +1184,10 @@ export class ReplicaStore {
         const header = this.driver.db
           .prepare("SELECT length(payload) AS bytes,equivocated FROM replica_events WHERE id=?")
           .get(input.origin.id) as
-          | { bytes: number | bigint; equivocated: number | bigint }
+          | {
+              bytes: number | bigint;
+              equivocated: number | bigint;
+            }
           | undefined;
         if (!header) return;
         const size = Number(header.bytes);
@@ -1467,7 +1425,11 @@ export class ReplicaStore {
     let confirmAdmission: (() => void) | undefined;
     let projected: readonly string[] = [];
     let windowEntry:
-      | { event: ReplicaEvent; before: readonly LogicalRow[]; settled: boolean }
+      | {
+          event: ReplicaEvent;
+          before: readonly LogicalRow[];
+          settled: boolean;
+        }
       | undefined;
     const schema = this.driver.db.pragma("schema_version", { simple: true });
     const transaction = this.driver.db.transaction(() => {
@@ -1530,10 +1492,7 @@ export class ReplicaStore {
           if (captured.event.mutations.length) {
             retainedBindings = captured.retainedBindings;
             const logical = encodeReplicaEvent(captured.event);
-            const payload =
-              this.protocolEpoch === 3
-                ? deflateReplicaFields(logical, replicaFieldStorage(this.driver.db).put)
-                : logical;
+            const payload = deflateReplicaFields(logical, replicaFieldStorage(this.driver.db).put);
             if (payload.length > this.limits.maxBytes) throw new Error("复制包超出接纳预算");
             event = decodeReplicaEvent(
               logical,
@@ -1570,16 +1529,7 @@ export class ReplicaStore {
               .prepare(
                 "UPDATE replica_state SET next_sequence=?,lamport=?,revision=?,materialized=? WHERE id='main'"
               )
-              .run(
-                sequence,
-                clock,
-                increment(state.revision),
-                sameBytes(state.materialized, LEGACY_ROW_STORAGE_FORMAT)
-                  ? LEGACY_ROW_STORAGE_FORMAT
-                  : sameBytes(state.materialized, PACKED_ROW_STORAGE_FORMAT)
-                    ? PACKED_ROW_STORAGE_FORMAT
-                    : ROW_STORAGE_FORMAT
-              );
+              .run(sequence, clock, increment(state.revision), ROW_STORAGE_FORMAT);
           }
         }
         projected = this.#projections.apply(changes, bytes);
@@ -1658,12 +1608,18 @@ export class ReplicaStore {
       .prepare(
         "SELECT e.payload,p.manifest FROM replica_events e LEFT JOIN replica_publication_members m ON m.event_id=e.id LEFT JOIN replica_publications p ON p.id=m.publication_id WHERE NOT EXISTS(SELECT 1 FROM replica_publication_pending q WHERE q.event_id=e.id) ORDER BY e.actor,e.sequence"
       )
-      .all() as { payload: Buffer; manifest: string | null }[];
+      .all() as {
+      payload: Buffer;
+      manifest: string | null;
+    }[];
     const variants = this.driver.db
       .prepare(
         "SELECT i.payload,p.manifest FROM replica_inbox i LEFT JOIN replica_publication_members m ON m.event_id=i.event_id LEFT JOIN replica_publications p ON p.id=m.publication_id WHERE i.status IN ('known','received') AND i.event_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM replica_publication_pending q WHERE q.event_id=i.event_id) ORDER BY i.encoding_id"
       )
-      .all() as { payload: Buffer; manifest: string | null }[];
+      .all() as {
+      payload: Buffer;
+      manifest: string | null;
+    }[];
     return [
       ...new Map(
         [...events, ...variants].map(row => {
@@ -1691,7 +1647,9 @@ export class ReplicaStore {
         .prepare(
           `SELECT encoding_id FROM replica_inbox WHERE encoding_id IN(${page.map(() => "?").join(",")})`
         )
-        .all(...page) as { encoding_id: string }[];
+        .all(...page) as {
+        encoding_id: string;
+      }[];
       known.push(...rows.map(row => row.encoding_id));
     }
     return known;
@@ -1780,7 +1738,9 @@ export class ReplicaStore {
         .prepare(
           "SELECT DISTINCT p.manifest FROM replica_publication_members m JOIN replica_publications p ON p.id=m.publication_id JOIN json_each(?) j ON j.value=m.event_id ORDER BY p.manifest"
         )
-        .all(JSON.stringify(events.map(event => event.id))) as { manifest: string }[]
+        .all(JSON.stringify(events.map(event => event.id))) as {
+        manifest: string;
+      }[]
     ).map(row =>
       readReplicaPublicationGroup(JSON.parse(row.manifest), this.limits.maxDependencies)
     );
@@ -1820,9 +1780,10 @@ export class ReplicaStore {
       detail: string | null = null;
     try {
       const originalProfile = this.#history.frameProfile(payload);
-      if (sourceProtocolEpoch === 3) {
-        if (this.protocolEpoch !== 3)
-          throw new UnsupportedReplicaProtocol("REPLICA_PROTOCOL_EPOCH_REQUIRED");
+      if (
+        this.protocolEpoch === sourceProtocolEpoch ||
+        this.compatibleReadEpochs.includes(sourceProtocolEpoch ?? 1)
+      ) {
         validateReplicaFieldWire(payload);
       }
       const decoded = this.readStoredFrame(payload, originalProfile, sourceProtocolEpoch);
@@ -1883,7 +1844,12 @@ export class ReplicaStore {
           .run(event.id, encoding, event.id);
         const previous = this.driver.db
           .prepare("SELECT payload,equivocated FROM replica_events WHERE id=?")
-          .get(event.id) as { payload: Buffer; equivocated: bigint } | undefined;
+          .get(event.id) as
+          | {
+              payload: Buffer;
+              equivocated: bigint;
+            }
+          | undefined;
         const state = this.state();
         let changed = false;
         if (previous) {
@@ -1906,10 +1872,7 @@ export class ReplicaStore {
             .prepare("UPDATE replica_inbox SET status='received' WHERE encoding_id=?")
             .run(encoding);
         if (changed && !previous && originalEvent)
-          this.#unknownState?.retain(
-            originalEvent,
-            this.protocolEpoch === 3 ? eventPayload : undefined
-          );
+          this.#unknownState?.retain(originalEvent, eventPayload);
         const ownSequence =
           event.actor === state.actor_id ? BigInt(event.sequence) : state.next_sequence;
         const nextSequence = ownSequence > state.next_sequence ? ownSequence : state.next_sequence;
@@ -1973,7 +1936,12 @@ export class ReplicaStore {
   private storedRollupReceipt() {
     const saved = this.driver.db
       .prepare("SELECT manifest_hash,manifest FROM replica_rollup_state WHERE id='main'")
-      .get() as { manifest_hash: string; manifest: Uint8Array } | undefined;
+      .get() as
+      | {
+          manifest_hash: string;
+          manifest: Uint8Array;
+        }
+      | undefined;
     if (!saved) return undefined;
     const manifest = decodeReplicaRollupManifest(saved.manifest, {
       ...this.configuration,
@@ -2001,8 +1969,7 @@ export class ReplicaStore {
     const manifest = decodeReplicaRollupManifest(encodeUtf8(input.witness.manifest), {
       ...this.configuration,
       protocolEpoch: this.protocolEpoch ?? 0,
-      compatibleReadEpochs:
-        this.protocolEpoch === 3 && this.compatibleReadEpochs.includes(2) ? [2] : [],
+      compatibleReadEpochs: this.compatibleReadEpochs,
       id: input.witness.id,
     });
     if (
@@ -2041,7 +2008,9 @@ export class ReplicaStore {
         .all(
           Buffer.from(input.id, "hex"),
           ...input.hashes.map(hash => Buffer.from(hash, "hex"))
-        ) as { hash: string }[]
+        ) as {
+        hash: string;
+      }[]
     ).map(row => row.hash.toLowerCase());
   }
   adoptRollup(input: { witness: ReplicaRollupWitness; schemaRevision: number }): void {
@@ -2120,12 +2089,14 @@ export class ReplicaStore {
   }): Uint8Array {
     const position = this.peerPosition();
     const receipt =
-      this.protocolEpoch !== undefined && this.protocolEpoch >= 2
+      this.protocolEpoch !== undefined && this.protocolEpoch >= 1
         ? this.rollupReceipt()
         : undefined;
     const manifest = receipt
       ? (JSON.parse(receipt.manifest) as {
-          current: { profile: string };
+          current: {
+            profile: string;
+          };
           covered: Readonly<Record<string, string>>;
         })
       : undefined;
@@ -2180,7 +2151,10 @@ export class ReplicaStore {
       .prepare(
         "SELECT CAST(rowid AS TEXT) AS position,length(payload) AS bytes FROM replica_inbox WHERE status='incompatible' AND rowid>? ORDER BY rowid LIMIT 64"
       )
-      .all(BigInt(this.#incompatibleAfter)) as { position: string; bytes: bigint }[];
+      .all(BigInt(this.#incompatibleAfter)) as {
+      position: string;
+      bytes: bigint;
+    }[];
     if (!headers.length) {
       this.#incompatibleAfter = "0";
       return 0;
@@ -2798,7 +2772,11 @@ export class ReplicaStore {
     }
     if (projected.length) this.notify("local", projected);
   }
-  close(options: { keepDatabase?: boolean } = {}): void {
+  close(
+    options: {
+      keepDatabase?: boolean;
+    } = {}
+  ): void {
     this.#listeners.clear();
     this.#factMirror?.close();
     if (!options.keepDatabase) this.driver.close();

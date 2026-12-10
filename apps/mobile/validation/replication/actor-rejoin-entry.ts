@@ -1,27 +1,27 @@
 import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { ReplicaStore } from "@tau/database-replication/store";
+import { Buffer } from "@tau/database-replication/bytes";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
 import {
   ReplicaRegistrations,
   replicaRegistrationKey,
   type ReplicaRegistration,
 } from "@tau/database-replication/registration";
 import { readReplicaJoinSource } from "@tau/database-replication/rollup-join";
+import { ReplicaStore } from "@tau/database-replication/store";
 import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
-import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import {
   canonicalJson,
   compileReplicationProfile,
   replicaMetadataPolicies,
 } from "@tau/db-schema/replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
-import { restoreMobileReplicaRegistration } from "../../src/services/replica-registration";
-import { setActiveDatabase, databaseReplacementState } from "../../src/services/database-runtime";
+import { databaseReplacementState, setActiveDatabase } from "../../src/services/database-runtime";
 import type { ReplicaInvoke } from "../../src/services/replica-capture";
 import type { MobileReplicaHost } from "../../src/services/replica-host";
+import { restoreMobileReplicaRegistration } from "../../src/services/replica-registration";
 import type { BrowserReplicaFixture } from "./browser-entry";
-import { Buffer } from "@tau/database-replication/bytes";
 
 const assert = (condition: unknown, message: string) => {
   if (!condition) throw new Error(message);
@@ -166,7 +166,7 @@ export async function runReplicationActorRejoin(fixture: BrowserReplicaFixture) 
       checkpoint,
       undefined,
       {},
-      { protocolEpoch: 2, compatibleReadEpochs: [1] }
+      { protocolEpoch: 1, compatibleReadEpochs: [] }
     );
     sync = new AutomaticReplicaSync(other, provider, SCHEMA_REVISION, 60000);
     await sync.start();

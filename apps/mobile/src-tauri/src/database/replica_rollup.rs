@@ -104,12 +104,13 @@ fn manifest(
         return Err(invalid());
     }
     let value: Value = serde_json::from_str(&witness.manifest).map_err(|_| invalid())?;
-    if value.as_object().is_none_or(|obj| {
-        obj.len() != 14 + usize::from(protocol_epoch == 3 && obj.contains_key("fieldRoots"))
-    }) || value.to_string() != witness.manifest
+    if value
+        .as_object()
+        .is_none_or(|obj| obj.len() != 14 + usize::from(obj.contains_key("fieldRoots")))
+        || value.to_string() != witness.manifest
         || value["format"] != "tau-replica-rollup"
         || value["version"] != 1
-        || protocol_epoch < 2
+        || protocol_epoch < 1
         || value["protocolEpoch"].as_u64() != Some(protocol_epoch)
         || value["schemaRevision"].as_u64().is_none_or(|v| v == 0)
         || value["source"] != configuration.source_id
@@ -223,11 +224,9 @@ fn verify_readable(
     let epoch = value["protocolEpoch"].as_u64().ok_or_else(invalid)?;
     let current = version["protocolEpoch"].as_u64().ok_or_else(invalid)?;
     if epoch != current
-        && !(current == 3
-            && epoch == 2
-            && version["compatibleReadEpochs"]
-                .as_array()
-                .is_some_and(|all| all.contains(&Value::from(epoch))))
+        && !(version["compatibleReadEpochs"]
+            .as_array()
+            .is_some_and(|all| all.contains(&Value::from(epoch))))
     {
         return Err(invalid());
     }
@@ -388,7 +387,7 @@ mod tests {
             tables: vec!["facts".into()],
         };
         let header = serde_json::json!({"protocol":1,"source":"library","epoch":"epoch","profile":configuration.profile_hash,"id":"original-baseline","rows":[]});
-        let material = serde_json::json!({"format":"tau-replica-rollup","version":1,"protocolEpoch":2,"source":"library","epoch":"epoch","schemaRevision":52,"original":header,"current":header,"baselineRowCount":0,"currentRowCount":0,"profiles":[configuration.profile_hash],"covered":{"other":"1"},"clock":"1","parts":[{"kind":"anchor","hash":"b".repeat(64),"items":1,"rawBytes":10,"bytes":10},{"kind":"profiles","hash":"c".repeat(64),"items":1,"rawBytes":10,"bytes":10}]});
+        let material = serde_json::json!({"format":"tau-replica-rollup","version":1,"protocolEpoch":1,"source":"library","epoch":"epoch","schemaRevision":52,"original":header,"current":header,"baselineRowCount":0,"currentRowCount":0,"profiles":[configuration.profile_hash],"covered":{"other":"1"},"clock":"1","parts":[{"kind":"anchor","hash":"b".repeat(64),"items":1,"rawBytes":10,"bytes":10},{"kind":"profiles","hash":"c".repeat(64),"items":1,"rawBytes":10,"bytes":10}]});
         let text = material.to_string();
         let witness = RollupWitness {
             id: format!("{:x}", Sha256::digest(text.as_bytes())),
@@ -422,31 +421,31 @@ mod tests {
             [outcome("noncausal-dependency", "other#1")],
         )
         .unwrap();
-        assert!(verify_for_epoch(&db, &witness, &configuration, 2).is_err());
+        assert!(verify_for_epoch(&db, &witness, &configuration, 1).is_err());
         db.execute(
             "UPDATE replica_applications SET detail=?1",
             [outcome("SQLITE_CONSTRAINT_UNIQUE", "wrong#1")],
         )
         .unwrap();
-        assert!(verify_for_epoch(&db, &witness, &configuration, 2).is_err());
+        assert!(verify_for_epoch(&db, &witness, &configuration, 1).is_err());
         db.execute(
             "UPDATE replica_applications SET detail=?1",
             [outcome("SQLITE_CONSTRAINT_UNIQUE", "other#1")],
         )
         .unwrap();
-        verify_for_epoch(&db, &witness, &configuration, 2).unwrap();
+        verify_for_epoch(&db, &witness, &configuration, 1).unwrap();
         verify_readable(
             &db,
             &witness,
             &configuration,
-            &serde_json::json!({"protocolEpoch":3,"compatibleReadEpochs":[2]}),
+            &serde_json::json!({"protocolEpoch":2,"compatibleReadEpochs":[1]}),
         )
         .unwrap();
         assert!(verify_readable(
             &db,
             &witness,
             &configuration,
-            &serde_json::json!({"protocolEpoch":3,"compatibleReadEpochs":[]})
+            &serde_json::json!({"protocolEpoch":2,"compatibleReadEpochs":[]})
         )
         .is_err());
         let fingerprint = serde_json::json!({"version":1,"tables":[]});
@@ -454,16 +453,16 @@ mod tests {
         let public =
             serde_json::json!({"version":1,"tables":[],"schemaNames":[],"fingerprint":fingerprint});
         db.execute(
-            "INSERT INTO replica_schema_versions VALUES(?1,2,2,?2)",
+            "INSERT INTO replica_schema_versions VALUES(?1,1,2,?2)",
             params![profile_hash, public.to_string().as_bytes()],
         )
         .unwrap();
-        verify_for_epoch(&db, &witness, &configuration, 2).unwrap();
+        verify_for_epoch(&db, &witness, &configuration, 1).unwrap();
         db.execute_batch(
-            "SAVEPOINT unsupported_material;UPDATE replica_schema_versions SET protocol_epoch=3",
+            "SAVEPOINT unsupported_material;UPDATE replica_schema_versions SET protocol_epoch=2",
         )
         .unwrap();
-        assert!(verify_for_epoch(&db, &witness, &configuration, 2)
+        assert!(verify_for_epoch(&db, &witness, &configuration, 1)
             .unwrap_err()
             .contains("ROLLUP_INVALID"));
         db.execute_batch("ROLLBACK TO unsupported_material;RELEASE unsupported_material")
@@ -472,20 +471,18 @@ mod tests {
             "SAVEPOINT damaged_material;UPDATE replica_schema_versions SET material=x'7B7D'",
         )
         .unwrap();
-        assert!(verify_for_epoch(&db, &witness, &configuration, 2)
+        assert!(verify_for_epoch(&db, &witness, &configuration, 1)
             .unwrap_err()
             .contains("ROLLUP_INVALID"));
         db.execute_batch("ROLLBACK TO damaged_material;RELEASE damaged_material")
             .unwrap();
-        assert!(verify_for_epoch(&db, &witness, &configuration, 1)
-            .unwrap_err()
-            .contains("ROLLUP_INVALID"));
+        verify_for_epoch(&db, &witness, &configuration, 1).unwrap();
         let before: Vec<u8> = db
             .query_row("SELECT checkpoint FROM replica_state", [], |row| row.get(0))
             .unwrap();
         db.execute_batch("SAVEPOINT damage;UPDATE replica_state SET checkpoint=x'7B7D'")
             .unwrap();
-        assert!(verify_for_epoch(&db, &witness, &configuration, 2)
+        assert!(verify_for_epoch(&db, &witness, &configuration, 1)
             .unwrap_err()
             .contains("ROLLUP_INVALID"));
         db.execute_batch("ROLLBACK TO damage;RELEASE damage")
@@ -496,10 +493,10 @@ mod tests {
                 .unwrap(),
             before
         );
-        verify_for_epoch(&db, &witness, &configuration, 2).unwrap();
+        verify_for_epoch(&db, &witness, &configuration, 1).unwrap();
         db.execute_batch("DELETE FROM replica_rollup_state")
             .unwrap();
-        assert!(verify_for_epoch(&db, &witness, &configuration, 2)
+        assert!(verify_for_epoch(&db, &witness, &configuration, 1)
             .unwrap_err()
             .contains("ROLLUP_INVALID"));
     }

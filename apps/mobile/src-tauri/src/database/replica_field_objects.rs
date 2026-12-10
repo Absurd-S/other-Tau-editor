@@ -217,41 +217,38 @@ impl Install {
         }
         if row.table() == "replica_events" && row.operation() == "insert" {
             let bytes = row.new_blob(4).ok_or(INVALID)?;
-            // Previously accepted epoch-2 packets may contain opaque legacy material.
-            if bytes.trim_ascii_start().first() == Some(&b'{') {
-                let mut event: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-                let frame = Frame::read(&mut event, bytes.len())?;
-                if !frame.occurrences.is_empty() {
-                    if replica_json::canonical_hash(&event)? != hash(bytes) {
-                        return Err(INVALID.into());
-                    }
-                    let id = row
-                        .text_key(0)
-                        .filter(|id| event["id"] == *id)
-                        .ok_or(INVALID)?;
-                    for mutation in event["mutations"].as_array().into_iter().flatten() {
-                        for (field, value) in mutation["fields"].as_object().into_iter().flatten() {
-                            if let Some(key) = value.get("$tauField") {
-                                let row = ["table", "key", "birth"]
-                                    .map(|k| {
-                                        mutation["row"][k]
-                                            .as_str()
-                                            .map(str::to_owned)
-                                            .ok_or(INVALID)
-                                    })
-                                    .into_iter()
-                                    .collect::<Result<Vec<_>, _>>()?;
-                                self.claims.push((
-                                    id.to_owned(),
-                                    row,
-                                    field.clone(),
-                                    digest(key)?.to_string(),
-                                ));
-                            }
+            let mut event: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+            let frame = Frame::read(&mut event, bytes.len())?;
+            if !frame.occurrences.is_empty() {
+                if replica_json::canonical_hash(&event)? != hash(bytes) {
+                    return Err(INVALID.into());
+                }
+                let id = row
+                    .text_key(0)
+                    .filter(|id| event["id"] == *id)
+                    .ok_or(INVALID)?;
+                for mutation in event["mutations"].as_array().into_iter().flatten() {
+                    for (field, value) in mutation["fields"].as_object().into_iter().flatten() {
+                        if let Some(key) = value.get("$tauField") {
+                            let row = ["table", "key", "birth"]
+                                .map(|k| {
+                                    mutation["row"][k]
+                                        .as_str()
+                                        .map(str::to_owned)
+                                        .ok_or(INVALID)
+                                })
+                                .into_iter()
+                                .collect::<Result<Vec<_>, _>>()?;
+                            self.claims.push((
+                                id.to_owned(),
+                                row,
+                                field.clone(),
+                                digest(key)?.to_string(),
+                            ));
                         }
                     }
-                    self.frames.push(frame);
                 }
+                self.frames.push(frame);
             }
         }
         Ok(())
@@ -332,7 +329,7 @@ pub(super) fn verify_rollup(
             Err(INVALID.into())
         };
     };
-    if epoch != 3 {
+    if epoch < 1 {
         return Err(INVALID.into());
     }
     let roots = roots.as_array().filter(|a| !a.is_empty()).ok_or(INVALID)?;

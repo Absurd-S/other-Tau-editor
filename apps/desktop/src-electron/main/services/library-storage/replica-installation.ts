@@ -1,30 +1,30 @@
-import { mainReplicaStorageTypes } from "@tau/db-schema/main-replication";
+import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-driver";
+import {
+  initializeMainReplicaProfileHistory,
+  recoverMainReplicaProfilePath,
+} from "@tau/database-replication/main/profile-material";
 import {
   assertMainReplicaRegistration,
   inspectMainReplicaRegistration,
 } from "@tau/database-replication/main/registration";
 import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
-import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-driver";
 import { requireCurrentReplicaRegistration } from "@tau/database-replication/registration";
 import {
-  readReplicaJoinSource,
-  cachedReplicaJoinRead,
   assertReplicaJoinSchema,
+  cachedReplicaJoinRead,
+  readReplicaJoinSource,
   type ReplicaJoinObjectProvider,
 } from "@tau/database-replication/rollup-join";
-import {
-  initializeMainReplicaProfileHistory,
-  recoverMainReplicaProfilePath,
-} from "@tau/database-replication/main/profile-material";
+import { mainReplicaStorageTypes } from "@tau/db-schema/main-replication";
 import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
-import { desktopReplicaJoinPages } from "../../modules/database-replication/join-pages";
-import { ReplicaDriver } from "../../modules/database-replication/driver";
-import { desktopReplicaCodecs } from "../../modules/database-replication/codecs";
 import { createReplicaChangesetFile } from "../../modules/database-replication/changeset-file";
+import { desktopReplicaCodecs } from "../../modules/database-replication/codecs";
+import { ReplicaDriver } from "../../modules/database-replication/driver";
+import { desktopReplicaJoinPages } from "../../modules/database-replication/join-pages";
 import {
   prepareDesktopReplicaLibrary,
   withPreparedDesktopReplicaLibrary,
@@ -115,7 +115,7 @@ export async function installDesktopReplicaLibrary(
           check: validate,
           async beforeCommit() {
             await current();
-            if (storeOptions.protocolEpoch !== undefined && storeOptions.protocolEpoch >= 2)
+            if (storeOptions.protocolEpoch !== undefined && storeOptions.protocolEpoch >= 1)
               await assertReplicaJoinSchema(
                 input.checkpointProvider,
                 registration,

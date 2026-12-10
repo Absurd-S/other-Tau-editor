@@ -1,25 +1,25 @@
-import assistantUpgrade from "@tau/db-schema/src/task-assistant/upgrade.sql?raw";
-import { needsReceiptUpgrade, upgradeCreateReceipts } from "./main-plugin-receipts";
-import { needsHistoryPayloadUpgrade, upgradeHistoryPayload } from "./main-history-payload";
-import DocumentTaskIdentitiesTable from "./tables/document-task-identities";
-import { createHash } from "node:crypto";
-import type Database from "better-sqlite3";
-import MAIN_SCHEMA_SQL from "@tau/db-schema/schema/main.sql?raw";
 import REPLICA_SCHEMA_SQL from "@tau/db-schema/schema/main-replica.sql?raw";
 import MAIN_SCHEMA_VERSION from "@tau/db-schema/schema/main-version.json";
-import { migrateRowIds, rowIdTables, seedRowIdSequences } from "./main-row-ids";
-import { upgradeReplicationKeys } from "./main-replication-keys";
-import { upgradeReplicaMetadata } from "./main-replica-metadata";
-import { upgradeContentHistory } from "./main-content-history";
-import { upgradeWhiteboardPageKeys } from "./main-whiteboard-pages";
-import { upgradeEntityIdentities } from "./main-entity-identities";
-import { needsCalendarRecordBootstrap, bootstrapCalendarRecords } from "./main-calendar-records";
-import { FEATURE_ONBOARDING_KEY } from "./tables/workspace-preferences";
-import { needsQueryDatabaseUpgrade, upgradeQueryDatabases } from "./main-query-databases";
+import MAIN_SCHEMA_SQL from "@tau/db-schema/schema/main.sql?raw";
+import assistantUpgrade from "@tau/db-schema/src/task-assistant/upgrade.sql?raw";
+import type Database from "better-sqlite3";
+import { createHash } from "node:crypto";
+import { bootstrapCalendarRecords, needsCalendarRecordBootstrap } from "./main-calendar-records";
 import {
   needsContentContractStorageUpgrade,
   upgradeContentContractStorage,
 } from "./main-content-contracts";
+import { upgradeContentHistory } from "./main-content-history";
+import { upgradeEntityIdentities } from "./main-entity-identities";
+import { needsHistoryPayloadUpgrade, upgradeHistoryPayload } from "./main-history-payload";
+import { needsReceiptUpgrade, upgradeCreateReceipts } from "./main-plugin-receipts";
+import { needsQueryDatabaseUpgrade, upgradeQueryDatabases } from "./main-query-databases";
+import { prepareReplicaMetadata } from "./main-replica-metadata";
+import { upgradeReplicationKeys } from "./main-replication-keys";
+import { migrateRowIds, rowIdTables, seedRowIdSequences } from "./main-row-ids";
+import { upgradeWhiteboardPageKeys } from "./main-whiteboard-pages";
+import DocumentTaskIdentitiesTable from "./tables/document-task-identities";
+import { FEATURE_ONBOARDING_KEY } from "./tables/workspace-preferences";
 
 const PDF_META_COLUMNS = [
   ["title", "TEXT"],
@@ -263,8 +263,8 @@ function prepareMainSchema(db: Database.Database, replicaGeneration?: string): v
       }
       upgradeContentHistory(db);
       upgradeWhiteboardPageKeys(db);
+      prepareReplicaMetadata(db);
       upgradeReplicationKeys(db, MAIN_SCHEMA_SQL);
-      upgradeReplicaMetadata(db);
       upgradeEntityIdentities(db, MAIN_SCHEMA_SQL);
       upgradeCreateReceipts(db, MAIN_SCHEMA_SQL);
       const exclusionColumns = db.pragma("table_info(resource_sync_blacklist)") as {

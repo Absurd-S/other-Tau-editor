@@ -1,21 +1,22 @@
 import {
   canonicalJson,
-  readReplicaAppliedVector,
   readObject,
+  readReplicaAppliedVector,
   replicaVectorCovers,
-  type ReplicationProfile,
   type ReplicaCheckpoint,
+  type ReplicationProfile,
 } from "@tau/db-schema/replication";
-import { bytesHash, libraryObjectRoot } from "./objects";
+import type { ReplicaBootstrapJoinSource } from "./bootstrap";
 import { decodeUtf8 } from "./bytes";
 import { readReplicaJoinCheckpoint, type ReplicaJoinOrigin } from "./checkpoint-transfer";
-import type { ReplicaObjectProvider } from "./transport";
-import type { ReplicaBootstrapJoinSource } from "./bootstrap";
+import { bytesHash, libraryObjectRoot } from "./objects";
+import { replicaReadProtocolEpochs } from "./protocol-epochs";
 import {
   readReplicaRollup,
   replicaRollupObjectRoot,
   type VerifiedReplicaRollup,
 } from "./rollup-transfer";
+import type { ReplicaObjectProvider } from "./transport";
 
 export type ReplicaJoinObjectProvider = Pick<ReplicaObjectProvider, "get"> &
   Partial<Pick<ReplicaObjectProvider, "list">>;
@@ -26,7 +27,7 @@ export async function readReplicaRollupListPage(
   scope: RollupScope,
   after?: string
 ) {
-  if (!Number.isSafeInteger(scope.protocolEpoch) || scope.protocolEpoch < 2 || !provider.list)
+  if (!Number.isSafeInteger(scope.protocolEpoch) || scope.protocolEpoch < 1 || !provider.list)
     throw new Error("REPLICA_ROLLUP_DISCOVERY_UNAVAILABLE: 滚动资料须提供有界列举，原请求保留");
   const prefix = `${replicaRollupObjectRoot(scope)}manifests/`;
   const page = await provider.list(prefix, after);
@@ -140,7 +141,7 @@ export async function assertReplicaJoinSchema(
     for (const name of page.names) {
       if (typeof name !== "string" || !name.startsWith(prefix))
         throw new Error("REPLICA_JOIN_SCHEMA_INVALID");
-      const path = /^(?:epoch-([1-9][0-9]*)\/)?([1-9][0-9]*)\/([a-f0-9]{64})\.json$/.exec(
+      const path = /^epoch-([1-9][0-9]*)\/([1-9][0-9]*)\/([a-f0-9]{64})\.json$/.exec(
         name.slice(prefix.length)
       );
       if (!path) throw new Error("REPLICA_JOIN_SCHEMA_INVALID");
@@ -148,9 +149,7 @@ export async function assertReplicaJoinSchema(
         revision = Number(path[2]);
       if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(revision))
         throw new Error("REPLICA_JOIN_SCHEMA_INVALID");
-      const relevant =
-        epoch === protocolEpoch ||
-        (protocolEpoch === 3 && epoch === 2 && compatibleReadEpochs.includes(2));
+      const relevant = epoch === protocolEpoch || compatibleReadEpochs.includes(epoch);
       if (
         epoch > protocolEpoch ||
         (relevant &&
@@ -195,8 +194,7 @@ export function replicaJoinRollupEpochs(
   current: number | undefined,
   compatible: readonly number[] = []
 ): readonly number[] {
-  if (current === undefined || current < 2) return [];
-  return current === 3 && compatible.includes(2) ? [3, 2] : [current];
+  return [...replicaReadProtocolEpochs(current ?? 1, compatible)].reverse();
 }
 
 export async function* scanReadableRollupNames(
@@ -232,13 +230,13 @@ export async function readReplicaJoinSource(
   origin: ReplicaJoinOrigin,
   current: ReplicationProfile,
   schemaRevision: number,
-  protocolEpoch?: number,
+  protocolEpoch = 1,
   verifySchema?: () => Promise<void>,
   compatibleReadEpochs: readonly number[] = []
 ): Promise<ReplicaBootstrapJoinSource> {
-  if (protocolEpoch !== undefined && (!Number.isSafeInteger(protocolEpoch) || protocolEpoch < 1))
+  if (!Number.isSafeInteger(protocolEpoch) || protocolEpoch < 1)
     throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
-  if (protocolEpoch !== undefined && protocolEpoch >= 2)
+  if (protocolEpoch !== undefined && protocolEpoch >= 1)
     await (verifySchema
       ? verifySchema()
       : assertReplicaJoinSchema(
@@ -254,9 +252,9 @@ export async function readReplicaJoinSource(
     origin,
     current,
     schemaRevision,
-    protocolEpoch
+    protocolEpoch ?? 1,
+    compatibleReadEpochs
   );
-  if (protocolEpoch === undefined || protocolEpoch < 2) return baseline;
   const scope = { source: origin.sourceId, epoch: origin.epoch, protocolEpoch };
   const names = await finishScan(scanReadableRollupNames(provider, scope, compatibleReadEpochs));
   const selected = await selectReplicaRollup(provider, names, {

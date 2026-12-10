@@ -1,34 +1,21 @@
-import { expect, it } from "vitest";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
-import Database from "better-sqlite3";
-import { join, resolve } from "node:path";
-import {
-  canonicalJson,
-  resourceValueReference,
-  type TablePolicy,
-} from "@tau/db-schema/replication";
-import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaResourceGcChannel } from "@tau/database-replication/resource-gc-channel";
+import {
+  publishReplicaResourceGcControl,
+  readReplicaResourceGcControls,
+  replicaResourceGcProbeName,
+} from "@tau/database-replication/resource-gc-control";
+import { replicaLocalResourceGcPlans } from "@tau/database-replication/resource-gc-fence";
+import { loadReplicaResourceLifecycle } from "@tau/database-replication/resource-gc-lifecycle";
 import {
   inspectReplicaResourceGc,
   inspectReplicaResourceGcCandidates,
   inspectReplicaResourceGcProbe,
   transitionReplicaResourceGc,
 } from "@tau/database-replication/resource-gc-participant";
-import { replicaLocalResourceGcPlans } from "@tau/database-replication/resource-gc-fence";
 import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
-import { loadReplicaResourceLifecycle } from "@tau/database-replication/resource-gc-lifecycle";
-import {
-  publishReplicaResourceGcControl,
-  readReplicaResourceGcControls,
-  replicaResourceGcProbeName,
-} from "@tau/database-replication/resource-gc-control";
+import { ReplicaStore } from "@tau/database-replication/store";
 import {
   AutomaticReplicaSync,
   bytesHash,
@@ -36,6 +23,19 @@ import {
   type ReplicaMaintenanceContext,
   type ReplicaObjectProvider,
 } from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import {
+  canonicalJson,
+  resourceValueReference,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
+import Database from "better-sqlite3";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { expect, it } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import {
   LoopbackReplicaProvider,
@@ -116,7 +116,7 @@ for (const platform of ["node", "wasm"] as const)
         undefined,
         undefined,
         standardReplicaCodecs,
-        { protocolEpoch: 2, localRoots: local }
+        { protocolEpoch: 1, localRoots: local }
       )
     );
     stores.push(
@@ -127,7 +127,7 @@ for (const platform of ["node", "wasm"] as const)
         stores[0]!.checkpoint(),
         undefined,
         standardReplicaCodecs,
-        { protocolEpoch: 2, localRoots: local }
+        { protocolEpoch: 1, localRoots: local }
       )
     );
     const relay = await startLocalReplicaRelay({ database: join(directory, "provider.sqlite") }),
@@ -176,7 +176,7 @@ for (const platform of ["node", "wasm"] as const)
         ...library,
         profile: stores[0]!.profile.hash,
         checkpoint: stores[0]!.publicationCheckpointSource().header.id,
-        protocolEpoch: 2,
+        protocolEpoch: 1,
         schemaRevision: 52,
       }),
       context = (index: number): ReplicaMaintenanceContext => ({
@@ -453,7 +453,7 @@ for (const platform of ["node", "wasm"] as const)
           undefined,
           undefined,
           standardReplicaCodecs,
-          { protocolEpoch: 2, localRoots: local }
+          { protocolEpoch: 1, localRoots: local }
         );
         channels[index] = client(index);
       }

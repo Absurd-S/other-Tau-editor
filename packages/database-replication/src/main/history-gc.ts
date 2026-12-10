@@ -1,18 +1,18 @@
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import {
   canonicalJson,
   nativeValue,
   replicaVectorCovers,
   sqlValue,
 } from "@tau/db-schema/replication";
-import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import * as Y from "yjs";
-import { isReplicaBytes, Buffer, encodeUtf8 } from "../bytes";
+import { Buffer, encodeUtf8, isReplicaBytes } from "../bytes";
+import type { ReplicaFieldOriginalRequest } from "../field-original";
 import { bytesHash } from "../objects";
-import type { ReplicaStore } from "../store";
 import type { ReplicaPeerPosition, ReplicaPeerView } from "../peers";
 import type { ReplicaResourceGcScope } from "../resource-gc";
 import { replicaResourceGcMembership } from "../resource-gc-control";
-import type { ReplicaFieldOriginalRequest } from "../field-original";
+import type { ReplicaStore } from "../store";
 
 interface HistoryPayload {
   readonly id: string;
@@ -300,7 +300,7 @@ export function planReplicaHistoryGc(input: {
 }) {
   const membership = replicaResourceGcMembership(input.peers, input.scope);
   const blockers = new Set<string>();
-  if (!Number.isSafeInteger(input.scope.protocolEpoch) || input.scope.protocolEpoch < 2)
+  if (!Number.isSafeInteger(input.scope.protocolEpoch) || input.scope.protocolEpoch < 1)
     blockers.add("protocol-unavailable");
   if (!membership) blockers.add("peer-unconfirmed");
   const observations = new Map(input.observations.map(item => [item.actor, item]));

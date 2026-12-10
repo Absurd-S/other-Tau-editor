@@ -1,12 +1,12 @@
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { Buffer } from "@tau/database-replication/bytes";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { bytesHash } from "@tau/database-replication/transport";
-import { Buffer } from "@tau/database-replication/bytes";
-import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import type { TablePolicy } from "@tau/db-schema/replication";
+import type { MobileCaptureScope, ReplicaInvoke } from "../../src/services/replica-capture";
 import { prepareMobileReplicaRetention } from "../../src/services/replica-retention";
-import type { ReplicaInvoke, MobileCaptureScope } from "../../src/services/replica-capture";
-import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
 
 self.onmessage = async ({
   data,
@@ -32,7 +32,7 @@ self.onmessage = async ({
       undefined,
       undefined,
       standardReplicaCodecs,
-      { protocolEpoch: 2, compatibleReadEpochs: [1] }
+      { protocolEpoch: 1, compatibleReadEpochs: [] }
     );
     const original = bytesHash(driver.db.serialize()),
       image = Buffer.from(data.cache),

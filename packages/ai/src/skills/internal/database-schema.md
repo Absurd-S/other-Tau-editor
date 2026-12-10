@@ -1842,15 +1842,6 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 | `checkpoint`    | `BLOB NOT NULL`                              |
 | `materialized`  | `BLOB NOT NULL`                              |
 
-### `replica_identity`
-
-| 字段         | SQLite 定义     |
-| ------------ | --------------- |
-| `table_name` | `TEXT NOT NULL` |
-| `global_key` | `TEXT NOT NULL` |
-| `birth`      | `TEXT NOT NULL` |
-| `local_key`  | `BLOB NOT NULL` |
-
 ### `replica_events`
 
 | 字段          | SQLite 定义                                              |
@@ -1888,14 +1879,21 @@ SELECT e.id, e.title, e.start_date, c.title AS calendar_title FROM calendar_even
 
 ### `replica_rows`
 
-| 字段           | SQLite 定义                 |
-| -------------- | --------------------------- |
-| `row_key`      | `TEXT PRIMARY KEY NOT NULL` |
-| `table_name`   | `TEXT NOT NULL`             |
-| `global_key`   | `TEXT NOT NULL`             |
-| `birth`        | `TEXT NOT NULL`             |
-| `baseline`     | `BLOB`                      |
-| `materialized` | `BLOB`                      |
+| 字段             | SQLite 定义                         |
+| ---------------- | ----------------------------------- |
+| `id`             | `INTEGER PRIMARY KEY AUTOINCREMENT` |
+| `baseline`       | `BLOB`                              |
+| `materialized`   | `BLOB`                              |
+| `baseline_order` | `INTEGER`                           |
+
+### `replica_identity`
+
+| 字段         | SQLite 定义                                                              |
+| ------------ | ------------------------------------------------------------------------ |
+| `row_key`    | `BLOB PRIMARY KEY NOT NULL`                                              |
+| `id`         | `INTEGER NOT NULL UNIQUE REFERENCES replica_rows(id) ON DELETE RESTRICT` |
+| `table_name` | `TEXT NOT NULL`                                                          |
+| `local_key`  | `BLOB`                                                                   |
 
 ### `replica_reference_basis`
 

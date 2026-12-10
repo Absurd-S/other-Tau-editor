@@ -1,25 +1,6 @@
 // @vitest-environment node
-import { expect, it, vi } from "vitest";
-vi.mock("electron");
-vi.mock("../../main/modules/video-note-index-queue");
-import Database from "better-sqlite3";
-import { createHash, randomUUID } from "node:crypto";
-import { Session } from "node:inspector/promises";
-import {
-  constants,
-  appendFileSync,
-  copyFileSync,
-  createReadStream,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { build, preview } from "vite";
 import { chromium } from "@playwright/test";
-import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
-import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
-import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import {
   describeMainReplicaSchemaHistory,
@@ -29,24 +10,41 @@ import {
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { AutomaticReplicaSync, type ReplicaDataScope } from "@tau/database-replication/transport";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
-import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import Database from "better-sqlite3";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  appendFileSync,
+  constants,
+  copyFileSync,
+  createReadStream,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { Session } from "node:inspector/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { build, preview } from "vite";
+import { expect, it, vi } from "vitest";
+import type { ContentDetailResponse } from "../../../../mobile/src/types";
+import type { BusinessBrowserFixture } from "../../../../mobile/validation/replication/business-entry";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { contentReplicaProjection } from "../../main/modules/database-replication/content-projection";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
-import TodoItemTable from "../../main/modules/tables/todo-item";
-import DataTableTable from "../../main/modules/tables/data-table";
+import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
+import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import CalendarEventTable from "../../main/modules/tables/calendar-event";
-import CalendarTable from "../../main/modules/tables/calendar";
+import DataTableTable from "../../main/modules/tables/data-table";
+import TodoItemTable from "../../main/modules/tables/todo-item";
 import { nativeResourceDirectory, nativeResourcePort } from "./native-resource-port";
-import type { BusinessBrowserFixture } from "../../../../mobile/validation/replication/business-entry";
-import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
-import type { ContentDetailResponse } from "../../../../mobile/src/types";
-import { ordinary } from "./table-reference-fixture";
+vi.mock("electron");
+vi.mock("../../main/modules/video-note-index-queue");
 
 async function sha256(file: string) {
   const hash = createHash("sha256");
@@ -1009,236 +1007,4 @@ it.runIf(!!process.env.TAU_MOBILE_FULL_BUSINESS_RUN)(
     }
   },
   fullBusinessTimeoutMs
-);
-
-it.runIf(!!process.env.TAU_EPOCH3_REAL_MIX)(
-  "升级真实大库双端保留旧队列，混合大字段、任务、日历及故障后冷重开零 PUT",
-  async () => {
-    const base = isolated(process.env.TAU_EPOCH3_REAL_MIX!);
-    const directory = join(base, "mixed");
-    mkdirSync(directory, { recursive: true });
-    const files = [join(directory, "left.db"), join(directory, "right.db")];
-    await backup(join(base, "cold360/upgraded.db"), files[0]!);
-    await backup(join(base, "legacy630/upgraded.db"), files[1]!);
-    const relay = await startLocalReplicaRelay({ database: join(base, "relay.db") });
-    let fault: "503" | "lost" | undefined;
-    const puts: string[] = [];
-    class Provider extends LoopbackReplicaProvider {
-      override async putImmutable(name: string, bytes: Uint8Array) {
-        if (fault === "503") {
-          fault = undefined;
-          throw new Error("REPLICA_HTTP_503: injected before PUT");
-        }
-        await super.putImmutable(name, bytes);
-        puts.push(name);
-        if (fault === "lost") {
-          fault = undefined;
-          throw new Error("acknowledgement lost after PUT");
-        }
-      }
-    }
-    const provider = new Provider(relay.url, relay.token);
-    let stores: ReplicaStore[] = [],
-      syncs: AutomaticReplicaSync[] = [];
-    const stage = (phase: string) =>
-      writeFileSync(
-        join(directory, "progress.json"),
-        JSON.stringify({ phase, puts: puts.length, time: new Date().toISOString() })
-      );
-    const open = async () => {
-      for (const file of files) {
-        const driver = new ReplicaDriver({}, file),
-          { configuration, anchor, dataScope } = binding(driver.db);
-        const audit = auditMainReplicationCatalog(readReplicationCatalog(driver.db));
-        expect(audit.issues).toEqual([]);
-        const store = await ReplicaStore.open(
-          driver,
-          {
-            source: configuration.sourceId,
-            epoch: configuration.epoch,
-            actor: configuration.actor,
-          },
-          audit.policies,
-          undefined,
-          undefined,
-          desktopReplicaCodecs,
-          {
-            ...mainReplicaStoreOptions(audit.policies, { content: contentReplicaProjection }),
-            initialization: "resume",
-            resolvePreviousProfiles: async (db, profile) =>
-              (await recoverMainReplicaProfilePath(db, anchor, profile, SCHEMA_REVISION))
-                .previousProfiles,
-            schemaHistory: async (db, profile) =>
-              (await describeMainReplicaSchemaHistory(db, anchor, profile, SCHEMA_REVISION))?.bytes,
-          }
-        );
-        stores.push(store);
-        syncs.push(
-          new AutomaticReplicaSync(store, provider, SCHEMA_REVISION, 600000, undefined, dataScope)
-        );
-      }
-    };
-    const close = async () => {
-      for (const sync of syncs) await sync.stop();
-      for (const store of stores) store.close();
-      syncs = [];
-      stores = [];
-    };
-    const flush = async () => {
-      for (let round = 0; round < 3; round++) for (const sync of syncs) await sync.flush();
-    };
-    const marker = "epoch3-adversarial-" + randomUUID();
-    const value = JSON.stringify({
-      text: "\uFEFF" + "大".repeat(800000) + "\0",
-      literal: { $tauField: "a".repeat(64) },
-    });
-    const expectedHash = createHash("sha256").update(value).digest("hex");
-    const started = performance.now();
-    try {
-      stage("opening");
-      await open();
-      expect(stores[0]!.configuration.source).toBe(stores[1]!.configuration.source);
-      expect(stores[0]!.configuration.epoch).toBe(stores[1]!.configuration.epoch);
-      expect(stores[0]!.configuration.actor).not.toBe(stores[1]!.configuration.actor);
-      stage("warm");
-      for (const sync of syncs) await sync.start();
-      await flush();
-      const warmPuts = [...puts];
-      writeFileSync(join(directory, "warm-puts.json"), JSON.stringify(warmPuts, null, 2));
-      expect(
-        warmPuts.filter(
-          name =>
-            name.includes("/checkpoint") || name.includes("/fields/") || name.includes("/events/")
-        )
-      ).toEqual([]);
-      for (const sync of syncs) await sync.stop();
-      stage("offline-mixed-input");
-      stores[0]!.write(db => {
-        db.prepare("INSERT INTO plugin_kv(plugin_id,key,value,update_time)VALUES(?,?,?,?)").run(
-          marker,
-          "large",
-          value,
-          1
-        );
-        const group = Number(
-          db.prepare("SELECT id FROM todo_group ORDER BY id LIMIT 1").pluck().get()
-        );
-        TodoItemTable.createItem(ordinary(db), {
-          title: marker + "-task",
-          groupId: group,
-          priority: "high",
-        });
-      });
-      stores[1]!.write(db => {
-        db.prepare("INSERT INTO plugin_kv(plugin_id,key,value,update_time)VALUES(?,?,?,?)").run(
-          marker,
-          "small",
-          '"peer"',
-          2
-        );
-        const calendar = CalendarTable.queryDirectoryItems(ordinary(db), {
-          afterId: 0,
-          limit: 256,
-        }).find(item => item.writable);
-        if (!calendar) throw new Error("隔离真实库缺少可写日历");
-        const calendarId = calendar.id;
-        CalendarEventTable.createEvent(
-          ordinary(db),
-          {
-            calendarId,
-            title: marker + "-event",
-            detailContentId: 0,
-            startDate: Date.UTC(2026, 11, 10),
-            endDate: null,
-            startTime: null,
-            endTime: null,
-            allDay: true,
-            color: null,
-          },
-          false
-        );
-      });
-      const prior = stores[0]!
-        .frames()
-        .map(frame => createHash("sha256").update(frame).digest("hex"));
-      stores[0]!.driver.db.exec(
-        "CREATE TEMP TABLE guard_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE guard_child(id INTEGER REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED)"
-      );
-      expect(() =>
-        stores[0]!.write(db => {
-          db.prepare("UPDATE plugin_kv SET value='rollback' WHERE plugin_id=? AND key='large'").run(
-            marker
-          );
-          db.exec("INSERT INTO guard_child VALUES(42)");
-        })
-      ).toThrow("FOREIGN KEY");
-      expect(
-        stores[0]!.frames().map(frame => createHash("sha256").update(frame).digest("hex"))
-      ).toEqual(prior);
-      fault = "503";
-      await expect(syncs[0]!.start()).rejects.toThrow("REPLICA_HTTP_503");
-      await syncs[0]!.flush();
-      fault = "lost";
-      await expect(syncs[1]!.start()).rejects.toThrow("acknowledgement lost");
-      stage("recovering");
-      await flush();
-      for (const store of stores) {
-        const actual = store.driver.db
-          .prepare("SELECT CAST(value AS BLOB) FROM plugin_kv WHERE plugin_id=? AND key='large'")
-          .pluck()
-          .get(marker) as Uint8Array;
-        expect(createHash("sha256").update(actual).digest("hex")).toBe(expectedHash);
-        expect(
-          String(
-            store.driver.db
-              .prepare("SELECT count(*) FROM todo_item WHERE title=?")
-              .pluck()
-              .get(marker + "-task")
-          )
-        ).toBe("1");
-        expect(
-          String(
-            store.driver.db
-              .prepare("SELECT count(*) FROM calendar_event WHERE title=?")
-              .pluck()
-              .get(marker + "-event")
-          )
-        ).toBe("1");
-        expect(store.driver.db.pragma("foreign_key_check")).toEqual([]);
-      }
-      stage("cold-reopen");
-      await close();
-      const beforeCold = puts.length;
-      await open();
-      for (const sync of syncs) await sync.start();
-      await flush();
-      expect(puts.slice(beforeCold)).toEqual([]);
-      await close();
-      const report = {
-        passed: true,
-        directory,
-        source: files[0],
-        target: files[1],
-        marker,
-        valueBytes: Buffer.byteLength(value),
-        expectedHash,
-        faults: [
-          "503 at transport boundary",
-          "lost PUT acknowledgement",
-          "deferred foreign key COMMIT rollback",
-        ],
-        coldPuts: puts.length - beforeCold,
-        warmPuts,
-        totalPuts: puts.length,
-        seconds: (performance.now() - started) / 1000,
-        peakRssKiB: process.resourceUsage().maxRSS,
-      };
-      writeFileSync(join(directory, "summary.json"), JSON.stringify(report, null, 2));
-      stage("complete");
-    } finally {
-      await close();
-      await relay.close();
-    }
-  },
-  900000
 );

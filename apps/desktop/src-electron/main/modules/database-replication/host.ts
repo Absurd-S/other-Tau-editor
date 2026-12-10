@@ -1,78 +1,11 @@
-import log from "electron-log";
+import type { DatabaseConnection } from "@/types/database-connection";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import type { ReplicaJoinOrigin } from "@tau/database-replication/checkpoint-transfer";
 import {
   ReplicaDiagnostics,
   bindReplicaDiagnostics,
   readReplicaDiagnosticState,
 } from "@tau/database-replication/diagnostics";
-import type Database from "better-sqlite3";
-import { desktopReplicaCodecs } from "./codecs";
-import {
-  compileReplicationProfile,
-  canonicalJson,
-  replicaMetadataPolicies,
-  type TableDefinition,
-  type TablePolicy,
-  type ReplicaCodecs,
-} from "@tau/db-schema/replication";
-import {
-  requireMainReplicationPolicies,
-  mainReplicaStorageTypes,
-} from "@tau/db-schema/main-replication";
-import type { DatabaseConnection } from "@/types/database-connection";
-import type { DatabaseReplicaNotice } from "../../../../shared/database-reads";
-import { ReplicaDriver } from "./driver";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import {
-  ReplicaStore,
-  type ReplicaConfiguration,
-  type ReplicaStoreOptions,
-} from "@tau/database-replication/store";
-import {
-  completeReplicaMetadataStorage,
-  packReplicaMetadata,
-  replicaMetadataStorageReady,
-} from "@tau/database-replication/metadata-maintenance";
-import {
-  replicaDatabaseConnection,
-  replicaDatabasePhysicalConnection,
-  prepareReplicaDatabaseConnection,
-} from "./managed";
-import {
-  AutomaticReplicaSync,
-  bytesHash,
-  type ReplicaObjectProvider,
-  type ReplicaDataScope,
-  type ReplicationStatus,
-} from "@tau/database-replication/transport";
-import type { ReplicaJoinOrigin } from "@tau/database-replication/checkpoint-transfer";
-import {
-  assertReplicaJoinSchema,
-  cachedReplicaJoinRead,
-  readReplicaJoinSource,
-} from "@tau/database-replication/rollup-join";
-import { desktopReplicaJoinPages } from "./join-pages";
-import { importReplicaRollup } from "@tau/database-replication/rollup-import";
-import { connectReplicaQueryNotifications } from "./live";
-import { ReplicaResourceFiles } from "./resource-files";
-import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
-import { ReplicaRollupMaintenance } from "@tau/database-replication/rollup-maintenance";
-import { openDesktopReplicaRollupSnapshot } from "./rollup-snapshot";
-import type { ReplicaRootContributor } from "@tau/database-replication/retention-roots";
-import {
-  inspectReplicaResourceGc,
-  inspectReplicaResourceGcProbe,
-  inspectReplicaResourceGcCandidates,
-  transitionReplicaResourceGc,
-  type ReplicaResourceGcRequest,
-  type ReplicaResourceGcInspection,
-  type ReplicaResourceGcParticipation,
-} from "@tau/database-replication/resource-gc-participant";
-import { ReplicaResourceGcChannel } from "@tau/database-replication/resource-gc-channel";
-import {
-  replicaLocalResourceGcPlans,
-  replicaLocalFactGcPlans,
-} from "@tau/database-replication/resource-gc-fence";
-import type { ReplicaResourceLifecycle } from "@tau/database-replication/resource-gc-lifecycle";
 import { ReplicaFactGcChannel } from "@tau/database-replication/fact-gc-channel";
 import {
   ReplicaHistoryGcEndpoint,
@@ -83,6 +16,73 @@ import {
   transitionReplicaHistoryGc,
 } from "@tau/database-replication/main/history-gc-participant";
 import type { ReplicaCollectionTarget } from "@tau/database-replication/main/registration";
+import {
+  completeReplicaMetadataStorage,
+  packReplicaMetadata,
+  replicaMetadataStorageReady,
+} from "@tau/database-replication/metadata-maintenance";
+import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
+import { ReplicaResourceGcChannel } from "@tau/database-replication/resource-gc-channel";
+import {
+  replicaLocalFactGcPlans,
+  replicaLocalResourceGcPlans,
+} from "@tau/database-replication/resource-gc-fence";
+import type { ReplicaResourceLifecycle } from "@tau/database-replication/resource-gc-lifecycle";
+import {
+  inspectReplicaResourceGc,
+  inspectReplicaResourceGcCandidates,
+  inspectReplicaResourceGcProbe,
+  transitionReplicaResourceGc,
+  type ReplicaResourceGcInspection,
+  type ReplicaResourceGcParticipation,
+  type ReplicaResourceGcRequest,
+} from "@tau/database-replication/resource-gc-participant";
+import type { ReplicaRootContributor } from "@tau/database-replication/retention-roots";
+import { importReplicaRollup } from "@tau/database-replication/rollup-import";
+import {
+  assertReplicaJoinSchema,
+  cachedReplicaJoinRead,
+  readReplicaJoinSource,
+} from "@tau/database-replication/rollup-join";
+import { ReplicaRollupMaintenance } from "@tau/database-replication/rollup-maintenance";
+import {
+  ReplicaStore,
+  type ReplicaConfiguration,
+  type ReplicaStoreOptions,
+} from "@tau/database-replication/store";
+import {
+  AutomaticReplicaSync,
+  bytesHash,
+  type ReplicaDataScope,
+  type ReplicaObjectProvider,
+  type ReplicationStatus,
+} from "@tau/database-replication/transport";
+import {
+  mainReplicaStorageTypes,
+  requireMainReplicationPolicies,
+} from "@tau/db-schema/main-replication";
+import {
+  canonicalJson,
+  compileReplicationProfile,
+  replicaMetadataPolicies,
+  type ReplicaCodecs,
+  type TableDefinition,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import type Database from "better-sqlite3";
+import log from "electron-log";
+import type { DatabaseReplicaNotice } from "../../../../shared/database-reads";
+import { desktopReplicaCodecs } from "./codecs";
+import { ReplicaDriver } from "./driver";
+import { desktopReplicaJoinPages } from "./join-pages";
+import { connectReplicaQueryNotifications } from "./live";
+import {
+  prepareReplicaDatabaseConnection,
+  replicaDatabaseConnection,
+  replicaDatabasePhysicalConnection,
+} from "./managed";
+import { ReplicaResourceFiles } from "./resource-files";
+import { openDesktopReplicaRollupSnapshot } from "./rollup-snapshot";
 
 export interface DesktopReplicaRegistration {
   readonly configuration: ReplicaConfiguration;
@@ -442,7 +442,7 @@ export class DesktopReplicaHost {
       };
       const protocolEpoch = storeOptions.protocolEpoch;
       const initialOptions =
-        joining && protocolEpoch !== undefined && protocolEpoch >= 2
+        joining && protocolEpoch !== undefined && protocolEpoch >= 1
           ? {
               ...storeOptions,
               beforeCheckpointInstall: async () => {
@@ -577,7 +577,7 @@ export class DesktopReplicaHost {
             throw new Error("REPLICA_CLOSED");
         };
         const gc =
-          resources && (activeStore.protocolEpoch ?? 0) >= 2
+          resources && (activeStore.protocolEpoch ?? 1) >= 1
             ? new ReplicaResourceGcChannel(provider, {
                 scope: {
                   source: activeStore.configuration.source,
@@ -648,7 +648,7 @@ export class DesktopReplicaHost {
           registration.schemaRevision
         );
         const historyGc =
-          (activeStore.protocolEpoch ?? 0) >= 2 &&
+          (activeStore.protocolEpoch ?? 1) >= 1 &&
           activeStore.profile.tables.some(table =>
             table.fields.some(field => field.codec === "history-payload@1")
           )

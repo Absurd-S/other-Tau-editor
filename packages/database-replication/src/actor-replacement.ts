@@ -1,15 +1,15 @@
 import {
   canonicalJson,
-  readObject,
-  readText,
   decodeReplicaPeerRecord,
   MAX_COUNTER,
+  readObject,
+  readText,
 } from "@tau/db-schema/replication";
-import { createHash } from "./crypto";
-import type { ReplicaRegistrationScope } from "./registration";
 import type Database from "better-sqlite3";
-import { bytesHash } from "./objects";
+import { createHash } from "./crypto";
 import type { ReplicaDriver } from "./driver";
+import { bytesHash } from "./objects";
+import type { ReplicaRegistrationScope } from "./registration";
 
 export interface ReplicaActorReplacement extends ReplicaRegistrationScope {
   readonly format: "tau-replica-actor-replacement";
@@ -147,7 +147,7 @@ export function replaceReplicaActor(
     sourceId: scope.source,
     generation: scope.generation,
   });
-  if (scope.protocolEpoch < 2) throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
+  if (scope.protocolEpoch < 1) throw new Error("REPLICA_PROTOCOL_EPOCH_REQUIRED");
   if (intent.epoch !== scope.epoch || ![intent.previousActor, intent.actor].includes(scope.actor))
     throw new Error("REPLICA_ACTOR_REPLACEMENT_INVALID");
   if (driver.db.inTransaction) throw new Error("REPLICA_TRANSACTION_ACTIVE");

@@ -1,22 +1,23 @@
-import { createHash } from "node:crypto";
-import { expect, it } from "vitest";
-import { createServer } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+// @vitest-environment node
 import { HttpReplicaProvider } from "@tau/database-replication/http-provider";
-import { canonicalJson } from "@tau/db-schema/replication";
 import {
   deflateReplicaFields,
   inflateReplicaFields,
-  replicaFieldRoots,
-  readReplicaFieldRoot,
   readReplicaFieldPage,
+  readReplicaFieldRoot,
+  replicaFieldRoots,
   type ReplicaFieldKind,
 } from "@tau/database-replication/large-field";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { canonicalJson } from "@tau/db-schema/replication";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 
 const sha = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
@@ -70,7 +71,7 @@ it.each(["node", "wasm"] as const)(
     const target = platform === "node" ? runtime.open() : new ReplicaDriver();
     for (const db of [source.db, target.db])
       db.exec("CREATE TABLE texts(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)");
-    const options = { protocolEpoch: 3, compatibleReadEpochs: [1, 2] };
+    const options = { protocolEpoch: 1, compatibleReadEpochs: [] };
     const identity = { source: "large-texts", epoch: "branch" };
     const a = await ReplicaStore.open(
       source,
@@ -143,58 +144,6 @@ it.each(["node", "wasm"] as const)(
   180000
 );
 
-it("升级前未上云的大内联 outbox 按 epoch 2 原字节续传", async () => {
-  const driver = new ReplicaDriver();
-  driver.db.exec("CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)");
-  const scope = { source: "offline-v2", epoch: "library", actor: "old" };
-  let store = await ReplicaStore.open(
-    driver,
-    scope,
-    { notes: {} },
-    undefined,
-    undefined,
-    {},
-    { protocolEpoch: 2 }
-  );
-  store.write(db => db.prepare("INSERT INTO notes(body) VALUES(?)").run("q".repeat(2 * mb)));
-  const [original] = store.frames();
-  store.close({ keepDatabase: true });
-  store = await ReplicaStore.open(
-    driver,
-    scope,
-    { notes: {} },
-    undefined,
-    undefined,
-    {},
-    { protocolEpoch: 3, compatibleReadEpochs: [1, 2], initialization: "resume" }
-  );
-  const cloud = new Map<string, Uint8Array>();
-  const provider = {
-    async get(key: string) {
-      return cloud.get(key);
-    },
-    async putImmutable(key: string, bytes: Uint8Array) {
-      cloud.set(key, bytes.slice());
-    },
-    async list(prefix: string) {
-      return { names: [...cloud.keys()].filter(k => k.startsWith(prefix)).sort() };
-    },
-  };
-  const sync = new AutomaticReplicaSync(store, provider, 52, 60000);
-  try {
-    await sync.start();
-    await sync.flush();
-    const events = [...cloud.entries()].filter(([name]) => name.includes("/events/"));
-    expect(events).toHaveLength(1);
-    expect(events[0]![0]).toContain("/epoch-2/events/" + sha(original!));
-    expect(sha(events[0]![1])).toBe(sha(original!));
-    expect(store.frames().map(sha)).toEqual([sha(original!)]);
-  } finally {
-    sync.stop();
-    store.close();
-  }
-}, 60000);
-
 it("同代旧设备修改已知字段后，升级仍能从未知字段原件还原超过 16 MiB 的规范 BLOB", async () => {
   const right = (await WasmReplicaRuntime.create()).open();
   const left = new ReplicaDriver();
@@ -202,7 +151,7 @@ it("同代旧设备修改已知字段后，升级仍能从未知字段原件还�
   left.db.exec(sql + ";INSERT INTO facts(title) VALUES('initial')");
   right.db.exec(sql);
   const cfg = { source: "future-field", epoch: "branch", actor: "new" };
-  const options = { protocolEpoch: 3, compatibleReadEpochs: [1, 2] };
+  const options = { protocolEpoch: 1, compatibleReadEpochs: [] };
   let a = await ReplicaStore.open(left, cfg, { facts: {} }, undefined, undefined, {}, options);
   const original = a.profile;
   let b = await ReplicaStore.open(
@@ -228,7 +177,7 @@ it("同代旧设备修改已知字段后，升级仍能从未知字段原件还�
       { ...options, previousProfiles: [original], initialization: "resume" }
     );
     b.acceptSchema({
-      protocolEpoch: 3,
+      protocolEpoch: 1,
       schemaRevision: 2,
       profileHash: a.profile.hash,
       material: await a.schemaMaterial(),
@@ -243,7 +192,7 @@ it("同代旧设备修改已知字段后，升级仍能从未知字段原件还�
       .prepare("SELECT kind,lower(hex(hash)) AS hash,bytes FROM replica_field_objects")
       .iterate() as Iterable<{ kind: ReplicaFieldKind; hash: string; bytes: Uint8Array }>)
       b.writeFieldObject(row.kind, row.hash, row.bytes);
-    expect(await b.receive(wire!, 3)).toBe("known");
+    expect(await b.receive(wire!, 1)).toBe("known");
     b.reconcile();
     const opaque = right.db
       .prepare("SELECT payload FROM replica_unknown_state")
@@ -298,7 +247,7 @@ it.each(["node", "wasm"] as const)(
       driver.db.exec(sql);
     }
     source.db.exec("INSERT INTO parents DEFAULT VALUES");
-    const options = { protocolEpoch: 3, compatibleReadEpochs: [1, 2] };
+    const options = { protocolEpoch: 1, compatibleReadEpochs: [] };
     const identity = { source: "large-http", epoch: "branch", actor: "a" };
     const policies = {
       parents: {},
@@ -505,124 +454,4 @@ it.each(["node", "wasm"] as const)(
     }
   },
   180000
-);
-
-it.each([
-  ["node", true],
-  ["node", false],
-  ["wasm", true],
-  ["wasm", false],
-] as const)(
-  "%s 已发布 epoch2 检查点（本地回执 %s）升级不重发任何基线字节，空 epoch3 端仍可加入",
-  async (platform, retainedReceipt) => {
-    const runtime = await WasmReplicaRuntime.create();
-    const driver = platform === "node" ? new ReplicaDriver() : runtime.open();
-    const sql = "CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT NOT NULL)";
-    driver.db.exec(sql);
-    const original = "\uFEFF" + "z".repeat(2 * mb) + "\0";
-    driver.db.prepare("INSERT INTO notes(body)VALUES(?)").run(original);
-    const scope = { source: "epoch2-published", epoch: "branch", actor: "a" },
-      policies = { notes: {} };
-    let store = await ReplicaStore.open(
-      driver,
-      scope,
-      policies,
-      undefined,
-      undefined,
-      {},
-      { protocolEpoch: 2 }
-    );
-    const cloud = new Map<string, Uint8Array>(),
-      puts: string[] = [];
-    const provider = {
-      get: async (name: string) => cloud.get(name),
-      async putImmutable(name: string, bytes: Uint8Array) {
-        puts.push(name);
-        cloud.set(name, Uint8Array.from(bytes));
-      },
-      async list(prefix: string, after?: string) {
-        return {
-          names: [...cloud.keys()]
-            .filter(k => k.startsWith(prefix) && (!after || k > after))
-            .sort(),
-        };
-      },
-    };
-    let sync = new AutomaticReplicaSync(store, provider, 1, 60000);
-    let joined: ReplicaStore | undefined;
-    try {
-      await sync.start();
-      await sync.stop();
-      const old = new Map([...cloud].map(([name, bytes]) => [name, sha(bytes)]));
-      store.close({ keepDatabase: true });
-      if (!retainedReceipt) {
-        const checkpoint = JSON.parse(
-          Buffer.from(
-            driver.db.prepare("SELECT checkpoint FROM replica_state").pluck().get() as Uint8Array
-          ).toString("utf8")
-        );
-        delete checkpoint.publicationReceipt;
-        driver.db
-          .prepare("UPDATE replica_state SET checkpoint=?")
-          .run(Buffer.from(canonicalJson(checkpoint)));
-      }
-      store = await ReplicaStore.open(
-        driver,
-        scope,
-        policies,
-        undefined,
-        undefined,
-        {},
-        { protocolEpoch: 3, compatibleReadEpochs: [1, 2], initialization: "resume" }
-      );
-      const before = puts.length;
-      sync = new AutomaticReplicaSync(store, provider, 1, 60000);
-      await sync.start();
-      await sync.stop();
-      expect(
-        puts
-          .slice(before)
-          .filter(
-            name =>
-              /\/(?:checkpoint(?:-parts)?|fields)\//.test(name) || name.endsWith("/checkpoint.json")
-          )
-      ).toEqual([]);
-      for (const [name, hash] of old) expect(sha(cloud.get(name)!)).toBe(hash);
-      const { readReplicaJoinSource } = await import("@tau/database-replication/rollup-join");
-      const checkpoint = await readReplicaJoinSource(
-        provider,
-        {
-          sourceId: scope.source,
-          epoch: scope.epoch,
-          profileHash: store.profile.hash,
-          schemaRevision: 1,
-        },
-        store.profile,
-        1,
-        3,
-        undefined,
-        [1, 2]
-      );
-      if (!("header" in checkpoint)) throw new Error("旧轨首次加入意外返回滚动材料");
-      const target = platform === "node" ? runtime.open() : new ReplicaDriver();
-      target.db.exec(sql);
-      joined = await ReplicaStore.open(
-        target,
-        { ...scope, actor: "new" },
-        policies,
-        checkpoint,
-        undefined,
-        {},
-        { protocolEpoch: 3, compatibleReadEpochs: [1, 2] }
-      );
-      expect(
-        sha(target.db.prepare("SELECT CAST(body AS BLOB) FROM notes").pluck().get() as Uint8Array)
-      ).toBe(sha(original));
-    } finally {
-      await sync.stop();
-      store.close();
-      joined?.close();
-    }
-  },
-  60000
 );

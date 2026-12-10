@@ -1,42 +1,46 @@
 // @vitest-environment node
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { completeReplicaMetadataStorage } from "@tau/database-replication/metadata-maintenance";
 import { replicaResourceFactSql } from "@tau/database-replication/resource-facts";
-import { beforeAll, expect, it, vi } from "vitest";
-vi.mock("electron");
-vi.mock("../../main/modules/video-note-index-queue");
+import {
+  loadReplicaResourceLifecycle,
+  publishReplicaResourceGcMark,
+} from "@tau/database-replication/resource-gc-lifecycle";
+import { inspectReplicaResourceGc } from "@tau/database-replication/resource-gc-participant";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { libraryObjectRoot } from "@tau/database-replication/transport";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import {
+  canonicalJson,
+  readResourceManifest,
+  resourceReferenceId,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import schema from "@tau/db-schema/schema/main.sql?raw";
+import { CHUNK_BYTES, type ChunkManifest } from "@tau/db-schema/sync-protocol";
 import Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
   copyFileSync,
-  renameSync,
+  mkdirSync,
   readdirSync,
+  readFileSync,
+  renameSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import schema from "@tau/db-schema/schema/main.sql?raw";
-import { canonicalJson, readResourceManifest, type TablePolicy } from "@tau/db-schema/replication";
-import { CHUNK_BYTES, type ChunkManifest } from "@tau/db-schema/sync-protocol";
-import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { completeReplicaMetadataStorage } from "@tau/database-replication/metadata-maintenance";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { beforeAll, expect, it, vi } from "vitest";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
-import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import {
-  startLocalReplicaRelay,
   LoopbackReplicaProvider,
+  startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
-import { libraryObjectRoot } from "@tau/database-replication/transport";
+import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
 import { nativeResourcePort, prepareNativeResourceExecutable } from "./native-resource-port";
-import {
-  publishReplicaResourceGcMark,
-  loadReplicaResourceLifecycle,
-} from "@tau/database-replication/resource-gc-lifecycle";
-import { resourceReferenceId } from "@tau/db-schema/replication";
-import { inspectReplicaResourceGc } from "@tau/database-replication/resource-gc-participant";
+vi.mock("electron");
+vi.mock("../../main/modules/video-note-index-queue");
 const hash = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 let nativeExecutable: string | undefined;
 beforeAll(() => {
@@ -126,7 +130,7 @@ for (const backend of ["desktop", "mobile"] as const)
           undefined,
           undefined,
           desktopReplicaCodecs,
-          { protocolEpoch: 2 }
+          { protocolEpoch: 1 }
         );
         const checkpoint = store.checkpoint();
         db.transaction(() => completeReplicaMetadataStorage(db))();
@@ -138,7 +142,7 @@ for (const backend of ["desktop", "mobile"] as const)
           undefined,
           undefined,
           desktopReplicaCodecs,
-          { protocolEpoch: 2, initialization: "resume" }
+          { protocolEpoch: 1, initialization: "resume" }
         );
         expect(store.checkpoint()).toEqual(checkpoint);
         const provider = new LoopbackReplicaProvider(relay.url, relay.token),
@@ -227,7 +231,7 @@ for (const backend of ["desktop", "mobile"] as const)
               epoch: "epoch",
               profile: current.profile.hash,
               checkpoint: current.publicationCheckpointSource().header.id,
-              protocolEpoch: 2,
+              protocolEpoch: 1,
               schemaRevision: 52,
             },
             horizon: {},

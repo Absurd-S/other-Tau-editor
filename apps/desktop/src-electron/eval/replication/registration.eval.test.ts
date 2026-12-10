@@ -1,7 +1,63 @@
 // @vitest-environment node
+import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-driver";
+import { quoteIdentifier, readReplicationCatalog } from "@tau/database-replication/catalog";
+import { readReplicaJoinCheckpoint } from "@tau/database-replication/checkpoint-transfer";
+import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
+import {
+  describeMainReplicaSchemaHistory,
+  initializeMainReplicaProfileHistory,
+  recoverMainReplicaProfile,
+  rememberMainReplicaProfile,
+} from "@tau/database-replication/main/profile-material";
+import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
 import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import {
+  canonicalJson,
+  canonicalReplicationTable,
+  compileReplicationProfile,
+  decodeReplicaEvent,
+  replicaMetadataPolicies,
+  sqlValue,
+  type TableDefinition,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import agentSchema from "@tau/db-schema/schema/content-agent.sql?raw";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
+import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
 import { chatSessionOwnerTables } from "@tau/db-schema/schema/main/20_content.replication.ts";
+import Database from "better-sqlite3";
+import { spawn, spawnSync } from "node:child_process";
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
+import {
+  constants,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
+import { CollaborationAssetService } from "../../main/modules/collaboration/asset-service";
+import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
+import { createLocalContentRuntime } from "../../main/modules/content-runtime/composition";
+import { createReplicaChangesetFile } from "../../main/modules/database-replication/changeset-file";
+import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
+import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
+import CardTable from "../../main/modules/tables/card";
 vi.mock("electron", async () => ({
   ...(await import("../../../__mocks__/electron")),
   net: {
@@ -97,142 +153,84 @@ vi.mock("../../main/modules/database", () => ({
     },
   },
 }));
-import Database from "better-sqlite3";
-import { prepareContentContract } from "@tau/db-schema/content-contracts";
-import CardTable from "../../main/modules/tables/card";
-import { CollaborationLocalStore } from "../../main/modules/collaboration/local-store";
-import { CollaborationAssetService } from "../../main/modules/collaboration/asset-service";
-import { createLocalContentRuntime } from "../../main/modules/content-runtime/composition";
-import agentSchema from "@tau/db-schema/schema/content-agent.sql?raw";
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
-import {
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-  readFileSync,
-  statSync,
-  existsSync,
-  renameSync,
-  cpSync,
-  constants,
-} from "node:fs";
-import { basename, dirname, extname, join, resolve, relative, isAbsolute } from "node:path";
-import { desktopMainReplicaStoreOptions } from "../../main/modules/database-replication/main-storage";
-import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
-import { tmpdir } from "node:os";
-import { spawn, spawnSync } from "node:child_process";
-import { createRequire } from "node:module";
-import {
-  canonicalJson,
-  sqlValue,
-  canonicalReplicationTable,
-  compileReplicationProfile,
-  decodeReplicaEvent,
-  replicaMetadataPolicies,
-  type TablePolicy,
-  type TableDefinition,
-} from "@tau/db-schema/replication";
-import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
-import { libraryIdentityReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
-import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
-import { readReplicationCatalog, quoteIdentifier } from "@tau/database-replication/catalog";
-import { bytesHash, AutomaticReplicaSync } from "@tau/database-replication/transport";
-import {
-  rememberMainReplicaProfile,
-  recoverMainReplicaProfile,
-  describeMainReplicaSchemaHistory,
-  initializeMainReplicaProfileHistory,
-} from "@tau/database-replication/main/profile-material";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { prepareDriverReplicaJoin } from "@tau/database-replication/bootstrap-driver";
-import { createReplicaChangesetFile } from "../../main/modules/database-replication/changeset-file";
-import { readReplicaJoinCheckpoint } from "@tau/database-replication/checkpoint-transfer";
-import { mainReplicaCaptureTables } from "@tau/database-replication/main/storage";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { chromium } from "@playwright/test";
+import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
+import {
+  resolveReplicationCatalog,
+  type ReplicationCatalogTable,
+} from "@tau/database-replication/catalog";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import { confirmPluginStorageReadOnly } from "@tau/database-replication/main/plugin-storage-values";
 import {
   inspectMainReplicaRegistration,
+  inspectMainReplicaRegistrationObservation,
   mainReplicaLibraryRequest,
+  type MainReplicaRegistrationObservation,
 } from "@tau/database-replication/main/registration";
-import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
+import { projectSessionLog } from "@tau/database-replication/main/session-log";
+import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
 import {
-  requestDesktopReplicaRegistration,
-  restoreDesktopReplicaRegistration,
-} from "../../main/modules/database-replication/registration";
+  readReplicaPairing,
+  replicaGenerationKey,
+  replicaPairing,
+  replicaRegistrationKey,
+  ReplicaRegistrations,
+} from "@tau/database-replication/registration";
+import {
+  auditMainReplicationCatalog,
+  MainReplicationNotReady,
+} from "@tau/db-schema/main-replication";
+import { resourceReferenceId } from "@tau/db-schema/replication";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { createServer } from "vite";
+import type { ContentExecutionEnvelope } from "../../../shared/content-execution";
+import type { DatabaseReplicaNotice } from "../../../shared/database-reads";
+import { replicaFilePreparation } from "../../main/modules/content-runtime/file-source-input";
+import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
+import { captureLibraryHistory } from "../../main/modules/content-runtime/library-history";
+import { prepareLibraryResourceReference } from "../../main/modules/content-runtime/resource-reference";
+import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
+import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
 import {
-  ReplicaRegistrations,
-  replicaRegistrationKey,
-  replicaGenerationKey,
-  replicaPairing,
-  readReplicaPairing,
-} from "@tau/database-replication/registration";
-import { LocalSecrets } from "../../main/services/local-secrets";
-import { nativeResourcePort } from "./native-resource-port";
-import { createServer } from "vite";
-import { chromium } from "@playwright/test";
-import { contentExecutor } from "../../main/services/content-execution";
-import { getContentPluginArtifacts } from "../../main/services/plugin-content-artifacts";
-import type { ContentExecutionEnvelope } from "../../../shared/content-execution";
-import { prepareWhiteboardResources } from "../../main/modules/whiteboard-documents/resources";
+  replicaDatabaseConnection,
+  replicaDatabaseProfile,
+} from "../../main/modules/database-replication/managed";
 import {
-  resolveReplicationCatalog,
-  type ReplicationCatalogTable,
-} from "@tau/database-replication/catalog";
-import {
-  inspectMainReplicaRegistrationObservation,
-  type MainReplicaRegistrationObservation,
-} from "@tau/database-replication/main/registration";
-import {
-  auditMainReplicationCatalog,
-  MainReplicationNotReady,
-} from "@tau/db-schema/main-replication";
-import { createReadStream } from "node:fs";
-import { createHash } from "node:crypto";
-import { RecoveryRowStore } from "@tau/database-replication/recovery-rows";
-import { noteValidationPolicies } from "../../main/modules/database-replication/content-validation";
-import {
+  captureMediaSessionLogs,
   prepareLegacyMediaSessionLogs,
   prepareLegacyPdfSources,
-  captureMediaSessionLogs,
 } from "../../main/modules/database-replication/prepare-pdf-sources";
-import { replicaFilePreparation } from "../../main/modules/content-runtime/file-source-input";
-import { prepareLibraryResourceReference } from "../../main/modules/content-runtime/resource-reference";
-import { resourceReferenceId } from "@tau/db-schema/replication";
-import { readSessionLog, type SessionLogRecord } from "@tau/collaboration/replication";
+import {
+  requestDesktopReplicaRegistration,
+  restoreDesktopReplicaRegistration,
+} from "../../main/modules/database-replication/registration";
 import {
   assertCurrentMainSchema,
   ensureMainSchema,
   initializeReplicaMainSchema,
 } from "../../main/modules/main-schema";
-import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
-import { resolveSessionFile } from "../../main/modules/pi-session-paths";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
-import {
-  replicaDatabaseProfile,
-  replicaDatabaseConnection,
-} from "../../main/modules/database-replication/managed";
+import pdfIndexDBManager from "../../main/modules/pdf-index-db";
 import { adoptPiSessionCatalog } from "../../main/modules/pi-session-adoption";
+import { resolveSessionFile } from "../../main/modules/pi-session-paths";
+import FlashcardTable from "../../main/modules/tables/flashcard";
 import PdfTable from "../../main/modules/tables/pdf";
+import PluginEntityTable from "../../main/modules/tables/plugin-entity";
 import TodoGroupTable from "../../main/modules/tables/todo-group";
 import TodoItemTable from "../../main/modules/tables/todo-item";
-import FlashcardTable from "../../main/modules/tables/flashcard";
+import { prepareWhiteboardResources } from "../../main/modules/whiteboard-documents/resources";
+import { contentExecutor } from "../../main/services/content-execution";
+import { LocalSecrets } from "../../main/services/local-secrets";
+import { getContentPluginArtifacts } from "../../main/services/plugin-content-artifacts";
 import { prepareFlashcardQuestion } from "./flashcard-fixture";
-import pdfIndexDBManager from "../../main/modules/pdf-index-db";
-import { projectSessionLog } from "@tau/database-replication/main/session-log";
-import type { DatabaseReplicaNotice } from "../../../shared/database-reads";
-import PluginEntityTable from "../../main/modules/tables/plugin-entity";
-import { confirmPluginStorageReadOnly } from "@tau/database-replication/main/plugin-storage-values";
-import { ordinary, establishBodyCheckpoint } from "./table-reference-fixture";
-import { captureLibraryHistory } from "../../main/modules/content-runtime/library-history";
-import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
+import { nativeResourcePort } from "./native-resource-port";
+import { establishBodyCheckpoint, ordinary } from "./table-reference-fixture";
 
 const stores: LocalSecrets[] = [],
   directories: string[] = [];
@@ -2746,7 +2744,7 @@ it.each(["普通事实", "独占正文"])(
       if (privateContentId !== undefined) {
         const identities = restored
           .prepare(
-            `SELECT * FROM replica_identity ORDER BY ${new ReplicaIdentities(restored).integerRows ? "row_key" : "table_name,global_key,birth"}`
+            `SELECT * FROM replica_identity ORDER BY ${restored.prepare("SELECT 1 FROM pragma_table_info(\'replica_rows\') WHERE name=\'id\'").get() ? "row_key" : "table_name,global_key,birth"}`
           )
           .all();
         restored.exec(
@@ -2758,7 +2756,7 @@ it.each(["普通事实", "独占正文"])(
         expect(
           restored
             .prepare(
-              `SELECT * FROM replica_identity ORDER BY ${new ReplicaIdentities(restored).integerRows ? "row_key" : "table_name,global_key,birth"}`
+              `SELECT * FROM replica_identity ORDER BY ${restored.prepare("SELECT 1 FROM pragma_table_info(\'replica_rows\') WHERE name=\'id\'").get() ? "row_key" : "table_name,global_key,birth"}`
             )
             .all()
         ).toEqual(identities);
@@ -3302,7 +3300,7 @@ it("结构变化后仍可核验并重建原profile，原事件和未确认队列
           table,
           db
             .prepare(
-              `SELECT * FROM ${table} ORDER BY ${table === "replica_rows" ? "row_key" : table === "replica_identity" ? "table_name,global_key,birth" : "rowid"}`
+              `SELECT * FROM ${table} ORDER BY ${table === "replica_rows" ? "id" : table === "replica_identity" ? "row_key" : "rowid"}`
             )
             .all(),
         ])
@@ -3449,7 +3447,7 @@ it("普通桌面开库沿原登记升级并合并旧版离线队列，预检及C
     oldRight.write(db => db.exec("UPDATE upgrade_facts SET score=7"));
     const raw = (db: Database.Database) => {
       const identities = new ReplicaIdentities(db);
-      const baseline = identities.integerRows
+      const baseline = true
         ? (
             db
               .prepare(
@@ -4410,143 +4408,6 @@ it.runIf(!!process.env.TAU_REPLICA_FULL_LIBRARY)(
       report.preparedDatabaseSha256 = await fileDigest(file);
       save();
       expect(report.sourceUnchanged).toBe(true);
-    }
-  },
-  900000
-);
-
-it.runIf(!!process.env.TAU_EPOCH3_REAL_LIBRARIES)(
-  "冻结真实库经正式登记恢复升级 epoch 3，逐字节保留原事件、发件与检查点",
-  async () => {
-    const base = resolve(process.env.TAU_EPOCH3_REAL_LIBRARIES!);
-    const allowed = relative(resolve("../../output/replica-business"), base);
-    if (isAbsolute(allowed) || allowed.startsWith(".."))
-      throw new Error("isolated corpus required");
-    const results: Record<string, unknown>[] = [];
-    for (const label of ["cold360", "legacy630"]) {
-      const directory = join(base, label),
-        input = join(directory, "baseline.db");
-      const file = join(directory, "upgraded.db");
-      const original = new Database(input, { readonly: true, fileMustExist: true });
-      const sourceHash = bytesHash(readFileSync(input));
-      const cookie = Number(original.pragma("schema_version", { simple: true }));
-      try {
-        await original.backup(file);
-      } finally {
-        original.close();
-      }
-      const db = new Database(file);
-      db.unsafeMode(true);
-      db.pragma(`schema_version=${cookie}`);
-      db.unsafeMode(false);
-      const f = fixture(),
-        secrets = f.open();
-      const host = new DesktopReplicaHost(() => undefined);
-      hosts.push({ host, name: `${label}.db` });
-      try {
-        const configuration = JSON.parse(
-          db.prepare("SELECT configuration FROM replica_capture_state").pluck().get() as string
-        );
-        const path = JSON.parse(
-          db
-            .prepare("SELECT value FROM schema_meta WHERE key='replica:profile-path'")
-            .pluck()
-            .get() as string
-        );
-        const origin = path.steps[0];
-        const saved = {
-          format: "tau-replica-registration",
-          version: 1,
-          sourceId: configuration.sourceId,
-          generation: configuration.generation,
-          epoch: configuration.epoch,
-          actor: configuration.actor,
-          profileHash: origin.profile,
-          schemaRevision: origin.schemaRevision,
-          dataScope: origin,
-          providerId: "isolated.http",
-          initialization: "create",
-          phase: "active",
-          enabled: true,
-          intentId: randomUUID(),
-        };
-        secrets.store.set(workspace, owner, replicaRegistrationKey(saved), canonicalJson(saved));
-        secrets.store.set(
-          workspace,
-          owner,
-          replicaGenerationKey(saved.generation),
-          canonicalJson({ sourceId: saved.sourceId, generation: saved.generation })
-        );
-        const originals = () => ({
-          events: db
-            .prepare("SELECT id,hex(payload) payload FROM replica_events ORDER BY id")
-            .all(),
-          outbox: db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all(),
-          checkpoint: db.prepare("SELECT checkpoint FROM replica_state").pluck().get(),
-          operations: db.prepare("SELECT CAST(count(*) AS TEXT) FROM operation").pluck().get(),
-        });
-        const before = originals();
-        const started = performance.now();
-        expect(
-          await restoreDesktopReplicaRegistration({
-            name: `${label}.db`,
-            database: db,
-            generation: configuration.generation,
-            registrations: secrets.registrations,
-            host,
-            resourceDirectory: join(directory, "resources"),
-            assertCurrentSchema: () => assertCurrentMainSchema(db),
-            migrateSchema: ensureMainSchema,
-            policies: catalog => {
-              const audit = auditMainReplicationCatalog(catalog);
-              expect(audit.issues).toEqual([]);
-              return audit.policies;
-            },
-            provider: async () => {
-              throw new Error("upgrade must not access a network provider");
-            },
-          })
-        ).toBe(true);
-        const upgradeMs = performance.now() - started;
-        const after = originals();
-        expect(after.events).toEqual(before.events);
-        expect(after.outbox).toEqual(before.outbox);
-        expect(after.operations).toBe(before.operations);
-        const oldHead = JSON.parse(Buffer.from(before.checkpoint as Uint8Array).toString());
-        const newHead = JSON.parse(Buffer.from(after.checkpoint as Uint8Array).toString());
-        expect(newHead.id).toBe(oldHead.id);
-        expect(
-          db.prepare("SELECT CAST(count(*) AS TEXT) FROM replica_field_objects").pluck().get()
-        ).toBe("0");
-        const audit = auditMainReplicationCatalog(readReplicationCatalog(db));
-        expect(audit.issues).toEqual([]);
-        expect(bytesHash(readFileSync(input))).toBe(sourceHash);
-        expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
-        expect(db.pragma("foreign_key_check")).toEqual([]);
-        db.pragma("wal_checkpoint(TRUNCATE)");
-        const dbstat = db
-          .prepare(
-            "SELECT name,count(*) pages,sum(pgsize) bytes FROM dbstat GROUP BY name ORDER BY name"
-          )
-          .safeIntegers(false)
-          .all();
-        writeFileSync(join(directory, "epoch3-dbstat.json"), JSON.stringify(dbstat, null, 2));
-        results.push({
-          label,
-          upgradeMs,
-          sourceHash,
-          sourceUnchanged: true,
-          operationRows: Number(after.operations),
-          originalEvents: after.events.length,
-          originalOutbox: after.outbox.length,
-          tables: audit.total,
-          database: file,
-          peakRssKiB: process.resourceUsage().maxRSS,
-        });
-      } finally {
-        db.close();
-      }
-      writeFileSync(join(base, "epoch3-upgrades.json"), JSON.stringify(results, null, 2));
     }
   },
   900000

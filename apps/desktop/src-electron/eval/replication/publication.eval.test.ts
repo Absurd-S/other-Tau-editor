@@ -1,30 +1,29 @@
-import { encodeStoredKey } from "@tau/database-replication/stored-values";
-import { afterEach, expect, it, vi } from "vitest";
 import {
-  decodeReplicaEvent,
-  reconcileReplicaEvents,
+  isReplicaFieldPublished,
+  referencedPublicationScopes,
+} from "@tau/database-replication/publication-queue";
+import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
+import { ReplicaStore } from "@tau/database-replication/store";
+import {
   canonicalJson,
+  decodeReplicaEvent,
   nativeValue,
-  type LogicalRow,
-  type ReplicaEvent,
   readReplicaPublicationFrame,
-  wrapReplicaPublicationFrame,
-  UnsupportedReplicaProtocol,
-  type ReplicaCheckpoint,
+  reconcileReplicaEvents,
   referenceKey,
   sqlValue,
+  UnsupportedReplicaProtocol,
+  wrapReplicaPublicationFrame,
+  type LogicalRow,
+  type ReplicaCheckpoint,
+  type ReplicaEvent,
 } from "@tau/db-schema/replication";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { upgradeReplicaReferenceStorage } from "@tau/database-replication/metadata-maintenance";
-import { peer, visible, policies } from "./fixture";
-import {
-  referencedPublicationScopes,
-  isReplicaFieldPublished,
-} from "@tau/database-replication/publication-queue";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { afterEach, expect, it, vi } from "vitest";
+import { peer, policies, visible } from "./fixture";
 
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
@@ -69,15 +68,9 @@ async function queued(
 }
 
 function noteScope(store: ReplicaStore, id: number) {
-  const row = store.driver.db
-    .prepare(
-      "SELECT global_key,birth FROM replica_identity WHERE table_name='notes' AND local_key=?"
-    )
-    .get(encodeStoredKey([sqlValue(BigInt(id))])) as
-    | { global_key: string; birth: string }
-    | undefined;
-  if (!row) throw new Error("测试正文身份缺失");
-  return referenceKey({ table: "notes", key: row.global_key, birth: row.birth });
+  const binding = new ReplicaIdentities(store.driver.db).binding("notes", [sqlValue(BigInt(id))]);
+  if (!binding) throw new Error("测试正文身份缺失");
+  return referenceKey(binding.ref);
 }
 
 function ready(store: ReplicaStore, scope: string) {
@@ -660,7 +653,7 @@ it.each([false, true])(
     if (integer) {
       const { driver, configuration } = target;
       target.close({ keepDatabase: true });
-      driver.db.transaction(() => upgradeReplicaReferenceStorage(driver.db)).immediate();
+
       target = await ReplicaStore.open(driver, configuration, policies);
     }
     owned.push(target);

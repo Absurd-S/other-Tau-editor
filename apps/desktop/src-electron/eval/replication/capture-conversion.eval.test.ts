@@ -1,33 +1,33 @@
 import { decodeStoredKey } from "@tau/database-replication/stored-values";
 // @vitest-environment node
-import { expect, it, vi } from "vitest";
-vi.mock("electron");
-import Database from "better-sqlite3";
-import { mkdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
-import schema from "@tau/db-schema/schema/main.sql?raw";
-import { canonicalJson, type TablePolicy } from "@tau/db-schema/replication";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import {
-  convertCapturedSource,
   CapturedSourcePlanner,
+  convertCapturedSource,
   type CapturedSourceAccess,
 } from "@tau/database-replication/captured-source";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { standaloneImage } from "@tau/database-replication/physical";
+import { ReplicaStore } from "@tau/database-replication/store";
 import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { canonicalJson, type TablePolicy } from "@tau/db-schema/replication";
+import schema from "@tau/db-schema/schema/main.sql?raw";
+import Database from "better-sqlite3";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { expect, it, vi } from "vitest";
+import { transferMobileReplicaChanges } from "../../../../mobile/src/services/replica-changeset-transfer";
+import { createMobileReplicaEndpoint } from "../../../../mobile/src/services/replica-endpoint";
+import { createReplicaChangesetFile } from "../../main/modules/database-replication/changeset-file";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
-import { tmpdir } from "node:os";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { standaloneImage } from "@tau/database-replication/physical";
-import { createReplicaChangesetFile } from "../../main/modules/database-replication/changeset-file";
-import { createMobileReplicaEndpoint } from "../../../../mobile/src/services/replica-endpoint";
-import { transferMobileReplicaChanges } from "../../../../mobile/src/services/replica-changeset-transfer";
-import { nativeResourcePort, nativeCaptureTail } from "./native-resource-port";
+import { nativeCaptureTail, nativeResourcePort } from "./native-resource-port";
+vi.mock("electron");
 
 it.runIf(process.env.TAU_CAPTURE_LEGACY_METADATA === "1")(
   "旧源缺少新增本机元数据表时，隔离规划仍保全原捕获并经原生事务确认",
@@ -135,7 +135,7 @@ it.runIf(process.env.TAU_CAPTURE_LEGACY_METADATA === "1")(
       const result = await convertCapturedSource(access, {
         configuration,
         policies,
-        storeOptions: { initialization: "resume", protocolEpoch: 2 },
+        storeOptions: { initialization: "resume", protocolEpoch: 1 },
         createDriver: image => new ReplicaDriver({}, Buffer.from(image)),
       });
       expect(result).toMatchObject({ status: "committed", converted: 1, pending: false });
@@ -761,7 +761,7 @@ it.runIf(process.env.TAU_CAPTURE_PAGED_REGRESSION === "1").each([
 it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
   "旧离线原事务经 WASM 锁外规划和 Rust 分片 CAS 成为小帧，桌面接收原业务字节",
   async () => {
-    const directory = mkdtempSync(join(tmpdir(), "tau-epoch3-capture-"));
+    const directory = mkdtempSync(join(tmpdir(), "tau-第一代协议-capture-"));
     const file = join(directory, "main.db");
     const source = new ReplicaDriver({}, file),
       db = source.db;
@@ -780,7 +780,7 @@ it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
       undefined,
       undefined,
       {},
-      { protocolEpoch: 2 }
+      { protocolEpoch: 1 }
     );
     const checkpoint = original.checkpoint();
     original.write(() => db.exec("UPDATE large_fact SET body=x'7F'"));
@@ -857,7 +857,7 @@ it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
       planner = new CapturedSourcePlanner(access, {
         configuration,
         policies,
-        storeOptions: { protocolEpoch: 3, compatibleReadEpochs: [2] },
+        storeOptions: { protocolEpoch: 1, compatibleReadEpochs: [] },
         createDriver: image => runtime.open(image),
       });
       expect(await planner.convert()).toMatchObject({
@@ -898,7 +898,7 @@ it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
         checkpoint,
         undefined,
         {},
-        { protocolEpoch: 3, compatibleReadEpochs: [2] }
+        { protocolEpoch: 1, compatibleReadEpochs: [] }
       );
       for (const object of db
         .prepare("SELECT kind,lower(hex(hash)) AS hash,bytes FROM replica_field_objects")
@@ -910,7 +910,7 @@ it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
         peer.writeFieldObject(object.kind, object.hash, object.bytes);
       }
       expect(await peer.receive(legacy, 2)).toBe("known");
-      expect(await peer.receive(frame, 3)).toBe("known");
+      expect(await peer.receive(frame, 1)).toBe("known");
       peer.reconcile();
       const received = target.db.prepare("SELECT body FROM large_fact").pluck().get() as Buffer;
       expect(received.length).toBe(large.length);
@@ -931,7 +931,7 @@ it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
 it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
   "桌面字段经移动正式读写端口接收，缺片和原生提交被拒保留本地事实",
   async () => {
-    const directory = mkdtempSync(join(tmpdir(), "tau-epoch3-receive-")),
+    const directory = mkdtempSync(join(tmpdir(), "tau-第一代协议-receive-")),
       file = join(directory, "main.db");
     const rawDriver = new ReplicaDriver({}, file),
       raw = rawDriver.db,
@@ -945,7 +945,7 @@ it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
       readReplicationCatalog(raw).map(t => [t.name, { scope: "local" }])
     );
     policies.receiving_fact = {};
-    const options = { protocolEpoch: 3, compatibleReadEpochs: [2] };
+    const options = { protocolEpoch: 1, compatibleReadEpochs: [] };
     const desktop = await ReplicaStore.open(
       desktopDriver,
       { ...namespace, actor: "desktop" },
@@ -1031,13 +1031,13 @@ it.runIf(process.env.TAU_CAPTURE_EPOCH3_FIELD === "1")(
       for (const part of objects)
         await mobile.endpoint.writeFieldObject(part.kind, part.hash, part.bytes);
       expect(await mobile.endpoint.readFieldObject(delayed.kind, delayed.hash)).toBeUndefined();
-      await expect(mobile.endpoint.receive(frame, 3)).rejects.toThrow("REPLICA_FIELD_PENDING");
+      await expect(mobile.endpoint.receive(frame, 1)).rejects.toThrow("REPLICA_FIELD_PENDING");
       expect(raw.prepare("SELECT count(*) FROM replica_inbox").pluck().get()).toBe(0n);
       expect(raw.prepare("SELECT count(*) FROM replica_events").pluck().get()).toBe(0n);
       await mobile.endpoint.writeFieldObject(delayed.kind, delayed.hash, delayed.bytes);
       const restored = await mobile.endpoint.readFieldObject(delayed.kind, delayed.hash);
       expect(createHash("sha256").update(restored!).digest("hex")).toBe(delayed.hash);
-      expect(await mobile.endpoint.receive(frame, 3)).toBe("known");
+      expect(await mobile.endpoint.receive(frame, 1)).toBe("known");
       reject = true;
       await expect(mobile.endpoint.reconcile()).rejects.toThrow();
       reject = false;

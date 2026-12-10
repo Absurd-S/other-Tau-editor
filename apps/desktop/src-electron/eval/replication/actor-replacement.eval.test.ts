@@ -1,17 +1,17 @@
-import { expect, it } from "vitest";
-import { canonicalJson } from "@tau/db-schema/replication";
+import { replicaActorReplacementKey } from "@tau/database-replication/actor-replacement";
 import {
   ReplicaRegistrations,
   replicaRegistrationKey,
 } from "@tau/database-replication/registration";
-import { replicaActorReplacementKey } from "@tau/database-replication/actor-replacement";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { canonicalJson } from "@tau/db-schema/replication";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { randomUUID } from "node:crypto";
+import { expect, it } from "vitest";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 
 async function fixture() {
   const values = new Map<string, string>();
@@ -158,7 +158,7 @@ for (const platform of ["node", "wasm"] as const)
         fail_parent: { scope: "local" as const },
         fail_child: { scope: "local" as const },
       },
-      options = { protocolEpoch: 2, compatibleReadEpochs: [1] };
+      options = { protocolEpoch: 1, compatibleReadEpochs: [] };
     const a = await ReplicaStore.open(
         left,
         configuration,

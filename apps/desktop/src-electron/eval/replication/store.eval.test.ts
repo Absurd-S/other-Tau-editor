@@ -1,15 +1,21 @@
 // @vitest-environment node
-import { afterEach, expect, it } from "vitest";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
-import Database from "better-sqlite3";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import {
+  immutableJsonValueReplicaCodec,
+  standardReplicaCodecs,
+} from "@tau/collaboration/replication";
+import type { ReplicaFieldKind } from "@tau/database-replication/large-field";
+import { persistBindings, standaloneImage } from "@tau/database-replication/physical";
+import { ReplicaPhysicalRows } from "@tau/database-replication/physical-rows";
+import {
+  ReplicaProjections,
+  type ReplicaProjectionScope,
+} from "@tau/database-replication/projections";
+import { encodeStoredRow } from "@tau/database-replication/row-encoding";
+import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
+import { ReplicaRows } from "@tau/database-replication/rows";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { exchange, peer, visible, binding, policies, namespace, schema } from "./fixture";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import type { ReplicaCheckpoint } from "@tau/db-schema/replication";
-import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
 import {
   canonicalJson,
   compileReplicationProfile,
@@ -17,30 +23,19 @@ import {
   decodeReplicaEvent,
   encodeReplicaCheckpoint,
   encodeReplicaEvent,
+  REPLICA_METADATA,
   sqlValue,
+  wrapReplicaPublicationFrame,
 } from "@tau/db-schema/replication";
-import type { ReplicaFieldKind } from "@tau/database-replication/large-field";
-import { wrapReplicaPublicationFrame } from "@tau/db-schema/replication";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { ReplicaRows } from "@tau/database-replication/rows";
-import { persistBindings, standaloneImage } from "@tau/database-replication/physical";
-import {
-  compactReplicaMetadataPayloads,
-  compactReplicaImmutableRows,
-} from "@tau/database-replication/metadata-maintenance";
-import { decodeStoredRow, encodeStoredRow } from "@tau/database-replication/row-encoding";
-import { readReplicaRowWitness } from "@tau/database-replication/row-witness";
-import { decodeStoredKey } from "@tau/database-replication/stored-values";
-import { ReplicaPhysicalRows } from "@tau/database-replication/physical-rows";
-import {
-  ReplicaProjections,
-  type ReplicaProjectionScope,
-} from "@tau/database-replication/projections";
-import { REPLICA_METADATA } from "@tau/db-schema/replication";
-import {
-  immutableJsonValueReplicaCodec,
-  standardReplicaCodecs,
-} from "@tau/collaboration/replication";
+import Database from "better-sqlite3";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
+import { binding, exchange, namespace, peer, policies, schema, visible } from "./fixture";
 
 const owned: ReplicaStore[] = [];
 const directories: string[] = [];
@@ -319,161 +314,6 @@ it.each(["Node", "WASM"] as const)(
 );
 
 it.each(["Node", "WASM"] as const)(
-  "%s既有完整快照事务转换为物理见证，失败及重试保全检查点、原包与未确认队列",
-  async engine => {
-    const runtime = engine === "WASM" ? await WasmReplicaRuntime.create() : undefined;
-    const rules = {
-      ...policies,
-      opaque: { appendOnly: true, rowSnapshot: "immutable-physical@1" as const },
-    };
-    const store = await peer(undefined, ":memory:", "witness-upgrade", {
-      driver: runtime?.open(),
-      policies: rules,
-      initialize(db) {
-        db.exec("INSERT INTO opaque VALUES(1,X'00ff80',9223372036854775807,1.25,NULL)");
-      },
-    });
-    owned.push(store);
-    store.write(db =>
-      db.exec("INSERT INTO opaque VALUES(2,X'80ff',-9223372036854775808,-0.25,'kept')")
-    );
-    const db = store.driver.db,
-      checkpoint = store.checkpoint(),
-      current = store.logicalRows(),
-      frames = store.frames();
-    // 既有已启用库的完整v2载荷；迁移不能用重新基线或清空发件箱替代。
-    db.transaction(() => {
-      for (const row of current) {
-        const baseline = checkpoint.rows.find(
-          item => canonicalJson(item.ref) === canonicalJson(row.ref)
-        );
-        db.prepare("UPDATE replica_rows SET baseline=?,materialized=? WHERE row_key=?").run(
-          baseline ? encodeStoredRow(baseline, Buffer.from(checkpoint.id)) : null,
-          baseline && canonicalJson(row) === canonicalJson(baseline)
-            ? null
-            : encodeStoredRow(row, Buffer.from(checkpoint.id)),
-          JSON.stringify([row.ref.table, row.ref.key, row.ref.birth])
-        );
-      }
-      db.exec("DELETE FROM replica_row_origins");
-      db.prepare("UPDATE replica_state SET materialized=? WHERE id='main'").run(
-        Buffer.from("replica-rows-v2")
-      );
-    })();
-    const oldImage = standaloneImage(db.serialize());
-    const automatic = await peer(undefined, ":memory:", "witness-upgrade", {
-      driver: runtime
-        ? runtime.open(oldImage)
-        : new ReplicaDriver({ nativeBinding: binding }, oldImage),
-      policies: rules,
-      storeOptions: { initialization: "resume" },
-    });
-    owned.push(automatic);
-    expect(automatic.checkpoint()).toEqual(checkpoint);
-    expect(automatic.logicalRows()).toEqual(current);
-    expect(automatic.frames()).toEqual(frames);
-    expect(
-      automatic.driver.db.prepare("SELECT materialized FROM replica_state").pluck().get()
-    ).toEqual(Buffer.from("replica-rows-v3"));
-    const autoRow = automatic.driver.db
-      .prepare("SELECT baseline FROM replica_rows WHERE baseline IS NOT NULL")
-      .pluck()
-      .get() as Buffer;
-    expect(readReplicaRowWitness(autoRow)?.bytes).toBeGreaterThan(0);
-    const original = () => ({
-      rows: db.prepare("SELECT * FROM replica_rows ORDER BY row_key").all(),
-      origins: db.prepare("SELECT * FROM replica_row_origins ORDER BY id").all(),
-    });
-    const immutable = () => [
-      db.prepare("SELECT * FROM replica_events ORDER BY id").all(),
-      db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all(),
-      db.prepare("SELECT checkpoint FROM replica_state").get(),
-      db.prepare("SELECT * FROM opaque ORDER BY id").all(),
-    ];
-    const before = original(),
-      preserved = immutable();
-    db.exec(
-      "CREATE TEMP TRIGGER fail_witness BEFORE UPDATE ON replica_rows BEGIN SELECT RAISE(ABORT,'witness-conversion-failure');END"
-    );
-    expect(() => db.transaction(() => compactReplicaImmutableRows(db))()).toThrow(
-      "witness-conversion-failure"
-    );
-    expect(original()).toEqual(before);
-    expect(immutable()).toEqual(preserved);
-    db.exec("DROP TRIGGER fail_witness");
-    db.exec(
-      "CREATE TEMP TABLE witness_commit_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE witness_commit_guard(parent INTEGER REFERENCES witness_commit_parent(id) DEFERRABLE INITIALLY DEFERRED)"
-    );
-    expect(() =>
-      db.transaction(() => {
-        compactReplicaImmutableRows(db);
-        db.exec("INSERT INTO witness_commit_guard VALUES(99)");
-      })()
-    ).toThrow("FOREIGN KEY constraint failed");
-    expect(original()).toEqual(before);
-    expect(immutable()).toEqual(preserved);
-    const result = db.transaction(() => compactReplicaImmutableRows(db))();
-    expect(result.rows).toBeGreaterThan(0);
-    expect(store.checkpoint()).toEqual(checkpoint);
-    expect(store.logicalRows()).toEqual(current);
-    expect(store.frames()).toEqual(frames);
-    expect(immutable()).toEqual(preserved);
-    const packed = original();
-    expect(db.transaction(() => compactReplicaImmutableRows(db))()).toEqual({
-      rows: 0,
-      payloads: 0,
-    });
-    expect(original()).toEqual(packed);
-    const record = db
-      .prepare(
-        "SELECT row_key,COALESCE(materialized,baseline) AS payload FROM replica_rows WHERE table_name='opaque' AND baseline IS NOT NULL ORDER BY row_key LIMIT 1"
-      )
-      .get() as { row_key: string; payload: Buffer };
-    const witness = readReplicaRowWitness(record.payload);
-    expect(witness).toMatchObject({
-      sha256: createHash("sha256")
-        .update(
-          canonicalJson(
-            current.find(
-              row => JSON.stringify([row.ref.table, row.ref.key, row.ref.birth]) === record.row_key
-            )
-          )
-        )
-        .digest("hex"),
-    });
-    const corrupt = Buffer.from(record.payload);
-    corrupt[corrupt.length - 1]! ^= 1;
-    db.transaction(() => {
-      db.prepare("UPDATE replica_rows SET materialized=? WHERE row_key=?").run(
-        corrupt,
-        record.row_key
-      );
-      expect(() => store.logicalRows()).toThrow("REPLICA_STORAGE_DAMAGED");
-      db.prepare("UPDATE replica_rows SET baseline=?,materialized=? WHERE row_key=?").run(
-        (
-          packed.rows as { row_key: string; baseline: Buffer | null; materialized: Buffer | null }[]
-        ).find(row => row.row_key === record.row_key)!.baseline,
-        (
-          packed.rows as { row_key: string; baseline: Buffer | null; materialized: Buffer | null }[]
-        ).find(row => row.row_key === record.row_key)!.materialized,
-        record.row_key
-      );
-    })();
-    const image = standaloneImage(db.serialize());
-    const reopened = await peer(undefined, ":memory:", "witness-upgrade", {
-      driver: runtime ? runtime.open(image) : new ReplicaDriver({ nativeBinding: binding }, image),
-      policies: rules,
-      storeOptions: { initialization: "resume" },
-    });
-    owned.push(reopened);
-    expect(reopened.checkpoint()).toEqual(checkpoint);
-    expect(reopened.logicalRows()).toEqual(current);
-    expect(reopened.frames()).toEqual(frames);
-    expect(reopened.driver.db.pragma("foreign_key_check")).toEqual([]);
-  }
-);
-
-it.each(["Node", "WASM"] as const)(
   "%s同一原生前值的已核验增量交接不重读未变化事实，篡改、外来见证和本机旁写不能沿用核验",
   async engine => {
     const runtime = engine === "WASM" ? await WasmReplicaRuntime.create() : undefined;
@@ -701,159 +541,6 @@ it("本机回执不产生全局事件，本机COMMIT及后续事实引用失败�
   store.write(db => db.exec("UPDATE notes SET title='after' WHERE id=1"));
   expect(store.driver.db.prepare("SELECT title FROM notes WHERE id=1").pluck().get()).toBe("after");
   expect(store.frames().length).toBe(frames.length + 1);
-});
-
-it("旧JSON元数据转换失败保留原包，重试保全全部逻辑版本及未确认队列", async () => {
-  const store = await peer(undefined, ":memory:", "metadata-upgrade", {
-    initialize(db) {
-      db.exec("INSERT INTO folders VALUES(1,'before')");
-    },
-  });
-  owned.push(store);
-  store.write(db => db.exec("UPDATE folders SET title='after' WHERE id=1"));
-  const db = store.driver.db,
-    dictionary = Buffer.from(store.checkpoint().id);
-  for (const record of db.prepare("SELECT * FROM replica_rows").all() as {
-    row_key: string;
-    table_name: string;
-    global_key: string;
-    birth: string;
-    baseline: Buffer | null;
-    materialized: Buffer | null;
-  }[]) {
-    const legacy = (payload: Buffer | null) =>
-      payload &&
-      Buffer.from(canonicalJson(decodeStoredRow({ ...record, payload }, () => dictionary)));
-    db.prepare("UPDATE replica_rows SET baseline=?,materialized=? WHERE row_key=?").run(
-      legacy(record.baseline),
-      legacy(record.materialized),
-      record.row_key
-    );
-  }
-  for (const row of db.prepare("SELECT * FROM replica_identity").all() as {
-    table_name: string;
-    global_key: string;
-    birth: string;
-    local_key: Buffer;
-  }[])
-    db.prepare(
-      "UPDATE replica_identity SET local_key=? WHERE table_name=? AND global_key=? AND birth=?"
-    ).run(canonicalJson(decodeStoredKey(row.local_key)), row.table_name, row.global_key, row.birth);
-  db.prepare("UPDATE replica_state SET materialized=?").run(Buffer.from("replica-rows-v1"));
-  const raw = () => [
-    db.prepare("SELECT * FROM replica_rows ORDER BY row_key").all(),
-    db.prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth").all(),
-  ];
-  const queues = () => [
-    db.prepare("SELECT checkpoint FROM replica_state").get(),
-    db.prepare("SELECT * FROM replica_events ORDER BY id").all(),
-    db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all(),
-  ];
-  const before = raw(),
-    unchanged = queues(),
-    logical = canonicalJson(store.logicalRows());
-  const legacyImage = standaloneImage(db.serialize());
-  db.exec(
-    "CREATE TEMP TRIGGER fail_metadata BEFORE UPDATE OF local_key ON replica_identity BEGIN SELECT RAISE(ABORT,'metadata-conversion-failure');END"
-  );
-  expect(() => db.transaction(() => compactReplicaMetadataPayloads(db))()).toThrow(
-    "metadata-conversion-failure"
-  );
-  expect(raw()).toEqual(before);
-  expect(queues()).toEqual(unchanged);
-  db.exec("DROP TRIGGER fail_metadata");
-  db.transaction(() => compactReplicaMetadataPayloads(db))();
-  expect(canonicalJson(store.logicalRows())).toBe(logical);
-  expect(queues()).toEqual(unchanged);
-  const compacted = raw();
-  db.transaction(() => compactReplicaMetadataPayloads(db))();
-  expect(raw()).toEqual(compacted);
-  const runtime = await WasmReplicaRuntime.create();
-  const deferred = await ReplicaStore.open(
-    runtime.open(legacyImage),
-    store.configuration,
-    policies,
-    undefined,
-    undefined,
-    {},
-    { initialization: "resume", compactMetadata: false }
-  );
-  try {
-    const originalBaseline = deferred.driver.db
-      .prepare("SELECT row_key,baseline FROM replica_rows ORDER BY row_key")
-      .all();
-    deferred.write(db => db.exec("UPDATE folders SET title='after pending capture' WHERE id=1"));
-    expect(
-      deferred.driver.db.prepare("SELECT row_key,baseline FROM replica_rows ORDER BY row_key").all()
-    ).toEqual(originalBaseline);
-    expect(
-      deferred.driver.db.prepare("SELECT materialized FROM replica_state").pluck().get()
-    ).toEqual(Buffer.from("replica-rows-v1"));
-    const current = canonicalJson(deferred.logicalRows());
-    deferred.driver.db.transaction(() => compactReplicaMetadataPayloads(deferred.driver.db))();
-    expect(canonicalJson(deferred.logicalRows())).toBe(current);
-    expect(deferred.frames().slice(0, store.frames().length)).toEqual(store.frames());
-  } finally {
-    deferred.close();
-  }
-  const wasm = await ReplicaStore.open(
-    runtime.open(legacyImage),
-    store.configuration,
-    policies,
-    undefined,
-    undefined,
-    {},
-    { initialization: "resume" }
-  );
-  try {
-    expect(canonicalJson(wasm.logicalRows())).toBe(logical);
-    expect(wasm.frames()).toEqual(store.frames());
-    expect(wasm.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY event_id").all()).toEqual(
-      unchanged[2]
-    );
-  } finally {
-    wasm.close();
-  }
-});
-
-it("新旧身份键同时指向同一本机编号时拒绝归属歧义，原事实和未确认输入不变", async () => {
-  const store = await peer(undefined, ":memory:", "key-collision", {
-    initialize(db) {
-      db.exec("INSERT INTO folders VALUES(1,'original')");
-    },
-  });
-  owned.push(store);
-  const database = store.driver.db,
-    key = [sqlValue(1n)];
-  database
-    .prepare(
-      "INSERT INTO replica_identity(table_name,global_key,birth,local_key)VALUES('folders','other','legacy',?)"
-    )
-    .run(canonicalJson(key));
-  const rows = new ReplicaRows(database, store.profile);
-  const original = () => [
-    database.prepare("SELECT * FROM folders").all(),
-    database
-      .prepare(
-        "SELECT table_name,global_key,birth,typeof(local_key),hex(CAST(local_key AS BLOB)) FROM replica_identity ORDER BY table_name,global_key,birth"
-      )
-      .all(),
-    store.frames().map(bytes => Buffer.from(bytes).toString("hex")),
-    database.prepare("SELECT * FROM replica_outbox").all(),
-  ];
-  const before = original();
-  expect(() => rows.binding("folders", key)).toThrow("REPLICA_IDENTITY_CONFLICT");
-  expect(() =>
-    persistBindings(
-      database,
-      [{ ref: { table: "folders", key: "other", birth: "legacy" }, local: key }],
-      store.profile
-    )
-  ).toThrow("REPLICA_IDENTITY_CONFLICT");
-  expect(() => store.write(db => db.exec("UPDATE folders SET title='changed' WHERE id=1"))).toThrow(
-    "REPLICA_IDENTITY_CONFLICT"
-  );
-  expect(original()).toEqual(before);
 });
 
 it("新附属表仅凭主键外键关系参与同步，同号创建与字段并发保持正确归属，级联删除不复活", async () => {
@@ -1541,43 +1228,6 @@ it("删除阻止迟到更新复活且不会复用已删除的本机编号", asyn
   expect(left.driver.db.prepare("SELECT id FROM notes").pluck().get()).toBe(2n);
 });
 
-it("旧复制状态按行升级后重开保留基线、事件和待发记录，坏包不污染数据", async () => {
-  const directory = mkdtempSync(join(tmpdir(), "tau-replication-")),
-    filename = join(directory, "main.db"),
-    actor = randomUUID();
-  directories.push(directory);
-  const original = await peer(undefined, filename, actor, {
-    initialize: db => {
-      db.prepare("INSERT INTO folders(title)VALUES('共同基线')").run();
-    },
-  });
-  original.write(db => db.prepare("INSERT INTO notes(title,body) VALUES('持久','正文')").run());
-  const before = visible(original);
-  const checkpoint = original.checkpoint(),
-    materialized = original.logicalRows();
-  original.driver.db.transaction(() => {
-    original.driver.db
-      .prepare("UPDATE replica_state SET checkpoint=?,materialized=? WHERE id='main'")
-      .run(
-        Buffer.from(encodeReplicaCheckpoint(checkpoint)),
-        Buffer.from(canonicalJson(materialized))
-      );
-    original.driver.db.exec("DELETE FROM replica_rows");
-  })();
-  original.close();
-  const reopened = await peer(undefined, filename, actor);
-  owned.push(reopened);
-  expect(visible(reopened)).toEqual(before);
-  expect(reopened.checkpoint()).toEqual(checkpoint);
-  expect(reopened.frames()).toHaveLength(1);
-  expect(reopened.driver.db.prepare("SELECT count(*) AS n FROM replica_outbox").get()).toEqual({
-    n: 1n,
-  });
-  const bytes = new TextEncoder().encode("not a replica frame");
-  expect(await reopened.receive(bytes)).toBe("invalid");
-  expect(visible(reopened)).toEqual(before);
-});
-
 it("原始 BLOB 与大整数跨设备保真，失败的写入不留下发件记录", async () => {
   const [left, right] = await pair();
   expect(() =>
@@ -1995,12 +1645,12 @@ it.each(["node", "wasm"] as const)(
   }
 );
 
-it("epoch 3 的大字段原件先校验再记入水位，重开重放使用同一规范发布帧", async () => {
+it("epoch 1 的大字段原件先校验再记入水位，重开重放使用同一规范发布帧", async () => {
   const runtime = await WasmReplicaRuntime.create();
   const drivers = [new ReplicaDriver(), runtime.open()];
   const schema = "CREATE TABLE entries(id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL)";
   for (const driver of drivers) driver.db.exec(schema);
-  const options = { protocolEpoch: 3 };
+  const options = { protocolEpoch: 1 };
   const a = await ReplicaStore.open(
     drivers[0]!,
     { source: "fields", epoch: "g", actor: "a" },
@@ -2029,7 +1679,7 @@ it("epoch 3 的大字段原件先校验再记入水位，重开重放使用同�
   if (!raw) throw new Error("缺少发布原件");
   const wire = wrapReplicaPublicationFrame(raw, canonicalJson({ id: "offline", events: ["a#1"] }));
   expect(wire.length).toBeLessThan(1024 * 1024);
-  await expect(b.receive(wire, 3)).rejects.toThrow("REPLICA_FIELD_PENDING");
+  await expect(b.receive(wire, 1)).rejects.toThrow("REPLICA_FIELD_PENDING");
   expect(b.peerPosition().applied.a).toBeUndefined();
   expect(drivers[1]!.db.prepare("SELECT payload FROM entries").get()).toBeUndefined();
   const parts = drivers[0]!.db
@@ -2038,7 +1688,7 @@ it("epoch 3 的大字段原件先校验再记入水位，重开重放使用同�
     )
     .all() as { kind: ReplicaFieldKind; hash: string; bytes: Uint8Array }[];
   for (const part of parts) b.writeFieldObject(part.kind, part.hash, part.bytes);
-  expect(await b.receive(wire, 3)).toBe("known");
+  expect(await b.receive(wire, 1)).toBe("known");
   b.reconcile();
   const digest = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
   const restored = drivers[1]!.db

@@ -1,14 +1,14 @@
 // @vitest-environment node
-import { expect, it, vi } from "vitest";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
+import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
 import {
   canonicalJson,
   decodeReplicaEvent,
   readReplicaPublicationFrame,
 } from "@tau/db-schema/replication";
-import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { expect, it, vi } from "vitest";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
@@ -153,7 +153,7 @@ it.runIf(process.env.TAU_REPLICA_BACKLOG_STRESS === "1")(
       }
       available.sort((a, b) => bytesHash(a).localeCompare(bytesHash(b)));
       const active = openSync(),
-        root = `${active.dataRoot}events/`;
+        root = `${active.eventsRoot}`;
       const put = async (frame: Uint8Array) =>
         provider.putImmutable(`${root}${bytesHash(frame)}.bin`, frame);
       const rejected = Array.from({ length: 64 }, (_, index) => [

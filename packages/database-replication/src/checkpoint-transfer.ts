@@ -1,12 +1,4 @@
-import { Buffer, encodeUtf8, decodeUtf8 } from "./bytes";
-import { createHash } from "./crypto";
-import {
-  publishReplicaCheckpointRow,
-  receiveReplicaCheckpointRow,
-  verifyReplicaFieldClosure,
-  ReplicaFieldWaiting,
-} from "./large-field-transport";
-import { replicaFieldRoots, deflateReplicaFields, replicaFieldChunkBytes } from "./large-field";
+import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
 import {
   canonicalJson,
   decodeReplicaCheckpoint,
@@ -14,11 +6,20 @@ import {
   readObject,
   readReplicaCheckpointIdentity,
 } from "@tau/db-schema/replication";
-import type { ReplicaCheckpointSource, ReplicationProfile } from "@tau/db-schema/replication";
-import type { ReplicaObjectProvider } from "./transport";
-import { replicaObjectExists, libraryObjectRoot, schemaHistoryObjectName } from "./objects";
-import { decodeReplicaSchemaHistory, type ReplicaSchemaStep } from "./schema-history";
+import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
+import { createHash } from "./crypto";
+import { deflateReplicaFields, replicaFieldChunkBytes, replicaFieldRoots } from "./large-field";
+import {
+  publishReplicaCheckpointRow,
+  receiveReplicaCheckpointRow,
+  ReplicaFieldWaiting,
+  verifyReplicaFieldClosure,
+} from "./large-field-transport";
+import { libraryObjectRoot, replicaObjectExists, schemaHistoryObjectName } from "./objects";
+import { replicaReadProtocolEpochs } from "./protocol-epochs";
 import type { ReplicaRegistration } from "./registration";
+import { decodeReplicaSchemaHistory, type ReplicaSchemaStep } from "./schema-history";
+import type { ReplicaObjectProvider } from "./transport";
 
 export type ReplicaJoinOrigin = Pick<
   ReplicaRegistration,
@@ -28,9 +29,9 @@ export type ReplicaJoinOrigin = Pick<
 export function replicaCheckpointPrefix(
   libraryRoot: string,
   scope: { schemaRevision: number; profile: string },
-  protocolEpoch?: number
+  protocolEpoch = 1
 ) {
-  return `${libraryRoot}data/${protocolEpoch === 3 ? "epoch-3/checkpoints/" : ""}${scope.schemaRevision}/${scope.profile}/`;
+  return `${libraryRoot}data/epoch-${protocolEpoch}/checkpoints/${scope.schemaRevision}/${scope.profile}/`;
 }
 
 export async function readReplicaJoinCheckpoint(
@@ -38,7 +39,8 @@ export async function readReplicaJoinCheckpoint(
   origin: ReplicaJoinOrigin,
   current: ReplicationProfile,
   schemaRevision: number,
-  protocolEpoch?: number
+  protocolEpoch = 1,
+  compatibleReadEpochs: readonly number[] = []
 ): Promise<ReplicaCheckpointSource> {
   const scope = origin.dataScope ?? {
     schemaRevision: origin.schemaRevision,
@@ -77,20 +79,17 @@ export async function readReplicaJoinCheckpoint(
   if (!first || first.profile.hash !== scope.profile)
     throw new Error("REPLICA_SCHEMA_HISTORY_INVALID: 原基线规则不符");
   const libraryRoot = libraryObjectRoot(origin.sourceId, origin.epoch);
-  const prefix = replicaCheckpointPrefix(libraryRoot, scope, protocolEpoch);
-  const v3 = protocolEpoch === 3 && (await provider.get(`${prefix}checkpoint.json`));
-  const checkpoint = await readReplicaCheckpoint(
-    provider,
-    v3 ? prefix : replicaCheckpointPrefix(libraryRoot, scope),
-    first.profile,
-    v3 ? libraryRoot : undefined
-  );
-  if (v3)
-    await assertReplicaPriorCheckpoint(
-      provider,
-      replicaCheckpointPrefix(libraryRoot, scope),
-      checkpoint
-    );
+  const epochs = [...replicaReadProtocolEpochs(protocolEpoch, compatibleReadEpochs)].reverse();
+  let prefix: string | undefined;
+  for (const epoch of epochs) {
+    const candidate = replicaCheckpointPrefix(libraryRoot, scope, epoch);
+    if (await provider.get(`${candidate}checkpoint.json`)) {
+      prefix = candidate;
+      break;
+    }
+  }
+  if (!prefix) throw new Error("检查点清单缺失，原材料保留");
+  const checkpoint = await readReplicaCheckpoint(provider, prefix, first.profile, libraryRoot);
   if (checkpoint.header.source !== origin.sourceId || checkpoint.header.epoch !== origin.epoch)
     throw new Error("REPLICA_SCHEMA_HISTORY_INVALID: 原基线不属于配对资料库");
   return { ...checkpoint, profileHistory };
@@ -182,7 +181,12 @@ export async function reuseReplicaCheckpointPublication(
   for (const root of manifest.fieldRoots) {
     check();
     try {
-      await verifyReplicaFieldClosure(provider, fieldLibraryRoot!, root);
+      await verifyReplicaFieldClosure(
+        provider,
+        fieldLibraryRoot!,
+        root,
+        checkpointProtocolEpoch(prefix)
+      );
     } catch (error) {
       if (error instanceof ReplicaFieldWaiting) return false;
       throw error;
@@ -193,23 +197,6 @@ export async function reuseReplicaCheckpointPublication(
   if (!confirmed) return false;
   if (confirmed.length !== bytes.length || hash(confirmed) !== receipt.manifestHash)
     throw new Error("不可变检查点发布回执与原清单冲突，原材料保留");
-  return true;
-}
-
-export async function assertReplicaPriorCheckpoint(
-  provider: Pick<ReplicaObjectProvider, "get">,
-  prefix: string,
-  current: Pick<ReplicaCheckpointSource, "header" | "rowCount">
-) {
-  const original = await provider.get(`${prefix}checkpoint.json`);
-  if (!original) return false;
-  const prior = readManifest(original);
-  if (
-    prior.fieldRoots.length ||
-    prior.rowCount !== current.rowCount ||
-    canonicalJson(prior.header) !== canonicalJson(current.header)
-  )
-    throw new Error("REPLICA_FIELD_ORIGIN_MISMATCH: 旧轨检查点与新基线不符");
   return true;
 }
 
@@ -338,7 +325,12 @@ export async function publishReplicaCheckpoint(
       const raw = encode(row);
       const bytes =
         fieldLibraryRoot && raw.length > replicaFieldChunkBytes
-          ? await publishReplicaCheckpointRow(provider, fieldLibraryRoot, raw)
+          ? await publishReplicaCheckpointRow(
+              provider,
+              fieldLibraryRoot,
+              raw,
+              checkpointProtocolEpoch(prefix)
+            )
           : raw;
       if (bytes !== raw) for (const root of replicaFieldRoots(bytes)) fieldRoots.add(root);
       if (bytes.length + 2 > MAX_PART_BYTES) throw new Error("单条检查点记录超出接纳预算");
@@ -439,7 +431,12 @@ export async function readReplicaCheckpoint(
             yield readLogicalRows(pending, profile);
             pending = [];
           }
-          const restored = await receiveReplicaCheckpointRow(provider, fieldLibraryRoot, raw);
+          const restored = await receiveReplicaCheckpointRow(
+            provider,
+            fieldLibraryRoot,
+            raw,
+            checkpointProtocolEpoch(prefix)
+          );
           yield readLogicalRows([JSON.parse(decodeUtf8(restored))], profile);
         }
         if (pending.length) yield readLogicalRows(pending, profile);
@@ -447,4 +444,8 @@ export async function readReplicaCheckpoint(
       if (seen.size !== declared.size) throw new Error("REPLICA_FIELD_INVALID");
     })(),
   };
+}
+
+function checkpointProtocolEpoch(prefix: string): number {
+  return Number(/\/data\/epoch-([1-9][0-9]*)\//.exec(prefix)?.[1] ?? 1);
 }

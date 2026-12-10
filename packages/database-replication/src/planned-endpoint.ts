@@ -1,70 +1,70 @@
-import { readReplicaDelta, type ReplicaDeltaSpool, type ReplicaChangesetSource } from "./changeset";
-import { ReplicaDiagnostics, replicaDiagnosticId } from "./diagnostics";
-import { isReplicaBytes, Buffer } from "./bytes";
-import type Database from "better-sqlite3";
-import {
-  canonicalJson,
-  decodeReplicaCheckpoint,
-  encodeReplicaCheckpoint,
-  nativeValue,
-  readSqlValue,
-  readLogicalRows,
-  wrapReplicaPublicationFrame,
-  REPLICA_METADATA,
-  referenceKey,
-} from "@tau/db-schema/replication";
 import type {
   ReplicaCheckpoint,
   ReplicaCheckpointSource,
   ReplicaCodecs,
+  ReplicaPublicationGroup,
   ReplicationProfile,
   TablePolicy,
-  ReplicaPublicationGroup,
 } from "@tau/db-schema/replication";
 import {
-  ReplicaStore,
-  type ReplicaCommitted,
-  type ReplicaConfiguration,
-  type ReplicaStoreOptions,
-  type ReplicaCommitVerification,
-  type ReplicaAdmittedPublication,
-} from "./store";
-import type { CapturedRow, ReplicaDriver } from "./driver";
-import { standaloneImage } from "./physical";
-import { readReplicaFramePage, type ReplicaFramePage } from "./frame-pages";
-import type { PublicationFlushResult } from "./publication-queue";
-import type { ReplicaFieldOriginalRequest } from "./field-original";
-import { replicaCascadeTables } from "./cascade-install";
-import { readReplicaBacklog, replicaBacklogSql, type ReplicaBacklog } from "./backlog";
+  REPLICA_METADATA,
+  canonicalJson,
+  decodeReplicaCheckpoint,
+  encodeReplicaCheckpoint,
+  nativeValue,
+  readLogicalRows,
+  readSqlValue,
+  referenceKey,
+  wrapReplicaPublicationFrame,
+} from "@tau/db-schema/replication";
+import type Database from "better-sqlite3";
 import { allocatorSequences, applyAllocatorSequences } from "./allocator-sequences";
+import { readReplicaBacklog, replicaBacklogSql, type ReplicaBacklog } from "./backlog";
+import { Buffer, isReplicaBytes } from "./bytes";
 import type { CapturedSourceCommit } from "./captured-source";
-import { replicaRowsPageSql } from "./rows";
-import { ReplicaProfileHistory } from "./profile-history";
-import type { ReplicaSchemaAnnouncement } from "./unknown-state";
-import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
-import { readReplicaRowWitness } from "./row-witness";
-import { queryReplicaReferenceBasis } from "./reference-storage";
-import { decodeStoredReference } from "./stored-values";
-import type { ReplicaRollupWitness } from "./rollup-installation";
+import { replicaCascadeTables } from "./cascade-install";
+import { readReplicaDelta, type ReplicaChangesetSource, type ReplicaDeltaSpool } from "./changeset";
 import type { ReplicaCheckpointPublicationReceipt } from "./checkpoint-transfer";
-import type { ReplicaRollupPart } from "./rollup-transfer";
-import type { ReplicaRootContributor } from "./retention-roots";
-import type { ReplicaResourceGcScope } from "./resource-gc";
+import { ReplicaDiagnostics, replicaDiagnosticId } from "./diagnostics";
+import type { CapturedRow, ReplicaDriver } from "./driver";
+import type { ReplicaFieldOriginalRequest } from "./field-original";
+import { readReplicaFramePage, type ReplicaFramePage } from "./frame-pages";
 import { bytesHash } from "./objects";
+import { standaloneImage } from "./physical";
+import { ReplicaProfileHistory } from "./profile-history";
+import type { PublicationFlushResult } from "./publication-queue";
+import { queryReplicaReferenceBasis } from "./reference-storage";
+import type { ReplicaResourceGcScope } from "./resource-gc";
 import {
+  readReplicaResourceCollectionHeld,
+  replicaLocalCollectionGcPlanPages,
+  replicaResourceGcHeldSql,
+} from "./resource-gc-fence";
+import {
+  canTransitionReplicaResourceGc,
   inspectReplicaResourceGc,
   inspectReplicaResourceGcProbe,
-  canTransitionReplicaResourceGc,
+  type ReplicaResourceGcParticipation,
   type ReplicaResourceGcRequest,
   type ReplicaResourceGcTransition,
   type ReplicaResourceGcTransitionResult,
-  type ReplicaResourceGcParticipation,
 } from "./resource-gc-participant";
+import type { ReplicaRootContributor } from "./retention-roots";
+import type { ReplicaRollupWitness } from "./rollup-installation";
+import type { ReplicaRollupPart } from "./rollup-transfer";
+import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
+import { readReplicaRowWitness } from "./row-witness";
+import { replicaRowsPageSql } from "./rows";
 import {
-  replicaResourceGcHeldSql,
-  readReplicaResourceCollectionHeld,
-  replicaLocalCollectionGcPlanPages,
-} from "./resource-gc-fence";
+  ReplicaStore,
+  type ReplicaAdmittedPublication,
+  type ReplicaCommitVerification,
+  type ReplicaCommitted,
+  type ReplicaConfiguration,
+  type ReplicaStoreOptions,
+} from "./store";
+import { decodeStoredReference } from "./stored-values";
+import type { ReplicaSchemaAnnouncement } from "./unknown-state";
 
 export interface PlannedReplicaRetention {
   readonly local: ReplicaRootContributor;
@@ -125,8 +125,8 @@ export class PlannedReplicaEndpoint {
   #deltaBytes = 0;
   #staleCommits = 0;
   #captures = 0;
-  get protocolEpoch(): number | undefined {
-    return this.storeOptions.protocolEpoch;
+  get protocolEpoch(): number {
+    return this.storeOptions.protocolEpoch ?? 1;
   }
   get compatibleReadEpochs(): readonly number[] {
     return this.storeOptions.compatibleReadEpochs ?? [];
@@ -455,7 +455,7 @@ export class PlannedReplicaEndpoint {
   }
   private async readCheckpointSource(publication: boolean): Promise<ReplicaCheckpointSource> {
     const basis = await queryReplicaReferenceBasis(sql => this.rows(sql));
-    const integer = basis !== undefined;
+    if (!basis) throw new Error("复制身份基准缺失");
     const count = (
       await this.rows("SELECT count(*) AS total FROM replica_rows WHERE baseline IS NOT NULL")
     )[0]?.total;
@@ -476,17 +476,14 @@ export class PlannedReplicaEndpoint {
       pages: (async function* () {
         let after: string | undefined;
         for (;;) {
-          const values = await queryRows(
-            replicaRowsPageSql("baseline", 500, after, undefined, integer)
-          );
+          const values = await queryRows(replicaRowsPageSql("baseline", 500, after));
           if (!values.length) return;
-          const last = integer ? values.at(-1)?.cursor : values.at(-1)?.row_key;
+          const last = values.at(-1)?.cursor;
           if (typeof last !== "string") throw new Error("手机基线分页游标无效");
           after = last;
           if (values.some(value => !isReplicaBytes(value.payload)))
             throw new Error("手机基线分页损坏");
           const records = values.map(value => {
-            if (!basis) return value as unknown as StoredReplicaRow;
             if (!isReplicaBytes(value.encoded)) throw new Error("手机基线引用损坏");
             const ref = decodeStoredReference(value.encoded, basis);
             if (ref.table !== value.table_name) throw new Error("手机基线引用身份不符");
@@ -514,9 +511,7 @@ export class PlannedReplicaEndpoint {
   write<T>(body: (database: Database.Database) => T, crashBeforeCommit = false): Promise<T> {
     return this.mutate(store => store.write(body), undefined, crashBeforeCommit);
   }
-  legacyFieldFrameEpoch(frame: Uint8Array): Promise<2 | undefined> {
-    return this.mutate(store => store.legacyFieldFrameEpoch(frame));
-  }
+
   receive(
     bytes: Uint8Array,
     sourceProtocolEpoch?: number

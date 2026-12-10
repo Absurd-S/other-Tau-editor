@@ -1,8 +1,11 @@
-import { createHash, randomUUID } from "@tau/database-replication/crypto";
-import type { ReplicaDeltaSpool, ReplicaChangesetSpool } from "@tau/database-replication/changeset";
 import type { ReplicaBootstrapCommit } from "@tau/database-replication/bootstrap";
-import type { ReplicaChangesetSource } from "@tau/database-replication/changeset";
 import { Buffer } from "@tau/database-replication/bytes";
+import type {
+  ReplicaChangesetSource,
+  ReplicaChangesetSpool,
+  ReplicaDeltaSpool,
+} from "@tau/database-replication/changeset";
+import { createHash, randomUUID } from "@tau/database-replication/crypto";
 import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
 import { replicaPlanningDirectory } from "./replica-file-snapshot";
 
@@ -195,7 +198,6 @@ export type MobileChangesetTarget =
         profile: import("@tau/db-schema/replication").ReplicationProfile;
         witness: string;
         protocolEpoch?: number;
-        referenceStorage?: 2;
       };
     };
 

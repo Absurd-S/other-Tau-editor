@@ -1,12 +1,24 @@
 // @vitest-environment node
-import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
-import Database from "better-sqlite3";
-import { expect, it } from "vitest";
+import { jsonValueReplicaCodec, standardReplicaCodecs } from "@tau/collaboration/replication";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { retainedReferenceCount } from "@tau/database-replication/main/retained-references";
+import { prepareReplicaProfileUpgrade } from "@tau/database-replication/profile-upgrade";
+import { isReplicaFieldPublished } from "@tau/database-replication/publication-queue";
 import {
-  compileReplicationProfile,
+  decodeReplicaSchemaHistory,
+  encodeReplicaSchemaHistory,
+} from "@tau/database-replication/schema-history";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import {
+  assertMainReplicationRelease,
+  auditMainReplicationCatalog,
+  MainReplicationNotReady,
+  requireMainReplicationPolicies,
+} from "@tau/db-schema/main-replication";
+import {
   canonicalJson,
+  compileReplicationProfile,
   decodeReplicaEvent,
   encodeReplicaCheckpoint,
   sqlValue,
@@ -14,29 +26,17 @@ import {
   type ReplicaCheckpoint,
   type TablePolicy,
 } from "@tau/db-schema/replication";
-import { standardReplicaCodecs, jsonValueReplicaCodec } from "@tau/collaboration/replication";
-import { prepareReplicaProfileUpgrade } from "@tau/database-replication/profile-upgrade";
-import {
-  encodeReplicaSchemaHistory,
-  decodeReplicaSchemaHistory,
-} from "@tau/database-replication/schema-history";
-import { isReplicaFieldPublished } from "@tau/database-replication/publication-queue";
-import {
-  auditMainReplicationCatalog,
-  requireMainReplicationPolicies,
-  assertMainReplicationRelease,
-  MainReplicationNotReady,
-} from "@tau/db-schema/main-replication";
 import mainSchema from "@tau/db-schema/schema/main.sql?raw";
 import {
   audioSourceReplicationPolicy,
   videoSourceReplicationPolicy,
 } from "@tau/db-schema/schema/main/10_core.replication";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import Database from "better-sqlite3";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { expect, it } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { retainedReferenceCount } from "@tau/database-replication/main/retained-references";
 
 const digest = async (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const fresh =
@@ -75,7 +75,7 @@ it("旧媒体发件沿原规则升级新增集合、封面和状态组，保留�
     const original = () => [
       driver.db.prepare("SELECT * FROM replica_events ORDER BY id").all(),
       driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all(),
-      driver.db.prepare("SELECT row_key,baseline FROM replica_rows ORDER BY row_key").all(),
+      driver.db.prepare("SELECT id AS row_key,baseline FROM replica_rows ORDER BY row_key").all(),
     ];
     const preserved = original();
     store.close({ keepDatabase: true });
@@ -144,7 +144,7 @@ it.each(["node", "wasm"] as const)(
       const previous = store.profile;
       const originalFrames = store.frames();
       const originalBaseline = driver.db
-        .prepare("SELECT row_key,baseline FROM replica_rows ORDER BY row_key")
+        .prepare("SELECT id AS row_key,baseline FROM replica_rows ORDER BY row_key")
         .all();
       const originalValues = driver.db
         .prepare("SELECT id,label,payload,ratio FROM records ORDER BY id")
@@ -152,7 +152,9 @@ it.each(["node", "wasm"] as const)(
       store.close({ keepDatabase: true });
       driver.db.exec("ALTER TABLE records ADD COLUMN rank INTEGER NOT NULL DEFAULT 7");
       const cache = () =>
-        driver.db.prepare("SELECT row_key,materialized FROM replica_rows ORDER BY row_key").all();
+        driver.db
+          .prepare("SELECT id AS row_key,materialized FROM replica_rows ORDER BY row_key")
+          .all();
       const originalCache = cache();
       driver.db.exec(
         "CREATE TEMP TRIGGER reject_paged_upgrade BEFORE UPDATE OF profile_hash ON replica_state BEGIN SELECT RAISE(ABORT,'paged-upgrade-fault');END"
@@ -176,7 +178,7 @@ it.each(["node", "wasm"] as const)(
         previous.hash
       );
       expect(
-        driver.db.prepare("SELECT row_key,baseline FROM replica_rows ORDER BY row_key").all()
+        driver.db.prepare("SELECT id AS row_key,baseline FROM replica_rows ORDER BY row_key").all()
       ).toEqual(originalBaseline);
       driver.db.exec("DROP TRIGGER reject_paged_upgrade");
       store = await ReplicaStore.open(
@@ -195,7 +197,7 @@ it.each(["node", "wasm"] as const)(
         driver.db.prepare("SELECT id,label,payload,ratio FROM records ORDER BY id").all()
       ).toEqual(originalValues);
       expect(
-        driver.db.prepare("SELECT row_key,baseline FROM replica_rows ORDER BY row_key").all()
+        driver.db.prepare("SELECT id AS row_key,baseline FROM replica_rows ORDER BY row_key").all()
       ).toEqual(originalBaseline);
       const rank = store.profile.tables
         .find(table => table.name === "records")
@@ -736,14 +738,12 @@ it("原库升级保留原事件与队列，语句或COMMIT失败回滚，旧端�
         .get(),
       baseline: store.driver.db
         .prepare(
-          "SELECT row_key,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key"
+          "SELECT id AS row_key,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key"
         )
         .all(),
       events: store.driver.db.prepare("SELECT * FROM replica_events ORDER BY rowid").all(),
       outbox: store.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all(),
-      identities: store.driver.db
-        .prepare("SELECT * FROM replica_identity ORDER BY table_name,global_key,birth")
-        .all(),
+      identities: store.driver.db.prepare("SELECT * FROM replica_identity ORDER BY row_key").all(),
     });
     const rawA = originals(oldA);
     const migrateSql =
@@ -801,11 +801,7 @@ it("原库升级保留原事件与队列，语句或COMMIT失败回滚，旧端�
           oldB.driver.db
             .prepare(
               `SELECT * FROM ${table} ORDER BY ${
-                table === "replica_identity"
-                  ? "table_name,global_key,birth"
-                  : table === "replica_rows"
-                    ? "row_key"
-                    : "rowid"
+                table === "replica_identity" ? "row_key" : table === "replica_rows" ? "id" : "rowid"
               }`
             )
             .all(),

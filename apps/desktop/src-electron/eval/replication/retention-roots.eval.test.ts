@@ -1,13 +1,13 @@
-import { expect, it } from "vitest";
-import { canonicalJson, type RowReference, type TablePolicy } from "@tau/db-schema/replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { readReplicaRetentionRoots } from "@tau/database-replication/retention-roots";
 import { ReplicaStore } from "@tau/database-replication/store";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { readReplicaRetentionRoots } from "@tau/database-replication/retention-roots";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { canonicalJson, type RowReference, type TablePolicy } from "@tau/db-schema/replication";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { join, resolve } from "node:path";
+import { expect, it } from "vitest";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 
 const target = "kept_objects";
 const ref = (id: string): RowReference => ({
@@ -93,7 +93,7 @@ async function fixture(platform: "node" | "wasm") {
     undefined,
     undefined,
     standardReplicaCodecs,
-    { protocolEpoch: 2, compatibleReadEpochs: [1], localRoots: local }
+    { protocolEpoch: 1, compatibleReadEpochs: [], localRoots: local }
   );
   store.write(db => db.exec("DELETE FROM current_owners WHERE id=2"));
   return {
@@ -163,7 +163,7 @@ for (const platform of ["node", "wasm"] as const) {
         event,
       ]);
       f.store.acceptSchema({
-        protocolEpoch: 2,
+        protocolEpoch: 1,
         schemaRevision: 1,
         profileHash: f.store.profile.hash,
         material: await f.store.schemaMaterial(),
@@ -189,8 +189,14 @@ for (const platform of ["node", "wasm"] as const) {
       f.driver.db.prepare("INSERT INTO private_pins VALUES(2,'missing')").run();
       expect(f.read().blockers).toContain("missing-target");
       f.driver.db
-        .prepare("UPDATE replica_rows SET materialized=x'FF' WHERE row_key=?")
-        .run(canonicalJson([target, ref("live").key, "keyed"]));
+        .prepare(
+          "UPDATE replica_rows SET materialized=x'FF' WHERE id=(SELECT id FROM replica_identity WHERE row_key=?)"
+        )
+        .run(
+          new (await import("@tau/database-replication/reference-storage")).ReplicaIdentities(
+            f.driver.db
+          ).key(ref("live"))
+        );
       const before = f.driver.db.serialize();
       expect(f.read()).toMatchObject({
         complete: false,

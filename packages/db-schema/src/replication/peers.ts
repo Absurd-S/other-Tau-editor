@@ -90,7 +90,7 @@ export function decodeReplicaPeerRecord(bytes: Uint8Array): ReplicaPeerRecord {
       typeof input.profile !== "string" ||
       !/^[a-f0-9]{64}$/.test(input.profile) ||
       (input.rollup !== undefined &&
-        (Number(input.protocolEpoch) < 2 ||
+        (Number(input.protocolEpoch) < 1 ||
           typeof input.rollup !== "string" ||
           !/^[a-f0-9]{64}$/.test(input.rollup)))
     )

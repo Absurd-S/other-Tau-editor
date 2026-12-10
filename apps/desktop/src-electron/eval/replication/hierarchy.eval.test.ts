@@ -1,17 +1,17 @@
-import { afterEach, expect, it, vi } from "vitest";
-import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { resolve, join } from "node:path";
-import { setImmediate } from "node:timers/promises";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { ReplicaStore } from "@tau/database-replication/store";
 import {
   canonicalJson,
   compileReplicationProfile,
-  type TablePolicy,
   type ReplicaCheckpoint,
+  type TablePolicy,
 } from "@tau/db-schema/replication";
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { afterEach, expect, it, vi } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
 
 const stores: ReplicaStore[] = [];
 afterEach(() => {
@@ -157,7 +157,7 @@ it("旧资料已有父链循环时不建立复制基线，原行保留以供修�
     ).rejects.toThrow("循环");
     expect(driver.db.prepare("SELECT * FROM tasks ORDER BY id").all()).toEqual(before);
     expect(driver.db.prepare("SELECT id FROM replica_state").all()).toEqual([]);
-    expect(driver.db.prepare("SELECT row_key FROM replica_rows").all()).toEqual([]);
+    expect(driver.db.prepare("SELECT id FROM replica_rows").all()).toEqual([]);
   } finally {
     driver.close();
   }

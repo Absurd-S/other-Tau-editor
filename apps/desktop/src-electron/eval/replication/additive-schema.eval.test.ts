@@ -1,28 +1,28 @@
 // @vitest-environment node
-import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { expect, it } from "vitest";
+import {
+  compactReplicaImmutableRows,
+  completeReplicaMetadataStorage,
+  replicaMetadataStorageReady,
+} from "@tau/database-replication/metadata-maintenance";
+import { standaloneImage } from "@tau/database-replication/physical";
+import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
+import {
+  readReplicaRowWitness,
+  retainNativeUpgradeUnknownRows,
+} from "@tau/database-replication/row-witness";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import {
   canonicalJson,
   encodeReplicaEvent,
   type ReplicaEvent,
   type TablePolicy,
 } from "@tau/db-schema/replication";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { standaloneImage } from "@tau/database-replication/physical";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { expect, it } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import {
-  readReplicaRowWitness,
-  retainNativeUpgradeUnknownRows,
-} from "@tau/database-replication/row-witness";
-import {
-  compactReplicaImmutableRows,
-  completeReplicaMetadataStorage,
-  replicaMetadataStorageReady,
-} from "@tau/database-replication/metadata-maintenance";
-import { ReplicaIdentities } from "@tau/database-replication/reference-storage";
 
 const base = `CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL DEFAULT '');
 CREATE TABLE guard_parent(id INTEGER PRIMARY KEY);CREATE TABLE guard_child(id INTEGER REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED);
@@ -74,7 +74,9 @@ it.each(["node", "wasm"] as const)(
     );
     try {
       const original = right.db
-        .prepare("SELECT row_key,baseline FROM replica_rows WHERE table_name='facts'")
+        .prepare(
+          "SELECT r.id AS row_key,r.baseline FROM replica_rows r JOIN replica_identity i USING(id) WHERE i.table_name='facts'"
+        )
         .get() as { row_key: string; baseline: Uint8Array };
       expect(readReplicaRowWitness(original.baseline)?.bytes).toBeGreaterThan(0);
       newer.close({ keepDatabase: true });
@@ -122,7 +124,7 @@ it.each(["node", "wasm"] as const)(
       await expect(older.receive(frame)).rejects.toThrow(/FOREIGN KEY|787/i);
       expect(
         right.db
-          .prepare("SELECT baseline FROM replica_rows WHERE row_key=?")
+          .prepare("SELECT baseline FROM replica_rows WHERE id=?")
           .pluck()
           .get(original.row_key)
       ).toEqual(original.baseline);
@@ -133,7 +135,7 @@ it.each(["node", "wasm"] as const)(
       older.reconcile();
       expect(older.outcomes()).toMatchObject([{ event: "remote#1", status: "applied" }]);
       const retained = right.db
-        .prepare("SELECT baseline FROM replica_rows WHERE row_key=?")
+        .prepare("SELECT baseline FROM replica_rows WHERE id=?")
         .pluck()
         .get(original.row_key) as Uint8Array;
       expect(readReplicaRowWitness(retained)).toBeUndefined();
@@ -141,12 +143,12 @@ it.each(["node", "wasm"] as const)(
       const unknown = right.db.prepare("SELECT * FROM replica_unknown_state").all();
       expect(unknown.length).toBeGreaterThan(0);
       right.db
-        .prepare("UPDATE replica_rows SET baseline=? WHERE row_key=?")
+        .prepare("UPDATE replica_rows SET baseline=? WHERE id=?")
         .run(original.baseline, original.row_key);
       right.db.transaction(() => compactReplicaImmutableRows(right.db))();
       expect(
         right.db
-          .prepare("SELECT baseline FROM replica_rows WHERE row_key=?")
+          .prepare("SELECT baseline FROM replica_rows WHERE id=?")
           .pluck()
           .get(original.row_key)
       ).toEqual(retained);
@@ -225,7 +227,7 @@ for (const platform of ["node", "wasm"] as const)
     right.db.exec(base);
     right.db.exec("DELETE FROM entries");
     const configuration = { source: `additive-skip-${platform}`, epoch: "epoch", actor: "middle" },
-      compatibility = { protocolEpoch: 2, compatibleReadEpochs: [1] };
+      compatibility = { protocolEpoch: 1, compatibleReadEpochs: [] };
     let middle = await ReplicaStore.open(
       left,
       configuration,
@@ -283,7 +285,7 @@ for (const platform of ["node", "wasm"] as const)
       const [frame] = middle.frames();
       if (!frame) throw new Error("中间端离线原件缺失");
       const announcement = {
-        protocolEpoch: 2,
+        protocolEpoch: 1,
         schemaRevision: 2,
         profileHash: middle.profile.hash,
         material: await middle.schemaMaterial(),
@@ -657,6 +659,10 @@ it("正式自动收发在同epoch保持双版本实时同步、旧对象不重�
     {
       ...{
         configuration: a.configuration,
+        protocolEpoch: a.protocolEpoch,
+        compatibleReadEpochs: a.compatibleReadEpochs,
+        schemaMaterial: a.schemaMaterial.bind(a),
+        acceptSchema: a.acceptSchema.bind(a),
         profile: a.profile,
         checkpointSource: () => a.checkpointSource(),
         publicationCheckpointSource: () => a.publicationCheckpointSource(),

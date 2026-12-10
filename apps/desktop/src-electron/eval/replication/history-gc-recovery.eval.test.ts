@@ -1,41 +1,42 @@
-import { expect, it } from "vitest";
-import * as Y from "yjs";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
-import { canonicalJson } from "@tau/db-schema/replication";
-import readHistory from "@tau/db-schema/src/history-archive/read.sql?raw";
+// @vitest-environment node
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { historyReplicaProjection } from "@tau/database-replication/main/history-projection";
+import {
+  decodeReplicaFactGcMark,
+  encodeReplicaFactGcMark,
+} from "@tau/database-replication/fact-gc-mark";
 import {
   observeReplicaHistoryGc,
   planReplicaHistoryGc,
   restoreReplicaHistoryGcAncestors,
 } from "@tau/database-replication/main/history-gc";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { replicaHistoryGcOriginals } from "@tau/database-replication/main/history-gc-exchange";
 import {
-  historyGcSql,
-  historyGcPolicies,
-  historyGcPeers,
-  seedHistoryGc,
-} from "./history-gc-fixture";
-import {
-  prepareReplicaHistoryGcMark,
   inspectReplicaHistoryGc,
+  prepareReplicaHistoryGcMark,
   transitionReplicaHistoryGc,
 } from "@tau/database-replication/main/history-gc-participant";
-import { replicaHistoryGcOriginals } from "@tau/database-replication/main/history-gc-exchange";
+import { historyReplicaProjection } from "@tau/database-replication/main/history-projection";
 import {
   replicaLocalCollectionGcPlans,
   replicaLocalResourceGcPlans,
 } from "@tau/database-replication/resource-gc-fence";
+import { ReplicaStore } from "@tau/database-replication/store";
 import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { canonicalJson } from "@tau/db-schema/replication";
+import readHistory from "@tau/db-schema/src/history-archive/read.sql?raw";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { expect, it } from "vitest";
+import * as Y from "yjs";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import {
-  decodeReplicaFactGcMark,
-  encodeReplicaFactGcMark,
-} from "@tau/database-replication/fact-gc-mark";
+  historyGcPeers,
+  historyGcPolicies,
+  historyGcSql,
+  seedHistoryGc,
+} from "./history-gc-fixture";
 
 for (const backend of ["node", "wasm"] as const)
   it(`${backend}迟到历史分支从原件恢复被清空祖先，坏见证与COMMIT失败保留原队列，重复收件和重开仍能回放`, async () => {
@@ -65,7 +66,7 @@ for (const backend of ["node", "wasm"] as const)
     const lateState = Y.encodeStateAsUpdate(late, vector),
       expected = late.getText("text").toString();
     late.destroy();
-    const options = { protocolEpoch: 2, projector: historyReplicaProjection };
+    const options = { protocolEpoch: 1, projector: historyReplicaProjection };
     const stores: ReplicaStore[] = [];
     const configuration = { source: "history-gc-recovery", epoch: "epoch", actor: "a" };
     const local = { complete: true, versions: [] as string[] };

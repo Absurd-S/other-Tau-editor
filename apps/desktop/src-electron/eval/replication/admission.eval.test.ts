@@ -1,26 +1,26 @@
-import { afterEach, expect, it } from "vitest";
-import Database from "better-sqlite3";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import {
-  encodeReplicaEvent,
-  decodeReplicaEvent,
-  sqlValue,
-  nativeValue,
-  compileReplicationProfile,
-  type ReplicaValueCodec,
-} from "@tau/db-schema/replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { CodecRowAdmissions } from "@tau/database-replication/codec-admissions";
 import { readBindings } from "@tau/database-replication/physical";
-import { canonicalJson } from "@tau/db-schema/replication";
-import { createHash } from "node:crypto";
-import { setImmediate } from "node:timers/promises";
-import { peer, exchange, visible, binding, policies } from "./fixture";
 import type { ReplicaStore } from "@tau/database-replication/store";
+import {
+  canonicalJson,
+  compileReplicationProfile,
+  decodeReplicaEvent,
+  encodeReplicaEvent,
+  nativeValue,
+  sqlValue,
+  type ReplicaValueCodec,
+} from "@tau/db-schema/replication";
+import Database from "better-sqlite3";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { afterEach, expect, it } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { binding, exchange, peer, policies, visible } from "./fixture";
 
 const stores: ReplicaStore[] = [];
 const directories: string[] = [];
@@ -370,16 +370,14 @@ it.each(["字段改变", "物理缺行", "多出原行", "身份别名抵消行�
         binding => canonicalJson(binding.local) === canonicalJson([sqlValue(2n)])
       );
       if (!first || !second) throw new Error("missing opaque identities");
-      // 旧JSON键与新二进制键能绕过字节唯一性，核验仍须检查实际物理主键单射。
+      // 整数与REAL有不同规范字节，但SQLite将同值数字视作同一物理主键。
+      const { ReplicaIdentities } = await import("@tau/database-replication/reference-storage");
+      const { encodeStoredKey } = await import("@tau/database-replication/stored-values");
       store.driver.db
-        .prepare(
-          "UPDATE replica_identity SET local_key=? WHERE table_name=? AND global_key=? AND birth=?"
-        )
+        .prepare("UPDATE replica_identity SET local_key=? WHERE row_key=?")
         .run(
-          Buffer.from(canonicalJson(first.local)),
-          second.ref.table,
-          second.ref.key,
-          second.ref.birth
+          encodeStoredKey([{ kind: "real", value: 1 }]),
+          new ReplicaIdentities(store.driver.db).key(second.ref)
         );
       store.driver.db.exec("DELETE FROM opaque WHERE id=2;INSERT INTO opaque(id,wide)VALUES(3,7)");
     }

@@ -1,12 +1,3 @@
-import { isReplicaBytes, Buffer, encodeUtf8, decodeUtf8 } from "./bytes";
-import type Database from "better-sqlite3";
-import {
-  canonicalJson,
-  compareText,
-  readLogicalRows,
-  referenceKey,
-  valueReferences,
-} from "@tau/db-schema/replication";
 import type {
   LogicalRow,
   ReplicaEvent,
@@ -14,30 +5,28 @@ import type {
   RowReference,
   SqlValue,
 } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  compareText,
+  readLogicalRows,
+  referenceKey,
+  valueReferences,
+} from "@tau/db-schema/replication";
+import type Database from "better-sqlite3";
+import { Buffer, decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
 import type { IdentityBinding } from "./physical";
-import { ReplicaRowRecords } from "./row-records";
 import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
-import { storedPayloadSizeSql } from "./stored-payload";
+import { ReplicaRowRecords } from "./row-records";
 import { readReplicaRowWitness, replicaRowWitnesses } from "./row-witness";
+import { storedPayloadSizeSql } from "./stored-payload";
 
-export const LEGACY_ROW_STORAGE_FORMAT = Buffer.from("replica-rows-v1");
-export const PACKED_ROW_STORAGE_FORMAT = Buffer.from("replica-rows-v2");
 export const ROW_STORAGE_FORMAT = Buffer.from("replica-rows-v3");
-const rowColumns = "row_key,table_name,global_key,birth";
-const textLiteral = (value: string) =>
-  `json_extract('${JSON.stringify(value).replaceAll("'", "''")}','$')`;
-export function replicaRowsRange(table: string, key?: string): readonly [string, string] {
-  const prefix = JSON.stringify(key === undefined ? [table] : [table, key]).slice(0, -1);
-  return [prefix + ",", prefix + "-"];
-}
-
 /** 先读取长度再取载荷，行数相同的大历史页不能突破原生传输预算。 */
 export function replicaRowsPageSql(
   projection: "baseline" | "COALESCE(materialized,baseline)" | "materialized",
   size: number,
   after?: string,
-  range?: readonly [string, string],
-  integer = false
+  range?: readonly [string, string]
 ): string {
   if (
     !["baseline", "COALESCE(materialized,baseline)", "materialized"].includes(projection) ||
@@ -47,17 +36,13 @@ export function replicaRowsPageSql(
     (after !== undefined && typeof after !== "string")
   )
     throw new Error("复制分页参数无效");
-  if (integer) {
-    if (
-      projection !== "baseline" ||
-      range ||
-      (after !== undefined && !/^(0|[1-9]\d*)$/.test(after))
-    )
-      throw new Error("复制基线分页参数无效");
-    if (after !== undefined && BigInt(after) > 9223372036854775807n)
-      throw new Error("复制基线分页游标超出范围");
-    const cursor = after === undefined ? "" : `AND baseline_order>CAST('${after}'AS INTEGER)`;
-    return `WITH candidates AS MATERIALIZED (
+
+  if (projection !== "baseline" || range || (after !== undefined && !/^(0|[1-9]\d*)$/.test(after)))
+    throw new Error("复制基线分页参数无效");
+  if (after !== undefined && BigInt(after) > 9223372036854775807n)
+    throw new Error("复制基线分页游标超出范围");
+  const cursor = after === undefined ? "" : `AND baseline_order>CAST('${after}'AS INTEGER)`;
+  return `WITH candidates AS MATERIALIZED (
       SELECT id,baseline_order,${storedPayloadSizeSql("baseline")} AS bytes FROM replica_rows
       WHERE baseline IS NOT NULL AND baseline_order IS NOT NULL ${cursor} ORDER BY baseline_order LIMIT ${size}
     ),bounded AS(SELECT id,SUM(bytes+1)OVER(ORDER BY baseline_order)AS bytes FROM candidates)
@@ -65,19 +50,6 @@ export function replicaRowsPageSql(
     FROM replica_rows r JOIN replica_identity i ON i.id=r.id WHERE r.id IN(
       SELECT id FROM bounded WHERE bytes<=${4 * 1024 * 1024 - 1} OR id=(SELECT id FROM candidates ORDER BY baseline_order LIMIT 1)
     )ORDER BY r.baseline_order`;
-  }
-  const bytes = storedPayloadSizeSql(projection),
-    cursor = after === undefined ? "" : `AND row_key>${textLiteral(after)}`;
-  const scope = range
-    ? `AND row_key>=${textLiteral(range[0])} AND row_key<${textLiteral(range[1])}`
-    : "";
-  return `WITH candidates AS MATERIALIZED (
-    SELECT row_key,${bytes} AS bytes FROM replica_rows WHERE ${projection} IS NOT NULL ${cursor} ${scope} ORDER BY row_key LIMIT ${size}
-  ), bounded AS (
-    SELECT row_key,SUM(bytes+1) OVER(ORDER BY row_key) AS bytes FROM candidates
-  ) SELECT ${rowColumns},${projection} AS payload FROM replica_rows WHERE row_key IN (
-    SELECT row_key FROM bounded WHERE bytes<=${4 * 1024 * 1024 - 1} OR row_key=(SELECT MIN(row_key) FROM candidates)
-  ) ORDER BY row_key`;
 }
 
 /** 逻辑版本按行耐久保存，普通写入不重写全库状态大对象。 */

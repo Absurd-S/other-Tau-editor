@@ -1,19 +1,16 @@
-import Database from "better-sqlite3";
-import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
-import declarations from "@tau/db-schema/schema/main/50_learning.replication";
+import type { ExcerptInput } from "@/entity/excerpt/types";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import type {
   ReplicaCheckpoint,
   ReplicaCheckpointSource,
   TablePolicy,
 } from "@tau/db-schema/replication";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
+import declarations from "@tau/db-schema/schema/main/50_learning.replication";
+import Database from "better-sqlite3";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import {
-  ReplicaStore,
-  type ReplicaStoreOptions,
-} from "@tau/database-replication/store";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
-import type { ExcerptInput } from "@/entity/excerpt/types";
 
 export const excerptInput = (
   externalId: string,

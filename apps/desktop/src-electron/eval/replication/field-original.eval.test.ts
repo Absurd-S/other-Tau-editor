@@ -1,12 +1,12 @@
-import { expect, it } from "vitest";
+import type { ReplicaFieldOriginalRequest } from "@tau/database-replication/field-original";
+import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { canonicalJson, type FieldValue, type TablePolicy } from "@tau/db-schema/replication";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { canonicalJson, type FieldValue, type TablePolicy } from "@tau/db-schema/replication";
-import type { ReplicaFieldOriginalRequest } from "@tau/database-replication/field-original";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
+import { expect, it } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 
 const hash = (value: FieldValue) => createHash("sha256").update(canonicalJson(value)).digest("hex");
@@ -31,7 +31,7 @@ for (const platform of ["node", "wasm"] as const)
       undefined,
       undefined,
       {},
-      { protocolEpoch: 2 }
+      { protocolEpoch: 1 }
     );
     try {
       const previous = store.profile,
@@ -94,7 +94,7 @@ for (const platform of ["node", "wasm"] as const)
       store.close({ keepDatabase: true });
       driver.db.exec("ALTER TABLE records ADD COLUMN extra BLOB");
       const options = {
-        protocolEpoch: 2,
+        protocolEpoch: 1,
         previousProfiles: [previous],
         initialization: "resume" as const,
       };
@@ -173,7 +173,9 @@ for (const platform of ["node", "wasm"] as const)
       expect(driver.db.serialize()).toEqual(damaged);
       writeFileSync(join(directory, "damaged.db"), damaged);
       const record = driver.db
-        .prepare("SELECT row_key,baseline FROM replica_rows WHERE table_name='records'")
+        .prepare(
+          "SELECT r.id AS row_key,r.baseline FROM replica_rows r JOIN replica_identity i USING(id) WHERE i.table_name='records'"
+        )
         .get() as { row_key: string; baseline: Buffer };
       const end = record.baseline.indexOf(124, 4);
       const overBudget = Buffer.concat([
@@ -182,7 +184,7 @@ for (const platform of ["node", "wasm"] as const)
         record.baseline.subarray(end + 1),
       ]);
       driver.db
-        .prepare("UPDATE replica_rows SET baseline=? WHERE row_key=?")
+        .prepare("UPDATE replica_rows SET baseline=? WHERE id=?")
         .run(overBudget, record.row_key);
       const oversized = driver.db.serialize();
       expect(() => store.fieldOriginal(baseline)).toThrow();
@@ -192,4 +194,4 @@ for (const platform of ["node", "wasm"] as const)
     } finally {
       store.close();
     }
-  });
+  }, 30000);

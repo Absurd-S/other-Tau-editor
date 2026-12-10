@@ -1,47 +1,47 @@
 import { encodeStoredKey } from "@tau/database-replication/stored-values";
 // @vitest-environment node
-import Database from "better-sqlite3";
-import { afterEach, beforeAll, expect, it, vi } from "vitest";
-vi.mock("electron");
-vi.mock("../../main/modules/video-note-index-queue");
-import * as Y from "yjs";
 import { createInitialNodeDocument } from "@tau/collaboration";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import {
+  admitReplicaHistoryGcPublication,
+  deferReplicaHistoryGcApply,
+  prepareReplicaHistoryGcApply,
+} from "@tau/database-replication/main/history-gc-exchange";
+import { historyReplicaProjection } from "@tau/database-replication/main/history-projection";
+import { ReplicaRegistrations } from "@tau/database-replication/registration";
+import { publishReplicaResourceGcMark } from "@tau/database-replication/resource-gc-lifecycle";
+import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { canonicalJson, type TableDefinition, type TablePolicy } from "@tau/db-schema/replication";
+import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
+import METADATA_SQL from "@tau/db-schema/schema/main/54_replication.sql?raw";
+import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
+import Database from "better-sqlite3";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import * as Y from "yjs";
+import type { DatabaseReplicaNotice } from "../../../shared/database-reads";
 import {
   noteValidationPolicies,
   validateNoteConnection,
 } from "../../main/modules/database-replication/content-validation";
-import MAIN_SQL from "@tau/db-schema/schema/main.sql?raw";
-import METADATA_SQL from "@tau/db-schema/schema/main/54_replication.sql?raw";
-import { canonicalJson, type TableDefinition, type TablePolicy } from "@tau/db-schema/replication";
 import { DesktopReplicaHost } from "../../main/modules/database-replication/host";
 import {
+  LoopbackReplicaProvider,
+  startLocalReplicaRelay,
+} from "../../main/modules/database-replication/local-relay";
+import {
+  confirmDesktopReplicaActor,
+  rejoinDesktopReplicaActor,
   requestDesktopReplicaRegistration,
   restoreDesktopReplicaRegistration,
-  rejoinDesktopReplicaActor,
-  confirmDesktopReplicaActor,
 } from "../../main/modules/database-replication/registration";
-import { ReplicaRegistrations } from "@tau/database-replication/registration";
-import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
-import {
-  startLocalReplicaRelay,
-  LoopbackReplicaProvider,
-} from "../../main/modules/database-replication/local-relay";
-import type { DatabaseReplicaNotice } from "../../../shared/database-reads";
-import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
-import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
-import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
-import { publishReplicaResourceGcMark } from "@tau/database-replication/resource-gc-lifecycle";
-import { historyGcSql, historyGcPolicies, seedHistoryGc } from "./history-gc-fixture";
-import { historyReplicaProjection } from "@tau/database-replication/main/history-projection";
-import {
-  admitReplicaHistoryGcPublication,
-  prepareReplicaHistoryGcApply,
-  deferReplicaHistoryGcApply,
-} from "@tau/database-replication/main/history-gc-exchange";
+import { historyGcPolicies, historyGcSql, seedHistoryGc } from "./history-gc-fixture";
+vi.mock("electron");
+vi.mock("../../main/modules/video-note-index-queue");
 
 const databases: Database.Database[] = [],
   hosts: DesktopReplicaHost[] = [],
@@ -96,7 +96,7 @@ it("正式宿主分别试算和执行历史整理，两端自动参与后保留�
       },
       policies: () => historyGcPolicies,
       storeOptions: {
-        protocolEpoch: 2,
+        protocolEpoch: 1,
         projector: historyReplicaProjection,
         admitMaintenancePublication: admitReplicaHistoryGcPublication,
         prepareApply: prepareReplicaHistoryGcApply,
@@ -261,7 +261,7 @@ it("正式宿主参与期间保留原连接与本机输入，原片补到新路�
     join: false,
     provider: async () => provider,
     resourceDirectory: directory,
-    storeOptions: { protocolEpoch: 2, localRoots: { read: () => ({ complete: true, roots: [] }) } },
+    storeOptions: { protocolEpoch: 1, localRoots: { read: () => ({ complete: true, roots: [] }) } },
     prepareRetention: () => preparation.wait ?? Promise.resolve(),
     policies(catalog) {
       const audit = auditMainReplicationCatalog(catalog);
@@ -291,7 +291,7 @@ it("正式宿主参与期间保留原连接与本机输入，原片补到新路�
       epoch: "epoch",
       profile: state.profile_hash,
       checkpoint: JSON.parse(state.checkpoint.toString()).id,
-      protocolEpoch: 2,
+      protocolEpoch: 1,
       schemaRevision: 52,
     },
     name = `${libraryObjectRoot(scope.source, scope.epoch)}resources/chunks/${hash}.bin`,
@@ -440,7 +440,7 @@ it("退役来源自动保全离线原包并原位重新加入，登记丢确认�
     schemaRevision: registration.schemaRevision,
     join: false,
     policies,
-    storeOptions: { protocolEpoch: 2, compatibleReadEpochs: [1] },
+    storeOptions: { protocolEpoch: 1, compatibleReadEpochs: [] },
     provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
     enabled: async () => (await registrations.read(original))!.enabled,
     async rejoin(store, check) {
@@ -479,7 +479,7 @@ it("退役来源自动保全离线原包并原位重新加入，登记丢确认�
     schemaRevision: registration.schemaRevision,
     join: true,
     policies,
-    storeOptions: { protocolEpoch: 2, compatibleReadEpochs: [1] },
+    storeOptions: { protocolEpoch: 1, compatibleReadEpochs: [] },
     provider: async () => new LoopbackReplicaProvider(relay.url, relay.token),
   });
   const b = await right.open("data.db", target, {
@@ -940,16 +940,20 @@ it("离线连接失败仍可在原库编辑并持久重开，重新连接后只�
     .run();
   const originalEvents = source.prepare("SELECT id,payload FROM replica_events ORDER BY id").all();
   expect(originalEvents).toHaveLength(1);
+  const { ReplicaIdentities } = await import("@tau/database-replication/reference-storage");
+  const identityReader = new ReplicaIdentities(source);
   const protectedKeys = new Set(
-    source
-      .prepare(
-        "SELECT global_key FROM replica_identity WHERE table_name='home_panel_layout' AND local_key IN (?,?)"
-      )
-      .pluck()
-      .all(
-        encodeStoredKey([{ kind: "text", value: "original-a" }]),
-        encodeStoredKey([{ kind: "text", value: "original-b" }])
-      ) as string[]
+    (
+      source
+        .prepare(
+          "SELECT row_key FROM replica_identity WHERE table_name='home_panel_layout' AND local_key IN (?,?)"
+        )
+        .pluck()
+        .all(
+          encodeStoredKey([{ kind: "text", value: "original-a" }]),
+          encodeStoredKey([{ kind: "text", value: "original-b" }])
+        ) as Buffer[]
+    ).map(key => identityReader.reference(key).key)
   );
   expect(protectedKeys.size).toBe(2);
   await source.backup(join(directory, "before-close.db"));

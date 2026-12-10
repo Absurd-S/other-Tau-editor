@@ -160,6 +160,7 @@ impl<'a> Reader<'a> {
 }
 
 pub(super) struct Basis {
+    #[cfg(test)]
     material: Value,
     birth: String,
     tables: Option<Vec<String>>,
@@ -205,6 +206,7 @@ impl Basis {
         };
         let seed = crc(&replica_json::canonical_bytes(&material)?, 0);
         Ok(Self {
+            #[cfg(test)]
             material,
             birth,
             tables,
@@ -212,6 +214,7 @@ impl Basis {
             seed,
         })
     }
+    #[cfg(test)]
     pub(super) fn new(birth: String, tables: Vec<String>) -> Result<Self, String> {
         Self::from_value(json!({"sharedBirth":birth,"tables":tables}))
     }
@@ -225,6 +228,7 @@ impl Basis {
         }
         Self::from_value(value["basis"].clone())
     }
+    #[cfg(test)]
     pub(super) fn material(&self) -> Result<Vec<u8>, String> {
         replica_json::canonical_bytes(
             &json!({"version":2,"basis":self.material,"sha256":replica_json::canonical_hash(&self.material)?}),

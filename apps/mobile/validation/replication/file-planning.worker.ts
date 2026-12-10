@@ -1,25 +1,24 @@
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { Buffer } from "@tau/database-replication/bytes";
+import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
 import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import {
+  describeMainReplicaSchemaHistory,
+  recoverMainReplicaProfilePath,
+} from "@tau/database-replication/main/profile-material";
 import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
 import {
-  recoverMainReplicaProfilePath,
-  describeMainReplicaSchemaHistory,
-} from "@tau/database-replication/main/profile-material";
-import { mobileReplicaCodecs } from "../../src/services/replica-codecs";
-import { mobileContentReplicaProjection } from "../../src/services/replica-content-projection";
-import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
-import type { CapturedSourceConfiguration } from "@tau/database-replication/captured-source";
-import type { ReplicaDataScope } from "@tau/database-replication/transport";
-import type { TablePolicy, ReplicationProfile } from "@tau/db-schema/replication";
-import { Buffer } from "@tau/database-replication/bytes";
-import {
-  upgradeReplicaReferenceStorage,
   completeReplicaMetadataStorage,
   replicaMetadataStorageReady,
 } from "@tau/database-replication/metadata-maintenance";
+import { ReplicaStore } from "@tau/database-replication/store";
+import type { ReplicaDataScope } from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import type { ReplicationProfile, TablePolicy } from "@tau/db-schema/replication";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import { mobileReplicaCodecs } from "../../src/services/replica-codecs";
+import { mobileContentReplicaProjection } from "../../src/services/replica-content-projection";
 
 export interface FilePlanningFixture {
   bytes: number;
@@ -31,7 +30,6 @@ export interface FilePlanningFixture {
     policies: Record<string, TablePolicy>;
     schemaSql?: string;
     previousProfiles?: readonly ReplicationProfile[];
-    compactMetadata?: boolean;
   };
 }
 
@@ -135,7 +133,7 @@ async function run(data: FilePlanningFixture) {
       let last = performance.now();
       if (input.schemaSql) db.exec(input.schemaSql);
       phase("reference-layout");
-      db.transaction(() => upgradeReplicaReferenceStorage(db)).immediate();
+
       timings.referenceLayout = performance.now() - last;
       last = performance.now();
       phase("row-witnesses");
@@ -148,7 +146,6 @@ async function run(data: FilePlanningFixture) {
         mobileReplicaCodecs,
         {
           previousProfiles: input.previousProfiles,
-          compactMetadata: input.compactMetadata === false ? false : undefined,
         }
       );
       timings.rowWitnesses = performance.now() - last;

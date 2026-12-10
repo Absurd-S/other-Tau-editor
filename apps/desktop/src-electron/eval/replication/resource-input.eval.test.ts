@@ -1,8 +1,61 @@
 // @vitest-environment node
-import { afterEach, expect, it, vi } from "vitest";
-import sharp from "sharp";
+import { PDF_ZOOM_MODE as PdfZoomMode } from "@/types";
 import { mediaSourceFingerprint } from "@/utils/mediaNoteSource";
+import { NodeTree, readNodeDocument } from "@tau/collaboration";
+import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
+import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
+import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import {
+  canonicalJson,
+  decodeReplicaEvent,
+  readReplicaPublicationFrame,
+  resourceReferenceId,
+  sqlValue,
+} from "@tau/db-schema/replication";
+import {
+  audioSourceReplicationPolicy,
+  pdfAnnotationReplicationPolicy,
+  pdfBookmarkReplicationPolicy,
+  pdfReplicationPolicy,
+  videoSourceReplicationPolicy,
+} from "@tau/db-schema/schema/main/10_core.replication";
+import importReplication from "@tau/db-schema/schema/main/15_content_import_origins.replication";
+import { fallbackCommandContext } from "@tau/rpc";
 import type DatabaseType from "better-sqlite3";
+import Database from "better-sqlite3";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import sharp from "sharp";
+import { afterEach, expect, it, vi } from "vitest";
+import * as Y from "yjs";
+import { sqliteDocumentHistory } from "../../main/modules/content-runtime/closed-content-history";
+import {
+  prepareLegacyFileSources,
+  prepareReplicaFileForDatabase,
+} from "../../main/modules/content-runtime/file-source-input";
+import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
+import { LibraryHistory } from "../../main/modules/content-runtime/library-history";
+import { prepareReplicaContentInput } from "../../main/modules/content-runtime/resource-input";
+import { executeDatabaseCommand } from "../../main/modules/database-command";
+import { contentPublicationPolicy } from "../../main/modules/database-replication/content-publication";
+import {
+  LoopbackReplicaProvider,
+  startLocalReplicaRelay,
+} from "../../main/modules/database-replication/local-relay";
+import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
+import { ensureMainSchema } from "../../main/modules/main-schema";
+import ArticleTable from "../../main/modules/tables/article";
+import CalendarTable from "../../main/modules/tables/calendar";
+import CalendarEventTable from "../../main/modules/tables/calendar-event";
+import CardTable from "../../main/modules/tables/card";
+import ContentTable from "../../main/modules/tables/content";
+import { ContentDocumentStateTable } from "../../main/modules/tables/content-document-state";
+import ContentImportTable from "../../main/modules/tables/content-import";
+import DailyNoteTable from "../../main/modules/tables/daily-note";
+import DiaryTable from "../../main/modules/tables/diary";
+import PdfTable from "../../main/modules/tables/pdf";
+import { resourceInputFixture } from "./resource-input-fixture";
 const host = vi.hoisted(() => ({
   directory: "",
   databases: new Map<string, DatabaseType.Database>(),
@@ -45,83 +98,30 @@ vi.mock("../../main/modules/video-note-index-queue", () => ({
 vi.mock("../../main/modules/pdf-index-db", () => ({
   default: { deleteDatabase: () => undefined },
 }));
-import Database from "better-sqlite3";
-import { ensureMainSchema } from "../../main/modules/main-schema";
-import { ContentIdentityTable } from "@tau/database-replication/main/entity-identities";
-import { ContentDocumentStateTable } from "../../main/modules/tables/content-document-state";
-import { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
-import {
-  prepareLegacyFileSources,
-  prepareReplicaFileForDatabase,
-} from "../../main/modules/content-runtime/file-source-input";
-import { dirname, join, resolve } from "node:path";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
-import * as Y from "yjs";
-import { NodeTree, readNodeDocument } from "@tau/collaboration";
-import { sqliteDocumentHistory } from "../../main/modules/content-runtime/closed-content-history";
-import { contentPublicationPolicy } from "../../main/modules/database-replication/content-publication";
-import {
-  resourceReferenceId,
-  canonicalJson,
-  decodeReplicaEvent,
-  readReplicaPublicationFrame,
-  sqlValue,
-} from "@tau/db-schema/replication";
-import { resourceInputFixture } from "./resource-input-fixture";
-import { prepareReplicaContentInput } from "../../main/modules/content-runtime/resource-input";
-import CardTable from "../../main/modules/tables/card";
-import ArticleTable from "../../main/modules/tables/article";
-import DiaryTable from "../../main/modules/tables/diary";
-import DailyNoteTable from "../../main/modules/tables/daily-note";
-import ContentImportTable from "../../main/modules/tables/content-import";
-import importReplication from "@tau/db-schema/schema/main/15_content_import_origins.replication";
-import ContentTable from "../../main/modules/tables/content";
-import CalendarTable from "../../main/modules/tables/calendar";
-import CalendarEventTable from "../../main/modules/tables/calendar-event";
-import { executeDatabaseCommand } from "../../main/modules/database-command";
-import { fallbackCommandContext } from "@tau/rpc";
-import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
-import { LibraryHistory } from "../../main/modules/content-runtime/library-history";
-import { prepareContentContract } from "@tau/db-schema/content-contracts";
-import {
-  startLocalReplicaRelay,
-  LoopbackReplicaProvider,
-} from "../../main/modules/database-replication/local-relay";
-import type { ReplicaObjectProvider } from "@tau/database-replication/transport";
-import PdfTable from "../../main/modules/tables/pdf";
-import { PDF_ZOOM_MODE as PdfZoomMode } from "@/types";
-import {
-  audioSourceReplicationPolicy,
-  videoSourceReplicationPolicy,
-  pdfReplicationPolicy,
-  pdfAnnotationReplicationPolicy,
-  pdfBookmarkReplicationPolicy,
-} from "@tau/db-schema/schema/main/10_core.replication";
 
-import AudioNoteTable from "../../main/modules/tables/audio-note";
-import VideoNoteTable from "../../main/modules/tables/video-note";
-import MediaNoteLibraryTable from "../../main/modules/tables/media-note-library";
-import AudioNoteItemTable from "../../main/modules/tables/audio-note-item";
-import VideoNoteItemTable from "../../main/modules/tables/video-note-item";
 import coreReplication from "@tau/db-schema/schema/main/10_core.replication";
+import AudioNoteTable from "../../main/modules/tables/audio-note";
+import AudioNoteItemTable from "../../main/modules/tables/audio-note-item";
+import MediaNoteLibraryTable from "../../main/modules/tables/media-note-library";
+import VideoNoteTable from "../../main/modules/tables/video-note";
+import VideoNoteItemTable from "../../main/modules/tables/video-note-item";
 
-import WebLinkTable from "../../main/modules/tables/web-link";
-import WebNoteTable from "../../main/modules/tables/web-note";
-import WebClipTable from "../../main/modules/tables/web-clip";
-import WebViewPreferenceTable from "../../main/modules/tables/web-view-preference";
-import { recordClipArchive } from "../../main/modules/browser-companion/clip-archives";
 import resourceReplication, {
   entityLineageReplicationPolicy,
 } from "@tau/db-schema/schema/main/40_resource.replication";
+import { recordClipArchive } from "../../main/modules/browser-companion/clip-archives";
+import WebClipTable from "../../main/modules/tables/web-clip";
+import WebLinkTable from "../../main/modules/tables/web-link";
+import WebNoteTable from "../../main/modules/tables/web-note";
+import WebViewPreferenceTable from "../../main/modules/tables/web-view-preference";
 
 import projectReplication from "@tau/db-schema/schema/main/30_project.replication";
 import { webPageReplicationPolicy } from "@tau/db-schema/schema/main/50_learning.replication";
+import { prepareLegacyPdfSources } from "../../main/modules/database-replication/prepare-pdf-sources";
 import PublishHistoryTable from "../../main/modules/tables/publish-history";
 import PublishSelectionTable from "../../main/modules/tables/publish-selection";
 import ResourceSyncBlacklistTable from "../../main/modules/tables/resource-sync-blacklist";
 import TranscriptionTable from "../../main/modules/tables/transcription";
-import { prepareLegacyPdfSources } from "../../main/modules/database-replication/prepare-pdf-sources";
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
@@ -1117,10 +1117,12 @@ it("已确认检查点之后迟到的主库与缓存历史仍归档，失败保�
   const originalContent = stored(left, owner.contentId).content;
   const checkpoint = ContentDocumentStateTable.read(left.db, owner.contentId);
   if (!checkpoint) throw new Error("正文检查点缺失");
-  const identity = left.db
-    .prepare("SELECT global_key,birth FROM replica_identity WHERE table_name='contents'")
-    .get() as { global_key: string; birth: string };
-  const scope = canonicalJson(["contents", identity.global_key, identity.birth]);
+  const { ReplicaIdentities } = await import("@tau/database-replication/reference-storage");
+  const identity = new ReplicaIdentities(left.db)
+    .all()
+    .find(binding => binding.ref.table === "contents");
+  if (!identity) throw new Error("内容身份缺失");
+  const scope = canonicalJson(["contents", identity.ref.key, identity.ref.birth]);
   const policy = contentPublicationPolicy(left.db, left.store.profile);
   const ready = () => left.store.driver.db.transaction(() => policy.ready(scope))();
   expect(ready()).toBe(true);

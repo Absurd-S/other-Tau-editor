@@ -1,44 +1,45 @@
-import { expect, it } from "vitest";
-import * as Y from "yjs";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
-import { canonicalJson, REPLICA_METADATA } from "@tau/db-schema/replication";
+// @vitest-environment node
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
+import {
+  factGcControlMaterial,
+  publishReplicaFactGcControl,
+  type ReplicaFactGcAuthorization,
+} from "@tau/database-replication/fact-gc-control";
+import { observeReplicaHistoryGc } from "@tau/database-replication/main/history-gc";
 import { ReplicaHistoryGcEndpoint } from "@tau/database-replication/main/history-gc-endpoint";
+import {
+  acceptReplicaHistoryGc,
+  admitReplicaHistoryGcPublication,
+  committedReplicaHistoryGc,
+  executeReplicaHistoryGc,
+} from "@tau/database-replication/main/history-gc-exchange";
+import {
+  inspectReplicaHistoryGc,
+  prepareReplicaHistoryGcMark,
+  transitionReplicaHistoryGc,
+} from "@tau/database-replication/main/history-gc-participant";
+import { historyReplicaProjection } from "@tau/database-replication/main/history-projection";
+import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
 import { ReplicaStore } from "@tau/database-replication/store";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import {
   AutomaticReplicaSync,
   bytesHash,
   libraryObjectRoot,
   type ReplicaObjectProvider,
 } from "@tau/database-replication/transport";
-import { historyReplicaProjection } from "@tau/database-replication/main/history-projection";
-import { observeReplicaHistoryGc } from "@tau/database-replication/main/history-gc";
-import {
-  prepareReplicaHistoryGcMark,
-  inspectReplicaHistoryGc,
-  transitionReplicaHistoryGc,
-} from "@tau/database-replication/main/history-gc-participant";
-import {
-  executeReplicaHistoryGc,
-  acceptReplicaHistoryGc,
-  admitReplicaHistoryGcPublication,
-  committedReplicaHistoryGc,
-} from "@tau/database-replication/main/history-gc-exchange";
-import {
-  factGcControlMaterial,
-  publishReplicaFactGcControl,
-  type ReplicaFactGcAuthorization,
-} from "@tau/database-replication/fact-gc-control";
-import { historyGcSql, historyGcPolicies, seedHistoryGc } from "./history-gc-fixture";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { canonicalJson, REPLICA_METADATA } from "@tau/db-schema/replication";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { expect, it } from "vitest";
+import * as Y from "yjs";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
+import { historyGcPolicies, historyGcSql, seedHistoryGc } from "./history-gc-fixture";
 
 for (const backend of ["node", "wasm"] as const)
   it(`${backend}核准回收事实不夹带用户输入，失败回滚、丢确认重试与迟到分支在效果公开前水合`, async () => {
@@ -64,7 +65,7 @@ for (const backend of ["node", "wasm"] as const)
     const configuration = { source: "history-gc-exchange", epoch: "epoch", actor: "a" };
     let ready = true;
     const options = {
-      protocolEpoch: 2,
+      protocolEpoch: 1,
       projector: historyReplicaProjection,
       admitMaintenancePublication: admitReplicaHistoryGcPublication,
       publicationPolicy: () => ({ scopes: () => ["history"], ready: () => ready }),
@@ -235,7 +236,7 @@ for (const backend of ["node", "wasm"] as const)
         committed.frame
       );
       expect(source.db.serialize()).toEqual(after);
-      const name = `${libraryObjectRoot(configuration.source, configuration.epoch)}data/epoch-2/events/${bytesHash(committed.frame)}.bin`;
+      const name = `${libraryObjectRoot(configuration.source, configuration.epoch)}data/epoch-1/events/${bytesHash(committed.frame)}.bin`;
       await expect(
         sync.maintain(context => context.publishAdmitted!(committed.frame))
       ).rejects.toThrow("REPLICA_HISTORY_GC_ADMISSION");
@@ -245,7 +246,7 @@ for (const backend of ["node", "wasm"] as const)
       ).rejects.toThrow("gc-upload-ack-lost");
       await sync.maintain(context => context.publishAdmitted!(committed.publication));
       expect(puts.get(name)).toBe(1);
-      expect(await actual.get(name)).toEqual(committed.frame);
+      expect(bytesHash((await actual.get(name))!)).toBe(bytesHash(committed.frame));
       const late = new Y.Doc({ gc: false });
       Y.applyUpdate(late, states[0]!);
       Y.applyUpdate(late, states[1]!);
@@ -624,4 +625,4 @@ for (const backend of ["node", "wasm"] as const)
       for (const store of stores) store.close();
       await relay.close();
     }
-  });
+  }, 30000);

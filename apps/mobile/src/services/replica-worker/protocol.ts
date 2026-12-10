@@ -1,35 +1,39 @@
-import type { ReplicaCheckpointPublicationReceipt } from "@tau/database-replication/checkpoint-transfer";
-import type { ReplicaHistoryGcEndpoint } from "@tau/database-replication/main/history-gc-endpoint";
-import type { ReplicaDiagnosticEvent } from "@tau/database-replication/diagnostics";
-import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
-import type {
-  ReplicaCommitted,
-  ReplicaConfiguration,
-  ReplicaStoreOptions,
-  ReplicaAdmittedPublication,
-} from "@tau/database-replication/store";
 import type { ReplicaBacklog } from "@tau/database-replication/backlog";
-import type { ReplicaFramePage } from "@tau/database-replication/frame-pages";
+import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
+import type { ReplicaCheckpointPublicationReceipt } from "@tau/database-replication/checkpoint-transfer";
+import type { ReplicaDiagnosticEvent } from "@tau/database-replication/diagnostics";
 import type {
   ReplicaFieldOriginal,
   ReplicaFieldOriginalRequest,
 } from "@tau/database-replication/field-original";
+import type { ReplicaFramePage } from "@tau/database-replication/frame-pages";
+import type { ReplicaHistoryGcEndpoint } from "@tau/database-replication/main/history-gc-endpoint";
+import type { ProfileAnchor } from "@tau/database-replication/main/profile-material";
+import type { ReplicaPeerEndpoint } from "@tau/database-replication/peers";
 import type { PublicationFlushResult } from "@tau/database-replication/publication-queue";
-import type { LogicalRow, ReplicaCheckpoint, ReplicationProfile } from "@tau/db-schema/replication";
+import type { ReplicaResourceGcScope } from "@tau/database-replication/resource-gc";
+import type {
+  ReplicaResourceGcParticipation,
+  ReplicaResourceGcProbeInspection,
+  ReplicaResourceGcRequest,
+} from "@tau/database-replication/resource-gc-participant";
+import type { ReplicaRetentionRoots } from "@tau/database-replication/retention-roots";
+import type { ReplicaRollupEndpoint } from "@tau/database-replication/rollup-installation";
+import type {
+  ReplicaAdmittedPublication,
+  ReplicaCommitted,
+  ReplicaConfiguration,
+  ReplicaStoreOptions,
+} from "@tau/database-replication/store";
+import type { ReplicaSchemaAnnouncement } from "@tau/database-replication/unknown-state";
+import type {
+  LogicalRow,
+  ReplicaCheckpoint,
+  ReplicationProfile,
+  RowReference,
+} from "@tau/db-schema/replication";
 import type { MobileCaptureScope } from "../replica-capture";
 import type { createMobileReplicaEndpoint } from "../replica-endpoint";
-import type { ProfileAnchor } from "@tau/database-replication/main/profile-material";
-import type { ReplicaSchemaAnnouncement } from "@tau/database-replication/unknown-state";
-import type { ReplicaPeerEndpoint } from "@tau/database-replication/peers";
-import type { ReplicaRollupEndpoint } from "@tau/database-replication/rollup-installation";
-import type { RowReference } from "@tau/db-schema/replication";
-import type { ReplicaRetentionRoots } from "@tau/database-replication/retention-roots";
-import type { ReplicaResourceGcScope } from "@tau/database-replication/resource-gc";
-import type { ReplicaResourceGcProbeInspection } from "@tau/database-replication/resource-gc-participant";
-import type {
-  ReplicaResourceGcRequest,
-  ReplicaResourceGcParticipation,
-} from "@tau/database-replication/resource-gc-participant";
 export interface MobileReplicaLiveRoots {
   readonly complete: boolean;
   readonly roots: readonly RowReference[];
@@ -97,7 +101,6 @@ export interface WorkerReplicaCalls extends PeerCalls, HistoryGcCalls {
       compatibleReadEpochs?: readonly number[];
     };
   };
-  legacyFieldFrameEpoch: { input: Uint8Array; output: 2 | undefined };
   receive: {
     input: { bytes: Uint8Array; sourceProtocolEpoch?: number };
     output: "known" | "incompatible" | "invalid";

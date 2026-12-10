@@ -1,35 +1,35 @@
 // @vitest-environment node
-import { expect, it, vi } from "vitest";
-vi.mock("electron");
-vi.mock("../../main/modules/video-note-index-queue");
-import Database from "better-sqlite3";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  CapturedSourcePlanner,
+  type CapturedSourceAccess,
+} from "@tau/database-replication/captured-source";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { calendarRecordProjection } from "@tau/database-replication/main/calendar-record-projection";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import {
   canonicalJson,
   compileReplicationProfile,
   replicaMetadataPolicies,
 } from "@tau/db-schema/replication";
 import schema from "@tau/db-schema/schema/main.sql?raw";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { ensureMainSchema } from "../../main/modules/main-schema";
-import { nativeResourcePort, nativeCaptureTail } from "./native-resource-port";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { calendarRecordPolicies } from "./calendar-records-fixture";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import {
-  CapturedSourcePlanner,
-  type CapturedSourceAccess,
-} from "@tau/database-replication/captured-source";
-import { ReplicaStore } from "@tau/database-replication/store";
+import Database from "better-sqlite3";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { expect, it, vi } from "vitest";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
-import { calendarRecordProjection } from "@tau/database-replication/main/calendar-record-projection";
-import { AutomaticReplicaSync } from "@tau/database-replication/transport";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
+import { ensureMainSchema } from "../../main/modules/main-schema";
+import { calendarRecordPolicies } from "./calendar-records-fixture";
+import { nativeCaptureTail, nativeResourcePort } from "./native-resource-port";
+vi.mock("electron");
+vi.mock("../../main/modules/video-note-index-queue");
 
 const hash = (value: Uint8Array | string) => createHash("sha256").update(value).digest("hex");
 type Business = {
@@ -490,7 +490,10 @@ it.runIf(process.env.TAU_MAIN_BUSINESS_CAPTURE === "1")(
       const incremental = process.env.TAU_MAIN_BUSINESS_INCREMENTAL === "1";
       let incrementalEvents = 0;
       if (incremental) {
-        const wasm=process.env.TAU_MAIN_BUSINESS_WASM==="1"?await WasmReplicaRuntime.create():undefined;
+        const wasm =
+          process.env.TAU_MAIN_BUSINESS_WASM === "1"
+            ? await WasmReplicaRuntime.create()
+            : undefined;
         await db.backup(join(directory, "raw-main.db"));
         const access: CapturedSourceAccess = {
           observe: () =>
@@ -524,7 +527,8 @@ it.runIf(process.env.TAU_MAIN_BUSINESS_CAPTURE === "1")(
           },
         };
         const planner = new CapturedSourcePlanner(access, {
-          createDriver: (image: Uint8Array) => wasm?wasm.open(image):new ReplicaDriver({}, Buffer.from(image)),
+          createDriver: (image: Uint8Array) =>
+            wasm ? wasm.open(image) : new ReplicaDriver({}, Buffer.from(image)),
           configuration,
           policies,
           codecs: desktopReplicaCodecs,

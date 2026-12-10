@@ -1,44 +1,49 @@
-import { replicaJoinRollupEpochs } from "@tau/database-replication/rollup-join";
+import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
+import type { ReplicaBootstrapObservation } from "@tau/database-replication/bootstrap";
+import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
+import { Buffer } from "@tau/database-replication/bytes";
+import { prepareCaptureRegistration } from "@tau/database-replication/capture-registration";
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
 import { ReplicaHistoryGcEndpoint } from "@tau/database-replication/main/history-gc-endpoint";
+import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
+import {
+  describeMainReplicaSchemaHistory,
+  initializeMainReplicaProfileHistory,
+  recoverMainReplicaProfilePath,
+} from "@tau/database-replication/main/profile-material";
+import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
+import {
+  cachedReplicaJoinRead,
+  readReplicaJoinSource,
+  replicaJoinRollupEpochs,
+} from "@tau/database-replication/rollup-join";
+import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
+import type { ReplicaStoreOptions } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import type { LogicalRow } from "@tau/db-schema/replication";
+import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import type { ReplicaInvoke } from "../replica-capture";
+import { createMobileCapturePlanner } from "../replica-capture";
+import {
+  commitMobileBootstrapChanges,
+  createMobileChangesetSpools,
+  openMobileJoinPages,
+} from "../replica-changeset-transfer";
+import { mobileReplicaCodecs } from "../replica-codecs";
+import { mobileContentReplicaProjection } from "../replica-content-projection";
+import { createMobileReplicaEndpoint } from "../replica-endpoint";
 import {
   observeMobileReplicaFileSnapshot,
   replicaPlanningDirectory,
 } from "../replica-file-snapshot";
-import {
-  createMobileChangesetSpools,
-  commitMobileBootstrapChanges,
-  openMobileJoinPages,
-} from "../replica-changeset-transfer";
-import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
-import { mainReplicaBootstrapPreparation } from "@tau/database-replication/main/preparation";
-import { mobileReplicaCodecs } from "../replica-codecs";
-import { mobileContentReplicaProjection } from "../replica-content-projection";
-import { mainReplicaStoreOptions } from "@tau/database-replication/main/storage";
-import type { LogicalRow } from "@tau/db-schema/replication";
-import { createMobileReplicaEndpoint } from "../replica-endpoint";
-import { createMobileCapturePlanner } from "../replica-capture";
-import { prepareCaptureRegistration } from "@tau/database-replication/capture-registration";
-import {
-  cachedReplicaJoinRead,
-  readReplicaJoinSource,
-} from "@tau/database-replication/rollup-join";
-import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
-import { prepareReplicaBootstrap } from "@tau/database-replication/bootstrap";
-import type { ReplicaBootstrapObservation } from "@tau/database-replication/bootstrap";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
-import { Buffer } from "@tau/database-replication/bytes";
-import type { ReplicaInvoke } from "../replica-capture";
-import type { WorkerNativeReply, WorkerReplicaCall, WorkerReplicaReply } from "./protocol";
-import type { MobileReplicaLiveRoots, MobileReplicaResourcePins } from "./protocol";
-import {
-  recoverMainReplicaProfilePath,
-  describeMainReplicaSchemaHistory,
-  initializeMainReplicaProfileHistory,
-} from "@tau/database-replication/main/profile-material";
-import SCHEMA_REVISION from "@tau/db-schema/schema/main-version.json";
+import type {
+  MobileReplicaLiveRoots,
+  MobileReplicaResourcePins,
+  WorkerNativeReply,
+  WorkerReplicaCall,
+  WorkerReplicaReply,
+} from "./protocol";
 import { upgradeMobileReplica } from "./upgrade";
-import type { ReplicaStoreOptions } from "@tau/database-replication/store";
 
 let diagnostics: ReplicaDiagnostics | undefined;
 let endpoint: Awaited<ReturnType<typeof createMobileReplicaEndpoint>> | undefined;
@@ -169,7 +174,7 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
             changes: {
               create: changes.create,
               commit: async input => {
-                if (input.join && (capturedOptions.storeOptions.protocolEpoch ?? 0) >= 2)
+                if (input.join && (capturedOptions.storeOptions.protocolEpoch ?? 1) >= 1)
                   await verifyJoin();
                 return commitMobileBootstrapChanges(scope, input, transport);
               },
@@ -314,8 +319,6 @@ async function call(request: WorkerReplicaCall): Promise<unknown> {
       return;
     case "receive":
       return value.receive(request.input.bytes, request.input.sourceProtocolEpoch);
-    case "legacyFieldFrameEpoch":
-      return value.legacyFieldFrameEpoch(request.input);
     case "retryIncompatibleInputs":
       return value.retryIncompatibleInputs();
     case "reconcile":

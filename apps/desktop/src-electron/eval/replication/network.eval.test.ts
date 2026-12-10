@@ -1,36 +1,38 @@
 // @vitest-environment node
-import { afterEach, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
-import Database from "better-sqlite3";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { createServer } from "node:http";
-import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
 import {
-  readReplicaCheckpoint,
   publishReplicaCheckpoint,
+  readReplicaCheckpoint,
   reuseReplicaCheckpointPublication,
 } from "@tau/database-replication/checkpoint-transfer";
+import { referencedPublicationScopes } from "@tau/database-replication/publication-queue";
+import { ReplicaStore } from "@tau/database-replication/store";
+import {
+  AutomaticReplicaSync,
+  bytesHash,
+  ReplicaProviderCursorExpired,
+} from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import {
+  canonicalJson,
+  decodeReplicaCheckpoint,
+  decodeReplicaEvent,
+  wrapReplicaPublicationFrame,
+} from "@tau/db-schema/replication";
+import metadata from "@tau/db-schema/schema/main/54_replication.sql?raw";
+import Database from "better-sqlite3";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { ReplicaProviderCursorExpired } from "@tau/database-replication/transport";
-import {
-  canonicalJson,
-  decodeReplicaEvent,
-  decodeReplicaCheckpoint,
-  wrapReplicaPublicationFrame,
-} from "@tau/db-schema/replication";
-import { peer, visible, binding, policies } from "./fixture";
-import { referencedPublicationScopes } from "@tau/database-replication/publication-queue";
-import metadata from "@tau/db-schema/schema/main/54_replication.sql?raw";
-import { schema } from "./fixture";
-import { openRustReplicaPeer } from "./rust-peer-fixture";
 import { NativeReplicaEndpoint } from "../../main/modules/database-replication/native-endpoint";
+import { binding, peer, policies, schema, visible } from "./fixture";
+import { openRustReplicaPeer } from "./rust-peer-fixture";
 
 function memoryObjects() {
   const objects = new Map<string, Uint8Array>(),
@@ -341,6 +343,7 @@ it("自动通道如实报告准备等待，继续独立数据并从晚封存位�
   syncs.push(sender, receiver);
   await sender.start();
   await receiver.start();
+  await sender.flush();
   expect(sender.status.phase).toBe("waiting");
   expect(target.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("original");
   expect(target.driver.db.prepare("SELECT title FROM folders").pluck().get()).toBe("independent");
@@ -378,6 +381,10 @@ it("本地 HTTP 通道缺少组内一个对象时独立数据先到，补片后�
   const outgoing = new AutomaticReplicaSync(
     {
       configuration: source.configuration,
+      protocolEpoch: source.protocolEpoch,
+      compatibleReadEpochs: source.compatibleReadEpochs,
+      schemaMaterial: source.schemaMaterial.bind(source),
+      acceptSchema: source.acceptSchema.bind(source),
       profile: source.profile,
       checkpointSource: source.checkpointSource.bind(source),
       frames: source.frames.bind(source),
@@ -470,7 +477,7 @@ it.each(["invalid", "incompatible"] as const)(
       return sync;
     };
     let sync = createSync();
-    const root = `${sync.dataRoot}events/`;
+    const root = `${sync.libraryRoot}data/epoch-${target.protocolEpoch}/events/`;
     await provider.putImmutable(`${root}${bytesHash(bad)}.bin`, bad);
     await provider.putImmutable(`${root}${bytesHash(frame)}.bin`, frame);
     await expect(sync.start()).rejects.toThrow("同步输入");
@@ -505,54 +512,37 @@ it.each(["invalid", "incompatible"] as const)(
   }
 );
 
-it("发现较新的数据库代次时要求升级，保留离线发件和本机数据", async () => {
-  const old = await peer(),
-    newer = await peer(old.checkpoint());
-  stores.push(old, newer);
-  old.write(db => db.prepare("INSERT INTO notes(title,body)VALUES('离线待发','不能清除')").run());
-  const before = old.frames().map(bytes => new TextDecoder().decode(bytes));
-  const relay = await startLocalReplicaRelay({
-    database: join(mkdtempSync(join(tmpdir(), "tau-schema-gate-")), "objects.db"),
+it("发现更高协议代次时停推并保全本机队列，显式兼容的新端仍能读取第一代", async () => {
+  const old = await peer();
+  const newer = await peer(old.checkpoint(), ":memory:", "future-reader", {
+    storeOptions: { protocolEpoch: 2, compatibleReadEpochs: [1] },
   });
-  relays.push(relay);
-  const initial = new AutomaticReplicaSync(
-    newer,
-    new LoopbackReplicaProvider(relay.url, relay.token),
-    1,
-    60000
+  stores.push(old, newer);
+  const { provider, writes } = memoryObjects();
+  const first = new AutomaticReplicaSync(old, provider, 1, 60000);
+  syncs.push(first);
+  await first.start();
+  old.write(db => db.prepare("INSERT INTO notes(title,body)VALUES('shared','original')").run());
+  await first.flush();
+  await first.stop();
+  old.write(db => db.prepare("INSERT INTO notes(title,body)VALUES('offline','retained')").run());
+  const before = old.frames().map(bytesHash);
+  const future = new AutomaticReplicaSync(newer, provider, 1, 60000);
+  syncs.push(future);
+  await future.start();
+  expect(newer.driver.db.prepare("SELECT body FROM notes WHERE title='shared'").pluck().get()).toBe(
+    "original"
   );
-  syncs.push(initial);
-  await initial.start();
-  await initial.stop();
-  const forgotten = new AutomaticReplicaSync(
-    newer,
-    new LoopbackReplicaProvider(relay.url, relay.token),
-    2,
-    60000
+  await future.stop();
+  const count = writes.length;
+  const original = new AutomaticReplicaSync(old, provider, 1, 60000);
+  syncs.push(original);
+  await expect(original.start()).rejects.toThrow("REPLICA_PROTOCOL_EPOCH_REQUIRED");
+  expect(writes).toHaveLength(count);
+  expect(old.frames().map(bytesHash)).toEqual(before);
+  expect(old.driver.db.prepare("SELECT body FROM notes WHERE title='offline'").pluck().get()).toBe(
+    "retained"
   );
-  syncs.push(forgotten);
-  await expect(forgotten.start()).rejects.toThrow("REPLICA_DATA_SCOPE_MIGRATION_REQUIRED");
-  await forgotten.stop();
-  const current = new AutomaticReplicaSync(
-    newer,
-    new LoopbackReplicaProvider(relay.url, relay.token),
-    2,
-    100,
-    undefined,
-    initial.dataScope
-  );
-  syncs.push(current);
-  await current.start();
-  const incompatible = new AutomaticReplicaSync(
-    old,
-    new LoopbackReplicaProvider(relay.url, relay.token),
-    1,
-    100
-  );
-  syncs.push(incompatible);
-  await expect(incompatible.start()).rejects.toThrow("升级");
-  expect(old.frames().map(bytes => new TextDecoder().decode(bytes))).toEqual(before);
-  expect(old.driver.db.prepare("SELECT body FROM notes").pluck().get()).toBe("不能清除");
 });
 
 it("跨版本HTTP同步沿原命名空间保留旧字节，补接旧收件与离线发件，丢确认和重开不再上传旧事实", async () => {
@@ -625,7 +615,7 @@ it("跨版本HTTP同步沿原命名空间保留旧字节，补接旧收件与离
   const queueA = a.driver.db.prepare("SELECT * FROM replica_outbox ORDER BY rowid").all();
   const missingScope = new AutomaticReplicaSync(a, provider, 2, 60000);
   syncs.push(missingScope);
-  await expect(missingScope.start()).rejects.toThrow("REPLICA_DATA_SCOPE_MIGRATION_REQUIRED");
+  await expect(missingScope.start()).rejects.toThrow("REPLICA_DATA_SCOPE_CONFLICT");
   await missingScope.stop();
   expect(inventory()).toEqual(original);
   const sender = new AutomaticReplicaSync(a, provider, 2, 60000, undefined, origin);
@@ -660,7 +650,21 @@ it("跨版本HTTP同步沿原命名空间保留旧字节，补接旧收件与离
   expect(await oldB.receive(damaged)).toBe("incompatible");
   await expect(oldReceiver.start()).rejects.toThrow("升级");
   await oldReceiver.stop();
-  expect(oldB.frames().map(bytes => Buffer.from(bytes))).toEqual(pendingB);
+  expect(oldB.frames().map(bytesHash).sort()).toEqual(
+    [
+      ...new Set(
+        [
+          ...pendingB,
+          ...rawA.filter(
+            bytes =>
+              JSON.parse(Buffer.from(bytes).toString()).id !==
+              JSON.parse(Buffer.from(newer).toString()).id
+          ),
+          wrapped,
+        ].map(bytesHash)
+      ),
+    ].sort()
+  );
   let b = await migrate(oldB);
   const receiver = new AutomaticReplicaSync(b, provider, 2, 60000, undefined, origin);
   syncs.push(receiver);
@@ -706,7 +710,7 @@ it("跨版本HTTP同步沿原命名空间保留旧字节，补接旧收件与离
   const expected = [
     ...new Set(
       [...rawA, ...pendingB, wrapped]
-        .map(bytes => `${oldSender.dataRoot}events/${bytesHash(bytes)}.bin`)
+        .map(bytes => `${oldSender.eventsRoot}${bytesHash(bytes)}.bin`)
         .filter(name => !names.has(name))
     ),
   ].sort();
@@ -721,7 +725,10 @@ it("跨版本HTTP同步沿原命名空间保留旧字节，补接旧收件与离
   expect(
     inventory()
       .filter(object => object.name.includes("/data/"))
-      .every(object => object.name.startsWith(oldSender.dataRoot))
+      .every(
+        object =>
+          object.name.startsWith(oldSender.dataRoot) || object.name.startsWith(oldSender.eventsRoot)
+      )
   ).toBe(true);
   expect(sender.dataRoot).toBe(oldSender.dataRoot);
   expect(receiver.dataRoot).toBe(oldSender.dataRoot);
@@ -747,7 +754,7 @@ it("跨版本HTTP同步沿原命名空间保留旧字节，补接旧收件与离
   expect(puts.slice(cold)).toEqual([]);
   const forgotten = new AutomaticReplicaSync(a, provider, 3, 60000);
   syncs.push(forgotten);
-  await expect(forgotten.start()).rejects.toThrow("REPLICA_DATA_SCOPE_MIGRATION_REQUIRED");
+  await expect(forgotten.start()).rejects.toThrow("REPLICA_DATA_SCOPE_CONFLICT");
   await forgotten.stop();
   const next = new AutomaticReplicaSync(a, provider, 3, 60000, undefined, origin);
   syncs.push(next);
@@ -791,7 +798,7 @@ it("离线唯一约束自动收敛并保留原包，后续独立事务继续同�
   syncs.push(sync);
   const publish = async () => {
     for (const frame of source.frames())
-      await provider.putImmutable(`${sync.dataRoot}events/${bytesHash(frame)}.bin`, frame);
+      await provider.putImmutable(`${sync.eventsRoot}${bytesHash(frame)}.bin`, frame);
   };
   await publish();
   await sync.start();
@@ -1207,7 +1214,7 @@ it("同步服务丢失对象后游标失效可从本机耐久日志重建，晚�
   left.write(db => db.exec("INSERT INTO notes(title,body)VALUES('耐久输入','不能丢失')"));
   await sender.flush();
   await receiver.flush();
-  const previous = await provider.changes(`${sender.dataRoot}events/`),
+  const previous = await provider.changes(`${sender.eventsRoot}`),
     token = relay.token,
     port = Number(new URL(relay.url).port);
   relays.pop();
@@ -1219,7 +1226,7 @@ it("同步服务丢失对象后游标失效可从本机耐久日志重建，晚�
   });
   relays.push(relay);
   await vi.waitFor(() =>
-    expect(provider.changes(`${sender.dataRoot}events/`, previous.cursor)).rejects.toBeInstanceOf(
+    expect(provider.changes(`${sender.eventsRoot}`, previous.cursor)).rejects.toBeInstanceOf(
       ReplicaProviderCursorExpired
     )
   );
@@ -1262,6 +1269,10 @@ it("服务器已保存但上传确认丢失、接收落盘后回执丢失都可�
     receiver = new AutomaticReplicaSync(
       {
         configuration: right.configuration,
+        protocolEpoch: right.protocolEpoch,
+        compatibleReadEpochs: right.compatibleReadEpochs,
+        schemaMaterial: right.schemaMaterial.bind(right),
+        acceptSchema: right.acceptSchema.bind(right),
         profile: right.profile,
         checkpointSource: right.checkpointSource.bind(right),
         frames: right.frames.bind(right),
@@ -1469,7 +1480,7 @@ it("回收参与状态保留旧队列和新编辑，冷重开继续零发布，�
   directories.push(directory);
   const file = join(directory, "source.db"),
     remote = memoryObjects();
-  const options = { storeOptions: { protocolEpoch: 2, compatibleReadEpochs: [1] } };
+  const options = { storeOptions: { protocolEpoch: 1, compatibleReadEpochs: [] } };
   let source = await peer(undefined, file, "fenced-source", options);
   source.write(db => db.exec("INSERT INTO notes(title,body)VALUES('first','retained first')"));
   const first = source.frames().map(bytes => Buffer.from(bytes));

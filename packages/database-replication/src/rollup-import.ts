@@ -1,5 +1,3 @@
-import type Database from "better-sqlite3";
-import { replicaReadProtocolEpochs } from "./protocol-epochs";
 import {
   canonicalJson,
   decodeReplicaCheckpoint,
@@ -17,33 +15,33 @@ import {
   type ReplicationProfile,
   type TablePolicy,
 } from "@tau/db-schema/replication";
-import { isReplicaBytes, Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
+import type Database from "better-sqlite3";
+import { readReplicaAppliedHorizon } from "./applied-horizon";
+import { Buffer, decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
 import { quoteIdentifier } from "./catalog";
 import type { ReplicaDriver } from "./driver";
-import { bytesHash } from "./objects";
 import { inflateReplicaFields, replicaFieldStorage, type ReplicaFieldKind } from "./large-field";
-import { ReplicaRows } from "./rows";
-import { ReplicaRowRecords } from "./row-records";
-import { encodeStoredRow } from "./row-encoding";
-import { decodeStoredKey } from "./stored-values";
-import { decodeReplicaProfileMaterial } from "./schema-history";
-import { ReplicaStore, type ReplicaConfiguration, type ReplicaStoreOptions } from "./store";
-import { readReplicaAppliedHorizon } from "./applied-horizon";
-import { createReplicaRollupFields, REPLICA_ROLLUP_METADATA } from "./rollup-state";
+import { bytesHash } from "./objects";
+import { replicaReadProtocolEpochs } from "./protocol-epochs";
 import { assertReplicaRollupInstallation, readReplicaRollupSchemas } from "./rollup-installation";
+import { createReplicaRollupFields, REPLICA_ROLLUP_METADATA } from "./rollup-state";
 import {
-  REPLICA_ROLLUP_SECTIONS,
   readReplicaRollupPage,
+  REPLICA_ROLLUP_SECTIONS,
   type ReplicaRollupPart,
   type ReplicaRollupSection,
   type VerifiedReplicaRollup,
 } from "./rollup-transfer";
-
+import { encodeStoredRow } from "./row-encoding";
+import { ReplicaRowRecords } from "./row-records";
+import { ReplicaRows } from "./rows";
+import { decodeReplicaProfileMaterial } from "./schema-history";
+import { ReplicaStore, type ReplicaConfiguration, type ReplicaStoreOptions } from "./store";
+import { decodeStoredKey } from "./stored-values";
 function invalid(): never {
   throw new Error("REPLICA_ROLLUP_INVALID: 滚动状态与原始输入不符，原材料保留");
 }
 type Pages = (kind: ReplicaRollupSection) => Iterable<readonly Uint8Array[]>;
-
 function restoreOrigins(
   driver: ReplicaDriver,
   pages: Pages,
@@ -67,7 +65,6 @@ function restoreOrigins(
     }
   records.restoreBaselineOrder(seen);
 }
-
 function restoreMetadata(driver: ReplicaDriver, pages: Pages) {
   const tables = new Map(
     REPLICA_ROLLUP_METADATA.map(table => {
@@ -97,7 +94,6 @@ function restoreMetadata(driver: ReplicaDriver, pages: Pages) {
       table.insert.run(...values.map(nativeValue));
     }
 }
-
 function verifyOriginals(
   store: ReplicaStore,
   profiles: readonly ReplicationProfile[],
@@ -108,7 +104,11 @@ function verifyOriginals(
   const db = store.driver.db;
   const event = (
     bytes: Uint8Array
-  ): { event: ReplicaEvent; grouped: boolean; eventBytes: Uint8Array } => {
+  ): {
+    event: ReplicaEvent;
+    grouped: boolean;
+    eventBytes: Uint8Array;
+  } => {
     const input = readObject(JSON.parse(decodeUtf8(bytes))),
       body = input.kind === "publication" ? readObject(input.event) : input;
     const profile = profiles.find(profile => profile.hash === body.profile);
@@ -177,7 +177,11 @@ function verifyOriginals(
   }
   for (const item of db
     .prepare("SELECT * FROM replica_applications ORDER BY rowid")
-    .iterate() as Iterable<{ event_id: string; status: string; detail: string }>) {
+    .iterate() as Iterable<{
+    event_id: string;
+    status: string;
+    detail: string;
+  }>) {
     const detail = readObject(JSON.parse(item.detail));
     if (
       !["applied", "conflict"].includes(item.status) ||
@@ -188,7 +192,10 @@ function verifyOriginals(
   }
   for (const item of db
     .prepare("SELECT * FROM replica_publications ORDER BY rowid")
-    .iterate() as Iterable<{ id: string; manifest: string }>) {
+    .iterate() as Iterable<{
+    id: string;
+    manifest: string;
+  }>) {
     const group = readReplicaPublicationGroup(
       JSON.parse(item.manifest),
       store.limits.maxDependencies
@@ -220,7 +227,6 @@ function verifyOriginals(
   )
     invalid();
 }
-
 /** 只向未登记的空目标接纳；正式配对在隔离候选内规划，当前状态与原包同事务封口。 */
 export async function importReplicaRollup(input: {
   readonly driver: ReplicaDriver;
@@ -267,7 +273,7 @@ export async function importReplicaRollup(input: {
     spool.db.exec(
       "CREATE TABLE pages(position INTEGER PRIMARY KEY,kind TEXT NOT NULL,part TEXT NOT NULL,payload BLOB NOT NULL);CREATE TABLE origins(row_key TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID"
     );
-    const fields = manifest.protocolEpoch === 3 ? createReplicaRollupFields(spool.db) : undefined;
+    const fields = createReplicaRollupFields(spool.db);
     const stage = spool.db.prepare("INSERT INTO pages(kind,part,payload) VALUES(?,?,?)");
     for (const kind of REPLICA_ROLLUP_SECTIONS)
       for await (const item of rollup.parts(kind)) {
@@ -283,7 +289,11 @@ export async function importReplicaRollup(input: {
       let after = 0n;
       for (;;) {
         const row = next.get(kind, after) as
-          | { position: bigint; part: string; payload: Uint8Array }
+          | {
+              position: bigint;
+              part: string;
+              payload: Uint8Array;
+            }
           | undefined;
         if (!row) break;
         after = row.position;

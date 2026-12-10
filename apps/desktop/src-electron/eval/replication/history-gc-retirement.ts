@@ -1,23 +1,23 @@
-import { expect } from "vitest";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { randomUUID } from "node:crypto";
-import { canonicalJson, type TablePolicy } from "@tau/db-schema/replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { ReplicaStore } from "@tau/database-replication/store";
-import type { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import {
-  AutomaticReplicaSync,
-  bytesHash,
-  type ReplicaObjectProvider,
-} from "@tau/database-replication/transport";
 import { ReplicaFactGcChannel } from "@tau/database-replication/fact-gc-channel";
+import { decodeReplicaFactGcMark } from "@tau/database-replication/fact-gc-mark";
 import {
   replicaHistoryGcPorts,
   type ReplicaHistoryGcEndpoint,
 } from "@tau/database-replication/main/history-gc-endpoint";
 import { replicaLocalFactGcPlans } from "@tau/database-replication/resource-gc-fence";
-import { decodeReplicaFactGcMark } from "@tau/database-replication/fact-gc-mark";
+import { ReplicaStore } from "@tau/database-replication/store";
+import {
+  AutomaticReplicaSync,
+  bytesHash,
+  type ReplicaObjectProvider,
+} from "@tau/database-replication/transport";
+import type { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { canonicalJson, type TablePolicy } from "@tau/db-schema/replication";
+import { randomUUID } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 
 export async function verifyHistoryGcRetirement(input: {
@@ -112,7 +112,7 @@ export async function verifyHistoryGcRetirement(input: {
         if (event.id === "a#1" || (committed && event.id === "a#2")) selected.set(name, bytes);
       } else if (name.includes("/peers/")) {
         if (knownPeers.has(bytesHash(bytes))) selected.set(name, bytes);
-      } else if (!name.includes("/schema/") || name.includes("/schema/epoch-2/52/"))
+      } else if (!name.includes("/schema/") || name.includes("/schema/epoch-1/52/"))
         selected.set(name, bytes);
     }
     let puts = 0;
@@ -151,7 +151,7 @@ export async function verifyHistoryGcRetirement(input: {
             epoch: input.epoch,
             profile: store.profile.hash,
             checkpoint: store.publicationCheckpointSource().header.id,
-            protocolEpoch: 2,
+            protocolEpoch: 1,
             schemaRevision: 52,
           },
           actor: store.configuration.actor,

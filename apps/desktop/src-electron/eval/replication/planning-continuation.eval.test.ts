@@ -1,34 +1,33 @@
 // @vitest-environment node
-import { afterEach, expect, it, vi } from "vitest";
-import { createHash, randomUUID } from "node:crypto";
-import {
-  canonicalJson,
-  sqlValue,
-  REPLICA_METADATA,
-  type ReplicaCheckpoint,
-  type ReplicaCheckpointSource,
-  type ReplicaCodecs,
-  type TablePolicy,
-} from "@tau/db-schema/replication";
+import { jsonValueReplicaCodec } from "@tau/collaboration/replication";
 import {
   CapturedSourcePlanner,
   type CapturedSourceAccess,
   type CapturedSourceReceipt,
 } from "@tau/database-replication/captured-source";
+import type { ReplicaDriver as SharedReplicaDriver } from "@tau/database-replication/driver";
 import {
   PlannedReplicaEndpoint,
   type PlannedReplicaAccess,
 } from "@tau/database-replication/planned-endpoint";
-import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
-import type { ReplicaDriver as SharedReplicaDriver } from "@tau/database-replication/driver";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaRows } from "@tau/database-replication/rows";
-import { upgradeReplicaReferenceStorage } from "@tau/database-replication/metadata-maintenance";
-import { jsonValueReplicaCodec } from "@tau/collaboration/replication";
 import {
-  encodeReplicaSchemaHistory,
   decodeReplicaSchemaHistory,
+  encodeReplicaSchemaHistory,
 } from "@tau/database-replication/schema-history";
+import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import {
+  canonicalJson,
+  REPLICA_METADATA,
+  sqlValue,
+  type ReplicaCheckpoint,
+  type ReplicaCheckpointSource,
+  type ReplicaCodecs,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import { createHash, randomUUID } from "node:crypto";
+import { afterEach, expect, it, vi } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 
 const schema =
@@ -51,7 +50,6 @@ async function fixture(
   rules: {
     policies?: Record<string, TablePolicy>;
     codecs?: ReplicaCodecs;
-    integer?: boolean;
     createDriver?: (image: Uint8Array) => SharedReplicaDriver;
   } = {}
 ) {
@@ -70,7 +68,7 @@ async function fixture(
   )
     .map(row => row.sql)
     .join("; ");
-  let baseline = await ReplicaStore.open(
+  const baseline = await ReplicaStore.open(
     native,
     configuration,
     policies,
@@ -78,18 +76,6 @@ async function fixture(
     undefined,
     codecs
   );
-  if (rules.integer) {
-    baseline.close({ keepDatabase: true });
-    native.db.transaction(() => upgradeReplicaReferenceStorage(native.db)).immediate();
-    baseline = await ReplicaStore.open(
-      native,
-      configuration,
-      policies,
-      undefined,
-      undefined,
-      codecs
-    );
-  }
   owned.push(() => baseline.close());
   const checkpoint = baseline.checkpoint();
   const scope = {
@@ -380,52 +366,42 @@ async function fixture(
   };
 }
 
-it.each([false, true])(
-  "规划端物理见证分页保持原检查点字节，来源增量后续读取和冷重开不改写基线（整数布局=%s）",
-  async integer => {
-    const rules = {
-      integer,
-      policies: { facts: { appendOnly: true, rowSnapshot: "immutable-physical@1" as const } },
-    };
-    const f = await fixture(
-      64,
-      driver => driver.db.exec("INSERT INTO facts VALUES(1,'baseline',0),(2,'second',1)"),
-      rules
-    );
-    const remote = await f.peer("peer");
-    const collect = async (publication = true) => {
-      const source = await (publication
-        ? f.endpoint.publicationCheckpointSource()
-        : f.endpoint.checkpointSource());
-      const rows = [];
-      for await (const page of source.pages) rows.push(...page);
-      expect(rows.length).toBe(source.rowCount);
-      return canonicalJson({ ...source.header, rows });
-    };
-    const original = canonicalJson(remote.checkpoint());
-    expect(await collect()).toBe(original);
-    expect(await collect(false)).toBe(original);
-    const stored = f.native.db
-      .prepare(`SELECT * FROM replica_rows ORDER BY ${integer ? "id" : "row_key"}`)
-      .all();
-    f.write("INSERT INTO facts VALUES(3,'offline',9)");
-    await f.planner.convert();
-    expect(await collect()).toBe(original);
-    expect(
-      f.native.db
-        .prepare(
-          `SELECT * FROM replica_rows WHERE baseline IS NOT NULL ORDER BY ${integer ? "id" : "row_key"}`
-        )
-        .all()
-    ).toEqual(stored);
-    await f.replay();
-    const cold = await f.openEndpoint();
-    const source = await cold.publicationCheckpointSource(),
-      rows = [];
+it("规划端物理见证分页保持原检查点字节，来源增量后续读取和冷重开不改写基线", async () => {
+  const rules = {
+    policies: { facts: { appendOnly: true, rowSnapshot: "immutable-physical@1" as const } },
+  };
+  const f = await fixture(
+    64,
+    driver => driver.db.exec("INSERT INTO facts VALUES(1,'baseline',0),(2,'second',1)"),
+    rules
+  );
+  const remote = await f.peer("peer");
+  const collect = async (publication = true) => {
+    const source = await (publication
+      ? f.endpoint.publicationCheckpointSource()
+      : f.endpoint.checkpointSource());
+    const rows = [];
     for await (const page of source.pages) rows.push(...page);
-    expect(canonicalJson({ ...source.header, rows })).toBe(original);
-  }
-);
+    expect(rows.length).toBe(source.rowCount);
+    return canonicalJson({ ...source.header, rows });
+  };
+  const original = canonicalJson(remote.checkpoint());
+  expect(await collect()).toBe(original);
+  expect(await collect(false)).toBe(original);
+  const stored = f.native.db.prepare(`SELECT * FROM replica_rows ORDER BY id`).all();
+  f.write("INSERT INTO facts VALUES(3,'offline',9)");
+  await f.planner.convert();
+  expect(await collect()).toBe(original);
+  expect(
+    f.native.db.prepare(`SELECT * FROM replica_rows WHERE baseline IS NOT NULL ORDER BY id`).all()
+  ).toEqual(stored);
+  await f.replay();
+  const cold = await f.openEndpoint();
+  const source = await cold.publicationCheckpointSource(),
+    rows = [];
+  for await (const page of source.pages) rows.push(...page);
+  expect(canonicalJson({ ...source.header, rows })).toBe(original);
+});
 
 // 真机首批只有本机路径回执，却在消费前重放六十万条无关事实。
 it.each(["Node", "WASM"] as const)(
@@ -654,7 +630,7 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
     checkpoint: f.native.db.prepare("SELECT checkpoint FROM replica_state").pluck().get(),
     rows: f.native.db
       .prepare(
-        "SELECT row_key,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key"
+        "SELECT id AS row_key,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key"
       )
       .all(),
   });
@@ -785,7 +761,7 @@ it("规划端升级和丢确认后仍发布原基线，派生分页与旧收件�
   expect(
     joiningDriver.db
       .prepare(
-        "SELECT row_key,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key"
+        "SELECT id AS row_key,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key"
       )
       .all()
   ).toEqual(frozenBaseline.rows);
@@ -1046,7 +1022,7 @@ it("规划端只有本机完整根仍不能授权，原生见证失效或读取�
 
 it("规划端查询当前原生参与状态，捕获新输入时继续保留栅栏且不依赖旧候选缓存", async () => {
   const f = await fixture();
-  const indexed = await f.openEndpoint({ protocolEpoch: 2 });
+  const indexed = await f.openEndpoint({ protocolEpoch: 1 });
   f.native.db.exec(
     "CREATE TEMP TABLE index_parent(id INTEGER PRIMARY KEY);CREATE TEMP TABLE index_child(id INTEGER REFERENCES index_parent(id) DEFERRABLE INITIALLY DEFERRED);CREATE TEMP TRIGGER index_target_failed AFTER INSERT ON replica_reference_targets BEGIN INSERT INTO index_child VALUES(404);END"
   );

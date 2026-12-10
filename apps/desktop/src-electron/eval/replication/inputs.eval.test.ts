@@ -1,7 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { setImmediate } from "node:timers/promises";
+import type { ReplicaStore, ReplicaStoreOptions } from "@tau/database-replication/store";
 import {
   canonicalJson,
   decodeReplicaEvent,
@@ -10,12 +7,12 @@ import {
   wrapReplicaPublicationFrame,
   type ReplicaCheckpoint,
 } from "@tau/db-schema/replication";
-import type {
-  ReplicaStore,
-  ReplicaStoreOptions,
-} from "@tau/database-replication/store";
-import { peer } from "./fixture";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { afterEach, expect, it, vi } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { peer } from "./fixture";
 
 it("本机捕获直接还原来源触发器结果，失败后仍恢复触发器并保留正常安装的副作用检查", () => {
   const schema = `CREATE TABLE raw_records(id INTEGER PRIMARY KEY,value TEXT NOT NULL);

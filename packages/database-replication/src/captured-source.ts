@@ -1,23 +1,22 @@
-import { readReplicaDelta, type ReplicaChangesetSource, type ReplicaDeltaSpool } from "./changeset";
-import { ReplicaDiagnostics } from "./diagnostics";
-import { isReplicaBytes, Buffer } from "./bytes";
-import { createHash } from "./crypto";
 import {
   canonicalJson,
   compileReplicationProfile,
-  replicaMetadataPolicies,
   REPLICA_METADATA,
+  replicaMetadataPolicies,
   type ReplicaCodecs,
   type TablePolicy,
 } from "@tau/db-schema/replication";
-import type { ReplicaDriver } from "./driver";
-import { readReplicationCatalog } from "./catalog";
-import { standaloneImage } from "./physical";
-import { ReplicaStore, type ReplicaStoreOptions } from "./store";
-import type { PlannedReplicaCommit } from "./planned-endpoint";
 import { applyAllocatorSequences } from "./allocator-sequences";
+import { Buffer, isReplicaBytes } from "./bytes";
+import { readReplicationCatalog } from "./catalog";
+import { readReplicaDelta, type ReplicaChangesetSource, type ReplicaDeltaSpool } from "./changeset";
+import { createHash } from "./crypto";
+import { ReplicaDiagnostics } from "./diagnostics";
+import type { ReplicaDriver } from "./driver";
 import { initializeReplicaMetadata } from "./metadata-maintenance";
-
+import { standaloneImage } from "./physical";
+import type { PlannedReplicaCommit } from "./planned-endpoint";
+import { ReplicaStore, type ReplicaStoreOptions } from "./store";
 export interface CapturedSourceConfiguration {
   readonly sourceId: string;
   readonly generation: string;
@@ -37,7 +36,9 @@ interface Batch extends CapturedSourceReceipt {
   readonly bytes?: Buffer;
 }
 export type CapturedSourceTail =
-  | { readonly status: "snapshot-required" }
+  | {
+      readonly status: "snapshot-required";
+    }
   | {
       readonly status: "ready";
       readonly stamp: string;
@@ -48,10 +49,19 @@ export type CapturedSourceTail =
       }[];
     };
 export interface CapturedSourceAccess {
-  observe(): Promise<{ stamp: string; pending: boolean }>;
+  observe(): Promise<{
+    stamp: string;
+    pending: boolean;
+  }>;
   tail(input: { expected: string; after: string }): Promise<CapturedSourceTail>;
-  snapshot(): Promise<{ stamp: string; image: Uint8Array }>;
-  openSnapshot?(): Promise<{ stamp: string; driver: ReplicaDriver }>;
+  snapshot(): Promise<{
+    stamp: string;
+    image: Uint8Array;
+  }>;
+  openSnapshot?(): Promise<{
+    stamp: string;
+    driver: ReplicaDriver;
+  }>;
   readonly localInverse?: true;
   inverse(receipt: CapturedSourceReceipt): Promise<Uint8Array>;
   commit(input: {
@@ -81,7 +91,10 @@ export interface CapturedSourceOptions {
   readonly maxBytes?: number;
 }
 export type CapturedSourceResult =
-  | { readonly status: "idle" | "stale"; readonly converted: 0 }
+  | {
+      readonly status: "idle" | "stale";
+      readonly converted: 0;
+    }
   | {
       readonly status: "committed";
       readonly converted: number;
@@ -97,7 +110,6 @@ const hash = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).
 const metadata = REPLICA_METADATA.filter(
   table => !table.startsWith("replica_capture_") && table !== "replica_install_context"
 );
-
 /** 本机批次须以实际SQL回放证明没有事实或元数据副作用，才可免于冷重放。 */
 function replayLocalCapture(
   store: ReplicaStore,
@@ -128,10 +140,8 @@ function replayLocalCapture(
   store.invalidatePlanning({ previousStamp, changes });
   return true;
 }
-
 const capturePageSize = 128;
 const maxCaptureBytes = 64 * 1024 * 1024;
-
 function readBatchPage(
   driver: ReplicaDriver,
   configuration: CapturedSourceConfiguration,
@@ -139,11 +149,9 @@ function readBatchPage(
   after?: string
 ): Batch[] {
   const rows = driver.db
-    .prepare(
-      `SELECT id,transaction_id,configuration,byte_length,part_count,payload_hash
+    .prepare(`SELECT id,transaction_id,configuration,byte_length,part_count,payload_hash
        FROM replica_capture_batches ${after === undefined ? "" : descending ? "WHERE id<?" : "WHERE id>?"}
-       ORDER BY id ${descending ? "DESC" : "ASC"} LIMIT ${capturePageSize}`
-    )
+       ORDER BY id ${descending ? "DESC" : "ASC"} LIMIT ${capturePageSize}`)
     .safeIntegers(true)
     .all(...(after === undefined ? [] : [BigInt(after)])) as {
     id: bigint;
@@ -186,7 +194,11 @@ function readBytes(driver: ReplicaDriver, batch: Batch): Buffer {
   const rows = driver.db
     .prepare("SELECT part,bytes,sha256 FROM replica_capture_parts WHERE batch_id=? ORDER BY part")
     .safeIntegers(true)
-    .iterate(BigInt(batch.id)) as Iterable<{ part: bigint; bytes: Buffer; sha256: string }>;
+    .iterate(BigInt(batch.id)) as Iterable<{
+    part: bigint;
+    bytes: Buffer;
+    sha256: string;
+  }>;
   const result = Buffer.alloc(batch.length);
   let part = 0,
     offset = 0;
@@ -208,7 +220,6 @@ function readBytes(driver: ReplicaDriver, batch: Batch): Buffer {
     throw new Error("原生捕获批次不完整，原件保留");
   return result;
 }
-
 async function openObservation(
   access: CapturedSourceAccess,
   options: CapturedSourceOptions
@@ -249,11 +260,9 @@ async function openObservation(
     )
       throw new Error("原生捕获配置已变化");
     initializeReplicaMetadata(driver.db);
-    const needWitness =
-      options.storeOptions?.protocolEpoch === 3 &&
-      !driver.db
-        .prepare("SELECT 1 FROM replica_schema_versions WHERE profile_hash=?")
-        .get(configuration.profileHash);
+    const needWitness = !driver.db
+      .prepare("SELECT 1 FROM replica_schema_versions WHERE profile_hash=?")
+      .get(configuration.profileHash);
     let witness: string | undefined;
     const profile = await compileReplicationProfile(
       readReplicationCatalog(driver.db),
@@ -304,7 +313,7 @@ async function openObservation(
       undefined,
       options.codecs,
       // 来源投影已经随原事务提交，重新派生会破坏下一批捕获的准确前值。
-      { ...options.storeOptions, projector: undefined, compactMetadata: false }
+      { ...options.storeOptions, projector: undefined }
     );
     access.check();
     const last = batches.at(-1);
@@ -328,7 +337,6 @@ async function openObservation(
     throw error;
   }
 }
-
 interface CapturedObservation {
   readonly driver: ReplicaDriver;
   readonly store: ReplicaStore;
@@ -338,10 +346,12 @@ interface CapturedObservation {
   witness?: string;
   stamp: string;
   delta: boolean;
-  continuation?: { expected: string; sequences: Readonly<Record<string, string>> };
+  continuation?: {
+    expected: string;
+    sequences: Readonly<Record<string, string>>;
+  };
   sequences?: Readonly<Record<string, string>>;
 }
-
 /** 当前业务可领先元数据；缓存只保留已证明的隔离观察，不是另一份权威库。 */
 export class CapturedSourcePlanner {
   readonly #trace: ReplicaDiagnostics;
@@ -743,7 +753,6 @@ export class CapturedSourcePlanner {
     return true;
   }
 }
-
 export async function convertCapturedSource(
   access: CapturedSourceAccess,
   options: CapturedSourceOptions

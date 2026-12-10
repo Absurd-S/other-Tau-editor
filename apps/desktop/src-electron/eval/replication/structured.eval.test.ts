@@ -1,9 +1,6 @@
-import { afterEach, expect, it } from "vitest";
-import { randomUUID } from "node:crypto";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { sqlSnapshotReplicaCodec } from "@tau/database-replication/sql-snapshots";
+import { ReplicaStore } from "@tau/database-replication/store";
 import {
   canonicalJson,
   decodeReplicaEvent,
@@ -12,16 +9,19 @@ import {
   type ReplicaCheckpoint,
   type TablePolicy,
 } from "@tau/db-schema/replication";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { sqlSnapshotReplicaCodec } from "@tau/database-replication/sql-snapshots";
+import metadata from "@tau/db-schema/schema/main/54_replication.sql?raw";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { binding, exchange, namespace, visible } from "./fixture";
-import { openRustReplicaPeer } from "./rust-peer-fixture";
 import {
   NativeReplicaEndpoint,
   nativePeerRequest,
 } from "../../main/modules/database-replication/native-endpoint";
-import metadata from "@tau/db-schema/schema/main/54_replication.sql?raw";
+import { binding, exchange, namespace, visible } from "./fixture";
+import { openRustReplicaPeer } from "./rust-peer-fixture";
 
 const stores: ReplicaStore[] = [];
 afterEach(() => {
@@ -251,11 +251,15 @@ it("既有历史映射和旧事件原字节在重开及检查点加入后保持�
   const actor = randomUUID();
   let source = await replica(policy, undefined, filename, actor);
   const oldKey = `retired:${canonicalJson([namespace.source, [{ kind: "integer", value: "123" }]])}`;
-  source.driver.db
-    .prepare(
-      "INSERT INTO replica_identity(table_name,global_key,birth,local_key)VALUES('notes',?,'retired',?)"
-    )
-    .run(oldKey, canonicalJson([{ kind: "integer", value: "123" }]));
+  const { ReplicaIdentities } = await import("@tau/database-replication/reference-storage");
+  source.driver.db.transaction(() =>
+    new ReplicaIdentities(source.driver.db).persist([
+      {
+        ref: { table: "notes", key: oldKey, birth: "retired" },
+        local: [{ kind: "integer", value: "123" }],
+      },
+    ])
+  )();
   source.write(db =>
     db.exec("INSERT INTO records(title,payload)VALUES('old','{\"history\":123}')")
   );

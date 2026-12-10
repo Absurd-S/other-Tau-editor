@@ -1,18 +1,18 @@
-import type { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { openMobileReplicaFileSnapshot } from "./replica-file-snapshot";
-import { invoke } from "@tauri-apps/api/core";
-import { createMobileDeltaSpool, transferMobileReplicaChanges } from "./replica-changeset-transfer";
+import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
 import {
   PlannedReplicaEndpoint,
   type PlannedReplicaAccess,
 } from "@tau/database-replication/planned-endpoint";
-import type { CapturedSourceOptions } from "@tau/database-replication/captured-source";
+import type { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { invoke } from "@tauri-apps/api/core";
 import { trackLibraryRequest } from "./ipc-requests";
 import {
   createMobileCapturePlanner,
   type MobileCaptureScope,
   type ReplicaInvoke,
 } from "./replica-capture";
+import { createMobileDeltaSpool, transferMobileReplicaChanges } from "./replica-changeset-transfer";
+import { openMobileReplicaFileSnapshot } from "./replica-file-snapshot";
 import {
   prepareMobileReplicaRetention,
   type MobileReplicaRetentionPorts,
@@ -43,7 +43,7 @@ export async function createMobileReplicaEndpoint(
   const endpoint = new PlannedReplicaEndpoint(
     {
       check: active,
-      ...(capture.runtime.planningPool && (options.storeOptions?.protocolEpoch ?? 0) >= 3
+      ...(capture.runtime.planningPool
         ? {
             stream: {
               create: () => createMobileDeltaSpool(frozen),

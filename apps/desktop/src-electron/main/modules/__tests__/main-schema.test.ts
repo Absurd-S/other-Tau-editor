@@ -1,31 +1,31 @@
 import DataChangesTable from "../tables/data-changes";
 // @vitest-environment node
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { readContractDictionary } from "@tau/database-replication/main/content-contract-store";
+import {
+  packReplicaMetadata,
+  replicaSchemaCookieMatches,
+} from "@tau/database-replication/metadata-maintenance";
+import { canonicalContractJson, prepareContentContract } from "@tau/db-schema/content-contracts";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import version from "@tau/db-schema/schema/main-version.json";
+import currentSchema from "@tau/db-schema/schema/main.sql?raw";
 import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import version from "@tau/db-schema/schema/main-version.json";
+import { ReplicaDriver } from "../database-replication/driver";
+import { prepareReplicaMetadata } from "../main-replica-metadata";
+import { upgradeReplicationKeys } from "../main-replication-keys";
 import {
   assertCurrentMainSchema,
   ensureMainSchema,
   finishMainSchemaDataMigrations,
   initializeReplicaMainSchema,
 } from "../main-schema";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
-import currentSchema from "@tau/db-schema/schema/main.sql?raw";
 import { getNextModuleEntityId, getNextTaskEntityId } from "../tables/module-entity-id";
-import { canonicalContractJson, prepareContentContract } from "@tau/db-schema/content-contracts";
-import { readContractDictionary } from "@tau/database-replication/main/content-contract-store";
 import OperationTable from "../tables/operation";
-import { upgradeReplicaMetadata } from "../main-replica-metadata";
-import { upgradeReplicationKeys } from "../main-replication-keys";
-import { ReplicaDriver } from "../database-replication/driver";
-import {
-  packReplicaMetadata,
-  replicaSchemaCookieMatches,
-} from "@tau/database-replication/metadata-maintenance";
 
 it("业务主键升级保留已紧凑复制元数据的主键、原字节和身份映射", () => {
   const db = new Database(":memory:");
@@ -135,7 +135,7 @@ it("整理完成后捕获状态提交失败可冷重开恢复，隐藏rowid和�
   }
 });
 
-it("复制元数据布局升级回滚或重试均保全原字节、额外列和旧变化载荷", () => {
+it("未发布复制布局被拒绝时保全原字节、额外列和未确认输入", () => {
   db.exec(`CREATE TABLE replica_identity(table_name TEXT NOT NULL,global_key TEXT NOT NULL,birth TEXT NOT NULL,local_key TEXT NOT NULL,extra BLOB,PRIMARY KEY(table_name,global_key,birth),UNIQUE(table_name,local_key));
     CREATE TABLE replica_rows(row_key TEXT PRIMARY KEY NOT NULL,table_name TEXT NOT NULL,global_key TEXT NOT NULL,birth TEXT NOT NULL,baseline BLOB,materialized BLOB,CHECK(baseline IS NOT NULL OR materialized IS NOT NULL));
     CREATE INDEX idx_replica_rows_entity ON replica_rows(table_name,global_key,birth);
@@ -173,12 +173,9 @@ it("复制元数据布局升级回滚或重试均保全原字节、额外列和�
           "SELECT sql FROM sqlite_schema WHERE name IN ('replica_rows','replica_identity') ORDER BY name"
         )
         .all();
-    expect(() =>
-      target.db.transaction(() => {
-        upgradeReplicaMetadata(target.db);
-        throw new Error("metadata-upgrade-failure");
-      })()
-    ).toThrow("metadata-upgrade-failure");
+    expect(() => target.db.transaction(() => prepareReplicaMetadata(target.db))()).toThrow(
+      "REPLICA_STORAGE_DAMAGED"
+    );
     expect(original(target)).toEqual(before);
     expect(
       target.db
@@ -187,30 +184,6 @@ it("复制元数据布局升级回滚或重试均保全原字节、额外列和�
         )
         .all()
     ).toEqual(oldSchema);
-    target.db.transaction(() => upgradeReplicaMetadata(target.db))();
-    expect(original(target)).toEqual(before);
-    expect(() => target.db.exec("UPDATE replica_identity SET local_key='changed'")).toThrow(
-      "retained-metadata-trigger"
-    );
-    target.db.exec("DROP TRIGGER keep_metadata");
-    source.start(["replica_rows", "replica_identity"]);
-    source.db.exec(
-      `UPDATE replica_rows SET materialized=x'AB00FF';UPDATE replica_identity SET local_key='[{"kind":"integer","value":"2"}]'`
-    );
-    const bytes = source.take();
-    source.stop();
-    target.db.pragma("foreign_keys=ON");
-    target.db.transaction(() =>
-      target.applyVerified(bytes, ["replica_rows", "replica_identity"])
-    )();
-    expect(original(target)).toEqual(original(source));
-    expect(target.db.prepare("SELECT local_key FROM metadata_keys").pluck().get()).toBe(
-      source.db.prepare("SELECT local_key FROM replica_identity").pluck().get()
-    );
-    target.db.pragma("foreign_keys=OFF");
-    const cookie = target.db.pragma("schema_version", { simple: true });
-    target.db.transaction(() => upgradeReplicaMetadata(target.db))();
-    expect(target.db.pragma("schema_version", { simple: true })).toBe(cookie);
   } finally {
     source.stop();
     target.close();

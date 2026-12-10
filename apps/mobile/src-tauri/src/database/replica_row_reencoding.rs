@@ -242,11 +242,7 @@ pub(super) fn decode_logical_row(
     reference: [&str; 3],
     dictionary: &[u8],
 ) -> Result<Value, String> {
-    if bytes.starts_with(&[0x54, 0x52]) {
-        stored::decode(bytes, reference, dictionary)
-    } else {
-        serde_json::from_slice(bytes).map_err(|_| DAMAGED.into())
-    }
+    stored::decode(bytes, reference, dictionary)
 }
 
 pub(super) fn decode_sql_key(bytes: &[u8]) -> Result<Value, String> {
@@ -446,7 +442,7 @@ impl RowOriginProofs {
                 return Err(DAMAGED.into());
             }
         }
-        let unknown: bool = if super::replica_reference_storage::integer(target)? {
+        let unknown: bool = {
             let basis = super::replica_reference_storage::basis(target)?;
             let mut unknown = target
                 .prepare("SELECT table_name,global_key,birth FROM replica_unknown_state")
@@ -470,8 +466,6 @@ impl RowOriginProofs {
                 }
             }
             found
-        } else {
-            target.query_row("SELECT EXISTS(SELECT 1 FROM replica_unknown_state u JOIN replica_rows r ON r.row_key=json_array(u.table_name,u.global_key,u.birth) WHERE substr(r.baseline,1,4)=X'54570100' OR substr(r.materialized,1,4)=X'54570100')",[],|row|row.get(0)).map_err(|e|e.to_string())?
         };
         if unknown {
             return Err(DAMAGED.into());
@@ -568,7 +562,7 @@ fn verify_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::{Connection, OpenFlags};
+    use rusqlite::Connection;
     use serde_json::json;
     use std::path::{Path, PathBuf};
 
@@ -691,99 +685,5 @@ mod tests {
         }
         assert!(verified > 0, "empty native row witness corpus");
         eprintln!("[replica-row-witness] verified={verified}");
-    }
-
-    #[test]
-    #[ignore = "requires authorized frozen legacy and compact metadata corpus"]
-    fn real_legacy_baselines_keep_every_value_version_and_reference_in_compact_representation() {
-        let original = isolated("TAU_REENCODING_ORIGINAL");
-        let packed = isolated("TAU_REENCODING_PACKED");
-        let original =
-            Connection::open_with_flags(original, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let packed = Connection::open_with_flags(packed, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let checkpoint: Vec<u8> = original
-            .query_row("SELECT checkpoint FROM replica_state", [], |row| row.get(0))
-            .unwrap();
-        let checkpoint: Value = serde_json::from_slice(&checkpoint).unwrap();
-        let dictionary = checkpoint["id"].as_str().unwrap().as_bytes();
-        let expected: u64 = original
-            .query_row(
-                "SELECT count(*) FROM replica_rows WHERE baseline IS NOT NULL",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(expected > 600000);
-        let mut statement=original.prepare("SELECT row_key,table_name,global_key,birth,baseline FROM replica_rows WHERE baseline IS NOT NULL ORDER BY row_key").unwrap();
-        let mut lookup = packed
-            .prepare("SELECT baseline FROM replica_rows WHERE row_key=?1")
-            .unwrap();
-        let mut rows = statement.query([]).unwrap();
-        let started = std::time::Instant::now();
-        let mut count = 0u64;
-        while let Some(row) = rows.next().unwrap() {
-            let key: String = row.get(0).unwrap();
-            let table: String = row.get(1).unwrap();
-            let global: String = row.get(2).unwrap();
-            let birth: String = row.get(3).unwrap();
-            let old: Vec<u8> = row.get(4).unwrap();
-            let new: Vec<u8> = lookup.query_row([key], |row| row.get(0)).unwrap();
-            let _ = preserves_row(&old, &new, [&table, &global, &birth], dictionary)
-                .unwrap_or_else(|error| panic!("{error}; ordinal={count}; table={table}"));
-            if count == 0 {
-                let mut changed: Value = serde_json::from_slice(&old).unwrap();
-                let event = changed["lifecycleEvent"].as_str().unwrap().to_owned();
-                assert!(!event.is_empty());
-                let replacement = format!(
-                    "{}{}",
-                    if event.starts_with('x') { "y" } else { "x" },
-                    &event[1..]
-                );
-                changed["lifecycleEvent"] = Value::String(replacement.clone());
-                for field in changed["fields"].as_object_mut().unwrap().values_mut() {
-                    if field["event"] == event {
-                        field["event"] = Value::String(replacement.clone());
-                    }
-                }
-                let unchanged: Value = serde_json::from_slice(&old).unwrap();
-                assert_eq!(
-                    json_bytes(&changed).unwrap(),
-                    json_bytes(&unchanged).unwrap()
-                );
-                assert!(preserves_row(
-                    &serde_json::to_vec(&changed).unwrap(),
-                    &new,
-                    [&table, &global, &birth],
-                    dictionary
-                )
-                .is_err());
-                let mut damaged = new.clone();
-                let last = damaged.len() - 1;
-                damaged[last] ^= 1;
-                assert!(
-                    preserves_row(&old, &damaged, [&table, &global, &birth], dictionary).is_err()
-                );
-                assert!(preserves_row(
-                    &old,
-                    &new,
-                    [&table, "different identity", &birth],
-                    dictionary
-                )
-                .is_err());
-                assert!(preserves_row(
-                    &old,
-                    &new[..new.len() - 1],
-                    [&table, &global, &birth],
-                    dictionary
-                )
-                .is_err());
-            }
-            count += 1;
-        }
-        assert_eq!(count, expected);
-        eprintln!(
-            "[replica-row-reencoding] rows={count} elapsedMs={}",
-            started.elapsed().as_secs_f64() * 1000.0
-        );
     }
 }

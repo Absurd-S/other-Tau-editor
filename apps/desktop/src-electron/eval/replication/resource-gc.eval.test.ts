@@ -1,32 +1,32 @@
-import { expect, it } from "vitest";
-import {
-  canonicalJson,
-  resourceValueReference,
-  type TablePolicy,
-} from "@tau/db-schema/replication";
-import { rootPayload, STORAGE_PROTOCOL, CHUNK_BYTES } from "@tau/db-schema/sync-protocol";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { completeReplicaMetadataStorage } from "@tau/database-replication/metadata-maintenance";
 import {
   planReplicaResourceGc,
   type ReplicaResourceGcScope,
 } from "@tau/database-replication/resource-gc";
-import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
 import {
-  encodeReplicaResourceGcMark,
   decodeReplicaResourceGcMark,
-  publishReplicaResourceGcMark,
+  encodeReplicaResourceGcMark,
   loadReplicaResourceLifecycle,
+  publishReplicaResourceGcMark,
   readReplicaResourceLifecycle,
 } from "@tau/database-replication/resource-gc-lifecycle";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import {
+  canonicalJson,
+  resourceValueReference,
+  type TablePolicy,
+} from "@tau/db-schema/replication";
+import { CHUNK_BYTES, rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { expect, it } from "vitest";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
@@ -100,7 +100,7 @@ for (const platform of ["node", "wasm"] as const)
       undefined,
       undefined,
       standardReplicaCodecs,
-      { protocolEpoch: 2, localRoots: local(left, 0) }
+      { protocolEpoch: 1, localRoots: local(left, 0) }
     );
     let b = await ReplicaStore.open(
       right,
@@ -109,7 +109,7 @@ for (const platform of ["node", "wasm"] as const)
       a.checkpoint(),
       undefined,
       standardReplicaCodecs,
-      { protocolEpoch: 2, localRoots: local(right, 1) }
+      { protocolEpoch: 1, localRoots: local(right, 1) }
     );
     try {
       a.write(() =>
@@ -144,7 +144,7 @@ for (const platform of ["node", "wasm"] as const)
         undefined,
         undefined,
         standardReplicaCodecs,
-        { protocolEpoch: 2, localRoots: local(left, 0), initialization: "resume" }
+        { protocolEpoch: 1, localRoots: local(left, 0), initialization: "resume" }
       );
       b = await ReplicaStore.open(
         right,
@@ -153,7 +153,7 @@ for (const platform of ["node", "wasm"] as const)
         undefined,
         undefined,
         standardReplicaCodecs,
-        { protocolEpoch: 2, localRoots: local(right, 1), initialization: "resume" }
+        { protocolEpoch: 1, localRoots: local(right, 1), initialization: "resume" }
       );
       expect(
         [a, b].map(store => ({
@@ -172,7 +172,7 @@ for (const platform of ["node", "wasm"] as const)
         epoch: configuration.epoch,
         profile: a.profile.hash,
         checkpoint: watermark.checkpoint,
-        protocolEpoch: 2,
+        protocolEpoch: 1,
         schemaRevision: 52,
       };
       const prefix = `${libraryObjectRoot(configuration.source, configuration.epoch)}resources/chunks/`;

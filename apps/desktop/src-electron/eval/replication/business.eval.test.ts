@@ -4,31 +4,28 @@ import "../../../src/test-setup";
 vi.mock("electron");
 vi.mock("../../main/modules/video-note-index-queue");
 
-import schema from "@tau/db-schema/schema/main.sql?raw";
-import { canonicalJson } from "@tau/db-schema/replication";
+import { standardReplicaCodecs } from "@tau/collaboration/replication";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { ReplicaStore, type ReplicaStoreOptions } from "@tau/database-replication/store";
 import type {
   ReplicaCheckpoint,
   ReplicaCheckpointSource,
   TablePolicy,
 } from "@tau/db-schema/replication";
-import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { ensureMainSchema } from "../../main/modules/main-schema";
+import { canonicalJson } from "@tau/db-schema/replication";
+import schema from "@tau/db-schema/schema/main.sql?raw";
+import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import {
-  ReplicaStore,
-  type ReplicaStoreOptions,
-} from "@tau/database-replication/store";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { managedReplicaDatabase } from "../../main/modules/database-replication/managed";
+import { ensureMainSchema } from "../../main/modules/main-schema";
 import TodoGroupTable from "../../main/modules/tables/todo-group";
 import TodoItemTable from "../../main/modules/tables/todo-item";
-import Database from "better-sqlite3";
-import { namespace, exchange } from "./fixture";
+import { exchange, namespace } from "./fixture";
 
 const stores: ReplicaStore[] = [];
 afterEach(() => {

@@ -1,19 +1,19 @@
 import sqlite3InitModule, {
-  type Sqlite3Static,
   type PreparedStatement,
-  type SqlValue,
   type SAHPoolUtil,
+  type Sqlite3Static,
+  type SqlValue,
 } from "@sqlite.org/sqlite-wasm";
 import type Database from "better-sqlite3";
-import { isReplicaBytes, Buffer, decodeUtf8 } from "./bytes";
+import { Buffer, decodeUtf8, isReplicaBytes } from "./bytes";
+import { createHash } from "./crypto";
 import {
-  ReplicaDriver,
   REPLICA_STREAM_CHUNK_BYTES,
+  ReplicaDriver,
   type CapturedRow,
   type NativeScalar,
   type ReplicaChangesetRead,
 } from "./driver";
-import { createHash } from "./crypto";
 import { standaloneImage } from "./physical";
 
 type RawText = {
@@ -839,6 +839,13 @@ class WasmDatabase {
     if (!pointer) throw new Error("WASM语句已结束");
     this.check(this.capi.sqlite3_bind_double(pointer, index, value));
   }
+  bindBytes(statement: PreparedStatement, index: number, value: Uint8Array): void {
+    const pointer = statement.pointer;
+    if (!pointer) throw new Error("WASM语句已结束");
+    this.input(value, bytes =>
+      this.check(this.capi.sqlite3_bind_blob(pointer, index, bytes, value.byteLength, -1))
+    );
+  }
   parameterName(statement: PreparedStatement, index: number): string | null {
     const pointer = statement.pointer;
     if (!pointer) throw new Error("WASM语句已结束");
@@ -921,6 +928,7 @@ class WasmStatement {
           throw new Error("WASM SQL绑定类型无效");
         // NativeScalar用bigint表达INTEGER，number即使无小数也必须保留REAL类型。
         if (typeof value === "number") this.database.bindReal(statement, index, value);
+        else if (isReplicaBytes(value)) this.database.bindBytes(statement, index, value);
         else statement.bind(index, value as SqlValue);
       };
       const named = values.length === 1 ? values[0] : undefined;

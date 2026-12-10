@@ -1,5 +1,7 @@
 # 六阶段工程收口与人工验收
 
+正式协议基线为 protocolEpoch=1、compatibleReadEpochs=[]，schema 53。纯加法兼容、Rollup/PeerWatermark/退役、安全GC、物理见证与紧凑身份、大字段均原生开启。开发期同步格式与轨道不构成老用户兼容范围；未启用同步的真实旧用户准备路径保留。
+
 目标：交付已收口的桌面／移动自动增量同步工程证据，等待用户实际体验后决定是否开放总门禁。阶段1—6已收口，表级pending为0，`mainReplicationReleaseReady=false`；未合入master、未推送、未部署，任务目录保留。
 
 ## 六阶段最终汇总

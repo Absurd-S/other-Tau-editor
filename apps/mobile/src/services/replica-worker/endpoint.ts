@@ -1,28 +1,27 @@
-import { replicaJoinRollupEpochs } from "@tau/database-replication/rollup-join";
-import type { ReplicaHistoryGcPort } from "@tau/database-replication/main/history-gc-endpoint";
-import { replicaCheckpointPrefix } from "@tau/database-replication/checkpoint-transfer";
-import { replicaPlanningDirectory } from "../replica-file-snapshot";
-import { replicaChangesDirectory } from "../replica-changeset-transfer";
-import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
-import { schemaHistoryObjectName } from "@tau/database-replication/transport";
-import {
-  assertReplicaJoinSchema,
-  readReplicaRollupListPage,
-  type ReplicaJoinObjectProvider,
-} from "@tau/database-replication/rollup-join";
-import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
-import { invoke } from "@tauri-apps/api/core";
 import { readCaptureRegistration } from "@tau/database-replication/capture-registration";
+import { replicaCheckpointPrefix } from "@tau/database-replication/checkpoint-transfer";
+import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
+import type { ReplicaHistoryGcPort } from "@tau/database-replication/main/history-gc-endpoint";
 import {
   assertMainReplicaCaptureTables,
   mainReplicaProtocolOptions,
 } from "@tau/database-replication/main/storage";
-import type { ReplicaCheckpointSource } from "@tau/db-schema/replication";
+import {
+  assertReplicaJoinSchema,
+  readReplicaRollupListPage,
+  replicaJoinRollupEpochs,
+  type ReplicaJoinObjectProvider,
+} from "@tau/database-replication/rollup-join";
+import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
 import type { ReplicaCommitted } from "@tau/database-replication/store";
 import type { ReplicaEndpoint } from "@tau/database-replication/transport";
-import { libraryObjectRoot } from "@tau/database-replication/transport";
-import type { MobileCaptureScope, ReplicaInvoke } from "../replica-capture";
+import { libraryObjectRoot, schemaHistoryObjectName } from "@tau/database-replication/transport";
+import type { ReplicaCheckpointSource } from "@tau/db-schema/replication";
+import { invoke } from "@tauri-apps/api/core";
 import { trackLibraryRequest } from "../ipc-requests";
+import type { MobileCaptureScope, ReplicaInvoke } from "../replica-capture";
+import { replicaChangesDirectory } from "../replica-changeset-transfer";
+import { replicaPlanningDirectory } from "../replica-file-snapshot";
 import type {
   WorkerNativeReply,
   WorkerReplicaCall,
@@ -30,7 +29,6 @@ import type {
   WorkerReplicaOptions,
   WorkerReplicaReply,
 } from "./protocol";
-
 const snapshotCommands = new Set([
   "replica_snapshot_open",
   "replica_snapshot_read",
@@ -53,7 +51,6 @@ const nativeCommands = new Set([
   "replica_capture_commit",
   "replica_endpoint",
 ]);
-
 /** 线程只持有规划副本；原生请求由当前WebView核验作用域并纳入切库排空。 */
 async function createWorkerClient(
   mode: "open" | "bootstrap" | "upgrade",
@@ -89,7 +86,13 @@ async function createWorkerClient(
   let closed = false,
     sequence = 0;
   let failure: Error | undefined;
-  const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+  const pending = new Map<
+    number,
+    {
+      resolve(value: unknown): void;
+      reject(error: Error): void;
+    }
+  >();
   const native = new Set<Promise<unknown>>();
   const snapshotScopes = new Map<string, MobileCaptureScope>();
   const uploadScopes = new Map<string, MobileCaptureScope>();
@@ -211,8 +214,7 @@ async function createWorkerClient(
           if (
             frozenOptions.bootstrap !== "join" ||
             !checkpointProvider?.list ||
-            frozenOptions.protocolEpoch === undefined ||
-            frozenOptions.protocolEpoch < 2
+            frozenOptions.protocolEpoch < 1
           )
             throw new Error("REPLICA_REQUEST_INVALID: 工作线程未登记滚动读取");
           const epoch =
@@ -280,22 +282,14 @@ async function createWorkerClient(
             frozen.configuration.epoch
           );
           const prefixes = [
-            replicaCheckpointPrefix(libraryRoot, origin),
-            replicaCheckpointPrefix(libraryRoot, origin, frozenOptions.protocolEpoch),
+            replicaCheckpointPrefix(libraryRoot, origin, frozenOptions.protocolEpoch ?? 1),
           ];
           const prefix = prefixes.find(prefix => data.name.startsWith(prefix));
           const tail = prefix ? data.name.slice(prefix.length) : "";
-          const fieldPrefix = `${libraryRoot}data/epoch-3/fields/`;
+          const fieldPrefix = `${libraryRoot}data/epoch-${frozenOptions.protocolEpoch ?? 1}/fields/`;
           const field =
-            frozenOptions.protocolEpoch === 3 &&
             data.name.startsWith(fieldPrefix) &&
             /^(?:chunks|pages|roots)\/[a-f0-9]{64}\.bin$/.test(data.name.slice(fieldPrefix.length));
-          const legacyEvents = `${libraryRoot}data/epoch-2/events/`;
-          const legacyFrame =
-            frozenOptions.protocolEpoch === 3 &&
-            frozenOptions.compatibleReadEpochs?.includes(2) &&
-            data.name.startsWith(legacyEvents) &&
-            /^[a-f0-9]{64}\.bin$/.test(data.name.slice(legacyEvents.length));
           const history =
             anchor?.schemaHistory &&
             data.name ===
@@ -326,7 +320,6 @@ async function createWorkerClient(
           if (
             !history &&
             !field &&
-            !legacyFrame &&
             !rollupManifest &&
             !rollupPart &&
             tail !== "checkpoint.json" &&
@@ -586,7 +579,7 @@ async function createWorkerClient(
           ),
           ...(frozenOptions.bootstrap ||
           mode === "upgrade" ||
-          (frozenOptions.protocolEpoch ?? 0) >= 3
+          (frozenOptions.protocolEpoch ?? 1) >= 1
             ? [
                 trackLibraryRequest(
                   transport("replica_changeset_transfer", {
@@ -631,7 +624,6 @@ async function createWorkerClient(
     },
   };
 }
-
 export async function createMobileReplicaWorker(
   scope: MobileCaptureScope,
   options: WorkerReplicaOptions,
@@ -696,9 +688,9 @@ export async function createMobileReplicaWorker(
       resourceGcProbe(bytes: Uint8Array): Promise<WorkerReplicaCalls["resourceGcProbe"]["output"]>;
     } = {
       ...opened,
+      protocolEpoch: opened.protocolEpoch ?? 1,
       setDiagnosticRound: round => request("diagnosticRound", round),
       receive: (bytes, sourceProtocolEpoch) => request("receive", { bytes, sourceProtocolEpoch }),
-      legacyFieldFrameEpoch: frame => request("legacyFieldFrameEpoch", frame),
       retryIncompatibleInputs: () => request("retryIncompatibleInputs", undefined),
       reconcile: () => request("reconcile", undefined),
       historyCollection: {
@@ -768,10 +760,14 @@ export async function createMobileReplicaWorker(
     throw error;
   }
 }
-
 export async function bootstrapMobileReplicaWorker(
   scope: MobileCaptureScope,
-  options: Extract<WorkerReplicaOptions, { bootstrap: "join" }>,
+  options: Extract<
+    WorkerReplicaOptions,
+    {
+      bootstrap: "join";
+    }
+  >,
   check: () => void,
   transport: ReplicaInvoke,
   checkpointProvider: ReplicaJoinObjectProvider,
@@ -794,7 +790,6 @@ export async function bootstrapMobileReplicaWorker(
     await client.close();
   }
 }
-
 export async function upgradeMobileReplicaWorker(
   scope: MobileCaptureScope,
   anchor: NonNullable<WorkerReplicaOptions["profileAnchor"]>,

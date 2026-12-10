@@ -1,23 +1,23 @@
-import { expect, it } from "vitest";
-import * as Y from "yjs";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
-import { canonicalJson } from "@tau/db-schema/replication";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import {
   observeReplicaHistoryGc,
   planReplicaHistoryGc,
   replicaHistoryPayloadDependencies,
   type ReplicaHistoryGcObservation,
 } from "@tau/database-replication/main/history-gc";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { canonicalJson } from "@tau/db-schema/replication";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { expect, it } from "vitest";
+import * as Y from "yjs";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import {
   historyGcSql,
-  historyGcPolicies as policies,
   historyGcPeers as peers,
+  historyGcPolicies as policies,
 } from "./history-gc-fixture";
 
 for (const backend of ["node", "wasm"] as const)
@@ -77,7 +77,7 @@ for (const backend of ["node", "wasm"] as const)
           undefined,
           undefined,
           standardReplicaCodecs,
-          { protocolEpoch: 2 }
+          { protocolEpoch: 1 }
         )
       );
       stores.push(
@@ -88,7 +88,7 @@ for (const backend of ["node", "wasm"] as const)
           stores[0]!.checkpoint(),
           undefined,
           standardReplicaCodecs,
-          { protocolEpoch: 2 }
+          { protocolEpoch: 1 }
         )
       );
       stores[0]!.write(db => {

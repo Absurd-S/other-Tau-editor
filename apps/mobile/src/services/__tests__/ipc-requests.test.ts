@@ -1,43 +1,43 @@
 // @vitest-environment node
-import { afterEach, expect, it, vi } from "vitest";
-import { invoke } from "@tauri-apps/api/core";
-import {
-  createMobileReplicaWorker,
-  bootstrapMobileReplicaWorker,
-} from "../replica-worker/endpoint";
-import type {
-  WorkerReplicaCall,
-  WorkerReplicaReply,
-  WorkerNativeReply,
-} from "../replica-worker/protocol";
 import { replicaRollupObjectRoot } from "@tau/database-replication/rollup-transfer";
-import REPLICA_VERSION from "@tau/db-schema/schema/replication-version.json";
 import { contentStateReplicationPolicy } from "@tau/db-schema/schema/main/11_content_contracts.replication.ts";
-import { settleLibraryRequests } from "../ipc-requests";
-import { recordingDocumentKey, recoverRecording } from "../recording";
+import REPLICA_VERSION from "@tau/db-schema/schema/replication-version.json";
+import { invoke } from "@tauri-apps/api/core";
+import { afterEach, expect, it, vi } from "vitest";
 import { onReminderSourceChanged } from "../../features/reminders/changes";
-import * as replicaUpgrade from "../replica-upgrade";
 import {
-  collabProjectContent,
-  resourceSyncRefresh,
-  syncCheckVersions,
-  todoCreateGroup,
-  prepareOperationPage,
-  prepareOperationBackgroundPage,
-  prepareContentHistory,
-  setActiveDatabase as switchDatabase,
-  articleDelete,
-  getContentDetail,
-  collabResource,
-  remoteResourceToLocal,
-} from "../tauri";
-import {
-  setActiveDatabase,
   activeDatabase,
+  closeBeforeLibraryReplacement,
   databaseReplacementState,
   prepareLibraryReplacement,
-  closeBeforeLibraryReplacement,
+  setActiveDatabase,
 } from "../database-runtime";
+import { settleLibraryRequests } from "../ipc-requests";
+import { recordingDocumentKey, recoverRecording } from "../recording";
+import * as replicaUpgrade from "../replica-upgrade";
+import {
+  bootstrapMobileReplicaWorker,
+  createMobileReplicaWorker,
+} from "../replica-worker/endpoint";
+import type {
+  WorkerNativeReply,
+  WorkerReplicaCall,
+  WorkerReplicaReply,
+} from "../replica-worker/protocol";
+import {
+  articleDelete,
+  collabProjectContent,
+  collabResource,
+  getContentDetail,
+  prepareContentHistory,
+  prepareOperationBackgroundPage,
+  prepareOperationPage,
+  remoteResourceToLocal,
+  resourceSyncRefresh,
+  setActiveDatabase as switchDatabase,
+  syncCheckVersions,
+  todoCreateGroup,
+} from "../tauri";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("../../utils/perf", () => ({ logPerf: vi.fn() }));
@@ -430,8 +430,10 @@ it.each([1, 2])(
     const root = rollupRoot(currentEpoch);
     const manifest = `${root}manifests/${"b".repeat(64)}.json`,
       part = `${root}parts/${"c".repeat(64)}.bin`;
-    const previousPart = `${rollupRoot(currentEpoch - 1)}parts/${"c".repeat(64)}.bin`;
-    const canJoinPrevious = currentEpoch === 3 && REPLICA_VERSION.compatibleReadEpochs.includes(2);
+    const previousPart = `${rollupRoot(currentEpoch + 1)}parts/${"c".repeat(64)}.bin`;
+    const canJoinPrevious = (REPLICA_VERSION.compatibleReadEpochs as readonly number[]).includes(
+      currentEpoch + 1
+    );
     const reads: string[] = [],
       lists: string[] = [],
       results: WorkerNativeReply[] = [];
@@ -500,7 +502,7 @@ it.each([1, 2])(
             lists.push(prefix);
             return {
               names: prefix.endsWith("/schema/")
-                ? [prefix + "epoch-2/2/" + "b".repeat(64) + ".json"]
+                ? [prefix + "epoch-1/2/" + "b".repeat(64) + ".json"]
                 : [manifest],
             };
           },

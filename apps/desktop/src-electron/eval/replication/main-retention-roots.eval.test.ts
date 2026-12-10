@@ -1,30 +1,29 @@
-import { expect, it } from "vitest";
-import * as Y from "yjs";
+import { chromium } from "@playwright/test";
+import { createInitialNodeDocument, documentHistorySchema } from "@tau/collaboration";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { createInitialNodeDocument } from "@tau/collaboration";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { mainReplicaRootContributor } from "@tau/database-replication/main/retention-roots";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { bytesHash } from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { prepareContentContract } from "@tau/db-schema/content-contracts";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
 import {
   canonicalJson,
   resourceValueReference,
   type TablePolicy,
 } from "@tau/db-schema/replication";
-import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
-import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
-import schema from "@tau/db-schema/schema/main.sql?raw";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { bytesHash } from "@tau/database-replication/transport";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
-import { mainReplicaRootContributor } from "@tau/database-replication/main/retention-roots";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import Database from "better-sqlite3";
-import { createServer } from "vite";
-import { chromium } from "@playwright/test";
 import cacheSchema from "@tau/db-schema/schema/collaboration.sql?raw";
-import { documentHistorySchema } from "@tau/collaboration";
+import schema from "@tau/db-schema/schema/main.sql?raw";
+import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
+import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { createServer } from "vite";
+import { expect, it } from "vitest";
+import * as Y from "yjs";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 
 const definitions = (() => {
   const db = new Database(":memory:");
@@ -142,7 +141,7 @@ async function fixture(platform: "node" | "wasm") {
     undefined,
     undefined,
     standardReplicaCodecs,
-    { protocolEpoch: 2, compatibleReadEpochs: [1], localRoots: contributor }
+    { protocolEpoch: 1, compatibleReadEpochs: [], localRoots: contributor }
   );
   return {
     declarations: declared,

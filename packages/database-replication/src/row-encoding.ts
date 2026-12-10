@@ -1,20 +1,20 @@
-import * as encoding from "lib0/encoding";
 import {
+  canonicalJson,
   readReference,
   referenceKey,
-  canonicalJson,
   type FieldValue,
   type LogicalRow,
   type RowReference,
-  type Stamp,
   type SqlValue,
+  type Stamp,
   type ValueReference,
   type VersionedField,
 } from "@tau/db-schema/replication";
-import { Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
-import { StoredValueReader, damagedReplicaStorage, writeStoredSqlValue } from "./stored-values";
-import { decodeStoredPayload, encodeStoredPayload } from "./stored-payload";
+import * as encoding from "lib0/encoding";
+import { Buffer, encodeUtf8 } from "./bytes";
 import { readReplicaRowWitness, type ReplicaRowWitness } from "./row-witness";
+import { decodeStoredPayload, encodeStoredPayload } from "./stored-payload";
+import { StoredValueReader, damagedReplicaStorage, writeStoredSqlValue } from "./stored-values";
 
 export interface StoredReplicaRow {
   readonly row_key: string;
@@ -138,17 +138,7 @@ export function decodeStoredRow(
     return restore(ref, witness);
   }
   const bytes = decodeStoredPayload(record.payload, dictionary, maxBytes);
-  if (!bytes) {
-    if (record.payload.length > maxBytes) throw damagedReplicaStorage();
-    const row: unknown = JSON.parse(decodeUtf8(record.payload));
-    if (
-      !row ||
-      typeof row !== "object" ||
-      referenceKey(readReference(Reflect.get(row, "ref"))) !== record.row_key
-    )
-      throw damagedReplicaStorage();
-    return row;
-  }
+  if (!bytes) throw damagedReplicaStorage();
   const reader = new StoredValueReader(bytes.bytes),
     deleted = boolean(reader);
   const count = reader.count(),

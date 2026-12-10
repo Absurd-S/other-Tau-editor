@@ -1,7 +1,23 @@
 // @vitest-environment node
-import { afterEach, expect, it, vi } from "vitest";
+import { bytesHash } from "@tau/database-replication/transport";
+import {
+  canonicalJson,
+  decodeReplicaEvent,
+  readReplicaPublicationFrame,
+  type ReplicaEvent,
+} from "@tau/db-schema/replication";
 import type DatabaseType from "better-sqlite3";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
+import {
+  LoopbackReplicaProvider,
+  startLocalReplicaRelay,
+} from "../../main/modules/database-replication/local-relay";
 import type { ReplicaResourceFiles } from "../../main/modules/database-replication/resource-files";
+import { resourceInputFixture } from "./resource-input-fixture";
 const host = vi.hoisted(() => ({
   directory: "",
   databases: new Map<string, DatabaseType.Database>(),
@@ -38,22 +54,6 @@ vi.mock("../../main/modules/database", () => ({
 }));
 vi.mock("../../main/utils/PathUtil", () => ({ default: { getAppDir: () => host.directory } }));
 vi.mock("../../main/modules/video-note-index-queue");
-import { dirname, join, resolve } from "node:path";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
-import {
-  canonicalJson,
-  readReplicaPublicationFrame,
-  decodeReplicaEvent,
-  type ReplicaEvent,
-} from "@tau/db-schema/replication";
-import { resourceInputFixture } from "./resource-input-fixture";
-import { HistoryResourceSets } from "../../main/modules/content-runtime/history-resources";
-import {
-  startLocalReplicaRelay,
-  LoopbackReplicaProvider,
-} from "../../main/modules/database-replication/local-relay";
-import { bytesHash } from "@tau/database-replication/transport";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -210,7 +210,7 @@ it.runIf(process.env.TAU_CONTENT_RESOURCE_STRESS === "1")(
     await oracle.sync.start();
     let duplicates = 0;
     for (const [index, bytes] of frames.entries()) {
-      const name = `${right.sync.dataRoot}events/${bytesHash(bytes)}.bin`;
+      const name = `${right.sync.eventsRoot}${bytesHash(bytes)}.bin`;
       await provider.putImmutable(name, bytes);
       if (index % 3 === 0) {
         await provider.putImmutable(name, bytes);

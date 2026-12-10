@@ -1,9 +1,10 @@
 import {
   canonicalJson,
   compileReplicationProfile,
-  replicaMetadataPolicies,
   REPLICA_METADATA,
+  replicaMetadataPolicies,
 } from "@tau/db-schema/replication";
+import { applyAllocatorSequences } from "./allocator-sequences";
 import {
   isBootstrapProfileMaterial,
   prepareReplicaBootstrap,
@@ -11,22 +12,21 @@ import {
   type ReplicaBootstrapCommit,
 } from "./bootstrap";
 import type { CapturedSourceOptions } from "./captured-source";
-import { readReplicationCatalog, quoteIdentifier } from "./catalog";
-import { applyAllocatorSequences } from "./allocator-sequences";
-import { createHash } from "./crypto";
-import { replicaMaterialExists } from "./replica-material";
-import { packReplicaMetadata, finalizeReplicaBootstrapStorage } from "./metadata-maintenance";
-import {
-  assertReplicaRollupInstallation,
-  readReplicaRollupWitness,
-  REPLICA_ROLLUP_INSTALL_METADATA,
-} from "./rollup-installation";
-import type { CapturedRow, ReplicaDriver } from "./driver";
+import { quoteIdentifier, readReplicationCatalog } from "./catalog";
 import {
   applyVerifiedChanges,
   type ReplicaChangesetSource,
   type ReplicaChangesetSpool,
 } from "./changeset";
+import { createHash } from "./crypto";
+import type { CapturedRow, ReplicaDriver } from "./driver";
+import { finalizeReplicaBootstrapStorage, packReplicaMetadata } from "./metadata-maintenance";
+import { replicaMaterialExists } from "./replica-material";
+import {
+  assertReplicaRollupInstallation,
+  readReplicaRollupWitness,
+  REPLICA_ROLLUP_INSTALL_METADATA,
+} from "./rollup-installation";
 
 const baseline = [
   "replica_state",
@@ -151,7 +151,7 @@ export async function prepareDriverReplicaJoin(
           driver.runVerified(rows, observed, () => driver.apply(input.bytes));
         }
         applyAllocatorSequences(driver, join.sequences, configuration.tables);
-        if (input.metadataStorage === 2) finalizeReplicaBootstrapStorage(driver.db);
+        finalizeReplicaBootstrapStorage(driver.db);
         if (!ready()) throw new Error("REPLICA_BOOTSTRAP_INVALID: 基线未完整安装");
         if (rollup && join.rollup)
           assertReplicaRollupInstallation(

@@ -1,28 +1,28 @@
 import {
   canonicalJson,
   replicaVectorCovers,
-  type TablePolicy,
   type ReplicaCheckpointSource,
+  type TablePolicy,
 } from "@tau/db-schema/replication";
 import { readReplicationCatalog } from "./catalog";
 import { readReplicaCheckpointPartNames } from "./checkpoint-transfer";
+import { createHash } from "./crypto";
+import { readReplicaDeletedObjects } from "./object-deletion";
 import { importReplicaRollup } from "./rollup-import";
 import { replicaRollupBarrier, type ReplicaRollupWitness } from "./rollup-installation";
 import { receiveReplicaRollup } from "./rollup-receive";
 import { prepareReplicaRollupSource } from "./rollup-state";
 import {
   REPLICA_ROLLUP_SECTIONS,
-  readReplicaRollupPage,
   publishReplicaRollup,
   readReplicaRollup,
+  readReplicaRollupPage,
   replicaRollupObjectRoot,
   type VerifiedReplicaRollup,
 } from "./rollup-transfer";
-import { readReplicaDeletedObjects } from "./object-deletion";
 import type { ReplicaStore, ReplicaStoreOptions } from "./store";
 import type { ReplicaMaintenanceContext, ReplicaObjectProvider } from "./transport";
 import { ReplicaProviderSessionChanged } from "./transport";
-import { createHash } from "./crypto";
 
 async function baselineDigest(source: ReplicaCheckpointSource): Promise<string> {
   const hash = createHash("sha256");
@@ -259,7 +259,7 @@ export class ReplicaRollupMaintenance {
     }
     if (
       this.source.protocolEpoch === undefined ||
-      this.source.protocolEpoch < 2 ||
+      this.source.protocolEpoch < 1 ||
       !this.source.peerPosition().settled
     )
       return;

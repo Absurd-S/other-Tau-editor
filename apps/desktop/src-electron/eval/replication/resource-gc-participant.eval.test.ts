@@ -1,27 +1,27 @@
-import { expect, it } from "vitest";
-import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { canonicalJson, type TablePolicy } from "@tau/db-schema/replication";
-import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { readReplicationCatalog } from "@tau/database-replication/catalog";
 import { PlannedReplicaEndpoint } from "@tau/database-replication/planned-endpoint";
-import {
-  inspectReplicaResourceGc,
-  transitionReplicaResourceGc,
-  type ReplicaResourceGcRequest,
-} from "@tau/database-replication/resource-gc-participant";
 import { planReplicaResourceGc } from "@tau/database-replication/resource-gc";
 import {
   encodeReplicaResourceGcMark,
   publishReplicaResourceGcMark,
 } from "@tau/database-replication/resource-gc-lifecycle";
+import {
+  inspectReplicaResourceGc,
+  transitionReplicaResourceGc,
+  type ReplicaResourceGcRequest,
+} from "@tau/database-replication/resource-gc-participant";
 import { ReplicaResourceObjects } from "@tau/database-replication/resource-objects";
-import { readReplicationCatalog } from "@tau/database-replication/catalog";
+import { ReplicaStore } from "@tau/database-replication/store";
 import { bytesHash, libraryObjectRoot } from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { auditMainReplicationCatalog } from "@tau/db-schema/main-replication";
+import { canonicalJson, type TablePolicy } from "@tau/db-schema/replication";
+import { rootPayload, STORAGE_PROTOCOL } from "@tau/db-schema/sync-protocol";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { expect, it } from "vitest";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import {
   LoopbackReplicaProvider,
@@ -63,7 +63,7 @@ for (const platform of ["node", "wasm"] as const)
       closedProofs = 0,
       openedProofs = 0;
     const local = { read: () => ({ complete, roots: [] }) },
-      options = { protocolEpoch: 2, localRoots: local };
+      options = { protocolEpoch: 1, localRoots: local };
     const store = await ReplicaStore.open(
         driver,
         configuration,
@@ -133,7 +133,7 @@ for (const platform of ["node", "wasm"] as const)
           ...configuration,
           profile: store.profile.hash,
           checkpoint: store.publicationCheckpointSource().header.id,
-          protocolEpoch: 2,
+          protocolEpoch: 1,
           schemaRevision: 52,
         },
         name = `${libraryObjectRoot(scope.source, scope.epoch)}resources/chunks/${hash}.bin`,

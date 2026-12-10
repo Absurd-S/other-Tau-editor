@@ -1,12 +1,12 @@
-import * as encoding from "lib0/encoding";
-import * as decoding from "lib0/decoding";
 import {
   canonicalJson,
   readSqlValue,
   type RowReference,
   type SqlValue,
 } from "@tau/db-schema/replication";
-import { isReplicaBytes, Buffer, decodeUtf8, encodeUtf8 } from "./bytes";
+import * as decoding from "lib0/decoding";
+import * as encoding from "lib0/encoding";
+import { Buffer, decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
 
 const keyPrefix = Buffer.from([0xa1, 1]);
 const referencePrefix = Buffer.from([0xb1, 2]);
@@ -165,11 +165,6 @@ export function decodeStoredKey(value: unknown): readonly SqlValue[] {
   else throw damagedReplicaStorage();
   if (!Array.isArray(parsed)) throw damagedReplicaStorage();
   return parsed.map(readSqlValue);
-}
-
-export function storedKeyCandidates(key: readonly SqlValue[]): readonly (string | Buffer)[] {
-  const legacy = canonicalJson(key);
-  return [encodeStoredKey(key), legacy, encodeUtf8(legacy)];
 }
 
 export interface StoredReferenceBasis {

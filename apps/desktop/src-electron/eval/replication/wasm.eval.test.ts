@@ -1,40 +1,44 @@
 // @vitest-environment node
-import { beforeAll, expect, it } from "vitest";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { canonicalJson, REPLICA_METADATA } from "@tau/db-schema/replication";
-import Database from "better-sqlite3";
-import { createHash, randomUUID } from "node:crypto";
-import {
-  createReadStream,
-  readFileSync,
-  writeFileSync,
-  mkdirSync,
-  openSync,
-  closeSync,
-  readSync,
-  writeSync,
-  statSync,
-} from "node:fs";
-import { join, resolve, relative, isAbsolute } from "node:path";
-import REPLICA_SQL from "@tau/db-schema/schema/main-replica.sql?raw";
-import { standaloneImage } from "@tau/database-replication/physical";
 import { applyVerifiedChanges, readVerifiedChanges } from "@tau/database-replication/changeset";
-import { createReplicaChangesetFile } from "../../main/modules/database-replication/changeset-file";
-import { encodeStoredRow, decodeStoredRow } from "@tau/database-replication/row-encoding";
-import { encodeStoredKey, decodeStoredKey } from "@tau/database-replication/stored-values";
-import type { LogicalRow } from "@tau/db-schema/replication";
-import { referenceKey, sqlValue } from "@tau/db-schema/replication";
-import { ReplicaRows, replicaRowsPageSql } from "@tau/database-replication/rows";
-import { nativeResourcePort, prepareNativeResourceExecutable } from "./native-resource-port";
-import { replicaResourceFactSql } from "@tau/database-replication/resource-facts";
-import diaryWordCountSql from "@tau/db-schema/src/diary/word-count.sql?raw";
 import {
   REPLICA_STREAM_CHUNK_BYTES,
   type ReplicaChangesetRead,
   type ReplicaDriver as SharedReplicaDriver,
 } from "@tau/database-replication/driver";
+import { standaloneImage } from "@tau/database-replication/physical";
+import { replicaResourceFactSql } from "@tau/database-replication/resource-facts";
+import { decodeStoredRow, encodeStoredRow } from "@tau/database-replication/row-encoding";
+import { ReplicaRows, replicaRowsPageSql } from "@tau/database-replication/rows";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { decodeStoredKey, encodeStoredKey } from "@tau/database-replication/stored-values";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import type { LogicalRow } from "@tau/db-schema/replication";
+import {
+  canonicalJson,
+  referenceKey,
+  REPLICA_METADATA,
+  sqlValue,
+} from "@tau/db-schema/replication";
+import REPLICA_SQL from "@tau/db-schema/schema/main-replica.sql?raw";
+import diaryWordCountSql from "@tau/db-schema/src/diary/word-count.sql?raw";
+import Database from "better-sqlite3";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  createReadStream,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { beforeAll, expect, it } from "vitest";
+import { createReplicaChangesetFile } from "../../main/modules/database-replication/changeset-file";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { nativeResourcePort, prepareNativeResourceExecutable } from "./native-resource-port";
 
 let baselineQueryExecutable: string | undefined;
 beforeAll(() => {
@@ -96,7 +100,7 @@ it.runIf(!!process.env.TAU_NATIVE_BASELINE_QUERY_DB)(
             scope,
             request: {
               command: "query",
-              sql: replicaRowsPageSql("baseline", 500, after, undefined, true),
+              sql: replicaRowsPageSql("baseline", 500, after),
             },
           },
         });
@@ -256,9 +260,9 @@ it("私有行和身份紧凑编码保留旧逻辑版本与SQL类型，损坏字�
   expect(decodeStoredRow({ ...record, payload: encodeStoredRow(row) }, () => undefined)).toEqual(
     row
   );
-  expect(
+  expect(() =>
     decodeStoredRow({ ...record, payload: Buffer.from(canonicalJson(row)) }, () => undefined)
-  ).toEqual(row);
+  ).toThrow();
   expect(() => decodeStoredRow({ ...record, global_key: "other" }, () => dictionary)).toThrow();
   const dictionaryRow = { ...row, fields: { owner: row.fields.owner } };
   const dictionaryRecord = { ...record, payload: encodeStoredRow(dictionaryRow, dictionary) };
@@ -300,11 +304,19 @@ it("私有行和身份紧凑编码保留旧逻辑版本与SQL类型，损坏字�
   });
   for (const driver of [new ReplicaDriver({}), ...utf16, runtime.open()]) {
     try {
-      driver.db.exec(
-        "CREATE TABLE replica_rows(row_key TEXT PRIMARY KEY,table_name TEXT,global_key TEXT,birth TEXT,baseline BLOB,materialized BLOB)"
-      );
+      const { initializeReplicaMetadata } =
+        await import("@tau/database-replication/metadata-maintenance");
+      const { ReplicaIdentities, writeReplicaReferenceBasis } =
+        await import("@tau/database-replication/reference-storage");
+      driver.db.transaction(() => {
+        initializeReplicaMetadata(driver.db);
+        writeReplicaReferenceBasis(driver.db, {
+          sharedBirth: row.ref.birth,
+          tables: [row.ref.table],
+        });
+      })();
+      const identities = new ReplicaIdentities(driver.db);
       const expected: LogicalRow[] = [];
-      const insert = driver.db.prepare("INSERT INTO replica_rows VALUES(?,?,?,?,?,NULL)");
       for (let index = 0; index < 5; index++) {
         const large: LogicalRow = {
           ...row,
@@ -318,23 +330,31 @@ it("私有行和身份紧凑编码保留旧逻辑版本与SQL类型，损坏字�
           },
         };
         expected.push(large);
-        insert.run(
-          referenceKey(large.ref),
-          large.ref.table,
-          large.ref.key,
-          large.ref.birth,
-          encodeStoredRow(large, dictionary)
-        );
+        driver.db.transaction(() => {
+          const id = identities.address(large.ref, true);
+          driver.db
+            .prepare("UPDATE replica_rows SET baseline=?,baseline_order=? WHERE id=?")
+            .run(encodeStoredRow(large, dictionary), index, id);
+        })();
       }
       const actual: unknown[] = [];
       let after: string | undefined,
         pages = 0;
       for (;;) {
-        const page = driver.db
-          .prepare(replicaRowsPageSql("baseline", 500, after))
-          .all() as (typeof record)[];
+        const page = driver.db.prepare(replicaRowsPageSql("baseline", 500, after)).all() as {
+          encoded: Uint8Array;
+          table_name: string;
+          payload: Buffer;
+          cursor: string;
+        }[];
         if (!page.length) break;
-        const restored = page.map(value => decodeStoredRow(value, () => dictionary));
+        const restored = page.map(value => {
+          const ref = identities.reference(value.encoded, value.table_name);
+          return decodeStoredRow(
+            { ...value, row_key: referenceKey(ref), global_key: ref.key, birth: ref.birth },
+            () => dictionary
+          );
+        });
         // 压缩后的分页继续按展开前的逻辑字节预算，不能把小载荷变成大内存页。
         expect(
           restored.reduce<number>(
@@ -343,7 +363,7 @@ it("私有行和身份紧凑编码保留旧逻辑版本与SQL类型，损坏字�
           )
         ).toBeLessThanOrEqual(4 * 1024 * 1024 - 1);
         actual.push(...restored);
-        after = page.at(-1)?.row_key;
+        after = page.at(-1)?.cursor;
         pages++;
       }
       expect(pages).toBeGreaterThan(1);

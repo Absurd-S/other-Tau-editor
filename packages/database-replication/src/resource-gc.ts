@@ -1,18 +1,18 @@
 import {
   canonicalJson,
-  readObject,
   isUnavailableResource,
+  readObject,
   readReplicaAppliedVector,
   readResourceMaterial,
   replicaVectorCovers,
   resourceValueReference,
   type ResourceMaterial,
 } from "@tau/db-schema/replication";
-import type { ReplicaPeerPosition, ReplicaPeerView } from "./peers";
-import type { ReplicaRetentionRoots } from "./retention-roots";
-import { bytesHash, libraryObjectRoot } from "./objects";
 import { Buffer } from "./bytes";
+import { bytesHash, libraryObjectRoot } from "./objects";
+import type { ReplicaPeerPosition, ReplicaPeerView } from "./peers";
 import type { ReplicaResourceLifecycle } from "./resource-gc-lifecycle";
+import type { ReplicaRetentionRoots } from "./retention-roots";
 
 export interface ReplicaResourceGcScope {
   readonly source: string;
@@ -35,7 +35,7 @@ export function readReplicaResourceGcScope(input: unknown): ReplicaResourceGcSco
     !/^[a-f0-9]{64}$/.test(profile) ||
     typeof protocolEpoch !== "number" ||
     !Number.isSafeInteger(protocolEpoch) ||
-    protocolEpoch < 2 ||
+    protocolEpoch < 1 ||
     typeof schemaRevision !== "number" ||
     !Number.isSafeInteger(schemaRevision) ||
     schemaRevision < 1

@@ -1,6 +1,3 @@
-import { createMobileDeltaSpool, transferMobileReplicaChanges } from "./replica-changeset-transfer";
-import { openMobileReplicaFileSnapshot } from "./replica-file-snapshot";
-import { invoke } from "@tauri-apps/api/core";
 import wasmUrl from "@sqlite.org/sqlite-wasm/sqlite3.wasm?url";
 import { Buffer } from "@tau/database-replication/bytes";
 import {
@@ -11,7 +8,10 @@ import {
   type CapturedSourceReceipt,
 } from "@tau/database-replication/captured-source";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { invoke } from "@tauri-apps/api/core";
 import { trackLibraryRequest } from "./ipc-requests";
+import { createMobileDeltaSpool, transferMobileReplicaChanges } from "./replica-changeset-transfer";
+import { openMobileReplicaFileSnapshot } from "./replica-file-snapshot";
 
 export interface MobileCaptureScope {
   readonly database: string;
@@ -38,7 +38,7 @@ export async function createMobileCapturePlanner(
   check();
   const access: CapturedSourceAccess = {
     localInverse: true,
-    ...(runtime.planningPool && (options.storeOptions?.protocolEpoch ?? 0) >= 3
+    ...(runtime.planningPool && (options.storeOptions?.protocolEpoch ?? 1) >= 1
       ? {
           stream: {
             create: () => createMobileDeltaSpool(frozen),

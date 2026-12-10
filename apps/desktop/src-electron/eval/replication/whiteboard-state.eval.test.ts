@@ -1,15 +1,9 @@
 // @vitest-environment node
-import { afterEach, expect, it } from "vitest";
-import * as Y from "yjs";
-import { createHash, randomUUID } from "node:crypto";
-import Database from "better-sqlite3";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, createReadStream } from "node:fs";
-import { tmpdir } from "node:os";
-import { resolve, join } from "node:path";
 import { WhiteboardModel } from "@tau/collaboration";
+import { ReplicaStore } from "@tau/database-replication/store";
 import {
-  prepareWhiteboardContract,
   prepareContentContract,
+  prepareWhiteboardContract,
 } from "@tau/db-schema/content-contracts";
 import {
   nativeValue,
@@ -18,13 +12,19 @@ import {
   type ReplicaCheckpoint,
   type TablePolicy,
 } from "@tau/db-schema/replication";
+import metadata from "@tau/db-schema/schema/main/54_replication.sql?raw";
+import Database from "better-sqlite3";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import * as Y from "yjs";
 import { desktopReplicaCodecs } from "../../main/modules/database-replication/codecs";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { binding, namespace, exchange } from "./fixture";
-import { openRustReplicaPeer } from "./rust-peer-fixture";
 import { NativeReplicaEndpoint } from "../../main/modules/database-replication/native-endpoint";
-import metadata from "@tau/db-schema/schema/main/54_replication.sql?raw";
+import { binding, exchange, namespace } from "./fixture";
+import { openRustReplicaPeer } from "./rust-peer-fixture";
 
 const codec = desktopReplicaCodecs["whiteboard-state@1"];
 if (!codec) throw new Error("白板存储类型未装配");
@@ -213,7 +213,7 @@ it("白板富文本并发和共享信封保持原记录，坏段落及改换共�
   const base = encoded(f.board),
     left = model(bytes(base)),
     right = model(bytes(base));
-  const paragraphId=String(left.richText(id).snapshot()[0]?.collabId);
+  const paragraphId = String(left.richText(id).snapshot()[0]?.collabId);
   left.richText(id).insertText(paragraphId, 0, "电脑", null);
   right.richText(id).insertText(paragraphId, 2, "手机", null);
   const deltaA = codec.fromSql(encoded(left).values, base, {

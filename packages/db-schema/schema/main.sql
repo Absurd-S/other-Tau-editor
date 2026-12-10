@@ -2074,14 +2074,6 @@ CREATE TABLE IF NOT EXISTS replica_state (
   checkpoint BLOB NOT NULL,
   materialized BLOB NOT NULL
 );
-CREATE TABLE IF NOT EXISTS replica_identity (
-  table_name TEXT NOT NULL,
-  global_key TEXT NOT NULL,
-  birth TEXT NOT NULL,
-  local_key BLOB NOT NULL,
-  PRIMARY KEY(table_name,global_key,birth),
-  UNIQUE(table_name,local_key)
-) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS replica_events (
   id TEXT PRIMARY KEY NOT NULL,
   actor TEXT NOT NULL,
@@ -2109,14 +2101,20 @@ CREATE TABLE IF NOT EXISTS replica_applications (
 );
 CREATE INDEX IF NOT EXISTS idx_replica_applications_status ON replica_applications(status,event_id);
 CREATE TABLE IF NOT EXISTS replica_rows (
-  row_key TEXT PRIMARY KEY NOT NULL,
-  table_name TEXT NOT NULL,
-  global_key TEXT NOT NULL,
-  birth TEXT NOT NULL,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   baseline BLOB,
   materialized BLOB,
-  CHECK(baseline IS NOT NULL OR materialized IS NOT NULL)
+  baseline_order INTEGER
+);
+CREATE TABLE IF NOT EXISTS replica_identity (
+  row_key BLOB PRIMARY KEY NOT NULL,
+  id INTEGER NOT NULL UNIQUE REFERENCES replica_rows(id) ON DELETE RESTRICT,
+  table_name TEXT NOT NULL,
+  local_key BLOB,
+  UNIQUE(table_name,local_key)
 ) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_replica_rows_baseline_order
+  ON replica_rows(baseline_order) WHERE baseline_order IS NOT NULL;
 CREATE TABLE IF NOT EXISTS replica_reference_basis (
   id TEXT PRIMARY KEY NOT NULL CHECK(id='main'),
   material BLOB NOT NULL

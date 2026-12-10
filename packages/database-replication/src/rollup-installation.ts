@@ -1,24 +1,24 @@
-import type Database from "better-sqlite3";
 import { canonicalJson, replicaVectorCovers } from "@tau/db-schema/replication";
+import type Database from "better-sqlite3";
 import { readReplicaAppliedHorizon } from "./applied-horizon";
 import { decodeUtf8, encodeUtf8 } from "./bytes";
+import { createHash } from "./crypto";
+import {
+  readReplicaFieldPage,
+  readReplicaFieldRoot,
+  replicaFieldChunkBytes,
+  replicaFieldStorage,
+} from "./large-field";
+import { bytesHash } from "./objects";
+import type { ReplicaPeerView } from "./peers";
+import { replicaReadProtocolEpochs } from "./protocol-epochs";
+import { REPLICA_ROLLUP_METADATA } from "./rollup-state";
 import {
   decodeReplicaRollupManifest,
   type ReplicaRollupManifest,
   type ReplicaRollupPart,
 } from "./rollup-transfer";
-import { REPLICA_ROLLUP_METADATA } from "./rollup-state";
 import { decodeReplicaProfileMaterial } from "./schema-history";
-import { replicaReadProtocolEpochs } from "./protocol-epochs";
-import type { ReplicaPeerView } from "./peers";
-import { bytesHash } from "./objects";
-import { createHash } from "./crypto";
-import {
-  replicaFieldChunkBytes,
-  replicaFieldStorage,
-  readReplicaFieldRoot,
-  readReplicaFieldPage,
-} from "./large-field";
 
 export interface ReplicaRollupWitness {
   readonly id: string;
@@ -121,8 +121,7 @@ export function readReplicaRollupWitness(
     ...scope,
     id: witness.id,
     protocolEpoch: scope.protocolEpoch,
-    compatibleReadEpochs:
-      scope.protocolEpoch === 3 && scope.compatibleReadEpochs?.includes(2) ? [2] : [],
+    compatibleReadEpochs: scope.compatibleReadEpochs ?? [],
   });
   if (manifest.current.profile !== scope.profile)
     throw new Error("REPLICA_ROLLUP_INVALID: 滚动当前规则与候选不符");

@@ -1,36 +1,36 @@
 import { receiveReplicaCheckpointRow } from "@tau/database-replication/large-field-transport";
-import { expect, it, vi } from "vitest";
-vi.mock("electron");
-vi.mock("../../main/modules/video-note-index-queue");
-import { ReplicaStore } from "@tau/database-replication/store";
-import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
+import { standaloneImage } from "@tau/database-replication/physical";
+import { importReplicaRollup } from "@tau/database-replication/rollup-import";
+import { replicaRollupBarrier } from "@tau/database-replication/rollup-installation";
+import {
+  cachedReplicaJoinRead,
+  listReplicaRollupManifests,
+  readReplicaJoinSource,
+} from "@tau/database-replication/rollup-join";
 import { ReplicaRollupMaintenance } from "@tau/database-replication/rollup-maintenance";
-import { openDesktopReplicaRollupSnapshot } from "../../main/modules/database-replication/rollup-snapshot";
+import { receiveReplicaRollup } from "@tau/database-replication/rollup-receive";
 import { prepareReplicaRollupSource } from "@tau/database-replication/rollup-state";
 import {
   publishReplicaRollup,
   replicaRollupObjectRoot,
 } from "@tau/database-replication/rollup-transfer";
-import {
-  readReplicaJoinSource,
-  listReplicaRollupManifests,
-  cachedReplicaJoinRead,
-} from "@tau/database-replication/rollup-join";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import replicaMetadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
 import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { importReplicaRollup } from "@tau/database-replication/rollup-import";
-import { standaloneImage } from "@tau/database-replication/physical";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { receiveReplicaRollup } from "@tau/database-replication/rollup-receive";
-import { replicaRollupBarrier } from "@tau/database-replication/rollup-installation";
 import {
   canonicalJson,
   decodeReplicaPeerRecord,
   wrapReplicaPublicationFrame,
 } from "@tau/db-schema/replication";
+import replicaMetadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { expect, it, vi } from "vitest";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { openDesktopReplicaRollupSnapshot } from "../../main/modules/database-replication/rollup-snapshot";
+vi.mock("electron");
+vi.mock("../../main/modules/video-note-index-queue");
 
 function objects() {
   const values = new Map<string, Uint8Array>();
@@ -58,184 +58,6 @@ function objects() {
 }
 
 for (const platform of ["node", "wasm"] as const)
-  it(`${platform}旧库新增覆盖索引后，已裁剪原件冷重开不重发；离线新包及同序号的新编码仍上传`, async () => {
-    const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined,
-      source = runtime ? runtime.open() : new ReplicaDriver(),
-      target = runtime ? runtime.open() : new ReplicaDriver();
-    const sql = "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)";
-    source.db.exec(sql);
-    target.db.exec(sql);
-    source.db.exec("INSERT INTO entries(title)VALUES('原始基线')");
-    const configuration = {
-        source: `rollup-covered-${platform}`,
-        epoch: "epoch",
-        actor: "desktop",
-      },
-      policies = { entries: {} },
-      options = { protocolEpoch: 2, compatibleReadEpochs: [1] };
-    let a = await ReplicaStore.open(
-        source,
-        configuration,
-        policies,
-        undefined,
-        undefined,
-        {},
-        options
-      ),
-      b = await ReplicaStore.open(
-        target,
-        { ...configuration, actor: "phone" },
-        policies,
-        a.checkpoint(),
-        undefined,
-        {},
-        options
-      );
-    const provider = objects();
-    let syncA = new AutomaticReplicaSync(a, provider, 1, 600000),
-      syncB: AutomaticReplicaSync | undefined;
-    const packets = () => ({
-      events: target.db
-        .prepare("SELECT id,hex(payload) AS payload FROM replica_events ORDER BY id")
-        .all(),
-      outbox: target.db.prepare("SELECT event_id FROM replica_outbox ORDER BY event_id").all(),
-      checkpoint: target.db.prepare("SELECT hex(checkpoint) AS payload FROM replica_state").get(),
-    });
-    try {
-      a.write(db => db.exec("INSERT INTO entries(title)VALUES('滚动已覆盖')"));
-      await syncA.start();
-      await syncA.stop();
-      const archivedFrames = a.frames(),
-        rollup = await publishReplicaRollup(provider, await prepareReplicaRollupSource(a, 1));
-      const pruned = [...provider.values.keys()].filter(
-        name => name.includes("/events/") || name.includes("/checkpoint-parts/")
-      );
-      expect(pruned.some(name => name.includes("/events/"))).toBe(true);
-      expect(pruned.some(name => name.includes("/checkpoint-parts/"))).toBe(true);
-      for (const name of pruned) provider.values.delete(name);
-      b.write(db => db.exec("INSERT INTO entries(title)VALUES('离线待发')"));
-      const offline = b.frames(),
-        beforeUpgrade = packets();
-      b.close({ keepDatabase: true });
-      target.db.exec("DROP TABLE replica_rollup_frames");
-      b = await ReplicaStore.open(
-        target,
-        { ...configuration, actor: "phone" },
-        policies,
-        undefined,
-        undefined,
-        {},
-        { ...options, initialization: "resume" }
-      );
-      expect(packets()).toEqual(beforeUpgrade);
-      syncB = new AutomaticReplicaSync(b, provider, 1, 600000);
-      provider.puts.length = 0;
-      await syncB.start();
-      await syncB.stop();
-      expect(provider.puts.filter(name => name.includes("/events/"))).toEqual(
-        offline.map(frame => `${syncB?.eventsRoot}${bytesHash(frame)}.bin`)
-      );
-      expect(pruned.filter(name => provider.values.has(name))).toEqual([]);
-      await syncA.start();
-      await syncA.stop();
-      await syncB.start();
-      await syncB.stop();
-      const stable = packets();
-      a.close({ keepDatabase: true });
-      b.close({ keepDatabase: true });
-      a = await ReplicaStore.open(
-        source,
-        configuration,
-        policies,
-        undefined,
-        undefined,
-        {},
-        { ...options, initialization: "resume" }
-      );
-      b = await ReplicaStore.open(
-        target,
-        { ...configuration, actor: "phone" },
-        policies,
-        undefined,
-        undefined,
-        {},
-        { ...options, initialization: "resume" }
-      );
-      syncA = new AutomaticReplicaSync(a, provider, 1, 600000);
-      syncB = new AutomaticReplicaSync(b, provider, 1, 600000);
-      provider.puts.length = 0;
-      await syncA.start();
-      await syncA.stop();
-      await syncB.start();
-      await syncB.stop();
-      expect(provider.puts).toEqual([]);
-      expect(packets()).toEqual(stable);
-      expect(pruned.filter(name => provider.values.has(name))).toEqual([]);
-      const original = archivedFrames[0];
-      if (!original) throw new Error("缺少实际已覆盖原包");
-      const variant = wrapReplicaPublicationFrame(
-        original,
-        canonicalJson({ id: "late-publication", events: ["desktop#1"] })
-      );
-      expect(bytesHash(variant)).not.toBe(bytesHash(original));
-      expect(await b.receive(variant)).toBe("known");
-      b.reconcile();
-      provider.puts.length = 0;
-      syncB = new AutomaticReplicaSync(b, provider, 1, 600000);
-      await syncB.start();
-      await syncB.stop();
-      expect(provider.puts.filter(name => name.includes("/events/"))).toEqual([
-        `${syncB.eventsRoot}${bytesHash(variant)}.bin`,
-      ]);
-      expect(pruned.filter(name => provider.values.has(name))).toEqual([]);
-      const part = rollup.manifest.parts.find(part => part.kind === "frames");
-      if (!part) throw new Error("缺少实际原包页");
-      const partBytes = provider.values.get(
-        `${replicaRollupObjectRoot(rollup.manifest)}parts/${part.hash}.bin`
-      );
-      if (!partBytes) throw new Error("缺少实际原包字节");
-      const index = target.db
-        .prepare(
-          "SELECT hex(manifest_hash) AS manifest,hex(encoding_hash) AS encoding FROM replica_rollup_frames ORDER BY encoding_hash"
-        )
-        .all();
-      expect(() =>
-        b.indexRollupPart({
-          witness: { id: rollup.id, manifest: canonicalJson(rollup.manifest) },
-          part,
-          bytes: partBytes.slice(1),
-        })
-      ).toThrow("REPLICA_ROLLUP_INVALID");
-      expect(
-        target.db
-          .prepare(
-            "SELECT hex(manifest_hash) AS manifest,hex(encoding_hash) AS encoding FROM replica_rollup_frames ORDER BY encoding_hash"
-          )
-          .all()
-      ).toEqual(index);
-      const root = resolve(
-        process.cwd(),
-        process.env.TAU_REPLICA_EVAL_ARTIFACTS ?? "../../output/replica-business",
-        "rollup-covered",
-        randomUUID()
-      );
-      mkdirSync(root, { recursive: true });
-      writeFileSync(resolve(root, `${platform}-source.sqlite`), source.db.serialize());
-      writeFileSync(resolve(root, `${platform}-phone.sqlite`), target.db.serialize());
-      writeFileSync(resolve(root, "manifest.json"), canonicalJson(rollup.manifest));
-      for (const [i, frame] of archivedFrames.entries())
-        writeFileSync(resolve(root, `archived-${i}.bin`), frame);
-      writeFileSync(resolve(root, "variant.bin"), variant);
-      console.info(`[rollup-covered] ${root}`);
-    } finally {
-      await syncA.stop();
-      await syncB?.stop();
-      a.close();
-      b.close();
-    }
-  });
-
-for (const platform of ["node", "wasm"] as const)
   it(`${platform}既有设备补齐滚动原包时保全离线队列，COMMIT失败不发布接纳回执，全部活跃设备确认同一材料才过屏障`, async () => {
     const runtime = platform === "wasm" ? await WasmReplicaRuntime.create() : undefined;
     const source = runtime ? runtime.open() : new ReplicaDriver(),
@@ -254,7 +76,7 @@ for (const platform of ["node", "wasm"] as const)
         failure_parent: { scope: "local" as const },
         failure_child: { scope: "local" as const },
       },
-      options = { protocolEpoch: 2, compatibleReadEpochs: [1] };
+      options = { protocolEpoch: 1, compatibleReadEpochs: [] };
     const a = await ReplicaStore.open(
       source,
       configuration,
@@ -419,7 +241,7 @@ it("普通加入不把并发滚动状态任选其一；完整合并水位出现�
   right.db.exec(sql);
   const configuration = { source: "rollup-join", epoch: "epoch", actor: "left" },
     policies = { entries: {} },
-    options = { protocolEpoch: 2, compatibleReadEpochs: [1] };
+    options = { protocolEpoch: 1, compatibleReadEpochs: [] };
   const a = await ReplicaStore.open(
     left,
     configuration,
@@ -480,7 +302,7 @@ it("普通加入不把并发滚动状态任选其一；完整合并水位出现�
     // 两个独立存储各自已经裁剪事件，此时不能依赖普通事件目录修复并发分支。
     for (const name of merged.values.keys())
       if (name.includes("/events/")) merged.values.delete(name);
-    await expect(readReplicaJoinSource(merged, origin, a.profile, 1, 2)).rejects.toThrow(
+    await expect(readReplicaJoinSource(merged, origin, a.profile, 1, 1)).rejects.toThrow(
       "REPLICA_ROLLUP_WAITING"
     );
     await syncMerged.start();
@@ -491,26 +313,13 @@ it("普通加入不把并发滚动状态任选其一；完整合并水位出现�
     ]);
     const joined = a.rollupReceipt();
     expect(joined?.id).not.toBe(first.id);
-    const selected = await readReplicaJoinSource(merged, origin, a.profile, 1, 2);
+    const selected = await readReplicaJoinSource(merged, origin, a.profile, 1, 1);
     if (!("rollup" in selected)) throw new Error("没有选择完整滚动材料");
     expect(selected.rollup.id).toBe(joined?.id);
     expect(selected.rollup.manifest.covered).toEqual({ left: "1", right: "1" });
-    const metadataUpgrade = await readReplicaJoinSource(merged, origin, a.profile, 2, 2);
+    const metadataUpgrade = await readReplicaJoinSource(merged, origin, a.profile, 2, 1);
     if (!("rollup" in metadataUpgrade)) throw new Error("本机元数据升级不能绕过已有滚动原件");
     expect(metadataUpgrade.rollup.id).toBe(joined?.id);
-    const legacy = await readReplicaJoinSource(
-      {
-        get: merged.get,
-        async list() {
-          throw new Error("旧代次不能读取滚动轨道");
-        },
-      },
-      origin,
-      a.profile,
-      1,
-      1
-    );
-    expect("rollup" in legacy).toBe(false);
     await expect(
       listReplicaRollupManifests(
         {
@@ -519,13 +328,13 @@ it("普通加入不把并发滚动状态任选其一；完整合并水位出现�
             return { names: ["outside/manifests/" + "a".repeat(64) + ".json"] };
           },
         },
-        { source: configuration.source, epoch: configuration.epoch, protocolEpoch: 2 }
+        { source: configuration.source, epoch: configuration.epoch, protocolEpoch: 1 }
       )
     ).rejects.toThrow("REPLICA_ROLLUP_INVALID");
     await expect(
       listReplicaRollupManifests(
         { get: merged.get },
-        { source: configuration.source, epoch: configuration.epoch, protocolEpoch: 2 }
+        { source: configuration.source, epoch: configuration.epoch, protocolEpoch: 1 }
       )
     ).rejects.toThrow("REPLICA_ROLLUP_DISCOVERY_UNAVAILABLE");
     // 元数据版号可独立升级。旧端仍应在尚未读完长清单时发布及接收普通修改。
@@ -554,10 +363,10 @@ it("普通加入不把并发滚动状态任选其一；完整合并水位出现�
     } finally {
       await reopened.stop();
     }
-    const schemaRoot = `${syncMerged.libraryRoot}schema/epoch-2/`;
+    const schemaRoot = `${syncMerged.libraryRoot}schema/epoch-1/`;
     const oldCode = { ...origin };
     merged.values.set(`${schemaRoot}3/${"a".repeat(64)}.json`, new TextEncoder().encode("{}"));
-    await expect(readReplicaJoinSource(merged, oldCode, a.profile, 1, 2)).rejects.toThrow(
+    await expect(readReplicaJoinSource(merged, oldCode, a.profile, 1, 1)).rejects.toThrow(
       "REPLICA_PROFILE_CHANGED"
     );
   } finally {
@@ -570,7 +379,7 @@ it("普通加入不把并发滚动状态任选其一；完整合并水位出现�
 });
 
 it("分页列举超过一代的滚动清单时保持完整，重试加入复用完整页并重新取回损坏副本", async () => {
-  const scope = { source: "paged", epoch: "epoch", protocolEpoch: 2 };
+  const scope = { source: "paged", epoch: "epoch", protocolEpoch: 1 };
   const prefix = `${replicaRollupObjectRoot(scope)}manifests/`;
   const names = Array.from(
     { length: 257 },
@@ -625,7 +434,7 @@ it("桌面普通宿主从已裁剪原基线分片的滚动材料首次加入，�
   target.db.exec(replicaMetadataSql);
   const configuration = { source: "host-rollup-join", epoch: "epoch", actor: "writer" },
     policies = { entries: {} },
-    options = { protocolEpoch: 2, compatibleReadEpochs: [1] };
+    options = { protocolEpoch: 1, compatibleReadEpochs: [] };
   const store = await ReplicaStore.open(
     source,
     configuration,
@@ -645,7 +454,7 @@ it("桌面普通宿主从已裁剪原基线分片的滚动材料首次加入，�
     const rollup = await publishReplicaRollup(provider, await prepareReplicaRollupSource(store, 1));
     for (const name of provider.values.keys())
       if (name.includes("/checkpoint-parts/")) provider.values.delete(name);
-    const successor = `${sync.libraryRoot}schema/epoch-2/2/${"c".repeat(64)}.json`;
+    const successor = `${sync.libraryRoot}schema/epoch-1/2/${"c".repeat(64)}.json`;
     let upgradeDuringDownload = true;
     host.register("data.db", {
       configuration: { ...configuration, actor: "joined" },
@@ -709,7 +518,7 @@ for (const platform of ["node", "wasm"] as const)
     const base = "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)";
     for (const driver of drivers) driver.db.exec(base);
     const policies = { entries: {} },
-      options = { protocolEpoch: 2, compatibleReadEpochs: [1] },
+      options = { protocolEpoch: 1, compatibleReadEpochs: [] },
       configuration = {
         source: `rollup-schema-closure-${platform}`,
         epoch: "epoch",
@@ -771,7 +580,7 @@ for (const platform of ["node", "wasm"] as const)
       older.write(db => db.exec("INSERT INTO entries(title,payload)VALUES('中间原包',x'00FF80')"));
       const material = await older.schemaMaterial();
       newer.acceptSchema({
-        protocolEpoch: 2,
+        protocolEpoch: 1,
         schemaRevision: 2,
         profileHash: older.profile.hash,
         material,
@@ -866,7 +675,7 @@ for (const platform of ["node", "wasm"] as const)
     }
   });
 
-for (const epoch of [2, 3])
+for (const epoch of [1])
   for (const grouped of [false, true])
     it(`epoch ${epoch} ${grouped ? "发布组" : "单事务"}唯一约束裁决推进水位，滚动恢复后迟到原包可让落选附件成为当前引用`, async () => {
       const wasm = await WasmReplicaRuntime.create();
@@ -918,12 +727,12 @@ for (const epoch of [2, 3])
             "INSERT INTO slots(id,lane,alias,asset) VALUES('winner','main','unique-a','left')"
           )
         );
-        const payload = epoch === 3 ? "\uFEFF" + "大".repeat(800000) + "\0" : "legacy";
+        const payload = true ? "\uFEFF" + "大".repeat(800000) + "\0" : "legacy";
         const expectedHash = createHash("sha256").update(payload).digest("hex");
         b.write(db =>
           db.prepare("INSERT INTO slots VALUES('loser','main','unique-b','right',?)").run(payload)
         );
-        if (epoch === 3)
+        if (true)
           for (const row of b.driver.db
             .prepare("SELECT kind,lower(hex(hash)) AS hash,bytes FROM replica_field_objects")
             .all() as { kind: "roots" | "pages" | "chunks"; hash: string; bytes: Uint8Array }[])
@@ -995,9 +804,9 @@ for (const epoch of [2, 3])
       }
     });
 
-it("epoch3 大字段缺页后继续收独立事件并在缺页到齐后推进水位，原基线闭包可重建", async () => {
+it("第一代协议 大字段缺页后继续收独立事件并在缺页到齐后推进水位，原基线闭包可重建", async () => {
   const cloud = objects();
-  const options = { protocolEpoch: 3, compatibleReadEpochs: [1, 2] },
+  const options = { protocolEpoch: 1, compatibleReadEpochs: [] },
     policies = { entries: {} };
   const scope = { source: "large-field-test", epoch: "main", actor: "writer" };
   const schema = "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL)";
@@ -1022,7 +831,7 @@ it("epoch3 大字段缺页后继续收独立事件并在缺页到齐后推进水
       schemaRevision: 1,
     };
     const checkpoint = async () => {
-      const material = await readReplicaJoinSource(cloud, origin, a.profile, 1, 3);
+      const material = await readReplicaJoinSource(cloud, origin, a.profile, 1, 1);
       if ("rollup" in material) throw Error("unexpected archive");
       return material;
     };
@@ -1061,7 +870,7 @@ it("epoch3 大字段缺页后继续收独立事件并在缺页到齐后推进水
     a.write(d => d.prepare("INSERT INTO entries(title) VALUES(?)").run(text));
     await syncA.start();
     await syncA.stop();
-    const event = cloud.puts.findIndex(name => name.includes("/epoch-3/events/"));
+    const event = cloud.puts.findIndex(name => name.includes("/epoch-1/events/"));
     const root = cloud.puts.findIndex(name => name.includes("/fields/roots/"));
     expect(root).toBeGreaterThan(cloud.puts.findIndex(name => name.includes("/fields/chunks/")));
     expect(event).toBeGreaterThan(root);
@@ -1074,7 +883,7 @@ it("epoch3 大字段缺页后继续收独立事件并在缺页到齐后推进水
     await syncC.stop();
     const firstFrame = cloud.puts[event]!;
     const independentFrame = cloud.puts.find(
-      name => name.includes("/epoch-3/events/") && name !== firstFrame
+      name => name.includes("/epoch-1/events/") && name !== firstFrame
     )!;
     let failOnce = true;
     const cursors: (string | undefined)[] = [];
@@ -1122,8 +931,8 @@ it("epoch3 大字段缺页后继续收独立事件并在缺页到齐后推进水
   }
 }, 120000);
 
-for (const epoch of [2, 3])
-  it(`epoch ${epoch} 的大字段滚动原件可导入 epoch 3 并完整重放，旧回执无权裁剪新轨道`, async () => {
+for (const epoch of [1])
+  it(`epoch ${epoch} 的大字段滚动原件可导入 epoch 1 并完整重放，旧回执无权裁剪新轨道`, async () => {
     const provider = objects();
     const wasm = await WasmReplicaRuntime.create();
     const primary = new ReplicaDriver(),
@@ -1140,7 +949,7 @@ for (const epoch of [2, 3])
       undefined,
       undefined,
       {},
-      { protocolEpoch: epoch, compatibleReadEpochs: epoch === 3 ? [2] : [] }
+      { protocolEpoch: epoch, compatibleReadEpochs: [] }
     );
     let b: ReplicaStore | undefined;
     try {
@@ -1152,18 +961,17 @@ for (const epoch of [2, 3])
         driver: target,
         configuration: { ...a.configuration, actor: "b" },
         policies: {},
-        options: { protocolEpoch: 3, compatibleReadEpochs: [2] },
+        options: { protocolEpoch: 1, compatibleReadEpochs: [] },
         schemaRevision: 1,
         rollup,
       });
-      expect(b.protocolEpoch).toBe(3);
+      expect(b.protocolEpoch).toBe(1);
       expect(b.frames().map(bytesHash)).toContain(bytesHash(original));
       expect(
         bytesHash(target.db.prepare("SELECT payload FROM entries").pluck().get() as Uint8Array)
       ).toBe(bytesHash(after));
       expect(b.checkpoint().rows).toEqual(a.checkpoint().rows);
-      if (epoch === 2) expect(b.rollupReceipt()).toBeUndefined();
-      else expect(b.rollupReceipt()?.id).toBe(rollup.id);
+      expect(b.rollupReceipt()?.id).toBe(rollup.id);
       b.assertOriginalReplay();
     } finally {
       b?.close();
@@ -1171,166 +979,6 @@ for (const epoch of [2, 3])
       a.close();
     }
   });
-
-it("空 epoch3 设备仅从已裁剪的 epoch2 Rollup 恢复，升级后读到新原件且不复写旧轨", async () => {
-  const cloud = objects();
-  const scope = { source: "epoch2-archive-only", epoch: "main", actor: "retained" };
-  const policies = { entries: {} },
-    old = { protocolEpoch: 2, compatibleReadEpochs: [1] },
-    latest = { protocolEpoch: 3, compatibleReadEpochs: [1, 2] };
-  const source = new ReplicaDriver(),
-    target = new ReplicaDriver(),
-    recovered = new ReplicaDriver();
-  for (const d of [source, target, recovered])
-    d.db.exec("CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)");
-  source.db.exec("INSERT INTO entries(title)VALUES('anchor')");
-  const oldStore = await ReplicaStore.open(source, scope, policies, undefined, undefined, {}, old);
-  const oldSync = new AutomaticReplicaSync(oldStore, cloud, 1, 600000);
-  const origin = {
-    sourceId: scope.source,
-    epoch: scope.epoch,
-    profileHash: oldStore.profile.hash,
-    schemaRevision: 1,
-  };
-  let joined: ReplicaStore | undefined,
-    latestJoin: ReplicaStore | undefined,
-    freshSync: AutomaticReplicaSync | undefined;
-  const large = "legacy-" + "x".repeat(1024 * 1024 + 21);
-  try {
-    oldStore.write(db => db.prepare("INSERT INTO entries(title)VALUES(?)").run(large));
-    await oldSync.start();
-    await oldSync.stop();
-    const original = await publishReplicaRollup(
-      cloud,
-      await prepareReplicaRollupSource(oldStore, 1)
-    );
-    for (const name of cloud.values.keys())
-      if (name.includes("/events/") || name.includes("/checkpoint-parts/"))
-        cloud.values.delete(name);
-    cloud.puts.length = 0;
-    const select = async () => {
-      const source = await readReplicaJoinSource(
-        cloud,
-        origin,
-        oldStore.profile,
-        1,
-        3,
-        undefined,
-        [1, 2]
-      );
-      if (!("rollup" in source)) throw Error("旧轨已裁剪，必须使用可恢复的完整归档");
-      return source;
-    };
-    // 兼容读必须从原轨取回原件，换路径存放同一旧清单不能成为新代次见证。
-    const alias =
-      replicaRollupObjectRoot({ ...scope, protocolEpoch: 3 }) +
-      "manifests/" +
-      original.id +
-      ".json";
-    cloud.values.set(
-      alias,
-      cloud.values.get(
-        replicaRollupObjectRoot(original.manifest) + "manifests/" + original.id + ".json"
-      )!
-    );
-    await expect(select()).rejects.toThrow("REPLICA_ROLLUP_INVALID");
-    cloud.values.delete(alias);
-    const archive = await select();
-    expect(archive.rollup.id).toBe(original.id);
-    joined = await importReplicaRollup({
-      driver: target,
-      configuration: { ...scope, actor: "next" },
-      policies,
-      options: latest,
-      schemaRevision: 1,
-      rollup: archive.rollup,
-    });
-    expect(joined.protocolEpoch).toBe(3);
-    expect(joined.rollupReceipt()).toBeUndefined();
-    expect(target.db.prepare("SELECT count(*) FROM entries WHERE title=?").pluck().get(large)).toBe(
-      1n
-    );
-    const restoredStore = joined;
-    const maintenance = new ReplicaRollupMaintenance(
-      restoredStore,
-      cloud,
-      1,
-      policies,
-      latest,
-      check => openDesktopReplicaRollupSnapshot(restoredStore, policies, latest, check),
-      { events: 5000, bytes: 32 * 1024 * 1024, intervalMs: 0 }
-    );
-    freshSync = new AutomaticReplicaSync(
-      joined,
-      cloud,
-      1,
-      600000,
-      undefined,
-      undefined,
-      undefined,
-      context => maintenance.run(context)
-    );
-    await freshSync.start();
-    await freshSync.stop();
-    expect(cloud.puts.filter(n => n.includes("/events/"))).toEqual([]);
-    const successor = joined.rollupReceipt();
-    expect(successor && JSON.parse(successor.manifest).protocolEpoch).toBe(3);
-    const selected = await select();
-    expect(selected.rollup.id).toBe(successor?.id);
-    latestJoin = await importReplicaRollup({
-      driver: recovered,
-      configuration: { ...scope, actor: "last" },
-      policies,
-      options: latest,
-      schemaRevision: 1,
-      rollup: selected.rollup,
-    });
-    expect(
-      recovered.db.prepare("SELECT count(*) FROM entries WHERE title=?").pluck().get(large)
-    ).toBe(1n);
-    expect(cloud.puts.filter(n => n.includes("/epoch-2/"))).toEqual([]);
-    joined.write(db => db.exec("INSERT INTO entries(title)VALUES('v3-only')"));
-    await freshSync.start();
-    await freshSync.stop();
-    const laterV3 = await publishReplicaRollup(cloud, await prepareReplicaRollupSource(joined, 1));
-    await receiveReplicaRollup(joined, laterV3, 1);
-    for (const name of cloud.values.keys())
-      if (name.includes("/events/")) cloud.values.delete(name);
-    oldStore.write(db => db.exec("INSERT INTO entries(title)VALUES('v2-only')"));
-    const fork = objects(),
-      offline = new AutomaticReplicaSync(oldStore, fork, 1, 600000);
-    try {
-      await offline.start();
-    } finally {
-      await offline.stop();
-    }
-    const laterV2 = await publishReplicaRollup(fork, await prepareReplicaRollupSource(oldStore, 1));
-    expect(laterV2.manifest.covered).toEqual({ retained: "2" });
-    expect(laterV3.manifest.covered).toEqual({ retained: "1", next: "1" });
-    for (const [name, bytes] of fork.values)
-      if (name.includes("/rollups/")) cloud.values.set(name, bytes);
-    await expect(select()).rejects.toThrow("REPLICA_ROLLUP_WAITING");
-    await freshSync.start();
-    await freshSync.stop();
-    const merged = await select();
-    expect(merged.rollup.manifest.protocolEpoch).toBe(3);
-    expect(merged.rollup.manifest.covered).toEqual({ retained: "2", next: "1" });
-    expect(
-      target.db
-        .prepare("SELECT title FROM entries WHERE title IN ('v2-only','v3-only') ORDER BY title")
-        .pluck()
-        .all()
-    ).toEqual(["v2-only", "v3-only"]);
-  } finally {
-    await oldSync.stop();
-    await freshSync?.stop();
-    oldStore.close();
-    if (joined) joined.close();
-    else target.close();
-    if (latestJoin) latestJoin.close();
-    else recovered.close();
-  }
-}, 120000);
 
 it("旧大字段被覆盖后，裁剪仍须重验它的远端分片；修复后只删除原事件和基线页", async () => {
   const storage = objects(),
@@ -1353,7 +1001,7 @@ it("旧大字段被覆盖后，裁剪仍须重验它的远端分片；修复后�
     "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);INSERT INTO entries(title)VALUES('seed')"
   );
   const scope = { source: "field-prune", epoch: "epoch", actor: "a" },
-    options = { protocolEpoch: 3, compatibleReadEpochs: [1, 2] },
+    options = { protocolEpoch: 1, compatibleReadEpochs: [] },
     policies = { entries: {} };
   const a = await ReplicaStore.open(d, scope, policies, undefined, undefined, {}, options);
   const sync = new AutomaticReplicaSync(a, provider, 1, 600000);
@@ -1413,7 +1061,7 @@ it("同一字段根被重复引用超出行预算时，加入端只读根清单�
     [["64", "2".repeat(64)]],
   ]);
   const hash = bytesHash(manifest),
-    root = "fixture/data/epoch-3/fields/roots/" + hash + ".bin";
+    root = "fixture/data/epoch-1/fields/roots/" + hash + ".bin";
   const frame = encode({
     ref: { table: "entries" },
     fields: Object.fromEntries(

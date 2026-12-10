@@ -1,45 +1,46 @@
-import { expect, it } from "vitest";
-import * as Y from "yjs";
-import readHistory from "@tau/db-schema/src/history-archive/read.sql?raw";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
-import { canonicalJson } from "@tau/db-schema/replication";
+// @vitest-environment node
 import { standardReplicaCodecs } from "@tau/collaboration/replication";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
 import { ReplicaFactGcChannel } from "@tau/database-replication/fact-gc-channel";
+import {
+  factGcControlRoot,
+  readReplicaFactGcControls,
+} from "@tau/database-replication/fact-gc-control";
+import { decodeReplicaFactGcMark } from "@tau/database-replication/fact-gc-mark";
 import {
   ReplicaHistoryGcEndpoint,
   replicaHistoryGcPorts,
 } from "@tau/database-replication/main/history-gc-endpoint";
 import {
+  admitReplicaHistoryGcPublication,
+  deferReplicaHistoryGcApply,
+  prepareReplicaHistoryGcApply,
+} from "@tau/database-replication/main/history-gc-exchange";
+import {
   inspectReplicaHistoryGc,
   transitionReplicaHistoryGc,
 } from "@tau/database-replication/main/history-gc-participant";
-import {
-  admitReplicaHistoryGcPublication,
-  prepareReplicaHistoryGcApply,
-  deferReplicaHistoryGcApply,
-} from "@tau/database-replication/main/history-gc-exchange";
-import { replicaLocalFactGcPlans } from "@tau/database-replication/resource-gc-fence";
-import { decodeReplicaFactGcMark } from "@tau/database-replication/fact-gc-mark";
-import {
-  factGcControlRoot,
-  readReplicaFactGcControls,
-} from "@tau/database-replication/fact-gc-control";
 import { historyReplicaProjection } from "@tau/database-replication/main/history-projection";
+import { replicaLocalFactGcPlans } from "@tau/database-replication/resource-gc-fence";
+import { ReplicaStore } from "@tau/database-replication/store";
 import {
   AutomaticReplicaSync,
   bytesHash,
   type ReplicaObjectProvider,
 } from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { canonicalJson } from "@tau/db-schema/replication";
+import readHistory from "@tau/db-schema/src/history-archive/read.sql?raw";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { expect, it } from "vitest";
+import * as Y from "yjs";
 import { ReplicaDriver } from "../../main/modules/database-replication/driver";
 import {
   LoopbackReplicaProvider,
   startLocalReplicaRelay,
 } from "../../main/modules/database-replication/local-relay";
-import { historyGcSql, historyGcPolicies, seedHistoryGc } from "./history-gc-fixture";
+import { historyGcPolicies, historyGcSql, seedHistoryGc } from "./history-gc-fixture";
 import { verifyHistoryGcRetirement } from "./history-gc-retirement";
 
 for (const backend of ["node", "wasm"] as const)
@@ -76,7 +77,7 @@ for (const backend of ["node", "wasm"] as const)
       }),
     };
     const options = {
-      protocolEpoch: 2,
+      protocolEpoch: 1,
       projector: historyReplicaProjection,
       localRoots: rootContributor,
       admitMaintenancePublication: admitReplicaHistoryGcPublication,
@@ -225,7 +226,7 @@ for (const backend of ["node", "wasm"] as const)
               ...library,
               profile: store.profile.hash,
               checkpoint: store.publicationCheckpointSource().header.id,
-              protocolEpoch: 2,
+              protocolEpoch: 1,
               schemaRevision: revisions[at]!,
             },
             actor: store.configuration.actor,
@@ -253,7 +254,7 @@ for (const backend of ["node", "wasm"] as const)
             ...library,
             profile: store.profile.hash,
             checkpoint: store.publicationCheckpointSource().header.id,
-            protocolEpoch: 2,
+            protocolEpoch: 1,
             schemaRevision: 52,
           };
         channels.push(
@@ -721,7 +722,7 @@ for (const backend of ["node", "wasm"] as const)
                 ...library,
                 profile: observer.profile.hash,
                 checkpoint: observer.publicationCheckpointSource().header.id,
-                protocolEpoch: 2,
+                protocolEpoch: 1,
                 schemaRevision: 53,
               },
               actor: "detached",
@@ -788,7 +789,7 @@ for (const backend of ["node", "wasm"] as const)
                   ...library,
                   profile: cold.profile.hash,
                   checkpoint: cold.publicationCheckpointSource().header.id,
-                  protocolEpoch: 2,
+                  protocolEpoch: 1,
                   schemaRevision: 53,
                 },
                 actor: "detached",
@@ -860,4 +861,4 @@ for (const backend of ["node", "wasm"] as const)
       for (const store of stores) store.close();
       await relay.close();
     }
-  });
+  }, 30000);

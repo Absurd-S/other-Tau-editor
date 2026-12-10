@@ -1,9 +1,9 @@
 export function replicaReadProtocolEpochs(
-  current: number | undefined,
+  current: number | undefined = 1,
   previous: readonly number[] = []
 ): readonly number[] {
   if (!Array.isArray(previous)) throw new Error("REPLICA_PROTOCOL_EPOCH_INVALID");
-  if (current === undefined && !previous.length) return [];
+  current ??= 1;
   if (
     current === undefined ||
     !Number.isSafeInteger(current) ||

@@ -1,24 +1,24 @@
 import { ReplicaDiagnostics } from "@tau/database-replication/diagnostics";
-import {
-  AutomaticReplicaSync,
-  type ReplicaObjectProvider,
-  type ReplicationStatus,
-  type ReplicaDataScope,
-} from "@tau/database-replication/transport";
-import { createMobileReplicaWorker } from "./replica-worker/endpoint";
-import type { WorkerReplicaOptions } from "./replica-worker/protocol";
-import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
-import { MobileReplicaResources } from "./replica-resources";
-import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
-import { mobilePdfSessionSync } from "./replica-session-preparation";
-import { ReplicaResourceGcChannel } from "@tau/database-replication/resource-gc-channel";
-import {
-  replicaLocalResourceGcPlanPages,
-  replicaLocalFactGcPlanPages,
-} from "@tau/database-replication/resource-gc-fence";
 import { ReplicaFactGcChannel } from "@tau/database-replication/fact-gc-channel";
 import { replicaHistoryGcPorts } from "@tau/database-replication/main/history-gc-endpoint";
 import type { ReplicaCollectionTarget } from "@tau/database-replication/main/registration";
+import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
+import { ReplicaResourceGcChannel } from "@tau/database-replication/resource-gc-channel";
+import {
+  replicaLocalFactGcPlanPages,
+  replicaLocalResourceGcPlanPages,
+} from "@tau/database-replication/resource-gc-fence";
+import {
+  AutomaticReplicaSync,
+  type ReplicaDataScope,
+  type ReplicaObjectProvider,
+  type ReplicationStatus,
+} from "@tau/database-replication/transport";
+import type { MobileCaptureScope, ReplicaInvoke } from "./replica-capture";
+import { MobileReplicaResources } from "./replica-resources";
+import { mobilePdfSessionSync } from "./replica-session-preparation";
+import { createMobileReplicaWorker } from "./replica-worker/endpoint";
+import type { WorkerReplicaOptions } from "./replica-worker/protocol";
 
 type MobileReplicaProvider = ReplicaObjectProvider & { close?(): Promise<void> };
 export interface MobileReplicaRegistration {
@@ -346,7 +346,7 @@ export class MobileReplicaHost {
           : undefined;
         const endpoint = worker.endpoint;
         const collection =
-          resources && (endpoint.protocolEpoch ?? 0) >= 2
+          resources && (endpoint.protocolEpoch ?? 1) >= 1
             ? new ReplicaResourceGcChannel(provider, {
                 scope: await endpoint.resourceGcScope(),
                 actor: endpoint.configuration.actor,
@@ -362,7 +362,7 @@ export class MobileReplicaHost {
               })
             : undefined;
         const historyCollection =
-          (endpoint.protocolEpoch ?? 0) >= 2 &&
+          (endpoint.protocolEpoch ?? 1) >= 1 &&
           endpoint.profile.tables.some(table =>
             table.fields.some(field => field.codec === "history-payload@1")
           )

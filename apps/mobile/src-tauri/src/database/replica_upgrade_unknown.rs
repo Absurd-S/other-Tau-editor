@@ -147,7 +147,7 @@ fn confirm_row(
     r: &Reference,
     field: &str,
     id: &str,
-    basis: Option<&super::replica_reference::Basis>,
+    basis: &super::replica_reference::Basis,
     dictionary: &mut Option<Vec<u8>>,
 ) -> Result<(), String> {
     let original = read_event(db, id, scope)?;
@@ -157,23 +157,16 @@ fn confirm_row(
         .iter()
         .find(|m| reference(&m["row"]).ok().as_ref() == Some(r))
         .ok_or(INVALID)?;
-    let (stored,local):(Vec<u8>,Option<Vec<u8>>)=if let Some(basis)=basis{
-        db.query_row("SELECT coalesce(r.materialized,r.baseline),CAST(i.local_key AS BLOB) FROM replica_identity i JOIN replica_rows r USING(id) WHERE i.row_key=?1 AND i.table_name=?2",params![basis.encode(r.each_ref().map(String::as_str))?,r[0]],|row|Ok((row.get(0)?,row.get(1)?)))
-    } else {
-        db.query_row("SELECT coalesce(r.materialized,r.baseline),CAST(i.local_key AS BLOB) FROM replica_rows r LEFT JOIN replica_identity i USING(table_name,global_key,birth) WHERE r.table_name=?1 AND r.global_key=?2 AND r.birth=?3",params![r[0],r[1],r[2]],|row|Ok((row.get(0)?,row.get(1)?)))
-    }.map_err(|_|INVALID)?;
-    let logical: Value = if stored.starts_with(&[0x54, 0x52]) {
-        if dictionary.is_none() {
-            *dictionary = Some(super::replica_upgrade::row_basis(db)?.0);
-        }
-        super::replica_row_reencoding::decode_logical_row(
-            &stored,
-            r.each_ref().map(String::as_str),
-            dictionary.as_deref().ok_or(INVALID)?,
-        )?
-    } else {
-        serde_json::from_slice(&stored).map_err(|_| INVALID)?
-    };
+    let (stored,local):(Vec<u8>,Option<Vec<u8>>)=
+        db.query_row("SELECT coalesce(r.materialized,r.baseline),CAST(i.local_key AS BLOB) FROM replica_identity i JOIN replica_rows r USING(id) WHERE i.row_key=?1 AND i.table_name=?2",params![basis.encode(r.each_ref().map(String::as_str))?,r[0]],|row|Ok((row.get(0)?,row.get(1)?))).map_err(|_|INVALID)?;
+    if dictionary.is_none() {
+        *dictionary = Some(super::replica_upgrade::row_basis(db)?.0);
+    }
+    let logical = super::replica_row_reencoding::decode_logical_row(
+        &stored,
+        r.each_ref().map(String::as_str),
+        dictionary.as_deref().ok_or(INVALID)?,
+    )?;
     if reference(&logical["ref"])? != *r {
         return Err(INVALID.into());
     }
@@ -544,9 +537,7 @@ impl UnknownReplay {
         scope: &capture::CaptureConfiguration,
         profile: &Value,
     ) -> Result<(), String> {
-        let basis = replica_reference_storage::integer(db)?
-            .then(|| replica_reference_storage::basis(db))
-            .transpose()?;
+        let basis = replica_reference_storage::basis(db)?;
         let mut dictionary = None;
         for ((r, field, id), (clearable, removed)) in &self.entries {
             let applied:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM replica_applications WHERE event_id=?1 AND status='applied')",[id],|r|r.get(0)).map_err(|e|e.to_string())?;
@@ -557,16 +548,7 @@ impl UnknownReplay {
                     .iter()
                     .find(|t| t["name"] == r[0])
                     .ok_or(INVALID)?;
-                confirm_row(
-                    db,
-                    scope,
-                    table,
-                    r,
-                    field,
-                    id,
-                    basis.as_ref(),
-                    &mut dictionary,
-                )?;
+                confirm_row(db, scope, table, r, field, id, &basis, &mut dictionary)?;
             }
             if (applied && *clearable) != *removed {
                 return Err(INVALID.into());
@@ -590,19 +572,13 @@ impl UnknownReplay {
         if pending.is_empty() {
             return Ok(());
         }
-        let compact = replica_reference_storage::integer(db)?;
-        let basis = compact
-            .then(|| replica_reference_storage::basis(db))
-            .transpose()?;
+        let basis = replica_reference_storage::basis(db)?;
         for (r, allowed) in &self.writes {
             if pending.is_empty() {
                 break;
             }
-            let local:Option<Vec<u8>>=if let Some(basis)=&basis {
-                db.query_row("SELECT CAST(local_key AS BLOB) FROM replica_identity WHERE row_key=?1 AND table_name=?2 AND local_key IS NOT NULL",params![basis.encode(r.each_ref().map(String::as_str))?,r[0]],|row|row.get(0)).optional()
-            }else{
-                db.query_row("SELECT CAST(local_key AS BLOB) FROM replica_identity WHERE table_name=?1 AND global_key=?2 AND birth=?3",params![r[0],r[1],r[2]],|row|row.get(0)).optional()
-            }.map_err(|e|e.to_string())?;
+            let local:Option<Vec<u8>>=
+                db.query_row("SELECT CAST(local_key AS BLOB) FROM replica_identity WHERE row_key=?1 AND table_name=?2 AND local_key IS NOT NULL",params![basis.encode(r.each_ref().map(String::as_str))?,r[0]],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
             if let Some(local) = local {
                 let key = (
                     r[0].clone(),

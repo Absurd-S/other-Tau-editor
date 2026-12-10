@@ -215,7 +215,7 @@ pub(crate) fn replace_at_epoch(
     request: &ActorReplacementRequest,
     protocol_epoch: u64,
 ) -> Result<Option<String>, String> {
-    if protocol_epoch < 2 {
+    if protocol_epoch < 1 {
         return Err("REPLICA_PROTOCOL_EPOCH_REQUIRED".into());
     }
     let intent = &request.intent;
@@ -423,12 +423,12 @@ mod tests {
             observation.retirement.as_deref(),
             Some(request.intent.retirement.as_str())
         );
-        assert!(replace_at_epoch(&db, &request, 1)
+        assert!(replace_at_epoch(&db, &request, 0)
             .unwrap_err()
             .contains("EPOCH_REQUIRED"));
         db.execute_batch("CREATE TEMP TRIGGER fail_actor AFTER UPDATE OF actor_id ON replica_state BEGIN INSERT INTO fail_child VALUES(404);END").unwrap();
         request.expected = replica_commit::token(&db).unwrap();
-        assert!(replace_at_epoch(&db, &request, 2).is_err());
+        assert!(replace_at_epoch(&db, &request, 1).is_err());
         assert_eq!(originals(&db), before);
         assert_eq!(
             db.query_row("SELECT actor_id FROM replica_state", [], |r| r
@@ -448,9 +448,9 @@ mod tests {
         );
         db.execute_batch("DROP TRIGGER fail_actor").unwrap();
         request.expected = "stale".into();
-        assert!(replace_at_epoch(&db, &request, 2).unwrap().is_none());
+        assert!(replace_at_epoch(&db, &request, 1).unwrap().is_none());
         request.expected = replica_commit::token(&db).unwrap();
-        assert!(replace_at_epoch(&db, &request, 2).unwrap().is_some());
+        assert!(replace_at_epoch(&db, &request, 1).unwrap().is_some());
         assert_eq!(originals(&db), before);
         assert_eq!(
             db.query_row(
@@ -491,7 +491,7 @@ mod tests {
         .retirement
         .is_none());
         db.execute_batch("INSERT INTO replica_events(id,actor,sequence,lamport,payload)VALUES('new#1','new',1,10,x'FF8000');UPDATE replica_state SET next_sequence=1,lamport=10").unwrap();
-        assert!(replace_at_epoch(&db, &request, 2).unwrap().is_some());
+        assert!(replace_at_epoch(&db, &request, 1).unwrap().is_some());
         assert_eq!(
             db.query_row("SELECT next_sequence,lamport FROM replica_state", [], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
@@ -515,11 +515,11 @@ mod tests {
             .unwrap();
         assert!(batches > 0);
         request.expected = replica_commit::token(&db).unwrap();
-        assert!(replace_at_epoch(&db, &request, 2)
+        assert!(replace_at_epoch(&db, &request, 1)
             .unwrap_err()
             .contains("REPLACEMENT_WAITING"));
         request.intent.retirement = "b".repeat(64);
-        assert!(replace_at_epoch(&db, &request, 2).is_err());
+        assert!(replace_at_epoch(&db, &request, 1).is_err());
         assert_eq!(
             db.query_row("SELECT actor_id FROM replica_state", [], |r| r
                 .get::<_, String>(0))

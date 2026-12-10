@@ -1,16 +1,16 @@
 import {
   canonicalJson,
   readObject,
-  readText,
   readReplicaAppliedVector,
+  readText,
 } from "@tau/db-schema/replication";
 import { decodeUtf8, encodeUtf8 } from "./bytes";
-import { bytesHash } from "./objects";
-import { readReplicaResourceGcScope, type ReplicaResourceGcScope } from "./resource-gc";
 import {
   readReplicaFieldOriginalRequest,
   type ReplicaFieldOriginalRequest,
 } from "./field-original";
+import { bytesHash } from "./objects";
+import { readReplicaResourceGcScope, type ReplicaResourceGcScope } from "./resource-gc";
 
 export interface ReplicaFactGcMark {
   readonly format: "tau-replica-fact-gc";
@@ -45,7 +45,7 @@ export function readReplicaFactGcContent(
   if (
     scope.source !== expected.source ||
     scope.epoch !== expected.epoch ||
-    scope.protocolEpoch < 2 ||
+    scope.protocolEpoch < 1 ||
     typeof input.nonce !== "string" ||
     !/^[a-zA-Z0-9_-]{16,128}$/.test(input.nonce) ||
     !Array.isArray(input.entries) ||
@@ -101,7 +101,7 @@ export function decodeReplicaFactGcMark(
       input.kind !== "mark" ||
       scope.source !== expected.source ||
       scope.epoch !== expected.epoch ||
-      scope.protocolEpoch < 2 ||
+      scope.protocolEpoch < 1 ||
       typeof input.nonce !== "string" ||
       !/^[a-zA-Z0-9_-]{16,128}$/.test(input.nonce) ||
       !Array.isArray(input.participants) ||

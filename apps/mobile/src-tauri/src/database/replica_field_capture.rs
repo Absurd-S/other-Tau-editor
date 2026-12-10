@@ -50,9 +50,7 @@ pub(super) fn verify(
         return Err(INVALID.into());
     }
     let tables = profile["tables"].as_array().ok_or(INVALID)?;
-    let basis = replica_reference_storage::integer(db)?
-        .then(|| replica_reference_storage::basis(db))
-        .transpose()?;
+    let basis = replica_reference_storage::basis(db)?;
     let mut events: BTreeMap<i64, BTreeMap<Key, Claims>> = BTreeMap::new();
     let prefix = format!("{}#", config.actor);
     let mut columns = BTreeMap::new();
@@ -100,11 +98,8 @@ pub(super) fn verify(
             .iter()
             .map(index)
             .collect::<Result<Vec<_>, _>>()?;
-        let local:Vec<u8>=if let Some(basis)=&basis{
-            db.query_row("SELECT CAST(local_key AS BLOB) FROM replica_identity WHERE row_key=?1 AND table_name=?2",params![basis.encode([&r[0],&r[1],&r[2]])?,r[0]],|row|row.get(0))
-        }else{
-            db.query_row("SELECT CAST(local_key AS BLOB) FROM replica_identity WHERE table_name=?1 AND global_key=?2 AND birth=?3",params![r[0],r[1],r[2]],|row|row.get(0))
-        }.map_err(|_|INVALID)?;
+        let local:Vec<u8>=
+            db.query_row("SELECT CAST(local_key AS BLOB) FROM replica_identity WHERE row_key=?1 AND table_name=?2",params![basis.encode([&r[0],&r[1],&r[2]])?,r[0]],|row|row.get(0)).map_err(|_|INVALID)?;
         let key = (r[0].clone(), encode_sql_key(&decode_sql_key(&local)?)?);
         events
             .entry(sequence)

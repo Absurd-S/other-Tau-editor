@@ -1,24 +1,22 @@
-import type Database from "better-sqlite3";
 import {
   canonicalJson,
   referenceKey,
   type RowReference,
   type SqlValue,
 } from "@tau/db-schema/replication";
-import type { IdentityBinding } from "./physical";
-import { isReplicaBytes, Buffer, encodeUtf8, decodeUtf8 } from "./bytes";
+import type Database from "better-sqlite3";
+import { Buffer, decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
 import { createHash } from "./crypto";
+import type { IdentityBinding } from "./physical";
 import {
   damagedReplicaStorage,
   decodeStoredKey,
-  encodeStoredKey,
   decodeStoredReference,
+  encodeStoredKey,
   encodeStoredReference,
-  storedKeyCandidates,
   type StoredReferenceBasis,
   storedReferenceRange,
 } from "./stored-values";
-
 const layouts = new WeakMap<Database.Database, boolean>();
 export function invalidateReplicaReferenceLayout(db: Database.Database): void {
   layouts.delete(db);
@@ -36,7 +34,6 @@ export function usesIntegerReplicaRows(db: Database.Database): boolean {
   if (!db.inTransaction) layouts.set(db, value);
   return value;
 }
-
 export function decodeReplicaReferenceBasis(bytes: unknown): StoredReferenceBasis {
   if (!isReplicaBytes(bytes)) throw damagedReplicaStorage();
   const value: unknown = JSON.parse(decodeUtf8(bytes));
@@ -64,7 +61,6 @@ export function decodeReplicaReferenceBasis(bytes: unknown): StoredReferenceBasi
     ...(tables === undefined ? {} : { tables: Object.freeze([...(tables as string[])]) }),
   });
 }
-
 export async function queryReplicaReferenceBasis(
   query: (sql: string) => Promise<readonly Record<string, unknown>[]>
 ): Promise<StoredReferenceBasis | undefined> {
@@ -80,7 +76,6 @@ export async function queryReplicaReferenceBasis(
     ?.material;
   return bytes === undefined ? undefined : decodeReplicaReferenceBasis(bytes);
 }
-
 export function writeReplicaReferenceBasis(
   db: Database.Database,
   basis: StoredReferenceBasis
@@ -96,7 +91,6 @@ export function writeReplicaReferenceBasis(
   );
   db.prepare("INSERT INTO replica_reference_basis(id,material)VALUES('main',?)").run(material);
 }
-
 function referenceMaterial(db: Database.Database): Record<string, unknown> {
   const bytes = db
     .prepare("SELECT material FROM replica_reference_basis WHERE id='main'")
@@ -107,11 +101,19 @@ function referenceMaterial(db: Database.Database): Record<string, unknown> {
   if (material.completed !== undefined && material.completed !== 2) throw damagedReplicaStorage();
   return material;
 }
-
 export function replicaReferenceStorageCompleted(db: Database.Database): boolean {
-  return usesIntegerReplicaRows(db) && referenceMaterial(db).completed === 2;
+  if (!usesIntegerReplicaRows(db)) return false;
+  const exists = db.prepare("SELECT 1 FROM replica_reference_basis WHERE id='main'").get();
+  if (!exists) {
+    if (
+      db.prepare("SELECT 1 FROM replica_identity LIMIT 1").get() ||
+      db.prepare("SELECT 1 FROM replica_rows LIMIT 1").get()
+    )
+      throw damagedReplicaStorage();
+    return false;
+  }
+  return referenceMaterial(db).completed === 2;
 }
-
 export function completeReplicaReferenceStorage(db: Database.Database): void {
   if (!db.inTransaction || !usesIntegerReplicaRows(db))
     throw new Error("复制引用完成标记需要已迁移布局及外层事务");
@@ -121,24 +123,39 @@ export function completeReplicaReferenceStorage(db: Database.Database): void {
     encodeUtf8(canonicalJson({ ...material, completed: 2 }))
   );
 }
-
-/** 原捕获队列与旧库按原布局读取，合并行为共用同一引擎。 */
+/** 紧凑身份映射与逻辑引用之间的唯一编解码边界。 */
 export class ReplicaIdentities {
-  readonly integerRows: boolean;
-  private readonly basis: StoredReferenceBasis | undefined;
+  private basisValue: StoredReferenceBasis | undefined;
   private readonly statements = new Map<string, Database.Statement>();
   // 只复用编码，不缓存SQL行、身份归属或存在性。
   private readonly encoded = new Map<
     string,
-    { table: string; birth: string; bytes: Buffer; cost: number }
+    {
+      table: string;
+      birth: string;
+      bytes: Buffer;
+      cost: number;
+    }
   >();
   private encodedBytes = 0;
-  constructor(readonly db: Database.Database) {
-    this.integerRows = usesIntegerReplicaRows(db);
-    if (this.integerRows)
-      this.basis = decodeReplicaReferenceBasis(
-        db.prepare("SELECT material FROM replica_reference_basis WHERE id='main'").pluck().get()
-      );
+  constructor(readonly db: Database.Database) {}
+  get initialized(): boolean {
+    if (this.basisValue) return true;
+    const bytes = this.db
+      .prepare("SELECT material FROM replica_reference_basis WHERE id='main'")
+      .pluck()
+      .get();
+    if (bytes !== undefined) {
+      this.basisValue = decodeReplicaReferenceBasis(bytes);
+      return true;
+    }
+    if (this.db.prepare("SELECT 1 FROM replica_identity LIMIT 1").get())
+      throw damagedReplicaStorage();
+    return false;
+  }
+  private get basis(): StoredReferenceBasis {
+    if (!this.initialized) throw damagedReplicaStorage();
+    return this.basisValue!;
   }
   statement(sql: string): Database.Statement {
     let value = this.statements.get(sql);
@@ -149,7 +166,6 @@ export class ReplicaIdentities {
     return value;
   }
   key(ref: RowReference): Buffer {
-    if (!this.basis) throw damagedReplicaStorage();
     const known = this.encoded.get(ref.key);
     if (known && known.table === ref.table && known.birth === ref.birth) {
       this.encoded.delete(ref.key);
@@ -176,17 +192,15 @@ export class ReplicaIdentities {
     return bytes;
   }
   range(table: string, key?: string): readonly [Buffer, Buffer] {
-    if (!this.basis) throw damagedReplicaStorage();
     return storedReferenceRange(table, key, this.basis);
   }
   reference(key: Uint8Array, table?: string): RowReference {
-    if (!this.basis) throw damagedReplicaStorage();
     const ref = decodeStoredReference(key, this.basis);
     if (table !== undefined && ref.table !== table) throw damagedReplicaStorage();
     return ref;
   }
   address(ref: RowReference, create = false): bigint | string | undefined {
-    if (!this.integerRows) return referenceKey(ref);
+    if (!create && !this.initialized) return;
     const key = this.key(ref);
     const known = this.statement("SELECT id FROM replica_identity WHERE row_key=?")
       .safeIntegers()
@@ -206,23 +220,14 @@ export class ReplicaIdentities {
     return BigInt(id);
   }
   byReference(ref: RowReference): IdentityBinding | undefined {
-    const local = this.integerRows
-      ? this.statement("SELECT local_key FROM replica_identity WHERE row_key=?")
-          .pluck()
-          .get(this.key(ref))
-      : this.statement(
-          "SELECT local_key FROM replica_identity WHERE table_name=? AND global_key=? AND birth=?"
-        )
-          .pluck()
-          .get(ref.table, ref.key, ref.birth);
+    if (!this.initialized) return;
+    const local = this.statement("SELECT local_key FROM replica_identity WHERE row_key=?")
+      .pluck()
+      .get(this.key(ref));
     return local == null ? undefined : { ref, local: decodeStoredKey(local) };
   }
   byReferences(refs: readonly RowReference[]): IdentityBinding[] {
-    if (!this.integerRows)
-      return refs.flatMap(ref => {
-        const binding = this.byReference(ref);
-        return binding ? [binding] : [];
-      });
+    if (!this.initialized) return [];
     const requested = new Map(refs.map(ref => [this.key(ref).toString("hex"), ref]));
     const keys = [...requested.keys()],
       result: IdentityBinding[] = [];
@@ -244,22 +249,21 @@ export class ReplicaIdentities {
     return result;
   }
   binding(table: string, local: readonly SqlValue[]): IdentityBinding | undefined {
+    if (!this.initialized) return;
     const find = this.statement(
-      this.integerRows
-        ? "SELECT row_key FROM replica_identity WHERE table_name=? AND local_key=?"
-        : "SELECT global_key,birth FROM replica_identity WHERE table_name=? AND local_key=?"
+      "SELECT row_key FROM replica_identity WHERE table_name=? AND local_key=?"
     );
     let result: RowReference | undefined;
-    for (const candidate of this.integerRows
-      ? [encodeStoredKey(local)]
-      : storedKeyCandidates(local)) {
+    for (const candidate of [encodeStoredKey(local)]) {
       const row = find.get(table, candidate) as
-        | { row_key: Uint8Array; global_key: string; birth: string }
+        | {
+            row_key: Uint8Array;
+            global_key: string;
+            birth: string;
+          }
         | undefined;
       if (!row) continue;
-      const ref = this.integerRows
-        ? this.reference(row.row_key, table)
-        : { table, key: row.global_key, birth: row.birth };
+      const ref = this.reference(row.row_key, table);
       if (result && referenceKey(ref) !== referenceKey(result))
         throw new Error("REPLICA_IDENTITY_CONFLICT: 复制本机身份映射冲突，原材料保留");
       result = ref;
@@ -272,69 +276,17 @@ export class ReplicaIdentities {
       if (known && referenceKey(known.ref) !== referenceKey(binding.ref))
         throw new Error("REPLICA_IDENTITY_CONFLICT: 复制本机身份映射冲突，原材料保留");
       const local = encodeStoredKey(binding.local);
-      if (this.integerRows) {
+      {
         this.address(binding.ref, true);
         this.statement("UPDATE replica_identity SET local_key=? WHERE row_key=?").run(
           local,
           this.key(binding.ref)
         );
-      } else
-        this.statement(
-          "INSERT INTO replica_identity(table_name,global_key,birth,local_key)VALUES(?,?,?,?) ON CONFLICT(table_name,global_key,birth)DO UPDATE SET local_key=excluded.local_key"
-        ).run(binding.ref.table, binding.ref.key, binding.ref.birth, local);
-    }
-  }
-  compactKeys(): void {
-    type Record = {
-      row_key: Uint8Array;
-      table_name: string;
-      global_key: string;
-      birth: string;
-      local_key: string | Uint8Array;
-    };
-    const select = this.integerRows
-      ? "SELECT row_key,local_key FROM replica_identity WHERE local_key IS NOT NULL"
-      : "SELECT table_name,global_key,birth,local_key FROM replica_identity WHERE 1";
-    const order = this.integerRows ? "row_key" : "table_name,global_key,birth";
-    const next = this.statement(
-      `${select} AND ${this.integerRows ? "row_key>?" : "(table_name,global_key,birth)>(?,?,?)"} ORDER BY ${order} LIMIT 64`
-    );
-    const update = this.statement(
-      this.integerRows
-        ? "UPDATE replica_identity SET local_key=? WHERE row_key=?"
-        : "UPDATE replica_identity SET local_key=? WHERE table_name=? AND global_key=? AND birth=?"
-    );
-    let page = this.statement(`${select} ORDER BY ${order} LIMIT 64`).all() as Record[];
-    while (page.length) {
-      for (const row of page) {
-        const encoded = encodeStoredKey(decodeStoredKey(row.local_key));
-        if (typeof row.local_key === "string" || !Buffer.from(row.local_key).equals(encoded))
-          update.run(
-            encoded,
-            ...(this.integerRows ? [row.row_key] : [row.table_name, row.global_key, row.birth])
-          );
       }
-      const last = page.at(-1)!;
-      page = next.all(
-        ...(this.integerRows ? [last.row_key] : [last.table_name, last.global_key, last.birth])
-      ) as Record[];
     }
   }
   all(): IdentityBinding[] {
-    if (!this.integerRows)
-      return (
-        this.statement(
-          "SELECT table_name,global_key,birth,local_key FROM replica_identity"
-        ).all() as {
-          table_name: string;
-          global_key: string;
-          birth: string;
-          local_key: Uint8Array;
-        }[]
-      ).map(row => ({
-        ref: { table: row.table_name, key: row.global_key, birth: row.birth },
-        local: decodeStoredKey(row.local_key),
-      }));
+    if (!this.initialized) return [];
     return (
       this.statement(
         "SELECT row_key,table_name,local_key FROM replica_identity WHERE local_key IS NOT NULL"

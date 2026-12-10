@@ -1,23 +1,23 @@
-import { expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
-import { ReplicaStore } from "@tau/database-replication/store";
-import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
-import { ReplicaRollupMaintenance } from "@tau/database-replication/rollup-maintenance";
-import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
-import { canonicalJson, wrapReplicaPublicationFrame } from "@tau/db-schema/replication";
-import { ReplicaDriver } from "../../main/modules/database-replication/driver";
-import { openDesktopReplicaRollupSnapshot } from "../../main/modules/database-replication/rollup-snapshot";
+import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
 import { importReplicaRollup } from "@tau/database-replication/rollup-import";
+import { ReplicaRollupMaintenance } from "@tau/database-replication/rollup-maintenance";
 import { prepareReplicaRollupSource } from "@tau/database-replication/rollup-state";
 import {
   publishReplicaRollup,
   replicaRollupObjectRoot,
   type ReplicaRollupManifest,
 } from "@tau/database-replication/rollup-transfer";
+import { ReplicaStore } from "@tau/database-replication/store";
+import { AutomaticReplicaSync, bytesHash } from "@tau/database-replication/transport";
+import { WasmReplicaRuntime } from "@tau/database-replication/wasm";
+import { canonicalJson, wrapReplicaPublicationFrame } from "@tau/db-schema/replication";
 import replicaMetadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
-import { ReplicaProviderSession } from "@tau/database-replication/provider-session";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { expect, it, vi } from "vitest";
+import { ReplicaDriver } from "../../main/modules/database-replication/driver";
+import { openDesktopReplicaRollupSnapshot } from "../../main/modules/database-replication/rollup-snapshot";
 
 it("桌面自动滚动先验证完整恢复，慢移动端确认后才裁剪；丢删除回执重试不重发原件且保留新封套", async () => {
   const left = new ReplicaDriver(),
@@ -29,7 +29,7 @@ it("桌面自动滚动先验证完整恢复，慢移动端确认后才裁剪；�
   left.db.exec("INSERT INTO entries(title)VALUES('原基线')");
   const configuration = { source: "automatic-rollup", epoch: "epoch", actor: "desktop" },
     policies = { entries: {} },
-    options = { protocolEpoch: 2, compatibleReadEpochs: [1] };
+    options = { protocolEpoch: 1, compatibleReadEpochs: [] };
   const a = await ReplicaStore.open(
       left,
       configuration,
@@ -253,7 +253,7 @@ it("提供方真正重绑到空存储后从保留原件重建滚动材料，原�
     "CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT);INSERT INTO entries(title)VALUES('原基线')"
   );
   const policies = { entries: {} },
-    options = { protocolEpoch: 2, compatibleReadEpochs: [1] },
+    options = { protocolEpoch: 1, compatibleReadEpochs: [] },
     store = await ReplicaStore.open(
       driver,
       { source: "rollup-provider-rebind", epoch: "epoch", actor: "desktop" },
@@ -331,7 +331,7 @@ it("提供方真正重绑到空存储后从保留原件重建滚动材料，原�
     if (!remote) throw new Error("新提供方不可读取");
     expect(
       remote.get(
-        `${replicaRollupObjectRoot({ source: store.configuration.source, epoch: store.configuration.epoch, protocolEpoch: 2 })}manifests/${receipt.id}.json`
+        `${replicaRollupObjectRoot({ source: store.configuration.source, epoch: store.configuration.epoch, protocolEpoch: 1 })}manifests/${receipt.id}.json`
       )
     ).toEqual(Buffer.from(receipt.manifest));
     expect(originals()).toEqual(before);
@@ -357,7 +357,7 @@ it("字节摘要正确但当前值违背原事件的滚动材料不能封口，�
   source.db.exec("INSERT INTO entries(title)VALUES('原基线')");
   const configuration = { source: "rollup-replay-check", epoch: "epoch", actor: "writer" },
     policies = { entries: {}, local_sentinel: { scope: "local" as const } },
-    options = { protocolEpoch: 2, compatibleReadEpochs: [1] };
+    options = { protocolEpoch: 1, compatibleReadEpochs: [] };
   const writer = await ReplicaStore.open(
     source,
     configuration,
@@ -456,7 +456,7 @@ it("文件滚动快照遇并发提交时保全原连接和新输入，释放所�
   const driver = new ReplicaDriver();
   driver.db.exec("CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT)");
   const policies = { entries: {} },
-    options = { protocolEpoch: 2, compatibleReadEpochs: [1] };
+    options = { protocolEpoch: 1, compatibleReadEpochs: [] };
   const store = await ReplicaStore.open(
     driver,
     { source: "snapshot-race", epoch: "epoch", actor: "desktop" },

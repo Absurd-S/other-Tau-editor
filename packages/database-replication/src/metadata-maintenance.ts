@@ -1,33 +1,22 @@
-import type Database from "better-sqlite3";
-import metadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
 import { canonicalJson, type LogicalRow } from "@tau/db-schema/replication";
-import { isReplicaBytes, decodeUtf8, encodeUtf8, Buffer } from "./bytes";
-import { decodeStoredRow, encodeStoredRow, type StoredReplicaRow } from "./row-encoding";
-import { ReplicaRowRecords } from "./row-records";
-import { LEGACY_ROW_STORAGE_FORMAT, PACKED_ROW_STORAGE_FORMAT, ROW_STORAGE_FORMAT } from "./rows";
-import {
-  readReplicaRowWitness,
-  replicaRowWitnesses,
-  REPLICA_ROW_WITNESS_PREFIX,
-} from "./row-witness";
-import { upgradeReplicaReferenceStorage } from "./reference-migration";
+import metadataSql from "@tau/db-schema/schema/main/54_replication.sql?raw";
+import type Database from "better-sqlite3";
+import { Buffer, decodeUtf8, encodeUtf8, isReplicaBytes } from "./bytes";
 import {
   completeReplicaReferenceStorage,
   replicaReferenceStorageCompleted,
 } from "./reference-storage";
+import { decodeStoredRow, type StoredReplicaRow } from "./row-encoding";
+import { ReplicaRowRecords } from "./row-records";
+import {
+  readReplicaRowWitness,
+  REPLICA_ROW_WITNESS_PREFIX,
+  replicaRowWitnesses,
+} from "./row-witness";
+import { ROW_STORAGE_FORMAT } from "./rows";
 
 export function replicaMetadataStorageReady(db: Database.Database): boolean {
   return replicaRowStorageReady(db) && replicaReferenceStorageCompleted(db);
-}
-
-/** 原JSON表示须先接管，二进制旧行可以等profile转换后再一次性瘦身。 */
-export function canDeferReplicaMetadataCompaction(db: Database.Database): boolean {
-  const format = db.prepare("SELECT materialized FROM replica_state WHERE id='main'").pluck().get();
-  return (
-    isReplicaBytes(format) &&
-    (Buffer.from(format).equals(PACKED_ROW_STORAGE_FORMAT) ||
-      Buffer.from(format).equals(ROW_STORAGE_FORMAT))
-  );
 }
 
 export function replicaMetadataPayloadCounts(db: Database.Database): {
@@ -49,6 +38,22 @@ export function replicaMetadataPayloadCounts(db: Database.Database): {
 export function initializeReplicaMetadata(db: Database.Database): void {
   db.transaction(() => {
     const cookie = db.pragma("schema_version", { simple: true });
+    const rows = db.prepare("SELECT name FROM pragma_table_info('replica_rows')").pluck().all();
+    if (rows.length && !rows.includes("id")) {
+      for (const table of [
+        "replica_state",
+        "replica_rows",
+        "replica_identity",
+        "replica_capture_batches",
+        "replica_capture_parts",
+      ])
+        if (
+          db.prepare("SELECT 1 FROM sqlite_schema WHERE name=?").get(table) &&
+          db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()
+        )
+          throw new Error("REPLICA_STORAGE_DAMAGED: 不支持开发期同步材料，原资料保留");
+      db.exec("DROP TABLE replica_identity;DROP TABLE replica_rows");
+    }
     db.exec(metadataSql);
     const next = db.pragma("schema_version", { simple: true });
     if (next !== cookie)
@@ -61,97 +66,18 @@ export function initializeReplicaMetadata(db: Database.Database): void {
 /** 调用方冻结开库并在成功后关闭旧规划会话，后继会话按新布局重新装配。 */
 export function completeReplicaMetadataStorage(db: Database.Database): void {
   if (!db.inTransaction) throw new Error("复制存储升级需要外层事务");
-  const ready = replicaRowStorageReady(db);
-  compactReplicaMetadataPayloads(db);
   if (!replicaRowStorageReady(db)) throw new Error("复制旧行格式尚未接续，原材料保留");
-  if (ready) compactReplicaImmutableRows(db);
-  upgradeReplicaReferenceStorage(db);
+  compactReplicaImmutableRows(db);
   completeReplicaReferenceStorage(db);
 }
 
 export function finalizeReplicaBootstrapStorage(db: Database.Database): void {
   if (!db.inTransaction || !replicaRowStorageReady(db))
     throw new Error("复制首次存储接纳需要已核验基线及外层事务");
-  upgradeReplicaReferenceStorage(db);
   completeReplicaReferenceStorage(db);
   db.prepare(
     "UPDATE replica_capture_state SET schema_cookie=(SELECT schema_version FROM pragma_schema_version)WHERE id='main'"
   ).run();
-}
-
-/** 旧私有表示原位升级；事件、检查点和未确认队列均不改写。 */
-export function compactReplicaMetadataPayloads(db: Database.Database): void {
-  if (!db.inTransaction) throw new Error("复制元数据转换需要外层事务");
-  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='replica_state'").get()) return;
-  const format = db.prepare("SELECT materialized FROM replica_state WHERE id='main'").pluck().get();
-  const witnesses = replicaRowWitnesses(db);
-  if (isReplicaBytes(format) && Buffer.from(format).equals(PACKED_ROW_STORAGE_FORMAT)) {
-    if (witnesses) {
-      compactReplicaImmutableRows(db);
-      db.prepare("UPDATE replica_state SET materialized=? WHERE id='main'").run(ROW_STORAGE_FORMAT);
-    }
-    return;
-  }
-  if (
-    !(isReplicaBytes(format) || Buffer.isBuffer(format)) ||
-    !Buffer.from(format).equals(LEGACY_ROW_STORAGE_FORMAT)
-  )
-    return;
-  const checkpoint = db
-    .prepare("SELECT checkpoint FROM replica_state WHERE id='main'")
-    .pluck()
-    .get();
-  if (checkpoint === undefined) return;
-  let shared: Buffer | undefined;
-  const dictionary = () => {
-    if (shared) return shared;
-    if (!(isReplicaBytes(checkpoint) || Buffer.isBuffer(checkpoint)))
-      throw new Error("复制检查点头部损坏");
-    const header: unknown = JSON.parse(decodeUtf8(checkpoint));
-    const id = header && typeof header === "object" ? Reflect.get(header, "id") : undefined;
-    if (typeof id !== "string" || !id) throw new Error("复制检查点身份缺失");
-    return (shared = encodeUtf8(id));
-  };
-  const records = new ReplicaRowRecords(db);
-  type Record = StoredReplicaRow & { baseline: Uint8Array | null; materialized: Uint8Array | null };
-  for (const page of records.pages(
-    "COALESCE(materialized,baseline)",
-    64,
-    undefined,
-    undefined,
-    true
-  ))
-    for (const selected of page as Record[]) {
-      const convert = (payload: Uint8Array | null) => {
-        if (
-          payload === null ||
-          readReplicaRowWitness(payload) ||
-          (payload[0] === 0x54 && payload[1] === 0x52)
-        )
-          return payload;
-        const original = decodeStoredRow({ ...selected, payload }, dictionary);
-        const bytes = encodeStoredRow(original as LogicalRow, dictionary());
-        if (
-          canonicalJson(decodeStoredRow({ ...selected, payload: bytes }, dictionary)) !==
-          canonicalJson(original)
-        )
-          throw new Error("复制元数据不能无损转换，原材料保留");
-        return bytes;
-      };
-      const baseline = convert(selected.baseline),
-        materialized = convert(selected.materialized);
-      if (baseline !== selected.baseline || materialized !== selected.materialized)
-        records.update(
-          { table: selected.table_name, key: selected.global_key, birth: selected.birth },
-          baseline as Buffer | null,
-          materialized as Buffer | null
-        );
-    }
-  records.identities.compactKeys();
-  if (witnesses) compactReplicaImmutableRows(db);
-  db.prepare("UPDATE replica_state SET materialized=? WHERE id='main'").run(
-    witnesses ? ROW_STORAGE_FORMAT : PACKED_ROW_STORAGE_FORMAT
-  );
 }
 
 export function replicaRowStorageReady(db: Database.Database): boolean {
@@ -370,5 +296,3 @@ function packUnderLease(db: Database.Database, start: boolean): boolean {
   });
   return true;
 }
-
-export { upgradeReplicaReferenceStorage } from "./reference-migration";
